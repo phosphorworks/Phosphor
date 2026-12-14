@@ -9,6 +9,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 
 find_program(CCACHE_PROGRAM ccache)
 if(CCACHE_PROGRAM)
@@ -16,19 +17,47 @@ if(CCACHE_PROGRAM)
     set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
 endif()
 
-option(BUILD_TESTING "Build the Phosphor test suite" OFF)
+set(QT_MIN_VERSION "6.11.0")
+set(KF_MIN_VERSION "6.26.0")
+
+if(PROJECT_IS_TOP_LEVEL)
+    find_package(ECM ${KF_MIN_VERSION} REQUIRED NO_MODULE)
+    list(APPEND CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
+    set(QT_MAJOR_VERSION 6)
+    option(BUILD_TESTING "Build the Phosphor test suite" OFF)
+    include(KDEInstallDirs)
+    include(KDECMakeSettings)
+    include(FeatureSummary)
+else()
+    option(BUILD_TESTING "Build the Phosphor test suite" OFF)
+endif()
 
 set(QT_NO_PRIVATE_MODULE_WARNING ON)
-find_package(Qt6 6.11.0 REQUIRED COMPONENTS Core Gui Network Qml ShaderTools)
-if(NOT TARGET Qt6::GuiPrivate)
-    find_package(Qt6GuiPrivate CONFIG REQUIRED)
-endif()
+find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS
+    Concurrent
+    Core
+    DBus
+    Gui
+    Network
+    Qml
+    Quick
+    QuickControls2
+    ShaderTools
+    Svg
+    WaylandClient
+    Widgets
+)
+foreach(_phosphor_private GuiPrivate ShaderToolsPrivate WaylandClientPrivate)
+    if(NOT TARGET Qt6::${_phosphor_private})
+        find_package(Qt6${_phosphor_private} CONFIG REQUIRED)
+    endif()
+endforeach()
 
 find_package(Vulkan REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server>=1.22)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.22)
-pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.32)
+pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.37)
 pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm>=2.4.100)
 pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon>=1.5.0)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
@@ -43,7 +72,8 @@ add_compile_definitions(
 )
 
 include(cmake/PhosphorCompositorDependencies.cmake)
-phosphor_compositor_add_phosphor_ipc()
+phosphor_compositor_add_phosphor_libs()
+phosphor_compositor_add_phosphor_engine_libs()
 
 set(PHOSPHOR_GENERATED_PROTOCOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-protocols")
 file(MAKE_DIRECTORY "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}")
@@ -119,6 +149,8 @@ add_library(phosphor_core STATIC
     src/core/frameplan.cpp
     src/core/Input.h
     src/core/input.cpp
+    src/core/LayoutTransaction.h
+    src/core/layouttransaction.cpp
     src/core/Compositor.h
     src/core/compositor.cpp
     src/backend/DmabufTypes.h
@@ -151,9 +183,21 @@ add_library(phosphor_core STATIC
     src/wayland/wlalphamodifier.cpp
     src/wayland/XdgShell.h
     src/wayland/xdgshell.cpp
+    src/wayland/XdgActivation.h
+    src/wayland/xdgactivation.cpp
+    src/wayland/XdgDialog.h
+    src/wayland/xdgdialog.cpp
+    src/wayland/XdgToplevelIcon.h
+    src/wayland/xdgtoplevelicon.cpp
+    src/wayland/XdgForeign.h
+    src/wayland/xdgforeign.cpp
 )
 
 phosphor_add_wayland_server_protocol(phosphor_core "stable/xdg-shell/xdg-shell.xml" "xdg-shell")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-activation/xdg-activation-v1.xml" "xdg-activation-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-dialog/xdg-dialog-v1.xml" "xdg-dialog-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml" "xdg-toplevel-icon-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/xdg-foreign/xdg-foreign-unstable-v2.xml" "xdg-foreign-unstable-v2")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/xdg-output/xdg-output-unstable-v1.xml" "xdg-output-unstable-v1")
 if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/tablet/tablet-v2.xml")
     phosphor_add_wayland_server_protocol(phosphor_core "stable/tablet/tablet-v2.xml" "tablet-v2")
@@ -315,26 +359,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# Test-only IPC target bridge (only registered when --test-mode is active).
-add_library(phosphor_ipc_targets STATIC
-    src/ipc/TestIpcTarget.h
-    src/ipc/testipctarget.cpp
-)
-
-target_link_libraries(phosphor_ipc_targets
-    PUBLIC
-        phosphor_gpu
-        PhosphorIpc::PhosphorIpc
-        Qt6::Core
-        Qt6::Gui
-)
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(phosphor_ipc_targets PRIVATE
-        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
-    )
-endif()
-
 # Qt-boundary global shortcut backend implementing PhosphorShortcuts::IBackend.
 add_library(phosphor_input STATIC
     src/input/PhosphorShortcutBackend.h
@@ -356,6 +380,70 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# In-process placement bridge: PhosphorHost (IHost) + PlacementController (EngineRuntime +
+# EnginePlacementTransport + PlacementDragTracker + PlacementDBusHost).
+add_library(phosphor_placement STATIC
+    src/placement/PhosphorHost.h
+    src/placement/phosphorhost.cpp
+    src/placement/PlacementController.h
+    src/placement/placementcontroller.cpp
+)
+
+target_link_libraries(phosphor_placement
+    PUBLIC
+        phosphor_core
+        phosphor_input
+        PhosphorCompositor::PhosphorCompositor
+        PhosphorEngine::PhosphorEngine
+        PhosphorEngineRules::PhosphorEngineRules
+        PhosphorEngineRuntime::PhosphorEngineRuntime
+        PhosphorPlacementDBus::PhosphorPlacementDBus
+        PhosphorProtocol::PhosphorProtocol
+        PhosphorScreens::PhosphorScreens
+        PhosphorWorkspaces::PhosphorWorkspaces
+        PhosphorLayer::PhosphorLayer
+        PhosphorPaths::PhosphorPaths
+        PhosphorRules::PhosphorRules
+        PhosphorSurface::PhosphorSurface
+        PhosphorZoneRendering::PhosphorZoneRendering
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Gui
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_placement PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
+# IPC target bridges (windows, workspaces, placement, and --test-mode test target).
+add_library(phosphor_ipc_targets STATIC
+    src/ipc/TestIpcTarget.h
+    src/ipc/testipctarget.cpp
+    src/ipc/WindowsIpcTarget.h
+    src/ipc/windowsipctarget.cpp
+    src/ipc/WorkspacesIpcTarget.h
+    src/ipc/workspacesipctarget.cpp
+    src/ipc/PlacementIpcTarget.h
+    src/ipc/placementipctarget.cpp
+)
+
+target_link_libraries(phosphor_ipc_targets
+    PUBLIC
+        phosphor_gpu
+        phosphor_placement
+        PhosphorIpc::PhosphorIpc
+        Qt6::Core
+        Qt6::Gui
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_ipc_targets PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
 add_executable(phosphor
     src/main.cpp
 )
@@ -366,8 +454,9 @@ target_link_libraries(phosphor
         phosphor_wayland_backend
         phosphor_qpa
         phosphor_gpu
-        phosphor_ipc_targets
         phosphor_input
+        phosphor_placement
+        phosphor_ipc_targets
         PhosphorIpc::PhosphorIpc
         PhosphorShortcuts::PhosphorShortcuts
         Qt6::Core
@@ -398,7 +487,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 include(GNUInstallDirs)
-if(PHOSPHOR_COMPOSITOR_EMBEDDED_IPC)
+if(PHOSPHOR_COMPOSITOR_EMBEDDED_DEPS)
     set(PHOSPHOR_EMBED_APP "phosphor")
     phosphor_embedded_dirs(LIBDIR PHOSPHOR_PRIVATE_LIBDIR)
     if(IS_ABSOLUTE "${PHOSPHOR_PRIVATE_LIBDIR}")
@@ -413,6 +502,9 @@ if(PHOSPHOR_COMPOSITOR_EMBEDDED_IPC)
     phosphor_install_embedded(FOR phosphor phosphorctl)
 endif()
 install(TARGETS phosphor phosphorctl RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(DIRECTORY data/placement-hosts/
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/phosphor-works/placement-hosts"
+    FILES_MATCHING PATTERN "*.json")
 
 # Extract and install upstream copyright notices for bundled Wayland protocol XMLs.
 file(GLOB _phosphor_proto_files LIST_DIRECTORIES false CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/protocols/*.xml")

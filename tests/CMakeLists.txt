@@ -254,3 +254,54 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase5_dmabuf_sync COMMAND test_phase5_dmabuf_sync)
 phosphor_configure_test_properties(test_phase5_dmabuf_sync)
+
+phosphor_add_test_client_header(TEST_XDG_ACTIVATION_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-activation/xdg-activation-v1.xml"
+    "xdg-activation-v1")
+phosphor_add_test_client_header(TEST_XDG_DIALOG_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-dialog/xdg-dialog-v1.xml"
+    "xdg-dialog-v1")
+phosphor_add_test_client_header(TEST_XDG_TOPLEVEL_ICON_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml"
+    "xdg-toplevel-icon-v1")
+phosphor_add_test_client_header(TEST_XDG_FOREIGN_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml"
+    "xdg-foreign-unstable-v2")
+
+add_executable(test_phase6_placement
+    test_phase6_placement.cpp
+    "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
+    "${TEST_XDG_DIALOG_CLIENT_HDR}"
+    "${TEST_XDG_TOPLEVEL_ICON_CLIENT_HDR}"
+    "${TEST_XDG_FOREIGN_CLIENT_HDR}"
+)
+add_dependencies(test_phase6_placement phosphor_wayland_backend)
+target_include_directories(test_phase6_placement
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase6_placement
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_placement
+        phosphor_ipc_targets
+        PhosphorCompositor::PhosphorCompositor
+        PhosphorEngine::PhosphorEngine
+        PhosphorEngineRuntime::PhosphorEngineRuntime
+        PhosphorIpc::PhosphorIpc
+        PhosphorTileEngine::PhosphorTileEngine
+        PhosphorTiles::PhosphorTiles
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase6_placement PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase6_placement COMMAND test_phase6_placement)
+phosphor_configure_test_properties(test_phase6_placement)

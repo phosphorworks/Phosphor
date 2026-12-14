@@ -1,0 +1,1351 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <placement/PlacementController.h>
+
+#include <input/PhosphorShortcutBackend.h>
+
+#include <PhosphorEngineRules/MatchFields.h>
+#include <PhosphorEngineRules/Registration.h>
+#include <PhosphorEngineRuntime/ConfigDefaults.h>
+#include <PhosphorEngineRuntime/DecorationSurfaces.h>
+#include <PhosphorEngineRuntime/DragResolver.h>
+#include <PhosphorEngineRuntime/TilingService.h>
+#include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorLayer/ILayerShellTransport.h>
+#include <PhosphorPaths/SuiteDirectories.h>
+#include <PhosphorProtocol/AutotileTypes.h>
+#include <PhosphorProtocol/DragTypes.h>
+#include <PhosphorProtocol/ServiceConstants.h>
+#include <PhosphorProtocol/WindowTypes.h>
+#include <PhosphorRules/FieldRegistry.h>
+#include <PhosphorRules/RuleAction.h>
+#include <PhosphorScreens/IPhysicalScreenSource.h>
+#include <PhosphorScreens/Manager.h>
+#include <PhosphorSurface/SurfacePackLocation.h>
+#include <PhosphorWorkspaces/IVirtualDesktopBackend.h>
+#include <PhosphorZoneRendering/OverlayPackLocation.h>
+
+#include "xdg-shell-server-protocol.h"
+
+#include <QDBusConnection>
+#include <QMetaObject>
+#include <QRect>
+#include <QString>
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <vector>
+
+namespace Phosphor {
+
+namespace {
+
+[[nodiscard]] QString utf8ToQString(std::string_view sv)
+{
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+[[nodiscard]] PhosphorScreens::PhysicalScreen makePhysicalScreen(const OutputHot& hot, const OutputCold& cold)
+{
+    PhosphorScreens::PhysicalScreen s;
+    s.name = utf8ToQString(cold.name);
+    s.identifier = s.name;
+    s.geometry =
+        QRect(hot.logicalGeometry.x, hot.logicalGeometry.y, hot.logicalGeometry.width, hot.logicalGeometry.height);
+    s.qscreen = nullptr;
+    return s;
+}
+
+void ensurePlacementHostInitialized()
+{
+    static std::once_flag once;
+    std::call_once(once, []() {
+        PhosphorSurfaceShaders::setSurfacePackDataSubdir(
+            PhosphorPaths::commonDataSubdir(QStringLiteral("shaders/surface")));
+        PhosphorZoneRendering::setOverlayPackDataSubdir(PhosphorEngineRuntime::ConfigDefaults::overlaysSubdir());
+        PhosphorEngineRuntime::registerDecorationSurfaces();
+        PhosphorEngineRules::registerAllActions(PhosphorRules::ActionRegistry::instance());
+        PhosphorEngineRules::registerPlacementFields(PhosphorRules::FieldRegistry::instance());
+    });
+}
+
+/// Phase 6 stub transport: EngineRuntime runs in-process without layer-shell
+/// client windows; Phase 7 swaps in offscreen QQuickRenderControl overlays.
+class StubLayerShellTransport final : public PhosphorLayer::ILayerShellTransport
+{
+public:
+    bool isSupported() const override
+    {
+        return false;
+    }
+
+    std::unique_ptr<PhosphorLayer::ITransportHandle> attach(QQuickWindow* /*win*/,
+                                                            const PhosphorLayer::TransportAttachArgs& /*args*/) override
+    {
+        return nullptr;
+    }
+
+    CompositorLostCookie addCompositorLostCallback(CompositorLostCallback /*cb*/) override
+    {
+        return 1;
+    }
+
+    void removeCompositorLostCallback(CompositorLostCookie /*cookie*/) override
+    {
+    }
+};
+
+} // namespace
+
+/// Native IPhysicalScreenSource fed directly by Phosphor::Compositor outputs.
+class PhosphorPhysicalScreenSource final : public PhosphorScreens::IPhysicalScreenSource
+{
+    Q_OBJECT
+
+public:
+    explicit PhosphorPhysicalScreenSource(Compositor* compositor, QObject* parent = nullptr)
+        : PhosphorScreens::IPhysicalScreenSource(parent)
+        , m_compositor(compositor)
+    {
+        refreshFromCompositor();
+    }
+
+    QVector<PhosphorScreens::PhysicalScreen> screens() const override
+    {
+        return m_screens;
+    }
+
+    PhosphorScreens::PhysicalScreen primaryScreen() const override
+    {
+        return m_screens.isEmpty() ? PhosphorScreens::PhysicalScreen{} : m_screens.first();
+    }
+
+    void refreshFromCompositor()
+    {
+        m_screens.clear();
+        m_byOutputId.clear();
+        if (!m_compositor) {
+            return;
+        }
+        for (const OutputId oid : m_compositor->outputs().ids()) {
+            const OutputHot* const oh = m_compositor->outputs().hot(oid);
+            const OutputCold* const oc = m_compositor->outputs().cold(oid);
+            if (!oh || !oc || !oh->enabled) {
+                continue;
+            }
+            const auto screen = makePhysicalScreen(*oh, *oc);
+            m_screens.push_back(screen);
+            m_byOutputId.insert(oid.raw, screen);
+        }
+    }
+
+    void onOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold)
+    {
+        const auto screen = makePhysicalScreen(hot, cold);
+        m_byOutputId.insert(id.raw, screen);
+        const auto it = std::find_if(m_screens.begin(), m_screens.end(), [&screen](const auto& existing) {
+            return existing.name == screen.name;
+        });
+        if (it != m_screens.end()) {
+            *it = screen;
+            Q_EMIT screenGeometryChanged(screen);
+        } else {
+            m_screens.push_back(screen);
+            Q_EMIT screenAdded(screen);
+        }
+    }
+
+    void onOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold)
+    {
+        const auto screen = makePhysicalScreen(hot, cold);
+        m_byOutputId.insert(id.raw, screen);
+        const auto it = std::find_if(m_screens.begin(), m_screens.end(), [&screen](const auto& existing) {
+            return existing.name == screen.name;
+        });
+        if (it != m_screens.end()) {
+            *it = screen;
+        } else {
+            m_screens.push_back(screen);
+        }
+        Q_EMIT screenGeometryChanged(screen);
+    }
+
+    void onOutputRemoved(OutputId id)
+    {
+        const auto mapIt = m_byOutputId.find(id.raw);
+        if (mapIt == m_byOutputId.end()) {
+            return;
+        }
+        const PhosphorScreens::PhysicalScreen removed = mapIt.value();
+        m_byOutputId.erase(mapIt);
+        const QString removedName = removed.name;
+        m_screens.erase(std::remove_if(m_screens.begin(), m_screens.end(),
+                                       [&removedName](const PhosphorScreens::PhysicalScreen& s) {
+                                           return s.name == removedName;
+                                       }),
+                        m_screens.end());
+        Q_EMIT screenRemoved(removed);
+    }
+
+private:
+    Compositor* m_compositor = nullptr;
+    QVector<PhosphorScreens::PhysicalScreen> m_screens;
+    QHash<std::uint64_t, PhosphorScreens::PhysicalScreen> m_byOutputId;
+};
+
+/// Native IVirtualDesktopBackend fed directly by Phosphor::Compositor workspaces.
+class PhosphorVirtualDesktopBackend final : public PhosphorWorkspaces::IVirtualDesktopBackend
+{
+    Q_OBJECT
+
+public:
+    explicit PhosphorVirtualDesktopBackend(Compositor* compositor, QObject* parent = nullptr)
+        : PhosphorWorkspaces::IVirtualDesktopBackend(parent)
+        , m_compositor(compositor)
+    {
+    }
+
+    bool connectToSource() override
+    {
+        return m_compositor != nullptr;
+    }
+
+    bool isReachable() const override
+    {
+        return m_compositor != nullptr;
+    }
+
+    void subscribe() override
+    {
+        m_subscribed = true;
+    }
+
+    void unsubscribe() override
+    {
+        m_subscribed = false;
+    }
+
+    std::optional<Snapshot> readSnapshot() override
+    {
+        if (!m_compositor) {
+            return std::nullopt;
+        }
+        Snapshot snap;
+        snap.rows = 1;
+        int pos = 0;
+        for (const WorkspaceId wid : m_compositor->orderedWorkspaces()) {
+            const WorkspaceCold* const wc = m_compositor->workspaces().cold(wid);
+            if (!wc) {
+                continue;
+            }
+            PhosphorWorkspaces::DesktopEntry entry;
+            entry.position = pos++;
+            entry.id = utf8ToQString(wc->uuid);
+            entry.name = utf8ToQString(wc->name);
+            snap.desktops.push_back(std::move(entry));
+            if (wid == m_compositor->activeWorkspace()) {
+                snap.currentId = utf8ToQString(wc->uuid);
+            }
+        }
+        return snap;
+    }
+
+    void readSnapshotAsync(SnapshotCallback done) override
+    {
+        if (!done) {
+            return;
+        }
+        auto snap = readSnapshot();
+        QMetaObject::invokeMethod(
+            this,
+            [cb = std::move(done), snap = std::move(snap)]() mutable {
+                cb(std::move(snap));
+            },
+            Qt::QueuedConnection);
+    }
+
+    void setCurrentDesktop(const QString& desktopId) override
+    {
+        if (!m_compositor || desktopId.isEmpty()) {
+            return;
+        }
+        const QByteArray utf8 = desktopId.toUtf8();
+        const WorkspaceId wid =
+            m_compositor->workspaceByUuid(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+        if (wid.isValid()) {
+            (void)m_compositor->activateWorkspace(wid);
+        }
+    }
+
+    void createDesktop(uint /*position*/, const QString& name, AnswerCallback done) override
+    {
+        bool ok = false;
+        if (m_compositor) {
+            const QByteArray utf8 = name.toUtf8();
+            const WorkspaceId wid = m_compositor->createWorkspace(
+                std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            ok = wid.isValid();
+        }
+        if (done) {
+            QMetaObject::invokeMethod(
+                this,
+                [cb = std::move(done), ok]() {
+                    cb(ok);
+                },
+                Qt::QueuedConnection);
+        }
+    }
+
+    void removeDesktop(const QString& desktopId, AnswerCallback done) override
+    {
+        bool ok = false;
+        if (m_compositor && !desktopId.isEmpty()) {
+            const QByteArray utf8 = desktopId.toUtf8();
+            const WorkspaceId wid = m_compositor->workspaceByUuid(
+                std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            if (wid.isValid()) {
+                ok = m_compositor->removeWorkspace(wid);
+            }
+        }
+        if (done) {
+            QMetaObject::invokeMethod(
+                this,
+                [cb = std::move(done), ok]() {
+                    cb(ok);
+                },
+                Qt::QueuedConnection);
+        }
+    }
+
+    void setDesktopName(const QString& desktopId, const QString& name) override
+    {
+        if (!m_compositor || desktopId.isEmpty()) {
+            return;
+        }
+        const QByteArray utf8 = desktopId.toUtf8();
+        const WorkspaceId wid =
+            m_compositor->workspaceByUuid(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+        if (WorkspaceCold* const wc = m_compositor->workspaces().cold(wid)) {
+            wc->name = name.toUtf8().toStdString();
+            if (m_subscribed) {
+                const std::uint32_t pos1 = m_compositor->workspacePosition(wid);
+                const int pos = pos1 > 0 ? static_cast<int>(pos1 - 1) : 0;
+                Q_EMIT desktopDataChanged(desktopId, pos, name);
+            }
+        }
+    }
+
+    void notifyWorkspaceChanged(WorkspaceId activeWorkspace)
+    {
+        if (!m_subscribed || !m_compositor) {
+            return;
+        }
+        if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(activeWorkspace)) {
+            Q_EMIT currentChanged(utf8ToQString(wc->uuid));
+        }
+    }
+
+    void notifyWorkspacesUpdated()
+    {
+        if (!m_subscribed || !m_compositor) {
+            return;
+        }
+        Q_EMIT countChanged(static_cast<int>(m_compositor->workspaces().size()));
+    }
+
+private:
+    Compositor* m_compositor = nullptr;
+    bool m_subscribed = false;
+};
+
+// ── PlacementController ──────────────────────────────────────────────────────
+
+PlacementController::PlacementController(Compositor* compositor, PlacementControllerOptions options, QObject* parent)
+    : QObject(parent)
+    , m_compositor(compositor)
+    , m_options(std::move(options))
+    , m_host(compositor, this)
+{
+}
+
+PlacementController::~PlacementController()
+{
+    stop();
+}
+
+PhosphorEngine::ResizeEdges PlacementController::toResizeEdges(std::uint32_t xdgEdges) noexcept
+{
+    PhosphorEngine::ResizeEdges edges;
+    if ((xdgEdges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) != 0) {
+        edges |= PhosphorEngine::ResizeEdge::Left;
+    }
+    if ((xdgEdges & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) != 0) {
+        edges |= PhosphorEngine::ResizeEdge::Right;
+    }
+    if ((xdgEdges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) != 0) {
+        edges |= PhosphorEngine::ResizeEdge::Top;
+    }
+    if ((xdgEdges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) != 0) {
+        edges |= PhosphorEngine::ResizeEdge::Bottom;
+    }
+    return edges;
+}
+
+bool PlacementController::start()
+{
+    if (m_running) {
+        return true;
+    }
+    if (!m_compositor) {
+        return false;
+    }
+
+    if (!m_options.appDirectoryName.isEmpty()) {
+        PhosphorPaths::setAppDirectoryName(m_options.appDirectoryName);
+    }
+    ensurePlacementHostInitialized();
+
+    auto screenSource = std::make_unique<PhosphorPhysicalScreenSource>(m_compositor);
+    m_screenSource = screenSource.get();
+    auto desktopBackend = std::make_unique<PhosphorVirtualDesktopBackend>(m_compositor);
+    m_desktopBackend = desktopBackend.get();
+
+    PhosphorEngineRuntime::EngineRuntime::Platform platform;
+    platform.layerShell = std::make_unique<StubLayerShellTransport>();
+    platform.physicalScreens = std::move(screenSource);
+    platform.useGeometrySensors = false;
+    platform.desktops = std::move(desktopBackend);
+    Compositor* const comp = m_compositor;
+    platform.shortcutBackends = [comp]() -> std::unique_ptr<PhosphorShortcuts::IBackend> {
+        return std::make_unique<PhosphorShortcutBackend>(comp);
+    };
+
+    m_runtime = std::make_unique<PhosphorEngineRuntime::EngineRuntime>(std::move(platform), this);
+    if (!m_runtime->init()) {
+        m_runtime.reset();
+        m_screenSource = nullptr;
+        m_desktopBackend = nullptr;
+        return false;
+    }
+    m_runtime->start();
+
+    m_transport = std::make_unique<PhosphorEngineRuntime::EnginePlacementTransport>(m_runtime.get(), this);
+    m_dragTracker = std::make_unique<PhosphorCompositor::PlacementDragTracker>(&m_host, this);
+    m_host.addObserver(m_dragTracker.get());
+
+    // Register this in-process compositor bridge over EnginePlacementTransport (zero D-Bus hop).
+    m_transport->sendOneWay(
+        QString(PhosphorProtocol::Service::Interface::CompositorBridge), QStringLiteral("registerBridge"),
+        QVariantList{
+            QStringLiteral("phosphor"),
+            QString::number(PhosphorProtocol::Service::ApiVersion),
+            QStringList{QStringLiteral("atomic-transactions"), QStringLiteral("interactive-resize")},
+        });
+    m_runtime->compositorConnected(QStringLiteral("phosphor"));
+
+    if (m_options.registerOnSessionBus) {
+        PhosphorPlacementDBus::HostOptions dbusOpts;
+        dbusOpts.mode = PhosphorPlacementDBus::HostMode::InProcessCompositor;
+        dbusOpts.inProcessCompositorName = QStringLiteral("phosphor");
+        dbusOpts.inProcessCompositorVersion = QStringLiteral("0.1.0");
+        dbusOpts.inProcessCapabilities = {QStringLiteral("atomic-transactions"), QStringLiteral("interactive-resize")};
+        m_dbusHost = std::make_unique<PhosphorPlacementDBus::PlacementDBusHost>(m_runtime.get(), dbusOpts, this);
+        QDBusConnection bus = QDBusConnection::sessionBus();
+        if (bus.isConnected()) {
+            m_dbusRegistered = m_dbusHost->registerOnBus(bus, /*registerServiceName=*/true);
+        }
+    }
+
+    connectRuntimeSignals();
+
+    m_compositor->setPlacementObserver(PlacementObserver{
+        .userData = this,
+        .onOutputAdded = &PlacementController::cbOutputAdded,
+        .onOutputUpdated = &PlacementController::cbOutputUpdated,
+        .onOutputRemoved = &PlacementController::cbOutputRemoved,
+        .onViewMapped = &PlacementController::cbViewMapped,
+        .onViewUnmapped = &PlacementController::cbViewUnmapped,
+        .onViewDestroyed = &PlacementController::cbViewDestroyed,
+        .onViewGeometryChanged = &PlacementController::cbViewGeometryChanged,
+        .onViewFocusChanged = &PlacementController::cbViewFocusChanged,
+        .onViewMetadataChanged = &PlacementController::cbViewMetadataChanged,
+        .onViewStateChanged = &PlacementController::cbViewStateChanged,
+        .onViewMoveResizeStarted = &PlacementController::cbViewMoveResizeStarted,
+        .onViewMoveResizeUpdated = &PlacementController::cbViewMoveResizeUpdated,
+        .onViewMoveResizeFinished = &PlacementController::cbViewMoveResizeFinished,
+        .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
+        .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
+        .onActivationRequested = &PlacementController::cbActivationRequested,
+    });
+
+    syncInitialOutputsAndViews();
+    m_running = true;
+    return true;
+}
+
+void PlacementController::stop()
+{
+    if (!m_running && !m_runtime) {
+        return;
+    }
+    m_running = false;
+
+    if (m_activeResizeSession.has_value() && m_runtime && m_runtime->windowTracker()) {
+        m_runtime->windowTracker()->cancelInteractiveResize(*m_activeResizeSession);
+    }
+    m_activeResizeSession.reset();
+    m_activeResizeView = {};
+    m_preResizeFrames.clear();
+    m_lastProposedResizeFrames.clear();
+    m_liveViews.clear();
+
+    if (m_compositor) {
+        m_compositor->setPlacementObserver(PlacementObserver{});
+    }
+    if (m_dragTracker) {
+        m_host.removeObserver(m_dragTracker.get());
+        m_dragTracker->reset();
+        m_dragTracker.reset();
+    }
+    if (m_dbusHost) {
+        if (m_dbusRegistered) {
+            QDBusConnection bus = QDBusConnection::sessionBus();
+            m_dbusHost->unregisterFromBus(bus, /*unregisterServiceName=*/true);
+            m_dbusRegistered = false;
+        }
+        m_dbusHost->detach();
+        m_dbusHost.reset();
+    }
+    if (m_transport) {
+        m_transport->detach();
+        m_transport.reset();
+    }
+    if (m_runtime) {
+        m_runtime->stop();
+        m_runtime.reset();
+    }
+    m_screenSource = nullptr;
+    m_desktopBackend = nullptr;
+}
+
+void PlacementController::connectRuntimeSignals()
+{
+    if (!m_runtime) {
+        return;
+    }
+
+    if (auto* tiling = m_runtime->tilingService()) {
+        QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsTileRequested, this,
+                         [this](const PhosphorProtocol::TileRequestList& requests) {
+                             if (!m_compositor || requests.isEmpty()) {
+                                 return;
+                             }
+                             std::vector<LayoutTransactionTarget> targets;
+                             targets.reserve(static_cast<std::size_t>(requests.size()));
+                             for (const auto& req : requests) {
+                                 if (!req.validationError().isEmpty() || req.width <= 0 || req.height <= 0) {
+                                     continue;
+                                 }
+                                 const ViewId vid = resolveViewByWindowId(req.windowId);
+                                 if (!vid.isValid()) {
+                                     continue;
+                                 }
+                                 targets.push_back(LayoutTransactionTarget{
+                                     .view = vid,
+                                     .targetGeometry = RectI{req.x, req.y, req.width, req.height},
+                                     .resizing = false,
+                                 });
+                             }
+                             if (!targets.empty()) {
+                                 (void)m_compositor->beginLayoutTransaction(targets);
+                             }
+                         });
+
+        QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::focusWindowRequested, this,
+                         [this](const QString& windowId) {
+                             const ViewId vid = resolveViewByWindowId(windowId);
+                             if (m_compositor && vid.isValid() && m_compositor->isViewVisibleOnActiveWorkspace(vid)) {
+                                 m_compositor->raiseView(vid);
+                                 m_compositor->focusView(vid);
+                             }
+                         });
+
+        QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowFloatingChanged, this,
+                         [this](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
+                             const ViewId vid = resolveViewByWindowId(windowId);
+                             if (m_compositor && vid.isValid()) {
+                                 (void)m_compositor->setViewFloating(vid, isFloating);
+                             }
+                         });
+    }
+
+    if (auto* wt = m_runtime->windowTracker()) {
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::applyGeometriesBatch, this,
+                         [this](const PhosphorProtocol::WindowGeometryList& geometries, const QString& /*action*/) {
+                             if (!m_compositor || geometries.isEmpty()) {
+                                 return;
+                             }
+                             std::vector<LayoutTransactionTarget> targets;
+                             targets.reserve(static_cast<std::size_t>(geometries.size()));
+                             for (const auto& entry : geometries) {
+                                 if (!entry.validationError().isEmpty() || entry.width <= 0 || entry.height <= 0) {
+                                     continue;
+                                 }
+                                 const ViewId vid = resolveViewByWindowId(entry.windowId);
+                                 if (!vid.isValid()) {
+                                     continue;
+                                 }
+                                 targets.push_back(LayoutTransactionTarget{
+                                     .view = vid,
+                                     .targetGeometry = RectI{entry.x, entry.y, entry.width, entry.height},
+                                     .resizing = false,
+                                 });
+                             }
+                             if (!targets.empty()) {
+                                 (void)m_compositor->beginLayoutTransaction(targets);
+                             }
+                         });
+
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::applyGeometryRequested, this,
+                         [this](const QString& windowId, int x, int y, int width, int height, const QString& /*zoneId*/,
+                                const QString& /*screenId*/, int /*purpose*/) {
+                             if (!m_compositor || width <= 0 || height <= 0) {
+                                 return;
+                             }
+                             const ViewId vid = resolveViewByWindowId(windowId);
+                             if (!vid.isValid()) {
+                                 return;
+                             }
+                             const LayoutTransactionTarget target{vid, RectI{x, y, width, height}, /*resizing=*/false};
+                             (void)m_compositor->beginLayoutTransaction(
+                                 std::span<const LayoutTransactionTarget>(&target, 1));
+                         });
+
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::activateWindowRequested, this,
+                         [this](const QString& windowId) {
+                             const ViewId vid = resolveViewByWindowId(windowId);
+                             if (m_compositor && vid.isValid() && m_compositor->isViewVisibleOnActiveWorkspace(vid)) {
+                                 m_compositor->raiseView(vid);
+                                 m_compositor->focusView(vid);
+                             }
+                         });
+
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::raiseWindowsRequested, this,
+                         [this](const QStringList& windowIds) {
+                             if (!m_compositor) {
+                                 return;
+                             }
+                             for (const QString& wid : windowIds) {
+                                 const ViewId vid = resolveViewByWindowId(wid);
+                                 if (vid.isValid()) {
+                                     m_compositor->raiseView(vid);
+                                 }
+                             }
+                         });
+
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowDesktopMoveRequested, this,
+                         [this](const QString& windowId, int desktop) {
+                             if (!m_compositor || desktop <= 0) {
+                                 return;
+                             }
+                             const ViewId vid = resolveViewByWindowId(windowId);
+                             WorkspaceId ws = m_compositor->workspaceAtPosition(static_cast<std::uint32_t>(desktop));
+                             if (!ws.isValid()) {
+                                 ws = m_compositor->workspaceByNumber(static_cast<std::uint32_t>(desktop));
+                             }
+                             if (vid.isValid() && ws.isValid()) {
+                                 (void)m_compositor->moveViewToWorkspace(vid, ws);
+                             }
+                         });
+
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowFloatingChanged, this,
+                         [this](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
+                             const ViewId vid = resolveViewByWindowId(windowId);
+                             if (m_compositor && vid.isValid()) {
+                                 (void)m_compositor->setViewFloating(vid, isFloating);
+                             }
+                         });
+    }
+}
+
+void PlacementController::syncInitialOutputsAndViews()
+{
+    if (!m_compositor || !m_runtime) {
+        return;
+    }
+    if (auto* sm = m_runtime->screenManager()) {
+        for (const OutputId oid : m_compositor->outputs().ids()) {
+            const OutputHot* const oh = m_compositor->outputs().hot(oid);
+            const OutputCold* const oc = m_compositor->outputs().cold(oid);
+            if (!oh || !oc || !oh->enabled) {
+                continue;
+            }
+            const QString name = utf8ToQString(oc->name);
+            const QRect avail(oh->logicalGeometry.x, oh->logicalGeometry.y, oh->logicalGeometry.width,
+                              oh->logicalGeometry.height);
+            sm->setCompositorAvailableGeometry(name, avail);
+        }
+    }
+    for (const ViewId vid : m_compositor->views().ids()) {
+        if (const ViewHot* const vh = m_compositor->views().hot(vid); vh && vh->mapped) {
+            m_liveViews.insert(vid.raw);
+            publishViewMetadata(vid);
+        }
+    }
+}
+
+ViewId PlacementController::resolveViewByWindowId(const QString& windowId) const noexcept
+{
+    if (!m_compositor || windowId.isEmpty()) {
+        return {};
+    }
+    const QByteArray utf8 = windowId.toUtf8();
+    const ViewId direct =
+        m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    if (direct.isValid()) {
+        return direct;
+    }
+    // Also tolerate composite "appId|stableId" keys emitted by WindowTracker.
+    const qsizetype pipe = windowId.lastIndexOf(QLatin1Char('|'));
+    if (pipe >= 0 && pipe + 1 < windowId.size()) {
+        const QByteArray suffix = windowId.mid(pipe + 1).toUtf8();
+        const ViewId bySuffix = m_compositor->viewIdFromStableId(
+            std::string_view(suffix.constData(), static_cast<std::size_t>(suffix.size())));
+        if (bySuffix.isValid()) {
+            return bySuffix;
+        }
+    }
+    bool ok = false;
+    const quint64 raw = windowId.toULongLong(&ok);
+    if (ok && raw != 0) {
+        const ViewId vid{raw};
+        if (m_compositor->views().alive(vid)) {
+            return vid;
+        }
+    }
+    return {};
+}
+
+QString PlacementController::screenIdForView(ViewId id) const
+{
+    if (!m_compositor) {
+        return {};
+    }
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    if (!vh) {
+        return {};
+    }
+    if (const OutputCold* const oc = m_compositor->outputs().cold(vh->output)) {
+        return utf8ToQString(oc->name);
+    }
+    return {};
+}
+
+void PlacementController::publishViewMetadata(ViewId id)
+{
+    if (!m_compositor || !m_runtime) {
+        return;
+    }
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    if (!vh || !vc) {
+        return;
+    }
+    if (auto* wt = m_runtime->windowTracker()) {
+        const QString stableId = utf8ToQString(vc->stableId);
+        const QString appId = utf8ToQString(vc->appId);
+        const QString title = utf8ToQString(vc->title);
+        const std::uint32_t wsPos = m_compositor->workspacePosition(vh->workspace);
+        const int desktopNumber = wsPos > 0 ? static_cast<int>(wsPos) : 1;
+        const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel);
+        const bool isTransient = tl != nullptr
+            && (m_compositor->xdgToplevels().alive(tl->parent)
+                || m_compositor->xdgToplevels().alive(tl->foreignParent));
+        QVariantMap extended;
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsMinimized), vh->minimized);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsDemandingAttention), vh->urgent);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsSticky), vh->sticky);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::KeepAbove), vh->keepAbove);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::KeepBelow), vh->keepBelow);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsFocused),
+                        m_compositor->activeView() == id);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsFullscreen),
+                        tl ? tl->fullscreen : false);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsMaximized), tl ? tl->maximized : false);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsModal), tl ? tl->isModal : false);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsTransient), isTransient);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Width), vh->geometry.width);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Height), vh->geometry.height);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionX), vh->geometry.x);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionY), vh->geometry.y);
+        wt->setWindowMetadata(stableId, appId, appId, title, QString(), 0, desktopNumber, QString(),
+                              (tl && tl->isDialog) ? 1 : 0, extended);
+        wt->setFrameGeometry(stableId, vh->geometry.x, vh->geometry.y, vh->geometry.width, vh->geometry.height);
+    }
+}
+
+std::uint64_t PlacementController::applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames,
+                                                     bool resizing)
+{
+    if (!m_compositor || frames.isEmpty()) {
+        return 0;
+    }
+    std::vector<LayoutTransactionTarget> targets;
+    targets.reserve(static_cast<std::size_t>(frames.size()));
+    for (const auto& entry : frames) {
+        if (!entry.geometry.isValid() || entry.geometry.width() <= 0 || entry.geometry.height() <= 0) {
+            continue;
+        }
+        const ViewId vid = resolveViewByWindowId(entry.windowId);
+        if (!vid.isValid()) {
+            continue;
+        }
+        targets.push_back(LayoutTransactionTarget{
+            .view = vid,
+            .targetGeometry =
+                RectI{entry.geometry.x(), entry.geometry.y(), entry.geometry.width(), entry.geometry.height()},
+            .resizing = resizing,
+        });
+    }
+    if (targets.empty()) {
+        return 0;
+    }
+    return m_compositor->beginLayoutTransaction(targets);
+}
+
+// ── IPlacementDragObserver ───────────────────────────────────────────────────
+
+void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, const QString& stableId,
+                                        const QRectF& frameGeometry)
+{
+    if (!m_transport || m_transport->isDetached()) {
+        return;
+    }
+    const ViewId vid = window.isValid() ? PhosphorHost::toViewId(window) : resolveViewByWindowId(stableId);
+    QString dragId = stableId;
+    if (m_compositor && vid.isValid()) {
+        if (const ViewCold* const vc = m_compositor->views().cold(vid); vc && !vc->appId.empty()) {
+            dragId = utf8ToQString(vc->appId) + QLatin1Char('|') + utf8ToQString(vc->stableId);
+        }
+    }
+    const QString startScreenId = vid.isValid() ? screenIdForView(vid) : QString();
+    const int mouseButtons =
+        (m_compositor && !m_compositor->input().pressedButtons().empty()) ? static_cast<int>(Qt::LeftButton) : 0;
+    m_transport->callFireAndForget(this, QString(PhosphorProtocol::Service::Interface::WindowDrag),
+                                   QStringLiteral("beginDrag"),
+                                   QVariantList{
+                                       dragId,
+                                       static_cast<int>(std::lround(frameGeometry.x())),
+                                       static_cast<int>(std::lround(frameGeometry.y())),
+                                       static_cast<int>(std::lround(frameGeometry.width())),
+                                       static_cast<int>(std::lround(frameGeometry.height())),
+                                       startScreenId,
+                                       mouseButtons,
+                                   },
+                                   QStringLiteral("WindowDrag.beginDrag"));
+}
+
+void PlacementController::onDragMoved(const QString& stableId, const QPointF& cursorPos)
+{
+    if (!m_transport || m_transport->isDetached()) {
+        return;
+    }
+    const ViewId vid = resolveViewByWindowId(stableId);
+    QString dragId = stableId;
+    if (m_compositor && vid.isValid()) {
+        if (const ViewCold* const vc = m_compositor->views().cold(vid); vc && !vc->appId.empty()) {
+            dragId = utf8ToQString(vc->appId) + QLatin1Char('|') + utf8ToQString(vc->stableId);
+        }
+    }
+    const int mouseButtons =
+        (m_compositor && !m_compositor->input().pressedButtons().empty()) ? static_cast<int>(Qt::LeftButton) : 0;
+    m_transport->sendOneWay(QString(PhosphorProtocol::Service::Interface::WindowDrag),
+                            QStringLiteral("updateDragCursor"),
+                            QVariantList{
+                                dragId,
+                                static_cast<int>(std::lround(cursorPos.x())),
+                                static_cast<int>(std::lround(cursorPos.y())),
+                                0,
+                                mouseButtons,
+                            });
+}
+
+void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, const QString& stableId, bool cancelled)
+{
+    if (!m_transport || m_transport->isDetached()) {
+        return;
+    }
+    const ViewId vid = window.isValid() ? PhosphorHost::toViewId(window) : resolveViewByWindowId(stableId);
+    QString dragId = stableId;
+    if (m_compositor && vid.isValid()) {
+        if (const ViewCold* const vc = m_compositor->views().cold(vid); vc && !vc->appId.empty()) {
+            dragId = utf8ToQString(vc->appId) + QLatin1Char('|') + utf8ToQString(vc->stableId);
+        }
+    }
+    const int cursorX = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerX())) : 0;
+    const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
+
+    m_transport->callAsync(
+        this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
+        QVariantList{dragId, cursorX, cursorY, 0, 0, cancelled},
+        [this, fallbackVid = vid, fallbackDragId = dragId](const PhosphorCompositor::TransportReply& reply) {
+            if (!reply.ok || !m_compositor || reply.count() < 1) {
+                return;
+            }
+            const QVariant raw = reply.unwrappedAt(0);
+            if (!raw.canConvert<PhosphorProtocol::DragOutcome>()) {
+                return;
+            }
+            const auto outcome = raw.value<PhosphorProtocol::DragOutcome>();
+            if (!outcome.validationError().isEmpty()) {
+                return;
+            }
+            ViewId targetVid = resolveViewByWindowId(outcome.windowId);
+            if (!targetVid.isValid()) {
+                targetVid = fallbackVid;
+            }
+            if (!targetVid.isValid() || !m_compositor->views().alive(targetVid)) {
+                return;
+            }
+            const QString outcomeWindowId = outcome.windowId.isEmpty() ? fallbackDragId : outcome.windowId;
+            switch (outcome.action) {
+            case PhosphorProtocol::DragOutcome::ApplySnap:
+                if (outcome.width > 0 && outcome.height > 0) {
+                    const LayoutTransactionTarget target{
+                        targetVid, RectI{outcome.x, outcome.y, outcome.width, outcome.height}, /*resizing=*/false};
+                    (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+                    if (m_transport && !m_transport->isDetached() && !outcome.zoneId.isEmpty()) {
+                        const QString screenId =
+                            outcome.targetScreenId.isEmpty() ? screenIdForView(targetVid) : outcome.targetScreenId;
+                        m_transport->sendOneWay(QString(PhosphorProtocol::Service::Interface::Snap),
+                                                QStringLiteral("windowSnapped"),
+                                                QVariantList{outcomeWindowId, outcome.zoneId, screenId});
+                    }
+                }
+                break;
+            case PhosphorProtocol::DragOutcome::ApplyFloat:
+                if (m_runtime && m_runtime->windowTracker()) {
+                    m_runtime->windowTracker()->setWindowFloating(outcomeWindowId, true);
+                }
+                (void)m_compositor->setViewFloating(targetVid, true);
+                break;
+            case PhosphorProtocol::DragOutcome::RestoreSize:
+                if (const ViewHot* const vh = m_compositor->views().hot(targetVid);
+                    vh && outcome.width > 0 && outcome.height > 0) {
+                    const LayoutTransactionTarget target{
+                        targetVid, RectI{vh->geometry.x, vh->geometry.y, outcome.width, outcome.height},
+                        /*resizing=*/false};
+                    (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+                }
+                break;
+            case PhosphorProtocol::DragOutcome::NotifyDragOutUnsnap:
+                if (m_runtime && m_runtime->windowTracker()) {
+                    m_runtime->windowTracker()->notifyDragOutUnsnap(outcomeWindowId);
+                }
+                break;
+            case PhosphorProtocol::DragOutcome::CancelSnap:
+            case PhosphorProtocol::DragOutcome::NoOp:
+                break;
+            }
+        });
+}
+
+// ── Static PlacementObserver trampolines ─────────────────────────────────────
+
+void PlacementController::cbOutputAdded(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    static_cast<PlacementController*>(userData)->handleOutputAdded(id, hot, cold);
+}
+
+void PlacementController::cbOutputUpdated(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    static_cast<PlacementController*>(userData)->handleOutputUpdated(id, hot, cold);
+}
+
+void PlacementController::cbOutputRemoved(void* userData, OutputId id)
+{
+    static_cast<PlacementController*>(userData)->handleOutputRemoved(id);
+}
+
+void PlacementController::cbViewMapped(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewMapped(id);
+}
+
+void PlacementController::cbViewUnmapped(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewUnmapped(id);
+}
+
+void PlacementController::cbViewDestroyed(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewDestroyed(id);
+}
+
+void PlacementController::cbViewGeometryChanged(void* userData, ViewId id, const RectI& geometry)
+{
+    static_cast<PlacementController*>(userData)->handleViewGeometryChanged(id, geometry);
+}
+
+void PlacementController::cbViewFocusChanged(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewFocusChanged(id);
+}
+
+void PlacementController::cbViewMetadataChanged(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewMetadataChanged(id);
+}
+
+void PlacementController::cbViewStateChanged(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->handleViewStateChanged(id);
+}
+
+bool PlacementController::cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
+                                                  const RectI& startGeometry)
+{
+    return static_cast<PlacementController*>(userData)->handleViewMoveResizeStarted(id, isResize, edges, startGeometry);
+}
+
+void PlacementController::cbViewMoveResizeUpdated(void* userData, ViewId id, bool isResize, std::uint32_t edges,
+                                                  double pointerX, double pointerY, std::int32_t dxTotal,
+                                                  std::int32_t dyTotal)
+{
+    static_cast<PlacementController*>(userData)->handleViewMoveResizeUpdated(id, isResize, edges, pointerX, pointerY,
+                                                                             dxTotal, dyTotal);
+}
+
+void PlacementController::cbViewMoveResizeFinished(void* userData, ViewId id, bool isResize, bool cancelled)
+{
+    static_cast<PlacementController*>(userData)->handleViewMoveResizeFinished(id, isResize, cancelled);
+}
+
+void PlacementController::cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace)
+{
+    static_cast<PlacementController*>(userData)->handleWorkspaceChanged(activeWorkspace);
+}
+
+void PlacementController::cbWorkspacesUpdated(void* userData)
+{
+    static_cast<PlacementController*>(userData)->handleWorkspacesUpdated();
+}
+
+void PlacementController::cbActivationRequested(void* userData, ViewId id, std::string_view /*appId*/)
+{
+    static_cast<PlacementController*>(userData)->handleViewStateChanged(id);
+}
+
+// ── Instance event handlers ──────────────────────────────────────────────────
+
+void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    if (m_screenSource) {
+        m_screenSource->onOutputAdded(id, hot, cold);
+    }
+    if (m_runtime && m_runtime->screenManager()) {
+        const QString name = utf8ToQString(cold.name);
+        m_runtime->screenManager()->setCompositorAvailableGeometry(
+            name,
+            QRect(hot.logicalGeometry.x, hot.logicalGeometry.y, hot.logicalGeometry.width, hot.logicalGeometry.height));
+    }
+    m_host.notifyOutputsChanged();
+}
+
+void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    if (m_screenSource) {
+        m_screenSource->onOutputUpdated(id, hot, cold);
+    }
+    if (m_runtime && m_runtime->screenManager()) {
+        const QString name = utf8ToQString(cold.name);
+        m_runtime->screenManager()->setCompositorAvailableGeometry(
+            name,
+            QRect(hot.logicalGeometry.x, hot.logicalGeometry.y, hot.logicalGeometry.width, hot.logicalGeometry.height));
+    }
+    m_host.notifyOutputsChanged();
+}
+
+void PlacementController::handleOutputRemoved(OutputId id)
+{
+    if (m_screenSource) {
+        m_screenSource->onOutputRemoved(id);
+    }
+    m_host.notifyOutputRemoved(id);
+}
+
+void PlacementController::handleViewMapped(ViewId id)
+{
+    m_liveViews.insert(id.raw);
+    publishViewMetadata(id);
+    if (m_compositor && m_runtime && m_runtime->tilingService()) {
+        const ViewHot* const vh = m_compositor->views().hot(id);
+        const ViewCold* const vc = m_compositor->views().cold(id);
+        if (vh && vc && !vh->floating) {
+            const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel);
+            const QString stableId = utf8ToQString(vc->stableId);
+            const QString screenId = screenIdForView(id);
+            if (!screenId.isEmpty() && (!tl || (!tl->isDialog && !tl->isModal))) {
+                const int minW = tl ? tl->minWidth : 0;
+                const int minH = tl ? tl->minHeight : 0;
+                m_runtime->tilingService()->windowOpened(stableId, screenId, minW, minH);
+            }
+        }
+    }
+    m_host.notifyWindowAdded(id);
+    Q_EMIT viewOpened(id);
+}
+
+void PlacementController::handleViewUnmapped(ViewId id)
+{
+    if (!m_liveViews.remove(id.raw)) {
+        return;
+    }
+    if (m_activeResizeSession.has_value() && m_activeResizeView == id) {
+        if (m_runtime && m_runtime->windowTracker()) {
+            m_runtime->windowTracker()->cancelInteractiveResize(*m_activeResizeSession);
+        }
+        m_activeResizeSession.reset();
+        m_activeResizeView = {};
+        m_preResizeFrames.clear();
+        m_lastProposedResizeFrames.clear();
+    }
+    if (m_compositor && m_runtime) {
+        if (const ViewCold* const vc = m_compositor->views().cold(id)) {
+            const QString stableId = utf8ToQString(vc->stableId);
+            if (auto* wt = m_runtime->windowTracker()) {
+                wt->windowClosed(stableId, screenIdForView(id));
+            }
+        }
+    }
+    m_host.notifyWindowClosed(id);
+    Q_EMIT viewClosed(id);
+}
+
+void PlacementController::handleViewDestroyed(ViewId id)
+{
+    handleViewUnmapped(id);
+}
+
+void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geometry)
+{
+    if (m_compositor && m_runtime) {
+        if (const ViewCold* const vc = m_compositor->views().cold(id)) {
+            if (auto* wt = m_runtime->windowTracker()) {
+                wt->setFrameGeometry(utf8ToQString(vc->stableId), geometry.x, geometry.y, geometry.width,
+                                     geometry.height);
+            }
+        }
+    }
+    m_host.notifyWindowChanged(id, PhosphorCompositor::WindowChangeFlags::Geometry);
+    Q_EMIT viewGeometryChanged(id);
+}
+
+void PlacementController::handleViewFocusChanged(ViewId id)
+{
+    if (m_compositor && m_runtime && id.isValid()) {
+        if (const ViewCold* const vc = m_compositor->views().cold(id)) {
+            const QString stableId = utf8ToQString(vc->stableId);
+            const QString appId = utf8ToQString(vc->appId);
+            const QString canonicalId = appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+            const QString screenId = screenIdForView(id);
+            if (auto* wt = m_runtime->windowTracker()) {
+                wt->windowActivated(stableId, screenId);
+            }
+            if (auto* ts = m_runtime->tilingService()) {
+                ts->notifyWindowFocused(canonicalId, screenId);
+            }
+        }
+    }
+    if (id.isValid()) {
+        m_host.notifyWindowChanged(id, PhosphorCompositor::WindowChangeFlags::Active);
+    }
+    Q_EMIT viewFocused(id);
+}
+
+void PlacementController::handleViewMetadataChanged(ViewId id)
+{
+    publishViewMetadata(id);
+    m_host.notifyWindowChanged(id, PhosphorCompositor::WindowChangeFlags::Caption);
+    Q_EMIT viewMetadataChanged(id);
+}
+
+void PlacementController::handleViewStateChanged(ViewId id)
+{
+    publishViewMetadata(id);
+    m_host.notifyWindowChanged(
+        id,
+        PhosphorCompositor::WindowChangeFlags::Maximized | PhosphorCompositor::WindowChangeFlags::Fullscreen
+            | PhosphorCompositor::WindowChangeFlags::Minimized | PhosphorCompositor::WindowChangeFlags::Desktop);
+    Q_EMIT viewStateChanged(id);
+}
+
+bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, std::uint32_t edges,
+                                                      const RectI& /*startGeometry*/)
+{
+    const auto hostEdges = PhosphorHost::toMoveResizeEdge(edges);
+    if (m_dragTracker) {
+        m_dragTracker->setPointerButtonsHeld(m_compositor && !m_compositor->input().pressedButtons().empty());
+    }
+    m_host.notifyWindowMoveResizeStarted(id, isResize, hostEdges);
+
+    if (!isResize || !m_compositor || !m_runtime || !m_runtime->windowTracker()) {
+        return false;
+    }
+
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    if (!vc) {
+        return false;
+    }
+    const QString stableId = utf8ToQString(vc->stableId);
+    const QString appId = utf8ToQString(vc->appId);
+    const QString canonicalId = appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+    const QString screenId = screenIdForView(id);
+    const PhosphorEngine::ResizeEdges resizeEdges = toResizeEdges(edges);
+    if (resizeEdges == PhosphorEngine::ResizeEdges{}) {
+        return false;
+    }
+
+    auto session = m_runtime->windowTracker()->beginInteractiveResize(canonicalId, resizeEdges, screenId);
+    if (!session.has_value() && canonicalId != stableId) {
+        session = m_runtime->windowTracker()->beginInteractiveResize(stableId, resizeEdges, screenId);
+    }
+    if (!session.has_value()) {
+        return false;
+    }
+
+    m_activeResizeSession = session;
+    m_activeResizeView = id;
+    m_lastProposedResizeFrames.clear();
+    m_preResizeFrames.clear();
+    const ViewHot* const resizedVh = m_compositor->views().hot(id);
+    const OutputId resizedOutput = resizedVh ? resizedVh->output : OutputId{};
+    for (const ViewId vid : m_compositor->views().ids()) {
+        const ViewHot* const vh = m_compositor->views().hot(vid);
+        const ViewCold* const vcold = m_compositor->views().cold(vid);
+        if (vh && vcold && m_compositor->isViewVisibleOnActiveWorkspace(vid) && vh->output == resizedOutput
+            && !vh->geometry.isEmpty()) {
+            m_preResizeFrames.push_back(PhosphorEngine::WindowFrameProposal{
+                .windowId = utf8ToQString(vcold->stableId),
+                .geometry = QRect(vh->geometry.x, vh->geometry.y, vh->geometry.width, vh->geometry.height),
+            });
+        }
+    }
+    return true;
+}
+
+void PlacementController::handleViewMoveResizeUpdated(ViewId id, bool isResize, std::uint32_t /*edges*/,
+                                                      double pointerX, double pointerY, std::int32_t dxTotal,
+                                                      std::int32_t dyTotal)
+{
+    if (!isResize) {
+        if (m_dragTracker) {
+            m_dragTracker->updateCursorPosition(QPointF(pointerX, pointerY));
+        }
+        return;
+    }
+
+    if (!m_activeResizeSession.has_value() || m_activeResizeView != id || !m_runtime || !m_runtime->windowTracker()) {
+        return;
+    }
+
+    const PhosphorEngine::LayoutProposal proposal =
+        m_runtime->windowTracker()->updateInteractiveResize(*m_activeResizeSession, QPoint(dxTotal, dyTotal));
+    if (!proposal.valid || proposal.frames.isEmpty()) {
+        return;
+    }
+
+    m_lastProposedResizeFrames.clear();
+    for (const auto& entry : proposal.frames) {
+        m_lastProposedResizeFrames.insert(entry.windowId, entry.geometry);
+    }
+
+    const std::uint64_t txId = applyAtomicLayout(proposal.frames, /*resizing=*/true);
+    if (txId != 0) {
+        ++m_interactiveResizeTxCount;
+    }
+}
+
+void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled)
+{
+    m_host.notifyWindowMoveResizeEnded(id, isResize);
+
+    if (!isResize || !m_activeResizeSession.has_value() || m_activeResizeView != id) {
+        return;
+    }
+
+    const auto session = *m_activeResizeSession;
+    const auto preFrames = std::move(m_preResizeFrames);
+    const auto finalFrames = std::move(m_lastProposedResizeFrames);
+    m_activeResizeSession.reset();
+    m_activeResizeView = {};
+    m_preResizeFrames.clear();
+    m_lastProposedResizeFrames.clear();
+
+    if (m_runtime && m_runtime->windowTracker()) {
+        if (cancelled) {
+            m_runtime->windowTracker()->cancelInteractiveResize(session);
+            if (!preFrames.isEmpty()) {
+                QVector<PhosphorEngine::WindowFrameProposal> toRestore;
+                if (!finalFrames.isEmpty()) {
+                    QSet<std::uint64_t> affectedViews;
+                    for (auto it = finalFrames.cbegin(); it != finalFrames.cend(); ++it) {
+                        if (const ViewId vid = resolveViewByWindowId(it.key()); vid.isValid()) {
+                            affectedViews.insert(vid.raw);
+                        }
+                    }
+                    for (const auto& entry : preFrames) {
+                        if (const ViewId vid = resolveViewByWindowId(entry.windowId);
+                            vid.isValid() && affectedViews.contains(vid.raw)) {
+                            toRestore.push_back(entry);
+                        }
+                    }
+                }
+                if (toRestore.isEmpty()) {
+                    toRestore = preFrames;
+                }
+                (void)applyAtomicLayout(toRestore, /*resizing=*/false);
+            }
+        } else {
+            const std::uint64_t prevActiveTx =
+                m_compositor ? m_compositor->layoutTransactions().activeTransactionId() : 0;
+            const std::uint64_t prevCompletedTx =
+                m_compositor ? m_compositor->layoutTransactions().completedCount() : 0;
+            (void)m_runtime->windowTracker()->commitInteractiveResize(session, finalFrames);
+            const bool commitStartedTx = m_compositor
+                && (m_compositor->layoutTransactions().activeTransactionId() != prevActiveTx
+                    || m_compositor->layoutTransactions().completedCount() != prevCompletedTx);
+            if (!commitStartedTx && !finalFrames.isEmpty()) {
+                QVector<PhosphorEngine::WindowFrameProposal> settled;
+                settled.reserve(finalFrames.size());
+                for (auto it = finalFrames.cbegin(); it != finalFrames.cend(); ++it) {
+                    settled.push_back(PhosphorEngine::WindowFrameProposal{it.key(), it.value()});
+                }
+                (void)applyAtomicLayout(settled, /*resizing=*/false);
+            }
+        }
+    }
+}
+
+void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
+{
+    if (m_desktopBackend) {
+        m_desktopBackend->notifyWorkspaceChanged(activeWorkspace);
+    }
+    m_host.notifyCurrentDesktopChanged(activeWorkspace);
+    Q_EMIT workspaceChanged(activeWorkspace);
+}
+
+void PlacementController::handleWorkspacesUpdated()
+{
+    if (m_desktopBackend) {
+        m_desktopBackend->notifyWorkspacesUpdated();
+    }
+    Q_EMIT workspacesUpdated();
+}
+
+} // namespace Phosphor
+
+#include "placementcontroller.moc"

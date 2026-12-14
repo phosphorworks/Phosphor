@@ -2,23 +2,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # What Phosphor builds from that is not in this repository: the phosphor-libs
-# commit it builds against, pinned to its archive by version, URL and SHA-256.
+# and phosphor-engine-libs commits it builds against, pinned to their archives
+# by version, URL and SHA-256.
 #
 # In the workspace superbuild (or when an outer project already added
-# phosphor-libs), TARGET PhosphorIpc already exists and this module reuses it
-# without fetching anything.
+# phosphor-libs and phosphor-engine-libs), their targets already exist and this
+# module reuses them without fetching anything.
 #
-# How phosphor-libs is obtained otherwise, in order:
+# How each dependency is obtained otherwise, in order:
 #
-#   1. PHOSPHOR_DEPS_ARCHIVES names a directory holding the pinned archive
-#      under its FILE name. Checked against its SHA-256 and extracted without
+#   1. PHOSPHOR_DEPS_ARCHIVES names a directory holding the pinned archives
+#      under their FILE names. Checked against SHA-256 and extracted without
 #      network access or CPM.
-#   2. PHOSPHOR_LIBS_GIT_REF names a branch, tag or commit for CPM to clone.
+#   2. PHOSPHOR_LIBS_GIT_REF names a branch, tag or commit for CPM to clone
+#      phosphor-libs from.
 #   3. Otherwise CPM.cmake (pinned by hash) downloads the pinned archive into
 #      CPM_SOURCE_CACHE (.cache/cpm at this repository's root by default).
 #
-# CPM's own override applies to 2 and 3: -DCPM_phosphor-libs_SOURCE=<dir>
-# builds against a local checkout such as ../phosphor-libs.
+# CPM's own override applies to 2 and 3: -DCPM_phosphor-libs_SOURCE=<dir> and
+# -DCPM_phosphor-engine-libs_SOURCE=<dir> build against local sibling checkouts.
 #
 # Script mode, for packagers and CI:
 #
@@ -31,20 +33,48 @@ if(NOT PHOSPHOR_FORGE)
 endif()
 
 # ─── Pins ────────────────────────────────────────────────────────────────────
-set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs)
+set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs)
 
 # The phosphor-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-libs)
 # Phosphor builds against. A commit, not a release, so VERSION is the hash.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION "46b29a29c5b1b993846dd74ac2e6028d756813c9")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL "${PHOSPHOR_FORGE}/phosphor-libs/archive/46b29a29c5b1b993846dd74ac2e6028d756813c9.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE "phosphor-libs-46b29a29c5b1b993846dd74ac2e6028d756813c9.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "d439ced85fa365a61cc29d08e5730805df9390058868e657bd5791bc5540a765")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION "4f5ebea77ec25b2fe37b65c4a14a5db18200f7a2")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL "${PHOSPHOR_FORGE}/phosphor-libs/archive/4f5ebea77ec25b2fe37b65c4a14a5db18200f7a2.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE "phosphor-libs-4f5ebea77ec25b2fe37b65c4a14a5db18200f7a2.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "04a1d48ad3eef4e1f83b269297938aefc88e7d082cb0e51b78394d2e32296a23")
+
+# The phosphor-engine-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-engine-libs)
+# whose placement engines and EngineRuntime Phosphor embeds in-process.
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "61898914ee719bfd080fc4abaeea97aa839c7ad0")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/61898914ee719bfd080fc4abaeea97aa839c7ad0.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-61898914ee719bfd080fc4abaeea97aa839c7ad0.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "7a456c626081b874e0001c1ab9adf4131e33230f6813541559a2c0ea754fde96")
 
 # CPM.cmake itself, matching the release pinned across the suite.
 set(PHOSPHOR_COMPOSITOR_CPM_VERSION "0.43.2")
 set(PHOSPHOR_COMPOSITOR_CPM_SHA256 "49a3bef91ceb65bb66d57255e12d1ffd22abc2f6408fa9fe4534c544a2f232aa")
 
 get_filename_component(_PHOSPHOR_COMPOSITOR_DEPS_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+
+function(_phosphor_compositor_download name dir)
+    set(_file "${dir}/${PHOSPHOR_COMPOSITOR_DEP_${name}_FILE}")
+    set(_have "")
+    if(EXISTS "${_file}")
+        file(SHA256 "${_file}" _have)
+    endif()
+    if(NOT _have STREQUAL PHOSPHOR_COMPOSITOR_DEP_${name}_SHA256)
+        message(STATUS "Downloading ${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}")
+        file(DOWNLOAD "${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}" "${_file}.part"
+             EXPECTED_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_${name}_SHA256} STATUS _status)
+        list(GET _status 0 _code)
+        if(NOT _code EQUAL 0)
+            file(REMOVE "${_file}.part")
+            list(GET _status 1 _why)
+            message(FATAL_ERROR "Could not download ${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}: ${_why}")
+        endif()
+        file(RENAME "${_file}.part" "${_file}")
+    endif()
+    message(STATUS "${PHOSPHOR_COMPOSITOR_DEP_${name}_FILE}: ok")
+endfunction()
 
 function(_phosphor_compositor_extract archive dest stamp)
     if(EXISTS "${stamp}" AND IS_DIRECTORY "${dest}")
@@ -63,129 +93,150 @@ function(_phosphor_compositor_extract archive dest stamp)
     file(TOUCH "${stamp}")
 endfunction()
 
-# ─── Script mode: download pinned archive ────────────────────────────────────
+# ─── Script mode: download pinned archives ───────────────────────────────────
 if(CMAKE_SCRIPT_MODE_FILE)
     if(NOT PHOSPHOR_DEPS_FETCH)
         message(FATAL_ERROR "usage: cmake -DPHOSPHOR_DEPS_FETCH=<dir> -P ${CMAKE_CURRENT_LIST_FILE}")
     endif()
     get_filename_component(_dir "${PHOSPHOR_DEPS_FETCH}" ABSOLUTE)
     file(MAKE_DIRECTORY "${_dir}")
-    set(_file "${_dir}/${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE}")
-    set(_have "")
-    if(EXISTS "${_file}")
-        file(SHA256 "${_file}" _have)
+    foreach(_name IN LISTS PHOSPHOR_COMPOSITOR_DEPS)
+        _phosphor_compositor_download(${_name} "${_dir}")
+    endforeach()
+    set(_libs_tmp "${_dir}/.phosphor-libs-${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION}")
+    _phosphor_compositor_extract("${_dir}/${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE}" "${_libs_tmp}"
+                                 "${_libs_tmp}.stamp")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" "-DPHOSPHOR_DEPS_FETCH=${_dir}"
+                "-DPHOSPHOR_FORGE=${PHOSPHOR_FORGE}"
+                -P "${_libs_tmp}/cmake/PhosphorDependencies.cmake"
+        RESULT_VARIABLE _rc)
+    file(REMOVE_RECURSE "${_libs_tmp}" "${_libs_tmp}.stamp")
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "Fetching archives pinned by phosphor-libs ${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION} failed")
     endif()
-    if(NOT _have STREQUAL PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256)
-        message(STATUS "Downloading ${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL}")
-        file(DOWNLOAD "${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL}" "${_file}.part"
-             EXPECTED_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256} STATUS _status)
-        list(GET _status 0 _code)
-        if(NOT _code EQUAL 0)
-            file(REMOVE "${_file}.part")
-            list(GET _status 1 _why)
-            message(FATAL_ERROR "Could not download ${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL}: ${_why}")
-        endif()
-        file(RENAME "${_file}.part" "${_file}")
-    endif()
-    message(STATUS "${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE}: ok")
     return()
 endif()
 
 # ─── Configure mode ──────────────────────────────────────────────────────────
-# Adds only the phosphor-libs sub-libraries Phosphor currently links
-# (PhosphorIpc + PhosphorIpcCli + PhosphorShortcuts), or reuses them if the
-# workspace superbuild already added phosphor-libs.
-macro(phosphor_compositor_add_phosphor_ipc)
-    if(TARGET PhosphorIpc AND TARGET PhosphorIpcCli AND TARGET PhosphorShortcuts)
+set(PHOSPHOR_DEPS_ARCHIVES "" CACHE PATH
+    "Directory holding the pinned dependency archives, for an offline build. Empty: download with CPM")
+set(PHOSPHOR_LIBS_GIT_REF "" CACHE STRING
+    "Build phosphor-libs from this git branch, tag or commit instead of the pinned archive.")
+
+if(NOT PHOSPHOR_DEPS_ARCHIVES AND NOT COMMAND CPMAddPackage)
+    if(NOT DEFINED CPM_SOURCE_CACHE AND NOT DEFINED ENV{CPM_SOURCE_CACHE})
+        set(CPM_SOURCE_CACHE "${_PHOSPHOR_COMPOSITOR_DEPS_ROOT}/.cache/cpm" CACHE PATH
+            "Where CPM.cmake keeps downloaded packages, shared by every build directory")
+    endif()
+    if(DEFINED CPM_SOURCE_CACHE)
+        set(_pc_cpm "${CPM_SOURCE_CACHE}/cpm/CPM_${PHOSPHOR_COMPOSITOR_CPM_VERSION}.cmake")
+    else()
+        set(_pc_cpm "$ENV{CPM_SOURCE_CACHE}/cpm/CPM_${PHOSPHOR_COMPOSITOR_CPM_VERSION}.cmake")
+    endif()
+    set(_pc_cpm_have "")
+    if(EXISTS "${_pc_cpm}")
+        file(SHA256 "${_pc_cpm}" _pc_cpm_have)
+    endif()
+    if(NOT _pc_cpm_have STREQUAL PHOSPHOR_COMPOSITOR_CPM_SHA256)
+        file(DOWNLOAD
+            "https://github.com/cpm-cmake/CPM.cmake/releases/download/v${PHOSPHOR_COMPOSITOR_CPM_VERSION}/CPM.cmake"
+            "${_pc_cpm}.part" EXPECTED_HASH SHA256=${PHOSPHOR_COMPOSITOR_CPM_SHA256} STATUS _pc_cpm_status)
+        list(GET _pc_cpm_status 0 _pc_cpm_code)
+        if(NOT _pc_cpm_code EQUAL 0)
+            file(REMOVE "${_pc_cpm}.part")
+            message(FATAL_ERROR "Could not download CPM.cmake (${_pc_cpm_status}).")
+        endif()
+        file(RENAME "${_pc_cpm}.part" "${_pc_cpm}")
+    endif()
+    include("${_pc_cpm}")
+endif()
+
+function(phosphor_compositor_fetch_dependency name)
+    if(NOT name IN_LIST PHOSPHOR_COMPOSITOR_DEPS)
+        message(FATAL_ERROR "phosphor_compositor_fetch_dependency: '${name}' is not pinned")
+    endif()
+    set(_version "${PHOSPHOR_COMPOSITOR_DEP_${name}_VERSION}")
+    set(_sha "${PHOSPHOR_COMPOSITOR_DEP_${name}_SHA256}")
+
+    if(PHOSPHOR_DEPS_ARCHIVES)
+        set(_archive "${PHOSPHOR_DEPS_ARCHIVES}/${PHOSPHOR_COMPOSITOR_DEP_${name}_FILE}")
+        if(NOT EXISTS "${_archive}")
+            message(FATAL_ERROR
+                "PHOSPHOR_DEPS_ARCHIVES is ${PHOSPHOR_DEPS_ARCHIVES}, which has no "
+                "${PHOSPHOR_COMPOSITOR_DEP_${name}_FILE}. Fill it with "
+                "cmake -DPHOSPHOR_DEPS_FETCH=<dir> -P cmake/PhosphorCompositorDependencies.cmake")
+        endif()
+        file(SHA256 "${_archive}" _have)
+        if(NOT _have STREQUAL _sha)
+            message(FATAL_ERROR "${_archive} does not match its pin:\n  expected ${_sha}\n  got      ${_have}")
+        endif()
+        set(_root "${CMAKE_BINARY_DIR}/_phosphor_deps")
+        set(_dest "${_root}/${name}-${_version}")
+        _phosphor_compositor_extract("${_archive}" "${_dest}" "${_root}/.${name}-${_version}-${_sha}")
+        set(${name}_SOURCE_DIR "${_dest}" PARENT_SCOPE)
+        return()
+    endif()
+
+    CPMAddPackage(NAME ${name}
+                  URL "${PHOSPHOR_COMPOSITOR_DEP_${name}_URL}"
+                  URL_HASH SHA256=${_sha}
+                  DOWNLOAD_ONLY YES)
+    set(${name}_SOURCE_DIR "${${name}_SOURCE_DIR}" PARENT_SCOPE)
+endfunction()
+
+macro(phosphor_compositor_add_phosphor_libs)
+    if(TARGET PhosphorIpc::PhosphorIpc AND TARGET PhosphorIpc::PhosphorIpcCli
+       AND TARGET PhosphorShortcuts::PhosphorShortcuts AND TARGET PhosphorCompositor::PhosphorCompositor)
         # Already added by the workspace superbuild or an outer project.
     else()
+        set(PHOSPHORSHORTCUTS_USE_KGLOBALACCEL OFF)
+        set(PHOSPHOR_EMBED_APP "phosphor")
         if(PHOSPHOR_DEPS_ARCHIVES)
-            set(_pc_archive "${PHOSPHOR_DEPS_ARCHIVES}/${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE}")
-            if(NOT EXISTS "${_pc_archive}")
-                message(FATAL_ERROR
-                    "PHOSPHOR_DEPS_ARCHIVES is ${PHOSPHOR_DEPS_ARCHIVES}, which has no "
-                    "${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE}. Fill it with "
-                    "cmake -DPHOSPHOR_DEPS_FETCH=<dir> -P cmake/PhosphorCompositorDependencies.cmake")
-            endif()
-            file(SHA256 "${_pc_archive}" _pc_have)
-            if(NOT _pc_have STREQUAL PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256)
-                message(FATAL_ERROR "${_pc_archive} does not match its pin:\n"
-                                    "  expected ${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256}\n  got      ${_pc_have}")
-            endif()
-            set(_pc_root "${CMAKE_BINARY_DIR}/_phosphor_deps")
-            set(_pc_dest "${_pc_root}/phosphor-libs-${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION}")
-            _phosphor_compositor_extract("${_pc_archive}" "${_pc_dest}"
-                "${_pc_root}/.phosphor-libs-${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION}-${_pc_have}")
-            set(phosphor-libs_SOURCE_DIR "${_pc_dest}")
+            phosphor_compositor_fetch_dependency(phosphor-libs)
+            set(phosphor-libs_BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/phosphor-libs-build")
+            add_subdirectory("${phosphor-libs_SOURCE_DIR}" "${phosphor-libs_BINARY_DIR}")
+        elseif(PHOSPHOR_LIBS_GIT_REF)
+            CPMAddPackage(NAME phosphor-libs
+                          GIT_REPOSITORY "${PHOSPHOR_FORGE}/phosphor-libs.git"
+                          GIT_TAG "${PHOSPHOR_LIBS_GIT_REF}"
+                          GIT_SHALLOW NO)
         else()
-            if(NOT COMMAND CPMAddPackage)
-                if(NOT DEFINED CPM_SOURCE_CACHE AND NOT DEFINED ENV{CPM_SOURCE_CACHE})
-                    set(CPM_SOURCE_CACHE "${_PHOSPHOR_COMPOSITOR_DEPS_ROOT}/.cache/cpm" CACHE PATH
-                        "Where CPM.cmake keeps downloaded packages, shared by every build directory")
-                endif()
-                if(DEFINED CPM_SOURCE_CACHE)
-                    set(_pc_cpm "${CPM_SOURCE_CACHE}/cpm/CPM_${PHOSPHOR_COMPOSITOR_CPM_VERSION}.cmake")
-                else()
-                    set(_pc_cpm "$ENV{CPM_SOURCE_CACHE}/cpm/CPM_${PHOSPHOR_COMPOSITOR_CPM_VERSION}.cmake")
-                endif()
-                set(_pc_cpm_have "")
-                if(EXISTS "${_pc_cpm}")
-                    file(SHA256 "${_pc_cpm}" _pc_cpm_have)
-                endif()
-                if(NOT _pc_cpm_have STREQUAL PHOSPHOR_COMPOSITOR_CPM_SHA256)
-                    file(DOWNLOAD
-                        "https://github.com/cpm-cmake/CPM.cmake/releases/download/v${PHOSPHOR_COMPOSITOR_CPM_VERSION}/CPM.cmake"
-                        "${_pc_cpm}.part" EXPECTED_HASH SHA256=${PHOSPHOR_COMPOSITOR_CPM_SHA256} STATUS _pc_cpm_status)
-                    list(GET _pc_cpm_status 0 _pc_cpm_code)
-                    if(NOT _pc_cpm_code EQUAL 0)
-                        file(REMOVE "${_pc_cpm}.part")
-                        message(FATAL_ERROR "Could not download CPM.cmake (${_pc_cpm_status}).")
-                    endif()
-                    file(RENAME "${_pc_cpm}.part" "${_pc_cpm}")
-                endif()
-                include("${_pc_cpm}")
-            endif()
-            set(PHOSPHOR_LIBS_GIT_REF "" CACHE STRING
-                "Build phosphor-libs from this git branch, tag or commit instead of the pinned archive.")
-            if(PHOSPHOR_LIBS_GIT_REF)
-                CPMAddPackage(NAME phosphor-libs
-                              GIT_REPOSITORY "${PHOSPHOR_FORGE}/phosphor-libs.git"
-                              GIT_TAG "${PHOSPHOR_LIBS_GIT_REF}"
-                              GIT_SHALLOW NO
-                              DOWNLOAD_ONLY YES)
-            else()
-                CPMAddPackage(NAME phosphor-libs
-                              URL "${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL}"
-                              URL_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256}
-                              DOWNLOAD_ONLY YES)
-            endif()
+            CPMAddPackage(NAME phosphor-libs
+                          URL "${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL}"
+                          URL_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256})
         endif()
+        if(NOT PHOSPHOR_LIBS_CMAKE_DIR)
+            message(FATAL_ERROR "phosphor-libs at ${phosphor-libs_SOURCE_DIR} did not set PHOSPHOR_LIBS_CMAKE_DIR")
+        endif()
+        list(APPEND CMAKE_MODULE_PATH "${PHOSPHOR_LIBS_CMAKE_DIR}")
+        include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorSuite.cmake")
+        set(PHOSPHOR_COMPOSITOR_EMBEDDED_DEPS ON)
+    endif()
+endmacro()
 
-        if(NOT EXISTS "${phosphor-libs_SOURCE_DIR}/libs/phosphor-ipc/CMakeLists.txt")
-            message(FATAL_ERROR "phosphor-libs at ${phosphor-libs_SOURCE_DIR} has no libs/phosphor-ipc")
+macro(phosphor_compositor_add_phosphor_engine_libs)
+    if(TARGET PhosphorEngineRuntime::PhosphorEngineRuntime
+       AND TARGET PhosphorEngineRules::PhosphorEngineRules
+       AND TARGET PhosphorPlacementDBus::PhosphorPlacementDBus)
+        # Already added by the workspace superbuild or an outer project.
+    else()
+        if(NOT TARGET PhosphorIpc::PhosphorIpc)
+            message(FATAL_ERROR "phosphor_compositor_add_phosphor_engine_libs() requires phosphor-libs first")
         endif()
-        if(NOT EXISTS "${phosphor-libs_SOURCE_DIR}/libs/phosphor-shortcuts/CMakeLists.txt")
-            message(FATAL_ERROR "phosphor-libs at ${phosphor-libs_SOURCE_DIR} has no libs/phosphor-shortcuts")
+        if(PHOSPHOR_DEPS_ARCHIVES)
+            phosphor_compositor_fetch_dependency(phosphor-engine-libs)
+            set(phosphor-engine-libs_BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/phosphor-engine-libs-build")
+            add_subdirectory("${phosphor-engine-libs_SOURCE_DIR}" "${phosphor-engine-libs_BINARY_DIR}")
+        else()
+            CPMAddPackage(NAME phosphor-engine-libs
+                          URL "${PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL}"
+                          URL_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256})
         endif()
-        # Add phosphor-ipc and phosphor-shortcuts as embedded shared libraries of
-        # phosphor, each with its own standalone project() so ELF repository notes
-        # stamp the library rather than Phosphor.
-        function(_phosphor_compositor_add_lib_subdir source_dir binary_dir)
-            unset(PROJECT_VERSION)
-            set(PHOSPHOR_LIBS_TESTS OFF)
-            set(PHOSPHORSHORTCUTS_USE_KGLOBALACCEL OFF)
-            set(PHOSPHOR_EMBED_APP "phosphor")
-            add_subdirectory("${source_dir}" "${binary_dir}")
-        endfunction()
-        if(NOT TARGET PhosphorIpc OR NOT TARGET PhosphorIpcCli)
-            _phosphor_compositor_add_lib_subdir("${phosphor-libs_SOURCE_DIR}/libs/phosphor-ipc"
-                                                "${CMAKE_BINARY_DIR}/_deps/phosphor-ipc-build")
+        if(NOT TARGET PhosphorEngineRuntime::PhosphorEngineRuntime
+           OR NOT TARGET PhosphorEngineRules::PhosphorEngineRules
+           OR NOT TARGET PhosphorPlacementDBus::PhosphorPlacementDBus)
+            message(FATAL_ERROR "phosphor-engine-libs did not define PhosphorEngineRuntime/Rules/PlacementDBus targets")
         endif()
-        if(NOT TARGET PhosphorShortcuts)
-            _phosphor_compositor_add_lib_subdir("${phosphor-libs_SOURCE_DIR}/libs/phosphor-shortcuts"
-                                                "${CMAKE_BINARY_DIR}/_deps/phosphor-shortcuts-build")
-        endif()
-        include("${phosphor-libs_SOURCE_DIR}/cmake/PhosphorSuite.cmake")
-        set(PHOSPHOR_COMPOSITOR_EMBEDDED_IPC ON)
     endif()
 endmacro()

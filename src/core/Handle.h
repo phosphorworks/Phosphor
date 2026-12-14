@@ -101,6 +101,9 @@ struct SyncTimelineTag
 struct PresentationFeedbackTag
 {
 };
+struct WorkspaceTag
+{
+};
 
 using ClientId = Handle<ClientTag>;
 using SurfaceId = Handle<SurfaceTag>;
@@ -119,6 +122,7 @@ using XdgPopupId = Handle<XdgPopupTag>;
 using XdgPositionerId = Handle<XdgPositionerTag>;
 using SyncTimelineId = Handle<SyncTimelineTag>;
 using PresentationFeedbackId = Handle<PresentationFeedbackTag>;
+using WorkspaceId = Handle<WorkspaceTag>;
 
 } // namespace Phosphor
 

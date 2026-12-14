@@ -65,6 +65,10 @@ public:
     void sendPointerAxisValue120(std::uint32_t axis, std::int32_t value120);
     void sendPointerFrame();
 
+    /// Returns true if @p serial matches the last pointer button press sent to @p client.
+    [[nodiscard]] bool matchesLastButtonPress(wl_client* client, std::uint32_t serial,
+                                              std::uint32_t* outButton = nullptr) const noexcept;
+
     // ── Pointer constraints & shortcut inhibitors ────────────────────────
     [[nodiscard]] bool isPointerLocked() const noexcept;
     [[nodiscard]] bool clampConfinedPointer(double& globalX, double& globalY) const noexcept;
@@ -266,6 +270,11 @@ private:
 
     ConstraintBinding* m_activeConstraint = nullptr;
     bool m_pointerFrameDirty = false;
+    bool m_hasLastButtonPress = false;
+    std::uint32_t m_lastButtonSerial = 0;
+    wl_client* m_lastButtonClient = nullptr;
+    SurfaceId m_lastButtonSurface;
+    std::uint32_t m_lastButtonCode = 0;
 };
 
 } // namespace Phosphor

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <utility>
 
@@ -115,6 +116,7 @@ namespace {
 Compositor::Compositor()
 {
     m_outputs.reserve(8);
+    m_workspaces.reserve(8);
     m_surfaces.reserve(128);
     m_subsurfaces.reserve(64);
     m_buffers.reserve(128);
@@ -147,14 +149,24 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     }
 
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
-        || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_wlSeat.init(*this, dpy)
-        || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy)
-        || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy)
+        || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
+        || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy) || !m_xdgForeign.init(*this, dpy)
+        || !m_wlSeat.init(*this, dpy) || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy)
+        || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy)
         || !m_wlAlphaModifier.init(this, dpy)) {
         shutdown();
         return false;
     }
     wl_display_set_global_filter(dpy, &Compositor::filterGlobal, this);
+
+    // Ensure at least one workspace exists before backend outputs and views attach.
+    if (m_workspaces.empty()) {
+        const WorkspaceId ws = createWorkspace("Workspace 1");
+        m_activeWorkspace = ws;
+        if (WorkspaceHot* const wh = m_workspaces.hot(ws)) {
+            wh->active = true;
+        }
+    }
 
     m_backend = std::move(backend);
     if (!m_backend->start(*this)) {
@@ -178,10 +190,18 @@ void Compositor::shutdown()
         m_backend.reset();
     }
 
-    if (m_observer.onOutputRemoved) {
+    m_layoutTransactions.cancel(*this);
+    m_interactiveGrab = InteractiveGrabState{};
+
+    if (m_observer.onOutputRemoved || m_placementObserver.onOutputRemoved) {
         const std::vector<OutputId> remainingOutputs = m_outputs.ids();
         for (const OutputId oid : remainingOutputs) {
-            m_observer.onOutputRemoved(m_observer.userData, oid);
+            if (m_placementObserver.onOutputRemoved) {
+                m_placementObserver.onOutputRemoved(m_placementObserver.userData, oid);
+            }
+            if (m_observer.onOutputRemoved) {
+                m_observer.onOutputRemoved(m_observer.userData, oid);
+            }
         }
     }
 
@@ -192,6 +212,10 @@ void Compositor::shutdown()
     m_wlSyncObj.destroyGlobal();
     m_wlDmabuf.shutdown();
     m_wlSeat.destroy();
+    m_xdgForeign.destroy();
+    m_xdgToplevelIcon.destroy();
+    m_xdgDialog.destroy();
+    m_xdgActivation.destroy();
     m_xdgShell.destroy();
     m_outputManager.destroy();
     m_wlSubcompositor.destroy();
@@ -210,6 +234,10 @@ void Compositor::shutdown()
     m_wlSyncObj.shutdown();
 
     m_wlSeat.clearBindings();
+    m_xdgForeign.clearBindings();
+    m_xdgToplevelIcon.clearBindings();
+    m_xdgDialog.clearBindings();
+    m_xdgActivation.clearBindings();
     m_xdgShell.clearBindings();
     m_wlSubcompositor.clearBindings();
     m_wlCompositor.clearBindings();
@@ -248,6 +276,11 @@ void Compositor::shutdown()
     m_buffers.clear();
     m_subsurfaces.clear();
     m_surfaces.clear();
+    m_workspaces.clear();
+    m_workspaceOrder.clear();
+    m_activeWorkspace = {};
+    m_nextWorkspaceNumber = 1;
+    m_nextStableViewId = 1;
     m_outputs.clear();
     m_outputDamageRings = {};
     m_outputSchedulers = {};
@@ -314,10 +347,15 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
         removeOutput(id);
         return {};
     }
-    if (m_observer.onOutputAdded) {
+    if (m_observer.onOutputAdded || m_placementObserver.onOutputAdded) {
         if (const OutputHot* const oh = m_outputs.hot(id)) {
             if (const OutputCold* const oc = m_outputs.cold(id)) {
-                m_observer.onOutputAdded(m_observer.userData, id, *oh, *oc);
+                if (m_observer.onOutputAdded) {
+                    m_observer.onOutputAdded(m_observer.userData, id, *oh, *oc);
+                }
+                if (m_placementObserver.onOutputAdded) {
+                    m_placementObserver.onOutputAdded(m_placementObserver.userData, id, *oh, *oc);
+                }
             }
         }
     }
@@ -367,6 +405,9 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     }
     if (m_observer.onOutputUpdated) {
         m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+    }
+    if (m_placementObserver.onOutputUpdated) {
+        m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *oh, *oc);
     }
     return true;
 }
@@ -422,6 +463,15 @@ bool Compositor::removeOutput(OutputId id)
         if (sh && sh->committed.mapped && !sh->committed.primaryOutput.isValid()) {
             updateSurfacePrimaryOutput(sid);
         }
+    }
+    const OutputId fallbackOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
+    for (const ViewId vid : m_views.ids()) {
+        if (ViewHot* const vh = m_views.hot(vid); vh && vh->output == id) {
+            vh->output = fallbackOutput;
+        }
+    }
+    if (m_placementObserver.onOutputRemoved) {
+        m_placementObserver.onOutputRemoved(m_placementObserver.userData, id);
     }
     return true;
 }
@@ -512,12 +562,31 @@ void Compositor::destroySurface(SurfaceId id)
             }
         }
 
+        ViewId unmappedView;
         if (const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(ownXdgSurface)) {
             if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
                 if (ViewHot* const vh = m_views.hot(tl->view)) {
+                    if (vh->mapped) {
+                        unmappedView = tl->view;
+                    }
                     vh->mapped = false;
+                    vh->croppedLateClient = false;
+                    vh->cropExpectedSerial = 0;
+                    m_scene.setClipChildren(vh->viewRootNode, false);
                     m_scene.setEnabled(vh->viewRootNode, false);
+                    if (m_interactiveGrab.view == tl->view) {
+                        endInteractiveGrab(/*cancelled=*/true);
+                    }
+                    m_layoutTransactions.onViewDestroyed(tl->view, m_commitQueues);
                 }
+            }
+        }
+        if (unmappedView.isValid()) {
+            if (m_input.activeView() == unmappedView) {
+                focusTopmostMappedView();
+            }
+            if (m_placementObserver.onViewUnmapped) {
+                m_placementObserver.onViewUnmapped(m_placementObserver.userData, unmappedView);
             }
         }
     }
@@ -530,6 +599,8 @@ void Compositor::destroySurface(SurfaceId id)
     }
 
     // Destroy uncommitted and queued frame callbacks, presentation feedbacks, and sync refs for this surface.
+    m_xdgActivation.onSurfaceDestroyed(id);
+    m_xdgForeign.onSurfaceDestroyed(id);
     m_wlDmabuf.onSurfaceDestroyed(id);
     m_wlSyncObj.onSurfaceDestroyed(id);
     m_wlFifo.onSurfaceDestroyed(id);
@@ -638,18 +709,45 @@ bool Compositor::isToplevelAncestor(XdgToplevelId candidateAncestor, XdgToplevel
     if (!candidateAncestor.isValid() || !toplevel.isValid()) {
         return false;
     }
-    XdgToplevelId cur = toplevel;
-    std::uint32_t depth = 0;
-    while (cur.isValid() && depth < 64) {
+    std::array<XdgToplevelId, 64> stack{};
+    std::array<XdgToplevelId, 64> visited{};
+    std::size_t sp = 0;
+    std::size_t visitedCount = 0;
+    auto pushUnique = [&](XdgToplevelId id) -> bool {
+        for (std::size_t i = 0; i < visitedCount; ++i) {
+            if (visited[i] == id) {
+                return true;
+            }
+        }
+        if (visitedCount >= visited.size() || sp >= stack.size()) {
+            // Fail closed on cycle/depth limit so parent assignment cannot create cycles.
+            return false;
+        }
+        visited[visitedCount++] = id;
+        stack[sp++] = id;
+        return true;
+    };
+    (void)pushUnique(toplevel);
+    std::uint32_t steps = 0;
+    while (sp > 0) {
+        if (steps >= 64) {
+            return true;
+        }
+        const XdgToplevelId cur = stack[--sp];
+        ++steps;
         if (cur == candidateAncestor) {
             return true;
         }
         const XdgToplevelHot* const tl = m_xdgToplevels.hot(cur);
         if (!tl) {
-            return false;
+            continue;
         }
-        cur = tl->parent;
-        ++depth;
+        if (tl->parent.isValid() && !pushUnique(tl->parent)) {
+            return true;
+        }
+        if (tl->foreignParent.isValid() && tl->foreignParent != tl->parent && !pushUnique(tl->foreignParent)) {
+            return true;
+        }
     }
     return false;
 }
@@ -754,6 +852,8 @@ bool Compositor::commitSurface(SurfaceId id)
     const bool wantFifoWait = snap.fifoWaitBarrier;
     const bool hasCommitTs = snap.hasCommitTimestamp;
     const std::uint64_t targetTimeNs = snap.commitTargetTimeNs;
+    const bool hasAckedConfigure = snap.xdgState.hasAckedSerial;
+    const std::uint32_t ackedConfigureSerial = snap.xdgState.ackedSerial;
 
     const bool syncLocked = isEffectivelySynchronized(id);
     const std::uint32_t initialLocks = syncLocked ? 1u : 0u;
@@ -784,6 +884,10 @@ bool Compositor::commitSurface(SurfaceId id)
     }
     if (hasCommitTs) {
         m_wlCommitTiming.gateCommit(id, commitId, targetTimeNs, currentMonotonicNs());
+    }
+    if (hasAckedConfigure) {
+        (void)m_layoutTransactions.onSurfaceCommitQueued(id, ackedConfigureSerial, commitId, m_commitQueues);
+        (void)m_layoutTransactions.tryComplete(*this, currentMonotonicNs());
     }
 
     drainCommits();
@@ -1164,6 +1268,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         }
                     }
                 }
+                if (snapshot.xdgState.hasIcon) {
+                    setToplevelIcon(xdg->toplevel, std::move(snapshot.xdgState.icon));
+                }
             }
         }
 
@@ -1200,14 +1307,56 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
             if (ViewHot* const vh = m_views.hot(tl->view)) {
                 const bool viewWasMapped = vh->mapped;
+                const RectI prevGeom = vh->geometry;
                 vh->mapped = contentVisible;
-                vh->geometry.width = sh->committed.surfaceWidth;
-                vh->geometry.height = sh->committed.surfaceHeight;
-                m_scene.setEnabled(vh->viewRootNode, vh->mapped);
-                if (contentVisible && !viewWasMapped && !m_input.activeView().isValid()) {
-                    focusView(tl->view);
-                } else if (!contentVisible && viewWasMapped && m_input.activeView() == tl->view) {
-                    focusTopmostMappedView();
+                if (contentVisible) {
+                    if (vh->croppedLateClient) {
+                        const bool ackReached = snapshot.xdgState.hasAckedSerial
+                            && static_cast<std::int32_t>(snapshot.xdgState.ackedSerial - vh->cropExpectedSerial) >= 0;
+                        const bool syntheticFits = vh->cropExpectedSerial == 0
+                            && sh->committed.surfaceWidth <= vh->geometry.width
+                            && sh->committed.surfaceHeight <= vh->geometry.height;
+                        if (ackReached || syntheticFits) {
+                            vh->croppedLateClient = false;
+                            vh->cropExpectedSerial = 0;
+                            m_scene.setClipChildren(vh->viewRootNode, false);
+                            vh->geometry.width = sh->committed.surfaceWidth;
+                            vh->geometry.height = sh->committed.surfaceHeight;
+                            m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
+                        }
+                    } else {
+                        vh->geometry.width = sh->committed.surfaceWidth;
+                        vh->geometry.height = sh->committed.surfaceHeight;
+                        m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
+                    }
+                } else {
+                    vh->croppedLateClient = false;
+                    vh->cropExpectedSerial = 0;
+                    m_scene.setClipChildren(vh->viewRootNode, false);
+                    if (m_interactiveGrab.view == tl->view) {
+                        endInteractiveGrab(/*cancelled=*/true);
+                    }
+                    m_layoutTransactions.onViewDestroyed(tl->view, m_commitQueues);
+                }
+                syncViewVisibility(tl->view);
+                if (contentVisible && !viewWasMapped) {
+                    if (!m_input.activeView().isValid()) {
+                        focusView(tl->view);
+                    }
+                    if (m_placementObserver.onViewMapped) {
+                        m_placementObserver.onViewMapped(m_placementObserver.userData, tl->view);
+                    }
+                } else if (!contentVisible && viewWasMapped) {
+                    if (m_input.activeView() == tl->view) {
+                        focusTopmostMappedView();
+                    }
+                    if (m_placementObserver.onViewUnmapped) {
+                        m_placementObserver.onViewUnmapped(m_placementObserver.userData, tl->view);
+                    }
+                } else if (contentVisible && vh->geometry != prevGeom) {
+                    if (m_placementObserver.onViewGeometryChanged) {
+                        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, tl->view, vh->geometry);
+                    }
                 }
             }
         }
@@ -1758,6 +1907,7 @@ void Compositor::handleBufferDestroyed(wl_listener* listener, void* /*data*/)
     }
 
     comp->m_bufferResourceMap.erase(res);
+    comp->m_xdgToplevelIcon.onBufferDestroyed(id);
     for (const SurfaceId sid : comp->m_surfaces.ids()) {
         if (SurfaceHot* const sh = comp->m_surfaces.hot(sid)) {
             if (sh->committed.buffer == id) {
@@ -1858,6 +2008,7 @@ void Compositor::destroyBuffer(BufferId id)
     if (!bh || !bc) {
         return;
     }
+    m_xdgToplevelIcon.onBufferDestroyed(id);
     if (bc->resource) {
         m_bufferResourceMap.erase(bc->resource);
         bc->resource = nullptr;
@@ -2114,10 +2265,13 @@ XdgToplevelId Compositor::createXdgToplevel(XdgSurfaceId xdgSurface, wl_resource
     ViewHot viewHot;
     viewHot.surface = xdg->surface;
     viewHot.viewRootNode = viewRoot;
+    viewHot.workspace = m_activeWorkspace;
     if (!m_outputs.empty()) {
         viewHot.output = m_outputs.ids().front();
     }
-    const ViewId viewId = m_views.emplace(viewHot, ViewCold{});
+    ViewCold viewCold;
+    viewCold.stableId = "phosphor-view-" + std::to_string(m_nextStableViewId++);
+    const ViewId viewId = m_views.emplace(viewHot, std::move(viewCold));
     m_scene.setView(viewRoot, viewId);
     m_scene.setView(sh->contentNode, viewId);
     m_stackingOrder.push_back(viewId);
@@ -2147,6 +2301,28 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     const ViewId viewId = tl->view;
     const bool wasActive = (m_input.activeView() == viewId);
     const SurfaceId surfId = tl->surface;
+    if (m_interactiveGrab.view == viewId) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+    m_xdgDialog.onToplevelDestroyed(id);
+    m_xdgForeign.onToplevelDestroyed(id);
+    for (const XdgToplevelId otherId : m_xdgToplevels.ids()) {
+        if (otherId == id) {
+            continue;
+        }
+        if (XdgToplevelHot* const other = m_xdgToplevels.hot(otherId)) {
+            if (other->parent == id) {
+                other->parent = {};
+            }
+            if (other->foreignParent == id) {
+                other->foreignParent = {};
+            }
+        }
+    }
+    if (m_placementObserver.onViewDestroyed) {
+        m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
+    }
     if (surfId.isValid()) {
         m_wlSeat.onSurfaceUnmapped(surfId);
     }
@@ -2173,7 +2349,6 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     m_views.erase(viewId);
     m_xdgToplevels.erase(id);
     if (wasActive) {
-        m_input.setActiveView(ViewId{});
         focusTopmostMappedView();
     }
 }
@@ -2250,6 +2425,20 @@ void Compositor::raiseView(ViewId id)
     m_scene.raiseToTop(vh->viewRootNode);
 }
 
+void Compositor::lowerView(ViewId id)
+{
+    const ViewHot* const vh = m_views.hot(id);
+    if (!vh) {
+        return;
+    }
+    const auto it = std::find(m_stackingOrder.begin(), m_stackingOrder.end(), id);
+    if (it != m_stackingOrder.end()) {
+        m_stackingOrder.erase(it);
+        m_stackingOrder.insert(m_stackingOrder.begin(), id);
+    }
+    m_scene.lowerToBottom(vh->viewRootNode);
+}
+
 void Compositor::flushFrameCallbacks(std::uint32_t timestampMs)
 {
     if (m_pendingFrameCallbacks.empty()) {
@@ -2288,7 +2477,9 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs)
 
 void Compositor::applyCommits()
 {
-    (void)m_wlCommitTiming.advanceTime(currentMonotonicNs());
+    const std::uint64_t nowNs = currentMonotonicNs();
+    (void)m_wlCommitTiming.advanceTime(nowNs);
+    (void)m_layoutTransactions.tryComplete(*this, nowNs);
     drainCommits();
     if (m_scene.isDirty()) {
         damageAllOutputs();
@@ -2489,6 +2680,13 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     }
     const std::int64_t gx = originX + static_cast<std::int64_t>(nh->localGeometry.x);
     const std::int64_t gy = originY + static_cast<std::int64_t>(nh->localGeometry.y);
+    if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
+        if (globalX < static_cast<double>(gx) || globalY < static_cast<double>(gy)
+            || globalX >= static_cast<double>(gx + nh->localGeometry.width)
+            || globalY >= static_cast<double>(gy + nh->localGeometry.height)) {
+            return {};
+        }
+    }
     const ViewId effectiveView = nh->view.isValid() ? nh->view : currentView;
 
     // Walk children top-to-bottom (lastChild -> prevSibling).
@@ -2554,7 +2752,7 @@ SurfaceId Compositor::surfaceAt(double globalX, double globalY, double& outLocal
 void Compositor::focusTopmostMappedView()
 {
     for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
-        if (const ViewHot* nextVh = m_views.hot(*it); nextVh && nextVh->mapped) {
+        if (isViewVisibleOnActiveWorkspace(*it)) {
             focusView(*it);
             return;
         }
@@ -2603,21 +2801,31 @@ void Compositor::focusView(ViewId viewId)
     if (!viewId.isValid()) {
         m_input.setActiveView(ViewId{});
         m_wlSeat.setKeyboardFocus(SurfaceId{});
+        if (m_placementObserver.onViewFocusChanged) {
+            m_placementObserver.onViewFocusChanged(m_placementObserver.userData, ViewId{});
+        }
         return;
     }
 
-    const ViewHot* const nextVh = m_views.hot(viewId);
-    if (!nextVh || !nextVh->mapped) {
+    ViewHot* const nextVh = m_views.hot(viewId);
+    if (!nextVh || !isViewVisibleOnActiveWorkspace(viewId)) {
         m_input.setActiveView(ViewId{});
         m_wlSeat.setKeyboardFocus(SurfaceId{});
+        if (m_placementObserver.onViewFocusChanged) {
+            m_placementObserver.onViewFocusChanged(m_placementObserver.userData, ViewId{});
+        }
         return;
     }
 
+    nextVh->urgent = false;
     m_input.setActiveView(viewId);
     if (nextVh->toplevel.isValid()) {
         sendToplevelActivation(nextVh->toplevel, true);
     }
     m_wlSeat.setKeyboardFocus(nextVh->surface);
+    if (m_placementObserver.onViewFocusChanged) {
+        m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
+    }
 }
 
 void Compositor::clampPointerToOutputs(double& globalX, double& globalY) const noexcept
@@ -2747,6 +2955,10 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     }
     m_input.setPointerPosition(globalX, globalY);
     syncSoftwareCursorPosition();
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        updateInteractiveGrabMotion(globalX, globalY);
+        return;
+    }
     updatePointerFocusAt(globalX, globalY, timeMs, /*sendMotion=*/true);
 }
 
@@ -2779,6 +2991,10 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     }
     m_input.setPointerPosition(nextX, nextY);
     syncSoftwareCursorPosition();
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        updateInteractiveGrabMotion(nextX, nextY);
+        return;
+    }
     updatePointerFocusAt(nextX, nextY, timeMs, /*sendMotion=*/true);
 }
 
@@ -2787,7 +3003,18 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (!m_input.trackButtonState(button, pressed)) {
         return;
     }
+    if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
+            || m_input.pressedButtons().empty()) {
+            endInteractiveGrab(/*cancelled=*/false);
+            updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
+            return;
+        }
+    }
     if (pressed) {
+        if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+            return;
+        }
         double lx = 0.0;
         double ly = 0.0;
         ViewId hitView;
@@ -2841,6 +3068,13 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         return;
     }
 
+    // Pressing Escape (evdev KEY_ESC = 1) cancels an active interactive move/resize grab.
+    constexpr std::uint32_t kEvdevKeyEsc = 1;
+    if (pressed && evdevKeycode == kEvdevKeyEsc && m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+        return;
+    }
+
     const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
     const bool consumed = m_input.interceptKey(evdevKeycode, pressed, inhibited);
     const bool modsChanged = m_input.keymap().updateKey(evdevKeycode, pressed);
@@ -2858,6 +3092,935 @@ void Compositor::injectModifiers(std::uint32_t depressed, std::uint32_t latched,
 {
     if (m_input.keymap().updateMask(depressed, latched, locked, group)) {
         m_wlSeat.sendModifiers(m_input.keymap().wireState());
+    }
+}
+
+// ── Phase 6: Workspaces, View Commands, Transactions & Protocol Hooks ────────
+
+WorkspaceId Compositor::createWorkspace(std::string_view name)
+{
+    const std::uint32_t num = m_nextWorkspaceNumber++;
+    WorkspaceHot hot;
+    hot.number = num;
+    hot.active = m_workspaces.empty();
+
+    WorkspaceCold cold;
+    cold.name = name.empty() ? ("Workspace " + std::to_string(num)) : std::string(name);
+    char uuidBuf[40];
+    std::snprintf(uuidBuf, sizeof(uuidBuf), "00000000-0000-4000-8000-%012u", num);
+    cold.uuid = uuidBuf;
+
+    const WorkspaceId id = m_workspaces.emplace(hot, std::move(cold));
+    m_workspaceOrder.push_back(id);
+    if (!m_activeWorkspace.isValid()) {
+        m_activeWorkspace = id;
+    }
+    if (m_placementObserver.onWorkspacesUpdated) {
+        m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
+    }
+    return id;
+}
+
+bool Compositor::removeWorkspace(WorkspaceId id)
+{
+    if (!m_workspaces.alive(id) || m_workspaces.size() <= 1) {
+        return false;
+    }
+    WorkspaceId fallback;
+    for (const WorkspaceId wid : m_workspaceOrder) {
+        if (wid != id && m_workspaces.alive(wid)) {
+            fallback = wid;
+            break;
+        }
+    }
+    if (!fallback.isValid()) {
+        return false;
+    }
+
+    std::vector<ViewId> relocatedViews;
+    bool anyMappedRelocated = false;
+    for (const ViewId vid : m_views.ids()) {
+        if (ViewHot* const vh = m_views.hot(vid); vh && vh->workspace == id) {
+            vh->workspace = fallback;
+            relocatedViews.push_back(vid);
+            if (vh->mapped) {
+                anyMappedRelocated = true;
+            }
+        }
+    }
+
+    const bool wasActive = (m_activeWorkspace == id);
+    m_workspaces.erase(id);
+    m_workspaceOrder.erase(std::remove(m_workspaceOrder.begin(), m_workspaceOrder.end(), id), m_workspaceOrder.end());
+    if (wasActive) {
+        (void)activateWorkspace(fallback);
+    } else {
+        for (const ViewId vid : m_views.ids()) {
+            syncViewVisibility(vid);
+        }
+        if (anyMappedRelocated) {
+            damageAllOutputs();
+        }
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        for (const ViewId vid : relocatedViews) {
+            if (m_views.alive(vid)) {
+                m_placementObserver.onViewStateChanged(m_placementObserver.userData, vid);
+            }
+        }
+    }
+    if (m_placementObserver.onWorkspacesUpdated) {
+        m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
+    }
+    return true;
+}
+
+bool Compositor::activateWorkspace(WorkspaceId id)
+{
+    WorkspaceHot* const target = m_workspaces.hot(id);
+    if (!target) {
+        return false;
+    }
+    if (m_activeWorkspace == id && target->active) {
+        return true;
+    }
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    if (WorkspaceHot* const prev = m_workspaces.hot(m_activeWorkspace)) {
+        prev->active = false;
+    }
+    target->active = true;
+    m_activeWorkspace = id;
+
+    for (const ViewId vid : m_views.ids()) {
+        syncViewVisibility(vid);
+    }
+    damageAllOutputs();
+
+    if (!isViewVisibleOnActiveWorkspace(m_input.activeView())) {
+        focusTopmostMappedView();
+    }
+    if (m_placementObserver.onWorkspaceChanged) {
+        m_placementObserver.onWorkspaceChanged(m_placementObserver.userData, m_activeWorkspace);
+    }
+    return true;
+}
+
+bool Compositor::activateWorkspaceByNumber(std::uint32_t number)
+{
+    const WorkspaceId id = workspaceByNumber(number);
+    return id.isValid() && activateWorkspace(id);
+}
+
+WorkspaceId Compositor::workspaceByNumber(std::uint32_t number) const noexcept
+{
+    for (const WorkspaceId wid : m_workspaces.ids()) {
+        if (const WorkspaceHot* const wh = m_workspaces.hot(wid); wh && wh->number == number) {
+            return wid;
+        }
+    }
+    return {};
+}
+
+WorkspaceId Compositor::workspaceByUuid(std::string_view uuid) const noexcept
+{
+    if (uuid.empty()) {
+        return {};
+    }
+    for (const WorkspaceId wid : m_workspaceOrder) {
+        if (const WorkspaceCold* const wc = m_workspaces.cold(wid); wc && wc->uuid == uuid) {
+            return wid;
+        }
+    }
+    return {};
+}
+
+std::uint32_t Compositor::workspacePosition(WorkspaceId id) const noexcept
+{
+    for (std::size_t i = 0; i < m_workspaceOrder.size(); ++i) {
+        if (m_workspaceOrder[i] == id) {
+            return static_cast<std::uint32_t>(i + 1);
+        }
+    }
+    return 0;
+}
+
+WorkspaceId Compositor::workspaceAtPosition(std::uint32_t position) const noexcept
+{
+    if (position == 0 || position > m_workspaceOrder.size()) {
+        return {};
+    }
+    return m_workspaceOrder[position - 1];
+}
+
+bool Compositor::isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped || vh->minimized) {
+        return false;
+    }
+    return vh->sticky || !m_activeWorkspace.isValid() || vh->workspace == m_activeWorkspace;
+}
+
+void Compositor::syncViewVisibility(ViewId viewId)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    const bool visible = isViewVisibleOnActiveWorkspace(viewId);
+    m_scene.setEnabled(vh->viewRootNode, visible);
+}
+
+bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !m_workspaces.alive(workspaceId)) {
+        return false;
+    }
+    if (vh->workspace == workspaceId) {
+        return true;
+    }
+    vh->workspace = workspaceId;
+    syncViewVisibility(viewId);
+    damageAllOutputs();
+    if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
+        focusTopmostMappedView();
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+ViewId Compositor::viewIdFromStableId(std::string_view stableId) const noexcept
+{
+    if (stableId.empty()) {
+        return {};
+    }
+    for (const ViewId vid : m_views.ids()) {
+        if (const ViewCold* const vc = m_views.cold(vid); vc && vc->stableId == stableId) {
+            return vid;
+        }
+    }
+    return {};
+}
+
+ViewId Compositor::viewIdFromSurface(SurfaceId surface) const noexcept
+{
+    const SurfaceHot* const sh = m_surfaces.hot(surface);
+    if (!sh || !sh->xdgSurface.isValid()) {
+        return {};
+    }
+    const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(sh->xdgSurface);
+    if (!xdg || !xdg->toplevel.isValid()) {
+        return {};
+    }
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel);
+    return tl ? tl->view : ViewId{};
+}
+
+bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || geometry.width <= 0 || geometry.height <= 0) {
+        return false;
+    }
+    const RectI oldGeom = vh->geometry;
+    const bool sizeChanged = (vh->geometry.width != geometry.width || vh->geometry.height != geometry.height);
+
+    vh->geometry = geometry;
+    vh->pendingGeometry = geometry;
+    m_scene.setGeometry(vh->viewRootNode, geometry);
+    if (!oldGeom.isEmpty()) {
+        damageGlobalRect(oldGeom);
+    }
+    damageGlobalRect(geometry);
+
+    if (vh->toplevel.isValid()) {
+        if (XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel)) {
+            const bool resizingChanged = (interactive != tl->resizing);
+            if (resizingChanged) {
+                tl->resizing = interactive;
+            }
+            const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(tl->xdgSurface);
+            if ((sizeChanged || resizingChanged || forceConfigure) && xdg && xdg->initialConfigureSent) {
+                (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, geometry.width, geometry.height);
+            }
+        }
+    }
+
+    if (vh->surface.isValid()) {
+        updateSurfacePrimaryOutput(vh->surface);
+        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
+            vh->output = sh->committed.primaryOutput;
+        }
+    }
+
+    if (oldGeom != geometry && m_placementObserver.onViewGeometryChanged) {
+        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, geometry);
+    }
+    return true;
+}
+
+bool Compositor::setViewFloating(ViewId viewId, bool floating)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->floating == floating) {
+        return true;
+    }
+    vh->floating = floating;
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    const bool prevMax = tl ? tl->maximized : false;
+    if (prevMax == maximized) {
+        if (forceConfigure && tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
+            (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+        }
+        return true;
+    }
+    if (tl) {
+        tl->maximized = maximized;
+    }
+
+    RectI target = vh->geometry;
+    if (maximized) {
+        vh->preMaximizedGeometry = vh->geometry;
+        if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
+            target = oh->logicalGeometry;
+        }
+    } else if (!vh->preMaximizedGeometry.isEmpty()) {
+        target = vh->preMaximizedGeometry;
+    }
+
+    if (!target.isEmpty() && target != vh->geometry) {
+        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
+    } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
+        (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+    }
+
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    const bool prevFs = tl ? tl->fullscreen : false;
+    if (prevFs == fullscreen) {
+        if (forceConfigure && tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
+            (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+        }
+        return true;
+    }
+    if (tl) {
+        tl->fullscreen = fullscreen;
+    }
+
+    RectI target = vh->geometry;
+    if (fullscreen) {
+        vh->preFullscreenGeometry = vh->geometry;
+        if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
+            target = oh->logicalGeometry;
+        }
+    } else if (!vh->preFullscreenGeometry.isEmpty()) {
+        target = vh->preFullscreenGeometry;
+    }
+
+    if (!target.isEmpty() && target != vh->geometry) {
+        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
+    } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
+        (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+    }
+
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->minimized == minimized) {
+        return true;
+    }
+    vh->minimized = minimized;
+    syncViewVisibility(viewId);
+    damageAllOutputs();
+    if (minimized && m_input.activeView() == viewId) {
+        focusTopmostMappedView();
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewSticky(ViewId viewId, bool sticky)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->sticky == sticky) {
+        return true;
+    }
+    vh->sticky = sticky;
+    syncViewVisibility(viewId);
+    damageAllOutputs();
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewKeepAbove(ViewId viewId, bool keepAbove)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->keepAbove == keepAbove) {
+        return true;
+    }
+    vh->keepAbove = keepAbove;
+    if (keepAbove) {
+        vh->keepBelow = false;
+        raiseView(viewId);
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewKeepBelow(ViewId viewId, bool keepBelow)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->keepBelow == keepBelow) {
+        return true;
+    }
+    vh->keepBelow = keepBelow;
+    if (keepBelow) {
+        vh->keepAbove = false;
+        lowerView(viewId);
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewNoBorder(ViewId viewId, bool noBorder)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->noBorder == noBorder) {
+        return true;
+    }
+    vh->noBorder = noBorder;
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!vh || !oh) {
+        return false;
+    }
+    vh->output = outputId;
+    const RectI outRect = oh->logicalGeometry;
+    const std::int32_t w = std::min(vh->geometry.width > 0 ? vh->geometry.width : outRect.width / 2, outRect.width);
+    const std::int32_t h = std::min(vh->geometry.height > 0 ? vh->geometry.height : outRect.height / 2, outRect.height);
+    const std::int32_t nx = outRect.x + std::max<std::int32_t>(0, (outRect.width - w) / 2);
+    const std::int32_t ny = outRect.y + std::max<std::int32_t>(0, (outRect.height - h) / 2);
+    return setViewGeometry(viewId, RectI{nx, ny, w, h}, /*interactive=*/false);
+}
+
+void Compositor::closeView(ViewId viewId)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (vh && vh->toplevel.isValid()) {
+        m_xdgShell.sendToplevelClose(vh->toplevel);
+    }
+}
+
+void Compositor::notifyViewMetadataChanged(ViewId viewId)
+{
+    if (m_views.alive(viewId) && m_placementObserver.onViewMetadataChanged) {
+        m_placementObserver.onViewMetadataChanged(m_placementObserver.userData, viewId);
+    }
+}
+
+std::uint64_t Compositor::beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
+                                                 std::uint64_t timeoutNs)
+{
+    const std::uint64_t nowNs = currentMonotonicNs();
+    const std::uint64_t txId = m_layoutTransactions.beginTransaction(*this, targets, nowNs, timeoutNs);
+    if (txId != 0) {
+        (void)m_layoutTransactions.tryComplete(*this, nowNs);
+    }
+    return txId;
+}
+
+void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& targetRect, bool cropLateClient,
+                                              std::uint32_t expectedSerial)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    const RectI oldGeom = vh->geometry;
+    vh->geometry = targetRect;
+    vh->pendingGeometry = targetRect;
+    vh->croppedLateClient = cropLateClient;
+    vh->cropExpectedSerial = cropLateClient ? expectedSerial : 0;
+
+    m_scene.setGeometry(vh->viewRootNode, targetRect);
+    m_scene.setClipChildren(vh->viewRootNode, cropLateClient);
+    if (!oldGeom.isEmpty()) {
+        damageGlobalRect(oldGeom);
+    }
+    damageGlobalRect(targetRect);
+
+    if (vh->surface.isValid()) {
+        updateSurfacePrimaryOutput(vh->surface);
+        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
+            vh->output = sh->committed.primaryOutput;
+        }
+    }
+    if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
+        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, targetRect);
+    }
+}
+
+void Compositor::drainUnlockedCommits()
+{
+    drainCommits();
+}
+
+void Compositor::requestInteractiveMove(XdgToplevelId toplevelId, wl_client* client, std::uint32_t serial)
+{
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl || !tl->view.isValid()) {
+        return;
+    }
+    std::uint32_t triggerButton = 0;
+    if (!m_wlSeat.matchesLastButtonPress(client, serial, &triggerButton)) {
+        return;
+    }
+    const auto& pressed = m_input.pressedButtons();
+    if (std::find(pressed.begin(), pressed.end(), triggerButton) == pressed.end()) {
+        return;
+    }
+    (void)beginInteractiveMove(tl->view, triggerButton);
+}
+
+void Compositor::requestInteractiveResize(XdgToplevelId toplevelId, wl_client* client, std::uint32_t serial,
+                                          std::uint32_t edges)
+{
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    constexpr std::uint32_t kAllEdges = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM
+        | XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+    constexpr std::uint32_t kVerticalBoth = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+    constexpr std::uint32_t kHorizontalBoth = XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+    if (!tl || !tl->view.isValid() || edges == 0 || (edges & ~kAllEdges) != 0
+        || (edges & kVerticalBoth) == kVerticalBoth || (edges & kHorizontalBoth) == kHorizontalBoth) {
+        return;
+    }
+    std::uint32_t triggerButton = 0;
+    if (!m_wlSeat.matchesLastButtonPress(client, serial, &triggerButton)) {
+        return;
+    }
+    const auto& pressed = m_input.pressedButtons();
+    if (std::find(pressed.begin(), pressed.end(), triggerButton) == pressed.end()) {
+        return;
+    }
+    (void)beginInteractiveResize(tl->view, edges, triggerButton);
+}
+
+bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton)
+{
+    if (!isViewVisibleOnActiveWorkspace(viewId)) {
+        return false;
+    }
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    ViewHot* vh = m_views.hot(viewId);
+    if (!vh || !isViewVisibleOnActiveWorkspace(viewId)) {
+        return false;
+    }
+
+    vh->interactiveMoving = true;
+    vh->interactiveResizing = false;
+    vh->resizeEdges = 0;
+
+    m_interactiveGrab = InteractiveGrabState{};
+    m_interactiveGrab.kind = InteractiveGrabKind::Move;
+    m_interactiveGrab.view = viewId;
+    m_interactiveGrab.triggerButton = triggerButton;
+    m_interactiveGrab.startPointerX = m_input.pointerX();
+    m_interactiveGrab.startPointerY = m_input.pointerY();
+    m_interactiveGrab.startGeometry = vh->geometry;
+
+    // Revoke client pointer focus while the compositor owns the interactive grab.
+    m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+    raiseView(viewId);
+    focusView(viewId);
+
+    vh = m_views.hot(viewId);
+    if (!vh || m_interactiveGrab.kind != InteractiveGrabKind::Move || m_interactiveGrab.view != viewId) {
+        return false;
+    }
+    if (m_placementObserver.onViewMoveResizeStarted) {
+        m_interactiveGrab.handledByPlacement = m_placementObserver.onViewMoveResizeStarted(
+            m_placementObserver.userData, viewId, /*isResize=*/false, 0, vh->geometry);
+    }
+    return true;
+}
+
+bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std::uint32_t triggerButton)
+{
+    constexpr std::uint32_t kAllEdges = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM
+        | XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+    constexpr std::uint32_t kVerticalBoth = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+    constexpr std::uint32_t kHorizontalBoth = XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+    if (edges == 0 || (edges & ~kAllEdges) != 0 || (edges & kVerticalBoth) == kVerticalBoth
+        || (edges & kHorizontalBoth) == kHorizontalBoth || !isViewVisibleOnActiveWorkspace(viewId)) {
+        return false;
+    }
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    ViewHot* vh = m_views.hot(viewId);
+    if (!vh || !isViewVisibleOnActiveWorkspace(viewId)) {
+        return false;
+    }
+
+    vh->interactiveMoving = false;
+    vh->interactiveResizing = true;
+    vh->resizeEdges = edges;
+    if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+        tl->resizing = true;
+    }
+
+    m_interactiveGrab = InteractiveGrabState{};
+    m_interactiveGrab.kind = InteractiveGrabKind::Resize;
+    m_interactiveGrab.view = viewId;
+    m_interactiveGrab.edges = edges;
+    m_interactiveGrab.triggerButton = triggerButton;
+    m_interactiveGrab.startPointerX = m_input.pointerX();
+    m_interactiveGrab.startPointerY = m_input.pointerY();
+    m_interactiveGrab.startGeometry = vh->geometry;
+
+    // Revoke client pointer focus while the compositor owns the interactive grab.
+    m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+    raiseView(viewId);
+    focusView(viewId);
+
+    vh = m_views.hot(viewId);
+    if (!vh || m_interactiveGrab.kind != InteractiveGrabKind::Resize || m_interactiveGrab.view != viewId) {
+        return false;
+    }
+    if (m_placementObserver.onViewMoveResizeStarted) {
+        m_interactiveGrab.handledByPlacement = m_placementObserver.onViewMoveResizeStarted(
+            m_placementObserver.userData, viewId, /*isResize=*/true, edges, vh->geometry);
+    }
+    return true;
+}
+
+RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& startGeom, std::uint32_t edges,
+                                               std::int32_t dxTotal, std::int32_t dyTotal) const noexcept
+{
+    std::int64_t left = startGeom.x;
+    std::int64_t top = startGeom.y;
+    std::int64_t right = startGeom.right64();
+    std::int64_t bottom = startGeom.bottom64();
+
+    std::int64_t minW = 32;
+    std::int64_t minH = 32;
+    std::int64_t maxW = 0;
+    std::int64_t maxH = 0;
+    if (const XdgToplevelHot* const tl = vh.toplevel.isValid() ? m_xdgToplevels.hot(vh.toplevel) : nullptr) {
+        if (tl->minWidth > minW) {
+            minW = tl->minWidth;
+        }
+        if (tl->minHeight > minH) {
+            minH = tl->minHeight;
+        }
+        maxW = tl->maxWidth;
+        maxH = tl->maxHeight;
+    }
+    if (maxW > 0) {
+        minW = std::max<std::int64_t>(1, std::min(minW, maxW));
+    }
+    if (maxH > 0) {
+        minH = std::max<std::int64_t>(1, std::min(minH, maxH));
+    }
+
+    if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) != 0) {
+        left += dxTotal;
+        if (right - left < minW) {
+            left = right - minW;
+        }
+        if (maxW > 0 && right - left > maxW) {
+            left = right - maxW;
+        }
+    } else if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) != 0) {
+        right += dxTotal;
+        if (right - left < minW) {
+            right = left + minW;
+        }
+        if (maxW > 0 && right - left > maxW) {
+            right = left + maxW;
+        }
+    }
+
+    if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) != 0) {
+        top += dyTotal;
+        if (bottom - top < minH) {
+            top = bottom - minH;
+        }
+        if (maxH > 0 && bottom - top > maxH) {
+            top = bottom - maxH;
+        }
+    } else if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) != 0) {
+        bottom += dyTotal;
+        if (bottom - top < minH) {
+            bottom = top + minH;
+        }
+        if (maxH > 0 && bottom - top > maxH) {
+            bottom = top + maxH;
+        }
+    }
+
+    const std::int64_t clampedW = std::max<std::int64_t>(minW, right - left);
+    const std::int64_t clampedH = std::max<std::int64_t>(minH, bottom - top);
+    return RectI::fromEdges(left, top, left + clampedW, top + clampedH);
+}
+
+void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
+{
+    if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
+        return;
+    }
+    ViewHot* const vh = m_views.hot(m_interactiveGrab.view);
+    if (!vh || !vh->mapped) {
+        endInteractiveGrab(/*cancelled=*/true);
+        return;
+    }
+
+    const std::int32_t dxTotal = static_cast<std::int32_t>(std::lround(globalX - m_interactiveGrab.startPointerX));
+    const std::int32_t dyTotal = static_cast<std::int32_t>(std::lround(globalY - m_interactiveGrab.startPointerY));
+
+    if (m_interactiveGrab.kind == InteractiveGrabKind::Move) {
+        const RectI moved{m_interactiveGrab.startGeometry.x + dxTotal, m_interactiveGrab.startGeometry.y + dyTotal,
+                          vh->geometry.width, vh->geometry.height};
+        if (moved != vh->geometry) {
+            const RectI oldGeom = vh->geometry;
+            vh->geometry = moved;
+            vh->pendingGeometry = moved;
+            m_scene.setPosition(vh->viewRootNode, moved.x, moved.y);
+            if (!oldGeom.isEmpty()) {
+                damageGlobalRect(oldGeom);
+            }
+            damageGlobalRect(moved);
+            if (vh->surface.isValid()) {
+                updateSurfacePrimaryOutput(vh->surface);
+                if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
+                    sh && sh->committed.primaryOutput.isValid()) {
+                    vh->output = sh->committed.primaryOutput;
+                }
+            }
+            if (m_placementObserver.onViewGeometryChanged) {
+                m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, m_interactiveGrab.view, moved);
+            }
+        }
+        if (m_placementObserver.onViewMoveResizeUpdated) {
+            m_placementObserver.onViewMoveResizeUpdated(m_placementObserver.userData, m_interactiveGrab.view,
+                                                        /*isResize=*/false, 0, globalX, globalY, dxTotal, dyTotal);
+        }
+        return;
+    }
+
+    if (m_interactiveGrab.kind == InteractiveGrabKind::Resize) {
+        if (m_interactiveGrab.handledByPlacement) {
+            if (m_placementObserver.onViewMoveResizeUpdated) {
+                m_placementObserver.onViewMoveResizeUpdated(m_placementObserver.userData, m_interactiveGrab.view,
+                                                            /*isResize=*/true, m_interactiveGrab.edges, globalX,
+                                                            globalY, dxTotal, dyTotal);
+            }
+        } else {
+            const RectI nextRect = computeInteractiveResizeRect(*vh, m_interactiveGrab.startGeometry,
+                                                                m_interactiveGrab.edges, dxTotal, dyTotal);
+            const LayoutTransactionTarget target{m_interactiveGrab.view, nextRect, /*resizing=*/true};
+            (void)beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+            if (m_placementObserver.onViewMoveResizeUpdated) {
+                m_placementObserver.onViewMoveResizeUpdated(m_placementObserver.userData, m_interactiveGrab.view,
+                                                            /*isResize=*/true, m_interactiveGrab.edges, globalX,
+                                                            globalY, dxTotal, dyTotal);
+            }
+        }
+    }
+}
+
+void Compositor::endInteractiveGrab(bool cancelled)
+{
+    if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
+        return;
+    }
+    const InteractiveGrabState grab = m_interactiveGrab;
+    m_interactiveGrab = InteractiveGrabState{};
+
+    const bool isResize = (grab.kind == InteractiveGrabKind::Resize);
+    if (ViewHot* const vh = m_views.hot(grab.view)) {
+        vh->interactiveMoving = false;
+        vh->interactiveResizing = false;
+        vh->resizeEdges = 0;
+        if (isResize) {
+            if (!grab.handledByPlacement) {
+                m_layoutTransactions.cancel(*this);
+                const RectI finalRect = cancelled ? grab.startGeometry : vh->geometry;
+                (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false, /*forceConfigure=*/true);
+            } else if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+                tl->resizing = false;
+            }
+        } else if (cancelled && !grab.handledByPlacement) {
+            (void)setViewGeometry(grab.view, grab.startGeometry, /*interactive=*/false);
+        }
+    }
+
+    if (m_placementObserver.onViewMoveResizeFinished) {
+        m_placementObserver.onViewMoveResizeFinished(m_placementObserver.userData, grab.view, isResize, cancelled);
+    }
+}
+
+void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId /*sourceSurface*/,
+                                                std::string_view appId)
+{
+    const ViewId viewId = viewIdFromSurface(targetSurface);
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped) {
+        return;
+    }
+    if (isViewVisibleOnActiveWorkspace(viewId)) {
+        raiseView(viewId);
+        focusView(viewId);
+    } else if (!vh->urgent) {
+        vh->urgent = true;
+        if (m_placementObserver.onViewStateChanged) {
+            m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+        }
+    }
+    if (m_placementObserver.onActivationRequested) {
+        m_placementObserver.onActivationRequested(m_placementObserver.userData, viewId, appId);
+    }
+}
+
+void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl) {
+        return;
+    }
+    bool changed = (tl->isDialog != isDialog);
+    tl->isDialog = isDialog;
+    if (isDialog) {
+        if (ViewHot* const vh = m_views.hot(tl->view); vh && !vh->floating) {
+            vh->floating = true;
+            changed = true;
+        }
+    }
+    if (changed && m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+    }
+}
+
+void Compositor::setToplevelModal(XdgToplevelId toplevelId, bool isModal)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl || tl->isModal == isModal) {
+        return;
+    }
+    tl->isModal = isModal;
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+    }
+}
+
+void Compositor::setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon)
+{
+    XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId);
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl || !tlc) {
+        return;
+    }
+    tlc->icon = std::move(icon);
+    notifyViewMetadataChanged(tl->view);
+}
+
+void Compositor::setForeignParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(childToplevel);
+    if (!tl) {
+        return;
+    }
+    if (tl->foreignParent == parentToplevel && !tl->parent.isValid()) {
+        return;
+    }
+    tl->parent = {};
+    tl->foreignParent = parentToplevel;
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+    }
+}
+
+void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId expectedParent)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(childToplevel);
+    if (!tl || !tl->foreignParent.isValid() || (expectedParent.isValid() && tl->foreignParent != expectedParent)) {
+        return;
+    }
+    tl->foreignParent = {};
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
     }
 }
 

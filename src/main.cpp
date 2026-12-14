@@ -6,7 +6,11 @@
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <ipc/PlacementIpcTarget.h>
 #include <ipc/TestIpcTarget.h>
+#include <ipc/WindowsIpcTarget.h>
+#include <ipc/WorkspacesIpcTarget.h>
+#include <placement/PlacementController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorIpc/IpcRouter.h>
@@ -419,7 +423,21 @@ int main(int argc, char* argv[])
     QElapsedTimer clock;
     clock.start();
 
+    Phosphor::PlacementControllerOptions placementOpts;
+    placementOpts.registerOnSessionBus = !parser.isSet(testModeOption);
+    Phosphor::PlacementController placementController(&compositor, placementOpts);
+    if (!placementController.start()) {
+        QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
+    }
+
     PhosphorIpc::IpcRouter ipcRouter;
+    Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
+    Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
+    Phosphor::PlacementIpcTarget placementIpcTarget(&compositor, &placementController);
+    (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("placement"), &placementIpcTarget);
+
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
     if (parser.isSet(testModeOption)) {
         testIpcTarget = std::make_unique<Phosphor::TestIpcTarget>(&compositor, &gpuDevice, &renderer, [&clock]() {
@@ -521,6 +539,10 @@ int main(int argc, char* argv[])
         ipcRouter.unregisterTarget(QStringLiteral("test"), testIpcTarget.get());
         testIpcTarget.reset();
     }
+    ipcRouter.unregisterTarget(QStringLiteral("placement"), &placementIpcTarget);
+    ipcRouter.unregisterTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
+    ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
+    placementController.stop();
     if (sigIntSource) {
         wl_event_source_remove(sigIntSource);
     }

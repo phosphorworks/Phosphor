@@ -145,6 +145,19 @@ std::size_t CommitQueueManager::drainReadyForSurface(SurfaceId surface, const Ap
 
 std::size_t CommitQueueManager::drainReady(const ApplyCallback& onApply)
 {
+    if (m_draining) {
+        return 0;
+    }
+    m_draining = true;
+    struct ResetDraining
+    {
+        bool& flag;
+        ~ResetDraining()
+        {
+            flag = false;
+        }
+    } guard{m_draining};
+
     std::size_t totalApplied = 0;
     // Drain in waves because applying a parent commit can unlock synchronized subsurface commits.
     while (!m_surfacesWithReadyCommits.empty()) {

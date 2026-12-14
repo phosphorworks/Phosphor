@@ -16,6 +16,8 @@ struct FlattenFrame
     std::int32_t offsetX = 0;
     std::int32_t offsetY = 0;
     float opacity = 1.0f;
+    bool hasClip = false;
+    RectI clipRect;
 };
 
 [[nodiscard]] bool isRenderableKind(NodeKind kind) noexcept
@@ -442,6 +444,26 @@ bool Scene::setOpaque(NodeId id, bool opaque)
     return true;
 }
 
+bool Scene::setClipChildren(NodeId id, bool clip)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    const bool wasClip = hasNodeFlag(h->flags, NodeFlags::ClipChildren);
+    if (wasClip != clip) {
+        if (clip) {
+            h->flags = h->flags | NodeFlags::ClipChildren;
+        } else {
+            h->flags = static_cast<NodeFlags>(
+                static_cast<std::uint16_t>(h->flags)
+                & static_cast<std::uint16_t>(~static_cast<std::uint16_t>(NodeFlags::ClipChildren)));
+        }
+        m_dirty = true;
+    }
+    return true;
+}
+
 bool Scene::setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii)
 {
     NodeHot* const h = m_nodes.hot(id);
@@ -465,7 +487,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
     // Use the caller's pmr memory resource so steady-state flatten performs zero heap allocations.
     std::pmr::vector<FlattenFrame> stack(out.get_allocator().resource());
     stack.reserve(64);
-    stack.push_back(FlattenFrame{subtreeRoot, 0, 0, 1.0f});
+    stack.push_back(FlattenFrame{subtreeRoot, 0, 0, 1.0f, false, RectI{}});
 
     while (!stack.empty()) {
         const FlattenFrame frame = stack.back();
@@ -482,12 +504,27 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         const float combinedOpacity = frame.opacity * h->opacity;
 
         if (isRenderableKind(h->kind)) {
-            if (clipBounds.isEmpty() || globalGeom.intersects(clipBounds)) {
+            RectI clippedGeom = globalGeom;
+            std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
+            if (frame.hasClip) {
+                clippedGeom = globalGeom.intersected(frame.clipRect);
+                if (!clippedGeom.isEmpty() && globalGeom.width > 0 && globalGeom.height > 0
+                    && clippedGeom != globalGeom) {
+                    const float invW = 1.0f / static_cast<float>(globalGeom.width);
+                    const float invH = 1.0f / static_cast<float>(globalGeom.height);
+                    srcUv[0] = static_cast<float>(clippedGeom.x - globalGeom.x) * invW;
+                    srcUv[1] = static_cast<float>(clippedGeom.y - globalGeom.y) * invH;
+                    srcUv[2] = static_cast<float>(clippedGeom.right64() - globalGeom.x) * invW;
+                    srcUv[3] = static_cast<float>(clippedGeom.bottom64() - globalGeom.y) * invH;
+                }
+            }
+            if (!clippedGeom.isEmpty() && (clipBounds.isEmpty() || clippedGeom.intersects(clipBounds))) {
                 DrawListEntry entry;
                 entry.node = frame.node;
                 entry.surface = h->surface;
                 entry.view = h->view;
-                entry.globalGeometry = globalGeom;
+                entry.globalGeometry = clippedGeom;
+                entry.srcUv = srcUv;
                 entry.colorRgba = h->colorRgba;
                 entry.opacity = combinedOpacity;
                 entry.cornerRadii = h->cornerRadii;
@@ -497,11 +534,21 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
             }
         }
 
+        bool childHasClip = frame.hasClip;
+        RectI childClip = frame.clipRect;
+        if (hasNodeFlag(h->flags, NodeFlags::ClipChildren)) {
+            childClip = childHasClip ? childClip.intersected(globalGeom) : globalGeom;
+            childHasClip = true;
+            if (childClip.isEmpty()) {
+                continue;
+            }
+        }
+
         // Push children in reverse sibling order so firstChild pops first (bottom-to-top stacking).
         NodeId child = h->lastChild;
         while (child.isValid()) {
             const NodeHot* const ch = m_nodes.hot(child);
-            stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity});
+            stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity, childHasClip, childClip});
             child = ch ? ch->prevSibling : NodeId{};
         }
     }
