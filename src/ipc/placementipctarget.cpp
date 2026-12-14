@@ -8,6 +8,8 @@
 
 #include <PhosphorEngine/InteractiveResize.h>
 #include <PhosphorEngineRuntime/AutotileService.h>
+#include <PhosphorEngineRuntime/ScrollingService.h>
+#include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorScreens/Manager.h>
@@ -70,6 +72,11 @@ QVariantMap PlacementIpcTarget::status()
         if (auto* ts = rt->tilingService()) {
             out.insert(QStringLiteral("tilingEnabled"), ts->enabled());
             out.insert(QStringLiteral("managedScreens"), ts->managedScreens());
+        }
+        if (auto* ss = rt->scrollingService()) {
+            out.insert(QStringLiteral("scrollingEnabled"),
+                       rt->settings() != nullptr && rt->settings()->scrollingEnabled());
+            out.insert(QStringLiteral("scrollingScreens"), ss->scrollingScreens());
         }
     }
     return out;

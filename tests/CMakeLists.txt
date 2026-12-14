@@ -291,6 +291,7 @@ target_link_libraries(test_phase6_placement
         PhosphorEngine::PhosphorEngine
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIpc::PhosphorIpc
+        PhosphorScrollEngine::PhosphorScrollEngine
         PhosphorTileEngine::PhosphorTileEngine
         PhosphorTiles::PhosphorTiles
         PkgConfig::WAYLAND_SERVER

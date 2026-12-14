@@ -10,9 +10,12 @@
 #include <placement/PhosphorHost.h>
 #include <placement/PlacementController.h>
 
+#include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorTileEngine/AutotileEngine.h>
 #include <PhosphorTiles/AlgorithmRegistry.h>
 #include <PhosphorTiles/SplitTree.h>
@@ -975,6 +978,385 @@ private Q_SLOTS:
         winB.destroy();
         winA.destroy();
         client.pump(comp);
+    }
+
+    void testScrollingPlacementEndToEnd()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId out1 = comp.outputs().ids().front();
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-scrolling");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        QVERIFY(rt->settings() != nullptr);
+        QVERIFY(rt->layoutManager() != nullptr);
+        auto* scrollService = rt->scrollingService();
+        QVERIFY(scrollService != nullptr);
+        auto* tilingService = rt->tilingService();
+        QVERIFY(tilingService != nullptr);
+        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        QVERIFY(scrollEngine != nullptr);
+
+        // Enable scrolling mode on OUT-1 with 50% default column width so 3 columns overflow the 1200 px viewport.
+        rt->settings()->setScrollingEnabled(true);
+        rt->settings()->setScrollingDefaultColumnWidthKind(0); // Proportion
+        rt->settings()->setScrollingDefaultColumnWidthValue(0.5);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
+        QVERIFY(scrollService->scrollingScreens().contains(QStringLiteral("OUT-1")));
+
+        // Verify PlacementIpcTarget::status reports scrolling state accurately.
+        PlacementIpcTarget placementTarget(&comp, &placement);
+        const QVariantMap ipcStatus = placementTarget.status();
+        QVERIFY(ipcStatus.value(QStringLiteral("running")).toBool());
+        QVERIFY(ipcStatus.value(QStringLiteral("scrollingEnabled")).toBool());
+        QVERIFY(ipcStatus.value(QStringLiteral("scrollingScreens")).toStringList().contains(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        TestToplevel winA;
+        TestToplevel winB;
+        TestToplevel winC;
+
+        // Track last acked configure serial per window so every fresh configure commits cleanly.
+        std::uint32_t ackedA = 0;
+        std::uint32_t ackedB = 0;
+        std::uint32_t ackedC = 0;
+        const auto settleClients = [&]() -> bool {
+            for (int round = 0; round < 6; ++round) {
+                QCoreApplication::processEvents();
+                client.pump(comp);
+                bool anyCommitted = false;
+                auto syncOne = [&](TestToplevel& w, std::uint32_t& lastAcked) -> bool {
+                    if (!w.toplevel || w.lastConfigureSerial == 0 || w.lastConfigureSerial == lastAcked) {
+                        return true;
+                    }
+                    const std::int32_t cw = w.lastConfigureWidth > 0 ? w.lastConfigureWidth : w.shmBuf.width;
+                    const std::int32_t ch = w.lastConfigureHeight > 0 ? w.lastConfigureHeight : w.shmBuf.height;
+                    if (cw <= 0 || ch <= 0) {
+                        return false;
+                    }
+                    const std::uint32_t serial = w.lastConfigureSerial;
+                    if (!w.commitSize(client, comp, cw, ch, serial)) {
+                        return false;
+                    }
+                    lastAcked = serial;
+                    anyCommitted = true;
+                    return true;
+                };
+                if (!syncOne(winA, ackedA) || !syncOne(winB, ackedB) || !syncOne(winC, ackedC)) {
+                    return false;
+                }
+                comp.applyCommits();
+                if (!anyCommitted && !comp.layoutTransactions().hasActiveTransaction()) {
+                    return true;
+                }
+            }
+            return !comp.layoutTransactions().hasActiveTransaction();
+        };
+
+        const auto parseStrip = [&]() -> QJsonObject {
+            return QJsonDocument::fromJson(scrollService->stripModelJson(QStringLiteral("OUT-1")).toUtf8()).object();
+        };
+
+        // 1. Open three real Wayland clients -> 3 columns along the horizontal strip.
+        QVERIFY(winA.create(client, comp, "app.scroll.a", "Col A", 500, 400));
+        QVERIFY(settleClients());
+
+        QVERIFY(winB.create(client, comp, "app.scroll.b", "Col B", 500, 400));
+        QVERIFY(settleClients());
+
+        QVERIFY(winC.create(client, comp, "app.scroll.c", "Col C", 500, 400));
+        QVERIFY(settleClients());
+
+        QCOMPARE(comp.views().size(), std::size_t{3});
+        QCOMPARE(comp.stackingOrder().size(), std::size_t{3});
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const ViewId viewB = comp.stackingOrder().at(1);
+        const ViewId viewC = comp.stackingOrder().at(2);
+        const auto canonicalIdFor = [&](ViewId vid) -> QString {
+            const ViewCold* const vc = comp.views().cold(vid);
+            if (!vc) {
+                return {};
+            }
+            const QString stableId = QString::fromStdString(vc->stableId);
+            const QString appId = QString::fromStdString(vc->appId);
+            return appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+        };
+        const QString canonB = canonicalIdFor(viewB);
+        const QString canonC = canonicalIdFor(viewC);
+
+        QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
+        QVERIFY(comp.layoutTransactions().completedCount() >= 3);
+
+        const QJsonObject initialStrip = parseStrip();
+        QCOMPARE(initialStrip.value(QLatin1String("axis")).toInt(-1), 0); // Horizontal
+        const QJsonArray initialCols = initialStrip.value(QLatin1String("columns")).toArray();
+        QCOMPARE(initialCols.size(), 3);
+        QVERIFY(initialStrip.value(QLatin1String("stripExtentPx")).toInt() > 1200);
+
+        const QJsonArray visibleTiles =
+            QJsonDocument::fromJson(scrollService->visibleStripJson(QStringLiteral("OUT-1")).toUtf8()).array();
+        QVERIFY(!visibleTiles.isEmpty());
+
+        // Three 50% columns overflow the 1200 px output, so at least one column parks off-screen.
+        const RectI outBounds{0, 0, 1200, 800};
+        auto isOnScreen = [&](ViewId vid) {
+            const ViewHot* const vh = comp.views().hot(vid);
+            return vh && !vh->geometry.intersected(outBounds).isEmpty();
+        };
+        const int onScreenCount =
+            (isOnScreen(viewA) ? 1 : 0) + (isOnScreen(viewB) ? 1 : 0) + (isOnScreen(viewC) ? 1 : 0);
+        QVERIFY(onScreenCount >= 1);
+        QVERIFY(onScreenCount < 3);
+
+        // Build an output frame plan and verify parked off-screen scrolling columns are culled from draws.
+        comp.damageAllOutputs();
+        OutputFramePlan framePlan(std::pmr::get_default_resource());
+        comp.buildOutputPlan(out1, /*bufferKey=*/1, framePlan);
+        const auto surfaceInPlan = [&](ViewId vid) {
+            const SurfaceId sid = comp.views().hot(vid)->surface;
+            for (const QuadDrawItem& item : framePlan.draws) {
+                if (item.surface == sid) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (ViewId vid : {viewA, viewB, viewC}) {
+            QCOMPARE(surfaceInPlan(vid), isOnScreen(vid));
+        }
+
+        // 2. Column navigation (focusColumnAt / focusColumn) pans strip and moves Wayland focus atomically.
+        scrollService->focusColumnAt(QStringLiteral("OUT-1"), 0);
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("activeColumn")).toInt(-1), 0);
+        QCOMPARE(comp.activeView(), viewA);
+        QVERIFY(isOnScreen(viewA));
+        QVERIFY(!isOnScreen(viewC));
+
+        scrollService->focusColumn(QStringLiteral("OUT-1"), +1);
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("activeColumn")).toInt(-1), 1);
+        QCOMPARE(comp.activeView(), viewB);
+        QVERIFY(isOnScreen(viewB));
+
+        scrollService->focusColumn(QStringLiteral("OUT-1"), +1);
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("activeColumn")).toInt(-1), 2);
+        QCOMPARE(comp.activeView(), viewC);
+        QVERIFY(isOnScreen(viewC));
+        QVERIFY(!isOnScreen(viewA));
+
+        // 3. Detached view pan (scrollViewByPx) moves viewport without stealing keyboard focus.
+        const int viewOffsetBeforePan = parseStrip().value(QLatin1String("viewOffsetPx")).toInt();
+        scrollService->scrollViewByPx(QStringLiteral("OUT-1"), -200);
+        QVERIFY(settleClients());
+        QVERIFY(parseStrip().value(QLatin1String("viewOffsetPx")).toInt() < viewOffsetBeforePan);
+        QCOMPARE(comp.activeView(), viewC);
+
+        // 4. Column reorder (moveColumnTo) moves column 2 (viewC) to index 0 and keeps it focused.
+        scrollService->moveColumnTo(QStringLiteral("OUT-1"), 2, 0);
+        QVERIFY(settleClients());
+        const QJsonObject reorderedStrip = parseStrip();
+        QCOMPARE(reorderedStrip.value(QLatin1String("activeColumn")).toInt(-1), 0);
+        const QJsonArray col0Tiles = reorderedStrip.value(QLatin1String("columns"))
+                                         .toArray()
+                                         .at(0)
+                                         .toObject()
+                                         .value(QLatin1String("tiles"))
+                                         .toArray();
+        QCOMPARE(col0Tiles.size(), 1);
+        QVERIFY(col0Tiles.at(0)
+                    .toObject()
+                    .value(QLatin1String("windowId"))
+                    .toString()
+                    .endsWith(QString::fromStdString(comp.views().cold(viewC)->stableId)));
+        QCOMPARE(comp.activeView(), viewC);
+        QVERIFY(isOnScreen(viewC));
+
+        // 5. Column sizing (setColumnWidthProportion, toggleMaximizeColumn, toggleMaximizeToEdges).
+        scrollService->setColumnWidthProportion(QStringLiteral("OUT-1"), 0.75);
+        QVERIFY(settleClients());
+        const int width75 = comp.views().hot(viewC)->geometry.width;
+        QVERIFY(width75 > 800 && width75 <= 920);
+
+        QVERIFY(scrollService->toggleMaximizeColumn(QStringLiteral("OUT-1"), QString()));
+        QVERIFY(settleClients());
+        QVERIFY(comp.views().hot(viewC)->geometry.width > width75);
+        QVERIFY(scrollService->toggleMaximizeColumn(QStringLiteral("OUT-1"), QString()));
+        QVERIFY(settleClients());
+        QCOMPARE(comp.views().hot(viewC)->geometry.width, width75);
+
+        QVERIFY(scrollService->toggleMaximizeToEdges(QStringLiteral("OUT-1"), QString()));
+        QVERIFY(settleClients());
+        QVERIFY(scrollEngine->isMaximizedToEdges(canonC));
+        QCOMPARE(comp.views().hot(viewC)->geometry, RectI(0, 0, 1200, 800));
+        QVERIFY(scrollService->toggleMaximizeToEdges(QStringLiteral("OUT-1"), QString()));
+        QVERIFY(settleClients());
+        QVERIFY(!scrollEngine->isMaximizedToEdges(canonC));
+        QCOMPARE(comp.views().hot(viewC)->geometry.width, width75);
+
+        // 6. Live interactive resize on a scrolling column (commit + Escape cancel).
+        const RectI beforeResizeC = comp.views().hot(viewC)->geometry;
+        comp.injectPointerMotionAbsolute(400, static_cast<double>(beforeResizeC.x + beforeResizeC.width), 400.0);
+        comp.injectPointerButton(401, BTN_LEFT, true);
+        QVERIFY(comp.beginInteractiveResize(viewC, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+        QVERIFY(comp.interactiveGrab().handledByPlacement);
+
+        const std::uint64_t resizeTxBefore = placement.interactiveResizeTransactionsStarted();
+        std::uint32_t motionTs = 410;
+        for (int dx : {-60, -120}) {
+            motionTs += 10;
+            comp.injectPointerMotionAbsolute(motionTs, static_cast<double>(beforeResizeC.x + beforeResizeC.width + dx),
+                                             400.0);
+            QVERIFY(settleClients());
+        }
+        QCOMPARE(placement.interactiveResizeTransactionsStarted() - resizeTxBefore, std::uint64_t{2});
+        QVERIFY(comp.views().hot(viewC)->geometry.width < beforeResizeC.width);
+        comp.injectPointerButton(450, BTN_LEFT, false);
+        QVERIFY(settleClients());
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        const int committedScrollWidthC = comp.views().hot(viewC)->geometry.width;
+        QVERIFY(committedScrollWidthC < beforeResizeC.width);
+
+        // Second drag cancelled with Escape restores committed width atomically.
+        const RectI afterCommitC = comp.views().hot(viewC)->geometry;
+        comp.injectPointerMotionAbsolute(460, static_cast<double>(afterCommitC.x + afterCommitC.width), 400.0);
+        comp.injectPointerButton(461, BTN_LEFT, true);
+        QVERIFY(comp.beginInteractiveResize(viewC, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+        comp.injectPointerMotionAbsolute(470, static_cast<double>(afterCommitC.x + afterCommitC.width - 100), 400.0);
+        QVERIFY(settleClients());
+        QVERIFY(comp.views().hot(viewC)->geometry.width < committedScrollWidthC);
+        comp.injectKey(480, KEY_ESC, true);
+        comp.injectKey(481, KEY_ESC, false);
+        QVERIFY(settleClients());
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QCOMPARE(comp.views().hot(viewC)->geometry.width, committedScrollWidthC);
+        comp.injectPointerButton(482, BTN_LEFT, false);
+        QVERIFY(settleClients());
+
+        // 7. Stacked & tabbed column (consumeWindowIntoColumn -> toggleColumnTabbed -> cycleTab -> expel).
+        scrollEngine->consumeWindowIntoColumn(QStringLiteral("OUT-1"));
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 2);
+        QCOMPARE(parseStrip()
+                     .value(QLatin1String("columns"))
+                     .toArray()
+                     .at(0)
+                     .toObject()
+                     .value(QLatin1String("tiles"))
+                     .toArray()
+                     .size(),
+                 2);
+
+        scrollEngine->toggleColumnTabbed(QStringLiteral("OUT-1"));
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip()
+                     .value(QLatin1String("columns"))
+                     .toArray()
+                     .at(0)
+                     .toObject()
+                     .value(QLatin1String("display"))
+                     .toInt(-1),
+                 1); // ColumnDisplay::Tabbed
+        // The newly consumed tile (viewA) is on-screen. The hidden tab (viewC) parks off-screen.
+        QCOMPARE(comp.activeView(), viewA);
+        QVERIFY(isOnScreen(viewA));
+        QVERIFY(!isOnScreen(viewC));
+
+        scrollEngine->cycleTab(+1, QStringLiteral("OUT-1"));
+        QVERIFY(settleClients());
+        QCOMPARE(comp.activeView(), viewC);
+        QVERIFY(isOnScreen(viewC));
+        QVERIFY(!isOnScreen(viewA));
+
+        scrollEngine->expelWindowFromColumn(QStringLiteral("OUT-1"));
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 3);
+
+        // 8. Own-fullscreen hold: fullscreen scrolling window keeps full output geometry across strip relayouts
+        // and returns cleanly to its post-pan live strip slot on exit.
+        scrollService->focusColumnAt(QStringLiteral("OUT-1"), 0);
+        QVERIFY(settleClients());
+        const RectI preFullscreenC = comp.views().hot(viewC)->geometry;
+        QVERIFY(isOnScreen(viewC));
+        QVERIFY(comp.setViewFullscreen(viewC, true));
+        QVERIFY(settleClients());
+        QVERIFY(scrollEngine->isFullscreenHeld(canonC));
+        QCOMPARE(comp.views().hot(viewC)->geometry, RectI(0, 0, 1200, 800));
+
+        // Relayout / scroll while viewC is fullscreen must NOT clobber its fullscreen geometry.
+        scrollService->focusColumnAt(QStringLiteral("OUT-1"), 2);
+        QVERIFY(settleClients());
+        QCOMPARE(comp.views().hot(viewC)->geometry, RectI(0, 0, 1200, 800));
+        QVERIFY(comp.isViewFullscreen(viewC));
+
+        // Exiting fullscreen releases the hold and moves viewC to its post-pan strip rect (not stale preFullscreenC).
+        QVERIFY(comp.setViewFullscreen(viewC, false));
+        QVERIFY(settleClients());
+        QVERIFY(!scrollEngine->isFullscreenHeld(canonC));
+        QVERIFY(comp.views().hot(viewC)->geometry != RectI(0, 0, 1200, 800));
+        QVERIFY(comp.views().hot(viewC)->geometry != preFullscreenC);
+
+        // Floating a scrolling window while fullscreen-held must remain floating on fullscreen exit.
+        scrollService->focusColumnAt(QStringLiteral("OUT-1"), 2);
+        QVERIFY(settleClients());
+        QVERIFY(comp.setViewFullscreen(viewB, true));
+        QVERIFY(settleClients());
+        QVERIFY(scrollEngine->isFullscreenHeld(canonB));
+        QVERIFY(placementTarget.toggleFloat(QString::fromStdString(comp.views().cold(viewB)->stableId)));
+        QVERIFY(settleClients());
+        QVERIFY(comp.views().hot(viewB)->floating);
+        QVERIFY(scrollEngine->isWindowFloatingInScroll(canonB));
+        QVERIFY(comp.setViewFullscreen(viewB, false));
+        QVERIFY(settleClients());
+        QVERIFY(comp.views().hot(viewB)->floating);
+        QVERIFY(scrollEngine->isWindowFloatingInScroll(canonB));
+        QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 2);
+
+        // 9. Unfloat restores slot. Closing windows cleans strip and tilingService cache.
+        QVERIFY(placementTarget.toggleFloat(QString::fromStdString(comp.views().cold(viewB)->stableId)));
+        QVERIFY(settleClients());
+        QVERIFY(!comp.views().hot(viewB)->floating);
+        QVERIFY(!scrollEngine->isWindowFloatingInScroll(canonB));
+        QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 3);
+        QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
+
+        // Destroy winC normally and winB while fullscreen-held. Both must vanish from strip and cached tiles.
+        winC.destroy();
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 2);
+        QVERIFY(!tilingService->currentTilesJson(QStringLiteral("OUT-1")).contains(canonC));
+
+        QVERIFY(comp.setViewFullscreen(viewB, true));
+        QVERIFY(settleClients());
+        QVERIFY(scrollEngine->isFullscreenHeld(canonB));
+        winB.destroy();
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 1);
+        QVERIFY(!tilingService->currentTilesJson(QStringLiteral("OUT-1")).contains(canonB));
+
+        winA.destroy();
+        QVERIFY(settleClients());
+        QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 0);
+        QCOMPARE(comp.views().size(), std::size_t{0});
     }
 
     void testPhosphorHostAndIpcTargets()
