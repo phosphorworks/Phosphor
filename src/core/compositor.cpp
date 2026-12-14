@@ -171,17 +171,17 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
         || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
         || !m_xdgDecoration.init(this, dpy) || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy)
-        || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy) || !m_wlPointerGestures.init(*this, dpy)
-        || !m_wlTabletV2.init(*this, dpy) || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy)
-        || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy)
-        || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy) || !m_wlFractionalScale.init(this, dpy)
-        || !m_wlSinglePixelBuffer.init(this, dpy) || !m_wlContentType.init(this, dpy)
-        || !m_extBackgroundEffect.init(this, dpy) || !m_extImageCopyCapture.init(*this, dpy)
-        || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy) || !m_wlrLayerShell.init(this, dpy)
-        || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy) || !m_foreignToplevel.init(*this, dpy)
-        || !m_extWorkspace.init(*this, dpy) || !m_wlrOutputManagement.init(*this, dpy)
-        || !m_wlrOutputPower.init(*this, dpy) || !m_wlrGammaControl.init(*this, dpy)
-        || !m_xwaylandShell.init(*this, dpy)) {
+        || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy) || !m_textInputMethod.init(this, dpy)
+        || !m_wlPointerGestures.init(*this, dpy) || !m_wlTabletV2.init(*this, dpy) || !m_wlDmabuf.init(this, dpy)
+        || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy)
+        || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy)
+        || !m_wlFractionalScale.init(this, dpy) || !m_wlSinglePixelBuffer.init(this, dpy)
+        || !m_wlContentType.init(this, dpy) || !m_extBackgroundEffect.init(this, dpy)
+        || !m_extImageCopyCapture.init(*this, dpy) || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy)
+        || !m_wlrLayerShell.init(this, dpy) || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy)
+        || !m_foreignToplevel.init(*this, dpy) || !m_extWorkspace.init(*this, dpy)
+        || !m_wlrOutputManagement.init(*this, dpy) || !m_wlrOutputPower.init(*this, dpy)
+        || !m_wlrGammaControl.init(*this, dpy) || !m_xwaylandShell.init(*this, dpy)) {
         shutdown();
         return false;
     }
@@ -265,6 +265,7 @@ void Compositor::shutdown()
     m_globalHdrEnabled = false;
     m_globalSdrBrightnessNits = kDefaultSdrBrightnessNits;
     m_fallbackSdrColorDesc = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
+    m_accessibility = AccessibilityState{};
     m_wlDataDevice.setBridgeHooks(DataBridgeHooks{});
     setXwaylandClient(nullptr);
     m_xwaylandShell.destroy();
@@ -298,6 +299,7 @@ void Compositor::shutdown()
     m_wlDmabuf.shutdown();
     m_wlTabletV2.destroy();
     m_wlPointerGestures.destroy();
+    m_textInputMethod.destroy();
     m_wlSeat.destroy();
     m_xdgForeign.destroy();
     m_xdgToplevelIcon.destroy();
@@ -340,6 +342,7 @@ void Compositor::shutdown()
     m_wlFractionalScale.clearBindings();
     m_wlViewporter.clearBindings();
     m_wlSeat.clearBindings();
+    m_textInputMethod.clearBindings();
     m_xwaylandShell.clearBindings();
     m_wlPointerGestures.clearBindings();
     m_wlTabletV2.clearBindings();
@@ -1256,6 +1259,7 @@ void Compositor::destroySurface(SurfaceId id)
         m_observer.onSurfaceDestroyed(m_observer.userData, id);
     }
     m_wlSeat.onSurfaceDestroyed(id);
+    m_textInputMethod.onSurfaceDestroyed(id);
     m_wlPointerGestures.onSurfaceDestroyed(id);
     m_wlTabletV2.onSurfaceDestroyed(id);
     m_wlDataDevice.onSurfaceDestroyed(id);
@@ -2557,6 +2561,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     } else if (sh->role == SurfaceRole::XwaylandSurface) {
         const ViewHot* const xvh = sh->xwaylandView.isValid() ? m_views.hot(sh->xwaylandView) : nullptr;
         hasLiveMappableRole = (xvh != nullptr && xvh->mapped) || sh->xwaylandOverrideRedirect;
+    } else if (sh->role == SurfaceRole::InputPopup) {
+        hasLiveMappableRole = m_textInputMethod.isPopupActive(surfaceId);
     }
     const bool isCursorRole = (sh->role == SurfaceRole::Cursor);
     bool isShadedView = false;
@@ -2779,6 +2785,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
     // Apply double-buffered pointer constraint region/hint committed with this surface.
     m_wlSeat.onSurfaceCommitted(surfaceId);
+    m_textInputMethod.onSurfaceCommitted(surfaceId);
 
     // Unlock any synchronized child subsurface commits gated on this parent commit.
     unlockSynchronizedChildren(surfaceId);
@@ -4326,16 +4333,21 @@ void Compositor::syncBackendHardwareCursor()
         pixelsUsable = true;
     }
 
-    const std::uint8_t* const pixelPtr = pixelsUsable ? m_hwCursorPixels.data() : nullptr;
-    const std::int32_t pW = pixelsUsable ? m_hwCursorWidth : 0;
-    const std::int32_t pH = pixelsUsable ? m_hwCursorHeight : 0;
-    const std::int32_t pStride = pixelsUsable ? m_hwCursorStride : 0;
+    const bool forceSoftwareCursor = m_accessibility.hasPostPass();
+    SoftwareCursorState hwCursorState = m_cursor;
+    if (forceSoftwareCursor) {
+        hwCursorState.visible = false;
+    }
+    const std::uint8_t* const pixelPtr = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorPixels.data() : nullptr;
+    const std::int32_t pW = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorWidth : 0;
+    const std::int32_t pH = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorHeight : 0;
+    const std::int32_t pStride = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorStride : 0;
 
-    bool allEnabledUseHwCursor = !m_outputs.empty();
+    bool allEnabledUseHwCursor = !forceSoftwareCursor && !m_outputs.empty();
     for (const OutputId oid : m_outputs.ids()) {
         const bool hadHwCursor = m_backend->usesHardwareCursor(oid);
         const bool nowHwCursor =
-            m_backend->updateHardwareCursor(oid, m_cursor, pixelPtr, pW, pH, pStride, m_hwCursorContentSerial);
+            m_backend->updateHardwareCursor(oid, hwCursorState, pixelPtr, pW, pH, pStride, m_hwCursorContentSerial);
         if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && !nowHwCursor) {
             allEnabledUseHwCursor = false;
         }
@@ -4388,10 +4400,11 @@ bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, 
     if (self->m_xwaylandShell.isGlobal(global)) {
         return self->m_xwaylandShell.isClientAllowed(client);
     }
-    if (self->m_wlSeat.isPrivilegedGlobal(global) || self->m_extSessionLock.isPrivilegedGlobal(global)
-        || self->m_wlSecurityContext.isPrivilegedGlobal(global) || self->m_wlDataDevice.isPrivilegedGlobal(global)
-        || self->m_foreignToplevel.isPrivilegedGlobal(global) || self->m_wlrOutputManagement.isPrivilegedGlobal(global)
-        || self->m_wlrOutputPower.isPrivilegedGlobal(global) || self->m_wlrGammaControl.isPrivilegedGlobal(global)
+    if (self->m_wlSeat.isPrivilegedGlobal(global) || self->m_textInputMethod.isPrivilegedGlobal(global)
+        || self->m_extSessionLock.isPrivilegedGlobal(global) || self->m_wlSecurityContext.isPrivilegedGlobal(global)
+        || self->m_wlDataDevice.isPrivilegedGlobal(global) || self->m_foreignToplevel.isPrivilegedGlobal(global)
+        || self->m_wlrOutputManagement.isPrivilegedGlobal(global) || self->m_wlrOutputPower.isPrivilegedGlobal(global)
+        || self->m_wlrGammaControl.isPrivilegedGlobal(global)
         || self->m_extImageCopyCapture.isPrivilegedGlobal(global)) {
         return self->isClientPrivileged(const_cast<wl_client*>(client));
     }
@@ -4429,7 +4442,11 @@ bool Compositor::setKeyboardConfig(const KeyboardConfig& config)
     }
     m_wlSeat.broadcastKeymap();
     m_wlSeat.broadcastRepeatInfo();
-    m_wlSeat.sendModifiers(m_input.keymap().wireState());
+    m_textInputMethod.broadcastKeymap();
+    m_textInputMethod.broadcastRepeatInfo();
+    const XkbModifierWireState mods = m_input.keymap().wireState();
+    m_wlSeat.sendModifiers(mods);
+    (void)m_textInputMethod.forwardModifiersToGrab(mods);
     return true;
 }
 
@@ -4437,6 +4454,7 @@ void Compositor::setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs)
 {
     m_input.setKeyboardRepeat(rate, delayMs);
     m_wlSeat.broadcastRepeatInfo();
+    m_textInputMethod.broadcastRepeatInfo();
 }
 
 void Compositor::setFocusPolicy(FocusPolicy policy) noexcept
@@ -4755,7 +4773,7 @@ bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView,
     if (!hitSh) {
         return false;
     }
-    if (hitSh->role == SurfaceRole::SessionLock) {
+    if (hitSh->role == SurfaceRole::SessionLock || hitSh->role == SurfaceRole::InputPopup) {
         return true;
     }
     if (hitSh->role == SurfaceRole::LayerSurface) {
@@ -4860,7 +4878,10 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
                 }
             }
         } else if (m_input.activeView().isValid()) {
-            focusView(ViewId{});
+            const SurfaceHot* const hitHot = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
+            if (!hitHot || hitHot->role != SurfaceRole::InputPopup) {
+                focusView(ViewId{});
+            }
         }
     } else if (policy == FocusPolicy::Sloppy) {
         if (focusTargetView.isValid() && m_input.activeView() != focusTargetView) {
@@ -4904,6 +4925,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     }
     m_input.setPointerPosition(globalX, globalY);
     syncSoftwareCursorPosition();
+    updateAccessibilityZoomForPointer(globalX, globalY);
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         updateInteractiveGrabMotion(globalX, globalY);
         return;
@@ -4954,6 +4976,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     }
     m_input.setPointerPosition(nextX, nextY);
     syncSoftwareCursorPosition();
+    updateAccessibilityZoomForPointer(nextX, nextY);
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         updateInteractiveGrabMotion(nextX, nextY);
         return;
@@ -5246,8 +5269,22 @@ void Compositor::injectPointerFrame()
     m_wlSeat.sendPointerFrame();
 }
 
-void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed)
+void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard)
 {
+    if (fromVirtualKeyboard) {
+        notifyUserActivity();
+        // Virtual keyboard keys (including keys forwarded by an input method during an active
+        // keyboard grab) are deduplicated per virtual keyboard in WlSeatGlobal::vkbKey and
+        // bypass physical m_input key tracking and the IM grab to prevent drops and loops.
+        const bool modsChanged =
+            !m_textInputMethod.isKeyGrabbed(evdevKeycode) && m_input.keymap().updateKey(evdevKeycode, pressed);
+        m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
+        if (modsChanged) {
+            m_wlSeat.sendModifiers(m_input.keymap().wireState());
+        }
+        return;
+    }
+
     if (!m_input.trackKeyState(evdevKeycode, pressed)) {
         return;
     }
@@ -5280,18 +5317,38 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     }
 
     if (!consumed && !overlayConsumed) {
-        m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
+        const bool grabbed = m_textInputMethod.forwardKeyToGrab(timeMs, evdevKeycode, pressed);
+        if (!grabbed) {
+            m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
+        }
     }
     if (modsChanged) {
-        m_wlSeat.sendModifiers(m_input.keymap().wireState());
+        const XkbModifierWireState mods = m_input.keymap().wireState();
+        const bool grabbedMods = m_textInputMethod.forwardModifiersToGrab(mods);
+        if (!grabbedMods) {
+            m_wlSeat.sendModifiers(mods);
+        }
     }
 }
 
 void Compositor::injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked,
-                                 std::uint32_t group)
+                                 std::uint32_t group, bool fromVirtualKeyboard)
 {
+    if (fromVirtualKeyboard) {
+        XkbModifierWireState mods;
+        mods.depressed = depressed;
+        mods.latched = latched;
+        mods.locked = locked;
+        mods.group = group;
+        m_wlSeat.sendModifiers(mods);
+        return;
+    }
     if (m_input.keymap().updateMask(depressed, latched, locked, group)) {
-        m_wlSeat.sendModifiers(m_input.keymap().wireState());
+        const XkbModifierWireState mods = m_input.keymap().wireState();
+        const bool grabbedMods = m_textInputMethod.forwardModifiersToGrab(mods);
+        if (!grabbedMods) {
+            m_wlSeat.sendModifiers(mods);
+        }
     }
 }
 
@@ -5745,6 +5802,9 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     }
     damageGlobalRect(geometry);
     syncViewDecorations(viewId);
+    if (vh->surface.isValid()) {
+        m_textInputMethod.onSurfaceMoved(vh->surface);
+    }
     if (vh->surface.isValid() && vh->blurNode.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
     }
@@ -6631,6 +6691,9 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     }
     damageGlobalRect(geometry);
     syncViewDecorations(viewId);
+    if (vh->surface.isValid()) {
+        m_textInputMethod.onSurfaceMoved(vh->surface);
+    }
     if (vh->surface.isValid() && vh->blurNode.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
     }
@@ -7793,6 +7856,7 @@ void Compositor::setSessionLocked(bool locked)
     }
     m_wlDataDevice.onSessionLockChanged(locked);
     m_extImageCopyCapture.onSessionLockChanged(locked);
+    m_textInputMethod.onSessionLockChanged(locked);
     damageAllOutputs();
     if (locked) {
         if (!m_extSessionLock.hasPendingLockedOutputs()) {
@@ -8063,7 +8127,7 @@ DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
     const bool gammaLutActive = !hwGamma && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
 
     bool cursorOnOutput = false;
-    const bool hwCursor = m_backend && m_backend->usesHardwareCursor(outputId);
+    const bool hwCursor = !m_accessibility.hasPostPass() && m_backend && m_backend->usesHardwareCursor(outputId);
     if (!hwCursor && m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
         const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                   m_cursor.width, m_cursor.height};
@@ -9045,6 +9109,147 @@ void Compositor::clearStagedOverlayPlane(OutputId outputId)
             st.pendingOverlayBuffer = {};
             unpinDirectScanoutBuffer(pendingOv);
         }
+    }
+}
+
+void Compositor::notifyAccessibilityChanged() noexcept
+{
+    if (m_accessibilityObserver.onAccessibilityChanged) {
+        m_accessibilityObserver.onAccessibilityChanged(m_accessibilityObserver.userData, m_accessibility);
+    }
+}
+
+void Compositor::setAccessibilityState(const AccessibilityState& state)
+{
+    AccessibilityState sanitized = state;
+    sanitized.zoomFactor = clampZoomFactor(sanitized.zoomFactor);
+    sanitized.zoomStep = clampZoomStep(sanitized.zoomStep);
+    sanitized.centerX = clampNormalizedCoord(sanitized.centerX);
+    sanitized.centerY = clampNormalizedCoord(sanitized.centerY);
+
+    if (sanitized == m_accessibility) {
+        return;
+    }
+    const bool hadPostPass = m_accessibility.hasPostPass();
+    m_accessibility = sanitized;
+    if (m_accessibility.followPointer && m_accessibility.isZoomed()) {
+        updateAccessibilityZoomForPointer(m_input.pointerX(), m_input.pointerY(), /*notify=*/false);
+    }
+    if (hadPostPass != m_accessibility.hasPostPass()) {
+        syncBackendHardwareCursor();
+    }
+    damageAllOutputs();
+    notifyAccessibilityChanged();
+}
+
+void Compositor::setZoomFactor(float factor)
+{
+    AccessibilityState next = m_accessibility;
+    next.zoomFactor = clampZoomFactor(factor);
+    setAccessibilityState(next);
+}
+
+void Compositor::zoomIn()
+{
+    setZoomFactor(m_accessibility.zoomFactor + m_accessibility.zoomStep);
+}
+
+void Compositor::zoomOut()
+{
+    setZoomFactor(m_accessibility.zoomFactor - m_accessibility.zoomStep);
+}
+
+void Compositor::resetZoom()
+{
+    AccessibilityState next = m_accessibility;
+    next.zoomFactor = kMinZoomFactor;
+    next.centerX = 0.5f;
+    next.centerY = 0.5f;
+    setAccessibilityState(next);
+}
+
+void Compositor::setZoomStep(float step)
+{
+    AccessibilityState next = m_accessibility;
+    next.zoomStep = clampZoomStep(step);
+    setAccessibilityState(next);
+}
+
+void Compositor::setZoomTrackingMode(ZoomTrackingMode mode)
+{
+    AccessibilityState next = m_accessibility;
+    next.trackingMode = mode;
+    setAccessibilityState(next);
+}
+
+void Compositor::setZoomCenter(float centerX, float centerY)
+{
+    AccessibilityState next = m_accessibility;
+    next.centerX = clampNormalizedCoord(centerX);
+    next.centerY = clampNormalizedCoord(centerY);
+    if (next == m_accessibility) {
+        return;
+    }
+    m_accessibility = next;
+    damageAllOutputs();
+    notifyAccessibilityChanged();
+}
+
+void Compositor::setZoomFollowPointer(bool follow)
+{
+    AccessibilityState next = m_accessibility;
+    next.followPointer = follow;
+    setAccessibilityState(next);
+}
+
+void Compositor::setInvertColors(bool enabled)
+{
+    AccessibilityState next = m_accessibility;
+    next.invertColors = enabled;
+    setAccessibilityState(next);
+}
+
+void Compositor::setGrayscale(bool enabled)
+{
+    AccessibilityState next = m_accessibility;
+    next.grayscale = enabled;
+    setAccessibilityState(next);
+}
+
+void Compositor::updateAccessibilityZoomForPointer(double globalX, double globalY, bool notify) noexcept
+{
+    if (!m_accessibility.followPointer || !m_accessibility.isZoomed()) {
+        return;
+    }
+    RectI outputBounds;
+    bool hasOutput = false;
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (!oh.enabled || oh.logicalGeometry.width <= 0 || oh.logicalGeometry.height <= 0) {
+            return;
+        }
+        if (!hasOutput) {
+            outputBounds = oh.logicalGeometry;
+            hasOutput = true;
+        }
+        const RectI& g = oh.logicalGeometry;
+        if (globalX >= g.x && globalX < g.x + g.width && globalY >= g.y && globalY < g.y + g.height) {
+            outputBounds = g;
+        }
+    });
+    if (!hasOutput || outputBounds.width <= 0 || outputBounds.height <= 0) {
+        return;
+    }
+    const float normX =
+        static_cast<float>((globalX - static_cast<double>(outputBounds.x)) / static_cast<double>(outputBounds.width));
+    const float normY =
+        static_cast<float>((globalY - static_cast<double>(outputBounds.y)) / static_cast<double>(outputBounds.height));
+    const float prevX = m_accessibility.centerX;
+    const float prevY = m_accessibility.centerY;
+    updateZoomCenterForPointer(m_accessibility, normX, normY);
+    if (notify
+        && (std::fabs(m_accessibility.centerX - prevX) > 1e-5f || std::fabs(m_accessibility.centerY - prevY) > 1e-5f)) {
+        damageAllOutputs();
+        notifyAccessibilityChanged();
     }
 }
 

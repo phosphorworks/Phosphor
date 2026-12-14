@@ -14,7 +14,7 @@ layout(std140, binding = 0) uniform QuadParams {
     vec4 srcUv;
     vec4 colorRgba;      // x = precomputed 1.0 / lutSize
     vec4 cornerRadiiPx;
-    ivec4 flags;         // y bit0 = ignoreAlpha, z = gammaLutSize
+    ivec4 flags;         // y bit0 = ignoreAlpha, z = gammaLutSize, w bit0 = invertColors, w bit1 = grayscale
     vec4 cutoutRectPx;
     vec4 cutoutRadiiPx;
     vec4 shadowParams;
@@ -42,10 +42,18 @@ void main()
         }
         rgb = rgb / outAlpha;
     }
+    rgb = clamp(rgb, 0.0, 1.0);
+    if ((flags.w & 2) != 0) {
+        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        rgb = vec3(luma);
+    }
+    if ((flags.w & 1) != 0) {
+        rgb = vec3(1.0) - rgb;
+    }
 
     float invSize = colorRgba.x;
     float maxIdx = float(lutSize - 1);
-    vec3 f = clamp(rgb, 0.0, 1.0) * maxIdx;
+    vec3 f = rgb * maxIdx;
     vec3 i0 = floor(f);
     vec3 i1 = min(i0 + vec3(1.0), vec3(maxIdx));
     vec3 frac = f - i0;

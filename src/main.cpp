@@ -8,6 +8,7 @@
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <ipc/AccessibilityIpcTarget.h>
 #include <ipc/BindsIpcTarget.h>
 #include <ipc/ConfigIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
@@ -631,6 +632,7 @@ int main(int argc, char* argv[])
     Phosphor::BindsIpcTarget bindsIpcTarget(&compositor, &configManager, startXwayland ? &xwaylandManager : nullptr,
                                             &sessionManager, &ipcRouter);
     Phosphor::EffectsIpcTarget effectsIpcTarget(&compositor, &ipcRouter);
+    Phosphor::AccessibilityIpcTarget accessibilityIpcTarget(&compositor, &ipcRouter);
     configIpcTarget.setOnReloadedCallback([&bindsIpcTarget]() {
         bindsIpcTarget.emitReloaded();
     });
@@ -646,6 +648,7 @@ int main(int argc, char* argv[])
     (void)ipcRouter.registerTarget(QStringLiteral("config"), &configIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("binds"), &bindsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("effects"), &effectsIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
 
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
     if (parser.isSet(testModeOption)) {
@@ -748,6 +751,7 @@ int main(int argc, char* argv[])
         ipcRouter.unregisterTarget(QStringLiteral("test"), testIpcTarget.get());
         testIpcTarget.reset();
     }
+    ipcRouter.unregisterTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("effects"), &effectsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("binds"), &bindsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("config"), &configIpcTarget);

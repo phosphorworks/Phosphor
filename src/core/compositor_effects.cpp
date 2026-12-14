@@ -1155,6 +1155,13 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     outPass.pixelHeight = oh->pixelHeight;
     outPass.scale = oh->fractionalScale;
     outPass.transform = oh->transform;
+    if (oh->powerOn) {
+        outPass.accessibilityZoom = m_accessibility.zoomFactor;
+        outPass.accessibilityCenterX = m_accessibility.centerX;
+        outPass.accessibilityCenterY = m_accessibility.centerY;
+        outPass.accessibilityInvertColors = m_accessibility.invertColors;
+        outPass.accessibilityGrayscale = m_accessibility.grayscale;
+    }
     outPass.backgroundColor = {0.03f, 0.04f, 0.07f, 1.0f};
     const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
     outPass.renderDamagePx.add(fullPx);
@@ -1206,7 +1213,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     }
 
     // Emit software cursor on top of workspace streams when not using a hardware cursor plane.
-    const bool hwCursor = m_backend && m_backend->usesHardwareCursor(outputId);
+    const bool hwCursor = !m_accessibility.hasPostPass() && m_backend && m_backend->usesHardwareCursor(outputId);
     if (!hwCursor && m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
         const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                   m_cursor.width, m_cursor.height};

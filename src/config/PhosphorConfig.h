@@ -4,6 +4,7 @@
 #pragma once
 
 #include <backend/IBackend.h>
+#include <core/AccessibilityState.h>
 #include <core/DecorationStyle.h>
 #include <core/Effects.h>
 #include <core/Input.h>
@@ -66,6 +67,7 @@ struct PhosphorConfigData
     bool allowTearing = false;
     bool hdr = false;
     double sdrBrightnessNits = static_cast<double>(kDefaultSdrBrightnessNits);
+    AccessibilityState accessibility{};
 };
 
 /**

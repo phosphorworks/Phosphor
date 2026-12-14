@@ -48,6 +48,10 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
 - HDR, color management, and YUV scanout: `wp_color_manager_v1` v1, `wp_color_representation_manager_v1` v1, linear
   `RGBA16F` HDR compositing, and 10-bit ST.2084 PQ encode. Supports multi-plane `NV12`, `P010`, and `YUV420` dma-buf
   import, EDID HDR parsing, DRM `HDR_OUTPUT_METADATA`, and KMS overlay planes.
+- Input methods and accessibility (`accessibility` IPC target): `zwp_text_input_manager_v3` v1 and privileged
+  `zwp_input_method_manager_v2` v1 with overlay-layer input popups and non-looping keyboard grabs. Supports GPU output
+  magnification (`1.0x` to `16.0x`), pointer tracking (`centered`, `proportional`, `push`), color inversion, and
+  grayscale filtering on SDR and HDR outputs.
 
 ## Install
 
@@ -78,7 +82,7 @@ Build requirements:
 
 ## Documentation
 
-See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/hdr-and-color.md](docs/hdr-and-color.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
+See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/hdr-and-color.md](docs/hdr-and-color.md), [docs/input-methods-and-accessibility.md](docs/input-methods-and-accessibility.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

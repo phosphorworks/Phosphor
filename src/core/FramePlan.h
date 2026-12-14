@@ -4,6 +4,7 @@
 #pragma once
 
 #include <backend/DmabufTypes.h>
+#include <core/AccessibilityState.h>
 #include <core/ColorState.h>
 #include <core/DamageRing.h>
 #include <core/Effects.h>
@@ -205,7 +206,34 @@ struct OutputFramePlan
     bool hdrEnabled = false;
     float sdrBrightnessNits = kDefaultSdrBrightnessNits;
     ColorImageDescription colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
+    float accessibilityZoom = kMinZoomFactor;
+    float accessibilityCenterX = 0.5f;
+    float accessibilityCenterY = 0.5f;
+    bool accessibilityInvertColors = false;
+    bool accessibilityGrayscale = false;
     std::array<float, 4> backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
+
+    [[nodiscard]] bool isAccessibilityZoomed() const noexcept
+    {
+        return std::isfinite(accessibilityZoom) && accessibilityZoom > kZoomActiveEpsilon;
+    }
+
+    [[nodiscard]] bool hasAccessibilityPostPass() const noexcept
+    {
+        return isAccessibilityZoomed() || accessibilityInvertColors || accessibilityGrayscale;
+    }
+
+    [[nodiscard]] std::uint32_t accessibilityFilterFlags() const noexcept
+    {
+        std::uint32_t flags = 0;
+        if (accessibilityInvertColors) {
+            flags |= kAccessibilityFlagInvert;
+        }
+        if (accessibilityGrayscale) {
+            flags |= kAccessibilityFlagGrayscale;
+        }
+        return flags;
+    }
 
     /// Final output damage in framebuffer pixels (for scissor clipping).
     OutputDamageRing::DamageList renderDamagePx;

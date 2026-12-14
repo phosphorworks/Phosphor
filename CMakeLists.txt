@@ -137,6 +137,7 @@ endfunction()
 # phosphor_core deliberately does not link Qt6::Core so the Qt-free core
 # boundary (workspace#32 rule 8) is enforced at compile time.
 add_library(phosphor_core STATIC
+    src/core/AccessibilityState.h
     src/core/Handle.h
     src/core/SlotMap.h
     src/core/RectRegion.h
@@ -182,6 +183,8 @@ add_library(phosphor_core STATIC
     src/wayland/wloutput.cpp
     src/wayland/WlSeat.h
     src/wayland/wlseat.cpp
+    src/wayland/TextInputMethod.h
+    src/wayland/textinputmethod.cpp
     src/wayland/WlPointerGestures.h
     src/wayland/wlpointergestures.cpp
     src/wayland/WlTabletV2.h
@@ -289,6 +292,8 @@ phosphor_add_wayland_server_protocol(phosphor_core "unstable/pointer-gestures/po
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/relative-pointer/relative-pointer-unstable-v1.xml" "relative-pointer-unstable-v1")
 phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml" "virtual-keyboard-unstable-v1")
 phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml" "wlr-virtual-pointer-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/text-input/text-input-unstable-v3.xml" "text-input-unstable-v3")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/input-method-unstable-v2.xml" "input-method-unstable-v2")
 phosphor_add_wayland_server_protocol(phosphor_core "stable/presentation-time/presentation-time.xml" "presentation-time")
 if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml")
     set(PHOSPHOR_LINUX_DMABUF_REL_XML "stable/linux-dmabuf/linux-dmabuf-v1.xml")
@@ -509,6 +514,7 @@ qt6_add_shaders(phosphor_gpu "phosphor_gpu_shaders"
         src/gpu/shaders/color_quad.frag
         src/gpu/shaders/hdr_encode.frag
         src/gpu/shaders/yuv_quad.frag
+        src/gpu/shaders/accessibility_zoom.frag
 )
 
 target_link_libraries(phosphor_gpu
@@ -653,8 +659,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# IPC target bridges (outputs, windows, workspaces, placement, session, config, binds, effects, and --test-mode test target).
+# IPC target bridges (accessibility, outputs, windows, workspaces, placement, session, config, binds, effects, and --test-mode test target).
 add_library(phosphor_ipc_targets STATIC
+    src/ipc/AccessibilityIpcTarget.h
+    src/ipc/accessibilityipctarget.cpp
     src/ipc/BindsIpcTarget.h
     src/ipc/bindsipctarget.cpp
     src/ipc/ConfigIpcTarget.h

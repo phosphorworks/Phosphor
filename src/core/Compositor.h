@@ -4,6 +4,7 @@
 #pragma once
 
 #include <backend/IBackend.h>
+#include <core/AccessibilityState.h>
 #include <core/CommitQueue.h>
 #include <core/DamageRing.h>
 #include <core/DecorationStyle.h>
@@ -27,6 +28,7 @@
 #include <wayland/ExtSessionLock.h>
 #include <wayland/ExtWorkspace.h>
 #include <wayland/ForeignToplevel.h>
+#include <wayland/TextInputMethod.h>
 #include <wayland/WpColorManagement.h>
 #include <wayland/WpColorRepresentation.h>
 #include <wayland/WpTearingControl.h>
@@ -84,6 +86,7 @@ enum class SurfaceRole : std::uint8_t {
     SessionLock = 6,
     DragIcon = 7,
     XwaylandSurface = 8,
+    InputPopup = 9,
 };
 
 /// Hot per-surface data (POD + handles only; region vectors live in SurfaceCold).
@@ -623,6 +626,12 @@ struct DisplayPolicyObserver
     void (*onDisplayPolicyChanged)(void* userData) = nullptr;
 };
 
+struct AccessibilityObserver
+{
+    void* userData = nullptr;
+    void (*onAccessibilityChanged)(void* userData, const AccessibilityState& state) = nullptr;
+};
+
 /**
  * @brief Data-oriented compositor core owning all entity slot maps, scene tree,
  *        commit queues, frame arena, Wayland display, protocols, and backend.
@@ -758,6 +767,43 @@ public:
     [[nodiscard]] bool resolveOutputAdaptiveSync(OutputId outputId) const noexcept;
     [[nodiscard]] bool shouldAllowAsyncFlip(OutputId outputId, SurfaceId directScanoutSurface = {}) const noexcept;
     void syncOutputsAdaptiveSync();
+
+    void setAccessibilityObserver(const AccessibilityObserver& observer) noexcept
+    {
+        m_accessibilityObserver = observer;
+    }
+
+    [[nodiscard]] const AccessibilityState& accessibilityState() const noexcept
+    {
+        return m_accessibility;
+    }
+
+    [[nodiscard]] bool hasAccessibilityPostPass() const noexcept
+    {
+        return m_accessibility.hasPostPass();
+    }
+
+    void setZoomFactor(float factor);
+    void zoomIn();
+    void zoomOut();
+    void resetZoom();
+    void setZoomStep(float step);
+    void setZoomTrackingMode(ZoomTrackingMode mode);
+    void setZoomCenter(float centerX, float centerY);
+    void setZoomFollowPointer(bool follow);
+    void setInvertColors(bool enabled);
+    void setGrayscale(bool enabled);
+    void setAccessibilityState(const AccessibilityState& state);
+
+    [[nodiscard]] TextInputMethodGlobal& textInputMethod() noexcept
+    {
+        return m_textInputMethod;
+    }
+
+    [[nodiscard]] const TextInputMethodGlobal& textInputMethod() const noexcept
+    {
+        return m_textInputMethod;
+    }
 
     void setPlacementObserver(const PlacementObserver& observer) noexcept
     {
@@ -1061,8 +1107,9 @@ public:
                                   bool hasVertV120, std::int32_t vertV120, bool vertStop, bool hasHoriz,
                                   double horizVal, bool hasHorizV120, std::int32_t horizV120, bool horizStop);
     void injectPointerFrame();
-    void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
-    void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group);
+    void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard = false);
+    void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group,
+                         bool fromVirtualKeyboard = false);
 
     // ── Pointer gestures (Phase 9) ───────────────────────────────────────
     void injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
@@ -1647,6 +1694,8 @@ private:
                                                ViewId excludeView = {}) const noexcept;
     void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion);
     void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs);
+    void updateAccessibilityZoomForPointer(double globalX, double globalY, bool notify = true) noexcept;
+    void notifyAccessibilityChanged() noexcept;
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
     void focusTopmostMappedView();
     void sendToplevelActivation(XdgToplevelId toplevelId, bool activated);
@@ -1729,6 +1778,7 @@ private:
     [[nodiscard]] bool backendSupportsDirectScanoutAny() const noexcept;
 
     WlSeatGlobal m_wlSeat;
+    TextInputMethodGlobal m_textInputMethod;
     WlPointerGesturesGlobal m_wlPointerGestures;
     WlTabletV2Global m_wlTabletV2;
     WlDmabufGlobal m_wlDmabuf;
@@ -1762,6 +1812,8 @@ private:
 
     ImageCaptureHooks m_imageCaptureHooks;
     DisplayPolicyObserver m_displayPolicyObserver;
+    AccessibilityObserver m_accessibilityObserver;
+    AccessibilityState m_accessibility{};
     VrrMode m_vrrMode = VrrMode::Off;
     bool m_allowTearing = false;
     bool m_globalHdrEnabled = false;
