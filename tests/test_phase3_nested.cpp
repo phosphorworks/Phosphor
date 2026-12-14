@@ -614,7 +614,11 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     verifyPixelNear(hostImg, 280, 200, 0, 0, 0, 255);
 
     // 4. Send a same-size configure(200, 160) and verify nested Phosphor commits the ack cleanly.
-    QVERIFY(!hostComp.stackingOrder().empty());
+    QVERIFY2(!hostComp.stackingOrder().empty(),
+             qPrintable(QStringLiteral("nestedState=%1 exitCode=%2 stderr=%3")
+                            .arg(static_cast<int>(nestedProc.state()))
+                            .arg(nestedProc.exitCode())
+                            .arg(QString::fromUtf8(nestedProc.readAllStandardError()))));
     const ViewId hostViewId = hostComp.stackingOrder().front();
     const ViewHot* const hostView = hostComp.views().hot(hostViewId);
     QVERIFY(hostView != nullptr);
@@ -741,7 +745,12 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     capProc.start(QStringLiteral(PHOSPHOR_NESTED_SCRIPTS_DIR "/capture.sh"), {QStringLiteral("harness-capture.png")});
     QVERIFY2(capProc.waitForFinished(10000), qPrintable(capProc.errorString()));
     QCOMPARE(capProc.exitStatus(), QProcess::NormalExit);
-    QCOMPARE(capProc.exitCode(), 0);
+    QVERIFY2(capProc.exitCode() == 0,
+             qPrintable(QStringLiteral("capture.sh rc=%1 err=%2 compositorState=%3 stderr=%4")
+                            .arg(capProc.exitCode())
+                            .arg(QString::fromUtf8(capProc.readAllStandardError()))
+                            .arg(static_cast<int>(compositorProc.state()))
+                            .arg(QString::fromUtf8(compositorProc.readAllStandardError()))));
 
     const QString pngPath = m_runtimeDir->path() + QStringLiteral("/harness-capture.png");
     QImage img(pngPath);

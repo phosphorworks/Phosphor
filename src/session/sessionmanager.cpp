@@ -25,6 +25,7 @@
 #include <QStandardPaths>
 #include <QTextStream>
 
+#include <csignal>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -1042,6 +1043,12 @@ bool SessionManager::launchDetachedProcess(const QStringList& args, const QProce
     if (!workDir.isEmpty()) {
         proc.setWorkingDirectory(workDir);
     }
+    proc.setChildProcessModifier([]() {
+        sigset_t emptyMask;
+        sigemptyset(&emptyMask);
+        (void)::sigprocmask(SIG_SETMASK, &emptyMask, nullptr);
+        std::signal(SIGPIPE, SIG_DFL);
+    });
     return proc.startDetached();
 }
 
@@ -1079,6 +1086,12 @@ void SessionManager::runHelperAsync(const QString& program, const QStringList& a
     });
     QObject::connect(proc, &QProcess::errorOccurred, this, [finishOnce](QProcess::ProcessError) mutable {
         finishOnce();
+    });
+    proc->setChildProcessModifier([]() {
+        sigset_t emptyMask;
+        sigemptyset(&emptyMask);
+        (void)::sigprocmask(SIG_SETMASK, &emptyMask, nullptr);
+        std::signal(SIGPIPE, SIG_DFL);
     });
     proc->start();
 }

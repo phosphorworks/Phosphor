@@ -40,6 +40,7 @@
 
 #include <csignal>
 #include <memory>
+#include <pthread.h>
 #include <string>
 #include <vector>
 
@@ -198,6 +199,12 @@ void handleUserCommandBind(void* userData, const std::vector<std::string>& comma
             proc.setProcessEnvironment(env);
         }
     }
+    proc.setChildProcessModifier([]() {
+        sigset_t emptyMask;
+        sigemptyset(&emptyMask);
+        (void)::sigprocmask(SIG_SETMASK, &emptyMask, nullptr);
+        std::signal(SIGPIPE, SIG_DFL);
+    });
     (void)proc.startDetached();
 }
 
@@ -219,6 +226,20 @@ QString resolveIpcSocketPath(const QString& waylandDisplayName)
 
 int main(int argc, char* argv[])
 {
+    // Block SIGINT, SIGTERM, and SIGUSR1 before QGuiApplication, Vulkan/llvmpipe,
+    // or worker threads are created so every thread inherits the blocked mask and
+    // libwayland's signalfd sources always receive them (including Xwayland's
+    // SIGUSR1 readiness notification). Also ignore SIGPIPE for peer disconnects.
+    {
+        sigset_t blocked;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, SIGINT);
+        sigaddset(&blocked, SIGTERM);
+        sigaddset(&blocked, SIGUSR1);
+        (void)::pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
+        std::signal(SIGPIPE, SIG_IGN);
+    }
+
     // Default to Phosphor's static QPA platform plugin (workspace#32 section 9),
     // then unset it after QGuiApplication initializes so spawned child Qt apps
     // do not inherit the compositor-only static plugin name.

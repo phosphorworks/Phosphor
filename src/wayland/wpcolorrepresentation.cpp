@@ -80,7 +80,7 @@ bool WpColorRepresentationGlobal::postPixelFormatError(SurfaceId surfaceId, cons
     if (it == m_surfaceToRes.end() || !it->second) {
         return false;
     }
-    wl_resource_post_error(it->second, WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT,
+    wl_resource_post_error(it->second, WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT, "%s",
                            message ? message : "incompatible pixel format and color representation");
     return true;
 #else

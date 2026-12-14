@@ -6,9 +6,16 @@
 #include "ext-session-lock-v1-server-protocol.h"
 #include "presentation-time-server-protocol.h"
 #include "viewporter-server-protocol.h"
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
 #define namespace namespace_
 #include "wlr-layer-shell-unstable-v1-server-protocol.h"
 #undef namespace
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 #include "xdg-shell-server-protocol.h"
 #include <wayland-server-protocol.h>
 #include <xf86drm.h>
