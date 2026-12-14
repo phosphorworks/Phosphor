@@ -1,0 +1,670 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <core/OutputConfigStore.h>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <locale>
+#include <sstream>
+
+namespace Phosphor {
+namespace {
+
+std::string escapeKeyPart(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        if (c == '|' || c == ',' || c == '\\') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+void writeJsonString(std::ostringstream& os, std::string_view s)
+{
+    os.put('"');
+    for (const unsigned char uc : s) {
+        switch (uc) {
+        case '"':
+            os << "\\\"";
+            break;
+        case '\\':
+            os << "\\\\";
+            break;
+        case '\b':
+            os << "\\b";
+            break;
+        case '\f':
+            os << "\\f";
+            break;
+        case '\n':
+            os << "\\n";
+            break;
+        case '\r':
+            os << "\\r";
+            break;
+        case '\t':
+            os << "\\t";
+            break;
+        default:
+            if (uc < 0x20) {
+                os << "\\u00" << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned>(uc) << std::dec;
+            } else {
+                os.put(static_cast<char>(uc));
+            }
+            break;
+        }
+    }
+    os.put('"');
+}
+
+class JsonCursor
+{
+public:
+    explicit JsonCursor(std::string_view input) noexcept
+        : m_s(input)
+    {
+    }
+
+    void skipWs() noexcept
+    {
+        while (m_pos < m_s.size() && std::isspace(static_cast<unsigned char>(m_s[m_pos]))) {
+            ++m_pos;
+        }
+    }
+
+    [[nodiscard]] bool eof() const noexcept
+    {
+        return m_pos >= m_s.size();
+    }
+
+    [[nodiscard]] char peek() noexcept
+    {
+        skipWs();
+        return m_pos < m_s.size() ? m_s[m_pos] : '\0';
+    }
+
+    bool consume(char expected) noexcept
+    {
+        skipWs();
+        if (m_pos < m_s.size() && m_s[m_pos] == expected) {
+            ++m_pos;
+            return true;
+        }
+        return false;
+    }
+
+    bool parseString(std::string& out)
+    {
+        skipWs();
+        if (m_pos >= m_s.size() || m_s[m_pos] != '"') {
+            return false;
+        }
+        ++m_pos;
+        out.clear();
+        while (m_pos < m_s.size()) {
+            const char c = m_s[m_pos++];
+            if (c == '"') {
+                return true;
+            }
+            if (c == '\\') {
+                if (m_pos >= m_s.size()) {
+                    return false;
+                }
+                const char esc = m_s[m_pos++];
+                switch (esc) {
+                case '"':
+                    out.push_back('"');
+                    break;
+                case '\\':
+                    out.push_back('\\');
+                    break;
+                case '/':
+                    out.push_back('/');
+                    break;
+                case 'b':
+                    out.push_back('\b');
+                    break;
+                case 'f':
+                    out.push_back('\f');
+                    break;
+                case 'n':
+                    out.push_back('\n');
+                    break;
+                case 'r':
+                    out.push_back('\r');
+                    break;
+                case 't':
+                    out.push_back('\t');
+                    break;
+                case 'u': {
+                    if (m_pos + 4 > m_s.size()) {
+                        return false;
+                    }
+                    unsigned code = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = m_s[m_pos++];
+                        code <<= 4;
+                        if (h >= '0' && h <= '9') {
+                            code |= static_cast<unsigned>(h - '0');
+                        } else if (h >= 'a' && h <= 'f') {
+                            code |= static_cast<unsigned>(h - 'a' + 10);
+                        } else if (h >= 'A' && h <= 'F') {
+                            code |= static_cast<unsigned>(h - 'A' + 10);
+                        } else {
+                            return false;
+                        }
+                    }
+                    if (code < 0x80) {
+                        out.push_back(static_cast<char>(code));
+                    } else if (code < 0x800) {
+                        out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    }
+                    break;
+                }
+                default:
+                    return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parseBool(bool& out) noexcept
+    {
+        skipWs();
+        if (m_s.substr(m_pos, 4) == "true") {
+            m_pos += 4;
+            out = true;
+            return true;
+        }
+        if (m_s.substr(m_pos, 5) == "false") {
+            m_pos += 5;
+            out = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool parseDouble(double& out)
+    {
+        skipWs();
+        if (m_pos >= m_s.size()) {
+            return false;
+        }
+        const std::size_t start = m_pos;
+        if (m_s[m_pos] == '-') {
+            ++m_pos;
+        }
+        bool anyDigit = false;
+        while (m_pos < m_s.size() && std::isdigit(static_cast<unsigned char>(m_s[m_pos]))) {
+            ++m_pos;
+            anyDigit = true;
+        }
+        if (m_pos < m_s.size() && m_s[m_pos] == '.') {
+            ++m_pos;
+            while (m_pos < m_s.size() && std::isdigit(static_cast<unsigned char>(m_s[m_pos]))) {
+                ++m_pos;
+                anyDigit = true;
+            }
+        }
+        if (m_pos < m_s.size() && (m_s[m_pos] == 'e' || m_s[m_pos] == 'E')) {
+            ++m_pos;
+            if (m_pos < m_s.size() && (m_s[m_pos] == '+' || m_s[m_pos] == '-')) {
+                ++m_pos;
+            }
+            bool expDigit = false;
+            while (m_pos < m_s.size() && std::isdigit(static_cast<unsigned char>(m_s[m_pos]))) {
+                ++m_pos;
+                expDigit = true;
+            }
+            if (!expDigit) {
+                return false;
+            }
+        }
+        if (!anyDigit) {
+            return false;
+        }
+        const char* const first = m_s.data() + start;
+        const char* const last = m_s.data() + m_pos;
+        double val = 0.0;
+        const auto [ptr, ec] = std::from_chars(first, last, val);
+        if (ec != std::errc{} || ptr != last || !std::isfinite(val)) {
+            return false;
+        }
+        out = val;
+        return true;
+    }
+
+    bool parseInt32(std::int32_t& out)
+    {
+        double v = 0.0;
+        if (!parseDouble(v) || v < -2147483648.0 || v > 2147483647.0) {
+            return false;
+        }
+        out = static_cast<std::int32_t>(std::llround(v));
+        return true;
+    }
+
+    bool skipValue(int depth = 0)
+    {
+        if (depth > 32) {
+            return false;
+        }
+        const char c = peek();
+        if (c == '"') {
+            std::string tmp;
+            return parseString(tmp);
+        }
+        if (c == '{') {
+            consume('{');
+            if (consume('}')) {
+                return true;
+            }
+            while (true) {
+                std::string k;
+                if (!parseString(k) || !consume(':') || !skipValue(depth + 1)) {
+                    return false;
+                }
+                if (consume(',')) {
+                    continue;
+                }
+                return consume('}');
+            }
+        }
+        if (c == '[') {
+            consume('[');
+            if (consume(']')) {
+                return true;
+            }
+            while (true) {
+                if (!skipValue(depth + 1)) {
+                    return false;
+                }
+                if (consume(',')) {
+                    continue;
+                }
+                return consume(']');
+            }
+        }
+        if (c == 't' || c == 'f') {
+            bool b = false;
+            return parseBool(b);
+        }
+        if (c == 'n') {
+            if (m_s.substr(m_pos, 4) == "null") {
+                m_pos += 4;
+                return true;
+            }
+            return false;
+        }
+        double num = 0.0;
+        return parseDouble(num);
+    }
+
+private:
+    std::string_view m_s;
+    std::size_t m_pos = 0;
+};
+
+bool parseEntry(JsonCursor& cur, StoredOutputEntry& entry)
+{
+    if (!cur.consume('{')) {
+        return false;
+    }
+    if (cur.consume('}')) {
+        return !entry.name.empty();
+    }
+    while (true) {
+        std::string key;
+        if (!cur.parseString(key) || !cur.consume(':')) {
+            return false;
+        }
+        if (key == "name") {
+            if (!cur.parseString(entry.name)) {
+                return false;
+            }
+        } else if (key == "enabled") {
+            if (!cur.parseBool(entry.enabled)) {
+                return false;
+            }
+        } else if (key == "width") {
+            if (!cur.parseInt32(entry.width)) {
+                return false;
+            }
+        } else if (key == "height") {
+            if (!cur.parseInt32(entry.height)) {
+                return false;
+            }
+        } else if (key == "refreshMilliHz") {
+            if (!cur.parseInt32(entry.refreshMilliHz)) {
+                return false;
+            }
+        } else if (key == "x") {
+            if (!cur.parseInt32(entry.x)) {
+                return false;
+            }
+        } else if (key == "y") {
+            if (!cur.parseInt32(entry.y)) {
+                return false;
+            }
+        } else if (key == "scale") {
+            if (!cur.parseDouble(entry.scale)) {
+                return false;
+            }
+        } else if (key == "transform") {
+            if (!cur.parseInt32(entry.transform)) {
+                return false;
+            }
+        } else if (key == "adaptiveSync") {
+            if (!cur.parseBool(entry.adaptiveSync)) {
+                return false;
+            }
+        } else if (!cur.skipValue()) {
+            return false;
+        }
+
+        if (cur.consume(',')) {
+            continue;
+        }
+        if (!cur.consume('}')) {
+            return false;
+        }
+        break;
+    }
+    return !entry.name.empty() && entry.width > 0 && entry.height > 0 && entry.refreshMilliHz > 0
+        && std::isfinite(entry.scale) && entry.scale > 0.0 && entry.transform >= 0 && entry.transform <= 7;
+}
+
+} // namespace
+
+std::string OutputConfigStore::makeMonitorSetKey(const std::vector<OutputIdentity>& identities)
+{
+    std::vector<std::string> tokens;
+    tokens.reserve(identities.size());
+    for (const OutputIdentity& id : identities) {
+        std::string tok = escapeKeyPart(id.name);
+        if (!id.make.empty() || !id.model.empty() || !id.serial.empty()) {
+            tok.push_back('|');
+            tok.append(escapeKeyPart(id.make));
+            tok.push_back('|');
+            tok.append(escapeKeyPart(id.model));
+            tok.push_back('|');
+            tok.append(escapeKeyPart(id.serial));
+        }
+        tokens.push_back(std::move(tok));
+    }
+    std::sort(tokens.begin(), tokens.end());
+    std::string key;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0) {
+            key.push_back(',');
+        }
+        key.append(tokens[i]);
+    }
+    return key;
+}
+
+std::filesystem::path OutputConfigStore::defaultConfigPath()
+{
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg != '\0') {
+        return std::filesystem::path(xdg) / "phosphor" / "outputs.json";
+    }
+    if (const char* home = std::getenv("HOME"); home && *home != '\0') {
+        return std::filesystem::path(home) / ".config" / "phosphor" / "outputs.json";
+    }
+    return {};
+}
+
+void OutputConfigStore::setPath(std::filesystem::path path)
+{
+    m_path = std::move(path);
+}
+
+bool OutputConfigStore::load()
+{
+    if (m_path.empty()) {
+        m_profiles.clear();
+        return true;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(m_path, ec)) {
+        if (ec) {
+            return false;
+        }
+        m_profiles.clear();
+        return true;
+    }
+    if (!std::filesystem::is_regular_file(m_path, ec) || ec) {
+        return false;
+    }
+    constexpr std::uintmax_t kMaxConfigBytes = 1024ULL * 1024ULL;
+    const std::uintmax_t fileSize = std::filesystem::file_size(m_path, ec);
+    if (ec || fileSize > kMaxConfigBytes) {
+        return false;
+    }
+    std::ifstream ifs(m_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    std::string content(static_cast<std::size_t>(fileSize), '\0');
+    if (fileSize > 0 && !ifs.read(content.data(), static_cast<std::streamsize>(fileSize))) {
+        return false;
+    }
+    if (content.empty()) {
+        m_profiles.clear();
+        return true;
+    }
+
+    JsonCursor cur(content);
+    if (!cur.consume('{')) {
+        return false;
+    }
+    if (cur.consume('}')) {
+        cur.skipWs();
+        if (!cur.eof()) {
+            return false;
+        }
+        m_profiles.clear();
+        return true;
+    }
+
+    std::unordered_map<std::string, StoredOutputProfile, TransparentStringHash, std::equal_to<>> parsed;
+    while (true) {
+        std::string topKey;
+        if (!cur.parseString(topKey) || !cur.consume(':')) {
+            return false;
+        }
+        if (topKey == "profiles") {
+            if (!cur.consume('{')) {
+                return false;
+            }
+            if (!cur.consume('}')) {
+                while (true) {
+                    std::string profileKey;
+                    if (!cur.parseString(profileKey) || !cur.consume(':') || !cur.consume('[')) {
+                        return false;
+                    }
+                    StoredOutputProfile prof;
+                    prof.monitorSetKey = profileKey;
+                    if (!cur.consume(']')) {
+                        while (true) {
+                            StoredOutputEntry entry;
+                            if (!parseEntry(cur, entry)) {
+                                return false;
+                            }
+                            prof.outputs.push_back(std::move(entry));
+                            if (cur.consume(',')) {
+                                continue;
+                            }
+                            if (!cur.consume(']')) {
+                                return false;
+                            }
+                            break;
+                        }
+                    }
+                    parsed.insert_or_assign(profileKey, std::move(prof));
+                    if (cur.consume(',')) {
+                        continue;
+                    }
+                    if (!cur.consume('}')) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        } else if (!cur.skipValue()) {
+            return false;
+        }
+
+        if (cur.consume(',')) {
+            continue;
+        }
+        if (!cur.consume('}')) {
+            return false;
+        }
+        break;
+    }
+
+    cur.skipWs();
+    if (!cur.eof()) {
+        return false;
+    }
+    m_profiles = std::move(parsed);
+    return true;
+}
+
+bool OutputConfigStore::save() const
+{
+    if (m_path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path parent = m_path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return false;
+        }
+    }
+
+    std::vector<std::string> keys;
+    keys.reserve(m_profiles.size());
+    for (const auto& [k, _] : m_profiles) {
+        keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    os << std::setprecision(12);
+    os << "{\n  \"version\": 1,\n  \"profiles\": {\n";
+    for (std::size_t pi = 0; pi < keys.size(); ++pi) {
+        const StoredOutputProfile& prof = m_profiles.at(keys[pi]);
+        os << "    ";
+        writeJsonString(os, prof.monitorSetKey);
+        os << ": [\n";
+        for (std::size_t ei = 0; ei < prof.outputs.size(); ++ei) {
+            const StoredOutputEntry& e = prof.outputs[ei];
+            const double safeScale = (std::isfinite(e.scale) && e.scale > 0.0) ? e.scale : 1.0;
+            os << "      {\"name\": ";
+            writeJsonString(os, e.name);
+            os << ", \"enabled\": " << (e.enabled ? "true" : "false") << ", \"width\": " << e.width
+               << ", \"height\": " << e.height << ", \"refreshMilliHz\": " << e.refreshMilliHz << ", \"x\": " << e.x
+               << ", \"y\": " << e.y << ", \"scale\": " << safeScale << ", \"transform\": " << e.transform
+               << ", \"adaptiveSync\": " << (e.adaptiveSync ? "true" : "false") << "}";
+            if (ei + 1 < prof.outputs.size()) {
+                os << ",";
+            }
+            os << "\n";
+        }
+        os << "    ]";
+        if (pi + 1 < keys.size()) {
+            os << ",";
+        }
+        os << "\n";
+    }
+    os << "  }\n}\n";
+
+    const std::string payload = os.str();
+    std::string tmpl = (parent / ".outputs.json.tmp.XXXXXX").string();
+    const int fd = ::mkstemp(tmpl.data());
+    if (fd < 0) {
+        return false;
+    }
+    (void)::fchmod(fd, S_IRUSR | S_IWUSR);
+    std::size_t written = 0;
+    while (written < payload.size()) {
+        const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            ::unlink(tmpl.c_str());
+            return false;
+        }
+        if (n == 0) {
+            ::close(fd);
+            ::unlink(tmpl.c_str());
+            return false;
+        }
+        written += static_cast<std::size_t>(n);
+    }
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        ::close(fd);
+        ::unlink(tmpl.c_str());
+        return false;
+    }
+    if (::close(fd) != 0) {
+        ::unlink(tmpl.c_str());
+        return false;
+    }
+
+    if (::rename(tmpl.c_str(), m_path.c_str()) != 0) {
+        ::unlink(tmpl.c_str());
+        return false;
+    }
+    return true;
+}
+
+void OutputConfigStore::setProfile(StoredOutputProfile profile)
+{
+    if (profile.monitorSetKey.empty()) {
+        return;
+    }
+    std::string key = profile.monitorSetKey;
+    m_profiles.insert_or_assign(std::move(key), std::move(profile));
+}
+
+const StoredOutputProfile* OutputConfigStore::findProfile(std::string_view monitorSetKey) const noexcept
+{
+    const auto it = m_profiles.find(monitorSetKey);
+    return it != m_profiles.end() ? &it->second : nullptr;
+}
+
+} // namespace Phosphor

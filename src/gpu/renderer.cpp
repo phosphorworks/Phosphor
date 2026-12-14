@@ -74,7 +74,9 @@ bool Renderer::loadShaders()
     m_quadFrag = loadQsbShader(QStringLiteral(":/phosphor/shaders/quad.frag.qsb"));
     m_solidVert = loadQsbShader(QStringLiteral(":/phosphor/shaders/solid.vert.qsb"));
     m_solidFrag = loadQsbShader(QStringLiteral(":/phosphor/shaders/solid.frag.qsb"));
-    return m_quadVert.isValid() && m_quadFrag.isValid() && m_solidVert.isValid() && m_solidFrag.isValid();
+    m_gammaFrag = loadQsbShader(QStringLiteral(":/phosphor/shaders/gamma.frag.qsb"));
+    return m_quadVert.isValid() && m_quadFrag.isValid() && m_solidVert.isValid() && m_solidFrag.isValid()
+        && m_gammaFrag.isValid();
 }
 
 bool Renderer::init(GpuDevice* device)
@@ -108,6 +110,13 @@ bool Renderer::init(GpuDevice* device)
         return false;
     }
 
+    m_nearestSampler.reset(rhi->newSampler(QRhiSampler::Nearest, QRhiSampler::Nearest, QRhiSampler::None,
+                                           QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
+    if (!m_nearestSampler || !m_nearestSampler->create()) {
+        shutdown();
+        return false;
+    }
+
     const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
 
     // Layout SRBs define descriptor set layouts for cached graphics pipelines.
@@ -126,6 +135,17 @@ bool Renderer::init(GpuDevice* device)
         QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, nullptr, nullptr),
     });
     if (!m_texturedLayoutSrb->create()) {
+        shutdown();
+        return false;
+    }
+
+    m_gammaLayoutSrb.reset(rhi->newShaderResourceBindings());
+    m_gammaLayoutSrb->setBindings({
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, nullptr, sizeof(QuadParamsStd140)),
+        QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, nullptr, nullptr),
+        QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage, nullptr, nullptr),
+    });
+    if (!m_gammaLayoutSrb->create()) {
         shutdown();
         return false;
     }
@@ -202,6 +222,7 @@ void Renderer::shutdown()
     m_dmabufPool.shutdown();
     m_transientOffscreenSrbs.clear();
     m_pipelines.clear();
+    m_outputGammaLuts.clear();
     m_surfaceTextures.clear();
     m_dmabufSwapchains.clear();
     m_swapchains.clear();
@@ -209,8 +230,10 @@ void Renderer::shutdown()
 
     m_solidSrb.reset();
     m_ubo.reset();
+    m_gammaLayoutSrb.reset();
     m_texturedLayoutSrb.reset();
     m_solidLayoutSrb.reset();
+    m_nearestSampler.reset();
     m_sampler.reset();
     m_quadVbo.reset();
 
@@ -253,6 +276,17 @@ void Renderer::onOutputUpdated(OutputId id, std::int32_t pixelWidth, std::int32_
 
 void Renderer::onOutputRemoved(OutputId id)
 {
+    if (const auto git = m_outputGammaLuts.find(id); git != m_outputGammaLuts.end()) {
+        if (m_device) {
+            if (git->second.srb) {
+                m_device->deferredDestroy().enqueue(std::move(git->second.srb), m_frameSerial);
+            }
+            if (git->second.texture) {
+                m_device->deferredDestroy().enqueue(std::move(git->second.texture), m_frameSerial);
+            }
+        }
+        m_outputGammaLuts.erase(git);
+    }
     m_dmabufFailedSizes.erase(id);
     m_dmabufSwapchains.erase(id);
     if (auto it = m_swapchains.find(id); it != m_swapchains.end()) {
@@ -381,14 +415,120 @@ bool Renderer::ensureDmabufSrb(ClientDmabufPool::ImportedEntry& entry)
     return true;
 }
 
-QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled)
+Renderer::GammaLutEntry* Renderer::uploadOutputGammaLut(Compositor& compositor, OutputId outputId,
+                                                        QRhiCommandBuffer* cb)
+{
+    const OutputHot* const oh = compositor.outputs().hot(outputId);
+    const OutputCold* const oc = compositor.outputs().cold(outputId);
+    const bool hasValidLut = oh && oc && oh->gammaGeneration != 0 && !oc->gammaRed.empty()
+        && oc->gammaRed.size() == oc->gammaGreen.size() && oc->gammaRed.size() == oc->gammaBlue.size();
+    if (!hasValidLut) {
+        if (const auto git = m_outputGammaLuts.find(outputId); git != m_outputGammaLuts.end()) {
+            if (m_device) {
+                if (git->second.srb) {
+                    m_device->deferredDestroy().enqueue(std::move(git->second.srb), m_frameSerial);
+                }
+                if (git->second.texture) {
+                    m_device->deferredDestroy().enqueue(std::move(git->second.texture), m_frameSerial);
+                }
+            }
+            m_outputGammaLuts.erase(git);
+        }
+        return nullptr;
+    }
+    // Keep DPMS-off outputs pure black without discarding the cached LUT entry.
+    if (!oh->powerOn) {
+        return nullptr;
+    }
+
+    const std::int32_t lutSize = static_cast<std::int32_t>(oc->gammaRed.size());
+    GammaLutEntry& entry = m_outputGammaLuts[outputId];
+    if (entry.texture && entry.lutSize == lutSize && entry.uploadedGeneration == oh->gammaGeneration) {
+        return &entry;
+    }
+
+    QRhi* const rhi = m_device->rhi();
+    if (!entry.texture || entry.lutSize != lutSize) {
+        if (entry.srb) {
+            m_device->deferredDestroy().enqueue(std::move(entry.srb), m_frameSerial);
+        }
+        if (entry.texture) {
+            m_device->deferredDestroy().enqueue(std::move(entry.texture), m_frameSerial);
+        }
+        entry.srbSceneTargetId = 0;
+        entry.srbSceneTexture = nullptr;
+        entry.texture.reset(rhi->newTexture(QRhiTexture::RGBA32F, QSize(lutSize, 1), 1, {}));
+        if (!entry.texture || !entry.texture->create()) {
+            entry.texture.reset();
+            entry.lutSize = 0;
+            return nullptr;
+        }
+        entry.lutSize = lutSize;
+    }
+
+    QByteArray lutBytes(static_cast<qsizetype>(lutSize) * 4 * static_cast<qsizetype>(sizeof(float)), Qt::Uninitialized);
+    auto* const dst = reinterpret_cast<float*>(lutBytes.data());
+    constexpr float kInvMax16 = 1.0f / 65535.0f;
+    for (std::int32_t i = 0; i < lutSize; ++i) {
+        dst[i * 4 + 0] = static_cast<float>(oc->gammaRed[static_cast<std::size_t>(i)]) * kInvMax16;
+        dst[i * 4 + 1] = static_cast<float>(oc->gammaGreen[static_cast<std::size_t>(i)]) * kInvMax16;
+        dst[i * 4 + 2] = static_cast<float>(oc->gammaBlue[static_cast<std::size_t>(i)]) * kInvMax16;
+        dst[i * 4 + 3] = 1.0f;
+    }
+
+    QRhiTextureSubresourceUploadDescription subDesc(lutBytes.constData(), static_cast<quint32>(lutBytes.size()));
+    subDesc.setSourceSize(QSize(lutSize, 1));
+    QRhiTextureUploadEntry uploadEntry(0, 0, subDesc);
+    QRhiTextureUploadDescription uploadDesc({uploadEntry});
+    QRhiResourceUpdateBatch* const batch = rhi->nextResourceUpdateBatch();
+    batch->uploadTexture(entry.texture.get(), uploadDesc);
+    cb->resourceUpdate(batch);
+    entry.uploadedGeneration = oh->gammaGeneration;
+    return &entry;
+}
+
+bool Renderer::ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt)
+{
+    QRhiTexture* const sceneTexture = sceneRt.texture.get();
+    if (!entry.texture || !sceneTexture || !m_ubo || sceneRt.id == 0) {
+        return false;
+    }
+    if (entry.srb && entry.srbUboGeneration == m_uboGeneration && entry.srbSceneTargetId == sceneRt.id
+        && entry.srbSceneTexture == sceneTexture) {
+        return true;
+    }
+    QRhi* const rhi = m_device->rhi();
+    const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
+    auto newSrb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
+    newSrb->setBindings({
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(), sizeof(QuadParamsStd140)),
+        QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, sceneTexture,
+                                                  m_nearestSampler.get()),
+        QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage, entry.texture.get(),
+                                                  m_nearestSampler.get()),
+    });
+    if (!newSrb->create()) {
+        return false;
+    }
+    if (entry.srb) {
+        m_device->deferredDestroy().enqueue(std::move(entry.srb), m_frameSerial);
+    }
+    entry.srb = std::move(newSrb);
+    entry.srbUboGeneration = m_uboGeneration;
+    entry.srbSceneTargetId = sceneRt.id;
+    entry.srbSceneTexture = sceneTexture;
+    return true;
+}
+
+QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled,
+                                            bool gammaLut)
 {
     if (!rpDesc) {
         return nullptr;
     }
     const QVector<quint32> rpFormat = rpDesc->serializedFormat();
     for (const auto& entry : m_pipelines) {
-        if (entry.key.textured == textured && entry.key.blendEnabled == blendEnabled
+        if (entry.key.textured == textured && entry.key.blendEnabled == blendEnabled && entry.key.gammaLut == gammaLut
             && entry.key.rpFormat == rpFormat) {
             return entry.pipeline.get();
         }
@@ -400,7 +540,13 @@ QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, bo
     pipe->setCullMode(QRhiGraphicsPipeline::None);
     pipe->setFlags(QRhiGraphicsPipeline::UsesScissor);
 
-    if (textured) {
+    if (gammaLut) {
+        pipe->setShaderStages({
+            {QRhiShaderStage::Vertex, m_quadVert},
+            {QRhiShaderStage::Fragment, m_gammaFrag},
+        });
+        pipe->setShaderResourceBindings(m_gammaLayoutSrb.get());
+    } else if (textured) {
         pipe->setShaderStages({
             {QRhiShaderStage::Vertex, m_quadVert},
             {QRhiShaderStage::Fragment, m_quadFrag},
@@ -434,12 +580,12 @@ QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, bo
 
     if (!pipe->create()) {
         qCWarning(lcPhosphorRenderer) << "Failed to create QRhiGraphicsPipeline (textured=" << textured
-                                      << "blend=" << blendEnabled << ")";
+                                      << "blend=" << blendEnabled << "gammaLut=" << gammaLut << ")";
         return nullptr;
     }
 
     QRhiGraphicsPipeline* raw = pipe.get();
-    m_pipelines.push_back(PipelineEntry{PipelineKey{rpFormat, textured, blendEnabled}, std::move(pipe)});
+    m_pipelines.push_back(PipelineEntry{PipelineKey{rpFormat, textured, blendEnabled, gammaLut}, std::move(pipe)});
     return raw;
 }
 
@@ -663,7 +809,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         if (out.needsBackgroundClear) {
             totalUboSlots += 1;
         }
-        totalUboSlots += out.draws.size() + out.debugOverlays.size();
+        // Reserve 1 extra UBO slot per output for optional software gamma LUT blit.
+        totalUboSlots += out.draws.size() + out.debugOverlays.size() + 1;
     }
     if (!ensureUboCapacity(std::max<std::size_t>(1, totalUboSlots))) {
         return 0;
@@ -790,6 +937,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         QuadDrawItem clearItem;
         std::uint32_t clearUboSlot = 0;
         bool hasClear = false;
+        PooledRenderTarget* gammaSceneRt = nullptr;
+        GammaLutEntry* gammaLut = nullptr;
+        std::uint32_t gammaUboSlot = 0;
         std::vector<PreparedDraw> draws;
         std::vector<PreparedDraw> debugOverlays;
     };
@@ -878,6 +1028,34 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             po.debugOverlays.push_back(pd);
         }
 
+        if (GammaLutEntry* const lut = uploadOutputGammaLut(compositor, out.output, cb)) {
+            if (PooledRenderTarget* const sceneRt =
+                    m_rtPool.acquire(rhi, QSize(out.pixelWidth, out.pixelHeight), QRhiTexture::RGBA8, m_frameSerial)) {
+                if (ensureGammaSrb(*lut, *sceneRt)) {
+                    po.gammaSceneRt = sceneRt;
+                    po.gammaLut = lut;
+                    QuadDrawItem gammaQuad;
+                    gammaQuad.op = DrawOpKind::OffscreenTexture;
+                    gammaQuad.dstPixels = RectI{0, 0, out.pixelWidth, out.pixelHeight};
+                    gammaQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+                    gammaQuad.colorRgba = {1.0f / static_cast<float>(lut->lutSize), 0.0f, 0.0f, 1.0f};
+                    gammaQuad.opacity = 1.0f;
+                    gammaQuad.opaque = true;
+                    gammaQuad.formatFlags = QuadFormatFlags::IgnoreAlpha;
+                    if (rhi->isYUpInFramebuffer()) {
+                        gammaQuad.formatFlags = gammaQuad.formatFlags | QuadFormatFlags::YInvert;
+                    }
+                    const std::uint32_t gSlot = nextUboSlot++;
+                    QuadParamsStd140 gParams{};
+                    fillQuadParams(gammaQuad, out.pixelWidth, out.pixelHeight, gParams);
+                    gParams.flags[2] = lut->lutSize;
+                    std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(gSlot) * m_uboStride, &gParams,
+                                sizeof(gParams));
+                    po.gammaUboSlot = gSlot;
+                }
+            }
+        }
+
         preparedOutputs.push_back(std::move(po));
     }
 
@@ -936,9 +1114,19 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     // Stage 4: Execute output passes with PreserveColorContents + damage scissors.
     for (auto& po : preparedOutputs) {
         const OutputFramePlan& out = *po.plan;
-        QRhiTextureRenderTarget* const rt = po.target.renderTarget();
-        QRhiRenderPassDescriptor* const rpDesc = po.target.renderPassDesc();
-        cb->beginPass(rt, QColor(0, 0, 0, 0), {1.0f, 0});
+        QRhiTextureRenderTarget* const finalRt = po.target.renderTarget();
+        QRhiRenderPassDescriptor* const finalRpDesc = po.target.renderPassDesc();
+        QRhiGraphicsPipeline* const gPipe = (po.gammaSceneRt && po.gammaLut && po.gammaLut->srb)
+            ? pipelineFor(finalRpDesc, /*textured=*/true, /*blendEnabled=*/false, /*gammaLut=*/true)
+            : nullptr;
+        const bool useGammaPass = (gPipe != nullptr);
+        QRhiTextureRenderTarget* const sceneRt = useGammaPass ? po.gammaSceneRt->renderTarget.get() : finalRt;
+        QRhiRenderPassDescriptor* const sceneRpDesc =
+            useGammaPass ? po.gammaSceneRt->renderPassDesc.get() : finalRpDesc;
+        const QColor passClear = useGammaPass
+            ? QColor::fromRgbF(out.backgroundColor[0], out.backgroundColor[1], out.backgroundColor[2], 1.0f)
+            : QColor(0, 0, 0, 0);
+        cb->beginPass(sceneRt, passClear, {1.0f, 0});
 
         if (po.hasClear) {
             PreparedDraw clearDraw;
@@ -946,7 +1134,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             clearDraw.uboSlot = po.clearUboSlot;
             clearDraw.blendEnabled = false;
             for (std::size_t r = 0; r < out.clearDamagePx.size(); ++r) {
-                emitDraw(cb, rpDesc, out.pixelWidth, out.pixelHeight, clearDraw, nullptr, out.clearDamagePx[r]);
+                if (!useGammaPass) {
+                    emitDraw(cb, sceneRpDesc, out.pixelWidth, out.pixelHeight, clearDraw, nullptr,
+                             out.clearDamagePx[r]);
+                }
                 ++m_stats.backgroundClearsSubmitted;
             }
         } else {
@@ -960,7 +1151,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                 const RectI& dmg = out.renderDamagePx[r];
                 if (dmg.intersects(pd.item->dstPixels)) {
-                    emitDraw(cb, rpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, dmg);
+                    emitDraw(cb, sceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, dmg);
                 }
             }
         }
@@ -969,12 +1160,35 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                 const RectI& dmg = out.renderDamagePx[r];
                 if (dmg.intersects(pd.item->dstPixels)) {
-                    emitDraw(cb, rpDesc, out.pixelWidth, out.pixelHeight, pd, nullptr, dmg);
+                    emitDraw(cb, sceneRpDesc, out.pixelWidth, out.pixelHeight, pd, nullptr, dmg);
                 }
             }
         }
 
         cb->endPass();
+
+        if (useGammaPass) {
+            // finalRt preserves undamaged swapchain pixels (PreserveColorContents), so
+            // scissor the 1:1 gamma LUT blit strictly to out.renderDamagePx.
+            cb->beginPass(finalRt, QColor(0, 0, 0, 0), {1.0f, 0});
+            cb->setGraphicsPipeline(gPipe);
+            cb->setViewport(
+                QRhiViewport(0.0f, 0.0f, static_cast<float>(out.pixelWidth), static_cast<float>(out.pixelHeight)));
+            const QRhiCommandBuffer::DynamicOffset dynOffset(0, static_cast<quint32>(po.gammaUboSlot * m_uboStride));
+            cb->setShaderResources(po.gammaLut->srb.get(), 1, &dynOffset);
+            const QRhiCommandBuffer::VertexInput vbufBinding(m_quadVbo.get(), 0);
+            cb->setVertexInput(0, 1, &vbufBinding);
+            for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
+                const RectI clipped = clampToTarget(out.renderDamagePx[r], out.pixelWidth, out.pixelHeight);
+                if (clipped.isEmpty()) {
+                    continue;
+                }
+                cb->setScissor(toRhiScissor(clipped, out.pixelHeight));
+                cb->draw(4);
+                ++m_stats.drawsSubmitted;
+            }
+            cb->endPass();
+        }
     }
 
     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();

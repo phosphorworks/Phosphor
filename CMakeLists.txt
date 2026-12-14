@@ -151,6 +151,8 @@ add_library(phosphor_core STATIC
     src/core/input.cpp
     src/core/LayoutTransaction.h
     src/core/layouttransaction.cpp
+    src/core/OutputConfigStore.h
+    src/core/outputconfigstore.cpp
     src/core/Compositor.h
     src/core/compositor.cpp
     src/backend/DmabufTypes.h
@@ -199,6 +201,18 @@ add_library(phosphor_core STATIC
     src/wayland/wlrlayershell.cpp
     src/wayland/ExtSessionLock.h
     src/wayland/extsessionlock.cpp
+    src/wayland/WlDataDevice.h
+    src/wayland/wldatadevice.cpp
+    src/wayland/ForeignToplevel.h
+    src/wayland/foreigntoplevel.cpp
+    src/wayland/ExtWorkspace.h
+    src/wayland/extworkspace.cpp
+    src/wayland/WlrOutputManagement.h
+    src/wayland/wlroutputmanagement.cpp
+    src/wayland/WlrOutputPower.h
+    src/wayland/wlroutputpower.cpp
+    src/wayland/WlrGammaControl.h
+    src/wayland/wlrgammacontrol.cpp
     src/wayland/XdgShell.h
     src/wayland/xdgshell.cpp
     src/wayland/XdgActivation.h
@@ -224,6 +238,14 @@ phosphor_add_wayland_server_protocol(phosphor_core "unstable/idle-inhibit/idle-i
 phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-session-lock/ext-session-lock-v1.xml" "ext-session-lock-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1")
 phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml" "wlr-layer-shell-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/primary-selection/primary-selection-unstable-v1.xml" "primary-selection-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml" "xdg-toplevel-drag-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml" "ext-foreign-toplevel-list-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-data-control-unstable-v1.xml" "wlr-data-control-unstable-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-foreign-toplevel-management-unstable-v1.xml" "wlr-foreign-toplevel-management-unstable-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-output-management-unstable-v1.xml" "wlr-output-management-unstable-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-output-power-management-unstable-v1.xml" "wlr-output-power-management-unstable-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-gamma-control-unstable-v1.xml" "wlr-gamma-control-unstable-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-activation/xdg-activation-v1.xml" "xdg-activation-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-dialog/xdg-dialog-v1.xml" "xdg-dialog-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml" "xdg-toplevel-icon-v1")
@@ -277,6 +299,18 @@ set(PHOSPHOR_EXT_BACKGROUND_EFFECT_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/
 if(EXISTS "${PHOSPHOR_EXT_BACKGROUND_EFFECT_V1_XML}")
     phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-background-effect/ext-background-effect-v1.xml" "ext-background-effect-v1")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT=1)
+endif()
+
+set(PHOSPHOR_EXT_DATA_CONTROL_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-data-control/ext-data-control-v1.xml")
+if(EXISTS "${PHOSPHOR_EXT_DATA_CONTROL_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-data-control/ext-data-control-v1.xml" "ext-data-control-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_EXT_DATA_CONTROL=1)
+endif()
+
+set(PHOSPHOR_EXT_WORKSPACE_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-workspace/ext-workspace-v1.xml")
+if(EXISTS "${PHOSPHOR_EXT_WORKSPACE_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-workspace/ext-workspace-v1.xml" "ext-workspace-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_EXT_WORKSPACE=1)
 endif()
 
 target_include_directories(phosphor_core
@@ -377,6 +411,7 @@ qt6_add_shaders(phosphor_gpu "phosphor_gpu_shaders"
         src/gpu/shaders/quad.frag
         src/gpu/shaders/solid.vert
         src/gpu/shaders/solid.frag
+        src/gpu/shaders/gamma.frag
 )
 
 target_link_libraries(phosphor_gpu

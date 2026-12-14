@@ -239,6 +239,7 @@ void WlSeatGlobal::setKeyboardFocus(SurfaceId surfaceId)
 
     m_compositor->input().setKeyboardFocus(surfaceId);
     updateInhibitorsForFocus(surfaceId);
+    m_compositor->dataDevice().onKeyboardFocusChanged(surfaceId);
 
     if (surfaceId.isValid()) {
         if (wl_resource* newRes = surfaceResource(surfaceId)) {

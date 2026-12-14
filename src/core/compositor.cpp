@@ -177,7 +177,9 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
         || !m_wlFractionalScale.init(this, dpy) || !m_wlSinglePixelBuffer.init(this, dpy)
         || !m_wlContentType.init(this, dpy) || !m_extBackgroundEffect.init(this, dpy)
         || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy) || !m_wlrLayerShell.init(this, dpy)
-        || !m_extSessionLock.init(this, dpy)) {
+        || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy) || !m_foreignToplevel.init(*this, dpy)
+        || !m_extWorkspace.init(*this, dpy) || !m_wlrOutputManagement.init(*this, dpy)
+        || !m_wlrOutputPower.init(*this, dpy) || !m_wlrGammaControl.init(*this, dpy)) {
         shutdown();
         return false;
     }
@@ -230,6 +232,12 @@ void Compositor::shutdown()
         }
     }
 
+    m_wlrGammaControl.destroy();
+    m_wlrOutputPower.destroy();
+    m_wlrOutputManagement.destroy();
+    m_extWorkspace.destroy();
+    m_foreignToplevel.destroy();
+    m_wlDataDevice.destroy();
     m_extSessionLock.destroy();
     m_wlrLayerShell.destroy();
     m_extIdle.destroy();
@@ -268,6 +276,12 @@ void Compositor::shutdown()
     });
     m_wlSyncObj.shutdown();
 
+    m_wlrGammaControl.clearBindings();
+    m_wlrOutputPower.clearBindings();
+    m_wlrOutputManagement.clearBindings();
+    m_extWorkspace.clearBindings();
+    m_foreignToplevel.clearBindings();
+    m_wlDataDevice.clearBindings();
     m_extSessionLock.clearBindings();
     m_wlrLayerShell.clearBindings();
     m_extIdle.clearBindings();
@@ -359,6 +373,8 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     hot.pixelWidth = spec.width;
     hot.pixelHeight = spec.height;
     hot.refreshMilliHz = spec.refreshMilliHz;
+    hot.physicalWidthMm = spec.physicalWidthMm;
+    hot.physicalHeightMm = spec.physicalHeightMm;
     hot.fractionalScale = spec.scale;
     hot.wlScale = wlScaleFromFractional(spec.scale);
     hot.logicalGeometry = RectI{
@@ -375,9 +391,13 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     OutputCold cold;
     cold.name = spec.name;
     cold.description = "Phosphor " + backendName + " output " + spec.name;
-    cold.make = "Phosphor";
-    cold.model = backendName;
-    cold.serial = spec.name;
+    cold.make = spec.make.empty() ? std::string("Phosphor") : spec.make;
+    cold.model = spec.model.empty() ? backendName : spec.model;
+    cold.serial = spec.serial.empty() ? spec.name : spec.serial;
+    cold.modes = spec.modes;
+    if (cold.modes.empty()) {
+        cold.modes.push_back(OutputModeInfo{spec.width, spec.height, spec.refreshMilliHz, true});
+    }
 
     const OutputId id = m_outputs.emplace(hot, std::move(cold));
     const NodeId outNode = m_scene.createNode(NodeKind::Output, m_scene.root(), spec.name);
@@ -398,6 +418,9 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
         return {};
     }
     syncLockBackdrops();
+    m_wlrOutputManagement.notifyOutputsChanged();
+    m_foreignToplevel.onOutputsChanged();
+    m_extWorkspace.notifyWorkspacesChanged();
     if (m_observer.onOutputAdded || m_placementObserver.onOutputAdded) {
         if (const OutputHot* const oh = m_outputs.hot(id)) {
             if (const OutputCold* const oc = m_outputs.cold(id)) {
@@ -453,6 +476,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     }
 
     m_outputManager.notifyOutputUpdated(id);
+    m_wlrOutputManagement.notifyOutputsChanged();
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
@@ -512,6 +536,7 @@ bool Compositor::setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_
     }
     if (refreshChanged) {
         m_outputManager.notifyOutputUpdated(id);
+        m_wlrOutputManagement.notifyOutputsChanged();
         if (m_observer.onOutputUpdated) {
             m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
         }
@@ -564,6 +589,7 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
         m_outputSchedulers[oh->bitIndex].markDamage();
     }
     m_outputManager.notifyOutputUpdated(id);
+    m_wlrOutputManagement.notifyOutputsChanged();
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
@@ -611,6 +637,7 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
         m_outputSchedulers[oh->bitIndex].markDamage();
     }
     m_outputManager.notifyOutputUpdated(id);
+    m_wlrOutputManagement.notifyOutputsChanged();
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
         const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid);
@@ -655,6 +682,9 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     }
     syncLockBackdrops();
     m_extSessionLock.onOutputAvailabilityChanged();
+    m_wlrOutputManagement.notifyOutputsChanged();
+    m_foreignToplevel.onOutputsChanged();
+    m_extWorkspace.notifyWorkspacesChanged();
     if (m_observer.onOutputUpdated) {
         if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
             if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
@@ -670,6 +700,181 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
         }
     }
     return true;
+}
+
+bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    if (!oh) {
+        return false;
+    }
+    if (oh->powerOn == powerOn) {
+        return true;
+    }
+    oh->powerOn = powerOn;
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+    m_wlrOutputPower.onOutputPowerChanged(id, powerOn);
+    return true;
+}
+
+bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    if (!oh) {
+        return false;
+    }
+    if (oh->adaptiveSync == enabled) {
+        return true;
+    }
+    oh->adaptiveSync = enabled;
+    m_wlrOutputManagement.notifyOutputsChanged();
+    return true;
+}
+
+bool Compositor::setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, std::vector<std::uint16_t> green,
+                                   std::vector<std::uint16_t> blue)
+{
+    constexpr std::size_t kMaxGammaLutSize = 16384;
+    OutputHot* const oh = m_outputs.hot(id);
+    OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc || red.empty() || red.size() > kMaxGammaLutSize || red.size() != green.size()
+        || red.size() != blue.size()) {
+        return false;
+    }
+    oc->gammaRed = std::move(red);
+    oc->gammaGreen = std::move(green);
+    oc->gammaBlue = std::move(blue);
+    ++oh->gammaGeneration;
+    if (oh->gammaGeneration == 0) {
+        oh->gammaGeneration = 1;
+    }
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+    return true;
+}
+
+bool Compositor::clearOutputGammaLut(OutputId id)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc) {
+        return false;
+    }
+    if (oc->gammaRed.empty() && oc->gammaGreen.empty() && oc->gammaBlue.empty()) {
+        return true;
+    }
+    oc->gammaRed.clear();
+    oc->gammaGreen.clear();
+    oc->gammaBlue.clear();
+    ++oh->gammaGeneration;
+    if (oh->gammaGeneration == 0) {
+        oh->gammaGeneration = 1;
+    }
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+    return true;
+}
+
+void Compositor::setOutputConfigPath(std::filesystem::path path)
+{
+    m_outputConfigStore.setPath(std::move(path));
+    (void)m_outputConfigStore.load();
+}
+
+void Compositor::saveCurrentOutputConfigProfile()
+{
+    if (m_outputConfigStore.path().empty() || m_outputs.empty()) {
+        return;
+    }
+    std::vector<OutputIdentity> ids;
+    StoredOutputProfile profile;
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        const OutputCold* const oc = m_outputs.cold(oid);
+        if (!oh || !oc) {
+            continue;
+        }
+        ids.push_back(OutputIdentity{oc->name, oc->make, oc->model, oc->serial});
+        StoredOutputEntry entry;
+        entry.name = oc->name;
+        entry.enabled = oh->enabled;
+        entry.width = oh->pixelWidth;
+        entry.height = oh->pixelHeight;
+        entry.refreshMilliHz = oh->refreshMilliHz;
+        entry.x = oh->logicalGeometry.x;
+        entry.y = oh->logicalGeometry.y;
+        entry.scale = oh->fractionalScale;
+        entry.transform = oh->transform;
+        entry.adaptiveSync = oh->adaptiveSync;
+        profile.outputs.push_back(std::move(entry));
+    }
+    profile.monitorSetKey = OutputConfigStore::makeMonitorSetKey(ids);
+    m_outputConfigStore.setProfile(std::move(profile));
+    (void)m_outputConfigStore.save();
+}
+
+bool Compositor::applyStoredOutputConfigForCurrentSet()
+{
+    if (m_outputs.empty()) {
+        return false;
+    }
+    std::vector<OutputIdentity> ids;
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputCold* const oc = m_outputs.cold(oid)) {
+            ids.push_back(OutputIdentity{oc->name, oc->make, oc->model, oc->serial});
+        }
+    }
+    const std::string key = OutputConfigStore::makeMonitorSetKey(ids);
+    const StoredOutputProfile* const prof = m_outputConfigStore.findProfile(key);
+    if (!prof) {
+        return false;
+    }
+    for (const StoredOutputEntry& e : prof->outputs) {
+        const OutputId oid = outputByName(e.name);
+        if (!oid.isValid()) {
+            continue;
+        }
+        (void)setOutputEnabled(oid, e.enabled);
+        if (e.enabled) {
+            (void)setOutputMode(oid, e.width, e.height, e.refreshMilliHz);
+            (void)setOutputTransform(oid, e.transform);
+            (void)setOutputScale(oid, e.scale);
+            (void)setOutputPosition(oid, e.x, e.y);
+            (void)setOutputAdaptiveSync(oid, e.adaptiveSync);
+        }
+    }
+    return true;
+}
+
+void Compositor::attachDragIconNode(NodeId nodeId)
+{
+    if (!nodeId.isValid() || !m_layerOverlay.isValid()) {
+        return;
+    }
+    m_scene.reparent(nodeId, m_layerOverlay);
+    m_scene.setPosition(nodeId, static_cast<std::int32_t>(std::floor(m_input.pointerX())),
+                        static_cast<std::int32_t>(std::floor(m_input.pointerY())));
+    m_scene.setEnabled(nodeId, true);
+    damageAllOutputs();
+}
+
+void Compositor::onWlOutputResourceBound(OutputId /*outputId*/, wl_resource* /*outputRes*/)
+{
+    m_foreignToplevel.onOutputsChanged();
+    m_extWorkspace.notifyWorkspacesChanged();
+}
+
+void Compositor::onWlOutputResourceDestroyed(wl_resource* outputRes)
+{
+    m_foreignToplevel.onWlOutputResourceDestroyed(outputRes);
+    m_extWorkspace.onWlOutputResourceDestroyed(outputRes);
 }
 
 bool Compositor::removeOutput(OutputId id)
@@ -766,12 +971,16 @@ bool Compositor::removeOutput(OutputId id)
     }
 
     m_outputManager.unpublishOutput(id);
+    m_wlrOutputPower.onOutputRemoved(id);
+    m_wlrGammaControl.onOutputRemoved(id);
     if (sceneNode.isValid()) {
         m_scene.destroyNode(sceneNode);
     }
     m_outputs.erase(id);
     syncLockBackdrops();
     m_extSessionLock.onOutputAvailabilityChanged();
+    m_wlrOutputManagement.notifyOutputsChanged();
+    m_extWorkspace.notifyWorkspacesChanged();
     if (bitIndex < 64) {
         m_outputDamageRings[bitIndex] = OutputDamageRing{};
         m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
@@ -790,6 +999,7 @@ bool Compositor::removeOutput(OutputId id)
             vh->output = fallbackOutput;
         }
     }
+    m_foreignToplevel.onOutputsChanged();
     if (unmappedAnyLock && m_sessionLocked) {
         focusLockSurface();
     } else if (closedAnyLayer) {
@@ -845,6 +1055,7 @@ void Compositor::destroySurface(SurfaceId id)
         m_observer.onSurfaceDestroyed(m_observer.userData, id);
     }
     m_wlSeat.onSurfaceDestroyed(id);
+    m_wlDataDevice.onSurfaceDestroyed(id);
 
     // Detach and unmap child subsurfaces before destroying this surface's containerNode.
     std::vector<SurfaceId> orphanedSubsurfaces;
@@ -909,6 +1120,10 @@ void Compositor::destroySurface(SurfaceId id)
             }
         }
         if (unmappedView.isValid()) {
+            if (const ViewHot* const uvh = m_views.hot(unmappedView); uvh && uvh->toplevel.isValid()) {
+                m_wlDataDevice.onToplevelUnmappedOrDestroyed(uvh->toplevel);
+            }
+            m_foreignToplevel.onViewClosed(unmappedView);
             if (m_input.activeView() == unmappedView) {
                 focusTopmostMappedView();
             }
@@ -1943,6 +2158,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         hasLiveMappableRole = (layerSurf != nullptr && layerSurf->configured && !layerSurf->closed);
     } else if (sh->role == SurfaceRole::SessionLock) {
         hasLiveMappableRole = (lockSurf != nullptr && lockSurf->active && lockSurf->configured && m_sessionLocked);
+    } else if (sh->role == SurfaceRole::DragIcon) {
+        hasLiveMappableRole = (m_wlDataDevice.isDragActive() && m_wlDataDevice.dragIconSurface() == surfaceId);
     }
     const bool isCursorRole = (sh->role == SurfaceRole::Cursor);
     const bool contentVisible = sh->committed.mapped && hasLiveMappableRole && (!xdg || xdg->configured);
@@ -2008,10 +2225,13 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (!m_input.activeView().isValid()) {
                         focusView(tl->view);
                     }
+                    m_foreignToplevel.onViewMapped(tl->view);
                     if (m_placementObserver.onViewMapped) {
                         m_placementObserver.onViewMapped(m_placementObserver.userData, tl->view);
                     }
                 } else if (!contentVisible && viewWasMapped) {
+                    m_wlDataDevice.onToplevelUnmappedOrDestroyed(xdg->toplevel);
+                    m_foreignToplevel.onViewClosed(tl->view);
                     if (m_input.activeView() == tl->view) {
                         focusTopmostMappedView();
                     }
@@ -2972,6 +3192,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
         endInteractiveGrab(/*cancelled=*/true);
     }
     m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+    m_wlDataDevice.onToplevelUnmappedOrDestroyed(id);
     m_xdgDecoration.onToplevelDestroyed(id);
     m_xdgDialog.onToplevelDestroyed(id);
     m_xdgForeign.onToplevelDestroyed(id);
@@ -2980,14 +3201,21 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
             continue;
         }
         if (XdgToplevelHot* const other = m_xdgToplevels.hot(otherId)) {
+            bool parentCleared = false;
             if (other->parent == id) {
                 other->parent = {};
+                parentCleared = true;
             }
             if (other->foreignParent == id) {
                 other->foreignParent = {};
+                parentCleared = true;
+            }
+            if (parentCleared && other->view.isValid()) {
+                m_foreignToplevel.onViewUpdated(other->view);
             }
         }
     }
+    m_foreignToplevel.onViewClosed(viewId);
     if (m_placementObserver.onViewDestroyed) {
         m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
     }
@@ -3276,7 +3504,9 @@ bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, 
         return false;
     }
     if (self->m_wlSeat.isPrivilegedGlobal(global) || self->m_extSessionLock.isPrivilegedGlobal(global)
-        || self->m_wlSecurityContext.isPrivilegedGlobal(global)) {
+        || self->m_wlSecurityContext.isPrivilegedGlobal(global) || self->m_wlDataDevice.isPrivilegedGlobal(global)
+        || self->m_foreignToplevel.isPrivilegedGlobal(global) || self->m_wlrOutputManagement.isPrivilegedGlobal(global)
+        || self->m_wlrOutputPower.isPrivilegedGlobal(global) || self->m_wlrGammaControl.isPrivilegedGlobal(global)) {
         return self->isClientPrivileged(const_cast<wl_client*>(client));
     }
     return true;
@@ -3340,7 +3570,7 @@ void Compositor::setRaiseOnFocus(bool enabled) noexcept
 
 SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY, double globalX,
                                          double globalY, ViewId currentView, std::uint32_t depth, double& outLocalX,
-                                         double& outLocalY, ViewId* outView) const noexcept
+                                         double& outLocalY, ViewId* outView, ViewId excludeView) const noexcept
 {
     constexpr std::uint32_t MaxSceneDepth = 128;
     if (depth >= MaxSceneDepth) {
@@ -3360,6 +3590,9 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
         }
     }
     const ViewId effectiveView = nh->view.isValid() ? nh->view : currentView;
+    if (excludeView.isValid() && effectiveView == excludeView) {
+        return {};
+    }
 
     // Walk children top-to-bottom (lastChild -> prevSibling).
     for (NodeId child = nh->lastChild; child.isValid();) {
@@ -3369,7 +3602,7 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
         }
         const NodeId prev = ch->prevSibling;
         const SurfaceId hit = hitTestNodeReverse(child, gx, gy, globalX, globalY, effectiveView, depth + 1, outLocalX,
-                                                 outLocalY, outView);
+                                                 outLocalY, outView, excludeView);
         if (hit.isValid()) {
             return hit;
         }
@@ -3379,7 +3612,7 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     if (nh->kind == NodeKind::Surface && nh->surface.isValid()) {
         const SurfaceHot* const sh = m_surfaces.hot(nh->surface);
         const SurfaceCold* const sc = m_surfaces.cold(nh->surface);
-        if (sh && sc && sh->committed.mapped && sh->role != SurfaceRole::Cursor) {
+        if (sh && sc && sh->committed.mapped && sh->role != SurfaceRole::Cursor && sh->role != SurfaceRole::DragIcon) {
             const double lx = globalX - static_cast<double>(gx);
             const double ly = globalY - static_cast<double>(gy);
             if (lx >= 0.0 && ly >= 0.0 && lx < static_cast<double>(nh->localGeometry.width)
@@ -3410,15 +3643,16 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     return {};
 }
 
-SurfaceId Compositor::surfaceAt(double globalX, double globalY, double& outLocalX, double& outLocalY,
-                                ViewId* outView) const noexcept
+SurfaceId Compositor::surfaceAt(double globalX, double globalY, double& outLocalX, double& outLocalY, ViewId* outView,
+                                ViewId excludeView) const noexcept
 {
     outLocalX = 0.0;
     outLocalY = 0.0;
     if (outView) {
         *outView = ViewId{};
     }
-    return hitTestNodeReverse(m_scene.root(), 0, 0, globalX, globalY, ViewId{}, 0, outLocalX, outLocalY, outView);
+    return hitTestNodeReverse(m_scene.root(), 0, 0, globalX, globalY, ViewId{}, 0, outLocalX, outLocalY, outView,
+                              excludeView);
 }
 
 void Compositor::focusTopmostMappedView()
@@ -3477,6 +3711,7 @@ void Compositor::focusView(ViewId viewId)
         if (prevVh->toplevel.isValid()) {
             sendToplevelActivation(prevVh->toplevel, false);
         }
+        m_foreignToplevel.onViewUpdated(prevView);
     }
 
     if (!viewId.isValid()) {
@@ -3510,6 +3745,7 @@ void Compositor::focusView(ViewId viewId)
     if (!exclusiveLayer.isValid()) {
         m_wlSeat.setKeyboardFocus(nextVh->surface);
     }
+    m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewFocusChanged) {
         m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
     }
@@ -3647,6 +3883,10 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
         updateInteractiveGrabMotion(globalX, globalY);
         return;
     }
+    if (m_wlDataDevice.isDragActive()) {
+        m_wlDataDevice.onPointerMotion(timeMs, globalX, globalY);
+        return;
+    }
     updatePointerFocusAt(globalX, globalY, timeMs, /*sendMotion=*/true);
 }
 
@@ -3684,6 +3924,10 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
         updateInteractiveGrabMotion(nextX, nextY);
         return;
     }
+    if (m_wlDataDevice.isDragActive()) {
+        m_wlDataDevice.onPointerMotion(timeMs, nextX, nextY);
+        return;
+    }
     updatePointerFocusAt(nextX, nextY, timeMs, /*sendMotion=*/true);
 }
 
@@ -3693,6 +3937,13 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         return;
     }
     notifyUserActivity();
+    if (m_wlDataDevice.isDragActive()) {
+        if (!pressed && m_input.pressedButtons().empty()) {
+            m_wlDataDevice.onPointerButtonReleased();
+            updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
+        }
+        return;
+    }
     if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
             || m_input.pressedButtons().empty()) {
@@ -3822,6 +4073,7 @@ WorkspaceId Compositor::createWorkspace(std::string_view name)
     if (!m_activeWorkspace.isValid()) {
         m_activeWorkspace = id;
     }
+    m_extWorkspace.notifyWorkspacesChanged();
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
     }
@@ -3876,6 +4128,7 @@ bool Compositor::removeWorkspace(WorkspaceId id)
             }
         }
     }
+    m_extWorkspace.notifyWorkspacesChanged();
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
     }
@@ -3908,6 +4161,7 @@ bool Compositor::activateWorkspace(WorkspaceId id)
     if (!isViewVisibleOnActiveWorkspace(m_input.activeView())) {
         focusTopmostMappedView();
     }
+    m_extWorkspace.notifyWorkspacesChanged();
     if (m_placementObserver.onWorkspaceChanged) {
         m_placementObserver.onWorkspaceChanged(m_placementObserver.userData, m_activeWorkspace);
     }
@@ -4059,9 +4313,13 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     }
 
     if (vh->surface.isValid()) {
+        const OutputId prevOutput = vh->output;
         updateSurfacePrimaryOutput(vh->surface);
         if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
             vh->output = sh->committed.primaryOutput;
+        }
+        if (vh->output != prevOutput) {
+            m_foreignToplevel.onViewUpdated(viewId);
         }
     }
 
@@ -4122,26 +4380,32 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
         (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
     }
 
+    m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
     return true;
 }
 
-bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure)
+bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure, OutputId targetOutput)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh) {
         return false;
     }
+    const bool hasValidTargetOutput = fullscreen && targetOutput.isValid() && m_outputs.alive(targetOutput);
+    const bool outputChanged = hasValidTargetOutput && vh->output != targetOutput;
     XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
     const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
     const bool prevFs = tl ? tl->fullscreen : false;
-    if (prevFs == fullscreen) {
+    if (prevFs == fullscreen && !outputChanged) {
         if (forceConfigure && tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
             (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
         }
         return true;
+    }
+    if (outputChanged) {
+        vh->output = targetOutput;
     }
     if (tl) {
         tl->fullscreen = fullscreen;
@@ -4149,7 +4413,9 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
 
     RectI target = vh->geometry;
     if (fullscreen) {
-        vh->preFullscreenGeometry = vh->geometry;
+        if (!prevFs) {
+            vh->preFullscreenGeometry = vh->geometry;
+        }
         if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
             target = oh->logicalGeometry;
         }
@@ -4163,6 +4429,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
     }
 
+    m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -4184,6 +4451,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     if (minimized && m_input.activeView() == viewId) {
         focusTopmostMappedView();
     }
+    m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -4271,13 +4539,20 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
     if (!vh || !oh) {
         return false;
     }
+    const OutputId prevOutput = vh->output;
     vh->output = outputId;
     const RectI outRect = oh->logicalGeometry;
     const std::int32_t w = std::min(vh->geometry.width > 0 ? vh->geometry.width : outRect.width / 2, outRect.width);
     const std::int32_t h = std::min(vh->geometry.height > 0 ? vh->geometry.height : outRect.height / 2, outRect.height);
     const std::int32_t nx = outRect.x + std::max<std::int32_t>(0, (outRect.width - w) / 2);
     const std::int32_t ny = outRect.y + std::max<std::int32_t>(0, (outRect.height - h) / 2);
-    return setViewGeometry(viewId, RectI{nx, ny, w, h}, /*interactive=*/false);
+    const bool ok = setViewGeometry(viewId, RectI{nx, ny, w, h}, /*interactive=*/false);
+    if (ok && prevOutput != outputId) {
+        if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->output == outputId) {
+            m_foreignToplevel.onViewUpdated(viewId);
+        }
+    }
+    return ok;
 }
 
 void Compositor::closeView(ViewId viewId)
@@ -4290,8 +4565,11 @@ void Compositor::closeView(ViewId viewId)
 
 void Compositor::notifyViewMetadataChanged(ViewId viewId)
 {
-    if (m_views.alive(viewId) && m_placementObserver.onViewMetadataChanged) {
-        m_placementObserver.onViewMetadataChanged(m_placementObserver.userData, viewId);
+    if (m_views.alive(viewId)) {
+        m_foreignToplevel.onViewUpdated(viewId);
+        if (m_placementObserver.onViewMetadataChanged) {
+            m_placementObserver.onViewMetadataChanged(m_placementObserver.userData, viewId);
+        }
     }
 }
 
@@ -4327,9 +4605,13 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     damageGlobalRect(targetRect);
 
     if (vh->surface.isValid()) {
+        const OutputId prevOutput = vh->output;
         updateSurfacePrimaryOutput(vh->surface);
         if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
             vh->output = sh->committed.primaryOutput;
+        }
+        if (vh->output != prevOutput) {
+            m_foreignToplevel.onViewUpdated(viewId);
         }
     }
     if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
@@ -4714,6 +4996,9 @@ void Compositor::setForeignParent(XdgToplevelId childToplevel, XdgToplevelId par
     }
     tl->parent = {};
     tl->foreignParent = parentToplevel;
+    if (tl->view.isValid()) {
+        m_foreignToplevel.onViewUpdated(tl->view);
+    }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
     }
@@ -4726,6 +5011,9 @@ void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId e
         return;
     }
     tl->foreignParent = {};
+    if (tl->view.isValid()) {
+        m_foreignToplevel.onViewUpdated(tl->view);
+    }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
     }
@@ -5158,6 +5446,7 @@ void Compositor::setSessionLocked(bool locked)
         updateLayerKeyboardFocus();
         updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), 0, /*sendMotion=*/false);
     }
+    m_wlDataDevice.onSessionLockChanged(locked);
     damageAllOutputs();
 }
 

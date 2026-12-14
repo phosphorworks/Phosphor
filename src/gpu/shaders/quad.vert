@@ -12,9 +12,9 @@ layout(std140, binding = 0) uniform QuadParams {
     vec4 dstRectPx;      // x, y, width, height in output framebuffer pixels (top-left origin)
     vec4 outputSizePx;   // outW, outH, yFlip, opacity
     vec4 srcUv;          // u0, v0, u1, v1
-    vec4 colorRgba;      // solid.frag only (shared std140 layout)
+    vec4 colorRgba;      // solid.frag color, or gamma.frag x = 1.0 / lutSize (shared std140 layout)
     vec4 cornerRadiiPx;  // TL, TR, BR, BL in framebuffer pixels
-    ivec4 flags;         // x = bufferTransform (0..7), y = formatFlags (bit0=ignoreAlpha, bit1=swizzleRB, bit2=yInvert)
+    ivec4 flags;         // x = bufferTransform (0..7), y = formatFlags (bit0=ignoreAlpha, bit1=swizzleRB, bit2=yInvert), z = gammaLutSize
 };
 
 vec2 applyWaylandBufferTransform(vec2 uv, int t)

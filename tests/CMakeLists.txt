@@ -374,3 +374,78 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase7a_shell COMMAND test_phase7a_shell)
 phosphor_configure_test_properties(test_phase7a_shell)
+
+phosphor_add_test_client_header(TEST_PRIMARY_SELECTION_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/primary-selection/primary-selection-unstable-v1.xml"
+    "primary-selection-unstable-v1")
+phosphor_add_test_client_header(TEST_WLR_DATA_CONTROL_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-data-control-unstable-v1.xml"
+    "wlr-data-control-unstable-v1")
+phosphor_add_test_client_header(TEST_XDG_TOPLEVEL_DRAG_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml"
+    "xdg-toplevel-drag-v1")
+phosphor_add_test_client_header(TEST_EXT_FOREIGN_TOPLEVEL_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml"
+    "ext-foreign-toplevel-list-v1")
+phosphor_add_test_client_header(TEST_WLR_FOREIGN_TOPLEVEL_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-foreign-toplevel-management-unstable-v1.xml"
+    "wlr-foreign-toplevel-management-unstable-v1")
+phosphor_add_test_client_header(TEST_WLR_OUTPUT_MGMT_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-output-management-unstable-v1.xml"
+    "wlr-output-management-unstable-v1")
+phosphor_add_test_client_header(TEST_WLR_OUTPUT_POWER_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-output-power-management-unstable-v1.xml"
+    "wlr-output-power-management-unstable-v1")
+phosphor_add_test_client_header(TEST_WLR_GAMMA_CONTROL_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-gamma-control-unstable-v1.xml"
+    "wlr-gamma-control-unstable-v1")
+
+set(TEST_PHASE7B_EXTRA_HEADERS)
+if(EXISTS "${PHOSPHOR_EXT_DATA_CONTROL_V1_XML}")
+    phosphor_add_test_client_header(TEST_EXT_DATA_CONTROL_CLIENT_HDR
+        "${PHOSPHOR_EXT_DATA_CONTROL_V1_XML}"
+        "ext-data-control-v1")
+    list(APPEND TEST_PHASE7B_EXTRA_HEADERS "${TEST_EXT_DATA_CONTROL_CLIENT_HDR}")
+endif()
+if(EXISTS "${PHOSPHOR_EXT_WORKSPACE_V1_XML}")
+    phosphor_add_test_client_header(TEST_EXT_WORKSPACE_CLIENT_HDR
+        "${PHOSPHOR_EXT_WORKSPACE_V1_XML}"
+        "ext-workspace-v1")
+    list(APPEND TEST_PHASE7B_EXTRA_HEADERS "${TEST_EXT_WORKSPACE_CLIENT_HDR}")
+endif()
+
+add_executable(test_phase7b_shell
+    test_phase7b_shell.cpp
+    "${TEST_SECURITY_CONTEXT_CLIENT_HDR}"
+    "${TEST_PRIMARY_SELECTION_CLIENT_HDR}"
+    "${TEST_WLR_DATA_CONTROL_CLIENT_HDR}"
+    "${TEST_XDG_TOPLEVEL_DRAG_CLIENT_HDR}"
+    "${TEST_EXT_FOREIGN_TOPLEVEL_CLIENT_HDR}"
+    "${TEST_WLR_FOREIGN_TOPLEVEL_CLIENT_HDR}"
+    "${TEST_WLR_OUTPUT_MGMT_CLIENT_HDR}"
+    "${TEST_WLR_OUTPUT_POWER_CLIENT_HDR}"
+    "${TEST_WLR_GAMMA_CONTROL_CLIENT_HDR}"
+    ${TEST_PHASE7B_EXTRA_HEADERS}
+)
+add_dependencies(test_phase7b_shell phosphor_wayland_backend)
+target_include_directories(test_phase7b_shell
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase7b_shell
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase7b_shell PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase7b_shell COMMAND test_phase7b_shell)
+phosphor_configure_test_properties(test_phase7b_shell)

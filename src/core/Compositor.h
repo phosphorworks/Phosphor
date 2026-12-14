@@ -12,6 +12,7 @@
 #include <core/Handle.h>
 #include <core/Input.h>
 #include <core/LayoutTransaction.h>
+#include <core/OutputConfigStore.h>
 #include <core/RectRegion.h>
 #include <core/Scene.h>
 #include <core/SlotMap.h>
@@ -21,10 +22,13 @@
 #include <wayland/ExtBackgroundEffect.h>
 #include <wayland/ExtIdle.h>
 #include <wayland/ExtSessionLock.h>
+#include <wayland/ExtWorkspace.h>
+#include <wayland/ForeignToplevel.h>
 #include <wayland/WlAlphaModifier.h>
 #include <wayland/WlCommitTiming.h>
 #include <wayland/WlCompositor.h>
 #include <wayland/WlContentType.h>
+#include <wayland/WlDataDevice.h>
 #include <wayland/WlDmabuf.h>
 #include <wayland/WlFifo.h>
 #include <wayland/WlFractionalScale.h>
@@ -37,7 +41,10 @@
 #include <wayland/WlSubcompositor.h>
 #include <wayland/WlSyncObj.h>
 #include <wayland/WlViewporter.h>
+#include <wayland/WlrGammaControl.h>
 #include <wayland/WlrLayerShell.h>
+#include <wayland/WlrOutputManagement.h>
+#include <wayland/WlrOutputPower.h>
 #include <wayland/XdgActivation.h>
 #include <wayland/XdgDecoration.h>
 #include <wayland/XdgDialog.h>
@@ -66,6 +73,7 @@ enum class SurfaceRole : std::uint8_t {
     Cursor = 4,
     LayerSurface = 5,
     SessionLock = 6,
+    DragIcon = 7,
 };
 
 /// Hot per-surface data (POD + handles only; region vectors live in SurfaceCold).
@@ -551,8 +559,22 @@ public:
     bool setOutputTransform(OutputId id, std::int32_t transform);
     bool setOutputPosition(OutputId id, std::int32_t x, std::int32_t y);
     bool setOutputEnabled(OutputId id, bool enabled);
+    bool setOutputPowerMode(OutputId id, bool powerOn);
+    bool setOutputAdaptiveSync(OutputId id, bool enabled);
+    bool setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, std::vector<std::uint16_t> green,
+                           std::vector<std::uint16_t> blue);
+    bool clearOutputGammaLut(OutputId id);
+    void setOutputConfigPath(std::filesystem::path path);
+    void saveCurrentOutputConfigProfile();
+    bool applyStoredOutputConfigForCurrentSet();
+    [[nodiscard]] OutputConfigStore& outputConfigStore() noexcept
+    {
+        return m_outputConfigStore;
+    }
     [[nodiscard]] OutputId outputByName(std::string_view name) const noexcept;
     bool removeOutput(OutputId id);
+    void onWlOutputResourceBound(OutputId outputId, wl_resource* outputRes);
+    void onWlOutputResourceDestroyed(wl_resource* outputRes);
 
     [[nodiscard]] IBackend* backend() noexcept
     {
@@ -699,7 +721,7 @@ public:
 
     /// Top-down hit test in global logical coordinates (zero heap allocations).
     [[nodiscard]] SurfaceId surfaceAt(double globalX, double globalY, double& outLocalX, double& outLocalY,
-                                      ViewId* outView = nullptr) const noexcept;
+                                      ViewId* outView = nullptr, ViewId excludeView = {}) const noexcept;
 
     /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus).
     void focusView(ViewId viewId);
@@ -767,7 +789,7 @@ public:
     bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false);
     bool setViewFloating(ViewId viewId, bool floating);
     bool setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure = false);
-    bool setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure = false);
+    bool setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure = false, OutputId targetOutput = {});
     bool setViewMinimized(ViewId viewId, bool minimized);
     bool setViewSticky(ViewId viewId, bool sticky);
     bool setViewKeepAbove(ViewId viewId, bool keepAbove);
@@ -898,6 +920,38 @@ public:
     {
         return m_extSessionLock;
     }
+
+    [[nodiscard]] WlDataDeviceGlobal& dataDevice() noexcept
+    {
+        return m_wlDataDevice;
+    }
+
+    [[nodiscard]] ForeignToplevelGlobal& foreignToplevel() noexcept
+    {
+        return m_foreignToplevel;
+    }
+
+    [[nodiscard]] ExtWorkspaceGlobal& extWorkspace() noexcept
+    {
+        return m_extWorkspace;
+    }
+
+    [[nodiscard]] WlrOutputManagementGlobal& outputManagement() noexcept
+    {
+        return m_wlrOutputManagement;
+    }
+
+    [[nodiscard]] WlrOutputPowerGlobal& outputPower() noexcept
+    {
+        return m_wlrOutputPower;
+    }
+
+    [[nodiscard]] WlrGammaControlGlobal& gammaControl() noexcept
+    {
+        return m_wlrGammaControl;
+    }
+
+    void attachDragIconNode(NodeId nodeId);
 
     [[nodiscard]] SlotMap<LayerSurfaceId, LayerSurfaceHot, LayerSurfaceCold>& layerSurfaces() noexcept
     {
@@ -1077,7 +1131,8 @@ private:
 
     [[nodiscard]] SurfaceId hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY,
                                                double globalX, double globalY, ViewId currentView, std::uint32_t depth,
-                                               double& outLocalX, double& outLocalY, ViewId* outView) const noexcept;
+                                               double& outLocalX, double& outLocalY, ViewId* outView,
+                                               ViewId excludeView = {}) const noexcept;
     void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion);
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
     void focusTopmostMappedView();
@@ -1140,6 +1195,13 @@ private:
     ExtIdleGlobal m_extIdle;
     WlrLayerShellGlobal m_wlrLayerShell;
     ExtSessionLockGlobal m_extSessionLock;
+    WlDataDeviceGlobal m_wlDataDevice;
+    ForeignToplevelGlobal m_foreignToplevel;
+    ExtWorkspaceGlobal m_extWorkspace;
+    WlrOutputManagementGlobal m_wlrOutputManagement;
+    WlrOutputPowerGlobal m_wlrOutputPower;
+    WlrGammaControlGlobal m_wlrGammaControl;
+    OutputConfigStore m_outputConfigStore;
     InputManager m_input;
 
     std::unique_ptr<IBackend> m_backend;

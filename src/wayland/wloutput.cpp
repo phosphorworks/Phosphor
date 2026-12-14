@@ -226,10 +226,14 @@ void WlOutputManager::bindWlOutput(wl_client* client, void* data, std::uint32_t 
     wl_resource_set_implementation(res, &kWlOutputImpl, binding, [](wl_resource* r) {
         if (auto* b = static_cast<OutputBindingData*>(wl_resource_get_user_data(r))) {
             removeResource(b->wlOutputResources, r);
+            if (b->manager && b->manager->m_compositor) {
+                b->manager->m_compositor->onWlOutputResourceDestroyed(r);
+            }
         }
     });
     binding->wlOutputResources.push_back(res);
     sendWlOutputInfo(*binding->manager->m_compositor, binding->outputId, res, /*isInitial=*/true, /*sendDone=*/true);
+    binding->manager->m_compositor->onWlOutputResourceBound(binding->outputId, res);
 }
 
 void WlOutputManager::bindXdgOutputManager(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
