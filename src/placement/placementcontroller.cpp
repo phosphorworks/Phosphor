@@ -10,6 +10,7 @@
 #include <PhosphorEngineRuntime/ConfigDefaults.h>
 #include <PhosphorEngineRuntime/DecorationSurfaces.h>
 #include <PhosphorEngineRuntime/DragResolver.h>
+#include <PhosphorEngineRuntime/IIdleSource.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorLayer/ILayerShellTransport.h>
@@ -20,6 +21,7 @@
 #include <PhosphorProtocol/WindowTypes.h>
 #include <PhosphorRules/FieldRegistry.h>
 #include <PhosphorRules/RuleAction.h>
+#include <PhosphorScreens/IPanelSource.h>
 #include <PhosphorScreens/IPhysicalScreenSource.h>
 #include <PhosphorScreens/Manager.h>
 #include <PhosphorSurface/SurfacePackLocation.h>
@@ -29,9 +31,12 @@
 #include "xdg-shell-server-protocol.h"
 
 #include <QDBusConnection>
+#include <QGuiApplication>
 #include <QMetaObject>
 #include <QRect>
+#include <QScreen>
 #include <QString>
+#include <QTimer>
 
 #include <algorithm>
 #include <cmath>
@@ -159,6 +164,10 @@ public:
 
     void onOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold)
     {
+        if (!hot.enabled) {
+            onOutputRemoved(id);
+            return;
+        }
         const auto screen = makePhysicalScreen(hot, cold);
         m_byOutputId.insert(id.raw, screen);
         const auto it = std::find_if(m_screens.begin(), m_screens.end(), [&screen](const auto& existing) {
@@ -166,10 +175,11 @@ public:
         });
         if (it != m_screens.end()) {
             *it = screen;
+            Q_EMIT screenGeometryChanged(screen);
         } else {
             m_screens.push_back(screen);
+            Q_EMIT screenAdded(screen);
         }
-        Q_EMIT screenGeometryChanged(screen);
     }
 
     void onOutputRemoved(OutputId id)
@@ -193,6 +203,173 @@ private:
     Compositor* m_compositor = nullptr;
     QVector<PhosphorScreens::PhysicalScreen> m_screens;
     QHash<std::uint64_t, PhosphorScreens::PhysicalScreen> m_byOutputId;
+};
+
+/// Native IPanelSource fed directly by Phosphor::Compositor's wlr-layer-shell exclusive zones.
+class PhosphorPanelSource final : public PhosphorScreens::IPanelSource
+{
+    Q_OBJECT
+
+public:
+    explicit PhosphorPanelSource(Compositor* compositor, QObject* parent = nullptr)
+        : PhosphorScreens::IPanelSource(parent)
+        , m_compositor(compositor)
+    {
+    }
+
+    void start() override
+    {
+        m_running = true;
+        m_ready = true;
+        // Announce initial panel geometry readiness synchronously (matching NoOpPanelSource)
+        // so ScreenManager emits panelGeometryReady() immediately on startup.
+        Q_EMIT panelOffsetsChanged(nullptr);
+    }
+
+    void stop() override
+    {
+        m_running = false;
+    }
+
+    Offsets currentOffsets(QScreen* screen) const override
+    {
+        if (!m_compositor || !screen) {
+            return {};
+        }
+        const QByteArray utf8 = screen->name().toUtf8();
+        const OutputId oid =
+            m_compositor->outputByName(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+        const OutputHot* const oh = m_compositor->outputs().hot(oid);
+        if (!oh) {
+            return {};
+        }
+        return Offsets{oh->exclusiveInsets.top, oh->exclusiveInsets.bottom, oh->exclusiveInsets.left,
+                       oh->exclusiveInsets.right};
+    }
+
+    bool ready() const override
+    {
+        return m_ready;
+    }
+
+    void requestRequery(int delayMs = 0) override
+    {
+        if (delayMs <= 0) {
+            Q_EMIT requeryCompleted();
+            return;
+        }
+        QTimer::singleShot(delayMs, this, [this]() {
+            Q_EMIT requeryCompleted();
+        });
+    }
+
+    void notifyOutputOffsetsChanged(const QString& outputName)
+    {
+        if (!m_running) {
+            return;
+        }
+        for (QScreen* screen : QGuiApplication::screens()) {
+            if (screen && screen->name() == outputName) {
+                Q_EMIT panelOffsetsChanged(screen);
+                return;
+            }
+        }
+    }
+
+private:
+    Compositor* m_compositor = nullptr;
+    bool m_running = false;
+    bool m_ready = false;
+};
+
+/// Native IIdleSource backed directly by Phosphor::Compositor's ext-idle-notify-v1 tracker.
+class PhosphorIdleSource final : public PhosphorEngineRuntime::IIdleSource
+{
+    Q_OBJECT
+
+public:
+    explicit PhosphorIdleSource(Compositor* compositor, QObject* parent = nullptr)
+        : PhosphorEngineRuntime::IIdleSource(parent)
+        , m_compositor(compositor)
+    {
+    }
+
+    ~PhosphorIdleSource() override
+    {
+        disarm(/*emitSignals=*/false);
+    }
+
+    void setIdleTimeout(int timeoutMs) override
+    {
+        if (!m_compositor || timeoutMs <= 0) {
+            disarm(/*emitSignals=*/true);
+            return;
+        }
+        constexpr int kMaxTimeoutMs = 86400 * 1000;
+        const std::uint32_t clampedMs = static_cast<std::uint32_t>(std::min<int>(timeoutMs, kMaxTimeoutMs));
+        if (m_armed && m_watcherId != 0 && m_timeoutMs == clampedMs) {
+            return;
+        }
+        m_armed = true;
+        m_timeoutMs = clampedMs;
+        if (m_watcherId == 0) {
+            m_watcherId =
+                m_compositor->idle().addInternalWatcher(clampedMs, /*respectInhibitors=*/true, this,
+                                                        &PhosphorIdleSource::cbIdled, &PhosphorIdleSource::cbResumed);
+        } else {
+            m_compositor->idle().updateInternalWatcherTimeout(m_watcherId, clampedMs);
+        }
+    }
+
+    bool isArmed() const override
+    {
+        return m_armed;
+    }
+
+    bool isIdle() const override
+    {
+        return m_idle;
+    }
+
+private:
+    void disarm(bool emitSignals)
+    {
+        const bool wasIdle = m_idle;
+        m_armed = false;
+        m_idle = false;
+        m_timeoutMs = 0;
+        if (m_compositor && m_watcherId != 0) {
+            m_compositor->idle().removeInternalWatcher(m_watcherId);
+            m_watcherId = 0;
+        }
+        if (emitSignals && wasIdle) {
+            Q_EMIT resumed();
+        }
+    }
+
+    static void cbIdled(void* userData)
+    {
+        auto* self = static_cast<PhosphorIdleSource*>(userData);
+        if (self && !self->m_idle) {
+            self->m_idle = true;
+            Q_EMIT self->idled();
+        }
+    }
+
+    static void cbResumed(void* userData)
+    {
+        auto* self = static_cast<PhosphorIdleSource*>(userData);
+        if (self && self->m_idle) {
+            self->m_idle = false;
+            Q_EMIT self->resumed();
+        }
+    }
+
+    Compositor* m_compositor = nullptr;
+    std::uint64_t m_watcherId = 0;
+    std::uint32_t m_timeoutMs = 0;
+    bool m_armed = false;
+    bool m_idle = false;
 };
 
 /// Native IVirtualDesktopBackend fed directly by Phosphor::Compositor workspaces.
@@ -409,11 +586,14 @@ bool PlacementController::start()
 
     auto screenSource = std::make_unique<PhosphorPhysicalScreenSource>(m_compositor);
     m_screenSource = screenSource.get();
+    auto panelSource = std::make_unique<PhosphorPanelSource>(m_compositor);
+    m_panelSource = panelSource.get();
     auto desktopBackend = std::make_unique<PhosphorVirtualDesktopBackend>(m_compositor);
     m_desktopBackend = desktopBackend.get();
 
     PhosphorEngineRuntime::EngineRuntime::Platform platform;
     platform.layerShell = std::make_unique<StubLayerShellTransport>();
+    platform.panels = std::move(panelSource);
     platform.physicalScreens = std::move(screenSource);
     platform.useGeometrySensors = false;
     platform.desktops = std::move(desktopBackend);
@@ -421,11 +601,15 @@ bool PlacementController::start()
     platform.shortcutBackends = [comp]() -> std::unique_ptr<PhosphorShortcuts::IBackend> {
         return std::make_unique<PhosphorShortcutBackend>(comp);
     };
+    platform.idleSource = [comp]() -> std::unique_ptr<PhosphorEngineRuntime::IIdleSource> {
+        return std::make_unique<PhosphorIdleSource>(comp);
+    };
 
     m_runtime = std::make_unique<PhosphorEngineRuntime::EngineRuntime>(std::move(platform), this);
     if (!m_runtime->init()) {
         m_runtime.reset();
         m_screenSource = nullptr;
+        m_panelSource = nullptr;
         m_desktopBackend = nullptr;
         return false;
     }
@@ -465,6 +649,7 @@ bool PlacementController::start()
         .onOutputAdded = &PlacementController::cbOutputAdded,
         .onOutputUpdated = &PlacementController::cbOutputUpdated,
         .onOutputRemoved = &PlacementController::cbOutputRemoved,
+        .onOutputWorkAreaChanged = &PlacementController::cbOutputWorkAreaChanged,
         .onViewMapped = &PlacementController::cbViewMapped,
         .onViewUnmapped = &PlacementController::cbViewUnmapped,
         .onViewDestroyed = &PlacementController::cbViewDestroyed,
@@ -527,6 +712,7 @@ void PlacementController::stop()
         m_runtime.reset();
     }
     m_screenSource = nullptr;
+    m_panelSource = nullptr;
     m_desktopBackend = nullptr;
 }
 
@@ -683,8 +869,8 @@ void PlacementController::syncInitialOutputsAndViews()
                 continue;
             }
             const QString name = utf8ToQString(oc->name);
-            const QRect avail(oh->logicalGeometry.x, oh->logicalGeometry.y, oh->logicalGeometry.width,
-                              oh->logicalGeometry.height);
+            const RectI workRect = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const QRect avail(workRect.x, workRect.y, workRect.width, workRect.height);
             sm->setCompositorAvailableGeometry(name, avail);
         }
     }
@@ -969,6 +1155,12 @@ void PlacementController::cbOutputRemoved(void* userData, OutputId id)
     static_cast<PlacementController*>(userData)->handleOutputRemoved(id);
 }
 
+void PlacementController::cbOutputWorkAreaChanged(void* userData, OutputId id, const OutputHot& hot,
+                                                  const OutputCold& cold)
+{
+    static_cast<PlacementController*>(userData)->handleOutputWorkAreaChanged(id, hot, cold);
+}
+
 void PlacementController::cbViewMapped(void* userData, ViewId id)
 {
     static_cast<PlacementController*>(userData)->handleViewMapped(id);
@@ -1047,11 +1239,12 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
     }
     if (m_runtime && m_runtime->screenManager()) {
         const QString name = utf8ToQString(cold.name);
+        const RectI workRect = !hot.usableArea.isEmpty() ? hot.usableArea : hot.logicalGeometry;
         m_runtime->screenManager()->setCompositorAvailableGeometry(
-            name,
-            QRect(hot.logicalGeometry.x, hot.logicalGeometry.y, hot.logicalGeometry.width, hot.logicalGeometry.height));
+            name, QRect(workRect.x, workRect.y, workRect.width, workRect.height));
     }
     m_host.notifyOutputsChanged();
+    Q_EMIT outputAdded(id);
 }
 
 void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold)
@@ -1059,13 +1252,36 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
     if (m_screenSource) {
         m_screenSource->onOutputUpdated(id, hot, cold);
     }
+    const QString name = utf8ToQString(cold.name);
     if (m_runtime && m_runtime->screenManager()) {
-        const QString name = utf8ToQString(cold.name);
-        m_runtime->screenManager()->setCompositorAvailableGeometry(
-            name,
-            QRect(hot.logicalGeometry.x, hot.logicalGeometry.y, hot.logicalGeometry.width, hot.logicalGeometry.height));
+        if (hot.enabled) {
+            const RectI workRect = !hot.usableArea.isEmpty() ? hot.usableArea : hot.logicalGeometry;
+            m_runtime->screenManager()->setCompositorAvailableGeometry(
+                name, QRect(workRect.x, workRect.y, workRect.width, workRect.height));
+        } else {
+            m_runtime->screenManager()->setCompositorAvailableGeometry(name, QRect());
+        }
+    }
+    if (hot.enabled && m_panelSource) {
+        m_panelSource->notifyOutputOffsetsChanged(name);
     }
     m_host.notifyOutputsChanged();
+    Q_EMIT outputChanged(id);
+}
+
+void PlacementController::handleOutputWorkAreaChanged(OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    const QString name = utf8ToQString(cold.name);
+    if (m_runtime && m_runtime->screenManager() && hot.enabled) {
+        const RectI workRect = !hot.usableArea.isEmpty() ? hot.usableArea : hot.logicalGeometry;
+        m_runtime->screenManager()->setCompositorAvailableGeometry(
+            name, QRect(workRect.x, workRect.y, workRect.width, workRect.height));
+    }
+    if (m_panelSource) {
+        m_panelSource->notifyOutputOffsetsChanged(name);
+    }
+    m_host.notifyOutputsChanged();
+    Q_EMIT outputChanged(id);
 }
 
 void PlacementController::handleOutputRemoved(OutputId id)
@@ -1074,6 +1290,7 @@ void PlacementController::handleOutputRemoved(OutputId id)
         m_screenSource->onOutputRemoved(id);
     }
     m_host.notifyOutputRemoved(id);
+    Q_EMIT outputRemoved(id);
 }
 
 void PlacementController::handleViewMapped(ViewId id)

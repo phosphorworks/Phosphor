@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Handle.h>
+
+#include <PhosphorIpc/IpcCallContext.h>
+
+#include <QObject>
+#include <QString>
+#include <QVariantList>
+#include <QVariantMap>
+
+namespace PhosphorIpc {
+class IpcRouter;
+} // namespace PhosphorIpc
+
+namespace Phosphor {
+
+class Compositor;
+class PlacementController;
+
+/**
+ * @brief IPC target registered under "outputs" (workspace#6 Phase 7).
+ *
+ * Exposes output inspection and live mode, scale, transform, position, and
+ * enablement control, and broadcasts outputAdded / outputRemoved / outputChanged.
+ */
+class OutputsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+{
+    Q_OBJECT
+
+public:
+    OutputsIpcTarget(Compositor* compositor, PlacementController* placement, PhosphorIpc::IpcRouter* router,
+                     QObject* parent = nullptr);
+    ~OutputsIpcTarget() override = default;
+
+    Q_INVOKABLE QVariantList list();
+    Q_INVOKABLE bool setMode(const QString& name, int width, int height, int refreshMilliHz = 60000);
+    Q_INVOKABLE bool setScale(const QString& name, double scale);
+    Q_INVOKABLE bool setTransform(const QString& name, const QString& transform);
+    Q_INVOKABLE bool setPosition(const QString& name, int x, int y);
+    Q_INVOKABLE bool setEnabled(const QString& name, bool enabled);
+
+Q_SIGNALS:
+    void outputAdded(const QVariantMap& output);
+    void outputChanged(const QVariantMap& output);
+    void outputRemoved(const QString& outputId);
+
+private:
+    [[nodiscard]] OutputId resolveOutput(const QString& name) const;
+    [[nodiscard]] QVariantMap describeOutput(OutputId id) const;
+    [[nodiscard]] static bool parseTransform(const QString& transform, std::int32_t& outTransform);
+
+    Compositor* m_compositor = nullptr;
+    PlacementController* m_placement = nullptr;
+    PhosphorIpc::IpcRouter* m_router = nullptr;
+};
+
+} // namespace Phosphor

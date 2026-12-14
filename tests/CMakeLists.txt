@@ -305,3 +305,72 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase6_placement COMMAND test_phase6_placement)
 phosphor_configure_test_properties(test_phase6_placement)
+
+phosphor_add_test_client_header(TEST_WLR_LAYER_SHELL_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml"
+    "wlr-layer-shell-unstable-v1")
+phosphor_add_test_client_header(TEST_SESSION_LOCK_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-session-lock/ext-session-lock-v1.xml"
+    "ext-session-lock-v1")
+phosphor_add_test_client_header(TEST_SECURITY_CONTEXT_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/security-context/security-context-v1.xml"
+    "security-context-v1")
+phosphor_add_test_client_header(TEST_SINGLE_PIXEL_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/single-pixel-buffer/single-pixel-buffer-v1.xml"
+    "single-pixel-buffer-v1")
+phosphor_add_test_client_header(TEST_IDLE_NOTIFY_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-idle-notify/ext-idle-notify-v1.xml"
+    "ext-idle-notify-v1")
+phosphor_add_test_client_header(TEST_IDLE_INHIBIT_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml"
+    "idle-inhibit-unstable-v1")
+phosphor_add_test_client_header(TEST_CONTENT_TYPE_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/content-type/content-type-v1.xml"
+    "content-type-v1")
+set(TEST_PHASE7A_EXTRA_HEADERS)
+if(EXISTS "${PHOSPHOR_EXT_BACKGROUND_EFFECT_V1_XML}")
+    phosphor_add_test_client_header(TEST_BG_EFFECT_CLIENT_HDR
+        "${PHOSPHOR_EXT_BACKGROUND_EFFECT_V1_XML}"
+        "ext-background-effect-v1")
+    list(APPEND TEST_PHASE7A_EXTRA_HEADERS "${TEST_BG_EFFECT_CLIENT_HDR}")
+endif()
+
+add_executable(test_phase7a_shell
+    test_phase7a_shell.cpp
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_SECURITY_CONTEXT_CLIENT_HDR}"
+    "${TEST_SINGLE_PIXEL_CLIENT_HDR}"
+    "${TEST_IDLE_NOTIFY_CLIENT_HDR}"
+    "${TEST_IDLE_INHIBIT_CLIENT_HDR}"
+    "${TEST_CONTENT_TYPE_CLIENT_HDR}"
+    ${TEST_PHASE7A_EXTRA_HEADERS}
+)
+add_dependencies(test_phase7a_shell phosphor_wayland_backend)
+target_include_directories(test_phase7a_shell
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase7a_shell
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_placement
+        phosphor_ipc_targets
+        PhosphorCompositor::PhosphorCompositor
+        PhosphorEngineRuntime::PhosphorEngineRuntime
+        PhosphorIpc::PhosphorIpc
+        PhosphorScreens::PhosphorScreens
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase7a_shell PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase7a_shell COMMAND test_phase7a_shell)
+phosphor_configure_test_properties(test_phase7a_shell)

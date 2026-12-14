@@ -402,7 +402,14 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
     }
 
     static const struct xdg_toplevel_interface kToplevelImpl = {
-        .destroy = resourceDestroy,
+        .destroy =
+            [](wl_client*, wl_resource* r) {
+                auto* tb = static_cast<ResourceBinding<XdgToplevelId>*>(wl_resource_get_user_data(r));
+                if (tb && tb->compositor) {
+                    tb->compositor->xdgDecoration().onToplevelClientDestroyed(tb->id);
+                }
+                wl_resource_destroy(r);
+            },
         .set_parent =
             [](wl_client* /*c*/, wl_resource* r, wl_resource* parentResource) {
                 auto* tb = static_cast<ResourceBinding<XdgToplevelId>*>(wl_resource_get_user_data(r));
@@ -879,6 +886,35 @@ XdgToplevelId XdgShellGlobal::toplevelIdFromResource(wl_resource* resource) cons
         return {};
     }
     return it->second->id;
+}
+
+XdgPopupId XdgShellGlobal::popupIdFromResource(wl_resource* resource) const noexcept
+{
+    if (!resource) {
+        return {};
+    }
+    const auto it = m_popupBindings.find(resource);
+    if (it == m_popupBindings.end() || !it->second) {
+        return {};
+    }
+    return it->second->id;
+}
+
+void XdgShellGlobal::postWmBaseError(XdgSurfaceId xdgSurfaceId, std::uint32_t errorCode, const char* message) const
+{
+    if (!m_compositor || !xdgSurfaceId.isValid()) {
+        return;
+    }
+    const XdgSurfaceCold* const xdgc = m_compositor->xdgSurfaces().cold(xdgSurfaceId);
+    if (!xdgc || !xdgc->resource) {
+        return;
+    }
+    const auto it = m_surfaceBindings.find(xdgc->resource);
+    if (it != m_surfaceBindings.end() && it->second && it->second->wmBase && it->second->wmBase->resource) {
+        wl_resource_post_error(it->second->wmBase->resource, errorCode, "%s", message);
+        return;
+    }
+    wl_resource_post_error(xdgc->resource, XDG_SURFACE_ERROR_NOT_CONSTRUCTED, "%s", message);
 }
 
 void XdgShellGlobal::bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)

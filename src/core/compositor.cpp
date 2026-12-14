@@ -3,7 +3,12 @@
 
 #include <core/Compositor.h>
 
+#include "ext-session-lock-v1-server-protocol.h"
 #include "presentation-time-server-protocol.h"
+#include "viewporter-server-protocol.h"
+#define namespace namespace_
+#include "wlr-layer-shell-unstable-v1-server-protocol.h"
+#undef namespace
 #include "xdg-shell-server-protocol.h"
 #include <wayland-server-protocol.h>
 #include <xf86drm.h>
@@ -18,17 +23,29 @@ namespace Phosphor {
 
 namespace {
 
+constexpr double kMinOutputScale = 0.1;
+constexpr double kMaxOutputScale = 16.0;
+constexpr std::int32_t kMaxOutputPixels = 16384;
+
 [[nodiscard]] std::int32_t logicalSizeFromPixels(std::int32_t pixels, double scale) noexcept
 {
-    if (scale <= 0.0) {
-        return pixels;
+    if (!std::isfinite(scale) || scale <= 0.0) {
+        return std::max<std::int32_t>(1, pixels);
     }
-    return std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(static_cast<double>(pixels) / scale)));
+    const double clampedScale = std::clamp(scale, kMinOutputScale, kMaxOutputScale);
+    const double raw = std::round(static_cast<double>(std::max<std::int32_t>(1, pixels)) / clampedScale);
+    return std::max<std::int32_t>(
+        1,
+        static_cast<std::int32_t>(std::clamp(raw, 1.0, static_cast<double>(std::numeric_limits<std::int32_t>::max()))));
 }
 
 [[nodiscard]] std::int32_t wlScaleFromFractional(double scale) noexcept
 {
-    return std::max<std::int32_t>(1, static_cast<std::int32_t>(std::ceil(scale)));
+    if (!std::isfinite(scale) || scale <= 0.0) {
+        return 1;
+    }
+    const double clampedScale = std::clamp(scale, kMinOutputScale, kMaxOutputScale);
+    return std::max<std::int32_t>(1, static_cast<std::int32_t>(std::ceil(clampedScale)));
 }
 
 [[nodiscard]] bool isRotated90Or270(std::int32_t transform) noexcept
@@ -122,7 +139,10 @@ Compositor::Compositor()
     m_buffers.reserve(128);
     m_frameCallbacks.reserve(128);
     m_regions.reserve(64);
+    m_layerSurfaces.reserve(32);
+    m_sessionLockSurfaces.reserve(8);
     m_views.reserve(64);
+    initSceneLayers();
 }
 
 Compositor::~Compositor()
@@ -150,10 +170,14 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
 
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
         || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
-        || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy) || !m_xdgForeign.init(*this, dpy)
-        || !m_wlSeat.init(*this, dpy) || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy)
-        || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy)
-        || !m_wlAlphaModifier.init(this, dpy)) {
+        || !m_xdgDecoration.init(this, dpy) || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy)
+        || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy) || !m_wlDmabuf.init(this, dpy)
+        || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy)
+        || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy)
+        || !m_wlFractionalScale.init(this, dpy) || !m_wlSinglePixelBuffer.init(this, dpy)
+        || !m_wlContentType.init(this, dpy) || !m_extBackgroundEffect.init(this, dpy)
+        || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy) || !m_wlrLayerShell.init(this, dpy)
+        || !m_extSessionLock.init(this, dpy)) {
         shutdown();
         return false;
     }
@@ -185,6 +209,7 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
 
 void Compositor::shutdown()
 {
+    m_shuttingDown = true;
     if (m_backend) {
         m_backend->stop(*this);
         m_backend.reset();
@@ -205,6 +230,15 @@ void Compositor::shutdown()
         }
     }
 
+    m_extSessionLock.destroy();
+    m_wlrLayerShell.destroy();
+    m_extIdle.destroy();
+    m_wlSecurityContext.destroy();
+    m_extBackgroundEffect.destroy();
+    m_wlContentType.destroy();
+    m_wlSinglePixelBuffer.destroy();
+    m_wlFractionalScale.destroy();
+    m_wlViewporter.destroy();
     m_wlAlphaModifier.shutdown();
     m_wlPresentation.shutdown();
     m_wlCommitTiming.shutdown();
@@ -215,6 +249,7 @@ void Compositor::shutdown()
     m_xdgForeign.destroy();
     m_xdgToplevelIcon.destroy();
     m_xdgDialog.destroy();
+    m_xdgDecoration.destroy();
     m_xdgActivation.destroy();
     m_xdgShell.destroy();
     m_outputManager.destroy();
@@ -233,10 +268,19 @@ void Compositor::shutdown()
     });
     m_wlSyncObj.shutdown();
 
+    m_extSessionLock.clearBindings();
+    m_wlrLayerShell.clearBindings();
+    m_extIdle.clearBindings();
+    m_wlSecurityContext.clearBindings();
+    m_extBackgroundEffect.clearBindings();
+    m_wlContentType.clearBindings();
+    m_wlFractionalScale.clearBindings();
+    m_wlViewporter.clearBindings();
     m_wlSeat.clearBindings();
     m_xdgForeign.clearBindings();
     m_xdgToplevelIcon.clearBindings();
     m_xdgDialog.clearBindings();
+    m_xdgDecoration.clearBindings();
     m_xdgActivation.clearBindings();
     m_xdgShell.clearBindings();
     m_wlSubcompositor.clearBindings();
@@ -265,6 +309,8 @@ void Compositor::shutdown()
     m_stackingOrder.clear();
     m_bufferResourceMap.clear();
     m_views.clear();
+    m_sessionLockSurfaces.clear();
+    m_layerSurfaces.clear();
     m_xdgPopups.clear();
     m_xdgToplevels.clear();
     m_xdgSurfaces.clear();
@@ -285,11 +331,14 @@ void Compositor::shutdown()
     m_outputDamageRings = {};
     m_outputSchedulers = {};
     m_cursor = SoftwareCursorState{};
+    m_sessionLocked = false;
     m_scene.clear();
+    initSceneLayers();
     m_frameArena.reset();
     m_usedOutputBits = 0;
     m_lastFlattenedDrawCount = 0;
     m_initialized = false;
+    m_shuttingDown = false;
 }
 
 OutputId Compositor::addOutput(const OutputSpec& spec)
@@ -318,6 +367,7 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
         logicalSizeFromPixels(spec.width, spec.scale),
         logicalSizeFromPixels(spec.height, spec.scale),
     };
+    hot.usableArea = hot.logicalGeometry;
     hot.bitIndex = bitIndex;
     hot.enabled = true;
 
@@ -347,6 +397,7 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
         removeOutput(id);
         return {};
     }
+    syncLockBackdrops();
     if (m_observer.onOutputAdded || m_placementObserver.onOutputAdded) {
         if (const OutputHot* const oh = m_outputs.hot(id)) {
             if (const OutputCold* const oc = m_outputs.cold(id)) {
@@ -366,13 +417,17 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
 {
     OutputHot* const oh = m_outputs.hot(id);
     const OutputCold* const oc = m_outputs.cold(id);
-    if (!oh || !oc || pixelWidth <= 0 || pixelHeight <= 0 || !std::isfinite(fractionalScale)
-        || fractionalScale <= 0.0) {
+    if (!oh || !oc || pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > kMaxOutputPixels
+        || pixelHeight > kMaxOutputPixels || !std::isfinite(fractionalScale) || fractionalScale < kMinOutputScale
+        || fractionalScale > kMaxOutputScale) {
         return false;
     }
 
-    const std::int32_t logicalW = logicalSizeFromPixels(pixelWidth, fractionalScale);
-    const std::int32_t logicalH = logicalSizeFromPixels(pixelHeight, fractionalScale);
+    std::int32_t logicalW = logicalSizeFromPixels(pixelWidth, fractionalScale);
+    std::int32_t logicalH = logicalSizeFromPixels(pixelHeight, fractionalScale);
+    if (isRotated90Or270(oh->transform)) {
+        std::swap(logicalW, logicalH);
+    }
     const std::int32_t wlScale = wlScaleFromFractional(fractionalScale);
     const RectI newLogical{oh->logicalGeometry.x, oh->logicalGeometry.y, logicalW, logicalH};
 
@@ -386,6 +441,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     oh->fractionalScale = fractionalScale;
     oh->wlScale = wlScale;
     oh->logicalGeometry = newLogical;
+    oh->usableArea = newLogical;
 
     if (oh->sceneNode.isValid()) {
         m_scene.setGeometry(oh->sceneNode, newLogical);
@@ -397,6 +453,9 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     }
 
     m_outputManager.notifyOutputUpdated(id);
+    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
+    m_extSessionLock.onOutputResized(id);
+    syncLockBackdrops();
     for (const SurfaceId sid : m_surfaces.ids()) {
         const SurfaceHot* const sh = m_surfaces.hot(sid);
         if (sh && sh->committed.mapped) {
@@ -404,10 +463,211 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
         }
     }
     if (m_observer.onOutputUpdated) {
-        m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
+            }
+        }
     }
     if (m_placementObserver.onOutputUpdated) {
-        m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *oh, *oc);
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
+            }
+        }
+    }
+    return true;
+}
+
+OutputId Compositor::outputByName(std::string_view name) const noexcept
+{
+    if (name.empty()) {
+        return {};
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputCold* const oc = m_outputs.cold(oid); oc && oc->name == name) {
+            return oid;
+        }
+    }
+    return {};
+}
+
+bool Compositor::setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight,
+                               std::int32_t refreshMilliHz)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc || pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > kMaxOutputPixels
+        || pixelHeight > kMaxOutputPixels || refreshMilliHz <= 0) {
+        return false;
+    }
+    const bool refreshChanged = (oh->refreshMilliHz != refreshMilliHz);
+    oh->refreshMilliHz = refreshMilliHz;
+    if (oh->bitIndex < 64) {
+        m_outputSchedulers[oh->bitIndex].configure(id, refreshMilliHz);
+    }
+    const bool dimsChanged = (oh->pixelWidth != pixelWidth || oh->pixelHeight != pixelHeight);
+    if (dimsChanged) {
+        return resizeOutput(id, pixelWidth, pixelHeight, oh->fractionalScale);
+    }
+    if (refreshChanged) {
+        m_outputManager.notifyOutputUpdated(id);
+        if (m_observer.onOutputUpdated) {
+            m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+        }
+        if (m_placementObserver.onOutputUpdated) {
+            if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+                if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                    m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool Compositor::setOutputScale(OutputId id, double fractionalScale)
+{
+    const OutputHot* const oh = m_outputs.hot(id);
+    if (!oh || !std::isfinite(fractionalScale) || fractionalScale < kMinOutputScale
+        || fractionalScale > kMaxOutputScale) {
+        return false;
+    }
+    return resizeOutput(id, oh->pixelWidth, oh->pixelHeight, fractionalScale);
+}
+
+bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc || transform < 0 || transform > 7) {
+        return false;
+    }
+    if (oh->transform == transform) {
+        return true;
+    }
+    oh->transform = transform;
+    std::int32_t logicalW = logicalSizeFromPixels(oh->pixelWidth, oh->fractionalScale);
+    std::int32_t logicalH = logicalSizeFromPixels(oh->pixelHeight, oh->fractionalScale);
+    if (isRotated90Or270(transform)) {
+        std::swap(logicalW, logicalH);
+    }
+    oh->logicalGeometry.width = logicalW;
+    oh->logicalGeometry.height = logicalH;
+    oh->usableArea = oh->logicalGeometry;
+    if (oh->sceneNode.isValid()) {
+        m_scene.setGeometry(oh->sceneNode, oh->logicalGeometry);
+    }
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].setBounds(oh->logicalGeometry);
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+    m_outputManager.notifyOutputUpdated(id);
+    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
+    m_extSessionLock.onOutputResized(id);
+    syncLockBackdrops();
+    for (const SurfaceId sid : m_surfaces.ids()) {
+        if (const SurfaceHot* const sh = m_surfaces.hot(sid); sh && sh->committed.mapped) {
+            updateSurfacePrimaryOutput(sid);
+        }
+    }
+    if (m_observer.onOutputUpdated) {
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
+            }
+        }
+    }
+    if (m_placementObserver.onOutputUpdated) {
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
+            }
+        }
+    }
+    return true;
+}
+
+bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc) {
+        return false;
+    }
+    if (oh->logicalGeometry.x == x && oh->logicalGeometry.y == y) {
+        return true;
+    }
+    oh->logicalGeometry.x = x;
+    oh->logicalGeometry.y = y;
+    oh->usableArea = oh->logicalGeometry;
+    if (oh->sceneNode.isValid()) {
+        m_scene.setGeometry(oh->sceneNode, oh->logicalGeometry);
+    }
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].setBounds(oh->logicalGeometry);
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+    m_outputManager.notifyOutputUpdated(id);
+    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
+    for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
+        const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid);
+        if (lh && lh->active && lh->output == id) {
+            if (const SurfaceHot* const sh = m_surfaces.hot(lh->surface)) {
+                m_scene.setPosition(sh->containerNode, x, y);
+            }
+        }
+    }
+    syncLockBackdrops();
+    if (m_observer.onOutputUpdated) {
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
+            }
+        }
+    }
+    if (m_placementObserver.onOutputUpdated) {
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
+            }
+        }
+    }
+    return true;
+}
+
+bool Compositor::setOutputEnabled(OutputId id, bool enabled)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc) {
+        return false;
+    }
+    if (oh->enabled == enabled) {
+        return true;
+    }
+    oh->enabled = enabled;
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+    syncLockBackdrops();
+    m_extSessionLock.onOutputAvailabilityChanged();
+    if (m_observer.onOutputUpdated) {
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
+            }
+        }
+    }
+    if (m_placementObserver.onOutputUpdated) {
+        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
+            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
+                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
+            }
+        }
     }
     return true;
 }
@@ -447,11 +707,71 @@ bool Compositor::removeOutput(OutputId id)
         }
     }
 
+    // Close and unmap any layer surfaces bound to this output before unpublishing it.
+    bool closedAnyLayer = false;
+    for (const LayerSurfaceId lsid : m_layerSurfaces.ids()) {
+        if (LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid); lh && lh->output == id) {
+            closedAnyLayer = true;
+            const SurfaceId surfId = lh->surface;
+            lh->output = {};
+            m_wlrLayerShell.sendClosed(lsid);
+            std::vector<XdgPopupId> childPopups;
+            for (const XdgPopupId popId : m_xdgPopups.ids()) {
+                if (const XdgPopupHot* const pop = m_xdgPopups.hot(popId); pop && pop->parentLayerSurface == lsid) {
+                    childPopups.push_back(popId);
+                }
+            }
+            for (const XdgPopupId popId : childPopups) {
+                m_xdgShell.sendPopupDone(popId);
+                if (XdgPopupHot* const pop = m_xdgPopups.hot(popId)) {
+                    pop->parentLayerSurface = {};
+                    if (SurfaceHot* const popSurf = m_surfaces.hot(pop->surface)) {
+                        m_wlSeat.onSurfaceUnmapped(pop->surface);
+                        popSurf->committed.mapped = false;
+                        m_scene.setEnabled(popSurf->containerNode, false);
+                        m_scene.setEnabled(popSurf->contentNode, false);
+                        m_scene.reparent(popSurf->containerNode, m_scene.root());
+                        clearSurfaceOutputs(pop->surface);
+                    }
+                }
+            }
+            if (SurfaceHot* const sh = m_surfaces.hot(surfId)) {
+                m_wlSeat.onSurfaceUnmapped(surfId);
+                sh->committed.mapped = false;
+                m_scene.setEnabled(sh->containerNode, false);
+                m_scene.setEnabled(sh->contentNode, false);
+                clearSurfaceOutputs(surfId);
+            }
+        }
+    }
+    bool unmappedAnyLock = false;
+    for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
+        if (SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid); lh && lh->output == id) {
+            unmappedAnyLock = true;
+            const SurfaceId surfId = lh->surface;
+            lh->output = {};
+            lh->active = false;
+            if (SessionLockSurfaceCold* const lc = m_sessionLockSurfaces.cold(lsid)) {
+                lc->pendingConfigures.clear();
+            }
+            if (SurfaceHot* const sh = m_surfaces.hot(surfId)) {
+                m_wlSeat.onSurfaceUnmapped(surfId);
+                sh->committed.mapped = false;
+                m_scene.setEnabled(sh->containerNode, false);
+                m_scene.setEnabled(sh->contentNode, false);
+                m_scene.reparent(sh->containerNode, m_scene.root());
+                clearSurfaceOutputs(surfId);
+            }
+        }
+    }
+
     m_outputManager.unpublishOutput(id);
     if (sceneNode.isValid()) {
         m_scene.destroyNode(sceneNode);
     }
     m_outputs.erase(id);
+    syncLockBackdrops();
+    m_extSessionLock.onOutputAvailabilityChanged();
     if (bitIndex < 64) {
         m_outputDamageRings[bitIndex] = OutputDamageRing{};
         m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
@@ -469,6 +789,11 @@ bool Compositor::removeOutput(OutputId id)
         if (ViewHot* const vh = m_views.hot(vid); vh && vh->output == id) {
             vh->output = fallbackOutput;
         }
+    }
+    if (unmappedAnyLock && m_sessionLocked) {
+        focusLockSurface();
+    } else if (closedAnyLayer) {
+        updateLayerKeyboardFocus();
     }
     if (m_placementObserver.onOutputRemoved) {
         m_placementObserver.onOutputRemoved(m_placementObserver.userData, id);
@@ -510,6 +835,8 @@ void Compositor::destroySurface(SurfaceId id)
     const NodeId containerNode = h->containerNode;
     const SubsurfaceId ownSubsurface = h->subsurface;
     const XdgSurfaceId ownXdgSurface = h->xdgSurface;
+    const LayerSurfaceId ownLayerSurface = h->layerSurface;
+    const SessionLockSurfaceId ownLockSurface = h->lockSurface;
     const BufferId committedBuffer = h->committed.buffer;
     if (h->committed.mapped) {
         damageGlobalRect(m_scene.globalGeometry(h->contentNode));
@@ -598,6 +925,48 @@ void Compositor::destroySurface(SurfaceId id)
         }
     }
 
+    if (ownLayerSurface.isValid()) {
+        OutputId layerOutput;
+        if (LayerSurfaceHot* const lh = m_layerSurfaces.hot(ownLayerSurface)) {
+            layerOutput = lh->output;
+            lh->surface = {};
+        }
+        std::vector<XdgPopupId> childPopups;
+        for (const XdgPopupId popId : m_xdgPopups.ids()) {
+            const XdgPopupHot* const pop = m_xdgPopups.hot(popId);
+            if (pop && pop->parentLayerSurface == ownLayerSurface) {
+                childPopups.push_back(popId);
+            }
+        }
+        for (const XdgPopupId popId : childPopups) {
+            m_xdgShell.sendPopupDone(popId);
+            if (XdgPopupHot* const pop = m_xdgPopups.hot(popId)) {
+                pop->parentLayerSurface = {};
+                if (SurfaceHot* const popSurf = m_surfaces.hot(pop->surface)) {
+                    m_wlSeat.onSurfaceUnmapped(pop->surface);
+                    popSurf->committed.mapped = false;
+                    m_scene.setEnabled(popSurf->containerNode, false);
+                    m_scene.setEnabled(popSurf->contentNode, false);
+                    m_scene.reparent(popSurf->containerNode, m_scene.root());
+                    clearSurfaceOutputs(pop->surface);
+                }
+            }
+        }
+        if (layerOutput.isValid()) {
+            recomputeOutputLayers(layerOutput);
+        }
+        updateLayerKeyboardFocus();
+    }
+
+    if (ownLockSurface.isValid()) {
+        if (SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(ownLockSurface)) {
+            lh->surface = {};
+        }
+        if (m_sessionLocked) {
+            focusLockSurface();
+        }
+    }
+
     // Destroy uncommitted and queued frame callbacks, presentation feedbacks, and sync refs for this surface.
     m_xdgActivation.onSurfaceDestroyed(id);
     m_xdgForeign.onSurfaceDestroyed(id);
@@ -606,6 +975,11 @@ void Compositor::destroySurface(SurfaceId id)
     m_wlFifo.onSurfaceDestroyed(id);
     m_wlCommitTiming.onSurfaceDestroyed(id);
     m_wlAlphaModifier.onSurfaceDestroyed(id);
+    m_wlViewporter.onSurfaceDestroyed(id);
+    m_wlFractionalScale.onSurfaceDestroyed(id);
+    m_wlContentType.onSurfaceDestroyed(id);
+    m_extBackgroundEffect.onSurfaceDestroyed(id);
+    m_extIdle.onSurfaceDestroyed(id);
     clearSyncPointRefs(sc->pending.syncPoints);
     destroyFrameCallbackList(sc->pending.frameCallbacks);
     m_wlPresentation.sendDiscarded(sc->pending.presentationFeedbacks);
@@ -958,6 +1332,25 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         sh->committed.alphaMultiplier = std::clamp(snapshot.alphaMultiplier, 0.0f, 1.0f);
         m_scene.setOpacity(sh->contentNode, sh->committed.alphaMultiplier);
     }
+    if (snapshot.viewportSourceChanged) {
+        sh->committed.hasViewportSource = snapshot.hasViewportSource;
+        sh->committed.viewportSrcX = snapshot.viewportSrcX;
+        sh->committed.viewportSrcY = snapshot.viewportSrcY;
+        sh->committed.viewportSrcW = snapshot.viewportSrcW;
+        sh->committed.viewportSrcH = snapshot.viewportSrcH;
+    }
+    if (snapshot.viewportDestChanged) {
+        sh->committed.hasViewportDest = snapshot.hasViewportDest;
+        sh->committed.viewportDestW = snapshot.viewportDestW;
+        sh->committed.viewportDestH = snapshot.viewportDestH;
+    }
+    if (snapshot.contentTypeChanged) {
+        sh->committed.contentType = snapshot.contentType;
+    }
+    if (snapshot.blurRegionChanged) {
+        sh->committed.hasBlurRegion = snapshot.hasBlurRegion;
+        sc->committedRegions.blurRegion = std::move(snapshot.blurRegion);
+    }
 
     // Process xdg_surface ack_configure before validating buffer attachment so
     // ack_configure + attach + commit in the same commit is valid.
@@ -988,6 +1381,69 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                    "buffer attached before xdg_surface configure was acknowledged");
         }
         return;
+    }
+
+    LayerSurfaceHot* const layerSurf = sh->layerSurface.isValid() ? m_layerSurfaces.hot(sh->layerSurface) : nullptr;
+    LayerSurfaceCold* const layerSurfCold =
+        sh->layerSurface.isValid() ? m_layerSurfaces.cold(sh->layerSurface) : nullptr;
+    if (layerSurf && !layerSurf->closed && snapshot.layerState.hasAckedSerial) {
+        layerSurf->lastAckedSerial = snapshot.layerState.ackedSerial;
+        sh->committed.lastAckedConfigureSerial = snapshot.layerState.ackedSerial;
+        layerSurf->configured = true;
+    }
+    if (layerSurf && !layerSurf->closed && snapshot.bufferAttached && snapshot.buffer.isValid()
+        && !layerSurf->configured) {
+        discardUnsignaledRelease();
+        destroyFrameCallbackList(snapshot.frameCallbacks);
+        m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+        if (layerSurfCold && layerSurfCold->resource) {
+            wl_resource_post_error(layerSurfCold->resource, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE,
+                                   "buffer attached before layer_surface configure was acknowledged");
+        }
+        return;
+    }
+
+    SessionLockSurfaceHot* const lockSurf =
+        sh->lockSurface.isValid() ? m_sessionLockSurfaces.hot(sh->lockSurface) : nullptr;
+    SessionLockSurfaceCold* const lockSurfCold =
+        sh->lockSurface.isValid() ? m_sessionLockSurfaces.cold(sh->lockSurface) : nullptr;
+    if (lockSurf) {
+        if (!lockSurf->active) {
+            discardUnsignaledRelease();
+            destroyFrameCallbackList(snapshot.frameCallbacks);
+            m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+            return;
+        }
+        if (snapshot.lockState.hasAckedSerial) {
+            lockSurf->lastAckedSerial = snapshot.lockState.ackedSerial;
+            lockSurf->configuredWidth = snapshot.lockState.ackedWidth;
+            lockSurf->configuredHeight = snapshot.lockState.ackedHeight;
+            sh->committed.lastAckedConfigureSerial = snapshot.lockState.ackedSerial;
+            lockSurf->configured = true;
+        }
+        if (!lockSurf->configured) {
+            discardUnsignaledRelease();
+            destroyFrameCallbackList(snapshot.frameCallbacks);
+            m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+            if (lockSurfCold && lockSurfCold->resource) {
+                wl_resource_post_error(lockSurfCold->resource,
+                                       EXT_SESSION_LOCK_SURFACE_V1_ERROR_COMMIT_BEFORE_FIRST_ACK,
+                                       "ext_session_lock_surface_v1 committed before first ack_configure");
+            }
+            return;
+        }
+        const bool lockHasBuffer = (snapshot.bufferAttached && snapshot.buffer.isValid())
+            || (!snapshot.bufferAttached && (sh->committed.mapped || sh->committed.buffer.isValid()));
+        if (!lockHasBuffer) {
+            discardUnsignaledRelease();
+            destroyFrameCallbackList(snapshot.frameCallbacks);
+            m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+            if (lockSurfCold && lockSurfCold->resource) {
+                wl_resource_post_error(lockSurfCold->resource, EXT_SESSION_LOCK_SURFACE_V1_ERROR_NULL_BUFFER,
+                                       "ext_session_lock_surface_v1 committed with null buffer");
+            }
+            return;
+        }
     }
 
     const bool wasMapped = sh->committed.mapped;
@@ -1022,6 +1478,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 sh->committed.isDmabuf = newBh->isDmabuf;
                 sh->committed.drmFormat = newBh->drmFormat;
                 sh->committed.dmabufFlags = newBh->dmabufFlags;
+                sh->committed.isSinglePixel = newBh->isSinglePixel;
+                sh->committed.singlePixelRgba = newBh->singlePixelRgba;
                 if (snapshot.syncPoints.hasRelease) {
                     sh->committed.hasExplicitRelease = true;
                     sh->committed.releaseTimeline = snapshot.syncPoints.releaseTimeline;
@@ -1053,6 +1511,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             sh->committed.isDmabuf = false;
             sh->committed.drmFormat = 0;
             sh->committed.dmabufFlags = 0;
+            sh->committed.isSinglePixel = false;
+            sh->committed.singlePixelRgba = {0.0f, 0.0f, 0.0f, 0.0f};
             sh->committed.fifoBarrierActive = false;
             sh->committed.mapped = false;
             sh->committed.shmUploadNeeded = false;
@@ -1071,12 +1531,22 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     xdgc->pendingConfigureSerials.clear();
                 }
             }
+            if (layerSurf) {
+                layerSurf->configured = false;
+                layerSurf->initialCommitted = false;
+                layerSurf->initialConfigureSent = false;
+                if (layerSurfCold) {
+                    layerSurfCold->pendingConfigureSerials.clear();
+                }
+            }
         }
     } else if (snapshot.syncPoints.hasRelease) {
         discardUnsignaledRelease();
     }
 
-    if (!isNullBufferUnmap && (snapshot.bufferAttached || snapshot.scaleChanged || snapshot.transformChanged)) {
+    if (!isNullBufferUnmap
+        && (snapshot.bufferAttached || snapshot.scaleChanged || snapshot.transformChanged
+            || snapshot.viewportSourceChanged || snapshot.viewportDestChanged)) {
         std::int32_t bufW = 0;
         std::int32_t bufH = 0;
         bool hasBufferDims = false;
@@ -1095,7 +1565,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
         if (hasBufferDims) {
             const std::int32_t scale = std::max<std::int32_t>(1, sh->committed.bufferScale);
-            if ((bufW % scale) != 0 || (bufH % scale) != 0) {
+            const bool relaxScaleMultiple =
+                sh->committed.isSinglePixel || sh->committed.hasViewportDest || sh->committed.hasViewportSource;
+            if (!relaxScaleMultiple && ((bufW % scale) != 0 || (bufH % scale) != 0)) {
                 destroyFrameCallbackList(snapshot.frameCallbacks);
                 m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
                 if (sc->resource) {
@@ -1104,11 +1576,54 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
                 return;
             }
-            std::int32_t surfW = std::max<std::int32_t>(1, bufW / scale);
-            std::int32_t surfH = std::max<std::int32_t>(1, bufH / scale);
+            double baseW = static_cast<double>(bufW) / static_cast<double>(scale);
+            double baseH = static_cast<double>(bufH) / static_cast<double>(scale);
             if (isRotated90Or270(sh->committed.bufferTransform)) {
-                std::swap(surfW, surfH);
+                std::swap(baseW, baseH);
             }
+            std::int32_t surfW = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(baseW)));
+            std::int32_t surfH = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(baseH)));
+
+            if (sh->committed.hasViewportSource) {
+                if (sh->committed.viewportSrcX + sh->committed.viewportSrcW > baseW + 1e-6
+                    || sh->committed.viewportSrcY + sh->committed.viewportSrcH > baseH + 1e-6) {
+                    destroyFrameCallbackList(snapshot.frameCallbacks);
+                    m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+                    m_wlViewporter.postError(surfaceId, WP_VIEWPORT_ERROR_OUT_OF_BUFFER,
+                                             "viewport source rectangle extends outside buffer");
+                    return;
+                }
+                if (!sh->committed.hasViewportDest) {
+                    const double rw = std::round(sh->committed.viewportSrcW);
+                    const double rh = std::round(sh->committed.viewportSrcH);
+                    if (std::abs(sh->committed.viewportSrcW - rw) > 1e-6
+                        || std::abs(sh->committed.viewportSrcH - rh) > 1e-6) {
+                        destroyFrameCallbackList(snapshot.frameCallbacks);
+                        m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+                        m_wlViewporter.postError(surfaceId, WP_VIEWPORT_ERROR_BAD_SIZE,
+                                                 "viewport source size must be integer when destination is unset");
+                        return;
+                    }
+                    surfW = std::max<std::int32_t>(1, static_cast<std::int32_t>(rw));
+                    surfH = std::max<std::int32_t>(1, static_cast<std::int32_t>(rh));
+                }
+            }
+            if (sh->committed.hasViewportDest) {
+                surfW = std::max<std::int32_t>(1, sh->committed.viewportDestW);
+                surfH = std::max<std::int32_t>(1, sh->committed.viewportDestH);
+            }
+
+            if (lockSurf && (surfW != lockSurf->configuredWidth || surfH != lockSurf->configuredHeight)) {
+                destroyFrameCallbackList(snapshot.frameCallbacks);
+                m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+                if (lockSurfCold && lockSurfCold->resource) {
+                    wl_resource_post_error(lockSurfCold->resource,
+                                           EXT_SESSION_LOCK_SURFACE_V1_ERROR_DIMENSIONS_MISMATCH,
+                                           "lock surface dimensions do not match configured size");
+                }
+                return;
+            }
+
             sh->committed.bufferWidth = bufW;
             sh->committed.bufferHeight = bufH;
             sh->committed.surfaceWidth = surfW;
@@ -1116,7 +1631,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             sh->committed.mapped = true;
             m_scene.setSize(sh->contentNode, surfW, surfH);
 
-            if (bh && bh->isDmabuf && snapshot.bufferAttached) {
+            if (bh && bh->isSinglePixel && snapshot.bufferAttached) {
+                ++sh->committed.contentSerial;
+                sh->committed.shmUploadNeeded = false;
+                sc->committedRegions.pendingUploadDamage.clear();
+            } else if (bh && bh->isDmabuf && snapshot.bufferAttached) {
                 ++sh->committed.contentSerial;
                 sh->committed.shmUploadNeeded = false;
                 sc->committedRegions.pendingUploadDamage.clear();
@@ -1140,7 +1659,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     }
                     if (!snapshot.surfaceDamage.isEmpty()) {
                         anyDamage = true;
-                        if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_NORMAL) {
+                        if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_NORMAL
+                            && !sh->committed.hasViewportSource && !sh->committed.hasViewportDest) {
                             const std::int64_t scale64 = scale;
                             for (const RectI& r : snapshot.surfaceDamage.rects()) {
                                 const RectI scaled = RectI::fromEdges(static_cast<std::int64_t>(r.x) * scale64,
@@ -1163,6 +1683,19 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
     }
 
+    // Validate lock-surface dimensions even when ack_configure arrives without a new buffer.
+    if (lockSurf && lockSurf->active
+        && (sh->committed.surfaceWidth != lockSurf->configuredWidth
+            || sh->committed.surfaceHeight != lockSurf->configuredHeight)) {
+        destroyFrameCallbackList(snapshot.frameCallbacks);
+        m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+        if (lockSurfCold && lockSurfCold->resource) {
+            wl_resource_post_error(lockSurfCold->resource, EXT_SESSION_LOCK_SURFACE_V1_ERROR_DIMENSIONS_MISMATCH,
+                                   "lock surface dimensions do not match acked size");
+        }
+        return;
+    }
+
     if (snapshot.opaqueRegionChanged) {
         sc->committedRegions.opaqueRegion = std::move(snapshot.opaqueRegion);
     }
@@ -1174,11 +1707,51 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         sc->committedRegions.accumulatedDamage.unite(snapshot.surfaceDamage);
     }
     if (!snapshot.bufferDamage.isEmpty() && sh->committed.bufferWidth > 0 && sh->committed.bufferHeight > 0) {
-        for (const RectI& r : snapshot.bufferDamage.rects()) {
-            const RectI transformed = bufferRectToSurfaceRect(r, sh->committed.bufferWidth, sh->committed.bufferHeight,
-                                                              sh->committed.bufferScale, sh->committed.bufferTransform);
-            if (!transformed.isEmpty()) {
-                sc->committedRegions.accumulatedDamage.add(transformed);
+        if (sh->committed.hasViewportSource || sh->committed.hasViewportDest) {
+            const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+            double baseW = static_cast<double>(sh->committed.bufferWidth) / scale;
+            double baseH = static_cast<double>(sh->committed.bufferHeight) / scale;
+            if (isRotated90Or270(sh->committed.bufferTransform)) {
+                std::swap(baseW, baseH);
+            }
+            const double srcX = sh->committed.hasViewportSource ? sh->committed.viewportSrcX : 0.0;
+            const double srcY = sh->committed.hasViewportSource ? sh->committed.viewportSrcY : 0.0;
+            const double srcW = sh->committed.hasViewportSource ? sh->committed.viewportSrcW : baseW;
+            const double srcH = sh->committed.hasViewportSource ? sh->committed.viewportSrcH : baseH;
+            const double dstW = static_cast<double>(std::max<std::int32_t>(1, sh->committed.surfaceWidth));
+            const double dstH = static_cast<double>(std::max<std::int32_t>(1, sh->committed.surfaceHeight));
+            const RectI fullSurf{0, 0, sh->committed.surfaceWidth, sh->committed.surfaceHeight};
+            if (srcW > 0.0 && srcH > 0.0) {
+                const double sx = dstW / srcW;
+                const double sy = dstH / srcH;
+                for (const RectI& r : snapshot.bufferDamage.rects()) {
+                    const RectI t = bufferRectToSurfaceRect(r, sh->committed.bufferWidth, sh->committed.bufferHeight,
+                                                            sh->committed.bufferScale, sh->committed.bufferTransform);
+                    if (t.isEmpty()) {
+                        continue;
+                    }
+                    const double fx0 = std::clamp((static_cast<double>(t.x) - srcX) * sx, 0.0, dstW);
+                    const double fy0 = std::clamp((static_cast<double>(t.y) - srcY) * sy, 0.0, dstH);
+                    const double fx1 = std::clamp((static_cast<double>(t.right64()) - srcX) * sx, 0.0, dstW);
+                    const double fy1 = std::clamp((static_cast<double>(t.bottom64()) - srcY) * sy, 0.0, dstH);
+                    const std::int64_t x0 = static_cast<std::int64_t>(std::floor(fx0));
+                    const std::int64_t y0 = static_cast<std::int64_t>(std::floor(fy0));
+                    const std::int64_t x1 = static_cast<std::int64_t>(std::ceil(fx1));
+                    const std::int64_t y1 = static_cast<std::int64_t>(std::ceil(fy1));
+                    const RectI mapped = RectI::fromEdges(x0, y0, x1, y1).intersected(fullSurf);
+                    if (!mapped.isEmpty()) {
+                        sc->committedRegions.accumulatedDamage.add(mapped);
+                    }
+                }
+            }
+        } else {
+            for (const RectI& r : snapshot.bufferDamage.rects()) {
+                const RectI transformed =
+                    bufferRectToSurfaceRect(r, sh->committed.bufferWidth, sh->committed.bufferHeight,
+                                            sh->committed.bufferScale, sh->committed.bufferTransform);
+                if (!transformed.isEmpty()) {
+                    sc->committedRegions.accumulatedDamage.add(transformed);
+                }
             }
         }
     }
@@ -1284,6 +1857,14 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 xdg->initialConfigureSent = true;
             } else if (xdg->popup.isValid()) {
                 if (const XdgPopupHot* const pop = m_xdgPopups.hot(xdg->popup)) {
+                    const bool hasLiveParent =
+                        (pop->parentXdgSurface.isValid() && m_xdgSurfaces.alive(pop->parentXdgSurface))
+                        || (pop->parentLayerSurface.isValid() && m_layerSurfaces.alive(pop->parentLayerSurface));
+                    if (!hasLiveParent) {
+                        m_xdgShell.postWmBaseError(sh->xdgSurface, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
+                                                   "xdg_popup committed without a live parent");
+                        return;
+                    }
                     m_xdgShell.sendPopupConfigure(xdg->popup, pop->geometry.x, pop->geometry.y, pop->geometry.width,
                                                   pop->geometry.height);
                     xdg->initialConfigureSent = true;
@@ -1292,16 +1873,100 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
     }
 
+    bool layerNeedsRecompute = false;
+    OutputId layerRecomputeOutput;
+    if (layerSurf && !layerSurf->closed) {
+        const auto& ls = snapshot.layerState;
+        if (ls.sizeChanged) {
+            layerSurf->desiredWidth = ls.desiredWidth;
+            layerSurf->desiredHeight = ls.desiredHeight;
+            layerNeedsRecompute = true;
+        }
+        if (ls.anchorChanged) {
+            layerSurf->anchor = ls.anchor;
+            layerNeedsRecompute = true;
+        }
+        if (ls.exclusiveZoneChanged) {
+            layerSurf->exclusiveZone = ls.exclusiveZone;
+            layerNeedsRecompute = true;
+        }
+        if (ls.marginChanged) {
+            layerSurf->marginTop = ls.marginTop;
+            layerSurf->marginRight = ls.marginRight;
+            layerSurf->marginBottom = ls.marginBottom;
+            layerSurf->marginLeft = ls.marginLeft;
+            layerNeedsRecompute = true;
+        }
+        if (ls.keyboardInteractivityChanged) {
+            layerSurf->keyboardInteractivity = ls.keyboardInteractivity;
+        }
+        if (ls.layerChanged) {
+            layerSurf->layer = ls.layer;
+            m_scene.reparent(sh->containerNode, layerRootNode(layerSurf->layer));
+            layerNeedsRecompute = true;
+        }
+
+        const bool horizAnchored =
+            (layerSurf->anchor & (ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT))
+            == (ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        const bool vertAnchored =
+            (layerSurf->anchor & (ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM))
+            == (ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+        if ((layerSurf->desiredWidth == 0 && !horizAnchored) || (layerSurf->desiredHeight == 0 && !vertAnchored)) {
+            if (layerSurfCold && layerSurfCold->resource) {
+                wl_resource_post_error(layerSurfCold->resource, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SIZE,
+                                       "zero layer surface dimension requires opposing anchors");
+                return;
+            }
+        }
+
+        if (!isNullBufferUnmap) {
+            layerSurf->initialCommitted = true;
+        }
+        if ((!layerSurf->initialConfigureSent && !isNullBufferUnmap) || layerNeedsRecompute
+            || (wasMapped != sh->committed.mapped)) {
+            layerNeedsRecompute = true;
+            layerRecomputeOutput = layerSurf->output;
+        }
+    }
+
     bool hasLiveMappableRole = (sh->role != SurfaceRole::None);
     if (sh->role == SurfaceRole::Subsurface) {
         const SubsurfaceHot* const sub = m_subsurfaces.hot(sh->subsurface);
         hasLiveMappableRole = (sub != nullptr && sub->parentSurface.isValid() && m_surfaces.alive(sub->parentSurface));
+    } else if (sh->role == SurfaceRole::XdgPopup) {
+        const XdgPopupHot* const pop = (xdg && xdg->popup.isValid()) ? m_xdgPopups.hot(xdg->popup) : nullptr;
+        hasLiveMappableRole = pop != nullptr
+            && ((pop->parentXdgSurface.isValid() && m_xdgSurfaces.alive(pop->parentXdgSurface))
+                || (pop->parentLayerSurface.isValid() && m_layerSurfaces.alive(pop->parentLayerSurface)));
+    } else if (sh->role == SurfaceRole::LayerSurface) {
+        hasLiveMappableRole = (layerSurf != nullptr && layerSurf->configured && !layerSurf->closed);
+    } else if (sh->role == SurfaceRole::SessionLock) {
+        hasLiveMappableRole = (lockSurf != nullptr && lockSurf->active && lockSurf->configured && m_sessionLocked);
     }
     const bool isCursorRole = (sh->role == SurfaceRole::Cursor);
     const bool contentVisible = sh->committed.mapped && hasLiveMappableRole && (!xdg || xdg->configured);
     const bool sceneVisible = contentVisible && !isCursorRole;
     m_scene.setEnabled(sh->containerNode, sceneVisible);
     m_scene.setEnabled(sh->contentNode, sceneVisible);
+
+    if (layerNeedsRecompute && layerRecomputeOutput.isValid()) {
+        if (layerSurf && !layerSurf->initialConfigureSent) {
+            sendPreferredOutputHints(surfaceId, layerRecomputeOutput);
+        }
+        recomputeOutputLayers(layerRecomputeOutput);
+    }
+    if (layerSurf) {
+        updateLayerKeyboardFocus();
+    }
+    if (lockSurf && contentVisible) {
+        if (const OutputHot* const oh = m_outputs.hot(lockSurf->output)) {
+            m_scene.setPosition(sh->containerNode, oh->logicalGeometry.x, oh->logicalGeometry.y);
+        }
+        if (m_sessionLocked) {
+            focusLockSurface();
+        }
+    }
 
     if (xdg && xdg->toplevel.isValid()) {
         if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
@@ -1373,7 +2038,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         } else {
             const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
             if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
-                || snapshot.opaqueRegionChanged || snapshot.alphaMultiplierChanged) {
+                || snapshot.opaqueRegionChanged || snapshot.alphaMultiplierChanged || snapshot.viewportSourceChanged
+                || snapshot.viewportDestChanged) {
                 if (!oldGlobalRect.isEmpty()) {
                     damageGlobalRect(oldGlobalRect);
                 }
@@ -1446,6 +2112,7 @@ void Compositor::sendPreferredOutputHints(SurfaceId surfaceId, OutputId outputId
         sh->committed.lastSentPreferredTransform = oh->transform;
         wl_surface_send_preferred_buffer_transform(sc->resource, static_cast<std::uint32_t>(oh->transform));
     }
+    m_wlFractionalScale.sendPreferredScale(surfaceId, oh->fractionalScale);
 }
 
 void Compositor::clearSurfaceOutputs(SurfaceId surfaceId)
@@ -2258,7 +2925,7 @@ XdgToplevelId Compositor::createXdgToplevel(XdgSurfaceId xdgSurface, wl_resource
         return {};
     }
 
-    const NodeId viewRoot = m_scene.createNode(NodeKind::ViewRoot, m_scene.root(), "view");
+    const NodeId viewRoot = m_scene.createNode(NodeKind::ViewRoot, m_layerWindows, "view");
     m_scene.setEnabled(viewRoot, false);
     m_scene.reparent(sh->containerNode, viewRoot);
 
@@ -2305,6 +2972,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
         endInteractiveGrab(/*cancelled=*/true);
     }
     m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+    m_xdgDecoration.onToplevelDestroyed(id);
     m_xdgDialog.onToplevelDestroyed(id);
     m_xdgForeign.onToplevelDestroyed(id);
     for (const XdgToplevelId otherId : m_xdgToplevels.ids()) {
@@ -2489,6 +3157,7 @@ void Compositor::applyCommits()
 void Compositor::runVisibilityAndDamage()
 {
     updateGlobalSurfaceVisibility(*this);
+    advanceIdleTimers(currentMonotonicNs());
 
     // Arm frame-callback demand on outputs hosting visible surfaces with
     // pending wl_surface.frame callbacks (workspace#32 section 2).
@@ -2574,6 +3243,7 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
     }
 
     m_wlFifo.onOutputPresented(outputId);
+    m_extSessionLock.onOutputPresented(outputId);
 }
 
 void Compositor::finishFrame(std::uint32_t timestampMs)
@@ -2605,7 +3275,8 @@ bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, 
     if (!self || !global) {
         return false;
     }
-    if (self->m_wlSeat.isPrivilegedGlobal(global)) {
+    if (self->m_wlSeat.isPrivilegedGlobal(global) || self->m_extSessionLock.isPrivilegedGlobal(global)
+        || self->m_wlSecurityContext.isPrivilegedGlobal(global)) {
         return self->isClientPrivileged(const_cast<wl_client*>(client));
     }
     return true;
@@ -2613,17 +3284,18 @@ bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, 
 
 bool Compositor::isClientPrivileged(wl_client* client) const noexcept
 {
-    if (m_testMode) {
-        return true;
-    }
     if (!client) {
         return false;
     }
-    const ClientId cid = m_display.findClient(client);
-    if (!cid.isValid()) {
+    // Clients accepted via wp_security_context_v1 or explicitly marked sandboxed
+    // are always denied privileged protocols, even in --test-mode.
+    if (m_display.isClientSandboxed(client)) {
         return false;
     }
-    return !m_display.isClientSandboxed(client);
+    if (m_testMode) {
+        return true;
+    }
+    return m_display.findClient(client).isValid();
 }
 
 void Compositor::setClientSandboxed(wl_client* client, bool sandboxed) noexcept
@@ -2777,16 +3449,25 @@ void Compositor::sendToplevelActivation(XdgToplevelId toplevelId, bool activated
 
 void Compositor::focusView(ViewId viewId)
 {
+    if (m_sessionLocked) {
+        focusLockSurface();
+        return;
+    }
+    const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
     const ViewId prevView = m_input.activeView();
     if (prevView == viewId) {
         if (viewId.isValid()) {
-            if (const ViewHot* vh = m_views.hot(viewId); vh && vh->mapped) {
-                m_wlSeat.setKeyboardFocus(vh->surface);
+            if (const ViewHot* vh = m_views.hot(viewId); vh && isViewVisibleOnActiveWorkspace(viewId)) {
+                if (!exclusiveLayer.isValid()) {
+                    m_wlSeat.setKeyboardFocus(vh->surface);
+                }
             } else {
                 m_input.setActiveView(ViewId{});
-                m_wlSeat.setKeyboardFocus(SurfaceId{});
+                if (!exclusiveLayer.isValid()) {
+                    m_wlSeat.setKeyboardFocus(SurfaceId{});
+                }
             }
-        } else {
+        } else if (!exclusiveLayer.isValid()) {
             m_wlSeat.setKeyboardFocus(SurfaceId{});
         }
         return;
@@ -2800,7 +3481,9 @@ void Compositor::focusView(ViewId viewId)
 
     if (!viewId.isValid()) {
         m_input.setActiveView(ViewId{});
-        m_wlSeat.setKeyboardFocus(SurfaceId{});
+        if (!exclusiveLayer.isValid()) {
+            m_wlSeat.setKeyboardFocus(SurfaceId{});
+        }
         if (m_placementObserver.onViewFocusChanged) {
             m_placementObserver.onViewFocusChanged(m_placementObserver.userData, ViewId{});
         }
@@ -2810,7 +3493,9 @@ void Compositor::focusView(ViewId viewId)
     ViewHot* const nextVh = m_views.hot(viewId);
     if (!nextVh || !isViewVisibleOnActiveWorkspace(viewId)) {
         m_input.setActiveView(ViewId{});
-        m_wlSeat.setKeyboardFocus(SurfaceId{});
+        if (!exclusiveLayer.isValid()) {
+            m_wlSeat.setKeyboardFocus(SurfaceId{});
+        }
         if (m_placementObserver.onViewFocusChanged) {
             m_placementObserver.onViewFocusChanged(m_placementObserver.userData, ViewId{});
         }
@@ -2822,7 +3507,9 @@ void Compositor::focusView(ViewId viewId)
     if (nextVh->toplevel.isValid()) {
         sendToplevelActivation(nextVh->toplevel, true);
     }
-    m_wlSeat.setKeyboardFocus(nextVh->surface);
+    if (!exclusiveLayer.isValid()) {
+        m_wlSeat.setKeyboardFocus(nextVh->surface);
+    }
     if (m_placementObserver.onViewFocusChanged) {
         m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
     }
@@ -2930,6 +3617,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     if (!std::isfinite(globalX) || !std::isfinite(globalY)) {
         return;
     }
+    notifyUserActivity();
     if (!std::isfinite(dxUnaccel)) {
         dxUnaccel = 0.0;
     }
@@ -2968,6 +3656,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     if (!std::isfinite(dx) || !std::isfinite(dy)) {
         return;
     }
+    notifyUserActivity();
     if (!std::isfinite(dxUnaccel)) {
         dxUnaccel = 0.0;
     }
@@ -3003,6 +3692,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (!m_input.trackButtonState(button, pressed)) {
         return;
     }
+    notifyUserActivity();
     if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
             || m_input.pressedButtons().empty()) {
@@ -3022,11 +3712,23 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (hitSurf != m_input.pointerFocus()) {
             m_wlSeat.setPointerFocus(hitSurf, lx, ly);
         }
-        if (hitView.isValid()) {
+        if (m_sessionLocked) {
+            if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::SessionLock) {
+                m_wlSeat.setKeyboardFocus(hitSurf);
+            }
+        } else if (hitView.isValid()) {
             if (m_input.raiseOnClick()) {
                 raiseView(hitView);
             }
             focusView(hitView);
+        } else if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::LayerSurface) {
+            const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
+            if (!exclusiveLayer.isValid() || exclusiveLayer == hitSurf) {
+                if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(sh->layerSurface); lh && !lh->closed
+                    && lh->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+                    m_wlSeat.setKeyboardFocus(hitSurf);
+                }
+            }
         }
     }
     m_wlSeat.sendPointerButton(timeMs, button, pressed);
@@ -3034,6 +3736,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
 
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
+    notifyUserActivity();
     m_wlSeat.sendPointerAxis(timeMs, axis, value);
 }
 
@@ -3049,11 +3752,13 @@ void Compositor::injectPointerAxisStop(std::uint32_t timeMs, std::uint32_t axis)
 
 void Compositor::injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t discrete)
 {
+    notifyUserActivity();
     m_wlSeat.sendPointerAxisDiscrete(axis, discrete);
 }
 
 void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120)
 {
+    notifyUserActivity();
     m_wlSeat.sendPointerAxisValue120(axis, value120);
 }
 
@@ -3067,6 +3772,7 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     if (!m_input.trackKeyState(evdevKeycode, pressed)) {
         return;
     }
+    notifyUserActivity();
 
     // Pressing Escape (evdev KEY_ESC = 1) cancels an active interactive move/resize grab.
     constexpr std::uint32_t kEvdevKeyEsc = 1;
@@ -3075,8 +3781,9 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         return;
     }
 
-    const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
-    const bool consumed = m_input.interceptKey(evdevKeycode, pressed, inhibited);
+    // Never invoke global shortcuts while the session is locked.
+    const bool inhibited = m_sessionLocked || m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+    const bool consumed = m_sessionLocked ? false : m_input.interceptKey(evdevKeycode, pressed, inhibited);
     const bool modsChanged = m_input.keymap().updateKey(evdevKeycode, pressed);
 
     if (!consumed) {
@@ -3403,7 +4110,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     if (maximized) {
         vh->preMaximizedGeometry = vh->geometry;
         if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
-            target = oh->logicalGeometry;
+            target = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
         }
     } else if (!vh->preMaximizedGeometry.isEmpty()) {
         target = vh->preMaximizedGeometry;
@@ -3677,7 +4384,7 @@ void Compositor::requestInteractiveResize(XdgToplevelId toplevelId, wl_client* c
 
 bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton)
 {
-    if (!isViewVisibleOnActiveWorkspace(viewId)) {
+    if (m_sessionLocked || !isViewVisibleOnActiveWorkspace(viewId)) {
         return false;
     }
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
@@ -3722,7 +4429,7 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
         | XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
     constexpr std::uint32_t kVerticalBoth = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
     constexpr std::uint32_t kHorizontalBoth = XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
-    if (edges == 0 || (edges & ~kAllEdges) != 0 || (edges & kVerticalBoth) == kVerticalBoth
+    if (m_sessionLocked || edges == 0 || (edges & ~kAllEdges) != 0 || (edges & kVerticalBoth) == kVerticalBoth
         || (edges & kHorizontalBoth) == kHorizontalBoth || !isViewVisibleOnActiveWorkspace(viewId)) {
         return false;
     }
@@ -4022,6 +4729,521 @@ void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId e
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
     }
+}
+
+// ── Phase 7a: Scene Layers, Layer Shell, Session Lock & Idle ─────────────────
+
+void Compositor::initSceneLayers()
+{
+    m_layerBackground = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-background");
+    m_layerBottom = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-bottom");
+    m_layerWindows = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-windows");
+    m_layerTop = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-top");
+    m_layerOverlay = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-overlay");
+    m_layerLock = m_scene.createNode(NodeKind::Layer, m_scene.root(), "layer-lock");
+    m_lockBackdropContainer = m_scene.createNode(NodeKind::Layer, m_layerLock, "lock-backdrop-container");
+    m_scene.setEnabled(m_layerLock, m_sessionLocked);
+}
+
+void Compositor::syncLockBackdrops()
+{
+    if (!m_lockBackdropContainer.isValid() || !m_scene.isAlive(m_lockBackdropContainer)) {
+        return;
+    }
+    // Recreate opaque black backdrop rects for every enabled output inside m_lockBackdropContainer.
+    if (const NodeHot* const containerHot = m_scene.hot(m_lockBackdropContainer)) {
+        std::vector<NodeId> oldChildren;
+        NodeId cur = containerHot->firstChild;
+        while (cur.isValid()) {
+            oldChildren.push_back(cur);
+            const NodeHot* const ch = m_scene.hot(cur);
+            cur = ch ? ch->nextSibling : NodeId{};
+        }
+        for (const NodeId cid : oldChildren) {
+            m_scene.destroyNode(cid);
+        }
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+            continue;
+        }
+        const NodeId rectNode = m_scene.createNode(NodeKind::Rect, m_lockBackdropContainer, "lock-backdrop");
+        m_scene.setGeometry(rectNode, oh->logicalGeometry);
+        m_scene.setColor(rectNode, {0.0f, 0.0f, 0.0f, 1.0f});
+        m_scene.setOpaque(rectNode, true);
+    }
+    if (m_sessionLocked) {
+        damageAllOutputs();
+    }
+}
+
+NodeId Compositor::layerRootNode(std::uint32_t layer) const noexcept
+{
+    switch (layer) {
+    case ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND:
+        return m_layerBackground;
+    case ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM:
+        return m_layerBottom;
+    case ZWLR_LAYER_SHELL_V1_LAYER_TOP:
+        return m_layerTop;
+    case ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY:
+        return m_layerOverlay;
+    default:
+        return m_layerTop;
+    }
+}
+
+LayerSurfaceId Compositor::createLayerSurface(SurfaceId surface, OutputId output, std::uint32_t layer,
+                                              std::string_view namespaceName, wl_resource* resource)
+{
+    SurfaceHot* const sh = m_surfaces.hot(surface);
+    if (!sh || sh->role != SurfaceRole::None || sh->layerSurface.isValid()) {
+        return {};
+    }
+
+    LayerSurfaceHot hot;
+    hot.surface = surface;
+    hot.output = output;
+    hot.layer = layer;
+    LayerSurfaceCold cold;
+    cold.resource = resource;
+    cold.namespaceName = std::string(namespaceName);
+
+    const LayerSurfaceId id = m_layerSurfaces.emplace(hot, std::move(cold));
+    sh->layerSurface = id;
+    sh->role = SurfaceRole::LayerSurface;
+    m_scene.reparent(sh->containerNode, layerRootNode(layer));
+    m_scene.setEnabled(sh->containerNode, false);
+    m_scene.setEnabled(sh->contentNode, false);
+    return id;
+}
+
+void Compositor::destroyLayerSurface(LayerSurfaceId id)
+{
+    const LayerSurfaceHot* const lh = m_layerSurfaces.hot(id);
+    if (!lh) {
+        return;
+    }
+    const SurfaceId surfId = lh->surface;
+    const OutputId outputId = lh->output;
+
+    // Dismiss any xdg_popups parented to this layer surface.
+    std::vector<XdgPopupId> childPopups;
+    for (const XdgPopupId popId : m_xdgPopups.ids()) {
+        const XdgPopupHot* const pop = m_xdgPopups.hot(popId);
+        if (pop && pop->parentLayerSurface == id) {
+            childPopups.push_back(popId);
+        }
+    }
+    for (const XdgPopupId popId : childPopups) {
+        m_xdgShell.sendPopupDone(popId);
+        if (XdgPopupHot* const pop = m_xdgPopups.hot(popId)) {
+            pop->parentLayerSurface = {};
+            if (SurfaceHot* const popSurf = m_surfaces.hot(pop->surface)) {
+                m_wlSeat.onSurfaceUnmapped(pop->surface);
+                popSurf->committed.mapped = false;
+                m_scene.setEnabled(popSurf->containerNode, false);
+                m_scene.setEnabled(popSurf->contentNode, false);
+                m_scene.reparent(popSurf->containerNode, m_scene.root());
+                clearSurfaceOutputs(pop->surface);
+            }
+        }
+    }
+
+    if (SurfaceHot* const sh = m_surfaces.hot(surfId)) {
+        if (sh->committed.mapped) {
+            damageGlobalRect(m_scene.globalGeometry(sh->contentNode));
+        }
+        m_wlSeat.onSurfaceUnmapped(surfId);
+        sh->layerSurface = {};
+        if (sh->role == SurfaceRole::LayerSurface) {
+            sh->role = SurfaceRole::None;
+        }
+        sh->committed.mapped = false;
+        m_scene.setEnabled(sh->containerNode, false);
+        m_scene.setEnabled(sh->contentNode, false);
+        m_scene.reparent(sh->containerNode, m_scene.root());
+        clearSurfaceOutputs(surfId);
+    }
+
+    m_layerSurfaces.erase(id);
+    if (outputId.isValid()) {
+        recomputeOutputLayers(outputId);
+    }
+    updateLayerKeyboardFocus();
+}
+
+void Compositor::recomputeOutputLayers(OutputId outputId, bool notifyWorkArea)
+{
+    if (m_shuttingDown) {
+        return;
+    }
+    OutputHot* const oh = m_outputs.hot(outputId);
+    const OutputCold* const oc = m_outputs.cold(outputId);
+    if (!oh || !oc) {
+        return;
+    }
+
+    const RectI fullBounds = oh->logicalGeometry;
+    RectI usable = fullBounds;
+    ExclusiveInsets insets{};
+
+    constexpr std::uint32_t kTop = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+    constexpr std::uint32_t kBottom = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+    constexpr std::uint32_t kLeft = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+    constexpr std::uint32_t kRight = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    constexpr std::int64_t kMaxDim = std::numeric_limits<std::int32_t>::max();
+
+    auto layoutSurface = [&](LayerSurfaceId lsid, bool applyExclusive) {
+        LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid);
+        if (!lh || lh->closed || lh->output != outputId || !lh->initialCommitted) {
+            return;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(lh->surface);
+        if (!sh) {
+            return;
+        }
+
+        const RectI bounds = (lh->exclusiveZone == -1) ? fullBounds : usable;
+        const bool aTop = (lh->anchor & kTop) != 0;
+        const bool aBottom = (lh->anchor & kBottom) != 0;
+        const bool aLeft = (lh->anchor & kLeft) != 0;
+        const bool aRight = (lh->anchor & kRight) != 0;
+
+        const std::int64_t mTop = lh->marginTop;
+        const std::int64_t mRight = lh->marginRight;
+        const std::int64_t mBottom = lh->marginBottom;
+        const std::int64_t mLeft = lh->marginLeft;
+        const std::int64_t bW = bounds.width;
+        const std::int64_t bH = bounds.height;
+
+        std::int64_t cfgW64 = std::min<std::int64_t>(lh->desiredWidth, kMaxDim);
+        if (cfgW64 == 0 && aLeft && aRight) {
+            cfgW64 = std::clamp<std::int64_t>(bW - mLeft - mRight, 1, kMaxDim);
+        }
+        std::int64_t cfgH64 = std::min<std::int64_t>(lh->desiredHeight, kMaxDim);
+        if (cfgH64 == 0 && aTop && aBottom) {
+            cfgH64 = std::clamp<std::int64_t>(bH - mTop - mBottom, 1, kMaxDim);
+        }
+        const std::uint32_t cfgW = static_cast<std::uint32_t>(std::max<std::int64_t>(0, cfgW64));
+        const std::uint32_t cfgH = static_cast<std::uint32_t>(std::max<std::int64_t>(0, cfgH64));
+
+        const std::int64_t placeW64 =
+            (sh->committed.mapped && sh->committed.surfaceWidth > 0) ? sh->committed.surfaceWidth : cfgW64;
+        const std::int64_t placeH64 =
+            (sh->committed.mapped && sh->committed.surfaceHeight > 0) ? sh->committed.surfaceHeight : cfgH64;
+        const std::int32_t placeW = RectI::clampInt32(std::max<std::int64_t>(0, placeW64));
+        const std::int32_t placeH = RectI::clampInt32(std::max<std::int64_t>(0, placeH64));
+
+        std::int64_t x64 = bounds.x;
+        if (aLeft && aRight) {
+            x64 = static_cast<std::int64_t>(bounds.x) + mLeft
+                + std::max<std::int64_t>(0, (bW - mLeft - mRight - placeW64) / 2);
+        } else if (aLeft) {
+            x64 = static_cast<std::int64_t>(bounds.x) + mLeft;
+        } else if (aRight) {
+            x64 = bounds.right64() - mRight - placeW64;
+        } else {
+            x64 = static_cast<std::int64_t>(bounds.x) + (bW - placeW64) / 2;
+        }
+
+        std::int64_t y64 = bounds.y;
+        if (aTop && aBottom) {
+            y64 = static_cast<std::int64_t>(bounds.y) + mTop
+                + std::max<std::int64_t>(0, (bH - mTop - mBottom - placeH64) / 2);
+        } else if (aTop) {
+            y64 = static_cast<std::int64_t>(bounds.y) + mTop;
+        } else if (aBottom) {
+            y64 = bounds.bottom64() - mBottom - placeH64;
+        } else {
+            y64 = static_cast<std::int64_t>(bounds.y) + (bH - placeH64) / 2;
+        }
+
+        const std::int32_t x = RectI::clampInt32(x64);
+        const std::int32_t y = RectI::clampInt32(y64);
+        const RectI newGeom{x, y, placeW, placeH};
+        if (lh->geometry != newGeom) {
+            if (sh->committed.mapped && !lh->geometry.isEmpty()) {
+                damageGlobalRect(lh->geometry);
+            }
+            lh->geometry = newGeom;
+            m_scene.setPosition(sh->containerNode, x, y);
+            if (sh->committed.mapped && !newGeom.isEmpty()) {
+                damageGlobalRect(newGeom);
+            }
+        } else {
+            m_scene.setPosition(sh->containerNode, x, y);
+        }
+
+        if (!lh->initialConfigureSent || lh->lastSentWidth != cfgW || lh->lastSentHeight != cfgH) {
+            (void)m_wlrLayerShell.sendConfigure(lsid, cfgW, cfgH);
+        }
+
+        if (applyExclusive && lh->exclusiveZone > 0 && sh->committed.mapped) {
+            const std::uint32_t a = lh->anchor;
+            const std::int64_t zone64 = lh->exclusiveZone;
+            if (a == kTop || a == (kTop | kLeft | kRight)) {
+                const std::int64_t reserve = std::max<std::int64_t>(0, zone64 + mTop);
+                const std::int32_t clamped =
+                    RectI::clampInt32(std::min<std::int64_t>(reserve, static_cast<std::int64_t>(usable.height)));
+                insets.top = RectI::clampInt32(static_cast<std::int64_t>(insets.top) + clamped);
+                usable.y = RectI::clampInt32(static_cast<std::int64_t>(usable.y) + clamped);
+                usable.height -= clamped;
+            } else if (a == kBottom || a == (kBottom | kLeft | kRight)) {
+                const std::int64_t reserve = std::max<std::int64_t>(0, zone64 + mBottom);
+                const std::int32_t clamped =
+                    RectI::clampInt32(std::min<std::int64_t>(reserve, static_cast<std::int64_t>(usable.height)));
+                insets.bottom = RectI::clampInt32(static_cast<std::int64_t>(insets.bottom) + clamped);
+                usable.height -= clamped;
+            } else if (a == kLeft || a == (kLeft | kTop | kBottom)) {
+                const std::int64_t reserve = std::max<std::int64_t>(0, zone64 + mLeft);
+                const std::int32_t clamped =
+                    RectI::clampInt32(std::min<std::int64_t>(reserve, static_cast<std::int64_t>(usable.width)));
+                insets.left = RectI::clampInt32(static_cast<std::int64_t>(insets.left) + clamped);
+                usable.x = RectI::clampInt32(static_cast<std::int64_t>(usable.x) + clamped);
+                usable.width -= clamped;
+            } else if (a == kRight || a == (kRight | kTop | kBottom)) {
+                const std::int64_t reserve = std::max<std::int64_t>(0, zone64 + mRight);
+                const std::int32_t clamped =
+                    RectI::clampInt32(std::min<std::int64_t>(reserve, static_cast<std::int64_t>(usable.width)));
+                insets.right = RectI::clampInt32(static_cast<std::int64_t>(insets.right) + clamped);
+                usable.width -= clamped;
+            }
+        }
+    };
+
+    // Pass 1: positive exclusive-zone surfaces carve out usable area.
+    for (const LayerSurfaceId lsid : m_layerSurfaces.ids()) {
+        if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid); lh && lh->exclusiveZone > 0) {
+            layoutSurface(lsid, /*applyExclusive=*/true);
+        }
+    }
+    // Pass 2: non-exclusive (0 respects final usable area, -1 uses fullBounds).
+    for (const LayerSurfaceId lsid : m_layerSurfaces.ids()) {
+        if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid); lh && lh->exclusiveZone <= 0) {
+            layoutSurface(lsid, /*applyExclusive=*/false);
+        }
+    }
+
+    if (oh->usableArea != usable || oh->exclusiveInsets != insets) {
+        oh->usableArea = usable;
+        oh->exclusiveInsets = insets;
+        if (notifyWorkArea && m_placementObserver.onOutputWorkAreaChanged) {
+            m_placementObserver.onOutputWorkAreaChanged(m_placementObserver.userData, outputId, *oh, *oc);
+        }
+    }
+}
+
+bool Compositor::attachPopupToLayerSurface(XdgPopupId popupId, LayerSurfaceId layerId)
+{
+    XdgPopupHot* const pop = m_xdgPopups.hot(popupId);
+    const LayerSurfaceHot* const lh = m_layerSurfaces.hot(layerId);
+    if (!pop || !lh || lh->closed || pop->parentXdgSurface.isValid() || pop->parentLayerSurface.isValid()) {
+        return false;
+    }
+    if (const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(pop->xdgSurface); xdg && xdg->initialConfigureSent) {
+        return false;
+    }
+    const SurfaceHot* const popSurf = m_surfaces.hot(pop->surface);
+    const SurfaceHot* const layerSurf = m_surfaces.hot(lh->surface);
+    if (!popSurf || !layerSurf) {
+        return false;
+    }
+    if (!m_scene.reparent(popSurf->containerNode, layerSurf->containerNode)) {
+        return false;
+    }
+    pop->parentLayerSurface = layerId;
+    m_scene.setPosition(popSurf->containerNode, pop->geometry.x, pop->geometry.y);
+    return true;
+}
+
+SessionLockSurfaceId Compositor::createSessionLockSurface(SurfaceId surface, OutputId output, wl_resource* resource)
+{
+    SurfaceHot* const sh = m_surfaces.hot(surface);
+    if (!sh || sh->role != SurfaceRole::None || sh->lockSurface.isValid()) {
+        return {};
+    }
+
+    SessionLockSurfaceHot hot;
+    hot.surface = surface;
+    hot.output = output;
+    SessionLockSurfaceCold cold;
+    cold.resource = resource;
+
+    const SessionLockSurfaceId id = m_sessionLockSurfaces.emplace(hot, std::move(cold));
+    sh->lockSurface = id;
+    sh->role = SurfaceRole::SessionLock;
+    m_scene.reparent(sh->containerNode, m_layerLock);
+    m_scene.setEnabled(sh->containerNode, false);
+    m_scene.setEnabled(sh->contentNode, false);
+    if (const OutputHot* const oh = m_outputs.hot(output)) {
+        m_scene.setPosition(sh->containerNode, oh->logicalGeometry.x, oh->logicalGeometry.y);
+    }
+    return id;
+}
+
+void Compositor::destroySessionLockSurface(SessionLockSurfaceId id)
+{
+    const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(id);
+    if (!lh) {
+        return;
+    }
+    const SurfaceId surfId = lh->surface;
+    if (SurfaceHot* const sh = m_surfaces.hot(surfId)) {
+        if (sh->committed.mapped) {
+            damageGlobalRect(m_scene.globalGeometry(sh->contentNode));
+        }
+        m_wlSeat.onSurfaceUnmapped(surfId);
+        sh->lockSurface = {};
+        if (sh->role == SurfaceRole::SessionLock) {
+            sh->role = SurfaceRole::None;
+        }
+        sh->committed.mapped = false;
+        m_scene.setEnabled(sh->containerNode, false);
+        m_scene.setEnabled(sh->contentNode, false);
+        m_scene.reparent(sh->containerNode, m_scene.root());
+        clearSurfaceOutputs(surfId);
+    }
+    m_sessionLockSurfaces.erase(id);
+    if (m_sessionLocked) {
+        focusLockSurface();
+    }
+}
+
+void Compositor::setSessionLocked(bool locked)
+{
+    if (m_sessionLocked == locked) {
+        return;
+    }
+    m_sessionLocked = locked;
+
+    if (locked) {
+        if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+            endInteractiveGrab(/*cancelled=*/true);
+        }
+        m_scene.setEnabled(m_layerBackground, false);
+        m_scene.setEnabled(m_layerBottom, false);
+        m_scene.setEnabled(m_layerWindows, false);
+        m_scene.setEnabled(m_layerTop, false);
+        m_scene.setEnabled(m_layerOverlay, false);
+        syncLockBackdrops();
+        m_scene.setEnabled(m_layerLock, true);
+        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+        focusLockSurface();
+    } else {
+        m_scene.setEnabled(m_layerLock, false);
+        for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
+            if (SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid)) {
+                lh->active = false;
+                lh->output = {};
+                if (SessionLockSurfaceCold* const lc = m_sessionLockSurfaces.cold(lsid)) {
+                    lc->pendingConfigures.clear();
+                }
+                if (SurfaceHot* const sh = m_surfaces.hot(lh->surface)) {
+                    m_wlSeat.onSurfaceUnmapped(lh->surface);
+                    sh->committed.mapped = false;
+                    m_scene.setEnabled(sh->containerNode, false);
+                    m_scene.setEnabled(sh->contentNode, false);
+                    m_scene.reparent(sh->containerNode, m_scene.root());
+                    clearSurfaceOutputs(lh->surface);
+                }
+            }
+        }
+        m_scene.setEnabled(m_layerBackground, true);
+        m_scene.setEnabled(m_layerBottom, true);
+        m_scene.setEnabled(m_layerWindows, true);
+        m_scene.setEnabled(m_layerTop, true);
+        m_scene.setEnabled(m_layerOverlay, true);
+        updateLayerKeyboardFocus();
+        updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), 0, /*sendMotion=*/false);
+    }
+    damageAllOutputs();
+}
+
+void Compositor::focusLockSurface()
+{
+    if (!m_sessionLocked) {
+        return;
+    }
+    for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
+        const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid);
+        if (!lh || !lh->active || !lh->configured) {
+            continue;
+        }
+        if (const SurfaceHot* const sh = m_surfaces.hot(lh->surface); sh && sh->committed.mapped) {
+            m_wlSeat.setKeyboardFocus(lh->surface);
+            return;
+        }
+    }
+    m_wlSeat.setKeyboardFocus(SurfaceId{});
+}
+
+SurfaceId Compositor::exclusiveLayerKeyboardTarget() const noexcept
+{
+    // Prefer OVERLAY then TOP mapped layer surfaces with EXCLUSIVE keyboard interactivity.
+    for (std::uint32_t targetLayer : {ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_TOP}) {
+        SurfaceId target;
+        for (const LayerSurfaceId lsid : m_layerSurfaces.ids()) {
+            const LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid);
+            if (!lh || lh->closed || lh->layer != targetLayer
+                || lh->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
+                continue;
+            }
+            if (const SurfaceHot* const sh = m_surfaces.hot(lh->surface); sh && sh->committed.mapped) {
+                target = lh->surface;
+            }
+        }
+        if (target.isValid()) {
+            return target;
+        }
+    }
+    return {};
+}
+
+void Compositor::updateLayerKeyboardFocus()
+{
+    if (m_sessionLocked) {
+        focusLockSurface();
+        return;
+    }
+    const SurfaceId exclusiveTarget = exclusiveLayerKeyboardTarget();
+    if (exclusiveTarget.isValid()) {
+        m_wlSeat.setKeyboardFocus(exclusiveTarget);
+        return;
+    }
+
+    // Preserve focus on a mapped ON_DEMAND layer surface across unrelated layer commits.
+    // Restore focus to the active visible view only when focus is empty or held by an
+    // unmapped/closed/NONE layer surface.
+    const SurfaceId curFocus = m_input.keyboardFocus();
+    const SurfaceHot* const curHot = curFocus.isValid() ? m_surfaces.hot(curFocus) : nullptr;
+    bool shouldRestoreViewFocus = !curFocus.isValid();
+    if (curHot && curHot->role == SurfaceRole::LayerSurface) {
+        const LayerSurfaceHot* const curLayer = m_layerSurfaces.hot(curHot->layerSurface);
+        const bool keepOnDemand = curHot->committed.mapped && curLayer != nullptr && !curLayer->closed
+            && curLayer->keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+        shouldRestoreViewFocus = !keepOnDemand;
+    }
+    if (shouldRestoreViewFocus) {
+        const ViewId av = m_input.activeView();
+        if (const ViewHot* const vh = av.isValid() ? m_views.hot(av) : nullptr;
+            vh && isViewVisibleOnActiveWorkspace(av)) {
+            m_wlSeat.setKeyboardFocus(vh->surface);
+        } else {
+            focusTopmostMappedView();
+        }
+    }
+}
+
+void Compositor::notifyUserActivity()
+{
+    m_extIdle.notifyUserActivity(currentMonotonicNs());
+}
+
+void Compositor::advanceIdleTimers(std::uint64_t nowNs)
+{
+    m_extIdle.advanceTimers(nowNs);
 }
 
 } // namespace Phosphor

@@ -6,6 +6,7 @@
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -47,6 +48,38 @@ struct XdgSurfaceSyncState
     RectI pendingPopupGeometry;
     bool hasIcon = false;
     ToplevelIconData icon;
+};
+
+/// Double-buffered extension state for a zwlr_layer_surface_v1 synchronized with wl_surface.commit.
+struct LayerSurfaceSyncState
+{
+    bool sizeChanged = false;
+    std::uint32_t desiredWidth = 0;
+    std::uint32_t desiredHeight = 0;
+    bool anchorChanged = false;
+    std::uint32_t anchor = 0;
+    bool exclusiveZoneChanged = false;
+    std::int32_t exclusiveZone = 0;
+    bool marginChanged = false;
+    std::int32_t marginTop = 0;
+    std::int32_t marginRight = 0;
+    std::int32_t marginBottom = 0;
+    std::int32_t marginLeft = 0;
+    bool keyboardInteractivityChanged = false;
+    std::uint32_t keyboardInteractivity = 0;
+    bool layerChanged = false;
+    std::uint32_t layer = 2;
+    bool hasAckedSerial = false;
+    std::uint32_t ackedSerial = 0;
+};
+
+/// Double-buffered extension state for an ext_session_lock_surface_v1 synchronized with wl_surface.commit.
+struct SessionLockSurfaceSyncState
+{
+    bool hasAckedSerial = false;
+    std::uint32_t ackedSerial = 0;
+    std::int32_t ackedWidth = 0;
+    std::int32_t ackedHeight = 0;
 };
 
 /// Synced subsurface child z-order op applied when the parent surface commits.
@@ -125,8 +158,35 @@ struct SurfaceStateSnapshot
     bool alphaMultiplierChanged = false;
     float alphaMultiplier = 1.0f;
 
+    /// Double-buffered wp_viewport crop/scale state.
+    bool viewportSourceChanged = false;
+    bool hasViewportSource = false;
+    double viewportSrcX = 0.0;
+    double viewportSrcY = 0.0;
+    double viewportSrcW = 0.0;
+    double viewportSrcH = 0.0;
+    bool viewportDestChanged = false;
+    bool hasViewportDest = false;
+    std::int32_t viewportDestW = 0;
+    std::int32_t viewportDestH = 0;
+
+    /// Double-buffered content type hint (wp_content_type_v1).
+    bool contentTypeChanged = false;
+    std::uint32_t contentType = 0;
+
+    /// Double-buffered blur region (ext_background_effect_v1).
+    bool blurRegionChanged = false;
+    bool hasBlurRegion = false;
+    RectRegion blurRegion;
+
     /// Synced xdg_surface / xdg_toplevel / xdg_popup extension state snapshot.
     XdgSurfaceSyncState xdgState;
+
+    /// Synced zwlr_layer_surface_v1 extension state snapshot.
+    LayerSurfaceSyncState layerState;
+
+    /// Synced ext_session_lock_surface_v1 extension state snapshot.
+    SessionLockSurfaceSyncState lockState;
 
     /// Synced subsurface child z-order ops queued on this parent surface.
     std::vector<SubsurfaceOrderOp> subsurfaceOrderOps;
@@ -160,15 +220,28 @@ struct CommittedSurfaceHot
     std::int32_t bufferTransform = 0;
     std::int32_t lastSentPreferredScale = 0;
     std::int32_t lastSentPreferredTransform = -1;
+    std::uint32_t lastSentFractionalScale = 0;
     std::uint32_t lastAckedConfigureSerial = 0;
     std::optional<RectI> windowGeometry;
     std::uint64_t contentSerial = 0;
     std::uint32_t shmFormat = 0;
     std::uint32_t drmFormat = 0;
     std::uint32_t dmabufFlags = 0;
+    std::uint32_t contentType = 0;
     float alphaMultiplier = 1.0f;
+    std::array<float, 4> singlePixelRgba{0.0f, 0.0f, 0.0f, 0.0f};
+    double viewportSrcX = 0.0;
+    double viewportSrcY = 0.0;
+    double viewportSrcW = 0.0;
+    double viewportSrcH = 0.0;
+    std::int32_t viewportDestW = 0;
+    std::int32_t viewportDestH = 0;
     bool isShm = false;
     bool isDmabuf = false;
+    bool isSinglePixel = false;
+    bool hasViewportSource = false;
+    bool hasViewportDest = false;
+    bool hasBlurRegion = false;
     bool hasExplicitRelease = false;
     bool fifoBarrierActive = false;
     bool bufferHeld = false;
@@ -183,6 +256,7 @@ struct CommittedSurfaceRegions
 {
     RectRegion opaqueRegion;
     RectRegion inputRegion;
+    RectRegion blurRegion;
     RectRegion accumulatedDamage;
     RectRegion pendingUploadDamage;
 };

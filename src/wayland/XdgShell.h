@@ -51,6 +51,13 @@ public:
     /// Resolve an xdg_toplevel wl_resource* back to its generational XdgToplevelId.
     [[nodiscard]] XdgToplevelId toplevelIdFromResource(wl_resource* resource) const noexcept;
 
+    /// Resolve an xdg_popup wl_resource* back to its generational XdgPopupId.
+    [[nodiscard]] XdgPopupId popupIdFromResource(wl_resource* resource) const noexcept;
+
+    /// Post an xdg_wm_base protocol error for the wm_base that created an xdg_surface,
+    /// falling back to XDG_SURFACE_ERROR_NOT_CONSTRUCTED on the xdg_surface if wm_base is gone.
+    void postWmBaseError(XdgSurfaceId xdgSurfaceId, std::uint32_t errorCode, const char* message) const;
+
     static constexpr std::uint32_t Version = 6;
 
 private:

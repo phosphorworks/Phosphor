@@ -18,18 +18,28 @@
 #include <core/SurfaceState.h>
 #include <core/Visibility.h>
 #include <wayland/Display.h>
+#include <wayland/ExtBackgroundEffect.h>
+#include <wayland/ExtIdle.h>
+#include <wayland/ExtSessionLock.h>
 #include <wayland/WlAlphaModifier.h>
 #include <wayland/WlCommitTiming.h>
 #include <wayland/WlCompositor.h>
+#include <wayland/WlContentType.h>
 #include <wayland/WlDmabuf.h>
 #include <wayland/WlFifo.h>
+#include <wayland/WlFractionalScale.h>
 #include <wayland/WlOutput.h>
 #include <wayland/WlPresentation.h>
 #include <wayland/WlSeat.h>
+#include <wayland/WlSecurityContext.h>
 #include <wayland/WlShm.h>
+#include <wayland/WlSinglePixelBuffer.h>
 #include <wayland/WlSubcompositor.h>
 #include <wayland/WlSyncObj.h>
+#include <wayland/WlViewporter.h>
+#include <wayland/WlrLayerShell.h>
 #include <wayland/XdgActivation.h>
+#include <wayland/XdgDecoration.h>
 #include <wayland/XdgDialog.h>
 #include <wayland/XdgForeign.h>
 #include <wayland/XdgShell.h>
@@ -54,6 +64,8 @@ enum class SurfaceRole : std::uint8_t {
     XdgToplevel = 2,
     XdgPopup = 3,
     Cursor = 4,
+    LayerSurface = 5,
+    SessionLock = 6,
 };
 
 /// Hot per-surface data (POD + handles only; region vectors live in SurfaceCold).
@@ -65,6 +77,8 @@ struct SurfaceHot
     NodeId contentNode;
     SubsurfaceId subsurface;
     XdgSurfaceId xdgSurface;
+    LayerSurfaceId layerSurface;
+    SessionLockSurfaceId lockSurface;
     CommittedSurfaceHot committed;
     SurfaceRole role = SurfaceRole::None;
 };
@@ -112,6 +126,8 @@ struct BufferHot
     std::uint64_t dmabufModifier = kDrmFormatModInvalid;
     std::uint32_t dmabufFlags = 0;
     bool isDmabuf = false;
+    bool isSinglePixel = false;
+    std::array<float, 4> singlePixelRgba{0.0f, 0.0f, 0.0f, 0.0f};
     bool dmabufImported = false;
     bool clientDestroyed = false;
     std::uint32_t pendingAsyncReleases = 0;
@@ -274,6 +290,7 @@ struct XdgPopupHot
     XdgSurfaceId xdgSurface;
     SurfaceId surface;
     XdgSurfaceId parentXdgSurface;
+    LayerSurfaceId parentLayerSurface;
     RectI geometry;
     RectI pendingGeometry;
     std::uint32_t pendingGeometrySerial = 0;
@@ -284,6 +301,66 @@ struct XdgPopupHot
 struct XdgPopupCold
 {
     wl_resource* resource = nullptr;
+};
+
+/// Hot per-layer-surface state (zwlr_layer_surface_v1).
+struct LayerSurfaceHot
+{
+    SurfaceId surface;
+    OutputId output;
+    std::uint32_t layer = 2;
+    std::uint32_t anchor = 0;
+    std::int32_t exclusiveZone = 0;
+    std::int32_t marginTop = 0;
+    std::int32_t marginRight = 0;
+    std::int32_t marginBottom = 0;
+    std::int32_t marginLeft = 0;
+    std::uint32_t desiredWidth = 0;
+    std::uint32_t desiredHeight = 0;
+    std::uint32_t keyboardInteractivity = 0;
+    RectI geometry;
+    std::uint32_t lastSentSerial = 0;
+    std::uint32_t lastAckedSerial = 0;
+    std::uint32_t lastSentWidth = 0;
+    std::uint32_t lastSentHeight = 0;
+    bool initialCommitted = false;
+    bool initialConfigureSent = false;
+    bool configured = false;
+    bool closed = false;
+};
+
+struct LayerSurfaceCold
+{
+    wl_resource* resource = nullptr;
+    std::string namespaceName;
+    std::vector<std::uint32_t> pendingConfigureSerials;
+};
+
+/// Pending configure tuple for ext_session_lock_surface_v1 so dimensions match the acked serial.
+struct SessionLockConfigure
+{
+    std::uint32_t serial = 0;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+};
+
+/// Hot per-session-lock-surface state (ext_session_lock_surface_v1).
+struct SessionLockSurfaceHot
+{
+    SurfaceId surface;
+    OutputId output;
+    std::uint32_t lastSentSerial = 0;
+    std::uint32_t lastAckedSerial = 0;
+    std::int32_t configuredWidth = 0;
+    std::int32_t configuredHeight = 0;
+    bool configured = false;
+    bool active = true;
+};
+
+struct SessionLockSurfaceCold
+{
+    wl_resource* resource = nullptr;
+    std::vector<SessionLockConfigure> pendingConfigures;
 };
 
 /// Hot per-workspace state in the compositor's flat workspace table.
@@ -369,6 +446,8 @@ struct PlacementObserver
     void (*onOutputAdded)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
     void (*onOutputUpdated)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
     void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
+    void (*onOutputWorkAreaChanged)(void* userData, OutputId id, const OutputHot& hot,
+                                    const OutputCold& cold) = nullptr;
     void (*onViewMapped)(void* userData, ViewId id) = nullptr;
     void (*onViewUnmapped)(void* userData, ViewId id) = nullptr;
     void (*onViewDestroyed)(void* userData, ViewId id) = nullptr;
@@ -467,6 +546,12 @@ public:
     // ── Outputs ──────────────────────────────────────────────────────────
     [[nodiscard]] OutputId addOutput(const OutputSpec& spec);
     bool resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, double fractionalScale);
+    bool setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, std::int32_t refreshMilliHz);
+    bool setOutputScale(OutputId id, double fractionalScale);
+    bool setOutputTransform(OutputId id, std::int32_t transform);
+    bool setOutputPosition(OutputId id, std::int32_t x, std::int32_t y);
+    bool setOutputEnabled(OutputId id, bool enabled);
+    [[nodiscard]] OutputId outputByName(std::string_view name) const noexcept;
     bool removeOutput(OutputId id);
 
     [[nodiscard]] IBackend* backend() noexcept
@@ -754,6 +839,86 @@ public:
         return m_workspaces;
     }
 
+    // ── Phase 7a: Layer Shell, Session Lock, Idle & Surface Extensions ───
+    [[nodiscard]] LayerSurfaceId createLayerSurface(SurfaceId surface, OutputId output, std::uint32_t layer,
+                                                    std::string_view namespaceName, wl_resource* resource);
+    void destroyLayerSurface(LayerSurfaceId id);
+    void recomputeOutputLayers(OutputId outputId, bool notifyWorkArea = true);
+    bool attachPopupToLayerSurface(XdgPopupId popupId, LayerSurfaceId layerId);
+
+    [[nodiscard]] SessionLockSurfaceId createSessionLockSurface(SurfaceId surface, OutputId output,
+                                                                wl_resource* resource);
+    void destroySessionLockSurface(SessionLockSurfaceId id);
+    void setSessionLocked(bool locked);
+    [[nodiscard]] bool isSessionLocked() const noexcept
+    {
+        return m_sessionLocked;
+    }
+
+    void notifyUserActivity();
+    void advanceIdleTimers(std::uint64_t nowNs);
+
+    [[nodiscard]] WlViewporterGlobal& viewporter() noexcept
+    {
+        return m_wlViewporter;
+    }
+    [[nodiscard]] WlFractionalScaleGlobal& fractionalScale() noexcept
+    {
+        return m_wlFractionalScale;
+    }
+    [[nodiscard]] WlSinglePixelBufferGlobal& singlePixelBuffer() noexcept
+    {
+        return m_wlSinglePixelBuffer;
+    }
+    [[nodiscard]] XdgDecorationGlobal& xdgDecoration() noexcept
+    {
+        return m_xdgDecoration;
+    }
+    [[nodiscard]] WlContentTypeGlobal& contentType() noexcept
+    {
+        return m_wlContentType;
+    }
+    [[nodiscard]] ExtBackgroundEffectGlobal& backgroundEffect() noexcept
+    {
+        return m_extBackgroundEffect;
+    }
+    [[nodiscard]] WlSecurityContextGlobal& securityContext() noexcept
+    {
+        return m_wlSecurityContext;
+    }
+    [[nodiscard]] ExtIdleGlobal& idle() noexcept
+    {
+        return m_extIdle;
+    }
+    [[nodiscard]] WlrLayerShellGlobal& layerShell() noexcept
+    {
+        return m_wlrLayerShell;
+    }
+    [[nodiscard]] ExtSessionLockGlobal& sessionLock() noexcept
+    {
+        return m_extSessionLock;
+    }
+
+    [[nodiscard]] SlotMap<LayerSurfaceId, LayerSurfaceHot, LayerSurfaceCold>& layerSurfaces() noexcept
+    {
+        return m_layerSurfaces;
+    }
+    [[nodiscard]] const SlotMap<LayerSurfaceId, LayerSurfaceHot, LayerSurfaceCold>& layerSurfaces() const noexcept
+    {
+        return m_layerSurfaces;
+    }
+
+    [[nodiscard]] SlotMap<SessionLockSurfaceId, SessionLockSurfaceHot, SessionLockSurfaceCold>&
+    sessionLockSurfaces() noexcept
+    {
+        return m_sessionLockSurfaces;
+    }
+    [[nodiscard]] const SlotMap<SessionLockSurfaceId, SessionLockSurfaceHot, SessionLockSurfaceCold>&
+    sessionLockSurfaces() const noexcept
+    {
+        return m_sessionLockSurfaces;
+    }
+
     // ── Stacking List & Accessors ────────────────────────────────────────
     [[nodiscard]] const std::vector<ViewId>& stackingOrder() const noexcept
     {
@@ -933,6 +1098,12 @@ private:
     void flushFrameCallbacks(std::uint32_t timestampMs);
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
+    void initSceneLayers();
+    void syncLockBackdrops();
+    [[nodiscard]] NodeId layerRootNode(std::uint32_t layer) const noexcept;
+    [[nodiscard]] SurfaceId exclusiveLayerKeyboardTarget() const noexcept;
+    void updateLayerKeyboardFocus();
+    void focusLockSurface();
     void updateInteractiveGrabMotion(double globalX, double globalY);
     [[nodiscard]] RectI computeInteractiveResizeRect(const ViewHot& vh, const RectI& startGeom, std::uint32_t edges,
                                                      std::int32_t dxTotal, std::int32_t dyTotal) const noexcept;
@@ -949,6 +1120,7 @@ private:
     WlOutputManager m_outputManager;
     XdgShellGlobal m_xdgShell;
     XdgActivationGlobal m_xdgActivation;
+    XdgDecorationGlobal m_xdgDecoration;
     XdgDialogGlobal m_xdgDialog;
     XdgToplevelIconGlobal m_xdgToplevelIcon;
     XdgForeignGlobal m_xdgForeign;
@@ -959,6 +1131,15 @@ private:
     WlCommitTimingGlobal m_wlCommitTiming;
     WlPresentationGlobal m_wlPresentation;
     WlAlphaModifierGlobal m_wlAlphaModifier;
+    WlViewporterGlobal m_wlViewporter;
+    WlFractionalScaleGlobal m_wlFractionalScale;
+    WlSinglePixelBufferGlobal m_wlSinglePixelBuffer;
+    WlContentTypeGlobal m_wlContentType;
+    ExtBackgroundEffectGlobal m_extBackgroundEffect;
+    WlSecurityContextGlobal m_wlSecurityContext;
+    ExtIdleGlobal m_extIdle;
+    WlrLayerShellGlobal m_wlrLayerShell;
+    ExtSessionLockGlobal m_extSessionLock;
     InputManager m_input;
 
     std::unique_ptr<IBackend> m_backend;
@@ -976,7 +1157,19 @@ private:
     SlotMap<XdgSurfaceId, XdgSurfaceHot, XdgSurfaceCold> m_xdgSurfaces;
     SlotMap<XdgToplevelId, XdgToplevelHot, XdgToplevelCold> m_xdgToplevels;
     SlotMap<XdgPopupId, XdgPopupHot, XdgPopupCold> m_xdgPopups;
+    SlotMap<LayerSurfaceId, LayerSurfaceHot, LayerSurfaceCold> m_layerSurfaces;
+    SlotMap<SessionLockSurfaceId, SessionLockSurfaceHot, SessionLockSurfaceCold> m_sessionLockSurfaces;
     SlotMap<ViewId, ViewHot, ViewCold> m_views;
+
+    NodeId m_layerBackground;
+    NodeId m_layerBottom;
+    NodeId m_layerWindows;
+    NodeId m_layerTop;
+    NodeId m_layerOverlay;
+    NodeId m_layerLock;
+    NodeId m_lockBackdropContainer;
+    bool m_sessionLocked = false;
+    bool m_shuttingDown = false;
 
     std::unordered_map<wl_resource*, BufferId> m_bufferResourceMap;
     std::unordered_map<BufferId, std::unique_ptr<BufferDestroyNode>> m_bufferDestroyNodes;

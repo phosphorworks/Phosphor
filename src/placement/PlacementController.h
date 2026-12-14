@@ -26,6 +26,7 @@
 namespace Phosphor {
 
 class PhosphorPhysicalScreenSource;
+class PhosphorPanelSource;
 class PhosphorVirtualDesktopBackend;
 
 /// Configuration for embedding EngineRuntime inside Phosphor.
@@ -122,11 +123,15 @@ Q_SIGNALS:
     void viewStateChanged(Phosphor::ViewId id);
     void workspaceChanged(Phosphor::WorkspaceId activeWorkspace);
     void workspacesUpdated();
+    void outputAdded(Phosphor::OutputId id);
+    void outputChanged(Phosphor::OutputId id);
+    void outputRemoved(Phosphor::OutputId id);
 
 private:
     static void cbOutputAdded(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
     static void cbOutputUpdated(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
     static void cbOutputRemoved(void* userData, OutputId id);
+    static void cbOutputWorkAreaChanged(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
     static void cbViewMapped(void* userData, ViewId id);
     static void cbViewUnmapped(void* userData, ViewId id);
     static void cbViewDestroyed(void* userData, ViewId id);
@@ -146,6 +151,7 @@ private:
     void handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputRemoved(OutputId id);
+    void handleOutputWorkAreaChanged(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleViewMapped(ViewId id);
     void handleViewUnmapped(ViewId id);
     void handleViewDestroyed(ViewId id);
@@ -170,6 +176,7 @@ private:
     PlacementControllerOptions m_options;
     PhosphorHost m_host;
     PhosphorPhysicalScreenSource* m_screenSource = nullptr;
+    PhosphorPanelSource* m_panelSource = nullptr;
     PhosphorVirtualDesktopBackend* m_desktopBackend = nullptr;
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;
