@@ -139,11 +139,12 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
     auto vkEnumDevExts =
         reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(getProc("vkEnumerateDeviceExtensionProperties"));
     auto vkCreateDev = reinterpret_cast<PFN_vkCreateDevice>(getProc("vkCreateDevice"));
+    m_vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(getProc("vkGetDeviceProcAddr"));
     m_vkDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(getProc("vkDestroyDevice"));
     m_vkDeviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(getProc("vkDeviceWaitIdle"));
 
-    if (!vkEnumPhysDevs || !vkGetPhysProps || !vkGetQueueProps || !vkEnumDevExts || !vkCreateDev || !m_vkDestroyDevice
-        || !m_vkDeviceWaitIdle) {
+    if (!vkEnumPhysDevs || !vkGetPhysProps || !vkGetQueueProps || !vkEnumDevExts || !vkCreateDev
+        || !m_vkGetDeviceProcAddr || !m_vkDestroyDevice || !m_vkDeviceWaitIdle) {
         m_lastError = QStringLiteral("Required Vulkan instance entry points missing");
         shutdown();
         return false;
@@ -319,6 +320,11 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
         return false;
     }
 
+    if (auto vkGetDevQueue =
+            reinterpret_cast<PFN_vkGetDeviceQueue>(m_vkGetDeviceProcAddr(m_vkDevice, "vkGetDeviceQueue"))) {
+        vkGetDevQueue(m_vkDevice, m_graphicsQueueFamily, 0, &m_graphicsQueue);
+    }
+
     // Wrap Phosphor's own VkDevice into QRhi::Vulkan via QRhiVulkanNativeHandles.
     QRhiVulkanInitParams rhiParams;
     rhiParams.inst = m_vkInstance.get();
@@ -370,13 +376,31 @@ void GpuDevice::shutdown()
         m_debugMessenger = VK_NULL_HANDLE;
     }
     m_destroyDebugMessenger = nullptr;
+    m_vkGetDeviceProcAddr = nullptr;
     m_vkDestroyDevice = nullptr;
     m_vkDeviceWaitIdle = nullptr;
+    m_graphicsQueue = VK_NULL_HANDLE;
     m_physicalDevice = VK_NULL_HANDLE;
     m_graphicsQueueFamily = 0;
     m_vkInstance.reset();
     m_caps = GpuDeviceCapabilities{};
     m_isVulkan = false;
+}
+
+PFN_vkVoidFunction GpuDevice::getDeviceProcAddr(const char* name) const noexcept
+{
+    if (!m_vkGetDeviceProcAddr || m_vkDevice == VK_NULL_HANDLE || !name) {
+        return nullptr;
+    }
+    return m_vkGetDeviceProcAddr(m_vkDevice, name);
+}
+
+PFN_vkVoidFunction GpuDevice::getInstanceProcAddr(const char* name) const noexcept
+{
+    if (!m_vkInstance || !name) {
+        return nullptr;
+    }
+    return m_vkInstance->getInstanceProcAddr(name);
 }
 
 } // namespace Phosphor

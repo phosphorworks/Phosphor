@@ -31,11 +31,18 @@ struct wp_fractional_scale_manager_v1;
 struct wp_fractional_scale_v1;
 struct wp_viewporter;
 struct wp_viewport;
+struct zwp_linux_dmabuf_v1;
+struct zwp_linux_dmabuf_feedback_v1;
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+struct wp_linux_drm_syncobj_manager_v1;
+struct wp_linux_drm_syncobj_surface_v1;
+struct wp_linux_drm_syncobj_timeline_v1;
+#endif
 
 namespace Phosphor {
 
 /**
- * @brief Nested Wayland client backend (workspace#32 section 10, Phase 3a).
+ * @brief Nested Wayland client backend (workspace#32 section 10, Phases 3a & 3b).
  *
  * Connects to a parent Wayland compositor using libwayland-client on the main
  * thread (no QWayland QPA, keeping Qt on the static `phosphor` QPA plugin):
@@ -43,15 +50,19 @@ namespace Phosphor {
  *     xdg-decoration, wp_fractional_scale_v1, and wp_viewporter).
  *   - Host configure resizes the nested Phosphor output; host close removes
  *     the output and requests compositor exit when the last window closes.
- *   - Phase 3a readback presentation via triple-buffered host wl_shm buffers,
- *     host wl_surface.frame pacing, and optional wp_presentation feedback.
+ *   - Phase 3b zero-copy presentation via zwp_linux_dmabuf_v1 (v4 feedback or
+ *     v3 modifiers) with wp_linux_drm_syncobj_v1 explicit sync or
+ *     DMA_BUF_IOCTL_IMPORT_SYNC_FILE implicit sync fallback.
+ *   - Phase 3a triple-buffered host wl_shm readback presentation as automatic
+ *     fallback when the host lacks linux-dmabuf.
  */
 class WaylandBackend final : public IBackend
 {
     friend struct WaylandBackendListeners;
 
 public:
-    explicit WaylandBackend(std::vector<OutputSpec> outputs = {}, std::string hostDisplayName = {});
+    explicit WaylandBackend(std::vector<OutputSpec> outputs = {}, std::string hostDisplayName = {},
+                            bool forceShmPresent = false);
     ~WaylandBackend() override;
 
     [[nodiscard]] std::string_view name() const noexcept override
@@ -66,11 +77,15 @@ public:
     bool dispatchEvents() override;
 
     [[nodiscard]] bool canPresentOutput(OutputId outputId) const noexcept override;
-    [[nodiscard]] bool needsReadbackPresent() const noexcept override
-    {
-        return true;
-    }
+    [[nodiscard]] bool supportsDmabufPresent() const noexcept override;
+    [[nodiscard]] std::vector<DrmFormatModifier> preferredDmabufFormats(OutputId outputId) const override;
+    [[nodiscard]] bool isDmabufBufferBusy(OutputId outputId, std::uint64_t bufferKey) const noexcept override;
+    void waitForDmabufRelease(OutputId outputId, std::uint64_t bufferKey) override;
+    void retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey) override;
+    bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
+                            const OutputDamageRing::DamageList& damagePx) override;
 
+    [[nodiscard]] bool needsReadbackPresent() const noexcept override;
     bool presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width, std::int32_t height,
                          std::int32_t strideBytes, const OutputDamageRing::DamageList& damagePx) override;
 
@@ -87,6 +102,18 @@ public:
         return m_framesPresented;
     }
 
+    [[nodiscard]] std::uint64_t dmabufFramesPresentedCount() const noexcept
+    {
+        return m_dmabufFramesPresented;
+    }
+
+    [[nodiscard]] std::uint64_t shmFramesPresentedCount() const noexcept
+    {
+        return m_shmFramesPresented;
+    }
+
+    [[nodiscard]] bool hasExplicitSyncobj() const noexcept;
+
 private:
     struct ShmSlot
     {
@@ -101,7 +128,31 @@ private:
         bool hasCommittedOnce = false;
     };
 
+    struct DmabufFeedbackState
+    {
+        zwp_linux_dmabuf_feedback_v1* feedback = nullptr;
+        std::vector<DrmFormatModifier> formatTable;
+        std::vector<DrmFormatModifier> pendingFormats;
+        std::vector<DrmFormatModifier> activeFormats;
+        bool doneOnce = false;
+    };
+
     struct HostOutputWindow;
+    struct DmabufBufferEntry
+    {
+        HostOutputWindow* window = nullptr;
+        std::uint64_t bufferKey = 0;
+        wl_buffer* buffer = nullptr;
+        mutable bool busy = false;
+        bool hasCommittedOnce = false;
+        mutable std::uint64_t releasePoint = 0;
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+        wp_linux_drm_syncobj_timeline_v1* releaseTimeline = nullptr;
+        std::uint32_t releaseSyncobjHandle = 0;
+        std::uint64_t nextReleasePoint = 0;
+#endif
+    };
+
     struct FeedbackRecord
     {
         HostOutputWindow* window = nullptr;
@@ -123,6 +174,16 @@ private:
         wp_fractional_scale_v1* fractionalScale = nullptr;
         wp_viewport* viewport = nullptr;
         wl_callback* frameCallback = nullptr;
+        DmabufFeedbackState surfaceFeedback;
+
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+        wp_linux_drm_syncobj_surface_v1* syncobjSurface = nullptr;
+        wp_linux_drm_syncobj_timeline_v1* acquireTimeline = nullptr;
+        int drmFd = -1;
+        std::uint32_t acquireSyncobjHandle = 0;
+        std::uint64_t nextAcquirePoint = 0;
+        bool syncobjFailed = false;
+#endif
 
         std::int32_t pendingLogicalW = 0;
         std::int32_t pendingLogicalH = 0;
@@ -135,6 +196,7 @@ private:
         bool pendingClose = false;
 
         ShmSlot slots[3]{};
+        std::vector<std::unique_ptr<DmabufBufferEntry>> dmabufBuffers;
         std::vector<std::unique_ptr<FeedbackRecord>> activeFeedbacks;
     };
 
@@ -143,7 +205,16 @@ private:
     [[nodiscard]] bool createHostWindow(const OutputSpec& spec, bool explicitScale);
     void destroyHostWindow(HostOutputWindow& win);
     void destroySlot(ShmSlot& slot);
+    void destroyFeedbackState(DmabufFeedbackState& state);
     void disconnectHost();
+    void initWindowSyncobj(HostOutputWindow& win);
+    void destroyWindowSyncobj(HostOutputWindow& win, bool waitPendingReleases = false);
+    [[nodiscard]] bool ensureEntryReleaseTimeline(HostOutputWindow& win, DmabufBufferEntry& entry);
+    void destroyEntrySyncobj(HostOutputWindow& win, DmabufBufferEntry& entry);
+    [[nodiscard]] static bool isEntryBusy(const HostOutputWindow& win, const DmabufBufferEntry& entry) noexcept;
+    void applySurfaceScaleAndDamage(HostOutputWindow& win, std::int32_t width, std::int32_t height,
+                                    bool forceFullDamage, const OutputDamageRing::DamageList& damagePx);
+    void commitPresentedSurface(HostOutputWindow& win);
     [[nodiscard]] bool ensureSlotSize(ShmSlot& slot, std::int32_t width, std::int32_t height);
     [[nodiscard]] bool processPendingCloses();
 
@@ -162,6 +233,19 @@ private:
     static void onPreferredScale(void* data, wp_fractional_scale_v1* fs, std::uint32_t scale120);
     static void onFrameDone(void* data, wl_callback* callback, std::uint32_t callbackData);
     static void onBufferRelease(void* data, wl_buffer* buffer);
+    static void onDmabufBufferRelease(void* data, wl_buffer* buffer);
+    static void onDmabufFormat(void* data, zwp_linux_dmabuf_v1* dmabuf, std::uint32_t format);
+    static void onDmabufModifier(void* data, zwp_linux_dmabuf_v1* dmabuf, std::uint32_t format, std::uint32_t modHi,
+                                 std::uint32_t modLo);
+    static void onDmabufFeedbackDone(void* data, zwp_linux_dmabuf_feedback_v1* feedback);
+    static void onDmabufFeedbackFormatTable(void* data, zwp_linux_dmabuf_feedback_v1* feedback, std::int32_t fd,
+                                            std::uint32_t size);
+    static void onDmabufFeedbackMainDevice(void* data, zwp_linux_dmabuf_feedback_v1* feedback, wl_array* device);
+    static void onDmabufFeedbackTrancheDone(void* data, zwp_linux_dmabuf_feedback_v1* feedback);
+    static void onDmabufFeedbackTrancheTargetDevice(void* data, zwp_linux_dmabuf_feedback_v1* feedback,
+                                                    wl_array* device);
+    static void onDmabufFeedbackTrancheFormats(void* data, zwp_linux_dmabuf_feedback_v1* feedback, wl_array* indices);
+    static void onDmabufFeedbackTrancheFlags(void* data, zwp_linux_dmabuf_feedback_v1* feedback, std::uint32_t flags);
     static void onPresentationClockId(void* data, wp_presentation* pres, std::uint32_t clkId);
     static void onFeedbackSyncOutput(void* data, struct wp_presentation_feedback* fb, wl_output* output);
     static void onFeedbackPresented(void* data, struct wp_presentation_feedback* fb, std::uint32_t tvSecHi,
@@ -171,6 +255,7 @@ private:
 
     std::vector<OutputSpec> m_initialSpecs;
     std::string m_hostDisplayName;
+    bool m_forceShmPresent = false;
     Compositor* m_compositor = nullptr;
 
     wl_display* m_hostDisplay = nullptr;
@@ -182,14 +267,19 @@ private:
     wp_presentation* m_presentation = nullptr;
     wp_fractional_scale_manager_v1* m_fractionalScaleMgr = nullptr;
     wp_viewporter* m_viewporter = nullptr;
+    zwp_linux_dmabuf_v1* m_linuxDmabuf = nullptr;
+    DmabufFeedbackState m_defaultDmabufFeedback;
+    std::vector<DrmFormatModifier> m_v3DmabufFormats;
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    wp_linux_drm_syncobj_manager_v1* m_syncobjManager = nullptr;
+    std::uint32_t m_syncobjManagerName = 0;
+#endif
 
-    std::uint32_t m_wlCompositorName = 0;
-    std::uint32_t m_wlShmName = 0;
-    std::uint32_t m_xdgWmBaseName = 0;
     std::uint32_t m_decoManagerName = 0;
     std::uint32_t m_presentationName = 0;
     std::uint32_t m_fractionalScaleMgrName = 0;
     std::uint32_t m_viewporterName = 0;
+    std::uint32_t m_linuxDmabufName = 0;
 
     std::vector<std::unique_ptr<HostOutputWindow>> m_windows;
 
@@ -199,6 +289,8 @@ private:
     void* m_frameReadyUserData = nullptr;
 
     std::uint64_t m_framesPresented = 0;
+    std::uint64_t m_dmabufFramesPresented = 0;
+    std::uint64_t m_shmFramesPresented = 0;
     bool m_stopping = false;
 };
 

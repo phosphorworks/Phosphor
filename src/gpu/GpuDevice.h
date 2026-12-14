@@ -151,6 +151,20 @@ public:
         return m_graphicsQueueFamily;
     }
 
+    [[nodiscard]] VkQueue graphicsQueue() const noexcept
+    {
+        return m_graphicsQueue;
+    }
+
+    [[nodiscard]] PFN_vkVoidFunction getDeviceProcAddr(const char* name) const noexcept;
+    [[nodiscard]] PFN_vkVoidFunction getInstanceProcAddr(const char* name) const noexcept;
+
+    [[nodiscard]] bool canExportDmabuf() const noexcept
+    {
+        return m_isVulkan && m_vkDevice != VK_NULL_HANDLE && m_graphicsQueue != VK_NULL_HANDLE
+            && m_caps.hasExternalMemoryFd && m_caps.hasExternalMemoryDmabuf && m_caps.hasDrmFormatModifier;
+    }
+
     [[nodiscard]] const GpuDeviceCapabilities& capabilities() const noexcept
     {
         return m_caps;
@@ -188,9 +202,11 @@ private:
     std::unique_ptr<QVulkanInstance> m_vkInstance;
     VkPhysicalDevice m_physicalDevice = VK_NULL_HANDLE;
     VkDevice m_vkDevice = VK_NULL_HANDLE;
+    VkQueue m_graphicsQueue = VK_NULL_HANDLE;
     std::uint32_t m_graphicsQueueFamily = 0;
     VkDebugUtilsMessengerEXT m_debugMessenger = VK_NULL_HANDLE;
     PFN_vkDestroyDebugUtilsMessengerEXT m_destroyDebugMessenger = nullptr;
+    PFN_vkGetDeviceProcAddr m_vkGetDeviceProcAddr = nullptr;
     PFN_vkDestroyDevice m_vkDestroyDevice = nullptr;
     PFN_vkDeviceWaitIdle m_vkDeviceWaitIdle = nullptr;
 

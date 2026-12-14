@@ -29,6 +29,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server>=1.22)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.22)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.32)
+pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm>=2.4.100)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 pkg_get_variable(WAYLAND_PROTOCOLS_DATADIR wayland-protocols pkgdatadir)
@@ -114,6 +115,7 @@ add_library(phosphor_core STATIC
     src/core/frameplan.cpp
     src/core/Compositor.h
     src/core/compositor.cpp
+    src/backend/DmabufTypes.h
     src/backend/IBackend.h
     src/backend/HeadlessBackend.h
     src/backend/headlessbackend.cpp
@@ -151,7 +153,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# Nested Wayland client backend (Qt-free, links wayland-client, Phase 3a).
+# Nested Wayland client backend (Qt-free, links wayland-client, Phases 3a & 3b).
 # Reuses xdg-shell-protocol.c from phosphor_core to avoid duplicate interface symbols.
 add_library(phosphor_wayland_backend STATIC
     src/backend/WaylandBackend.h
@@ -163,11 +165,25 @@ phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/xdg-deco
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/presentation-time/presentation-time.xml" "presentation-time" ON)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1" ON)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/viewporter/viewporter.xml" "viewporter" ON)
+if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml")
+    set(PHOSPHOR_LINUX_DMABUF_REL_XML "stable/linux-dmabuf/linux-dmabuf-v1.xml")
+else()
+    set(PHOSPHOR_LINUX_DMABUF_REL_XML "unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml")
+endif()
+set(PHOSPHOR_LINUX_DMABUF_XML "${WAYLAND_PROTOCOLS_DATADIR}/${PHOSPHOR_LINUX_DMABUF_REL_XML}")
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "${PHOSPHOR_LINUX_DMABUF_REL_XML}" "linux-dmabuf-v1" ON)
+
+set(PHOSPHOR_LINUX_DRM_SYNCOBJ_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml")
+if(EXISTS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}")
+    phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" "linux-drm-syncobj-v1" ON)
+    target_compile_definitions(phosphor_wayland_backend PUBLIC PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ=1)
+endif()
 
 target_link_libraries(phosphor_wayland_backend
     PUBLIC
         phosphor_core
         PkgConfig::WAYLAND_CLIENT
+        PkgConfig::LIBDRM
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -199,7 +215,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# QRhi + Vulkan device, render target pool, headless swapchain, and minimal renderer.
+# QRhi + Vulkan device, render target pool, headless/dmabuf swapchains, and minimal renderer.
 add_library(phosphor_gpu STATIC
     src/gpu/GpuDevice.h
     src/gpu/gpudevice.cpp
@@ -207,6 +223,8 @@ add_library(phosphor_gpu STATIC
     src/gpu/rendertargetpool.cpp
     src/gpu/HeadlessSwapchain.h
     src/gpu/headlessswapchain.cpp
+    src/gpu/DmabufSwapchain.h
+    src/gpu/dmabufswapchain.cpp
     src/gpu/Renderer.h
     src/gpu/renderer.cpp
 )
@@ -228,6 +246,7 @@ target_link_libraries(phosphor_gpu
         Qt6::Gui
         Qt6::GuiPrivate
         Vulkan::Headers
+        PkgConfig::LIBDRM
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

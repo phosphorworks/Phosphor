@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <backend/DmabufTypes.h>
 #include <core/DamageRing.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
@@ -105,6 +106,51 @@ public:
     [[nodiscard]] virtual bool canPresentOutput(OutputId /*outputId*/) const noexcept
     {
         return true;
+    }
+
+    /// Whether the backend supports zero-copy dma-buf presentation (Phase 3b
+    /// nested Wayland `zwp_linux_dmabuf_v1` or DRM/KMS).
+    [[nodiscard]] virtual bool supportsDmabufPresent() const noexcept
+    {
+        return false;
+    }
+
+    /// Preferred host DRM (fourcc, modifier) pairs for @p outputId, in host
+    /// preference order (from `zwp_linux_dmabuf_feedback_v1` or v3 events).
+    [[nodiscard]] virtual std::vector<DrmFormatModifier> preferredDmabufFormats(OutputId /*outputId*/) const
+    {
+        return {};
+    }
+
+    /// Whether the host currently holds @p bufferKey (not yet released via
+    /// `wl_buffer.release` or explicit release timeline).
+    [[nodiscard]] virtual bool isDmabufBufferBusy(OutputId /*outputId*/, std::uint64_t /*bufferKey*/) const noexcept
+    {
+        return false;
+    }
+
+    /// Wait for any explicit release fence associated with @p bufferKey before
+    /// the renderer writes into the buffer again.
+    virtual void waitForDmabufRelease(OutputId /*outputId*/, std::uint64_t /*bufferKey*/)
+    {
+    }
+
+    /// Destroy any host-side cached handle (`wl_buffer`) associated with
+    /// @p bufferKey when a swapchain slot is recreated or destroyed.
+    virtual void retireDmabufBuffer(OutputId /*outputId*/, std::uint64_t /*bufferKey*/)
+    {
+    }
+
+    /// Present a GPU-rendered dma-buf swapchain image to @p outputId.
+    /// Takes ownership of @p renderDoneSyncFd (closes it even on failure) when
+    /// @p renderDoneSyncFd >= 0.
+    virtual bool presentDmabufFrame(OutputId /*outputId*/, const DmabufExportInfo& /*buffer*/, int renderDoneSyncFd,
+                                    const OutputDamageRing::DamageList& /*damagePx*/)
+    {
+        if (renderDoneSyncFd >= 0) {
+            ::close(renderDoneSyncFd);
+        }
+        return false;
     }
 
     /// Whether the renderer should read back each presented output texture and

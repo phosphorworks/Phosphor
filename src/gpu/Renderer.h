@@ -5,6 +5,7 @@
 
 #include <core/FramePlan.h>
 #include <core/Handle.h>
+#include <gpu/DmabufSwapchain.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/HeadlessSwapchain.h>
 #include <gpu/RenderTargetPool.h>
@@ -157,6 +158,36 @@ private:
         bool blendEnabled = false;
     };
 
+    struct AcquiredTarget
+    {
+        HeadlessSwapchain* headlessSwapchain = nullptr;
+        HeadlessSwapchain::Slot* headlessSlot = nullptr;
+        DmabufSwapchain* dmabufSwapchain = nullptr;
+        DmabufSwapchain::Slot* dmabufSlot = nullptr;
+
+        [[nodiscard]] QRhiTextureRenderTarget* renderTarget() const noexcept
+        {
+            return dmabufSlot ? dmabufSlot->renderTarget.get()
+                              : (headlessSlot ? headlessSlot->renderTarget.get() : nullptr);
+        }
+
+        [[nodiscard]] QRhiRenderPassDescriptor* renderPassDesc() const noexcept
+        {
+            return dmabufSlot ? dmabufSlot->renderPassDesc.get()
+                              : (headlessSlot ? headlessSlot->renderPassDesc.get() : nullptr);
+        }
+
+        [[nodiscard]] std::uint64_t bufferKey() const noexcept
+        {
+            return dmabufSlot ? dmabufSlot->bufferKey : (headlessSlot ? headlessSlot->bufferKey : 0);
+        }
+
+        [[nodiscard]] bool isValid() const noexcept
+        {
+            return (dmabufSwapchain && dmabufSlot) || (headlessSwapchain && headlessSlot);
+        }
+    };
+
     [[nodiscard]] bool loadShaders();
     [[nodiscard]] bool ensureUboCapacity(std::size_t requiredDraws);
     [[nodiscard]] bool ensureSurfaceSrb(SurfaceTextureEntry& entry);
@@ -168,14 +199,18 @@ private:
     void emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc, std::int32_t rtWidth, std::int32_t rtHeight,
                   const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb, const RectI& scissorTopLeft);
     [[nodiscard]] std::uint32_t submitFramePlan(Compositor& compositor, const FramePlan& plan,
-                                                const std::vector<HeadlessSwapchain::Slot*>& preAcquiredSlots,
+                                                const std::vector<AcquiredTarget>& preAcquiredTargets,
                                                 std::uint64_t presentTimeNs,
                                                 std::vector<std::size_t>* presentedPassIndices = nullptr);
 
     GpuDevice* m_device = nullptr;
     RenderTargetPool m_rtPool;
     std::unordered_map<OutputId, std::unique_ptr<HeadlessSwapchain>> m_swapchains;
+    std::unordered_map<OutputId, std::unique_ptr<DmabufSwapchain>> m_dmabufSwapchains;
+    std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
+    std::vector<AcquiredTarget> m_acquiredTargetsScratch;
+    std::vector<std::size_t> m_presentedPassIndicesScratch;
 
     QShader m_quadVert;
     QShader m_quadFrag;

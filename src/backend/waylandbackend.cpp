@@ -5,6 +5,11 @@
 #include <core/Compositor.h>
 
 #include "fractional-scale-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+#include "linux-drm-syncobj-v1-client-protocol.h"
+#include <xf86drm.h>
+#endif
 #include "presentation-time-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
@@ -14,10 +19,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <poll.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 
@@ -30,6 +38,32 @@ constexpr std::uint32_t MinScale120 = 60u;
 constexpr std::uint32_t MaxScale120 = 1920u;
 constexpr std::uint64_t MinRefreshPeriodNs = 1'000'000ULL;
 constexpr std::uint64_t MaxRefreshPeriodNs = 1'000'000'000ULL;
+constexpr std::uint32_t MaxFormatTableBytes = 16u * 1024u * 1024u;
+
+struct FormatTableEntry
+{
+    std::uint32_t format;
+    std::uint32_t pad;
+    std::uint64_t modifier;
+};
+static_assert(sizeof(FormatTableEntry) == 16);
+
+struct ScopedFd
+{
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept
+        : fd(f)
+    {
+    }
+    ~ScopedFd()
+    {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+};
 
 [[nodiscard]] std::int32_t clampPixelDim(double value) noexcept
 {
@@ -69,6 +103,32 @@ int createAnonymousShmFile(std::size_t size)
     }
     return fd;
 }
+
+void appendUniqueFormat(std::vector<DrmFormatModifier>& list, const DrmFormatModifier& pair)
+{
+    if (std::find(list.begin(), list.end(), pair) == list.end()) {
+        list.push_back(pair);
+    }
+}
+
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+int openAnyDrmRenderNode() noexcept
+{
+    for (int i = 128; i < 136; ++i) {
+        const std::string path = "/dev/dri/renderD" + std::to_string(i);
+        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        std::uint64_t cap = 0;
+        if (drmGetCap(fd, DRM_CAP_SYNCOBJ_TIMELINE, &cap) == 0 && cap != 0) {
+            return fd;
+        }
+        ::close(fd);
+    }
+    return -1;
+}
+#endif
 
 } // namespace
 
@@ -110,6 +170,25 @@ struct WaylandBackendListeners
         .release = &WaylandBackend::onBufferRelease,
     };
 
+    static constexpr wl_buffer_listener kDmabufBufferListener = {
+        .release = &WaylandBackend::onDmabufBufferRelease,
+    };
+
+    static constexpr zwp_linux_dmabuf_v1_listener kLinuxDmabufListener = {
+        .format = &WaylandBackend::onDmabufFormat,
+        .modifier = &WaylandBackend::onDmabufModifier,
+    };
+
+    static constexpr zwp_linux_dmabuf_feedback_v1_listener kDmabufFeedbackListener = {
+        .done = &WaylandBackend::onDmabufFeedbackDone,
+        .format_table = &WaylandBackend::onDmabufFeedbackFormatTable,
+        .main_device = &WaylandBackend::onDmabufFeedbackMainDevice,
+        .tranche_done = &WaylandBackend::onDmabufFeedbackTrancheDone,
+        .tranche_target_device = &WaylandBackend::onDmabufFeedbackTrancheTargetDevice,
+        .tranche_formats = &WaylandBackend::onDmabufFeedbackTrancheFormats,
+        .tranche_flags = &WaylandBackend::onDmabufFeedbackTrancheFlags,
+    };
+
     static constexpr wp_presentation_listener kPresentationListener = {
         .clock_id = &WaylandBackend::onPresentationClockId,
     };
@@ -121,10 +200,16 @@ struct WaylandBackendListeners
     };
 };
 
-WaylandBackend::WaylandBackend(std::vector<OutputSpec> outputs, std::string hostDisplayName)
+WaylandBackend::WaylandBackend(std::vector<OutputSpec> outputs, std::string hostDisplayName, bool forceShmPresent)
     : m_initialSpecs(std::move(outputs))
     , m_hostDisplayName(std::move(hostDisplayName))
+    , m_forceShmPresent(forceShmPresent)
 {
+    if (!m_forceShmPresent) {
+        if (const char* env = std::getenv("PHOSPHOR_FORCE_SHM_PRESENT"); env && std::strcmp(env, "1") == 0) {
+            m_forceShmPresent = true;
+        }
+    }
 }
 
 WaylandBackend::~WaylandBackend()
@@ -136,6 +221,194 @@ WaylandBackend::~WaylandBackend()
     }
 }
 
+void WaylandBackend::destroyFeedbackState(DmabufFeedbackState& state)
+{
+    if (state.feedback) {
+        zwp_linux_dmabuf_feedback_v1_destroy(state.feedback);
+        state.feedback = nullptr;
+    }
+    state.formatTable.clear();
+    state.pendingFormats.clear();
+    state.activeFormats.clear();
+    state.doneOnce = false;
+}
+
+void WaylandBackend::initWindowSyncobj(HostOutputWindow& win)
+{
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    if (m_forceShmPresent || !m_linuxDmabuf || !m_syncobjManager || !win.surface || win.syncobjSurface
+        || win.syncobjFailed) {
+        return;
+    }
+    const int drmFd = openAnyDrmRenderNode();
+    if (drmFd < 0) {
+        win.syncobjFailed = true;
+        return;
+    }
+    std::uint32_t acqHandle = 0;
+    if (drmSyncobjCreate(drmFd, 0, &acqHandle) != 0) {
+        ::close(drmFd);
+        win.syncobjFailed = true;
+        return;
+    }
+
+    int acqFd = -1;
+    if (drmSyncobjHandleToFD(drmFd, acqHandle, &acqFd) != 0 || acqFd < 0) {
+        drmSyncobjDestroy(drmFd, acqHandle);
+        ::close(drmFd);
+        win.syncobjFailed = true;
+        return;
+    }
+
+    auto* acqTl = wp_linux_drm_syncobj_manager_v1_import_timeline(m_syncobjManager, acqFd);
+    ::close(acqFd);
+    auto* surf = wp_linux_drm_syncobj_manager_v1_get_surface(m_syncobjManager, win.surface);
+    if (!acqTl || !surf) {
+        if (surf) {
+            wp_linux_drm_syncobj_surface_v1_destroy(surf);
+        }
+        if (acqTl) {
+            wp_linux_drm_syncobj_timeline_v1_destroy(acqTl);
+        }
+        drmSyncobjDestroy(drmFd, acqHandle);
+        ::close(drmFd);
+        win.syncobjFailed = true;
+        return;
+    }
+
+    win.drmFd = drmFd;
+    win.acquireSyncobjHandle = acqHandle;
+    win.acquireTimeline = acqTl;
+    win.syncobjSurface = surf;
+    win.nextAcquirePoint = 0;
+#else
+    (void)win;
+    (void)waitPendingReleases;
+#endif
+}
+
+bool WaylandBackend::ensureEntryReleaseTimeline(HostOutputWindow& win, DmabufBufferEntry& entry)
+{
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    if (entry.releaseTimeline && entry.releaseSyncobjHandle != 0) {
+        return true;
+    }
+    if (!m_syncobjManager || win.drmFd < 0) {
+        return false;
+    }
+    std::uint32_t relHandle = 0;
+    if (drmSyncobjCreate(win.drmFd, 0, &relHandle) != 0) {
+        return false;
+    }
+    int relFd = -1;
+    if (drmSyncobjHandleToFD(win.drmFd, relHandle, &relFd) != 0 || relFd < 0) {
+        drmSyncobjDestroy(win.drmFd, relHandle);
+        return false;
+    }
+    auto* relTl = wp_linux_drm_syncobj_manager_v1_import_timeline(m_syncobjManager, relFd);
+    ::close(relFd);
+    if (!relTl) {
+        drmSyncobjDestroy(win.drmFd, relHandle);
+        return false;
+    }
+    entry.releaseSyncobjHandle = relHandle;
+    entry.releaseTimeline = relTl;
+    entry.nextReleasePoint = 0;
+    return true;
+#else
+    (void)win;
+    (void)entry;
+    return false;
+#endif
+}
+
+void WaylandBackend::destroyEntrySyncobj(HostOutputWindow& win, DmabufBufferEntry& entry)
+{
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    if (entry.releaseTimeline) {
+        wp_linux_drm_syncobj_timeline_v1_destroy(entry.releaseTimeline);
+        entry.releaseTimeline = nullptr;
+    }
+    if (win.drmFd >= 0 && entry.releaseSyncobjHandle != 0) {
+        drmSyncobjDestroy(win.drmFd, entry.releaseSyncobjHandle);
+    }
+    entry.releaseSyncobjHandle = 0;
+    entry.nextReleasePoint = 0;
+    entry.releasePoint = 0;
+#else
+    (void)win;
+    (void)entry;
+#endif
+}
+
+void WaylandBackend::destroyWindowSyncobj(HostOutputWindow& win, bool waitPendingReleases)
+{
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    for (auto& entry : win.dmabufBuffers) {
+        if (!entry) {
+            continue;
+        }
+        if (waitPendingReleases && entry->busy && entry->releasePoint > 0 && win.drmFd >= 0
+            && entry->releaseSyncobjHandle != 0) {
+            std::uint32_t handle = entry->releaseSyncobjHandle;
+            std::uint64_t point = entry->releasePoint;
+            struct timespec ts{};
+            ::clock_gettime(CLOCK_MONOTONIC, &ts);
+            const std::int64_t absTimeoutNs =
+                static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec + 1'000'000'000LL;
+            (void)drmSyncobjTimelineWait(win.drmFd, &handle, &point, 1, absTimeoutNs,
+                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, nullptr);
+        }
+        const bool hadExplicitRelease = (entry->releasePoint > 0);
+        destroyEntrySyncobj(win, *entry);
+        if (waitPendingReleases && hadExplicitRelease) {
+            entry->busy = false;
+        }
+    }
+    if (win.syncobjSurface) {
+        wp_linux_drm_syncobj_surface_v1_destroy(win.syncobjSurface);
+        win.syncobjSurface = nullptr;
+    }
+    if (win.acquireTimeline) {
+        wp_linux_drm_syncobj_timeline_v1_destroy(win.acquireTimeline);
+        win.acquireTimeline = nullptr;
+    }
+    if (win.drmFd >= 0) {
+        if (win.acquireSyncobjHandle != 0) {
+            drmSyncobjDestroy(win.drmFd, win.acquireSyncobjHandle);
+            win.acquireSyncobjHandle = 0;
+        }
+        ::close(win.drmFd);
+        win.drmFd = -1;
+    }
+    win.nextAcquirePoint = 0;
+#else
+    (void)win;
+    (void)waitPendingReleases;
+#endif
+}
+
+bool WaylandBackend::isEntryBusy(const HostOutputWindow& win, const DmabufBufferEntry& entry) noexcept
+{
+    if (!entry.busy) {
+        return false;
+    }
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    if (entry.releasePoint > 0 && win.drmFd >= 0 && entry.releaseSyncobjHandle != 0) {
+        std::uint32_t handle = entry.releaseSyncobjHandle;
+        std::uint64_t point = entry.releasePoint;
+        if (drmSyncobjTimelineWait(win.drmFd, &handle, &point, 1, /*timeout_nsec=*/0, /*flags=*/0, nullptr) == 0) {
+            entry.releasePoint = 0;
+            entry.busy = false;
+            return false;
+        }
+    }
+#else
+    (void)win;
+#endif
+    return true;
+}
+
 void WaylandBackend::disconnectHost()
 {
     for (auto& win : m_windows) {
@@ -145,6 +418,20 @@ void WaylandBackend::disconnectHost()
     }
     m_windows.clear();
 
+    destroyFeedbackState(m_defaultDmabufFeedback);
+    m_v3DmabufFormats.clear();
+
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    if (m_syncobjManager) {
+        wp_linux_drm_syncobj_manager_v1_destroy(m_syncobjManager);
+        m_syncobjManager = nullptr;
+    }
+    m_syncobjManagerName = 0;
+#endif
+    if (m_linuxDmabuf) {
+        zwp_linux_dmabuf_v1_destroy(m_linuxDmabuf);
+        m_linuxDmabuf = nullptr;
+    }
     if (m_viewporter) {
         wp_viewporter_destroy(m_viewporter);
         m_viewporter = nullptr;
@@ -185,13 +472,11 @@ void WaylandBackend::disconnectHost()
         wl_display_disconnect(m_hostDisplay);
         m_hostDisplay = nullptr;
     }
-    m_wlCompositorName = 0;
-    m_wlShmName = 0;
-    m_xdgWmBaseName = 0;
     m_decoManagerName = 0;
     m_presentationName = 0;
     m_fractionalScaleMgrName = 0;
     m_viewporterName = 0;
+    m_linuxDmabufName = 0;
 }
 
 bool WaylandBackend::start(Compositor& compositor)
@@ -202,6 +487,8 @@ bool WaylandBackend::start(Compositor& compositor)
     m_compositor = &compositor;
     m_stopping = false;
     m_framesPresented = 0;
+    m_dmabufFramesPresented = 0;
+    m_shmFramesPresented = 0;
 
     const char* displayArg = m_hostDisplayName.empty() ? nullptr : m_hostDisplayName.c_str();
     m_hostDisplay = wl_display_connect(displayArg);
@@ -258,8 +545,8 @@ bool WaylandBackend::start(Compositor& compositor)
         }
     }
 
-    // Roundtrip once so the host compositor delivers initial xdg_surface.configure
-    // and preferred_scale before start() returns.
+    // Roundtrip so the host delivers initial xdg_surface.configure, preferred_scale,
+    // and zwp_linux_dmabuf_v1 feedback / modifier events before start() returns.
     if (wl_display_roundtrip(m_hostDisplay) < 0) {
         stop(compositor);
         return false;
@@ -346,6 +633,119 @@ bool WaylandBackend::dispatchEvents()
     return true;
 }
 
+bool WaylandBackend::supportsDmabufPresent() const noexcept
+{
+    if (m_forceShmPresent || !m_linuxDmabuf) {
+        return false;
+    }
+    if (!m_defaultDmabufFeedback.activeFormats.empty() || !m_v3DmabufFormats.empty()) {
+        return true;
+    }
+    for (const auto& win : m_windows) {
+        if (win && !win->surfaceFeedback.activeFormats.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WaylandBackend::needsReadbackPresent() const noexcept
+{
+    return !supportsDmabufPresent();
+}
+
+bool WaylandBackend::hasExplicitSyncobj() const noexcept
+{
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    for (const auto& win : m_windows) {
+        if (win && win->syncobjSurface != nullptr) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+std::vector<DrmFormatModifier> WaylandBackend::preferredDmabufFormats(OutputId outputId) const
+{
+    if (const HostOutputWindow* win = findWindow(outputId)) {
+        if (!win->surfaceFeedback.activeFormats.empty()) {
+            return win->surfaceFeedback.activeFormats;
+        }
+    }
+    if (!m_defaultDmabufFeedback.activeFormats.empty()) {
+        return m_defaultDmabufFeedback.activeFormats;
+    }
+    return m_v3DmabufFormats;
+}
+
+bool WaylandBackend::isDmabufBufferBusy(OutputId outputId, std::uint64_t bufferKey) const noexcept
+{
+    const HostOutputWindow* win = findWindow(outputId);
+    if (!win || bufferKey == 0) {
+        return false;
+    }
+    for (const auto& entry : win->dmabufBuffers) {
+        if (entry && entry->bufferKey == bufferKey) {
+            return isEntryBusy(*win, *entry);
+        }
+    }
+    return false;
+}
+
+void WaylandBackend::waitForDmabufRelease(OutputId outputId, std::uint64_t bufferKey)
+{
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    HostOutputWindow* win = findWindow(outputId);
+    if (!win || win->drmFd < 0 || bufferKey == 0) {
+        return;
+    }
+    for (auto& entry : win->dmabufBuffers) {
+        if (entry && entry->bufferKey == bufferKey && entry->releasePoint > 0 && entry->releaseSyncobjHandle != 0) {
+            std::uint64_t point = entry->releasePoint;
+            struct timespec ts{};
+            ::clock_gettime(CLOCK_MONOTONIC, &ts);
+            const std::int64_t absTimeoutNs =
+                static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec + 1'000'000'000LL;
+            if (drmSyncobjTimelineWait(win->drmFd, &entry->releaseSyncobjHandle, &point, 1, absTimeoutNs,
+                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, nullptr)
+                == 0) {
+                entry->releasePoint = 0;
+                entry->busy = false;
+            }
+            return;
+        }
+    }
+#else
+    (void)outputId;
+    (void)bufferKey;
+#endif
+}
+
+void WaylandBackend::retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey)
+{
+    HostOutputWindow* win = findWindow(outputId);
+    if (!win || bufferKey == 0) {
+        return;
+    }
+    auto& list = win->dmabufBuffers;
+    for (auto it = list.begin(); it != list.end();) {
+        if (*it && (*it)->bufferKey == bufferKey) {
+            destroyEntrySyncobj(*win, *(*it));
+            if ((*it)->buffer) {
+                wl_buffer_destroy((*it)->buffer);
+                (*it)->buffer = nullptr;
+            }
+            it = list.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (m_hostDisplay) {
+        (void)flushHostDisplay(m_hostDisplay);
+    }
+}
+
 bool WaylandBackend::canPresentOutput(OutputId outputId) const noexcept
 {
     const HostOutputWindow* win = findWindow(outputId);
@@ -355,12 +755,235 @@ bool WaylandBackend::canPresentOutput(OutputId outputId) const noexcept
     if (win->framePending) {
         return false;
     }
+    if (supportsDmabufPresent()) {
+        return true;
+    }
     for (const ShmSlot& slot : win->slots) {
         if (!slot.busy) {
             return true;
         }
     }
     return false;
+}
+
+void WaylandBackend::applySurfaceScaleAndDamage(HostOutputWindow& win, std::int32_t width, std::int32_t height,
+                                                bool forceFullDamage, const OutputDamageRing::DamageList& damagePx)
+{
+    const double scale = (std::isfinite(win.effectiveScale) && win.effectiveScale > 0.0) ? win.effectiveScale : 1.0;
+    const std::int32_t expectedPxW = clampPixelDim(static_cast<double>(win.currentLogicalW) * scale);
+    const std::int32_t expectedPxH = clampPixelDim(static_cast<double>(win.currentLogicalH) * scale);
+    std::int32_t logicalW = (width == expectedPxW && height == expectedPxH && win.currentLogicalW > 0)
+        ? win.currentLogicalW
+        : clampPixelDim(static_cast<double>(width) / scale);
+    std::int32_t logicalH = (width == expectedPxW && height == expectedPxH && win.currentLogicalH > 0)
+        ? win.currentLogicalH
+        : clampPixelDim(static_cast<double>(height) / scale);
+
+    if (win.viewport) {
+        wp_viewport_set_destination(win.viewport, logicalW, logicalH);
+    } else if (wl_surface_get_version(win.surface) >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
+        const std::int32_t intScale = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(scale)));
+        const std::int32_t appliedScale = ((width % intScale) == 0 && (height % intScale) == 0) ? intScale : 1;
+        wl_surface_set_buffer_scale(win.surface, appliedScale);
+        logicalW = width / appliedScale;
+        logicalH = height / appliedScale;
+    } else {
+        logicalW = width;
+        logicalH = height;
+    }
+
+    const bool damageBufferSupported = wl_surface_get_version(win.surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION;
+    if (forceFullDamage || win.needsFullDamage || damagePx.isEmpty()) {
+        if (damageBufferSupported) {
+            wl_surface_damage_buffer(win.surface, 0, 0, width, height);
+        } else {
+            wl_surface_damage(win.surface, 0, 0, logicalW, logicalH);
+        }
+    } else {
+        for (std::size_t i = 0; i < damagePx.size(); ++i) {
+            const RectI& r = damagePx[i];
+            if (damageBufferSupported) {
+                wl_surface_damage_buffer(win.surface, r.x, r.y, r.width, r.height);
+            } else {
+                wl_surface_damage(win.surface, 0, 0, logicalW, logicalH);
+                break;
+            }
+        }
+    }
+}
+
+void WaylandBackend::commitPresentedSurface(HostOutputWindow& win)
+{
+    if (win.frameCallback) {
+        wl_callback_destroy(win.frameCallback);
+        win.frameCallback = nullptr;
+        win.framePending = false;
+    }
+    win.frameCallback = wl_surface_frame(win.surface);
+    if (win.frameCallback) {
+        wl_callback_add_listener(win.frameCallback, &WaylandBackendListeners::kFrameCallbackListener, &win);
+        win.framePending = true;
+    }
+
+    if (m_presentation) {
+        if (struct wp_presentation_feedback* fb = wp_presentation_feedback(m_presentation, win.surface)) {
+            auto rec = std::make_unique<FeedbackRecord>();
+            rec->window = &win;
+            rec->feedback = fb;
+            wp_presentation_feedback_add_listener(fb, &WaylandBackendListeners::kFeedbackListener, rec.get());
+            win.activeFeedbacks.push_back(std::move(rec));
+        }
+    }
+
+    wl_surface_commit(win.surface);
+    win.hasPresentedOnce = true;
+    win.needsFullDamage = false;
+}
+
+bool WaylandBackend::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
+                                        const OutputDamageRing::DamageList& damagePx)
+{
+    ScopedFd ownedSyncFd(renderDoneSyncFd);
+    if (m_forceShmPresent || !m_hostDisplay || !m_linuxDmabuf || buffer.bufferKey == 0 || buffer.width <= 0
+        || buffer.height <= 0 || buffer.planeCount == 0 || buffer.planeCount > 4) {
+        return false;
+    }
+
+    HostOutputWindow* const win = findWindow(outputId);
+    if (!win || !win->surface || !win->configured || win->pendingClose) {
+        return false;
+    }
+
+    DmabufBufferEntry* entry = nullptr;
+    for (auto& existing : win->dmabufBuffers) {
+        if (existing && existing->bufferKey == buffer.bufferKey) {
+            entry = existing.get();
+            break;
+        }
+    }
+
+    bool createdNow = false;
+    if (!entry) {
+        zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(m_linuxDmabuf);
+        if (!params) {
+            win->needsFullDamage = true;
+            return false;
+        }
+        const std::uint32_t modHi = static_cast<std::uint32_t>(buffer.modifier >> 32);
+        const std::uint32_t modLo = static_cast<std::uint32_t>(buffer.modifier & 0xFFFFFFFFu);
+        for (std::uint32_t p = 0; p < buffer.planeCount; ++p) {
+            const DmabufPlane& plane = buffer.planes[p];
+            if (plane.fd < 0 || plane.stride == 0) {
+                zwp_linux_buffer_params_v1_destroy(params);
+                win->needsFullDamage = true;
+                return false;
+            }
+            zwp_linux_buffer_params_v1_add(params, plane.fd, p, plane.offset, plane.stride, modHi, modLo);
+        }
+        wl_buffer* wlBuf =
+            zwp_linux_buffer_params_v1_create_immed(params, buffer.width, buffer.height, buffer.drmFormat, 0);
+        zwp_linux_buffer_params_v1_destroy(params);
+        if (!wlBuf) {
+            win->needsFullDamage = true;
+            return false;
+        }
+
+        auto ownedEntry = std::make_unique<DmabufBufferEntry>();
+        ownedEntry->window = win;
+        ownedEntry->bufferKey = buffer.bufferKey;
+        ownedEntry->buffer = wlBuf;
+        ownedEntry->busy = false;
+        ownedEntry->hasCommittedOnce = false;
+        wl_buffer_add_listener(wlBuf, &WaylandBackendListeners::kDmabufBufferListener, ownedEntry.get());
+        entry = ownedEntry.get();
+        win->dmabufBuffers.push_back(std::move(ownedEntry));
+        createdNow = true;
+    }
+
+    if (isEntryBusy(*win, *entry) || !entry->buffer) {
+        win->needsFullDamage = true;
+        return false;
+    }
+
+    bool usedExplicitSync = false;
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    initWindowSyncobj(*win);
+    if (win->syncobjSurface && win->acquireTimeline && win->drmFd >= 0) {
+        bool explicitOk = ensureEntryReleaseTimeline(*win, *entry);
+        std::uint64_t acqPoint = 0;
+        std::uint64_t relPoint = 0;
+        if (explicitOk) {
+            acqPoint = ++win->nextAcquirePoint;
+            if (ownedSyncFd.fd >= 0) {
+                std::uint32_t tmpHandle = 0;
+                if (drmSyncobjCreate(win->drmFd, 0, &tmpHandle) == 0) {
+                    explicitOk = (drmSyncobjImportSyncFile(win->drmFd, tmpHandle, ownedSyncFd.fd) == 0)
+                        && (drmSyncobjTransfer(win->drmFd, win->acquireSyncobjHandle, acqPoint, tmpHandle, 0, 0) == 0);
+                    drmSyncobjDestroy(win->drmFd, tmpHandle);
+                } else {
+                    explicitOk = false;
+                }
+            } else {
+                // Rendering already completed via fence wait; signal acquire point immediately.
+                explicitOk = (drmSyncobjTimelineSignal(win->drmFd, &win->acquireSyncobjHandle, &acqPoint, 1) == 0);
+            }
+        }
+        if (explicitOk) {
+            relPoint = ++entry->nextReleasePoint;
+            const std::uint32_t acqHi = static_cast<std::uint32_t>(acqPoint >> 32);
+            const std::uint32_t acqLo = static_cast<std::uint32_t>(acqPoint & 0xFFFFFFFFu);
+            const std::uint32_t relHi = static_cast<std::uint32_t>(relPoint >> 32);
+            const std::uint32_t relLo = static_cast<std::uint32_t>(relPoint & 0xFFFFFFFFu);
+            wp_linux_drm_syncobj_surface_v1_set_acquire_point(win->syncobjSurface, win->acquireTimeline, acqHi, acqLo);
+            wp_linux_drm_syncobj_surface_v1_set_release_point(win->syncobjSurface, entry->releaseTimeline, relHi,
+                                                              relLo);
+            entry->releasePoint = relPoint;
+            usedExplicitSync = true;
+        } else {
+            // Destroy syncobj surface before committing without acquire/release points
+            // to avoid protocol no_acquire_point/no_release_point errors.
+            destroyWindowSyncobj(*win, /*waitPendingReleases=*/true);
+            win->syncobjFailed = true;
+        }
+    }
+#endif
+
+    if (!usedExplicitSync && ownedSyncFd.fd >= 0) {
+        // Attach our Vulkan render-done fence as a dma-buf write fence on each
+        // distinct plane fd; if the kernel rejects import, wait before committing.
+        bool allImported = true;
+        for (std::uint32_t p = 0; p < buffer.planeCount; ++p) {
+            const int planeFd = buffer.planes[p].fd;
+            bool duplicate = false;
+            for (std::uint32_t prev = 0; prev < p; ++prev) {
+                if (buffer.planes[prev].fd == planeFd) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate && !importDmabufSyncFile(planeFd, ownedSyncFd.fd, /*writeFence=*/true)) {
+                allImported = false;
+                break;
+            }
+        }
+        if (!allImported) {
+            (void)waitSyncFile(ownedSyncFd.fd, 1000);
+        }
+    }
+
+    wl_surface_attach(win->surface, entry->buffer, 0, 0);
+    entry->busy = true;
+    applySurfaceScaleAndDamage(*win, buffer.width, buffer.height, createdNow || !entry->hasCommittedOnce, damagePx);
+    entry->hasCommittedOnce = true;
+
+    commitPresentedSurface(*win);
+    if (!flushHostDisplay(m_hostDisplay)) {
+        win->needsFullDamage = true;
+        return false;
+    }
+    ++m_framesPresented;
+    ++m_dmabufFramesPresented;
+    return true;
 }
 
 bool WaylandBackend::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
@@ -407,81 +1030,22 @@ bool WaylandBackend::presentShmFrame(OutputId outputId, const std::uint8_t* rgba
         }
     }
 
-    const double scale = (std::isfinite(win->effectiveScale) && win->effectiveScale > 0.0) ? win->effectiveScale : 1.0;
-    const std::int32_t expectedPxW = clampPixelDim(static_cast<double>(win->currentLogicalW) * scale);
-    const std::int32_t expectedPxH = clampPixelDim(static_cast<double>(win->currentLogicalH) * scale);
-    std::int32_t logicalW = (width == expectedPxW && height == expectedPxH && win->currentLogicalW > 0)
-        ? win->currentLogicalW
-        : clampPixelDim(static_cast<double>(width) / scale);
-    std::int32_t logicalH = (width == expectedPxW && height == expectedPxH && win->currentLogicalH > 0)
-        ? win->currentLogicalH
-        : clampPixelDim(static_cast<double>(height) / scale);
-
-    if (win->viewport) {
-        wp_viewport_set_destination(win->viewport, logicalW, logicalH);
-    } else if (wl_surface_get_version(win->surface) >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
-        const std::int32_t intScale = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(scale)));
-        const std::int32_t appliedScale = ((width % intScale) == 0 && (height % intScale) == 0) ? intScale : 1;
-        wl_surface_set_buffer_scale(win->surface, appliedScale);
-        logicalW = width / appliedScale;
-        logicalH = height / appliedScale;
-    } else {
-        logicalW = width;
-        logicalH = height;
-    }
+    // Detach any wp_linux_drm_syncobj_surface_v1 before attaching a wl_shm buffer
+    // (linux-drm-syncobj-v1 raises unsupported_buffer on non-dmabuf buffers).
+    destroyWindowSyncobj(*win, /*waitPendingReleases=*/true);
 
     wl_surface_attach(win->surface, chosen->buffer, 0, 0);
     chosen->busy = true;
-
-    const bool damageBufferSupported = wl_surface_get_version(win->surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION;
-    if (recreated || !chosen->hasCommittedOnce || win->needsFullDamage || damagePx.isEmpty()) {
-        if (damageBufferSupported) {
-            wl_surface_damage_buffer(win->surface, 0, 0, width, height);
-        } else {
-            wl_surface_damage(win->surface, 0, 0, logicalW, logicalH);
-        }
-    } else {
-        for (std::size_t i = 0; i < damagePx.size(); ++i) {
-            const RectI& r = damagePx[i];
-            if (damageBufferSupported) {
-                wl_surface_damage_buffer(win->surface, r.x, r.y, r.width, r.height);
-            } else {
-                wl_surface_damage(win->surface, 0, 0, logicalW, logicalH);
-                break;
-            }
-        }
-    }
+    applySurfaceScaleAndDamage(*win, width, height, recreated || !chosen->hasCommittedOnce, damagePx);
     chosen->hasCommittedOnce = true;
 
-    if (win->frameCallback) {
-        wl_callback_destroy(win->frameCallback);
-        win->frameCallback = nullptr;
-        win->framePending = false;
-    }
-    win->frameCallback = wl_surface_frame(win->surface);
-    if (win->frameCallback) {
-        wl_callback_add_listener(win->frameCallback, &WaylandBackendListeners::kFrameCallbackListener, win);
-        win->framePending = true;
-    }
-
-    if (m_presentation) {
-        if (struct wp_presentation_feedback* fb = wp_presentation_feedback(m_presentation, win->surface)) {
-            auto rec = std::make_unique<FeedbackRecord>();
-            rec->window = win;
-            rec->feedback = fb;
-            wp_presentation_feedback_add_listener(fb, &WaylandBackendListeners::kFeedbackListener, rec.get());
-            win->activeFeedbacks.push_back(std::move(rec));
-        }
-    }
-
-    wl_surface_commit(win->surface);
-    win->hasPresentedOnce = true;
-    win->needsFullDamage = false;
+    commitPresentedSurface(*win);
     if (!flushHostDisplay(m_hostDisplay)) {
         win->needsFullDamage = true;
         return false;
     }
     ++m_framesPresented;
+    ++m_shmFramesPresented;
     return true;
 }
 
@@ -523,11 +1087,9 @@ bool WaylandBackend::createHostWindow(const OutputSpec& spec, bool explicitScale
     win->backend = this;
     win->initialSpec = spec;
     win->hasExplicitScale = explicitScale;
-    win->effectiveScale = spec.scale > 0.0 ? spec.scale : 1.0;
-    win->currentLogicalW = std::max<std::int32_t>(
-        1, static_cast<std::int32_t>(std::lround(static_cast<double>(spec.width) / win->effectiveScale)));
-    win->currentLogicalH = std::max<std::int32_t>(
-        1, static_cast<std::int32_t>(std::lround(static_cast<double>(spec.height) / win->effectiveScale)));
+    win->effectiveScale = (std::isfinite(spec.scale) && spec.scale > 0.0) ? spec.scale : 1.0;
+    win->currentLogicalW = clampPixelDim(static_cast<double>(spec.width) / win->effectiveScale);
+    win->currentLogicalH = clampPixelDim(static_cast<double>(spec.height) / win->effectiveScale);
 
     win->surface = wl_compositor_create_surface(m_wlCompositor);
     if (!win->surface) {
@@ -578,6 +1140,15 @@ bool WaylandBackend::createHostWindow(const OutputSpec& spec, bool explicitScale
         }
         win->currentLogicalW = clampPixelDim(static_cast<double>(spec.width) / win->effectiveScale);
         win->currentLogicalH = clampPixelDim(static_cast<double>(spec.height) / win->effectiveScale);
+    }
+
+    if (m_linuxDmabuf && zwp_linux_dmabuf_v1_get_version(m_linuxDmabuf) >= 4) {
+        win->surfaceFeedback.feedback = zwp_linux_dmabuf_v1_get_surface_feedback(m_linuxDmabuf, win->surface);
+        if (win->surfaceFeedback.feedback) {
+            zwp_linux_dmabuf_feedback_v1_add_listener(win->surfaceFeedback.feedback,
+                                                      &WaylandBackendListeners::kDmabufFeedbackListener,
+                                                      &win->surfaceFeedback);
+        }
     }
 
     OutputSpec outputSpec = spec;
@@ -687,9 +1258,21 @@ void WaylandBackend::destroyHostWindow(HostOutputWindow& win)
     }
     win.framePending = false;
 
+    destroyWindowSyncobj(win);
+
+    for (auto& entry : win.dmabufBuffers) {
+        if (entry && entry->buffer) {
+            wl_buffer_destroy(entry->buffer);
+            entry->buffer = nullptr;
+        }
+    }
+    win.dmabufBuffers.clear();
+
     for (ShmSlot& slot : win.slots) {
         destroySlot(slot);
     }
+
+    destroyFeedbackState(win.surfaceFeedback);
 
     if (win.viewport) {
         wp_viewport_destroy(win.viewport);
@@ -750,15 +1333,12 @@ void WaylandBackend::onRegistryGlobal(void* data, wl_registry* registry, std::ui
     if (std::strcmp(interface, wl_compositor_interface.name) == 0 && !self->m_wlCompositor) {
         self->m_wlCompositor = static_cast<wl_compositor*>(
             wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 6u)));
-        self->m_wlCompositorName = name;
     } else if (std::strcmp(interface, wl_shm_interface.name) == 0 && !self->m_wlShm) {
         self->m_wlShm =
             static_cast<wl_shm*>(wl_registry_bind(registry, name, &wl_shm_interface, std::min(version, 2u)));
-        self->m_wlShmName = name;
     } else if (std::strcmp(interface, xdg_wm_base_interface.name) == 0 && !self->m_xdgWmBase) {
         self->m_xdgWmBase =
             static_cast<xdg_wm_base*>(wl_registry_bind(registry, name, &xdg_wm_base_interface, std::min(version, 6u)));
-        self->m_xdgWmBaseName = name;
         if (self->m_xdgWmBase) {
             xdg_wm_base_add_listener(self->m_xdgWmBase, &WaylandBackendListeners::kWmBaseListener, self);
         }
@@ -782,7 +1362,31 @@ void WaylandBackend::onRegistryGlobal(void* data, wl_registry* registry, std::ui
         self->m_viewporter = static_cast<wp_viewporter*>(
             wl_registry_bind(registry, name, &wp_viewporter_interface, std::min(version, 1u)));
         self->m_viewporterName = name;
+    } else if (std::strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && !self->m_linuxDmabuf
+               && version >= 3u) {
+        const std::uint32_t bindVer = std::min(version, 4u);
+        self->m_linuxDmabuf = static_cast<zwp_linux_dmabuf_v1*>(
+            wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, bindVer));
+        self->m_linuxDmabufName = name;
+        if (self->m_linuxDmabuf) {
+            zwp_linux_dmabuf_v1_add_listener(self->m_linuxDmabuf, &WaylandBackendListeners::kLinuxDmabufListener, self);
+            if (bindVer >= 4u) {
+                self->m_defaultDmabufFeedback.feedback = zwp_linux_dmabuf_v1_get_default_feedback(self->m_linuxDmabuf);
+                if (self->m_defaultDmabufFeedback.feedback) {
+                    zwp_linux_dmabuf_feedback_v1_add_listener(self->m_defaultDmabufFeedback.feedback,
+                                                              &WaylandBackendListeners::kDmabufFeedbackListener,
+                                                              &self->m_defaultDmabufFeedback);
+                }
+            }
+        }
     }
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    else if (std::strcmp(interface, wp_linux_drm_syncobj_manager_v1_interface.name) == 0 && !self->m_syncobjManager) {
+        self->m_syncobjManager = static_cast<wp_linux_drm_syncobj_manager_v1*>(
+            wl_registry_bind(registry, name, &wp_linux_drm_syncobj_manager_v1_interface, std::min(version, 1u)));
+        self->m_syncobjManagerName = name;
+    }
+#endif
 }
 
 void WaylandBackend::onRegistryRemove(void* data, wl_registry* /*registry*/, std::uint32_t name)
@@ -807,7 +1411,31 @@ void WaylandBackend::onRegistryRemove(void* data, wl_registry* /*registry*/, std
         wp_viewporter_destroy(self->m_viewporter);
         self->m_viewporter = nullptr;
         self->m_viewporterName = 0;
+    } else if (self->m_linuxDmabuf && name == self->m_linuxDmabufName) {
+        for (auto& win : self->m_windows) {
+            if (win) {
+                self->destroyFeedbackState(win->surfaceFeedback);
+                self->destroyWindowSyncobj(*win, /*waitPendingReleases=*/true);
+            }
+        }
+        self->destroyFeedbackState(self->m_defaultDmabufFeedback);
+        self->m_v3DmabufFormats.clear();
+        zwp_linux_dmabuf_v1_destroy(self->m_linuxDmabuf);
+        self->m_linuxDmabuf = nullptr;
+        self->m_linuxDmabufName = 0;
     }
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    else if (self->m_syncobjManager && name == self->m_syncobjManagerName) {
+        for (auto& win : self->m_windows) {
+            if (win) {
+                self->destroyWindowSyncobj(*win, /*waitPendingReleases=*/true);
+            }
+        }
+        wp_linux_drm_syncobj_manager_v1_destroy(self->m_syncobjManager);
+        self->m_syncobjManager = nullptr;
+        self->m_syncobjManagerName = 0;
+    }
+#endif
 }
 
 void WaylandBackend::onWmBasePing(void* /*data*/, xdg_wm_base* base, std::uint32_t serial)
@@ -939,6 +1567,116 @@ void WaylandBackend::onBufferRelease(void* data, wl_buffer* /*buffer*/)
     if (slot) {
         slot->busy = false;
     }
+}
+
+void WaylandBackend::onDmabufBufferRelease(void* data, wl_buffer* /*buffer*/)
+{
+    auto* entry = static_cast<DmabufBufferEntry*>(data);
+    if (!entry) {
+        return;
+    }
+    entry->busy = false;
+    if (HostOutputWindow* win = entry->window) {
+        if (win->backend && win->backend->m_frameReadyCallback && !win->framePending && win->outputId.isValid()) {
+            win->backend->m_frameReadyCallback(win->backend->m_frameReadyUserData, win->outputId);
+        }
+    }
+}
+
+void WaylandBackend::onDmabufFormat(void* /*data*/, zwp_linux_dmabuf_v1* /*dmabuf*/, std::uint32_t /*format*/)
+{
+}
+
+void WaylandBackend::onDmabufModifier(void* data, zwp_linux_dmabuf_v1* /*dmabuf*/, std::uint32_t format,
+                                      std::uint32_t modHi, std::uint32_t modLo)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self) {
+        return;
+    }
+    const std::uint64_t mod = (static_cast<std::uint64_t>(modHi) << 32) | static_cast<std::uint64_t>(modLo);
+    appendUniqueFormat(self->m_v3DmabufFormats, DrmFormatModifier{format, mod});
+}
+
+void WaylandBackend::onDmabufFeedbackFormatTable(void* data, zwp_linux_dmabuf_feedback_v1* /*feedback*/,
+                                                 std::int32_t fd, std::uint32_t size)
+{
+    ScopedFd tableFd(fd);
+    auto* state = static_cast<DmabufFeedbackState*>(data);
+    if (!state) {
+        return;
+    }
+    state->formatTable.clear();
+    if (tableFd.fd < 0 || size == 0 || (size % sizeof(FormatTableEntry)) != 0 || size > MaxFormatTableBytes) {
+        return;
+    }
+    const std::size_t count = size / sizeof(FormatTableEntry);
+    std::vector<FormatTableEntry> raw(count);
+    auto* dst = reinterpret_cast<std::uint8_t*>(raw.data());
+    std::size_t offset = 0;
+    while (offset < size) {
+        const ssize_t rc = ::pread(tableFd.fd, dst + offset, size - offset, static_cast<off_t>(offset));
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        if (rc == 0) {
+            return;
+        }
+        offset += static_cast<std::size_t>(rc);
+    }
+    state->formatTable.reserve(count);
+    for (const FormatTableEntry& entry : raw) {
+        state->formatTable.push_back(DrmFormatModifier{entry.format, entry.modifier});
+    }
+}
+
+void WaylandBackend::onDmabufFeedbackMainDevice(void* /*data*/, zwp_linux_dmabuf_feedback_v1* /*feedback*/,
+                                                wl_array* /*device*/)
+{
+}
+
+void WaylandBackend::onDmabufFeedbackTrancheDone(void* /*data*/, zwp_linux_dmabuf_feedback_v1* /*feedback*/)
+{
+}
+
+void WaylandBackend::onDmabufFeedbackTrancheTargetDevice(void* /*data*/, zwp_linux_dmabuf_feedback_v1* /*feedback*/,
+                                                         wl_array* /*device*/)
+{
+}
+
+void WaylandBackend::onDmabufFeedbackTrancheFormats(void* data, zwp_linux_dmabuf_feedback_v1* /*feedback*/,
+                                                    wl_array* indices)
+{
+    auto* state = static_cast<DmabufFeedbackState*>(data);
+    if (!state || !indices || !indices->data) {
+        return;
+    }
+    const std::size_t count = indices->size / sizeof(std::uint16_t);
+    const auto* idx = static_cast<const std::uint16_t*>(indices->data);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (idx[i] < state->formatTable.size()) {
+            appendUniqueFormat(state->pendingFormats, state->formatTable[idx[i]]);
+        }
+    }
+}
+
+void WaylandBackend::onDmabufFeedbackTrancheFlags(void* /*data*/, zwp_linux_dmabuf_feedback_v1* /*feedback*/,
+                                                  std::uint32_t /*flags*/)
+{
+}
+
+void WaylandBackend::onDmabufFeedbackDone(void* data, zwp_linux_dmabuf_feedback_v1* /*feedback*/)
+{
+    auto* state = static_cast<DmabufFeedbackState*>(data);
+    if (!state) {
+        return;
+    }
+    state->activeFormats = std::move(state->pendingFormats);
+    state->pendingFormats.clear();
+    state->doneOnce = true;
 }
 
 void WaylandBackend::onPresentationClockId(void* /*data*/, wp_presentation* /*pres*/, std::uint32_t /*clkId*/)

@@ -153,6 +153,7 @@ void Renderer::shutdown()
     m_transientOffscreenSrbs.clear();
     m_pipelines.clear();
     m_surfaceTextures.clear();
+    m_dmabufSwapchains.clear();
     m_swapchains.clear();
     m_rtPool.clear();
 
@@ -164,6 +165,9 @@ void Renderer::shutdown()
     m_quadVbo.reset();
 
     m_uboStaging.clear();
+    m_dmabufFailedSizes.clear();
+    m_acquiredTargetsScratch.clear();
+    m_presentedPassIndicesScratch.clear();
     m_uboCapacityDraws = 0;
     m_uboGeneration = 0;
     m_staticUploaded = false;
@@ -176,6 +180,10 @@ void Renderer::onOutputAdded(OutputId id, std::int32_t pixelWidth, std::int32_t 
     if (!m_initialized || !id.isValid() || pixelWidth <= 0 || pixelHeight <= 0) {
         return;
     }
+    if (m_dmabufSwapchains.find(id) != m_dmabufSwapchains.end()) {
+        // DmabufSwapchain resizes on the next renderFrame() with live backend format preferences.
+        return;
+    }
     auto& sc = m_swapchains[id];
     if (!sc) {
         sc = std::make_unique<HeadlessSwapchain>();
@@ -185,12 +193,23 @@ void Renderer::onOutputAdded(OutputId id, std::int32_t pixelWidth, std::int32_t 
 
 void Renderer::onOutputUpdated(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight)
 {
+    if (auto it = m_dmabufFailedSizes.find(id);
+        it != m_dmabufFailedSizes.end() && it->second != QSize(pixelWidth, pixelHeight)) {
+        m_dmabufFailedSizes.erase(it);
+    }
     onOutputAdded(id, pixelWidth, pixelHeight);
 }
 
 void Renderer::onOutputRemoved(OutputId id)
 {
-    m_swapchains.erase(id);
+    m_dmabufFailedSizes.erase(id);
+    m_dmabufSwapchains.erase(id);
+    if (auto it = m_swapchains.find(id); it != m_swapchains.end()) {
+        if (m_device && m_device->rhi()) {
+            m_device->rhi()->finish();
+        }
+        m_swapchains.erase(it);
+    }
 }
 
 void Renderer::onSurfaceDestroyed(SurfaceId id)
@@ -542,7 +561,7 @@ bool Renderer::executeFramePlan(Compositor& compositor, const FramePlan& plan, s
 }
 
 std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan& plan,
-                                        const std::vector<HeadlessSwapchain::Slot*>& preAcquiredSlots,
+                                        const std::vector<AcquiredTarget>& preAcquiredTargets,
                                         std::uint64_t presentTimeNs, std::vector<std::size_t>* presentedPassIndices)
 {
     if (!m_initialized || !m_device || !m_device->rhi()) {
@@ -646,8 +665,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     {
         std::size_t passIndex = 0;
         const OutputFramePlan* plan = nullptr;
-        HeadlessSwapchain* swapchain = nullptr;
-        HeadlessSwapchain::Slot* slot = nullptr;
+        AcquiredTarget target{};
         QuadDrawItem clearItem;
         std::uint32_t clearUboSlot = 0;
         bool hasClear = false;
@@ -663,25 +681,32 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         if (!out.output.isValid() || out.pixelWidth <= 0 || out.pixelHeight <= 0 || out.renderDamagePx.isEmpty()) {
             continue;
         }
-        auto& scPtr = m_swapchains[out.output];
-        if (!scPtr) {
-            scPtr = std::make_unique<HeadlessSwapchain>();
+        AcquiredTarget target{};
+        if (outIdx < preAcquiredTargets.size() && preAcquiredTargets[outIdx].isValid()) {
+            target = preAcquiredTargets[outIdx];
+        } else {
+            auto& scPtr = m_swapchains[out.output];
+            if (!scPtr) {
+                scPtr = std::make_unique<HeadlessSwapchain>();
+            }
+            if (!scPtr->ensureSize(rhi, QSize(out.pixelWidth, out.pixelHeight))) {
+                continue;
+            }
+            HeadlessSwapchain::Slot* slot = scPtr->acquireNext();
+            if (!slot) {
+                continue;
+            }
+            target.headlessSwapchain = scPtr.get();
+            target.headlessSlot = slot;
         }
-        if (!scPtr->ensureSize(rhi, QSize(out.pixelWidth, out.pixelHeight))) {
-            continue;
-        }
-        HeadlessSwapchain::Slot* slot = (outIdx < preAcquiredSlots.size() && preAcquiredSlots[outIdx] != nullptr)
-            ? preAcquiredSlots[outIdx]
-            : scPtr->acquireNext();
-        if (!slot) {
+        if (!target.renderTarget() || !target.renderPassDesc()) {
             continue;
         }
 
         PreparedOutput po;
         po.passIndex = outIdx;
         po.plan = &out;
-        po.swapchain = scPtr.get();
-        po.slot = slot;
+        po.target = target;
 
         if (out.needsBackgroundClear && !out.clearDamagePx.isEmpty()) {
             po.clearItem.op = DrawOpKind::SolidRect;
@@ -782,7 +807,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     // Stage 4: Execute output passes with PreserveColorContents + damage scissors.
     for (auto& po : preparedOutputs) {
         const OutputFramePlan& out = *po.plan;
-        cb->beginPass(po.slot->renderTarget.get(), QColor(0, 0, 0, 0), {1.0f, 0});
+        QRhiTextureRenderTarget* const rt = po.target.renderTarget();
+        QRhiRenderPassDescriptor* const rpDesc = po.target.renderPassDesc();
+        cb->beginPass(rt, QColor(0, 0, 0, 0), {1.0f, 0});
 
         if (po.hasClear) {
             PreparedDraw clearDraw;
@@ -790,8 +817,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             clearDraw.uboSlot = po.clearUboSlot;
             clearDraw.blendEnabled = false;
             for (std::size_t r = 0; r < out.clearDamagePx.size(); ++r) {
-                emitDraw(cb, po.slot->renderPassDesc.get(), out.pixelWidth, out.pixelHeight, clearDraw, nullptr,
-                         out.clearDamagePx[r]);
+                emitDraw(cb, rpDesc, out.pixelWidth, out.pixelHeight, clearDraw, nullptr, out.clearDamagePx[r]);
                 ++m_stats.backgroundClearsSubmitted;
             }
         } else {
@@ -805,7 +831,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                 const RectI& dmg = out.renderDamagePx[r];
                 if (dmg.intersects(pd.item->dstPixels)) {
-                    emitDraw(cb, po.slot->renderPassDesc.get(), out.pixelWidth, out.pixelHeight, pd, overrideSrb, dmg);
+                    emitDraw(cb, rpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, dmg);
                 }
             }
         }
@@ -814,7 +840,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                 const RectI& dmg = out.renderDamagePx[r];
                 if (dmg.intersects(pd.item->dstPixels)) {
-                    emitDraw(cb, po.slot->renderPassDesc.get(), out.pixelWidth, out.pixelHeight, pd, nullptr, dmg);
+                    emitDraw(cb, rpDesc, out.pixelWidth, out.pixelHeight, pd, nullptr, dmg);
                 }
             }
         }
@@ -835,8 +861,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             presentedPassIndices->reserve(preparedOutputs.size());
         }
         for (auto& po : preparedOutputs) {
-            po.swapchain->markPresented(po.slot->index);
-            compositor.commitOutputFrame(po.plan->output, po.slot->bufferKey, presentTimeNs);
+            if (po.target.dmabufSwapchain && po.target.dmabufSlot) {
+                po.target.dmabufSwapchain->markPresented(po.target.dmabufSlot->index);
+            } else if (po.target.headlessSwapchain && po.target.headlessSlot) {
+                po.target.headlessSwapchain->markPresented(po.target.headlessSlot->index);
+            }
+            compositor.commitOutputFrame(po.plan->output, po.target.bufferKey(), presentTimeNs);
             if (presentedPassIndices) {
                 presentedPassIndices->push_back(po.passIndex);
             }
@@ -847,7 +877,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     } else {
         for (auto& po : preparedOutputs) {
             if (OutputDamageRing* ring = compositor.outputDamageRing(po.plan->output)) {
-                ring->invalidateBuffer(po.slot->bufferKey);
+                ring->invalidateBuffer(po.target.bufferKey());
             }
         }
     }
@@ -875,33 +905,124 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
     // 3. Build per-output plans using each output's next swapchain buffer key.
     FramePlan plan(compositor.frameArena().resource());
-    std::vector<HeadlessSwapchain::Slot*> acquiredSlots;
+    m_acquiredTargetsScratch.clear();
     QRhi* rhi = m_device->rhi();
     IBackend* const backend = compositor.backend();
+    const bool backendWantsDmabuf = backend && backend->supportsDmabufPresent() && m_device->canExportDmabuf();
+
+    struct BackendOutputCtx
+    {
+        IBackend* backend = nullptr;
+        OutputId outputId;
+    };
+    const auto retireFn = [](void* userData, std::uint64_t bufferKey) {
+        auto* ctx = static_cast<BackendOutputCtx*>(userData);
+        if (ctx && ctx->backend) {
+            ctx->backend->retireDmabufBuffer(ctx->outputId, bufferKey);
+        }
+    };
+    const auto isBusyFn = [](void* userData, std::uint64_t bufferKey) noexcept -> bool {
+        auto* ctx = static_cast<BackendOutputCtx*>(userData);
+        return ctx && ctx->backend && ctx->backend->isDmabufBufferBusy(ctx->outputId, bufferKey);
+    };
 
     compositor.outputs().forEach([&](OutputId outId, const OutputHot& oh, const OutputCold&) {
         if (!oh.enabled || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
             return;
         }
+        if (!forceRenderAll && backend && !backend->canPresentOutput(outId)) {
+            return;
+        }
+
+        const QSize outSize(oh.pixelWidth, oh.pixelHeight);
+        BackendOutputCtx cbCtx{backend, outId};
+        bool useDmabuf = false;
+        if (backendWantsDmabuf) {
+            auto failedIt = m_dmabufFailedSizes.find(outId);
+            const bool skipDmabufRetry = (failedIt != m_dmabufFailedSizes.end() && failedIt->second == outSize);
+            if (!skipDmabufRetry) {
+                if (failedIt != m_dmabufFailedSizes.end()) {
+                    m_dmabufFailedSizes.erase(failedIt);
+                }
+                auto& dscPtr = m_dmabufSwapchains[outId];
+                if (!dscPtr) {
+                    dscPtr = std::make_unique<DmabufSwapchain>();
+                }
+                const bool resized = !dscPtr->isValid() || dscPtr->pixelSize() != outSize;
+                bool ready = true;
+                if (resized) {
+                    const auto preferred = backend->preferredDmabufFormats(outId);
+                    ready = dscPtr->ensureSize(*m_device, outSize, preferred, retireFn, &cbCtx);
+                }
+                if (ready) {
+                    if (auto scIt = m_swapchains.find(outId); scIt != m_swapchains.end()) {
+                        rhi->finish();
+                        m_swapchains.erase(scIt);
+                    }
+                    if (resized) {
+                        compositor.invalidateOutputBuffers(outId);
+                    }
+                    useDmabuf = true;
+                } else {
+                    m_dmabufSwapchains.erase(outId);
+                    m_dmabufFailedSizes[outId] = outSize;
+                }
+            }
+        } else {
+            m_dmabufFailedSizes.erase(outId);
+            if (auto it = m_dmabufSwapchains.find(outId); it != m_dmabufSwapchains.end()) {
+                if (backend && it->second) {
+                    it->second->reset(retireFn, &cbCtx);
+                }
+                m_dmabufSwapchains.erase(it);
+            }
+        }
+
+        const OutputDamageRing* ring = compositor.outputDamageRing(outId);
+        const bool forceRerender =
+            forceRenderAll || hasDebugMode(compositor.debugRenderMode(), DebugRenderMode::DamageRerender);
+
+        if (useDmabuf) {
+            DmabufSwapchain* const dsc = m_dmabufSwapchains[outId].get();
+            const bool hasRingDamage = ring && (ring->hasCurrentDamage() || !dsc->lastPresented());
+            if (!forceRerender && !hasRingDamage) {
+                ++m_stats.outputsSkippedNoDamage;
+                return;
+            }
+            DmabufSwapchain::Slot* slot = dsc->acquireNext(isBusyFn, &cbCtx);
+            if (!slot) {
+                return;
+            }
+
+            plan.outputPasses.emplace_back(compositor.frameArena().resource());
+            OutputFramePlan& outPlan = plan.outputPasses.back();
+            compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+            if (outPlan.renderDamagePx.isEmpty()) {
+                plan.outputPasses.pop_back();
+                return;
+            }
+
+            backend->waitForDmabufRelease(outId, slot->bufferKey);
+            if (!dsc->prepareSlotForRender(*m_device, *slot)) {
+                plan.outputPasses.pop_back();
+                return;
+            }
+            m_acquiredTargetsScratch.push_back(AcquiredTarget{nullptr, nullptr, dsc, slot});
+            return;
+        }
+
         auto& scPtr = m_swapchains[outId];
         if (!scPtr) {
             scPtr = std::make_unique<HeadlessSwapchain>();
         }
-        const bool resized = !scPtr->isValid() || scPtr->pixelSize() != QSize(oh.pixelWidth, oh.pixelHeight);
-        if (!scPtr->ensureSize(rhi, QSize(oh.pixelWidth, oh.pixelHeight))) {
+        const bool resized = !scPtr->isValid() || scPtr->pixelSize() != outSize;
+        if (!scPtr->ensureSize(rhi, outSize)) {
             return;
         }
         if (resized) {
             compositor.invalidateOutputBuffers(outId);
         }
 
-        if (!forceRenderAll && backend && !backend->canPresentOutput(outId)) {
-            return;
-        }
-
-        const OutputDamageRing* ring = compositor.outputDamageRing(outId);
-        const bool forceRerender =
-            forceRenderAll || hasDebugMode(compositor.debugRenderMode(), DebugRenderMode::DamageRerender);
         const bool hasRingDamage = ring && (ring->hasCurrentDamage() || !scPtr->lastPresented());
         if (!forceRerender && !hasRingDamage) {
             ++m_stats.outputsSkippedNoDamage;
@@ -920,36 +1041,53 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             plan.outputPasses.pop_back();
             return;
         }
-        acquiredSlots.push_back(slot);
+        m_acquiredTargetsScratch.push_back(AcquiredTarget{scPtr.get(), slot, nullptr, nullptr});
     });
 
     std::uint32_t renderedOutputs = 0;
     if (!plan.outputPasses.empty()) {
         const std::uint64_t presentNs = static_cast<std::uint64_t>(timestampMs) * 1'000'000ULL;
-        std::vector<std::size_t> presentedPassIndices;
-        renderedOutputs = submitFramePlan(compositor, plan, acquiredSlots, presentNs, &presentedPassIndices);
-        if (renderedOutputs > 0 && backend && backend->needsReadbackPresent()) {
-            for (const std::size_t passIdx : presentedPassIndices) {
-                if (passIdx >= plan.outputPasses.size()) {
+        m_presentedPassIndicesScratch.clear();
+        renderedOutputs =
+            submitFramePlan(compositor, plan, m_acquiredTargetsScratch, presentNs, &m_presentedPassIndicesScratch);
+        if (renderedOutputs > 0 && backend) {
+            for (const std::size_t passIdx : m_presentedPassIndicesScratch) {
+                if (passIdx >= plan.outputPasses.size() || passIdx >= m_acquiredTargetsScratch.size()) {
                     continue;
                 }
                 const OutputFramePlan& outPlan = plan.outputPasses[passIdx];
+                const AcquiredTarget& target = m_acquiredTargetsScratch[passIdx];
                 if (!outPlan.output.isValid()) {
                     continue;
                 }
-                auto scIt = m_swapchains.find(outPlan.output);
-                if (scIt == m_swapchains.end() || !scIt->second) {
-                    compositor.invalidateOutputBuffers(outPlan.output);
-                    continue;
-                }
-                QImage readback;
-                const bool readOk = scIt->second->readbackLastPresented(rhi, readback) && !readback.isNull();
-                const bool presentOk = readOk
-                    && backend->presentShmFrame(outPlan.output, readback.constBits(), readback.width(),
-                                                readback.height(), static_cast<std::int32_t>(readback.bytesPerLine()),
-                                                outPlan.renderDamagePx);
-                if (!presentOk) {
-                    compositor.invalidateOutputBuffers(outPlan.output);
+                if (target.dmabufSwapchain && target.dmabufSlot) {
+                    int syncFd = -1;
+                    const bool exported =
+                        target.dmabufSwapchain->exportSlotAfterRender(*m_device, *target.dmabufSlot, syncFd);
+                    bool presentOk = false;
+                    if (exported) {
+                        presentOk = backend->presentDmabufFrame(outPlan.output, target.dmabufSlot->exportInfo, syncFd,
+                                                                outPlan.renderDamagePx);
+                        syncFd = -1; // presentDmabufFrame took ownership
+                    }
+                    if (syncFd >= 0) {
+                        ::close(syncFd);
+                    }
+                    if (!presentOk) {
+                        compositor.invalidateOutputBuffers(outPlan.output);
+                    }
+                } else if (target.headlessSwapchain
+                           && (backend->needsReadbackPresent() || backend->supportsDmabufPresent())) {
+                    QImage readback;
+                    const bool readOk =
+                        target.headlessSwapchain->readbackLastPresented(rhi, readback) && !readback.isNull();
+                    const bool presentOk = readOk
+                        && backend->presentShmFrame(
+                            outPlan.output, readback.constBits(), readback.width(), readback.height(),
+                            static_cast<std::int32_t>(readback.bytesPerLine()), outPlan.renderDamagePx);
+                    if (!presentOk) {
+                        compositor.invalidateOutputBuffers(outPlan.output);
+                    }
                 }
             }
         }
@@ -965,15 +1103,26 @@ bool Renderer::captureOutput(Compositor& compositor, OutputId outputId, QImage& 
     if (!m_initialized || !m_device || !m_device->rhi() || !outputId.isValid()) {
         return false;
     }
-    auto it = m_swapchains.find(outputId);
-    if (it == m_swapchains.end() || !it->second || !it->second->lastPresented()) {
-        (void)renderFrame(compositor, 0, /*forceRenderAll=*/true);
-        it = m_swapchains.find(outputId);
-        if (it == m_swapchains.end() || !it->second || !it->second->lastPresented()) {
-            return false;
+    auto tryReadback = [&]() -> bool {
+        if (auto dit = m_dmabufSwapchains.find(outputId);
+            dit != m_dmabufSwapchains.end() && dit->second && dit->second->lastPresented()) {
+            if (IBackend* const backend = compositor.backend()) {
+                backend->waitForDmabufRelease(outputId, dit->second->lastPresented()->bufferKey);
+            }
+            return dit->second->readbackLastPresented(*m_device, outImage);
         }
+        if (auto it = m_swapchains.find(outputId);
+            it != m_swapchains.end() && it->second && it->second->lastPresented()) {
+            return it->second->readbackLastPresented(m_device->rhi(), outImage);
+        }
+        return false;
+    };
+
+    if (tryReadback()) {
+        return true;
     }
-    return it->second->readbackLastPresented(m_device->rhi(), outImage);
+    (void)renderFrame(compositor, 0, /*forceRenderAll=*/true);
+    return tryReadback();
 }
 
 } // namespace Phosphor
