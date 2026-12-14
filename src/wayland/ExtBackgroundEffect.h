@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 struct wl_client;
 struct wl_display;
@@ -21,8 +22,8 @@ class Compositor;
 /**
  * @brief Server implementation of ext_background_effect_manager_v1 / ext_background_effect_surface_v1 (version 1).
  *
- * Advertises capability 0 until Phase 12 blur lands, while storing committed
- * blur regions on SurfaceCold for Phase 12 rendering.
+ * Advertises CAPABILITY_BLUR when backdrop blur is enabled, broadcasts updates
+ * when configuration changes, and stores committed blur regions on SurfaceCold.
  */
 class ExtBackgroundEffectGlobal
 {
@@ -38,6 +39,7 @@ public:
     void clearBindings();
 
     void onSurfaceDestroyed(SurfaceId surfaceId);
+    void notifyCapabilitiesChanged();
 
 private:
     struct EffectSurfaceBinding
@@ -58,6 +60,7 @@ private:
 
     Compositor* m_compositor = nullptr;
     wl_global* m_global = nullptr;
+    std::vector<wl_resource*> m_managerResources;
     std::unordered_map<wl_resource*, std::unique_ptr<EffectSurfaceBinding>> m_bindings;
     std::unordered_map<SurfaceId, wl_resource*> m_surfaceToRes;
 };

@@ -27,6 +27,7 @@ struct PooledRenderTarget
     std::unique_ptr<QRhiRenderPassDescriptor> renderPassDesc;
     std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
     bool inUse = false;
+    bool preserveContents = false;
     std::uint64_t lastUsedFrame = 0;
 };
 
@@ -42,7 +43,7 @@ public:
     /// Acquire a pooled target matching @p size and @p format (creates one if none is free).
     [[nodiscard]] PooledRenderTarget* acquire(QRhi* rhi, const QSize& size,
                                               QRhiTexture::Format format = QRhiTexture::RGBA8,
-                                              std::uint64_t frameSerial = 0);
+                                              std::uint64_t frameSerial = 0, bool preserveContents = false);
 
     /// Return all acquired targets to the pool at frame end, trimming entries idle
     /// for more than @p maxIdleFrames frames.

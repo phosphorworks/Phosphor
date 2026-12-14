@@ -5,6 +5,7 @@
 
 #include <backend/DmabufTypes.h>
 #include <core/DamageRing.h>
+#include <core/Effects.h>
 #include <core/FrameArena.h>
 #include <core/Handle.h>
 #include <core/Scene.h>
@@ -78,6 +79,15 @@ enum class DrawOpKind : std::uint8_t {
     SolidRect = 1,
     OffscreenTexture = 2,
     ExternalTexture = 3,
+    BlurBackdrop = 4,
+    WobblySurface = 5,
+};
+
+/// 4x4 bicubic Bezier control points in output framebuffer pixels (stored in FrameArena).
+struct WobblyMeshPixels
+{
+    std::array<float, 16> posX{};
+    std::array<float, 16> posY{};
 };
 
 /// One flat draw item emitted in back-to-front execution order into FrameArena.
@@ -106,9 +116,12 @@ struct QuadDrawItem
     float opacity = 1.0f;
     float shadowSoftnessPx = 0.0f;
     std::array<float, 2> shadowOffsetPx{0.0f, 0.0f};
+    BlurParams blur{};
+    std::int32_t wobblyMeshIndex = -1; ///< Index into OutputFramePlan::wobblyMeshes when op == WobblySurface
     std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
     QuadFormatFlags formatFlags = QuadFormatFlags::None;
     bool opaque = false; ///< True -> disable GPU alpha blending (BLEND_MODE_NONE)
+    bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
 };
 
 /// Offscreen pass entry in the minimal frame graph (runs before output passes;
@@ -167,19 +180,34 @@ struct OutputFramePlan
 
     /// Final output damage in framebuffer pixels (for scissor clipping).
     OutputDamageRing::DamageList renderDamagePx;
+    /// Expanded damage pushed to KMS FB_DAMAGE_CLIPS (includes two-step live blur damage).
+    OutputDamageRing::DamageList fbDamageClipsPx;
+    /// Second-step blur padding region saved before and restored after live blur.
+    OutputDamageRing::DamageList blurPaddingPx;
     /// Uncovered background damage in framebuffer pixels (after opaque culling).
     OutputDamageRing::DamageList clearDamagePx;
     bool needsBackgroundClear = false;
     bool directScanoutEligible = false;
+    bool hasLiveBlur = false;
+    bool hasStaticBlur = false;
+    bool rebuildStaticBlurCache = false;
+    std::uint16_t maxStaticBlurRadiusPx = 0;
+    std::uint64_t staticBlurCacheRevision = 0;
     DirectScanoutPlan directScanout;
 
+    /// BACKGROUND + BOTTOM draws emitted when rebuildStaticBlurCache is true.
+    std::pmr::vector<QuadDrawItem> staticBackdropDraws;
+    /// Per-frame wobbly Bezier meshes referenced by QuadDrawItem::wobblyMeshIndex.
+    std::pmr::vector<WobblyMeshPixels> wobblyMeshes;
     /// Back-to-front scene draws (including software cursor if visible).
     std::pmr::vector<QuadDrawItem> draws;
     /// Debug overlays drawn on top (damage=highlight / highlight-transparent).
     std::pmr::vector<QuadDrawItem> debugOverlays;
 
     explicit OutputFramePlan(std::pmr::memory_resource* mr)
-        : draws(mr)
+        : staticBackdropDraws(mr)
+        , wobblyMeshes(mr)
+        , draws(mr)
         , debugOverlays(mr)
     {
     }

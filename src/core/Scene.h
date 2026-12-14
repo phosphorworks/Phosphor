@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <core/Effects.h>
 #include <core/FrameArena.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
@@ -26,6 +27,7 @@ enum class NodeKind : std::uint8_t {
     Rect = 6,
     Overlay = 7,
     Snapshot = 8,
+    Blur = 9,
 };
 
 enum class NodeFlags : std::uint16_t {
@@ -71,6 +73,7 @@ struct NodeHot
     float opacity = 1.0f;
     float shadowSoftness = 0.0f;
     std::array<float, 2> shadowOffset{0.0f, 0.0f};
+    BlurParams blur{};
     std::int32_t zOrder = 0;
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
     std::array<std::uint16_t, 4> cutoutCornerRadii{0, 0, 0, 0};
@@ -98,6 +101,7 @@ struct DrawListEntry
     float opacity = 1.0f;
     float shadowSoftness = 0.0f;
     std::array<float, 2> shadowOffset{0.0f, 0.0f};
+    BlurParams blur{};
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
     std::array<std::uint16_t, 4> cutoutCornerRadii{0, 0, 0, 0};
     NodeFlags flags = NodeFlags::None;
@@ -147,6 +151,7 @@ public:
     bool setCutout(NodeId id, const RectI& localCutout, const std::array<std::uint16_t, 4>& cutoutRadii);
     bool setShadowSoftness(NodeId id, float softnessPx);
     bool setShadowParams(NodeId id, float softnessPx, float offsetX, float offsetY);
+    bool setBlurParams(NodeId id, const BlurParams& params);
 
     [[nodiscard]] bool isAlive(NodeId id) const noexcept
     {

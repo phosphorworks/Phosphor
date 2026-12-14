@@ -341,6 +341,17 @@ void Compositor::shutdown()
     m_presentedFeedbacksScratch.clear();
     m_stackingOrder.clear();
     m_bufferResourceMap.clear();
+    for (const LayoutCrossfadeState& cf : m_layoutCrossfades) {
+        if (cf.snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
+            m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, cf.snapshotTextureId);
+        }
+    }
+    m_layoutCrossfades.clear();
+    m_transform2Ds.clear();
+    m_wobblyMeshes.clear();
+    m_tabGroups.clear();
+    m_workspaceStream = WorkspaceStreamState{};
+    m_staticBackdropRevision = 1;
     m_views.clear();
     m_sessionLockSurfaces.clear();
     m_layerSurfaces.clear();
@@ -498,6 +509,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
         m_outputDamageRings[oh->bitIndex].invalidateAll();
         m_outputSchedulers[oh->bitIndex].markDamage();
     }
+    markStaticBackdropDirty();
 
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
@@ -634,6 +646,7 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
         m_outputDamageRings[oh->bitIndex].invalidateAll();
         m_outputSchedulers[oh->bitIndex].markDamage();
     }
+    markStaticBackdropDirty();
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
     if (m_xwaylandHooks.onOutputsChanged) {
@@ -685,6 +698,7 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
         m_outputDamageRings[oh->bitIndex].invalidateAll();
         m_outputSchedulers[oh->bitIndex].markDamage();
     }
+    markStaticBackdropDirty();
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
     if (m_xwaylandHooks.onOutputsChanged) {
@@ -1264,6 +1278,7 @@ void Compositor::destroySurface(SurfaceId id)
             }
         }
         if (unmappedView.isValid()) {
+            clearViewEffects(unmappedView);
             if (const ViewHot* const uvh = m_views.hot(unmappedView); uvh && uvh->toplevel.isValid()) {
                 m_wlDataDevice.onToplevelUnmappedOrDestroyed(uvh->toplevel);
             }
@@ -1286,8 +1301,11 @@ void Compositor::destroySurface(SurfaceId id)
 
     if (ownLayerSurface.isValid()) {
         OutputId layerOutput;
+        bool wasStaticLayer = false;
         if (LayerSurfaceHot* const lh = m_layerSurfaces.hot(ownLayerSurface)) {
             layerOutput = lh->output;
+            wasStaticLayer =
+                (lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM);
             lh->surface = {};
         }
         std::vector<XdgPopupId> childPopups;
@@ -1310,6 +1328,9 @@ void Compositor::destroySurface(SurfaceId id)
                     clearSurfaceOutputs(pop->surface);
                 }
             }
+        }
+        if (wasStaticLayer) {
+            markStaticBackdropDirty();
         }
         if (layerOutput.isValid()) {
             recomputeOutputLayers(layerOutput);
@@ -2306,8 +2327,12 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     }
 
     bool layerNeedsRecompute = false;
+    bool staticBackdropTouched = false;
     OutputId layerRecomputeOutput;
     if (layerSurf && !layerSurf->closed) {
+        const std::uint32_t prevLayer = layerSurf->layer;
+        const bool wasStaticLayer =
+            (prevLayer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND || prevLayer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM);
         const auto& ls = snapshot.layerState;
         if (ls.sizeChanged) {
             layerSurf->desiredWidth = ls.desiredWidth;
@@ -2360,6 +2385,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             layerNeedsRecompute = true;
             layerRecomputeOutput = layerSurf->output;
         }
+        const bool isStaticLayer = (layerSurf->layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND
+                                    || layerSurf->layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM);
+        if (wasStaticLayer || isStaticLayer) {
+            staticBackdropTouched = true;
+        }
     }
 
     // Notify XWayland WM before computing visibility so WL_SURFACE_SERIAL
@@ -2400,8 +2430,19 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         hasLiveMappableRole = (xvh != nullptr && xvh->mapped) || sh->xwaylandOverrideRedirect;
     }
     const bool isCursorRole = (sh->role == SurfaceRole::Cursor);
+    bool isShadedView = false;
+    if (const ViewId vid = viewIdFromSurface(surfaceId); vid.isValid()) {
+        if (const ViewHot* const vh = m_views.hot(vid)) {
+            isShadedView = vh->shaded;
+        }
+    }
+    if (!staticBackdropTouched && sh->containerNode.isValid()
+        && (m_scene.isAncestor(m_layerBackground, sh->containerNode)
+            || m_scene.isAncestor(m_layerBottom, sh->containerNode))) {
+        staticBackdropTouched = true;
+    }
     const bool contentVisible = sh->committed.mapped && hasLiveMappableRole && (!xdg || xdg->configured);
-    const bool sceneVisible = contentVisible && !isCursorRole;
+    const bool sceneVisible = contentVisible && !isCursorRole && !isShadedView;
     m_scene.setEnabled(sh->containerNode, sceneVisible);
     m_scene.setEnabled(sh->contentNode, sceneVisible);
 
@@ -2460,6 +2501,39 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
                 syncViewVisibility(tl->view);
                 if (contentVisible && !viewWasMapped) {
+                    // Cascade newly mapped unplaced SSD windows inside usableArea below titleBarHeight
+                    // so their server-side title bar is never clipped above y = 0.
+                    if (vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder
+                        && !isViewFullscreen(tl->view) && !isViewMaximized(tl->view) && vh->geometry.x == 0
+                        && vh->geometry.y == 0) {
+                        const OutputHot* const oh = m_outputs.hot(vh->output);
+                        const RectI area =
+                            oh ? (!oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry) : RectI{};
+                        const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+                        if (!area.isEmpty() && area.width >= 640 && area.height >= 480
+                            && area.width >= vh->geometry.width + 64 && area.height >= vh->geometry.height + tbH + 48) {
+                            const std::uint64_t seq = (m_nextStableViewId > 1) ? (m_nextStableViewId - 2) : 0;
+                            const std::int32_t step = static_cast<std::int32_t>(seq % 6) * 40;
+                            const std::int32_t maxX =
+                                std::max(area.x + 16, area.x + area.width - vh->geometry.width - 16);
+                            const std::int32_t maxY =
+                                std::max(area.y + tbH + 12, area.y + area.height - vh->geometry.height - 16);
+                            vh->geometry.x = std::clamp(area.x + 48 + step, area.x + 16, maxX);
+                            vh->geometry.y = std::clamp(area.y + tbH + 36 + step, area.y + tbH + 12, maxY);
+                            vh->pendingGeometry = vh->geometry;
+                            m_scene.setGeometry(vh->viewRootNode, vh->geometry);
+                            syncViewDecorations(tl->view);
+                        } else if (!area.isEmpty() && tbH > 0 && area.height >= vh->geometry.height + tbH) {
+                            vh->geometry.x = area.x;
+                            vh->geometry.y = area.y + tbH;
+                            vh->pendingGeometry = vh->geometry;
+                            m_scene.setGeometry(vh->viewRootNode, vh->geometry);
+                            syncViewDecorations(tl->view);
+                        }
+                    }
+                    if (m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0) {
+                        startViewTransform2D(tl->view, 0.94f, 0.94f, 0.0f, m_effectsConfig.windowAnimMs);
+                    }
                     if (!m_input.activeView().isValid()) {
                         focusView(tl->view);
                     }
@@ -2468,6 +2542,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         m_placementObserver.onViewMapped(m_placementObserver.userData, tl->view);
                     }
                 } else if (!contentVisible && viewWasMapped) {
+                    clearViewEffects(tl->view);
                     m_wlDataDevice.onToplevelUnmappedOrDestroyed(xdg->toplevel);
                     m_foreignToplevel.onViewClosed(tl->view);
                     if (m_input.activeView() == tl->view) {
@@ -2496,6 +2571,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
     }
 
+    if (staticBackdropTouched) {
+        markStaticBackdropDirty();
+    }
+    syncSurfaceBackgroundBlur(surfaceId);
+
     if (contentVisible) {
         if (isCursorRole) {
             sc->committedRegions.accumulatedDamage.clear();
@@ -2508,7 +2588,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
             if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
                 || snapshot.opaqueRegionChanged || snapshot.alphaMultiplierChanged || snapshot.viewportSourceChanged
-                || snapshot.viewportDestChanged) {
+                || snapshot.viewportDestChanged || snapshot.blurRegionChanged) {
                 if (!oldGlobalRect.isEmpty()) {
                     damageGlobalRect(oldGlobalRect);
                 }
@@ -2955,6 +3035,7 @@ void Compositor::setBackgroundColor(const std::array<float, 4>& rgba) noexcept
         return;
     }
     m_backgroundColor = rgba;
+    markStaticBackdropDirty();
     damageAllOutputs();
 }
 
@@ -3482,6 +3563,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     if (m_interactiveGrab.view == viewId) {
         endInteractiveGrab(/*cancelled=*/true);
     }
+    clearViewEffects(viewId);
     m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
     m_wlDataDevice.onToplevelUnmappedOrDestroyed(id);
     m_xdgDecoration.onToplevelDestroyed(id);
@@ -4415,6 +4497,13 @@ void Compositor::clearOverlayPointerFocus()
 
 void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
 {
+    if (m_workspaceStream.overviewActive) {
+        m_pointerOverOverlay = false;
+        if (m_input.pointerFocus().isValid()) {
+            m_wlSeat.setPointerFocus({}, 0.0, 0.0);
+        }
+        return;
+    }
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, m_input.pointerX(),
                                                m_input.pointerY())) {
@@ -4556,6 +4645,13 @@ bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView,
 
 void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion)
 {
+    if (m_workspaceStream.overviewActive) {
+        if (m_input.pointerFocus().isValid()) {
+            m_wlPointerGestures.onPointerFocusChanged(SurfaceId{}, timeMs);
+            m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+        }
+        return;
+    }
     double localX = 0.0;
     double localY = 0.0;
     ViewId hitView;
@@ -4755,6 +4851,15 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             return;
         }
+        if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_workspaceStream.overviewActive) {
+            if (button == 272 /* BTN_LEFT */) {
+                (void)handleOverviewClick(m_input.pointerX(), m_input.pointerY());
+            }
+            if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+            }
+            return;
+        }
         double lx = 0.0;
         double ly = 0.0;
         ViewId hitView;
@@ -4776,7 +4881,18 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 } else if (part == DecorationHitPart::ButtonMinimize) {
                     (void)setViewMinimized(decView, true);
                 } else if (part == DecorationHitPart::TitleBar) {
-                    startedGrab = beginInteractiveMove(decView, button);
+                    ViewHot* const dvh = m_views.hot(decView);
+                    const bool isDoubleClick = dvh && dvh->lastTitleBarClickMs != 0
+                        && static_cast<std::uint32_t>(timeMs - dvh->lastTitleBarClickMs) <= 400u;
+                    if (isDoubleClick) {
+                        dvh->lastTitleBarClickMs = 0;
+                        (void)setViewShaded(decView, !dvh->shaded);
+                    } else {
+                        if (dvh) {
+                            dvh->lastTitleBarClickMs = timeMs;
+                        }
+                        startedGrab = beginInteractiveMove(decView, button);
+                    }
                 } else {
                     std::uint32_t edges = 0;
                     switch (part) {
@@ -4845,6 +4961,9 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
     notifyUserActivity();
+    if (m_workspaceStream.overviewActive) {
+        return;
+    }
     if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
         && !m_wlDataDevice.isDragActive() && m_overlayInputHooks.onPointerAxis) {
         if (m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs, axis, value, m_input.pointerX(),
@@ -4899,6 +5018,9 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
         return;
     }
     notifyUserActivity();
+    if (m_workspaceStream.overviewActive) {
+        return;
+    }
     if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
         && !m_wlDataDevice.isDragActive() && m_overlayInputHooks.onPointerAxis) {
         bool consumed = false;
@@ -5059,6 +5181,19 @@ bool Compositor::removeWorkspace(WorkspaceId id)
     }
 
     const bool wasActive = (m_activeWorkspace == id);
+    for (const TabGroupId gid : m_tabGroups.ids()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(gid); tgh && tgh->workspace == id) {
+            tgh->workspace = fallback;
+        }
+    }
+    if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide
+        && (m_workspaceStream.fromWorkspace == id || m_workspaceStream.toWorkspace == id)) {
+        m_workspaceStream.mode =
+            m_workspaceStream.overviewActive ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
+        m_workspaceStream.fromWorkspace = {};
+        m_workspaceStream.toWorkspace = {};
+        m_workspaceStream.progress = 1.0f;
+    }
     m_workspaces.erase(id);
     m_workspaceOrder.erase(std::remove(m_workspaceOrder.begin(), m_workspaceOrder.end(), id), m_workspaceOrder.end());
     if (wasActive) {
@@ -5097,11 +5232,26 @@ bool Compositor::activateWorkspace(WorkspaceId id)
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
+    const WorkspaceId prevWs = m_activeWorkspace;
     if (WorkspaceHot* const prev = m_workspaces.hot(m_activeWorkspace)) {
         prev->active = false;
     }
     target->active = true;
     m_activeWorkspace = id;
+
+    if (!m_sessionLocked && prevWs.isValid() && m_workspaces.alive(prevWs) && prevWs != id
+        && m_effectsConfig.animationsEnabled && m_effectsConfig.workspaceSwitchMs > 0
+        && !m_workspaceStream.overviewActive) {
+        const std::uint32_t prevPos = workspacePosition(prevWs);
+        const std::uint32_t nextPos = workspacePosition(id);
+        m_workspaceStream.mode = WorkspaceStreamMode::SwitchSlide;
+        m_workspaceStream.fromWorkspace = prevWs;
+        m_workspaceStream.toWorkspace = id;
+        m_workspaceStream.slideDirection = (nextPos >= prevPos) ? 1 : -1;
+        m_workspaceStream.startTimeNs = currentMonotonicNs();
+        m_workspaceStream.durationNs = static_cast<std::uint64_t>(m_effectsConfig.workspaceSwitchMs) * 1'000'000ULL;
+        m_workspaceStream.progress = 0.0f;
+    }
 
     for (const ViewId vid : m_views.ids()) {
         syncViewVisibility(vid);
@@ -5171,6 +5321,11 @@ bool Compositor::isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept
     if (!vh || !vh->mapped || vh->minimized) {
         return false;
     }
+    if (vh->tabGroup.isValid()) {
+        if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup); tgh && tgh->activeView != viewId) {
+            return false;
+        }
+    }
     return vh->sticky || !m_activeWorkspace.isValid() || vh->workspace == m_activeWorkspace;
 }
 
@@ -5182,6 +5337,13 @@ void Compositor::syncViewVisibility(ViewId viewId)
     }
     const bool visible = isViewVisibleOnActiveWorkspace(viewId);
     m_scene.setEnabled(vh->viewRootNode, visible);
+    if (vh->surface.isValid()) {
+        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
+            const bool showContent = !vh->shaded && sh->committed.mapped;
+            m_scene.setEnabled(sh->containerNode, showContent);
+            m_scene.setEnabled(sh->contentNode, showContent);
+        }
+    }
     syncViewDecorations(viewId);
 }
 
@@ -5192,6 +5354,34 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
         return false;
     }
     if (vh->workspace == workspaceId) {
+        return true;
+    }
+    if (vh->tabGroup.isValid()) {
+        const TabGroupId gid = vh->tabGroup;
+        if (TabGroupHot* const tgh = m_tabGroups.hot(gid)) {
+            tgh->workspace = workspaceId;
+        }
+        std::vector<ViewId> members;
+        if (const TabGroupCold* const tgc = m_tabGroups.cold(gid)) {
+            members = tgc->views;
+        }
+        for (const ViewId member : members) {
+            if (ViewHot* const mvh = m_views.hot(member)) {
+                mvh->workspace = workspaceId;
+            }
+            syncViewVisibility(member);
+        }
+        damageAllOutputs();
+        if (m_input.activeView().isValid() && !isViewVisibleOnActiveWorkspace(m_input.activeView())) {
+            focusTopmostMappedView();
+        }
+        if (m_placementObserver.onViewStateChanged) {
+            for (const ViewId member : members) {
+                if (m_views.alive(member)) {
+                    m_placementObserver.onViewStateChanged(m_placementObserver.userData, member);
+                }
+            }
+        }
         return true;
     }
     vh->workspace = workspaceId;
@@ -5371,12 +5561,23 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
 
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
+    if (vh->tabGroup.isValid()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+            tgh->geometry = geometry;
+        }
+    }
     m_scene.setGeometry(vh->viewRootNode, geometry);
+    if (!interactive && !oldGeom.isEmpty() && oldGeom != geometry) {
+        startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry);
+    }
     if (!oldGeom.isEmpty()) {
         damageGlobalRect(oldGeom);
     }
     damageGlobalRect(geometry);
     syncViewDecorations(viewId);
+    if (vh->surface.isValid() && vh->blurNode.isValid()) {
+        syncSurfaceBackgroundBlur(vh->surface);
+    }
 
     if (vh->toplevel.isValid()) {
         if (XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel)) {
@@ -5422,6 +5623,9 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
         return true;
     }
     vh->floating = floating;
+    if (vh->surface.isValid()) {
+        syncSurfaceBackgroundBlur(vh->surface);
+    }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -5500,6 +5704,9 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
             (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
         }
         return true;
+    }
+    if (fullscreen && vh->shaded) {
+        (void)setViewShaded(viewId, false);
     }
     if (outputChanged) {
         vh->output = targetOutput;
@@ -5754,6 +5961,9 @@ void Compositor::syncViewDecorations(ViewId viewId)
                 m_scene.setCornerRadii(sh->contentNode, {0, 0, 0, 0});
             }
         }
+        if (vh->blurNode.isValid()) {
+            m_scene.setCornerRadii(vh->blurNode, {0, 0, 0, 0});
+        }
         vh->ssdBounds = RectI{};
         if (!prevSsdBounds.isEmpty()) {
             damageGlobalRect(prevSsdBounds);
@@ -5807,12 +6017,17 @@ void Compositor::syncViewDecorations(ViewId viewId)
             const std::array<std::uint16_t, 4> contentRadii =
                 (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]} : radii;
             m_scene.setCornerRadii(sh->contentNode, contentRadii);
+            if (vh->blurNode.isValid()) {
+                m_scene.setCornerRadii(vh->blurNode, contentRadii);
+            }
         }
     }
 
-    // Frame bounds in viewRootNode-local coordinates: [0, -tbH, w, h + tbH], outer with border: [-bw, -tbH - bw, ...].
-    const RectI frameLocal{0, -tbH, w, h + tbH};
-    const RectI outerFrameLocal{-bw, -tbH - bw, w + 2 * bw, h + tbH + 2 * bw};
+    // Frame bounds in viewRootNode-local coordinates: [0, -tbH, w, bodyH + tbH].
+    // When shaded, bodyH collapses to 0 so only the title bar and border remain visible.
+    const std::int32_t bodyH = vh->shaded ? 0 : h;
+    const RectI frameLocal{0, -tbH, w, bodyH + tbH};
+    const RectI outerFrameLocal{-bw, -tbH - bw, w + 2 * bw, bodyH + tbH + 2 * bw};
     RectI totalLocal = outerFrameLocal;
 
     // 1. Cutout-clipped shadow behind the frame (disabled when maximized or shadowRadius == 0).
@@ -5855,7 +6070,8 @@ void Compositor::syncViewDecorations(ViewId viewId)
         m_scene.setGeometry(vh->ssdTitleBarNode, tbLocal);
         m_scene.setColor(vh->ssdTitleBarNode, tbColor);
         m_scene.setOpaque(vh->ssdTitleBarNode, tbColor[3] >= 0.999f);
-        m_scene.setCornerRadii(vh->ssdTitleBarNode, {radii[0], radii[1], 0, 0});
+        m_scene.setCornerRadii(vh->ssdTitleBarNode,
+                               vh->shaded ? radii : std::array<std::uint16_t, 4>{radii[0], radii[1], 0, 0});
         m_scene.setCutout(vh->ssdTitleBarNode, RectI{}, {0, 0, 0, 0});
         m_scene.setShadowSoftness(vh->ssdTitleBarNode, 0.0f);
         m_scene.setEnabled(vh->ssdTitleBarNode, true);
@@ -5951,7 +6167,8 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
         const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
         const std::int32_t resizeGrab = maximized ? 0 : std::max<std::int32_t>(bw, 6);
 
-        const RectI frame{vh->geometry.x, vh->geometry.y - tbH, vh->geometry.width, vh->geometry.height + tbH};
+        const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
+        const RectI frame{vh->geometry.x, vh->geometry.y - tbH, vh->geometry.width, bodyH + tbH};
         const RectI outer{frame.x - resizeGrab, frame.y - resizeGrab, frame.width + 2 * resizeGrab,
                           frame.height + 2 * resizeGrab};
         if (!outer.contains(px, py)) {
@@ -5986,8 +6203,8 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
             }
         }
 
-        // Check border resize band outside frame (when not maximized).
-        if (!maximized && !frame.contains(px, py)) {
+        // Check border resize band outside frame (when not maximized or shaded).
+        if (!maximized && !vh->shaded && !frame.contains(px, py)) {
             const bool onLeft = (px < frame.x);
             const bool onRight = (px >= frame.right());
             const bool onTop = (py < frame.y);
@@ -6227,12 +6444,20 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     const RectI oldGeom = vh->geometry;
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
+    if (vh->tabGroup.isValid()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+            tgh->geometry = geometry;
+        }
+    }
     m_scene.setGeometry(vh->viewRootNode, geometry);
     if (!oldGeom.isEmpty()) {
         damageGlobalRect(oldGeom);
     }
     damageGlobalRect(geometry);
     syncViewDecorations(viewId);
+    if (vh->surface.isValid() && vh->blurNode.isValid()) {
+        syncSurfaceBackgroundBlur(vh->surface);
+    }
     if (vh->surface.isValid()) {
         const OutputId prevOutput = vh->output;
         updateSurfacePrimaryOutput(vh->surface);
@@ -6271,6 +6496,7 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
         }
     }
     if (!mapped) {
+        clearViewEffects(viewId);
         vh->croppedLateClient = false;
         vh->cropExpectedSerial = 0;
         setViewContentClipped(*vh, false);
@@ -6321,6 +6547,7 @@ void Compositor::destroyXwaylandView(ViewId viewId)
         m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
     }
     detachXwaylandViewSurface(viewId);
+    clearViewEffects(viewId);
     if (m_placementObserver.onViewDestroyed) {
         m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
     }
@@ -6480,6 +6707,11 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     const RectI oldGeom = vh->geometry;
     vh->geometry = targetRect;
     vh->pendingGeometry = targetRect;
+    if (vh->tabGroup.isValid()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+            tgh->geometry = targetRect;
+        }
+    }
     vh->croppedLateClient = cropLateClient;
     vh->cropExpectedSerial = cropLateClient ? expectedSerial : 0;
 
@@ -6490,6 +6722,9 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     }
     damageGlobalRect(targetRect);
     syncViewDecorations(viewId);
+    if (vh->surface.isValid() && vh->blurNode.isValid()) {
+        syncSurfaceBackgroundBlur(vh->surface);
+    }
 
     if (vh->surface.isValid()) {
         const OutputId prevOutput = vh->output;
@@ -6567,6 +6802,8 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     vh->interactiveMoving = true;
     vh->interactiveResizing = false;
     vh->resizeEdges = 0;
+    cancelLayoutCrossfade(viewId);
+    beginWobblyGrabIfEnabled(viewId, m_input.pointerX(), m_input.pointerY());
 
     m_interactiveGrab = InteractiveGrabState{};
     m_interactiveGrab.kind = InteractiveGrabKind::Move;
@@ -6614,6 +6851,7 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     vh->interactiveMoving = false;
     vh->interactiveResizing = true;
     vh->resizeEdges = edges;
+    cancelLayoutCrossfade(viewId);
     if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
         tl->resizing = true;
     }
@@ -6747,7 +6985,13 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
             const RectI oldGeom = vh->geometry;
             vh->geometry = moved;
             vh->pendingGeometry = moved;
+            if (vh->tabGroup.isValid()) {
+                if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+                    tgh->geometry = moved;
+                }
+            }
             m_scene.setPosition(vh->viewRootNode, moved.x, moved.y);
+            updateWobblyTargetIfActive(m_interactiveGrab.view, moved);
             if (!oldGeom.isEmpty()) {
                 damageGlobalRect(oldGeom);
             }
@@ -6801,6 +7045,7 @@ void Compositor::endInteractiveGrab(bool cancelled)
     m_interactiveGrab = InteractiveGrabState{};
 
     const bool isResize = (grab.kind == InteractiveGrabKind::Resize);
+    endWobblyGrabIfActive(grab.view);
     if (ViewHot* const vh = m_views.hot(grab.view)) {
         vh->interactiveMoving = false;
         vh->interactiveResizing = false;
@@ -6856,6 +7101,9 @@ void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
     if (isDialog) {
         if (ViewHot* const vh = m_views.hot(tl->view); vh && !vh->floating) {
             vh->floating = true;
+            if (vh->surface.isValid()) {
+                syncSurfaceBackgroundBlur(vh->surface);
+            }
             changed = true;
         }
     }
@@ -7017,6 +7265,8 @@ void Compositor::destroyLayerSurface(LayerSurfaceId id)
     }
     const SurfaceId surfId = lh->surface;
     const OutputId outputId = lh->output;
+    const bool wasStaticLayer =
+        (lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM);
 
     // Dismiss any xdg_popups parented to this layer surface.
     std::vector<XdgPopupId> childPopups;
@@ -7058,6 +7308,9 @@ void Compositor::destroyLayerSurface(LayerSurfaceId id)
     }
 
     m_layerSurfaces.erase(id);
+    if (wasStaticLayer) {
+        markStaticBackdropDirty();
+    }
     if (outputId.isValid()) {
         recomputeOutputLayers(outputId);
     }
@@ -7309,6 +7562,15 @@ void Compositor::setSessionLocked(bool locked)
     m_sessionLocked = locked;
 
     if (locked) {
+        const bool wasOverview = m_workspaceStream.overviewActive;
+        m_workspaceStream.mode = WorkspaceStreamMode::None;
+        m_workspaceStream.overviewActive = false;
+        m_workspaceStream.fromWorkspace = {};
+        m_workspaceStream.toWorkspace = {};
+        m_workspaceStream.progress = 1.0f;
+        if (wasOverview && m_effectsObserver.onOverviewChanged) {
+            m_effectsObserver.onOverviewChanged(m_effectsObserver.userData, false);
+        }
         m_ssdConsumedButtonCount = 0;
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             endInteractiveGrab(/*cancelled=*/true);

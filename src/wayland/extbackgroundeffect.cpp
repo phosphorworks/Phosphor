@@ -54,12 +54,33 @@ void ExtBackgroundEffectGlobal::destroy()
 
 void ExtBackgroundEffectGlobal::clearBindings()
 {
+    for (wl_resource* res : m_managerResources) {
+        wl_resource_set_user_data(res, nullptr);
+    }
+    m_managerResources.clear();
     for (auto& [res, _] : m_bindings) {
         wl_resource_set_user_data(res, nullptr);
     }
     m_bindings.clear();
     m_surfaceToRes.clear();
     m_compositor = nullptr;
+}
+
+void ExtBackgroundEffectGlobal::notifyCapabilitiesChanged()
+{
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    if (!m_compositor) {
+        return;
+    }
+    const std::uint32_t caps = m_compositor->isBackgroundBlurAvailable()
+        ? static_cast<std::uint32_t>(EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR)
+        : 0u;
+    for (wl_resource* res : m_managerResources) {
+        if (res) {
+            ext_background_effect_manager_v1_send_capabilities(res, caps);
+        }
+    }
+#endif
 }
 
 void ExtBackgroundEffectGlobal::onSurfaceDestroyed(SurfaceId surfaceId)
@@ -93,10 +114,21 @@ void ExtBackgroundEffectGlobal::bindManager(wl_client* client, void* data, std::
         .destroy = &mgrDestroy,
         .get_background_effect = &mgrGetBackgroundEffect,
     };
-    wl_resource_set_implementation(res, &kMgrIface, self, nullptr);
+    self->m_managerResources.push_back(res);
+    wl_resource_set_implementation(res, &kMgrIface, self, [](wl_resource* r) {
+        auto* owner = static_cast<ExtBackgroundEffectGlobal*>(wl_resource_get_user_data(r));
+        if (!owner) {
+            return;
+        }
+        owner->m_managerResources.erase(
+            std::remove(owner->m_managerResources.begin(), owner->m_managerResources.end(), r),
+            owner->m_managerResources.end());
+    });
 
-    // Advertise capability 0 until Phase 12 blur pipeline is active.
-    ext_background_effect_manager_v1_send_capabilities(res, 0u);
+    const std::uint32_t caps = (self->m_compositor && self->m_compositor->isBackgroundBlurAvailable())
+        ? static_cast<std::uint32_t>(EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR)
+        : 0u;
+    ext_background_effect_manager_v1_send_capabilities(res, caps);
 }
 
 void ExtBackgroundEffectGlobal::mgrDestroy(wl_client*, wl_resource* resource)

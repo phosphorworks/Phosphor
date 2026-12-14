@@ -39,6 +39,11 @@ struct RendererStats
     std::uint64_t deviceLostCount = 0;
     std::uint64_t deviceRecoveries = 0;
     std::uint64_t directScanoutFrames = 0;
+    std::uint64_t staticBlurCacheRebuilds = 0;
+    std::uint64_t staticBlurFastDraws = 0;
+    std::uint64_t liveBlurDraws = 0;
+    std::uint64_t analyticShadowDraws = 0;
+    std::uint64_t wobblyDraws = 0;
 };
 
 /**
@@ -50,8 +55,8 @@ struct RendererStats
  *     releases the client wl_buffer once copied into QRhi's staging buffer.
  *   - Packs all draw uniforms into one dynamic aligned UBO (zero per-draw
  *     SRB allocations in steady state).
- *   - Caches graphics pipelines by (renderPassFormat, textured, blendEnabled,
- *     gammaLut) so opaque draws run with BLEND_MODE_NONE.
+ *   - Caches graphics pipelines by (renderPassFormat, kind, blendEnabled)
+ *     so opaque draws run with BLEND_MODE_NONE.
  *   - Preserves undamaged swapchain pixels with PreserveColorContents and
  *     clips draws to damage scissor rects.
  *   - Supports pooled offscreen passes (minimal frame graph) and CPU readback
@@ -173,6 +178,49 @@ private:
     };
     static_assert(sizeof(QuadParamsStd140) == 144);
 
+    struct alignas(16) WobblyParamsStd140
+    {
+        float ctrlX[16];
+        float ctrlY[16];
+        float outputSizePx[4];
+        float srcUv[4];
+        std::int32_t flags[4];
+    };
+    static_assert(sizeof(WobblyParamsStd140) == 176);
+
+    enum class PipelineKind : std::uint8_t {
+        Solid = 0,
+        Textured = 1,
+        GammaLut = 2,
+        BoxShadow = 3,
+        KawaseDown = 4,
+        KawaseUp = 5,
+        BlurComposite = 6,
+        Wobbly = 7,
+    };
+
+    struct StaticBlurCacheEntry
+    {
+        std::unique_ptr<QRhiTexture> noBlurTex;
+        std::unique_ptr<QRhiRenderPassDescriptor> noBlurRpDesc;
+        std::unique_ptr<QRhiTextureRenderTarget> noBlurRt;
+        std::unique_ptr<QRhiTexture> blurTex;
+        std::unique_ptr<QRhiRenderPassDescriptor> blurRpDesc;
+        std::unique_ptr<QRhiTextureRenderTarget> blurRt;
+        QSize pixelSize;
+        std::uint64_t cachedRevision = 0;
+        std::uint16_t cachedRadiusPx = 0;
+        bool valid = false;
+    };
+
+    struct PendingSnapshotCopy
+    {
+        std::uint64_t externalId = 0;
+        SurfaceId sourceSurface;
+        QRhiTexture* sourceTex = nullptr;
+        QRhiTexture* dstTex = nullptr;
+    };
+
     struct SurfaceTextureEntry
     {
         std::unique_ptr<QRhiTexture> texture;
@@ -206,14 +254,12 @@ private:
     struct PipelineKey
     {
         QVector<quint32> rpFormat;
-        bool textured = false;
+        PipelineKind kind = PipelineKind::Solid;
         bool blendEnabled = false;
-        bool gammaLut = false;
 
         [[nodiscard]] bool operator==(const PipelineKey& other) const noexcept
         {
-            return textured == other.textured && blendEnabled == other.blendEnabled && gammaLut == other.gammaLut
-                && rpFormat == other.rpFormat;
+            return kind == other.kind && blendEnabled == other.blendEnabled && rpFormat == other.rpFormat;
         }
     };
 
@@ -230,7 +276,10 @@ private:
         ClientDmabufPool::ImportedEntry* dmabufTex = nullptr;
         ExternalTextureEntry* externalTex = nullptr;
         PooledRenderTarget* offscreenSrc = nullptr;
+        QRhiTexture* blurMaskTex = nullptr;
         std::uint32_t uboSlot = 0;
+        std::uint32_t liveKawaseFirstSlot = 0;
+        std::uint32_t liveKawasePassCount = 0;
         bool blendEnabled = false;
     };
 
@@ -240,6 +289,11 @@ private:
         HeadlessSwapchain::Slot* headlessSlot = nullptr;
         DmabufSwapchain* dmabufSwapchain = nullptr;
         DmabufSwapchain::Slot* dmabufSlot = nullptr;
+
+        [[nodiscard]] QRhiTexture* texture() const noexcept
+        {
+            return dmabufSlot ? dmabufSlot->texture.get() : (headlessSlot ? headlessSlot->texture.get() : nullptr);
+        }
 
         [[nodiscard]] QRhiTextureRenderTarget* renderTarget() const noexcept
         {
@@ -271,10 +325,23 @@ private:
     [[nodiscard]] bool ensureExternalSrb(ExternalTextureEntry& entry);
     [[nodiscard]] GammaLutEntry* uploadOutputGammaLut(Compositor& compositor, OutputId outputId, QRhiCommandBuffer* cb);
     [[nodiscard]] bool ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt);
-    [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled,
-                                                    bool gammaLut = false);
+    [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, PipelineKind kind,
+                                                    bool blendEnabled);
     [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
                                                         QRhiCommandBuffer* cb);
+    [[nodiscard]] bool ensureStaticBlurCacheTargets(StaticBlurCacheEntry& cache, const QSize& size);
+    void releaseStaticBlurCache(StaticBlurCacheEntry& cache);
+    [[nodiscard]] bool encodeKawaseChain(QRhiCommandBuffer* cb, QRhiTexture* srcTex, QRhiTextureRenderTarget* dstRt,
+                                         QRhiRenderPassDescriptor* dstRpDesc, const QSize& fullSize,
+                                         std::uint32_t passCount, std::uint32_t firstUboSlot);
+    void fillKawaseUboSlots(const QSize& fullSize, std::uint16_t radiusPx, std::uint32_t passCount,
+                            std::uint32_t& nextUboSlot);
+    void fillBlurCompositeParams(const QuadDrawItem& item, std::int32_t rtWidth, std::int32_t rtHeight, bool hasMaskTex,
+                                 QuadParamsStd140& outParams) const noexcept;
+    void fillWobblyParams(const QuadDrawItem& item, const WobblyMeshPixels& mesh, std::int32_t rtWidth,
+                          std::int32_t rtHeight, WobblyParamsStd140& outParams) const noexcept;
+    static std::uint64_t handleCaptureViewSnapshot(void* userData, ViewId viewId);
+    static void handleReleaseSnapshot(void* userData, std::uint64_t textureId);
     static bool handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc);
     static void handleDestroyDmabuf(void* userData, BufferId bufferId);
     static bool handleQueueDmabufRelease(void* userData, BufferId bufferId, SyncTimelineId releaseTimeline,
@@ -296,7 +363,11 @@ private:
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
     std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
+    std::unordered_map<OutputId, StaticBlurCacheEntry> m_staticBlurCaches;
     std::unordered_map<std::uint64_t, ExternalTextureEntry> m_externalTextures;
+    std::unordered_map<std::uint64_t, std::unique_ptr<QRhiTexture>> m_ownedSnapshots;
+    std::vector<PendingSnapshotCopy> m_pendingSnapshotCopies;
+    Compositor* m_attachedCompositor = nullptr;
     std::uint64_t m_nextExternalTextureId = 1;
     PreFrameCallback m_preFrameCb = nullptr;
     void* m_preFrameUserData = nullptr;
@@ -313,13 +384,24 @@ private:
     QShader m_solidVert;
     QShader m_solidFrag;
     QShader m_gammaFrag;
+    QShader m_boxShadowFrag;
+    QShader m_kawaseDownFrag;
+    QShader m_kawaseUpFrag;
+    QShader m_blurCompositeFrag;
+    QShader m_wobblyVert;
+    QShader m_wobblyFrag;
 
     std::unique_ptr<QRhiBuffer> m_quadVbo;
+    std::unique_ptr<QRhiBuffer> m_wobblyVbo;
+    std::uint32_t m_wobblyVertexCount = 0;
+    std::unique_ptr<QRhiTexture> m_whiteFallbackTex;
     std::unique_ptr<QRhiSampler> m_sampler;
     std::unique_ptr<QRhiSampler> m_nearestSampler;
     std::unique_ptr<QRhiShaderResourceBindings> m_solidLayoutSrb;
     std::unique_ptr<QRhiShaderResourceBindings> m_texturedLayoutSrb;
     std::unique_ptr<QRhiShaderResourceBindings> m_gammaLayoutSrb;
+    std::unique_ptr<QRhiShaderResourceBindings> m_blurCompositeLayoutSrb;
+    std::unique_ptr<QRhiShaderResourceBindings> m_wobblyLayoutSrb;
 
     std::unique_ptr<QRhiBuffer> m_ubo;
     std::unique_ptr<QRhiShaderResourceBindings> m_solidSrb;

@@ -143,6 +143,8 @@ add_library(phosphor_core STATIC
     src/core/FrameArena.h
     src/core/DamageRing.h
     src/core/DecorationStyle.h
+    src/core/Effects.h
+    src/core/effects.cpp
     src/core/FrameScheduler.h
     src/core/Scene.h
     src/core/scene.cpp
@@ -161,6 +163,7 @@ add_library(phosphor_core STATIC
     src/core/outputconfigstore.cpp
     src/core/Compositor.h
     src/core/compositor.cpp
+    src/core/compositor_effects.cpp
     src/backend/DmabufTypes.h
     src/backend/IBackend.h
     src/backend/HeadlessBackend.h
@@ -461,6 +464,12 @@ qt6_add_shaders(phosphor_gpu "phosphor_gpu_shaders"
         src/gpu/shaders/solid.vert
         src/gpu/shaders/solid.frag
         src/gpu/shaders/gamma.frag
+        src/gpu/shaders/box_shadow.frag
+        src/gpu/shaders/kawase_down.frag
+        src/gpu/shaders/kawase_up.frag
+        src/gpu/shaders/blur_composite.frag
+        src/gpu/shaders/wobbly.vert
+        src/gpu/shaders/wobbly.frag
 )
 
 target_link_libraries(phosphor_gpu
@@ -605,12 +614,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# IPC target bridges (outputs, windows, workspaces, placement, session, config, binds, and --test-mode test target).
+# IPC target bridges (outputs, windows, workspaces, placement, session, config, binds, effects, and --test-mode test target).
 add_library(phosphor_ipc_targets STATIC
     src/ipc/BindsIpcTarget.h
     src/ipc/bindsipctarget.cpp
     src/ipc/ConfigIpcTarget.h
     src/ipc/configipctarget.cpp
+    src/ipc/EffectsIpcTarget.h
+    src/ipc/effectsipctarget.cpp
     src/ipc/OutputsIpcTarget.h
     src/ipc/outputsipctarget.cpp
     src/ipc/SessionIpcTarget.h

@@ -1,0 +1,1574 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <config/PhosphorConfig.h>
+#include <core/Compositor.h>
+#include <core/DecorationStyle.h>
+#include <core/Effects.h>
+#include <core/FramePlan.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+#include <ipc/EffectsIpcTarget.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+
+#include <PhosphorIpc/IpcRouter.h>
+
+#include <QColor>
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QGuiApplication>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalSocket>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QtPlugin>
+
+#include <wayland-client.h>
+
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+#include "ext-background-effect-v1-client-protocol.h"
+#endif
+#include "ext-session-lock-v1-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+using namespace Phosphor;
+
+namespace {
+
+OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h)
+{
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = w;
+    spec.height = h;
+    spec.refreshMilliHz = 60000;
+    spec.scale = 1.0;
+    spec.x = 0;
+    spec.y = 0;
+    return spec;
+}
+
+constexpr const char* kPhase12ConfigJson = R"json({
+  "effects": {
+    "animationsEnabled": true,
+    "blurEnabled": true,
+    "blurRadiusPx": 18,
+    "blurStrength": 0.85,
+    "blurNoise": 0.04,
+    "blurBrightness": 1.10,
+    "blurContrast": 1.15,
+    "blurSaturation": 1.25,
+    "analyticShadows": true,
+    "wobblyEnabled": true,
+    "wobblyStiffness": 0.22,
+    "wobblyDrag": 0.82,
+    "layoutTransitionMs": 260,
+    "workspaceSwitchMs": 300,
+    "windowAnimMs": 140
+  }
+})json";
+
+struct ScopedEnvVar
+{
+    QByteArray name;
+    bool hadPrev = false;
+    QByteArray prevVal;
+
+    ScopedEnvVar(const char* key, const QByteArray& val, bool unset = false)
+        : name(key)
+        , hadPrev(qEnvironmentVariableIsSet(key))
+        , prevVal(hadPrev ? qgetenv(key) : QByteArray{})
+    {
+        if (unset) {
+            qunsetenv(key);
+        } else {
+            qputenv(key, val);
+        }
+    }
+
+    ~ScopedEnvVar()
+    {
+        if (hadPrev) {
+            qputenv(name.constData(), prevVal);
+        } else {
+            qunsetenv(name.constData());
+        }
+    }
+};
+
+struct ScopedTestEnv
+{
+    QTemporaryDir dir;
+    std::vector<std::unique_ptr<ScopedEnvVar>> vars;
+
+    ScopedTestEnv()
+    {
+        if (!dir.isValid()) {
+            return;
+        }
+        const QString root = dir.path();
+        const QString runtime = root + QStringLiteral("/runtime");
+        const QString home = root + QStringLiteral("/home");
+        const QString config = root + QStringLiteral("/config");
+        const QString data = root + QStringLiteral("/data");
+        QDir().mkpath(runtime);
+        QDir().mkpath(home);
+        QDir().mkpath(config);
+        QDir().mkpath(data);
+        ::chmod(runtime.toUtf8().constData(), 0700);
+        if (QDir(QStringLiteral("/usr/share/vulkan")).exists()) {
+            (void)QFile::link(QStringLiteral("/usr/share/vulkan"), data + QStringLiteral("/vulkan"));
+        }
+
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_RUNTIME_DIR", runtime.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("HOME", home.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_CONFIG_HOME", config.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_CONFIG_DIRS", config.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_DATA_HOME", data.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_DATA_DIRS", data.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("DBUS_SESSION_BUS_ADDRESS", QByteArray{}, /*unset=*/true));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_SESSION_ID", QByteArray{}, /*unset=*/true));
+    }
+
+    [[nodiscard]] QString runtimePath(const QString& rel) const
+    {
+        return dir.path() + QStringLiteral("/runtime/") + rel;
+    }
+};
+
+int createShmFd(std::size_t size)
+{
+    int fd = ::memfd_create("phosphor-p12-shm", MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(size)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void pumpWayland(wl_display* clientDisplay, Compositor& comp, int rounds = 6)
+{
+    for (int i = 0; i < rounds; ++i) {
+        if (clientDisplay) {
+            wl_display_flush(clientDisplay);
+        }
+        comp.display().dispatchPending(0);
+        comp.display().flushClients();
+        if (clientDisplay) {
+            wl_display_dispatch_pending(clientDisplay);
+            if (wl_display_prepare_read(clientDisplay) == 0) {
+                pollfd pfd{};
+                pfd.fd = wl_display_get_fd(clientDisplay);
+                pfd.events = POLLIN;
+                if (::poll(&pfd, 1, 5) > 0) {
+                    wl_display_read_events(clientDisplay);
+                } else {
+                    wl_display_cancel_read(clientDisplay);
+                }
+            }
+            wl_display_dispatch_pending(clientDisplay);
+        }
+        comp.display().dispatchPending(0);
+        comp.display().flushClients();
+    }
+}
+
+struct ShmClientBuffer
+{
+    wl_shm_pool* pool = nullptr;
+    wl_buffer* buffer = nullptr;
+    std::uint32_t* pixels = nullptr;
+    std::size_t byteSize = 0;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+
+    bool create(wl_shm* shm, std::int32_t w, std::int32_t h, std::uint32_t argbPixel,
+                std::uint32_t format = WL_SHM_FORMAT_ARGB8888)
+    {
+        destroy();
+        width = w;
+        height = h;
+        byteSize = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u;
+        const int fd = createShmFd(byteSize);
+        if (fd < 0) {
+            return false;
+        }
+        void* mem = ::mmap(nullptr, byteSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mem == MAP_FAILED) {
+            ::close(fd);
+            return false;
+        }
+        pixels = static_cast<std::uint32_t*>(mem);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(w) * static_cast<std::size_t>(h); ++i) {
+            pixels[i] = argbPixel;
+        }
+        pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(byteSize));
+        ::close(fd);
+        if (!pool) {
+            destroy();
+            return false;
+        }
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, format);
+        return buffer != nullptr;
+    }
+
+    void destroy()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (pixels) {
+            ::munmap(pixels, byteSize);
+            pixels = nullptr;
+        }
+        byteSize = 0;
+        width = 0;
+        height = 0;
+    }
+
+    ~ShmClientBuffer()
+    {
+        destroy();
+    }
+};
+
+struct TestClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* xdgWmBase = nullptr;
+    zxdg_decoration_manager_v1* decorationMgr = nullptr;
+    ext_session_lock_manager_v1* sessionLockMgr = nullptr;
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    ext_background_effect_manager_v1* bgEffectMgr = nullptr;
+    std::vector<std::uint32_t> bgCapabilitiesLog;
+
+    static void handleBgCapabilities(void* data, ext_background_effect_manager_v1*, std::uint32_t caps)
+    {
+        auto* self = static_cast<TestClient*>(data);
+        self->bgCapabilitiesLog.push_back(caps);
+    }
+#endif
+
+    static void handleGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t version)
+    {
+        auto* self = static_cast<TestClient*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            self->compositor = static_cast<wl_compositor*>(
+                wl_registry_bind(reg, name, &wl_compositor_interface, std::min<std::uint32_t>(version, 4)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            self->xdgWmBase = static_cast<xdg_wm_base*>(
+                wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(version, 2)));
+        } else if (std::strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0) {
+            self->decorationMgr = static_cast<zxdg_decoration_manager_v1*>(
+                wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1));
+        } else if (std::strcmp(iface, ext_session_lock_manager_v1_interface.name) == 0) {
+            self->sessionLockMgr = static_cast<ext_session_lock_manager_v1*>(
+                wl_registry_bind(reg, name, &ext_session_lock_manager_v1_interface, 1));
+        }
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        else if (std::strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0) {
+            self->bgEffectMgr = static_cast<ext_background_effect_manager_v1*>(
+                wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1));
+            static const ext_background_effect_manager_v1_listener kBgListener{&handleBgCapabilities};
+            ext_background_effect_manager_v1_add_listener(self->bgEffectMgr, &kBgListener, self);
+        }
+#endif
+    }
+
+    static void handleGlobalRemove(void*, wl_registry*, std::uint32_t)
+    {
+    }
+
+    bool connect(const std::string& socketName, Compositor& comp)
+    {
+        display = wl_display_connect(socketName.c_str());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        static const wl_registry_listener kRegListener{&handleGlobal, &handleGlobalRemove};
+        wl_registry_add_listener(registry, &kRegListener, this);
+        pumpWayland(display, comp, 8);
+        return compositor && shm && xdgWmBase;
+    }
+
+    void disconnect()
+    {
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+        if (bgEffectMgr) {
+            ext_background_effect_manager_v1_destroy(bgEffectMgr);
+            bgEffectMgr = nullptr;
+        }
+#endif
+        if (sessionLockMgr) {
+            ext_session_lock_manager_v1_destroy(sessionLockMgr);
+            sessionLockMgr = nullptr;
+        }
+        if (decorationMgr) {
+            zxdg_decoration_manager_v1_destroy(decorationMgr);
+            decorationMgr = nullptr;
+        }
+        if (xdgWmBase) {
+            xdg_wm_base_destroy(xdgWmBase);
+            xdgWmBase = nullptr;
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+            shm = nullptr;
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+            compositor = nullptr;
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+            registry = nullptr;
+        }
+        if (display) {
+            wl_display_disconnect(display);
+            display = nullptr;
+        }
+    }
+
+    ~TestClient()
+    {
+        disconnect();
+    }
+};
+
+struct TestToplevel
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurf = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    zxdg_toplevel_decoration_v1* decoration = nullptr;
+    ShmClientBuffer buf;
+    bool configured = false;
+    std::uint32_t configureSerial = 0;
+
+    static void handleXdgConfigure(void* data, xdg_surface* xs, std::uint32_t serial)
+    {
+        auto* self = static_cast<TestToplevel*>(data);
+        self->configured = true;
+        self->configureSerial = serial;
+        xdg_surface_ack_configure(xs, serial);
+    }
+    static void handleToplevelConfigure(void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*)
+    {
+    }
+    static void handleToplevelClose(void*, xdg_toplevel*)
+    {
+    }
+
+    bool map(TestClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t argbPixel,
+             bool requestSsd = false, std::uint32_t shmFormat = WL_SHM_FORMAT_ARGB8888)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        xdgSurf = xdg_wm_base_get_xdg_surface(client.xdgWmBase, surface);
+        static const xdg_surface_listener kXsListener{&handleXdgConfigure};
+        xdg_surface_add_listener(xdgSurf, &kXsListener, this);
+        toplevel = xdg_surface_get_toplevel(xdgSurf);
+        static const xdg_toplevel_listener kTlListener{&handleToplevelConfigure, &handleToplevelClose, nullptr,
+                                                       nullptr};
+        xdg_toplevel_add_listener(toplevel, &kTlListener, this);
+        if (requestSsd && client.decorationMgr) {
+            decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(client.decorationMgr, toplevel);
+            zxdg_toplevel_decoration_v1_set_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        }
+        wl_surface_commit(surface);
+        pumpWayland(client.display, comp, 8);
+        if (!configured) {
+            return false;
+        }
+        if (!buf.create(client.shm, w, h, argbPixel, shmFormat)) {
+            return false;
+        }
+        wl_surface_attach(surface, buf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        pumpWayland(client.display, comp, 8);
+        return true;
+    }
+
+    void destroy()
+    {
+        if (decoration) {
+            zxdg_toplevel_decoration_v1_destroy(decoration);
+            decoration = nullptr;
+        }
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurf) {
+            xdg_surface_destroy(xdgSurf);
+            xdgSurf = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+        buf.destroy();
+    }
+
+    ~TestToplevel()
+    {
+        destroy();
+    }
+};
+
+} // namespace
+
+class Phase12EffectsTest : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void analyticShadowGaussianAndCutout();
+    void staticBlurCacheAndInvalidation();
+    void liveBlurTwoStepDamageAndAlphaMask();
+    void wobblySpringPhysicsAndMeshRender();
+    void layoutCrossfadeAndDragCancel();
+    void shadingDoubleClickAndSsdCascade();
+    void tabGroupsVisibilityAndDissolve();
+    void workspaceStreamsOverviewAndSlide();
+    void effectsConfigAndIpcTarget();
+    void extBackgroundEffectProtocolAndXrgbBlur();
+    void sessionLockCancelsOverviewAndHidesWorkspaces();
+    void tabGroupReassignMultiOutputFractionalAndClamp();
+};
+
+void Phase12EffectsTest::analyticShadowGaussianAndCutout()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(400, 300)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-shadow"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 400, 300);
+
+    // Bright white background so shadow darkening is unambiguous.
+    comp.setBackgroundColor({1.0f, 1.0f, 1.0f, 1.0f});
+
+    // Enable SSD with analytic shadow and translucent window interior to prove zero interior tint.
+    DecorationStyle style;
+    style.enabled = true;
+    style.titleBarHeight = 24;
+    style.borderWidth = 0;
+    style.cornerRadii = {10, 10, 10, 10};
+    style.shadowEnabled = true;
+    style.shadowRadius = 24;
+    style.shadowOffsetX = 0;
+    style.shadowOffsetY = 6;
+    style.shadowColor = {0.0f, 0.0f, 0.0f, 0.85f};
+    comp.setDecorationStyle(style);
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.analyticShadows = true;
+    comp.setEffectsConfig(fx);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    // Completely transparent client buffer (alpha = 0) so any shadow tint inside cutout would show immediately!
+    QVERIFY(win.map(client, comp, 140, 100, 0x00000000u, /*requestSsd=*/true));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{120, 90, 140, 100}, /*interactive=*/false));
+    comp.damageAllOutputs();
+
+    QImage img;
+    QVERIFY(renderer.captureOutput(comp, outId, img));
+    QCOMPARE(img.width(), 400);
+    QCOMPARE(img.height(), 300);
+    QVERIFY(renderer.stats().analyticShadowDraws > 0);
+
+    // 1. Center of transparent window interior (190, 140) must remain pure white (cutout = zero shadow tint!).
+    const QColor inside = img.pixelColor(190, 140);
+    QVERIFY2(inside.red() >= 250 && inside.green() >= 250 && inside.blue() >= 250,
+             qPrintable(
+                 QStringLiteral("Interior tinted: %1,%2,%3").arg(inside.red()).arg(inside.green()).arg(inside.blue())));
+
+    // 2. Just below window bottom edge (190, 194) must show smooth Gaussian shadow darkening,
+    // monotonically lightening further away (190, 206) and returning to white outside shadow (190, 240).
+    const QColor nearShadow = img.pixelColor(190, 194);
+    const QColor midShadow = img.pixelColor(190, 206);
+    const QColor farOutside = img.pixelColor(190, 240);
+    QVERIFY2(nearShadow.red() < 220,
+             qPrintable(QStringLiteral("Expected shadow near edge, got %1").arg(nearShadow.red())));
+    QVERIFY2(midShadow.red() > nearShadow.red(), "Gaussian shadow must lighten with distance");
+    QVERIFY2(farOutside.red() >= 250, "Far outside shadow must stay pure white");
+
+    win.destroy();
+    client.disconnect();
+}
+
+void Phase12EffectsTest::staticBlurCacheAndInvalidation()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(256, 256)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-sblur"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 256, 256);
+
+    // High-contrast vertical split in BACKGROUND layer: left black, right bright red.
+    comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    const NodeId bgRect = comp.scene().createNode(NodeKind::Rect, comp.layerRoot(0), "bg-red-half");
+    comp.scene().setGeometry(bgRect, RectI{128, 0, 128, 256});
+    comp.scene().setColor(bgRect, {1.0f, 0.0f, 0.0f, 1.0f});
+    comp.scene().setOpaque(bgRect, true);
+
+    // Static-backdrop blur node spanning across the sharp x = 128 seam.
+    const NodeId blurNode = comp.scene().createNode(NodeKind::Blur, comp.windowsLayerRoot(), "static-blur");
+    comp.scene().setGeometry(blurNode, RectI{88, 64, 80, 128});
+    BlurParams bp;
+    bp.strength = 1.0f;
+    bp.radiusPx = 14;
+    bp.optimizedStaticBackdrop = true;
+    comp.scene().setBlurParams(blurNode, bp);
+    comp.markStaticBackdropDirty();
+    comp.damageAllOutputs();
+
+    QImage img1;
+    QVERIFY(renderer.captureOutput(comp, outId, img1));
+    QCOMPARE(renderer.stats().staticBlurCacheRebuilds, std::uint64_t{1});
+    QVERIFY(renderer.stats().staticBlurFastDraws >= 1);
+
+    // Pixel just left of the seam inside the blur region (124, 128) must have blurred red bleed (> 20),
+    // while pixel just left of the seam OUTSIDE the blur region (124, 16) stays pure black (< 5).
+    const QColor blurredLeft = img1.pixelColor(124, 128);
+    const QColor unblurredLeft = img1.pixelColor(124, 16);
+    QVERIFY2(blurredLeft.red() > 20,
+             qPrintable(QStringLiteral("Expected red bleed into blur, got %1").arg(blurredLeft.red())));
+    QVERIFY2(unblurredLeft.red() < 5,
+             qPrintable(QStringLiteral("Expected sharp black outside blur, got %1").arg(unblurredLeft.red())));
+
+    // Frame 2: damaging only the windows layer MUST reuse cached static blur (zero rebuilds!).
+    comp.damageGlobalRect(RectI{88, 64, 80, 128});
+    QCOMPARE(renderer.renderFrame(comp, 16), std::uint32_t{1});
+    QCOMPARE(renderer.stats().staticBlurCacheRebuilds, std::uint64_t{1});
+
+    // Mutating BACKGROUND color/layer and marking dirty MUST invalidate and rebuild the cache.
+    comp.scene().setColor(bgRect, {0.0f, 1.0f, 0.0f, 1.0f});
+    comp.markStaticBackdropDirty();
+    comp.damageAllOutputs();
+    QCOMPARE(renderer.renderFrame(comp, 32), std::uint32_t{1});
+    QCOMPARE(renderer.stats().staticBlurCacheRebuilds, std::uint64_t{2});
+
+    QImage img2;
+    QVERIFY(renderer.captureOutput(comp, outId, img2));
+    const QColor blurredGreen = img2.pixelColor(124, 128);
+    QVERIFY2(blurredGreen.green() > 20 && blurredGreen.red() < 10,
+             qPrintable(QStringLiteral("Expected green after cache invalidation, got r=%1 g=%2")
+                            .arg(blurredGreen.red())
+                            .arg(blurredGreen.green())));
+}
+
+void Phase12EffectsTest::liveBlurTwoStepDamageAndAlphaMask()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(256, 256)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-lblur"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 256, 256);
+
+    // Blue half on right of windows layer (so live blur must capture windows layer, not just static background).
+    comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    const NodeId blueWin = comp.scene().createNode(NodeKind::Rect, comp.windowsLayerRoot(), "win-blue-half");
+    comp.scene().setGeometry(blueWin, RectI{128, 0, 128, 256});
+    comp.scene().setColor(blueWin, {0.0f, 0.0f, 1.0f, 1.0f});
+    comp.scene().setOpaque(blueWin, true);
+
+    // Client surface whose top half is transparent (alpha=0) and bottom half is semi-opaque (alpha=200),
+    // linked to a live BlurBackdrop node with ignoreAlphaThreshold = 0.5.
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 80, 120, 0x00000000u, /*requestSsd=*/false));
+    for (int y = 60; y < 120; ++y) {
+        for (int x = 0; x < 80; ++x) {
+            // Subtle dark semi-opaque tint (alpha 0xC8 = 200 > 0.5*255) on bottom half.
+            win.buf.pixels[y * 80 + x] = 0xC8101010u;
+        }
+    }
+    wl_surface_attach(win.surface, win.buf.buffer, 0, 0);
+    wl_surface_damage_buffer(win.surface, 0, 0, 80, 120);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    const ViewHot* vh = comp.views().hot(vid);
+    QVERIFY(vh != nullptr);
+    QVERIFY(comp.setViewGeometry(vid, RectI{88, 68, 80, 120}, /*interactive=*/false));
+
+    // Add live blur node right before client surface containerNode, linked to vh->surface for alpha masking.
+    const NodeId liveBlurNode = comp.scene().createNode(NodeKind::Blur, vh->viewRootNode, "live-blur");
+    const SurfaceHot* sh = comp.surfaces().hot(vh->surface);
+    QVERIFY(sh != nullptr);
+    comp.scene().placeBefore(liveBlurNode, sh->containerNode);
+    comp.scene().setSurface(liveBlurNode, vh->surface);
+    comp.scene().setGeometry(liveBlurNode, RectI{0, 0, 80, 120});
+    BlurParams lbp;
+    lbp.strength = 1.0f;
+    lbp.radiusPx = 12;
+    lbp.ignoreAlphaThreshold = 0.5f;
+    lbp.optimizedStaticBackdrop = false;
+    comp.scene().setBlurParams(liveBlurNode, lbp);
+
+    // 1. Verify exact two-step blur damage expansion on partial damage near the live blur!
+    {
+        OutputDamageRing::DamageList partialDmg;
+        partialDmg.add(RectI{120, 100, 16, 16});
+        OutputFramePlan plan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, outId, partialDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                             comp.backgroundColor(), comp.frameArena(), plan);
+        QVERIFY(plan.hasLiveBlur);
+        QVERIFY(!plan.fbDamageClipsPx.isEmpty());
+        QVERIFY2(plan.fbDamageClipsPx.totalArea() > 16 * 16, "Step 1 must expand fbDamageClipsPx inside live blur");
+        QVERIFY2(!plan.blurPaddingPx.isEmpty(), "Step 2 must compute non-empty blurPaddingPx for partial damage");
+        // Full output damage MUST skip blurPaddingPx (empty).
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 256, 256});
+        OutputFramePlan fullPlan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             comp.frameArena(), fullPlan);
+        QVERIFY(fullPlan.blurPaddingPx.isEmpty());
+    }
+
+    // 2. Render on Vulkan and verify live blur + alpha masking:
+    comp.damageAllOutputs();
+    QImage img;
+    QVERIFY(renderer.captureOutput(comp, outId, img));
+    QVERIFY(renderer.stats().liveBlurDraws >= 1);
+
+    // Top half of window (y = 68..127) has alpha = 0 <= 0.5 -> blur MUST be masked out!
+    // So pixel (124, 90) (just left of the x=128 seam) remains sharp black (blue < 5).
+    const QColor maskedTop = img.pixelColor(124, 90);
+    QVERIFY2(maskedTop.blue() < 5,
+             qPrintable(QStringLiteral("Expected alpha-masked top half unblurred, got b=%1").arg(maskedTop.blue())));
+
+    // Bottom half of window (y = 128..187) has alpha = 200/255 > 0.5 -> blur MUST bleed blue across x=128!
+    const QColor blurredBottom = img.pixelColor(124, 155);
+    QVERIFY2(
+        blurredBottom.blue() > 20,
+        qPrintable(QStringLiteral("Expected live-blurred bottom half blue bleed, got b=%1").arg(blurredBottom.blue())));
+
+    win.destroy();
+    client.disconnect();
+}
+
+void Phase12EffectsTest::wobblySpringPhysicsAndMeshRender()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    // 1. Unit-verify 4x4 spring lattice physics, displacement during grab, and settling to rest.
+    WobblyMesh mesh;
+    const RectI startGeom{100, 100, 200, 150};
+    mesh.init(ViewId{}, startGeom, 0.18f, 0.78f);
+    QVERIFY(mesh.isAtRest());
+    mesh.beginGrab(startGeom, 200.0, 120.0, 1'000'000'000ULL);
+    mesh.updateTarget(RectI{260, 140, 200, 150});
+    QVERIFY(mesh.step(1'016'000'000ULL));
+    // Grabbed point moves with target while opposite corner lags behind (non-zero deformation!).
+    const RectI deformedBounds = mesh.boundingBox();
+    QVERIFY2(
+        deformedBounds.width > 200,
+        qPrintable(QStringLiteral("Expected stretched wobbly bbox width > 200, got %1").arg(deformedBounds.width)));
+    mesh.endGrab();
+    std::uint64_t tNs = 1'032'000'000ULL;
+    bool settled = false;
+    for (int i = 0; i < 300; ++i) {
+        if (!mesh.step(tNs)) {
+            settled = true;
+            break;
+        }
+        tNs += 16'000'000ULL;
+    }
+    QVERIFY2(settled && mesh.isAtRest(), "Wobbly 4x4 damped spring lattice must settle cleanly to rest");
+
+    // 2. End-to-end interactive move grab with wobbly enabled on Vulkan (wobbly.vert + wobbly.frag).
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(512, 384)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-wobbly"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.wobblyEnabled = true;
+    comp.setEffectsConfig(fx);
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 512, 384);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 160, 120, 0xFF00CC44u, /*requestSsd=*/false));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 160, 120}, /*interactive=*/false));
+
+    comp.setClockOverrideNs(2'000'000'000ULL);
+    comp.injectPointerMotionAbsolute(10, 120.0, 100.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    comp.injectPointerMotionAbsolute(26, 220.0, 140.0);
+    comp.setClockOverrideNs(2'016'000'000ULL);
+    QVERIFY(comp.activeWobblyForView(vid) != nullptr);
+
+    QImage img;
+    QVERIFY(renderer.captureOutput(comp, outId, img));
+    QVERIFY2(renderer.stats().wobblyDraws >= 1, "Expected Vulkan wobbly mesh draw call");
+    // Verify green window pixels actually landed in the deformed region.
+    int greenPixels = 0;
+    for (int y = 60; y < 300; y += 4) {
+        for (int x = 60; x < 420; x += 4) {
+            const QColor c = img.pixelColor(x, y);
+            if (c.green() > 150 && c.red() < 60) {
+                ++greenPixels;
+            }
+        }
+    }
+    QVERIFY2(greenPixels > 100, qPrintable(QStringLiteral("Expected green wobbly pixels, got %1").arg(greenPixels)));
+
+    comp.endInteractiveGrab(false);
+    win.destroy();
+    client.disconnect();
+}
+
+void Phase12EffectsTest::layoutCrossfadeAndDragCancel()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(640, 480)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-xfade"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 640, 480);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 200, 150, 0xFFCC3344u, /*requestSsd=*/false));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{40, 40, 200, 150}, /*interactive=*/false));
+    // Render one frame so surface texture exists for GPU snapshot capture.
+    QCOMPARE(renderer.renderFrame(comp, 0, true), std::uint32_t{1});
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.layoutTransitionMs = 200;
+    comp.setEffectsConfig(fx);
+
+    comp.setClockOverrideNs(5'000'000'000ULL);
+    // Programmatic layout change MUST start a snapshot crossfade.
+    QVERIFY(comp.setViewGeometry(vid, RectI{300, 160, 260, 200}, /*interactive=*/false));
+    const LayoutCrossfadeState* cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QVERIFY(cf->snapshotTextureId != 0);
+    QVERIFY(comp.viewHasNonOpaqueEffect(vid));
+
+    // Advance halfway (100ms) and render the crossfade frame cleanly on Vulkan.
+    comp.setClockOverrideNs(5'100'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 100), std::uint32_t{1});
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QVERIFY(cf->progress > 0.1f && cf->progress < 0.95f);
+
+    // Starting an interactive drag MUST cancel any active layout crossfade immediately (workspace#6 item 12).
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+    comp.endInteractiveGrab(false);
+
+    win.destroy();
+    client.disconnect();
+}
+
+void Phase12EffectsTest::shadingDoubleClickAndSsdCascade()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(1280, 720)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-shade"));
+
+    DecorationStyle style;
+    style.enabled = true;
+    style.titleBarHeight = 28;
+    style.borderWidth = 2;
+    comp.setDecorationStyle(style);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win1;
+    QVERIFY(win1.map(client, comp, 400, 300, 0xFF3366AAu, /*requestSsd=*/true));
+    TestToplevel win2;
+    QVERIFY(win2.map(client, comp, 400, 300, 0xFFAA6633u, /*requestSsd=*/true));
+    QCOMPARE(comp.views().size(), std::size_t{2});
+
+    const ViewId v1 = comp.views().ids()[0];
+    const ViewId v2 = comp.views().ids()[1];
+    const ViewHot* vh1 = comp.views().hot(v1);
+    const ViewHot* vh2 = comp.views().hot(v2);
+    QVERIFY(vh1 && vh2);
+
+    // 1. Newly mapped unplaced SSD windows must cascade inside usableArea below titleBarHeight (y >= tbH).
+    QVERIFY2(vh1->geometry.x > 0 && vh1->geometry.y >= style.titleBarHeight,
+             qPrintable(QStringLiteral("Expected cascaded v1, got (%1,%2)").arg(vh1->geometry.x).arg(vh1->geometry.y)));
+    QVERIFY2(vh2->geometry.x > vh1->geometry.x && vh2->geometry.y > vh1->geometry.y,
+             "Second SSD window must cascade offset from first");
+
+    // 2. Double-clicking v2's title bar toggles window shading.
+    const double tbX = static_cast<double>(vh2->geometry.x + 80);
+    const double tbY = static_cast<double>(vh2->geometry.y - 14);
+    comp.injectPointerMotionAbsolute(100, tbX, tbY);
+    comp.injectPointerButton(100, BTN_LEFT, true);
+    comp.injectPointerButton(120, BTN_LEFT, false);
+    QVERIFY(!comp.isViewShaded(v2));
+
+    comp.injectPointerButton(250, BTN_LEFT, true);
+    comp.injectPointerButton(270, BTN_LEFT, false);
+    QVERIFY2(comp.isViewShaded(v2), "Double-clicking SSD title bar must shade the window");
+
+    // While shaded, content node is disabled while title bar stays visible & hit-testable.
+    const SurfaceHot* sh2 = comp.surfaces().hot(vh2->surface);
+    QVERIFY(sh2 != nullptr);
+    QVERIFY(!hasNodeFlag(comp.scene().hot(sh2->contentNode)->flags, NodeFlags::Enabled));
+    QVERIFY(hasNodeFlag(comp.scene().hot(vh2->ssdTitleBarNode)->flags, NodeFlags::Enabled));
+
+    ViewId hitV;
+    QCOMPARE(comp.hitTestDecoration(tbX, tbY, hitV), DecorationHitPart::TitleBar);
+    QCOMPARE(hitV, v2);
+
+    // Unshading via API restores client content visibility.
+    QVERIFY(comp.setViewShaded(v2, false));
+    QVERIFY(!comp.isViewShaded(v2));
+    QVERIFY(hasNodeFlag(comp.scene().hot(sh2->contentNode)->flags, NodeFlags::Enabled));
+
+    win2.destroy();
+    win1.destroy();
+    client.disconnect();
+    comp.shutdown();
+}
+
+void Phase12EffectsTest::tabGroupsVisibilityAndDissolve()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(1024, 768)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-tabs"));
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel w1, w2;
+    QVERIFY(w1.map(client, comp, 300, 200, 0xFF112233u));
+    QVERIFY(w2.map(client, comp, 320, 240, 0xFF445566u));
+    QCOMPARE(comp.views().size(), std::size_t{2});
+    const ViewId v1 = comp.views().ids()[0];
+    const ViewId v2 = comp.views().ids()[1];
+    QVERIFY(comp.setViewGeometry(v1, RectI{50, 60, 300, 200}, false));
+
+    const TabGroupId gid = comp.createTabGroup(v1);
+    QVERIFY(gid.isValid());
+    QVERIFY(comp.addViewToTabGroup(gid, v2));
+
+    // Only active tab (v1) is visible, and v2 shares v1's geometry.
+    QVERIFY(comp.isViewVisibleOnActiveWorkspace(v1));
+    QVERIFY(!comp.isViewVisibleOnActiveWorkspace(v2));
+    const RectI expectedTabGeom{50, 60, 300, 200};
+    const ViewHot* vh2 = comp.views().hot(v2);
+    QVERIFY(vh2 != nullptr);
+    QCOMPARE(vh2->geometry, expectedTabGeom);
+
+    // Cycle tab -> v2 becomes visible, v1 hidden.
+    QVERIFY(comp.cycleTabInGroup(gid, 1));
+    QVERIFY(!comp.isViewVisibleOnActiveWorkspace(v1));
+    QVERIFY(comp.isViewVisibleOnActiveWorkspace(v2));
+
+    // Removing v1 dissolves the 1-window group and restores both windows to visible.
+    QVERIFY(comp.removeViewFromTabGroup(v1));
+    QCOMPARE(comp.tabGroups().size(), std::size_t{0});
+    QVERIFY(comp.isViewVisibleOnActiveWorkspace(v1));
+    QVERIFY(comp.isViewVisibleOnActiveWorkspace(v2));
+
+    w2.destroy();
+    w1.destroy();
+    client.disconnect();
+    comp.shutdown();
+}
+
+void Phase12EffectsTest::workspaceStreamsOverviewAndSlide()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(400, 300)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-streams"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("Workspace 2");
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 400, 300);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel w1, w2;
+    QVERIFY(w1.map(client, comp, 360, 260, 0xFFFF2222u)); // bright red on ws1
+    QVERIFY(w2.map(client, comp, 360, 260, 0xFF22CC22u)); // bright green on ws2
+    QCOMPARE(comp.views().size(), std::size_t{2});
+    const ViewId v1 = comp.views().ids()[0];
+    const ViewId v2 = comp.views().ids()[1];
+    QVERIFY(comp.setViewGeometry(v1, RectI{20, 20, 360, 260}, false));
+    QVERIFY(comp.setViewGeometry(v2, RectI{20, 20, 360, 260}, false));
+    QVERIFY(comp.moveViewToWorkspace(v2, ws2));
+
+    // 1. Overview stream renders both workspaces side-by-side at reduced offscreen zoom scale.
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceStreamActive());
+    {
+        FramePlan ovPlan(comp.frameArena().resource());
+        comp.buildWorkspaceStreamPlan(outId, comp.frameArena(), ovPlan);
+        QCOMPARE(ovPlan.offscreenPasses.size(), std::size_t{2});
+        QVERIFY2(ovPlan.offscreenPasses[0].pixelWidth < 400, "Overview offscreen pass must scale resolution by zoom");
+    }
+
+    QImage ovImg;
+    QVERIFY(renderer.captureOutput(comp, outId, ovImg));
+    // Left half tile shows ws1 (red), right half tile shows ws2 (green).
+    const QColor leftTile = ovImg.pixelColor(100, 150);
+    const QColor rightTile = ovImg.pixelColor(300, 150);
+    QVERIFY2(
+        leftTile.red() > 180 && leftTile.green() < 60,
+        qPrintable(
+            QStringLiteral("Expected red ws1 overview tile, got r=%1 g=%2").arg(leftTile.red()).arg(leftTile.green())));
+    QVERIFY2(rightTile.green() > 150 && rightTile.red() < 60,
+             qPrintable(QStringLiteral("Expected green ws2 overview tile, got r=%1 g=%2")
+                            .arg(rightTile.red())
+                            .arg(rightTile.green())));
+
+    // Clicking the right tile exits overview and activates ws2!
+    comp.injectPointerMotionAbsolute(10, 300.0, 150.0);
+    comp.injectPointerButton(10, BTN_LEFT, true);
+    comp.injectPointerButton(20, BTN_LEFT, false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws2);
+
+    // 2. Animated workspace switch slide from ws2 -> ws1.
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.workspaceSwitchMs = 200;
+    comp.setEffectsConfig(fx);
+    comp.setClockOverrideNs(9'000'000'000ULL);
+    QVERIFY(comp.activateWorkspace(ws1));
+    QVERIFY(comp.isWorkspaceStreamActive());
+    comp.setClockOverrideNs(9'100'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 100), std::uint32_t{1});
+    comp.setClockOverrideNs(9'300'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 300), std::uint32_t{1});
+    QVERIFY(!comp.isWorkspaceStreamActive());
+
+    w2.destroy();
+    w1.destroy();
+    client.disconnect();
+}
+
+void Phase12EffectsTest::effectsConfigAndIpcTarget()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    const QString cfgPath = env.dir.path() + QStringLiteral("/config/phosphor/config.json");
+    QDir().mkpath(QFileInfo(cfgPath).absolutePath());
+    {
+        QFile f(cfgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(kPhase12ConfigJson);
+    }
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-ipc"));
+
+    PhosphorConfigManager cfgMgr(cfgPath);
+    QVERIFY(cfgMgr.reload());
+    cfgMgr.applyTo(comp);
+    QCOMPARE(comp.effectsConfig().blurRadiusPx, std::uint16_t{18});
+    QCOMPARE(comp.effectsConfig().wobblyEnabled, true);
+    QCOMPARE(comp.effectsConfig().layoutTransitionMs, std::uint32_t{260});
+    QCOMPARE(comp.effectsConfig().workspaceSwitchMs, std::uint32_t{300});
+    QCOMPARE(comp.effectsConfig().windowAnimMs, std::uint32_t{140});
+
+    PhosphorIpc::IpcRouter router;
+    EffectsIpcTarget effectsIpc(&comp, &router);
+    QVERIFY(router.registerTarget(QStringLiteral("effects"), &effectsIpc));
+    const QString sockPath = env.runtimePath(QStringLiteral("phosphor-p12.sock"));
+    QVERIFY(router.start(sockPath));
+
+    QLocalSocket sub;
+    sub.connectToServer(sockPath);
+    QVERIFY(sub.waitForConnected(2000));
+    sub.write("{\"id\":1,\"type\":\"subscribe\",\"target\":\"effects\",\"signal\":\"overviewChanged\"}\n");
+    QVERIFY(sub.waitForBytesWritten(2000));
+    QTRY_VERIFY(router.hasSubscribers(QStringLiteral("effects"), QStringLiteral("overviewChanged")));
+
+    QSignalSpy overviewSpy(&effectsIpc, &EffectsIpcTarget::overviewChanged);
+    const QVariantMap st1 = router.invoke(QStringLiteral("effects"), QStringLiteral("status"), {}).toMap();
+    QCOMPARE(st1.value(QStringLiteral("blurRadiusPx")).toInt(), 18);
+    QCOMPARE(st1.value(QStringLiteral("wobblyEnabled")).toBool(), true);
+
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("setOverview"), {true}).toBool());
+    QCOMPARE(overviewSpy.count(), 1);
+    QCOMPARE(overviewSpy.at(0).at(0).toBool(), true);
+    QVERIFY(comp.isWorkspaceOverview());
+
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("setWobbly"), {false}).toBool());
+    QVERIFY(!comp.effectsConfig().wobblyEnabled);
+
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("setBlur"), {true, 22, 0.75}).toBool());
+    QCOMPARE(comp.effectsConfig().blurRadiusPx, std::uint16_t{22});
+
+    QVERIFY(!router.invoke(QStringLiteral("effects"), QStringLiteral("toggleOverview"), {}).toBool());
+    QVERIFY(!comp.isWorkspaceOverview());
+
+    // Verify wire subscriber received overviewChanged events over the Unix socket.
+    QByteArray payload;
+    int overviewEventCount = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        [&]() {
+            if (sub.bytesAvailable() > 0 || sub.waitForReadyRead(20)) {
+                payload.append(sub.readAll());
+            }
+            overviewEventCount = 0;
+            for (const QByteArray& line : payload.split('\n')) {
+                if (line.trimmed().isEmpty()) {
+                    continue;
+                }
+                const QJsonObject obj = QJsonDocument::fromJson(line).object();
+                if (obj.value(QStringLiteral("type")).toString() == QLatin1String("event")
+                    && obj.value(QStringLiteral("subscriptionId")).toInt() == 1) {
+                    ++overviewEventCount;
+                }
+            }
+            return overviewEventCount >= 2;
+        }(),
+        2000);
+
+    // Map two windows and verify shadeWindow, groupWindows, listTabGroups, activateTab, and ungroupWindow via IPC.
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel w1, w2;
+    QVERIFY(w1.map(client, comp, 200, 150, 0xFF112233u));
+    QVERIFY(w2.map(client, comp, 200, 150, 0xFF445566u));
+    QCOMPARE(comp.views().size(), std::size_t{2});
+    const ViewCold* vc1 = comp.views().cold(comp.views().ids()[0]);
+    const ViewCold* vc2 = comp.views().cold(comp.views().ids()[1]);
+    QVERIFY(vc1 && vc2);
+    const QString id1 = QString::fromStdString(vc1->stableId);
+    const QString id2 = QString::fromStdString(vc2->stableId);
+
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("shadeWindow"), {id1, true}).toBool());
+    QVERIFY(comp.isViewShaded(comp.views().ids()[0]));
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("shadeWindow"), {id1, false}).toBool());
+
+    const QString grpId =
+        router.invoke(QStringLiteral("effects"), QStringLiteral("groupWindows"), {id1, id2}).toString();
+    QVERIFY(!grpId.isEmpty());
+    QCOMPARE(router.invoke(QStringLiteral("effects"), QStringLiteral("listTabGroups"), {}).toList().size(), 1);
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("activateTab"), {id2}).toBool());
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("ungroupWindow"), {id1}).toBool());
+    QCOMPARE(router.invoke(QStringLiteral("effects"), QStringLiteral("listTabGroups"), {}).toList().size(), 0);
+
+    w2.destroy();
+    w1.destroy();
+    client.disconnect();
+    sub.close();
+    router.stop();
+    router.unregisterTarget(QStringLiteral("effects"), &effectsIpc);
+    comp.shutdown();
+}
+
+void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
+{
+#ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    QSKIP("ext_background_effect_v1 protocol XML unavailable on this system");
+#else
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(256, 256)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-extbg"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 256, 256);
+
+    // High-contrast vertical split in windows layer so live blur bleed across x=128 is unmistakable.
+    comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    const NodeId rightHalf = comp.scene().createNode(NodeKind::Rect, comp.windowsLayerRoot(), "extbg-red-half");
+    comp.scene().setGeometry(rightHalf, RectI{128, 0, 128, 256});
+    comp.scene().setColor(rightHalf, {1.0f, 0.0f, 0.0f, 1.0f});
+    comp.scene().setOpaque(rightHalf, true);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY2(client.bgEffectMgr != nullptr, "Compositor must advertise ext_background_effect_manager_v1");
+    QVERIFY(!client.bgCapabilitiesLog.empty());
+    QCOMPARE(client.bgCapabilitiesLog.back(),
+             static_cast<std::uint32_t>(EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR));
+
+    // Toggle blur off -> manager must broadcast capabilities = 0; toggle back on -> CAPABILITY_BLUR.
+    EffectsConfig fx = comp.effectsConfig();
+    fx.blurEnabled = false;
+    comp.setEffectsConfig(fx);
+    pumpWayland(client.display, comp, 4);
+    QCOMPARE(client.bgCapabilitiesLog.back(), std::uint32_t{0});
+
+    fx.blurEnabled = true;
+    fx.blurRadiusPx = 14;
+    fx.blurStrength = 1.0f;
+    comp.setEffectsConfig(fx);
+    pumpWayland(client.display, comp, 4);
+    QCOMPARE(client.bgCapabilitiesLog.back(),
+             static_cast<std::uint32_t>(EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR));
+
+    // Map an XRGB8888 surface whose X byte is 0x00 and set a blur region via ext_background_effect_v1.
+    // The compositor must treat XRGB8888 as ignoreAlpha = true and render blur without discarding on X=0.
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 80, 120, 0x00000000u, /*requestSsd=*/false, WL_SHM_FORMAT_XRGB8888));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{88, 68, 80, 120}, /*interactive=*/false));
+    QVERIFY(comp.setViewFloating(vid, true));
+    const ViewHot* vh = comp.views().hot(vid);
+    QVERIFY(vh != nullptr);
+
+    ext_background_effect_surface_v1* bgSurf =
+        ext_background_effect_manager_v1_get_background_effect(client.bgEffectMgr, win.surface);
+    QVERIFY(bgSurf != nullptr);
+    auto bgSurfGuard = qScopeGuard([&]() {
+        if (bgSurf) {
+            ext_background_effect_surface_v1_destroy(bgSurf);
+            bgSurf = nullptr;
+        }
+    });
+    wl_region* blurReg = wl_compositor_create_region(client.compositor);
+    wl_region_add(blurReg, 0, 0, 80, 120);
+    ext_background_effect_surface_v1_set_blur_region(bgSurf, blurReg);
+    wl_region_destroy(blurReg);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+
+    // Make the XRGB8888 surface semi-transparent via contentNode opacity (as wp_alpha_modifier_v1 does)
+    // so occlusion culling keeps its backdrop blur visible while blur_composite.frag tests IgnoreAlpha on X=00.
+    const SurfaceHot* sh = comp.surfaces().hot(vh->surface);
+    QVERIFY(sh != nullptr);
+    comp.scene().setOpacity(sh->contentNode, 0.5f);
+
+    QVERIFY2(vh->blurNode.isValid(), "ext_background_effect_v1 blur region must attach blurNode");
+    const NodeHot* blurNodeHot = comp.scene().hot(vh->blurNode);
+    QVERIFY(blurNodeHot && hasNodeFlag(blurNodeHot->flags, NodeFlags::Enabled));
+
+    // Verify blur renders cleanly on Vulkan AND bleeds red across x=128 despite XRGB8888 X=00.
+    QImage xrgbImg;
+    QVERIFY(renderer.captureOutput(comp, outId, xrgbImg));
+    QVERIFY(renderer.stats().liveBlurDraws >= 1 || renderer.stats().staticBlurFastDraws >= 1);
+    const QColor blurredLeft = xrgbImg.pixelColor(124, 128);
+    QVERIFY2(blurredLeft.red() > 10,
+             qPrintable(QStringLiteral("Expected XRGB8888 blur bleed across x=128, got r=%1").arg(blurredLeft.red())));
+
+    // Committing an out-of-bounds blur region must disable blur rather than falling back to full surface.
+    wl_region* oobReg = wl_compositor_create_region(client.compositor);
+    wl_region_add(oobReg, 500, 500, 40, 40);
+    ext_background_effect_surface_v1_set_blur_region(bgSurf, oobReg);
+    wl_region_destroy(oobReg);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+
+    blurNodeHot = comp.scene().hot(vh->blurNode);
+    QVERIFY(blurNodeHot && !hasNodeFlag(blurNodeHot->flags, NodeFlags::Enabled));
+
+    ext_background_effect_surface_v1_destroy(bgSurf);
+    bgSurf = nullptr;
+    win.destroy();
+    client.disconnect();
+#endif
+}
+
+void Phase12EffectsTest::sessionLockCancelsOverviewAndHidesWorkspaces()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(320, 240)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-lock"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 320, 240);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.sessionLockMgr != nullptr);
+
+    // Bright green user window on workspace 1, then activate workspace overview.
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 280, 200, 0xFF00FF00u));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{20, 20, 280, 200}, false));
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+
+    // Acquiring ext_session_lock_v1 MUST immediately cancel overview and refuse re-enabling it.
+    struct LockState
+    {
+        bool locked = false;
+        bool finished = false;
+    } lockState;
+    ext_session_lock_v1* lock = ext_session_lock_manager_v1_lock(client.sessionLockMgr);
+    QVERIFY(lock != nullptr);
+    auto lockGuard = qScopeGuard([&]() {
+        if (lock) {
+            ext_session_lock_v1_destroy(lock);
+            lock = nullptr;
+        }
+    });
+    static const ext_session_lock_v1_listener kLockListener{
+        [](void* d, ext_session_lock_v1*) {
+            static_cast<LockState*>(d)->locked = true;
+        },
+        [](void* d, ext_session_lock_v1*) {
+            static_cast<LockState*>(d)->finished = true;
+        },
+    };
+    ext_session_lock_v1_add_listener(lock, &kLockListener, &lockState);
+    pumpWayland(client.display, comp, 8);
+    QVERIFY(lockState.locked);
+    QVERIFY(comp.isSessionLocked());
+    QVERIFY(!comp.isWorkspaceOverview());
+    QVERIFY(!comp.isWorkspaceStreamActive());
+
+    // Attempting to enter overview while locked must be ignored.
+    comp.setWorkspaceOverview(true);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QVERIFY(!comp.isWorkspaceStreamActive());
+
+    // Rendered frame while locked must NOT expose any bright green user window pixels.
+    QImage lockedImg;
+    QVERIFY(renderer.captureOutput(comp, outId, lockedImg));
+    const QColor center = lockedImg.pixelColor(160, 120);
+    QVERIFY2(center.green() < 20,
+             qPrintable(QStringLiteral("User window leaked during session lock: g=%1").arg(center.green())));
+
+    ext_session_lock_v1_unlock_and_destroy(lock);
+    lock = nullptr;
+    pumpWayland(client.display, comp, 6);
+    QVERIFY(!comp.isSessionLocked());
+
+    win.destroy();
+    client.disconnect();
+}
+
+void Phase12EffectsTest::tabGroupReassignMultiOutputFractionalAndClamp()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    // 1. High wobbly stiffness must clamp safely to [0.02, 0.40] and settle without Inf/NaN.
+    WobblyMesh clampedMesh;
+    const RectI startGeom{100, 100, 200, 150};
+    clampedMesh.init(ViewId{}, startGeom, 0.80f, 0.80f);
+    QVERIFY(clampedMesh.stiffness <= 0.401f);
+    clampedMesh.beginGrab(startGeom, 150.0, 120.0, 1'000'000'000ULL);
+    clampedMesh.updateTarget(RectI{400, 260, 200, 150});
+    clampedMesh.step(1'016'000'000ULL);
+    clampedMesh.endGrab();
+    std::uint64_t tNs = 1'032'000'000ULL;
+    bool settled = false;
+    for (int i = 0; i < 400; ++i) {
+        if (!clampedMesh.step(tNs)) {
+            settled = true;
+            break;
+        }
+        tNs += 16'000'000ULL;
+    }
+    QVERIFY(settled && clampedMesh.isAtRest());
+    for (std::size_t i = 0; i < clampedMesh.posX.size(); ++i) {
+        QVERIFY(std::isfinite(clampedMesh.posX[i]));
+        QVERIFY(std::isfinite(clampedMesh.posY[i]));
+    }
+
+    // 2. Two outputs of different sizes + fractional scale (1.5x) on second output.
+    OutputSpec s1 = makeOutputSpec(320, 240);
+    s1.name = "HEADLESS-1";
+    OutputSpec s2 = makeOutputSpec(480, 360);
+    s2.name = "HEADLESS-2";
+    s2.x = 320;
+    s2.scale = 1.5;
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{s1, s2}), "phosphor-p12-multi"));
+    QCOMPARE(comp.outputs().size(), std::size_t{2});
+    const OutputId out1 = comp.outputs().ids()[0];
+    const OutputId out2 = comp.outputs().ids()[1];
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(out1, 320, 240);
+    renderer.onOutputAdded(out2, 480, 360);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel w1, w2;
+    QVERIFY(w1.map(client, comp, 140, 100, 0xFFDD4444u));
+    QVERIFY(w2.map(client, comp, 160, 120, 0xFF4488DDu));
+    QCOMPARE(comp.views().size(), std::size_t{2});
+    const ViewId v1 = comp.views().ids()[0];
+    const ViewId v2 = comp.views().ids()[1];
+
+    // 3. Tab group reassignment across two groups (exercises SlotMap::erase swap-and-pop safety).
+    const TabGroupId g1 = comp.createTabGroup(v1);
+    const TabGroupId g2 = comp.createTabGroup(v2);
+    QVERIFY(g1.isValid() && g2.isValid());
+    QVERIFY(comp.addViewToTabGroup(g2, v1));
+    QCOMPARE(comp.tabGroups().size(), std::size_t{1});
+    const ViewHot* vh1 = comp.views().hot(v1);
+    const ViewHot* vh2 = comp.views().hot(v2);
+    QVERIFY(vh1 && vh2 && vh1->tabGroup == g2 && vh2->tabGroup == g2);
+    QVERIFY(comp.removeViewFromTabGroup(v1));
+
+    // 4. Fractional-scale (1.5x) live blur: fbDamageClipsPx and blurPaddingPx MUST be strictly disjoint!
+    const NodeId fracBlur = comp.scene().createNode(NodeKind::Blur, comp.windowsLayerRoot(), "frac-live-blur");
+    comp.scene().setGeometry(fracBlur, RectI{340, 20, 120, 120});
+    BlurParams fbp;
+    fbp.strength = 1.0f;
+    fbp.radiusPx = 10;
+    fbp.optimizedStaticBackdrop = false;
+    comp.scene().setBlurParams(fracBlur, fbp);
+
+    {
+        OutputDamageRing::DamageList partialDmg;
+        partialDmg.add(RectI{360, 40, 13, 13});
+        OutputFramePlan fracPlan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, out2, partialDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                             comp.backgroundColor(), comp.frameArena(), fracPlan);
+        QVERIFY(fracPlan.hasLiveBlur);
+        QVERIFY(!fracPlan.fbDamageClipsPx.isEmpty());
+        QVERIFY(!fracPlan.blurPaddingPx.isEmpty());
+        for (std::size_t i = 0; i < fracPlan.fbDamageClipsPx.size(); ++i) {
+            for (std::size_t j = 0; j < fracPlan.blurPaddingPx.size(); ++j) {
+                QVERIFY2(!fracPlan.fbDamageClipsPx[i].intersects(fracPlan.blurPaddingPx[j]),
+                         "fbDamageClipsPx and blurPaddingPx must stay strictly disjoint on fractional scales");
+            }
+        }
+    }
+
+    // 5. Multi-output workspace overview: unique offscreenTargetIds across both outputs and clean Vulkan submit.
+    (void)comp.createWorkspace("Workspace 2");
+    comp.setWorkspaceOverview(true);
+    {
+        FramePlan multiPlan(comp.frameArena().resource());
+        comp.buildWorkspaceStreamPlan(out1, comp.frameArena(), multiPlan);
+        comp.buildWorkspaceStreamPlan(out2, comp.frameArena(), multiPlan);
+        QCOMPARE(multiPlan.outputPasses.size(), std::size_t{2});
+        QCOMPARE(multiPlan.offscreenPasses.size(), std::size_t{4});
+        for (std::size_t i = 0; i < multiPlan.offscreenPasses.size(); ++i) {
+            for (std::size_t j = i + 1; j < multiPlan.offscreenPasses.size(); ++j) {
+                QVERIFY2(multiPlan.offscreenPasses[i].targetId != multiPlan.offscreenPasses[j].targetId,
+                         "Multi-output workspace streams must assign globally unique offscreenTargetIds");
+            }
+        }
+    }
+    QCOMPARE(renderer.renderFrame(comp, 32, true), std::uint32_t{2});
+    comp.setWorkspaceOverview(false);
+
+    w2.destroy();
+    w1.destroy();
+    client.disconnect();
+}
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    Phase12EffectsTest test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+#include "test_phase12_effects.moc"
