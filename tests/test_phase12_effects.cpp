@@ -1051,16 +1051,17 @@ void Phase12EffectsTest::workspaceStreamsOverviewAndSlide()
     TestClient client;
     QVERIFY(client.connect(comp.display().socketName(), comp));
     TestToplevel w1, w2;
-    QVERIFY(w1.map(client, comp, 360, 260, 0xFFFF2222u)); // bright red on ws1
-    QVERIFY(w2.map(client, comp, 360, 260, 0xFF22CC22u)); // bright green on ws2
+    QVERIFY(w1.map(client, comp, 360, 260, 0xFFFF2222u, /*requestSsd=*/true)); // bright red on ws1
+    QVERIFY(w2.map(client, comp, 360, 260, 0xFF22CC22u, /*requestSsd=*/true)); // bright green on ws2
     QCOMPARE(comp.views().size(), std::size_t{2});
     const ViewId v1 = comp.views().ids()[0];
     const ViewId v2 = comp.views().ids()[1];
-    QVERIFY(comp.setViewGeometry(v1, RectI{20, 20, 360, 260}, false));
-    QVERIFY(comp.setViewGeometry(v2, RectI{20, 20, 360, 260}, false));
+    QVERIFY(comp.setViewGeometry(v1, RectI{20, 40, 360, 240}, false));
+    QVERIFY(comp.setViewGeometry(v2, RectI{20, 40, 360, 240}, false));
     QVERIFY(comp.moveViewToWorkspace(v2, ws2));
 
-    // 1. Overview stream renders both workspaces side-by-side at reduced offscreen zoom scale.
+    // 1. Overview stream renders both workspaces side-by-side at reduced offscreen zoom scale,
+    // preserving SSD chrome even on inactive workspaces.
     comp.setWorkspaceOverview(true);
     QVERIFY(comp.isWorkspaceStreamActive());
     {
@@ -1068,6 +1069,8 @@ void Phase12EffectsTest::workspaceStreamsOverviewAndSlide()
         comp.buildWorkspaceStreamPlan(outId, comp.frameArena(), ovPlan);
         QCOMPARE(ovPlan.offscreenPasses.size(), std::size_t{2});
         QVERIFY2(ovPlan.offscreenPasses[0].pixelWidth < 400, "Overview offscreen pass must scale resolution by zoom");
+        QVERIFY2(ovPlan.offscreenPasses[1].draws.size() >= 2,
+                 "Inactive workspace overview tile must include SSD chrome draws alongside client surface");
     }
 
     QImage ovImg;
