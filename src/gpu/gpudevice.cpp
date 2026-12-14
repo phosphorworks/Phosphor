@@ -56,6 +56,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL GpuDevice::debugCallback(VkDebugUtilsMessageSever
 bool GpuDevice::initNull()
 {
     shutdown();
+    m_lastInitWasVulkan = false;
     QRhiNullInitParams params;
     m_rhi.reset(QRhi::create(QRhi::Null, &params));
     if (!m_rhi) {
@@ -65,12 +66,25 @@ bool GpuDevice::initNull()
     m_caps = GpuDeviceCapabilities{};
     m_caps.deviceName = QStringLiteral("Null");
     m_isVulkan = false;
+    ++m_deviceGeneration;
     return true;
 }
 
-bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
+bool GpuDevice::recreate()
+{
+    if (m_lastInitWasVulkan) {
+        return initVulkan(m_lastEnableValidation, m_lastPreferSoftware, m_lastRequiredDrmDev);
+    }
+    return initNull();
+}
+
+bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware, dev_t requiredDrmDev)
 {
     shutdown();
+    m_lastInitWasVulkan = true;
+    m_lastEnableValidation = enableValidation;
+    m_lastPreferSoftware = preferSoftware;
+    m_lastRequiredDrmDev = requiredDrmDev;
     m_lastError.clear();
     m_validationErrors.store(0, std::memory_order_release);
 
@@ -165,8 +179,11 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
         return false;
     }
 
-    // Score available physical devices: prefer discrete/integrated GPU by default,
-    // or CPU/lavapipe when preferSoftware is requested.
+    // Score available physical devices. When requiredDrmDev is non-zero (DRM
+    // backend), match the KMS device via VK_EXT_physical_device_drm. Otherwise,
+    // prefer a discrete or integrated GPU (or CPU/lavapipe when preferSoftware is set).
+    auto vkGetPhysProps2 =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(getProc("vkGetPhysicalDeviceProperties2"));
     int bestScore = -1;
     VkPhysicalDevice chosenDev = VK_NULL_HANDLE;
     std::uint32_t chosenQueueFamily = 0;
@@ -190,6 +207,36 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
         }
         if (gfxFamily == UINT32_MAX) {
             continue;
+        }
+
+        if (requiredDrmDev != 0) {
+            std::uint32_t devExtCount = 0;
+            vkEnumDevExts(dev, nullptr, &devExtCount, nullptr);
+            std::vector<VkExtensionProperties> devExts(devExtCount);
+            if (devExtCount > 0) {
+                vkEnumDevExts(dev, nullptr, &devExtCount, devExts.data());
+            }
+            if (!vkGetPhysProps2 || !hasExtension(devExts, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) {
+                continue;
+            }
+            VkPhysicalDeviceDrmPropertiesEXT drmProps{};
+            drmProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &drmProps;
+            vkGetPhysProps2(dev, &props2);
+
+            const bool matchesPrimary = drmProps.hasPrimary
+                && makedev(static_cast<unsigned int>(drmProps.primaryMajor),
+                           static_cast<unsigned int>(drmProps.primaryMinor))
+                    == requiredDrmDev;
+            const bool matchesRender = drmProps.hasRender
+                && makedev(static_cast<unsigned int>(drmProps.renderMajor),
+                           static_cast<unsigned int>(drmProps.renderMinor))
+                    == requiredDrmDev;
+            if (!matchesPrimary && !matchesRender) {
+                continue;
+            }
         }
 
         int score = 10;
@@ -223,7 +270,13 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
     }
 
     if (chosenDev == VK_NULL_HANDLE) {
-        m_lastError = QStringLiteral("No Vulkan physical device with a graphics queue found");
+        if (requiredDrmDev != 0) {
+            m_lastError = QStringLiteral("No Vulkan physical device matches DRM device %1:%2")
+                              .arg(major(requiredDrmDev))
+                              .arg(minor(requiredDrmDev));
+        } else {
+            m_lastError = QStringLiteral("No Vulkan physical device with a graphics queue found");
+        }
         shutdown();
         return false;
     }
@@ -344,18 +397,22 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
     }
 
     m_isVulkan = true;
+    ++m_deviceGeneration;
 
-    // Resolve DRM render node dev_t and path for zwp_linux_dmabuf_feedback_v1
+    // Resolve DRM primary and render node dev_t and path for zwp_linux_dmabuf_feedback_v1
     // and wp_linux_drm_syncobj_manager_v1 (workspace#6, #32).
     if (m_caps.hasPhysicalDeviceDrm) {
-        if (auto vkGetPhysProps2 =
-                reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(getProc("vkGetPhysicalDeviceProperties2"))) {
+        if (vkGetPhysProps2) {
             VkPhysicalDeviceDrmPropertiesEXT drmProps{};
             drmProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
             VkPhysicalDeviceProperties2 props2{};
             props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             props2.pNext = &drmProps;
             vkGetPhysProps2(m_physicalDevice, &props2);
+            if (drmProps.hasPrimary) {
+                m_caps.drmPrimaryNodeDev = makedev(static_cast<unsigned int>(drmProps.primaryMajor),
+                                                   static_cast<unsigned int>(drmProps.primaryMinor));
+            }
             if (drmProps.hasRender) {
                 m_caps.drmRenderNodeDev = makedev(static_cast<unsigned int>(drmProps.renderMajor),
                                                   static_cast<unsigned int>(drmProps.renderMinor));

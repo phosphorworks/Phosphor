@@ -1,0 +1,315 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <backend/DmabufTypes.h>
+#include <backend/IBackend.h>
+#include <backend/drm/KmsOps.h>
+#include <backend/drm/KmsTypes.h>
+#include <core/DamageRing.h>
+#include <core/FramePlan.h>
+#include <core/Handle.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace Phosphor {
+
+/// Per-connector hotplug diff produced by KmsDevice::reprobeConnectors().
+struct KmsHotplugResult
+{
+    std::vector<std::uint32_t> addedConnectors;
+    std::vector<std::uint32_t> removedConnectors;
+    std::vector<std::uint32_t> badLinkConnectors;
+    std::vector<std::uint32_t> modeChangedConnectors;
+    std::vector<std::uint32_t> reassignedConnectors;
+};
+
+/// Kind of in-flight atomic flip on a KMS output.
+enum class KmsPendingFlipKind : std::uint8_t {
+    None = 0,
+    Dmabuf = 1,
+    ShmFallback = 2,
+    CursorOnly = 3,
+};
+
+/// Committed and in-flight KMS state tracked for one connected output.
+struct KmsOutput
+{
+    std::uint32_t connectorId = 0;
+    std::uint32_t crtcId = 0;
+    std::uint32_t pipeIndex = 0;
+    std::uint32_t primaryPlaneId = 0;
+    std::uint32_t cursorPlaneId = 0;
+    OutputId outputId;
+
+    bool enabled = true;
+    bool powerOn = true;
+    bool adaptiveSync = false;
+    bool fullModesetRequired = true;
+    bool clearLinkStatus = false;
+    KmsMode currentMode{};
+    std::uint32_t currentScanoutFormat = DRM_FORMAT_XRGB8888;
+    std::uint32_t activeModeBlobId = 0;
+    std::uint32_t activeGammaBlobId = 0;
+    std::uint32_t activeDamageBlobId = 0;
+
+    bool hasPendingGammaOnResume = false;
+    std::vector<drm_color_lut> pendingGammaOnResume;
+
+    std::uint64_t currentFbKey = 0;
+    std::uint64_t pendingFbKey = 0;
+    std::uint32_t currentFbId = 0;
+    KmsPendingFlipKind pendingFlipKind = KmsPendingFlipKind::None;
+    bool flipPending = false;
+
+    // Hardware cursor double-buffer and state.
+    std::array<KmsDumbBuffer, 2> cursorBuffers{};
+    std::size_t cursorSlot = 0;
+    bool hwCursorActive = false;
+    bool hwCursorVisible = false;
+    bool cursorCommitPending = false;
+    std::int32_t cursorX = 0;
+    std::int32_t cursorY = 0;
+    std::uint32_t cursorFbId = 0;
+    std::uint64_t lastCursorContentSerial = 0;
+
+    // Software-readback dumb-buffer fallback (used when dma-buf export is absent, for example on vkms).
+    std::array<KmsDumbBuffer, 2> shmFallbackBuffers{};
+    std::size_t shmFallbackSlot = 0;
+};
+
+/**
+ * @brief Atomic KMS modesetting engine (workspace#6 Phase 8, workspace#32 section 2).
+ *
+ * Discovers connectors, CRTCs, and planes and matches them with bipartite matching.
+ * Stages atomic OutputState requests with TEST_ONLY validation and blob rollback.
+ * Preserves inherited previous-master MODE_ID blobs and refcounts PRIME GEM handles.
+ * Supports hardware GAMMA_LUT, cursor planes with software fallback, and hotplug recovery.
+ */
+class KmsDevice
+{
+public:
+    static constexpr std::uint32_t kMaxGammaLutSize = 16384;
+
+    explicit KmsDevice(std::unique_ptr<IKmsOps> ops = nullptr);
+    ~KmsDevice();
+
+    KmsDevice(const KmsDevice&) = delete;
+    KmsDevice& operator=(const KmsDevice&) = delete;
+
+    [[nodiscard]] bool init(int drmFd);
+    void shutdown();
+
+    [[nodiscard]] bool isInitialized() const noexcept
+    {
+        return m_initialized;
+    }
+
+    [[nodiscard]] int drmFd() const noexcept
+    {
+        return m_drmFd;
+    }
+
+    [[nodiscard]] std::uint32_t cursorWidth() const noexcept
+    {
+        return m_cursorWidth;
+    }
+
+    [[nodiscard]] std::uint32_t cursorHeight() const noexcept
+    {
+        return m_cursorHeight;
+    }
+
+    [[nodiscard]] bool supportsAddFb2Modifiers() const noexcept
+    {
+        return m_supportsAddFb2Modifiers;
+    }
+
+    [[nodiscard]] bool hasMonotonicTimestamps() const noexcept
+    {
+        return m_hasMonotonicTimestamps;
+    }
+
+    [[nodiscard]] const std::vector<KmsConnectorInfo>& connectors() const noexcept
+    {
+        return m_connectors;
+    }
+
+    [[nodiscard]] const std::vector<KmsCrtcInfo>& crtcs() const noexcept
+    {
+        return m_crtcs;
+    }
+
+    [[nodiscard]] const std::vector<KmsPlaneInfo>& planes() const noexcept
+    {
+        return m_planes;
+    }
+
+    [[nodiscard]] const std::vector<KmsOutput>& outputs() const noexcept
+    {
+        return m_outputs;
+    }
+
+    [[nodiscard]] KmsOutput* findOutputByConnector(std::uint32_t connectorId) noexcept;
+    [[nodiscard]] const KmsOutput* findOutputByConnector(std::uint32_t connectorId) const noexcept;
+    [[nodiscard]] KmsOutput* findOutputById(OutputId outputId) noexcept;
+    [[nodiscard]] const KmsOutput* findOutputById(OutputId outputId) const noexcept;
+    [[nodiscard]] KmsOutput* findOutputByCrtc(std::uint32_t crtcId) noexcept;
+    [[nodiscard]] const KmsConnectorInfo* findConnector(std::uint32_t connectorId) const noexcept;
+    [[nodiscard]] const KmsCrtcInfo* findCrtc(std::uint32_t crtcId) const noexcept;
+    [[nodiscard]] const KmsPlaneInfo* findPlane(std::uint32_t planeId) const noexcept;
+
+    void bindOutputId(std::uint32_t connectorId, OutputId outputId);
+
+    /// Preferred scanout (drmFormat, modifier) pairs for @p outputId from its primary plane IN_FORMATS.
+    [[nodiscard]] std::vector<DrmFormatModifier> preferredFormats(OutputId outputId) const;
+
+    /// Hardware GAMMA_LUT support and entry count on @p outputId's assigned CRTC.
+    [[nodiscard]] bool supportsHardwareGamma(OutputId outputId) const noexcept;
+    [[nodiscard]] std::uint32_t hardwareGammaSize(OutputId outputId) const noexcept;
+
+    /// Build a staged atomic request for one or more outputs, run TEST_ONLY
+    /// (and commit when @p commit is true), and roll back any temporary blobs
+    /// created by this request on failure without touching inherited blobs.
+    [[nodiscard]] bool testOrCommitStaged(const std::vector<KmsStagedOutputState>& stagedStates, bool commit,
+                                          bool nonblockingPageFlip = false, void* flipUserData = nullptr,
+                                          bool nonblockingOnly = false);
+
+    /// Atomically validate or commit a multi-output zwlr_output_manager_v1 configuration.
+    [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit);
+
+    /// Toggle CRTC ACTIVE (DPMS power mode) on @p outputId.
+    [[nodiscard]] bool setOutputPowerMode(OutputId outputId, bool powerOn);
+
+    /// Program or clear (when spans are empty) CRTC GAMMA_LUT on @p outputId.
+    [[nodiscard]] bool setOutputGammaLut(OutputId outputId, std::span<const std::uint16_t> red,
+                                         std::span<const std::uint16_t> green, std::span<const std::uint16_t> blue);
+
+    /// Import or fetch cached KMS FB for (@p outputId, @p buffer.bufferKey), refcounting GEM handles.
+    [[nodiscard]] std::uint32_t ensureDmabufFramebuffer(OutputId outputId, const DmabufExportInfo& buffer);
+
+    /// Retire a swapchain buffer. Destroys its FB and closes GEM handles only when
+    /// no longer scanning out and handle refcount reaches 0.
+    void retireBuffer(OutputId outputId, std::uint64_t bufferKey);
+
+    /// Whether @p bufferKey is currently scanning out or queued in a pending flip.
+    [[nodiscard]] bool isBufferBusy(OutputId outputId, std::uint64_t bufferKey) const noexcept;
+
+    /// Submit an atomic page flip for @p outputId using @p buffer, optional
+    /// @p renderDoneSyncFd (taken and closed by this method), and framebuffer-coordinate damage.
+    [[nodiscard]] bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
+                                          const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
+
+    /// Fallback presentation for CPU-readback RGBA8888 frames (for example on vkms without Vulkan export).
+    [[nodiscard]] bool presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
+                                       std::int32_t height, std::int32_t strideBytes,
+                                       const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
+
+    /// Attempt to display @p cursor on the CRTC cursor plane with TEST_ONLY.
+    /// Stages any change in cursorCommitPending without issuing a blocking commit.
+    /// Returns true if hardware cursor is active for @p outputId, or false to fall back to software cursor.
+    [[nodiscard]] bool updateHardwareCursor(OutputId outputId, const RectI& outputLogicalBounds, double outputScale,
+                                            std::int32_t outputTransform, const SoftwareCursorState& cursor,
+                                            const std::uint8_t* rgbaPremul, std::int32_t width, std::int32_t height,
+                                            std::int32_t strideBytes, std::uint64_t contentSerial);
+
+    /// Commit any pending hardware cursor plane update on @p outputId when no
+    /// primary flip ran for that output this frame.
+    void flushPendingCursor(OutputId outputId, void* flipUserData = nullptr);
+
+    /// Drain pending DRM page-flip events and update scanout state.
+    [[nodiscard]] bool drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips);
+
+    /// Re-probe DRM connectors after a udev hotplug event.
+    /// Detects added or removed connectors and recovers connectors with link-status == BAD.
+    [[nodiscard]] bool reprobeConnectors(KmsHotplugResult& outResult);
+
+    /// Suspend commits and drop in-flight flip tracking (on VT switch away).
+    void onSessionPaused();
+
+    /// Resume after VT switch active: mark all outputs for full modeset.
+    void onSessionResumed();
+
+    [[nodiscard]] bool isSessionActive() const noexcept
+    {
+        return m_sessionActive;
+    }
+
+    /// Expose inherited previous-master MODE_ID blobs for verification in tests.
+    [[nodiscard]] const std::unordered_set<std::uint32_t>& inheritedModeBlobs() const noexcept
+    {
+        return m_inheritedModeBlobs;
+    }
+
+    [[nodiscard]] std::size_t cachedFramebufferCount() const noexcept
+    {
+        return m_fbCache.size() + m_retiredFbs.size();
+    }
+
+    [[nodiscard]] std::uint32_t gemHandleRefCount(std::uint32_t handle) const noexcept;
+
+private:
+    struct FbCacheKey
+    {
+        OutputId outputId;
+        std::uint64_t bufferKey = 0;
+
+        [[nodiscard]] bool operator==(const FbCacheKey& other) const noexcept = default;
+    };
+
+    struct FbCacheKeyHash
+    {
+        [[nodiscard]] std::size_t operator()(const FbCacheKey& k) const noexcept
+        {
+            const std::size_t h1 = std::hash<std::uint64_t>{}(k.outputId.raw);
+            const std::size_t h2 = std::hash<std::uint64_t>{}(k.bufferKey);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
+    struct CreatedBlobRecord
+    {
+        std::uint32_t connectorId = 0;
+        std::uint32_t modeBlobId = 0;
+        std::uint32_t gammaBlobId = 0;
+        std::uint32_t damageBlobId = 0;
+        bool hasGammaUpdate = false;
+    };
+
+    void destroyOutputResources(KmsOutput& out);
+    void destroyFramebufferRecord(KmsFbRecord& rec);
+    void releaseRetiredFramebuffers();
+    void destroyCompositorBlob(std::uint32_t blobId);
+    void disableHardwareCursorPlane(KmsOutput& out);
+    [[nodiscard]] const KmsFbRecord* findFramebufferById(OutputId outputId, std::uint32_t fbId) const noexcept;
+    [[nodiscard]] bool ensureCursorBuffers(KmsOutput& out);
+    [[nodiscard]] bool ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, std::uint32_t height);
+
+    std::unique_ptr<IKmsOps> m_ops;
+    int m_drmFd = -1;
+    std::uint32_t m_cursorWidth = 64;
+    std::uint32_t m_cursorHeight = 64;
+    bool m_supportsAddFb2Modifiers = false;
+    bool m_hasMonotonicTimestamps = true;
+    bool m_sessionActive = true;
+    bool m_initialized = false;
+
+    std::vector<KmsConnectorInfo> m_connectors;
+    std::vector<KmsCrtcInfo> m_crtcs;
+    std::vector<KmsPlaneInfo> m_planes;
+    std::vector<KmsOutput> m_outputs;
+
+    std::unordered_set<std::uint32_t> m_inheritedModeBlobs;
+    std::unordered_map<FbCacheKey, KmsFbRecord, FbCacheKeyHash> m_fbCache;
+    std::vector<KmsFbRecord> m_retiredFbs;
+    std::unordered_map<std::uint32_t, std::uint32_t> m_gemHandleRefCounts;
+};
+
+} // namespace Phosphor

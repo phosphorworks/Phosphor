@@ -36,6 +36,8 @@ struct RendererStats
     std::uint64_t backgroundClearsCulled = 0;
     std::uint64_t shmUploads = 0;
     std::uint64_t shmPartialRectsUploaded = 0;
+    std::uint64_t deviceLostCount = 0;
+    std::uint64_t deviceRecoveries = 0;
 };
 
 /**
@@ -95,6 +97,22 @@ public:
         m_preFrameUserData = userData;
     }
 
+    /// Optional callbacks invoked before GPU teardown and after recovery finishes
+    /// during device-loss recovery (used to release and rebind overlay QRhi state).
+    using BeforeDeviceResetCallback = void (*)(void* userData);
+    using AfterDeviceResetCallback = void (*)(void* userData, bool recovered);
+    void setDeviceResetCallbacks(BeforeDeviceResetCallback beforeCb, AfterDeviceResetCallback afterCb,
+                                 void* userData) noexcept
+    {
+        m_beforeDeviceResetCb = beforeCb;
+        m_afterDeviceResetCb = afterCb;
+        m_deviceResetUserData = userData;
+    }
+
+    /// Execute full GPU device-loss recovery (workspace#32 section 2).
+    /// Recreates VkDevice and QRhi, re-imports cached client dma-bufs, marks live
+    /// SHM textures lost, invalidates output buffers, and sends configure to mapped views.
+    [[nodiscard]] bool recoverFromDeviceLoss(Compositor& compositor);
     /// Register a host-owned QRhiTexture (such as an offscreen QQuickRenderControl
     /// overlay target) for sampling by DrawOpKind::ExternalTexture scene nodes.
     /// Returns a monotonic non-zero external texture ID (0 if uninitialized).
@@ -278,6 +296,10 @@ private:
     std::uint64_t m_nextExternalTextureId = 1;
     PreFrameCallback m_preFrameCb = nullptr;
     void* m_preFrameUserData = nullptr;
+    BeforeDeviceResetCallback m_beforeDeviceResetCb = nullptr;
+    AfterDeviceResetCallback m_afterDeviceResetCb = nullptr;
+    void* m_deviceResetUserData = nullptr;
+    bool m_pendingDeviceLost = false;
     std::vector<BufferId> m_frameDmabufScratch;
     std::vector<AcquiredTarget> m_acquiredTargetsScratch;
     std::vector<std::size_t> m_presentedPassIndicesScratch;

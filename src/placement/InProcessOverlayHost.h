@@ -199,6 +199,8 @@ private:
     };
 
     static void cbPreFrame(void* userData, std::uint32_t timestampMs);
+    static void cbBeforeDeviceReset(void* userData);
+    static void cbAfterDeviceReset(void* userData, bool recovered);
     static bool cbPointerMotion(void* userData, std::uint32_t timeMs, double globalX, double globalY);
     static void cbPointerLeave(void* userData);
     static bool cbPointerButton(void* userData, std::uint32_t timeMs, std::uint32_t button, bool pressed,
@@ -218,6 +220,8 @@ private:
     [[nodiscard]] OutputId resolveOutputForEntry(const OverlayEntry& entry) const noexcept;
     void recomputeEntryGeometry(OverlayEntry& entry);
     void releaseEntryGpuResources(OverlayEntry& entry);
+    void onBeforeDeviceReset();
+    void onAfterDeviceReset(bool recovered);
     void retireThumbnailTexture(std::unique_ptr<QRhiTexture> texture);
     [[nodiscard]] bool ensureEntryRenderTarget(OverlayEntry& entry, const QSize& desiredPixelSize);
     void onWindowVisibilityChanged(QQuickWindow* win, bool visible);

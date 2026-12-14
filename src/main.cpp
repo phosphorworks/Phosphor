@@ -3,6 +3,7 @@
 
 #include <backend/HeadlessBackend.h>
 #include <backend/WaylandBackend.h>
+#include <backend/drm/DrmBackend.h>
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
@@ -19,7 +20,6 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDir>
-#include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -180,9 +180,12 @@ int main(int argc, char* argv[])
 
     QCommandLineOption backendOption(
         QStringList{QStringLiteral("b"), QStringLiteral("backend")},
-        QStringLiteral(
-            "Output backend: headless, wayland, or drm (default: wayland when WAYLAND_DISPLAY is set, else headless)."),
+        QStringLiteral("Output backend: headless, wayland, or drm (default: wayland when WAYLAND_DISPLAY is set, "
+                       "drm on a VT session without --output/--test-mode, else headless)."),
         QStringLiteral("name"));
+    QCommandLineOption drmCardOption(QStringLiteral("drm-card"),
+                                     QStringLiteral("DRM KMS card device path (for example /dev/dri/card0)."),
+                                     QStringLiteral("path"));
     QCommandLineOption outputOption(QStringList{QStringLiteral("o"), QStringLiteral("output")},
                                     QStringLiteral("Output spec WxH[@scale][+x,y] (repeatable)."),
                                     QStringLiteral("spec"));
@@ -221,6 +224,7 @@ int main(int argc, char* argv[])
                                   QStringLiteral("spec"));
 
     parser.addOption(backendOption);
+    parser.addOption(drmCardOption);
     parser.addOption(outputOption);
     parser.addOption(socketOption);
     parser.addOption(printSocketOption);
@@ -239,14 +243,17 @@ int main(int argc, char* argv[])
 
     QString backendName = parser.value(backendOption).trimmed().toLower();
     if (backendName.isEmpty()) {
-        backendName =
-            qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") ? QStringLiteral("headless") : QStringLiteral("wayland");
+        if (!qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
+            backendName = QStringLiteral("wayland");
+        } else if (!parser.isSet(testModeOption) && parser.values(outputOption).isEmpty()
+                   && (!qEnvironmentVariableIsEmpty("XDG_VTNR") || !qEnvironmentVariableIsEmpty("SEATD_SOCK"))) {
+            backendName = QStringLiteral("drm");
+        } else {
+            backendName = QStringLiteral("headless");
+        }
     }
-    if (backendName == QLatin1String("drm")) {
-        QTextStream(stderr) << "The DRM backend is not implemented yet. Use --backend=wayland or --backend=headless.\n";
-        return 2;
-    }
-    if (backendName != QLatin1String("headless") && backendName != QLatin1String("wayland")) {
+    if (backendName != QLatin1String("headless") && backendName != QLatin1String("wayland")
+        && backendName != QLatin1String("drm")) {
         QTextStream(stderr) << "Unknown --backend value: " << backendName << "\n";
         return 2;
     }
@@ -348,27 +355,17 @@ int main(int argc, char* argv[])
     const std::string preferredSocket(socketUtf8.constData(), static_cast<std::size_t>(socketUtf8.size()));
 
     Phosphor::GpuDevice gpuDevice;
-    const bool useNullRhi = parser.isSet(nullRhiOption);
-#ifdef NDEBUG
-    const bool enableValidation = parser.isSet(testModeOption);
-#else
-    const bool enableValidation = true;
-#endif
-    const bool gpuReady = useNullRhi ? gpuDevice.initNull() : gpuDevice.initVulkan(enableValidation);
-    if (!gpuReady) {
-        QTextStream(stderr) << "Failed to initialize Phosphor GPU device: " << gpuDevice.lastError() << "\n";
-        return 1;
-    }
-
     Phosphor::Renderer renderer;
-    if (!renderer.init(&gpuDevice)) {
-        QTextStream(stderr) << "Failed to initialize Phosphor renderer\n";
-        return 1;
-    }
 
     std::unique_ptr<Phosphor::IBackend> backend;
     if (backendName == QLatin1String("wayland")) {
         backend = std::make_unique<Phosphor::WaylandBackend>(std::move(specs));
+    } else if (backendName == QLatin1String("drm")) {
+        Phosphor::DrmBackendOptions drmOpts;
+        if (parser.isSet(drmCardOption)) {
+            drmOpts.preferredCardPath = parser.value(drmCardOption).toUtf8().toStdString();
+        }
+        backend = std::make_unique<Phosphor::DrmBackend>(std::move(drmOpts));
     } else {
         backend = std::make_unique<Phosphor::HeadlessBackend>(std::move(specs));
     }
@@ -388,10 +385,34 @@ int main(int argc, char* argv[])
 
     if (!compositor.init(std::move(backend), preferredSocket)) {
         QTextStream(stderr) << "Failed to initialize Phosphor compositor (backend=" << backendName << ")\n";
-        renderer.shutdown();
+        return 1;
+    }
+
+    const bool useNullRhi = parser.isSet(nullRhiOption);
+#ifdef NDEBUG
+    const bool enableValidation = parser.isSet(testModeOption);
+#else
+    const bool enableValidation = true;
+#endif
+    const dev_t requiredDrmDev = compositor.backend() ? compositor.backend()->drmDeviceId() : 0;
+    const bool gpuReady = useNullRhi ? gpuDevice.initNull()
+                                     : gpuDevice.initVulkan(enableValidation, /*preferSoftware=*/false, requiredDrmDev);
+    if (!gpuReady) {
+        QTextStream(stderr) << "Failed to initialize Phosphor GPU device: " << gpuDevice.lastError() << "\n";
+        compositor.shutdown();
+        return 1;
+    }
+
+    if (!renderer.init(&gpuDevice)) {
+        QTextStream(stderr) << "Failed to initialize Phosphor renderer\n";
+        compositor.shutdown();
         gpuDevice.shutdown();
         return 1;
     }
+    compositor.outputs().forEach(
+        [&](Phosphor::OutputId oid, const Phosphor::OutputHot& oh, const Phosphor::OutputCold&) {
+            renderer.onOutputAdded(oid, oh.pixelWidth, oh.pixelHeight);
+        });
     renderer.attachCompositor(compositor);
 
     if (hasXkbOverride) {
@@ -421,8 +442,9 @@ int main(int argc, char* argv[])
     CommandRunnerContext cmdRunnerCtx{waylandDisplayName, ipcSocketPath};
     compositor.input().setCommandRunner(&handleUserCommandBind, &cmdRunnerCtx);
 
-    QElapsedTimer clock;
-    clock.start();
+    const auto monotonicNowMs = [&compositor]() -> std::uint32_t {
+        return static_cast<std::uint32_t>(compositor.currentMonotonicNs() / 1'000'000ULL);
+    };
 
     Phosphor::PlacementControllerOptions placementOpts;
     placementOpts.registerOnSessionBus = !parser.isSet(testModeOption);
@@ -445,9 +467,7 @@ int main(int argc, char* argv[])
 
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
     if (parser.isSet(testModeOption)) {
-        testIpcTarget = std::make_unique<Phosphor::TestIpcTarget>(&compositor, &gpuDevice, &renderer, [&clock]() {
-            return static_cast<std::uint32_t>(clock.elapsed());
-        });
+        testIpcTarget = std::make_unique<Phosphor::TestIpcTarget>(&compositor, &gpuDevice, &renderer, monotonicNowMs);
         (void)ipcRouter.registerTarget(QStringLiteral("test"), testIpcTarget.get());
     }
     if (!ipcSocketPath.isEmpty()) {
@@ -483,7 +503,7 @@ int main(int argc, char* argv[])
     // Zero-delay coalesced render trigger for host frame-ready wakeups.
     QTimer hostWakeTimer;
     hostWakeTimer.setSingleShot(true);
-    QObject::connect(&hostWakeTimer, &QTimer::timeout, &app, [&compositor, &renderer, &clock]() {
+    QObject::connect(&hostWakeTimer, &QTimer::timeout, &app, [&compositor, &renderer, &monotonicNowMs]() {
         compositor.display().dispatchPending(0);
         if (Phosphor::IBackend* b = compositor.backend()) {
             if (!b->dispatchEvents()) {
@@ -491,7 +511,7 @@ int main(int argc, char* argv[])
                 return;
             }
         }
-        (void)renderer.renderFrame(compositor, static_cast<std::uint32_t>(clock.elapsed()));
+        (void)renderer.renderFrame(compositor, monotonicNowMs());
     });
 
     FrameWakeContext wakeCtx{&hostWakeTimer};
@@ -516,7 +536,7 @@ int main(int argc, char* argv[])
     // Periodic 60 Hz frame tick executing the full render pipeline.
     QTimer frameTimer;
     frameTimer.setInterval(16);
-    QObject::connect(&frameTimer, &QTimer::timeout, &app, [&compositor, &renderer, &clock]() {
+    QObject::connect(&frameTimer, &QTimer::timeout, &app, [&compositor, &renderer, &monotonicNowMs]() {
         compositor.display().dispatchPending(0);
         if (Phosphor::IBackend* b = compositor.backend()) {
             if (!b->dispatchEvents()) {
@@ -524,12 +544,12 @@ int main(int argc, char* argv[])
                 return;
             }
         }
-        (void)renderer.renderFrame(compositor, static_cast<std::uint32_t>(clock.elapsed()));
+        (void)renderer.renderFrame(compositor, monotonicNowMs());
     });
     frameTimer.start();
 
     // Render initial background frame so captureOutput() and host windows show immediately.
-    (void)renderer.renderFrame(compositor, static_cast<std::uint32_t>(clock.elapsed()), /*forceRenderAll=*/true);
+    (void)renderer.renderFrame(compositor, monotonicNowMs(), /*forceRenderAll=*/true);
     compositor.display().flushClients();
 
     const int exitCode = app.exec();

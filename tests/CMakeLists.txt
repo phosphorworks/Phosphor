@@ -11,11 +11,12 @@ function(phosphor_configure_test_properties target)
         "${test_env_dir}/cache"
         "${test_env_dir}/data"
         "${test_env_dir}/state"
+        "${test_env_dir}/runtime"
     )
     set_tests_properties(${target} PROPERTIES
         TIMEOUT 60
-        ENVIRONMENT "HOME=${test_env_dir}/home;XDG_CONFIG_HOME=${test_env_dir}/config;XDG_CACHE_HOME=${test_env_dir}/cache;XDG_DATA_HOME=${test_env_dir}/data;XDG_STATE_HOME=${test_env_dir}/state"
-        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_VK_VALIDATION=unset:;XKB_DEFAULT_RULES=unset:;XKB_DEFAULT_MODEL=unset:;XKB_DEFAULT_LAYOUT=unset:;XKB_DEFAULT_VARIANT=unset:;XKB_DEFAULT_OPTIONS=unset:"
+        ENVIRONMENT "HOME=${test_env_dir}/home;XDG_CONFIG_HOME=${test_env_dir}/config;XDG_CACHE_HOME=${test_env_dir}/cache;XDG_DATA_HOME=${test_env_dir}/data;XDG_STATE_HOME=${test_env_dir}/state;XDG_RUNTIME_DIR=${test_env_dir}/runtime"
+        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_VK_VALIDATION=unset:;XDG_VTNR=unset:;SEATD_SOCK=unset:;LIBSEAT_BACKEND=unset:;XKB_DEFAULT_RULES=unset:;XKB_DEFAULT_MODEL=unset:;XKB_DEFAULT_LAYOUT=unset:;XKB_DEFAULT_VARIANT=unset:;XKB_DEFAULT_OPTIONS=unset:"
     )
 endfunction()
 
@@ -475,6 +476,62 @@ endif()
 add_test(NAME test_phase7c_overlays COMMAND test_phase7c_overlays)
 phosphor_configure_test_properties(test_phase7c_overlays)
 set_property(TEST test_phase7c_overlays APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+)
+
+add_executable(test_phase8_drm
+    test_phase8_drm.cpp
+    "${TEST_WLR_OUTPUT_MGMT_CLIENT_HDR}"
+    "${TEST_WLR_OUTPUT_POWER_CLIENT_HDR}"
+    "${TEST_WLR_GAMMA_CONTROL_CLIENT_HDR}"
+)
+add_dependencies(test_phase8_drm phosphor_wayland_backend)
+target_include_directories(test_phase8_drm
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase8_drm
+    PRIVATE
+        phosphor_core
+        phosphor_drm_backend
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::LIBDRM
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase8_drm PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase8_drm COMMAND test_phase8_drm)
+phosphor_configure_test_properties(test_phase8_drm)
+
+add_executable(test_phase8_gpu_recovery
+    test_phase8_gpu_recovery.cpp
+)
+add_dependencies(test_phase8_gpu_recovery phosphor_wayland_backend)
+target_link_libraries(test_phase8_gpu_recovery
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_placement
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Quick
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase8_gpu_recovery PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase8_gpu_recovery COMMAND test_phase8_gpu_recovery)
+phosphor_configure_test_properties(test_phase8_gpu_recovery)
+set_property(TEST test_phase8_gpu_recovery APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
     "QSG_RHI_BACKEND=unset:"
 )

@@ -1,0 +1,1464 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/drm/KmsDevice.h>
+#include <backend/drm/KmsHelpers.h>
+
+#include <drm_fourcc.h>
+#include <unistd.h>
+#include <xf86drmMode.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_set>
+
+namespace Phosphor {
+namespace {
+
+constexpr std::uint32_t kFixed16Shift = 16;
+
+[[nodiscard]] std::uint64_t toFixed16(std::int32_t px) noexcept
+{
+    return static_cast<std::uint64_t>(std::max<std::int32_t>(0, px)) << kFixed16Shift;
+}
+
+} // namespace
+
+KmsDevice::KmsDevice(std::unique_ptr<IKmsOps> ops)
+    : m_ops(ops ? std::move(ops) : createRealKmsOps())
+{
+}
+
+KmsDevice::~KmsDevice()
+{
+    shutdown();
+}
+
+bool KmsDevice::init(int drmFd)
+{
+    shutdown();
+    if (drmFd < 0 || !m_ops) {
+        return false;
+    }
+    m_drmFd = drmFd;
+    if (!m_ops->initCaps(m_drmFd, m_cursorWidth, m_cursorHeight, m_supportsAddFb2Modifiers, m_hasMonotonicTimestamps)) {
+        m_drmFd = -1;
+        return false;
+    }
+    if (!m_ops->probeResources(m_drmFd, m_connectors, m_crtcs, m_planes)) {
+        m_drmFd = -1;
+        return false;
+    }
+
+    // Record inherited previous-master MODE_ID blobs so we never destroy them.
+    m_inheritedModeBlobs.clear();
+    for (const KmsCrtcInfo& crtc : m_crtcs) {
+        if (crtc.inheritedModeBlobId != 0) {
+            m_inheritedModeBlobs.insert(crtc.inheritedModeBlobId);
+        }
+    }
+
+    const std::vector<KmsAssignment> assignments = matchConnectorsToCrtcs(m_connectors, m_crtcs, m_planes);
+    m_outputs.clear();
+    m_outputs.reserve(assignments.size());
+
+    for (const KmsAssignment& asgn : assignments) {
+        const KmsConnectorInfo* const conn = findConnector(asgn.connectorId);
+        if (!conn) {
+            continue;
+        }
+        KmsOutput out;
+        out.connectorId = asgn.connectorId;
+        out.crtcId = asgn.crtcId;
+        out.pipeIndex = asgn.pipeIndex;
+        out.primaryPlaneId = asgn.primaryPlaneId;
+        out.cursorPlaneId = asgn.cursorPlaneId;
+        out.enabled = true;
+        out.powerOn = true;
+        out.fullModesetRequired = true;
+        out.clearLinkStatus = conn->hasLinkStatus && conn->linkStatus == DRM_MODE_LINK_STATUS_BAD;
+        if (const KmsMode* const pref = selectPreferredMode(*conn)) {
+            out.currentMode = *pref;
+        }
+        if (const KmsCrtcInfo* const crtc = findCrtc(asgn.crtcId); crtc && crtc->inheritedModeBlobId != 0) {
+            out.activeModeBlobId = crtc->inheritedModeBlobId;
+        }
+        m_outputs.push_back(std::move(out));
+    }
+
+    m_sessionActive = true;
+    m_initialized = true;
+    return true;
+}
+
+void KmsDevice::shutdown()
+{
+    if (m_ops && m_drmFd >= 0) {
+        for (KmsOutput& out : m_outputs) {
+            destroyOutputResources(out);
+        }
+        for (auto& [key, rec] : m_fbCache) {
+            destroyFramebufferRecord(rec);
+        }
+        for (KmsFbRecord& rec : m_retiredFbs) {
+            destroyFramebufferRecord(rec);
+        }
+    }
+    m_fbCache.clear();
+    m_retiredFbs.clear();
+    m_gemHandleRefCounts.clear();
+    m_outputs.clear();
+    m_connectors.clear();
+    m_crtcs.clear();
+    m_planes.clear();
+    m_inheritedModeBlobs.clear();
+    m_drmFd = -1;
+    m_initialized = false;
+    m_sessionActive = true;
+}
+
+void KmsDevice::destroyCompositorBlob(std::uint32_t blobId)
+{
+    if (blobId == 0 || m_drmFd < 0 || !m_ops) {
+        return;
+    }
+    // Never destroy a previous-master MODE_ID blob inherited at startup.
+    if (m_inheritedModeBlobs.find(blobId) != m_inheritedModeBlobs.end()) {
+        return;
+    }
+    (void)m_ops->destroyPropertyBlob(m_drmFd, blobId);
+}
+
+void KmsDevice::destroyOutputResources(KmsOutput& out)
+{
+    destroyCompositorBlob(out.activeModeBlobId);
+    out.activeModeBlobId = 0;
+    destroyCompositorBlob(out.activeGammaBlobId);
+    out.activeGammaBlobId = 0;
+    destroyCompositorBlob(out.activeDamageBlobId);
+    out.activeDamageBlobId = 0;
+    out.hasPendingGammaOnResume = false;
+    out.pendingGammaOnResume.clear();
+    for (KmsDumbBuffer& buf : out.cursorBuffers) {
+        if (buf.handle != 0 || buf.fbId != 0) {
+            m_ops->destroyDumbBuffer(m_drmFd, buf);
+        }
+    }
+    for (KmsDumbBuffer& buf : out.shmFallbackBuffers) {
+        if (buf.handle != 0 || buf.fbId != 0) {
+            m_ops->destroyDumbBuffer(m_drmFd, buf);
+        }
+    }
+    out.hwCursorActive = false;
+    out.hwCursorVisible = false;
+    out.cursorCommitPending = false;
+    out.cursorFbId = 0;
+    out.lastCursorContentSerial = 0;
+    out.flipPending = false;
+    out.pendingFlipKind = KmsPendingFlipKind::None;
+    out.currentFbKey = 0;
+    out.pendingFbKey = 0;
+    out.currentFbId = 0;
+}
+
+KmsOutput* KmsDevice::findOutputByConnector(std::uint32_t connectorId) noexcept
+{
+    for (KmsOutput& o : m_outputs) {
+        if (o.connectorId == connectorId) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+const KmsOutput* KmsDevice::findOutputByConnector(std::uint32_t connectorId) const noexcept
+{
+    for (const KmsOutput& o : m_outputs) {
+        if (o.connectorId == connectorId) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+KmsOutput* KmsDevice::findOutputById(OutputId outputId) noexcept
+{
+    for (KmsOutput& o : m_outputs) {
+        if (o.outputId == outputId) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+const KmsOutput* KmsDevice::findOutputById(OutputId outputId) const noexcept
+{
+    for (const KmsOutput& o : m_outputs) {
+        if (o.outputId == outputId) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+KmsOutput* KmsDevice::findOutputByCrtc(std::uint32_t crtcId) noexcept
+{
+    for (KmsOutput& o : m_outputs) {
+        if (o.crtcId == crtcId) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+const KmsConnectorInfo* KmsDevice::findConnector(std::uint32_t connectorId) const noexcept
+{
+    for (const KmsConnectorInfo& c : m_connectors) {
+        if (c.connectorId == connectorId) {
+            return &c;
+        }
+    }
+    return nullptr;
+}
+
+const KmsCrtcInfo* KmsDevice::findCrtc(std::uint32_t crtcId) const noexcept
+{
+    for (const KmsCrtcInfo& c : m_crtcs) {
+        if (c.crtcId == crtcId) {
+            return &c;
+        }
+    }
+    return nullptr;
+}
+
+const KmsPlaneInfo* KmsDevice::findPlane(std::uint32_t planeId) const noexcept
+{
+    for (const KmsPlaneInfo& p : m_planes) {
+        if (p.planeId == planeId) {
+            return &p;
+        }
+    }
+    return nullptr;
+}
+
+const KmsFbRecord* KmsDevice::findFramebufferById(OutputId outputId, std::uint32_t fbId) const noexcept
+{
+    if (fbId == 0) {
+        return nullptr;
+    }
+    for (const auto& [key, rec] : m_fbCache) {
+        if (key.outputId == outputId && rec.fbId == fbId) {
+            return &rec;
+        }
+    }
+    for (const KmsFbRecord& rec : m_retiredFbs) {
+        if (rec.outputId == outputId && rec.fbId == fbId) {
+            return &rec;
+        }
+    }
+    return nullptr;
+}
+
+void KmsDevice::bindOutputId(std::uint32_t connectorId, OutputId outputId)
+{
+    if (KmsOutput* const out = findOutputByConnector(connectorId)) {
+        out->outputId = outputId;
+    }
+}
+
+std::vector<DrmFormatModifier> KmsDevice::preferredFormats(OutputId outputId) const
+{
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return {};
+    }
+    const KmsPlaneInfo* const plane = findPlane(out->primaryPlaneId);
+    if (!plane) {
+        return {};
+    }
+    return plane->formats;
+}
+
+bool KmsDevice::supportsHardwareGamma(OutputId outputId) const noexcept
+{
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    const KmsCrtcInfo* const crtc = findCrtc(out->crtcId);
+    return crtc && crtc->props.gammaLut != 0 && crtc->gammaLutSize > 0 && crtc->gammaLutSize <= kMaxGammaLutSize;
+}
+
+std::uint32_t KmsDevice::hardwareGammaSize(OutputId outputId) const noexcept
+{
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return 0;
+    }
+    const KmsCrtcInfo* const crtc = findCrtc(out->crtcId);
+    if (!crtc || crtc->props.gammaLut == 0 || crtc->gammaLutSize == 0 || crtc->gammaLutSize > kMaxGammaLutSize) {
+        return 0;
+    }
+    return crtc->gammaLutSize;
+}
+
+std::uint32_t KmsDevice::gemHandleRefCount(std::uint32_t handle) const noexcept
+{
+    const auto it = m_gemHandleRefCounts.find(handle);
+    return it != m_gemHandleRefCounts.end() ? it->second : 0;
+}
+
+bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stagedStates, bool commit,
+                                   bool nonblockingPageFlip, void* flipUserData, bool nonblockingOnly)
+{
+    if (!m_initialized || !m_ops || m_drmFd < 0 || stagedStates.empty()) {
+        return false;
+    }
+    if (commit && !m_sessionActive) {
+        return false;
+    }
+
+    std::vector<AtomicPropUpdate> updates;
+    std::vector<CreatedBlobRecord> createdBlobs;
+    createdBlobs.reserve(stagedStates.size());
+
+    bool needsModeset = false;
+    bool buildOk = true;
+
+    auto addProp = [&](std::uint32_t objId, std::uint32_t propId, std::uint64_t val) {
+        if (objId != 0 && propId != 0) {
+            updates.push_back(AtomicPropUpdate{objId, propId, val});
+        }
+    };
+
+    for (const KmsStagedOutputState& st : stagedStates) {
+        const KmsConnectorInfo* const conn = findConnector(st.connectorId);
+        const KmsCrtcInfo* const crtc = findCrtc(st.crtcId);
+        const KmsPlaneInfo* const primary = findPlane(st.primaryPlaneId);
+        if (!conn || !crtc || !primary) {
+            buildOk = false;
+            break;
+        }
+
+        // Push the record before creating any blobs so rollback always frees every blob created here.
+        CreatedBlobRecord& blobRec = createdBlobs.emplace_back();
+        blobRec.connectorId = st.connectorId;
+        blobRec.hasGammaUpdate = st.hasGammaUpdate;
+
+        const bool wantActive = st.enabled && st.powerOn;
+        if (st.fullModesetRequired) {
+            needsModeset = true;
+        }
+
+        if (!wantActive) {
+            needsModeset = true;
+            addProp(conn->connectorId, conn->props.crtcId, st.enabled ? crtc->crtcId : 0);
+            addProp(crtc->crtcId, crtc->props.active, 0);
+            if (!st.enabled) {
+                addProp(crtc->crtcId, crtc->props.modeId, 0);
+            }
+            addProp(primary->planeId, primary->props.fbId, 0);
+            addProp(primary->planeId, primary->props.crtcId, 0);
+            if (const KmsPlaneInfo* const cursorPlane = findPlane(st.cursorPlaneId)) {
+                addProp(cursorPlane->planeId, cursorPlane->props.fbId, 0);
+                addProp(cursorPlane->planeId, cursorPlane->props.crtcId, 0);
+            }
+            continue;
+        }
+
+        addProp(conn->connectorId, conn->props.crtcId, crtc->crtcId);
+        addProp(crtc->crtcId, crtc->props.active, 1);
+
+        if (st.hasMode) {
+            std::uint32_t modeBlobId = 0;
+            if (!m_ops->createPropertyBlob(m_drmFd, &st.mode.raw, sizeof(drmModeModeInfo), modeBlobId)) {
+                buildOk = false;
+                break;
+            }
+            blobRec.modeBlobId = modeBlobId;
+            addProp(crtc->crtcId, crtc->props.modeId, modeBlobId);
+            needsModeset = true;
+        }
+
+        if (st.fullModesetRequired || st.hasMode) {
+            if (st.setMaxBpc && conn->hasMaxBpc && conn->props.maxBpc != 0) {
+                addProp(conn->connectorId, conn->props.maxBpc, st.maxBpc);
+            }
+            if (st.clearLinkStatus && conn->hasLinkStatus && conn->props.linkStatus != 0) {
+                addProp(conn->connectorId, conn->props.linkStatus, DRM_MODE_LINK_STATUS_GOOD);
+            }
+        }
+
+        if (crtc->props.vrrEnabled != 0) {
+            addProp(crtc->crtcId, crtc->props.vrrEnabled, (st.adaptiveSync && conn->vrrCapable) ? 1 : 0);
+        }
+
+        if (st.hasGammaUpdate && crtc->props.gammaLut != 0) {
+            if (st.gammaLut.empty()) {
+                addProp(crtc->crtcId, crtc->props.gammaLut, 0);
+            } else {
+                std::uint32_t gammaBlobId = 0;
+                if (!m_ops->createPropertyBlob(m_drmFd, st.gammaLut.data(), st.gammaLut.size() * sizeof(drm_color_lut),
+                                               gammaBlobId)) {
+                    buildOk = false;
+                    break;
+                }
+                blobRec.gammaBlobId = gammaBlobId;
+                addProp(crtc->crtcId, crtc->props.gammaLut, gammaBlobId);
+            }
+        } else if (st.fullModesetRequired && crtc->props.gammaLut != 0) {
+            // Re-apply active hardware gamma LUT on full modeset (for example after VT resume).
+            if (const KmsOutput* const existingOut = findOutputByConnector(st.connectorId)) {
+                addProp(crtc->crtcId, crtc->props.gammaLut, existingOut->activeGammaBlobId);
+            }
+        }
+
+        if (st.primaryFbId != 0) {
+            const std::int32_t fbW = st.primaryFbWidth > 0 ? st.primaryFbWidth : st.mode.width;
+            const std::int32_t fbH = st.primaryFbHeight > 0 ? st.primaryFbHeight : st.mode.height;
+            addProp(primary->planeId, primary->props.fbId, st.primaryFbId);
+            addProp(primary->planeId, primary->props.crtcId, crtc->crtcId);
+            addProp(primary->planeId, primary->props.srcX, 0);
+            addProp(primary->planeId, primary->props.srcY, 0);
+            addProp(primary->planeId, primary->props.srcW, toFixed16(fbW));
+            addProp(primary->planeId, primary->props.srcH, toFixed16(fbH));
+            addProp(primary->planeId, primary->props.crtcX, 0);
+            addProp(primary->planeId, primary->props.crtcY, 0);
+            addProp(primary->planeId, primary->props.crtcW, static_cast<std::uint64_t>(std::max(0, fbW)));
+            addProp(primary->planeId, primary->props.crtcH, static_cast<std::uint64_t>(std::max(0, fbH)));
+
+            if (st.inFenceFd >= 0 && primary->props.inFenceFd != 0) {
+                addProp(primary->planeId, primary->props.inFenceFd, static_cast<std::uint64_t>(st.inFenceFd));
+            }
+            if (!st.damageClips.empty() && primary->props.fbDamageClips != 0) {
+                std::uint32_t damageBlobId = 0;
+                if (m_ops->createPropertyBlob(m_drmFd, st.damageClips.data(),
+                                              st.damageClips.size() * sizeof(drm_mode_rect), damageBlobId)) {
+                    blobRec.damageBlobId = damageBlobId;
+                    addProp(primary->planeId, primary->props.fbDamageClips, damageBlobId);
+                }
+            }
+        }
+
+        if (st.updateCursor) {
+            if (const KmsPlaneInfo* const cursorPlane = findPlane(st.cursorPlaneId)) {
+                if (st.cursorEnabled && st.cursorFbId != 0 && st.cursorW > 0 && st.cursorH > 0) {
+                    addProp(cursorPlane->planeId, cursorPlane->props.fbId, st.cursorFbId);
+                    addProp(cursorPlane->planeId, cursorPlane->props.crtcId, crtc->crtcId);
+                    addProp(cursorPlane->planeId, cursorPlane->props.srcX, 0);
+                    addProp(cursorPlane->planeId, cursorPlane->props.srcY, 0);
+                    addProp(cursorPlane->planeId, cursorPlane->props.srcW,
+                            toFixed16(static_cast<std::int32_t>(st.cursorW)));
+                    addProp(cursorPlane->planeId, cursorPlane->props.srcH,
+                            toFixed16(static_cast<std::int32_t>(st.cursorH)));
+                    addProp(cursorPlane->planeId, cursorPlane->props.crtcX, static_cast<std::uint64_t>(st.cursorX));
+                    addProp(cursorPlane->planeId, cursorPlane->props.crtcY, static_cast<std::uint64_t>(st.cursorY));
+                    addProp(cursorPlane->planeId, cursorPlane->props.crtcW, st.cursorW);
+                    addProp(cursorPlane->planeId, cursorPlane->props.crtcH, st.cursorH);
+                } else {
+                    addProp(cursorPlane->planeId, cursorPlane->props.fbId, 0);
+                    addProp(cursorPlane->planeId, cursorPlane->props.crtcId, 0);
+                }
+            }
+        }
+    }
+
+    auto rollbackCreatedBlobs = [&]() {
+        for (const CreatedBlobRecord& rec : createdBlobs) {
+            destroyCompositorBlob(rec.modeBlobId);
+            destroyCompositorBlob(rec.gammaBlobId);
+            destroyCompositorBlob(rec.damageBlobId);
+        }
+    };
+
+    if (!buildOk) {
+        rollbackCreatedBlobs();
+        return false;
+    }
+
+    const std::uint32_t testFlags = DRM_MODE_ATOMIC_TEST_ONLY | (needsModeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0u);
+    const int testRc = m_ops->atomicCommit(m_drmFd, updates, testFlags, nullptr);
+    if (testRc != 0) {
+        rollbackCreatedBlobs();
+        return false;
+    }
+
+    if (!commit) {
+        // TEST_ONLY succeeded. Always destroy temporary blobs created for the test.
+        rollbackCreatedBlobs();
+        return true;
+    }
+
+    std::uint32_t commitFlags = needsModeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0u;
+    if (nonblockingPageFlip && !needsModeset) {
+        commitFlags |= DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
+    } else if (nonblockingPageFlip && needsModeset) {
+        commitFlags |= DRM_MODE_PAGE_FLIP_EVENT;
+    } else if (nonblockingOnly && !needsModeset) {
+        commitFlags |= DRM_MODE_ATOMIC_NONBLOCK;
+    }
+
+    const int commitRc = m_ops->atomicCommit(m_drmFd, updates, commitFlags, flipUserData);
+    if (commitRc != 0) {
+        rollbackCreatedBlobs();
+        return false;
+    }
+
+    // Commit succeeded: replace compositor-owned active blobs (never destroying inherited ones).
+    bool releasedAnyInactive = false;
+    for (std::size_t i = 0; i < stagedStates.size(); ++i) {
+        const KmsStagedOutputState& st = stagedStates[i];
+        const CreatedBlobRecord& rec = createdBlobs[i];
+        KmsOutput* const out = findOutputByConnector(st.connectorId);
+        if (!out) {
+            destroyCompositorBlob(rec.modeBlobId);
+            destroyCompositorBlob(rec.gammaBlobId);
+            destroyCompositorBlob(rec.damageBlobId);
+            continue;
+        }
+        const bool wantActive = st.enabled && st.powerOn;
+        out->enabled = st.enabled;
+        out->powerOn = st.powerOn;
+        out->adaptiveSync = st.adaptiveSync;
+        if (st.hasMode) {
+            out->currentMode = st.mode;
+        }
+        if (rec.modeBlobId != 0) {
+            destroyCompositorBlob(out->activeModeBlobId);
+            out->activeModeBlobId = rec.modeBlobId;
+        } else if (!st.enabled) {
+            destroyCompositorBlob(out->activeModeBlobId);
+            out->activeModeBlobId = 0;
+        }
+        if (rec.hasGammaUpdate) {
+            destroyCompositorBlob(out->activeGammaBlobId);
+            out->activeGammaBlobId = rec.gammaBlobId;
+            out->hasPendingGammaOnResume = false;
+            out->pendingGammaOnResume.clear();
+        }
+        // Damage clips are consumed by the kernel during atomic commit.
+        destroyCompositorBlob(out->activeDamageBlobId);
+        out->activeDamageBlobId = 0;
+        destroyCompositorBlob(rec.damageBlobId);
+
+        if (!wantActive) {
+            out->currentFbId = 0;
+            out->currentFbKey = 0;
+            out->pendingFbKey = 0;
+            out->pendingFlipKind = KmsPendingFlipKind::None;
+            out->flipPending = false;
+            out->hwCursorVisible = false;
+            out->cursorCommitPending = false;
+            out->cursorFbId = 0;
+            out->fullModesetRequired = true;
+            releasedAnyInactive = true;
+        } else {
+            if (st.updateCursor) {
+                out->cursorCommitPending = false;
+            }
+            if (st.primaryFbId != 0) {
+                out->currentFbId = st.primaryFbId;
+                out->fullModesetRequired = false;
+                out->clearLinkStatus = false;
+            } else if (st.hasMode) {
+                // Mode changed without a matching-size FB yet: keep fullModesetRequired for the next frame.
+                out->currentFbId = 0;
+                out->currentFbKey = 0;
+                out->fullModesetRequired = true;
+                releasedAnyInactive = true;
+            }
+        }
+    }
+
+    if (releasedAnyInactive) {
+        releaseRetiredFramebuffers();
+    }
+
+    return true;
+}
+
+bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit)
+{
+    if (!m_initialized || proposals.empty()) {
+        return true;
+    }
+
+    std::vector<KmsStagedOutputState> staged;
+    staged.reserve(proposals.size());
+
+    for (const OutputConfigProposal& prop : proposals) {
+        const KmsOutput* const out = findOutputById(prop.output);
+        if (!out) {
+            return false;
+        }
+        const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+        if (!conn) {
+            return false;
+        }
+
+        KmsStagedOutputState st;
+        st.connectorId = out->connectorId;
+        st.crtcId = out->crtcId;
+        st.primaryPlaneId = out->primaryPlaneId;
+        st.cursorPlaneId = out->cursorPlaneId;
+        st.enabled = prop.enabled;
+        // Keep powerOn independent of enabled so disable-then-enable restores ACTIVE=1.
+        st.powerOn = out->powerOn;
+        st.adaptiveSync = prop.hasAdaptiveSync ? prop.adaptiveSync : out->adaptiveSync;
+        st.fullModesetRequired = true;
+        st.clearLinkStatus = out->clearLinkStatus;
+        if (conn->hasMaxBpc) {
+            st.setMaxBpc = true;
+            st.maxBpc = computeMaxBpcForFormat(out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
+        }
+
+        if (prop.enabled) {
+            if (prop.hasMode) {
+                const KmsMode* const matched = findMatchingMode(*conn, prop.width, prop.height, prop.refreshMilliHz);
+                if (!matched) {
+                    return false;
+                }
+                st.mode = *matched;
+                st.hasMode = true;
+            } else if (out->currentMode.width > 0 && out->currentMode.height > 0) {
+                st.mode = out->currentMode;
+                st.hasMode = true;
+            }
+
+            // Attach the existing primary FB only when its dimensions match the target mode.
+            if (out->currentFbId != 0) {
+                const KmsFbRecord* const fbRec = findFramebufferById(out->outputId, out->currentFbId);
+                const std::int32_t targetW = st.hasMode ? st.mode.width : out->currentMode.width;
+                const std::int32_t targetH = st.hasMode ? st.mode.height : out->currentMode.height;
+                if (!fbRec || (fbRec->width == targetW && fbRec->height == targetH)) {
+                    st.primaryFbId = out->currentFbId;
+                    st.primaryFbWidth = fbRec ? fbRec->width : targetW;
+                    st.primaryFbHeight = fbRec ? fbRec->height : targetH;
+                }
+            }
+        }
+        staged.push_back(std::move(st));
+    }
+
+    // Validate and commit all proposed connectors together in one atomic request.
+    return testOrCommitStaged(staged, commit, /*nonblockingPageFlip=*/false, nullptr);
+}
+
+bool KmsDevice::setOutputPowerMode(OutputId outputId, bool powerOn)
+{
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.fullModesetRequired = true;
+    if (powerOn && out->enabled && out->currentMode.width > 0 && out->currentMode.height > 0) {
+        st.hasMode = true;
+        st.mode = out->currentMode;
+        if (out->currentFbId != 0) {
+            st.primaryFbId = out->currentFbId;
+            st.primaryFbWidth = out->currentMode.width;
+            st.primaryFbHeight = out->currentMode.height;
+        }
+    }
+    return testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+}
+
+bool KmsDevice::setOutputGammaLut(OutputId outputId, std::span<const std::uint16_t> red,
+                                  std::span<const std::uint16_t> green, std::span<const std::uint16_t> blue)
+{
+    if (!supportsHardwareGamma(outputId)) {
+        return true;
+    }
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    const std::uint32_t expectedSize = hardwareGammaSize(outputId);
+    if (!red.empty() && (red.size() != expectedSize || green.size() != expectedSize || blue.size() != expectedSize)) {
+        return false;
+    }
+
+    std::vector<drm_color_lut> lut;
+    if (!red.empty()) {
+        lut.resize(red.size());
+        for (std::size_t i = 0; i < red.size(); ++i) {
+            lut[i].red = red[i];
+            lut[i].green = green[i];
+            lut[i].blue = blue[i];
+            lut[i].reserved = 0;
+        }
+    }
+
+    // While VT-switched away or while the output is disabled/DPMS-off, queue the LUT
+    // update and apply it on the next active modeset instead of wiping activeGammaBlobId.
+    if (!m_sessionActive || !out->enabled || !out->powerOn) {
+        out->hasPendingGammaOnResume = true;
+        out->pendingGammaOnResume = std::move(lut);
+        return true;
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.primaryFbId = out->currentFbId;
+    st.primaryFbWidth = out->currentMode.width;
+    st.primaryFbHeight = out->currentMode.height;
+    st.hasGammaUpdate = true;
+    st.gammaLut = std::move(lut);
+    return testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+}
+
+std::uint32_t KmsDevice::ensureDmabufFramebuffer(OutputId outputId, const DmabufExportInfo& buffer)
+{
+    if (!m_initialized || !m_ops || m_drmFd < 0 || !outputId.isValid() || buffer.bufferKey == 0
+        || buffer.planeCount == 0 || buffer.planeCount > 4 || buffer.width <= 0 || buffer.height <= 0) {
+        return 0;
+    }
+    const FbCacheKey cacheKey{outputId, buffer.bufferKey};
+    if (const auto it = m_fbCache.find(cacheKey); it != m_fbCache.end()) {
+        return it->second.fbId;
+    }
+
+    std::array<std::uint32_t, 4> handles{0, 0, 0, 0};
+    std::array<std::uint32_t, 4> pitches{0, 0, 0, 0};
+    std::array<std::uint32_t, 4> offsets{0, 0, 0, 0};
+    std::array<std::uint64_t, 4> modifiers{0, 0, 0, 0};
+
+    std::vector<std::uint32_t> importedHandles;
+    importedHandles.reserve(buffer.planeCount);
+
+    for (std::uint32_t i = 0; i < buffer.planeCount; ++i) {
+        std::uint32_t handle = 0;
+        if (!m_ops->primeFdToHandle(m_drmFd, buffer.planes[i].fd, handle)) {
+            for (const std::uint32_t h : importedHandles) {
+                if (const auto rit = m_gemHandleRefCounts.find(h); rit != m_gemHandleRefCounts.end()) {
+                    if (--rit->second == 0) {
+                        m_gemHandleRefCounts.erase(rit);
+                        (void)m_ops->closeBufferHandle(m_drmFd, h);
+                    }
+                }
+            }
+            return 0;
+        }
+        handles[i] = handle;
+        pitches[i] = buffer.planes[i].stride;
+        offsets[i] = buffer.planes[i].offset;
+        modifiers[i] = buffer.modifier;
+        ++m_gemHandleRefCounts[handle];
+        importedHandles.push_back(handle);
+    }
+
+    const bool useModifiers = m_supportsAddFb2Modifiers && buffer.modifier != kDrmFormatModInvalid;
+    std::uint32_t fbId = 0;
+    if (!m_ops->addFb2(m_drmFd, static_cast<std::uint32_t>(buffer.width), static_cast<std::uint32_t>(buffer.height),
+                       buffer.drmFormat, handles, pitches, offsets, modifiers, useModifiers, fbId)) {
+        for (const std::uint32_t h : importedHandles) {
+            if (const auto rit = m_gemHandleRefCounts.find(h); rit != m_gemHandleRefCounts.end()) {
+                if (--rit->second == 0) {
+                    m_gemHandleRefCounts.erase(rit);
+                    (void)m_ops->closeBufferHandle(m_drmFd, h);
+                }
+            }
+        }
+        return 0;
+    }
+
+    KmsFbRecord rec;
+    rec.outputId = outputId;
+    rec.fbId = fbId;
+    rec.bufferKey = buffer.bufferKey;
+    rec.width = buffer.width;
+    rec.height = buffer.height;
+    rec.drmFormat = buffer.drmFormat;
+    rec.modifier = buffer.modifier;
+    rec.gemHandles = handles;
+    rec.handleCount = buffer.planeCount;
+    m_fbCache.emplace(cacheKey, rec);
+    return fbId;
+}
+
+void KmsDevice::destroyFramebufferRecord(KmsFbRecord& rec)
+{
+    if (rec.fbId != 0 && m_ops && m_drmFd >= 0) {
+        (void)m_ops->removeFb(m_drmFd, rec.fbId);
+        rec.fbId = 0;
+    }
+    for (std::uint32_t i = 0; i < rec.handleCount && i < 4; ++i) {
+        const std::uint32_t h = rec.gemHandles[i];
+        if (h == 0) {
+            continue;
+        }
+        if (const auto it = m_gemHandleRefCounts.find(h); it != m_gemHandleRefCounts.end()) {
+            if (--it->second == 0) {
+                m_gemHandleRefCounts.erase(it);
+                if (m_ops && m_drmFd >= 0) {
+                    (void)m_ops->closeBufferHandle(m_drmFd, h);
+                }
+            }
+        }
+        rec.gemHandles[i] = 0;
+    }
+    rec.handleCount = 0;
+}
+
+void KmsDevice::releaseRetiredFramebuffers()
+{
+    for (auto it = m_retiredFbs.begin(); it != m_retiredFbs.end();) {
+        bool stillInUse = false;
+        for (const KmsOutput& out : m_outputs) {
+            if (out.outputId == it->outputId
+                && (out.currentFbKey == it->bufferKey || out.pendingFbKey == it->bufferKey
+                    || (it->fbId != 0 && out.currentFbId == it->fbId))) {
+                stillInUse = true;
+                break;
+            }
+        }
+        if (!stillInUse) {
+            destroyFramebufferRecord(*it);
+            it = m_retiredFbs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void KmsDevice::retireBuffer(OutputId outputId, std::uint64_t bufferKey)
+{
+    const FbCacheKey cacheKey{outputId, bufferKey};
+    const auto it = m_fbCache.find(cacheKey);
+    if (it == m_fbCache.end()) {
+        return;
+    }
+    // Move to the retired list so a future bufferKey reuse never resurrects a stale FB.
+    m_retiredFbs.push_back(it->second);
+    m_fbCache.erase(it);
+    releaseRetiredFramebuffers();
+}
+
+bool KmsDevice::isBufferBusy(OutputId outputId, std::uint64_t bufferKey) const noexcept
+{
+    if (bufferKey == 0) {
+        return false;
+    }
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    return out->currentFbKey == bufferKey || out->pendingFbKey == bufferKey;
+}
+
+bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
+                                   const OutputDamageRing::DamageList& damagePx, void* flipUserData)
+{
+    auto closeFence = [&]() {
+        if (renderDoneSyncFd >= 0) {
+            ::close(renderDoneSyncFd);
+            renderDoneSyncFd = -1;
+        }
+    };
+
+    if (!m_initialized || !m_sessionActive) {
+        closeFence();
+        return false;
+    }
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out || !out->enabled || !out->powerOn || out->flipPending) {
+        closeFence();
+        return false;
+    }
+    const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+    const KmsPlaneInfo* const primary = findPlane(out->primaryPlaneId);
+    if (!conn || !primary) {
+        closeFence();
+        return false;
+    }
+
+    const std::uint32_t fbId = ensureDmabufFramebuffer(outputId, buffer);
+    if (fbId == 0) {
+        closeFence();
+        return false;
+    }
+
+    // When the primary plane lacks IN_FENCE_FD, wait for the render-done fence on CPU before flipping.
+    int atomicInFence = -1;
+    if (renderDoneSyncFd >= 0) {
+        if (primary->props.inFenceFd != 0) {
+            atomicInFence = renderDoneSyncFd;
+        } else {
+            (void)waitSyncFile(renderDoneSyncFd, 1000);
+            closeFence();
+        }
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.primaryFbId = fbId;
+    st.primaryFbWidth = buffer.width;
+    st.primaryFbHeight = buffer.height;
+    st.primaryDrmFormat = buffer.drmFormat;
+    st.inFenceFd = atomicInFence;
+    st.fullModesetRequired = out->fullModesetRequired;
+    st.clearLinkStatus = out->clearLinkStatus;
+    if (out->fullModesetRequired && out->currentMode.width > 0 && out->currentMode.height > 0) {
+        st.hasMode = true;
+        st.mode = out->currentMode;
+    }
+    if (out->fullModesetRequired && conn->hasMaxBpc) {
+        st.setMaxBpc = true;
+        st.maxBpc = computeMaxBpcForFormat(buffer.drmFormat, conn->minBpc, conn->maxBpc);
+    }
+    if (out->hasPendingGammaOnResume) {
+        st.hasGammaUpdate = true;
+        st.gammaLut = out->pendingGammaOnResume;
+    }
+
+    st.updateCursor = true;
+    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
+        st.cursorEnabled = true;
+        st.cursorFbId = out->cursorFbId;
+        st.cursorX = out->cursorX;
+        st.cursorY = out->cursorY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+    }
+
+    if (primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
+        st.damageClips.reserve(damagePx.size());
+        for (std::size_t i = 0; i < damagePx.size(); ++i) {
+            const RectI& r = damagePx[i];
+            if (r.isEmpty()) {
+                continue;
+            }
+            drm_mode_rect clip{};
+            clip.x1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.x, 0, buffer.width));
+            clip.y1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.y, 0, buffer.height));
+            clip.x2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.right64(), 0, buffer.width));
+            clip.y2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.bottom64(), 0, buffer.height));
+            if (clip.x2 > clip.x1 && clip.y2 > clip.y1) {
+                st.damageClips.push_back(clip);
+            }
+        }
+    }
+
+    const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
+    closeFence();
+    if (!ok) {
+        return false;
+    }
+
+    out->currentScanoutFormat = buffer.drmFormat;
+    out->pendingFbKey = buffer.bufferKey;
+    out->pendingFlipKind = KmsPendingFlipKind::Dmabuf;
+    out->flipPending = true;
+    out->cursorCommitPending = false;
+    return true;
+}
+
+bool KmsDevice::ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, std::uint32_t height)
+{
+    for (KmsDumbBuffer& buf : out.shmFallbackBuffers) {
+        if (buf.fbId != 0 && buf.width == width && buf.height == height && buf.mapped) {
+            continue;
+        }
+        if (buf.handle != 0 || buf.fbId != 0) {
+            m_ops->destroyDumbBuffer(m_drmFd, buf);
+        }
+        if (!m_ops->createDumbBuffer(m_drmFd, width, height, DRM_FORMAT_XRGB8888, buf)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
+                                std::int32_t height, std::int32_t strideBytes,
+                                const OutputDamageRing::DamageList& damagePx, void* flipUserData)
+{
+    if (!m_initialized || !m_sessionActive || !rgbaPremul || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(strideBytes) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out || !out->enabled || !out->powerOn || out->flipPending) {
+        return false;
+    }
+    if (!ensureShmFallbackBuffers(*out, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height))) {
+        return false;
+    }
+
+    KmsDumbBuffer& dst = out->shmFallbackBuffers[out->shmFallbackSlot];
+    out->shmFallbackSlot = (out->shmFallbackSlot + 1) % out->shmFallbackBuffers.size();
+
+    // Convert RGBA8888 premultiplied to XRGB8888 (little-endian BGRA bytes).
+    for (std::int32_t y = 0; y < height; ++y) {
+        const std::uint8_t* const srow = rgbaPremul + static_cast<std::ptrdiff_t>(y) * strideBytes;
+        std::uint8_t* const drow = dst.mapped + static_cast<std::ptrdiff_t>(y) * dst.pitch;
+        for (std::int32_t x = 0; x < width; ++x) {
+            drow[x * 4 + 0] = srow[x * 4 + 2];
+            drow[x * 4 + 1] = srow[x * 4 + 1];
+            drow[x * 4 + 2] = srow[x * 4 + 0];
+            drow[x * 4 + 3] = 0xFFu;
+        }
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.primaryFbId = dst.fbId;
+    st.primaryFbWidth = width;
+    st.primaryFbHeight = height;
+    st.primaryDrmFormat = DRM_FORMAT_XRGB8888;
+    st.fullModesetRequired = out->fullModesetRequired;
+    st.clearLinkStatus = out->clearLinkStatus;
+    if (out->fullModesetRequired && out->currentMode.width > 0 && out->currentMode.height > 0) {
+        st.hasMode = true;
+        st.mode = out->currentMode;
+    }
+    if (const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+        out->fullModesetRequired && conn && conn->hasMaxBpc) {
+        st.setMaxBpc = true;
+        st.maxBpc = computeMaxBpcForFormat(DRM_FORMAT_XRGB8888, conn->minBpc, conn->maxBpc);
+    }
+    if (out->hasPendingGammaOnResume) {
+        st.hasGammaUpdate = true;
+        st.gammaLut = out->pendingGammaOnResume;
+    }
+
+    st.updateCursor = true;
+    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
+        st.cursorEnabled = true;
+        st.cursorFbId = out->cursorFbId;
+        st.cursorX = out->cursorX;
+        st.cursorY = out->cursorY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+    }
+
+    if (const KmsPlaneInfo* const primary = findPlane(out->primaryPlaneId);
+        primary && primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
+        for (std::size_t i = 0; i < damagePx.size(); ++i) {
+            const RectI& r = damagePx[i];
+            if (!r.isEmpty()) {
+                drm_mode_rect clip{};
+                clip.x1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.x, 0, width));
+                clip.y1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.y, 0, height));
+                clip.x2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.right64(), 0, width));
+                clip.y2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.bottom64(), 0, height));
+                if (clip.x2 > clip.x1 && clip.y2 > clip.y1) {
+                    st.damageClips.push_back(clip);
+                }
+            }
+        }
+    }
+
+    if (!testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData)) {
+        return false;
+    }
+    out->currentScanoutFormat = DRM_FORMAT_XRGB8888;
+    out->pendingFbKey = 0;
+    out->pendingFlipKind = KmsPendingFlipKind::ShmFallback;
+    out->flipPending = true;
+    out->cursorCommitPending = false;
+    return true;
+}
+
+bool KmsDevice::ensureCursorBuffers(KmsOutput& out)
+{
+    for (KmsDumbBuffer& buf : out.cursorBuffers) {
+        if (buf.fbId != 0 && buf.width == m_cursorWidth && buf.height == m_cursorHeight && buf.mapped) {
+            continue;
+        }
+        if (buf.handle != 0 || buf.fbId != 0) {
+            m_ops->destroyDumbBuffer(m_drmFd, buf);
+        }
+        if (!m_ops->createDumbBuffer(m_drmFd, m_cursorWidth, m_cursorHeight, DRM_FORMAT_ARGB8888, buf)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void KmsDevice::disableHardwareCursorPlane(KmsOutput& out)
+{
+    const bool wasActive = out.hwCursorActive || out.hwCursorVisible || out.cursorFbId != 0;
+    out.hwCursorActive = false;
+    out.hwCursorVisible = false;
+    out.cursorFbId = 0;
+    out.lastCursorContentSerial = 0;
+    if (wasActive) {
+        out.cursorCommitPending = true;
+    }
+}
+
+bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogicalBounds, double outputScale,
+                                     std::int32_t outputTransform, const SoftwareCursorState& cursor,
+                                     const std::uint8_t* rgbaPremul, std::int32_t width, std::int32_t height,
+                                     std::int32_t strideBytes, std::uint64_t contentSerial)
+{
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out || !m_initialized || !m_sessionActive || out->cursorPlaneId == 0 || !out->enabled || !out->powerOn) {
+        if (out) {
+            disableHardwareCursorPlane(*out);
+        }
+        return false;
+    }
+
+    // Non-identity output transform or fractional/scaled output falls back to software cursor.
+    if (outputTransform != 0 || std::abs(outputScale - 1.0) > 1e-3) {
+        disableHardwareCursorPlane(*out);
+        return false;
+    }
+
+    if (!cursor.visible) {
+        if (out->hwCursorActive && !out->hwCursorVisible && !out->cursorCommitPending) {
+            return true;
+        }
+        if (out->hwCursorVisible || out->cursorFbId != 0) {
+            out->hwCursorVisible = false;
+            out->cursorFbId = 0;
+            out->cursorCommitPending = true;
+        }
+        return out->hwCursorActive;
+    }
+
+    if (!rgbaPremul || width <= 0 || height <= 0 || static_cast<std::uint32_t>(width) > m_cursorWidth
+        || static_cast<std::uint32_t>(height) > m_cursorHeight
+        || static_cast<std::int64_t>(strideBytes) < static_cast<std::int64_t>(width) * 4) {
+        disableHardwareCursorPlane(*out);
+        return false;
+    }
+
+    // Check cursor plane supports ARGB8888.
+    const KmsPlaneInfo* const cursorPlane = findPlane(out->cursorPlaneId);
+    bool supportsArgb = false;
+    if (cursorPlane) {
+        for (const DrmFormatModifier& fm : cursorPlane->formats) {
+            if (fm.drmFormat == DRM_FORMAT_ARGB8888) {
+                supportsArgb = true;
+                break;
+            }
+        }
+    }
+    if (!supportsArgb || !ensureCursorBuffers(*out)) {
+        disableHardwareCursorPlane(*out);
+        return false;
+    }
+
+    const RectI cursorRect{cursor.logicalX - cursor.hotspotX, cursor.logicalY - cursor.hotspotY, width, height};
+    const bool onThisOutput = cursorRect.intersects(outputLogicalBounds);
+    const std::int32_t relX = cursorRect.x - outputLogicalBounds.x;
+    const std::int32_t relY = cursorRect.y - outputLogicalBounds.y;
+
+    // Skip redundant validation when cursor state is unchanged and already committed.
+    if (out->hwCursorActive && !out->cursorCommitPending && out->hwCursorVisible == onThisOutput
+        && (!onThisOutput
+            || (out->cursorX == relX && out->cursorY == relY && out->lastCursorContentSerial == contentSerial
+                && out->cursorFbId != 0))) {
+        return true;
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.primaryFbId = out->currentFbId;
+    st.primaryFbWidth = out->currentMode.width;
+    st.primaryFbHeight = out->currentMode.height;
+    st.updateCursor = true;
+
+    std::uint32_t chosenFbId = out->cursorFbId;
+    if (onThisOutput) {
+        const bool needUpload = (out->lastCursorContentSerial != contentSerial || out->cursorFbId == 0);
+        if (needUpload) {
+            KmsDumbBuffer& dst = out->cursorBuffers[out->cursorSlot];
+            out->cursorSlot = (out->cursorSlot + 1) % out->cursorBuffers.size();
+            std::memset(dst.mapped, 0, static_cast<std::size_t>(dst.size));
+            for (std::int32_t y = 0; y < height; ++y) {
+                const std::uint8_t* const srow = rgbaPremul + static_cast<std::ptrdiff_t>(y) * strideBytes;
+                std::uint8_t* const drow = dst.mapped + static_cast<std::ptrdiff_t>(y) * dst.pitch;
+                for (std::int32_t x = 0; x < width; ++x) {
+                    // RGBA premul to ARGB8888 (little-endian BGRA bytes).
+                    drow[x * 4 + 0] = srow[x * 4 + 2];
+                    drow[x * 4 + 1] = srow[x * 4 + 1];
+                    drow[x * 4 + 2] = srow[x * 4 + 0];
+                    drow[x * 4 + 3] = srow[x * 4 + 3];
+                }
+            }
+            chosenFbId = dst.fbId;
+        }
+
+        st.cursorEnabled = true;
+        st.cursorFbId = chosenFbId;
+        st.cursorX = relX;
+        st.cursorY = relY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+    } else {
+        st.cursorEnabled = false;
+    }
+
+    // Validate cursor plane with DRM_MODE_ATOMIC_TEST_ONLY. Fall back to software cursor on rejection.
+    // The actual commit is coalesced into presentDmabufFrame() or flushPendingCursor().
+    const bool accepted = testOrCommitStaged({st}, /*commit=*/false, /*nonblockingPageFlip=*/false, nullptr);
+    if (!accepted) {
+        disableHardwareCursorPlane(*out);
+        return false;
+    }
+
+    const bool stateChanged = !out->hwCursorActive || out->hwCursorVisible != onThisOutput
+        || out->cursorFbId != (st.cursorEnabled ? st.cursorFbId : 0) || out->cursorX != relX || out->cursorY != relY;
+    out->hwCursorActive = true;
+    out->hwCursorVisible = onThisOutput;
+    out->cursorFbId = st.cursorEnabled ? st.cursorFbId : 0;
+    out->cursorX = relX;
+    out->cursorY = relY;
+    if (onThisOutput) {
+        out->lastCursorContentSerial = contentSerial;
+    }
+    if (stateChanged) {
+        out->cursorCommitPending = true;
+    }
+    return true;
+}
+
+void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
+{
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out || !out->cursorCommitPending || !m_initialized || !m_sessionActive || out->cursorPlaneId == 0
+        || !out->enabled || !out->powerOn || out->flipPending || out->currentFbId == 0) {
+        return;
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.primaryFbId = out->currentFbId;
+    st.primaryFbWidth = out->currentMode.width;
+    st.primaryFbHeight = out->currentMode.height;
+    st.updateCursor = true;
+    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
+        st.cursorEnabled = true;
+        st.cursorFbId = out->cursorFbId;
+        st.cursorX = out->cursorX;
+        st.cursorY = out->cursorY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+    } else {
+        st.cursorEnabled = false;
+    }
+
+    if (testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData)) {
+        out->cursorCommitPending = false;
+        out->pendingFbKey = 0;
+        out->pendingFlipKind = KmsPendingFlipKind::CursorOnly;
+        out->flipPending = true;
+    }
+}
+
+bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
+{
+    outFlips.clear();
+    if (!m_initialized || !m_ops || m_drmFd < 0) {
+        return false;
+    }
+    if (!m_ops->handleDrmEvents(m_drmFd, outFlips)) {
+        return false;
+    }
+    for (const KmsPageFlipEvent& ev : outFlips) {
+        if (KmsOutput* const out = findOutputByCrtc(ev.crtcId)) {
+            if (out->pendingFlipKind == KmsPendingFlipKind::Dmabuf) {
+                out->currentFbKey = out->pendingFbKey;
+            } else if (out->pendingFlipKind == KmsPendingFlipKind::ShmFallback) {
+                out->currentFbKey = 0;
+            }
+            out->pendingFbKey = 0;
+            out->pendingFlipKind = KmsPendingFlipKind::None;
+            out->flipPending = false;
+        }
+    }
+    releaseRetiredFramebuffers();
+    return true;
+}
+
+bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
+{
+    outResult = KmsHotplugResult{};
+    if (!m_initialized || !m_ops || m_drmFd < 0) {
+        return false;
+    }
+
+    std::vector<KmsConnectorInfo> newConnectors;
+    std::vector<KmsCrtcInfo> newCrtcs;
+    std::vector<KmsPlaneInfo> newPlanes;
+    if (!m_ops->probeResources(m_drmFd, newConnectors, newCrtcs, newPlanes)) {
+        return false;
+    }
+
+    // Preserve current CRTC assignments on newConnectors so bipartite matching keeps them stable.
+    for (KmsConnectorInfo& nc : newConnectors) {
+        if (const KmsOutput* const oldOut = findOutputByConnector(nc.connectorId)) {
+            nc.currentCrtcId = oldOut->crtcId;
+        }
+        if (nc.connected && nc.hasLinkStatus && nc.linkStatus == DRM_MODE_LINK_STATUS_BAD) {
+            outResult.badLinkConnectors.push_back(nc.connectorId);
+        }
+    }
+
+    const std::vector<KmsAssignment> newAssignments = matchConnectorsToCrtcs(newConnectors, newCrtcs, newPlanes);
+    std::unordered_set<std::uint32_t> matchedConnIds;
+    for (const KmsAssignment& a : newAssignments) {
+        matchedConnIds.insert(a.connectorId);
+    }
+
+    // Disable disconnected outputs atomically in KMS before dropping their KmsOutput records.
+    std::vector<KmsStagedOutputState> disableRemoved;
+    for (const KmsOutput& out : m_outputs) {
+        if (matchedConnIds.find(out.connectorId) == matchedConnIds.end()) {
+            KmsStagedOutputState dis;
+            dis.connectorId = out.connectorId;
+            dis.crtcId = out.crtcId;
+            dis.primaryPlaneId = out.primaryPlaneId;
+            dis.cursorPlaneId = out.cursorPlaneId;
+            dis.enabled = false;
+            dis.powerOn = false;
+            dis.fullModesetRequired = true;
+            disableRemoved.push_back(dis);
+        }
+    }
+    if (!disableRemoved.empty() && m_sessionActive) {
+        (void)testOrCommitStaged(disableRemoved, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+    }
+
+    // Remove disconnected connectors and clean up their KMS resources.
+    for (auto it = m_outputs.begin(); it != m_outputs.end();) {
+        if (matchedConnIds.find(it->connectorId) == matchedConnIds.end()) {
+            outResult.removedConnectors.push_back(it->connectorId);
+            destroyOutputResources(*it);
+            it = m_outputs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    m_connectors = std::move(newConnectors);
+    m_crtcs = std::move(newCrtcs);
+    m_planes = std::move(newPlanes);
+
+    for (const KmsAssignment& asgn : newAssignments) {
+        const KmsConnectorInfo* const conn = findConnector(asgn.connectorId);
+        if (!conn) {
+            continue;
+        }
+        const bool isBadLink = conn->hasLinkStatus && conn->linkStatus == DRM_MODE_LINK_STATUS_BAD;
+        if (KmsOutput* const existing = findOutputByConnector(asgn.connectorId)) {
+            if (existing->crtcId != asgn.crtcId || existing->primaryPlaneId != asgn.primaryPlaneId) {
+                existing->crtcId = asgn.crtcId;
+                existing->pipeIndex = asgn.pipeIndex;
+                existing->primaryPlaneId = asgn.primaryPlaneId;
+                existing->cursorPlaneId = asgn.cursorPlaneId;
+                existing->fullModesetRequired = true;
+                existing->flipPending = false;
+                existing->pendingFbKey = 0;
+                existing->pendingFlipKind = KmsPendingFlipKind::None;
+                outResult.reassignedConnectors.push_back(asgn.connectorId);
+            }
+            if (isBadLink) {
+                // Reload modes and force full modeset with link-status reset to GOOD.
+                if (const KmsMode* const pref = selectPreferredMode(*conn)) {
+                    existing->currentMode = *pref;
+                }
+                existing->clearLinkStatus = true;
+                existing->fullModesetRequired = true;
+                outResult.modeChangedConnectors.push_back(asgn.connectorId);
+            } else if (existing->currentMode.width > 0
+                       && !findMatchingMode(*conn, existing->currentMode.width, existing->currentMode.height,
+                                            existing->currentMode.refreshMilliHz)) {
+                if (const KmsMode* const pref = selectPreferredMode(*conn)) {
+                    existing->currentMode = *pref;
+                    existing->fullModesetRequired = true;
+                    outResult.modeChangedConnectors.push_back(asgn.connectorId);
+                }
+            }
+        } else {
+            KmsOutput added;
+            added.connectorId = asgn.connectorId;
+            added.crtcId = asgn.crtcId;
+            added.pipeIndex = asgn.pipeIndex;
+            added.primaryPlaneId = asgn.primaryPlaneId;
+            added.cursorPlaneId = asgn.cursorPlaneId;
+            added.enabled = true;
+            added.powerOn = true;
+            added.fullModesetRequired = true;
+            added.clearLinkStatus = isBadLink;
+            if (const KmsMode* const pref = selectPreferredMode(*conn)) {
+                added.currentMode = *pref;
+            }
+            m_outputs.push_back(std::move(added));
+            outResult.addedConnectors.push_back(asgn.connectorId);
+        }
+    }
+
+    releaseRetiredFramebuffers();
+    return true;
+}
+
+void KmsDevice::onSessionPaused()
+{
+    m_sessionActive = false;
+    // Stop commits and drop pending flips while keeping cached imports alive.
+    for (KmsOutput& out : m_outputs) {
+        out.flipPending = false;
+        out.pendingFbKey = 0;
+        out.pendingFlipKind = KmsPendingFlipKind::None;
+    }
+    releaseRetiredFramebuffers();
+}
+
+void KmsDevice::onSessionResumed()
+{
+    m_sessionActive = true;
+    // Force full modeset on every active output on resume (workspace#32 section 2).
+    for (KmsOutput& out : m_outputs) {
+        out.fullModesetRequired = true;
+        out.flipPending = false;
+        out.pendingFbKey = 0;
+        out.pendingFlipKind = KmsPendingFlipKind::None;
+        out.lastCursorContentSerial = 0;
+    }
+}
+
+} // namespace Phosphor

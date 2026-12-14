@@ -34,18 +34,18 @@ Plans live in workspace issues:
 | Path | What |
 | --- | --- |
 | `src/core/` | Qt-free data-oriented core: `Handle`, `SlotMap`, `RectRegion`, `FrameArena`, `DamageRing`, `FrameScheduler`, `Visibility`, `FramePlan`, `Input`, index-array `Scene`, `CommitQueueManager`, and `Compositor` |
-| `src/backend/` | `IBackend`, `DmabufTypes`, `--output` spec parser, `HeadlessBackend`, and nested Wayland client `WaylandBackend` (`zwp_linux_dmabuf_v1`, host `wl_seat` input, and SHM fallback) |
+| `src/backend/` | `IBackend`, `DmabufTypes`, `--output` spec parser, `HeadlessBackend`, nested `WaylandBackend`, and native `drm/` (`KmsDevice`, `SeatSession`, `UdevMonitor`, `LibinputManager`, `DrmBackend`) |
 | `src/wayland/` | `Display`, `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4, `zxdg_output_manager_v1` v3, `xdg_wm_base` v6, `wl_seat` v9, input extensions, `zwp_linux_dmabuf_v1` v5, `wp_linux_drm_syncobj_manager_v1` v1, `wp_fifo_manager_v1` v1, `wp_commit_timing_manager_v1` v1, `wp_presentation` v2, and `wp_alpha_modifier_v1` v1 |
 | `src/input/` | Qt-boundary `PhosphorShortcutBackend` implementing `PhosphorShortcuts::IBackend` over `InputManager` |
 | `src/qpa/` | Static `phosphor` Qt QPA platform plugin (`QVulkanInstance`, dynamic `QScreen` sync, offscreen windows) |
 | `src/gpu/` | `GpuDevice` (`VkDevice` wrapped into `QRhi::Vulkan`), `DeferredDestroyQueue`, `ClientDmabufPool`, `RenderTargetPool`, `HeadlessSwapchain`, `DmabufSwapchain`, `Renderer`, and GLSL 450 shaders (`shaders/`) |
 | `src/ipc/` | Test-only IPC target (`TestIpcTarget`: `test.capture`, `test.dump`, `test.setDebugMode`, `test.renderNow`), registered only with `--test-mode` |
 | `src/ctl/` | `phosphorctl` command-line client built on `PhosphorIpc::PhosphorIpcCli` |
-| `src/main.cpp` | CLI entry point wiring `--backend=headless|wayland`, focus/XKB/bind options, `QGuiApplication` (`phosphor` QPA), `GpuDevice`, `Renderer`, `IpcRouter`, and `wl_event_loop` |
+| `src/main.cpp` | CLI entry point wiring `--backend=headless|wayland|drm`, `--drm-card`, focus/XKB/bind options, `QGuiApplication` (`phosphor` QPA), `GpuDevice`, `Renderer`, `IpcRouter`, and `wl_event_loop` |
 | `protocols/` | Bundled upstream MIT Wayland virtual-input protocol XMLs (`virtual-keyboard-unstable-v1.xml`, `wlr-virtual-pointer-unstable-v1.xml`) |
 | `scripts/nested/` | Isolated nested/headless test harness (`run-nested.sh`, `capture.sh`, `dump-windows.sh`) |
 | `cmake/` | `PhosphorCompositorDependencies.cmake` pinning `phosphor-libs` |
-| `tests/` | Core DOD tests (`test_dod_core`, `test_commit_queue`, `test_phase2_core`), protocol tests (`test_wayland_protocols`), Vulkan/QPA/IPC pixel tests (`test_phase2_gpu`), nested Wayland SHM/dma-buf tests (`test_phase3_nested`, `test_phase3_dmabuf`), input/seat/bind tests (`test_phase4_input`), and client dma-buf/sync tests (`test_phase5_dmabuf_sync`) |
+| `tests/` | Core DOD tests (`test_dod_core`, `test_commit_queue`, `test_phase2_core`), protocol tests (`test_wayland_protocols`), Vulkan/QPA/IPC pixel tests (`test_phase2_gpu`), nested Wayland tests (`test_phase3_nested`, `test_phase3_dmabuf`), input tests (`test_phase4_input`), dma-buf/sync tests (`test_phase5_dmabuf_sync`), placement/shell/overlay tests (`test_phase6_placement`, `test_phase7a_shell`, `test_phase7b_shell`, `test_phase7c_overlays`), and DRM/GPU recovery tests (`test_phase8_drm`, `test_phase8_gpu_recovery`) |
 
 ## Build and test
 
