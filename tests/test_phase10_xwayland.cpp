@@ -28,6 +28,7 @@
 #include <xcb/sync.h>
 #include <xcb/xcb.h>
 #include <xcb/xcb_icccm.h>
+#include <xcb/xcbext.h>
 
 #include <algorithm>
 #include <atomic>
@@ -188,10 +189,34 @@ struct ScopedXauthEnv
     return conn;
 }
 
-[[nodiscard]] xcb_atom_t internXAtom(xcb_connection_t* conn, const char* name)
+template<typename ReplyT>
+[[nodiscard]] ReplyT* pollXcbReply(Compositor& comp, wl_display* wlDisp, xcb_connection_t* conn, unsigned int sequence,
+                                   int maxMs = 4000)
+{
+    xcb_flush(conn);
+    void* rawReply = nullptr;
+    xcb_generic_error_t* err = nullptr;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (xcb_poll_for_reply(conn, sequence, &rawReply, &err) != 0) {
+            if (err) {
+                std::free(err);
+                return nullptr;
+            }
+            return static_cast<ReplyT*>(rawReply);
+        }
+        if (xcb_connection_has_error(conn) != 0) {
+            return nullptr;
+        }
+        pumpOnce(comp, wlDisp, 5);
+    }
+    return nullptr;
+}
+
+[[nodiscard]] xcb_atom_t internXAtom(Compositor& comp, wl_display* wlDisp, xcb_connection_t* conn, const char* name)
 {
     const xcb_intern_atom_cookie_t c = xcb_intern_atom(conn, 0, static_cast<std::uint16_t>(std::strlen(name)), name);
-    xcb_intern_atom_reply_t* const r = xcb_intern_atom_reply(conn, c, nullptr);
+    xcb_intern_atom_reply_t* const r = pollXcbReply<xcb_intern_atom_reply_t>(comp, wlDisp, conn, c.sequence);
     if (!r) {
         return XCB_ATOM_NONE;
     }
@@ -200,10 +225,11 @@ struct ScopedXauthEnv
     return a;
 }
 
-[[nodiscard]] std::string readXStringProp(xcb_connection_t* conn, xcb_window_t win, xcb_atom_t prop)
+[[nodiscard]] std::string readXStringProp(Compositor& comp, wl_display* wlDisp, xcb_connection_t* conn,
+                                          xcb_window_t win, xcb_atom_t prop)
 {
     const xcb_get_property_cookie_t c = xcb_get_property(conn, 0, win, prop, XCB_GET_PROPERTY_TYPE_ANY, 0, 4096);
-    xcb_get_property_reply_t* const r = xcb_get_property_reply(conn, c, nullptr);
+    xcb_get_property_reply_t* const r = pollXcbReply<xcb_get_property_reply_t>(comp, wlDisp, conn, c.sequence);
     if (!r) {
         return {};
     }
@@ -216,10 +242,11 @@ struct ScopedXauthEnv
     return out;
 }
 
-[[nodiscard]] std::vector<std::uint32_t> readXU32ListProp(xcb_connection_t* conn, xcb_window_t win, xcb_atom_t prop)
+[[nodiscard]] std::vector<std::uint32_t> readXU32ListProp(Compositor& comp, wl_display* wlDisp, xcb_connection_t* conn,
+                                                          xcb_window_t win, xcb_atom_t prop)
 {
     const xcb_get_property_cookie_t c = xcb_get_property(conn, 0, win, prop, XCB_GET_PROPERTY_TYPE_ANY, 0, 256);
-    xcb_get_property_reply_t* const r = xcb_get_property_reply(conn, c, nullptr);
+    xcb_get_property_reply_t* const r = pollXcbReply<xcb_get_property_reply_t>(comp, wlDisp, conn, c.sequence);
     if (!r) {
         return {};
     }
@@ -271,6 +298,16 @@ struct Phase10WlClient
     int sourceDropPerformedCount = 0;
     int sourceFinishedCount = 0;
     int sourceCancelledCount = 0;
+    std::vector<std::thread> writerThreads;
+
+    ~Phase10WlClient()
+    {
+        for (std::thread& t : writerThreads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
 };
 
 const xdg_wm_base_listener kXdgWmListener = {
@@ -425,18 +462,42 @@ const wl_data_source_listener kDataSourceListener = {
     .send =
         [](void* data, wl_data_source*, const char*, int32_t fd) {
             auto* c = static_cast<Phase10WlClient*>(data);
-            std::size_t written = 0;
-            while (written < c->outgoingPayload.size()) {
-                const ssize_t n = ::write(fd, c->outgoingPayload.data() + written, c->outgoingPayload.size() - written);
-                if (n > 0) {
-                    written += static_cast<std::size_t>(n);
-                } else if (n < 0 && errno == EINTR) {
-                    continue;
-                } else {
-                    break;
+            std::string payload = c->outgoingPayload;
+            // Write on a bounded worker thread so an in-process Wayland client cannot
+            // deadlock the single-threaded compositor when kernel pipe capacity is smaller
+            // than the payload (for example 4 KiB pipes under pipe-user-pages-soft).
+            c->writerThreads.emplace_back([fd, buf = std::move(payload)]() {
+                const int flags = ::fcntl(fd, F_GETFL, 0);
+                if (flags >= 0) {
+                    (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
                 }
-            }
-            ::close(fd);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                std::size_t written = 0;
+                while (written < buf.size()) {
+                    const ssize_t n = ::write(fd, buf.data() + written, buf.size() - written);
+                    if (n > 0) {
+                        written += static_cast<std::size_t>(n);
+                    } else if (n < 0 && errno == EINTR) {
+                        continue;
+                    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= deadline) {
+                            break;
+                        }
+                        const auto remMs =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                        pollfd pfd{};
+                        pfd.fd = fd;
+                        pfd.events = POLLOUT;
+                        if (::poll(&pfd, 1, static_cast<int>(std::min<long long>(remMs, 50))) < 0 && errno != EINTR) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                ::close(fd);
+            });
         },
     .cancelled =
         [](void* data, wl_data_source*) {
@@ -904,22 +965,22 @@ void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
     QVERIFY(screen != nullptr);
 
     // Check EWMH root properties & RESOURCE_MANAGER Xft.dpi.
-    const xcb_atom_t aCheck = internXAtom(xconn, "_NET_SUPPORTING_WM_CHECK");
-    const xcb_atom_t aSupported = internXAtom(xconn, "_NET_SUPPORTED");
-    const xcb_atom_t aResMgr = internXAtom(xconn, "RESOURCE_MANAGER");
-    const xcb_atom_t aNetWmName = internXAtom(xconn, "_NET_WM_NAME");
-    const xcb_atom_t aUtf8 = internXAtom(xconn, "UTF8_STRING");
-    const xcb_atom_t aWmProtocols = internXAtom(xconn, "WM_PROTOCOLS");
-    const xcb_atom_t aWmDelete = internXAtom(xconn, "WM_DELETE_WINDOW");
-    const xcb_atom_t aClientList = internXAtom(xconn, "_NET_CLIENT_LIST");
-    const xcb_atom_t aActiveWin = internXAtom(xconn, "_NET_ACTIVE_WINDOW");
-    const xcb_atom_t aNetWmState = internXAtom(xconn, "_NET_WM_STATE");
-    const xcb_atom_t aMaxHorz = internXAtom(xconn, "_NET_WM_STATE_MAXIMIZED_HORZ");
-    const xcb_atom_t aFullscreen = internXAtom(xconn, "_NET_WM_STATE_FULLSCREEN");
+    const xcb_atom_t aCheck = internXAtom(comp, obsDisp, xconn, "_NET_SUPPORTING_WM_CHECK");
+    const xcb_atom_t aSupported = internXAtom(comp, obsDisp, xconn, "_NET_SUPPORTED");
+    const xcb_atom_t aResMgr = internXAtom(comp, obsDisp, xconn, "RESOURCE_MANAGER");
+    const xcb_atom_t aNetWmName = internXAtom(comp, obsDisp, xconn, "_NET_WM_NAME");
+    const xcb_atom_t aUtf8 = internXAtom(comp, obsDisp, xconn, "UTF8_STRING");
+    const xcb_atom_t aWmProtocols = internXAtom(comp, obsDisp, xconn, "WM_PROTOCOLS");
+    const xcb_atom_t aWmDelete = internXAtom(comp, obsDisp, xconn, "WM_DELETE_WINDOW");
+    const xcb_atom_t aClientList = internXAtom(comp, obsDisp, xconn, "_NET_CLIENT_LIST");
+    const xcb_atom_t aActiveWin = internXAtom(comp, obsDisp, xconn, "_NET_ACTIVE_WINDOW");
+    const xcb_atom_t aNetWmState = internXAtom(comp, obsDisp, xconn, "_NET_WM_STATE");
+    const xcb_atom_t aMaxHorz = internXAtom(comp, obsDisp, xconn, "_NET_WM_STATE_MAXIMIZED_HORZ");
+    const xcb_atom_t aFullscreen = internXAtom(comp, obsDisp, xconn, "_NET_WM_STATE_FULLSCREEN");
 
-    QVERIFY(!readXU32ListProp(xconn, screen->root, aCheck).empty());
-    QVERIFY(!readXU32ListProp(xconn, screen->root, aSupported).empty());
-    const std::string resMgr = readXStringProp(xconn, screen->root, aResMgr);
+    QVERIFY(!readXU32ListProp(comp, obsDisp, xconn, screen->root, aCheck).empty());
+    QVERIFY(!readXU32ListProp(comp, obsDisp, xconn, screen->root, aSupported).empty());
+    const std::string resMgr = readXStringProp(comp, obsDisp, xconn, screen->root, aResMgr);
     QVERIFY(resMgr.find("Xft.dpi:\t96") != std::string::npos);
 
     // Create and map a managed X11 window.
@@ -982,8 +1043,8 @@ void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
     QVERIFY(pumpUntil(
         comp, obsDisp,
         [&]() {
-            const auto clientList = readXU32ListProp(xconn, screen->root, aClientList);
-            const auto activeWins = readXU32ListProp(xconn, screen->root, aActiveWin);
+            const auto clientList = readXU32ListProp(comp, obsDisp, xconn, screen->root, aClientList);
+            const auto activeWins = readXU32ListProp(comp, obsDisp, xconn, screen->root, aActiveWin);
             return std::find(clientList.begin(), clientList.end(), win) != clientList.end() && !activeWins.empty()
                 && activeWins[0] == win;
         },
@@ -995,7 +1056,7 @@ void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
     QVERIFY(pumpUntil(
         comp, obsDisp,
         [&]() {
-            const auto states = readXU32ListProp(xconn, win, aNetWmState);
+            const auto states = readXU32ListProp(comp, obsDisp, xconn, win, aNetWmState);
             return std::find(states.begin(), states.end(), aMaxHorz) != states.end();
         },
         3000));
@@ -1005,7 +1066,7 @@ void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
     QVERIFY(pumpUntil(
         comp, obsDisp,
         [&]() {
-            const auto states = readXU32ListProp(xconn, win, aNetWmState);
+            const auto states = readXU32ListProp(comp, obsDisp, xconn, win, aNetWmState);
             return std::find(states.begin(), states.end(), aFullscreen) != states.end();
         },
         3000));
@@ -1099,13 +1160,13 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
     const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
     QVERIFY(screen != nullptr);
 
-    const xcb_atom_t aWmProtocols = internXAtom(xconn, "WM_PROTOCOLS");
-    const xcb_atom_t aSyncReq = internXAtom(xconn, "_NET_WM_SYNC_REQUEST");
-    const xcb_atom_t aSyncCounter = internXAtom(xconn, "_NET_WM_SYNC_REQUEST_COUNTER");
+    const xcb_atom_t aWmProtocols = internXAtom(comp, nullptr, xconn, "WM_PROTOCOLS");
+    const xcb_atom_t aSyncReq = internXAtom(comp, nullptr, xconn, "_NET_WM_SYNC_REQUEST");
+    const xcb_atom_t aSyncCounter = internXAtom(comp, nullptr, xconn, "_NET_WM_SYNC_REQUEST_COUNTER");
 
     // Initialize SYNC extension on client side and create counter.
     const xcb_sync_initialize_cookie_t sc = xcb_sync_initialize(xconn, 3, 1);
-    xcb_sync_initialize_reply_t* sr = xcb_sync_initialize_reply(xconn, sc, nullptr);
+    xcb_sync_initialize_reply_t* sr = pollXcbReply<xcb_sync_initialize_reply_t>(comp, nullptr, xconn, sc.sequence);
     QVERIFY(sr != nullptr);
     std::free(sr);
 
@@ -1289,12 +1350,12 @@ void TestPhase10Xwayland::clipboardAndPrimaryBridgeWithIncrBothDirections()
     const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
     QVERIFY(screen != nullptr);
 
-    const xcb_atom_t aClipboard = internXAtom(xconn, "CLIPBOARD");
-    const xcb_atom_t aPrimary = internXAtom(xconn, "PRIMARY");
-    const xcb_atom_t aUtf8 = internXAtom(xconn, "UTF8_STRING");
-    const xcb_atom_t aTargets = internXAtom(xconn, "TARGETS");
-    const xcb_atom_t aIncr = internXAtom(xconn, "INCR");
-    const xcb_atom_t aDestProp = internXAtom(xconn, "_TEST_CLIP_DEST");
+    const xcb_atom_t aClipboard = internXAtom(comp, wlDisp, xconn, "CLIPBOARD");
+    const xcb_atom_t aPrimary = internXAtom(comp, wlDisp, xconn, "PRIMARY");
+    const xcb_atom_t aUtf8 = internXAtom(comp, wlDisp, xconn, "UTF8_STRING");
+    const xcb_atom_t aTargets = internXAtom(comp, wlDisp, xconn, "TARGETS");
+    const xcb_atom_t aIncr = internXAtom(comp, wlDisp, xconn, "INCR");
+    const xcb_atom_t aDestProp = internXAtom(comp, wlDisp, xconn, "_TEST_CLIP_DEST");
 
     const xcb_window_t xwin = xcb_generate_id(xconn);
     const std::uint32_t evMask = XCB_EVENT_MASK_PROPERTY_CHANGE;
@@ -1334,10 +1395,10 @@ void TestPhase10Xwayland::clipboardAndPrimaryBridgeWithIncrBothDirections()
                 if (t == XCB_SELECTION_NOTIFY) {
                     const auto* sn = reinterpret_cast<const xcb_selection_notify_event_t*>(ev);
                     if (sn->property == aDestProp) {
-                        xcb_get_property_reply_t* r = xcb_get_property_reply(
-                            xconn,
-                            xcb_get_property(xconn, 1, xwin, aDestProp, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1FFFFFFFu),
-                            nullptr);
+                        const xcb_get_property_cookie_t c =
+                            xcb_get_property(xconn, 1, xwin, aDestProp, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1FFFFFFFu);
+                        xcb_get_property_reply_t* r =
+                            pollXcbReply<xcb_get_property_reply_t>(comp, wlDisp, xconn, c.sequence);
                         if (r) {
                             if (r->type == aIncr) {
                                 x11IncrMode = true;
@@ -1356,10 +1417,10 @@ void TestPhase10Xwayland::clipboardAndPrimaryBridgeWithIncrBothDirections()
                 } else if (t == XCB_PROPERTY_NOTIFY && x11IncrMode) {
                     const auto* pn = reinterpret_cast<const xcb_property_notify_event_t*>(ev);
                     if (pn->window == xwin && pn->atom == aDestProp && pn->state == XCB_PROPERTY_NEW_VALUE) {
-                        xcb_get_property_reply_t* r = xcb_get_property_reply(
-                            xconn,
-                            xcb_get_property(xconn, 1, xwin, aDestProp, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1FFFFFFFu),
-                            nullptr);
+                        const xcb_get_property_cookie_t c =
+                            xcb_get_property(xconn, 1, xwin, aDestProp, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1FFFFFFFu);
+                        xcb_get_property_reply_t* r =
+                            pollXcbReply<xcb_get_property_reply_t>(comp, wlDisp, xconn, c.sequence);
                         if (r) {
                             const int len = xcb_get_property_value_length(r);
                             if (len <= 0) {
@@ -1623,16 +1684,16 @@ void TestPhase10Xwayland::xdndV5DragAndDropBridgeBothDirections()
     const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
     QVERIFY(screen != nullptr);
 
-    const xcb_atom_t aXdndAware = internXAtom(xconn, "XdndAware");
-    const xcb_atom_t aXdndEnter = internXAtom(xconn, "XdndEnter");
-    const xcb_atom_t aXdndPosition = internXAtom(xconn, "XdndPosition");
-    const xcb_atom_t aXdndStatus = internXAtom(xconn, "XdndStatus");
-    const xcb_atom_t aXdndDrop = internXAtom(xconn, "XdndDrop");
-    const xcb_atom_t aXdndFinished = internXAtom(xconn, "XdndFinished");
-    const xcb_atom_t aXdndSelection = internXAtom(xconn, "XdndSelection");
-    const xcb_atom_t aXdndActionCopy = internXAtom(xconn, "XdndActionCopy");
-    const xcb_atom_t aUtf8 = internXAtom(xconn, "UTF8_STRING");
-    const xcb_atom_t aDropProp = internXAtom(xconn, "_TEST_DROP_PROP");
+    const xcb_atom_t aXdndAware = internXAtom(comp, wlDisp, xconn, "XdndAware");
+    const xcb_atom_t aXdndEnter = internXAtom(comp, wlDisp, xconn, "XdndEnter");
+    const xcb_atom_t aXdndPosition = internXAtom(comp, wlDisp, xconn, "XdndPosition");
+    const xcb_atom_t aXdndStatus = internXAtom(comp, wlDisp, xconn, "XdndStatus");
+    const xcb_atom_t aXdndDrop = internXAtom(comp, wlDisp, xconn, "XdndDrop");
+    const xcb_atom_t aXdndFinished = internXAtom(comp, wlDisp, xconn, "XdndFinished");
+    const xcb_atom_t aXdndSelection = internXAtom(comp, wlDisp, xconn, "XdndSelection");
+    const xcb_atom_t aXdndActionCopy = internXAtom(comp, wlDisp, xconn, "XdndActionCopy");
+    const xcb_atom_t aUtf8 = internXAtom(comp, wlDisp, xconn, "UTF8_STRING");
+    const xcb_atom_t aDropProp = internXAtom(comp, wlDisp, xconn, "_TEST_DROP_PROP");
 
     const xcb_window_t xwin = xcb_generate_id(xconn);
     const std::uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
@@ -1745,7 +1806,7 @@ void TestPhase10Xwayland::xdndV5DragAndDropBridgeBothDirections()
                 } else if (t == XCB_SELECTION_NOTIFY) {
                     const auto* sn = reinterpret_cast<const xcb_selection_notify_event_t*>(ev);
                     if (sn->property == aDropProp) {
-                        droppedInX11 = readXStringProp(xconn, xwin, aDropProp);
+                        droppedInX11 = readXStringProp(comp, wlDisp, xconn, xwin, aDropProp);
                         xcb_client_message_event_t fin{};
                         fin.response_type = XCB_CLIENT_MESSAGE;
                         fin.format = 32;
@@ -1912,7 +1973,7 @@ void TestPhase10Xwayland::xdndV5DragAndDropBridgeBothDirections()
             return wlC.dndEnterCount > prevEnterCount;
         },
         3000));
-    const xcb_atom_t aXdndLeave = internXAtom(xconn, "XdndLeave");
+    const xcb_atom_t aXdndLeave = internXAtom(comp, wlDisp, xconn, "XdndLeave");
     sendToProxy(aXdndLeave, xwin, 0u, 0u, 0u, 0u);
     for (int i = 0; i < 6; ++i) {
         pumpOnce(comp, wlDisp, 2);
@@ -1981,11 +2042,12 @@ void TestPhase10Xwayland::mixedScaleAppScaleAndCompositorScale()
     const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
     QVERIFY(screen != nullptr);
 
-    const xcb_atom_t aResMgr = internXAtom(xconn, "RESOURCE_MANAGER");
+    const xcb_atom_t aResMgr = internXAtom(comp, nullptr, xconn, "RESOURCE_MANAGER");
     QVERIFY(pumpUntil(
         comp, nullptr,
         [&]() {
-            return readXStringProp(xconn, screen->root, aResMgr).find("Xft.dpi:\t192") != std::string::npos;
+            return readXStringProp(comp, nullptr, xconn, screen->root, aResMgr).find("Xft.dpi:\t192")
+                != std::string::npos;
         },
         3000));
 
@@ -2035,7 +2097,8 @@ void TestPhase10Xwayland::mixedScaleAppScaleAndCompositorScale()
     QVERIFY(pumpUntil(
         comp, nullptr,
         [&]() {
-            return readXStringProp(xconn, screen->root, aResMgr).find("Xft.dpi:\t96") != std::string::npos;
+            return readXStringProp(comp, nullptr, xconn, screen->root, aResMgr).find("Xft.dpi:\t96")
+                != std::string::npos;
         },
         3000));
 
