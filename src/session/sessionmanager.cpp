@@ -1,0 +1,1086 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <session/SessionManager.h>
+
+#include <core/Compositor.h>
+
+#include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusError>
+#include <QDBusMessage>
+#include <QDBusObjectPath>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
+#include <QDBusUnixFileDescriptor>
+#include <QDBusVariant>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QLoggingCategory>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QTextStream>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <memory>
+#include <unordered_set>
+
+namespace Phosphor {
+
+Q_LOGGING_CATEGORY(lcPhosphorSession, "phosphor.session", QtInfoMsg)
+
+namespace {
+
+[[nodiscard]] bool desktopListContainsAny(const QString& semicolonList, const QStringList& desktops)
+{
+    const QStringList entries = semicolonList.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    for (const QString& entry : entries) {
+        const QString trimmed = entry.trimmed();
+        if (desktops.contains(trimmed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool tryExecAvailable(const QString& tryExec)
+{
+    const QString trimmed = tryExec.trimmed();
+    if (trimmed.isEmpty()) {
+        return true;
+    }
+    if (QDir::isAbsolutePath(trimmed)) {
+        const QFileInfo fi(trimmed);
+        return fi.exists() && fi.isFile() && fi.isExecutable();
+    }
+    return !QStandardPaths::findExecutable(trimmed).isEmpty();
+}
+
+} // namespace
+
+ScreenSaverBridgeObject::ScreenSaverBridgeObject(SessionManager* owner, QObject* parent)
+    : QObject(parent)
+    , m_owner(owner)
+{
+}
+
+quint32 ScreenSaverBridgeObject::Inhibit(const QString& applicationName, const QString& reasonForInhibit)
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return 0;
+    }
+    const QString caller = calledFromDBus() ? message().service() : QString{};
+    const quint32 cookie = m_owner->inhibitScreenSaver(caller, applicationName, reasonForInhibit);
+    if (cookie == 0 && calledFromDBus()) {
+        sendErrorReply(QDBusError::LimitsExceeded, QStringLiteral("Maximum active ScreenSaver inhibits reached"));
+    }
+    return cookie;
+}
+
+void ScreenSaverBridgeObject::UnInhibit(quint32 cookie)
+{
+    if (!m_owner) {
+        return;
+    }
+    const QString caller = calledFromDBus() ? message().service() : QString{};
+    (void)m_owner->uninhibitScreenSaver(cookie, caller);
+}
+
+SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions options, QObject* parent)
+    : QObject(parent)
+    , m_compositor(compositor)
+    , m_options(std::move(options))
+{
+    m_sleepLockTimer.setSingleShot(true);
+    QObject::connect(&m_sleepLockTimer, &QTimer::timeout, this, &SessionManager::onSleepLockTimeout);
+}
+
+SessionManager::~SessionManager()
+{
+    stop();
+}
+
+void SessionManager::onCompositorSessionLockedChanged(void* userData, bool locked)
+{
+    if (auto* self = static_cast<SessionManager*>(userData)) {
+        self->handleSessionLockedChanged(locked);
+    }
+}
+
+bool SessionManager::start()
+{
+    if (m_running) {
+        return true;
+    }
+    m_running = true;
+    ++m_sessionGeneration;
+
+    if (m_compositor) {
+        m_compositor->setSessionObserver(SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged});
+    }
+
+    if (m_options.exportEnvironment) {
+        exportActivationEnvironment(/*startTarget=*/true);
+    }
+
+    if (m_options.enableScreenSaverBridge) {
+        setupScreenSaverBridge();
+    }
+
+    if (m_options.connectLogind) {
+        setupLogind();
+    } else if (m_options.sleepInhibitorAcquirer) {
+        acquireSleepInhibitor();
+    }
+
+    checkStartupLockedHint();
+
+    if (m_options.enableAutostart) {
+        launchAutostartEntries();
+    }
+
+    return true;
+}
+
+void SessionManager::stop()
+{
+    ++m_sessionGeneration;
+    m_waitingForSleepLock = false;
+    m_sleepLockTimer.stop();
+
+    if (m_running) {
+        m_running = false;
+        teardownLogind();
+        teardownScreenSaverBridge();
+
+        if (m_environmentExported) {
+            unsetActivationEnvironment();
+            m_environmentExported = false;
+        }
+
+        if (m_compositor) {
+            m_compositor->setSessionObserver(SessionObserver{});
+        }
+    }
+
+    releaseSleepInhibitor();
+    m_screenSaverInhibits.clear();
+    syncExternalIdleInhibit();
+}
+
+void SessionManager::setLockCommand(const QStringList& command)
+{
+    if (!command.isEmpty() && !command.first().isEmpty()) {
+        m_options.lockCommand = command;
+    }
+}
+
+void SessionManager::setLockBeforeSleep(bool enabled) noexcept
+{
+    m_options.lockBeforeSleep = enabled;
+}
+
+void SessionManager::updateX11Environment(const QString& display, const QString& xauthority)
+{
+    m_options.x11Display = display;
+    m_options.xauthorityPath = xauthority;
+    if (m_running && m_options.exportEnvironment) {
+        if (!display.isEmpty()) {
+            exportActivationEnvironment(/*startTarget=*/false);
+        } else {
+            unsetX11ActivationEnvironment();
+        }
+    }
+}
+
+bool SessionManager::isSessionLocked() const noexcept
+{
+    return m_compositor && m_compositor->isSessionLocked();
+}
+
+QProcessEnvironment SessionManager::childProcessEnvironment() const
+{
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    if (env.value(QStringLiteral("QT_QPA_PLATFORM")) == QLatin1String("phosphor")) {
+        env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+    }
+    if (!m_options.waylandDisplay.isEmpty()) {
+        env.insert(QStringLiteral("WAYLAND_DISPLAY"), m_options.waylandDisplay);
+    }
+    if (!m_options.ipcSocketPath.isEmpty()) {
+        env.insert(QStringLiteral("PHOSPHOR_SOCKET"), m_options.ipcSocketPath);
+    }
+    if (!m_options.currentDesktop.isEmpty()) {
+        env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), m_options.currentDesktop);
+    }
+    env.insert(QStringLiteral("XDG_SESSION_TYPE"), QStringLiteral("wayland"));
+    if (!m_options.x11Display.isEmpty()) {
+        env.insert(QStringLiteral("DISPLAY"), m_options.x11Display);
+        if (!m_options.xauthorityPath.isEmpty()) {
+            env.insert(QStringLiteral("XAUTHORITY"), m_options.xauthorityPath);
+        } else {
+            env.remove(QStringLiteral("XAUTHORITY"));
+        }
+    } else {
+        env.remove(QStringLiteral("DISPLAY"));
+        env.remove(QStringLiteral("XAUTHORITY"));
+    }
+    return env;
+}
+
+bool SessionManager::requestLock()
+{
+    if (isSessionLocked()) {
+        return true;
+    }
+    if (m_options.lockCommand.isEmpty() || m_options.lockCommand.first().isEmpty()) {
+        qCWarning(lcPhosphorSession) << "Lock requested with empty lockCommand";
+        return false;
+    }
+    const bool launched = launchDetachedProcess(m_options.lockCommand, childProcessEnvironment());
+    if (!launched) {
+        qCWarning(lcPhosphorSession) << "Failed to launch lock command:" << m_options.lockCommand;
+    }
+    return launched;
+}
+
+bool SessionManager::requestQuit()
+{
+    if (m_options.quitCallback) {
+        m_options.quitCallback();
+        return true;
+    }
+    QCoreApplication::quit();
+    return true;
+}
+
+void SessionManager::checkStartupLockedHint()
+{
+    if (m_options.lockedHintReader) {
+        if (m_options.lockedHintReader() && !isSessionLocked()) {
+            qCInfo(lcPhosphorSession) << "logind LockedHint is active at startup; launching lock client";
+            (void)requestLock();
+        }
+        return;
+    }
+    if (m_options.connectLogind) {
+        queryLogindLockedHintAsync();
+    }
+}
+
+void SessionManager::handlePrepareForSleep(bool goingToSleep)
+{
+    if (goingToSleep) {
+        if (!m_options.lockBeforeSleep || isSessionLocked()) {
+            releaseSleepInhibitor();
+            return;
+        }
+        m_waitingForSleepLock = true;
+        if (!requestLock()) {
+            // Do not hang suspend if the lock binary cannot be spawned.
+            m_waitingForSleepLock = false;
+            releaseSleepInhibitor();
+            return;
+        }
+        const int timeoutMs = std::max(50, m_options.sleepLockTimeoutMs);
+        m_sleepLockTimer.start(timeoutMs);
+        return;
+    }
+
+    // Resuming from sleep: wake outputs, notify user activity, and re-arm delay inhibitor.
+    m_waitingForSleepLock = false;
+    m_sleepLockTimer.stop();
+    if (m_compositor) {
+        for (const OutputId oid : m_compositor->outputs().ids()) {
+            (void)m_compositor->setOutputPowerMode(oid, true);
+        }
+        m_compositor->notifyUserActivity();
+    }
+    if (m_options.connectLogind || m_options.sleepInhibitorAcquirer) {
+        acquireSleepInhibitor();
+    }
+}
+
+void SessionManager::handleSessionLockedChanged(bool locked)
+{
+    if (locked && m_waitingForSleepLock) {
+        m_waitingForSleepLock = false;
+        m_sleepLockTimer.stop();
+        releaseSleepInhibitor();
+    }
+    Q_EMIT lockedChanged(locked);
+}
+
+void SessionManager::onDbusPrepareForSleep(bool goingToSleep)
+{
+    handlePrepareForSleep(goingToSleep);
+}
+
+void SessionManager::onSleepLockTimeout()
+{
+    if (!m_waitingForSleepLock) {
+        return;
+    }
+    qCWarning(lcPhosphorSession) << "Timed out waiting for lock client before sleep; releasing delay inhibitor";
+    m_waitingForSleepLock = false;
+    releaseSleepInhibitor();
+}
+
+quint32 SessionManager::inhibitScreenSaver(const QString& ownerService, const QString& applicationName,
+                                           const QString& reason)
+{
+    if (m_screenSaverInhibits.size() >= MaxScreenSaverInhibitsTotal) {
+        qCWarning(lcPhosphorSession) << "Rejecting ScreenSaver inhibit: total cap reached";
+        return 0;
+    }
+    if (!ownerService.isEmpty()) {
+        std::size_t ownerCount = 0;
+        for (const auto& [_, entry] : m_screenSaverInhibits) {
+            if (entry.ownerService == ownerService) {
+                ++ownerCount;
+            }
+        }
+        if (ownerCount >= MaxScreenSaverInhibitsPerOwner) {
+            qCWarning(lcPhosphorSession) << "Rejecting ScreenSaver inhibit: per-owner cap reached for" << ownerService;
+            return 0;
+        }
+    }
+
+    quint32 cookie = 0;
+    for (std::size_t attempts = 0; attempts <= MaxScreenSaverInhibitsTotal + 1; ++attempts) {
+        quint32 candidate = m_nextScreenSaverCookie++;
+        if (candidate == 0) {
+            candidate = m_nextScreenSaverCookie++;
+        }
+        if (m_screenSaverInhibits.find(candidate) == m_screenSaverInhibits.end()) {
+            cookie = candidate;
+            break;
+        }
+    }
+    if (cookie == 0) {
+        return 0;
+    }
+
+    const QString boundedApp = applicationName.left(MaxScreenSaverStringLength);
+    const QString boundedReason = reason.left(MaxScreenSaverStringLength);
+    m_screenSaverInhibits.emplace(cookie, ScreenSaverInhibitEntry{ownerService, boundedApp, boundedReason});
+
+    if (m_screenSaverWatcher && !ownerService.isEmpty()) {
+        m_screenSaverWatcher->addWatchedService(ownerService);
+        // Close the vanish race: verify the peer is still registered after installing the watch rule.
+        if (m_screenSaverRegistered) {
+            QDBusConnection bus = QDBusConnection::sessionBus();
+            if (QDBusConnectionInterface* const iface = bus.isConnected() ? bus.interface() : nullptr) {
+                if (!iface->isServiceRegistered(ownerService)) {
+                    removeScreenSaverInhibitsForOwner(ownerService);
+                    return 0;
+                }
+            }
+        }
+    }
+    syncExternalIdleInhibit();
+    return cookie;
+}
+
+bool SessionManager::uninhibitScreenSaver(quint32 cookie, const QString& callerService)
+{
+    const auto it = m_screenSaverInhibits.find(cookie);
+    if (it == m_screenSaverInhibits.end()) {
+        return false;
+    }
+    if (!callerService.isEmpty() && !it->second.ownerService.isEmpty() && it->second.ownerService != callerService) {
+        return false;
+    }
+    const QString owner = it->second.ownerService;
+    m_screenSaverInhibits.erase(it);
+
+    if (m_screenSaverWatcher && !owner.isEmpty()) {
+        const bool stillOwned =
+            std::any_of(m_screenSaverInhibits.begin(), m_screenSaverInhibits.end(), [&owner](const auto& kv) {
+                return kv.second.ownerService == owner;
+            });
+        if (!stillOwned) {
+            m_screenSaverWatcher->removeWatchedService(owner);
+        }
+    }
+    syncExternalIdleInhibit();
+    return true;
+}
+
+void SessionManager::removeScreenSaverInhibitsForOwner(const QString& ownerService)
+{
+    if (ownerService.isEmpty()) {
+        return;
+    }
+    bool removed = false;
+    for (auto it = m_screenSaverInhibits.begin(); it != m_screenSaverInhibits.end();) {
+        if (it->second.ownerService == ownerService) {
+            it = m_screenSaverInhibits.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (m_screenSaverWatcher) {
+        m_screenSaverWatcher->removeWatchedService(ownerService);
+    }
+    if (removed) {
+        syncExternalIdleInhibit();
+    }
+}
+
+void SessionManager::syncExternalIdleInhibit()
+{
+    const auto count = static_cast<std::uint32_t>(m_screenSaverInhibits.size());
+    if (m_compositor) {
+        m_compositor->idle().setExternalInhibitCount(count);
+    }
+    if (count != m_lastEmittedInhibitCount) {
+        m_lastEmittedInhibitCount = count;
+        Q_EMIT screenSaverInhibitCountChanged(count);
+    }
+}
+
+QVariantMap SessionManager::statusMap() const
+{
+    QVariantMap map;
+    map.insert(QStringLiteral("running"), m_running);
+    map.insert(QStringLiteral("locked"), isSessionLocked());
+    map.insert(QStringLiteral("waylandDisplay"), m_options.waylandDisplay);
+    map.insert(QStringLiteral("ipcSocketPath"), m_options.ipcSocketPath);
+    map.insert(QStringLiteral("x11Display"), m_options.x11Display);
+    map.insert(QStringLiteral("currentDesktop"), m_options.currentDesktop);
+    map.insert(QStringLiteral("lockCommand"), m_options.lockCommand);
+    map.insert(QStringLiteral("lockBeforeSleep"), m_options.lockBeforeSleep);
+    map.insert(QStringLiteral("sleepInhibitorHeld"), isSleepInhibitorHeld());
+    map.insert(QStringLiteral("waitingForSleepLock"), m_waitingForSleepLock);
+    map.insert(QStringLiteral("screenSaverInhibitCount"), static_cast<int>(m_screenSaverInhibits.size()));
+    map.insert(QStringLiteral("idleInhibited"), m_compositor ? m_compositor->idle().isInhibited() : false);
+    return map;
+}
+
+QStringList SessionManager::defaultAutostartSearchDirs()
+{
+    QStringList dirs;
+    const QString configHome = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+    if (!configHome.isEmpty()) {
+        dirs.append(QDir(configHome).filePath(QStringLiteral("autostart")));
+    }
+
+    const QString configDirsEnv = qEnvironmentVariable("XDG_CONFIG_DIRS");
+    const QStringList systemBases = configDirsEnv.isEmpty() ? QStringList{QStringLiteral("/etc/xdg")}
+                                                            : configDirsEnv.split(QLatin1Char(':'), Qt::SkipEmptyParts);
+    for (const QString& base : systemBases) {
+        const QString candidate = QDir(base).filePath(QStringLiteral("autostart"));
+        if (!dirs.contains(candidate)) {
+            dirs.append(candidate);
+        }
+    }
+    return dirs;
+}
+
+QStringList SessionManager::parseDesktopExec(const QString& execLine, const QString& name, const QString& icon,
+                                             const QString& filePath)
+{
+    QStringList rawTokens;
+    QString current;
+    bool inQuotes = false;
+    bool escaped = false;
+    bool hasToken = false;
+
+    for (const QChar ch : execLine) {
+        if (escaped) {
+            current.append(ch);
+            escaped = false;
+            hasToken = true;
+            continue;
+        }
+        if (ch == QLatin1Char('\\')) {
+            escaped = true;
+            hasToken = true;
+            continue;
+        }
+        if (ch == QLatin1Char('"')) {
+            inQuotes = !inQuotes;
+            hasToken = true;
+            continue;
+        }
+        if (!inQuotes && ch.isSpace()) {
+            if (hasToken) {
+                rawTokens.append(current);
+                current.clear();
+                hasToken = false;
+            }
+            continue;
+        }
+        current.append(ch);
+        hasToken = true;
+    }
+    if (hasToken) {
+        rawTokens.append(current);
+    }
+
+    QStringList result;
+    result.reserve(rawTokens.size());
+    for (const QString& token : rawTokens) {
+        if (token == QLatin1String("%f") || token == QLatin1String("%F") || token == QLatin1String("%u")
+            || token == QLatin1String("%U") || token == QLatin1String("%d") || token == QLatin1String("%D")
+            || token == QLatin1String("%n") || token == QLatin1String("%N") || token == QLatin1String("%v")
+            || token == QLatin1String("%m")) {
+            continue;
+        }
+        if (token == QLatin1String("%i")) {
+            if (!icon.isEmpty()) {
+                result.append(QStringLiteral("--icon"));
+                result.append(icon);
+            }
+            continue;
+        }
+        if (token == QLatin1String("%c")) {
+            if (!name.isEmpty()) {
+                result.append(name);
+            }
+            continue;
+        }
+        if (token == QLatin1String("%k")) {
+            if (!filePath.isEmpty()) {
+                result.append(filePath);
+            }
+            continue;
+        }
+
+        // Expand inline %% and strip inline field codes.
+        QString expanded;
+        expanded.reserve(token.size());
+        for (qsizetype i = 0; i < token.size(); ++i) {
+            if (token[i] == QLatin1Char('%') && i + 1 < token.size()) {
+                const QChar code = token[i + 1];
+                if (code == QLatin1Char('%')) {
+                    expanded.append(QLatin1Char('%'));
+                    ++i;
+                    continue;
+                }
+                if (code == QLatin1Char('c')) {
+                    expanded.append(name);
+                    ++i;
+                    continue;
+                }
+                if (code == QLatin1Char('k')) {
+                    expanded.append(filePath);
+                    ++i;
+                    continue;
+                }
+                if (code == QLatin1Char('f') || code == QLatin1Char('F') || code == QLatin1Char('u')
+                    || code == QLatin1Char('U') || code == QLatin1Char('i') || code == QLatin1Char('d')
+                    || code == QLatin1Char('D') || code == QLatin1Char('n') || code == QLatin1Char('N')
+                    || code == QLatin1Char('v') || code == QLatin1Char('m')) {
+                    ++i;
+                    continue;
+                }
+            }
+            expanded.append(token[i]);
+        }
+        if (!expanded.isEmpty()) {
+            result.append(expanded);
+        }
+    }
+    return result;
+}
+
+std::vector<AutostartEntry> SessionManager::discoverAutostartEntries(const QStringList& searchDirs,
+                                                                     const QString& currentDesktop)
+{
+    std::vector<AutostartEntry> entries;
+    std::unordered_set<std::string> seenIds;
+    const QStringList desktopTokens = currentDesktop.split(QLatin1Char(':'), Qt::SkipEmptyParts);
+
+    for (const QString& dirPath : searchDirs) {
+        QDir dir(dirPath);
+        if (!dir.exists()) {
+            continue;
+        }
+        const QFileInfoList files =
+            dir.entryInfoList(QStringList{QStringLiteral("*.desktop")}, QDir::Files | QDir::Readable, QDir::Name);
+        for (const QFileInfo& fi : files) {
+            const QString fileName = fi.fileName();
+            const std::string key = fileName.toStdString();
+            if (!seenIds.insert(key).second) {
+                // Masked by a higher-precedence directory (e.g. $XDG_CONFIG_HOME/autostart).
+                continue;
+            }
+
+            QFile file(fi.absoluteFilePath());
+            if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                continue;
+            }
+
+            bool inDesktopEntry = false;
+            bool hidden = false;
+            bool gnomeAutostartEnabled = true;
+            QString type;
+            QString name;
+            QString icon;
+            QString execLine;
+            QString tryExec;
+            QString workDir;
+            QString onlyShowIn;
+            QString notShowIn;
+
+            QTextStream in(&file);
+            while (!in.atEnd()) {
+                const QString line = in.readLine().trimmed();
+                if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+                    continue;
+                }
+                if (line.startsWith(QLatin1Char('[')) && line.endsWith(QLatin1Char(']'))) {
+                    if (inDesktopEntry) {
+                        break;
+                    }
+                    inDesktopEntry = (line == QLatin1String("[Desktop Entry]"));
+                    continue;
+                }
+                if (!inDesktopEntry) {
+                    continue;
+                }
+                const qsizetype eq = line.indexOf(QLatin1Char('='));
+                if (eq <= 0) {
+                    continue;
+                }
+                const QString k = line.left(eq).trimmed();
+                const QString v = line.mid(eq + 1).trimmed();
+                if (k == QLatin1String("Type")) {
+                    type = v;
+                } else if (k == QLatin1String("Name")) {
+                    name = v;
+                } else if (k == QLatin1String("Icon")) {
+                    icon = v;
+                } else if (k == QLatin1String("Exec")) {
+                    execLine = v;
+                } else if (k == QLatin1String("TryExec")) {
+                    tryExec = v;
+                } else if (k == QLatin1String("Path")) {
+                    workDir = v;
+                } else if (k == QLatin1String("Hidden")) {
+                    hidden = (v.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0);
+                } else if (k == QLatin1String("X-GNOME-Autostart-enabled")) {
+                    gnomeAutostartEnabled = (v.compare(QLatin1String("false"), Qt::CaseInsensitive) != 0);
+                } else if (k == QLatin1String("OnlyShowIn")) {
+                    onlyShowIn = v;
+                } else if (k == QLatin1String("NotShowIn")) {
+                    notShowIn = v;
+                }
+            }
+
+            if (hidden || !gnomeAutostartEnabled) {
+                continue;
+            }
+            if (!type.isEmpty() && type != QLatin1String("Application")) {
+                continue;
+            }
+            if (!onlyShowIn.isEmpty() && !desktopListContainsAny(onlyShowIn, desktopTokens)) {
+                continue;
+            }
+            if (!notShowIn.isEmpty() && desktopListContainsAny(notShowIn, desktopTokens)) {
+                continue;
+            }
+            if (!tryExecAvailable(tryExec)) {
+                continue;
+            }
+
+            const QStringList args = parseDesktopExec(execLine, name, icon, fi.absoluteFilePath());
+            if (args.isEmpty()) {
+                continue;
+            }
+
+            AutostartEntry entry;
+            entry.id = fileName;
+            entry.filePath = fi.absoluteFilePath();
+            entry.name = name;
+            entry.execArgs = args;
+            entry.workingDirectory = workDir;
+            entries.push_back(std::move(entry));
+        }
+    }
+
+    return entries;
+}
+
+void SessionManager::exportActivationEnvironment(bool startTarget)
+{
+    const QProcessEnvironment env = childProcessEnvironment();
+    QStringList vars{
+        QStringLiteral("WAYLAND_DISPLAY"),
+        QStringLiteral("XDG_CURRENT_DESKTOP"),
+        QStringLiteral("XDG_SESSION_TYPE"),
+    };
+    if (!m_options.ipcSocketPath.isEmpty()) {
+        vars.append(QStringLiteral("PHOSPHOR_SOCKET"));
+    }
+    if (!m_options.x11Display.isEmpty()) {
+        vars.append(QStringLiteral("DISPLAY"));
+        if (!m_options.xauthorityPath.isEmpty()) {
+            vars.append(QStringLiteral("XAUTHORITY"));
+        }
+    }
+
+    QStringList dbusArgs{QStringLiteral("--systemd")};
+    dbusArgs.append(vars);
+
+    QStringList importArgs{QStringLiteral("--user"), QStringLiteral("import-environment")};
+    importArgs.append(vars);
+
+    const std::uint64_t gen = m_sessionGeneration;
+    // Order: import environment into D-Bus and systemd --user BEFORE starting phosphor-session.target
+    // so portal and user services always see WAYLAND_DISPLAY, XDG_CURRENT_DESKTOP, and PHOSPHOR_SOCKET.
+    runHelperAsync(QStringLiteral("dbus-update-activation-environment"), dbusArgs, env,
+                   [this, gen, importArgs, env, startTarget]() {
+                       if (!m_running || m_sessionGeneration != gen) {
+                           return;
+                       }
+                       runHelperAsync(QStringLiteral("systemctl"), importArgs, env, [this, gen, env, startTarget]() {
+                           if (!m_running || m_sessionGeneration != gen || !startTarget) {
+                               return;
+                           }
+                           runHelperAsync(QStringLiteral("systemctl"),
+                                          QStringList{QStringLiteral("--user"), QStringLiteral("start"),
+                                                      QStringLiteral("--no-block"),
+                                                      QStringLiteral("phosphor-session.target")},
+                                          env);
+                       });
+                   });
+    m_environmentExported = true;
+}
+
+void SessionManager::unsetX11ActivationEnvironment()
+{
+    const QProcessEnvironment env = childProcessEnvironment();
+    runHelperAsync(QStringLiteral("systemctl"),
+                   QStringList{QStringLiteral("--user"), QStringLiteral("unset-environment"), QStringLiteral("DISPLAY"),
+                               QStringLiteral("XAUTHORITY")},
+                   env);
+}
+
+void SessionManager::unsetActivationEnvironment()
+{
+    const QProcessEnvironment env = childProcessEnvironment();
+    // Use detached helpers during shutdown so logout completes cleanly even as QCoreApplication exits.
+    if (m_options.processLauncher) {
+        (void)m_options.processLauncher(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
+                                                    QStringLiteral("stop"), QStringLiteral("--no-block"),
+                                                    QStringLiteral("phosphor-session.target")},
+                                        env, {});
+        (void)m_options.processLauncher(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
+                                                    QStringLiteral("unset-environment"),
+                                                    QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("DISPLAY"),
+                                                    QStringLiteral("XAUTHORITY"), QStringLiteral("PHOSPHOR_SOCKET")},
+                                        env, {});
+        return;
+    }
+    (void)launchDetachedProcess(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
+                                            QStringLiteral("stop"), QStringLiteral("--no-block"),
+                                            QStringLiteral("phosphor-session.target")},
+                                env);
+    (void)launchDetachedProcess(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
+                                            QStringLiteral("unset-environment"), QStringLiteral("WAYLAND_DISPLAY"),
+                                            QStringLiteral("DISPLAY"), QStringLiteral("XAUTHORITY"),
+                                            QStringLiteral("PHOSPHOR_SOCKET")},
+                                env);
+}
+
+void SessionManager::launchAutostartEntries()
+{
+    const QStringList searchDirs =
+        m_options.autostartSearchDirs.isEmpty() ? defaultAutostartSearchDirs() : m_options.autostartSearchDirs;
+    const auto entries = discoverAutostartEntries(searchDirs, m_options.currentDesktop);
+    const QProcessEnvironment env = childProcessEnvironment();
+    for (const AutostartEntry& entry : entries) {
+        if (!launchDetachedProcess(entry.execArgs, env, entry.workingDirectory)) {
+            qCWarning(lcPhosphorSession) << "Failed to launch autostart entry:" << entry.id << entry.execArgs;
+        }
+    }
+}
+
+void SessionManager::setupLogind()
+{
+    QDBusConnection bus = QDBusConnection::systemBus();
+    if (!bus.isConnected()) {
+        qCWarning(lcPhosphorSession) << "System D-Bus unavailable; skipping logind sleep inhibitor";
+        return;
+    }
+    m_logindConnected = bus.connect(m_options.logindService, m_options.logindObjectPath,
+                                    QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("PrepareForSleep"),
+                                    this, SLOT(onDbusPrepareForSleep(bool)));
+    if (!m_logindConnected) {
+        qCWarning(lcPhosphorSession) << "Failed to subscribe to logind PrepareForSleep signal";
+    }
+    acquireSleepInhibitor();
+}
+
+void SessionManager::teardownLogind()
+{
+    if (!m_logindConnected) {
+        return;
+    }
+    QDBusConnection bus = QDBusConnection::systemBus();
+    if (bus.isConnected()) {
+        bus.disconnect(m_options.logindService, m_options.logindObjectPath,
+                       QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("PrepareForSleep"), this,
+                       SLOT(onDbusPrepareForSleep(bool)));
+    }
+    m_logindConnected = false;
+}
+
+void SessionManager::acquireSleepInhibitor()
+{
+    releaseSleepInhibitor();
+    if (m_options.sleepInhibitorAcquirer) {
+        m_sleepInhibitorFd = m_options.sleepInhibitorAcquirer();
+        return;
+    }
+
+    QDBusConnection bus = QDBusConnection::systemBus();
+    if (!bus.isConnected()) {
+        return;
+    }
+    QDBusMessage msg =
+        QDBusMessage::createMethodCall(m_options.logindService, m_options.logindObjectPath,
+                                       QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("Inhibit"));
+    msg << QStringLiteral("sleep") << QStringLiteral("Phosphor") << QStringLiteral("Lock screen before suspend")
+        << QStringLiteral("delay");
+
+    const std::uint64_t gen = m_sessionGeneration;
+    auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher* w) {
+        w->deleteLater();
+        QDBusPendingReply<QDBusUnixFileDescriptor> reply(*w);
+        if (!reply.isValid() || !reply.value().isValid()) {
+            qCWarning(lcPhosphorSession) << "Failed to acquire logind sleep delay inhibitor:"
+                                         << reply.error().message();
+            return;
+        }
+        if (!m_running || m_sessionGeneration != gen || m_waitingForSleepLock) {
+            return;
+        }
+        releaseSleepInhibitor();
+        const int dupFd = ::fcntl(reply.value().fileDescriptor(), F_DUPFD_CLOEXEC, 0);
+        if (dupFd >= 0) {
+            m_sleepInhibitorFd = dupFd;
+        }
+    });
+}
+
+void SessionManager::releaseSleepInhibitor() noexcept
+{
+    if (m_sleepInhibitorFd >= 0) {
+        ::close(m_sleepInhibitorFd);
+        m_sleepInhibitorFd = -1;
+    }
+}
+
+void SessionManager::queryLogindLockedHintAsync()
+{
+    QDBusConnection bus = QDBusConnection::systemBus();
+    if (!bus.isConnected()) {
+        return;
+    }
+
+    const std::uint64_t gen = m_sessionGeneration;
+    const auto lookupByPid = [this, gen]() {
+        QDBusConnection sysBus = QDBusConnection::systemBus();
+        if (!sysBus.isConnected()) {
+            return;
+        }
+        QDBusMessage msg = QDBusMessage::createMethodCall(m_options.logindService, m_options.logindObjectPath,
+                                                          QStringLiteral("org.freedesktop.login1.Manager"),
+                                                          QStringLiteral("GetSessionByPID"));
+        msg << static_cast<quint32>(::getpid());
+        auto* watcher = new QDBusPendingCallWatcher(sysBus.asyncCall(msg), this);
+        QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher* w) {
+            w->deleteLater();
+            if (!m_running || m_sessionGeneration != gen) {
+                return;
+            }
+            QDBusPendingReply<QDBusObjectPath> reply(*w);
+            if (reply.isValid() && !reply.value().path().isEmpty()) {
+                querySessionLockedHintProperty(reply.value().path());
+            }
+        });
+    };
+
+    const QString envSessionId = qEnvironmentVariable("XDG_SESSION_ID");
+    if (!envSessionId.isEmpty()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(m_options.logindService, m_options.logindObjectPath,
+                                                          QStringLiteral("org.freedesktop.login1.Manager"),
+                                                          QStringLiteral("GetSession"));
+        msg << envSessionId;
+        auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
+        QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                         [this, gen, lookupByPid](QDBusPendingCallWatcher* w) {
+                             w->deleteLater();
+                             if (!m_running || m_sessionGeneration != gen) {
+                                 return;
+                             }
+                             QDBusPendingReply<QDBusObjectPath> reply(*w);
+                             if (reply.isValid() && !reply.value().path().isEmpty()) {
+                                 querySessionLockedHintProperty(reply.value().path());
+                             } else {
+                                 lookupByPid();
+                             }
+                         });
+        return;
+    }
+
+    lookupByPid();
+}
+
+void SessionManager::querySessionLockedHintProperty(const QString& sessionPath)
+{
+    QDBusConnection bus = QDBusConnection::systemBus();
+    if (!bus.isConnected() || sessionPath.isEmpty()) {
+        return;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        m_options.logindService, sessionPath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+    msg << QStringLiteral("org.freedesktop.login1.Session") << QStringLiteral("LockedHint");
+
+    const std::uint64_t gen = m_sessionGeneration;
+    auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher* w) {
+        w->deleteLater();
+        if (!m_running || m_sessionGeneration != gen) {
+            return;
+        }
+        QDBusPendingReply<QDBusVariant> reply(*w);
+        if (reply.isValid() && reply.value().variant().toBool() && !isSessionLocked()) {
+            qCInfo(lcPhosphorSession) << "logind LockedHint is active at startup; launching lock client";
+            (void)requestLock();
+        }
+    });
+}
+
+void SessionManager::setupScreenSaverBridge()
+{
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) {
+        qCWarning(lcPhosphorSession) << "Session D-Bus unavailable; skipping org.freedesktop.ScreenSaver bridge";
+        return;
+    }
+
+    m_screenSaverBridge = std::make_unique<ScreenSaverBridgeObject>(this);
+    m_screenSaverWatcher = std::make_unique<QDBusServiceWatcher>(nullptr);
+    m_screenSaverWatcher->setConnection(bus);
+    m_screenSaverWatcher->setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
+    QObject::connect(m_screenSaverWatcher.get(), &QDBusServiceWatcher::serviceUnregistered, this,
+                     [this](const QString& service) {
+                         removeScreenSaverInhibitsForOwner(service);
+                     });
+
+    const auto flags = QDBusConnection::ExportScriptableSlots;
+    const bool regPrimary =
+        bus.registerObject(QStringLiteral("/org/freedesktop/ScreenSaver"), m_screenSaverBridge.get(), flags);
+    const bool regAlias = bus.registerObject(QStringLiteral("/ScreenSaver"), m_screenSaverBridge.get(), flags);
+    if (!regPrimary || !bus.registerService(QStringLiteral("org.freedesktop.ScreenSaver"))) {
+        qCWarning(lcPhosphorSession) << "Could not claim org.freedesktop.ScreenSaver on session D-Bus";
+        if (regPrimary) {
+            bus.unregisterObject(QStringLiteral("/org/freedesktop/ScreenSaver"));
+        }
+        if (regAlias) {
+            bus.unregisterObject(QStringLiteral("/ScreenSaver"));
+        }
+        m_screenSaverWatcher.reset();
+        m_screenSaverBridge.reset();
+        return;
+    }
+    m_screenSaverRegistered = true;
+    m_screenSaverAliasRegistered = regAlias;
+}
+
+void SessionManager::teardownScreenSaverBridge()
+{
+    if (!m_screenSaverRegistered) {
+        m_screenSaverWatcher.reset();
+        m_screenSaverBridge.reset();
+        return;
+    }
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (bus.isConnected()) {
+        bus.unregisterObject(QStringLiteral("/org/freedesktop/ScreenSaver"));
+        if (m_screenSaverAliasRegistered) {
+            bus.unregisterObject(QStringLiteral("/ScreenSaver"));
+        }
+        (void)bus.unregisterService(QStringLiteral("org.freedesktop.ScreenSaver"));
+    }
+    m_screenSaverRegistered = false;
+    m_screenSaverAliasRegistered = false;
+    m_screenSaverWatcher.reset();
+    m_screenSaverBridge.reset();
+}
+
+bool SessionManager::launchDetachedProcess(const QStringList& args, const QProcessEnvironment& env,
+                                           const QString& workDir)
+{
+    if (args.isEmpty() || args.first().isEmpty()) {
+        return false;
+    }
+    if (m_options.processLauncher) {
+        return m_options.processLauncher(args, env, workDir);
+    }
+    QProcess proc;
+    proc.setProgram(args.first());
+    proc.setArguments(args.mid(1));
+    proc.setProcessEnvironment(env);
+    if (!workDir.isEmpty()) {
+        proc.setWorkingDirectory(workDir);
+    }
+    return proc.startDetached();
+}
+
+void SessionManager::runHelperAsync(const QString& program, const QStringList& args, const QProcessEnvironment& env,
+                                    std::function<void()> onFinished)
+{
+    if (m_options.processLauncher) {
+        QStringList full{program};
+        full.append(args);
+        (void)m_options.processLauncher(full, env, {});
+        if (onFinished) {
+            onFinished();
+        }
+        return;
+    }
+    auto* proc = new QProcess(this);
+    proc->setProgram(program);
+    proc->setArguments(args);
+    proc->setProcessEnvironment(env);
+
+    auto done = std::make_shared<bool>(false);
+    auto finishOnce = [proc, done, cb = std::move(onFinished)]() mutable {
+        if (*done) {
+            return;
+        }
+        *done = true;
+        proc->deleteLater();
+        if (cb) {
+            auto localCb = std::move(cb);
+            localCb();
+        }
+    };
+    QObject::connect(proc, &QProcess::finished, this, [finishOnce](int, QProcess::ExitStatus) mutable {
+        finishOnce();
+    });
+    QObject::connect(proc, &QProcess::errorOccurred, this, [finishOnce](QProcess::ProcessError) mutable {
+        finishOnce();
+    });
+    proc->start();
+}
+
+} // namespace Phosphor

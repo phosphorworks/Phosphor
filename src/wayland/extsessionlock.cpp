@@ -135,6 +135,9 @@ void ExtSessionLockGlobal::maybeEmitPendingLocked()
     }
     it->second->lockedSent = true;
     ext_session_lock_v1_send_locked(m_activeLockResource);
+    if (m_compositor) {
+        m_compositor->notifySessionLockLatched();
+    }
 }
 
 void ExtSessionLockGlobal::bindManager(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
@@ -218,11 +221,10 @@ void ExtSessionLockGlobal::mgrLock(wl_client* client, wl_resource* resource, std
     self->m_locked = true;
     self->m_activeLockResource = lockRes;
     raw->active = true;
-    self->m_compositor->setSessionLocked(true);
 
     // On presentation backends (nested Wayland / DRM), wait until every enabled output
-    // presents a locked frame before sending locked (ext-session-lock-v1 spec). On the
-    // headless backend (no automatic swapchain presentation), emit immediately.
+    // presents a locked frame before sending locked (ext-session-lock-v1 spec) and before
+    // notifying SessionObserver (so sleep delay inhibitors stay held until locked frames latch).
     const bool deferUntilPresent =
         self->m_compositor->backend() != nullptr && self->m_compositor->backend()->name() != "headless";
     std::uint64_t enabledMask = 0;
@@ -235,6 +237,7 @@ void ExtSessionLockGlobal::mgrLock(wl_client* client, wl_resource* resource, std
         }
     }
     self->m_pendingLockedOutputsMask = enabledMask;
+    self->m_compositor->setSessionLocked(true);
     if (enabledMask == 0) {
         raw->lockedSent = true;
         ext_session_lock_v1_send_locked(lockRes);

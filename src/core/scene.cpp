@@ -490,6 +490,41 @@ bool Scene::setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii)
     return true;
 }
 
+bool Scene::setCutout(NodeId id, const RectI& localCutout, const std::array<std::uint16_t, 4>& cutoutRadii)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->cutoutLocalGeometry != localCutout || h->cutoutCornerRadii != cutoutRadii) {
+        h->cutoutLocalGeometry = localCutout;
+        h->cutoutCornerRadii = cutoutRadii;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setShadowSoftness(NodeId id, float softnessPx)
+{
+    return setShadowParams(id, softnessPx, 0.0f, 0.0f);
+}
+
+bool Scene::setShadowParams(NodeId id, float softnessPx, float offsetX, float offsetY)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    const float clamped = std::max(0.0f, softnessPx);
+    const std::array<float, 2> off{offsetX, offsetY};
+    if (h->shadowSoftness != clamped || h->shadowOffset != off) {
+        h->shadowSoftness = clamped;
+        h->shadowOffset = off;
+        m_dirty = true;
+    }
+    return true;
+}
+
 void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const
 {
     out.clear();
@@ -538,9 +573,15 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                 entry.view = h->view;
                 entry.externalTextureId = h->externalTextureId;
                 entry.globalGeometry = clippedGeom;
+                if (!h->cutoutLocalGeometry.isEmpty()) {
+                    entry.cutoutGlobalGeometry = h->cutoutLocalGeometry.translated(gx, gy);
+                    entry.cutoutCornerRadii = h->cutoutCornerRadii;
+                }
                 entry.srcUv = srcUv;
                 entry.colorRgba = h->colorRgba;
                 entry.opacity = combinedOpacity;
+                entry.shadowSoftness = h->shadowSoftness;
+                entry.shadowOffset = h->shadowOffset;
                 entry.cornerRadii = h->cornerRadii;
                 entry.flags = h->flags;
                 entry.kind = h->kind;

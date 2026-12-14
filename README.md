@@ -35,6 +35,10 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
 - Rootless XWayland (`phosphor_xwayland`): `xwayland_shell_v1` v1, ICCCM/EWMH window management, `_NET_WM_SYNC_REQUEST`
   layout transactions, and `WM_NORMAL_HINTS` constraints. Bidirectional `CLIPBOARD`, `PRIMARY`, and XDND v5 bridges with
   `INCR`, crash restarts, and configurable HiDPI scaling (`--xwayland-scale-mode=app|compositor`).
+- Session and configuration (`phosphor_session`): `phosphor.desktop`, `phosphor-session.target`, `phosphor-portals.conf`,
+  systemd/D-Bus activation environment export, XDG autostart, logind `PrepareForSleep` delay lock, and
+  `org.freedesktop.ScreenSaver` idle inhibition. Live JSON configuration reload (`session`, `config`, `binds` IPC
+  targets) and surface-pack server-side decorations with per-corner radii and cutout-clipped shadows.
 
 ## Install
 
@@ -65,7 +69,7 @@ Build requirements:
 
 ## Documentation
 
-See [docs/README.md](docs/README.md) and [docs/xwayland.md](docs/xwayland.md).
+See [docs/README.md](docs/README.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

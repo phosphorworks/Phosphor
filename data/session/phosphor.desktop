@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[Desktop Entry]
+Name=Phosphor
+Comment=Phosphor Wayland compositor
+Exec=phosphor --session
+Type=Application
+DesktopNames=Phosphor

@@ -167,8 +167,11 @@ private:
         float colorRgba[4];
         float cornerRadiiPx[4];
         std::int32_t flags[4];
+        float cutoutRectPx[4];
+        float cutoutRadiiPx[4];
+        float shadowParams[4];
     };
-    static_assert(sizeof(QuadParamsStd140) == 96);
+    static_assert(sizeof(QuadParamsStd140) == 144);
 
     struct SurfaceTextureEntry
     {

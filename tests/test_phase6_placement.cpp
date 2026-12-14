@@ -824,7 +824,9 @@ private Q_SLOTS:
         QVERIFY(!comp.views().hot(viewA)->croppedLateClient);
         QCOMPARE(comp.views().hot(viewB)->geometry, RectI(1000, 0, 200, 800));
         QVERIFY(comp.views().hot(viewB)->croppedLateClient);
-        QVERIFY(hasNodeFlag(comp.scene().hot(comp.views().hot(viewB)->viewRootNode)->flags, NodeFlags::ClipChildren));
+        QVERIFY(
+            hasNodeFlag(comp.scene().hot(comp.surfaces().hot(comp.views().hot(viewB)->surface)->containerNode)->flags,
+                        NodeFlags::ClipChildren));
 
         // Verify Scene::flatten crops winB's 400x800 surface to 200x800 with srcUv.u1 == 0.5 (zero stretching!).
         auto drawList = comp.frameArena().makeVector<DrawListEntry>(16);
@@ -843,7 +845,9 @@ private Q_SLOTS:
         // Once late client winB catches up, crop flag clears cleanly.
         QVERIFY(winB.commitSize(client, comp, 200, 800, winB.lastConfigureSerial));
         QVERIFY(!comp.views().hot(viewB)->croppedLateClient);
-        QVERIFY(!hasNodeFlag(comp.scene().hot(comp.views().hot(viewB)->viewRootNode)->flags, NodeFlags::ClipChildren));
+        QVERIFY(
+            !hasNodeFlag(comp.scene().hot(comp.surfaces().hot(comp.views().hot(viewB)->surface)->containerNode)->flags,
+                         NodeFlags::ClipChildren));
 
         winB.destroy();
         winA.destroy();

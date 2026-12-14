@@ -92,14 +92,20 @@ struct QuadDrawItem
 
     /// Destination rectangle in output framebuffer pixels (top-left origin).
     RectI dstPixels;
+    /// Optional inner rounded-rect cutout in output framebuffer pixels (empty = none).
+    RectI cutoutPixels;
     /// Normalized source UV rectangle (u0, v0, u1, v1).
     std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
     /// Premultiplied RGBA color (for SolidRect / cursor / debug tint).
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     /// Per-corner radii in framebuffer pixels (clockwise TL, TR, BR, BL).
     std::array<std::uint16_t, 4> cornerRadiiPx{0, 0, 0, 0};
+    /// Per-corner radii for the inner cutout in framebuffer pixels (clockwise TL, TR, BR, BL).
+    std::array<std::uint16_t, 4> cutoutCornerRadiiPx{0, 0, 0, 0};
 
     float opacity = 1.0f;
+    float shadowSoftnessPx = 0.0f;
+    std::array<float, 2> shadowOffsetPx{0.0f, 0.0f};
     std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
     QuadFormatFlags formatFlags = QuadFormatFlags::None;
     bool opaque = false; ///< True -> disable GPU alpha blending (BLEND_MODE_NONE)

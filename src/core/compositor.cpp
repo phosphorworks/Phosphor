@@ -365,6 +365,8 @@ void Compositor::shutdown()
     m_outputSchedulers = {};
     m_cursor = SoftwareCursorState{};
     m_sessionLocked = false;
+    m_sessionLockLatchedNotified = false;
+    m_ssdConsumedButtonCount = 0;
     m_scene.clear();
     initSceneLayers();
     m_frameArena.reset();
@@ -1245,10 +1247,14 @@ void Compositor::destroySurface(SurfaceId id)
                     if (vh->mapped) {
                         unmappedView = tl->view;
                     }
+                    if (!vh->ssdBounds.isEmpty()) {
+                        damageGlobalRect(vh->ssdBounds);
+                        vh->ssdBounds = RectI{};
+                    }
                     vh->mapped = false;
                     vh->croppedLateClient = false;
                     vh->cropExpectedSerial = 0;
-                    m_scene.setClipChildren(vh->viewRootNode, false);
+                    setViewContentClipped(*vh, false);
                     m_scene.setEnabled(vh->viewRootNode, false);
                     if (m_interactiveGrab.view == tl->view) {
                         endInteractiveGrab(/*cancelled=*/true);
@@ -2433,7 +2439,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         if (ackReached || syntheticFits) {
                             vh->croppedLateClient = false;
                             vh->cropExpectedSerial = 0;
-                            m_scene.setClipChildren(vh->viewRootNode, false);
+                            setViewContentClipped(*vh, false);
                             vh->geometry.width = sh->committed.surfaceWidth;
                             vh->geometry.height = sh->committed.surfaceHeight;
                             m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
@@ -2446,7 +2452,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 } else {
                     vh->croppedLateClient = false;
                     vh->cropExpectedSerial = 0;
-                    m_scene.setClipChildren(vh->viewRootNode, false);
+                    setViewContentClipped(*vh, false);
                     if (m_interactiveGrab.view == tl->view) {
                         endInteractiveGrab(/*cancelled=*/true);
                     }
@@ -2485,7 +2491,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 && sh->committed.surfaceHeight <= vh->geometry.height) {
                 vh->croppedLateClient = false;
                 vh->cropExpectedSerial = 0;
-                m_scene.setClipChildren(vh->viewRootNode, false);
+                setViewContentClipped(*vh, false);
             }
         }
     }
@@ -3515,13 +3521,22 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
             sh->role = SurfaceRole::None;
         }
         sh->committed.mapped = false;
+        m_scene.setClipChildren(sh->containerNode, false);
+        m_scene.setCornerRadii(sh->contentNode, {0, 0, 0, 0});
         m_scene.setEnabled(sh->containerNode, false);
         m_scene.setEnabled(sh->contentNode, false);
         m_scene.reparent(sh->containerNode, m_scene.root());
         m_scene.setView(sh->contentNode, {});
         clearSurfaceOutputs(tl->surface);
     }
-    if (const ViewHot* const vh = m_views.hot(viewId)) {
+    if (ViewHot* const vh = m_views.hot(viewId)) {
+        if (!vh->ssdBounds.isEmpty()) {
+            damageGlobalRect(vh->ssdBounds);
+            vh->ssdBounds = RectI{};
+        }
+        if (!vh->geometry.isEmpty()) {
+            damageGlobalRect(vh->geometry);
+        }
         if (vh->viewRootNode.isValid()) {
             m_scene.destroyNode(vh->viewRootNode);
         }
@@ -4331,12 +4346,15 @@ void Compositor::focusView(ViewId viewId)
         return;
     }
 
+    m_input.setActiveView(ViewId{});
+
     if (const ViewHot* prevVh = m_views.hot(prevView)) {
         if (prevVh->toplevel.isValid()) {
             sendToplevelActivation(prevVh->toplevel, false);
         } else if (prevVh->isXwayland && m_xwaylandHooks.onViewActivated) {
             m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, prevView, false);
         }
+        syncViewDecorations(prevView);
         m_foreignToplevel.onViewUpdated(prevView);
     }
 
@@ -4370,6 +4388,7 @@ void Compositor::focusView(ViewId viewId)
     } else if (nextVh->isXwayland && m_xwaylandHooks.onViewActivated) {
         m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, viewId, true);
     }
+    syncViewDecorations(viewId);
     if (!suppressWaylandKb) {
         m_wlSeat.setKeyboardFocus(nextVh->surface);
     }
@@ -4468,12 +4487,93 @@ void Compositor::syncSoftwareCursorPosition() noexcept
     setSoftwareCursor(sw);
 }
 
+bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept
+{
+    if (!hitSurf.isValid()) {
+        return false;
+    }
+    const SurfaceHot* const hitSh = m_surfaces.hot(hitSurf);
+    if (!hitSh) {
+        return false;
+    }
+    if (hitSh->role == SurfaceRole::SessionLock) {
+        return true;
+    }
+    if (hitSh->role == SurfaceRole::LayerSurface) {
+        const LayerSurfaceHot* const lh = m_layerSurfaces.hot(hitSh->layerSurface);
+        if (!lh) {
+            return false;
+        }
+        return lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    }
+    if (hitSh->role == SurfaceRole::XwaylandSurface && hitSh->xwaylandOverrideRedirect) {
+        return true;
+    }
+    if (hitSh->role == SurfaceRole::XdgPopup) {
+        if (!hitView.isValid()) {
+            // Popup anchored to a layer-shell surface: check root layer surface.
+            XdgSurfaceId cur = hitSh->xdgSurface;
+            for (int depth = 0; depth < 32 && cur.isValid(); ++depth) {
+                const XdgSurfaceHot* const xsh = m_xdgSurfaces.hot(cur);
+                if (!xsh || !xsh->popup.isValid()) {
+                    break;
+                }
+                const XdgPopupHot* const ph = m_xdgPopups.hot(xsh->popup);
+                if (!ph) {
+                    break;
+                }
+                if (ph->parentLayerSurface.isValid()) {
+                    const LayerSurfaceHot* const lh = m_layerSurfaces.hot(ph->parentLayerSurface);
+                    return lh
+                        && (lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP
+                            || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+                }
+                cur = ph->parentXdgSurface;
+            }
+            return true;
+        }
+        if (hitView == decView) {
+            return true;
+        }
+    }
+    if (hitView.isValid()) {
+        if (hitView == decView) {
+            // Decoration hit-test only matches outside client geometry; any same-view surface
+            // hit there (e.g. popup or out-of-bounds subsurface) is above SSD chrome.
+            return true;
+        }
+        const auto decIt = std::find(m_stackingOrder.begin(), m_stackingOrder.end(), decView);
+        const auto hitIt = std::find(m_stackingOrder.begin(), m_stackingOrder.end(), hitView);
+        return hitIt != m_stackingOrder.end() && (decIt == m_stackingOrder.end() || hitIt > decIt);
+    }
+    // Any non-view surface or child wl_subsurface living under top, overlay, or lock layers
+    // (for example QtWayland/GTK subsurfaces on a top panel) sits above managed view SSDs.
+    return hitSh->containerNode.isValid()
+        && (m_scene.isAncestor(m_layerTop, hitSh->containerNode)
+            || m_scene.isAncestor(m_layerOverlay, hitSh->containerNode)
+            || m_scene.isAncestor(m_layerLock, hitSh->containerNode));
+}
+
 void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion)
 {
     double localX = 0.0;
     double localY = 0.0;
     ViewId hitView;
-    const SurfaceId hitSurf = surfaceAt(globalX, globalY, localX, localY, &hitView);
+    SurfaceId hitSurf = surfaceAt(globalX, globalY, localX, localY, &hitView);
+    ViewId focusTargetView = hitView;
+
+    if (!m_sessionLocked) {
+        ViewId decView;
+        const DecorationHitPart decPart = hitTestDecoration(globalX, globalY, decView);
+        if (decPart != DecorationHitPart::None && decView.isValid()
+            && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView)) {
+            hitSurf = SurfaceId{};
+            localX = 0.0;
+            localY = 0.0;
+            focusTargetView = decView;
+        }
+    }
+
     const SurfaceId prevFocus = m_input.pointerFocus();
 
     if (hitSurf != prevFocus) {
@@ -4486,21 +4586,21 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
 
     const FocusPolicy policy = m_input.focusPolicy();
     if (policy == FocusPolicy::FollowMouse) {
-        if (hitView.isValid()) {
-            if (m_input.activeView() != hitView) {
-                focusView(hitView);
+        if (focusTargetView.isValid()) {
+            if (m_input.activeView() != focusTargetView) {
+                focusView(focusTargetView);
                 if (m_input.raiseOnFocus()) {
-                    raiseView(hitView);
+                    raiseView(focusTargetView);
                 }
             }
         } else if (m_input.activeView().isValid()) {
             focusView(ViewId{});
         }
     } else if (policy == FocusPolicy::Sloppy) {
-        if (hitView.isValid() && m_input.activeView() != hitView) {
-            focusView(hitView);
+        if (focusTargetView.isValid() && m_input.activeView() != focusTargetView) {
+            focusView(focusTargetView);
             if (m_input.raiseOnFocus()) {
-                raiseView(hitView);
+                raiseView(focusTargetView);
             }
         }
     }
@@ -4621,6 +4721,16 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         }
         return;
     }
+    if (!pressed) {
+        for (std::uint8_t i = 0; i < m_ssdConsumedButtonCount; ++i) {
+            if (m_ssdConsumedButtons[i] == button) {
+                m_ssdConsumedButtons[i] = m_ssdConsumedButtons[m_ssdConsumedButtonCount - 1];
+                --m_ssdConsumedButtonCount;
+                updatePointerAfterGrabOrUnlock(timeMs);
+                return;
+            }
+        }
+    }
     if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
             || m_input.pressedButtons().empty()) {
@@ -4649,6 +4759,64 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         double ly = 0.0;
         ViewId hitView;
         const SurfaceId hitSurf = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitView);
+        if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && button == 272 /* BTN_LEFT */) {
+            ViewId decView;
+            const DecorationHitPart part = hitTestDecoration(m_input.pointerX(), m_input.pointerY(), decView);
+            if (part != DecorationHitPart::None && decView.isValid()
+                && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView)) {
+                if (m_input.raiseOnClick()) {
+                    raiseView(decView);
+                }
+                focusView(decView);
+                bool startedGrab = false;
+                if (part == DecorationHitPart::ButtonClose) {
+                    closeView(decView);
+                } else if (part == DecorationHitPart::ButtonMaximize) {
+                    (void)setViewMaximized(decView, !isViewMaximized(decView));
+                } else if (part == DecorationHitPart::ButtonMinimize) {
+                    (void)setViewMinimized(decView, true);
+                } else if (part == DecorationHitPart::TitleBar) {
+                    startedGrab = beginInteractiveMove(decView, button);
+                } else {
+                    std::uint32_t edges = 0;
+                    switch (part) {
+                    case DecorationHitPart::ResizeTop:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+                        break;
+                    case DecorationHitPart::ResizeBottom:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+                        break;
+                    case DecorationHitPart::ResizeLeft:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+                        break;
+                    case DecorationHitPart::ResizeRight:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+                        break;
+                    case DecorationHitPart::ResizeTopLeft:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT;
+                        break;
+                    case DecorationHitPart::ResizeTopRight:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT;
+                        break;
+                    case DecorationHitPart::ResizeBottomLeft:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT;
+                        break;
+                    case DecorationHitPart::ResizeBottomRight:
+                        edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT;
+                        break;
+                    default:
+                        break;
+                    }
+                    if (edges != 0) {
+                        startedGrab = beginInteractiveResize(decView, edges, button);
+                    }
+                }
+                if (!startedGrab && m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                    m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                }
+                return;
+            }
+        }
         if (hitSurf != m_input.pointerFocus()) {
             m_wlSeat.setPointerFocus(hitSurf, lx, ly);
         }
@@ -5014,6 +5182,7 @@ void Compositor::syncViewVisibility(ViewId viewId)
     }
     const bool visible = isViewVisibleOnActiveWorkspace(viewId);
     m_scene.setEnabled(vh->viewRootNode, visible);
+    syncViewDecorations(viewId);
 }
 
 bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
@@ -5207,6 +5376,7 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
         damageGlobalRect(oldGeom);
     }
     damageGlobalRect(geometry);
+    syncViewDecorations(viewId);
 
     if (vh->toplevel.isValid()) {
         if (XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel)) {
@@ -5285,6 +5455,13 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
         if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
             target = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
         }
+        if (m_decorationStyle.enabled && vh->serverDecorations && !vh->noBorder) {
+            const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+            if (tbH > 0 && target.height > tbH) {
+                target.y += tbH;
+                target.height -= tbH;
+            }
+        }
     } else if (!vh->preMaximizedGeometry.isEmpty()) {
         target = vh->preMaximizedGeometry;
     }
@@ -5299,6 +5476,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
                                            vh->xwaylandFullscreen, vh->minimized);
     }
 
+    syncViewDecorations(viewId);
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
@@ -5354,6 +5532,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
                                            vh->xwaylandFullscreen, vh->minimized);
     }
 
+    syncViewDecorations(viewId);
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
@@ -5455,6 +5634,7 @@ bool Compositor::setViewNoBorder(ViewId viewId, bool noBorder)
         return true;
     }
     vh->noBorder = noBorder;
+    syncViewDecorations(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -5495,6 +5675,360 @@ void Compositor::closeView(ViewId viewId)
     } else if (vh->isXwayland && m_xwaylandHooks.onViewClose) {
         m_xwaylandHooks.onViewClose(m_xwaylandHooks.userData, viewId);
     }
+}
+
+void Compositor::setDecorationMode(DecorationMode mode)
+{
+    if (m_decorationMode == mode) {
+        return;
+    }
+    m_decorationMode = mode;
+    m_xdgDecoration.reconfigureAll();
+    for (const ViewId vid : m_views.ids()) {
+        if (ViewHot* const vh = m_views.hot(vid); vh && vh->isXwayland) {
+            vh->serverDecorations = (mode != DecorationMode::ClientSide);
+            syncViewDecorations(vid);
+        }
+    }
+    damageAllOutputs();
+}
+
+void Compositor::setDecorationStyle(const DecorationStyle& style)
+{
+    const bool enabledChanged = (m_decorationStyle.enabled != style.enabled);
+    m_decorationStyle = style;
+    m_decorationStyle.titleBarHeight = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+    m_decorationStyle.borderWidth = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+    m_decorationStyle.shadowRadius = std::clamp<std::int32_t>(m_decorationStyle.shadowRadius, 0, 128);
+    if (enabledChanged) {
+        m_xdgDecoration.reconfigureAll();
+    }
+    for (const ViewId vid : m_views.ids()) {
+        syncViewDecorations(vid);
+    }
+    damageAllOutputs();
+}
+
+void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    if (vh->serverDecorations == enabled) {
+        return;
+    }
+    vh->serverDecorations = enabled;
+    syncViewDecorations(viewId);
+}
+
+void Compositor::syncViewDecorations(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->viewRootNode.isValid()) {
+        return;
+    }
+
+    const RectI prevSsdBounds = vh->ssdBounds;
+    const bool visible = isViewVisibleOnActiveWorkspace(viewId);
+    const bool fullscreen = isViewFullscreen(viewId);
+    const bool maximized = isViewMaximized(viewId);
+    const bool showSsd = m_decorationStyle.enabled && vh->serverDecorations && visible && !vh->noBorder && !fullscreen
+        && vh->geometry.width > 0 && vh->geometry.height > 0;
+
+    const auto disableNode = [&](NodeId id) {
+        if (id.isValid()) {
+            m_scene.setEnabled(id, false);
+        }
+    };
+
+    if (!showSsd) {
+        disableNode(vh->ssdShadowNode);
+        disableNode(vh->ssdBorderNode);
+        disableNode(vh->ssdTitleBarNode);
+        disableNode(vh->ssdBtnCloseNode);
+        disableNode(vh->ssdBtnMaxNode);
+        disableNode(vh->ssdBtnMinNode);
+        if (vh->surface.isValid()) {
+            if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
+                m_scene.setCornerRadii(sh->contentNode, {0, 0, 0, 0});
+            }
+        }
+        vh->ssdBounds = RectI{};
+        if (!prevSsdBounds.isEmpty()) {
+            damageGlobalRect(prevSsdBounds);
+        }
+        return;
+    }
+
+    const std::int32_t w = vh->geometry.width;
+    const std::int32_t h = vh->geometry.height;
+    const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+    const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+    const std::array<std::uint16_t, 4> radii =
+        maximized ? std::array<std::uint16_t, 4>{0, 0, 0, 0} : m_decorationStyle.cornerRadii;
+    const bool isActive = (m_input.activeView() == viewId);
+
+    // Lazily create SSD scene nodes inside viewRootNode:
+    // Order: shadow -> border -> titlebar -> buttons -> client surface containerNode
+    // so client content and its child xdg_popups always render above SSD chrome.
+    if (!vh->ssdShadowNode.isValid()) {
+        vh->ssdShadowNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-shadow");
+        m_scene.setView(vh->ssdShadowNode, viewId);
+    }
+    if (!vh->ssdBorderNode.isValid()) {
+        vh->ssdBorderNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-border");
+        m_scene.setView(vh->ssdBorderNode, viewId);
+    }
+    if (!vh->ssdTitleBarNode.isValid()) {
+        vh->ssdTitleBarNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-titlebar");
+        m_scene.setView(vh->ssdTitleBarNode, viewId);
+    }
+    if (!vh->ssdBtnMinNode.isValid()) {
+        vh->ssdBtnMinNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-min");
+        m_scene.setView(vh->ssdBtnMinNode, viewId);
+    }
+    if (!vh->ssdBtnMaxNode.isValid()) {
+        vh->ssdBtnMaxNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-max");
+        m_scene.setView(vh->ssdBtnMaxNode, viewId);
+    }
+    if (!vh->ssdBtnCloseNode.isValid()) {
+        vh->ssdBtnCloseNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-close");
+        m_scene.setView(vh->ssdBtnCloseNode, viewId);
+    }
+
+    // Content surface gets bottom corners when title bar is present, or all 4 when titleBarHeight == 0,
+    // and stays last (topmost) in viewRootNode so its xdg_popups render above SSD chrome.
+    if (vh->surface.isValid()) {
+        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
+            if (const NodeHot* const ch = m_scene.hot(sh->containerNode); ch && ch->parent == vh->viewRootNode) {
+                m_scene.raiseToTop(sh->containerNode);
+            }
+            const std::array<std::uint16_t, 4> contentRadii =
+                (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]} : radii;
+            m_scene.setCornerRadii(sh->contentNode, contentRadii);
+        }
+    }
+
+    // Frame bounds in viewRootNode-local coordinates: [0, -tbH, w, h + tbH], outer with border: [-bw, -tbH - bw, ...].
+    const RectI frameLocal{0, -tbH, w, h + tbH};
+    const RectI outerFrameLocal{-bw, -tbH - bw, w + 2 * bw, h + tbH + 2 * bw};
+    RectI totalLocal = outerFrameLocal;
+
+    // 1. Cutout-clipped shadow behind the frame (disabled when maximized or shadowRadius == 0).
+    const bool showShadow = m_decorationStyle.shadowEnabled && !maximized && m_decorationStyle.shadowRadius > 0
+        && m_decorationStyle.shadowColor[3] > 0.001f;
+    if (showShadow) {
+        const std::int32_t sr = m_decorationStyle.shadowRadius;
+        const std::int32_t sx = outerFrameLocal.x - sr + m_decorationStyle.shadowOffsetX;
+        const std::int32_t sy = outerFrameLocal.y - sr + m_decorationStyle.shadowOffsetY;
+        const std::int32_t sw = outerFrameLocal.width + 2 * sr;
+        const std::int32_t shPx = outerFrameLocal.height + 2 * sr;
+        const RectI shadowLocal{sx, sy, sw, shPx};
+        // Cutout is relative to shadowLocal's top-left so shadow never tints translucent window interior.
+        const RectI shadowCutoutLocal{outerFrameLocal.x - sx, outerFrameLocal.y - sy, outerFrameLocal.width,
+                                      outerFrameLocal.height};
+        const std::array<std::uint16_t, 4> outerRadii{
+            static_cast<std::uint16_t>(radii[0] > 0 ? radii[0] + bw : 0),
+            static_cast<std::uint16_t>(radii[1] > 0 ? radii[1] + bw : 0),
+            static_cast<std::uint16_t>(radii[2] > 0 ? radii[2] + bw : 0),
+            static_cast<std::uint16_t>(radii[3] > 0 ? radii[3] + bw : 0),
+        };
+        m_scene.setGeometry(vh->ssdShadowNode, shadowLocal);
+        m_scene.setColor(vh->ssdShadowNode, m_decorationStyle.shadowColor);
+        m_scene.setOpaque(vh->ssdShadowNode, false);
+        m_scene.setCornerRadii(vh->ssdShadowNode, outerRadii);
+        m_scene.setCutout(vh->ssdShadowNode, shadowCutoutLocal, outerRadii);
+        m_scene.setShadowParams(vh->ssdShadowNode, static_cast<float>(sr),
+                                static_cast<float>(m_decorationStyle.shadowOffsetX),
+                                static_cast<float>(m_decorationStyle.shadowOffsetY));
+        m_scene.setEnabled(vh->ssdShadowNode, true);
+        totalLocal = totalLocal.united(shadowLocal);
+    } else {
+        m_scene.setEnabled(vh->ssdShadowNode, false);
+    }
+
+    // 2. Title bar and right-aligned window control buttons (close, maximize, minimize).
+    if (tbH > 0) {
+        const RectI tbLocal{0, -tbH, w, tbH};
+        const auto& tbColor = isActive ? m_decorationStyle.activeTitleColor : m_decorationStyle.inactiveTitleColor;
+        m_scene.setGeometry(vh->ssdTitleBarNode, tbLocal);
+        m_scene.setColor(vh->ssdTitleBarNode, tbColor);
+        m_scene.setOpaque(vh->ssdTitleBarNode, tbColor[3] >= 0.999f);
+        m_scene.setCornerRadii(vh->ssdTitleBarNode, {radii[0], radii[1], 0, 0});
+        m_scene.setCutout(vh->ssdTitleBarNode, RectI{}, {0, 0, 0, 0});
+        m_scene.setShadowSoftness(vh->ssdTitleBarNode, 0.0f);
+        m_scene.setEnabled(vh->ssdTitleBarNode, true);
+
+        const std::int32_t btnSize = std::clamp<std::int32_t>(tbH - 12, 8, 16);
+        const std::int32_t btnGap = 8;
+        const std::int32_t btnY = -tbH + (tbH - btnSize) / 2;
+        const std::uint16_t btnRad = static_cast<std::uint16_t>(btnSize / 2);
+        const std::array<std::uint16_t, 4> btnRadii{btnRad, btnRad, btnRad, btnRad};
+        const bool showButtons = (w >= (btnSize + btnGap) * 3 + btnGap);
+        if (showButtons) {
+            const std::int32_t closeX = w - btnGap - btnSize;
+            const std::int32_t maxX = closeX - btnGap - btnSize;
+            const std::int32_t minX = maxX - btnGap - btnSize;
+
+            m_scene.setGeometry(vh->ssdBtnCloseNode, RectI{closeX, btnY, btnSize, btnSize});
+            m_scene.setColor(vh->ssdBtnCloseNode, m_decorationStyle.closeButtonColor);
+            m_scene.setCornerRadii(vh->ssdBtnCloseNode, btnRadii);
+            m_scene.setOpaque(vh->ssdBtnCloseNode, false);
+            m_scene.setEnabled(vh->ssdBtnCloseNode, true);
+
+            m_scene.setGeometry(vh->ssdBtnMaxNode, RectI{maxX, btnY, btnSize, btnSize});
+            m_scene.setColor(vh->ssdBtnMaxNode, m_decorationStyle.maximizeButtonColor);
+            m_scene.setCornerRadii(vh->ssdBtnMaxNode, btnRadii);
+            m_scene.setOpaque(vh->ssdBtnMaxNode, false);
+            m_scene.setEnabled(vh->ssdBtnMaxNode, true);
+
+            m_scene.setGeometry(vh->ssdBtnMinNode, RectI{minX, btnY, btnSize, btnSize});
+            m_scene.setColor(vh->ssdBtnMinNode, m_decorationStyle.minimizeButtonColor);
+            m_scene.setCornerRadii(vh->ssdBtnMinNode, btnRadii);
+            m_scene.setOpaque(vh->ssdBtnMinNode, false);
+            m_scene.setEnabled(vh->ssdBtnMinNode, true);
+        } else {
+            m_scene.setEnabled(vh->ssdBtnCloseNode, false);
+            m_scene.setEnabled(vh->ssdBtnMaxNode, false);
+            m_scene.setEnabled(vh->ssdBtnMinNode, false);
+        }
+    } else {
+        m_scene.setEnabled(vh->ssdTitleBarNode, false);
+        m_scene.setEnabled(vh->ssdBtnCloseNode, false);
+        m_scene.setEnabled(vh->ssdBtnMaxNode, false);
+        m_scene.setEnabled(vh->ssdBtnMinNode, false);
+    }
+
+    // 3. Outer border ring with inner rounded-rect cutout matching frameLocal.
+    if (bw > 0) {
+        const auto& bColor = isActive ? m_decorationStyle.activeBorderColor : m_decorationStyle.inactiveBorderColor;
+        const std::array<std::uint16_t, 4> outerRadii{
+            static_cast<std::uint16_t>(radii[0] > 0 ? radii[0] + bw : 0),
+            static_cast<std::uint16_t>(radii[1] > 0 ? radii[1] + bw : 0),
+            static_cast<std::uint16_t>(radii[2] > 0 ? radii[2] + bw : 0),
+            static_cast<std::uint16_t>(radii[3] > 0 ? radii[3] + bw : 0),
+        };
+        m_scene.setGeometry(vh->ssdBorderNode, outerFrameLocal);
+        m_scene.setColor(vh->ssdBorderNode, bColor);
+        m_scene.setOpaque(vh->ssdBorderNode, false);
+        m_scene.setCornerRadii(vh->ssdBorderNode, outerRadii);
+        m_scene.setCutout(vh->ssdBorderNode, RectI{bw, bw, frameLocal.width, frameLocal.height}, radii);
+        m_scene.setShadowSoftness(vh->ssdBorderNode, 0.0f);
+        m_scene.setEnabled(vh->ssdBorderNode, true);
+    } else {
+        m_scene.setEnabled(vh->ssdBorderNode, false);
+    }
+
+    const RectI newSsdBounds = totalLocal.translated(vh->geometry.x, vh->geometry.y);
+    vh->ssdBounds = newSsdBounds;
+    if (!prevSsdBounds.isEmpty() && prevSsdBounds != newSsdBounds) {
+        damageGlobalRect(prevSsdBounds);
+    }
+    if (!newSsdBounds.isEmpty()) {
+        damageGlobalRect(newSsdBounds);
+    }
+}
+
+DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, ViewId& outView) const noexcept
+{
+    outView = ViewId{};
+    if (!m_decorationStyle.enabled) {
+        return DecorationHitPart::None;
+    }
+    const std::int32_t px = static_cast<std::int32_t>(std::floor(globalX));
+    const std::int32_t py = static_cast<std::int32_t>(std::floor(globalY));
+
+    for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+        const ViewId vid = *it;
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !vh->serverDecorations || vh->noBorder || isViewFullscreen(vid)
+            || !isViewVisibleOnActiveWorkspace(vid) || vh->geometry.width <= 0 || vh->geometry.height <= 0) {
+            continue;
+        }
+        const bool maximized = isViewMaximized(vid);
+        const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+        const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+        const std::int32_t resizeGrab = maximized ? 0 : std::max<std::int32_t>(bw, 6);
+
+        const RectI frame{vh->geometry.x, vh->geometry.y - tbH, vh->geometry.width, vh->geometry.height + tbH};
+        const RectI outer{frame.x - resizeGrab, frame.y - resizeGrab, frame.width + 2 * resizeGrab,
+                          frame.height + 2 * resizeGrab};
+        if (!outer.contains(px, py)) {
+            continue;
+        }
+
+        // Check titlebar buttons first (top-most interactive targets).
+        if (tbH > 0) {
+            if (vh->ssdBtnCloseNode.isValid()) {
+                if (const NodeHot* const nh = m_scene.hot(vh->ssdBtnCloseNode); nh
+                    && hasNodeFlag(nh->flags, NodeFlags::Enabled)
+                    && m_scene.globalGeometry(vh->ssdBtnCloseNode).contains(px, py)) {
+                    outView = vid;
+                    return DecorationHitPart::ButtonClose;
+                }
+            }
+            if (vh->ssdBtnMaxNode.isValid()) {
+                if (const NodeHot* const nh = m_scene.hot(vh->ssdBtnMaxNode); nh
+                    && hasNodeFlag(nh->flags, NodeFlags::Enabled)
+                    && m_scene.globalGeometry(vh->ssdBtnMaxNode).contains(px, py)) {
+                    outView = vid;
+                    return DecorationHitPart::ButtonMaximize;
+                }
+            }
+            if (vh->ssdBtnMinNode.isValid()) {
+                if (const NodeHot* const nh = m_scene.hot(vh->ssdBtnMinNode); nh
+                    && hasNodeFlag(nh->flags, NodeFlags::Enabled)
+                    && m_scene.globalGeometry(vh->ssdBtnMinNode).contains(px, py)) {
+                    outView = vid;
+                    return DecorationHitPart::ButtonMinimize;
+                }
+            }
+        }
+
+        // Check border resize band outside frame (when not maximized).
+        if (!maximized && !frame.contains(px, py)) {
+            const bool onLeft = (px < frame.x);
+            const bool onRight = (px >= frame.right());
+            const bool onTop = (py < frame.y);
+            const bool onBottom = (py >= frame.bottom());
+            outView = vid;
+            if (onTop && onLeft) {
+                return DecorationHitPart::ResizeTopLeft;
+            }
+            if (onTop && onRight) {
+                return DecorationHitPart::ResizeTopRight;
+            }
+            if (onBottom && onLeft) {
+                return DecorationHitPart::ResizeBottomLeft;
+            }
+            if (onBottom && onRight) {
+                return DecorationHitPart::ResizeBottomRight;
+            }
+            if (onTop) {
+                return DecorationHitPart::ResizeTop;
+            }
+            if (onBottom) {
+                return DecorationHitPart::ResizeBottom;
+            }
+            if (onLeft) {
+                return DecorationHitPart::ResizeLeft;
+            }
+            if (onRight) {
+                return DecorationHitPart::ResizeRight;
+            }
+        }
+
+        // Check title bar body.
+        if (tbH > 0) {
+            const RectI tbGlobal{vh->geometry.x, vh->geometry.y - tbH, vh->geometry.width, tbH};
+            if (tbGlobal.contains(px, py)) {
+                outView = vid;
+                return DecorationHitPart::TitleBar;
+            }
+        }
+    }
+    return DecorationHitPart::None;
 }
 
 void Compositor::onXwaylandClientDestroyed(wl_listener* listener, void* /*data*/)
@@ -5571,6 +6105,7 @@ ViewId Compositor::createXwaylandView(SurfaceId surfaceId, const RectI& geometry
     vh.pendingGeometry = geometry;
     vh.sizeHints = hints;
     vh.isXwayland = true;
+    vh.serverDecorations = (m_decorationMode != DecorationMode::ClientSide);
     vh.mapped = false;
 
     OutputId initialOut;
@@ -5640,6 +6175,7 @@ void Compositor::attachXwaylandViewSurface(ViewId viewId, SurfaceId surfaceId)
         m_scene.setEnabled(sh->contentNode, vh->mapped);
         updateSurfacePrimaryOutput(surfaceId);
     }
+    syncViewDecorations(viewId);
 }
 
 void Compositor::detachXwaylandViewSurface(ViewId viewId)
@@ -5654,6 +6190,8 @@ void Compositor::detachXwaylandViewSurface(ViewId viewId)
             sh->xwaylandView = {};
         }
         m_scene.setView(sh->contentNode, ViewId{});
+        m_scene.setClipChildren(sh->containerNode, false);
+        m_scene.setCornerRadii(sh->contentNode, {0, 0, 0, 0});
         m_wlSeat.onSurfaceUnmapped(oldSurface);
         clearSurfaceOutputs(oldSurface);
         m_scene.setEnabled(sh->containerNode, false);
@@ -5694,6 +6232,7 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
         damageGlobalRect(oldGeom);
     }
     damageGlobalRect(geometry);
+    syncViewDecorations(viewId);
     if (vh->surface.isValid()) {
         const OutputId prevOutput = vh->output;
         updateSurfacePrimaryOutput(vh->surface);
@@ -5734,7 +6273,7 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
     if (!mapped) {
         vh->croppedLateClient = false;
         vh->cropExpectedSerial = 0;
-        m_scene.setClipChildren(vh->viewRootNode, false);
+        setViewContentClipped(*vh, false);
         if (m_interactiveGrab.view == viewId) {
             endInteractiveGrab(/*cancelled=*/true);
         }
@@ -5917,6 +6456,20 @@ std::uint64_t Compositor::beginLayoutTransaction(std::span<const LayoutTransacti
     return txId;
 }
 
+void Compositor::setViewContentClipped(ViewHot& vh, bool clipped)
+{
+    m_scene.setClipChildren(vh.viewRootNode, false);
+    if (!vh.surface.isValid()) {
+        return;
+    }
+    if (const SurfaceHot* const sh = m_surfaces.hot(vh.surface)) {
+        if (clipped) {
+            m_scene.setSize(sh->containerNode, vh.geometry.width, vh.geometry.height);
+        }
+        m_scene.setClipChildren(sh->containerNode, clipped);
+    }
+}
+
 void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& targetRect, bool cropLateClient,
                                               std::uint32_t expectedSerial)
 {
@@ -5931,11 +6484,12 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     vh->cropExpectedSerial = cropLateClient ? expectedSerial : 0;
 
     m_scene.setGeometry(vh->viewRootNode, targetRect);
-    m_scene.setClipChildren(vh->viewRootNode, cropLateClient);
+    setViewContentClipped(*vh, cropLateClient);
     if (!oldGeom.isEmpty()) {
         damageGlobalRect(oldGeom);
     }
     damageGlobalRect(targetRect);
+    syncViewDecorations(viewId);
 
     if (vh->surface.isValid()) {
         const OutputId prevOutput = vh->output;
@@ -6198,6 +6752,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 damageGlobalRect(oldGeom);
             }
             damageGlobalRect(moved);
+            syncViewDecorations(m_interactiveGrab.view);
             if (vh->surface.isValid()) {
                 updateSurfacePrimaryOutput(vh->surface);
                 if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
@@ -6754,6 +7309,7 @@ void Compositor::setSessionLocked(bool locked)
     m_sessionLocked = locked;
 
     if (locked) {
+        m_ssdConsumedButtonCount = 0;
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             endInteractiveGrab(/*cancelled=*/true);
         }
@@ -6798,6 +7354,27 @@ void Compositor::setSessionLocked(bool locked)
     }
     m_wlDataDevice.onSessionLockChanged(locked);
     damageAllOutputs();
+    if (locked) {
+        if (!m_extSessionLock.hasPendingLockedOutputs()) {
+            notifySessionLockLatched();
+        }
+    } else if (m_sessionLockLatchedNotified) {
+        m_sessionLockLatchedNotified = false;
+        if (m_sessionObserver.onSessionLockedChanged) {
+            m_sessionObserver.onSessionLockedChanged(m_sessionObserver.userData, false);
+        }
+    }
+}
+
+void Compositor::notifySessionLockLatched()
+{
+    if (!m_sessionLocked || m_sessionLockLatchedNotified) {
+        return;
+    }
+    m_sessionLockLatchedNotified = true;
+    if (m_sessionObserver.onSessionLockedChanged) {
+        m_sessionObserver.onSessionLockedChanged(m_sessionObserver.userData, true);
+    }
 }
 
 void Compositor::focusLockSurface()

@@ -4,6 +4,7 @@
 #include <gpu/Renderer.h>
 
 #include <core/Compositor.h>
+#include <core/DecorationStyle.h>
 
 #include <QFile>
 #include <QLoggingCategory>
@@ -853,6 +854,30 @@ void Renderer::fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, st
     outParams.flags[1] = static_cast<std::int32_t>(static_cast<std::uint8_t>(effectiveFlags));
     outParams.flags[2] = 0;
     outParams.flags[3] = 0;
+
+    if (!item.cutoutPixels.isEmpty()) {
+        outParams.cutoutRectPx[0] = static_cast<float>(item.cutoutPixels.x - item.dstPixels.x);
+        outParams.cutoutRectPx[1] = static_cast<float>(item.cutoutPixels.y - item.dstPixels.y);
+        outParams.cutoutRectPx[2] = static_cast<float>(item.cutoutPixels.width);
+        outParams.cutoutRectPx[3] = static_cast<float>(item.cutoutPixels.height);
+        outParams.cutoutRadiiPx[0] = static_cast<float>(item.cutoutCornerRadiiPx[0]);
+        outParams.cutoutRadiiPx[1] = static_cast<float>(item.cutoutCornerRadiiPx[1]);
+        outParams.cutoutRadiiPx[2] = static_cast<float>(item.cutoutCornerRadiiPx[2]);
+        outParams.cutoutRadiiPx[3] = static_cast<float>(item.cutoutCornerRadiiPx[3]);
+    } else {
+        outParams.cutoutRectPx[0] = 0.0f;
+        outParams.cutoutRectPx[1] = 0.0f;
+        outParams.cutoutRectPx[2] = 0.0f;
+        outParams.cutoutRectPx[3] = 0.0f;
+        outParams.cutoutRadiiPx[0] = 0.0f;
+        outParams.cutoutRadiiPx[1] = 0.0f;
+        outParams.cutoutRadiiPx[2] = 0.0f;
+        outParams.cutoutRadiiPx[3] = 0.0f;
+    }
+    outParams.shadowParams[0] = item.shadowSoftnessPx;
+    outParams.shadowParams[1] = item.shadowOffsetPx[0];
+    outParams.shadowParams[2] = item.shadowOffsetPx[1];
+    outParams.shadowParams[3] = 0.0f;
 }
 
 void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc, std::int32_t rtWidth,
@@ -1019,7 +1044,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         for (const auto& item : off.draws) {
             PreparedDraw pd;
             pd.item = &item;
-            pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx);
+            const bool solidMaskOrShadow =
+                item.op == DrawOpKind::SolidRect && (!item.cutoutPixels.isEmpty() || item.shadowSoftnessPx > 0.0f);
+            pd.blendEnabled =
+                !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx) || solidMaskOrShadow;
             if (item.op == DrawOpKind::TexturedSurface) {
                 if (ClientDmabufPool::ImportedEntry* dmabuf =
                         item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
@@ -1125,7 +1153,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         for (const auto& item : out.draws) {
             PreparedDraw pd;
             pd.item = &item;
-            pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx);
+            const bool solidMaskOrShadow =
+                item.op == DrawOpKind::SolidRect && (!item.cutoutPixels.isEmpty() || item.shadowSoftnessPx > 0.0f);
+            pd.blendEnabled =
+                !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx) || solidMaskOrShadow;
             if (item.op == DrawOpKind::TexturedSurface) {
                 if (ClientDmabufPool::ImportedEntry* dmabuf =
                         item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
@@ -1295,10 +1326,24 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         // iterating every rect clips accurately without double-blending overlaps.
         for (const auto& pd : po.draws) {
             QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
+            const RectI innerCutout = (pd.item->op == DrawOpKind::SolidRect && !pd.item->cutoutPixels.isEmpty())
+                ? inscribedCutoutInterior(pd.item->cutoutPixels, pd.item->cutoutCornerRadiiPx)
+                : RectI{};
             for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
                 const RectI& dmg = out.renderDamagePx[r];
-                if (dmg.intersects(pd.item->dstPixels)) {
-                    emitDraw(cb, sceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, dmg);
+                const RectI clippedDmg = dmg.intersected(pd.item->dstPixels);
+                if (clippedDmg.isEmpty()) {
+                    continue;
+                }
+                if (!innerCutout.isEmpty() && clippedDmg.intersects(innerCutout)) {
+                    OutputDamageRing::DamageList exteriorClips;
+                    exteriorClips.add(clippedDmg);
+                    exteriorClips.subtract(innerCutout);
+                    for (std::size_t c = 0; c < exteriorClips.size(); ++c) {
+                        emitDraw(cb, sceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, exteriorClips[c]);
+                    }
+                } else {
+                    emitDraw(cb, sceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, clippedDmg);
                 }
             }
         }

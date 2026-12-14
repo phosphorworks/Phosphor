@@ -1,0 +1,240 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <QDBusContext>
+#include <QObject>
+#include <QProcessEnvironment>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
+#include <QVariantMap>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+class QDBusServiceWatcher;
+
+namespace Phosphor {
+
+class Compositor;
+
+/// Parsed XDG autostart desktop entry ready to launch.
+struct AutostartEntry
+{
+    QString id; ///< Desktop file basename (e.g. "foo.desktop").
+    QString filePath;
+    QString name;
+    QStringList execArgs;
+    QString workingDirectory;
+};
+
+/// Configuration options for SessionManager.
+/// Side-effecting host integrations default to false so headless and nested tests
+/// never mutate the host desktop session, systemd user unit state, or logind.
+struct SessionManagerOptions
+{
+    QString waylandDisplay;
+    QString ipcSocketPath;
+    QString x11Display;
+    QString xauthorityPath;
+    QStringList lockCommand{QStringLiteral("lambent-lock")};
+    bool lockBeforeSleep = true;
+    int sleepLockTimeoutMs = 2000;
+
+    bool exportEnvironment = false;
+    bool enableAutostart = false;
+    bool connectLogind = false;
+    bool enableScreenSaverBridge = false;
+
+    QString currentDesktop = QStringLiteral("Phosphor");
+    QStringList autostartSearchDirs;
+    QString logindService = QStringLiteral("org.freedesktop.login1");
+    QString logindObjectPath = QStringLiteral("/org/freedesktop/login1");
+
+    /// Optional overrides for unit testing without touching host processes or D-Bus.
+    std::function<bool(const QStringList& args, const QProcessEnvironment& env, const QString& workDir)>
+        processLauncher;
+    std::function<void()> quitCallback;
+    std::function<int()> sleepInhibitorAcquirer;
+    std::function<bool()> lockedHintReader;
+};
+
+class SessionManager;
+
+/**
+ * @brief D-Bus adaptor object exposing org.freedesktop.ScreenSaver Inhibit / UnInhibit.
+ */
+class ScreenSaverBridgeObject final : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.ScreenSaver")
+
+public:
+    explicit ScreenSaverBridgeObject(SessionManager* owner, QObject* parent = nullptr);
+    ~ScreenSaverBridgeObject() override = default;
+
+public Q_SLOTS:
+    Q_SCRIPTABLE quint32 Inhibit(const QString& applicationName, const QString& reasonForInhibit);
+    Q_SCRIPTABLE void UnInhibit(quint32 cookie);
+
+private:
+    SessionManager* m_owner = nullptr;
+};
+
+/**
+ * @brief Manages Phosphor's desktop session lifecycle (workspace#6 Phase 11).
+ *
+ * Handles systemd/D-Bus activation environment export, XDG autostart discovery
+ * and launching, logind PrepareForSleep delay inhibitor and startup LockedHint
+ * lock, org.freedesktop.ScreenSaver D-Bus idle-inhibit forwarding into
+ * ExtIdleGlobal, and clean logout.
+ */
+class SessionManager final : public QObject
+{
+    Q_OBJECT
+
+public:
+    SessionManager(Compositor* compositor, SessionManagerOptions options = {}, QObject* parent = nullptr);
+    ~SessionManager() override;
+
+    SessionManager(const SessionManager&) = delete;
+    SessionManager& operator=(const SessionManager&) = delete;
+
+    bool start();
+    void stop();
+
+    [[nodiscard]] bool isRunning() const noexcept
+    {
+        return m_running;
+    }
+
+    void setLockCommand(const QStringList& command);
+    [[nodiscard]] QStringList lockCommand() const
+    {
+        return m_options.lockCommand;
+    }
+
+    void setLockBeforeSleep(bool enabled) noexcept;
+    [[nodiscard]] bool lockBeforeSleep() const noexcept
+    {
+        return m_options.lockBeforeSleep;
+    }
+
+    /// Update X11 DISPLAY and XAUTHORITY once rootless XWayland starts or stops.
+    void updateX11Environment(const QString& display, const QString& xauthority);
+
+    /// Spawn the configured lock client (or report true if already locked).
+    bool requestLock();
+
+    /// Request clean compositor shutdown.
+    bool requestQuit();
+
+    /// Build the child process environment with WAYLAND_DISPLAY, PHOSPHOR_SOCKET,
+    /// XDG_CURRENT_DESKTOP, XDG_SESSION_TYPE, and optional DISPLAY/XAUTHORITY.
+    [[nodiscard]] QProcessEnvironment childProcessEnvironment() const;
+
+    /// Check startup logind LockedHint and trigger requestLock() when true.
+    void checkStartupLockedHint();
+
+    /// Handle a logind PrepareForSleep(goingToSleep) transition.
+    void handlePrepareForSleep(bool goingToSleep);
+
+    /// Handle a Compositor ext_session_lock_v1 lock/unlock state transition.
+    void handleSessionLockedChanged(bool locked);
+
+    static constexpr std::size_t MaxScreenSaverInhibitsTotal = 256;
+    static constexpr std::size_t MaxScreenSaverInhibitsPerOwner = 32;
+    static constexpr qsizetype MaxScreenSaverStringLength = 256;
+
+    /// ScreenSaver inhibit table operations (called by D-Bus bridge and tests).
+    /// Returns 0 if limits are exceeded or caller already vanished.
+    quint32 inhibitScreenSaver(const QString& ownerService, const QString& applicationName, const QString& reason);
+    bool uninhibitScreenSaver(quint32 cookie, const QString& callerService = {});
+    void removeScreenSaverInhibitsForOwner(const QString& ownerService);
+
+    [[nodiscard]] bool isSleepInhibitorHeld() const noexcept
+    {
+        return m_sleepInhibitorFd >= 0;
+    }
+    [[nodiscard]] bool isWaitingForSleepLock() const noexcept
+    {
+        return m_waitingForSleepLock;
+    }
+    [[nodiscard]] std::uint32_t screenSaverInhibitCount() const noexcept
+    {
+        return static_cast<std::uint32_t>(m_screenSaverInhibits.size());
+    }
+    [[nodiscard]] bool isSessionLocked() const noexcept;
+    [[nodiscard]] QVariantMap statusMap() const;
+
+    /// Discover qualifying XDG autostart entries from @p searchDirs for @p currentDesktop.
+    [[nodiscard]] static std::vector<AutostartEntry>
+    discoverAutostartEntries(const QStringList& searchDirs, const QString& currentDesktop = QStringLiteral("Phosphor"));
+
+    /// Parse a desktop entry Exec= line into argv tokens, stripping XDG field codes.
+    [[nodiscard]] static QStringList parseDesktopExec(const QString& execLine, const QString& name = {},
+                                                      const QString& icon = {}, const QString& filePath = {});
+
+    /// Default XDG autostart directory list ($XDG_CONFIG_HOME/autostart + $XDG_CONFIG_DIRS/autostart).
+    [[nodiscard]] static QStringList defaultAutostartSearchDirs();
+
+Q_SIGNALS:
+    void lockedChanged(bool locked);
+    void screenSaverInhibitCountChanged(quint32 count);
+
+private Q_SLOTS:
+    void onDbusPrepareForSleep(bool goingToSleep);
+    void onSleepLockTimeout();
+
+private:
+    struct ScreenSaverInhibitEntry
+    {
+        QString ownerService;
+        QString applicationName;
+        QString reason;
+    };
+
+    static void onCompositorSessionLockedChanged(void* userData, bool locked);
+
+    void exportActivationEnvironment(bool startTarget);
+    void unsetActivationEnvironment();
+    void unsetX11ActivationEnvironment();
+    void launchAutostartEntries();
+    void setupLogind();
+    void teardownLogind();
+    void acquireSleepInhibitor();
+    void releaseSleepInhibitor() noexcept;
+    void queryLogindLockedHintAsync();
+    void querySessionLockedHintProperty(const QString& sessionPath);
+    void setupScreenSaverBridge();
+    void teardownScreenSaverBridge();
+    void syncExternalIdleInhibit();
+    bool launchDetachedProcess(const QStringList& args, const QProcessEnvironment& env, const QString& workDir = {});
+    void runHelperAsync(const QString& program, const QStringList& args, const QProcessEnvironment& env,
+                        std::function<void()> onFinished = {});
+
+    Compositor* m_compositor = nullptr;
+    SessionManagerOptions m_options;
+    bool m_running = false;
+    bool m_environmentExported = false;
+    bool m_logindConnected = false;
+    bool m_screenSaverRegistered = false;
+    bool m_screenSaverAliasRegistered = false;
+    bool m_waitingForSleepLock = false;
+    int m_sleepInhibitorFd = -1;
+    quint32 m_nextScreenSaverCookie = 1;
+    std::uint32_t m_lastEmittedInhibitCount = 0;
+    std::uint64_t m_sessionGeneration = 0;
+    std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverInhibits;
+
+    QTimer m_sleepLockTimer;
+    std::unique_ptr<ScreenSaverBridgeObject> m_screenSaverBridge;
+    std::unique_ptr<QDBusServiceWatcher> m_screenSaverWatcher;
+};
+
+} // namespace Phosphor

@@ -1291,12 +1291,18 @@ private Q_SLOTS:
         pump(comp, {&c});
 
         QVERIFY(!decModes.empty());
-        QCOMPARE(decModes.back(), static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE));
+        QCOMPARE(decModes.back(), static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE));
 
-        // Requesting SERVER_SIDE still configures CLIENT_SIDE.
-        zxdg_toplevel_decoration_v1_set_mode(dec, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        // Requesting CLIENT_SIDE while in ServerSide policy still configures SERVER_SIDE.
+        zxdg_toplevel_decoration_v1_set_mode(dec, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
         pump(comp, {&c});
         QVERIFY(decModes.size() >= 2);
+        QCOMPARE(decModes.back(), static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE));
+
+        // Switching compositor policy to ClientSide reconfigures active decorations to CLIENT_SIDE.
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        pump(comp, {&c});
+        QVERIFY(decModes.size() >= 3);
         QCOMPARE(decModes.back(), static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE));
 
         const auto viewIds = comp.views().ids();

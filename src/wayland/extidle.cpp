@@ -84,6 +84,7 @@ void ExtIdleGlobal::clearBindings()
     }
     m_inhibitors.clear();
     m_internalWatchers.clear();
+    m_externalInhibitCount = 0;
     m_wasInhibited = false;
     m_compositor = nullptr;
 }
@@ -92,6 +93,9 @@ bool ExtIdleGlobal::isInhibited() const noexcept
 {
     if (!m_compositor) {
         return false;
+    }
+    if (m_externalInhibitCount > 0) {
+        return true;
     }
     for (const auto& [res, binding] : m_inhibitors) {
         if (!binding || !binding->surface.isValid()) {
@@ -103,6 +107,17 @@ bool ExtIdleGlobal::isInhibited() const noexcept
         }
     }
     return false;
+}
+
+void ExtIdleGlobal::setExternalInhibitCount(std::uint32_t count)
+{
+    if (m_externalInhibitCount == count) {
+        return;
+    }
+    m_externalInhibitCount = count;
+    if (m_compositor && !m_destroyed) {
+        advanceTimers(m_compositor->currentMonotonicNs());
+    }
 }
 
 void ExtIdleGlobal::onSurfaceDestroyed(SurfaceId surfaceId)

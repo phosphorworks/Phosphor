@@ -142,6 +142,7 @@ add_library(phosphor_core STATIC
     src/core/RectRegion.h
     src/core/FrameArena.h
     src/core/DamageRing.h
+    src/core/DecorationStyle.h
     src/core/FrameScheduler.h
     src/core/Scene.h
     src/core/scene.cpp
@@ -551,35 +552,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# IPC target bridges (outputs, windows, workspaces, placement, and --test-mode test target).
-add_library(phosphor_ipc_targets STATIC
-    src/ipc/OutputsIpcTarget.h
-    src/ipc/outputsipctarget.cpp
-    src/ipc/TestIpcTarget.h
-    src/ipc/testipctarget.cpp
-    src/ipc/WindowsIpcTarget.h
-    src/ipc/windowsipctarget.cpp
-    src/ipc/WorkspacesIpcTarget.h
-    src/ipc/workspacesipctarget.cpp
-    src/ipc/PlacementIpcTarget.h
-    src/ipc/placementipctarget.cpp
-)
-
-target_link_libraries(phosphor_ipc_targets
-    PUBLIC
-        phosphor_gpu
-        phosphor_placement
-        PhosphorIpc::PhosphorIpc
-        Qt6::Core
-        Qt6::Gui
-)
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(phosphor_ipc_targets PRIVATE
-        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
-    )
-endif()
-
 # Rootless XWayland server, X11 WM (EWMH/ICCCM/_NET_WM_SYNC_REQUEST), and
 # CLIPBOARD/PRIMARY/XDND selection bridge (Qt-free, links libxcb, Phase 10).
 add_library(phosphor_xwayland STATIC
@@ -606,6 +578,70 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# Session lifecycle, JSON config & reload, surface-pack theme loader, logind sleep
+# lock inhibitor, XDG autostart, and org.freedesktop.ScreenSaver bridge (Phase 11).
+add_library(phosphor_session STATIC
+    src/config/SurfacePackTheme.h
+    src/config/surfacepacktheme.cpp
+    src/config/PhosphorConfig.h
+    src/config/phosphorconfig.cpp
+    src/session/SessionManager.h
+    src/session/sessionmanager.cpp
+)
+
+target_link_libraries(phosphor_session
+    PUBLIC
+        phosphor_core
+        phosphor_xwayland
+        PhosphorSurface::PhosphorSurface
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Gui
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_session PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
+# IPC target bridges (outputs, windows, workspaces, placement, session, config, binds, and --test-mode test target).
+add_library(phosphor_ipc_targets STATIC
+    src/ipc/BindsIpcTarget.h
+    src/ipc/bindsipctarget.cpp
+    src/ipc/ConfigIpcTarget.h
+    src/ipc/configipctarget.cpp
+    src/ipc/OutputsIpcTarget.h
+    src/ipc/outputsipctarget.cpp
+    src/ipc/SessionIpcTarget.h
+    src/ipc/sessionipctarget.cpp
+    src/ipc/TestIpcTarget.h
+    src/ipc/testipctarget.cpp
+    src/ipc/WindowsIpcTarget.h
+    src/ipc/windowsipctarget.cpp
+    src/ipc/WorkspacesIpcTarget.h
+    src/ipc/workspacesipctarget.cpp
+    src/ipc/PlacementIpcTarget.h
+    src/ipc/placementipctarget.cpp
+)
+
+target_link_libraries(phosphor_ipc_targets
+    PUBLIC
+        phosphor_gpu
+        phosphor_placement
+        phosphor_session
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::XKBCOMMON
+        Qt6::Core
+        Qt6::Gui
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_ipc_targets PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
 add_executable(phosphor
     src/main.cpp
 )
@@ -616,6 +652,7 @@ target_link_libraries(phosphor
         phosphor_wayland_backend
         phosphor_drm_backend
         phosphor_xwayland
+        phosphor_session
         phosphor_qpa
         phosphor_gpu
         phosphor_input
@@ -669,6 +706,17 @@ install(TARGETS phosphor phosphorctl RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR
 install(DIRECTORY data/placement-hosts/
     DESTINATION "${CMAKE_INSTALL_DATADIR}/phosphor-works/placement-hosts"
     FILES_MATCHING PATTERN "*.json")
+install(FILES data/session/phosphor.desktop
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/wayland-sessions")
+if(DEFINED KDE_INSTALL_SYSTEMDUSERUNITDIR AND NOT "${KDE_INSTALL_SYSTEMDUSERUNITDIR}" STREQUAL "")
+    set(_phosphor_systemd_user_unit_dir "${KDE_INSTALL_SYSTEMDUSERUNITDIR}")
+else()
+    set(_phosphor_systemd_user_unit_dir "lib/systemd/user")
+endif()
+install(FILES data/session/phosphor-session.target
+    DESTINATION "${_phosphor_systemd_user_unit_dir}")
+install(FILES data/session/phosphor-portals.conf
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal")
 
 # Extract and install upstream copyright notices for bundled Wayland protocol XMLs.
 file(GLOB _phosphor_proto_files LIST_DIRECTORIES false CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/protocols/*.xml")

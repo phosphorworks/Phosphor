@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/Compositor.h>
+#include <core/DecorationStyle.h>
 #include <core/FramePlan.h>
 #include <core/Visibility.h>
 
@@ -63,7 +64,8 @@ namespace {
 [[nodiscard]] bool isPureBlackOpaqueBackgroundEntry(const Compositor& compositor, const DrawListEntry& e,
                                                     const DrawVisibilityInfo& vis) noexcept
 {
-    if (!vis.fullyOpaque || e.opacity < 0.999f || !isZeroCorners(e.cornerRadii)) {
+    if (!vis.fullyOpaque || e.opacity < 0.999f || !isZeroCorners(e.cornerRadii) || !e.cutoutGlobalGeometry.isEmpty()
+        || e.shadowSoftness > 0.0f) {
         return false;
     }
     if (e.kind == NodeKind::Rect) {
@@ -438,9 +440,41 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.srcUv = e.srcUv;
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;
+        std::array<std::uint16_t, 4> scaledRadii{0, 0, 0, 0};
         for (std::size_t c = 0; c < 4; ++c) {
-            item.cornerRadiiPx[c] = static_cast<std::uint16_t>(
+            scaledRadii[c] = static_cast<std::uint16_t>(
                 std::clamp<long>(std::lround(static_cast<double>(e.cornerRadii[c]) * oh->fractionalScale), 0, 65535));
+        }
+        // Keep corner radii in the same unrotated logical-oriented pixel space as dstPixels/cutoutPixels.
+        item.cornerRadiiPx = scaledRadii;
+
+        if (!e.cutoutGlobalGeometry.isEmpty()) {
+            // Use the exact same unclamped std::lround edge formula as dstPx so partially or wholly
+            // off-screen cutouts stay aligned with dstPx under hardware scissor clipping.
+            const double csx = static_cast<double>(e.cutoutGlobalGeometry.x - outputBounds.x) * oh->fractionalScale;
+            const double csy = static_cast<double>(e.cutoutGlobalGeometry.y - outputBounds.y) * oh->fractionalScale;
+            const double cex =
+                static_cast<double>(e.cutoutGlobalGeometry.right64() - outputBounds.x) * oh->fractionalScale;
+            const double cey =
+                static_cast<double>(e.cutoutGlobalGeometry.bottom64() - outputBounds.y) * oh->fractionalScale;
+            const RectI cutoutPx = RectI::fromEdges(
+                static_cast<std::int64_t>(std::lround(csx)), static_cast<std::int64_t>(std::lround(csy)),
+                static_cast<std::int64_t>(std::lround(cex)), static_cast<std::int64_t>(std::lround(cey)));
+            if (!cutoutPx.isEmpty()) {
+                item.cutoutPixels = cutoutPx;
+                std::array<std::uint16_t, 4> scaledCutRadii{0, 0, 0, 0};
+                for (std::size_t c = 0; c < 4; ++c) {
+                    scaledCutRadii[c] = static_cast<std::uint16_t>(std::clamp<long>(
+                        std::lround(static_cast<double>(e.cutoutCornerRadii[c]) * oh->fractionalScale), 0, 65535));
+                }
+                item.cutoutCornerRadiiPx = scaledCutRadii;
+            }
+        }
+        if (e.shadowSoftness > 0.0f) {
+            item.shadowSoftnessPx = static_cast<float>(static_cast<double>(e.shadowSoftness) * oh->fractionalScale);
+            item.shadowOffsetPx[0] = static_cast<float>(static_cast<double>(e.shadowOffset[0]) * oh->fractionalScale);
+            item.shadowOffsetPx[1] = static_cast<float>(static_cast<double>(e.shadowOffset[1]) * oh->fractionalScale);
+            item.opaque = false;
         }
 
         if (e.kind == NodeKind::Rect) {

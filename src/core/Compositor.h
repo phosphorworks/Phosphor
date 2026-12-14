@@ -6,6 +6,7 @@
 #include <backend/IBackend.h>
 #include <core/CommitQueue.h>
 #include <core/DamageRing.h>
+#include <core/DecorationStyle.h>
 #include <core/FrameArena.h>
 #include <core/FramePlan.h>
 #include <core/FrameScheduler.h>
@@ -441,14 +442,22 @@ struct ViewHot
     SurfaceId surface;
     XdgToplevelId toplevel;
     NodeId viewRootNode;
+    NodeId ssdShadowNode;
+    NodeId ssdBorderNode;
+    NodeId ssdTitleBarNode;
+    NodeId ssdBtnCloseNode;
+    NodeId ssdBtnMaxNode;
+    NodeId ssdBtnMinNode;
     OutputId output;
     WorkspaceId workspace;
     RectI geometry;
     RectI pendingGeometry;
     RectI preMaximizedGeometry;
     RectI preFullscreenGeometry;
+    RectI ssdBounds;
     ViewSizeHints sizeHints{};
     bool mapped = false;
+    bool serverDecorations = false;
     bool isXwayland = false;
     bool xwaylandMaximized = false;
     bool xwaylandFullscreen = false;
@@ -481,6 +490,13 @@ struct CompositorObserver
     void (*onOutputUpdated)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
     void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
     void (*onSurfaceDestroyed)(void* userData, SurfaceId id) = nullptr;
+};
+
+/// Plain function-pointer observer for session lifecycle boundaries (no QObject in core).
+struct SessionObserver
+{
+    void* userData = nullptr;
+    void (*onSessionLockedChanged)(void* userData, bool locked) = nullptr;
 };
 
 /// Plain function-pointer observer for placement, workspace, and IPC boundaries (no QObject in core).
@@ -568,6 +584,11 @@ public:
     void setObserver(const CompositorObserver& observer) noexcept
     {
         m_observer = observer;
+    }
+
+    void setSessionObserver(const SessionObserver& observer) noexcept
+    {
+        m_sessionObserver = observer;
     }
 
     void setPlacementObserver(const PlacementObserver& observer) noexcept
@@ -971,6 +992,21 @@ public:
     void closeView(ViewId viewId);
     void notifyViewMetadataChanged(ViewId viewId);
 
+    // ── Server-side decorations (Phase 11) ───────────────────────────────
+    void setDecorationMode(DecorationMode mode);
+    [[nodiscard]] DecorationMode decorationMode() const noexcept
+    {
+        return m_decorationMode;
+    }
+    void setDecorationStyle(const DecorationStyle& style);
+    [[nodiscard]] const DecorationStyle& decorationStyle() const noexcept
+    {
+        return m_decorationStyle;
+    }
+    void setViewServerDecorations(ViewId viewId, bool enabled);
+    void syncViewDecorations(ViewId viewId);
+    [[nodiscard]] DecorationHitPart hitTestDecoration(double globalX, double globalY, ViewId& outView) const noexcept;
+
     // ── XWayland integration (Phase 10) ──────────────────────────────────
     void setXwaylandHooks(const XwaylandHooks& hooks) noexcept
     {
@@ -1075,6 +1111,7 @@ public:
                                                                 wl_resource* resource);
     void destroySessionLockSurface(SessionLockSurfaceId id);
     void setSessionLocked(bool locked);
+    void notifySessionLockLatched();
     [[nodiscard]] bool isSessionLocked() const noexcept
     {
         return m_sessionLocked;
@@ -1375,6 +1412,8 @@ private:
     void flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput = {});
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
+    void setViewContentClipped(ViewHot& vh, bool clipped);
+    [[nodiscard]] bool isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept;
     void initSceneLayers();
     void syncLockBackdrops();
     [[nodiscard]] NodeId layerRootNode(std::uint32_t layer) const noexcept;
@@ -1498,6 +1537,7 @@ private:
     std::unordered_map<BufferId, std::vector<DeferredScanoutRelease>> m_scanoutDeferredReleases;
     std::unordered_map<std::uint32_t, std::uint32_t> m_padToTabletId;
     CompositorObserver m_observer{};
+    SessionObserver m_sessionObserver{};
     PlacementObserver m_placementObserver{};
     OverlayInputHooks m_overlayInputHooks{};
     struct XwaylandClientDestroyNode
@@ -1512,6 +1552,11 @@ private:
     XwaylandClientDestroyNode m_xwaylandClientDestroyNode{};
     bool m_xwaylandClientDestroyHooked = false;
     double m_xwaylandScale = 1.0;
+    DecorationMode m_decorationMode = DecorationMode::ServerSide;
+    DecorationStyle m_decorationStyle{};
+    std::array<std::uint32_t, 8> m_ssdConsumedButtons{};
+    std::uint8_t m_ssdConsumedButtonCount = 0;
+    bool m_sessionLockLatchedNotified = false;
     bool m_pointerOverOverlay = false;
     InteractiveGrabState m_interactiveGrab{};
     WorkspaceId m_activeWorkspace;

@@ -14,6 +14,9 @@ layout(std140, binding = 0) uniform QuadParams {
     vec4 colorRgba;
     vec4 cornerRadiiPx;
     ivec4 flags;
+    vec4 cutoutRectPx;   // x, y (relative to dstRectPx.xy), width, height
+    vec4 cutoutRadiiPx;  // TL, TR, BR, BL in framebuffer pixels
+    vec4 shadowParams;   // x = shadowSoftnessPx (0 = crisp solid/border), yz = shadowOffsetPx, w reserved
 };
 
 float roundedBoxSdf(vec2 p, vec2 halfSize, vec4 radii)
@@ -28,10 +31,35 @@ float roundedBoxSdf(vec2 p, vec2 halfSize, vec4 radii)
 void main()
 {
     float mask = outputSizePx.w;
-    if (any(greaterThan(cornerRadiiPx, vec4(0.0)))) {
-        vec2 halfSize = dstRectPx.zw * 0.5;
-        float d = roundedBoxSdf(vLocalPx - halfSize, halfSize, cornerRadiiPx);
-        mask *= 1.0 - smoothstep(-0.5, 0.5, d);
+    bool hasCutout = (cutoutRectPx.z > 0.0 && cutoutRectPx.w > 0.0);
+    if (shadowParams.x > 0.0) {
+        if (!hasCutout) {
+            discard;
+        }
+        vec2 cutHalf = cutoutRectPx.zw * 0.5;
+        vec2 cutCenter = cutoutRectPx.xy + cutHalf;
+        float dCut = roundedBoxSdf(vLocalPx - cutCenter, cutHalf, cutoutRadiiPx);
+        float cutMask = smoothstep(-0.5, 0.5, dCut);
+        float dShadow = roundedBoxSdf(vLocalPx - (cutCenter + shadowParams.yz), cutHalf, cutoutRadiiPx);
+        float s = max(shadowParams.x, 1.0);
+        float t = clamp(max(0.0, dShadow) / s, 0.0, 1.0);
+        float falloff = exp(-3.5 * t * t) * (1.0 - smoothstep(0.85, 1.0, t));
+        mask *= cutMask * falloff;
+    } else {
+        if (any(greaterThan(cornerRadiiPx, vec4(0.0)))) {
+            vec2 halfSize = dstRectPx.zw * 0.5;
+            float d = roundedBoxSdf(vLocalPx - halfSize, halfSize, cornerRadiiPx);
+            mask *= 1.0 - smoothstep(-0.5, 0.5, d);
+        }
+        if (hasCutout) {
+            vec2 cutHalf = cutoutRectPx.zw * 0.5;
+            vec2 cutCenter = cutoutRectPx.xy + cutHalf;
+            float dCut = roundedBoxSdf(vLocalPx - cutCenter, cutHalf, cutoutRadiiPx);
+            mask *= smoothstep(-0.5, 0.5, dCut);
+        }
+    }
+    if (mask <= 0.0) {
+        discard;
     }
     fragColor = colorRgba * mask;
 }

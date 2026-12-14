@@ -66,10 +66,14 @@ struct NodeHot
     std::uint64_t externalTextureId = 0;
 
     RectI localGeometry;
+    RectI cutoutLocalGeometry;
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
+    float shadowSoftness = 0.0f;
+    std::array<float, 2> shadowOffset{0.0f, 0.0f};
     std::int32_t zOrder = 0;
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
+    std::array<std::uint16_t, 4> cutoutCornerRadii{0, 0, 0, 0};
     NodeFlags flags = NodeFlags::Enabled;
     NodeKind kind = NodeKind::Surface;
 };
@@ -88,10 +92,14 @@ struct DrawListEntry
     ViewId view;
     std::uint64_t externalTextureId = 0;
     RectI globalGeometry;
+    RectI cutoutGlobalGeometry;
     std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
+    float shadowSoftness = 0.0f;
+    std::array<float, 2> shadowOffset{0.0f, 0.0f};
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
+    std::array<std::uint16_t, 4> cutoutCornerRadii{0, 0, 0, 0};
     NodeFlags flags = NodeFlags::None;
     NodeKind kind = NodeKind::Surface;
 };
@@ -136,6 +144,9 @@ public:
     bool setOpaque(NodeId id, bool opaque);
     bool setClipChildren(NodeId id, bool clip);
     bool setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii);
+    bool setCutout(NodeId id, const RectI& localCutout, const std::array<std::uint16_t, 4>& cutoutRadii);
+    bool setShadowSoftness(NodeId id, float softnessPx);
+    bool setShadowParams(NodeId id, float softnessPx, float offsetX, float offsetY);
 
     [[nodiscard]] bool isAlive(NodeId id) const noexcept
     {
@@ -173,6 +184,9 @@ public:
     /// Compute the global (root-relative) geometry of @p id by accumulating ancestor offsets.
     [[nodiscard]] RectI globalGeometry(NodeId id) const noexcept;
 
+    /// True if @p candidateAncestor is @p node or an ancestor of @p node in the scene tree.
+    [[nodiscard]] bool isAncestor(NodeId candidateAncestor, NodeId node) const noexcept;
+
     /**
      * @brief Flatten all enabled descendants of @p subtreeRoot into @p out in
      *        stacking order (bottom to top) with accumulated global coordinates.
@@ -192,7 +206,6 @@ private:
     void unlink(NodeId id);
     void linkAsLastChild(NodeId id, NodeId parentId);
     void destroySubtree(NodeId id);
-    [[nodiscard]] bool isAncestor(NodeId candidateAncestor, NodeId node) const noexcept;
 
     SlotMap<NodeId, NodeHot, NodeCold> m_nodes;
     NodeId m_root;

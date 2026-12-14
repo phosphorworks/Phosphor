@@ -608,3 +608,44 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase10_xwayland COMMAND test_phase10_xwayland)
 phosphor_configure_test_properties(test_phase10_xwayland)
+
+add_executable(test_phase11_session
+    test_phase11_session.cpp
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+)
+add_dependencies(test_phase11_session phosphor_wayland_backend)
+target_include_directories(test_phase11_session
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase11_session
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_session
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::XKBCOMMON
+        Qt6::DBus
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase11_session PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase11_session COMMAND test_phase11_session)
+phosphor_configure_test_properties(test_phase11_session)
+set_property(TEST test_phase11_session APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase11_session/config"
+)
+set_property(TEST test_phase11_session APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
