@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/FrameArena.h>
+#include <core/Handle.h>
+#include <core/RectRegion.h>
+#include <core/SlotMap.h>
+
+#include <array>
+#include <cstdint>
+#include <memory_resource>
+#include <string>
+
+namespace Phosphor {
+
+/// Discriminator tag for scene nodes (workspace#32 rule 3: no virtual subclasses).
+enum class NodeKind : std::uint8_t {
+    Root = 0,
+    Output = 1,
+    Layer = 2,
+    WorkspaceSet = 3,
+    ViewRoot = 4,
+    Surface = 5,
+    Rect = 6,
+    Overlay = 7,
+    Snapshot = 8,
+};
+
+enum class NodeFlags : std::uint16_t {
+    None = 0,
+    Enabled = 1u << 0,
+    Opaque = 1u << 1,
+    /// Reserved for Phase 2 renderer child clipping.
+    ClipChildren = 1u << 2,
+};
+
+[[nodiscard]] constexpr NodeFlags operator|(NodeFlags a, NodeFlags b) noexcept
+{
+    return static_cast<NodeFlags>(static_cast<std::uint16_t>(a) | static_cast<std::uint16_t>(b));
+}
+
+[[nodiscard]] constexpr NodeFlags operator&(NodeFlags a, NodeFlags b) noexcept
+{
+    return static_cast<NodeFlags>(static_cast<std::uint16_t>(a) & static_cast<std::uint16_t>(b));
+}
+
+[[nodiscard]] constexpr bool hasNodeFlag(NodeFlags flags, NodeFlags bit) noexcept
+{
+    return bit != NodeFlags::None && (flags & bit) == bit;
+}
+
+/// Hot per-node layout, tree links, and entity references read during flatten and hit tests.
+struct NodeHot
+{
+    NodeId parent;
+    NodeId firstChild;
+    NodeId lastChild;
+    NodeId prevSibling;
+    NodeId nextSibling;
+
+    SurfaceId surface;
+    ViewId view;
+    OutputId output;
+
+    RectI localGeometry;
+    float opacity = 1.0f;
+    std::int32_t zOrder = 0;
+    std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
+    NodeFlags flags = NodeFlags::Enabled;
+    NodeKind kind = NodeKind::Surface;
+};
+
+/// Cold per-node metadata kept separate from hot traversal arrays.
+struct NodeCold
+{
+    std::string debugName;
+};
+
+/// Flattened draw-list record emitted into the per-frame FrameArena.
+struct DrawListEntry
+{
+    NodeId node;
+    SurfaceId surface;
+    ViewId view;
+    RectI globalGeometry;
+    float opacity = 1.0f;
+    std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
+    NodeFlags flags = NodeFlags::None;
+    NodeKind kind = NodeKind::Surface;
+};
+
+/**
+ * @brief Data-oriented scene tree stored as generational handle links in a SlotMap.
+ *
+ * Mutations set a dirty flag. Before each frame, flatten() walks the tree in
+ * stacking order (bottom to top) and writes a contiguous DrawListEntry array
+ * into the caller's FrameArena so visibility, damage, scanout, and input hit
+ * tests scan flat memory rather than chasing tree pointers.
+ */
+class Scene
+{
+public:
+    Scene();
+
+    [[nodiscard]] NodeId root() const noexcept
+    {
+        return m_root;
+    }
+
+    [[nodiscard]] NodeId createNode(NodeKind kind, NodeId parent = {}, std::string debugName = {});
+    bool destroyNode(NodeId id);
+
+    bool reparent(NodeId child, NodeId newParent);
+    bool placeBefore(NodeId node, NodeId sibling);
+    bool placeAfter(NodeId node, NodeId sibling);
+    bool raiseToTop(NodeId node);
+    bool lowerToBottom(NodeId node);
+
+    bool setGeometry(NodeId id, const RectI& localGeometry);
+    bool setPosition(NodeId id, std::int32_t x, std::int32_t y);
+    bool setSize(NodeId id, std::int32_t width, std::int32_t height);
+    bool setEnabled(NodeId id, bool enabled);
+    bool setSurface(NodeId id, SurfaceId surface);
+    bool setView(NodeId id, ViewId view);
+    bool setOutput(NodeId id, OutputId output);
+    bool setOpacity(NodeId id, float opacity);
+
+    [[nodiscard]] bool isAlive(NodeId id) const noexcept
+    {
+        return m_nodes.alive(id);
+    }
+
+    [[nodiscard]] const NodeHot* hot(NodeId id) const noexcept
+    {
+        return m_nodes.hot(id);
+    }
+
+    [[nodiscard]] const NodeCold* cold(NodeId id) const noexcept
+    {
+        return m_nodes.cold(id);
+    }
+
+    [[nodiscard]] std::size_t nodeCount() const noexcept
+    {
+        return m_nodes.size();
+    }
+
+    [[nodiscard]] bool isDirty() const noexcept
+    {
+        return m_dirty;
+    }
+
+    void clearDirty() noexcept
+    {
+        m_dirty = false;
+    }
+
+    /// Reset the scene to a fresh empty root node.
+    void clear();
+
+    /// Compute the global (root-relative) geometry of @p id by accumulating ancestor offsets.
+    [[nodiscard]] RectI globalGeometry(NodeId id) const noexcept;
+
+    /**
+     * @brief Flatten all enabled descendants of @p subtreeRoot into @p out in
+     *        stacking order (bottom to top) with accumulated global coordinates.
+     *
+     * If @p clipBounds is non-empty, only leaf renderable entries whose global
+     * geometry intersects @p clipBounds are emitted.
+     */
+    void flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const;
+
+    /// Convenience helper flattening from the scene root.
+    void flattenAll(std::pmr::vector<DrawListEntry>& out) const
+    {
+        flatten(m_root, {}, out);
+    }
+
+private:
+    void unlink(NodeId id);
+    void linkAsLastChild(NodeId id, NodeId parentId);
+    void destroySubtree(NodeId id);
+    [[nodiscard]] bool isAncestor(NodeId candidateAncestor, NodeId node) const noexcept;
+
+    SlotMap<NodeId, NodeHot, NodeCold> m_nodes;
+    NodeId m_root;
+    bool m_dirty = true;
+};
+
+} // namespace Phosphor

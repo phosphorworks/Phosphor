@@ -20,50 +20,37 @@ fit each prompt.
 
 ## Overview
 
-Phosphor is the Wayland compositor of the phosphor-works suite. It links `phosphor-engine-runtime` (the PlasmaZones
-daemon as a library, in phosphor-engine-libs) and runs it in its own process, with direct calls and no D-Bus between
-them. The app and repository are `Phosphor`, and its package is `phosphor`.
+Phosphor is the Wayland compositor of the phosphor-works suite. It links `phosphor-engine-runtime` in later phases and
+runs placement in-process with direct calls and no D-Bus between them. The app and repository are `Phosphor`, and its
+package is `phosphor`.
 
-### State
+Plans live in workspace issues:
 
-The repository has no code yet. The plans are workspace issues:
-
-- workspace#6: how Phosphor uses the engine runtime, the decisions, the phases, the session and the protocols.
-- workspace#32: rendering, GPU, sync, the backends and the nested mode.
-- workspace#33 to workspace#36, workspace#39 and workspace#40: the library work that Phosphor needs (screens,
-  overlays in the compositor process, the Placement D-Bus adaptors, the compositor side of placement, live
-  interactive resize in the engines, one phosphor-ipc socket for each app).
-
-The first design (`docs/phosphor-compositor-core*`) is only on the PlasmaZones branch `feat/engine-data`. It is
-history. Where it disagrees with the issues, the issues are correct.
-
-### The design
-
-- Phosphor bundles its private copies of the phosphor libraries, built from the commits that it pins, and is
-  rebuilt when their ABI changes. It uses private Qt API, so it works only with the Qt patch release that it was
-  built against.
-- It gives the engine runtime the seams of `EngineRuntime::Platform` itself: an in-process layer-shell transport
-  that renders the overlays offscreen as scene nodes, the presentation host, panels from the layer-shell exclusive
-  zones, its workspaces, idle from its own input, and its own `PhosphorShortcuts::IBackend`. It does not give an
-  `IOverlayService`: the runtime makes its own. workspace#6 has the full list.
-- The compositor side of placement (drag, snap, tiling, navigation) is the work that the KWin effect does under
-  KWin. Phosphor does it with direct calls to the runtime services (workspace#36).
-- In its own session it owns `org.phosphor_works.Placement`, the public placement API that Lambent, Facet and
-  scripts call. It owns the name before it starts any client. `plasmazonesd` starts only under KWin, so the two hosts
-  never share a session.
-- The runtime runs on Phosphor's Qt event loop and main thread.
+- `workspace#6`: runtime seams, decisions, phases, session and protocols.
+- `workspace#32`: data-oriented core, rendering, GPU, sync, backends and nested mode.
 
 ## Layout
 
-There is no code yet, so there is no layout to describe.
+| Path | What |
+| --- | --- |
+| `src/core/` | Data-oriented core: `Handle`, `SlotMap`, `RectRegion`, `FrameArena`, index-array `Scene`, `CommitQueueManager`, and `Compositor` |
+| `src/backend/` | `IBackend`, `--output` spec parser, and `HeadlessBackend` |
+| `src/wayland/` | `Display`, `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4, `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6 |
+| `src/main.cpp` | CLI entry point integrating `wl_event_loop` with `QSocketNotifier` |
+| `tests/` | Unit tests (`test_dod_core`, `test_commit_queue`) and live protocol + `wayland-info` tests (`test_wayland_protocols`) |
 
 ## Build and test
 
-There is no build, no CI and no tests yet.
+Configure, build, and run tests with the `dev` preset inside `workspace/tools/run-slot`:
+
+```sh
+../workspace/tools/run-slot cmake --workflow --preset dev
+```
 
 ## Rules
 
-### When code lands
-
-Add the layout, the build and test commands and the CI to this file. Phosphor is an app: its code is
-`GPL-3.0-or-later`. Add it to the workspace superbuild with a `phosphor` preset.
+- Follow `workspace#32` Section 1 data-oriented design rules.
+- Use generational handles instead of raw pointers, and separate hot and cold tables.
+- Use tagged `NodeKind` values, an index-array scene tree, flat draw lists, and the per-frame `FrameArena`.
+- Keep `src/core/`, `src/backend/`, and `src/wayland/` free of Qt and `QObject` types.
+- Own entities in `SlotMap` tables and system objects in `std::unique_ptr`.

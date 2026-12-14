@@ -1,0 +1,114 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Handle.h>
+#include <core/SlotMap.h>
+
+#include <wayland-server-core.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace Phosphor {
+
+struct ClientHot
+{
+    wl_client* wlClient = nullptr;
+    pid_t pid = 0;
+    uid_t uid = 0;
+    gid_t gid = 0;
+};
+
+struct ClientCold
+{
+    class Display* display = nullptr;
+    ClientId id;
+};
+
+/**
+ * @brief Owns the Wayland server wl_display, listening socket, and connected
+ *        client SlotMap.
+ *
+ * Non-QObject core class: the Qt boundary integrates wl_event_loop_get_fd()
+ * with QSocketNotifier so all protocol dispatch runs on the single main thread.
+ */
+class Display
+{
+public:
+    Display() = default;
+    ~Display();
+
+    Display(const Display&) = delete;
+    Display& operator=(const Display&) = delete;
+
+    [[nodiscard]] bool create();
+    [[nodiscard]] bool openSocket(std::string_view preferredName = {});
+    void destroy();
+
+    [[nodiscard]] wl_display* wlDisplay() const noexcept
+    {
+        return m_display;
+    }
+
+    [[nodiscard]] wl_event_loop* eventLoop() const noexcept
+    {
+        return m_display ? wl_display_get_event_loop(m_display) : nullptr;
+    }
+
+    [[nodiscard]] int eventLoopFd() const noexcept
+    {
+        wl_event_loop* loop = eventLoop();
+        return loop ? wl_event_loop_get_fd(loop) : -1;
+    }
+
+    [[nodiscard]] const std::string& socketName() const noexcept
+    {
+        return m_socketName;
+    }
+
+    void dispatchPending(int timeoutMs = 0);
+    void flushClients();
+
+    [[nodiscard]] std::uint32_t nextSerial() noexcept
+    {
+        return m_display ? wl_display_next_serial(m_display) : 0;
+    }
+
+    [[nodiscard]] ClientId trackClient(wl_client* client);
+    [[nodiscard]] ClientId findClient(wl_client* client) const noexcept;
+    [[nodiscard]] std::size_t clientCount() const noexcept
+    {
+        return m_clients.size();
+    }
+
+private:
+    struct ClientCreatedNode
+    {
+        wl_listener listener{};
+        Display* display = nullptr;
+    };
+
+    struct ClientDestroyNode
+    {
+        wl_listener listener{};
+        Display* display = nullptr;
+        ClientId id;
+    };
+
+    static void handleClientCreated(wl_listener* listener, void* data);
+    static void handleClientDestroyed(wl_listener* listener, void* data);
+
+    wl_display* m_display = nullptr;
+    ClientCreatedNode m_clientCreated{};
+    bool m_clientListenerRegistered = false;
+    std::string m_socketName;
+    SlotMap<ClientId, ClientHot, ClientCold> m_clients;
+    std::unordered_map<ClientId, std::unique_ptr<ClientDestroyNode>> m_destroyNodes;
+};
+
+} // namespace Phosphor

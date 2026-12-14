@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Handle.h>
+
+#include <wayland-server-core.h>
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace Phosphor {
+
+class Compositor;
+
+/**
+ * @brief Implements per-output wl_output (v4) globals and the shared
+ *        zxdg_output_manager_v1 (v3) global.
+ */
+class WlOutputManager
+{
+public:
+    WlOutputManager() = default;
+    ~WlOutputManager();
+
+    WlOutputManager(const WlOutputManager&) = delete;
+    WlOutputManager& operator=(const WlOutputManager&) = delete;
+
+    [[nodiscard]] bool init(Compositor& compositor, wl_display* display);
+    void destroy();
+
+    bool publishOutput(OutputId outputId);
+    void unpublishOutput(OutputId outputId);
+    void notifyOutputUpdated(OutputId outputId);
+
+    [[nodiscard]] std::vector<wl_resource*> outputResourcesForClient(OutputId outputId, wl_client* client) const;
+
+    static constexpr std::uint32_t WlOutputVersion = 4;
+    static constexpr std::uint32_t XdgOutputManagerVersion = 3;
+
+private:
+    struct OutputBindingData
+    {
+        WlOutputManager* manager = nullptr;
+        OutputId outputId;
+        wl_global* global = nullptr;
+        std::vector<wl_resource*> wlOutputResources;
+        std::vector<wl_resource*> xdgOutputResources;
+    };
+
+    static void bindWlOutput(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void bindXdgOutputManager(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void sendWlOutputInfo(Compositor& compositor, OutputId outputId, wl_resource* resource, bool isInitial,
+                                 bool sendDone);
+    static void sendXdgOutputInfo(Compositor& compositor, OutputId outputId, wl_resource* xdgResource,
+                                  wl_resource* wlOutputResource, bool isInitial);
+
+    Compositor* m_compositor = nullptr;
+    wl_display* m_display = nullptr;
+    wl_global* m_xdgOutputManagerGlobal = nullptr;
+    std::unordered_map<OutputId, std::unique_ptr<OutputBindingData>> m_outputs;
+};
+
+} // namespace Phosphor
