@@ -130,12 +130,13 @@ bool DmabufSwapchain::loadProcs(GpuDevice& device)
 
 bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
                                  const std::vector<DrmFormatModifier>& preferredFormats, RetireFn onRetire,
-                                 void* retireUserData, bool prefer10Bit)
+                                 void* retireUserData, bool prefer10Bit, bool forBlitDestination)
 {
     if (!device.canExportDmabuf() || !device.rhi() || device.graphicsQueue() == VK_NULL_HANDLE || size.isEmpty()) {
         return false;
     }
-    if (m_pixelSize == size && m_prefer10Bit == prefer10Bit && isValid() && m_device == &device) {
+    if (m_pixelSize == size && m_prefer10Bit == prefer10Bit && m_forBlitDestination == forBlitDestination && isValid()
+        && m_device == &device) {
         return true;
     }
 
@@ -147,6 +148,11 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
 
     m_device = &device;
     m_vkDevice = device.vkDevice();
+
+    const VkFormatFeatureFlags requiredFeatures =
+        kRequiredFeatures | (forBlitDestination ? VkFormatFeatureFlags{VK_FORMAT_FEATURE_TRANSFER_DST_BIT} : 0u);
+    const VkImageUsageFlags imageUsage =
+        kImageUsage | (forBlitDestination ? VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_DST_BIT} : 0u);
 
     // Query exportable Vulkan DRM modifiers for each supported format and intersect
     // with the host's preferred (drmFormat, modifier) list.
@@ -171,7 +177,7 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
         m_vk.getPhysFormatProps2(device.physicalDevice(), vkFormat, &fmtProps2);
 
         for (const auto& mp : raw) {
-            if ((mp.drmFormatModifierTilingFeatures & kRequiredFeatures) != kRequiredFeatures) {
+            if ((mp.drmFormatModifierTilingFeatures & requiredFeatures) != requiredFeatures) {
                 continue;
             }
             if (mp.drmFormatModifierPlaneCount == 0 || mp.drmFormatModifierPlaneCount > 4) {
@@ -194,7 +200,7 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
             imgFmtInfo.format = vkFormat;
             imgFmtInfo.type = VK_IMAGE_TYPE_2D;
             imgFmtInfo.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-            imgFmtInfo.usage = kImageUsage;
+            imgFmtInfo.usage = imageUsage;
 
             VkExternalImageFormatProperties extProps{};
             extProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
@@ -220,8 +226,50 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
     const FormatCandidate* const candidates = prefer10Bit ? kSupportedFormats10Bit : kSupportedFormats8Bit;
     const std::size_t candidateCount =
         prefer10Bit ? std::size(kSupportedFormats10Bit) : std::size(kSupportedFormats8Bit);
-    for (std::size_t ci = 0; ci < candidateCount; ++ci) {
-        const FormatCandidate& cand = candidates[ci];
+
+    // Order candidate formats by preferredFormats priority when provided, while keeping
+    // 10-bit candidates ahead of 8-bit candidates when prefer10Bit is true.
+    std::vector<const FormatCandidate*> orderedCandidates;
+    orderedCandidates.reserve(candidateCount);
+    const auto findCandidate = [&](std::uint32_t drmFmt) -> const FormatCandidate* {
+        for (std::size_t ci = 0; ci < candidateCount; ++ci) {
+            if (candidates[ci].drmFormat == drmFmt) {
+                return &candidates[ci];
+            }
+        }
+        return nullptr;
+    };
+    const auto is10BitFormat = [](std::uint32_t drmFmt) noexcept {
+        return drmFmt == DRM_FORMAT_XBGR2101010 || drmFmt == DRM_FORMAT_ABGR2101010 || drmFmt == DRM_FORMAT_XRGB2101010
+            || drmFmt == DRM_FORMAT_ARGB2101010;
+    };
+    const auto appendUniqueCandidate = [&](const FormatCandidate* cand) {
+        if (!cand) {
+            return;
+        }
+        if (std::find(orderedCandidates.begin(), orderedCandidates.end(), cand) == orderedCandidates.end()) {
+            orderedCandidates.push_back(cand);
+        }
+    };
+    if (!preferredFormats.empty()) {
+        if (prefer10Bit) {
+            for (const DrmFormatModifier& hp : preferredFormats) {
+                if (is10BitFormat(hp.drmFormat)) {
+                    appendUniqueCandidate(findCandidate(hp.drmFormat));
+                }
+            }
+        }
+        for (const DrmFormatModifier& hp : preferredFormats) {
+            appendUniqueCandidate(findCandidate(hp.drmFormat));
+        }
+    } else {
+        for (std::size_t ci = 0; ci < candidateCount; ++ci) {
+            orderedCandidates.push_back(&candidates[ci]);
+        }
+    }
+
+    for (const FormatCandidate* const candPtr : orderedCandidates) {
+        const FormatCandidate& cand = *candPtr;
         std::vector<VkDrmFormatModifierPropertiesEXT> availProps;
         queryExportableModifiers(cand.vkFormat, availProps);
         if (availProps.empty()) {
@@ -289,16 +337,28 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
     for (std::size_t i = 0; i < BufferCount; ++i) {
         m_slots[i].index = i;
         if (!allocateSlot(device, m_slots[i], size, chosenFmt->drmFormat, chosenFmt->vkFormat, chosenFmt->qrhiFormat,
-                          chosenModifiers, chosenModProps)) {
+                          imageUsage, chosenModifiers, chosenModProps)) {
             reset(onRetire, retireUserData);
             return false;
         }
     }
 
+    bool supportsBlitDst = false;
+    const std::uint64_t actualMod = m_slots[0].exportInfo.modifier;
+    for (const auto& mp : chosenModProps) {
+        if (mp.drmFormatModifier == actualMod) {
+            supportsBlitDst = (mp.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+            break;
+        }
+    }
+
     m_pixelSize = size;
     m_drmFormat = chosenFmt->drmFormat;
+    m_vkFormat = chosenFmt->vkFormat;
     m_qrhiFormat = chosenFmt->qrhiFormat;
     m_prefer10Bit = prefer10Bit;
+    m_forBlitDestination = forBlitDestination;
+    m_supportsBlitDst = supportsBlitDst;
     m_nextAcquire = 0;
     m_lastPresented = 0;
     m_hasPresented = false;
@@ -306,7 +366,7 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
 }
 
 bool DmabufSwapchain::allocateSlot(GpuDevice& device, Slot& slot, const QSize& size, std::uint32_t drmFormat,
-                                   VkFormat vkFormat, QRhiTexture::Format qrhiFormat,
+                                   VkFormat vkFormat, QRhiTexture::Format qrhiFormat, VkImageUsageFlags imageUsage,
                                    const std::vector<std::uint64_t>& candidateModifiers,
                                    const std::vector<VkDrmFormatModifierPropertiesEXT>& modProps)
 {
@@ -330,7 +390,7 @@ bool DmabufSwapchain::allocateSlot(GpuDevice& device, Slot& slot, const QSize& s
     imgCi.arrayLayers = 1;
     imgCi.samples = VK_SAMPLE_COUNT_1_BIT;
     imgCi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-    imgCi.usage = kImageUsage;
+    imgCi.usage = imageUsage;
     imgCi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     imgCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -580,12 +640,30 @@ void DmabufSwapchain::reset(RetireFn onRetire, void* retireUserData)
     }
     m_pixelSize = QSize();
     m_drmFormat = 0;
+    m_vkFormat = VK_FORMAT_UNDEFINED;
     m_nextAcquire = 0;
     m_lastPresented = 0;
     m_hasPresented = false;
     m_prefer10Bit = false;
+    m_forBlitDestination = false;
+    m_supportsBlitDst = false;
     m_device = nullptr;
     m_vkDevice = VK_NULL_HANDLE;
+}
+
+bool DmabufSwapchain::hasFreeSlot(BusyFn isBusy, void* busyUserData) const noexcept
+{
+    if (!isValid()) {
+        return false;
+    }
+    for (std::size_t attempt = 0; attempt < BufferCount; ++attempt) {
+        const std::size_t idx = (m_nextAcquire + attempt) % BufferCount;
+        const Slot& slot = m_slots[idx];
+        if (!isBusy || !isBusy(busyUserData, slot.bufferKey)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 DmabufSwapchain::Slot* DmabufSwapchain::acquireNext(BusyFn isBusy, void* busyUserData) noexcept
@@ -648,8 +726,8 @@ bool DmabufSwapchain::prepareSlotForRender(GpuDevice& device, Slot& slot)
         VkImageMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         barrier.srcAccessMask = 0;
-        barrier.dstAccessMask =
-            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+            | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
@@ -773,6 +851,18 @@ bool DmabufSwapchain::exportSlotAfterRender(GpuDevice& device, Slot& slot, int& 
         slot.exportSemaphore = VK_NULL_HANDLE;
     }
     return fenceOk;
+}
+
+void DmabufSwapchain::markSlotExportedToForeign(std::size_t slotIndex) noexcept
+{
+    if (slotIndex >= BufferCount) {
+        return;
+    }
+    Slot& slot = m_slots[slotIndex];
+    if (slot.texture) {
+        slot.texture->setNativeLayout(static_cast<int>(VK_IMAGE_LAYOUT_GENERAL));
+    }
+    slot.exportedToForeign = true;
 }
 
 void DmabufSwapchain::markPresented(std::size_t slotIndex) noexcept

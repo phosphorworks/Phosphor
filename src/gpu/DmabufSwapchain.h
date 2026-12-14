@@ -76,9 +76,12 @@ public:
     /// Allocate or resize the 3 dma-buf swapchain slots using @p preferredFormats
     /// intersected with Vulkan's exportable DRM format modifiers. When @p prefer10Bit
     /// is true (HDR output), 10-bit 2101010 formats are tried before 8-bit formats.
+    /// When @p forBlitDestination is true (secondary GPU scanout swapchain), images
+    /// also request VK_IMAGE_USAGE_TRANSFER_DST_BIT and VK_FORMAT_FEATURE_TRANSFER_DST_BIT.
     [[nodiscard]] bool ensureSize(GpuDevice& device, const QSize& size,
                                   const std::vector<DrmFormatModifier>& preferredFormats, RetireFn onRetire = nullptr,
-                                  void* retireUserData = nullptr, bool prefer10Bit = false);
+                                  void* retireUserData = nullptr, bool prefer10Bit = false,
+                                  bool forBlitDestination = false);
 
     /// Release all GPU and dma-buf resources held by this swapchain.
     void reset(RetireFn onRetire = nullptr, void* retireUserData = nullptr);
@@ -98,6 +101,21 @@ public:
         return m_drmFormat;
     }
 
+    [[nodiscard]] VkFormat vkFormat() const noexcept
+    {
+        return m_vkFormat;
+    }
+
+    [[nodiscard]] bool supportsBlitDst() const noexcept
+    {
+        return m_supportsBlitDst;
+    }
+
+    [[nodiscard]] bool forBlitDestination() const noexcept
+    {
+        return m_forBlitDestination;
+    }
+
     [[nodiscard]] std::uint64_t drmModifier() const noexcept
     {
         return isValid() ? m_slots[0].exportInfo.modifier : kDrmFormatModInvalid;
@@ -113,6 +131,9 @@ public:
         return m_prefer10Bit;
     }
 
+    /// Returns true if at least one swapchain slot is not reported busy by @p isBusy.
+    [[nodiscard]] bool hasFreeSlot(BusyFn isBusy = nullptr, void* busyUserData = nullptr) const noexcept;
+
     /// Acquire the next swapchain slot that is not reported busy by @p isBusy.
     /// Returns nullptr if all slots are currently held by the host.
     [[nodiscard]] Slot* acquireNext(BusyFn isBusy = nullptr, void* busyUserData = nullptr) noexcept;
@@ -127,6 +148,10 @@ public:
     /// @p outSyncFd (-1 if sync_file export is unavailable, in which case the
     /// queue submission is awaited before returning).
     [[nodiscard]] bool exportSlotAfterRender(GpuDevice& device, Slot& slot, int& outSyncFd);
+
+    /// Record that an external GPU command (such as SecondaryGpuBlitter) transitioned
+    /// @p slotIndex to VK_IMAGE_LAYOUT_GENERAL and released it to foreign ownership.
+    void markSlotExportedToForeign(std::size_t slotIndex) noexcept;
 
     void markPresented(std::size_t slotIndex) noexcept;
     [[nodiscard]] const Slot* lastPresented() const noexcept;
@@ -171,7 +196,7 @@ private:
 
     [[nodiscard]] bool loadProcs(GpuDevice& device);
     [[nodiscard]] bool allocateSlot(GpuDevice& device, Slot& slot, const QSize& size, std::uint32_t drmFormat,
-                                    VkFormat vkFormat, QRhiTexture::Format qrhiFormat,
+                                    VkFormat vkFormat, QRhiTexture::Format qrhiFormat, VkImageUsageFlags imageUsage,
                                     const std::vector<std::uint64_t>& candidateModifiers,
                                     const std::vector<VkDrmFormatModifierPropertiesEXT>& modProps);
     void destroySlot(Slot& slot);
@@ -184,11 +209,14 @@ private:
     std::array<Slot, BufferCount> m_slots{};
     QSize m_pixelSize;
     std::uint32_t m_drmFormat = 0;
+    VkFormat m_vkFormat = VK_FORMAT_UNDEFINED;
     QRhiTexture::Format m_qrhiFormat = QRhiTexture::BGRA8;
     std::size_t m_nextAcquire = 0;
     std::size_t m_lastPresented = 0;
     bool m_hasPresented = false;
     bool m_prefer10Bit = false;
+    bool m_forBlitDestination = false;
+    bool m_supportsBlitDst = false;
     static inline std::atomic<std::uint64_t> s_nextBufferKey{1};
 };
 

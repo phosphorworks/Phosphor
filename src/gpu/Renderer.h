@@ -10,6 +10,7 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/HeadlessSwapchain.h>
 #include <gpu/RenderTargetPool.h>
+#include <gpu/SecondaryGpuBlitter.h>
 
 #include <QImage>
 #include <QVector>
@@ -49,6 +50,7 @@ struct RendererStats
     std::uint64_t colorManagedDraws = 0;
     std::uint64_t yuvDraws = 0;
     std::uint64_t overlayPlaneFrames = 0;
+    std::uint64_t secondaryGpuBlitFrames = 0;
 };
 
 /**
@@ -86,6 +88,16 @@ public:
     [[nodiscard]] const ClientDmabufPool& dmabufPool() const noexcept
     {
         return m_dmabufPool;
+    }
+
+    [[nodiscard]] SecondaryGpuBlitter& secondaryGpuBlitter() noexcept
+    {
+        return m_secondaryGpuBlitter;
+    }
+
+    [[nodiscard]] const SecondaryGpuBlitter& secondaryGpuBlitter() const noexcept
+    {
+        return m_secondaryGpuBlitter;
     }
 
     [[nodiscard]] bool isInitialized() const noexcept
@@ -327,6 +339,7 @@ private:
         DmabufSwapchain::Slot* dmabufSlot = nullptr;
         PooledRenderTarget* captureTarget = nullptr;
         QRhiReadbackResult* captureReadback = nullptr;
+        bool isSecondaryGpu = false;
 
         [[nodiscard]] bool isCaptureTarget() const noexcept
         {
@@ -440,8 +453,10 @@ private:
     GpuDevice* m_device = nullptr;
     RenderTargetPool m_rtPool;
     ClientDmabufPool m_dmabufPool;
+    SecondaryGpuBlitter m_secondaryGpuBlitter;
     std::unordered_map<OutputId, std::unique_ptr<HeadlessSwapchain>> m_swapchains;
     std::unordered_map<OutputId, std::unique_ptr<DmabufSwapchain>> m_dmabufSwapchains;
+    std::unordered_set<OutputId> m_secondaryGpuOutputs;
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_set<OutputId> m_lastPresentedWasDirectScanout;
     std::unordered_set<OutputId> m_lastPresentedUsedOverlay;

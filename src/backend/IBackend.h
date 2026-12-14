@@ -372,6 +372,21 @@ public:
         return 0;
     }
 
+    /// DRM device ID (st_rdev) owning @p outputId. Defaults to drmDeviceId().
+    [[nodiscard]] virtual dev_t outputDrmDeviceId(OutputId /*outputId*/) const noexcept
+    {
+        return drmDeviceId();
+    }
+
+    /// Whether @p outputId is driven by a secondary GPU different from the primary
+    /// rendering GPU (rendered on the primary GPU and blitted via LINEAR dma-buf).
+    [[nodiscard]] virtual bool isSecondaryGpuOutput(OutputId outputId) const noexcept
+    {
+        const dev_t primary = drmDeviceId();
+        const dev_t outDev = outputDrmDeviceId(outputId);
+        return primary != 0 && outDev != 0 && outDev != primary;
+    }
+
     /// Whether the backend delivers wp_presentation.presented asynchronously
     /// upon hardware page-flip completion (for example KMS page_flip_handler2).
     [[nodiscard]] virtual bool deliversAsyncPresentation() const noexcept
