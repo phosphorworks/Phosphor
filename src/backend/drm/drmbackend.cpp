@@ -211,7 +211,9 @@ bool DrmBackend::start(Compositor& compositor)
             &DrmBackend::onEmergencyQuitRequested,
         };
         if (m_libinput.start(compositor, m_seat, m_udev.udevHandle(), m_seat.seatName(), inputCbs)) {
+            m_libinput.applyDeviceConfigs(compositor.input().touchpadConfig(), compositor.input().tabletConfig());
             registerEpollFd(m_libinput.fd(), kEpollTagLibinput);
+            (void)m_libinput.dispatch();
         }
     }
 
@@ -350,7 +352,10 @@ bool DrmBackend::dispatchPageFlips()
         if (const KmsOutput* const out = m_kms.findOutputByCrtc(ev.crtcId); out && out->outputId.isValid()) {
             if (m_compositor) {
                 const std::uint64_t tsNs = monotonicHwClock ? ev.presentTimeNs : 0;
-                m_compositor->onBackendPageFlipped(out->outputId, tsNs, ev.sequence, hwPresentationFlags);
+                const std::uint32_t flipFlags = hwPresentationFlags
+                    | (ev.wasDirectScanout ? static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY) : 0u);
+                m_compositor->onBackendPageFlipped(out->outputId, tsNs, ev.sequence, flipFlags,
+                                                   /*primaryPlaneFlipped=*/!ev.wasCursorOnly);
             }
             if (m_frameReadyCallback) {
                 m_frameReadyCallback(m_frameReadyUserData, out->outputId);
@@ -545,6 +550,34 @@ void DrmBackend::flushHardwareCursor(OutputId outputId)
     m_kms.flushPendingCursor(outputId, this);
 }
 
+bool DrmBackend::supportsDirectScanout(OutputId outputId) const noexcept
+{
+    const KmsOutput* const out = m_kms.findOutputById(outputId);
+    return m_kms.isInitialized() && m_kms.isSessionActive() && out && out->enabled && out->powerOn
+        && out->primaryPlaneId != 0;
+}
+
+std::vector<DrmFormatModifier> DrmBackend::scanoutDmabufFormats(OutputId outputId) const
+{
+    return m_kms.preferredFormats(outputId);
+}
+
+bool DrmBackend::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer)
+{
+    return m_kms.testDirectScanout(outputId, buffer);
+}
+
+bool DrmBackend::presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
+                                      const OutputDamageRing::DamageList& damagePx)
+{
+    return m_kms.presentDirectScanout(outputId, buffer, acquireSyncFd, damagePx, this);
+}
+
+void DrmBackend::applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet)
+{
+    m_libinput.applyDeviceConfigs(touchpad, tablet);
+}
+
 void DrmBackend::onSeatDisabled(void* userData)
 {
     auto* self = static_cast<DrmBackend*>(userData);
@@ -562,6 +595,7 @@ void DrmBackend::onSeatDisabled(void* userData)
                 self->m_compositor->onBackendPageFlipDiscarded(out.outputId);
             }
         }
+        self->m_compositor->releaseAllDirectScanoutPins();
     }
     self->m_kms.onSessionPaused();
     (void)self->m_seat.acknowledgeDisable();

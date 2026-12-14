@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <sys/types.h>
 #include <unordered_map>
 #include <vector>
@@ -40,6 +41,19 @@ public:
     /// Configure the advertised DRM main device and supported (format, modifier) table.
     void setFeedbackConfig(dev_t mainDeviceId, std::vector<DrmFormatModifier> formats);
 
+    /// Update per-surface direct-scanout feedback tranche (with duplicate suppression).
+    /// When @p active is true, prepends a ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT
+    /// tranche targeting @p targetDeviceId with @p scanoutFormats (which may include
+    /// plane-only formats such as NV12 not in the default QRhi tranche).
+    void setSurfaceScanoutTranche(SurfaceId surfaceId, bool active, dev_t targetDeviceId,
+                                  std::span<const DrmFormatModifier> scanoutFormats);
+
+    /// True if @p fm is advertised in either the default tranche or any active scanout tranche.
+    [[nodiscard]] bool isFormatAdvertised(const DrmFormatModifier& fm) const noexcept;
+
+    /// True if @p fm is advertised only in an active scanout tranche and not in the default tranche.
+    [[nodiscard]] bool isScanoutOnlyFormat(const DrmFormatModifier& fm) const noexcept;
+
     [[nodiscard]] dev_t mainDeviceId() const noexcept
     {
         return m_mainDeviceId;
@@ -71,12 +85,25 @@ private:
         }
     };
 
+    struct SurfaceScanoutTranche
+    {
+        bool active = false;
+        dev_t targetDeviceId = 0;
+        std::vector<DrmFormatModifier> formats;
+        std::uint64_t revision = 0;
+    };
+
     struct FeedbackBinding
     {
         WlDmabufGlobal* owner = nullptr;
         SurfaceId surface;
         bool isSurfaceFeedback = false;
         bool inert = false;
+        bool hasSentFeedback = false;
+        std::uint64_t lastSentDefaultRev = 0;
+        bool lastSentScanoutActive = false;
+        dev_t lastSentScanoutDevice = 0;
+        std::uint64_t lastSentScanoutRev = 0;
     };
 
     struct BufferBinding
@@ -85,8 +112,9 @@ private:
         BufferId bufferId;
     };
 
-    void sendFeedback(wl_resource* feedbackRes);
-    [[nodiscard]] int createSealedFormatTableFd(std::uint32_t& outByteSize) const noexcept;
+    void sendFeedback(wl_resource* feedbackRes, FeedbackBinding* binding = nullptr);
+    [[nodiscard]] int createSealedFormatTableFd(const std::vector<DrmFormatModifier>& tableFormats,
+                                                std::uint32_t& outByteSize) const noexcept;
     [[nodiscard]] bool validateParams(wl_resource* paramsRes, ParamsBinding& params, std::int32_t width,
                                       std::int32_t height, std::uint32_t format, std::uint32_t flags,
                                       bool immediate) const;
@@ -119,6 +147,9 @@ private:
     wl_global* m_global = nullptr;
     dev_t m_mainDeviceId = 0;
     std::vector<DrmFormatModifier> m_formats;
+    std::vector<DrmFormatModifier> m_knownScanoutFormats;
+    std::uint64_t m_defaultFeedbackRevision = 1;
+    std::unordered_map<SurfaceId, SurfaceScanoutTranche> m_surfaceScanoutTranches;
 
     std::unordered_map<wl_resource*, std::unique_ptr<ParamsBinding>> m_paramsBindings;
     std::unordered_map<wl_resource*, std::unique_ptr<FeedbackBinding>> m_feedbackBindings;

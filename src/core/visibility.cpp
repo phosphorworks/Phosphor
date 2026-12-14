@@ -365,11 +365,15 @@ void updateGlobalSurfaceVisibility(Compositor& compositor) noexcept
                         wl_surface_send_preferred_buffer_scale(sc->resource, primHot->wlScale);
                         sh->committed.lastSentPreferredScale = primHot->wlScale;
                     }
+                    const std::int32_t prefTransform =
+                        (sh->committed.isDmabuf && compositor.isSurfaceScanoutCandidate(sid))
+                        ? primHot->transform
+                        : WL_OUTPUT_TRANSFORM_NORMAL;
                     if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION
-                        && sh->committed.lastSentPreferredTransform != primHot->transform) {
+                        && sh->committed.lastSentPreferredTransform != prefTransform) {
                         wl_surface_send_preferred_buffer_transform(sc->resource,
-                                                                   static_cast<std::uint32_t>(primHot->transform));
-                        sh->committed.lastSentPreferredTransform = primHot->transform;
+                                                                   static_cast<std::uint32_t>(prefTransform));
+                        sh->committed.lastSentPreferredTransform = prefTransform;
                     }
                     compositor.fractionalScale().sendPreferredScale(sid, primHot->fractionalScale);
                 }

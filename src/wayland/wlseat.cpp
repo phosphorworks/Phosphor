@@ -105,6 +105,13 @@ void WlSeatGlobal::clearBindings()
     m_virtualKeyboardBindings.clear();
     m_inhibitorBindings.clear();
     m_constraintBindings.clear();
+    for (auto& [res, bind] : m_cursorShapeBindings) {
+        if (bind && bind->tabletToolRes) {
+            wl_list_remove(&bind->tabletToolDestroyListener.link);
+            bind->tabletToolRes = nullptr;
+        }
+        wl_resource_set_user_data(res, nullptr);
+    }
     m_cursorShapeBindings.clear();
     m_relPtrBindings.clear();
     m_touchBindings.clear();
@@ -318,6 +325,7 @@ void WlSeatGlobal::setPointerFocus(SurfaceId surfaceId, double localX, double lo
     }
 
     m_pointerFrameDirty = false;
+    m_compositor->pointerGestures().onPointerFocusChanged(surfaceId);
     if (m_activeConstraint && m_activeConstraint->surface != surfaceId) {
         // When switching focus to another valid surface, do not warp pointer coordinates to the
         // old surface's cursor hint, and never send wl_pointer.motion immediately before leave.
@@ -851,6 +859,8 @@ void WlSeatGlobal::onSurfaceUnmapped(SurfaceId surfaceId)
     if (!m_compositor || !surfaceId.isValid()) {
         return;
     }
+    m_compositor->pointerGestures().onSurfaceUnmapped(surfaceId);
+    m_compositor->tabletV2().onSurfaceUnmapped(surfaceId);
     if (m_activeConstraint && m_activeConstraint->surface == surfaceId) {
         deactivateConstraint(*m_activeConstraint, /*sendEvent=*/true, /*applyCursorHint=*/true,
                              /*sendHintMotion=*/false);
@@ -1059,11 +1069,13 @@ void WlSeatGlobal::pointerSetCursor(wl_client* client, wl_resource* resource, st
     if (!sh) {
         return;
     }
-    if (sh->role != SurfaceRole::None && sh->role != SurfaceRole::Cursor) {
+    if ((sh->role != SurfaceRole::None && sh->role != SurfaceRole::Cursor)
+        || (sh->role == SurfaceRole::Cursor && sh->cursorRoleOwner != 0 && sh->cursorRoleOwner != 1u)) {
         wl_resource_post_error(resource, WL_POINTER_ERROR_ROLE, "wl_surface already has a different role");
         return;
     }
     sh->role = SurfaceRole::Cursor;
+    sh->cursorRoleOwner = 1u;
     cs.surface = surfId;
     cs.hotspotX = hotspotX;
     cs.hotspotY = hotspotY;
@@ -1402,13 +1414,18 @@ void WlSeatGlobal::cursorShapeDeviceSetShape(wl_client* client, wl_resource* res
         wl_resource_post_error(resource, WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE, "invalid cursor shape");
         return;
     }
-    if (!bind->pointerBinding) {
-        return;
-    }
     WlSeatGlobal* const self = bind->owner;
     Compositor& comp = *self->m_compositor;
-    if (self->surfaceClient(comp.input().pointerFocus()) != client || !bind->pointerBinding->hasEnterSerial
-        || serial != bind->pointerBinding->lastEnterSerial) {
+    if (bind->tabletToolRes) {
+        if (!comp.tabletV2().matchesToolProximitySerial(bind->tabletToolRes, client, serial)) {
+            return;
+        }
+    } else if (bind->pointerBinding) {
+        if (self->surfaceClient(comp.input().pointerFocus()) != client || !bind->pointerBinding->hasEnterSerial
+            || serial != bind->pointerBinding->lastEnterSerial) {
+            return;
+        }
+    } else {
         return;
     }
 
@@ -1457,15 +1474,61 @@ void WlSeatGlobal::cursorShapeMgrGetPointer(wl_client* client, wl_resource* reso
     wl_resource_set_implementation(devRes, &kDevIface, raw, [](wl_resource* r) {
         auto* bind = static_cast<CursorShapeDeviceBinding*>(wl_resource_get_user_data(r));
         if (bind && bind->owner) {
+            if (bind->tabletToolRes) {
+                wl_list_remove(&bind->tabletToolDestroyListener.link);
+                bind->tabletToolRes = nullptr;
+            }
             bind->owner->m_cursorShapeBindings.erase(r);
         }
     });
 }
 
 void WlSeatGlobal::cursorShapeMgrGetTabletTool(wl_client* client, wl_resource* resource, std::uint32_t id,
-                                               wl_resource* /*toolRes*/)
+                                               wl_resource* toolRes)
 {
-    cursorShapeMgrGetPointer(client, resource, id, nullptr);
+    auto* self = static_cast<WlSeatGlobal*>(wl_resource_get_user_data(resource));
+    if (!self) {
+        return;
+    }
+    wl_resource* devRes =
+        wl_resource_create(client, &wp_cursor_shape_device_v1_interface, wl_resource_get_version(resource), id);
+    if (!devRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    auto b = std::make_unique<CursorShapeDeviceBinding>();
+    b->owner = self;
+    b->client = client;
+    b->tabletToolRes = toolRes;
+    CursorShapeDeviceBinding* const raw = b.get();
+    if (toolRes) {
+        b->tabletToolDestroyListener.notify = [](wl_listener* listener, void*) {
+            // Standard container_of for wl_listener.
+            CursorShapeDeviceBinding* binding = nullptr;
+            binding = wl_container_of(listener, binding, tabletToolDestroyListener);
+            if (binding) {
+                wl_list_remove(&binding->tabletToolDestroyListener.link);
+                binding->tabletToolRes = nullptr;
+            }
+        };
+        wl_resource_add_destroy_listener(toolRes, &b->tabletToolDestroyListener);
+    }
+    self->m_cursorShapeBindings.emplace(devRes, std::move(b));
+
+    static constexpr struct wp_cursor_shape_device_v1_interface kDevIface = {
+        .destroy = &WlSeatGlobal::cursorShapeDeviceDestroy,
+        .set_shape = &WlSeatGlobal::cursorShapeDeviceSetShape,
+    };
+    wl_resource_set_implementation(devRes, &kDevIface, raw, [](wl_resource* r) {
+        auto* bind = static_cast<CursorShapeDeviceBinding*>(wl_resource_get_user_data(r));
+        if (bind && bind->owner) {
+            if (bind->tabletToolRes) {
+                wl_list_remove(&bind->tabletToolDestroyListener.link);
+                bind->tabletToolRes = nullptr;
+            }
+            bind->owner->m_cursorShapeBindings.erase(r);
+        }
+    });
 }
 
 void WlSeatGlobal::bindCursorShapeMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)

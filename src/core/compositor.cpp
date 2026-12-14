@@ -171,15 +171,16 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
         || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
         || !m_xdgDecoration.init(this, dpy) || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy)
-        || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy) || !m_wlDmabuf.init(this, dpy)
-        || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy)
-        || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy)
-        || !m_wlFractionalScale.init(this, dpy) || !m_wlSinglePixelBuffer.init(this, dpy)
-        || !m_wlContentType.init(this, dpy) || !m_extBackgroundEffect.init(this, dpy)
-        || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy) || !m_wlrLayerShell.init(this, dpy)
-        || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy) || !m_foreignToplevel.init(*this, dpy)
-        || !m_extWorkspace.init(*this, dpy) || !m_wlrOutputManagement.init(*this, dpy)
-        || !m_wlrOutputPower.init(*this, dpy) || !m_wlrGammaControl.init(*this, dpy)) {
+        || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy) || !m_wlPointerGestures.init(*this, dpy)
+        || !m_wlTabletV2.init(*this, dpy) || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy)
+        || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy)
+        || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy) || !m_wlFractionalScale.init(this, dpy)
+        || !m_wlSinglePixelBuffer.init(this, dpy) || !m_wlContentType.init(this, dpy)
+        || !m_extBackgroundEffect.init(this, dpy) || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy)
+        || !m_wlrLayerShell.init(this, dpy) || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy)
+        || !m_foreignToplevel.init(*this, dpy) || !m_extWorkspace.init(*this, dpy)
+        || !m_wlrOutputManagement.init(*this, dpy) || !m_wlrOutputPower.init(*this, dpy)
+        || !m_wlrGammaControl.init(*this, dpy)) {
         shutdown();
         return false;
     }
@@ -212,6 +213,7 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
 void Compositor::shutdown()
 {
     m_shuttingDown = true;
+    releaseAllDirectScanoutPins();
     if (m_backend) {
         m_backend->stop(*this);
         m_backend.reset();
@@ -258,6 +260,8 @@ void Compositor::shutdown()
     m_wlFifo.shutdown();
     m_wlSyncObj.destroyGlobal();
     m_wlDmabuf.shutdown();
+    m_wlTabletV2.destroy();
+    m_wlPointerGestures.destroy();
     m_wlSeat.destroy();
     m_xdgForeign.destroy();
     m_xdgToplevelIcon.destroy();
@@ -296,6 +300,11 @@ void Compositor::shutdown()
     m_wlFractionalScale.clearBindings();
     m_wlViewporter.clearBindings();
     m_wlSeat.clearBindings();
+    m_wlPointerGestures.clearBindings();
+    m_wlTabletV2.clearBindings();
+    m_padToTabletId.clear();
+    m_scanoutDeferredReleases.clear();
+    m_outputScanoutStates = {};
     m_xdgForeign.clearBindings();
     m_xdgToplevelIcon.clearBindings();
     m_xdgDialog.clearBindings();
@@ -693,6 +702,9 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     if (oh->enabled == enabled) {
         return true;
     }
+    if (!enabled) {
+        releaseOutputDirectScanoutPins(id);
+    }
     oh->enabled = enabled;
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
@@ -735,6 +747,7 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
     oh->powerOn = powerOn;
     if (!powerOn) {
         onBackendPageFlipDiscarded(id);
+        releaseOutputDirectScanoutPins(id);
     }
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
@@ -947,6 +960,7 @@ bool Compositor::removeOutput(OutputId id)
     if (!h) {
         return false;
     }
+    releaseOutputDirectScanoutPins(id);
     if (m_observer.onOutputRemoved) {
         m_observer.onOutputRemoved(m_observer.userData, id);
     }
@@ -1123,7 +1137,20 @@ void Compositor::destroySurface(SurfaceId id)
         m_observer.onSurfaceDestroyed(m_observer.userData, id);
     }
     m_wlSeat.onSurfaceDestroyed(id);
+    m_wlPointerGestures.onSurfaceDestroyed(id);
+    m_wlTabletV2.onSurfaceDestroyed(id);
     m_wlDataDevice.onSurfaceDestroyed(id);
+    for (std::uint32_t bit = 0; bit < 64; ++bit) {
+        auto& st = m_outputScanoutStates[bit];
+        if (st.candidateSurface == id) {
+            st.candidateSurface = {};
+            st.debounceCounter = 0;
+        }
+        if (st.feedbackSurface == id) {
+            st.feedbackSurface = {};
+            st.feedbackActive = false;
+        }
+    }
 
     // Detach and unmap child subsurfaces before destroying this surface's containerNode.
     std::vector<SurfaceId> orphanedSubsurfaces;
@@ -2395,10 +2422,12 @@ void Compositor::sendPreferredOutputHints(SurfaceId surfaceId, OutputId outputId
         sh->committed.lastSentPreferredScale = oh->wlScale;
         wl_surface_send_preferred_buffer_scale(sc->resource, oh->wlScale);
     }
+    const std::int32_t prefTransform =
+        (sh->committed.isDmabuf && isSurfaceScanoutCandidate(surfaceId)) ? oh->transform : WL_OUTPUT_TRANSFORM_NORMAL;
     if (surfaceVersion >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION
-        && sh->committed.lastSentPreferredTransform != oh->transform) {
-        sh->committed.lastSentPreferredTransform = oh->transform;
-        wl_surface_send_preferred_buffer_transform(sc->resource, static_cast<std::uint32_t>(oh->transform));
+        && sh->committed.lastSentPreferredTransform != prefTransform) {
+        sh->committed.lastSentPreferredTransform = prefTransform;
+        wl_surface_send_preferred_buffer_transform(sc->resource, static_cast<std::uint32_t>(prefTransform));
     }
     m_wlFractionalScale.sendPreferredScale(surfaceId, oh->fractionalScale);
 }
@@ -2543,6 +2572,15 @@ void Compositor::releaseSurfaceBuffer(BufferId bufferId, bool hasExplicitRelease
     }
     --bh->busyCount;
     const bool stillHeld = (bh->busyCount > 0);
+
+    // A buffer pinned on a KMS direct-scanout plane cannot signal its explicit
+    // release timeline or wl_buffer.release until the replacing flip completes.
+    if (bh->directScanoutPins > 0) {
+        if (relTl.isValid()) {
+            m_scanoutDeferredReleases[bufferId].push_back(DeferredScanoutRelease{relTl, relPt});
+        }
+        return;
+    }
 
     if (bh->isDmabuf) {
         if (!stillHeld || relTl.isValid()) {
@@ -2938,13 +2976,24 @@ BufferId Compositor::createDmabufBuffer(ClientDmabufDesc&& desc, wl_resource* re
 
     // Validate and import into Vulkan + QRhiTexture immediately at params.create
     // so an unsupported or invalid dma-buf fails before the first commit (workspace#32).
+    // Plane-only formats advertised in a scanout tranche (such as NV12) may bypass
+    // QRhi texture import when direct scanout is supported by the backend.
     if (m_dmabufHooks.importDmabuf) {
         const BufferCold* const storedCold = m_buffers.cold(id);
-        if (!storedCold || !m_dmabufHooks.importDmabuf(m_dmabufHooks.userData, id, storedCold->dmabuf)) {
-            m_buffers.erase(id);
-            return {};
-        }
-        if (BufferHot* const storedHot = m_buffers.hot(id)) {
+        const bool imported = storedCold && m_dmabufHooks.importDmabuf(m_dmabufHooks.userData, id, storedCold->dmabuf);
+        if (!imported) {
+            const DrmFormatModifier fm{storedCold ? storedCold->dmabuf.drmFormat : 0u,
+                                       storedCold ? storedCold->dmabuf.modifier : kDrmFormatModInvalid};
+            if (storedCold && m_wlDmabuf.isScanoutOnlyFormat(fm) && backendSupportsDirectScanoutAny()) {
+                if (BufferHot* const storedHot = m_buffers.hot(id)) {
+                    storedHot->dmabufImported = false;
+                    storedHot->scanoutOnly = true;
+                }
+            } else {
+                m_buffers.erase(id);
+                return {};
+            }
+        } else if (BufferHot* const storedHot = m_buffers.hot(id)) {
             storedHot->dmabufImported = true;
         }
     }
@@ -2992,6 +3041,23 @@ void Compositor::finalizeDestroyedBuffer(BufferId id)
         return;
     }
     const bool isDmabuf = bh->isDmabuf;
+    const bool kmsImported = bh->kmsImportedForScanout;
+
+    if (kmsImported && m_backend) {
+        const std::uint64_t scanoutKey = clientScanoutBufferKey(id);
+        for (const OutputId oid : m_outputs.ids()) {
+            m_backend->retireDmabufBuffer(oid, scanoutKey);
+        }
+    }
+    if (const auto defIt = m_scanoutDeferredReleases.find(id); defIt != m_scanoutDeferredReleases.end()) {
+        for (const DeferredScanoutRelease& rel : defIt->second) {
+            if (rel.timeline.isValid()) {
+                m_wlSyncObj.signalReleasePointCpu(rel.timeline, rel.point);
+                unrefSyncTimeline(rel.timeline);
+            }
+        }
+        m_scanoutDeferredReleases.erase(defIt);
+    }
 
     m_wlSyncObj.onBufferDestroyed(id);
     if (isDmabuf && m_dmabufHooks.destroyDmabuf) {
@@ -3527,7 +3593,8 @@ void Compositor::buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, Out
                          outPlan);
 }
 
-void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs)
+void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs,
+                                   bool isDirectScanout)
 {
     const OutputHot* const oh = m_outputs.hot(outputId);
     if (!oh || oh->bitIndex >= 64) {
@@ -3535,6 +3602,17 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
     }
     m_outputDamageRings[oh->bitIndex].commitFrame(bufferKey);
     m_outputSchedulers[oh->bitIndex].onFramePresented(presentTimeNs);
+
+    const bool asyncPresent = m_backend && m_backend->deliversAsyncPresentation();
+    if (!asyncPresent) {
+        auto& scanState = m_outputScanoutStates[oh->bitIndex];
+        const BufferId prevActive = scanState.activeScanoutBuffer;
+        scanState.activeScanoutBuffer = scanState.pendingScanoutBuffer;
+        scanState.pendingScanoutBuffer = {};
+        if (prevActive.isValid()) {
+            unpinDirectScanoutBuffer(prevActive);
+        }
+    }
 
     const std::uint64_t effectiveTimeNs = presentTimeNs != 0 ? presentTimeNs : currentMonotonicNs();
     const std::uint32_t refreshNs =
@@ -3559,13 +3637,15 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
         }
     }
     if (!m_presentedFeedbacksScratch.empty()) {
-        if (m_backend && m_backend->deliversAsyncPresentation()) {
+        if (asyncPresent) {
             auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
             pending.insert(pending.end(), m_presentedFeedbacksScratch.begin(), m_presentedFeedbacksScratch.end());
             m_presentedFeedbacksScratch.clear();
         } else {
+            const std::uint32_t presFlags = static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_VSYNC)
+                | (isDirectScanout ? static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY) : 0u);
             m_wlPresentation.sendPresented(m_presentedFeedbacksScratch, outputId, effectiveTimeNs, refreshNs, seq,
-                                           WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+                                           presFlags);
             m_presentedFeedbacksScratch.clear();
         }
     }
@@ -3575,12 +3655,23 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
 }
 
 void Compositor::onBackendPageFlipped(OutputId outputId, std::uint64_t presentTimeNs, std::uint64_t sequence,
-                                      std::uint32_t flags)
+                                      std::uint32_t flags, bool primaryPlaneFlipped)
 {
     const OutputHot* const oh = m_outputs.hot(outputId);
     if (!oh || oh->bitIndex >= 64) {
         return;
     }
+
+    if (primaryPlaneFlipped) {
+        auto& scanState = m_outputScanoutStates[oh->bitIndex];
+        const BufferId prevActive = scanState.activeScanoutBuffer;
+        scanState.activeScanoutBuffer = scanState.pendingScanoutBuffer;
+        scanState.pendingScanoutBuffer = {};
+        if (prevActive.isValid()) {
+            unpinDirectScanoutBuffer(prevActive);
+        }
+    }
+
     std::uint32_t effectiveFlags = flags;
     std::uint64_t effectiveTimeNs = presentTimeNs;
     if (effectiveTimeNs == 0) {
@@ -3592,14 +3683,16 @@ void Compositor::onBackendPageFlipped(OutputId outputId, std::uint64_t presentTi
         : (oh->refreshMilliHz > 0 ? static_cast<std::uint32_t>(1'000'000'000'000ULL / oh->refreshMilliHz)
                                   : 16'666'667u);
 
-    auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
-    if (!pending.empty()) {
-        std::vector<PresentationFeedbackId> toSend;
-        toSend.swap(pending);
-        m_wlPresentation.sendPresented(toSend, outputId, effectiveTimeNs, refreshNs, sequence, effectiveFlags);
+    if (primaryPlaneFlipped) {
+        auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
+        if (!pending.empty()) {
+            std::vector<PresentationFeedbackId> toSend;
+            toSend.swap(pending);
+            m_wlPresentation.sendPresented(toSend, outputId, effectiveTimeNs, refreshNs, sequence, effectiveFlags);
+        }
+        const std::uint32_t tsMs = static_cast<std::uint32_t>(effectiveTimeNs / 1'000'000ULL);
+        flushFrameCallbacks(tsMs, outputId);
     }
-    const std::uint32_t tsMs = static_cast<std::uint32_t>(effectiveTimeNs / 1'000'000ULL);
-    flushFrameCallbacks(tsMs, outputId);
     m_display.flushClients();
 }
 
@@ -3608,6 +3701,12 @@ void Compositor::onBackendPageFlipDiscarded(OutputId outputId)
     const OutputHot* const oh = m_outputs.hot(outputId);
     if (!oh || oh->bitIndex >= 64) {
         return;
+    }
+    auto& scanState = m_outputScanoutStates[oh->bitIndex];
+    if (scanState.pendingScanoutBuffer.isValid()) {
+        const BufferId pendingBuf = scanState.pendingScanoutBuffer;
+        scanState.pendingScanoutBuffer = {};
+        unpinDirectScanoutBuffer(pendingBuf);
     }
     auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
     if (!pending.empty()) {
@@ -3656,6 +3755,8 @@ void Compositor::requestAllViewsReconfigure()
 
 void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
 {
+    m_wlPointerGestures.cancelActiveGesture(timeMs);
+    m_wlTabletV2.releaseAllProximityAndPadFocus(timeMs);
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
@@ -4214,6 +4315,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
     const SurfaceId prevFocus = m_input.pointerFocus();
 
     if (hitSurf != prevFocus) {
+        m_wlPointerGestures.onPointerFocusChanged(hitSurf, timeMs);
         m_wlSeat.setPointerFocus(hitSurf, localX, localY);
     } else if (sendMotion && hitSurf.isValid()) {
         m_wlSeat.sendPointerMotion(timeMs, localX, localY);
@@ -5938,6 +6040,8 @@ void Compositor::setSessionLocked(bool locked)
         m_scene.setEnabled(m_layerOverlay, false);
         syncLockBackdrops();
         m_scene.setEnabled(m_layerLock, true);
+        m_wlPointerGestures.cancelActiveGesture(0);
+        m_wlTabletV2.releaseAllProximityAndPadFocus(0);
         m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
         focusLockSurface();
     } else {
@@ -6060,6 +6164,682 @@ void Compositor::notifyUserActivity()
 void Compositor::advanceIdleTimers(std::uint64_t nowNs)
 {
     m_extIdle.advanceTimers(nowNs);
+}
+
+// ── Phase 9: Direct Scanout & Debounced Feedback ─────────────────────────────
+
+bool Compositor::backendSupportsDirectScanoutAny() const noexcept
+{
+    if (!m_backend) {
+        return false;
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        if (m_backend->supportsDirectScanout(oid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Compositor::isSurfaceScanoutCandidate(SurfaceId surfaceId) const noexcept
+{
+    if (!surfaceId.isValid()) {
+        return false;
+    }
+    for (const auto& st : m_outputScanoutStates) {
+        if (st.feedbackActive && st.feedbackSurface == surfaceId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Compositor::updateSurfacePreferredTransform(SurfaceId surfaceId, std::int32_t transform)
+{
+    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    const SurfaceCold* const sc = m_surfaces.cold(surfaceId);
+    if (!sh || !sc || !sc->resource) {
+        return;
+    }
+    const int surfVer = wl_resource_get_version(sc->resource);
+    if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION
+        && sh->committed.lastSentPreferredTransform != transform) {
+        sh->committed.lastSentPreferredTransform = transform;
+        wl_surface_send_preferred_buffer_transform(sc->resource, static_cast<std::uint32_t>(transform));
+    }
+}
+
+void Compositor::clearOutputScanoutFeedback(std::uint32_t bitIndex)
+{
+    if (bitIndex >= 64) {
+        return;
+    }
+    auto& st = m_outputScanoutStates[bitIndex];
+    const SurfaceId prevFeedback = st.feedbackSurface;
+    st.candidateSurface = {};
+    st.feedbackSurface = {};
+    st.debounceCounter = 0;
+    const bool wasActive = st.feedbackActive;
+    st.feedbackActive = false;
+
+    if (wasActive && prevFeedback.isValid() && !isSurfaceScanoutCandidate(prevFeedback)) {
+        m_wlDmabuf.setSurfaceScanoutTranche(prevFeedback, false, 0, {});
+        updateSurfacePreferredTransform(prevFeedback, WL_OUTPUT_TRANSFORM_NORMAL);
+    }
+}
+
+void Compositor::updateOutputScanoutDebounce(OutputId outputId, const DirectScanoutPlan& plan)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return;
+    }
+    if (!m_backend || !m_backend->supportsDirectScanout(outputId)) {
+        clearOutputScanoutFeedback(oh->bitIndex);
+        return;
+    }
+    auto& st = m_outputScanoutStates[oh->bitIndex];
+    const bool eligible = (plan.status != DirectScanoutStatus::Ineligible && plan.surface.isValid());
+    const std::int32_t desiredTransform = plan.isDmabuf ? oh->transform : WL_OUTPUT_TRANSFORM_NORMAL;
+
+    if (eligible) {
+        if (plan.surface == st.candidateSurface) {
+            if (st.debounceCounter < OutputScanoutState::DebounceMax) {
+                ++st.debounceCounter;
+            }
+        } else {
+            st.candidateSurface = plan.surface;
+            st.debounceCounter = 1;
+        }
+
+        if (st.debounceCounter >= OutputScanoutState::DebounceMax
+            && (!st.feedbackActive || st.feedbackSurface != st.candidateSurface)) {
+            const SurfaceId oldFeedback = st.feedbackSurface;
+            st.feedbackSurface = st.candidateSurface;
+            st.feedbackActive = true;
+
+            if (oldFeedback.isValid() && oldFeedback != st.feedbackSurface && !isSurfaceScanoutCandidate(oldFeedback)) {
+                m_wlDmabuf.setSurfaceScanoutTranche(oldFeedback, false, 0, {});
+                updateSurfacePreferredTransform(oldFeedback, WL_OUTPUT_TRANSFORM_NORMAL);
+            }
+
+            std::vector<DrmFormatModifier> scanoutFormats = m_backend->scanoutDmabufFormats(outputId);
+            if (scanoutFormats.empty()) {
+                scanoutFormats = m_backend->preferredDmabufFormats(outputId);
+            }
+            dev_t targetDev = m_wlDmabuf.mainDeviceId();
+            if (const dev_t bkDev = m_backend->drmDeviceId(); bkDev != 0) {
+                targetDev = bkDev;
+            }
+            if (scanoutFormats.empty()) {
+                scanoutFormats = m_wlDmabuf.formats();
+            }
+            m_wlDmabuf.setSurfaceScanoutTranche(st.feedbackSurface, true, targetDev, scanoutFormats);
+            updateSurfacePreferredTransform(st.feedbackSurface, desiredTransform);
+        } else if (st.feedbackActive && st.feedbackSurface == plan.surface) {
+            // Keep preferred_buffer_transform synced if output transform or buffer kind changed while scanning out.
+            updateSurfacePreferredTransform(st.feedbackSurface, desiredTransform);
+        }
+    } else {
+        if (st.debounceCounter > 0) {
+            --st.debounceCounter;
+        }
+        if (st.debounceCounter == 0) {
+            const SurfaceId oldFeedback = st.feedbackSurface;
+            const bool wasActive = st.feedbackActive;
+            st.candidateSurface = {};
+            st.feedbackSurface = {};
+            st.feedbackActive = false;
+
+            if (wasActive && oldFeedback.isValid() && !isSurfaceScanoutCandidate(oldFeedback)) {
+                m_wlDmabuf.setSurfaceScanoutTranche(oldFeedback, false, 0, {});
+                updateSurfacePreferredTransform(oldFeedback, WL_OUTPUT_TRANSFORM_NORMAL);
+            }
+        }
+    }
+}
+
+DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
+{
+    DirectScanoutPlan plan;
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+        if (oh && oh->bitIndex < 64) {
+            clearOutputScanoutFeedback(oh->bitIndex);
+        }
+        return plan;
+    }
+
+    const RectI outputBounds = oh->logicalGeometry;
+    const OutputCold* const oc = m_outputs.cold(outputId);
+    const bool hwGamma = m_backend && m_backend->supportsHardwareGamma(outputId);
+    const bool gammaLutActive = !hwGamma && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
+
+    bool cursorOnOutput = false;
+    const bool hwCursor = m_backend && m_backend->usesHardwareCursor(outputId);
+    if (!hwCursor && m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
+        const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
+                                  m_cursor.width, m_cursor.height};
+        cursorOnOutput = cursorLogical.intersects(outputBounds);
+    }
+
+    auto drawList = m_frameArena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    m_scene.flatten(m_scene.root(), outputBounds, drawList);
+
+    OutputDamageRing::DamageList wholeDamage;
+    wholeDamage.add(outputBounds);
+    auto visInfo = m_frameArena.makeVector<DrawVisibilityInfo>(drawList.size());
+    OutputVisibilityResult visResult;
+    computeOutputVisibility(*this, outputId, drawList, wholeDamage, visInfo, visResult);
+
+    plan = queryDirectScanout(*this, outputId, drawList, visInfo, cursorOnOutput, gammaLutActive, m_debugMode,
+                              m_backgroundColor);
+    updateOutputScanoutDebounce(outputId, plan);
+    return plan;
+}
+
+void Compositor::pinDirectScanoutBuffer(OutputId outputId, BufferId bufferId)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    BufferHot* const bh = m_buffers.hot(bufferId);
+    if (!oh || oh->bitIndex >= 64 || !bh) {
+        return;
+    }
+    auto& st = m_outputScanoutStates[oh->bitIndex];
+    if (st.pendingScanoutBuffer.isValid()) {
+        const BufferId oldPending = st.pendingScanoutBuffer;
+        st.pendingScanoutBuffer = {};
+        unpinDirectScanoutBuffer(oldPending);
+    }
+    ++bh->busyCount;
+    ++bh->directScanoutPins;
+    bh->kmsImportedForScanout = true;
+    st.pendingScanoutBuffer = bufferId;
+}
+
+void Compositor::unpinDirectScanoutBuffer(BufferId bufferId)
+{
+    BufferHot* const bh = m_buffers.hot(bufferId);
+    if (!bh) {
+        return;
+    }
+    if (bh->directScanoutPins > 0) {
+        --bh->directScanoutPins;
+    }
+    if (bh->directScanoutPins == 0) {
+        if (const auto defIt = m_scanoutDeferredReleases.find(bufferId); defIt != m_scanoutDeferredReleases.end()) {
+            std::vector<DeferredScanoutRelease> deferred;
+            deferred.swap(defIt->second);
+            m_scanoutDeferredReleases.erase(defIt);
+            for (const DeferredScanoutRelease& rel : deferred) {
+                if (!rel.timeline.isValid()) {
+                    continue;
+                }
+                if (bh->isDmabuf && m_dmabufHooks.queueDmabufRelease
+                    && m_dmabufHooks.queueDmabufRelease(m_dmabufHooks.userData, bufferId, rel.timeline, rel.point,
+                                                        /*releaseOwnership=*/false)) {
+                    ++bh->pendingAsyncReleases;
+                } else {
+                    m_wlSyncObj.signalReleasePointCpu(rel.timeline, rel.point);
+                    unrefSyncTimeline(rel.timeline);
+                }
+            }
+        }
+    }
+    releaseSurfaceBuffer(bufferId);
+}
+
+void Compositor::releaseOutputDirectScanoutPins(OutputId outputId)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return;
+    }
+    auto& st = m_outputScanoutStates[oh->bitIndex];
+    const BufferId pendingBuf = st.pendingScanoutBuffer;
+    const BufferId activeBuf = st.activeScanoutBuffer;
+    st.pendingScanoutBuffer = {};
+    st.activeScanoutBuffer = {};
+    if (pendingBuf.isValid()) {
+        unpinDirectScanoutBuffer(pendingBuf);
+    }
+    if (activeBuf.isValid()) {
+        unpinDirectScanoutBuffer(activeBuf);
+    }
+    clearOutputScanoutFeedback(oh->bitIndex);
+}
+
+void Compositor::releaseAllDirectScanoutPins()
+{
+    for (const OutputId oid : m_outputs.ids()) {
+        releaseOutputDirectScanoutPins(oid);
+    }
+}
+
+bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPlan& plan, std::uint64_t presentTimeNs)
+{
+    if (!m_backend || !m_backend->supportsDirectScanout(outputId) || plan.status != DirectScanoutStatus::Candidate
+        || !plan.isDmabuf || !plan.transformMatchesOutput || !plan.buffer.isValid()) {
+        return false;
+    }
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    BufferHot* const bh = m_buffers.hot(plan.buffer);
+    const BufferCold* const bc = m_buffers.cold(plan.buffer);
+    if (!oh || !oh->enabled || !oh->powerOn || oh->bitIndex >= 64 || !bh || !bc || !bh->isDmabuf
+        || bc->dmabuf.planeCount == 0) {
+        return false;
+    }
+
+    DirectScanoutBuffer dsBuf;
+    dsBuf.dmabuf.bufferKey = clientScanoutBufferKey(plan.buffer);
+    dsBuf.dmabuf.width = bc->dmabuf.width;
+    dsBuf.dmabuf.height = bc->dmabuf.height;
+    dsBuf.dmabuf.drmFormat = bc->dmabuf.drmFormat;
+    dsBuf.dmabuf.modifier = bc->dmabuf.modifier;
+    dsBuf.dmabuf.planeCount = bc->dmabuf.planeCount;
+    for (std::uint32_t i = 0; i < bc->dmabuf.planeCount && i < 4; ++i) {
+        dsBuf.dmabuf.planes[i] = bc->dmabuf.planes[i];
+    }
+    dsBuf.crtcX = plan.dstPixels.x;
+    dsBuf.crtcY = plan.dstPixels.y;
+    dsBuf.crtcW = plan.dstPixels.width;
+    dsBuf.crtcH = plan.dstPixels.height;
+    const std::uint64_t maxSrcW16 = static_cast<std::uint64_t>(bc->dmabuf.width) << 16;
+    const std::uint64_t maxSrcH16 = static_cast<std::uint64_t>(bc->dmabuf.height) << 16;
+    const std::uint64_t rawSrcX16 =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcX * 65536.0)));
+    const std::uint64_t rawSrcY16 =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcY * 65536.0)));
+    const std::uint64_t rawSrcW16 =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcW * 65536.0)));
+    const std::uint64_t rawSrcH16 =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcH * 65536.0)));
+    const std::uint64_t clampedX16 = std::min(rawSrcX16, maxSrcW16);
+    const std::uint64_t clampedY16 = std::min(rawSrcY16, maxSrcH16);
+    const std::uint64_t clampedW16 = std::min(rawSrcW16, maxSrcW16 - clampedX16);
+    const std::uint64_t clampedH16 = std::min(rawSrcH16, maxSrcH16 - clampedY16);
+    if (clampedW16 == 0 || clampedH16 == 0 || clampedX16 > UINT32_MAX || clampedY16 > UINT32_MAX
+        || clampedW16 > UINT32_MAX || clampedH16 > UINT32_MAX) {
+        return false;
+    }
+    dsBuf.srcX16 = static_cast<std::uint32_t>(clampedX16);
+    dsBuf.srcY16 = static_cast<std::uint32_t>(clampedY16);
+    dsBuf.srcW16 = static_cast<std::uint32_t>(clampedW16);
+    dsBuf.srcH16 = static_cast<std::uint32_t>(clampedH16);
+    dsBuf.bufferTransform = plan.bufferTransform;
+    dsBuf.outputTransform = oh->transform;
+
+    // Only emit FB_DAMAGE_CLIPS when the primary plane maps framebuffer pixels 1:1
+    // with the unrotated output; otherwise pass empty damage so KMS treats the full SRC
+    // rect as damaged instead of clipping to mismatched output coordinates.
+    OutputDamageRing::DamageList damagePx;
+    const bool identityMapping =
+        (oh->transform == WL_OUTPUT_TRANSFORM_NORMAL && dsBuf.crtcX == 0 && dsBuf.crtcY == 0
+         && dsBuf.crtcW == bc->dmabuf.width && dsBuf.crtcH == bc->dmabuf.height && dsBuf.srcX16 == 0
+         && dsBuf.srcY16 == 0 && dsBuf.srcW16 == maxSrcW16 && dsBuf.srcH16 == maxSrcH16);
+    if (identityMapping) {
+        const OutputDamageRing& ring = m_outputDamageRings[oh->bitIndex];
+        const auto& curLogical = ring.currentDamage();
+        for (std::size_t i = 0; i < curLogical.size(); ++i) {
+            damagePx.add(logicalToOutputPixels(curLogical[i], oh->logicalGeometry, oh->pixelWidth, oh->pixelHeight,
+                                               oh->fractionalScale, /*expandForFractionalFilter=*/false));
+        }
+    }
+
+    // Mark KMS scanout import before calling the backend so even a rejected commit
+    // still retires any cached FB when the client destroys the wl_buffer.
+    bh->kmsImportedForScanout = true;
+    if (!m_backend->presentDirectScanout(outputId, dsBuf, /*acquireSyncFd=*/-1, damagePx)) {
+        return false;
+    }
+
+    pinDirectScanoutBuffer(outputId, plan.buffer);
+    commitOutputFrame(outputId, /*bufferKey=*/0, presentTimeNs, /*isDirectScanout=*/true);
+    // Mark all composed swapchain buffers as needing a full redraw when composition
+    // resumes, without refilling current damage (which would trigger an idle flip loop).
+    m_outputDamageRings[oh->bitIndex].invalidateTrackedBuffers();
+    return true;
+}
+
+// ── Phase 9: Input Device Config, Pointer Gestures & Tablet v2 ───────────────
+
+void Compositor::setTouchpadConfig(const TouchpadConfig& config)
+{
+    m_input.setTouchpadConfig(config);
+    if (m_backend) {
+        m_backend->applyInputDeviceConfig(m_input.touchpadConfig(), m_input.tabletConfig());
+    }
+}
+
+void Compositor::setTabletConfig(const TabletConfig& config)
+{
+    m_input.setTabletConfig(config);
+    if (m_backend) {
+        m_backend->applyInputDeviceConfig(m_input.touchpadConfig(), m_input.tabletConfig());
+    }
+}
+
+void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers)
+{
+    notifyUserActivity();
+    if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        return;
+    }
+    m_wlPointerGestures.sendSwipeBegin(timeMs, fingers);
+}
+
+void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy)
+{
+    notifyUserActivity();
+    if (m_sessionLocked || m_pointerOverOverlay) {
+        return;
+    }
+    m_wlPointerGestures.sendSwipeUpdate(timeMs, dx, dy);
+}
+
+void Compositor::injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
+{
+    notifyUserActivity();
+    m_wlPointerGestures.sendSwipeEnd(timeMs, cancelled);
+}
+
+void Compositor::injectPointerPinchBegin(std::uint32_t timeMs, std::uint32_t fingers)
+{
+    notifyUserActivity();
+    if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        return;
+    }
+    m_wlPointerGestures.sendPinchBegin(timeMs, fingers);
+}
+
+void Compositor::injectPointerPinchUpdate(std::uint32_t timeMs, double dx, double dy, double scale, double rotation)
+{
+    notifyUserActivity();
+    if (m_sessionLocked || m_pointerOverOverlay) {
+        return;
+    }
+    m_wlPointerGestures.sendPinchUpdate(timeMs, dx, dy, scale, rotation);
+}
+
+void Compositor::injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled)
+{
+    notifyUserActivity();
+    m_wlPointerGestures.sendPinchEnd(timeMs, cancelled);
+}
+
+void Compositor::injectPointerHoldBegin(std::uint32_t timeMs, std::uint32_t fingers)
+{
+    notifyUserActivity();
+    if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        return;
+    }
+    m_wlPointerGestures.sendHoldBegin(timeMs, fingers);
+}
+
+void Compositor::injectPointerHoldEnd(std::uint32_t timeMs, bool cancelled)
+{
+    notifyUserActivity();
+    m_wlPointerGestures.sendHoldEnd(timeMs, cancelled);
+}
+
+void Compositor::addTabletDevice(const TabletDeviceInfo& info)
+{
+    m_wlTabletV2.addTablet(info);
+}
+
+void Compositor::removeTabletDevice(std::uint32_t tabletId)
+{
+    m_wlTabletV2.removeTablet(tabletId);
+}
+
+void Compositor::addTabletTool(const TabletToolInfo& info)
+{
+    m_wlTabletV2.addTool(info);
+}
+
+void Compositor::removeTabletTool(std::uint32_t toolId)
+{
+    m_wlTabletV2.removeTool(toolId);
+}
+
+void Compositor::addTabletPad(const TabletPadInfo& info)
+{
+    if (info.id != 0) {
+        m_padToTabletId[info.id] = info.tabletId;
+    }
+    m_wlTabletV2.addPad(info);
+}
+
+void Compositor::removeTabletPad(std::uint32_t padId)
+{
+    m_padToTabletId.erase(padId);
+    m_wlTabletV2.removePad(padId);
+}
+
+RectI Compositor::resolveTabletTargetBounds() const noexcept
+{
+    const TabletConfig& cfg = m_input.tabletConfig();
+    if (!cfg.outputName.empty()) {
+        const OutputId targetOut = outputByName(cfg.outputName);
+        if (const OutputHot* const oh = targetOut.isValid() ? m_outputs.hot(targetOut) : nullptr;
+            oh && oh->enabled && !oh->logicalGeometry.isEmpty()) {
+            return oh->logicalGeometry;
+        }
+    }
+
+    std::int64_t minX = 0;
+    std::int64_t minY = 0;
+    std::int64_t maxX = 0;
+    std::int64_t maxY = 0;
+    bool any = false;
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (!oh.enabled || oh.logicalGeometry.isEmpty()) {
+            return;
+        }
+        if (!any) {
+            minX = oh.logicalGeometry.x;
+            minY = oh.logicalGeometry.y;
+            maxX = oh.logicalGeometry.right64();
+            maxY = oh.logicalGeometry.bottom64();
+            any = true;
+        } else {
+            minX = std::min<std::int64_t>(minX, oh.logicalGeometry.x);
+            minY = std::min<std::int64_t>(minY, oh.logicalGeometry.y);
+            maxX = std::max<std::int64_t>(maxX, oh.logicalGeometry.right64());
+            maxY = std::max<std::int64_t>(maxY, oh.logicalGeometry.bottom64());
+        }
+    });
+    if (!any) {
+        return RectI{0, 0, 1, 1};
+    }
+    return RectI::fromEdges(minX, minY, maxX, maxY);
+}
+
+void Compositor::syncTabletPadsFocusForTablet(std::uint32_t tabletId, SurfaceId surfaceId)
+{
+    for (const auto& [padId, linkedTablet] : m_padToTabletId) {
+        if (linkedTablet == tabletId || linkedTablet == 0) {
+            m_wlTabletV2.setPadFocus(padId, surfaceId);
+        }
+    }
+}
+
+void Compositor::injectTabletToolProximity(std::uint32_t toolId, std::uint32_t tabletId, bool inProximity, double normX,
+                                           double normY, std::uint32_t timeMs, bool alreadyCalibrated,
+                                           bool libinputLeftHandedApplied)
+{
+    notifyUserActivity();
+    if (!inProximity) {
+        m_wlTabletV2.sendToolProximityOut(toolId, timeMs);
+        syncTabletPadsFocusForTablet(tabletId, SurfaceId{});
+        return;
+    }
+
+    double gx = m_input.pointerX();
+    double gy = m_input.pointerY();
+    if (!m_input.tabletConfig().relativeMode) {
+        if (!std::isfinite(normX) || !std::isfinite(normY)) {
+            return;
+        }
+        const RectI targetBounds = resolveTabletTargetBounds();
+        TabletConfig mapCfg = m_input.tabletConfig();
+        if (alreadyCalibrated) {
+            mapCfg.hasCalibrationMatrix = true;
+            mapCfg.calibrationMatrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        } else if (libinputLeftHandedApplied) {
+            mapCfg.leftHanded = false;
+        }
+        mapTabletNormalizedToGlobal(mapCfg, normX, normY, targetBounds, gx, gy);
+    }
+    if (!std::isfinite(gx) || !std::isfinite(gy)) {
+        return;
+    }
+    clampPointerToOutputs(gx, gy);
+    m_input.setPointerPosition(gx, gy);
+    syncSoftwareCursorPosition();
+
+    double localX = 0.0;
+    double localY = 0.0;
+    const SurfaceId hitSurf = surfaceAt(gx, gy, localX, localY);
+    if (hitSurf.isValid()) {
+        m_wlTabletV2.sendToolProximityIn(toolId, tabletId, hitSurf, localX, localY);
+        m_wlTabletV2.sendToolFrame(toolId, timeMs);
+        syncTabletPadsFocusForTablet(tabletId, hitSurf);
+    } else {
+        m_wlTabletV2.sendToolProximityOut(toolId, timeMs);
+        syncTabletPadsFocusForTablet(tabletId, SurfaceId{});
+    }
+}
+
+void Compositor::injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tabletId, const TabletToolAxisEvent& ev,
+                                      bool alreadyCalibrated, bool libinputLeftHandedApplied)
+{
+    notifyUserActivity();
+    if (ev.hasPosition) {
+        double gx = m_input.pointerX();
+        double gy = m_input.pointerY();
+        if (m_input.tabletConfig().relativeMode) {
+            if (!std::isfinite(ev.dx) || !std::isfinite(ev.dy)) {
+                return;
+            }
+            gx += ev.dx;
+            gy += ev.dy;
+        } else {
+            if (!std::isfinite(ev.normX) || !std::isfinite(ev.normY)) {
+                return;
+            }
+            const RectI targetBounds = resolveTabletTargetBounds();
+            TabletConfig mapCfg = m_input.tabletConfig();
+            if (alreadyCalibrated) {
+                mapCfg.hasCalibrationMatrix = true;
+                mapCfg.calibrationMatrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+            } else if (libinputLeftHandedApplied) {
+                mapCfg.leftHanded = false;
+            }
+            mapTabletNormalizedToGlobal(mapCfg, ev.normX, ev.normY, targetBounds, gx, gy);
+        }
+        if (!std::isfinite(gx) || !std::isfinite(gy)) {
+            return;
+        }
+        clampPointerToOutputs(gx, gy);
+        m_input.setPointerPosition(gx, gy);
+        syncSoftwareCursorPosition();
+
+        double localX = 0.0;
+        double localY = 0.0;
+        const SurfaceId hitSurf = surfaceAt(gx, gy, localX, localY);
+        if (hitSurf.isValid()) {
+            if (m_wlTabletV2.toolFocusSurface(toolId) != hitSurf) {
+                m_wlTabletV2.sendToolProximityIn(toolId, tabletId, hitSurf, localX, localY);
+                syncTabletPadsFocusForTablet(tabletId, hitSurf);
+            } else {
+                m_wlTabletV2.sendToolMotion(toolId, localX, localY);
+            }
+        } else {
+            m_wlTabletV2.sendToolProximityOut(toolId, ev.timeMs);
+            syncTabletPadsFocusForTablet(tabletId, SurfaceId{});
+            return;
+        }
+    }
+
+    if (ev.hasPressure) {
+        m_wlTabletV2.sendToolPressure(toolId, ev.pressure);
+    }
+    if (ev.hasDistance) {
+        m_wlTabletV2.sendToolDistance(toolId, ev.distance);
+    }
+    if (ev.hasTilt) {
+        m_wlTabletV2.sendToolTilt(toolId, ev.tiltX, ev.tiltY);
+    }
+    if (ev.hasRotation) {
+        m_wlTabletV2.sendToolRotation(toolId, ev.rotation);
+    }
+    if (ev.hasSlider) {
+        m_wlTabletV2.sendToolSlider(toolId, ev.slider);
+    }
+    if (ev.hasWheel) {
+        m_wlTabletV2.sendToolWheel(toolId, ev.wheelDegrees, ev.wheelClicks);
+    }
+    m_wlTabletV2.sendToolFrame(toolId, ev.timeMs);
+}
+
+void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint32_t timeMs)
+{
+    notifyUserActivity();
+    if (down) {
+        double lx = 0.0;
+        double ly = 0.0;
+        ViewId hitView;
+        const SurfaceId hitSurf = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitView);
+        if (!m_sessionLocked && hitView.isValid()) {
+            if (m_input.raiseOnClick()) {
+                raiseView(hitView);
+            }
+            focusView(hitView);
+        } else if (m_sessionLocked) {
+            if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::SessionLock) {
+                m_wlSeat.setKeyboardFocus(hitSurf);
+            }
+        }
+        m_wlTabletV2.sendToolDown(toolId);
+    } else {
+        m_wlTabletV2.sendToolUp(toolId);
+    }
+    m_wlTabletV2.sendToolFrame(toolId, timeMs);
+}
+
+void Compositor::injectTabletToolButton(std::uint32_t toolId, std::uint32_t button, bool pressed, std::uint32_t timeMs)
+{
+    notifyUserActivity();
+    m_wlTabletV2.sendToolButton(toolId, button, pressed);
+    m_wlTabletV2.sendToolFrame(toolId, timeMs);
+}
+
+void Compositor::injectTabletPadButton(std::uint32_t padId, std::uint32_t timeMs, std::uint32_t button, bool pressed)
+{
+    notifyUserActivity();
+    m_wlTabletV2.sendPadButton(padId, timeMs, button, pressed);
+}
+
+void Compositor::injectTabletPadRing(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t ringIndex,
+                                     std::uint32_t source, double angleDegrees, bool stop, std::uint32_t timeMs)
+{
+    notifyUserActivity();
+    m_wlTabletV2.sendPadRing(padId, groupIndex, ringIndex, source, angleDegrees, stop, timeMs);
+}
+
+void Compositor::injectTabletPadStrip(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t stripIndex,
+                                      std::uint32_t source, double position, bool stop, std::uint32_t timeMs)
+{
+    notifyUserActivity();
+    m_wlTabletV2.sendPadStrip(padId, groupIndex, stripIndex, source, position, stop, timeMs);
+}
+
+void Compositor::injectTabletPadModeSwitch(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t timeMs,
+                                           std::uint32_t mode)
+{
+    notifyUserActivity();
+    m_wlTabletV2.sendPadModeSwitch(padId, groupIndex, timeMs, mode);
 }
 
 } // namespace Phosphor

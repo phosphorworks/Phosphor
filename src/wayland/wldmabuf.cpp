@@ -93,6 +93,9 @@ void WlDmabufGlobal::shutdown()
         m_global = nullptr;
     }
     m_formats.clear();
+    m_knownScanoutFormats.clear();
+    m_surfaceScanoutTranches.clear();
+    m_defaultFeedbackRevision = 1;
     m_mainDeviceId = 0;
     m_display = nullptr;
     m_compositor = nullptr;
@@ -112,6 +115,9 @@ void WlDmabufGlobal::setFeedbackConfig(dev_t mainDeviceId, std::vector<DrmFormat
     const bool changed = (m_mainDeviceId != mainDeviceId || m_formats != uniqueFormats);
     m_mainDeviceId = mainDeviceId;
     m_formats = std::move(uniqueFormats);
+    if (changed) {
+        ++m_defaultFeedbackRevision;
+    }
 
     if (!m_global && m_display && !m_formats.empty()) {
         m_global = wl_global_create(m_display, &zwp_linux_dmabuf_v1_interface, static_cast<int>(maxDmabufVersion()),
@@ -120,10 +126,91 @@ void WlDmabufGlobal::setFeedbackConfig(dev_t mainDeviceId, std::vector<DrmFormat
     if (changed && !m_formats.empty()) {
         for (auto& [res, binding] : m_feedbackBindings) {
             if (binding && !binding->inert && res) {
-                sendFeedback(res);
+                sendFeedback(res, binding.get());
             }
         }
     }
+}
+
+void WlDmabufGlobal::setSurfaceScanoutTranche(SurfaceId surfaceId, bool active, dev_t targetDeviceId,
+                                              std::span<const DrmFormatModifier> scanoutFormats)
+{
+    if (!surfaceId.isValid()) {
+        return;
+    }
+
+    std::vector<DrmFormatModifier> uniqueScanout;
+    if (active) {
+        uniqueScanout.reserve(scanoutFormats.size());
+        for (const DrmFormatModifier& fm : scanoutFormats) {
+            if (std::find(uniqueScanout.begin(), uniqueScanout.end(), fm) == uniqueScanout.end()) {
+                uniqueScanout.push_back(fm);
+            }
+            if (std::find(m_knownScanoutFormats.begin(), m_knownScanoutFormats.end(), fm)
+                == m_knownScanoutFormats.end()) {
+                m_knownScanoutFormats.push_back(fm);
+            }
+        }
+    }
+    const bool effectiveActive = active && !uniqueScanout.empty();
+    const dev_t effectiveDev = effectiveActive ? (targetDeviceId != 0 ? targetDeviceId : m_mainDeviceId) : 0;
+
+    auto& entry = m_surfaceScanoutTranches[surfaceId];
+    const bool changed =
+        (entry.active != effectiveActive || entry.targetDeviceId != effectiveDev || entry.formats != uniqueScanout);
+    if (!changed) {
+        return;
+    }
+    entry.active = effectiveActive;
+    entry.targetDeviceId = effectiveDev;
+    entry.formats = std::move(uniqueScanout);
+    ++entry.revision;
+
+    if (!effectiveActive) {
+        // Keep entry with active=false and bumped revision so duplicate suppression tracks the deactivation.
+        entry.formats.clear();
+    }
+
+    if (m_formats.empty()) {
+        return;
+    }
+    for (auto& [res, binding] : m_feedbackBindings) {
+        if (binding && !binding->inert && binding->isSurfaceFeedback && binding->surface == surfaceId && res) {
+            sendFeedback(res, binding.get());
+        }
+    }
+}
+
+bool WlDmabufGlobal::isFormatAdvertised(const DrmFormatModifier& fm) const noexcept
+{
+    if (std::find(m_formats.begin(), m_formats.end(), fm) != m_formats.end()) {
+        return true;
+    }
+    if (std::find(m_knownScanoutFormats.begin(), m_knownScanoutFormats.end(), fm) != m_knownScanoutFormats.end()) {
+        return true;
+    }
+    for (const auto& [_, tr] : m_surfaceScanoutTranches) {
+        if (tr.active && std::find(tr.formats.begin(), tr.formats.end(), fm) != tr.formats.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WlDmabufGlobal::isScanoutOnlyFormat(const DrmFormatModifier& fm) const noexcept
+{
+    if (std::find(m_formats.begin(), m_formats.end(), fm) != m_formats.end()) {
+        return false;
+    }
+    if (std::find(m_knownScanoutFormats.begin(), m_knownScanoutFormats.end(), fm) != m_knownScanoutFormats.end()) {
+        return true;
+    }
+    for (const auto& [_, tr] : m_surfaceScanoutTranches) {
+        if (tr.active && std::find(tr.formats.begin(), tr.formats.end(), fm) != tr.formats.end()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void WlDmabufGlobal::onSurfaceDestroyed(SurfaceId surfaceId)
@@ -131,6 +218,7 @@ void WlDmabufGlobal::onSurfaceDestroyed(SurfaceId surfaceId)
     if (!surfaceId.isValid()) {
         return;
     }
+    m_surfaceScanoutTranches.erase(surfaceId);
     for (auto& [res, binding] : m_feedbackBindings) {
         if (binding && binding->isSurfaceFeedback && binding->surface == surfaceId) {
             binding->surface = SurfaceId{};
@@ -151,10 +239,11 @@ BufferId WlDmabufGlobal::bufferIdFromResource(wl_resource* resource) const noexc
     return it->second->bufferId;
 }
 
-int WlDmabufGlobal::createSealedFormatTableFd(std::uint32_t& outByteSize) const noexcept
+int WlDmabufGlobal::createSealedFormatTableFd(const std::vector<DrmFormatModifier>& tableFormats,
+                                              std::uint32_t& outByteSize) const noexcept
 {
     outByteSize = 0;
-    const std::size_t count = std::min<std::size_t>(m_formats.size(), 65535);
+    const std::size_t count = std::min<std::size_t>(tableFormats.size(), 65535);
     if (count == 0) {
         return -1;
     }
@@ -166,9 +255,9 @@ int WlDmabufGlobal::createSealedFormatTableFd(std::uint32_t& outByteSize) const 
 
     std::vector<FormatTableEntry> table(count);
     for (std::size_t i = 0; i < count; ++i) {
-        table[i].format = m_formats[i].drmFormat;
+        table[i].format = tableFormats[i].drmFormat;
         table[i].pad = 0;
-        table[i].modifier = m_formats[i].modifier;
+        table[i].modifier = tableFormats[i].modifier;
     }
 
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(table.data());
@@ -197,47 +286,124 @@ int WlDmabufGlobal::createSealedFormatTableFd(std::uint32_t& outByteSize) const 
     return fd;
 }
 
-void WlDmabufGlobal::sendFeedback(wl_resource* feedbackRes)
+void WlDmabufGlobal::sendFeedback(wl_resource* feedbackRes, FeedbackBinding* binding)
 {
     if (!feedbackRes || m_formats.empty()) {
         return;
     }
 
+    bool scanoutActive = false;
+    dev_t scanoutDev = 0;
+    std::uint64_t scanoutRev = 0;
+    const std::vector<DrmFormatModifier>* scanoutFormats = nullptr;
+    if (binding && binding->isSurfaceFeedback && !binding->inert && binding->surface.isValid()) {
+        if (const auto it = m_surfaceScanoutTranches.find(binding->surface); it != m_surfaceScanoutTranches.end()) {
+            scanoutActive = it->second.active && !it->second.formats.empty();
+            scanoutDev = scanoutActive ? it->second.targetDeviceId : 0;
+            scanoutRev = it->second.revision;
+            if (scanoutActive) {
+                scanoutFormats = &it->second.formats;
+            }
+        }
+    }
+
+    // Suppress duplicate feedback events when neither default nor scanout tranches changed.
+    if (binding && binding->hasSentFeedback && binding->lastSentDefaultRev == m_defaultFeedbackRevision
+        && binding->lastSentScanoutActive == scanoutActive && binding->lastSentScanoutDevice == scanoutDev
+        && (!scanoutActive || binding->lastSentScanoutRev == scanoutRev)) {
+        return;
+    }
+
+    // Build combined deduplicated format table (default formats + optional plane-only scanout formats).
+    std::vector<DrmFormatModifier> combinedFormats;
+    combinedFormats.reserve(m_formats.size() + (scanoutFormats ? scanoutFormats->size() : 0));
+    std::vector<std::uint16_t> defaultIndices;
+    defaultIndices.reserve(m_formats.size());
+    std::vector<std::uint16_t> scanoutIndices;
+
+    auto internFormat = [&](const DrmFormatModifier& fm, std::uint16_t& outIdx) -> bool {
+        const auto it = std::find(combinedFormats.begin(), combinedFormats.end(), fm);
+        if (it != combinedFormats.end()) {
+            outIdx = static_cast<std::uint16_t>(std::distance(combinedFormats.begin(), it));
+            return true;
+        }
+        if (combinedFormats.size() >= 65535) {
+            return false;
+        }
+        outIdx = static_cast<std::uint16_t>(combinedFormats.size());
+        combinedFormats.push_back(fm);
+        return true;
+    };
+
+    if (scanoutFormats) {
+        scanoutIndices.reserve(scanoutFormats->size());
+        for (const DrmFormatModifier& fm : *scanoutFormats) {
+            std::uint16_t idx = 0;
+            if (internFormat(fm, idx)) {
+                scanoutIndices.push_back(idx);
+            }
+        }
+    }
+    for (const DrmFormatModifier& fm : m_formats) {
+        std::uint16_t idx = 0;
+        if (internFormat(fm, idx)) {
+            defaultIndices.push_back(idx);
+        }
+    }
+
     std::uint32_t tableSize = 0;
-    const int tableFd = createSealedFormatTableFd(tableSize);
+    const int tableFd = createSealedFormatTableFd(combinedFormats, tableSize);
     if (tableFd < 0 || tableSize == 0) {
         wl_client_post_no_memory(wl_resource_get_client(feedbackRes));
         return;
     }
 
-    wl_array devArr;
-    wl_array_init(&devArr);
-    if (void* ptr = wl_array_add(&devArr, sizeof(dev_t))) {
+    wl_array mainDevArr;
+    wl_array_init(&mainDevArr);
+    if (void* ptr = wl_array_add(&mainDevArr, sizeof(dev_t))) {
         std::memcpy(ptr, &m_mainDeviceId, sizeof(dev_t));
     }
 
-    zwp_linux_dmabuf_feedback_v1_send_main_device(feedbackRes, &devArr);
+    zwp_linux_dmabuf_feedback_v1_send_main_device(feedbackRes, &mainDevArr);
     zwp_linux_dmabuf_feedback_v1_send_format_table(feedbackRes, tableFd, tableSize);
     ::close(tableFd);
 
-    zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(feedbackRes, &devArr);
-    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(feedbackRes, 0);
-
-    wl_array idxArr;
-    wl_array_init(&idxArr);
-    const std::size_t count = std::min<std::size_t>(m_formats.size(), 65535);
-    for (std::size_t i = 0; i < count; ++i) {
-        if (void* p = wl_array_add(&idxArr, sizeof(std::uint16_t))) {
-            const auto idx = static_cast<std::uint16_t>(i);
-            std::memcpy(p, &idx, sizeof(std::uint16_t));
+    auto emitTranche = [&](dev_t targetDev, std::uint32_t flags, const std::vector<std::uint16_t>& indices) {
+        wl_array devArr;
+        wl_array_init(&devArr);
+        if (void* ptr = wl_array_add(&devArr, sizeof(dev_t))) {
+            std::memcpy(ptr, &targetDev, sizeof(dev_t));
         }
+        wl_array idxArr;
+        wl_array_init(&idxArr);
+        for (const std::uint16_t idx : indices) {
+            if (void* p = wl_array_add(&idxArr, sizeof(std::uint16_t))) {
+                std::memcpy(p, &idx, sizeof(std::uint16_t));
+            }
+        }
+        zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(feedbackRes, &devArr);
+        zwp_linux_dmabuf_feedback_v1_send_tranche_flags(feedbackRes, flags);
+        zwp_linux_dmabuf_feedback_v1_send_tranche_formats(feedbackRes, &idxArr);
+        zwp_linux_dmabuf_feedback_v1_send_tranche_done(feedbackRes);
+        wl_array_release(&idxArr);
+        wl_array_release(&devArr);
+    };
+
+    if (scanoutActive && !scanoutIndices.empty()) {
+        emitTranche(scanoutDev, ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT, scanoutIndices);
     }
-    zwp_linux_dmabuf_feedback_v1_send_tranche_formats(feedbackRes, &idxArr);
-    zwp_linux_dmabuf_feedback_v1_send_tranche_done(feedbackRes);
+    emitTranche(m_mainDeviceId, 0, defaultIndices);
     zwp_linux_dmabuf_feedback_v1_send_done(feedbackRes);
 
-    wl_array_release(&idxArr);
-    wl_array_release(&devArr);
+    wl_array_release(&mainDevArr);
+
+    if (binding) {
+        binding->hasSentFeedback = true;
+        binding->lastSentDefaultRev = m_defaultFeedbackRevision;
+        binding->lastSentScanoutActive = scanoutActive;
+        binding->lastSentScanoutDevice = scanoutDev;
+        binding->lastSentScanoutRev = scanoutRev;
+    }
 }
 
 void WlDmabufGlobal::bindDmabuf(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
@@ -342,7 +508,7 @@ void WlDmabufGlobal::dmabufGetDefaultFeedback(wl_client* client, wl_resource* re
         }
     });
 
-    self->sendFeedback(fbRes);
+    self->sendFeedback(fbRes, raw);
 }
 
 void WlDmabufGlobal::dmabufGetSurfaceFeedback(wl_client* client, wl_resource* resource, std::uint32_t id,
@@ -376,7 +542,7 @@ void WlDmabufGlobal::dmabufGetSurfaceFeedback(wl_client* client, wl_resource* re
         }
     });
 
-    self->sendFeedback(fbRes);
+    self->sendFeedback(fbRes, raw);
 }
 
 void WlDmabufGlobal::paramsDestroy(wl_client*, wl_resource* resource)
@@ -477,7 +643,7 @@ bool WlDmabufGlobal::validateParams(wl_resource* paramsRes, ParamsBinding& param
     // Starting from v4, linux-dmabuf-v1 requires INVALID_FORMAT for unadvertised (format, modifier).
     if (wl_resource_get_version(paramsRes) >= 4 && !m_formats.empty()) {
         const DrmFormatModifier requested{format, params.desc.modifier};
-        if (std::find(m_formats.begin(), m_formats.end(), requested) == m_formats.end()) {
+        if (!isFormatAdvertised(requested)) {
             wl_resource_post_error(paramsRes, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
                                    "format 0x%x with modifier 0x%llx was not advertised", format,
                                    static_cast<unsigned long long>(params.desc.modifier));

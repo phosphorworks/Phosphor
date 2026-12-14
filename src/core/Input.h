@@ -6,6 +6,7 @@
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -43,6 +44,156 @@ struct KeyboardConfig
     std::string options;
     std::int32_t repeatRate = 25;
     std::int32_t repeatDelayMs = 600;
+};
+
+/// Touchpad tap button mapping (libinput_config_tap_button_map).
+enum class TapButtonMap : std::uint8_t {
+    Lrm = 0, ///< 1/2/3 fingers -> Left/Right/Middle
+    Lmr = 1, ///< 1/2/3 fingers -> Left/Middle/Right
+};
+
+/// Touchpad scroll method (libinput_config_scroll_method).
+enum class ScrollMethod : std::uint8_t {
+    TwoFinger = 0,
+    Edge = 1,
+    OnButtonDown = 2,
+    None = 3,
+};
+
+/// Touchpad click method (libinput_config_click_method).
+enum class ClickMethod : std::uint8_t {
+    ButtonAreas = 0,
+    Clickfinger = 1,
+    None = 2,
+};
+
+/// Pointer/touchpad acceleration profile (libinput_config_accel_profile).
+enum class AccelProfile : std::uint8_t {
+    Adaptive = 0,
+    Flat = 1,
+};
+
+/// Device send-events policy (libinput_config_send_events_mode).
+enum class SendEventsMode : std::uint8_t {
+    Enabled = 0,
+    Disabled = 1,
+    DisabledOnExternalMouse = 2,
+};
+
+/// Touchpad configuration applied via libinput_device_config_* (workspace#6 Phase 9).
+struct TouchpadConfig
+{
+    bool tapToClick = true;
+    bool tapAndDrag = true;
+    bool tapDragLock = false;
+    TapButtonMap tapButtonMap = TapButtonMap::Lrm;
+    bool naturalScroll = false;
+    bool disableWhileTyping = true;
+    bool leftHanded = false;
+    bool middleEmulation = false;
+    ScrollMethod scrollMethod = ScrollMethod::TwoFinger;
+    ClickMethod clickMethod = ClickMethod::ButtonAreas;
+    AccelProfile accelProfile = AccelProfile::Adaptive;
+    double accelSpeed = 0.0; ///< Clamped to [-1.0, 1.0]
+    SendEventsMode sendEventsMode = SendEventsMode::Enabled;
+
+    [[nodiscard]] bool operator==(const TouchpadConfig&) const noexcept = default;
+};
+
+/// Drawing tablet configuration (output binding, orientation, active region).
+struct TabletConfig
+{
+    /// Target output name (empty maps across the combined enabled output bounding box).
+    std::string outputName;
+    bool leftHanded = false;
+    /// Rotation in degrees (0, 90, 180, or 270) applied when hasCalibrationMatrix is false.
+    std::int32_t rotationDegrees = 0;
+    bool hasCalibrationMatrix = false;
+    std::array<float, 6> calibrationMatrix{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    /// Normalized sub-region of the tablet active area in [0.0, 1.0].
+    double regionX = 0.0;
+    double regionY = 0.0;
+    double regionW = 1.0;
+    double regionH = 1.0;
+    bool relativeMode = false;
+
+    [[nodiscard]] bool operator==(const TabletConfig&) const noexcept = default;
+};
+
+/// Tablet tool capability bitmask matching zwp_tablet_tool_v2_capability.
+enum TabletToolCapabilityMask : std::uint32_t {
+    TabletCapNone = 0,
+    TabletCapTilt = 1u << 0,
+    TabletCapDistance = 1u << 1,
+    TabletCapRotation = 1u << 2,
+    TabletCapSlider = 1u << 3,
+    TabletCapWheel = 1u << 4,
+    TabletCapPressure = 1u << 5,
+};
+
+/// Descriptor for one connected drawing tablet device (zwp_tablet_v2).
+struct TabletDeviceInfo
+{
+    std::uint32_t id = 0;
+    std::string name;
+    std::uint32_t vendorId = 0;
+    std::uint32_t productId = 0;
+    std::string path;
+};
+
+/// Descriptor for one tablet stylus/tool (zwp_tablet_tool_v2).
+struct TabletToolInfo
+{
+    std::uint32_t id = 0;
+    std::uint32_t type = 0x140; ///< zwp_tablet_tool_v2_type::pen
+    std::uint64_t hardwareSerial = 0;
+    std::uint64_t hardwareIdWacom = 0;
+    std::uint32_t capabilities = TabletCapNone;
+};
+
+/// Descriptor for one mode group on a tablet pad (zwp_tablet_pad_group_v2).
+struct TabletPadGroupInfo
+{
+    std::vector<std::uint32_t> buttons;
+    std::uint32_t ringCount = 0;
+    std::uint32_t stripCount = 0;
+    std::uint32_t modeCount = 1;
+    std::uint32_t activeMode = 0;
+};
+
+/// Descriptor for one connected tablet pad (zwp_tablet_pad_v2).
+struct TabletPadInfo
+{
+    std::uint32_t id = 0;
+    std::uint32_t tabletId = 0;
+    std::string path;
+    std::uint32_t buttonCount = 0;
+    std::vector<TabletPadGroupInfo> groups;
+};
+
+/// Axis snapshot for one tablet tool input frame.
+struct TabletToolAxisEvent
+{
+    std::uint32_t timeMs = 0;
+    bool hasPosition = false;
+    double normX = 0.0; ///< Normalized [0.0, 1.0] across tablet surface
+    double normY = 0.0; ///< Normalized [0.0, 1.0] across tablet surface
+    double dx = 0.0; ///< Relative delta when TabletConfig::relativeMode is true
+    double dy = 0.0;
+    bool hasPressure = false;
+    double pressure = 0.0; ///< [0.0, 1.0]
+    bool hasDistance = false;
+    double distance = 0.0; ///< [0.0, 1.0]
+    bool hasTilt = false;
+    double tiltX = 0.0; ///< Degrees
+    double tiltY = 0.0; ///< Degrees
+    bool hasRotation = false;
+    double rotation = 0.0; ///< Degrees
+    bool hasSlider = false;
+    double slider = 0.0; ///< [-1.0, 1.0]
+    bool hasWheel = false;
+    double wheelDegrees = 0.0;
+    std::int32_t wheelClicks = 0;
 };
 
 /// One compositor keybind or registered global shortcut.
@@ -159,6 +310,21 @@ struct PointerCursorState
 /// Parse a focus policy string ("click", "follow-mouse", "sloppy").
 [[nodiscard]] bool parseFocusPolicy(std::string_view spec, FocusPolicy& outPolicy) noexcept;
 
+/// Parse touchpad enum config strings (case-insensitive).
+[[nodiscard]] bool parseTapButtonMap(std::string_view spec, TapButtonMap& outValue) noexcept;
+[[nodiscard]] bool parseScrollMethod(std::string_view spec, ScrollMethod& outValue) noexcept;
+[[nodiscard]] bool parseClickMethod(std::string_view spec, ClickMethod& outValue) noexcept;
+[[nodiscard]] bool parseAccelProfile(std::string_view spec, AccelProfile& outValue) noexcept;
+[[nodiscard]] bool parseSendEventsMode(std::string_view spec, SendEventsMode& outValue) noexcept;
+
+/// Compute the 2x3 row-major libinput calibration matrix for @p config.
+[[nodiscard]] std::array<float, 6> computeTabletCalibrationMatrix(const TabletConfig& config) noexcept;
+
+/// Map normalized tablet coordinates [0.0, 1.0] through @p config active region and
+/// calibration into global logical coordinates inside @p targetBounds.
+void mapTabletNormalizedToGlobal(const TabletConfig& config, double normX, double normY, const RectI& targetBounds,
+                                 double& outGlobalX, double& outGlobalY) noexcept;
+
 /**
  * @brief Qt-free data-oriented seat input manager (workspace#6 Phase 4).
  *
@@ -186,6 +352,18 @@ public:
     [[nodiscard]] const KeyboardConfig& keyboardConfig() const noexcept
     {
         return m_keyboardConfig;
+    }
+
+    void setTouchpadConfig(const TouchpadConfig& config) noexcept;
+    [[nodiscard]] const TouchpadConfig& touchpadConfig() const noexcept
+    {
+        return m_touchpadConfig;
+    }
+
+    void setTabletConfig(const TabletConfig& config);
+    [[nodiscard]] const TabletConfig& tabletConfig() const noexcept
+    {
+        return m_tabletConfig;
     }
 
     [[nodiscard]] XkbKeymapState& keymap() noexcept
@@ -342,6 +520,8 @@ public:
 
 private:
     KeyboardConfig m_keyboardConfig;
+    TouchpadConfig m_touchpadConfig;
+    TabletConfig m_tabletConfig;
     XkbKeymapState m_keymap;
     FocusPolicy m_focusPolicy = FocusPolicy::Click;
     bool m_raiseOnClick = true;

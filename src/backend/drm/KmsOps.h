@@ -20,6 +20,8 @@ struct KmsPageFlipEvent
     std::uint32_t crtcId = 0;
     std::uint64_t presentTimeNs = 0;
     std::uint64_t sequence = 0;
+    bool wasDirectScanout = false;
+    bool wasCursorOnly = false;
 };
 
 /// Abstract kernel KMS/DRM operations seam.

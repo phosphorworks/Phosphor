@@ -33,6 +33,7 @@
 #include <wayland/WlFifo.h>
 #include <wayland/WlFractionalScale.h>
 #include <wayland/WlOutput.h>
+#include <wayland/WlPointerGestures.h>
 #include <wayland/WlPresentation.h>
 #include <wayland/WlSeat.h>
 #include <wayland/WlSecurityContext.h>
@@ -40,6 +41,7 @@
 #include <wayland/WlSinglePixelBuffer.h>
 #include <wayland/WlSubcompositor.h>
 #include <wayland/WlSyncObj.h>
+#include <wayland/WlTabletV2.h>
 #include <wayland/WlViewporter.h>
 #include <wayland/WlrGammaControl.h>
 #include <wayland/WlrLayerShell.h>
@@ -89,6 +91,8 @@ struct SurfaceHot
     SessionLockSurfaceId lockSurface;
     CommittedSurfaceHot committed;
     SurfaceRole role = SurfaceRole::None;
+    /// Cursor role owner tag: 0 = unclaimed, 1 = wl_pointer, 0x80000000 | toolId = tablet tool.
+    std::uint32_t cursorRoleOwner = 0;
 };
 
 struct SyncChildLock
@@ -137,8 +141,11 @@ struct BufferHot
     bool isSinglePixel = false;
     std::array<float, 4> singlePixelRgba{0.0f, 0.0f, 0.0f, 0.0f};
     bool dmabufImported = false;
+    bool scanoutOnly = false;
+    bool kmsImportedForScanout = false;
     bool clientDestroyed = false;
     std::uint32_t pendingAsyncReleases = 0;
+    std::uint32_t directScanoutPins = 0;
 };
 
 struct BufferCold
@@ -541,14 +548,34 @@ public:
     void applyCommitsForSurface(SurfaceId surfaceId);
     void runVisibilityAndDamage();
     void buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, OutputFramePlan& outPlan);
-    void commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs);
+    void commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs,
+                           bool isDirectScanout = false);
     /// Deliver hardware page-flip completion timing for backends with
     /// deliversAsyncPresentation() == true (for example KMS page_flip_handler2).
     void onBackendPageFlipped(OutputId outputId, std::uint64_t presentTimeNs, std::uint64_t sequence,
-                              std::uint32_t flags);
-    /// Discard queued presentation feedback when a pending page flip is aborted
-    /// (for example on VT switch away or output removal).
+                              std::uint32_t flags, bool primaryPlaneFlipped = true);
+    /// Discard queued presentation feedback and unpin any pending direct-scanout
+    /// buffer when an in-flight page flip is aborted (VT switch away or hotplug).
     void onBackendPageFlipDiscarded(OutputId outputId);
+    /// Evaluate direct scanout eligibility for @p outputId, updating debounced
+    /// dmabuf_feedback scanout tranches and preferred_buffer_transform.
+    [[nodiscard]] DirectScanoutPlan evaluateOutputDirectScanout(OutputId outputId);
+    /// Attempt zero-copy primary-plane direct scanout for @p plan on @p outputId.
+    /// On success, pins the client buffer until replaced by a later page flip and
+    /// marks all composed swapchain buffers on @p outputId as needing full redraw.
+    [[nodiscard]] bool trySubmitDirectScanout(OutputId outputId, const DirectScanoutPlan& plan,
+                                              std::uint64_t presentTimeNs);
+    /// Release active and pending direct-scanout buffer pins on @p outputId.
+    void releaseOutputDirectScanoutPins(OutputId outputId);
+    /// Release direct-scanout pins across all outputs (for example on VT switch away).
+    void releaseAllDirectScanoutPins();
+    /// Whether @p surfaceId is currently debounced as a direct-scanout candidate on any output.
+    [[nodiscard]] bool isSurfaceScanoutCandidate(SurfaceId surfaceId) const noexcept;
+    /// Stable KMS bufferKey for a client BufferId (disjoint from swapchain buffer keys).
+    [[nodiscard]] static constexpr std::uint64_t clientScanoutBufferKey(BufferId id) noexcept
+    {
+        return (std::uint64_t{1} << 63) | id.raw;
+    }
     /// Mark live held SHM surfaces for re-upload, invalidate all output buffers,
     /// and send configure events to mapped views, layer surfaces, and lock surfaces.
     void requestAllViewsReconfigure();
@@ -759,8 +786,20 @@ public:
         return m_wlSeat;
     }
 
+    [[nodiscard]] WlPointerGesturesGlobal& pointerGestures() noexcept
+    {
+        return m_wlPointerGestures;
+    }
+
+    [[nodiscard]] WlTabletV2Global& tabletV2() noexcept
+    {
+        return m_wlTabletV2;
+    }
+
     [[nodiscard]] bool setKeyboardConfig(const KeyboardConfig& config);
     void setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs);
+    void setTouchpadConfig(const TouchpadConfig& config);
+    void setTabletConfig(const TabletConfig& config);
     void setFocusPolicy(FocusPolicy policy) noexcept;
     void setRaiseOnClick(bool enabled) noexcept;
     void setRaiseOnFocus(bool enabled) noexcept;
@@ -789,6 +828,40 @@ public:
     void injectPointerFrame();
     void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
     void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group);
+
+    // ── Pointer gestures (Phase 9) ───────────────────────────────────────
+    void injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
+    void injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy);
+    void injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled);
+    void injectPointerPinchBegin(std::uint32_t timeMs, std::uint32_t fingers);
+    void injectPointerPinchUpdate(std::uint32_t timeMs, double dx, double dy, double scale, double rotation);
+    void injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled);
+    void injectPointerHoldBegin(std::uint32_t timeMs, std::uint32_t fingers);
+    void injectPointerHoldEnd(std::uint32_t timeMs, bool cancelled);
+
+    // ── Tablet v2 devices & events (Phase 9) ─────────────────────────────
+    void addTabletDevice(const TabletDeviceInfo& info);
+    void removeTabletDevice(std::uint32_t tabletId);
+    void addTabletTool(const TabletToolInfo& info);
+    void removeTabletTool(std::uint32_t toolId);
+    void addTabletPad(const TabletPadInfo& info);
+    void removeTabletPad(std::uint32_t padId);
+    [[nodiscard]] RectI resolveTabletTargetBounds() const noexcept;
+    void injectTabletToolProximity(std::uint32_t toolId, std::uint32_t tabletId, bool inProximity, double normX,
+                                   double normY, std::uint32_t timeMs, bool alreadyCalibrated = false,
+                                   bool libinputLeftHandedApplied = false);
+    void injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tabletId, const TabletToolAxisEvent& ev,
+                              bool alreadyCalibrated = false, bool libinputLeftHandedApplied = false);
+    void injectTabletToolTip(std::uint32_t toolId, bool down, std::uint32_t timeMs);
+    void injectTabletToolButton(std::uint32_t toolId, std::uint32_t button, bool pressed, std::uint32_t timeMs);
+    void injectTabletPadButton(std::uint32_t padId, std::uint32_t timeMs, std::uint32_t button, bool pressed);
+    void injectTabletPadRing(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t ringIndex,
+                             std::uint32_t source, double angleDegrees, bool stop, std::uint32_t timeMs);
+    void injectTabletPadStrip(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t stripIndex,
+                              std::uint32_t source, double position, bool stop, std::uint32_t timeMs);
+    void injectTabletPadModeSwitch(std::uint32_t padId, std::uint32_t groupIndex, std::uint32_t timeMs,
+                                   std::uint32_t mode);
+
     void syncSoftwareCursorPosition() noexcept;
 
     // ── XDG Shell Entities ───────────────────────────────────────────────
@@ -1247,7 +1320,35 @@ private:
     XdgDialogGlobal m_xdgDialog;
     XdgToplevelIconGlobal m_xdgToplevelIcon;
     XdgForeignGlobal m_xdgForeign;
+    struct DeferredScanoutRelease
+    {
+        SyncTimelineId timeline;
+        std::uint64_t point = 0;
+    };
+
+    struct OutputScanoutState
+    {
+        static constexpr std::uint8_t DebounceMax = 3;
+
+        SurfaceId candidateSurface;
+        SurfaceId feedbackSurface;
+        std::uint8_t debounceCounter = 0;
+        bool feedbackActive = false;
+        BufferId activeScanoutBuffer;
+        BufferId pendingScanoutBuffer;
+    };
+
+    void updateOutputScanoutDebounce(OutputId outputId, const DirectScanoutPlan& plan);
+    void clearOutputScanoutFeedback(std::uint32_t bitIndex);
+    void updateSurfacePreferredTransform(SurfaceId surfaceId, std::int32_t transform);
+    void pinDirectScanoutBuffer(OutputId outputId, BufferId bufferId);
+    void unpinDirectScanoutBuffer(BufferId bufferId);
+    void syncTabletPadsFocusForTablet(std::uint32_t tabletId, SurfaceId surfaceId);
+    [[nodiscard]] bool backendSupportsDirectScanoutAny() const noexcept;
+
     WlSeatGlobal m_wlSeat;
+    WlPointerGesturesGlobal m_wlPointerGestures;
+    WlTabletV2Global m_wlTabletV2;
     WlDmabufGlobal m_wlDmabuf;
     WlSyncObjGlobal m_wlSyncObj;
     WlFifoGlobal m_wlFifo;
@@ -1311,6 +1412,9 @@ private:
     std::array<std::vector<PresentationFeedbackId>, 64> m_pendingFlipFeedbacks{};
     std::array<OutputDamageRing, 64> m_outputDamageRings{};
     std::array<OutputFrameScheduler, 64> m_outputSchedulers{};
+    std::array<OutputScanoutState, 64> m_outputScanoutStates{};
+    std::unordered_map<BufferId, std::vector<DeferredScanoutRelease>> m_scanoutDeferredReleases;
+    std::unordered_map<std::uint32_t, std::uint32_t> m_padToTabletId;
     CompositorObserver m_observer{};
     PlacementObserver m_placementObserver{};
     OverlayInputHooks m_overlayInputHooks{};

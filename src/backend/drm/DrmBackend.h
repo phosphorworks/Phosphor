@@ -120,6 +120,13 @@ public:
                               std::uint64_t contentSerial) override;
     void flushHardwareCursor(OutputId outputId) override;
 
+    [[nodiscard]] bool supportsDirectScanout(OutputId outputId) const noexcept override;
+    [[nodiscard]] std::vector<DrmFormatModifier> scanoutDmabufFormats(OutputId outputId) const override;
+    [[nodiscard]] bool testDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer) override;
+    bool presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
+                              const OutputDamageRing::DamageList& damagePx) override;
+    void applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet) override;
+
     /// Trigger a connector hotplug / link-status reprobe explicitly (also called from udev).
     bool handleHotplug();
 

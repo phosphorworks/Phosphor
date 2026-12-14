@@ -37,6 +37,7 @@ enum class KmsPendingFlipKind : std::uint8_t {
     Dmabuf = 1,
     ShmFallback = 2,
     CursorOnly = 3,
+    DirectScanout = 4,
 };
 
 /// Committed and in-flight KMS state tracked for one connected output.
@@ -68,6 +69,26 @@ struct KmsOutput
     std::uint32_t currentFbId = 0;
     KmsPendingFlipKind pendingFlipKind = KmsPendingFlipKind::None;
     bool flipPending = false;
+
+    // Active and pending primary-plane geometry (preserved across cursor-only flips during letterboxed scanout).
+    bool currentHasCustomRect = false;
+    std::int32_t currentCrtcX = 0;
+    std::int32_t currentCrtcY = 0;
+    std::int32_t currentCrtcW = 0;
+    std::int32_t currentCrtcH = 0;
+    std::uint32_t currentSrcX16 = 0;
+    std::uint32_t currentSrcY16 = 0;
+    std::uint32_t currentSrcW16 = 0;
+    std::uint32_t currentSrcH16 = 0;
+    bool pendingHasCustomRect = false;
+    std::int32_t pendingCrtcX = 0;
+    std::int32_t pendingCrtcY = 0;
+    std::int32_t pendingCrtcW = 0;
+    std::int32_t pendingCrtcH = 0;
+    std::uint32_t pendingSrcX16 = 0;
+    std::uint32_t pendingSrcY16 = 0;
+    std::uint32_t pendingSrcW16 = 0;
+    std::uint32_t pendingSrcH16 = 0;
 
     // Hardware cursor double-buffer and state.
     std::array<KmsDumbBuffer, 2> cursorBuffers{};
@@ -207,6 +228,31 @@ public:
     [[nodiscard]] bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
                                           const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
 
+    /// Validate whether @p buffer can scan out directly on @p outputId's primary plane.
+    /// Uses DRM_MODE_ATOMIC_TEST_ONLY and caches results by configuration key.
+    [[nodiscard]] bool testDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer);
+
+    /// Submit an atomic zero-copy direct-scanout page flip on @p outputId using
+    /// custom primary-plane SRC_* and CRTC_* properties. Takes ownership of @p acquireSyncFd.
+    [[nodiscard]] bool presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
+                                            const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
+
+    /// Clear cached direct-scanout TEST_ONLY configurations (called on modeset or hotplug).
+    void clearScanoutConfigCache() noexcept
+    {
+        m_scanoutConfigCache.clear();
+    }
+
+    [[nodiscard]] std::size_t scanoutConfigCacheSize() const noexcept
+    {
+        return m_scanoutConfigCache.size();
+    }
+
+    [[nodiscard]] std::uint64_t scanoutTestOnlyCalls() const noexcept
+    {
+        return m_scanoutTestOnlyCalls;
+    }
+
     /// Fallback presentation for CPU-readback RGBA8888 frames (for example on vkms without Vulkan export).
     [[nodiscard]] bool presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
                                        std::int32_t height, std::int32_t strideBytes,
@@ -306,10 +352,63 @@ private:
     std::vector<KmsPlaneInfo> m_planes;
     std::vector<KmsOutput> m_outputs;
 
+    struct ScanoutConfigKey
+    {
+        OutputId outputId;
+        std::uint32_t drmFormat = 0;
+        std::uint64_t modifier = kDrmFormatModInvalid;
+        std::int32_t fbWidth = 0;
+        std::int32_t fbHeight = 0;
+        std::int32_t crtcX = 0;
+        std::int32_t crtcY = 0;
+        std::int32_t crtcW = 0;
+        std::int32_t crtcH = 0;
+        std::uint32_t srcX16 = 0;
+        std::uint32_t srcY16 = 0;
+        std::uint32_t srcW16 = 0;
+        std::uint32_t srcH16 = 0;
+        bool fullModeset = false;
+        bool adaptiveSync = false;
+        bool cursorEnabled = false;
+        bool hasPendingGamma = false;
+
+        [[nodiscard]] bool operator==(const ScanoutConfigKey&) const noexcept = default;
+    };
+
+    struct ScanoutConfigKeyHash
+    {
+        [[nodiscard]] std::size_t operator()(const ScanoutConfigKey& k) const noexcept
+        {
+            std::size_t h = std::hash<std::uint64_t>{}(k.outputId.raw);
+            auto mix = [&](std::uint64_t v) noexcept {
+                h ^= std::hash<std::uint64_t>{}(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix(k.drmFormat);
+            mix(k.modifier);
+            mix((static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.fbWidth)) << 32)
+                | static_cast<std::uint32_t>(k.fbHeight));
+            mix((static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.crtcX)) << 32)
+                | static_cast<std::uint32_t>(k.crtcY));
+            mix((static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.crtcW)) << 32)
+                | static_cast<std::uint32_t>(k.crtcH));
+            mix((static_cast<std::uint64_t>(k.srcX16) << 32) | k.srcY16);
+            mix((static_cast<std::uint64_t>(k.srcW16) << 32) | k.srcH16);
+            mix((k.fullModeset ? 1u : 0u) | (k.adaptiveSync ? 2u : 0u) | (k.cursorEnabled ? 4u : 0u)
+                | (k.hasPendingGamma ? 8u : 0u));
+            return h;
+        }
+    };
+
+    [[nodiscard]] bool primaryPlaneSupportsFormat(const KmsPlaneInfo& plane, std::uint32_t drmFormat,
+                                                  std::uint64_t modifier) const noexcept;
+    void applyCurrentPrimaryRectToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept;
+
     std::unordered_set<std::uint32_t> m_inheritedModeBlobs;
     std::unordered_map<FbCacheKey, KmsFbRecord, FbCacheKeyHash> m_fbCache;
     std::vector<KmsFbRecord> m_retiredFbs;
     std::unordered_map<std::uint32_t, std::uint32_t> m_gemHandleRefCounts;
+    std::unordered_map<ScanoutConfigKey, bool, ScanoutConfigKeyHash> m_scanoutConfigCache;
+    std::uint64_t m_scanoutTestOnlyCalls = 0;
 };
 
 } // namespace Phosphor

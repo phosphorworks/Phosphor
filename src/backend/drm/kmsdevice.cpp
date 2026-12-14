@@ -108,6 +108,8 @@ void KmsDevice::shutdown()
     m_fbCache.clear();
     m_retiredFbs.clear();
     m_gemHandleRefCounts.clear();
+    m_scanoutConfigCache.clear();
+    m_scanoutTestOnlyCalls = 0;
     m_outputs.clear();
     m_connectors.clear();
     m_crtcs.clear();
@@ -160,6 +162,20 @@ void KmsDevice::destroyOutputResources(KmsOutput& out)
     out.currentFbKey = 0;
     out.pendingFbKey = 0;
     out.currentFbId = 0;
+    out.currentHasCustomRect = false;
+    out.pendingHasCustomRect = false;
+
+    // Destroy cached FBs owned by this removed output so hot-unplug never leaks FBs or GEM handles.
+    if (out.outputId.isValid()) {
+        for (auto it = m_fbCache.begin(); it != m_fbCache.end();) {
+            if (it->first.outputId == out.outputId) {
+                destroyFramebufferRecord(it->second);
+                it = m_fbCache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 KmsOutput* KmsDevice::findOutputByConnector(std::uint32_t connectorId) noexcept
@@ -419,14 +435,27 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             const std::int32_t fbH = st.primaryFbHeight > 0 ? st.primaryFbHeight : st.mode.height;
             addProp(primary->planeId, primary->props.fbId, st.primaryFbId);
             addProp(primary->planeId, primary->props.crtcId, crtc->crtcId);
-            addProp(primary->planeId, primary->props.srcX, 0);
-            addProp(primary->planeId, primary->props.srcY, 0);
-            addProp(primary->planeId, primary->props.srcW, toFixed16(fbW));
-            addProp(primary->planeId, primary->props.srcH, toFixed16(fbH));
-            addProp(primary->planeId, primary->props.crtcX, 0);
-            addProp(primary->planeId, primary->props.crtcY, 0);
-            addProp(primary->planeId, primary->props.crtcW, static_cast<std::uint64_t>(std::max(0, fbW)));
-            addProp(primary->planeId, primary->props.crtcH, static_cast<std::uint64_t>(std::max(0, fbH)));
+            if (st.hasCustomPrimaryRect) {
+                addProp(primary->planeId, primary->props.srcX, st.primarySrcX16);
+                addProp(primary->planeId, primary->props.srcY, st.primarySrcY16);
+                addProp(primary->planeId, primary->props.srcW, st.primarySrcW16);
+                addProp(primary->planeId, primary->props.srcH, st.primarySrcH16);
+                addProp(primary->planeId, primary->props.crtcX, static_cast<std::uint64_t>(st.primaryCrtcX));
+                addProp(primary->planeId, primary->props.crtcY, static_cast<std::uint64_t>(st.primaryCrtcY));
+                addProp(primary->planeId, primary->props.crtcW,
+                        static_cast<std::uint64_t>(std::max(0, st.primaryCrtcW)));
+                addProp(primary->planeId, primary->props.crtcH,
+                        static_cast<std::uint64_t>(std::max(0, st.primaryCrtcH)));
+            } else {
+                addProp(primary->planeId, primary->props.srcX, 0);
+                addProp(primary->planeId, primary->props.srcY, 0);
+                addProp(primary->planeId, primary->props.srcW, toFixed16(fbW));
+                addProp(primary->planeId, primary->props.srcH, toFixed16(fbH));
+                addProp(primary->planeId, primary->props.crtcX, 0);
+                addProp(primary->planeId, primary->props.crtcY, 0);
+                addProp(primary->planeId, primary->props.crtcW, static_cast<std::uint64_t>(std::max(0, fbW)));
+                addProp(primary->planeId, primary->props.crtcH, static_cast<std::uint64_t>(std::max(0, fbH)));
+            }
 
             if (st.inFenceFd >= 0 && primary->props.inFenceFd != 0) {
                 addProp(primary->planeId, primary->props.inFenceFd, static_cast<std::uint64_t>(st.inFenceFd));
@@ -548,6 +577,8 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             out->pendingFbKey = 0;
             out->pendingFlipKind = KmsPendingFlipKind::None;
             out->flipPending = false;
+            out->currentHasCustomRect = false;
+            out->pendingHasCustomRect = false;
             out->hwCursorVisible = false;
             out->cursorCommitPending = false;
             out->cursorFbId = 0;
@@ -559,12 +590,25 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             }
             if (st.primaryFbId != 0) {
                 out->currentFbId = st.primaryFbId;
+                out->currentHasCustomRect = st.hasCustomPrimaryRect;
+                if (st.hasCustomPrimaryRect) {
+                    out->currentCrtcX = st.primaryCrtcX;
+                    out->currentCrtcY = st.primaryCrtcY;
+                    out->currentCrtcW = st.primaryCrtcW;
+                    out->currentCrtcH = st.primaryCrtcH;
+                    out->currentSrcX16 = st.primarySrcX16;
+                    out->currentSrcY16 = st.primarySrcY16;
+                    out->currentSrcW16 = st.primarySrcW16;
+                    out->currentSrcH16 = st.primarySrcH16;
+                }
                 out->fullModesetRequired = false;
                 out->clearLinkStatus = false;
             } else if (st.hasMode) {
                 // Mode changed without a matching-size FB yet: keep fullModesetRequired for the next frame.
                 out->currentFbId = 0;
                 out->currentFbKey = 0;
+                out->currentHasCustomRect = false;
+                out->pendingHasCustomRect = false;
                 out->fullModesetRequired = true;
                 releasedAnyInactive = true;
             }
@@ -573,6 +617,9 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
 
     if (releasedAnyInactive) {
         releaseRetiredFramebuffers();
+    }
+    if (needsModeset) {
+        m_scanoutConfigCache.clear();
     }
 
     return true;
@@ -717,6 +764,7 @@ bool KmsDevice::setOutputGammaLut(OutputId outputId, std::span<const std::uint16
     st.primaryFbId = out->currentFbId;
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
+    applyCurrentPrimaryRectToStaged(*out, st);
     st.hasGammaUpdate = true;
     st.gammaLut = std::move(lut);
     return testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
@@ -968,7 +1016,305 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
 
     out->currentScanoutFormat = buffer.drmFormat;
     out->pendingFbKey = buffer.bufferKey;
+    out->pendingHasCustomRect = false;
     out->pendingFlipKind = KmsPendingFlipKind::Dmabuf;
+    out->flipPending = true;
+    out->cursorCommitPending = false;
+    return true;
+}
+
+bool KmsDevice::primaryPlaneSupportsFormat(const KmsPlaneInfo& plane, std::uint32_t drmFormat,
+                                           std::uint64_t modifier) const noexcept
+{
+    if (plane.formats.empty()) {
+        return true;
+    }
+    for (const DrmFormatModifier& fm : plane.formats) {
+        if (fm.drmFormat != drmFormat) {
+            continue;
+        }
+        if (modifier == kDrmFormatModInvalid || fm.modifier == kDrmFormatModInvalid || fm.modifier == modifier) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void KmsDevice::applyCurrentPrimaryRectToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept
+{
+    if (!out.currentHasCustomRect) {
+        return;
+    }
+    st.hasCustomPrimaryRect = true;
+    st.primaryCrtcX = out.currentCrtcX;
+    st.primaryCrtcY = out.currentCrtcY;
+    st.primaryCrtcW = out.currentCrtcW;
+    st.primaryCrtcH = out.currentCrtcH;
+    st.primarySrcX16 = out.currentSrcX16;
+    st.primarySrcY16 = out.currentSrcY16;
+    st.primarySrcW16 = out.currentSrcW16;
+    st.primarySrcH16 = out.currentSrcH16;
+}
+
+bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer)
+{
+    if (!m_initialized || !m_sessionActive || buffer.dmabuf.bufferKey == 0 || buffer.dmabuf.width <= 0
+        || buffer.dmabuf.height <= 0 || buffer.crtcW <= 0 || buffer.crtcH <= 0 || buffer.srcW16 == 0
+        || buffer.srcH16 == 0) {
+        return false;
+    }
+    if (buffer.bufferTransform != buffer.outputTransform) {
+        return false;
+    }
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out || !out->enabled || !out->powerOn || out->flipPending) {
+        return false;
+    }
+    if (buffer.crtcX < 0 || buffer.crtcY < 0
+        || static_cast<std::int64_t>(buffer.crtcX) + buffer.crtcW > out->currentMode.width
+        || static_cast<std::int64_t>(buffer.crtcY) + buffer.crtcH > out->currentMode.height) {
+        return false;
+    }
+    const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+    const KmsPlaneInfo* const primary = findPlane(out->primaryPlaneId);
+    if (!conn || !primary || !primaryPlaneSupportsFormat(*primary, buffer.dmabuf.drmFormat, buffer.dmabuf.modifier)) {
+        return false;
+    }
+
+    const bool cursorActive = (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0);
+    const ScanoutConfigKey cacheKey{
+        outputId,
+        buffer.dmabuf.drmFormat,
+        buffer.dmabuf.modifier,
+        buffer.dmabuf.width,
+        buffer.dmabuf.height,
+        buffer.crtcX,
+        buffer.crtcY,
+        buffer.crtcW,
+        buffer.crtcH,
+        buffer.srcX16,
+        buffer.srcY16,
+        buffer.srcW16,
+        buffer.srcH16,
+        out->fullModesetRequired,
+        out->adaptiveSync,
+        cursorActive,
+        out->hasPendingGammaOnResume,
+    };
+    if (const auto it = m_scanoutConfigCache.find(cacheKey); it != m_scanoutConfigCache.end()) {
+        if (!it->second) {
+            return false;
+        }
+        return ensureDmabufFramebuffer(outputId, buffer.dmabuf) != 0;
+    }
+
+    const FbCacheKey fbKey{outputId, buffer.dmabuf.bufferKey};
+    const bool alreadyCached = m_fbCache.contains(fbKey);
+    const std::uint32_t fbId = ensureDmabufFramebuffer(outputId, buffer.dmabuf);
+    if (fbId == 0) {
+        return false;
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.primaryFbId = fbId;
+    st.primaryFbWidth = buffer.dmabuf.width;
+    st.primaryFbHeight = buffer.dmabuf.height;
+    st.primaryDrmFormat = buffer.dmabuf.drmFormat;
+    st.hasCustomPrimaryRect = true;
+    st.primaryCrtcX = buffer.crtcX;
+    st.primaryCrtcY = buffer.crtcY;
+    st.primaryCrtcW = buffer.crtcW;
+    st.primaryCrtcH = buffer.crtcH;
+    st.primarySrcX16 = buffer.srcX16;
+    st.primarySrcY16 = buffer.srcY16;
+    st.primarySrcW16 = buffer.srcW16;
+    st.primarySrcH16 = buffer.srcH16;
+    st.fullModesetRequired = out->fullModesetRequired;
+    st.clearLinkStatus = out->clearLinkStatus;
+    if (out->fullModesetRequired && out->currentMode.width > 0 && out->currentMode.height > 0) {
+        st.hasMode = true;
+        st.mode = out->currentMode;
+    }
+    if (out->fullModesetRequired && conn->hasMaxBpc) {
+        st.setMaxBpc = true;
+        st.maxBpc = computeMaxBpcForFormat(buffer.dmabuf.drmFormat, conn->minBpc, conn->maxBpc);
+    }
+    if (out->hasPendingGammaOnResume) {
+        st.hasGammaUpdate = true;
+        st.gammaLut = out->pendingGammaOnResume;
+    }
+    st.updateCursor = true;
+    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
+        st.cursorEnabled = true;
+        st.cursorFbId = out->cursorFbId;
+        st.cursorX = out->cursorX;
+        st.cursorY = out->cursorY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+    }
+
+    ++m_scanoutTestOnlyCalls;
+    const bool accepted = testOrCommitStaged({st}, /*commit=*/false, /*nonblockingPageFlip=*/false, nullptr);
+    if (!accepted && !alreadyCached && !isBufferBusy(outputId, buffer.dmabuf.bufferKey)) {
+        retireBuffer(outputId, buffer.dmabuf.bufferKey);
+    }
+    if (m_scanoutConfigCache.size() >= 256) {
+        m_scanoutConfigCache.clear();
+    }
+    m_scanoutConfigCache[cacheKey] = accepted;
+    return accepted;
+}
+
+bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
+                                     const OutputDamageRing::DamageList& damagePx, void* flipUserData)
+{
+    auto closeFence = [&]() {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+            acquireSyncFd = -1;
+        }
+    };
+
+    if (!testDirectScanout(outputId, buffer)) {
+        closeFence();
+        return false;
+    }
+
+    KmsOutput* const out = findOutputById(outputId);
+    const KmsConnectorInfo* const conn = out ? findConnector(out->connectorId) : nullptr;
+    const KmsPlaneInfo* const primary = out ? findPlane(out->primaryPlaneId) : nullptr;
+    if (!out || !conn || !primary) {
+        closeFence();
+        return false;
+    }
+
+    const std::uint32_t fbId = ensureDmabufFramebuffer(outputId, buffer.dmabuf);
+    if (fbId == 0) {
+        closeFence();
+        return false;
+    }
+
+    int atomicInFence = -1;
+    if (acquireSyncFd >= 0) {
+        if (primary->props.inFenceFd != 0) {
+            atomicInFence = acquireSyncFd;
+        } else {
+            (void)waitSyncFile(acquireSyncFd, 1000);
+            closeFence();
+        }
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->adaptiveSync;
+    st.primaryFbId = fbId;
+    st.primaryFbWidth = buffer.dmabuf.width;
+    st.primaryFbHeight = buffer.dmabuf.height;
+    st.primaryDrmFormat = buffer.dmabuf.drmFormat;
+    st.hasCustomPrimaryRect = true;
+    st.primaryCrtcX = buffer.crtcX;
+    st.primaryCrtcY = buffer.crtcY;
+    st.primaryCrtcW = buffer.crtcW;
+    st.primaryCrtcH = buffer.crtcH;
+    st.primarySrcX16 = buffer.srcX16;
+    st.primarySrcY16 = buffer.srcY16;
+    st.primarySrcW16 = buffer.srcW16;
+    st.primarySrcH16 = buffer.srcH16;
+    st.inFenceFd = atomicInFence;
+    st.fullModesetRequired = out->fullModesetRequired;
+    st.clearLinkStatus = out->clearLinkStatus;
+    if (out->fullModesetRequired && out->currentMode.width > 0 && out->currentMode.height > 0) {
+        st.hasMode = true;
+        st.mode = out->currentMode;
+    }
+    if (out->fullModesetRequired && conn->hasMaxBpc) {
+        st.setMaxBpc = true;
+        st.maxBpc = computeMaxBpcForFormat(buffer.dmabuf.drmFormat, conn->minBpc, conn->maxBpc);
+    }
+    if (out->hasPendingGammaOnResume) {
+        st.hasGammaUpdate = true;
+        st.gammaLut = out->pendingGammaOnResume;
+    }
+    st.updateCursor = true;
+    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
+        st.cursorEnabled = true;
+        st.cursorFbId = out->cursorFbId;
+        st.cursorX = out->cursorX;
+        st.cursorY = out->cursorY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+    }
+
+    if (primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
+        st.damageClips.reserve(damagePx.size());
+        for (std::size_t i = 0; i < damagePx.size(); ++i) {
+            const RectI& r = damagePx[i];
+            if (r.isEmpty()) {
+                continue;
+            }
+            drm_mode_rect clip{};
+            clip.x1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.x, 0, buffer.dmabuf.width));
+            clip.y1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.y, 0, buffer.dmabuf.height));
+            clip.x2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.right64(), 0, buffer.dmabuf.width));
+            clip.y2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.bottom64(), 0, buffer.dmabuf.height));
+            if (clip.x2 > clip.x1 && clip.y2 > clip.y1) {
+                st.damageClips.push_back(clip);
+            }
+        }
+    }
+
+    const bool cursorActive = (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0);
+    const ScanoutConfigKey cacheKey{
+        outputId,
+        buffer.dmabuf.drmFormat,
+        buffer.dmabuf.modifier,
+        buffer.dmabuf.width,
+        buffer.dmabuf.height,
+        buffer.crtcX,
+        buffer.crtcY,
+        buffer.crtcW,
+        buffer.crtcH,
+        buffer.srcX16,
+        buffer.srcY16,
+        buffer.srcW16,
+        buffer.srcH16,
+        out->fullModesetRequired,
+        out->adaptiveSync,
+        cursorActive,
+        out->hasPendingGammaOnResume,
+    };
+
+    const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
+    closeFence();
+    if (!ok) {
+        m_scanoutConfigCache.erase(cacheKey);
+        return false;
+    }
+
+    out->currentScanoutFormat = buffer.dmabuf.drmFormat;
+    out->pendingFbKey = buffer.dmabuf.bufferKey;
+    out->pendingHasCustomRect = true;
+    out->pendingCrtcX = buffer.crtcX;
+    out->pendingCrtcY = buffer.crtcY;
+    out->pendingCrtcW = buffer.crtcW;
+    out->pendingCrtcH = buffer.crtcH;
+    out->pendingSrcX16 = buffer.srcX16;
+    out->pendingSrcY16 = buffer.srcY16;
+    out->pendingSrcW16 = buffer.srcW16;
+    out->pendingSrcH16 = buffer.srcH16;
+    out->pendingFlipKind = KmsPendingFlipKind::DirectScanout;
     out->flipPending = true;
     out->cursorCommitPending = false;
     return true;
@@ -1081,6 +1427,7 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
     }
     out->currentScanoutFormat = DRM_FORMAT_XRGB8888;
     out->pendingFbKey = 0;
+    out->pendingHasCustomRect = false;
     out->pendingFlipKind = KmsPendingFlipKind::ShmFallback;
     out->flipPending = true;
     out->cursorCommitPending = false;
@@ -1193,6 +1540,7 @@ bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogic
     st.primaryFbId = out->currentFbId;
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
+    applyCurrentPrimaryRectToStaged(*out, st);
     st.updateCursor = true;
 
     std::uint32_t chosenFbId = out->cursorFbId;
@@ -1269,6 +1617,7 @@ void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
     st.primaryFbId = out->currentFbId;
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
+    applyCurrentPrimaryRectToStaged(*out, st);
     st.updateCursor = true;
     if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
         st.cursorEnabled = true;
@@ -1298,14 +1647,31 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
     if (!m_ops->handleDrmEvents(m_drmFd, outFlips)) {
         return false;
     }
-    for (const KmsPageFlipEvent& ev : outFlips) {
+    for (KmsPageFlipEvent& ev : outFlips) {
         if (KmsOutput* const out = findOutputByCrtc(ev.crtcId)) {
-            if (out->pendingFlipKind == KmsPendingFlipKind::Dmabuf) {
+            if (out->pendingFlipKind == KmsPendingFlipKind::DirectScanout) {
+                ev.wasDirectScanout = true;
                 out->currentFbKey = out->pendingFbKey;
+                out->currentHasCustomRect = out->pendingHasCustomRect;
+                out->currentCrtcX = out->pendingCrtcX;
+                out->currentCrtcY = out->pendingCrtcY;
+                out->currentCrtcW = out->pendingCrtcW;
+                out->currentCrtcH = out->pendingCrtcH;
+                out->currentSrcX16 = out->pendingSrcX16;
+                out->currentSrcY16 = out->pendingSrcY16;
+                out->currentSrcW16 = out->pendingSrcW16;
+                out->currentSrcH16 = out->pendingSrcH16;
+            } else if (out->pendingFlipKind == KmsPendingFlipKind::Dmabuf) {
+                out->currentFbKey = out->pendingFbKey;
+                out->currentHasCustomRect = false;
             } else if (out->pendingFlipKind == KmsPendingFlipKind::ShmFallback) {
                 out->currentFbKey = 0;
+                out->currentHasCustomRect = false;
+            } else if (out->pendingFlipKind == KmsPendingFlipKind::CursorOnly) {
+                ev.wasCursorOnly = true;
             }
             out->pendingFbKey = 0;
+            out->pendingHasCustomRect = false;
             out->pendingFlipKind = KmsPendingFlipKind::None;
             out->flipPending = false;
         }
@@ -1432,6 +1798,7 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
         }
     }
 
+    m_scanoutConfigCache.clear();
     releaseRetiredFramebuffers();
     return true;
 }
@@ -1439,10 +1806,12 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
 void KmsDevice::onSessionPaused()
 {
     m_sessionActive = false;
+    m_scanoutConfigCache.clear();
     // Stop commits and drop pending flips while keeping cached imports alive.
     for (KmsOutput& out : m_outputs) {
         out.flipPending = false;
         out.pendingFbKey = 0;
+        out.pendingHasCustomRect = false;
         out.pendingFlipKind = KmsPendingFlipKind::None;
     }
     releaseRetiredFramebuffers();
