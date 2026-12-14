@@ -250,6 +250,9 @@ void Compositor::shutdown()
     m_wlFractionalScale.destroy();
     m_wlViewporter.destroy();
     m_wlAlphaModifier.shutdown();
+    for (auto& pending : m_pendingFlipFeedbacks) {
+        pending.clear();
+    }
     m_wlPresentation.shutdown();
     m_wlCommitTiming.shutdown();
     m_wlFifo.shutdown();
@@ -553,6 +556,19 @@ bool Compositor::setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_
     return true;
 }
 
+bool Compositor::setOutputModes(OutputId id, std::vector<OutputModeInfo> modes)
+{
+    OutputCold* const oc = m_outputs.cold(id);
+    if (!oc) {
+        return false;
+    }
+    if (oc->modes == modes) {
+        return true;
+    }
+    oc->modes = std::move(modes);
+    m_wlrOutputManagement.notifyOutputsChanged();
+    return true;
+}
 bool Compositor::setOutputScale(OutputId id, double fractionalScale)
 {
     const OutputHot* const oh = m_outputs.hot(id);
@@ -713,7 +729,13 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
     if (oh->powerOn == powerOn) {
         return true;
     }
+    if (m_backend && !m_backend->setOutputPowerMode(id, powerOn)) {
+        return false;
+    }
     oh->powerOn = powerOn;
+    if (!powerOn) {
+        onBackendPageFlipDiscarded(id);
+    }
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
         m_outputSchedulers[oh->bitIndex].markDamage();
@@ -746,6 +768,11 @@ bool Compositor::setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, 
         || red.size() != blue.size()) {
         return false;
     }
+    if (m_backend && m_backend->supportsHardwareGamma(id)) {
+        if (!m_backend->setOutputGammaLut(id, red, green, blue)) {
+            return false;
+        }
+    }
     oc->gammaRed = std::move(red);
     oc->gammaGreen = std::move(green);
     oc->gammaBlue = std::move(blue);
@@ -769,6 +796,9 @@ bool Compositor::clearOutputGammaLut(OutputId id)
     }
     if (oc->gammaRed.empty() && oc->gammaGreen.empty() && oc->gammaBlue.empty()) {
         return true;
+    }
+    if (m_backend && m_backend->supportsHardwareGamma(id)) {
+        (void)m_backend->setOutputGammaLut(id, {}, {}, {});
     }
     oc->gammaRed.clear();
     oc->gammaGreen.clear();
@@ -837,6 +867,38 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
     const StoredOutputProfile* const prof = m_outputConfigStore.findProfile(key);
     if (!prof) {
         return false;
+    }
+    if (m_backend) {
+        std::vector<OutputConfigProposal> proposals;
+        proposals.reserve(prof->outputs.size());
+        for (const StoredOutputEntry& e : prof->outputs) {
+            const OutputId oid = outputByName(e.name);
+            if (!oid.isValid()) {
+                continue;
+            }
+            OutputConfigProposal prop;
+            prop.output = oid;
+            prop.enabled = e.enabled;
+            if (e.enabled) {
+                prop.hasMode = (e.width > 0 && e.height > 0);
+                prop.width = e.width;
+                prop.height = e.height;
+                prop.refreshMilliHz = e.refreshMilliHz;
+                prop.hasPosition = true;
+                prop.x = e.x;
+                prop.y = e.y;
+                prop.hasTransform = true;
+                prop.transform = e.transform;
+                prop.hasScale = true;
+                prop.scale = e.scale;
+                prop.hasAdaptiveSync = true;
+                prop.adaptiveSync = e.adaptiveSync;
+            }
+            proposals.push_back(prop);
+        }
+        if (!proposals.empty() && !m_backend->applyOutputConfiguration(proposals, /*commit=*/true)) {
+            return false;
+        }
     }
     for (const StoredOutputEntry& e : prof->outputs) {
         const OutputId oid = outputByName(e.name);
@@ -984,6 +1046,10 @@ bool Compositor::removeOutput(OutputId id)
     m_wlrOutputManagement.notifyOutputsChanged();
     m_extWorkspace.notifyWorkspacesChanged();
     if (bitIndex < 64) {
+        if (!m_pendingFlipFeedbacks[bitIndex].empty()) {
+            m_wlPresentation.sendDiscarded(m_pendingFlipFeedbacks[bitIndex]);
+            m_pendingFlipFeedbacks[bitIndex].clear();
+        }
         m_outputDamageRings[bitIndex] = OutputDamageRing{};
         m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
         m_usedOutputBits &= ~bit;
@@ -3337,12 +3403,20 @@ void Compositor::lowerView(ViewId id)
     m_scene.lowerToBottom(vh->viewRootNode);
 }
 
-void Compositor::flushFrameCallbacks(std::uint32_t timestampMs)
+void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput)
 {
     if (m_pendingFrameCallbacks.empty()) {
         return;
     }
     const bool haveOutputs = !m_outputs.empty();
+    const bool asyncBackend = (m_backend != nullptr && m_backend->deliversAsyncPresentation());
+    std::uint64_t onlyOutputBit = 0;
+    if (onlyOutput.isValid()) {
+        if (const OutputHot* const oh = m_outputs.hot(onlyOutput); oh && oh->bitIndex < 64) {
+            onlyOutputBit = std::uint64_t{1} << oh->bitIndex;
+        }
+    }
+
     m_flushCallbacksScratch.clear();
     m_flushCallbacksScratch.swap(m_pendingFrameCallbacks);
     for (const FrameCallbackId cbId : m_flushCallbacksScratch) {
@@ -3357,7 +3431,25 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs)
         if (haveOutputs && fh->surface.isValid()) {
             if (const SurfaceHot* const sh = m_surfaces.hot(fh->surface); sh && sh->committed.mapped) {
                 deliver = sh->committed.visible;
+                if (deliver && onlyOutput.isValid()) {
+                    const bool onThisOutput = sh->committed.primaryOutput == onlyOutput
+                        || (!sh->committed.primaryOutput.isValid() && onlyOutputBit != 0
+                            && (sh->committed.activeOutputsMask & onlyOutputBit) != 0);
+                    deliver = onThisOutput;
+                } else if (deliver && !onlyOutput.isValid() && asyncBackend && sh->committed.primaryOutput.isValid()) {
+                    // Defer callbacks only while a page flip is pending or the output cannot present.
+                    if (const OutputHot* const primaryOh = m_outputs.hot(sh->committed.primaryOutput); primaryOh
+                        && primaryOh->enabled && primaryOh->powerOn
+                        && (m_backend->hasPendingPageFlip(sh->committed.primaryOutput)
+                            || !m_backend->canPresentOutput(sh->committed.primaryOutput))) {
+                        deliver = false;
+                    }
+                }
+            } else if (onlyOutput.isValid()) {
+                deliver = false;
             }
+        } else if (onlyOutput.isValid()) {
+            deliver = false;
         }
         if (!deliver) {
             m_pendingFrameCallbacks.push_back(cbId);
@@ -3467,13 +3559,283 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
         }
     }
     if (!m_presentedFeedbacksScratch.empty()) {
-        m_wlPresentation.sendPresented(m_presentedFeedbacksScratch, outputId, effectiveTimeNs, refreshNs, seq,
-                                       WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
-        m_presentedFeedbacksScratch.clear();
+        if (m_backend && m_backend->deliversAsyncPresentation()) {
+            auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
+            pending.insert(pending.end(), m_presentedFeedbacksScratch.begin(), m_presentedFeedbacksScratch.end());
+            m_presentedFeedbacksScratch.clear();
+        } else {
+            m_wlPresentation.sendPresented(m_presentedFeedbacksScratch, outputId, effectiveTimeNs, refreshNs, seq,
+                                           WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+            m_presentedFeedbacksScratch.clear();
+        }
     }
 
     m_wlFifo.onOutputPresented(outputId);
     m_extSessionLock.onOutputPresented(outputId);
+}
+
+void Compositor::onBackendPageFlipped(OutputId outputId, std::uint64_t presentTimeNs, std::uint64_t sequence,
+                                      std::uint32_t flags)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return;
+    }
+    std::uint32_t effectiveFlags = flags;
+    std::uint64_t effectiveTimeNs = presentTimeNs;
+    if (effectiveTimeNs == 0) {
+        effectiveTimeNs = currentMonotonicNs();
+        effectiveFlags &= ~WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK;
+    }
+    const std::uint32_t refreshNs = oh->adaptiveSync
+        ? 0u
+        : (oh->refreshMilliHz > 0 ? static_cast<std::uint32_t>(1'000'000'000'000ULL / oh->refreshMilliHz)
+                                  : 16'666'667u);
+
+    auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
+    if (!pending.empty()) {
+        std::vector<PresentationFeedbackId> toSend;
+        toSend.swap(pending);
+        m_wlPresentation.sendPresented(toSend, outputId, effectiveTimeNs, refreshNs, sequence, effectiveFlags);
+    }
+    const std::uint32_t tsMs = static_cast<std::uint32_t>(effectiveTimeNs / 1'000'000ULL);
+    flushFrameCallbacks(tsMs, outputId);
+    m_display.flushClients();
+}
+
+void Compositor::onBackendPageFlipDiscarded(OutputId outputId)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return;
+    }
+    auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
+    if (!pending.empty()) {
+        std::vector<PresentationFeedbackId> toDiscard;
+        toDiscard.swap(pending);
+        m_wlPresentation.sendDiscarded(toDiscard);
+        m_display.flushClients();
+    }
+}
+
+void Compositor::requestAllViewsReconfigure()
+{
+    for (const SurfaceId sid : m_surfaces.ids()) {
+        if (SurfaceHot* const sh = m_surfaces.hot(sid);
+            sh && sh->committed.mapped && sh->committed.isShm && sh->committed.bufferHeld) {
+            sh->committed.shmUploadNeeded = true;
+            if (SurfaceCold* const sc = m_surfaces.cold(sid)) {
+                sc->committedRegions.pendingUploadDamage.clear();
+            }
+        }
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        invalidateOutputBuffers(oid);
+        recomputeOutputLayers(oid, /*notifyWorkArea=*/false);
+        m_extSessionLock.onOutputResized(oid);
+    }
+    for (const LayerSurfaceId lsid : m_layerSurfaces.ids()) {
+        const LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid);
+        if (!lh || lh->closed || !lh->configured || !lh->surface.isValid()) {
+            continue;
+        }
+        if (const SurfaceHot* const sh = m_surfaces.hot(lh->surface); sh && sh->committed.mapped) {
+            (void)m_wlrLayerShell.sendConfigure(lsid, lh->lastSentWidth, lh->lastSentHeight);
+        }
+    }
+    damageAllOutputs();
+    for (const ViewId vid : m_views.ids()) {
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !vh->mapped || !vh->toplevel.isValid()) {
+            continue;
+        }
+        (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+    }
+    m_display.flushClients();
+}
+
+void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
+{
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    const std::vector<std::uint32_t> heldKeys = m_input.pressedKeys();
+    for (const std::uint32_t key : heldKeys) {
+        injectKey(timeMs, key, false);
+    }
+    const std::vector<std::uint32_t> heldButtons = m_input.pressedButtons();
+    if (!heldButtons.empty()) {
+        for (const std::uint32_t button : heldButtons) {
+            injectPointerButton(timeMs, button, false);
+        }
+        injectPointerFrame();
+    }
+    m_display.flushClients();
+}
+
+void Compositor::syncBackendHardwareCursor()
+{
+    if (!m_backend || !m_backend->supportsHardwareCursor()) {
+        return;
+    }
+
+    std::uint32_t maxCursorW = 64;
+    std::uint32_t maxCursorH = 64;
+    m_backend->hardwareCursorLimits(maxCursorW, maxCursorH);
+    if (maxCursorW == 0 || maxCursorH == 0) {
+        return;
+    }
+    maxCursorW = std::min<std::uint32_t>(maxCursorW, 256);
+    maxCursorH = std::min<std::uint32_t>(maxCursorH, 256);
+
+    bool pixelsUsable = false;
+    if (!m_cursor.visible) {
+        m_hwCursorValid = false;
+    } else if (m_cursor.surface.isValid()) {
+        const SurfaceHot* const csh = m_surfaces.hot(m_cursor.surface);
+        const bool transformCompatible = csh && csh->committed.mapped && csh->committed.isShm
+            && csh->committed.bufferScale == 1 && csh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_NORMAL
+            && !csh->committed.hasViewportSource && !csh->committed.hasViewportDest;
+        if (transformCompatible) {
+            const bool cacheHit = m_hwCursorValid && !m_hwCursorCachedFallback
+                && m_hwCursorCachedSurface == m_cursor.surface
+                && m_hwCursorCachedSurfaceSerial == csh->committed.contentSerial;
+            if (cacheHit) {
+                pixelsUsable = true;
+            } else if (csh->committed.bufferHeld && csh->committed.buffer.isValid()) {
+                const BufferCold* const bc = m_buffers.cold(csh->committed.buffer);
+                if (bc && bc->resource) {
+                    if (wl_shm_buffer* const shm = wl_shm_buffer_get(bc->resource)) {
+                        const std::int32_t w = wl_shm_buffer_get_width(shm);
+                        const std::int32_t h = wl_shm_buffer_get_height(shm);
+                        const std::int32_t stride = wl_shm_buffer_get_stride(shm);
+                        const std::uint32_t fmt = wl_shm_buffer_get_format(shm);
+                        const bool formatOk = (fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888
+                                               || fmt == WL_SHM_FORMAT_ABGR8888 || fmt == WL_SHM_FORMAT_XBGR8888);
+                        if (formatOk && w > 0 && h > 0 && static_cast<std::uint32_t>(w) <= maxCursorW
+                            && static_cast<std::uint32_t>(h) <= maxCursorH
+                            && static_cast<std::int64_t>(stride) >= static_cast<std::int64_t>(w) * 4) {
+                            const std::int32_t dstStride = w * 4;
+                            const std::size_t dstBytes =
+                                static_cast<std::size_t>(dstStride) * static_cast<std::size_t>(h);
+                            // Allocate before wl_shm_buffer_begin_access so bad_alloc never skips end_access.
+                            m_hwCursorPixels.resize(dstBytes);
+
+                            struct ShmAccessGuard
+                            {
+                                wl_shm_buffer* buf = nullptr;
+                                explicit ShmAccessGuard(wl_shm_buffer* b) noexcept
+                                    : buf(b)
+                                {
+                                    wl_shm_buffer_begin_access(buf);
+                                }
+                                ~ShmAccessGuard()
+                                {
+                                    wl_shm_buffer_end_access(buf);
+                                }
+                            };
+                            bool copied = false;
+                            {
+                                ShmAccessGuard guard(shm);
+                                const auto* const src = static_cast<const std::uint8_t*>(wl_shm_buffer_get_data(shm));
+                                if (src) {
+                                    const bool isBgra =
+                                        (fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888);
+                                    const bool forceOpaque =
+                                        (fmt == WL_SHM_FORMAT_XRGB8888 || fmt == WL_SHM_FORMAT_XBGR8888);
+                                    for (std::int32_t y = 0; y < h; ++y) {
+                                        const std::uint8_t* const srow = src + static_cast<std::ptrdiff_t>(y) * stride;
+                                        std::uint8_t* const drow =
+                                            m_hwCursorPixels.data() + static_cast<std::ptrdiff_t>(y) * dstStride;
+                                        for (std::int32_t x = 0; x < w; ++x) {
+                                            const std::uint8_t c0 = srow[x * 4 + 0];
+                                            const std::uint8_t c1 = srow[x * 4 + 1];
+                                            const std::uint8_t c2 = srow[x * 4 + 2];
+                                            const std::uint8_t c3 = forceOpaque ? 0xFFu : srow[x * 4 + 3];
+                                            drow[x * 4 + 0] = isBgra ? c2 : c0;
+                                            drow[x * 4 + 1] = c1;
+                                            drow[x * 4 + 2] = isBgra ? c0 : c2;
+                                            drow[x * 4 + 3] = c3;
+                                        }
+                                    }
+                                    copied = true;
+                                }
+                            }
+                            if (copied) {
+                                m_hwCursorWidth = w;
+                                m_hwCursorHeight = h;
+                                m_hwCursorStride = dstStride;
+                                m_hwCursorCachedSurface = m_cursor.surface;
+                                m_hwCursorCachedSurfaceSerial = csh->committed.contentSerial;
+                                m_hwCursorCachedFallback = false;
+                                m_hwCursorValid = true;
+                                ++m_hwCursorContentSerial;
+                                pixelsUsable = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!pixelsUsable) {
+            m_hwCursorValid = false;
+        }
+    } else {
+        const std::int32_t w = std::clamp<std::int32_t>(m_cursor.width, 1, static_cast<std::int32_t>(maxCursorW));
+        const std::int32_t h = std::clamp<std::int32_t>(m_cursor.height, 1, static_cast<std::int32_t>(maxCursorH));
+        if (!m_hwCursorValid || !m_hwCursorCachedFallback || m_hwCursorWidth != w || m_hwCursorHeight != h) {
+            const std::int32_t dstStride = w * 4;
+            m_hwCursorPixels.resize(static_cast<std::size_t>(dstStride) * static_cast<std::size_t>(h));
+            const auto r = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[0], 0.0f, 1.0f) * 255.0f);
+            const auto g = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[1], 0.0f, 1.0f) * 255.0f);
+            const auto b = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[2], 0.0f, 1.0f) * 255.0f);
+            const auto a = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[3], 0.0f, 1.0f) * 255.0f);
+            for (std::size_t i = 0; i < m_hwCursorPixels.size(); i += 4) {
+                m_hwCursorPixels[i + 0] = r;
+                m_hwCursorPixels[i + 1] = g;
+                m_hwCursorPixels[i + 2] = b;
+                m_hwCursorPixels[i + 3] = a;
+            }
+            m_hwCursorWidth = w;
+            m_hwCursorHeight = h;
+            m_hwCursorStride = dstStride;
+            m_hwCursorCachedSurface = {};
+            m_hwCursorCachedSurfaceSerial = 0;
+            m_hwCursorCachedFallback = true;
+            m_hwCursorValid = true;
+            ++m_hwCursorContentSerial;
+        }
+        pixelsUsable = true;
+    }
+
+    const std::uint8_t* const pixelPtr = pixelsUsable ? m_hwCursorPixels.data() : nullptr;
+    const std::int32_t pW = pixelsUsable ? m_hwCursorWidth : 0;
+    const std::int32_t pH = pixelsUsable ? m_hwCursorHeight : 0;
+    const std::int32_t pStride = pixelsUsable ? m_hwCursorStride : 0;
+
+    bool allEnabledUseHwCursor = !m_outputs.empty();
+    for (const OutputId oid : m_outputs.ids()) {
+        const bool hadHwCursor = m_backend->usesHardwareCursor(oid);
+        const bool nowHwCursor =
+            m_backend->updateHardwareCursor(oid, m_cursor, pixelPtr, pW, pH, pStride, m_hwCursorContentSerial);
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && !nowHwCursor) {
+            allEnabledUseHwCursor = false;
+        }
+        if (hadHwCursor != nowHwCursor) {
+            if (const OutputHot* const oh = m_outputs.hot(oid)) {
+                damageGlobalRect(oh->logicalGeometry);
+            }
+        }
+    }
+
+    // Release the client's SHM cursor wl_buffer once hardware cursor owns the copied pixels
+    // on every active output (otherwise Renderer::uploadSurfaceShm will release it).
+    if (pixelsUsable && allEnabledUseHwCursor && m_cursor.surface.isValid()) {
+        if (const SurfaceHot* const csh = m_surfaces.hot(m_cursor.surface);
+            csh && csh->committed.isShm && csh->committed.shmUploadNeeded) {
+            markSurfaceShmUploaded(m_cursor.surface);
+        }
+    }
 }
 
 void Compositor::finishFrame(std::uint32_t timestampMs)
@@ -4095,6 +4457,61 @@ void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t valu
         return;
     }
     m_wlSeat.sendPointerAxisValue120(axis, value120);
+}
+
+void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t source, bool hasVert, double vertVal,
+                                          bool hasVertV120, std::int32_t vertV120, bool vertStop, bool hasHoriz,
+                                          double horizVal, bool hasHorizV120, std::int32_t horizV120, bool horizStop)
+{
+    if (!hasVert && !hasHoriz) {
+        return;
+    }
+    notifyUserActivity();
+    if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
+        && !m_wlDataDevice.isDragActive() && m_overlayInputHooks.onPointerAxis) {
+        bool consumed = false;
+        if (hasVert && !vertStop
+            && m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                                 vertVal, m_input.pointerX(), m_input.pointerY())) {
+            consumed = true;
+        }
+        if (hasHoriz && !horizStop
+            && m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs,
+                                                 WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizVal, m_input.pointerX(),
+                                                 m_input.pointerY())) {
+            consumed = true;
+        }
+        if (consumed) {
+            m_pointerOverOverlay = true;
+            return;
+        }
+        m_pointerOverOverlay = false;
+    }
+    if (m_pointerOverOverlay) {
+        return;
+    }
+    m_wlSeat.sendPointerAxisSource(source);
+    if (hasVert) {
+        if (vertStop) {
+            m_wlSeat.sendPointerAxisStop(timeMs, WL_POINTER_AXIS_VERTICAL_SCROLL);
+        } else {
+            if (hasVertV120) {
+                m_wlSeat.sendPointerAxisValue120(WL_POINTER_AXIS_VERTICAL_SCROLL, vertV120);
+            }
+            m_wlSeat.sendPointerAxis(timeMs, WL_POINTER_AXIS_VERTICAL_SCROLL, vertVal);
+        }
+    }
+    if (hasHoriz) {
+        if (horizStop) {
+            m_wlSeat.sendPointerAxisStop(timeMs, WL_POINTER_AXIS_HORIZONTAL_SCROLL);
+        } else {
+            if (hasHorizV120) {
+                m_wlSeat.sendPointerAxisValue120(WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizV120);
+            }
+            m_wlSeat.sendPointerAxis(timeMs, WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizVal);
+        }
+    }
+    m_wlSeat.sendPointerFrame();
 }
 
 void Compositor::injectPointerFrame()

@@ -121,7 +121,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     const bool forceRerender = hasDebugMode(debugMode, DebugRenderMode::DamageRerender);
 
     const OutputCold* const oc = compositor.outputs().cold(outputId);
-    const bool gammaLutActive = (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
+    const bool hwGamma = compositor.backend() && compositor.backend()->supportsHardwareGamma(outputId);
+    const bool gammaLutActive = !hwGamma && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
 
     OutputDamageRing::DamageList logicalDamage;
     if (forceRerender) {
@@ -264,9 +265,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         }
     }
 
-    // Software cursor drawn on top of all scene layers when intersecting this output.
+    // Software cursor drawn on top of all scene layers when intersecting this output
+    // (omitted when the backend is actively displaying the hardware cursor plane).
     bool cursorOnOutput = false;
-    if (cursor.visible && cursor.width > 0 && cursor.height > 0) {
+    const bool hwCursor = compositor.backend() && compositor.backend()->usesHardwareCursor(outputId);
+    if (!hwCursor && cursor.visible && cursor.width > 0 && cursor.height > 0) {
         const RectI cursorLogical{cursor.logicalX - cursor.hotspotX, cursor.logicalY - cursor.hotspotY, cursor.width,
                                   cursor.height};
         if (cursorLogical.intersects(outputBounds)) {

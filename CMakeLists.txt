@@ -59,6 +59,9 @@ pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server>=1.22)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.22)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.37)
 pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm>=2.4.100)
+pkg_check_modules(LIBUDEV REQUIRED IMPORTED_TARGET libudev)
+pkg_check_modules(LIBINPUT REQUIRED IMPORTED_TARGET libinput)
+pkg_check_modules(LIBSEAT REQUIRED IMPORTED_TARGET libseat)
 pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon>=1.5.0)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
@@ -365,6 +368,41 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# Native Linux DRM/KMS + libseat + libinput + udev backend (Qt-free, Phase 8).
+add_library(phosphor_drm_backend STATIC
+    src/backend/drm/KmsTypes.h
+    src/backend/drm/KmsHelpers.h
+    src/backend/drm/kmshelpers.cpp
+    src/backend/drm/KmsOps.h
+    src/backend/drm/kmsops.cpp
+    src/backend/drm/KmsDevice.h
+    src/backend/drm/kmsdevice.cpp
+    src/backend/drm/SeatSession.h
+    src/backend/drm/seatsession.cpp
+    src/backend/drm/UdevMonitor.h
+    src/backend/drm/udevmonitor.cpp
+    src/backend/drm/LibinputManager.h
+    src/backend/drm/libinputmanager.cpp
+    src/backend/drm/DrmBackend.h
+    src/backend/drm/drmbackend.cpp
+)
+
+target_link_libraries(phosphor_drm_backend
+    PUBLIC
+        phosphor_core
+        PkgConfig::LIBDRM
+    PRIVATE
+        PkgConfig::LIBUDEV
+        PkgConfig::LIBINPUT
+        PkgConfig::LIBSEAT
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_drm_backend PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type>
+    )
+endif()
+
 # Static `phosphor` QPA platform plugin (workspace#32 section 9).
 add_library(phosphor_qpa STATIC
     src/qpa/PhosphorPlatformIntegration.h
@@ -541,6 +579,7 @@ target_link_libraries(phosphor
     PRIVATE
         phosphor_core
         phosphor_wayland_backend
+        phosphor_drm_backend
         phosphor_qpa
         phosphor_gpu
         phosphor_input

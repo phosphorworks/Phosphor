@@ -10,11 +10,15 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <sys/types.h>
 #include <vector>
 
 namespace Phosphor {
+
+struct SoftwareCursorState;
 
 /// One advertised display mode for an output.
 struct OutputModeInfo
@@ -105,6 +109,26 @@ struct OutputCold
     std::vector<std::uint16_t> gammaRed;
     std::vector<std::uint16_t> gammaGreen;
     std::vector<std::uint16_t> gammaBlue;
+};
+
+/// Proposed per-output configuration submitted atomically by zwlr_output_manager_v1.
+struct OutputConfigProposal
+{
+    OutputId output;
+    bool enabled = true;
+    bool hasMode = false;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::int32_t refreshMilliHz = 60000;
+    bool hasPosition = false;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    bool hasTransform = false;
+    std::int32_t transform = 0;
+    bool hasScale = false;
+    double scale = 1.0;
+    bool hasAdaptiveSync = false;
+    bool adaptiveSync = false;
 };
 
 class Compositor;
@@ -223,6 +247,98 @@ public:
     /// Optional hook to mirror the active wp_cursor_shape_v1 shape onto a
     /// nested host compositor seat.
     virtual void setHostCursorShape(std::uint32_t /*shape*/)
+    {
+    }
+
+    /// Optional DRM primary/render device ID (st_rdev) owned by the backend so
+    /// Vulkan matches the KMS GPU via VkPhysicalDeviceDrmPropertiesEXT.
+    /// Returns 0 when the backend does not bind to a specific KMS device.
+    [[nodiscard]] virtual dev_t drmDeviceId() const noexcept
+    {
+        return 0;
+    }
+
+    /// Whether the backend delivers wp_presentation.presented asynchronously
+    /// upon hardware page-flip completion (for example KMS page_flip_handler2).
+    [[nodiscard]] virtual bool deliversAsyncPresentation() const noexcept
+    {
+        return false;
+    }
+
+    /// Whether an asynchronous page flip is currently in flight for @p outputId.
+    [[nodiscard]] virtual bool hasPendingPageFlip(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
+    /// Atomically validate (commit == false) or commit (commit == true) a
+    /// multi-output configuration across connectors.
+    [[nodiscard]] virtual bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& /*proposals*/,
+                                                        bool /*commit*/)
+    {
+        return true;
+    }
+
+    /// Apply output DPMS power mode on the backend (for example CRTC ACTIVE).
+    virtual bool setOutputPowerMode(OutputId /*outputId*/, bool /*powerOn*/)
+    {
+        return true;
+    }
+
+    /// Whether the backend programs a hardware CRTC GAMMA_LUT for @p outputId.
+    /// When true, the renderer skips the software gamma shader pass.
+    [[nodiscard]] virtual bool supportsHardwareGamma(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
+    /// Hardware gamma LUT entry count for @p outputId, or 0 for software gamma.
+    [[nodiscard]] virtual std::uint32_t hardwareGammaSize(OutputId /*outputId*/) const noexcept
+    {
+        return 0;
+    }
+
+    /// Program or clear (when spans are empty) the hardware gamma LUT for @p outputId.
+    virtual bool setOutputGammaLut(OutputId /*outputId*/, std::span<const std::uint16_t> /*red*/,
+                                   std::span<const std::uint16_t> /*green*/, std::span<const std::uint16_t> /*blue*/)
+    {
+        return true;
+    }
+
+    /// Whether the backend can display cursors on hardware cursor planes.
+    [[nodiscard]] virtual bool supportsHardwareCursor() const noexcept
+    {
+        return false;
+    }
+
+    /// Query maximum hardware cursor image dimensions in pixels.
+    virtual void hardwareCursorLimits(std::uint32_t& outMaxWidth, std::uint32_t& outMaxHeight) const noexcept
+    {
+        outMaxWidth = 0;
+        outMaxHeight = 0;
+    }
+
+    /// Whether @p outputId currently displays the cursor via a hardware cursor plane.
+    /// When true, FramePlan omits the software cursor quad on that output.
+    [[nodiscard]] virtual bool usesHardwareCursor(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
+    /// Attempt to display @p cursor on the hardware cursor plane for @p outputId.
+    /// Stages and validates with TEST_ONLY without submitting a blocking commit.
+    /// Returns true if accepted, or false to fall back to the software cursor.
+    virtual bool updateHardwareCursor(OutputId /*outputId*/, const SoftwareCursorState& /*cursor*/,
+                                      const std::uint8_t* /*rgbaPremul*/, std::int32_t /*width*/,
+                                      std::int32_t /*height*/, std::int32_t /*strideBytes*/,
+                                      std::uint64_t /*contentSerial*/)
+    {
+        return false;
+    }
+
+    /// Commit any staged hardware cursor plane change on @p outputId when no
+    /// primary frame flip ran for that output this tick.
+    virtual void flushHardwareCursor(OutputId /*outputId*/)
     {
     }
 };

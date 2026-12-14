@@ -386,7 +386,7 @@ bool DmabufSwapchain::allocateSlot(GpuDevice& device, Slot& slot, const QSize& s
         return false;
     }
 
-    slot.bufferKey = m_nextBufferKey++;
+    slot.bufferKey = s_nextBufferKey.fetch_add(1, std::memory_order_relaxed);
     slot.exportInfo = DmabufExportInfo{};
     slot.exportInfo.bufferKey = slot.bufferKey;
     slot.exportInfo.width = size.width();

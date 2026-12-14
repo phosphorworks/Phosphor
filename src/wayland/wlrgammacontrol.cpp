@@ -169,8 +169,16 @@ void WlrGammaControlGlobal::managerGetGammaControl(wl_client* client, wl_resourc
     const bool alreadyClaimed = outputAlive && (self->m_activeByOutput.find(outputId) != self->m_activeByOutput.end());
     const bool canControl = outputAlive && !alreadyClaimed;
 
+    constexpr std::uint32_t kMaxGammaSize = 16384;
+    const std::uint32_t hwGammaSize =
+        (canControl && self->m_compositor->backend() && self->m_compositor->backend()->supportsHardwareGamma(outputId))
+        ? self->m_compositor->backend()->hardwareGammaSize(outputId)
+        : 0;
+    const std::uint32_t effectiveGammaSize =
+        (hwGammaSize > 0 && hwGammaSize <= kMaxGammaSize) ? hwGammaSize : DefaultGammaSize;
+
     auto binding = std::make_unique<GammaBinding>(
-        GammaBinding{self, gcRes, canControl ? outputId : OutputId{}, DefaultGammaSize, canControl});
+        GammaBinding{self, gcRes, canControl ? outputId : OutputId{}, effectiveGammaSize, canControl});
     GammaBinding* const raw = binding.get();
     self->m_bindings.emplace(gcRes, std::move(binding));
     if (canControl) {
@@ -203,7 +211,7 @@ void WlrGammaControlGlobal::managerGetGammaControl(wl_client* client, wl_resourc
         zwlr_gamma_control_v1_send_failed(gcRes);
         return;
     }
-    zwlr_gamma_control_v1_send_gamma_size(gcRes, DefaultGammaSize);
+    zwlr_gamma_control_v1_send_gamma_size(gcRes, effectiveGammaSize);
 }
 
 void WlrGammaControlGlobal::managerDestroy(wl_client*, wl_resource* resource)
@@ -249,9 +257,11 @@ void WlrGammaControlGlobal::gammaSetGamma(wl_client*, wl_resource* resource, std
     std::vector<std::uint16_t> blue(samples.begin() + static_cast<std::ptrdiff_t>(lutSize * 2), samples.end());
 
     if (!b->owner->m_compositor->setOutputGammaLut(b->output, std::move(red), std::move(green), std::move(blue))) {
+        const OutputId failedOutput = b->output;
         b->active = false;
-        b->owner->m_activeByOutput.erase(b->output);
+        b->owner->m_activeByOutput.erase(failedOutput);
         b->output = OutputId{};
+        (void)b->owner->m_compositor->clearOutputGammaLut(failedOutput);
         zwlr_gamma_control_v1_send_failed(resource);
     }
 }

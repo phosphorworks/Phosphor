@@ -590,6 +590,8 @@ void InProcessOverlayManager::start()
 
     if (m_renderer) {
         m_renderer->setPreFrameCallback(&InProcessOverlayManager::cbPreFrame, this);
+        m_renderer->setDeviceResetCallbacks(&InProcessOverlayManager::cbBeforeDeviceReset,
+                                            &InProcessOverlayManager::cbAfterDeviceReset, this);
     }
 
     if (m_compositor) {
@@ -618,6 +620,7 @@ void InProcessOverlayManager::shutdown()
     }
     if (m_renderer) {
         m_renderer->setPreFrameCallback(nullptr, nullptr);
+        m_renderer->setDeviceResetCallbacks(nullptr, nullptr, nullptr);
     }
 
     if (m_gpuDevice && m_gpuDevice->isValid() && m_gpuDevice->rhi()) {
@@ -643,6 +646,10 @@ void InProcessOverlayManager::shutdown()
         if (e.renderControlInitialized && e.renderControl) {
             e.renderControl->invalidate();
             e.renderControlInitialized = false;
+        }
+        if (e.window) {
+            e.window->setGraphicsDevice(QQuickGraphicsDevice{});
+            e.window->setVulkanInstance(nullptr);
         }
         releaseEntryGpuResources(e);
         if (m_renderer && e.externalTextureId != 0) {
@@ -694,6 +701,94 @@ void InProcessOverlayManager::cbPreFrame(void* userData, std::uint32_t timestamp
 {
     if (auto* self = static_cast<InProcessOverlayManager*>(userData)) {
         self->renderPendingOverlays(timestampMs);
+    }
+}
+
+void InProcessOverlayManager::cbBeforeDeviceReset(void* userData)
+{
+    if (auto* self = static_cast<InProcessOverlayManager*>(userData)) {
+        self->onBeforeDeviceReset();
+    }
+}
+
+void InProcessOverlayManager::cbAfterDeviceReset(void* userData, bool recovered)
+{
+    if (auto* self = static_cast<InProcessOverlayManager*>(userData)) {
+        self->onAfterDeviceReset(recovered);
+    }
+}
+
+void InProcessOverlayManager::onBeforeDeviceReset()
+{
+    if (m_shuttingDown) {
+        return;
+    }
+    if (m_gpuDevice && m_gpuDevice->isValid() && m_gpuDevice->rhi()) {
+        m_gpuDevice->rhi()->finish();
+    }
+    for (auto& entryPtr : m_entries) {
+        if (!entryPtr) {
+            continue;
+        }
+        OverlayEntry& e = *entryPtr;
+        if (e.window) {
+            e.window->setRenderTarget(QQuickRenderTarget{});
+        }
+        if (e.renderControlInitialized && e.renderControl) {
+            e.renderControl->invalidate();
+            e.renderControlInitialized = false;
+        }
+        if (e.window) {
+            e.window->setGraphicsDevice(QQuickGraphicsDevice{});
+            e.window->setVulkanInstance(nullptr);
+        }
+        if (m_compositor && e.sceneNode.isValid()) {
+            m_compositor->scene().setExternalTextureId(e.sceneNode, 0);
+            m_compositor->scene().setEnabled(e.sceneNode, false);
+        }
+        if (m_renderer && e.externalTextureId != 0) {
+            m_renderer->unregisterExternalTexture(e.externalTextureId);
+            e.externalTextureId = 0;
+        }
+        e.renderTarget.reset();
+        e.renderPassDesc.reset();
+        e.depthStencil.reset();
+        e.colorTexture.reset();
+        e.pixelSize = {};
+        e.renderTargetDpr = 1.0;
+        e.hasPresentedFrame = false;
+        e.dirty = true;
+    }
+    if (m_thumbnailStore) {
+        m_thumbnailStore->clear();
+    }
+    QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);
+}
+
+void InProcessOverlayManager::onAfterDeviceReset(bool recovered)
+{
+    if (m_shuttingDown || !recovered || !m_gpuDevice || !m_gpuDevice->isValid() || !m_gpuDevice->rhi() || !m_renderer
+        || !m_renderer->isInitialized()) {
+        return;
+    }
+    for (auto& entryPtr : m_entries) {
+        if (!entryPtr) {
+            continue;
+        }
+        OverlayEntry& e = *entryPtr;
+        if (e.window) {
+            QQuickGraphicsConfiguration gfxCfg = e.window->graphicsConfiguration();
+            gfxCfg.setAutomaticPipelineCache(false);
+            e.window->setGraphicsConfiguration(gfxCfg);
+            e.window->setGraphicsDevice(QQuickGraphicsDevice::fromRhi(m_gpuDevice->rhi()));
+            e.window->setVulkanInstance(m_gpuDevice->vulkanInstance());
+        }
+        e.externalTextureId = m_renderer->registerExternalTexture(nullptr, false);
+        e.dirty = true;
+        e.hasPresentedFrame = false;
+        if (e.attached && e.window && e.window->isVisible() && m_compositor && !e.globalGeometry.isEmpty()) {
+            m_compositor->damageGlobalRect(e.globalGeometry);
+        }
     }
 }
 

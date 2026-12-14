@@ -194,6 +194,27 @@ void WlrOutputManagementGlobal::sendHeadState(ManagerBinding& mgr, HeadBinding& 
             OutputModeInfo{oh->pixelWidth, oh->pixelHeight, oh->refreshMilliHz, desiredModes.empty()});
     }
 
+    // Retire any advertised mode resources that are no longer present in desiredModes.
+    for (auto it = head.modeResources.begin(); it != head.modeResources.end();) {
+        wl_resource* const mres = *it;
+        bool stillPresent = false;
+        if (const auto mit = m_modes.find(mres); mit != m_modes.end() && mit->second) {
+            for (const OutputModeInfo& dm : desiredModes) {
+                if (mit->second->mode.width == dm.width && mit->second->mode.height == dm.height
+                    && mit->second->mode.refreshMilliHz == dm.refreshMilliHz) {
+                    stillPresent = true;
+                    break;
+                }
+            }
+        }
+        if (!stillPresent) {
+            zwlr_output_mode_v1_send_finished(mres);
+            it = head.modeResources.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     wl_resource* currentModeRes = nullptr;
     for (const OutputModeInfo& dm : desiredModes) {
         wl_resource* found = nullptr;
@@ -686,6 +707,8 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
     }
 
     // Atomic validation phase across all heads before mutating any output.
+    std::vector<OutputConfigProposal> proposals;
+    proposals.reserve(cfg.configuredHeads.size());
     for (const auto& [oid, st] : cfg.configuredHeads) {
         if (!m_compositor->outputs().alive(oid)) {
             zwlr_output_configuration_v1_send_cancelled(cfg.resource);
@@ -705,6 +728,30 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
                 zwlr_output_configuration_v1_send_failed(cfg.resource);
                 return;
             }
+        }
+        OutputConfigProposal prop;
+        prop.output = oid;
+        prop.enabled = st.enabled;
+        prop.hasMode = st.hasMode;
+        prop.width = st.width;
+        prop.height = st.height;
+        prop.refreshMilliHz = st.refreshMilliHz;
+        prop.hasPosition = st.hasPosition;
+        prop.x = st.x;
+        prop.y = st.y;
+        prop.hasTransform = st.hasTransform;
+        prop.transform = st.transform;
+        prop.hasScale = st.hasScale;
+        prop.scale = st.scale;
+        prop.hasAdaptiveSync = st.hasAdaptiveSync;
+        prop.adaptiveSync = st.adaptiveSync;
+        proposals.push_back(prop);
+    }
+
+    if (IBackend* const backend = m_compositor->backend()) {
+        if (!backend->applyOutputConfiguration(proposals, commit)) {
+            zwlr_output_configuration_v1_send_failed(cfg.resource);
+            return;
         }
     }
 

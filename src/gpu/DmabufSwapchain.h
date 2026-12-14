@@ -13,6 +13,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -181,7 +182,7 @@ private:
     std::size_t m_nextAcquire = 0;
     std::size_t m_lastPresented = 0;
     bool m_hasPresented = false;
-    std::uint64_t m_nextBufferKey = 1;
+    static inline std::atomic<std::uint64_t> s_nextBufferKey{1};
 };
 
 } // namespace Phosphor

@@ -248,6 +248,10 @@ void Renderer::shutdown()
     m_nextExternalTextureId = 1;
     m_preFrameCb = nullptr;
     m_preFrameUserData = nullptr;
+    m_beforeDeviceResetCb = nullptr;
+    m_afterDeviceResetCb = nullptr;
+    m_deviceResetUserData = nullptr;
+    m_pendingDeviceLost = false;
     m_staticUploaded = false;
     m_initialized = false;
     m_device = nullptr;
@@ -514,6 +518,9 @@ bool Renderer::ensureDmabufSrb(ClientDmabufPool::ImportedEntry& entry)
 Renderer::GammaLutEntry* Renderer::uploadOutputGammaLut(Compositor& compositor, OutputId outputId,
                                                         QRhiCommandBuffer* cb)
 {
+    if (compositor.backend() && compositor.backend()->supportsHardwareGamma(outputId)) {
+        return nullptr;
+    }
     const OutputHot* const oh = compositor.outputs().hot(outputId);
     const OutputCold* const oc = compositor.outputs().cold(outputId);
     const bool hasValidLut = oh && oc && oh->gammaGeneration != 0 && !oc->gammaRed.empty()
@@ -949,7 +956,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     }
 
     QRhiCommandBuffer* cb = nullptr;
-    if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess || !cb) {
+    const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+    if (beginRes != QRhi::FrameOpSuccess || !cb) {
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
         return 0;
     }
 
@@ -1343,6 +1355,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
         ++m_stats.framesRendered;
     } else {
+        if (endRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
         for (auto& po : preparedOutputs) {
             if (OutputDamageRing* ring = compositor.outputDamageRing(po.plan->output)) {
                 ring->invalidateBuffer(po.target.bufferKey());
@@ -1376,6 +1392,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
     // 2. Visibility + per-surface primary output + damage propagation.
     compositor.runVisibilityAndDamage();
+    compositor.syncBackendHardwareCursor();
 
     if (forceRenderAll) {
         compositor.damageAllOutputs();
@@ -1408,8 +1425,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         if (!oh.enabled || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
             return;
         }
-        if (!forceRenderAll && backend && !backend->canPresentOutput(outId)) {
-            return;
+        if (backend && !backend->canPresentOutput(outId)) {
+            if (!forceRenderAll || backend->deliversAsyncPresentation()) {
+                return;
+            }
         }
 
         const QSize outSize(oh.pixelWidth, oh.pixelHeight);
@@ -1523,9 +1542,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     });
 
     std::uint32_t renderedOutputs = 0;
+    m_presentedPassIndicesScratch.clear();
     if (!plan.outputPasses.empty()) {
         const std::uint64_t presentNs = compositor.currentMonotonicNs();
-        m_presentedPassIndicesScratch.clear();
         renderedOutputs =
             submitFramePlan(compositor, plan, m_acquiredTargetsScratch, presentNs, &m_presentedPassIndicesScratch);
         if (renderedOutputs > 0 && backend) {
@@ -1552,6 +1571,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         ::close(syncFd);
                     }
                     if (!presentOk) {
+                        compositor.onBackendPageFlipDiscarded(outPlan.output);
                         compositor.invalidateOutputBuffers(outPlan.output);
                     }
                 } else if (target.headlessSwapchain
@@ -1564,11 +1584,31 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                             outPlan.output, readback.constBits(), readback.width(), readback.height(),
                             static_cast<std::int32_t>(readback.bytesPerLine()), outPlan.renderDamagePx);
                     if (!presentOk) {
+                        compositor.onBackendPageFlipDiscarded(outPlan.output);
                         compositor.invalidateOutputBuffers(outPlan.output);
                     }
                 }
             }
         }
+    }
+
+    // Flush standalone hardware cursor updates for outputs that did not submit a primary flip this tick.
+    if (backend && backend->supportsHardwareCursor()) {
+        compositor.outputs().forEach([&](OutputId outId, const OutputHot& oh, const OutputCold&) {
+            if (!oh.enabled || !oh.powerOn) {
+                return;
+            }
+            bool flippedThisTick = false;
+            for (const std::size_t passIdx : m_presentedPassIndicesScratch) {
+                if (passIdx < plan.outputPasses.size() && plan.outputPasses[passIdx].output == outId) {
+                    flippedThisTick = true;
+                    break;
+                }
+            }
+            if (!flippedThisTick) {
+                backend->flushHardwareCursor(outId);
+            }
+        });
     }
 
     // Even when no output rendered this tick (e.g. occluded/DPMS/no damage),
@@ -1581,9 +1621,101 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         m_dmabufPool.collectDeferred(m_frameSerial);
     }
 
+    if (m_pendingDeviceLost) {
+        m_pendingDeviceLost = false;
+        (void)recoverFromDeviceLoss(compositor);
+    }
+
     // 4. Send frame callbacks for visible surfaces, flush Wayland clients, reset FrameArena.
     compositor.finishFrame(timestampMs);
     return renderedOutputs;
+}
+
+bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
+{
+    GpuDevice* const dev = m_device;
+    if (!dev) {
+        return false;
+    }
+    const PreFrameCallback savedPreFrameCb = m_preFrameCb;
+    void* const savedPreFrameUd = m_preFrameUserData;
+    const BeforeDeviceResetCallback savedBeforeCb = m_beforeDeviceResetCb;
+    const AfterDeviceResetCallback savedAfterCb = m_afterDeviceResetCb;
+    void* const savedResetUd = m_deviceResetUserData;
+
+    qCWarning(lcPhosphorRenderer) << "Starting GPU device-loss recovery";
+
+    // Notify host subsystems (such as in-process QQuickRenderControl overlays) to
+    // release all QRhi and Vulkan resources before destroying QRhi and VkDevice.
+    if (savedBeforeCb) {
+        savedBeforeCb(savedResetUd);
+    }
+
+    // Retire backend-side dma-buf FBs/wl_buffers for all output swapchains before tearing down QRhi.
+    if (IBackend* const backend = compositor.backend()) {
+        for (auto& [outId, dsc] : m_dmabufSwapchains) {
+            if (!dsc) {
+                continue;
+            }
+            struct Ctx
+            {
+                IBackend* b;
+                OutputId id;
+            } ctx{backend, outId};
+            dsc->reset(
+                [](void* ud, std::uint64_t key) {
+                    auto* c = static_cast<Ctx*>(ud);
+                    if (c && c->b) {
+                        c->b->retireDmabufBuffer(c->id, key);
+                    }
+                },
+                &ctx);
+        }
+    }
+
+    detachCompositor(compositor);
+    shutdown();
+
+    const bool devOk = dev->recreate();
+    bool ok = devOk && init(dev);
+    m_preFrameCb = savedPreFrameCb;
+    m_preFrameUserData = savedPreFrameUd;
+    m_beforeDeviceResetCb = savedBeforeCb;
+    m_afterDeviceResetCb = savedAfterCb;
+    m_deviceResetUserData = savedResetUd;
+
+    if (ok) {
+        attachCompositor(compositor);
+
+        // Re-import every live client dma-buf cached on Compositor::buffers(),
+        // clearing stale dmabufImported flags if the new device lacks dma-buf import.
+        compositor.buffers().forEach([&](BufferId bufId, BufferHot& bh, const BufferCold& bc) {
+            if (bh.isDmabuf && !bh.clientDestroyed) {
+                bh.dmabufImported = m_dmabufPool.isInitialized() && bc.dmabuf.planeCount > 0
+                    && m_dmabufPool.importBuffer(bufId, bc.dmabuf);
+            }
+        });
+
+        // Recreate output swapchains for all live outputs.
+        compositor.outputs().forEach([&](OutputId oid, const OutputHot& oh, const OutputCold&) {
+            if (oh.pixelWidth > 0 && oh.pixelHeight > 0) {
+                onOutputAdded(oid, oh.pixelWidth, oh.pixelHeight);
+            }
+        });
+
+        // Mark held SHM surfaces lost, invalidate buffer ages, force full damage, and send configure.
+        compositor.requestAllViewsReconfigure();
+        ++m_stats.deviceRecoveries;
+        qCInfo(lcPhosphorRenderer) << "GPU device-loss recovery succeeded (recoveries=" << m_stats.deviceRecoveries
+                                   << ")";
+    } else {
+        qCCritical(lcPhosphorRenderer) << "GPU device-loss recovery failed:" << dev->lastError();
+    }
+
+    if (savedAfterCb) {
+        savedAfterCb(savedResetUd, ok);
+    }
+    return ok;
 }
 
 bool Renderer::captureOutput(Compositor& compositor, OutputId outputId, QImage& outImage)

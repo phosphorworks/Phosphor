@@ -84,6 +84,7 @@ struct GpuDeviceCapabilities
     bool hasAcquireUnmodified = false;
     bool hasPhysicalDeviceDrm = false;
     bool validationEnabled = false;
+    dev_t drmPrimaryNodeDev = 0;
     dev_t drmRenderNodeDev = 0;
     QString drmRenderNodePath;
     QString deviceName;
@@ -112,10 +113,17 @@ public:
     /// Initialize Vulkan device + QRhi::Vulkan. Requires QGuiApplication on the
     /// `phosphor` QPA plugin. Enables Khronos validation layer when
     /// @p enableValidation is true (or in Debug builds when available).
-    [[nodiscard]] bool initVulkan(bool enableValidation = true, bool preferSoftware = false);
+    /// When @p requiredDrmDev is non-zero (DRM backend), selects the physical
+    /// device matching that KMS primary or render node via
+    /// VK_EXT_physical_device_drm.
+    [[nodiscard]] bool initVulkan(bool enableValidation = true, bool preferSoftware = false, dev_t requiredDrmDev = 0);
 
     /// Initialize QRhi::Null (no Vulkan device) for headless logic tests.
     [[nodiscard]] bool initNull();
+
+    /// Recreate VkDevice and QRhi with the last initialization parameters
+    /// (used for QRhi::FrameOpDeviceLost recovery).
+    [[nodiscard]] bool recreate();
 
     void shutdown();
 
@@ -127,6 +135,12 @@ public:
     [[nodiscard]] bool isVulkan() const noexcept
     {
         return m_isVulkan;
+    }
+
+    /// Monotonic counter incremented on every successful initVulkan() or initNull().
+    [[nodiscard]] std::uint64_t deviceGeneration() const noexcept
+    {
+        return m_deviceGeneration;
     }
 
     [[nodiscard]] QRhi* rhi() const noexcept
@@ -224,7 +238,12 @@ private:
     GpuDeviceCapabilities m_caps;
     std::atomic<std::uint64_t> m_validationErrors{0};
     QString m_lastError;
+    std::uint64_t m_deviceGeneration = 0;
     bool m_isVulkan = false;
+    bool m_lastInitWasVulkan = false;
+    bool m_lastEnableValidation = true;
+    bool m_lastPreferSoftware = false;
+    dev_t m_lastRequiredDrmDev = 0;
 };
 
 } // namespace Phosphor

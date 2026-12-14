@@ -542,6 +542,22 @@ public:
     void runVisibilityAndDamage();
     void buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, OutputFramePlan& outPlan);
     void commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs);
+    /// Deliver hardware page-flip completion timing for backends with
+    /// deliversAsyncPresentation() == true (for example KMS page_flip_handler2).
+    void onBackendPageFlipped(OutputId outputId, std::uint64_t presentTimeNs, std::uint64_t sequence,
+                              std::uint32_t flags);
+    /// Discard queued presentation feedback when a pending page flip is aborted
+    /// (for example on VT switch away or output removal).
+    void onBackendPageFlipDiscarded(OutputId outputId);
+    /// Mark live held SHM surfaces for re-upload, invalidate all output buffers,
+    /// and send configure events to mapped views, layer surfaces, and lock surfaces.
+    void requestAllViewsReconfigure();
+    /// Push the current cursor image and position to the backend hardware cursor plane
+    /// where supported (falling back to software cursor per output on rejection).
+    void syncBackendHardwareCursor();
+    /// Release all currently pressed keyboard keys and pointer buttons and cancel
+    /// any active interactive grab (for example on VT switch away).
+    void releaseAllPressedInput(std::uint32_t timeMs);
     void markSurfaceShmUploaded(SurfaceId surfaceId);
     void finishFrame(std::uint32_t timestampMs);
 
@@ -584,6 +600,7 @@ public:
     [[nodiscard]] OutputId addOutput(const OutputSpec& spec);
     bool resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, double fractionalScale);
     bool setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, std::int32_t refreshMilliHz);
+    bool setOutputModes(OutputId id, std::vector<OutputModeInfo> modes);
     bool setOutputScale(OutputId id, double fractionalScale);
     bool setOutputTransform(OutputId id, std::int32_t transform);
     bool setOutputPosition(OutputId id, std::int32_t x, std::int32_t y);
@@ -766,6 +783,9 @@ public:
     void injectPointerAxisStop(std::uint32_t timeMs, std::uint32_t axis);
     void injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t discrete);
     void injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120);
+    void injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t source, bool hasVert, double vertVal,
+                                  bool hasVertV120, std::int32_t vertV120, bool vertStop, bool hasHoriz,
+                                  double horizVal, bool hasHorizV120, std::int32_t horizV120, bool horizStop);
     void injectPointerFrame();
     void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
     void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group);
@@ -1198,7 +1218,7 @@ private:
                               std::uint64_t releasePoint = 0);
     void finalizeDestroyedBuffer(BufferId id);
     void destroyFrameCallbackList(std::vector<FrameCallbackId>& callbacks);
-    void flushFrameCallbacks(std::uint32_t timestampMs);
+    void flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput = {});
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
     void initSceneLayers();
@@ -1288,6 +1308,7 @@ private:
     std::vector<FrameCallbackId> m_pendingFrameCallbacks;
     std::vector<FrameCallbackId> m_flushCallbacksScratch;
     std::vector<PresentationFeedbackId> m_presentedFeedbacksScratch;
+    std::array<std::vector<PresentationFeedbackId>, 64> m_pendingFlipFeedbacks{};
     std::array<OutputDamageRing, 64> m_outputDamageRings{};
     std::array<OutputFrameScheduler, 64> m_outputSchedulers{};
     CompositorObserver m_observer{};
@@ -1300,6 +1321,15 @@ private:
     std::uint64_t m_nextStableViewId = 1;
     DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
+    std::vector<std::uint8_t> m_hwCursorPixels;
+    std::int32_t m_hwCursorWidth = 0;
+    std::int32_t m_hwCursorHeight = 0;
+    std::int32_t m_hwCursorStride = 0;
+    SurfaceId m_hwCursorCachedSurface;
+    std::uint64_t m_hwCursorCachedSurfaceSerial = 0;
+    std::uint64_t m_hwCursorContentSerial = 0;
+    bool m_hwCursorCachedFallback = false;
+    bool m_hwCursorValid = false;
     DebugRenderMode m_debugMode = DebugRenderMode::None;
     std::array<float, 4> m_backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
     std::optional<std::uint64_t> m_clockOverrideNs;

@@ -155,7 +155,11 @@ void WlrOutputPowerGlobal::powerSetMode(wl_client*, wl_resource* resource, std::
         return;
     }
     const bool powerOn = (mode == ZWLR_OUTPUT_POWER_V1_MODE_ON);
-    (void)b->owner->m_compositor->setOutputPowerMode(b->output, powerOn);
+    if (!b->owner->m_compositor->setOutputPowerMode(b->output, powerOn)) {
+        b->failed = true;
+        b->output = OutputId{};
+        zwlr_output_power_v1_send_failed(resource);
+    }
 }
 
 void WlrOutputPowerGlobal::powerDestroy(wl_client*, wl_resource* resource)
