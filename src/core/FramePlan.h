@@ -4,6 +4,7 @@
 #pragma once
 
 #include <backend/DmabufTypes.h>
+#include <core/ColorState.h>
 #include <core/DamageRing.h>
 #include <core/Effects.h>
 #include <core/FrameArena.h>
@@ -120,6 +121,11 @@ struct QuadDrawItem
     std::int32_t wobblyMeshIndex = -1; ///< Index into OutputFramePlan::wobblyMeshes when op == WobblySurface
     std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
     QuadFormatFlags formatFlags = QuadFormatFlags::None;
+    std::uint32_t drmFormat = 0;
+    bool hasColorDescription = false;
+    ColorImageDescription colorDescription = makeDefaultSdrImageDescription(80.0f, 1);
+    RenderIntent renderIntent = RenderIntent::Perceptual;
+    ColorRepresentationState colorRepresentation{};
     bool opaque = false; ///< True -> disable GPU alpha blending (BLEND_MODE_NONE)
     bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
 };
@@ -156,6 +162,8 @@ struct DirectScanoutPlan
     std::int32_t bufferTransform = 0;
     std::uint32_t drmFormat = 0;
     std::uint64_t dmabufModifier = kDrmFormatModInvalid;
+    YuvCoefficients yuvCoefficients = YuvCoefficients::Identity;
+    ColorRange colorRange = ColorRange::Full;
     /// Destination rectangle on the output primary plane in framebuffer pixels (CRTC_X/Y/W/H).
     RectI dstPixels;
     /// Source crop rectangle in buffer pixels (converted to 16.16 fixed point for SRC_X/Y/W/H).
@@ -168,6 +176,24 @@ struct DirectScanoutPlan
     bool elidedBlackBackground = false;
 };
 
+/// Hardware KMS overlay plane promotion candidate (Phase 13b).
+struct OverlayPlanePlan
+{
+    bool eligible = false;
+    SurfaceId surface;
+    BufferId buffer;
+    std::int32_t bufferTransform = 0;
+    std::uint32_t drmFormat = 0;
+    std::uint64_t dmabufModifier = kDrmFormatModInvalid;
+    RectI dstPixels;
+    double srcX = 0.0;
+    double srcY = 0.0;
+    double srcW = 0.0;
+    double srcH = 0.0;
+    YuvCoefficients yuvCoefficients = YuvCoefficients::Identity;
+    ColorRange colorRange = ColorRange::Full;
+};
+
 /// Planned work for one output render pass, allocated entirely in FrameArena.
 struct OutputFramePlan
 {
@@ -176,6 +202,9 @@ struct OutputFramePlan
     std::int32_t pixelHeight = 0;
     double scale = 1.0;
     std::int32_t transform = 0;
+    bool hdrEnabled = false;
+    float sdrBrightnessNits = kDefaultSdrBrightnessNits;
+    ColorImageDescription colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
     std::array<float, 4> backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
 
     /// Final output damage in framebuffer pixels (for scissor clipping).
@@ -194,6 +223,7 @@ struct OutputFramePlan
     std::uint16_t maxStaticBlurRadiusPx = 0;
     std::uint64_t staticBlurCacheRevision = 0;
     DirectScanoutPlan directScanout;
+    OverlayPlanePlan overlayPlane;
 
     /// BACKGROUND + BOTTOM draws emitted when rebuildStaticBlurCache is true.
     std::pmr::vector<QuadDrawItem> staticBackdropDraws;
@@ -241,6 +271,14 @@ struct FramePlan
                                                    const std::pmr::vector<DrawVisibilityInfo>& visInfo,
                                                    bool cursorOnOutput, bool gammaLutActive, DebugRenderMode debugMode,
                                                    const std::array<float, 4>& backgroundColor) noexcept;
+
+/// Query hardware KMS overlay plane eligibility for an unobstructed dma-buf surface
+/// when primary-plane direct scanout is not active (Phase 13b).
+[[nodiscard]] OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId outputId,
+                                                 const std::pmr::vector<DrawListEntry>& drawList,
+                                                 const std::pmr::vector<DrawVisibilityInfo>& visInfo,
+                                                 bool cursorOnOutput, bool gammaLutActive,
+                                                 DebugRenderMode debugMode) noexcept;
 
 /// Build one OutputFramePlan into @p arena from the compositor's current
 /// flattened draw list, visibility, buffer-keyed damage, cursor, and debug mode.

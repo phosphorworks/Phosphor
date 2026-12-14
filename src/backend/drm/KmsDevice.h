@@ -48,12 +48,17 @@ struct KmsOutput
     std::uint32_t pipeIndex = 0;
     std::uint32_t primaryPlaneId = 0;
     std::uint32_t cursorPlaneId = 0;
+    std::vector<std::uint32_t> overlayPlaneIds;
     OutputId outputId;
 
     bool enabled = true;
     bool powerOn = true;
     bool adaptiveSync = false;
     bool desiredAdaptiveSync = false;
+    bool hdrEnabled = false;
+    bool desiredHdrEnabled = false;
+    bool hdrUpdatePending = false;
+    ColorImageDescription desiredHdrDescription{};
     bool fullModesetRequired = true;
     bool clearLinkStatus = false;
     KmsMode currentMode{};
@@ -61,6 +66,7 @@ struct KmsOutput
     std::uint32_t activeModeBlobId = 0;
     std::uint32_t activeGammaBlobId = 0;
     std::uint32_t activeDamageBlobId = 0;
+    std::uint32_t activeHdrBlobId = 0;
 
     bool hasPendingGammaOnResume = false;
     std::vector<drm_color_lut> pendingGammaOnResume;
@@ -106,6 +112,19 @@ struct KmsOutput
     // Software-readback dumb-buffer fallback (used when dma-buf export is absent, for example on vkms).
     std::array<KmsDumbBuffer, 2> shmFallbackBuffers{};
     std::size_t shmFallbackSlot = 0;
+
+    // Hardware overlay plane staging & active scanout tracking (Phase 13b).
+    bool overlayStaged = false;
+    bool overlayActive = false;
+    std::uint32_t stagedOverlayPlaneId = 0;
+    std::uint32_t stagedOverlayFbId = 0;
+    std::uint64_t stagedOverlayFbKey = 0;
+    OverlayPlaneBuffer stagedOverlay{};
+    int stagedOverlayFenceFd = -1;
+    std::uint32_t activeOverlayPlaneId = 0;
+    std::uint32_t activeOverlayFbId = 0;
+    std::uint64_t currentOverlayFbKey = 0;
+    std::uint64_t pendingOverlayFbKey = 0;
 };
 
 /**
@@ -172,6 +191,15 @@ public:
 
     [[nodiscard]] bool supportsVrr(OutputId outputId) const noexcept;
     [[nodiscard]] bool setOutputAdaptiveSync(OutputId outputId, bool enabled);
+
+    [[nodiscard]] bool supportsHdr(OutputId outputId) const noexcept;
+    [[nodiscard]] bool setOutputHdr(OutputId outputId, bool enabled, const ColorImageDescription& description);
+
+    [[nodiscard]] bool supportsOverlayPlanes(OutputId outputId) const noexcept;
+    [[nodiscard]] std::vector<DrmFormatModifier> overlayPlaneFormats(OutputId outputId) const;
+    [[nodiscard]] bool testOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer);
+    [[nodiscard]] bool stageOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer, int acquireSyncFd);
+    void clearOverlayPlanes(OutputId outputId);
 
     [[nodiscard]] const std::vector<KmsConnectorInfo>& connectors() const noexcept
     {
@@ -343,7 +371,9 @@ private:
         std::uint32_t modeBlobId = 0;
         std::uint32_t gammaBlobId = 0;
         std::uint32_t damageBlobId = 0;
+        std::uint32_t hdrBlobId = 0;
         bool hasGammaUpdate = false;
+        bool hasHdrUpdate = false;
     };
 
     void destroyOutputResources(KmsOutput& out);
@@ -393,6 +423,10 @@ private:
         bool adaptiveSync = false;
         bool cursorEnabled = false;
         bool hasPendingGamma = false;
+        bool overlayBusy = false;
+        bool hdrUpdatePending = false;
+        YuvCoefficients yuvCoefficients = YuvCoefficients::Identity;
+        ColorRange colorRange = ColorRange::Full;
 
         [[nodiscard]] bool operator==(const ScanoutConfigKey&) const noexcept = default;
     };
@@ -416,13 +450,17 @@ private:
             mix((static_cast<std::uint64_t>(k.srcX16) << 32) | k.srcY16);
             mix((static_cast<std::uint64_t>(k.srcW16) << 32) | k.srcH16);
             mix((k.fullModeset ? 1u : 0u) | (k.adaptiveSync ? 2u : 0u) | (k.cursorEnabled ? 4u : 0u)
-                | (k.hasPendingGamma ? 8u : 0u));
+                | (k.hasPendingGamma ? 8u : 0u) | (k.overlayBusy ? 16u : 0u) | (k.hdrUpdatePending ? 32u : 0u)
+                | (static_cast<std::uint64_t>(k.yuvCoefficients) << 8)
+                | (static_cast<std::uint64_t>(k.colorRange) << 16));
             return h;
         }
     };
 
     [[nodiscard]] bool primaryPlaneSupportsFormat(const KmsPlaneInfo& plane, std::uint32_t drmFormat,
                                                   std::uint64_t modifier) const noexcept;
+    [[nodiscard]] std::uint32_t findCompatibleOverlayPlane(const KmsOutput& out, std::uint32_t drmFormat,
+                                                           std::uint64_t modifier) const noexcept;
     void applyCurrentPrimaryRectToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept;
 
     std::unordered_set<std::uint32_t> m_inheritedModeBlobs;

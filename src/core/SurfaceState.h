@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <core/ColorState.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 
@@ -184,6 +185,16 @@ struct SurfaceStateSnapshot
     bool tearingHintChanged = false;
     TearingHint tearingHint = TearingHint::Vsync;
 
+    /// Double-buffered color image description (wp_color_manager_v1).
+    bool colorDescriptionChanged = false;
+    bool hasColorDescription = false;
+    ColorImageDescription colorDescription{};
+    RenderIntent renderIntent = RenderIntent::Perceptual;
+
+    /// Double-buffered color representation (wp_color_representation_v1).
+    bool colorRepresentationChanged = false;
+    ColorRepresentationState colorRepresentation{};
+
     /// Double-buffered blur region (ext_background_effect_v1).
     bool blurRegionChanged = false;
     bool hasBlurRegion = false;
@@ -243,6 +254,10 @@ struct CommittedSurfaceHot
     std::uint32_t dmabufFlags = 0;
     std::uint32_t contentType = 0;
     TearingHint tearingHint = TearingHint::Vsync;
+    bool hasColorDescription = false;
+    ColorImageDescription colorDescription{};
+    RenderIntent renderIntent = RenderIntent::Perceptual;
+    ColorRepresentationState colorRepresentation{};
     float alphaMultiplier = 1.0f;
     std::array<float, 4> singlePixelRgba{0.0f, 0.0f, 0.0f, 0.0f};
     double viewportSrcX = 0.0;

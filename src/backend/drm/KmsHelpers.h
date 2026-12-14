@@ -26,8 +26,11 @@ namespace Phosphor {
 /// Parse a DRM plane IN_FORMATS property blob into (drmFormat, modifier) pairs.
 [[nodiscard]] std::vector<DrmFormatModifier> parseInFormatsBlob(std::span<const std::uint8_t> blobData);
 
-/// Parse raw EDID bytes (128+ bytes) into make, model, serial, and physical size.
+/// Parse raw EDID bytes (128+ bytes) into make, model, serial, physical size, and CTA-861.3 HDR metadata.
 [[nodiscard]] EdidMetadata parseEdidMetadata(std::span<const std::uint8_t> edidBytes);
+
+/// Build a Linux DRM `hdr_output_metadata` (Static Metadata Type 1) payload from @p description.
+[[nodiscard]] hdr_output_metadata buildHdrOutputMetadataBlob(const ColorImageDescription& description) noexcept;
 
 /// Compute connector `max bpc` from a scanout DRM fourcc, clamped to [minBpc, maxBpc].
 [[nodiscard]] std::uint64_t computeMaxBpcForFormat(std::uint32_t drmFormat, std::uint64_t minBpc,

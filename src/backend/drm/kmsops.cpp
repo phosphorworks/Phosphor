@@ -178,6 +178,12 @@ public:
                                         info.physicalWidthMm = edid.physicalWidthMm;
                                         info.physicalHeightMm = edid.physicalHeightMm;
                                     }
+                                    info.hdrCapable = edid.hdrCapable;
+                                    info.hdrSupportsPq = edid.hdrSupportsPq;
+                                    info.hdrSupportsHlg = edid.hdrSupportsHlg;
+                                    info.hdrMaxLuminanceNits = edid.hdrMaxLuminanceNits;
+                                    info.hdrMaxFallNits = edid.hdrMaxFallNits;
+                                    info.hdrMinLuminanceNits = edid.hdrMinLuminanceNits;
                                 }
                                 drmModeFreePropertyBlob(blob);
                             }
@@ -195,6 +201,20 @@ public:
                         }
                     } else if (std::strcmp(prop->name, "HDR_OUTPUT_METADATA") == 0) {
                         info.props.hdrOutputMetadata = prop->prop_id;
+                    } else if (std::strcmp(prop->name, "Colorspace") == 0) {
+                        info.props.colorspace = prop->prop_id;
+                        for (int e = 0; e < prop->count_enums; ++e) {
+                            const char* const ename = prop->enums[e].name;
+                            if (std::strcmp(ename, "Default") == 0) {
+                                info.defaultColorspaceValue = prop->enums[e].value;
+                            } else if (std::strcmp(ename, "BT2020_RGB") == 0) {
+                                info.bt2020RgbColorspaceValue = prop->enums[e].value;
+                                info.hasBt2020RgbColorspace = true;
+                            } else if (!info.hasBt2020RgbColorspace && std::strcmp(ename, "RGB_Wide_Fixed") == 0) {
+                                info.bt2020RgbColorspaceValue = prop->enums[e].value;
+                                info.hasBt2020RgbColorspace = true;
+                            }
+                        }
                     } else if (std::strcmp(prop->name, "vrr_capable") == 0) {
                         info.props.vrrCapable = prop->prop_id;
                         info.vrrCapable = (val != 0);
@@ -276,6 +296,43 @@ public:
                             info.props.fbDamageClips = prop->prop_id;
                         } else if (std::strcmp(prop->name, "rotation") == 0) {
                             info.props.rotation = prop->prop_id;
+                        } else if (std::strcmp(prop->name, "COLOR_ENCODING") == 0) {
+                            info.props.colorEncoding = prop->prop_id;
+                            for (int e = 0; e < prop->count_enums; ++e) {
+                                const char* const ename = prop->enums[e].name;
+                                if (std::strstr(ename, "BT.601") != nullptr) {
+                                    info.colorEncodingBt601 = prop->enums[e].value;
+                                    info.hasColorEncodingBt601 = true;
+                                } else if (std::strstr(ename, "BT.709") != nullptr) {
+                                    info.colorEncodingBt709 = prop->enums[e].value;
+                                    info.hasColorEncodingBt709 = true;
+                                } else if (std::strstr(ename, "BT.2020") != nullptr) {
+                                    info.colorEncodingBt2020 = prop->enums[e].value;
+                                    info.hasColorEncodingBt2020 = true;
+                                }
+                            }
+                        } else if (std::strcmp(prop->name, "COLOR_RANGE") == 0) {
+                            info.props.colorRange = prop->prop_id;
+                            for (int e = 0; e < prop->count_enums; ++e) {
+                                const char* const ename = prop->enums[e].name;
+                                if (std::strstr(ename, "limited") != nullptr
+                                    || std::strstr(ename, "Limited") != nullptr) {
+                                    info.colorRangeLimited = prop->enums[e].value;
+                                    info.hasColorRangeLimited = true;
+                                } else if (std::strstr(ename, "full") != nullptr
+                                           || std::strstr(ename, "Full") != nullptr) {
+                                    info.colorRangeFull = prop->enums[e].value;
+                                    info.hasColorRangeFull = true;
+                                }
+                            }
+                        } else if (std::strcmp(prop->name, "zpos") == 0) {
+                            info.props.zpos = prop->prop_id;
+                            info.hasZpos = true;
+                            info.zposImmutable = (prop->flags & DRM_MODE_PROP_IMMUTABLE) != 0;
+                            if (prop->count_values >= 2) {
+                                info.zposMin = prop->values[0];
+                                info.zposMax = prop->values[1];
+                            }
                         }
                         drmModeFreeProperty(prop);
                     }

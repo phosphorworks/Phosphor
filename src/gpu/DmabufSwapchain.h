@@ -74,10 +74,11 @@ public:
     DmabufSwapchain& operator=(const DmabufSwapchain&) = delete;
 
     /// Allocate or resize the 3 dma-buf swapchain slots using @p preferredFormats
-    /// intersected with Vulkan's exportable DRM format modifiers.
+    /// intersected with Vulkan's exportable DRM format modifiers. When @p prefer10Bit
+    /// is true (HDR output), 10-bit 2101010 formats are tried before 8-bit formats.
     [[nodiscard]] bool ensureSize(GpuDevice& device, const QSize& size,
                                   const std::vector<DrmFormatModifier>& preferredFormats, RetireFn onRetire = nullptr,
-                                  void* retireUserData = nullptr);
+                                  void* retireUserData = nullptr, bool prefer10Bit = false);
 
     /// Release all GPU and dma-buf resources held by this swapchain.
     void reset(RetireFn onRetire = nullptr, void* retireUserData = nullptr);
@@ -105,6 +106,11 @@ public:
     [[nodiscard]] QRhiTexture::Format qrhiFormat() const noexcept
     {
         return m_qrhiFormat;
+    }
+
+    [[nodiscard]] bool prefer10Bit() const noexcept
+    {
+        return m_prefer10Bit;
     }
 
     /// Acquire the next swapchain slot that is not reported busy by @p isBusy.
@@ -182,6 +188,7 @@ private:
     std::size_t m_nextAcquire = 0;
     std::size_t m_lastPresented = 0;
     bool m_hasPresented = false;
+    bool m_prefer10Bit = false;
     static inline std::atomic<std::uint64_t> s_nextBufferKey{1};
 };
 

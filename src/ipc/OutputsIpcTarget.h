@@ -25,8 +25,8 @@ class PlacementController;
  * @brief IPC target registered under "outputs" (workspace#6 Phase 7).
  *
  * Exposes output inspection and live mode, scale, transform, position,
- * enablement, VRR mode, and tearing control, and broadcasts outputAdded /
- * outputRemoved / outputChanged.
+ * enablement, VRR mode, tearing, HDR, and SDR brightness control, and
+ * broadcasts outputAdded / outputRemoved / outputChanged.
  */
 class OutputsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -45,6 +45,8 @@ public:
     Q_INVOKABLE bool setEnabled(const QString& name, bool enabled);
     Q_INVOKABLE bool setVrrMode(const QString& mode);
     Q_INVOKABLE bool setAllowTearing(bool allow);
+    Q_INVOKABLE bool setHdr(const QString& name, bool enabled);
+    Q_INVOKABLE bool setSdrBrightness(const QString& name, double nits);
 
 Q_SIGNALS:
     void outputAdded(const QVariantMap& output);

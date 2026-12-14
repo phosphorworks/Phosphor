@@ -201,6 +201,15 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
         return plan;
     }
 
+    // Colorimetry mismatch guard (workspace#32 section 2): never scan out a surface whose
+    // color image description disagrees with the output's active transfer or primaries.
+    const ColorImageDescription surfColor = sh->committed.hasColorDescription
+        ? sh->committed.colorDescription
+        : makeDefaultSdrImageDescription(oh->sdrBrightnessNits, 1);
+    if (!surfColor.matchesForDirectScanout(oh->colorDescription)) {
+        return plan;
+    }
+
     // Fractional-scale edge expansion prevents exact letterboxed scanout when
     // the candidate surface edges do not land on integer framebuffer pixels.
     if (elidedAnyBlack && !edgesAlignToIntegerPixels(cand.globalGeometry, outputBounds, oh->fractionalScale)) {
@@ -291,6 +300,12 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     if (const BufferHot* const bh = compositor.buffers().hot(sh->committed.buffer)) {
         plan.dmabufModifier = bh->dmabufModifier;
     }
+    plan.yuvCoefficients = sh->committed.colorRepresentation.hasExplicitCoefficients
+        ? sh->committed.colorRepresentation.coefficients
+        : (isDrmFormatYuv(sh->committed.drmFormat) ? YuvCoefficients::Bt709 : YuvCoefficients::Identity);
+    plan.colorRange = sh->committed.colorRepresentation.hasExplicitCoefficients
+        ? sh->committed.colorRepresentation.range
+        : (isDrmFormatYuv(sh->committed.drmFormat) ? ColorRange::Limited : ColorRange::Full);
     plan.dstPixels = dstPx;
     plan.srcX = srcX;
     plan.srcY = srcY;
@@ -299,6 +314,156 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     plan.isDmabuf = sh->committed.isDmabuf;
     plan.transformMatchesOutput = (sh->committed.bufferTransform == oh->transform);
     plan.elidedBlackBackground = elidedAnyBlack;
+    return plan;
+}
+
+OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId outputId,
+                                   const std::pmr::vector<DrawListEntry>& drawList,
+                                   const std::pmr::vector<DrawVisibilityInfo>& visInfo, bool cursorOnOutput,
+                                   bool gammaLutActive, DebugRenderMode debugMode) noexcept
+{
+    OverlayPlanePlan plan;
+    const OutputHot* const oh = compositor.outputs().hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+        return plan;
+    }
+    if (!compositor.backend() || !compositor.backend()->supportsOverlayPlanes(outputId)) {
+        return plan;
+    }
+    if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActive()
+        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
+        return plan;
+    }
+    if (drawList.size() != visInfo.size() || drawList.empty()) {
+        return plan;
+    }
+
+    const RectI outputBounds = oh->logicalGeometry;
+    const bool swappedAxes =
+        (oh->transform == WL_OUTPUT_TRANSFORM_90 || oh->transform == WL_OUTPUT_TRANSFORM_270
+         || oh->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || oh->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270);
+    const std::int32_t logicalPixelW = swappedAxes ? oh->pixelHeight : oh->pixelWidth;
+    const std::int32_t logicalPixelH = swappedAxes ? oh->pixelWidth : oh->pixelHeight;
+
+    // Pick the topmost unobstructed opaque dma-buf surface, preferring YUV video planes.
+    auto trySelect = [&](bool requireYuv) noexcept -> bool {
+        for (std::size_t rev = drawList.size(); rev > 0; --rev) {
+            const std::size_t i = rev - 1;
+            if (!visInfo[i].visible || !visInfo[i].fullyOpaque) {
+                continue;
+            }
+            const DrawListEntry& e = drawList[i];
+            if (e.kind != NodeKind::Surface || !e.surface.isValid() || e.opacity < 0.999f
+                || !isZeroCorners(e.cornerRadii) || (e.view.isValid() && compositor.viewHasNonOpaqueEffect(e.view))) {
+                continue;
+            }
+            const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
+            if (!sh || !sh->committed.mapped || sh->committed.isSinglePixel || !sh->committed.isDmabuf
+                || !sh->committed.buffer.isValid() || sh->committed.bufferWidth <= 0 || sh->committed.bufferHeight <= 0
+                || (sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0
+                || sh->committed.bufferTransform != oh->transform) {
+                continue;
+            }
+            const bool isYuv = isDrmFormatYuv(sh->committed.drmFormat);
+            if (requireYuv && !isYuv) {
+                continue;
+            }
+            const ColorImageDescription surfColor = sh->committed.hasColorDescription
+                ? sh->committed.colorDescription
+                : makeDefaultSdrImageDescription(oh->sdrBrightnessNits, 1);
+            if (!surfColor.matchesForDirectScanout(oh->colorDescription)) {
+                continue;
+            }
+            // Reject if any visible draw entry above this surface overlaps it.
+            bool occludedAbove = false;
+            for (std::size_t j = i + 1; j < drawList.size(); ++j) {
+                if (visInfo[j].visible && drawList[j].globalGeometry.intersects(e.globalGeometry)) {
+                    occludedAbove = true;
+                    break;
+                }
+            }
+            if (occludedAbove) {
+                continue;
+            }
+            const double sx = static_cast<double>(e.globalGeometry.x - outputBounds.x) * oh->fractionalScale;
+            const double sy = static_cast<double>(e.globalGeometry.y - outputBounds.y) * oh->fractionalScale;
+            const double ex = static_cast<double>(e.globalGeometry.right64() - outputBounds.x) * oh->fractionalScale;
+            const double ey = static_cast<double>(e.globalGeometry.bottom64() - outputBounds.y) * oh->fractionalScale;
+            const RectI dstLogicalPx = RectI::fromEdges(
+                static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
+                static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
+            if (dstLogicalPx.isEmpty() || dstLogicalPx.x < 0 || dstLogicalPx.y < 0
+                || dstLogicalPx.right64() > logicalPixelW || dstLogicalPx.bottom64() > logicalPixelH) {
+                continue;
+            }
+            const RectI dstPx =
+                transformLogicalPixelsToPhysical(dstLogicalPx, logicalPixelW, logicalPixelH, oh->transform);
+            if (dstPx.isEmpty() || dstPx.x < 0 || dstPx.y < 0 || dstPx.right64() > oh->pixelWidth
+                || dstPx.bottom64() > oh->pixelHeight) {
+                continue;
+            }
+            const bool hasSubUv = (e.srcUv != std::array<float, 4>{0.0f, 0.0f, 1.0f, 1.0f});
+            if ((sh->committed.hasViewportSource || hasSubUv)
+                && sh->committed.bufferTransform != WL_OUTPUT_TRANSFORM_NORMAL) {
+                continue;
+            }
+            double srcX = 0.0;
+            double srcY = 0.0;
+            double srcW = static_cast<double>(sh->committed.bufferWidth);
+            double srcH = static_cast<double>(sh->committed.bufferHeight);
+            if (sh->committed.hasViewportSource) {
+                const double bScale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+                srcX = sh->committed.viewportSrcX * bScale;
+                srcY = sh->committed.viewportSrcY * bScale;
+                srcW = sh->committed.viewportSrcW * bScale;
+                srcH = sh->committed.viewportSrcH * bScale;
+            }
+            if (hasSubUv) {
+                const double baseX = srcX;
+                const double baseY = srcY;
+                const double baseW = srcW;
+                const double baseH = srcH;
+                srcX = baseX + static_cast<double>(e.srcUv[0]) * baseW;
+                srcY = baseY + static_cast<double>(e.srcUv[1]) * baseH;
+                srcW = static_cast<double>(e.srcUv[2] - e.srcUv[0]) * baseW;
+                srcH = static_cast<double>(e.srcUv[3] - e.srcUv[1]) * baseH;
+            }
+            if (srcW <= 0.0 || srcH <= 0.0 || srcX < 0.0 || srcY < 0.0
+                || srcX + srcW > static_cast<double>(sh->committed.bufferWidth) + 1e-3
+                || srcY + srcH > static_cast<double>(sh->committed.bufferHeight) + 1e-3) {
+                continue;
+            }
+            srcW = std::min(srcW, static_cast<double>(sh->committed.bufferWidth) - srcX);
+            srcH = std::min(srcH, static_cast<double>(sh->committed.bufferHeight) - srcY);
+
+            plan.eligible = true;
+            plan.surface = e.surface;
+            plan.buffer = sh->committed.buffer;
+            plan.bufferTransform = sh->committed.bufferTransform;
+            plan.drmFormat = sh->committed.drmFormat;
+            if (const BufferHot* const bh = compositor.buffers().hot(sh->committed.buffer)) {
+                plan.dmabufModifier = bh->dmabufModifier;
+            }
+            plan.dstPixels = dstPx;
+            plan.srcX = srcX;
+            plan.srcY = srcY;
+            plan.srcW = srcW;
+            plan.srcH = srcH;
+            plan.yuvCoefficients = sh->committed.colorRepresentation.hasExplicitCoefficients
+                ? sh->committed.colorRepresentation.coefficients
+                : (isYuv ? YuvCoefficients::Bt709 : YuvCoefficients::Identity);
+            plan.colorRange = sh->committed.colorRepresentation.hasExplicitCoefficients
+                ? sh->committed.colorRepresentation.range
+                : (isYuv ? ColorRange::Limited : ColorRange::Full);
+            return true;
+        }
+        return false;
+    };
+
+    if (!trySelect(/*requireYuv=*/true)) {
+        (void)trySelect(/*requireYuv=*/false);
+    }
     return plan;
 }
 
@@ -355,6 +520,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.wobblyMeshes.clear();
     outPlan.directScanoutEligible = false;
     outPlan.directScanout = DirectScanoutPlan{};
+    outPlan.overlayPlane = OverlayPlanePlan{};
     outPlan.backgroundColor = backgroundColor;
 
     const OutputHot* const oh = compositor.outputs().hot(outputId);
@@ -366,6 +532,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.pixelHeight = oh->pixelHeight;
     outPlan.scale = oh->fractionalScale;
     outPlan.transform = oh->transform;
+    outPlan.hdrEnabled = oh->hdrEnabled;
+    outPlan.sdrBrightnessNits = oh->sdrBrightnessNits;
+    outPlan.colorDescription = oh->colorDescription;
 
     // DPMS power off (zwlr_output_power_v1): blank the output to opaque black with no surface draws.
     if (!oh->powerOn) {
@@ -716,6 +885,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             if (sh->committed.isSinglePixel) {
                 item.op = DrawOpKind::SolidRect;
                 item.colorRgba = sh->committed.singlePixelRgba;
+                item.hasColorDescription = sh->committed.hasColorDescription;
+                item.colorDescription = sh->committed.colorDescription;
+                item.renderIntent = sh->committed.renderIntent;
+                item.colorRepresentation = sh->committed.colorRepresentation;
                 outPlan.draws.push_back(item);
             } else {
                 if (wobblyMesh != nullptr) {
@@ -769,7 +942,12 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                     item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
                 } else if (sh->committed.isDmabuf) {
                     item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
+                    item.drmFormat = sh->committed.drmFormat;
                 }
+                item.hasColorDescription = sh->committed.hasColorDescription;
+                item.colorDescription = sh->committed.colorDescription;
+                item.renderIntent = sh->committed.renderIntent;
+                item.colorRepresentation = sh->committed.colorRepresentation;
                 outPlan.draws.push_back(item);
             }
         }
@@ -813,6 +991,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                             cursorItem.op = DrawOpKind::SolidRect;
                             cursorItem.colorRgba = csh->committed.singlePixelRgba;
                             cursorItem.opacity = csh->committed.alphaMultiplier;
+                            cursorItem.hasColorDescription = csh->committed.hasColorDescription;
+                            cursorItem.colorDescription = csh->committed.colorDescription;
+                            cursorItem.renderIntent = csh->committed.renderIntent;
+                            cursorItem.colorRepresentation = csh->committed.colorRepresentation;
                         } else {
                             cursorItem.op = DrawOpKind::TexturedSurface;
                             cursorItem.surface = cursor.surface;
@@ -847,7 +1029,12 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                             } else if (csh->committed.isDmabuf) {
                                 cursorItem.formatFlags =
                                     formatFlagsForDmabuf(csh->committed.drmFormat, csh->committed.dmabufFlags);
+                                cursorItem.drmFormat = csh->committed.drmFormat;
                             }
+                            cursorItem.hasColorDescription = csh->committed.hasColorDescription;
+                            cursorItem.colorDescription = csh->committed.colorDescription;
+                            cursorItem.renderIntent = csh->committed.renderIntent;
+                            cursorItem.colorRepresentation = csh->committed.colorRepresentation;
                         }
                     } else {
                         cursorItem.op = DrawOpKind::SolidRect;
@@ -878,6 +1065,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                                                debugMode, outPlan.backgroundColor);
     outPlan.directScanoutEligible = (outPlan.directScanout.status == DirectScanoutStatus::Candidate)
         && outPlan.directScanout.isDmabuf && outPlan.directScanout.transformMatchesOutput;
+    if (!outPlan.directScanoutEligible) {
+        outPlan.overlayPlane =
+            queryOverlayPlane(compositor, outputId, drawList, visInfo, cursorOnOutput, gammaLutActive, debugMode);
+    }
     (void)totalVisibleEntries;
 }
 

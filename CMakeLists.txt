@@ -140,6 +140,8 @@ add_library(phosphor_core STATIC
     src/core/Handle.h
     src/core/SlotMap.h
     src/core/RectRegion.h
+    src/core/ColorState.h
+    src/core/colorstate.cpp
     src/core/FrameArena.h
     src/core/DamageRing.h
     src/core/DecorationStyle.h
@@ -208,6 +210,10 @@ add_library(phosphor_core STATIC
     src/wayland/extbackgroundeffect.cpp
     src/wayland/ExtImageCopyCapture.h
     src/wayland/extimagecopycapture.cpp
+    src/wayland/WpColorManagement.h
+    src/wayland/wpcolormanagement.cpp
+    src/wayland/WpColorRepresentation.h
+    src/wayland/wpcolorrepresentation.cpp
     src/wayland/WpTearingControl.h
     src/wayland/wptearingcontrol.cpp
     src/wayland/WlSecurityContext.h
@@ -338,6 +344,18 @@ set(PHOSPHOR_TEARING_CONTROL_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/tearin
 if(EXISTS "${PHOSPHOR_TEARING_CONTROL_V1_XML}")
     phosphor_add_wayland_server_protocol(phosphor_core "staging/tearing-control/tearing-control-v1.xml" "tearing-control-v1")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_TEARING_CONTROL=1)
+endif()
+
+set(PHOSPHOR_COLOR_MANAGEMENT_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/color-management/color-management-v1.xml")
+if(EXISTS "${PHOSPHOR_COLOR_MANAGEMENT_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/color-management/color-management-v1.xml" "color-management-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_COLOR_MANAGEMENT=1)
+endif()
+
+set(PHOSPHOR_COLOR_REPRESENTATION_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/color-representation/color-representation-v1.xml")
+if(EXISTS "${PHOSPHOR_COLOR_REPRESENTATION_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/color-representation/color-representation-v1.xml" "color-representation-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_COLOR_REPRESENTATION=1)
 endif()
 
 set(PHOSPHOR_EXT_IMAGE_CAPTURE_SOURCE_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-image-capture-source/ext-image-capture-source-v1.xml")
@@ -488,6 +506,9 @@ qt6_add_shaders(phosphor_gpu "phosphor_gpu_shaders"
         src/gpu/shaders/blur_composite.frag
         src/gpu/shaders/wobbly.vert
         src/gpu/shaders/wobbly.frag
+        src/gpu/shaders/color_quad.frag
+        src/gpu/shaders/hdr_encode.frag
+        src/gpu/shaders/yuv_quad.frag
 )
 
 target_link_libraries(phosphor_gpu

@@ -76,6 +76,7 @@ bool KmsDevice::init(int drmFd)
         out.pipeIndex = asgn.pipeIndex;
         out.primaryPlaneId = asgn.primaryPlaneId;
         out.cursorPlaneId = asgn.cursorPlaneId;
+        out.overlayPlaneIds = asgn.overlayPlaneIds;
         out.enabled = true;
         out.powerOn = true;
         out.fullModesetRequired = true;
@@ -144,6 +145,24 @@ void KmsDevice::destroyOutputResources(KmsOutput& out)
     out.activeGammaBlobId = 0;
     destroyCompositorBlob(out.activeDamageBlobId);
     out.activeDamageBlobId = 0;
+    destroyCompositorBlob(out.activeHdrBlobId);
+    out.activeHdrBlobId = 0;
+    out.hdrEnabled = false;
+    out.desiredHdrEnabled = false;
+    out.hdrUpdatePending = false;
+    if (out.stagedOverlayFenceFd >= 0) {
+        ::close(out.stagedOverlayFenceFd);
+        out.stagedOverlayFenceFd = -1;
+    }
+    out.overlayStaged = false;
+    out.overlayActive = false;
+    out.stagedOverlayPlaneId = 0;
+    out.stagedOverlayFbId = 0;
+    out.stagedOverlayFbKey = 0;
+    out.activeOverlayPlaneId = 0;
+    out.activeOverlayFbId = 0;
+    out.currentOverlayFbKey = 0;
+    out.pendingOverlayFbKey = 0;
     out.hasPendingGammaOnResume = false;
     out.pendingGammaOnResume.clear();
     for (KmsDumbBuffer& buf : out.cursorBuffers) {
@@ -333,12 +352,285 @@ bool KmsDevice::setOutputAdaptiveSync(OutputId outputId, bool enabled)
     return true;
 }
 
+bool KmsDevice::supportsHdr(OutputId outputId) const noexcept
+{
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+    return conn && conn->hdrCapable && conn->hdrSupportsPq && conn->props.hdrOutputMetadata != 0;
+}
+
+bool KmsDevice::setOutputHdr(OutputId outputId, bool enabled, const ColorImageDescription& description)
+{
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+    if (!conn || conn->props.hdrOutputMetadata == 0) {
+        if (!enabled) {
+            out->hdrEnabled = false;
+            out->desiredHdrEnabled = false;
+            out->hdrUpdatePending = false;
+            m_scanoutConfigCache.clear();
+            return true;
+        }
+        return false;
+    }
+    if (enabled && (!conn->hdrCapable || !conn->hdrSupportsPq)) {
+        return false;
+    }
+
+    const bool prevDesiredHdrEnabled = out->desiredHdrEnabled;
+    const ColorImageDescription prevDesiredHdrDesc = out->desiredHdrDescription;
+    const bool prevHdrUpdatePending = out->hdrUpdatePending;
+    const bool prevFullModesetRequired = out->fullModesetRequired;
+
+    out->desiredHdrEnabled = enabled;
+    out->desiredHdrDescription = description;
+    out->hdrUpdatePending = true;
+    out->fullModesetRequired = true;
+    m_scanoutConfigCache.clear();
+
+    if (m_sessionActive && out->enabled && out->powerOn && out->currentFbId != 0 && !out->flipPending) {
+        KmsStagedOutputState st;
+        st.connectorId = out->connectorId;
+        st.crtcId = out->crtcId;
+        st.primaryPlaneId = out->primaryPlaneId;
+        st.cursorPlaneId = out->cursorPlaneId;
+        st.enabled = out->enabled;
+        st.powerOn = out->powerOn;
+        st.adaptiveSync = out->desiredAdaptiveSync;
+        st.primaryFbId = out->currentFbId;
+        st.primaryFbWidth = out->currentMode.width;
+        st.primaryFbHeight = out->currentMode.height;
+        applyCurrentPrimaryRectToStaged(*out, st);
+        st.fullModesetRequired = true;
+        if (out->currentMode.width > 0 && out->currentMode.height > 0) {
+            st.hasMode = true;
+            st.mode = out->currentMode;
+        }
+        if (conn->hasMaxBpc) {
+            st.setMaxBpc = true;
+            std::uint64_t bpc = computeMaxBpcForFormat(out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
+            if (enabled && conn->maxBpc >= 10) {
+                bpc = std::max<std::uint64_t>(bpc, 10);
+            }
+            st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
+        }
+        st.hasHdrUpdate = true;
+        st.hdrEnabled = enabled;
+        st.hdrDescription = description;
+        if (!testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr)) {
+            out->desiredHdrEnabled = prevDesiredHdrEnabled;
+            out->desiredHdrDescription = prevDesiredHdrDesc;
+            out->hdrUpdatePending = prevHdrUpdatePending;
+            out->fullModesetRequired = prevFullModesetRequired;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool KmsDevice::supportsOverlayPlanes(OutputId outputId) const noexcept
+{
+    const KmsOutput* const out = findOutputById(outputId);
+    return out && !out->overlayPlaneIds.empty();
+}
+
+std::vector<DrmFormatModifier> KmsDevice::overlayPlaneFormats(OutputId outputId) const
+{
+    std::vector<DrmFormatModifier> formats;
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return formats;
+    }
+    for (const std::uint32_t planeId : out->overlayPlaneIds) {
+        const KmsPlaneInfo* const plane = findPlane(planeId);
+        if (!plane) {
+            continue;
+        }
+        for (const DrmFormatModifier& fm : plane->formats) {
+            if (std::find(formats.begin(), formats.end(), fm) == formats.end()) {
+                formats.push_back(fm);
+            }
+        }
+    }
+    return formats;
+}
+
+std::uint32_t KmsDevice::findCompatibleOverlayPlane(const KmsOutput& out, std::uint32_t drmFormat,
+                                                    std::uint64_t modifier) const noexcept
+{
+    for (const std::uint32_t planeId : out.overlayPlaneIds) {
+        const KmsPlaneInfo* const plane = findPlane(planeId);
+        if (plane && primaryPlaneSupportsFormat(*plane, drmFormat, modifier)) {
+            return planeId;
+        }
+    }
+    return 0;
+}
+
+bool KmsDevice::testOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer)
+{
+    if (!m_initialized || !m_sessionActive || buffer.dmabuf.bufferKey == 0 || buffer.dmabuf.width <= 0
+        || buffer.dmabuf.height <= 0 || buffer.crtcW <= 0 || buffer.crtcH <= 0 || buffer.srcW16 == 0
+        || buffer.srcH16 == 0) {
+        return false;
+    }
+    if (buffer.bufferTransform != buffer.outputTransform) {
+        return false;
+    }
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out || !out->enabled || !out->powerOn || out->overlayPlaneIds.empty()) {
+        return false;
+    }
+    if (buffer.crtcX < 0 || buffer.crtcY < 0
+        || static_cast<std::int64_t>(buffer.crtcX) + buffer.crtcW > out->currentMode.width
+        || static_cast<std::int64_t>(buffer.crtcY) + buffer.crtcH > out->currentMode.height) {
+        return false;
+    }
+    const std::uint32_t planeId = findCompatibleOverlayPlane(*out, buffer.dmabuf.drmFormat, buffer.dmabuf.modifier);
+    if (planeId == 0) {
+        return false;
+    }
+    const FbCacheKey fbKey{outputId, buffer.dmabuf.bufferKey};
+    const bool alreadyCached = m_fbCache.contains(fbKey);
+    const std::uint32_t fbId = ensureDmabufFramebuffer(outputId, buffer.dmabuf);
+    if (fbId == 0) {
+        return false;
+    }
+
+    KmsStagedOutputState st;
+    st.connectorId = out->connectorId;
+    st.crtcId = out->crtcId;
+    st.primaryPlaneId = out->primaryPlaneId;
+    st.cursorPlaneId = out->cursorPlaneId;
+    st.enabled = out->enabled;
+    st.powerOn = out->powerOn;
+    st.adaptiveSync = out->desiredAdaptiveSync;
+    st.primaryFbId = out->currentFbId;
+    st.primaryFbWidth = out->currentMode.width;
+    st.primaryFbHeight = out->currentMode.height;
+    applyCurrentPrimaryRectToStaged(*out, st);
+    st.fullModesetRequired = out->fullModesetRequired;
+    st.clearLinkStatus = out->clearLinkStatus;
+    if (out->fullModesetRequired && out->currentMode.width > 0 && out->currentMode.height > 0) {
+        st.hasMode = true;
+        st.mode = out->currentMode;
+    }
+    if (const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+        conn && (out->fullModesetRequired || out->hdrUpdatePending) && conn->hasMaxBpc) {
+        st.setMaxBpc = true;
+        std::uint64_t bpc = computeMaxBpcForFormat(out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
+        if (out->desiredHdrEnabled && conn->maxBpc >= 10) {
+            bpc = std::max<std::uint64_t>(bpc, 10);
+        }
+        st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
+    }
+    if (out->hdrUpdatePending) {
+        st.hasHdrUpdate = true;
+        st.hdrEnabled = out->desiredHdrEnabled;
+        st.hdrDescription = out->desiredHdrDescription;
+    }
+    if (out->hasPendingGammaOnResume) {
+        st.hasGammaUpdate = true;
+        st.gammaLut = out->pendingGammaOnResume;
+    }
+    st.updateCursor = true;
+    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
+        st.cursorEnabled = true;
+        st.cursorFbId = out->cursorFbId;
+        st.cursorX = out->cursorX;
+        st.cursorY = out->cursorY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+    }
+    st.updateOverlay = true;
+    st.overlayPlaneId = planeId;
+    st.overlayEnabled = true;
+    st.overlayFbId = fbId;
+    st.overlayCrtcX = buffer.crtcX;
+    st.overlayCrtcY = buffer.crtcY;
+    st.overlayCrtcW = buffer.crtcW;
+    st.overlayCrtcH = buffer.crtcH;
+    st.overlaySrcX16 = buffer.srcX16;
+    st.overlaySrcY16 = buffer.srcY16;
+    st.overlaySrcW16 = buffer.srcW16;
+    st.overlaySrcH16 = buffer.srcH16;
+    st.overlayYuvCoefficients = buffer.yuvCoefficients;
+    st.overlayColorRange = buffer.colorRange;
+    st.overlayZpos = buffer.zpos;
+    st.disableOverlayPlaneIds = out->overlayPlaneIds;
+
+    const bool accepted = testOrCommitStaged({st}, /*commit=*/false, /*nonblockingPageFlip=*/false, nullptr);
+    if (!accepted && !alreadyCached && !isBufferBusy(outputId, buffer.dmabuf.bufferKey)) {
+        retireBuffer(outputId, buffer.dmabuf.bufferKey);
+    }
+    return accepted;
+}
+
+bool KmsDevice::stageOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer, int acquireSyncFd)
+{
+    auto closeFence = [&]() {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+            acquireSyncFd = -1;
+        }
+    };
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out || !m_initialized || !m_sessionActive || out->overlayPlaneIds.empty()) {
+        closeFence();
+        return false;
+    }
+    const std::uint32_t planeId = findCompatibleOverlayPlane(*out, buffer.dmabuf.drmFormat, buffer.dmabuf.modifier);
+    if (planeId == 0) {
+        closeFence();
+        return false;
+    }
+    const std::uint32_t fbId = ensureDmabufFramebuffer(outputId, buffer.dmabuf);
+    if (fbId == 0) {
+        closeFence();
+        return false;
+    }
+    if (out->stagedOverlayFenceFd >= 0) {
+        ::close(out->stagedOverlayFenceFd);
+        out->stagedOverlayFenceFd = -1;
+    }
+    out->overlayStaged = true;
+    out->stagedOverlayPlaneId = planeId;
+    out->stagedOverlayFbId = fbId;
+    out->stagedOverlayFbKey = buffer.dmabuf.bufferKey;
+    out->stagedOverlay = buffer;
+    out->stagedOverlayFenceFd = acquireSyncFd;
+    return true;
+}
+
+void KmsDevice::clearOverlayPlanes(OutputId outputId)
+{
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return;
+    }
+    if (out->stagedOverlayFenceFd >= 0) {
+        ::close(out->stagedOverlayFenceFd);
+        out->stagedOverlayFenceFd = -1;
+    }
+    out->overlayStaged = false;
+    out->stagedOverlayPlaneId = 0;
+    out->stagedOverlayFbId = 0;
+    out->stagedOverlayFbKey = 0;
+}
+
 bool KmsDevice::tryAsyncAtomicFlip(KmsOutput& out, std::uint32_t fbId, int atomicInFence,
                                    const std::vector<drm_mode_rect>& damageClips, void* flipUserData)
 {
     if (!m_initialized || !m_ops || m_drmFd < 0 || !m_supportsAtomicAsyncPageFlip || !m_sessionActive || fbId == 0
         || out.currentFbId == 0 || out.fullModesetRequired || out.hasPendingGammaOnResume || out.cursorCommitPending
-        || out.desiredAdaptiveSync != out.adaptiveSync) {
+        || out.desiredAdaptiveSync != out.adaptiveSync || out.hdrUpdatePending || out.overlayStaged
+        || out.overlayActive) {
         return false;
     }
     const KmsPlaneInfo* const primary = findPlane(out.primaryPlaneId);
@@ -450,9 +742,10 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
         CreatedBlobRecord& blobRec = createdBlobs.emplace_back();
         blobRec.connectorId = st.connectorId;
         blobRec.hasGammaUpdate = st.hasGammaUpdate;
+        blobRec.hasHdrUpdate = st.hasHdrUpdate;
 
         const bool wantActive = st.enabled && st.powerOn;
-        if (st.fullModesetRequired) {
+        if (st.fullModesetRequired || st.hasHdrUpdate) {
             needsModeset = true;
         }
 
@@ -468,6 +761,14 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             if (const KmsPlaneInfo* const cursorPlane = findPlane(st.cursorPlaneId)) {
                 addProp(cursorPlane->planeId, cursorPlane->props.fbId, 0);
                 addProp(cursorPlane->planeId, cursorPlane->props.crtcId, 0);
+            }
+            if (const KmsOutput* const existingOut = findOutputByConnector(st.connectorId)) {
+                for (const std::uint32_t ovId : existingOut->overlayPlaneIds) {
+                    if (const KmsPlaneInfo* const ovPlane = findPlane(ovId)) {
+                        addProp(ovPlane->planeId, ovPlane->props.fbId, 0);
+                        addProp(ovPlane->planeId, ovPlane->props.crtcId, 0);
+                    }
+                }
             }
             continue;
         }
@@ -486,12 +787,43 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             needsModeset = true;
         }
 
-        if (st.fullModesetRequired || st.hasMode) {
+        if (st.fullModesetRequired || st.hasMode || st.hasHdrUpdate) {
             if (st.setMaxBpc && conn->hasMaxBpc && conn->props.maxBpc != 0) {
                 addProp(conn->connectorId, conn->props.maxBpc, st.maxBpc);
             }
             if (st.clearLinkStatus && conn->hasLinkStatus && conn->props.linkStatus != 0) {
                 addProp(conn->connectorId, conn->props.linkStatus, DRM_MODE_LINK_STATUS_GOOD);
+            }
+        }
+
+        if (st.hasHdrUpdate && conn->props.hdrOutputMetadata != 0) {
+            if (st.hdrEnabled) {
+                const hdr_output_metadata hdrBlob = buildHdrOutputMetadataBlob(st.hdrDescription);
+                std::uint32_t hdrBlobId = 0;
+                if (!m_ops->createPropertyBlob(m_drmFd, &hdrBlob, sizeof(hdrBlob), hdrBlobId)) {
+                    buildOk = false;
+                    break;
+                }
+                blobRec.hdrBlobId = hdrBlobId;
+                addProp(conn->connectorId, conn->props.hdrOutputMetadata, hdrBlobId);
+                if (conn->props.colorspace != 0 && conn->hasBt2020RgbColorspace) {
+                    addProp(conn->connectorId, conn->props.colorspace, conn->bt2020RgbColorspaceValue);
+                }
+            } else {
+                addProp(conn->connectorId, conn->props.hdrOutputMetadata, 0);
+                if (conn->props.colorspace != 0) {
+                    addProp(conn->connectorId, conn->props.colorspace, conn->defaultColorspaceValue);
+                }
+            }
+        } else if (st.fullModesetRequired && conn->props.hdrOutputMetadata != 0) {
+            if (const KmsOutput* const existingOut = findOutputByConnector(st.connectorId)) {
+                addProp(conn->connectorId, conn->props.hdrOutputMetadata, existingOut->activeHdrBlobId);
+                if (conn->props.colorspace != 0) {
+                    const std::uint64_t csVal = (existingOut->hdrEnabled && conn->hasBt2020RgbColorspace)
+                        ? conn->bt2020RgbColorspaceValue
+                        : conn->defaultColorspaceValue;
+                    addProp(conn->connectorId, conn->props.colorspace, csVal);
+                }
             }
         }
 
@@ -549,6 +881,25 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             if (st.inFenceFd >= 0 && primary->props.inFenceFd != 0) {
                 addProp(primary->planeId, primary->props.inFenceFd, static_cast<std::uint64_t>(st.inFenceFd));
             }
+            if (isDrmFormatYuv(st.primaryDrmFormat) && st.primaryYuvCoefficients != YuvCoefficients::Identity) {
+                if (primary->props.colorEncoding != 0) {
+                    if (st.primaryYuvCoefficients == YuvCoefficients::Bt601 && primary->hasColorEncodingBt601) {
+                        addProp(primary->planeId, primary->props.colorEncoding, primary->colorEncodingBt601);
+                    } else if (st.primaryYuvCoefficients == YuvCoefficients::Bt2020
+                               && primary->hasColorEncodingBt2020) {
+                        addProp(primary->planeId, primary->props.colorEncoding, primary->colorEncodingBt2020);
+                    } else if (primary->hasColorEncodingBt709) {
+                        addProp(primary->planeId, primary->props.colorEncoding, primary->colorEncodingBt709);
+                    }
+                }
+                if (primary->props.colorRange != 0) {
+                    if (st.primaryColorRange == ColorRange::Full && primary->hasColorRangeFull) {
+                        addProp(primary->planeId, primary->props.colorRange, primary->colorRangeFull);
+                    } else if (primary->hasColorRangeLimited) {
+                        addProp(primary->planeId, primary->props.colorRange, primary->colorRangeLimited);
+                    }
+                }
+            }
             if (!st.damageClips.empty() && primary->props.fbDamageClips != 0) {
                 std::uint32_t damageBlobId = 0;
                 if (m_ops->createPropertyBlob(m_drmFd, st.damageClips.data(),
@@ -580,6 +931,64 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
                 }
             }
         }
+        if (st.updateOverlay) {
+            for (const std::uint32_t disPlaneId : st.disableOverlayPlaneIds) {
+                if (disPlaneId == st.overlayPlaneId && st.overlayEnabled) {
+                    continue;
+                }
+                if (const KmsPlaneInfo* const ovPlane = findPlane(disPlaneId)) {
+                    addProp(ovPlane->planeId, ovPlane->props.fbId, 0);
+                    addProp(ovPlane->planeId, ovPlane->props.crtcId, 0);
+                }
+            }
+            if (const KmsPlaneInfo* const ovPlane = findPlane(st.overlayPlaneId)) {
+                if (st.overlayEnabled && st.overlayFbId != 0 && st.overlayCrtcW > 0 && st.overlayCrtcH > 0) {
+                    addProp(ovPlane->planeId, ovPlane->props.fbId, st.overlayFbId);
+                    addProp(ovPlane->planeId, ovPlane->props.crtcId, crtc->crtcId);
+                    addProp(ovPlane->planeId, ovPlane->props.srcX, st.overlaySrcX16);
+                    addProp(ovPlane->planeId, ovPlane->props.srcY, st.overlaySrcY16);
+                    addProp(ovPlane->planeId, ovPlane->props.srcW, st.overlaySrcW16);
+                    addProp(ovPlane->planeId, ovPlane->props.srcH, st.overlaySrcH16);
+                    addProp(ovPlane->planeId, ovPlane->props.crtcX, static_cast<std::uint64_t>(st.overlayCrtcX));
+                    addProp(ovPlane->planeId, ovPlane->props.crtcY, static_cast<std::uint64_t>(st.overlayCrtcY));
+                    addProp(ovPlane->planeId, ovPlane->props.crtcW,
+                            static_cast<std::uint64_t>(std::max(0, st.overlayCrtcW)));
+                    addProp(ovPlane->planeId, ovPlane->props.crtcH,
+                            static_cast<std::uint64_t>(std::max(0, st.overlayCrtcH)));
+                    if (st.overlayInFenceFd >= 0 && ovPlane->props.inFenceFd != 0) {
+                        addProp(ovPlane->planeId, ovPlane->props.inFenceFd,
+                                static_cast<std::uint64_t>(st.overlayInFenceFd));
+                    }
+                    if (ovPlane->props.colorEncoding != 0 && st.overlayYuvCoefficients != YuvCoefficients::Identity) {
+                        if (st.overlayYuvCoefficients == YuvCoefficients::Bt601 && ovPlane->hasColorEncodingBt601) {
+                            addProp(ovPlane->planeId, ovPlane->props.colorEncoding, ovPlane->colorEncodingBt601);
+                        } else if (st.overlayYuvCoefficients == YuvCoefficients::Bt2020
+                                   && ovPlane->hasColorEncodingBt2020) {
+                            addProp(ovPlane->planeId, ovPlane->props.colorEncoding, ovPlane->colorEncodingBt2020);
+                        } else if (ovPlane->hasColorEncodingBt709) {
+                            addProp(ovPlane->planeId, ovPlane->props.colorEncoding, ovPlane->colorEncodingBt709);
+                        }
+                    }
+                    if (ovPlane->props.colorRange != 0 && st.overlayYuvCoefficients != YuvCoefficients::Identity) {
+                        if (st.overlayColorRange == ColorRange::Full && ovPlane->hasColorRangeFull) {
+                            addProp(ovPlane->planeId, ovPlane->props.colorRange, ovPlane->colorRangeFull);
+                        } else if (ovPlane->hasColorRangeLimited) {
+                            addProp(ovPlane->planeId, ovPlane->props.colorRange, ovPlane->colorRangeLimited);
+                        }
+                    }
+                    if (ovPlane->hasZpos && !ovPlane->zposImmutable && ovPlane->props.zpos != 0) {
+                        const std::uint64_t maxZ =
+                            (ovPlane->zposMax >= ovPlane->zposMin) ? ovPlane->zposMax : st.overlayZpos;
+                        const std::uint64_t clampedZ =
+                            std::clamp<std::uint64_t>(st.overlayZpos, ovPlane->zposMin, maxZ);
+                        addProp(ovPlane->planeId, ovPlane->props.zpos, clampedZ);
+                    }
+                } else {
+                    addProp(ovPlane->planeId, ovPlane->props.fbId, 0);
+                    addProp(ovPlane->planeId, ovPlane->props.crtcId, 0);
+                }
+            }
+        }
     }
 
     auto rollbackCreatedBlobs = [&]() {
@@ -587,6 +996,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             destroyCompositorBlob(rec.modeBlobId);
             destroyCompositorBlob(rec.gammaBlobId);
             destroyCompositorBlob(rec.damageBlobId);
+            destroyCompositorBlob(rec.hdrBlobId);
         }
     };
 
@@ -633,6 +1043,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             destroyCompositorBlob(rec.modeBlobId);
             destroyCompositorBlob(rec.gammaBlobId);
             destroyCompositorBlob(rec.damageBlobId);
+            destroyCompositorBlob(rec.hdrBlobId);
             continue;
         }
         const bool wantActive = st.enabled && st.powerOn;
@@ -656,6 +1067,13 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             out->hasPendingGammaOnResume = false;
             out->pendingGammaOnResume.clear();
         }
+        if (rec.hasHdrUpdate) {
+            destroyCompositorBlob(out->activeHdrBlobId);
+            out->activeHdrBlobId = rec.hdrBlobId;
+            out->hdrEnabled = st.hdrEnabled;
+            out->desiredHdrEnabled = st.hdrEnabled;
+            out->hdrUpdatePending = false;
+        }
         // Damage clips are consumed by the kernel during atomic commit.
         destroyCompositorBlob(out->activeDamageBlobId);
         out->activeDamageBlobId = 0;
@@ -673,11 +1091,27 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             out->hwCursorVisible = false;
             out->cursorCommitPending = false;
             out->cursorFbId = 0;
+            out->overlayActive = false;
+            out->activeOverlayPlaneId = 0;
+            out->activeOverlayFbId = 0;
+            out->currentOverlayFbKey = 0;
+            out->pendingOverlayFbKey = 0;
             out->fullModesetRequired = true;
             releasedAnyInactive = true;
         } else {
             if (st.updateCursor) {
                 out->cursorCommitPending = false;
+            }
+            if (st.updateOverlay) {
+                if (st.overlayEnabled && st.overlayFbId != 0) {
+                    out->overlayActive = true;
+                    out->activeOverlayPlaneId = st.overlayPlaneId;
+                    out->activeOverlayFbId = st.overlayFbId;
+                } else {
+                    out->overlayActive = false;
+                    out->activeOverlayPlaneId = 0;
+                    out->activeOverlayFbId = 0;
+                }
             }
             if (st.primaryFbId != 0) {
                 out->currentFbId = st.primaryFbId;
@@ -748,7 +1182,22 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
         st.clearLinkStatus = out->clearLinkStatus;
         if (conn->hasMaxBpc) {
             st.setMaxBpc = true;
-            st.maxBpc = computeMaxBpcForFormat(out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
+            std::uint64_t bpc = computeMaxBpcForFormat(out->currentScanoutFormat, conn->minBpc, conn->maxBpc);
+            if (out->desiredHdrEnabled && conn->maxBpc >= 10) {
+                bpc = std::max<std::uint64_t>(bpc, 10);
+            }
+            st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
+        }
+        if (out->hdrUpdatePending) {
+            st.hasHdrUpdate = true;
+            st.hdrEnabled = out->desiredHdrEnabled;
+            st.hdrDescription = out->desiredHdrDescription;
+        }
+        if (out->overlayActive || out->overlayStaged) {
+            st.updateOverlay = true;
+            st.overlayEnabled = false;
+            st.overlayPlaneId = out->activeOverlayPlaneId;
+            st.disableOverlayPlaneIds = out->overlayPlaneIds;
         }
 
         if (prop.enabled) {
@@ -780,7 +1229,15 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
     }
 
     // Validate and commit all proposed connectors together in one atomic request.
-    return testOrCommitStaged(staged, commit, /*nonblockingPageFlip=*/false, nullptr);
+    if (!testOrCommitStaged(staged, commit, /*nonblockingPageFlip=*/false, nullptr)) {
+        return false;
+    }
+    if (commit) {
+        for (const OutputConfigProposal& prop : proposals) {
+            clearOverlayPlanes(prop.output);
+        }
+    }
+    return true;
 }
 
 bool KmsDevice::setOutputPowerMode(OutputId outputId, bool powerOn)
@@ -961,7 +1418,11 @@ void KmsDevice::releaseRetiredFramebuffers()
         for (const KmsOutput& out : m_outputs) {
             if (out.outputId == it->outputId
                 && (out.currentFbKey == it->bufferKey || out.pendingFbKey == it->bufferKey
-                    || (it->fbId != 0 && out.currentFbId == it->fbId))) {
+                    || out.currentOverlayFbKey == it->bufferKey || out.pendingOverlayFbKey == it->bufferKey
+                    || out.stagedOverlayFbKey == it->bufferKey
+                    || (it->fbId != 0
+                        && (out.currentFbId == it->fbId || out.activeOverlayFbId == it->fbId
+                            || out.stagedOverlayFbId == it->fbId)))) {
                 stillInUse = true;
                 break;
             }
@@ -997,7 +1458,8 @@ bool KmsDevice::isBufferBusy(OutputId outputId, std::uint64_t bufferKey) const n
     if (!out) {
         return false;
     }
-    return out->currentFbKey == bufferKey || out->pendingFbKey == bufferKey;
+    return out->currentFbKey == bufferKey || out->pendingFbKey == bufferKey || out->currentOverlayFbKey == bufferKey
+        || out->pendingOverlayFbKey == bufferKey || out->stagedOverlayFbKey == bufferKey;
 }
 
 bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
@@ -1012,23 +1474,29 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
     };
 
     if (!m_initialized || !m_sessionActive) {
+        clearOverlayPlanes(outputId);
         closeFence();
         return false;
     }
     KmsOutput* const out = findOutputById(outputId);
     if (!out || !out->enabled || !out->powerOn || out->flipPending) {
+        if (out && !out->flipPending) {
+            clearOverlayPlanes(outputId);
+        }
         closeFence();
         return false;
     }
     const KmsConnectorInfo* const conn = findConnector(out->connectorId);
     const KmsPlaneInfo* const primary = findPlane(out->primaryPlaneId);
     if (!conn || !primary) {
+        clearOverlayPlanes(outputId);
         closeFence();
         return false;
     }
 
     const std::uint32_t fbId = ensureDmabufFramebuffer(outputId, buffer);
     if (fbId == 0) {
+        clearOverlayPlanes(outputId);
         closeFence();
         return false;
     }
@@ -1094,13 +1562,64 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
         st.hasMode = true;
         st.mode = out->currentMode;
     }
-    if (out->fullModesetRequired && conn->hasMaxBpc) {
+    if ((out->fullModesetRequired || out->hdrUpdatePending) && conn->hasMaxBpc) {
         st.setMaxBpc = true;
-        st.maxBpc = computeMaxBpcForFormat(buffer.drmFormat, conn->minBpc, conn->maxBpc);
+        std::uint64_t bpc = computeMaxBpcForFormat(buffer.drmFormat, conn->minBpc, conn->maxBpc);
+        if (out->desiredHdrEnabled && conn->maxBpc >= 10) {
+            bpc = std::max<std::uint64_t>(bpc, 10);
+        }
+        st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
+    }
+    if (out->hdrUpdatePending) {
+        st.hasHdrUpdate = true;
+        st.hdrEnabled = out->desiredHdrEnabled;
+        st.hdrDescription = out->desiredHdrDescription;
     }
     if (out->hasPendingGammaOnResume) {
         st.hasGammaUpdate = true;
         st.gammaLut = out->pendingGammaOnResume;
+    }
+
+    int overlayInFence = -1;
+    std::uint64_t stagedOvFbKey = 0;
+    if (out->overlayStaged && out->stagedOverlayPlaneId != 0 && out->stagedOverlayFbId != 0) {
+        if (out->stagedOverlayFenceFd >= 0) {
+            const KmsPlaneInfo* const ovPlane = findPlane(out->stagedOverlayPlaneId);
+            if (ovPlane && ovPlane->props.inFenceFd != 0) {
+                overlayInFence = out->stagedOverlayFenceFd;
+            } else {
+                (void)waitSyncFile(out->stagedOverlayFenceFd, 1000);
+                ::close(out->stagedOverlayFenceFd);
+            }
+            out->stagedOverlayFenceFd = -1;
+        }
+        st.updateOverlay = true;
+        st.overlayPlaneId = out->stagedOverlayPlaneId;
+        st.overlayEnabled = true;
+        st.overlayFbId = out->stagedOverlayFbId;
+        st.overlayCrtcX = out->stagedOverlay.crtcX;
+        st.overlayCrtcY = out->stagedOverlay.crtcY;
+        st.overlayCrtcW = out->stagedOverlay.crtcW;
+        st.overlayCrtcH = out->stagedOverlay.crtcH;
+        st.overlaySrcX16 = out->stagedOverlay.srcX16;
+        st.overlaySrcY16 = out->stagedOverlay.srcY16;
+        st.overlaySrcW16 = out->stagedOverlay.srcW16;
+        st.overlaySrcH16 = out->stagedOverlay.srcH16;
+        st.overlayInFenceFd = overlayInFence;
+        st.overlayYuvCoefficients = out->stagedOverlay.yuvCoefficients;
+        st.overlayColorRange = out->stagedOverlay.colorRange;
+        st.overlayZpos = out->stagedOverlay.zpos;
+        st.disableOverlayPlaneIds = out->overlayPlaneIds;
+        stagedOvFbKey = out->stagedOverlayFbKey;
+        out->overlayStaged = false;
+        out->stagedOverlayPlaneId = 0;
+        out->stagedOverlayFbId = 0;
+        out->stagedOverlayFbKey = 0;
+    } else if (out->overlayActive) {
+        st.updateOverlay = true;
+        st.overlayEnabled = false;
+        st.overlayPlaneId = out->activeOverlayPlaneId;
+        st.disableOverlayPlaneIds = out->overlayPlaneIds;
     }
 
     st.updateCursor = true;
@@ -1116,12 +1635,16 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
 
     const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
     closeFence();
+    if (overlayInFence >= 0) {
+        ::close(overlayInFence);
+    }
     if (!ok) {
         return false;
     }
 
     out->currentScanoutFormat = buffer.drmFormat;
     out->pendingFbKey = buffer.bufferKey;
+    out->pendingOverlayFbKey = stagedOvFbKey;
     out->pendingHasCustomRect = false;
     out->pendingFlipKind = KmsPendingFlipKind::Dmabuf;
     out->pendingWasAsyncFlip = false;
@@ -1207,6 +1730,10 @@ bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& 
         out->desiredAdaptiveSync,
         cursorActive,
         out->hasPendingGammaOnResume,
+        out->overlayActive || out->overlayStaged,
+        out->hdrUpdatePending,
+        buffer.yuvCoefficients,
+        buffer.colorRange,
     };
     if (const auto it = m_scanoutConfigCache.find(cacheKey); it != m_scanoutConfigCache.end()) {
         if (!it->second) {
@@ -1243,15 +1770,32 @@ bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& 
     st.primarySrcY16 = buffer.srcY16;
     st.primarySrcW16 = buffer.srcW16;
     st.primarySrcH16 = buffer.srcH16;
+    st.primaryYuvCoefficients = buffer.yuvCoefficients;
+    st.primaryColorRange = buffer.colorRange;
     st.fullModesetRequired = out->fullModesetRequired;
     st.clearLinkStatus = out->clearLinkStatus;
     if (out->fullModesetRequired && out->currentMode.width > 0 && out->currentMode.height > 0) {
         st.hasMode = true;
         st.mode = out->currentMode;
     }
-    if (out->fullModesetRequired && conn->hasMaxBpc) {
+    if ((out->fullModesetRequired || out->hdrUpdatePending) && conn->hasMaxBpc) {
         st.setMaxBpc = true;
-        st.maxBpc = computeMaxBpcForFormat(buffer.dmabuf.drmFormat, conn->minBpc, conn->maxBpc);
+        std::uint64_t bpc = computeMaxBpcForFormat(buffer.dmabuf.drmFormat, conn->minBpc, conn->maxBpc);
+        if (out->desiredHdrEnabled && conn->maxBpc >= 10) {
+            bpc = std::max<std::uint64_t>(bpc, 10);
+        }
+        st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
+    }
+    if (out->hdrUpdatePending) {
+        st.hasHdrUpdate = true;
+        st.hdrEnabled = out->desiredHdrEnabled;
+        st.hdrDescription = out->desiredHdrDescription;
+    }
+    if (out->overlayActive || out->overlayStaged) {
+        st.updateOverlay = true;
+        st.overlayEnabled = false;
+        st.overlayPlaneId = out->activeOverlayPlaneId;
+        st.disableOverlayPlaneIds = out->overlayPlaneIds;
     }
     if (out->hasPendingGammaOnResume) {
         st.hasGammaUpdate = true;
@@ -1383,6 +1927,8 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
     st.primarySrcY16 = buffer.srcY16;
     st.primarySrcW16 = buffer.srcW16;
     st.primarySrcH16 = buffer.srcH16;
+    st.primaryYuvCoefficients = buffer.yuvCoefficients;
+    st.primaryColorRange = buffer.colorRange;
     st.inFenceFd = atomicInFence;
     st.fullModesetRequired = out->fullModesetRequired;
     st.clearLinkStatus = out->clearLinkStatus;
@@ -1390,9 +1936,24 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         st.hasMode = true;
         st.mode = out->currentMode;
     }
-    if (out->fullModesetRequired && conn->hasMaxBpc) {
+    if ((out->fullModesetRequired || out->hdrUpdatePending) && conn->hasMaxBpc) {
         st.setMaxBpc = true;
-        st.maxBpc = computeMaxBpcForFormat(buffer.dmabuf.drmFormat, conn->minBpc, conn->maxBpc);
+        std::uint64_t bpc = computeMaxBpcForFormat(buffer.dmabuf.drmFormat, conn->minBpc, conn->maxBpc);
+        if (out->desiredHdrEnabled && conn->maxBpc >= 10) {
+            bpc = std::max<std::uint64_t>(bpc, 10);
+        }
+        st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
+    }
+    if (out->hdrUpdatePending) {
+        st.hasHdrUpdate = true;
+        st.hdrEnabled = out->desiredHdrEnabled;
+        st.hdrDescription = out->desiredHdrDescription;
+    }
+    if (out->overlayActive || out->overlayStaged) {
+        st.updateOverlay = true;
+        st.overlayEnabled = false;
+        st.overlayPlaneId = out->activeOverlayPlaneId;
+        st.disableOverlayPlaneIds = out->overlayPlaneIds;
     }
     if (out->hasPendingGammaOnResume) {
         st.hasGammaUpdate = true;
@@ -1428,6 +1989,10 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         out->desiredAdaptiveSync,
         cursorActive,
         out->hasPendingGammaOnResume,
+        out->overlayActive || out->overlayStaged,
+        out->hdrUpdatePending,
+        buffer.yuvCoefficients,
+        buffer.colorRange,
     };
 
     const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
@@ -1435,6 +2000,9 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
     if (!ok) {
         m_scanoutConfigCache.erase(cacheKey);
         return false;
+    }
+    if (out->overlayStaged) {
+        clearOverlayPlanes(outputId);
     }
 
     out->currentScanoutFormat = buffer.dmabuf.drmFormat;
@@ -1521,9 +2089,24 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
         st.mode = out->currentMode;
     }
     if (const KmsConnectorInfo* const conn = findConnector(out->connectorId);
-        out->fullModesetRequired && conn && conn->hasMaxBpc) {
+        (out->fullModesetRequired || out->hdrUpdatePending) && conn && conn->hasMaxBpc) {
         st.setMaxBpc = true;
-        st.maxBpc = computeMaxBpcForFormat(DRM_FORMAT_XRGB8888, conn->minBpc, conn->maxBpc);
+        std::uint64_t bpc = computeMaxBpcForFormat(DRM_FORMAT_XRGB8888, conn->minBpc, conn->maxBpc);
+        if (out->desiredHdrEnabled && conn->maxBpc >= 10) {
+            bpc = std::max<std::uint64_t>(bpc, 10);
+        }
+        st.maxBpc = std::clamp(bpc, conn->minBpc > 0 ? conn->minBpc : 8, conn->maxBpc > 0 ? conn->maxBpc : bpc);
+    }
+    if (out->hdrUpdatePending) {
+        st.hasHdrUpdate = true;
+        st.hdrEnabled = out->desiredHdrEnabled;
+        st.hdrDescription = out->desiredHdrDescription;
+    }
+    if (out->overlayActive || out->overlayStaged) {
+        st.updateOverlay = true;
+        st.overlayEnabled = false;
+        st.overlayPlaneId = out->activeOverlayPlaneId;
+        st.disableOverlayPlaneIds = out->overlayPlaneIds;
     }
     if (out->hasPendingGammaOnResume) {
         st.hasGammaUpdate = true;
@@ -1559,6 +2142,9 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
 
     if (!testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData)) {
         return false;
+    }
+    if (out->overlayStaged) {
+        clearOverlayPlanes(outputId);
     }
     out->currentScanoutFormat = DRM_FORMAT_XRGB8888;
     out->pendingWasAsyncFlip = false;
@@ -1789,6 +2375,7 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
             if (out->pendingFlipKind == KmsPendingFlipKind::DirectScanout) {
                 ev.wasDirectScanout = true;
                 out->currentFbKey = out->pendingFbKey;
+                out->currentOverlayFbKey = 0;
                 out->currentHasCustomRect = out->pendingHasCustomRect;
                 out->currentCrtcX = out->pendingCrtcX;
                 out->currentCrtcY = out->pendingCrtcY;
@@ -1800,9 +2387,11 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
                 out->currentSrcH16 = out->pendingSrcH16;
             } else if (out->pendingFlipKind == KmsPendingFlipKind::Dmabuf) {
                 out->currentFbKey = out->pendingFbKey;
+                out->currentOverlayFbKey = out->pendingOverlayFbKey;
                 out->currentHasCustomRect = false;
             } else if (out->pendingFlipKind == KmsPendingFlipKind::ShmFallback) {
                 out->currentFbKey = 0;
+                out->currentOverlayFbKey = 0;
                 out->currentHasCustomRect = false;
             } else if (out->pendingFlipKind == KmsPendingFlipKind::CursorOnly) {
                 ev.wasCursorOnly = true;
@@ -1810,6 +2399,7 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
             ev.wasAsyncFlip = out->pendingWasAsyncFlip;
             out->pendingWasAsyncFlip = false;
             out->pendingFbKey = 0;
+            out->pendingOverlayFbKey = 0;
             out->pendingHasCustomRect = false;
             out->pendingFlipKind = KmsPendingFlipKind::None;
             out->flipPending = false;
@@ -1895,12 +2485,79 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
                 existing->pipeIndex = asgn.pipeIndex;
                 existing->primaryPlaneId = asgn.primaryPlaneId;
                 existing->cursorPlaneId = asgn.cursorPlaneId;
+                existing->overlayPlaneIds = asgn.overlayPlaneIds;
                 existing->fullModesetRequired = true;
                 existing->flipPending = false;
                 existing->pendingWasAsyncFlip = false;
                 existing->pendingFbKey = 0;
+                existing->currentOverlayFbKey = 0;
+                existing->pendingOverlayFbKey = 0;
+                existing->overlayActive = false;
+                existing->activeOverlayPlaneId = 0;
+                existing->activeOverlayFbId = 0;
+                if (existing->stagedOverlayFenceFd >= 0) {
+                    ::close(existing->stagedOverlayFenceFd);
+                    existing->stagedOverlayFenceFd = -1;
+                }
+                existing->overlayStaged = false;
+                existing->stagedOverlayPlaneId = 0;
+                existing->stagedOverlayFbId = 0;
+                existing->stagedOverlayFbKey = 0;
                 existing->pendingFlipKind = KmsPendingFlipKind::None;
                 outResult.reassignedConnectors.push_back(asgn.connectorId);
+            } else {
+                const auto planeInNew = [&](std::uint32_t pid) {
+                    return pid != 0
+                        && std::find(asgn.overlayPlaneIds.begin(), asgn.overlayPlaneIds.end(), pid)
+                        != asgn.overlayPlaneIds.end();
+                };
+                if ((existing->activeOverlayPlaneId != 0 && !planeInNew(existing->activeOverlayPlaneId))
+                    || (existing->stagedOverlayPlaneId != 0 && !planeInNew(existing->stagedOverlayPlaneId))) {
+                    if (existing->stagedOverlayFenceFd >= 0) {
+                        ::close(existing->stagedOverlayFenceFd);
+                        existing->stagedOverlayFenceFd = -1;
+                    }
+                    existing->overlayStaged = false;
+                    existing->stagedOverlayPlaneId = 0;
+                    existing->stagedOverlayFbId = 0;
+                    existing->stagedOverlayFbKey = 0;
+
+                    bool disabledSync = false;
+                    if (m_sessionActive && !existing->flipPending && existing->overlayActive
+                        && existing->activeOverlayPlaneId != 0 && existing->currentFbId != 0) {
+                        KmsStagedOutputState disableSt;
+                        disableSt.connectorId = existing->connectorId;
+                        disableSt.crtcId = existing->crtcId;
+                        disableSt.primaryPlaneId = existing->primaryPlaneId;
+                        disableSt.cursorPlaneId = existing->cursorPlaneId;
+                        disableSt.enabled = existing->enabled;
+                        disableSt.powerOn = existing->powerOn;
+                        disableSt.adaptiveSync = existing->desiredAdaptiveSync;
+                        disableSt.primaryFbId = existing->currentFbId;
+                        disableSt.primaryFbWidth = existing->currentMode.width;
+                        disableSt.primaryFbHeight = existing->currentMode.height;
+                        applyCurrentPrimaryRectToStaged(*existing, disableSt);
+                        disableSt.updateOverlay = true;
+                        disableSt.overlayEnabled = false;
+                        disableSt.overlayPlaneId = existing->activeOverlayPlaneId;
+                        disableSt.disableOverlayPlaneIds = existing->overlayPlaneIds;
+                        disabledSync =
+                            testOrCommitStaged({disableSt}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+                    }
+                    if (!existing->overlayActive || disabledSync) {
+                        existing->overlayActive = false;
+                        existing->activeOverlayPlaneId = 0;
+                        existing->activeOverlayFbId = 0;
+                        existing->currentOverlayFbKey = 0;
+                        existing->pendingOverlayFbKey = 0;
+                    } else {
+                        // A page flip is in flight or the synchronous disable failed: force a full modeset
+                        // and keep current/pending overlay FB keys pinned until the flip/modeset completes.
+                        existing->fullModesetRequired = true;
+                        outResult.reassignedConnectors.push_back(asgn.connectorId);
+                    }
+                }
+                existing->overlayPlaneIds = asgn.overlayPlaneIds;
             }
             if (isBadLink) {
                 // Reload modes and force full modeset with link-status reset to GOOD.
@@ -1926,6 +2583,7 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
             added.pipeIndex = asgn.pipeIndex;
             added.primaryPlaneId = asgn.primaryPlaneId;
             added.cursorPlaneId = asgn.cursorPlaneId;
+            added.overlayPlaneIds = asgn.overlayPlaneIds;
             added.enabled = true;
             added.powerOn = true;
             added.fullModesetRequired = true;
@@ -1952,6 +2610,19 @@ void KmsDevice::onSessionPaused()
         out.flipPending = false;
         out.pendingWasAsyncFlip = false;
         out.pendingFbKey = 0;
+        out.pendingOverlayFbKey = 0;
+        out.currentOverlayFbKey = 0;
+        out.overlayActive = false;
+        out.activeOverlayPlaneId = 0;
+        out.activeOverlayFbId = 0;
+        if (out.stagedOverlayFenceFd >= 0) {
+            ::close(out.stagedOverlayFenceFd);
+            out.stagedOverlayFenceFd = -1;
+        }
+        out.overlayStaged = false;
+        out.stagedOverlayPlaneId = 0;
+        out.stagedOverlayFbId = 0;
+        out.stagedOverlayFbKey = 0;
         out.pendingHasCustomRect = false;
         out.pendingFlipKind = KmsPendingFlipKind::None;
     }

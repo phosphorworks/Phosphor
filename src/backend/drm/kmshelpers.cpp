@@ -281,7 +281,83 @@ EdidMetadata parseEdidMetadata(std::span<const std::uint8_t> edidBytes)
         meta.serial = std::to_string(numericSerial);
     }
 
+    // Parse CTA-861.3 extension blocks for HDR Static Metadata Data Block (Extended Tag 0x06).
+    const std::size_t extCount = edidBytes[126];
+    for (std::size_t ext = 1; ext <= extCount && (ext + 1) * 128 <= edidBytes.size(); ++ext) {
+        const std::uint8_t* const eblk = edidBytes.data() + ext * 128;
+        if (eblk[0] != 0x02u || eblk[1] < 0x03u) {
+            continue;
+        }
+        const std::size_t dtdOffset = eblk[2];
+        if (dtdOffset < 4 || dtdOffset > 127) {
+            continue;
+        }
+        std::size_t pos = 4;
+        while (pos < dtdOffset) {
+            const std::uint8_t hdr = eblk[pos];
+            const std::uint8_t tag = static_cast<std::uint8_t>((hdr >> 5) & 0x07u);
+            const std::size_t len = static_cast<std::size_t>(hdr & 0x1Fu);
+            if (pos + 1 + len > dtdOffset) {
+                break;
+            }
+            if (tag == 0x07u && len >= 3 && eblk[pos + 1] == 0x06u) {
+                const std::uint8_t eotfMask = eblk[pos + 2];
+                const std::uint8_t smMask = eblk[pos + 3];
+                meta.hdrSupportsPq = (eotfMask & (1u << 2)) != 0;
+                meta.hdrSupportsHlg = (eotfMask & (1u << 3)) != 0;
+                meta.hdrCapable = (meta.hdrSupportsPq || meta.hdrSupportsHlg) && ((smMask & 0x01u) != 0);
+                if (len >= 4 && eblk[pos + 4] > 0) {
+                    meta.hdrMaxLuminanceNits = 50.0f * std::pow(2.0f, static_cast<float>(eblk[pos + 4]) / 32.0f);
+                }
+                if (len >= 5 && eblk[pos + 5] > 0) {
+                    meta.hdrMaxFallNits = 50.0f * std::pow(2.0f, static_cast<float>(eblk[pos + 5]) / 32.0f);
+                }
+                if (len >= 6 && eblk[pos + 6] > 0 && meta.hdrMaxLuminanceNits > 0.0f) {
+                    const float ratio = static_cast<float>(eblk[pos + 6]) / 255.0f;
+                    meta.hdrMinLuminanceNits = meta.hdrMaxLuminanceNits * (ratio * ratio) / 100.0f;
+                }
+            }
+            pos += 1 + len;
+        }
+    }
+
     meta.valid = true;
+    return meta;
+}
+
+hdr_output_metadata buildHdrOutputMetadataBlob(const ColorImageDescription& description) noexcept
+{
+    hdr_output_metadata meta{};
+    meta.metadata_type = 0; // HDMI_STATIC_METADATA_TYPE1
+    auto& t1 = meta.hdmi_metadata_type1;
+    t1.eotf = (description.transfer == TransferFunction::Hlg) ? 3u : 2u; // ST.2084 PQ = 2, HLG = 3
+    t1.metadata_type = 0; // Static Metadata Type 1
+
+    const auto toChroma = [](float v) noexcept -> std::uint16_t {
+        const double scaled = std::clamp(static_cast<double>(v) * 50000.0, 0.0, 50000.0);
+        return static_cast<std::uint16_t>(std::lround(scaled));
+    };
+    const ColorPrimariesCoords& p =
+        description.hasMasteringDisplay ? description.masteringPrimaries : description.primariesCoords;
+    t1.display_primaries[0].x = toChroma(p.r.x);
+    t1.display_primaries[0].y = toChroma(p.r.y);
+    t1.display_primaries[1].x = toChroma(p.g.x);
+    t1.display_primaries[1].y = toChroma(p.g.y);
+    t1.display_primaries[2].x = toChroma(p.b.x);
+    t1.display_primaries[2].y = toChroma(p.b.y);
+    t1.white_point.x = toChroma(p.w.x);
+    t1.white_point.y = toChroma(p.w.y);
+
+    const float maxMaster =
+        description.hasMasteringDisplay ? description.masteringMaxLuminanceNits : description.maxLuminanceNits;
+    const float minMaster =
+        description.hasMasteringDisplay ? description.masteringMinLuminanceNits : description.minLuminanceNits;
+    t1.max_display_mastering_luminance =
+        static_cast<std::uint16_t>(std::clamp(std::lround(static_cast<double>(maxMaster)), 1l, 65535l));
+    t1.min_display_mastering_luminance =
+        static_cast<std::uint16_t>(std::clamp(std::lround(static_cast<double>(minMaster) * 10000.0), 0l, 65535l));
+    t1.max_cll = static_cast<std::uint16_t>(std::min<std::uint32_t>(description.maxCll, 65535u));
+    t1.max_fall = static_cast<std::uint16_t>(std::min<std::uint32_t>(description.maxFall, 65535u));
     return meta;
 }
 
@@ -425,7 +501,26 @@ std::vector<KmsAssignment> matchConnectorsToCrtcs(const std::vector<KmsConnector
             crtc.pipeIndex,
             primaryPlaneId,
             cursorPlaneId,
+            {},
         });
+    }
+
+    // Distribute unused overlay planes round-robin so every matched CRTC gets at least one when available.
+    bool assignedAny = true;
+    while (assignedAny) {
+        assignedAny = false;
+        for (KmsAssignment& asgn : assignments) {
+            const std::uint32_t pipeBit = std::uint32_t{1} << asgn.pipeIndex;
+            for (std::size_t p = 0; p < planes.size(); ++p) {
+                if (!planeUsed[p] && planes[p].type == KmsPlaneType::Overlay
+                    && (planes[p].possibleCrtcsMask & pipeBit) != 0) {
+                    asgn.overlayPlaneIds.push_back(planes[p].planeId);
+                    planeUsed[p] = true;
+                    assignedAny = true;
+                    break;
+                }
+            }
+        }
     }
 
     return assignments;

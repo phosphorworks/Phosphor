@@ -45,6 +45,10 @@ struct RendererStats
     std::uint64_t liveBlurDraws = 0;
     std::uint64_t analyticShadowDraws = 0;
     std::uint64_t wobblyDraws = 0;
+    std::uint64_t hdrFramesRendered = 0;
+    std::uint64_t colorManagedDraws = 0;
+    std::uint64_t yuvDraws = 0;
+    std::uint64_t overlayPlaneFrames = 0;
 };
 
 /**
@@ -189,6 +193,29 @@ private:
     };
     static_assert(sizeof(WobblyParamsStd140) == 176);
 
+    struct alignas(16) ColorParamsStd140
+    {
+        // First 144 bytes match QuadParamsStd140 identically for shared quad.vert.
+        float dstRectPx[4];
+        float outputSizePx[4];
+        float srcUv[4];
+        float colorRgba[4];
+        float cornerRadiiPx[4];
+        std::int32_t flags[4];
+        float cutoutRectPx[4];
+        float cutoutRadiiPx[4];
+        float shadowParams[4];
+        // Color management / YUV / HDR encode parameters (112 bytes -> 256 bytes total).
+        float primariesCol0[4];
+        float primariesCol1[4];
+        float primariesCol2[4];
+        std::int32_t colorFlags[4];
+        float srcLuminance[4];
+        float dstLuminance[4];
+        float colorExtra[4];
+    };
+    static_assert(sizeof(ColorParamsStd140) == 256);
+
     enum class PipelineKind : std::uint8_t {
         Solid = 0,
         Textured = 1,
@@ -198,6 +225,9 @@ private:
         KawaseUp = 5,
         BlurComposite = 6,
         Wobbly = 7,
+        ColorTextured = 8,
+        YuvTextured = 9,
+        HdrEncode = 10,
     };
 
     struct StaticBlurCacheEntry
@@ -209,6 +239,7 @@ private:
         std::unique_ptr<QRhiRenderPassDescriptor> blurRpDesc;
         std::unique_ptr<QRhiTextureRenderTarget> blurRt;
         QSize pixelSize;
+        QRhiTexture::Format format = QRhiTexture::RGBA8;
         std::uint64_t cachedRevision = 0;
         std::uint16_t cachedRadiusPx = 0;
         bool valid = false;
@@ -282,6 +313,8 @@ private:
         std::uint32_t liveKawaseFirstSlot = 0;
         std::uint32_t liveKawasePassCount = 0;
         bool blendEnabled = false;
+        bool useColorShader = false;
+        bool useYuvShader = false;
     };
 
     struct AcquiredTarget
@@ -340,6 +373,7 @@ private:
     [[nodiscard]] bool ensureUboCapacity(std::size_t requiredDraws);
     [[nodiscard]] bool ensureSurfaceSrb(SurfaceTextureEntry& entry);
     [[nodiscard]] bool ensureDmabufSrb(ClientDmabufPool::ImportedEntry& entry);
+    [[nodiscard]] bool ensureDmabufYuvSrb(ClientDmabufPool::ImportedEntry& entry);
     [[nodiscard]] bool ensureExternalSrb(ExternalTextureEntry& entry);
     [[nodiscard]] GammaLutEntry* uploadOutputGammaLut(Compositor& compositor, OutputId outputId, QRhiCommandBuffer* cb);
     [[nodiscard]] bool ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt);
@@ -347,7 +381,8 @@ private:
                                                     bool blendEnabled);
     [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
                                                         QRhiCommandBuffer* cb);
-    [[nodiscard]] bool ensureStaticBlurCacheTargets(StaticBlurCacheEntry& cache, const QSize& size);
+    [[nodiscard]] bool ensureStaticBlurCacheTargets(StaticBlurCacheEntry& cache, const QSize& size,
+                                                    QRhiTexture::Format format);
     void releaseStaticBlurCache(StaticBlurCacheEntry& cache);
     [[nodiscard]] bool encodeKawaseChain(QRhiCommandBuffer* cb, QRhiTexture* srcTex, QRhiTextureRenderTarget* dstRt,
                                          QRhiRenderPassDescriptor* dstRpDesc, const QSize& fullSize,
@@ -377,13 +412,21 @@ private:
                                                   std::int32_t width, std::int32_t height, std::int32_t dstStride);
     [[nodiscard]] bool renderDmabufTextureToRgba(ClientDmabufPool::ImportedEntry& entry, QuadFormatFlags formatFlags,
                                                  std::int32_t bufferTransform, std::uint8_t* dstRgba,
-                                                 std::int32_t width, std::int32_t height, std::int32_t dstStride);
+                                                 std::int32_t width, std::int32_t height, std::int32_t dstStride,
+                                                 const ColorImageDescription* colorDesc = nullptr,
+                                                 RenderIntent renderIntent = RenderIntent::Perceptual,
+                                                 const ColorRepresentationState* colorRep = nullptr);
     static bool handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc);
     static void handleDestroyDmabuf(void* userData, BufferId bufferId);
     static bool handleQueueDmabufRelease(void* userData, BufferId bufferId, SyncTimelineId releaseTimeline,
                                          std::uint64_t releasePoint, bool releaseOwnership);
     void fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, std::int32_t rtHeight,
                         QuadParamsStd140& outParams) const noexcept;
+    void fillColorParams(const QuadDrawItem& item, const OutputFramePlan& outPlan, std::int32_t rtWidth,
+                         std::int32_t rtHeight, bool isYuv, ColorParamsStd140& outParams, std::int32_t bufferWidth = 0,
+                         std::int32_t bufferHeight = 0) const noexcept;
+    void fillHdrEncodeParams(const OutputFramePlan& outPlan, bool encodeToSrgbCapture, bool swizzleRb,
+                             ColorParamsStd140& outParams) const noexcept;
     void emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc, std::int32_t rtWidth, std::int32_t rtHeight,
                   const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb, const RectI& scissorTopLeft);
     [[nodiscard]] std::uint32_t submitFramePlan(Compositor& compositor, const FramePlan& plan,
@@ -398,6 +441,8 @@ private:
     std::unordered_map<OutputId, std::unique_ptr<DmabufSwapchain>> m_dmabufSwapchains;
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_set<OutputId> m_lastPresentedWasDirectScanout;
+    std::unordered_set<OutputId> m_lastPresentedUsedOverlay;
+    std::unordered_map<OutputId, RectI> m_lastOverlayRectPx;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
     std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
     std::unordered_map<OutputId, StaticBlurCacheEntry> m_staticBlurCaches;
@@ -427,6 +472,9 @@ private:
     QShader m_blurCompositeFrag;
     QShader m_wobblyVert;
     QShader m_wobblyFrag;
+    QShader m_colorQuadFrag;
+    QShader m_hdrEncodeFrag;
+    QShader m_yuvQuadFrag;
 
     std::unique_ptr<QRhiBuffer> m_quadVbo;
     std::unique_ptr<QRhiBuffer> m_wobblyVbo;
@@ -439,6 +487,7 @@ private:
     std::unique_ptr<QRhiShaderResourceBindings> m_gammaLayoutSrb;
     std::unique_ptr<QRhiShaderResourceBindings> m_blurCompositeLayoutSrb;
     std::unique_ptr<QRhiShaderResourceBindings> m_wobblyLayoutSrb;
+    std::unique_ptr<QRhiShaderResourceBindings> m_yuvLayoutSrb;
 
     std::unique_ptr<QRhiBuffer> m_ubo;
     std::unique_ptr<QRhiShaderResourceBindings> m_solidSrb;

@@ -187,6 +187,17 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     }
     wl_display_set_global_filter(dpy, &Compositor::filterGlobal, this);
 
+    if (!m_wpColorManagement.init(this, dpy)) {
+        shutdown();
+        return false;
+    }
+    if (!m_wpColorRepresentation.init(this, dpy)) {
+        shutdown();
+        return false;
+    }
+    m_fallbackSdrColorDesc =
+        makeDefaultSdrImageDescription(m_globalSdrBrightnessNits, m_wpColorManagement.allocateIdentity());
+
     // Ensure at least one workspace exists before backend outputs and views attach.
     if (m_workspaces.empty()) {
         const WorkspaceId ws = createWorkspace("Workspace 1");
@@ -251,10 +262,15 @@ void Compositor::shutdown()
     m_displayPolicyObserver = DisplayPolicyObserver{};
     m_vrrMode = VrrMode::Off;
     m_allowTearing = false;
+    m_globalHdrEnabled = false;
+    m_globalSdrBrightnessNits = kDefaultSdrBrightnessNits;
+    m_fallbackSdrColorDesc = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
     m_wlDataDevice.setBridgeHooks(DataBridgeHooks{});
     setXwaylandClient(nullptr);
     m_xwaylandShell.destroy();
     m_wpTearingControl.destroy();
+    m_wpColorRepresentation.destroy();
+    m_wpColorManagement.destroy();
     m_extImageCopyCapture.destroy();
     m_wlrGammaControl.destroy();
     m_wlrOutputPower.destroy();
@@ -316,6 +332,8 @@ void Compositor::shutdown()
     m_extIdle.clearBindings();
     m_wlSecurityContext.clearBindings();
     m_wpTearingControl.clearBindings();
+    m_wpColorRepresentation.clearBindings();
+    m_wpColorManagement.clearBindings();
     m_extImageCopyCapture.clearBindings();
     m_extBackgroundEffect.clearBindings();
     m_wlContentType.clearBindings();
@@ -436,6 +454,13 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     hot.usableArea = hot.logicalGeometry;
     hot.bitIndex = bitIndex;
     hot.enabled = true;
+    hot.hdrCapable = spec.hdrCapable;
+    hot.hdrMaxLuminanceNits = spec.hdrMaxLuminanceNits;
+    hot.hdrMaxFallNits = spec.hdrMaxFallNits;
+    hot.hdrMinLuminanceNits = spec.hdrMinLuminanceNits;
+    hot.sdrBrightnessNits = m_globalSdrBrightnessNits;
+    hot.colorDescription =
+        makeDefaultSdrImageDescription(hot.sdrBrightnessNits, m_wpColorManagement.allocateIdentity());
 
     const std::string backendName = m_backend ? std::string(m_backend->name()) : std::string("headless");
     OutputCold cold;
@@ -455,6 +480,18 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     m_scene.setOutput(outNode, id);
     if (OutputHot* h = m_outputs.hot(id)) {
         h->sceneNode = outNode;
+        if (m_backend && m_backend->supportsHdr(id)) {
+            h->hdrCapable = true;
+        }
+        if (m_globalHdrEnabled && h->hdrCapable) {
+            const ColorImageDescription hdrDesc =
+                makeHdrPqImageDescription(h->hdrMaxLuminanceNits, h->hdrMaxFallNits, h->hdrMinLuminanceNits,
+                                          h->sdrBrightnessNits, m_wpColorManagement.allocateIdentity());
+            if (!m_backend || !m_backend->supportsHdr(id) || m_backend->setOutputHdr(id, true, hdrDesc)) {
+                h->hdrEnabled = true;
+                h->colorDescription = hdrDesc;
+            }
+        }
     }
 
     m_outputDamageRings[bitIndex] = OutputDamageRing{};
@@ -1037,6 +1074,7 @@ bool Compositor::removeOutput(OutputId id)
         return false;
     }
     releaseOutputDirectScanoutPins(id);
+    m_wpColorManagement.onOutputRemoved(id);
     m_extImageCopyCapture.onOutputRemoved(id);
     if (m_observer.onOutputRemoved) {
         m_observer.onOutputRemoved(m_observer.userData, id);
@@ -1155,6 +1193,7 @@ bool Compositor::removeOutput(OutputId id)
             updateSurfacePrimaryOutput(sid);
         }
     }
+    m_wpColorManagement.syncAllSurfaceFeedbackPreferred();
     const OutputId fallbackOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
     for (const ViewId vid : m_views.ids()) {
         if (ViewHot* const vh = m_views.hot(vid); vh && vh->output == id) {
@@ -1393,6 +1432,8 @@ void Compositor::destroySurface(SurfaceId id)
     m_wlContentType.onSurfaceDestroyed(id);
     m_extBackgroundEffect.onSurfaceDestroyed(id);
     m_wpTearingControl.onSurfaceDestroyed(id);
+    m_wpColorManagement.onSurfaceDestroyed(id);
+    m_wpColorRepresentation.onSurfaceDestroyed(id);
     m_extIdle.onSurfaceDestroyed(id);
     clearSyncPointRefs(sc->pending.syncPoints);
     destroyFrameCallbackList(sc->pending.frameCallbacks);
@@ -1739,6 +1780,43 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         return;
     }
 
+    // Validate wp_color_representation_surface_v1 pixel format compatibility when the
+    // commit is applied (after synchronized subsurface / explicit-sync / FIFO / timing queues).
+    {
+        const ColorRepresentationState effRep =
+            snapshot.colorRepresentationChanged ? snapshot.colorRepresentation : sh->committed.colorRepresentation;
+        bool hasContentBuf = false;
+        bool bufIsYuv = false;
+        if (snapshot.bufferAttached) {
+            if (snapshot.buffer.isValid()) {
+                if (const BufferHot* const bh = m_buffers.hot(snapshot.buffer)) {
+                    hasContentBuf = true;
+                    bufIsYuv = bh->isDmabuf && isDrmFormatYuv(bh->drmFormat);
+                }
+            }
+        } else if (sh->committed.mapped) {
+            hasContentBuf = true;
+            bufIsYuv = sh->committed.isDmabuf && isDrmFormatYuv(sh->committed.drmFormat);
+        }
+        if (hasContentBuf) {
+            const bool coeffMismatch = effRep.hasExplicitCoefficients
+                && ((effRep.coefficients == YuvCoefficients::Identity && bufIsYuv)
+                    || (effRep.coefficients != YuvCoefficients::Identity && !bufIsYuv));
+            const bool chromaMismatch = effRep.hasExplicitChromaLocation && !bufIsYuv;
+            if (coeffMismatch || chromaMismatch) {
+                const char* const msg = coeffMismatch ? "matrix coefficients incompatible with buffer pixel format"
+                                                      : "chroma location requires a 4:2:0 YCbCr pixel format";
+                if (!m_wpColorRepresentation.postPixelFormatError(surfaceId, msg) && sc->resource) {
+                    wl_client_post_implementation_error(wl_resource_get_client(sc->resource), "%s", msg);
+                }
+                discardUnsignaledRelease();
+                destroyFrameCallbackList(snapshot.frameCallbacks);
+                m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+                return;
+            }
+        }
+    }
+
     if (snapshot.scaleChanged) {
         sh->committed.bufferScale = std::max<std::int32_t>(1, snapshot.bufferScale);
     }
@@ -1748,6 +1826,20 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     if (snapshot.alphaMultiplierChanged) {
         sh->committed.alphaMultiplier = std::clamp(snapshot.alphaMultiplier, 0.0f, 1.0f);
         m_scene.setOpacity(sh->contentNode, sh->committed.alphaMultiplier);
+    }
+    if (snapshot.colorDescriptionChanged) {
+        sh->committed.hasColorDescription = snapshot.hasColorDescription;
+        sh->committed.colorDescription = snapshot.colorDescription;
+        sh->committed.renderIntent = snapshot.renderIntent;
+        if (sh->committed.mapped) {
+            damageGlobalRect(m_scene.globalGeometry(sh->contentNode));
+        }
+    }
+    if (snapshot.colorRepresentationChanged) {
+        sh->committed.colorRepresentation = snapshot.colorRepresentation;
+        if (sh->committed.mapped) {
+            damageGlobalRect(m_scene.globalGeometry(sh->contentNode));
+        }
     }
     if (snapshot.viewportSourceChanged) {
         sh->committed.hasViewportSource = snapshot.hasViewportSource;
@@ -2733,6 +2825,8 @@ void Compositor::clearSurfaceOutputs(SurfaceId surfaceId)
     const std::uint64_t oldMask = sh->committed.activeOutputsMask;
     sh->committed.activeOutputsMask = 0;
     sh->committed.primaryOutput = {};
+    m_wpColorManagement.notifySurfacePreferredChanged(surfaceId,
+                                                      preferredColorDescriptionForSurface(surfaceId).identity);
     if (oldMask == 0 || !sc || !sc->resource) {
         return;
     }
@@ -2816,8 +2910,13 @@ void Compositor::updateSurfacePrimaryOutput(SurfaceId surfaceId)
     }
 
     const std::uint64_t oldMask = sh->committed.activeOutputsMask;
+    const OutputId prevPrimary = sh->committed.primaryOutput;
     sh->committed.activeOutputsMask = newMask;
     sh->committed.primaryOutput = bestOutput;
+    if (bestOutput != prevPrimary) {
+        m_wpColorManagement.notifySurfacePreferredChanged(surfaceId,
+                                                          preferredColorDescriptionForSurface(surfaceId).identity);
+    }
 
     if (bestOutput.isValid()) {
         sendPreferredOutputHints(surfaceId, bestOutput);
@@ -3977,6 +4076,12 @@ void Compositor::onBackendPageFlipped(OutputId outputId, std::uint64_t presentTi
         if (prevActive.isValid()) {
             unpinDirectScanoutBuffer(prevActive);
         }
+        const BufferId prevOverlay = scanState.activeOverlayBuffer;
+        scanState.activeOverlayBuffer = scanState.pendingOverlayBuffer;
+        scanState.pendingOverlayBuffer = {};
+        if (prevOverlay.isValid()) {
+            unpinDirectScanoutBuffer(prevOverlay);
+        }
     }
 
     std::uint32_t effectiveFlags = flags;
@@ -4014,6 +4119,11 @@ void Compositor::onBackendPageFlipDiscarded(OutputId outputId)
         const BufferId pendingBuf = scanState.pendingScanoutBuffer;
         scanState.pendingScanoutBuffer = {};
         unpinDirectScanoutBuffer(pendingBuf);
+    }
+    if (scanState.pendingOverlayBuffer.isValid()) {
+        const BufferId pendingOv = scanState.pendingOverlayBuffer;
+        scanState.pendingOverlayBuffer = {};
+        unpinDirectScanoutBuffer(pendingOv);
     }
     auto& pending = m_pendingFlipFeedbacks[oh->bitIndex];
     if (!pending.empty()) {
@@ -7899,6 +8009,11 @@ void Compositor::updateOutputScanoutDebounce(OutputId outputId, const DirectScan
             if (scanoutFormats.empty()) {
                 scanoutFormats = m_backend->preferredDmabufFormats(outputId);
             }
+            for (const DrmFormatModifier& fm : m_backend->overlayPlaneFormats(outputId)) {
+                if (std::find(scanoutFormats.begin(), scanoutFormats.end(), fm) == scanoutFormats.end()) {
+                    scanoutFormats.push_back(fm);
+                }
+            }
             dev_t targetDev = m_wlDmabuf.mainDeviceId();
             if (const dev_t bkDev = m_backend->drmDeviceId(); bkDev != 0) {
                 targetDev = bkDev;
@@ -8021,6 +8136,25 @@ void Compositor::unpinDirectScanoutBuffer(BufferId bufferId)
     releaseSurfaceBuffer(bufferId);
 }
 
+void Compositor::pinOverlayBuffer(OutputId outputId, BufferId bufferId)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    BufferHot* const bh = m_buffers.hot(bufferId);
+    if (!oh || oh->bitIndex >= 64 || !bh) {
+        return;
+    }
+    auto& st = m_outputScanoutStates[oh->bitIndex];
+    if (st.pendingOverlayBuffer.isValid()) {
+        const BufferId oldPending = st.pendingOverlayBuffer;
+        st.pendingOverlayBuffer = {};
+        unpinDirectScanoutBuffer(oldPending);
+    }
+    ++bh->busyCount;
+    ++bh->directScanoutPins;
+    bh->kmsImportedForScanout = true;
+    st.pendingOverlayBuffer = bufferId;
+}
+
 void Compositor::releaseOutputDirectScanoutPins(OutputId outputId)
 {
     const OutputHot* const oh = m_outputs.hot(outputId);
@@ -8030,13 +8164,23 @@ void Compositor::releaseOutputDirectScanoutPins(OutputId outputId)
     auto& st = m_outputScanoutStates[oh->bitIndex];
     const BufferId pendingBuf = st.pendingScanoutBuffer;
     const BufferId activeBuf = st.activeScanoutBuffer;
+    const BufferId pendingOv = st.pendingOverlayBuffer;
+    const BufferId activeOv = st.activeOverlayBuffer;
     st.pendingScanoutBuffer = {};
     st.activeScanoutBuffer = {};
+    st.pendingOverlayBuffer = {};
+    st.activeOverlayBuffer = {};
     if (pendingBuf.isValid()) {
         unpinDirectScanoutBuffer(pendingBuf);
     }
     if (activeBuf.isValid()) {
         unpinDirectScanoutBuffer(activeBuf);
+    }
+    if (pendingOv.isValid()) {
+        unpinDirectScanoutBuffer(pendingOv);
+    }
+    if (activeOv.isValid()) {
+        unpinDirectScanoutBuffer(activeOv);
     }
     clearOutputScanoutFeedback(oh->bitIndex);
 }
@@ -8100,6 +8244,8 @@ bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPl
     dsBuf.srcH16 = static_cast<std::uint32_t>(clampedH16);
     dsBuf.bufferTransform = plan.bufferTransform;
     dsBuf.outputTransform = oh->transform;
+    dsBuf.yuvCoefficients = plan.yuvCoefficients;
+    dsBuf.colorRange = plan.colorRange;
 
     // Only emit FB_DAMAGE_CLIPS when the primary plane maps framebuffer pixels 1:1
     // with the unrotated output; otherwise pass empty damage so KMS treats the full SRC
@@ -8632,6 +8778,273 @@ void Compositor::syncOutputsAdaptiveSync()
     for (const OutputId oid : m_outputs.ids()) {
         const bool wantVrr = resolveOutputAdaptiveSync(oid);
         (void)m_backend->setOutputAdaptiveSync(oid, wantVrr);
+    }
+}
+
+void Compositor::setSurfacePendingColorDescription(SurfaceId surfaceId, const ColorImageDescription& desc,
+                                                   RenderIntent intent)
+{
+    if (SurfaceCold* const sc = m_surfaces.cold(surfaceId)) {
+        sc->pending.colorDescriptionChanged = true;
+        sc->pending.hasColorDescription = true;
+        sc->pending.colorDescription = desc;
+        sc->pending.renderIntent = intent;
+    }
+}
+
+void Compositor::clearSurfacePendingColorDescription(SurfaceId surfaceId)
+{
+    if (SurfaceCold* const sc = m_surfaces.cold(surfaceId)) {
+        sc->pending.colorDescriptionChanged = true;
+        sc->pending.hasColorDescription = false;
+        sc->pending.colorDescription = makeDefaultSdrImageDescription(80.0f, 1);
+        sc->pending.renderIntent = RenderIntent::Perceptual;
+    }
+}
+
+void Compositor::setSurfacePendingColorRepresentation(SurfaceId surfaceId, const ColorRepresentationState& state)
+{
+    if (SurfaceCold* const sc = m_surfaces.cold(surfaceId)) {
+        sc->pending.colorRepresentationChanged = true;
+        sc->pending.colorRepresentation = state;
+    }
+}
+
+OutputId Compositor::preferredOutputForSurface(SurfaceId surfaceId) const noexcept
+{
+    if (const SurfaceHot* const sh = m_surfaces.hot(surfaceId)) {
+        if (sh->committed.primaryOutput.isValid() && m_outputs.hot(sh->committed.primaryOutput) != nullptr) {
+            return sh->committed.primaryOutput;
+        }
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled) {
+            return oid;
+        }
+    }
+    return {};
+}
+
+ColorImageDescription Compositor::preferredColorDescriptionForSurface(SurfaceId surfaceId) const noexcept
+{
+    const OutputId oid = preferredOutputForSurface(surfaceId);
+    if (const OutputHot* const oh = m_outputs.hot(oid)) {
+        return oh->colorDescription;
+    }
+    return m_fallbackSdrColorDesc;
+}
+
+void Compositor::syncBackendOutputHdr(OutputId id)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc || !m_backend) {
+        return;
+    }
+    if (m_backend->supportsHdr(id)) {
+        oh->hdrCapable = true;
+    }
+    if (!oh->hdrEnabled) {
+        if (m_globalHdrEnabled && oh->hdrCapable) {
+            (void)setOutputHdr(id, true);
+        }
+        return;
+    }
+    if (!m_backend->supportsHdr(id) || !m_backend->setOutputHdr(id, true, oh->colorDescription)) {
+        oh->hdrEnabled = false;
+        oh->colorDescription =
+            makeDefaultSdrImageDescription(oh->sdrBrightnessNits, m_wpColorManagement.allocateIdentity());
+        m_wpColorManagement.notifyOutputImageDescriptionChanged(id, oh->colorDescription.identity);
+        m_outputManager.notifyOutputUpdated(id);
+        invalidateOutputBuffers(id);
+        if (m_observer.onOutputUpdated) {
+            m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+        }
+        if (m_placementObserver.onOutputUpdated) {
+            m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *oh, *oc);
+        }
+    }
+}
+
+bool Compositor::setOutputHdr(OutputId id, bool enabled)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc) {
+        return false;
+    }
+    if (enabled && !oh->hdrCapable) {
+        return false;
+    }
+    if (oh->hdrEnabled == enabled) {
+        return true;
+    }
+    const ColorImageDescription nextDesc = enabled
+        ? makeHdrPqImageDescription(oh->hdrMaxLuminanceNits, oh->hdrMaxFallNits, oh->hdrMinLuminanceNits,
+                                    oh->sdrBrightnessNits, m_wpColorManagement.allocateIdentity())
+        : makeDefaultSdrImageDescription(oh->sdrBrightnessNits, m_wpColorManagement.allocateIdentity());
+
+    if (m_backend && (m_backend->supportsHdr(id) || (!enabled && oh->hdrEnabled))) {
+        if (!m_backend->setOutputHdr(id, enabled, nextDesc)) {
+            return false;
+        }
+    }
+
+    oh->hdrEnabled = enabled;
+    oh->colorDescription = nextDesc;
+    m_wpColorManagement.notifyOutputImageDescriptionChanged(id, nextDesc.identity);
+    m_outputManager.notifyOutputUpdated(id);
+    invalidateOutputBuffers(id);
+    if (m_observer.onOutputUpdated) {
+        m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+    }
+    if (m_placementObserver.onOutputUpdated) {
+        m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *oh, *oc);
+    }
+    return true;
+}
+
+bool Compositor::setOutputSdrBrightness(OutputId id, float nits)
+{
+    if (!std::isfinite(nits)) {
+        return false;
+    }
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc) {
+        return false;
+    }
+    const float clamped = std::clamp(nits, kMinSdrBrightnessNits, kMaxSdrBrightnessNits);
+    if (std::abs(oh->sdrBrightnessNits - clamped) < 1e-3f) {
+        return true;
+    }
+    const ColorImageDescription prevDesc = oh->colorDescription;
+    oh->sdrBrightnessNits = clamped;
+    oh->colorDescription = oh->hdrEnabled
+        ? makeHdrPqImageDescription(oh->hdrMaxLuminanceNits, oh->hdrMaxFallNits, oh->hdrMinLuminanceNits, clamped,
+                                    m_wpColorManagement.allocateIdentity())
+        : makeDefaultSdrImageDescription(clamped, m_wpColorManagement.allocateIdentity());
+    const bool drmMetadataChanged = prevDesc.maxCll != oh->colorDescription.maxCll
+        || prevDesc.maxFall != oh->colorDescription.maxFall
+        || std::abs(prevDesc.masteringMaxLuminanceNits - oh->colorDescription.masteringMaxLuminanceNits) > 1e-3f
+        || std::abs(prevDesc.masteringMinLuminanceNits - oh->colorDescription.masteringMinLuminanceNits) > 1e-4f;
+    if (oh->hdrEnabled && drmMetadataChanged && m_backend && m_backend->supportsHdr(id)) {
+        (void)m_backend->setOutputHdr(id, true, oh->colorDescription);
+    }
+    m_wpColorManagement.notifyOutputImageDescriptionChanged(id, oh->colorDescription.identity);
+    m_outputManager.notifyOutputUpdated(id);
+    invalidateOutputBuffers(id);
+    if (m_observer.onOutputUpdated) {
+        m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+    }
+    if (m_placementObserver.onOutputUpdated) {
+        m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *oh, *oc);
+    }
+    return true;
+}
+
+void Compositor::setGlobalHdr(bool enabled)
+{
+    m_globalHdrEnabled = enabled;
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && (oh->hdrCapable || !enabled)) {
+            (void)setOutputHdr(oid, enabled);
+        }
+    }
+}
+
+void Compositor::setGlobalSdrBrightness(float nits)
+{
+    if (!std::isfinite(nits)) {
+        return;
+    }
+    const float clamped = std::clamp(nits, kMinSdrBrightnessNits, kMaxSdrBrightnessNits);
+    if (std::abs(m_globalSdrBrightnessNits - clamped) >= 1e-3f) {
+        m_globalSdrBrightnessNits = clamped;
+        m_fallbackSdrColorDesc = makeDefaultSdrImageDescription(clamped, m_wpColorManagement.allocateIdentity());
+        m_wpColorManagement.syncAllSurfaceFeedbackPreferred();
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        (void)setOutputSdrBrightness(oid, m_globalSdrBrightnessNits);
+    }
+}
+
+bool Compositor::tryStageOverlayPlane(OutputId outputId, const OverlayPlanePlan& plan)
+{
+    if (!m_backend || !m_backend->supportsOverlayPlanes(outputId) || !plan.eligible || !plan.buffer.isValid()) {
+        return false;
+    }
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    BufferHot* const bh = m_buffers.hot(plan.buffer);
+    const BufferCold* const bc = m_buffers.cold(plan.buffer);
+    if (!oh || !oh->enabled || !oh->powerOn || oh->bitIndex >= 64 || !bh || !bc || !bh->isDmabuf
+        || bc->dmabuf.planeCount == 0) {
+        return false;
+    }
+
+    OverlayPlaneBuffer ovBuf;
+    ovBuf.dmabuf.bufferKey = clientScanoutBufferKey(plan.buffer);
+    ovBuf.dmabuf.width = bc->dmabuf.width;
+    ovBuf.dmabuf.height = bc->dmabuf.height;
+    ovBuf.dmabuf.drmFormat = bc->dmabuf.drmFormat;
+    ovBuf.dmabuf.modifier = bc->dmabuf.modifier;
+    ovBuf.dmabuf.planeCount = bc->dmabuf.planeCount;
+    for (std::uint32_t i = 0; i < bc->dmabuf.planeCount && i < 4; ++i) {
+        ovBuf.dmabuf.planes[i] = bc->dmabuf.planes[i];
+    }
+    ovBuf.crtcX = plan.dstPixels.x;
+    ovBuf.crtcY = plan.dstPixels.y;
+    ovBuf.crtcW = plan.dstPixels.width;
+    ovBuf.crtcH = plan.dstPixels.height;
+    const std::uint64_t maxSrcW16 = static_cast<std::uint64_t>(bc->dmabuf.width) << 16;
+    const std::uint64_t maxSrcH16 = static_cast<std::uint64_t>(bc->dmabuf.height) << 16;
+    const std::uint64_t clampedX16 =
+        std::min(static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcX * 65536.0))), maxSrcW16);
+    const std::uint64_t clampedY16 =
+        std::min(static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcY * 65536.0))), maxSrcH16);
+    const std::uint64_t clampedW16 =
+        std::min(static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcW * 65536.0))),
+                 maxSrcW16 - clampedX16);
+    const std::uint64_t clampedH16 =
+        std::min(static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::llround(plan.srcH * 65536.0))),
+                 maxSrcH16 - clampedY16);
+    if (clampedW16 == 0 || clampedH16 == 0 || clampedX16 > UINT32_MAX || clampedY16 > UINT32_MAX
+        || clampedW16 > UINT32_MAX || clampedH16 > UINT32_MAX) {
+        return false;
+    }
+    ovBuf.srcX16 = static_cast<std::uint32_t>(clampedX16);
+    ovBuf.srcY16 = static_cast<std::uint32_t>(clampedY16);
+    ovBuf.srcW16 = static_cast<std::uint32_t>(clampedW16);
+    ovBuf.srcH16 = static_cast<std::uint32_t>(clampedH16);
+    ovBuf.bufferTransform = plan.bufferTransform;
+    ovBuf.outputTransform = oh->transform;
+    ovBuf.yuvCoefficients = plan.yuvCoefficients;
+    ovBuf.colorRange = plan.colorRange;
+    ovBuf.zpos = 1;
+
+    bh->kmsImportedForScanout = true;
+    if (!m_backend->testOverlayPlane(outputId, ovBuf)) {
+        return false;
+    }
+    if (!m_backend->stageOverlayPlane(outputId, ovBuf, /*acquireSyncFd=*/-1)) {
+        return false;
+    }
+    pinOverlayBuffer(outputId, plan.buffer);
+    return true;
+}
+
+void Compositor::clearStagedOverlayPlane(OutputId outputId)
+{
+    if (m_backend) {
+        m_backend->clearOverlayPlanes(outputId);
+    }
+    if (const OutputHot* const oh = m_outputs.hot(outputId); oh && oh->bitIndex < 64) {
+        auto& st = m_outputScanoutStates[oh->bitIndex];
+        if (st.pendingOverlayBuffer.isValid()) {
+            const BufferId pendingOv = st.pendingOverlayBuffer;
+            st.pendingOverlayBuffer = {};
+            unpinDirectScanoutBuffer(pendingOv);
+        }
     }
 }
 

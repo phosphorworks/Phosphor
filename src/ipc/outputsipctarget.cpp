@@ -181,6 +181,10 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("vrrMode"), QString::fromLatin1(vrrModeName(m_compositor->vrrMode()))},
         {QStringLiteral("allowTearing"), m_compositor->allowTearing()},
         {QStringLiteral("asyncPageFlip"), asyncPageFlip},
+        {QStringLiteral("hdrCapable"), oh->hdrCapable},
+        {QStringLiteral("hdrEnabled"), oh->hdrEnabled},
+        {QStringLiteral("hdrMaxLuminanceNits"), static_cast<double>(oh->hdrMaxLuminanceNits)},
+        {QStringLiteral("sdrBrightnessNits"), static_cast<double>(oh->sdrBrightnessNits)},
         {QStringLiteral("usableArea"),
          QVariantMap{
              {QStringLiteral("x"), oh->usableArea.x},
@@ -340,6 +344,59 @@ bool OutputsIpcTarget::setAllowTearing(bool allow)
         return false;
     }
     m_compositor->setAllowTearing(allow);
+    return true;
+}
+
+bool OutputsIpcTarget::setHdr(const QString& name, bool enabled)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    const OutputHot* const oh = m_compositor->outputs().hot(oid);
+    if (enabled && (!oh || !oh->hdrCapable)) {
+        sendErrorReply(QStringLiteral("Output %1 is not HDR capable").arg(name));
+        return false;
+    }
+    const bool prevHdrEnabled = oh ? oh->hdrEnabled : false;
+    if (!m_compositor->setOutputHdr(oid, enabled)) {
+        sendErrorReply(QStringLiteral("Failed to update HDR state on output %1").arg(name));
+        return false;
+    }
+    if (!m_placement) {
+        const OutputHot* const after = m_compositor->outputs().hot(oid);
+        if (after && after->hdrEnabled != prevHdrEnabled) {
+            emitOutputChanged(oid);
+        }
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::setSdrBrightness(const QString& name, double nits)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    if (!std::isfinite(nits) || nits < static_cast<double>(kMinSdrBrightnessNits)
+        || nits > static_cast<double>(kMaxSdrBrightnessNits)) {
+        sendErrorReply(QStringLiteral("SDR brightness must be finite and between 80 and 600 nits"));
+        return false;
+    }
+    const OutputHot* const before = m_compositor->outputs().hot(oid);
+    const float prevNits = before ? before->sdrBrightnessNits : kDefaultSdrBrightnessNits;
+    if (!m_compositor->setOutputSdrBrightness(oid, static_cast<float>(nits))) {
+        sendErrorReply(QStringLiteral("Failed to update SDR brightness on output %1").arg(name));
+        return false;
+    }
+    if (!m_placement) {
+        const OutputHot* const after = m_compositor->outputs().hot(oid);
+        if (after && std::abs(after->sdrBrightnessNits - prevNits) >= 1e-3f) {
+            emitOutputChanged(oid);
+        }
+    }
     return true;
 }
 

@@ -90,6 +90,10 @@ OutputSpec DrmBackend::buildOutputSpec(const KmsConnectorInfo& conn, const KmsOu
     spec.serial = conn.serial;
     spec.physicalWidthMm = conn.physicalWidthMm;
     spec.physicalHeightMm = conn.physicalHeightMm;
+    spec.hdrCapable = conn.hdrCapable && conn.hdrSupportsPq && conn.props.hdrOutputMetadata != 0;
+    spec.hdrMaxLuminanceNits = conn.hdrMaxLuminanceNits;
+    spec.hdrMaxFallNits = conn.hdrMaxFallNits;
+    spec.hdrMinLuminanceNits = conn.hdrMinLuminanceNits;
     spec.modes.reserve(conn.modes.size());
     for (const KmsMode& m : conn.modes) {
         spec.modes.push_back(m.toOutputModeInfo());
@@ -200,6 +204,7 @@ bool DrmBackend::start(Compositor& compositor)
         const OutputId oid = compositor.addOutput(spec);
         if (oid.isValid()) {
             m_kms.bindOutputId(out.connectorId, oid);
+            compositor.syncBackendOutputHdr(oid);
             cursorX += spec.width;
         }
     }
@@ -400,6 +405,7 @@ bool DrmBackend::handleHotplug()
         const OutputId oid = m_compositor->addOutput(spec);
         if (oid.isValid()) {
             m_kms.bindOutputId(addedConnId, oid);
+            m_compositor->syncBackendOutputHdr(oid);
             if (m_frameReadyCallback) {
                 m_frameReadyCallback(m_frameReadyUserData, oid);
             }

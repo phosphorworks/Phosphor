@@ -4,6 +4,7 @@
 #pragma once
 
 #include <backend/DmabufTypes.h>
+#include <core/ColorState.h>
 #include <core/DamageRing.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
@@ -92,6 +93,27 @@ struct DirectScanoutBuffer
     std::uint32_t srcH16 = 0; ///< 16.16 fixed-point buffer source height
     std::int32_t bufferTransform = 0;
     std::int32_t outputTransform = 0;
+    YuvCoefficients yuvCoefficients = YuvCoefficients::Identity;
+    ColorRange colorRange = ColorRange::Full;
+};
+
+/// Client dma-buf + overlay-plane geometry submitted for KMS hardware overlay promotion (Phase 13b).
+struct OverlayPlaneBuffer
+{
+    DmabufExportInfo dmabuf;
+    std::int32_t crtcX = 0;
+    std::int32_t crtcY = 0;
+    std::int32_t crtcW = 0;
+    std::int32_t crtcH = 0;
+    std::uint32_t srcX16 = 0; ///< 16.16 fixed-point buffer source X
+    std::uint32_t srcY16 = 0; ///< 16.16 fixed-point buffer source Y
+    std::uint32_t srcW16 = 0; ///< 16.16 fixed-point buffer source width
+    std::uint32_t srcH16 = 0; ///< 16.16 fixed-point buffer source height
+    std::int32_t bufferTransform = 0;
+    std::int32_t outputTransform = 0;
+    YuvCoefficients yuvCoefficients = YuvCoefficients::Identity;
+    ColorRange colorRange = ColorRange::Full;
+    std::uint32_t zpos = 1;
 };
 
 /// One advertised display mode for an output.
@@ -122,6 +144,10 @@ struct OutputSpec
     std::string serial{};
     std::int32_t physicalWidthMm = 0;
     std::int32_t physicalHeightMm = 0;
+    bool hdrCapable = false;
+    float hdrMaxLuminanceNits = 0.0f;
+    float hdrMaxFallNits = 0.0f;
+    float hdrMinLuminanceNits = 0.0f;
     std::vector<OutputModeInfo> modes{};
 };
 
@@ -169,6 +195,13 @@ struct OutputHot
     bool enabled = true;
     bool powerOn = true;
     bool adaptiveSync = false;
+    bool hdrCapable = false;
+    bool hdrEnabled = false;
+    float hdrMaxLuminanceNits = 0.0f;
+    float hdrMaxFallNits = 0.0f;
+    float hdrMinLuminanceNits = 0.0f;
+    float sdrBrightnessNits = kDefaultSdrBrightnessNits;
+    ColorImageDescription colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
 };
 
 /// Cold per-output metadata (strings, EDID identifiers, modes, gamma LUT).
@@ -462,6 +495,51 @@ public:
     virtual bool setOutputAdaptiveSync(OutputId /*outputId*/, bool /*enabled*/)
     {
         return true;
+    }
+
+    /// Whether @p outputId supports HDR10 output metadata (EDID HDR static metadata + DRM connector props).
+    [[nodiscard]] virtual bool supportsHdr(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
+    /// Enable or disable HDR10 signaling (HDR_OUTPUT_METADATA + BT2020_RGB + 10 bpc) on @p outputId.
+    virtual bool setOutputHdr(OutputId /*outputId*/, bool enabled, const ColorImageDescription& /*description*/)
+    {
+        return !enabled;
+    }
+
+    /// Whether @p outputId has at least one hardware KMS overlay plane available.
+    [[nodiscard]] virtual bool supportsOverlayPlanes(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
+    /// All (fourcc, modifier) pairs supported by @p outputId's hardware overlay planes.
+    [[nodiscard]] virtual std::vector<DrmFormatModifier> overlayPlaneFormats(OutputId /*outputId*/) const
+    {
+        return {};
+    }
+
+    /// Validate whether @p buffer can be presented on an overlay plane of @p outputId (via TEST_ONLY).
+    [[nodiscard]] virtual bool testOverlayPlane(OutputId /*outputId*/, const OverlayPlaneBuffer& /*buffer*/)
+    {
+        return false;
+    }
+
+    /// Stage @p buffer onto an overlay plane of @p outputId for the next atomic commit.
+    /// Takes ownership of @p acquireSyncFd (closes it even on failure) when >= 0.
+    virtual bool stageOverlayPlane(OutputId /*outputId*/, const OverlayPlaneBuffer& /*buffer*/, int acquireSyncFd)
+    {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+        }
+        return false;
+    }
+
+    /// Clear any staged overlay plane assignment for @p outputId so the next commit disables it.
+    virtual void clearOverlayPlanes(OutputId /*outputId*/)
+    {
     }
 
     /// Apply updated touchpad and drawing-tablet device configurations to active input devices.
