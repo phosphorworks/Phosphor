@@ -52,9 +52,22 @@ bool Display::openSocket(std::string_view preferredName)
 
 void Display::destroy()
 {
-    if (!m_display) {
+    if (!m_display || m_destroying) {
         return;
     }
+    struct DestroyGuard
+    {
+        Display& self;
+        ~DestroyGuard()
+        {
+            self.m_flushingClients = false;
+            self.m_flushPending = false;
+            self.m_destroying = false;
+        }
+    };
+    m_destroying = true;
+    m_flushPending = false;
+    const DestroyGuard guard{*this};
     if (m_clientListenerRegistered) {
         wl_list_remove(&m_clientCreated.listener.link);
         m_clientListenerRegistered = false;
@@ -71,18 +84,41 @@ void Display::destroy()
 
 void Display::dispatchPending(int timeoutMs)
 {
-    if (!m_display) {
+    if (!m_display || m_destroying || m_flushingClients) {
         return;
     }
     wl_event_loop_dispatch(wl_display_get_event_loop(m_display), timeoutMs);
-    wl_display_flush_clients(m_display);
+    flushClients();
 }
 
 void Display::flushClients()
 {
-    if (m_display) {
-        wl_display_flush_clients(m_display);
+    if (!m_display || m_destroying) {
+        return;
     }
+    // wl_display_flush_clients() iterates display->client_list with
+    // wl_list_for_each_safe(), which cannot survive a nested flush destroying
+    // the next client in the list. Record a pending pass and drain it once the
+    // outer flush returns.
+    if (m_flushingClients) {
+        m_flushPending = true;
+        return;
+    }
+    struct FlushGuard
+    {
+        Display& self;
+        ~FlushGuard()
+        {
+            self.m_flushingClients = false;
+            self.m_flushPending = false;
+        }
+    };
+    m_flushingClients = true;
+    const FlushGuard guard{*this};
+    do {
+        m_flushPending = false;
+        wl_display_flush_clients(m_display);
+    } while (m_flushPending && m_display && !m_destroying);
 }
 
 ClientId Display::trackClient(wl_client* client)
