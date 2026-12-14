@@ -420,6 +420,10 @@ struct InteractiveGrabState
     double startPointerX = 0.0;
     double startPointerY = 0.0;
     RectI startGeometry;
+    RectI lastRequestedGeometry;
+    RectI pendingResizeGeometry;
+    std::uint64_t inFlightResizeTxId = 0;
+    bool hasPendingResizeGeometry = false;
     bool handledByPlacement = false;
 };
 
@@ -566,6 +570,7 @@ struct PlacementObserver
     void (*onViewMoveResizeUpdated)(void* userData, ViewId id, bool isResize, std::uint32_t edges, double pointerX,
                                     double pointerY, std::int32_t dxTotal, std::int32_t dyTotal) = nullptr;
     void (*onViewMoveResizeFinished)(void* userData, ViewId id, bool isResize, bool cancelled) = nullptr;
+    void (*onLayoutTransactionCompleted)(void* userData, std::uint64_t txId, bool timedOut) = nullptr;
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
     void (*onWorkspacesUpdated)(void* userData) = nullptr;
     void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
@@ -1164,6 +1169,9 @@ public:
                                    std::uint32_t mode);
 
     void syncSoftwareCursorPosition() noexcept;
+    [[nodiscard]] PointerCursorState effectiveCursorState() const noexcept;
+    void setCompositorCursorShape(std::uint32_t shape) noexcept;
+    void notifyCursorChanged(bool ensureVisible = false) noexcept;
 
     // ── XDG Shell Entities ───────────────────────────────────────────────
     [[nodiscard]] XdgPositionerId createXdgPositioner(wl_resource* resource);
@@ -1239,6 +1247,10 @@ public:
     }
     void setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
+    [[nodiscard]] ExclusiveInsets viewDecorationInsets(ViewId viewId) const noexcept;
+    [[nodiscard]] RectI contentToFrameGeometry(ViewId viewId, const RectI& contentGeometry) const noexcept;
+    [[nodiscard]] RectI frameToContentGeometry(ViewId viewId, const RectI& frameGeometry) const noexcept;
+    [[nodiscard]] RectI viewFrameGeometry(ViewId viewId) const noexcept;
     [[nodiscard]] DecorationHitPart hitTestDecoration(double globalX, double globalY, ViewId& outView) const noexcept;
 
     // ── Effects, Transformers, Shading, Tab Groups & Workspace Streams (Phase 12) ──
@@ -1374,7 +1386,7 @@ public:
                                   std::uint32_t edges);
     bool beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton = 0);
     bool beginInteractiveResize(ViewId viewId, std::uint32_t edges, std::uint32_t triggerButton = 0);
-    void endInteractiveGrab(bool cancelled);
+    void endInteractiveGrab(bool cancelled, bool restorePointerFocus = true);
     [[nodiscard]] const InteractiveGrabState& interactiveGrab() const noexcept
     {
         return m_interactiveGrab;
@@ -1748,6 +1760,7 @@ private:
     void updateLayerKeyboardFocus();
     void focusLockSurface();
     void updateInteractiveGrabMotion(double globalX, double globalY);
+    bool tryCompleteLayoutTransaction(std::uint64_t nowNs);
     [[nodiscard]] RectI computeInteractiveResizeRect(const ViewHot& vh, const RectI& startGeom, std::uint32_t edges,
                                                      std::int32_t dxTotal, std::int32_t dyTotal) const noexcept;
 
@@ -1919,6 +1932,8 @@ private:
     std::uint64_t m_nextStableViewId = 1;
     DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
+    std::uint32_t m_compositorCursorShape = 0;
+    bool m_cursorHiddenByClient = false;
     std::vector<std::uint8_t> m_hwCursorPixels;
     std::int32_t m_hwCursorWidth = 0;
     std::int32_t m_hwCursorHeight = 0;

@@ -122,6 +122,9 @@ public:
     /// Resolve a stableId (or raw view stableId) to a live ViewId.
     [[nodiscard]] ViewId resolveViewByWindowId(const QString& windowId) const noexcept;
 
+    /// Build the canonical WindowTracker / engine ID for @p id (lowercase appId|stableId).
+    [[nodiscard]] QString canonicalIdForView(ViewId id) const;
+
     /// Apply a list of (windowId, QRect) updates in one atomic compositor LayoutTransaction.
     std::uint64_t applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames, bool resizing);
 
@@ -161,6 +164,7 @@ private:
     static void cbViewMoveResizeUpdated(void* userData, ViewId id, bool isResize, std::uint32_t edges, double pointerX,
                                         double pointerY, std::int32_t dxTotal, std::int32_t dyTotal);
     static void cbViewMoveResizeFinished(void* userData, ViewId id, bool isResize, bool cancelled);
+    static void cbLayoutTransactionCompleted(void* userData, std::uint64_t txId, bool timedOut);
     static void cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
     static void cbWorkspacesUpdated(void* userData);
     static void cbActivationRequested(void* userData, ViewId id, std::string_view appId);
@@ -180,6 +184,7 @@ private:
     void handleViewMoveResizeUpdated(ViewId id, bool isResize, std::uint32_t edges, double pointerX, double pointerY,
                                      std::int32_t dxTotal, std::int32_t dyTotal);
     void handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled);
+    void handleLayoutTransactionCompleted(std::uint64_t txId, bool timedOut);
     void handleWorkspaceChanged(WorkspaceId activeWorkspace);
     void handleWorkspacesUpdated();
 
@@ -208,10 +213,12 @@ private:
     std::optional<PhosphorEngine::ResizeSessionHandle> m_activeResizeSession;
     ViewId m_activeResizeView;
     QVector<PhosphorEngine::WindowFrameProposal> m_preResizeFrames;
+    QVector<PhosphorEngine::WindowFrameProposal> m_pendingInteractiveResizeFrames;
     QHash<QString, QRect> m_lastProposedResizeFrames;
     QSet<std::uint64_t> m_liveViews;
     QSet<std::uint64_t> m_fullscreenViews;
     QSet<std::uint64_t> m_fullscreenHoldViews;
+    std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_interactiveResizeTxCount = 0;
 };
 

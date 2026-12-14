@@ -109,11 +109,8 @@ bool PlacementIpcTarget::toggleFloat(const QString& windowId)
     }
     const bool nextFloating = !vh->floating;
     if (m_placement->isRunning() && m_placement->runtime() && m_placement->runtime()->windowTracker()) {
-        if (const ViewCold* const vc = m_compositor->views().cold(vid)) {
-            const QString stableId =
-                QString::fromUtf8(vc->stableId.data(), static_cast<qsizetype>(vc->stableId.size()));
-            const QString appId = QString::fromUtf8(vc->appId.data(), static_cast<qsizetype>(vc->appId.size()));
-            const QString canonicalId = appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+        const QString canonicalId = m_placement->canonicalIdForView(vid);
+        if (!canonicalId.isEmpty()) {
             m_placement->runtime()->windowTracker()->setWindowFloating(canonicalId, nextFloating);
             (void)m_compositor->setViewFloating(vid, nextFloating);
             return true;
@@ -137,11 +134,8 @@ bool PlacementIpcTarget::resizeStep(const QString& windowId, const QString& edge
     QString targetId = windowId;
     if (m_compositor) {
         const ViewId vid = m_placement->resolveViewByWindowId(windowId);
-        if (const ViewCold* const vc = m_compositor->views().cold(vid)) {
-            const QString stableId =
-                QString::fromUtf8(vc->stableId.data(), static_cast<qsizetype>(vc->stableId.size()));
-            const QString appId = QString::fromUtf8(vc->appId.data(), static_cast<qsizetype>(vc->appId.size()));
-            targetId = appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+        if (const QString canonicalId = m_placement->canonicalIdForView(vid); !canonicalId.isEmpty()) {
+            targetId = canonicalId;
         }
     }
     auto* wt = m_placement->runtime()->windowTracker();

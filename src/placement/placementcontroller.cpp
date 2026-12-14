@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -692,6 +693,7 @@ bool PlacementController::start()
         .onViewMoveResizeStarted = &PlacementController::cbViewMoveResizeStarted,
         .onViewMoveResizeUpdated = &PlacementController::cbViewMoveResizeUpdated,
         .onViewMoveResizeFinished = &PlacementController::cbViewMoveResizeFinished,
+        .onLayoutTransactionCompleted = &PlacementController::cbLayoutTransactionCompleted,
         .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
         .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
         .onActivationRequested = &PlacementController::cbActivationRequested,
@@ -715,7 +717,9 @@ void PlacementController::stop()
     m_activeResizeSession.reset();
     m_activeResizeView = {};
     m_preResizeFrames.clear();
+    m_pendingInteractiveResizeFrames.clear();
     m_lastProposedResizeFrames.clear();
+    m_inFlightResizeTxId = 0;
     m_liveViews.clear();
     m_fullscreenViews.clear();
     m_fullscreenHoldViews.clear();
@@ -783,7 +787,8 @@ void PlacementController::connectRuntimeSignals()
                                  }
                                  targets.push_back(LayoutTransactionTarget{
                                      .view = vid,
-                                     .targetGeometry = RectI{req.x, req.y, req.width, req.height},
+                                     .targetGeometry = m_compositor->frameToContentGeometry(
+                                         vid, RectI{req.x, req.y, req.width, req.height}),
                                      .resizing = false,
                                  });
                              }
@@ -828,7 +833,8 @@ void PlacementController::connectRuntimeSignals()
                                  }
                                  targets.push_back(LayoutTransactionTarget{
                                      .view = vid,
-                                     .targetGeometry = RectI{entry.x, entry.y, entry.width, entry.height},
+                                     .targetGeometry = m_compositor->frameToContentGeometry(
+                                         vid, RectI{entry.x, entry.y, entry.width, entry.height}),
                                      .resizing = false,
                                  });
                              }
@@ -847,7 +853,9 @@ void PlacementController::connectRuntimeSignals()
                              if (!vid.isValid()) {
                                  return;
                              }
-                             const LayoutTransactionTarget target{vid, RectI{x, y, width, height}, /*resizing=*/false};
+                             const LayoutTransactionTarget target{
+                                 vid, m_compositor->frameToContentGeometry(vid, RectI{x, y, width, height}),
+                                 /*resizing=*/false};
                              (void)m_compositor->beginLayoutTransaction(
                                  std::span<const LayoutTransactionTarget>(&target, 1));
                          });
@@ -969,7 +977,17 @@ QString PlacementController::canonicalIdForView(const ViewCold& vc) const
             return shadow;
         }
     }
-    return PhosphorIdentity::WindowId::buildCompositeId(utf8ToQString(vc.appId), stableId);
+    const QString appId = utf8ToQString(vc.appId);
+    return appId.isEmpty() ? stableId : PhosphorIdentity::WindowId::buildCompositeId(appId, stableId);
+}
+
+QString PlacementController::canonicalIdForView(ViewId id) const
+{
+    if (!m_compositor || !id.isValid()) {
+        return {};
+    }
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    return vc ? canonicalIdForView(*vc) : QString();
 }
 
 QString PlacementController::screenIdForView(ViewId id) const
@@ -1021,13 +1039,14 @@ void PlacementController::publishViewMetadata(ViewId id)
                         m_compositor->isViewMaximized(id));
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsModal), tl ? tl->isModal : false);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsTransient), isTransient);
-        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Width), vh->geometry.width);
-        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Height), vh->geometry.height);
-        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionX), vh->geometry.x);
-        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionY), vh->geometry.y);
+        const RectI frame = m_compositor->viewFrameGeometry(id);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Width), frame.width);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Height), frame.height);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionX), frame.x);
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionY), frame.y);
         wt->setWindowMetadata(stableId, appId, appId, title, QString(), 0, desktopNumber, QString(),
                               (tl && tl->isDialog) ? 1 : 0, extended);
-        wt->setFrameGeometry(stableId, vh->geometry.x, vh->geometry.y, vh->geometry.width, vh->geometry.height);
+        wt->setFrameGeometry(stableId, frame.x, frame.y, frame.width, frame.height);
     }
 }
 
@@ -1049,8 +1068,8 @@ std::uint64_t PlacementController::applyAtomicLayout(const QVector<PhosphorEngin
         }
         targets.push_back(LayoutTransactionTarget{
             .view = vid,
-            .targetGeometry =
-                RectI{entry.geometry.x(), entry.geometry.y(), entry.geometry.width(), entry.geometry.height()},
+            .targetGeometry = m_compositor->frameToContentGeometry(
+                vid, RectI{entry.geometry.x(), entry.geometry.y(), entry.geometry.width(), entry.geometry.height()}),
             .resizing = resizing,
         });
     }
@@ -1069,11 +1088,9 @@ void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, con
         return;
     }
     const ViewId vid = window.isValid() ? PhosphorHost::toViewId(window) : resolveViewByWindowId(stableId);
-    QString dragId = stableId;
-    if (m_compositor && vid.isValid()) {
-        if (const ViewCold* const vc = m_compositor->views().cold(vid); vc && !vc->appId.empty()) {
-            dragId = utf8ToQString(vc->appId) + QLatin1Char('|') + utf8ToQString(vc->stableId);
-        }
+    QString dragId = vid.isValid() ? canonicalIdForView(vid) : stableId;
+    if (dragId.isEmpty()) {
+        dragId = stableId;
     }
     const QString startScreenId = vid.isValid() ? screenIdForView(vid) : QString();
     const int mouseButtons =
@@ -1098,11 +1115,9 @@ void PlacementController::onDragMoved(const QString& stableId, const QPointF& cu
         return;
     }
     const ViewId vid = resolveViewByWindowId(stableId);
-    QString dragId = stableId;
-    if (m_compositor && vid.isValid()) {
-        if (const ViewCold* const vc = m_compositor->views().cold(vid); vc && !vc->appId.empty()) {
-            dragId = utf8ToQString(vc->appId) + QLatin1Char('|') + utf8ToQString(vc->stableId);
-        }
+    QString dragId = vid.isValid() ? canonicalIdForView(vid) : stableId;
+    if (dragId.isEmpty()) {
+        dragId = stableId;
     }
     const int mouseButtons =
         (m_compositor && !m_compositor->input().pressedButtons().empty()) ? static_cast<int>(Qt::LeftButton) : 0;
@@ -1123,11 +1138,9 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
         return;
     }
     const ViewId vid = window.isValid() ? PhosphorHost::toViewId(window) : resolveViewByWindowId(stableId);
-    QString dragId = stableId;
-    if (m_compositor && vid.isValid()) {
-        if (const ViewCold* const vc = m_compositor->views().cold(vid); vc && !vc->appId.empty()) {
-            dragId = utf8ToQString(vc->appId) + QLatin1Char('|') + utf8ToQString(vc->stableId);
-        }
+    QString dragId = vid.isValid() ? canonicalIdForView(vid) : stableId;
+    if (dragId.isEmpty()) {
+        dragId = stableId;
     }
     const int cursorX = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerX())) : 0;
     const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
@@ -1159,7 +1172,10 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
             case PhosphorProtocol::DragOutcome::ApplySnap:
                 if (outcome.width > 0 && outcome.height > 0) {
                     const LayoutTransactionTarget target{
-                        targetVid, RectI{outcome.x, outcome.y, outcome.width, outcome.height}, /*resizing=*/false};
+                        targetVid,
+                        m_compositor->frameToContentGeometry(
+                            targetVid, RectI{outcome.x, outcome.y, outcome.width, outcome.height}),
+                        /*resizing=*/false};
                     (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
                     if (m_transport && !m_transport->isDetached() && !outcome.zoneId.isEmpty()) {
                         const QString screenId =
@@ -1179,8 +1195,11 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
             case PhosphorProtocol::DragOutcome::RestoreSize:
                 if (const ViewHot* const vh = m_compositor->views().hot(targetVid);
                     vh && outcome.width > 0 && outcome.height > 0) {
+                    const RectI curFrame = m_compositor->viewFrameGeometry(targetVid);
                     const LayoutTransactionTarget target{
-                        targetVid, RectI{vh->geometry.x, vh->geometry.y, outcome.width, outcome.height},
+                        targetVid,
+                        m_compositor->frameToContentGeometry(
+                            targetVid, RectI{curFrame.x, curFrame.y, outcome.width, outcome.height}),
                         /*resizing=*/false};
                     (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
                 }
@@ -1272,6 +1291,11 @@ void PlacementController::cbViewMoveResizeUpdated(void* userData, ViewId id, boo
 void PlacementController::cbViewMoveResizeFinished(void* userData, ViewId id, bool isResize, bool cancelled)
 {
     static_cast<PlacementController*>(userData)->handleViewMoveResizeFinished(id, isResize, cancelled);
+}
+
+void PlacementController::cbLayoutTransactionCompleted(void* userData, std::uint64_t txId, bool timedOut)
+{
+    static_cast<PlacementController*>(userData)->handleLayoutTransactionCompleted(txId, timedOut);
 }
 
 void PlacementController::cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace)
@@ -1379,8 +1403,20 @@ void PlacementController::handleViewMapped(ViewId id)
             const QString canonicalId = canonicalIdForView(*vc);
             const QString screenId = screenIdForView(id);
             if (!screenId.isEmpty() && (!tl || (!tl->isDialog && !tl->isModal))) {
-                const int minW = tl ? tl->minWidth : 0;
-                const int minH = tl ? tl->minHeight : 0;
+                const ViewSizeHints hints = m_compositor->effectiveViewSizeHints(id);
+                const ExclusiveInsets insets = m_compositor->viewDecorationInsets(id);
+                const auto addClamped = [](std::int32_t base, std::int64_t inset) noexcept -> int {
+                    if (base <= 0) {
+                        return 0;
+                    }
+                    const std::int64_t sum = static_cast<std::int64_t>(base) + inset;
+                    return static_cast<int>(
+                        std::min<std::int64_t>(sum, static_cast<std::int64_t>(std::numeric_limits<int>::max())));
+                };
+                const int minW = addClamped(
+                    hints.minWidth, static_cast<std::int64_t>(insets.left) + static_cast<std::int64_t>(insets.right));
+                const int minH = addClamped(
+                    hints.minHeight, static_cast<std::int64_t>(insets.top) + static_cast<std::int64_t>(insets.bottom));
                 m_runtime->tilingService()->windowOpened(canonicalId, screenId, minW, minH);
                 if (m_fullscreenViews.contains(id.raw)) {
                     if (auto* ss = m_runtime->scrollingService()) {
@@ -1410,7 +1446,9 @@ void PlacementController::handleViewUnmapped(ViewId id)
         m_activeResizeSession.reset();
         m_activeResizeView = {};
         m_preResizeFrames.clear();
+        m_pendingInteractiveResizeFrames.clear();
         m_lastProposedResizeFrames.clear();
+        m_inFlightResizeTxId = 0;
     }
     if (m_compositor && m_runtime) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
@@ -1437,8 +1475,8 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
     if (m_compositor && m_runtime) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
             if (auto* wt = m_runtime->windowTracker()) {
-                wt->setFrameGeometry(utf8ToQString(vc->stableId), geometry.x, geometry.y, geometry.width,
-                                     geometry.height);
+                const RectI frame = m_compositor->contentToFrameGeometry(id, geometry);
+                wt->setFrameGeometry(utf8ToQString(vc->stableId), frame.x, frame.y, frame.width, frame.height);
             }
         }
     }
@@ -1451,8 +1489,7 @@ void PlacementController::handleViewFocusChanged(ViewId id)
     if (m_compositor && m_runtime && id.isValid()) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
             const QString stableId = utf8ToQString(vc->stableId);
-            const QString appId = utf8ToQString(vc->appId);
-            const QString canonicalId = appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+            const QString canonicalId = canonicalIdForView(id);
             const QString screenId = screenIdForView(id);
             if (auto* wt = m_runtime->windowTracker()) {
                 wt->windowActivated(stableId, screenId);
@@ -1537,8 +1574,7 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
         return false;
     }
     const QString stableId = utf8ToQString(vc->stableId);
-    const QString appId = utf8ToQString(vc->appId);
-    const QString canonicalId = appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+    const QString canonicalId = canonicalIdForView(id);
     const QString screenId = screenIdForView(id);
     const PhosphorEngine::ResizeEdges resizeEdges = toResizeEdges(edges);
     if (resizeEdges == PhosphorEngine::ResizeEdges{}) {
@@ -1555,8 +1591,10 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
 
     m_activeResizeSession = session;
     m_activeResizeView = id;
+    m_pendingInteractiveResizeFrames.clear();
     m_lastProposedResizeFrames.clear();
     m_preResizeFrames.clear();
+    m_inFlightResizeTxId = 0;
     const ViewHot* const resizedVh = m_compositor->views().hot(id);
     const OutputId resizedOutput = resizedVh ? resizedVh->output : OutputId{};
     for (const ViewId vid : m_compositor->views().ids()) {
@@ -1564,9 +1602,10 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
         const ViewCold* const vcold = m_compositor->views().cold(vid);
         if (vh && vcold && m_compositor->isViewVisibleOnActiveWorkspace(vid) && vh->output == resizedOutput
             && !vh->geometry.isEmpty()) {
+            const RectI frame = m_compositor->viewFrameGeometry(vid);
             m_preResizeFrames.push_back(PhosphorEngine::WindowFrameProposal{
                 .windowId = utf8ToQString(vcold->stableId),
-                .geometry = QRect(vh->geometry.x, vh->geometry.y, vh->geometry.width, vh->geometry.height),
+                .geometry = QRect(frame.x, frame.y, frame.width, frame.height),
             });
         }
     }
@@ -1594,14 +1633,64 @@ void PlacementController::handleViewMoveResizeUpdated(ViewId id, bool isResize, 
         return;
     }
 
+    bool changed = (proposal.frames.size() != m_lastProposedResizeFrames.size());
+    if (!changed) {
+        for (const auto& entry : proposal.frames) {
+            const auto it = m_lastProposedResizeFrames.constFind(entry.windowId);
+            if (it == m_lastProposedResizeFrames.cend() || it.value() != entry.geometry) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (!changed) {
+        return;
+    }
+
     m_lastProposedResizeFrames.clear();
     for (const auto& entry : proposal.frames) {
         m_lastProposedResizeFrames.insert(entry.windowId, entry.geometry);
     }
 
+    const bool resizeTxInFlight = m_compositor && m_inFlightResizeTxId != 0
+        && m_compositor->layoutTransactions().hasActiveTransaction()
+        && m_compositor->layoutTransactions().activeTransactionId() == m_inFlightResizeTxId;
+    if (resizeTxInFlight) {
+        m_pendingInteractiveResizeFrames = proposal.frames;
+        return;
+    }
+
+    m_pendingInteractiveResizeFrames.clear();
+    m_inFlightResizeTxId = 0;
     const std::uint64_t txId = applyAtomicLayout(proposal.frames, /*resizing=*/true);
     if (txId != 0) {
         ++m_interactiveResizeTxCount;
+        if (m_compositor && m_compositor->layoutTransactions().hasActiveTransaction()
+            && m_compositor->layoutTransactions().activeTransactionId() == txId) {
+            m_inFlightResizeTxId = txId;
+        }
+    }
+}
+
+void PlacementController::handleLayoutTransactionCompleted(std::uint64_t txId, bool /*timedOut*/)
+{
+    if (m_inFlightResizeTxId == txId) {
+        m_inFlightResizeTxId = 0;
+    }
+    if (!m_activeResizeSession.has_value() || m_pendingInteractiveResizeFrames.isEmpty() || !m_compositor
+        || m_compositor->layoutTransactions().hasActiveTransaction()) {
+        return;
+    }
+    const auto pending = std::move(m_pendingInteractiveResizeFrames);
+    m_pendingInteractiveResizeFrames.clear();
+    m_inFlightResizeTxId = 0;
+    const std::uint64_t nextTxId = applyAtomicLayout(pending, /*resizing=*/true);
+    if (nextTxId != 0) {
+        ++m_interactiveResizeTxCount;
+        if (m_compositor->layoutTransactions().hasActiveTransaction()
+            && m_compositor->layoutTransactions().activeTransactionId() == nextTxId) {
+            m_inFlightResizeTxId = nextTxId;
+        }
     }
 }
 
@@ -1619,7 +1708,9 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     m_activeResizeSession.reset();
     m_activeResizeView = {};
     m_preResizeFrames.clear();
+    m_pendingInteractiveResizeFrames.clear();
     m_lastProposedResizeFrames.clear();
+    m_inFlightResizeTxId = 0;
 
     if (m_runtime && m_runtime->windowTracker()) {
         if (cancelled) {
