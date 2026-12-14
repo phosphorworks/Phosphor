@@ -191,15 +191,49 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             if (!sh || !sh->committed.mapped) {
                 continue;
             }
-            item.op = DrawOpKind::TexturedSurface;
-            item.buffer = sh->committed.buffer;
-            item.bufferTransform = sh->committed.bufferTransform;
-            if (sh->committed.isShm) {
-                item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
-            } else if (sh->committed.isDmabuf) {
-                item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
+            if (sh->committed.isSinglePixel) {
+                item.op = DrawOpKind::SolidRect;
+                item.colorRgba = sh->committed.singlePixelRgba;
+                outPlan.draws.push_back(item);
+            } else {
+                item.op = DrawOpKind::TexturedSurface;
+                item.buffer = sh->committed.buffer;
+                item.bufferTransform = sh->committed.bufferTransform;
+                if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
+                    && sh->committed.bufferHeight > 0) {
+                    const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+                    double baseW = static_cast<double>(sh->committed.bufferWidth) / scale;
+                    double baseH = static_cast<double>(sh->committed.bufferHeight) / scale;
+                    if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+                        std::swap(baseW, baseH);
+                    }
+                    if (baseW > 0.0 && baseH > 0.0) {
+                        const float vu0 = static_cast<float>(sh->committed.viewportSrcX / baseW);
+                        const float vv0 = static_cast<float>(sh->committed.viewportSrcY / baseH);
+                        const float vu1 =
+                            static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW) / baseW);
+                        const float vv1 =
+                            static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH) / baseH);
+                        const float vw = vu1 - vu0;
+                        const float vh = vv1 - vv0;
+                        item.srcUv = {
+                            vu0 + e.srcUv[0] * vw,
+                            vv0 + e.srcUv[1] * vh,
+                            vu0 + e.srcUv[2] * vw,
+                            vv0 + e.srcUv[3] * vh,
+                        };
+                    }
+                }
+                if (sh->committed.isShm) {
+                    item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
+                } else if (sh->committed.isDmabuf) {
+                    item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
+                }
+                outPlan.draws.push_back(item);
             }
-            outPlan.draws.push_back(item);
         }
 
         if (highlightTransparent && !item.opaque) {
@@ -235,16 +269,45 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 if (cursor.surface.isValid()) {
                     if (const SurfaceHot* const csh = compositor.surfaces().hot(cursor.surface);
                         csh && csh->committed.mapped) {
-                        cursorItem.op = DrawOpKind::TexturedSurface;
-                        cursorItem.surface = cursor.surface;
-                        cursorItem.buffer = csh->committed.buffer;
-                        cursorItem.bufferTransform = csh->committed.bufferTransform;
-                        cursorItem.opacity = csh->committed.alphaMultiplier;
-                        if (csh->committed.isShm) {
-                            cursorItem.formatFlags = formatFlagsForShm(csh->committed.shmFormat);
-                        } else if (csh->committed.isDmabuf) {
-                            cursorItem.formatFlags =
-                                formatFlagsForDmabuf(csh->committed.drmFormat, csh->committed.dmabufFlags);
+                        if (csh->committed.isSinglePixel) {
+                            cursorItem.op = DrawOpKind::SolidRect;
+                            cursorItem.colorRgba = csh->committed.singlePixelRgba;
+                            cursorItem.opacity = csh->committed.alphaMultiplier;
+                        } else {
+                            cursorItem.op = DrawOpKind::TexturedSurface;
+                            cursorItem.surface = cursor.surface;
+                            cursorItem.buffer = csh->committed.buffer;
+                            cursorItem.bufferTransform = csh->committed.bufferTransform;
+                            cursorItem.opacity = csh->committed.alphaMultiplier;
+                            if (csh->committed.hasViewportSource && csh->committed.bufferWidth > 0
+                                && csh->committed.bufferHeight > 0) {
+                                const double scale =
+                                    static_cast<double>(std::max<std::int32_t>(1, csh->committed.bufferScale));
+                                double baseW = static_cast<double>(csh->committed.bufferWidth) / scale;
+                                double baseH = static_cast<double>(csh->committed.bufferHeight) / scale;
+                                if (csh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
+                                    || csh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+                                    || csh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+                                    || csh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+                                    std::swap(baseW, baseH);
+                                }
+                                if (baseW > 0.0 && baseH > 0.0) {
+                                    cursorItem.srcUv = {
+                                        static_cast<float>(csh->committed.viewportSrcX / baseW),
+                                        static_cast<float>(csh->committed.viewportSrcY / baseH),
+                                        static_cast<float>((csh->committed.viewportSrcX + csh->committed.viewportSrcW)
+                                                           / baseW),
+                                        static_cast<float>((csh->committed.viewportSrcY + csh->committed.viewportSrcH)
+                                                           / baseH),
+                                    };
+                                }
+                            }
+                            if (csh->committed.isShm) {
+                                cursorItem.formatFlags = formatFlagsForShm(csh->committed.shmFormat);
+                            } else if (csh->committed.isDmabuf) {
+                                cursorItem.formatFlags =
+                                    formatFlagsForDmabuf(csh->committed.drmFormat, csh->committed.dmabufFlags);
+                            }
                         }
                     } else {
                         cursorItem.op = DrawOpKind::SolidRect;

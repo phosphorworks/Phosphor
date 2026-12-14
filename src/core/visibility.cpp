@@ -40,7 +40,8 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
             return;
         }
         const bool formatOpaque = (sh->committed.isShm && isShmFormatOpaque(sh->committed.shmFormat))
-            || (sh->committed.isDmabuf && isDrmFormatOpaque(sh->committed.drmFormat));
+            || (sh->committed.isDmabuf && isDrmFormatOpaque(sh->committed.drmFormat))
+            || (sh->committed.isSinglePixel && sh->committed.singlePixelRgba[3] >= 0.999f);
         if (formatOpaque || hasNodeFlag(entry.flags, NodeFlags::Opaque)) {
             outOpaque.add(entry.globalGeometry);
         } else if (sc && !sc->committedRegions.opaqueRegion.isEmpty()) {
@@ -370,6 +371,7 @@ void updateGlobalSurfaceVisibility(Compositor& compositor) noexcept
                                                                    static_cast<std::uint32_t>(primHot->transform));
                         sh->committed.lastSentPreferredTransform = primHot->transform;
                     }
+                    compositor.fractionalScale().sendPreferredScale(sid, primHot->fractionalScale);
                 }
             }
         }

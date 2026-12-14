@@ -181,10 +181,30 @@ add_library(phosphor_core STATIC
     src/wayland/wlpresentation.cpp
     src/wayland/WlAlphaModifier.h
     src/wayland/wlalphamodifier.cpp
+    src/wayland/WlViewporter.h
+    src/wayland/wlviewporter.cpp
+    src/wayland/WlFractionalScale.h
+    src/wayland/wlfractionalscale.cpp
+    src/wayland/WlSinglePixelBuffer.h
+    src/wayland/wlsinglepixelbuffer.cpp
+    src/wayland/WlContentType.h
+    src/wayland/wlcontenttype.cpp
+    src/wayland/ExtBackgroundEffect.h
+    src/wayland/extbackgroundeffect.cpp
+    src/wayland/WlSecurityContext.h
+    src/wayland/wlsecuritycontext.cpp
+    src/wayland/ExtIdle.h
+    src/wayland/extidle.cpp
+    src/wayland/WlrLayerShell.h
+    src/wayland/wlrlayershell.cpp
+    src/wayland/ExtSessionLock.h
+    src/wayland/extsessionlock.cpp
     src/wayland/XdgShell.h
     src/wayland/xdgshell.cpp
     src/wayland/XdgActivation.h
     src/wayland/xdgactivation.cpp
+    src/wayland/XdgDecoration.h
+    src/wayland/xdgdecoration.cpp
     src/wayland/XdgDialog.h
     src/wayland/xdgdialog.cpp
     src/wayland/XdgToplevelIcon.h
@@ -194,6 +214,16 @@ add_library(phosphor_core STATIC
 )
 
 phosphor_add_wayland_server_protocol(phosphor_core "stable/xdg-shell/xdg-shell.xml" "xdg-shell")
+phosphor_add_wayland_server_protocol(phosphor_core "stable/viewporter/viewporter.xml" "viewporter")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/single-pixel-buffer/single-pixel-buffer-v1.xml" "single-pixel-buffer-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/content-type/content-type-v1.xml" "content-type-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/security-context/security-context-v1.xml" "security-context-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-idle-notify/ext-idle-notify-v1.xml" "ext-idle-notify-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/idle-inhibit/idle-inhibit-unstable-v1.xml" "idle-inhibit-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-session-lock/ext-session-lock-v1.xml" "ext-session-lock-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml" "wlr-layer-shell-unstable-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-activation/xdg-activation-v1.xml" "xdg-activation-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-dialog/xdg-dialog-v1.xml" "xdg-dialog-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml" "xdg-toplevel-icon-v1")
@@ -243,6 +273,12 @@ if(EXISTS "${PHOSPHOR_ALPHA_MODIFIER_V1_XML}")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_ALPHA_MODIFIER_V1=1)
 endif()
 
+set(PHOSPHOR_EXT_BACKGROUND_EFFECT_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-background-effect/ext-background-effect-v1.xml")
+if(EXISTS "${PHOSPHOR_EXT_BACKGROUND_EFFECT_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-background-effect/ext-background-effect-v1.xml" "ext-background-effect-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT=1)
+endif()
+
 target_include_directories(phosphor_core
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -271,10 +307,10 @@ add_library(phosphor_wayland_backend STATIC
 
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/xdg-shell/xdg-shell.xml" "xdg-shell" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/cursor-shape/cursor-shape-v1.xml" "cursor-shape-v1" OFF)
-phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1" ON)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/presentation-time/presentation-time.xml" "presentation-time" OFF)
-phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1" ON)
-phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/viewporter/viewporter.xml" "viewporter" ON)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1" OFF)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/viewporter/viewporter.xml" "viewporter" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "${PHOSPHOR_LINUX_DMABUF_REL_XML}" "linux-dmabuf-v1" OFF)
 
 if(EXISTS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}")
@@ -417,8 +453,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# IPC target bridges (windows, workspaces, placement, and --test-mode test target).
+# IPC target bridges (outputs, windows, workspaces, placement, and --test-mode test target).
 add_library(phosphor_ipc_targets STATIC
+    src/ipc/OutputsIpcTarget.h
+    src/ipc/outputsipctarget.cpp
     src/ipc/TestIpcTarget.h
     src/ipc/testipctarget.cpp
     src/ipc/WindowsIpcTarget.h
@@ -527,6 +565,8 @@ if(_phosphor_proto_files)
         string(REGEX REPLACE "[ \t\n]+" " " _phosphor_proto_flat "${_phosphor_proto_notice}")
         if(_phosphor_proto_flat MATCHES "Permission is hereby granted, free of charge, to any person obtaining a copy")
             set(_phosphor_proto_spdx "MIT")
+        elseif(_phosphor_proto_flat MATCHES "Permission to use, copy, modify, distribute, and sell this software")
+            set(_phosphor_proto_spdx "HPND-sell-variant")
         else()
             message(FATAL_ERROR
                 "Protocol ${_phosphor_proto_name} uses an unrecognized license; update CMakeLists.txt.")

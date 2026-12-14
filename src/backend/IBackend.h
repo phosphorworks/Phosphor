@@ -43,10 +43,23 @@ struct OutputSpec
  */
 [[nodiscard]] std::optional<OutputSpec> parseOutputSpec(std::string_view spec);
 
+/// Per-edge exclusive insets reserved by mapped wlr-layer-shell panels on an output.
+struct ExclusiveInsets
+{
+    std::int32_t top = 0;
+    std::int32_t bottom = 0;
+    std::int32_t left = 0;
+    std::int32_t right = 0;
+
+    [[nodiscard]] constexpr bool operator==(const ExclusiveInsets&) const noexcept = default;
+};
+
 /// Hot per-output state stored in the compositor's output SlotMap.
 struct OutputHot
 {
     RectI logicalGeometry;
+    RectI usableArea;
+    ExclusiveInsets exclusiveInsets;
     std::int32_t pixelWidth = 1920;
     std::int32_t pixelHeight = 1080;
     std::int32_t refreshMilliHz = 60000;

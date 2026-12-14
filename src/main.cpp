@@ -6,6 +6,7 @@
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <ipc/OutputsIpcTarget.h>
 #include <ipc/PlacementIpcTarget.h>
 #include <ipc/TestIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
@@ -431,9 +432,11 @@ int main(int argc, char* argv[])
     }
 
     PhosphorIpc::IpcRouter ipcRouter;
+    Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::PlacementIpcTarget placementIpcTarget(&compositor, &placementController);
+    (void)ipcRouter.registerTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("placement"), &placementIpcTarget);
@@ -542,6 +545,7 @@ int main(int argc, char* argv[])
     ipcRouter.unregisterTarget(QStringLiteral("placement"), &placementIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
+    ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     placementController.stop();
     if (sigIntSource) {
         wl_event_source_remove(sigIntSource);

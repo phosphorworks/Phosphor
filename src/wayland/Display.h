@@ -29,6 +29,9 @@ struct ClientCold
 {
     class Display* display = nullptr;
     ClientId id;
+    std::string sandboxEngine;
+    std::string sandboxAppId;
+    std::string sandboxInstanceId;
 };
 
 /**
@@ -94,6 +97,22 @@ public:
         if (ClientHot* ch = m_clients.hot(findClient(client))) {
             ch->sandboxed = sandboxed;
         }
+    }
+    void setClientSandboxMetadata(wl_client* client, std::string engine, std::string appId, std::string instanceId)
+    {
+        const ClientId cid = findClient(client);
+        if (ClientHot* ch = m_clients.hot(cid)) {
+            ch->sandboxed = true;
+        }
+        if (ClientCold* cc = m_clients.cold(cid)) {
+            cc->sandboxEngine = std::move(engine);
+            cc->sandboxAppId = std::move(appId);
+            cc->sandboxInstanceId = std::move(instanceId);
+        }
+    }
+    [[nodiscard]] const ClientCold* clientCold(wl_client* client) const noexcept
+    {
+        return m_clients.cold(findClient(client));
     }
     [[nodiscard]] bool isClientSandboxed(wl_client* client) const noexcept
     {
