@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <placement/InProcessOverlayHost.h>
 #include <placement/PlacementController.h>
 
 #include <input/PhosphorShortcutBackend.h>
 
+#include <PhosphorAnimation/PhosphorCurve.h>
 #include <PhosphorEngineRules/MatchFields.h>
 #include <PhosphorEngineRules/Registration.h>
 #include <PhosphorEngineRuntime/ConfigDefaults.h>
@@ -52,6 +54,19 @@ namespace {
     return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
 }
 
+[[nodiscard]] QScreen* findQScreenByName(const QString& name)
+{
+    if (name.isEmpty()) {
+        return nullptr;
+    }
+    for (QScreen* screen : QGuiApplication::screens()) {
+        if (screen && screen->name() == name) {
+            return screen;
+        }
+    }
+    return nullptr;
+}
+
 [[nodiscard]] PhosphorScreens::PhysicalScreen makePhysicalScreen(const OutputHot& hot, const OutputCold& cold)
 {
     PhosphorScreens::PhysicalScreen s;
@@ -59,7 +74,7 @@ namespace {
     s.identifier = s.name;
     s.geometry =
         QRect(hot.logicalGeometry.x, hot.logicalGeometry.y, hot.logicalGeometry.width, hot.logicalGeometry.height);
-    s.qscreen = nullptr;
+    s.qscreen = findQScreenByName(s.name);
     return s;
 }
 
@@ -76,9 +91,9 @@ void ensurePlacementHostInitialized()
     });
 }
 
-/// Phase 6 stub transport: EngineRuntime runs in-process without layer-shell
-/// client windows; Phase 7 swaps in offscreen QQuickRenderControl overlays.
-class StubLayerShellTransport final : public PhosphorLayer::ILayerShellTransport
+/// Fallback transport used only when PlacementController runs without a GPU
+/// device or renderer (for example pure placement logic tests).
+class DisabledLayerShellTransport final : public PhosphorLayer::ILayerShellTransport
 {
 public:
     bool isSupported() const override
@@ -592,7 +607,15 @@ bool PlacementController::start()
     m_desktopBackend = desktopBackend.get();
 
     PhosphorEngineRuntime::EngineRuntime::Platform platform;
-    platform.layerShell = std::make_unique<StubLayerShellTransport>();
+    if (m_options.enableInProcessOverlays && m_options.gpuDevice && m_options.renderer) {
+        m_overlayManager =
+            std::make_unique<InProcessOverlayManager>(m_compositor, m_options.gpuDevice, m_options.renderer, this);
+        m_overlayManager->start();
+        platform.layerShell = m_overlayManager->createTransport();
+        platform.presentation = m_overlayManager->createPresentationHost();
+    } else {
+        platform.layerShell = std::make_unique<DisabledLayerShellTransport>();
+    }
     platform.panels = std::move(panelSource);
     platform.physicalScreens = std::move(screenSource);
     platform.useGeometrySensors = false;
@@ -604,10 +627,17 @@ bool PlacementController::start()
     platform.idleSource = [comp]() -> std::unique_ptr<PhosphorEngineRuntime::IIdleSource> {
         return std::make_unique<PhosphorIdleSource>(comp);
     };
+    platform.publishCurveRegistry = &PhosphorAnimation::PhosphorCurve::setDefaultRegistry;
+    PhosphorAnimation::QtQuickClockManager::setDefaultManager(&m_clockManager);
 
     m_runtime = std::make_unique<PhosphorEngineRuntime::EngineRuntime>(std::move(platform), this);
     if (!m_runtime->init()) {
         m_runtime.reset();
+        PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
+        if (m_overlayManager) {
+            m_overlayManager->shutdown();
+            m_overlayManager.reset();
+        }
         m_screenSource = nullptr;
         m_panelSource = nullptr;
         m_desktopBackend = nullptr;
@@ -710,6 +740,11 @@ void PlacementController::stop()
     if (m_runtime) {
         m_runtime->stop();
         m_runtime.reset();
+    }
+    PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
+    if (m_overlayManager) {
+        m_overlayManager->shutdown();
+        m_overlayManager.reset();
     }
     m_screenSource = nullptr;
     m_panelSource = nullptr;
@@ -1243,6 +1278,9 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
         m_runtime->screenManager()->setCompositorAvailableGeometry(
             name, QRect(workRect.x, workRect.y, workRect.width, workRect.height));
     }
+    if (m_overlayManager) {
+        m_overlayManager->onOutputChanged(id);
+    }
     m_host.notifyOutputsChanged();
     Q_EMIT outputAdded(id);
 }
@@ -1265,6 +1303,9 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
     if (hot.enabled && m_panelSource) {
         m_panelSource->notifyOutputOffsetsChanged(name);
     }
+    if (m_overlayManager) {
+        m_overlayManager->onOutputChanged(id);
+    }
     m_host.notifyOutputsChanged();
     Q_EMIT outputChanged(id);
 }
@@ -1280,6 +1321,9 @@ void PlacementController::handleOutputWorkAreaChanged(OutputId id, const OutputH
     if (m_panelSource) {
         m_panelSource->notifyOutputOffsetsChanged(name);
     }
+    if (m_overlayManager) {
+        m_overlayManager->onOutputChanged(id);
+    }
     m_host.notifyOutputsChanged();
     Q_EMIT outputChanged(id);
 }
@@ -1288,6 +1332,9 @@ void PlacementController::handleOutputRemoved(OutputId id)
 {
     if (m_screenSource) {
         m_screenSource->onOutputRemoved(id);
+    }
+    if (m_overlayManager) {
+        m_overlayManager->onOutputRemoved(id);
     }
     m_host.notifyOutputRemoved(id);
     Q_EMIT outputRemoved(id);

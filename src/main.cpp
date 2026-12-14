@@ -426,6 +426,8 @@ int main(int argc, char* argv[])
 
     Phosphor::PlacementControllerOptions placementOpts;
     placementOpts.registerOnSessionBus = !parser.isSet(testModeOption);
+    placementOpts.gpuDevice = &gpuDevice;
+    placementOpts.renderer = &renderer;
     Phosphor::PlacementController placementController(&compositor, placementOpts);
     if (!placementController.start()) {
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";

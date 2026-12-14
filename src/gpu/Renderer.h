@@ -86,6 +86,26 @@ public:
     void onOutputRemoved(OutputId id);
     void onSurfaceDestroyed(SurfaceId id);
 
+    /// Optional callback invoked inside renderFrame() after applyCommits() and
+    /// before visibility/damage planning (used to sync in-process QQuickRenderControl overlays).
+    using PreFrameCallback = void (*)(void* userData, std::uint32_t timestampMs);
+    void setPreFrameCallback(PreFrameCallback cb, void* userData) noexcept
+    {
+        m_preFrameCb = cb;
+        m_preFrameUserData = userData;
+    }
+
+    /// Register a host-owned QRhiTexture (such as an offscreen QQuickRenderControl
+    /// overlay target) for sampling by DrawOpKind::ExternalTexture scene nodes.
+    /// Returns a monotonic non-zero external texture ID (0 if uninitialized).
+    [[nodiscard]] std::uint64_t registerExternalTexture(QRhiTexture* texture, bool yInverted = false);
+    void updateExternalTexture(std::uint64_t id, QRhiTexture* texture, bool yInverted = false);
+    void unregisterExternalTexture(std::uint64_t id);
+
+    /// Borrow the committed GPU texture for a mapped view (SHM or imported dma-buf),
+    /// or nullptr when unavailable. Used for zero-copy in-process thumbnails.
+    [[nodiscard]] QRhiTexture* surfaceTextureForView(const Compositor& compositor, ViewId viewId) const noexcept;
+
     /// Execute one full compositor frame: applyCommits -> visibility/damage ->
     /// render damaged outputs -> commitOutputFrame -> finishFrame.
     /// Returns the number of outputs that performed GPU rendering.
@@ -135,6 +155,7 @@ private:
     {
         std::unique_ptr<QRhiTexture> texture;
         std::unique_ptr<QRhiShaderResourceBindings> srb;
+        QRhiTexture::Format format = QRhiTexture::RGBA8;
         std::int32_t width = 0;
         std::int32_t height = 0;
         std::uint64_t uploadedSerial = 0;
@@ -150,6 +171,14 @@ private:
         std::uint64_t srbUboGeneration = 0;
         std::uint32_t srbSceneTargetId = 0;
         QRhiTexture* srbSceneTexture = nullptr;
+    };
+
+    struct ExternalTextureEntry
+    {
+        QRhiTexture* texture = nullptr;
+        std::unique_ptr<QRhiShaderResourceBindings> srb;
+        std::uint64_t srbUboGeneration = 0;
+        bool yInverted = false;
     };
 
     struct PipelineKey
@@ -177,6 +206,7 @@ private:
         const QuadDrawItem* item = nullptr;
         SurfaceTextureEntry* surfaceTex = nullptr;
         ClientDmabufPool::ImportedEntry* dmabufTex = nullptr;
+        ExternalTextureEntry* externalTex = nullptr;
         PooledRenderTarget* offscreenSrc = nullptr;
         std::uint32_t uboSlot = 0;
         bool blendEnabled = false;
@@ -216,6 +246,7 @@ private:
     [[nodiscard]] bool ensureUboCapacity(std::size_t requiredDraws);
     [[nodiscard]] bool ensureSurfaceSrb(SurfaceTextureEntry& entry);
     [[nodiscard]] bool ensureDmabufSrb(ClientDmabufPool::ImportedEntry& entry);
+    [[nodiscard]] bool ensureExternalSrb(ExternalTextureEntry& entry);
     [[nodiscard]] GammaLutEntry* uploadOutputGammaLut(Compositor& compositor, OutputId outputId, QRhiCommandBuffer* cb);
     [[nodiscard]] bool ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt);
     [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled,
@@ -243,6 +274,10 @@ private:
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
     std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
+    std::unordered_map<std::uint64_t, ExternalTextureEntry> m_externalTextures;
+    std::uint64_t m_nextExternalTextureId = 1;
+    PreFrameCallback m_preFrameCb = nullptr;
+    void* m_preFrameUserData = nullptr;
     std::vector<BufferId> m_frameDmabufScratch;
     std::vector<AcquiredTarget> m_acquiredTargetsScratch;
     std::vector<std::size_t> m_presentedPassIndicesScratch;

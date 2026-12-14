@@ -74,6 +74,7 @@ add_compile_definitions(
 include(cmake/PhosphorCompositorDependencies.cmake)
 phosphor_compositor_add_phosphor_libs()
 phosphor_compositor_add_phosphor_engine_libs()
+phosphor_compositor_add_phosphor_components()
 
 set(PHOSPHOR_GENERATED_PROTOCOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-protocols")
 file(MAKE_DIRECTORY "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}")
@@ -452,8 +453,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # In-process placement bridge: PhosphorHost (IHost) + PlacementController (EngineRuntime +
-# EnginePlacementTransport + PlacementDragTracker + PlacementDBusHost).
+# EnginePlacementTransport + PlacementDragTracker + PlacementDBusHost + InProcessOverlayHost).
 add_library(phosphor_placement STATIC
+    src/placement/InProcessOverlayHost.h
+    src/placement/inprocessoverlayhost.cpp
     src/placement/PhosphorHost.h
     src/placement/phosphorhost.cpp
     src/placement/PlacementController.h
@@ -463,7 +466,13 @@ add_library(phosphor_placement STATIC
 target_link_libraries(phosphor_placement
     PUBLIC
         phosphor_core
+        phosphor_gpu
         phosphor_input
+        PhosphorAnimation::PhosphorAnimation
+        PhosphorAnimation::PhosphorAnimationQml
+        PhosphorAnimationQmlplugin
+        PhosphorComponents::PhosphorComponentsQml
+        PhosphorComponentsQmlplugin
         PhosphorCompositor::PhosphorCompositor
         PhosphorEngine::PhosphorEngine
         PhosphorEngineRules::PhosphorEngineRules
@@ -476,10 +485,17 @@ target_link_libraries(phosphor_placement
         PhosphorPaths::PhosphorPaths
         PhosphorRules::PhosphorRules
         PhosphorSurface::PhosphorSurface
+        PhosphorSurfaceQuick::PhosphorSurfaceQuickQml
+        PhosphorSurfaceQuickQmlplugin
         PhosphorZoneRendering::PhosphorZoneRendering
+        PhosphorZoneRendering::PhosphorZoneRenderingQml
+        PhosphorZoneRenderingQmlplugin
+        PkgConfig::XKBCOMMON
         Qt6::Core
         Qt6::DBus
         Qt6::Gui
+        Qt6::Qml
+        Qt6::Quick
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

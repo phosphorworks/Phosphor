@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# What Phosphor builds from that is not in this repository: the phosphor-libs
-# and phosphor-engine-libs commits it builds against, pinned to their archives
-# by version, URL and SHA-256.
+# What Phosphor builds from that is not in this repository: the phosphor-libs,
+# phosphor-engine-libs, and phosphor-components commits it builds against,
+# pinned to their archives by version, URL and SHA-256.
 #
 # In the workspace superbuild (or when an outer project already added
-# phosphor-libs and phosphor-engine-libs), their targets already exist and this
-# module reuses them without fetching anything.
+# phosphor-libs, phosphor-engine-libs, and phosphor-components), their targets
+# already exist and this module reuses them without fetching anything.
 #
 # How each dependency is obtained otherwise, in order:
 #
@@ -19,8 +19,9 @@
 #   3. Otherwise CPM.cmake (pinned by hash) downloads the pinned archive into
 #      CPM_SOURCE_CACHE (.cache/cpm at this repository's root by default).
 #
-# CPM's own override applies to 2 and 3: -DCPM_phosphor-libs_SOURCE=<dir> and
-# -DCPM_phosphor-engine-libs_SOURCE=<dir> build against local sibling checkouts.
+# CPM's own override applies to 2 and 3: -DCPM_phosphor-libs_SOURCE=<dir>,
+# -DCPM_phosphor-engine-libs_SOURCE=<dir>, and
+# -DCPM_phosphor-components_SOURCE=<dir> build against local sibling checkouts.
 #
 # Script mode, for packagers and CI:
 #
@@ -33,7 +34,7 @@ if(NOT PHOSPHOR_FORGE)
 endif()
 
 # ─── Pins ────────────────────────────────────────────────────────────────────
-set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs)
+set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-components)
 
 # The phosphor-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-libs)
 # Phosphor builds against. A commit, not a release, so VERSION is the hash.
@@ -48,6 +49,13 @@ set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "61898914ee719bfd080fc4
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/61898914ee719bfd080fc4abaeea97aa839c7ad0.tar.gz")
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-61898914ee719bfd080fc4abaeea97aa839c7ad0.tar.gz")
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "7a456c626081b874e0001c1ab9adf4131e33230f6813541559a2c0ea754fde96")
+
+# The phosphor-components commit (LGPL-2.1-or-later, phosphorworks/phosphor-components)
+# whose Phosphor.Components QML module the in-process overlays render with.
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_VERSION "0200e2d426a751c3b88bea4f747fb00b393e920f")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_URL "${PHOSPHOR_FORGE}/phosphor-components/archive/0200e2d426a751c3b88bea4f747fb00b393e920f.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_FILE "phosphor-components-0200e2d426a751c3b88bea4f747fb00b393e920f.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_SHA256 "fddaadc9160c0ae49dd40cfe7200fd4cd2d32dd79439ebfbe9bc3d2ae8868d89")
 
 # CPM.cmake itself, matching the release pinned across the suite.
 set(PHOSPHOR_COMPOSITOR_CPM_VERSION "0.43.2")
@@ -237,6 +245,28 @@ macro(phosphor_compositor_add_phosphor_engine_libs)
            OR NOT TARGET PhosphorEngineRules::PhosphorEngineRules
            OR NOT TARGET PhosphorPlacementDBus::PhosphorPlacementDBus)
             message(FATAL_ERROR "phosphor-engine-libs did not define PhosphorEngineRuntime/Rules/PlacementDBus targets")
+        endif()
+    endif()
+endmacro()
+
+macro(phosphor_compositor_add_phosphor_components)
+    if(TARGET PhosphorComponents::PhosphorComponentsQml)
+        # Already added by the workspace superbuild or an outer project.
+    else()
+        if(NOT TARGET PhosphorAnimation::PhosphorAnimation)
+            message(FATAL_ERROR "phosphor_compositor_add_phosphor_components() requires phosphor-libs first")
+        endif()
+        if(PHOSPHOR_DEPS_ARCHIVES)
+            phosphor_compositor_fetch_dependency(phosphor-components)
+            set(phosphor-components_BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/phosphor-components-build")
+            add_subdirectory("${phosphor-components_SOURCE_DIR}" "${phosphor-components_BINARY_DIR}")
+        else()
+            CPMAddPackage(NAME phosphor-components
+                          URL "${PHOSPHOR_COMPOSITOR_DEP_phosphor-components_URL}"
+                          URL_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_phosphor-components_SHA256})
+        endif()
+        if(NOT TARGET PhosphorComponents::PhosphorComponentsQml)
+            message(FATAL_ERROR "phosphor-components did not define PhosphorComponents::PhosphorComponentsQml")
         endif()
     endif()
 endmacro()

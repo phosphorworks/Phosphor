@@ -90,6 +90,7 @@ public:
 
     /// Lookup imported entry by BufferId (nullptr if not imported).
     [[nodiscard]] ImportedEntry* entry(BufferId bufferId) noexcept;
+    [[nodiscard]] const ImportedEntry* entry(BufferId bufferId) const noexcept;
 
     /// Submit one batched Vulkan acquire barrier for all listed BufferIds not yet acquired.
     [[nodiscard]] bool acquireBuffersForFrame(const std::vector<BufferId>& buffersToSample);

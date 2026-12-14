@@ -63,6 +63,7 @@ struct NodeHot
     SurfaceId surface;
     ViewId view;
     OutputId output;
+    std::uint64_t externalTextureId = 0;
 
     RectI localGeometry;
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
@@ -85,6 +86,7 @@ struct DrawListEntry
     NodeId node;
     SurfaceId surface;
     ViewId view;
+    std::uint64_t externalTextureId = 0;
     RectI globalGeometry;
     std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
@@ -128,6 +130,7 @@ public:
     bool setSurface(NodeId id, SurfaceId surface);
     bool setView(NodeId id, ViewId view);
     bool setOutput(NodeId id, OutputId output);
+    bool setExternalTextureId(NodeId id, std::uint64_t textureId);
     bool setOpacity(NodeId id, float opacity);
     bool setColor(NodeId id, const std::array<float, 4>& colorRgba);
     bool setOpaque(NodeId id, bool opaque);
