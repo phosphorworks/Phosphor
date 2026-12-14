@@ -223,6 +223,7 @@ struct CompositorObserver
 {
     void* userData = nullptr;
     void (*onOutputAdded)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
+    void (*onOutputUpdated)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
     void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
     void (*onSurfaceDestroyed)(void* userData, SurfaceId id) = nullptr;
 };
@@ -293,7 +294,18 @@ public:
 
     // ── Outputs ──────────────────────────────────────────────────────────
     [[nodiscard]] OutputId addOutput(const OutputSpec& spec);
+    bool resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, double fractionalScale);
     bool removeOutput(OutputId id);
+
+    [[nodiscard]] IBackend* backend() noexcept
+    {
+        return m_backend.get();
+    }
+
+    [[nodiscard]] const IBackend* backend() const noexcept
+    {
+        return m_backend.get();
+    }
 
     // ── Surfaces & Subsurfaces ───────────────────────────────────────────
     [[nodiscard]] SurfaceId createSurface(wl_resource* resource);

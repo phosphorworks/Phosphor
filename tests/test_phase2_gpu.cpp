@@ -392,6 +392,16 @@ void wireOutputAdded(void* ud, OutputId id, const OutputHot& hot, const OutputCo
     }
 }
 
+void wireOutputUpdated(void* ud, OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    if (auto* qpa = PhosphorPlatformIntegration::instance()) {
+        qpa->syncOutputUpdated(id, hot, cold);
+    }
+    if (auto* w = static_cast<ObserverWiring*>(ud); w && w->renderer && w->renderer->isInitialized()) {
+        w->renderer->onOutputUpdated(id, hot.pixelWidth, hot.pixelHeight);
+    }
+}
+
 void wireOutputRemoved(void* ud, OutputId id)
 {
     if (auto* qpa = PhosphorPlatformIntegration::instance()) {
@@ -458,7 +468,8 @@ void TestPhase2Gpu::qpaPluginAndScreenSync()
     // Declare ObserverWiring before Compositor so teardown never accesses out-of-scope wiring.
     ObserverWiring wiring{nullptr};
     Compositor comp;
-    comp.setObserver(CompositorObserver{&wiring, &wireOutputAdded, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
 
     std::vector<OutputSpec> specs;
     specs.push_back(OutputSpec{"QPA-OUT-A", 1920, 1080, 60000, 0, 0, 1.0});
@@ -492,7 +503,8 @@ void TestPhase2Gpu::shmClientPixelReadbackAndAlphaBlend()
 
     ObserverWiring wiring{&renderer};
     Compositor comp;
-    comp.setObserver(CompositorObserver{&wiring, &wireOutputAdded, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
     comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
 
     std::vector<OutputSpec> specs;
@@ -621,7 +633,8 @@ void TestPhase2Gpu::destroyedReleasedShmBufferOpaqueRegionAndIntMaxDamage()
 
     ObserverWiring wiring{&renderer};
     Compositor comp;
-    comp.setObserver(CompositorObserver{&wiring, &wireOutputAdded, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
     comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
 
     std::vector<OutputSpec> specs;
@@ -810,7 +823,8 @@ void TestPhase2Gpu::allEightWaylandBufferTransforms()
 
     ObserverWiring wiring{&renderer};
     Compositor comp;
-    comp.setObserver(CompositorObserver{&wiring, &wireOutputAdded, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
     comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
 
     std::vector<OutputSpec> specs;
@@ -947,7 +961,8 @@ void TestPhase2Gpu::partialRedrawIdenticalToFullRedraw()
 
     ObserverWiring wiring{&renderer};
     Compositor comp;
-    comp.setObserver(CompositorObserver{&wiring, &wireOutputAdded, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
     comp.setBackgroundColor({0.1f, 0.15f, 0.2f, 1.0f});
 
     std::vector<OutputSpec> specs;
@@ -1111,7 +1126,8 @@ void TestPhase2Gpu::softwareCursorDebugModesAndClearCulling()
 
     ObserverWiring wiring{&renderer};
     Compositor comp;
-    comp.setObserver(CompositorObserver{&wiring, &wireOutputAdded, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
     comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
 
     std::vector<OutputSpec> specs;
@@ -1169,7 +1185,8 @@ void TestPhase2Gpu::offscreenPassFrameGraphAndPoolClear()
 
     ObserverWiring wiring{&renderer};
     Compositor comp;
-    comp.setObserver(CompositorObserver{&wiring, &wireOutputAdded, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
 
     std::vector<OutputSpec> specs;
     specs.push_back(OutputSpec{"HEADLESS-1", 96, 96, 60000, 0, 0, 1.0});

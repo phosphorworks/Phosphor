@@ -183,6 +183,11 @@ void Renderer::onOutputAdded(OutputId id, std::int32_t pixelWidth, std::int32_t 
     (void)sc->ensureSize(m_device->rhi(), QSize(pixelWidth, pixelHeight));
 }
 
+void Renderer::onOutputUpdated(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight)
+{
+    onOutputAdded(id, pixelWidth, pixelHeight);
+}
+
 void Renderer::onOutputRemoved(OutputId id)
 {
     m_swapchains.erase(id);
@@ -538,7 +543,7 @@ bool Renderer::executeFramePlan(Compositor& compositor, const FramePlan& plan, s
 
 std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan& plan,
                                         const std::vector<HeadlessSwapchain::Slot*>& preAcquiredSlots,
-                                        std::uint64_t presentTimeNs)
+                                        std::uint64_t presentTimeNs, std::vector<std::size_t>* presentedPassIndices)
 {
     if (!m_initialized || !m_device || !m_device->rhi()) {
         return 0;
@@ -639,6 +644,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
     struct PreparedOutput
     {
+        std::size_t passIndex = 0;
         const OutputFramePlan* plan = nullptr;
         HeadlessSwapchain* swapchain = nullptr;
         HeadlessSwapchain::Slot* slot = nullptr;
@@ -672,6 +678,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
 
         PreparedOutput po;
+        po.passIndex = outIdx;
         po.plan = &out;
         po.swapchain = scPtr.get();
         po.slot = slot;
@@ -824,9 +831,15 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
     std::uint32_t presented = 0;
     if (endRes == QRhi::FrameOpSuccess) {
+        if (presentedPassIndices) {
+            presentedPassIndices->reserve(preparedOutputs.size());
+        }
         for (auto& po : preparedOutputs) {
             po.swapchain->markPresented(po.slot->index);
             compositor.commitOutputFrame(po.plan->output, po.slot->bufferKey, presentTimeNs);
+            if (presentedPassIndices) {
+                presentedPassIndices->push_back(po.passIndex);
+            }
             ++m_stats.outputsPresented;
             ++presented;
         }
@@ -864,6 +877,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     FramePlan plan(compositor.frameArena().resource());
     std::vector<HeadlessSwapchain::Slot*> acquiredSlots;
     QRhi* rhi = m_device->rhi();
+    IBackend* const backend = compositor.backend();
 
     compositor.outputs().forEach([&](OutputId outId, const OutputHot& oh, const OutputCold&) {
         if (!oh.enabled || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
@@ -879,6 +893,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         }
         if (resized) {
             compositor.invalidateOutputBuffers(outId);
+        }
+
+        if (!forceRenderAll && backend && !backend->canPresentOutput(outId)) {
+            return;
         }
 
         const OutputDamageRing* ring = compositor.outputDamageRing(outId);
@@ -908,7 +926,33 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     std::uint32_t renderedOutputs = 0;
     if (!plan.outputPasses.empty()) {
         const std::uint64_t presentNs = static_cast<std::uint64_t>(timestampMs) * 1'000'000ULL;
-        renderedOutputs = submitFramePlan(compositor, plan, acquiredSlots, presentNs);
+        std::vector<std::size_t> presentedPassIndices;
+        renderedOutputs = submitFramePlan(compositor, plan, acquiredSlots, presentNs, &presentedPassIndices);
+        if (renderedOutputs > 0 && backend && backend->needsReadbackPresent()) {
+            for (const std::size_t passIdx : presentedPassIndices) {
+                if (passIdx >= plan.outputPasses.size()) {
+                    continue;
+                }
+                const OutputFramePlan& outPlan = plan.outputPasses[passIdx];
+                if (!outPlan.output.isValid()) {
+                    continue;
+                }
+                auto scIt = m_swapchains.find(outPlan.output);
+                if (scIt == m_swapchains.end() || !scIt->second) {
+                    compositor.invalidateOutputBuffers(outPlan.output);
+                    continue;
+                }
+                QImage readback;
+                const bool readOk = scIt->second->readbackLastPresented(rhi, readback) && !readback.isNull();
+                const bool presentOk = readOk
+                    && backend->presentShmFrame(outPlan.output, readback.constBits(), readback.width(),
+                                                readback.height(), static_cast<std::int32_t>(readback.bytesPerLine()),
+                                                outPlan.renderDamagePx);
+                if (!presentOk) {
+                    compositor.invalidateOutputBuffers(outPlan.output);
+                }
+            }
+        }
     }
 
     // 4. Send frame callbacks for visible surfaces, flush Wayland clients, reset FrameArena.

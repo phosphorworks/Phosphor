@@ -1,0 +1,989 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/WaylandBackend.h>
+#include <core/Compositor.h>
+
+#include "fractional-scale-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+#include <wayland-client.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <poll.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <utility>
+
+namespace Phosphor {
+
+namespace {
+
+constexpr std::int32_t MaxOutputPixels = 16384;
+constexpr std::uint32_t MinScale120 = 60u;
+constexpr std::uint32_t MaxScale120 = 1920u;
+constexpr std::uint64_t MinRefreshPeriodNs = 1'000'000ULL;
+constexpr std::uint64_t MaxRefreshPeriodNs = 1'000'000'000ULL;
+
+[[nodiscard]] std::int32_t clampPixelDim(double value) noexcept
+{
+    if (!std::isfinite(value)) {
+        return 1;
+    }
+    const double clamped = std::clamp(value, 1.0, static_cast<double>(MaxOutputPixels));
+    return static_cast<std::int32_t>(std::lround(clamped));
+}
+
+[[nodiscard]] bool flushHostDisplay(wl_display* display) noexcept
+{
+    if (!display) {
+        return false;
+    }
+    while (wl_display_flush(display) < 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN) {
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+int createAnonymousShmFile(std::size_t size)
+{
+    const int fd = ::memfd_create("phosphor-nested-shm", MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+} // namespace
+
+struct WaylandBackendListeners
+{
+    static constexpr wl_registry_listener kRegistryListener = {
+        .global = &WaylandBackend::onRegistryGlobal,
+        .global_remove = &WaylandBackend::onRegistryRemove,
+    };
+
+    static constexpr xdg_wm_base_listener kWmBaseListener = {
+        .ping = &WaylandBackend::onWmBasePing,
+    };
+
+    static constexpr xdg_surface_listener kXdgSurfaceListener = {
+        .configure = &WaylandBackend::onXdgSurfaceConfigure,
+    };
+
+    static constexpr xdg_toplevel_listener kToplevelListener = {
+        .configure = &WaylandBackend::onToplevelConfigure,
+        .close = &WaylandBackend::onToplevelClose,
+        .configure_bounds = &WaylandBackend::onToplevelConfigureBounds,
+        .wm_capabilities = &WaylandBackend::onToplevelWmCapabilities,
+    };
+
+    static constexpr zxdg_toplevel_decoration_v1_listener kDecorationListener = {
+        .configure = &WaylandBackend::onDecorationConfigure,
+    };
+
+    static constexpr wp_fractional_scale_v1_listener kFractionalScaleListener = {
+        .preferred_scale = &WaylandBackend::onPreferredScale,
+    };
+
+    static constexpr wl_callback_listener kFrameCallbackListener = {
+        .done = &WaylandBackend::onFrameDone,
+    };
+
+    static constexpr wl_buffer_listener kBufferListener = {
+        .release = &WaylandBackend::onBufferRelease,
+    };
+
+    static constexpr wp_presentation_listener kPresentationListener = {
+        .clock_id = &WaylandBackend::onPresentationClockId,
+    };
+
+    static constexpr wp_presentation_feedback_listener kFeedbackListener = {
+        .sync_output = &WaylandBackend::onFeedbackSyncOutput,
+        .presented = &WaylandBackend::onFeedbackPresented,
+        .discarded = &WaylandBackend::onFeedbackDiscarded,
+    };
+};
+
+WaylandBackend::WaylandBackend(std::vector<OutputSpec> outputs, std::string hostDisplayName)
+    : m_initialSpecs(std::move(outputs))
+    , m_hostDisplayName(std::move(hostDisplayName))
+{
+}
+
+WaylandBackend::~WaylandBackend()
+{
+    if (m_compositor) {
+        stop(*m_compositor);
+    } else if (m_hostDisplay || !m_windows.empty()) {
+        disconnectHost();
+    }
+}
+
+void WaylandBackend::disconnectHost()
+{
+    for (auto& win : m_windows) {
+        if (win) {
+            destroyHostWindow(*win);
+        }
+    }
+    m_windows.clear();
+
+    if (m_viewporter) {
+        wp_viewporter_destroy(m_viewporter);
+        m_viewporter = nullptr;
+    }
+    if (m_fractionalScaleMgr) {
+        wp_fractional_scale_manager_v1_destroy(m_fractionalScaleMgr);
+        m_fractionalScaleMgr = nullptr;
+    }
+    if (m_presentation) {
+        wp_presentation_destroy(m_presentation);
+        m_presentation = nullptr;
+    }
+    if (m_decoManager) {
+        zxdg_decoration_manager_v1_destroy(m_decoManager);
+        m_decoManager = nullptr;
+    }
+    if (m_xdgWmBase) {
+        xdg_wm_base_destroy(m_xdgWmBase);
+        m_xdgWmBase = nullptr;
+    }
+    if (m_wlShm) {
+        if (wl_shm_get_version(m_wlShm) >= WL_SHM_RELEASE_SINCE_VERSION) {
+            wl_shm_release(m_wlShm);
+        } else {
+            wl_shm_destroy(m_wlShm);
+        }
+        m_wlShm = nullptr;
+    }
+    if (m_wlCompositor) {
+        wl_compositor_destroy(m_wlCompositor);
+        m_wlCompositor = nullptr;
+    }
+    if (m_registry) {
+        wl_registry_destroy(m_registry);
+        m_registry = nullptr;
+    }
+    if (m_hostDisplay) {
+        wl_display_disconnect(m_hostDisplay);
+        m_hostDisplay = nullptr;
+    }
+    m_wlCompositorName = 0;
+    m_wlShmName = 0;
+    m_xdgWmBaseName = 0;
+    m_decoManagerName = 0;
+    m_presentationName = 0;
+    m_fractionalScaleMgrName = 0;
+    m_viewporterName = 0;
+}
+
+bool WaylandBackend::start(Compositor& compositor)
+{
+    if (m_hostDisplay || !m_windows.empty()) {
+        stop(compositor);
+    }
+    m_compositor = &compositor;
+    m_stopping = false;
+    m_framesPresented = 0;
+
+    const char* displayArg = m_hostDisplayName.empty() ? nullptr : m_hostDisplayName.c_str();
+    m_hostDisplay = wl_display_connect(displayArg);
+    if (!m_hostDisplay) {
+        m_compositor = nullptr;
+        return false;
+    }
+
+    m_registry = wl_display_get_registry(m_hostDisplay);
+    if (!m_registry) {
+        stop(compositor);
+        return false;
+    }
+    wl_registry_add_listener(m_registry, &WaylandBackendListeners::kRegistryListener, this);
+    if (wl_display_roundtrip(m_hostDisplay) < 0) {
+        stop(compositor);
+        return false;
+    }
+
+    if (!m_wlCompositor || !m_wlShm || !m_xdgWmBase) {
+        stop(compositor);
+        return false;
+    }
+
+    std::vector<OutputSpec> specs = m_initialSpecs;
+    if (specs.empty()) {
+        OutputSpec def;
+        def.name = "WL-1";
+        def.width = 1280;
+        def.height = 720;
+        def.refreshMilliHz = 60000;
+        def.x = 0;
+        def.y = 0;
+        def.scale = 1.0;
+        specs.push_back(std::move(def));
+    }
+
+    std::int32_t nextX = 0;
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        OutputSpec spec = specs[i];
+        if (spec.name.empty()) {
+            spec.name = "WL-" + std::to_string(i + 1);
+        }
+        if (!spec.hasExplicitPosition && i > 0) {
+            spec.x = nextX;
+        }
+        const double scale = (std::isfinite(spec.scale) && spec.scale > 0.0) ? spec.scale : 1.0;
+        const std::int32_t logicalW = clampPixelDim(static_cast<double>(spec.width) / scale);
+        nextX = spec.x + logicalW;
+
+        if (!createHostWindow(spec, spec.hasExplicitScale)) {
+            stop(compositor);
+            return false;
+        }
+    }
+
+    // Roundtrip once so the host compositor delivers initial xdg_surface.configure
+    // and preferred_scale before start() returns.
+    if (wl_display_roundtrip(m_hostDisplay) < 0) {
+        stop(compositor);
+        return false;
+    }
+    if (!flushHostDisplay(m_hostDisplay)) {
+        stop(compositor);
+        return false;
+    }
+    return true;
+}
+
+void WaylandBackend::stop(Compositor& compositor)
+{
+    m_stopping = true;
+
+    std::vector<OutputId> outputIds;
+    outputIds.reserve(m_windows.size());
+    for (auto& win : m_windows) {
+        if (win && win->outputId.isValid()) {
+            outputIds.push_back(win->outputId);
+        }
+    }
+
+    disconnectHost();
+
+    for (const OutputId oid : outputIds) {
+        compositor.removeOutput(oid);
+    }
+
+    m_compositor = nullptr;
+}
+
+int WaylandBackend::eventFd() const noexcept
+{
+    return m_hostDisplay ? wl_display_get_fd(m_hostDisplay) : -1;
+}
+
+bool WaylandBackend::dispatchEvents()
+{
+    if (!m_hostDisplay) {
+        return false;
+    }
+
+    while (wl_display_prepare_read(m_hostDisplay) != 0) {
+        if (wl_display_dispatch_pending(m_hostDisplay) < 0) {
+            return false;
+        }
+    }
+
+    struct pollfd pfd{};
+    pfd.fd = wl_display_get_fd(m_hostDisplay);
+    pfd.events = POLLIN;
+    const int ready = ::poll(&pfd, 1, 0);
+    if (ready < 0) {
+        wl_display_cancel_read(m_hostDisplay);
+        return errno == EINTR;
+    }
+    if (ready > 0 && (pfd.revents & POLLNVAL) != 0) {
+        wl_display_cancel_read(m_hostDisplay);
+        return false;
+    }
+    if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        if (wl_display_read_events(m_hostDisplay) < 0) {
+            return false;
+        }
+    } else {
+        wl_display_cancel_read(m_hostDisplay);
+    }
+
+    if (wl_display_dispatch_pending(m_hostDisplay) < 0) {
+        return false;
+    }
+    const bool quitRequested = processPendingCloses();
+    if (m_hostDisplay) {
+        if (!flushHostDisplay(m_hostDisplay) || wl_display_get_error(m_hostDisplay) != 0) {
+            return false;
+        }
+    }
+    if (quitRequested && m_quitCallback) {
+        auto* const fn = m_quitCallback;
+        void* const ud = m_quitUserData;
+        fn(ud);
+    }
+    return true;
+}
+
+bool WaylandBackend::canPresentOutput(OutputId outputId) const noexcept
+{
+    const HostOutputWindow* win = findWindow(outputId);
+    if (!win || !win->configured || win->pendingClose) {
+        return false;
+    }
+    if (win->framePending) {
+        return false;
+    }
+    for (const ShmSlot& slot : win->slots) {
+        if (!slot.busy) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WaylandBackend::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
+                                     std::int32_t height, std::int32_t strideBytes,
+                                     const OutputDamageRing::DamageList& damagePx)
+{
+    if (!m_hostDisplay || !rgbaPremul || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(strideBytes) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    HostOutputWindow* const win = findWindow(outputId);
+    if (!win || !win->surface || !win->configured || win->pendingClose) {
+        return false;
+    }
+
+    ShmSlot* chosen = nullptr;
+    for (ShmSlot& slot : win->slots) {
+        if (!slot.busy) {
+            chosen = &slot;
+            break;
+        }
+    }
+    if (!chosen) {
+        win->needsFullDamage = true;
+        return false;
+    }
+
+    const bool recreated = (chosen->width != width || chosen->height != height || !chosen->buffer);
+    if (!ensureSlotSize(*chosen, width, height)) {
+        win->needsFullDamage = true;
+        return false;
+    }
+
+    // Convert RGBA8888 (premultiplied) -> little-endian WL_SHM_FORMAT_XRGB8888 (B, G, R, 0xFF).
+    for (std::int32_t y = 0; y < height; ++y) {
+        const std::uint8_t* srcRow = rgbaPremul + static_cast<std::size_t>(y) * static_cast<std::size_t>(strideBytes);
+        std::uint8_t* dstRow = chosen->mapped + static_cast<std::size_t>(y) * static_cast<std::size_t>(chosen->stride);
+        for (std::int32_t x = 0; x < width; ++x) {
+            const std::size_t off = static_cast<std::size_t>(x) * 4;
+            dstRow[off + 0] = srcRow[off + 2]; // B
+            dstRow[off + 1] = srcRow[off + 1]; // G
+            dstRow[off + 2] = srcRow[off + 0]; // R
+            dstRow[off + 3] = 0xFFu; // X (opaque)
+        }
+    }
+
+    const double scale = (std::isfinite(win->effectiveScale) && win->effectiveScale > 0.0) ? win->effectiveScale : 1.0;
+    const std::int32_t expectedPxW = clampPixelDim(static_cast<double>(win->currentLogicalW) * scale);
+    const std::int32_t expectedPxH = clampPixelDim(static_cast<double>(win->currentLogicalH) * scale);
+    std::int32_t logicalW = (width == expectedPxW && height == expectedPxH && win->currentLogicalW > 0)
+        ? win->currentLogicalW
+        : clampPixelDim(static_cast<double>(width) / scale);
+    std::int32_t logicalH = (width == expectedPxW && height == expectedPxH && win->currentLogicalH > 0)
+        ? win->currentLogicalH
+        : clampPixelDim(static_cast<double>(height) / scale);
+
+    if (win->viewport) {
+        wp_viewport_set_destination(win->viewport, logicalW, logicalH);
+    } else if (wl_surface_get_version(win->surface) >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
+        const std::int32_t intScale = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(scale)));
+        const std::int32_t appliedScale = ((width % intScale) == 0 && (height % intScale) == 0) ? intScale : 1;
+        wl_surface_set_buffer_scale(win->surface, appliedScale);
+        logicalW = width / appliedScale;
+        logicalH = height / appliedScale;
+    } else {
+        logicalW = width;
+        logicalH = height;
+    }
+
+    wl_surface_attach(win->surface, chosen->buffer, 0, 0);
+    chosen->busy = true;
+
+    const bool damageBufferSupported = wl_surface_get_version(win->surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION;
+    if (recreated || !chosen->hasCommittedOnce || win->needsFullDamage || damagePx.isEmpty()) {
+        if (damageBufferSupported) {
+            wl_surface_damage_buffer(win->surface, 0, 0, width, height);
+        } else {
+            wl_surface_damage(win->surface, 0, 0, logicalW, logicalH);
+        }
+    } else {
+        for (std::size_t i = 0; i < damagePx.size(); ++i) {
+            const RectI& r = damagePx[i];
+            if (damageBufferSupported) {
+                wl_surface_damage_buffer(win->surface, r.x, r.y, r.width, r.height);
+            } else {
+                wl_surface_damage(win->surface, 0, 0, logicalW, logicalH);
+                break;
+            }
+        }
+    }
+    chosen->hasCommittedOnce = true;
+
+    if (win->frameCallback) {
+        wl_callback_destroy(win->frameCallback);
+        win->frameCallback = nullptr;
+        win->framePending = false;
+    }
+    win->frameCallback = wl_surface_frame(win->surface);
+    if (win->frameCallback) {
+        wl_callback_add_listener(win->frameCallback, &WaylandBackendListeners::kFrameCallbackListener, win);
+        win->framePending = true;
+    }
+
+    if (m_presentation) {
+        if (struct wp_presentation_feedback* fb = wp_presentation_feedback(m_presentation, win->surface)) {
+            auto rec = std::make_unique<FeedbackRecord>();
+            rec->window = win;
+            rec->feedback = fb;
+            wp_presentation_feedback_add_listener(fb, &WaylandBackendListeners::kFeedbackListener, rec.get());
+            win->activeFeedbacks.push_back(std::move(rec));
+        }
+    }
+
+    wl_surface_commit(win->surface);
+    win->hasPresentedOnce = true;
+    win->needsFullDamage = false;
+    if (!flushHostDisplay(m_hostDisplay)) {
+        win->needsFullDamage = true;
+        return false;
+    }
+    ++m_framesPresented;
+    return true;
+}
+
+void WaylandBackend::setQuitCallback(void (*fn)(void*), void* userData)
+{
+    m_quitCallback = fn;
+    m_quitUserData = userData;
+}
+
+void WaylandBackend::setFrameReadyCallback(void (*fn)(void*, OutputId), void* userData)
+{
+    m_frameReadyCallback = fn;
+    m_frameReadyUserData = userData;
+}
+
+WaylandBackend::HostOutputWindow* WaylandBackend::findWindow(OutputId outputId) noexcept
+{
+    for (auto& win : m_windows) {
+        if (win && win->outputId == outputId) {
+            return win.get();
+        }
+    }
+    return nullptr;
+}
+
+const WaylandBackend::HostOutputWindow* WaylandBackend::findWindow(OutputId outputId) const noexcept
+{
+    for (const auto& win : m_windows) {
+        if (win && win->outputId == outputId) {
+            return win.get();
+        }
+    }
+    return nullptr;
+}
+
+bool WaylandBackend::createHostWindow(const OutputSpec& spec, bool explicitScale)
+{
+    auto win = std::make_unique<HostOutputWindow>();
+    win->backend = this;
+    win->initialSpec = spec;
+    win->hasExplicitScale = explicitScale;
+    win->effectiveScale = spec.scale > 0.0 ? spec.scale : 1.0;
+    win->currentLogicalW = std::max<std::int32_t>(
+        1, static_cast<std::int32_t>(std::lround(static_cast<double>(spec.width) / win->effectiveScale)));
+    win->currentLogicalH = std::max<std::int32_t>(
+        1, static_cast<std::int32_t>(std::lround(static_cast<double>(spec.height) / win->effectiveScale)));
+
+    win->surface = wl_compositor_create_surface(m_wlCompositor);
+    if (!win->surface) {
+        return false;
+    }
+    win->xdgSurface = xdg_wm_base_get_xdg_surface(m_xdgWmBase, win->surface);
+    if (!win->xdgSurface) {
+        destroyHostWindow(*win);
+        return false;
+    }
+    xdg_surface_add_listener(win->xdgSurface, &WaylandBackendListeners::kXdgSurfaceListener, win.get());
+
+    win->toplevel = xdg_surface_get_toplevel(win->xdgSurface);
+    if (!win->toplevel) {
+        destroyHostWindow(*win);
+        return false;
+    }
+    xdg_toplevel_add_listener(win->toplevel, &WaylandBackendListeners::kToplevelListener, win.get());
+
+    const std::string title = "Phosphor (" + spec.name + ")";
+    xdg_toplevel_set_title(win->toplevel, title.c_str());
+    xdg_toplevel_set_app_id(win->toplevel, "org.phosphor_works.phosphor");
+
+    if (m_decoManager) {
+        win->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(m_decoManager, win->toplevel);
+        if (win->decoration) {
+            zxdg_toplevel_decoration_v1_add_listener(win->decoration, &WaylandBackendListeners::kDecorationListener,
+                                                     win.get());
+            zxdg_toplevel_decoration_v1_set_mode(win->decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        }
+    }
+
+    if (m_viewporter) {
+        win->viewport = wp_viewporter_get_viewport(m_viewporter, win->surface);
+    }
+    if (win->viewport && m_fractionalScaleMgr) {
+        win->fractionalScale = wp_fractional_scale_manager_v1_get_fractional_scale(m_fractionalScaleMgr, win->surface);
+        if (win->fractionalScale) {
+            wp_fractional_scale_v1_add_listener(win->fractionalScale,
+                                                &WaylandBackendListeners::kFractionalScaleListener, win.get());
+        }
+    }
+    if (!win->viewport) {
+        if (wl_surface_get_version(win->surface) < WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
+            win->effectiveScale = 1.0;
+        } else {
+            win->effectiveScale = std::max(1.0, std::round(win->effectiveScale));
+        }
+        win->currentLogicalW = clampPixelDim(static_cast<double>(spec.width) / win->effectiveScale);
+        win->currentLogicalH = clampPixelDim(static_cast<double>(spec.height) / win->effectiveScale);
+    }
+
+    OutputSpec outputSpec = spec;
+    outputSpec.scale = win->effectiveScale;
+    const OutputId outputId = m_compositor->addOutput(outputSpec);
+    if (!outputId.isValid()) {
+        destroyHostWindow(*win);
+        return false;
+    }
+    win->outputId = outputId;
+
+    wl_surface_commit(win->surface);
+    m_windows.push_back(std::move(win));
+    return true;
+}
+
+void WaylandBackend::destroySlot(ShmSlot& slot)
+{
+    if (slot.buffer) {
+        wl_buffer_destroy(slot.buffer);
+        slot.buffer = nullptr;
+    }
+    if (slot.pool) {
+        wl_shm_pool_destroy(slot.pool);
+        slot.pool = nullptr;
+    }
+    if (slot.mapped) {
+        ::munmap(slot.mapped, slot.byteSize);
+        slot.mapped = nullptr;
+    }
+    slot.byteSize = 0;
+    slot.width = 0;
+    slot.height = 0;
+    slot.stride = 0;
+    slot.busy = false;
+    slot.hasCommittedOnce = false;
+}
+
+bool WaylandBackend::ensureSlotSize(ShmSlot& slot, std::int32_t width, std::int32_t height)
+{
+    if (slot.buffer && slot.width == width && slot.height == height) {
+        return true;
+    }
+    destroySlot(slot);
+
+    constexpr std::int32_t kMaxInt32 = std::numeric_limits<std::int32_t>::max();
+    if (width <= 0 || height <= 0 || width > kMaxInt32 / 4) {
+        return false;
+    }
+    const std::int32_t stride = width * 4;
+    if (height > kMaxInt32 / stride) {
+        return false;
+    }
+    const std::int32_t size32 = stride * height;
+    const std::size_t byteSize = static_cast<std::size_t>(size32);
+    const int fd = createAnonymousShmFile(byteSize);
+    if (fd < 0) {
+        return false;
+    }
+
+    void* const mapped = ::mmap(nullptr, byteSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapped == MAP_FAILED) {
+        ::close(fd);
+        return false;
+    }
+
+    wl_shm_pool* const pool = wl_shm_create_pool(m_wlShm, fd, size32);
+    ::close(fd);
+    if (!pool) {
+        ::munmap(mapped, byteSize);
+        return false;
+    }
+
+    wl_buffer* const buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888);
+    if (!buffer) {
+        wl_shm_pool_destroy(pool);
+        ::munmap(mapped, byteSize);
+        return false;
+    }
+
+    slot.pool = pool;
+    slot.buffer = buffer;
+    slot.mapped = static_cast<std::uint8_t*>(mapped);
+    slot.byteSize = byteSize;
+    slot.width = width;
+    slot.height = height;
+    slot.stride = stride;
+    slot.busy = false;
+    slot.hasCommittedOnce = false;
+    wl_buffer_add_listener(slot.buffer, &WaylandBackendListeners::kBufferListener, &slot);
+    return true;
+}
+
+void WaylandBackend::destroyHostWindow(HostOutputWindow& win)
+{
+    for (auto& rec : win.activeFeedbacks) {
+        if (rec && rec->feedback) {
+            wp_presentation_feedback_destroy(rec->feedback);
+            rec->feedback = nullptr;
+        }
+    }
+    win.activeFeedbacks.clear();
+
+    if (win.frameCallback) {
+        wl_callback_destroy(win.frameCallback);
+        win.frameCallback = nullptr;
+    }
+    win.framePending = false;
+
+    for (ShmSlot& slot : win.slots) {
+        destroySlot(slot);
+    }
+
+    if (win.viewport) {
+        wp_viewport_destroy(win.viewport);
+        win.viewport = nullptr;
+    }
+    if (win.fractionalScale) {
+        wp_fractional_scale_v1_destroy(win.fractionalScale);
+        win.fractionalScale = nullptr;
+    }
+    if (win.decoration) {
+        zxdg_toplevel_decoration_v1_destroy(win.decoration);
+        win.decoration = nullptr;
+    }
+    if (win.toplevel) {
+        xdg_toplevel_destroy(win.toplevel);
+        win.toplevel = nullptr;
+    }
+    if (win.xdgSurface) {
+        xdg_surface_destroy(win.xdgSurface);
+        win.xdgSurface = nullptr;
+    }
+    if (win.surface) {
+        wl_surface_destroy(win.surface);
+        win.surface = nullptr;
+    }
+    win.outputId = {};
+}
+
+bool WaylandBackend::processPendingCloses()
+{
+    if (m_stopping) {
+        return false;
+    }
+    bool removedAny = false;
+    for (std::size_t i = 0; i < m_windows.size();) {
+        if (m_windows[i] && m_windows[i]->pendingClose) {
+            const OutputId oid = m_windows[i]->outputId;
+            destroyHostWindow(*m_windows[i]);
+            m_windows.erase(m_windows.begin() + static_cast<std::ptrdiff_t>(i));
+            if (m_compositor && oid.isValid()) {
+                m_compositor->removeOutput(oid);
+            }
+            removedAny = true;
+        } else {
+            ++i;
+        }
+    }
+    return removedAny && m_windows.empty();
+}
+
+void WaylandBackend::onRegistryGlobal(void* data, wl_registry* registry, std::uint32_t name, const char* interface,
+                                      std::uint32_t version)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !interface || version == 0) {
+        return;
+    }
+    if (std::strcmp(interface, wl_compositor_interface.name) == 0 && !self->m_wlCompositor) {
+        self->m_wlCompositor = static_cast<wl_compositor*>(
+            wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 6u)));
+        self->m_wlCompositorName = name;
+    } else if (std::strcmp(interface, wl_shm_interface.name) == 0 && !self->m_wlShm) {
+        self->m_wlShm =
+            static_cast<wl_shm*>(wl_registry_bind(registry, name, &wl_shm_interface, std::min(version, 2u)));
+        self->m_wlShmName = name;
+    } else if (std::strcmp(interface, xdg_wm_base_interface.name) == 0 && !self->m_xdgWmBase) {
+        self->m_xdgWmBase =
+            static_cast<xdg_wm_base*>(wl_registry_bind(registry, name, &xdg_wm_base_interface, std::min(version, 6u)));
+        self->m_xdgWmBaseName = name;
+        if (self->m_xdgWmBase) {
+            xdg_wm_base_add_listener(self->m_xdgWmBase, &WaylandBackendListeners::kWmBaseListener, self);
+        }
+    } else if (std::strcmp(interface, zxdg_decoration_manager_v1_interface.name) == 0 && !self->m_decoManager) {
+        self->m_decoManager = static_cast<zxdg_decoration_manager_v1*>(
+            wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, std::min(version, 1u)));
+        self->m_decoManagerName = name;
+    } else if (std::strcmp(interface, wp_presentation_interface.name) == 0 && !self->m_presentation) {
+        self->m_presentation = static_cast<wp_presentation*>(
+            wl_registry_bind(registry, name, &wp_presentation_interface, std::min(version, 1u)));
+        self->m_presentationName = name;
+        if (self->m_presentation) {
+            wp_presentation_add_listener(self->m_presentation, &WaylandBackendListeners::kPresentationListener, self);
+        }
+    } else if (std::strcmp(interface, wp_fractional_scale_manager_v1_interface.name) == 0
+               && !self->m_fractionalScaleMgr) {
+        self->m_fractionalScaleMgr = static_cast<wp_fractional_scale_manager_v1*>(
+            wl_registry_bind(registry, name, &wp_fractional_scale_manager_v1_interface, std::min(version, 1u)));
+        self->m_fractionalScaleMgrName = name;
+    } else if (std::strcmp(interface, wp_viewporter_interface.name) == 0 && !self->m_viewporter) {
+        self->m_viewporter = static_cast<wp_viewporter*>(
+            wl_registry_bind(registry, name, &wp_viewporter_interface, std::min(version, 1u)));
+        self->m_viewporterName = name;
+    }
+}
+
+void WaylandBackend::onRegistryRemove(void* data, wl_registry* /*registry*/, std::uint32_t name)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || name == 0) {
+        return;
+    }
+    if (self->m_decoManager && name == self->m_decoManagerName) {
+        zxdg_decoration_manager_v1_destroy(self->m_decoManager);
+        self->m_decoManager = nullptr;
+        self->m_decoManagerName = 0;
+    } else if (self->m_presentation && name == self->m_presentationName) {
+        wp_presentation_destroy(self->m_presentation);
+        self->m_presentation = nullptr;
+        self->m_presentationName = 0;
+    } else if (self->m_fractionalScaleMgr && name == self->m_fractionalScaleMgrName) {
+        wp_fractional_scale_manager_v1_destroy(self->m_fractionalScaleMgr);
+        self->m_fractionalScaleMgr = nullptr;
+        self->m_fractionalScaleMgrName = 0;
+    } else if (self->m_viewporter && name == self->m_viewporterName) {
+        wp_viewporter_destroy(self->m_viewporter);
+        self->m_viewporter = nullptr;
+        self->m_viewporterName = 0;
+    }
+}
+
+void WaylandBackend::onWmBasePing(void* /*data*/, xdg_wm_base* base, std::uint32_t serial)
+{
+    xdg_wm_base_pong(base, serial);
+}
+
+void WaylandBackend::onToplevelConfigure(void* data, xdg_toplevel* /*toplevel*/, std::int32_t width,
+                                         std::int32_t height, wl_array* /*states*/)
+{
+    auto* win = static_cast<HostOutputWindow*>(data);
+    if (!win) {
+        return;
+    }
+    win->pendingLogicalW = width;
+    win->pendingLogicalH = height;
+}
+
+void WaylandBackend::onToplevelClose(void* data, xdg_toplevel* /*toplevel*/)
+{
+    auto* win = static_cast<HostOutputWindow*>(data);
+    if (!win) {
+        return;
+    }
+    win->pendingClose = true;
+}
+
+void WaylandBackend::onToplevelConfigureBounds(void* /*data*/, xdg_toplevel* /*toplevel*/, std::int32_t /*width*/,
+                                               std::int32_t /*height*/)
+{
+}
+
+void WaylandBackend::onToplevelWmCapabilities(void* /*data*/, xdg_toplevel* /*toplevel*/, wl_array* /*capabilities*/)
+{
+}
+
+void WaylandBackend::onXdgSurfaceConfigure(void* data, xdg_surface* xdgSurface, std::uint32_t serial)
+{
+    auto* win = static_cast<HostOutputWindow*>(data);
+    if (!win || !win->backend) {
+        return;
+    }
+    xdg_surface_ack_configure(xdgSurface, serial);
+    win->configured = true;
+
+    const std::int32_t pendingW = win->pendingLogicalW;
+    const std::int32_t pendingH = win->pendingLogicalH;
+    win->pendingLogicalW = 0;
+    win->pendingLogicalH = 0;
+
+    const std::int32_t targetLogicalW = pendingW > 0 ? clampPixelDim(pendingW) : win->currentLogicalW;
+    const std::int32_t targetLogicalH = pendingH > 0 ? clampPixelDim(pendingH) : win->currentLogicalH;
+    win->currentLogicalW = targetLogicalW;
+    win->currentLogicalH = targetLogicalH;
+
+    const double scale = (std::isfinite(win->effectiveScale) && win->effectiveScale > 0.0) ? win->effectiveScale : 1.0;
+    const std::int32_t pixelW = clampPixelDim(static_cast<double>(targetLogicalW) * scale);
+    const std::int32_t pixelH = clampPixelDim(static_cast<double>(targetLogicalH) * scale);
+
+    if (win->backend->m_compositor && win->outputId.isValid()) {
+        bool outputChanged = false;
+        if (const OutputHot* oh = win->backend->m_compositor->outputs().hot(win->outputId)) {
+            outputChanged = (oh->pixelWidth != pixelW || oh->pixelHeight != pixelH
+                             || std::abs(oh->fractionalScale - scale) >= 1e-4);
+        }
+        if (outputChanged) {
+            win->needsFullDamage = true;
+            (void)win->backend->m_compositor->resizeOutput(win->outputId, pixelW, pixelH, scale);
+        }
+        if (!win->hasPresentedOnce) {
+            win->needsFullDamage = true;
+            win->backend->m_compositor->invalidateOutputBuffers(win->outputId);
+        } else if (!outputChanged && win->surface) {
+            wl_surface_commit(win->surface);
+            if (win->backend->m_hostDisplay) {
+                (void)flushHostDisplay(win->backend->m_hostDisplay);
+            }
+        }
+    }
+    if (win->backend->m_frameReadyCallback && win->outputId.isValid()) {
+        win->backend->m_frameReadyCallback(win->backend->m_frameReadyUserData, win->outputId);
+    }
+}
+
+void WaylandBackend::onDecorationConfigure(void* /*data*/, zxdg_toplevel_decoration_v1* /*deco*/,
+                                           std::uint32_t /*mode*/)
+{
+}
+
+void WaylandBackend::onPreferredScale(void* data, wp_fractional_scale_v1* /*fs*/, std::uint32_t scale120)
+{
+    auto* win = static_cast<HostOutputWindow*>(data);
+    if (!win || !win->backend || !win->viewport || win->hasExplicitScale || scale120 == 0) {
+        return;
+    }
+    const std::uint32_t clampedScale120 = std::clamp(scale120, MinScale120, MaxScale120);
+    const double newScale = static_cast<double>(clampedScale120) / 120.0;
+    if (std::abs(newScale - win->effectiveScale) < 1e-4) {
+        return;
+    }
+    win->effectiveScale = newScale;
+    win->needsFullDamage = true;
+    const std::int32_t pixelW = clampPixelDim(static_cast<double>(win->currentLogicalW) * newScale);
+    const std::int32_t pixelH = clampPixelDim(static_cast<double>(win->currentLogicalH) * newScale);
+    if (win->backend->m_compositor && win->outputId.isValid()) {
+        (void)win->backend->m_compositor->resizeOutput(win->outputId, pixelW, pixelH, newScale);
+    }
+    if (win->backend->m_frameReadyCallback && win->outputId.isValid()) {
+        win->backend->m_frameReadyCallback(win->backend->m_frameReadyUserData, win->outputId);
+    }
+}
+
+void WaylandBackend::onFrameDone(void* data, wl_callback* callback, std::uint32_t /*callbackData*/)
+{
+    auto* win = static_cast<HostOutputWindow*>(data);
+    if (win && win->frameCallback == callback) {
+        win->frameCallback = nullptr;
+        win->framePending = false;
+    }
+    wl_callback_destroy(callback);
+    if (win && win->backend && win->backend->m_frameReadyCallback && win->outputId.isValid()) {
+        win->backend->m_frameReadyCallback(win->backend->m_frameReadyUserData, win->outputId);
+    }
+}
+
+void WaylandBackend::onBufferRelease(void* data, wl_buffer* /*buffer*/)
+{
+    auto* slot = static_cast<ShmSlot*>(data);
+    if (slot) {
+        slot->busy = false;
+    }
+}
+
+void WaylandBackend::onPresentationClockId(void* /*data*/, wp_presentation* /*pres*/, std::uint32_t /*clkId*/)
+{
+}
+
+void WaylandBackend::onFeedbackSyncOutput(void* /*data*/, struct wp_presentation_feedback* /*fb*/,
+                                          wl_output* /*output*/)
+{
+}
+
+void WaylandBackend::onFeedbackPresented(void* data, struct wp_presentation_feedback* fb, std::uint32_t /*tvSecHi*/,
+                                         std::uint32_t /*tvSecLo*/, std::uint32_t /*tvNsec*/, std::uint32_t refreshNs,
+                                         std::uint32_t /*seqHi*/, std::uint32_t /*seqLo*/, std::uint32_t /*flags*/)
+{
+    auto* rec = static_cast<FeedbackRecord*>(data);
+    if (rec && rec->window) {
+        HostOutputWindow* const win = rec->window;
+        if (refreshNs > 0 && win->backend && win->backend->m_compositor) {
+            if (OutputFrameScheduler* sched = win->backend->m_compositor->outputScheduler(win->outputId)) {
+                sched->refreshPeriodNs = std::clamp<std::uint64_t>(refreshNs, MinRefreshPeriodNs, MaxRefreshPeriodNs);
+            }
+        }
+        auto& list = win->activeFeedbacks;
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [rec](const std::unique_ptr<FeedbackRecord>& item) {
+                                      return item.get() == rec;
+                                  }),
+                   list.end());
+    }
+    wp_presentation_feedback_destroy(fb);
+}
+
+void WaylandBackend::onFeedbackDiscarded(void* data, struct wp_presentation_feedback* fb)
+{
+    auto* rec = static_cast<FeedbackRecord*>(data);
+    if (rec && rec->window) {
+        auto& list = rec->window->activeFeedbacks;
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [rec](const std::unique_ptr<FeedbackRecord>& item) {
+                                      return item.get() == rec;
+                                  }),
+                   list.end());
+    }
+    wp_presentation_feedback_destroy(fb);
+}
+
+} // namespace Phosphor

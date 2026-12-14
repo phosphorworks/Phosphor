@@ -248,11 +248,12 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     hot.bitIndex = bitIndex;
     hot.enabled = true;
 
+    const std::string backendName = m_backend ? std::string(m_backend->name()) : std::string("headless");
     OutputCold cold;
     cold.name = spec.name;
-    cold.description = "Phosphor headless output " + spec.name;
+    cold.description = "Phosphor " + backendName + " output " + spec.name;
     cold.make = "Phosphor";
-    cold.model = "Headless";
+    cold.model = backendName;
     cold.serial = spec.name;
 
     const OutputId id = m_outputs.emplace(hot, std::move(cold));
@@ -281,6 +282,53 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
         }
     }
     return id;
+}
+
+bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight, double fractionalScale)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    const OutputCold* const oc = m_outputs.cold(id);
+    if (!oh || !oc || pixelWidth <= 0 || pixelHeight <= 0 || !std::isfinite(fractionalScale)
+        || fractionalScale <= 0.0) {
+        return false;
+    }
+
+    const std::int32_t logicalW = logicalSizeFromPixels(pixelWidth, fractionalScale);
+    const std::int32_t logicalH = logicalSizeFromPixels(pixelHeight, fractionalScale);
+    const std::int32_t wlScale = wlScaleFromFractional(fractionalScale);
+    const RectI newLogical{oh->logicalGeometry.x, oh->logicalGeometry.y, logicalW, logicalH};
+
+    if (oh->pixelWidth == pixelWidth && oh->pixelHeight == pixelHeight
+        && std::abs(oh->fractionalScale - fractionalScale) < 1e-4 && oh->logicalGeometry == newLogical) {
+        return true;
+    }
+
+    oh->pixelWidth = pixelWidth;
+    oh->pixelHeight = pixelHeight;
+    oh->fractionalScale = fractionalScale;
+    oh->wlScale = wlScale;
+    oh->logicalGeometry = newLogical;
+
+    if (oh->sceneNode.isValid()) {
+        m_scene.setGeometry(oh->sceneNode, newLogical);
+    }
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].setBounds(newLogical);
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+
+    m_outputManager.notifyOutputUpdated(id);
+    for (const SurfaceId sid : m_surfaces.ids()) {
+        const SurfaceHot* const sh = m_surfaces.hot(sid);
+        if (sh && sh->committed.mapped) {
+            updateSurfacePrimaryOutput(sid);
+        }
+    }
+    if (m_observer.onOutputUpdated) {
+        m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
+    }
+    return true;
 }
 
 bool Compositor::removeOutput(OutputId id)

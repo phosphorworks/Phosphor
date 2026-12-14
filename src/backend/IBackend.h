@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <core/DamageRing.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 
@@ -24,6 +25,8 @@ struct OutputSpec
     std::int32_t x = 0;
     std::int32_t y = 0;
     double scale = 1.0;
+    bool hasExplicitPosition = false;
+    bool hasExplicitScale = false;
 };
 
 /**
@@ -82,6 +85,55 @@ public:
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
     [[nodiscard]] virtual bool start(Compositor& compositor) = 0;
     virtual void stop(Compositor& compositor) = 0;
+
+    /// Optional backend event-loop file descriptor (e.g. host wl_display fd for
+    /// nested Wayland backend). Returns -1 when the backend has no fd to watch.
+    [[nodiscard]] virtual int eventFd() const noexcept
+    {
+        return -1;
+    }
+
+    /// Dispatch any pending backend events without blocking. Returns false if
+    /// the backend connection closed or encountered a fatal error.
+    virtual bool dispatchEvents()
+    {
+        return true;
+    }
+
+    /// Whether @p outputId is ready to accept a new presented frame (for example
+    /// not waiting for a host frame callback or initial configure).
+    [[nodiscard]] virtual bool canPresentOutput(OutputId /*outputId*/) const noexcept
+    {
+        return true;
+    }
+
+    /// Whether the renderer should read back each presented output texture and
+    /// hand the premultiplied RGBA8888 pixels to presentShmFrame() (Phase 3a
+    /// readback path; Phase 3b dma-buf returns false when dma-buf is active).
+    [[nodiscard]] virtual bool needsReadbackPresent() const noexcept
+    {
+        return false;
+    }
+
+    /// Present a CPU-readback premultiplied RGBA8888 frame to @p outputId.
+    virtual bool presentShmFrame(OutputId /*outputId*/, const std::uint8_t* /*rgbaPremul*/, std::int32_t /*width*/,
+                                 std::int32_t /*height*/, std::int32_t /*strideBytes*/,
+                                 const OutputDamageRing::DamageList& /*damagePx*/)
+    {
+        return true;
+    }
+
+    /// Optional callback invoked when the backend requests compositor shutdown
+    /// (for example closing the last nested host window).
+    virtual void setQuitCallback(void (* /*fn*/)(void*), void* /*userData*/)
+    {
+    }
+
+    /// Optional callback invoked when the host signals that an output is ready
+    /// for its next frame (host wl_surface.frame callback or configure).
+    virtual void setFrameReadyCallback(void (* /*fn*/)(void*, OutputId), void* /*userData*/)
+    {
+    }
 };
 
 } // namespace Phosphor
