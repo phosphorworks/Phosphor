@@ -27,6 +27,7 @@ endif()
 find_package(Vulkan REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server>=1.22)
+pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.22)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.32)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
@@ -65,6 +66,32 @@ function(phosphor_add_wayland_server_protocol target xml_rel_path base_name)
         VERBATIM
     )
     target_sources(${target} PRIVATE "${header_path}" "${code_path}")
+endfunction()
+
+function(phosphor_add_wayland_client_protocol target xml_rel_path base_name generate_code)
+    set(xml_path "${WAYLAND_PROTOCOLS_DATADIR}/${xml_rel_path}")
+    set(header_path "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/${base_name}-client-protocol.h")
+
+    add_custom_command(
+        OUTPUT "${header_path}"
+        COMMAND "${WAYLAND_SCANNER}" client-header "${xml_path}" "${header_path}"
+        DEPENDS "${xml_path}"
+        COMMENT "Generating Wayland client header for ${base_name}"
+        VERBATIM
+    )
+    target_sources(${target} PRIVATE "${header_path}")
+
+    if(generate_code)
+        set(code_path "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/${base_name}-client-protocol.c")
+        add_custom_command(
+            OUTPUT "${code_path}"
+            COMMAND "${WAYLAND_SCANNER}" private-code "${xml_path}" "${code_path}"
+            DEPENDS "${xml_path}"
+            COMMENT "Generating Wayland client protocol glue for ${base_name}"
+            VERBATIM
+        )
+        target_sources(${target} PRIVATE "${code_path}")
+    endif()
 endfunction()
 
 # phosphor_core deliberately does not link Qt6::Core so the Qt-free core
@@ -120,6 +147,31 @@ target_link_libraries(phosphor_core
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(phosphor_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type>
+    )
+endif()
+
+# Nested Wayland client backend (Qt-free, links wayland-client, Phase 3a).
+# Reuses xdg-shell-protocol.c from phosphor_core to avoid duplicate interface symbols.
+add_library(phosphor_wayland_backend STATIC
+    src/backend/WaylandBackend.h
+    src/backend/waylandbackend.cpp
+)
+
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/xdg-shell/xdg-shell.xml" "xdg-shell" OFF)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1" ON)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/presentation-time/presentation-time.xml" "presentation-time" ON)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1" ON)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/viewporter/viewporter.xml" "viewporter" ON)
+
+target_link_libraries(phosphor_wayland_backend
+    PUBLIC
+        phosphor_core
+        PkgConfig::WAYLAND_CLIENT
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_wayland_backend PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type>
     )
 endif()
@@ -211,6 +263,7 @@ add_executable(phosphor
 target_link_libraries(phosphor
     PRIVATE
         phosphor_core
+        phosphor_wayland_backend
         phosphor_qpa
         phosphor_gpu
         phosphor_ipc_targets

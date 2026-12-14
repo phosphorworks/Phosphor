@@ -71,6 +71,7 @@ std::optional<OutputSpec> parseOutputSpec(std::string_view spec)
         if (!parseInt32(posPart.substr(0, commaPos), result.x) || !parseInt32(posPart.substr(commaPos + 1), result.y)) {
             return std::nullopt;
         }
+        result.hasExplicitPosition = true;
     }
 
     // Optional scale suffix "@scale"
@@ -82,6 +83,7 @@ std::optional<OutputSpec> parseOutputSpec(std::string_view spec)
         if (!parseValidScale(scalePart, result.scale)) {
             return std::nullopt;
         }
+        result.hasExplicitScale = true;
     }
 
     // Required "WxH"

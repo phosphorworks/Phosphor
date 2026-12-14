@@ -16,8 +16,8 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
   and per-surface output tracking.
 - Static `phosphor` Qt QPA plugin and `QRhi::Vulkan` renderer with headless swapchains, `wl_shm` damage uploads,
   rounded-corner shaders, software cursor, and debug modes.
-- Headless backend with repeatable `--output WxH[@scale][+x,y]` output definitions, test-only `--test-mode` IPC
-  (`test.capture`, `test.dump`), and the `phosphorctl` CLI.
+- Headless and nested Wayland backends (`--backend=headless|wayland`) with repeatable `--output WxH[@scale][+x,y]`
+  definitions, `--test-mode` IPC (`test.capture`, `test.dump`), `phosphorctl`, and `scripts/nested/`.
 - Core Wayland protocols: `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4,
   `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6 (`xdg_toplevel` and `xdg_popup`).
 
@@ -33,8 +33,8 @@ Build requirements:
 - A C/C++20 compiler
 - Qt 6.11 or newer (`Core`, `Gui` with private headers, `Network`, `Qml`, `ShaderTools`, and `Test`)
 - Vulkan headers and a Vulkan driver (with Khronos validation layers for tests)
-- `pkg-config`, `wayland-server` 1.22 or newer, and `wayland-protocols` 1.32 or newer
-- `wayland-scanner`, `wayland-client` 1.22 or newer (for tests), and optional `wayland-info`
+- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, and `wayland-protocols` 1.32 or newer
+- `wayland-scanner` and optional `wayland-info`
 
 1. Run the `dev` workflow to configure, build, and test:
 

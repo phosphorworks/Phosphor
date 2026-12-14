@@ -1,0 +1,751 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+
+#include "xdg-shell-client-protocol.h"
+#include <wayland-client.h>
+
+#include <QDir>
+#include <QElapsedTimer>
+#include <QGuiApplication>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QtPlugin>
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+using namespace Phosphor;
+
+namespace {
+
+class ScopedRuntimeDir
+{
+public:
+    ScopedRuntimeDir()
+        : m_dir(QStringLiteral("/tmp/phosphor-nested-XXXXXX"))
+    {
+        if (m_dir.isValid()) {
+            const QByteArray path = m_dir.path().toUtf8();
+            ::chmod(path.constData(), 0700);
+            m_hadPrev = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+            m_prev = qgetenv("XDG_RUNTIME_DIR");
+            qputenv("XDG_RUNTIME_DIR", path);
+        }
+    }
+
+    ~ScopedRuntimeDir()
+    {
+        if (m_hadPrev) {
+            qputenv("XDG_RUNTIME_DIR", m_prev);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+    }
+
+    [[nodiscard]] bool isValid() const noexcept
+    {
+        return m_dir.isValid();
+    }
+
+    [[nodiscard]] QString path() const
+    {
+        return m_dir.path();
+    }
+
+private:
+    QTemporaryDir m_dir;
+    QByteArray m_prev;
+    bool m_hadPrev = false;
+};
+
+int createShmFile(std::size_t size)
+{
+    const int fd = memfd_create("phosphor-nested-client-shm", MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+QStringList readCompleteStdoutLines(QProcess& proc, int count, int timeoutMs)
+{
+    QByteArray buffer;
+    QStringList lines;
+    QElapsedTimer deadline;
+    deadline.start();
+    while (lines.size() < count && deadline.elapsed() < timeoutMs) {
+        if (proc.waitForReadyRead(200) || proc.bytesAvailable() > 0) {
+            buffer.append(proc.readAllStandardOutput());
+            int nl = -1;
+            while ((nl = buffer.indexOf('\n')) != -1) {
+                const QString line = QString::fromUtf8(buffer.left(nl)).trimmed();
+                buffer.remove(0, nl + 1);
+                if (!line.isEmpty()) {
+                    lines.append(line);
+                }
+            }
+        }
+    }
+    return lines;
+}
+
+void stopProcess(QProcess& proc)
+{
+    if (proc.state() != QProcess::NotRunning) {
+        proc.terminate();
+        if (!proc.waitForFinished(5000)) {
+            proc.kill();
+            proc.waitForFinished(2000);
+        }
+    }
+}
+
+void verifyPixelNear(const QImage& img, int x, int y, int expR, int expG, int expB, int expA, int tol = 3)
+{
+    QCOMPARE(img.format(), QImage::Format_RGBA8888_Premultiplied);
+    QVERIFY2(x >= 0 && x < img.width() && y >= 0 && y < img.height(), "Pixel coordinate out of bounds");
+    const uchar* px = img.constScanLine(y) + x * 4;
+    QVERIFY2(std::abs(int(px[0]) - expR) <= tol && std::abs(int(px[1]) - expG) <= tol
+                 && std::abs(int(px[2]) - expB) <= tol && std::abs(int(px[3]) - expA) <= tol,
+             qPrintable(QStringLiteral("Pixel (%1,%2) = (%3,%4,%5,%6), expected (%7,%8,%9,%10) +/- %11")
+                            .arg(x)
+                            .arg(y)
+                            .arg(px[0])
+                            .arg(px[1])
+                            .arg(px[2])
+                            .arg(px[3])
+                            .arg(expR)
+                            .arg(expG)
+                            .arg(expB)
+                            .arg(expA)
+                            .arg(tol)));
+}
+
+struct SimpleClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* xdgWmBase = nullptr;
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurface = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    wl_shm_pool* pool = nullptr;
+    wl_buffer* buffer = nullptr;
+    std::uint32_t* pixels = nullptr;
+    std::size_t byteSize = 0;
+    bool configured = false;
+
+    static void onGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
+    {
+        auto* self = static_cast<SimpleClient*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            self->compositor =
+                static_cast<wl_compositor*>(wl_registry_bind(reg, name, &wl_compositor_interface, std::min(ver, 6u)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, std::min(ver, 2u)));
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            self->xdgWmBase =
+                static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(ver, 6u)));
+        }
+    }
+
+    static void onGlobalRemove(void*, wl_registry*, std::uint32_t)
+    {
+    }
+
+    static constexpr wl_registry_listener kRegListener = {
+        .global = onGlobal,
+        .global_remove = onGlobalRemove,
+    };
+
+    static void onPing(void*, xdg_wm_base* base, std::uint32_t serial)
+    {
+        xdg_wm_base_pong(base, serial);
+    }
+
+    static constexpr xdg_wm_base_listener kWmListener = {
+        .ping = onPing,
+    };
+
+    static void onConfigure(void* data, xdg_surface* xs, std::uint32_t serial)
+    {
+        auto* self = static_cast<SimpleClient*>(data);
+        self->configured = true;
+        xdg_surface_ack_configure(xs, serial);
+    }
+
+    static constexpr xdg_surface_listener kXdgListener = {
+        .configure = onConfigure,
+    };
+
+    static void onTlConfigure(void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*)
+    {
+    }
+    static void onTlClose(void*, xdg_toplevel*)
+    {
+    }
+    static void onTlBounds(void*, xdg_toplevel*, std::int32_t, std::int32_t)
+    {
+    }
+    static void onTlCaps(void*, xdg_toplevel*, wl_array*)
+    {
+    }
+
+    static constexpr xdg_toplevel_listener kTlListener = {
+        .configure = onTlConfigure,
+        .close = onTlClose,
+        .configure_bounds = onTlBounds,
+        .wm_capabilities = onTlCaps,
+    };
+
+    bool mapSolidRect(const char* sockName, int w, int h, std::uint32_t xrgb)
+    {
+        display = wl_display_connect(sockName);
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        wl_registry_add_listener(registry, &kRegListener, this);
+        wl_display_roundtrip(display);
+        if (!compositor || !shm || !xdgWmBase) {
+            destroy();
+            return false;
+        }
+        xdg_wm_base_add_listener(xdgWmBase, &kWmListener, this);
+
+        surface = wl_compositor_create_surface(compositor);
+        xdgSurface = xdg_wm_base_get_xdg_surface(xdgWmBase, surface);
+        xdg_surface_add_listener(xdgSurface, &kXdgListener, this);
+        toplevel = xdg_surface_get_toplevel(xdgSurface);
+        xdg_toplevel_add_listener(toplevel, &kTlListener, this);
+        wl_surface_commit(surface);
+        wl_display_roundtrip(display);
+        if (!configured) {
+            destroy();
+            return false;
+        }
+
+        byteSize = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4;
+        const int fd = createShmFile(byteSize);
+        if (fd < 0) {
+            destroy();
+            return false;
+        }
+        void* mapped = mmap(nullptr, byteSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            close(fd);
+            destroy();
+            return false;
+        }
+        pixels = static_cast<std::uint32_t*>(mapped);
+        for (int i = 0; i < w * h; ++i) {
+            pixels[i] = xrgb;
+        }
+        pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(byteSize));
+        close(fd);
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_XRGB8888);
+        wl_surface_attach(surface, buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        wl_display_roundtrip(display);
+        return true;
+    }
+
+    void destroy()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (pixels) {
+            munmap(pixels, byteSize);
+            pixels = nullptr;
+        }
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurface) {
+            xdg_surface_destroy(xdgSurface);
+            xdgSurface = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+        if (xdgWmBase) {
+            xdg_wm_base_destroy(xdgWmBase);
+            xdgWmBase = nullptr;
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+            shm = nullptr;
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+            compositor = nullptr;
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+            registry = nullptr;
+        }
+        if (display) {
+            wl_display_disconnect(display);
+            display = nullptr;
+        }
+    }
+};
+
+struct ObserverWiring
+{
+    Renderer* renderer = nullptr;
+};
+
+void wireOutputAdded(void* ud, OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    if (auto* qpa = PhosphorPlatformIntegration::instance()) {
+        qpa->syncOutputAdded(id, hot, cold);
+    }
+    if (auto* w = static_cast<ObserverWiring*>(ud); w && w->renderer && w->renderer->isInitialized()) {
+        w->renderer->onOutputAdded(id, hot.pixelWidth, hot.pixelHeight);
+    }
+}
+
+void wireOutputUpdated(void* ud, OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    if (auto* qpa = PhosphorPlatformIntegration::instance()) {
+        qpa->syncOutputUpdated(id, hot, cold);
+    }
+    if (auto* w = static_cast<ObserverWiring*>(ud); w && w->renderer && w->renderer->isInitialized()) {
+        w->renderer->onOutputUpdated(id, hot.pixelWidth, hot.pixelHeight);
+    }
+}
+
+void wireOutputRemoved(void* ud, OutputId id)
+{
+    if (auto* qpa = PhosphorPlatformIntegration::instance()) {
+        qpa->syncOutputRemoved(id);
+    }
+    if (auto* w = static_cast<ObserverWiring*>(ud); w && w->renderer && w->renderer->isInitialized()) {
+        w->renderer->onOutputRemoved(id);
+    }
+}
+
+void wireSurfaceDestroyed(void* ud, SurfaceId id)
+{
+    if (auto* w = static_cast<ObserverWiring*>(ud); w && w->renderer && w->renderer->isInitialized()) {
+        w->renderer->onSurfaceDestroyed(id);
+    }
+}
+
+} // namespace
+
+class TestPhase3Nested : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void initTestCase();
+    void cleanupTestCase();
+
+    void outputSpecFlagsAndResizeOutputRegressions();
+    void nestedPhosphorInsideHostPhosphorEndToEnd();
+    void nestedHarnessScriptsCaptureAndDump();
+
+private:
+    std::unique_ptr<ScopedRuntimeDir> m_runtimeDir;
+    GpuDevice m_device;
+};
+
+void TestPhase3Nested::initTestCase()
+{
+    m_runtimeDir = std::make_unique<ScopedRuntimeDir>();
+    QVERIFY(m_runtimeDir->isValid());
+    QCOMPARE(QGuiApplication::platformName(), QStringLiteral("phosphor"));
+    QVERIFY2(m_device.initVulkan(/*enableValidation=*/true), qPrintable(m_device.lastError()));
+    QCOMPARE(m_device.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase3Nested::cleanupTestCase()
+{
+    QCOMPARE(m_device.validationErrorCount(), std::uint64_t{0});
+    m_device.shutdown();
+    m_runtimeDir.reset();
+}
+
+void TestPhase3Nested::outputSpecFlagsAndResizeOutputRegressions()
+{
+    // Verify explicit position (+0,1080) and explicit scale (@1) tracking in parseOutputSpec.
+    const auto explicitPosScale = parseOutputSpec("1920x1080@1+0,1080");
+    QVERIFY(explicitPosScale.has_value());
+    QVERIFY(explicitPosScale->hasExplicitPosition);
+    QVERIFY(explicitPosScale->hasExplicitScale);
+    QCOMPARE(explicitPosScale->x, 0);
+    QCOMPARE(explicitPosScale->y, 1080);
+    QCOMPARE(explicitPosScale->scale, 1.0);
+
+    const auto implicitPosScale = parseOutputSpec("1280x720");
+    QVERIFY(implicitPosScale.has_value());
+    QVERIFY(!implicitPosScale->hasExplicitPosition);
+    QVERIFY(!implicitPosScale->hasExplicitScale);
+
+    // Verify Compositor::resizeOutput rejects non-finite scales and invalidates
+    // the output damage ring on a scale-only change with identical logical size.
+    Compositor comp;
+    std::vector<OutputSpec> specs;
+    specs.push_back(OutputSpec{"OUT-1", 200, 100, 60000, 0, 0, 1.0});
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    OutputId outId;
+    comp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold&) {
+        outId = id;
+    });
+    QVERIFY(outId.isValid());
+    QCOMPARE(comp.outputs().cold(outId)->model, std::string("headless"));
+
+    QVERIFY(!comp.resizeOutput(outId, 200, 100, std::numeric_limits<double>::quiet_NaN()));
+    QVERIFY(!comp.resizeOutput(outId, 200, 100, std::numeric_limits<double>::infinity()));
+    QVERIFY(!comp.resizeOutput(outId, 200, 100, 0.0));
+    QVERIFY(!comp.resizeOutput(outId, 0, 100, 1.0));
+
+    // Commit a buffer key so the damage ring has valid history.
+    comp.commitOutputFrame(outId, 42, 1000);
+    OutputDamageRing* ring = comp.outputDamageRing(outId);
+    QVERIFY(ring != nullptr);
+    QVERIFY(!ring->hasCurrentDamage());
+
+    // Scale-only change: 200x100@1 -> 400x200@2 keeps logicalGeometry (200x100) unchanged,
+    // yet must still invalidate the buffer ring and mark damage.
+    QVERIFY(comp.resizeOutput(outId, 400, 200, 2.0));
+    QCOMPARE(comp.outputs().hot(outId)->pixelWidth, 400);
+    QCOMPARE(comp.outputs().hot(outId)->pixelHeight, 200);
+    QCOMPARE(comp.outputs().hot(outId)->wlScale, 2);
+    QCOMPARE(comp.outputs().hot(outId)->logicalGeometry, (RectI{0, 0, 200, 100}));
+    QVERIFY(ring->hasCurrentDamage());
+    OutputDamageRing::DamageList acquired;
+    ring->acquireBufferDamage(42, acquired);
+    QCOMPARE(acquired.extents(), (RectI{0, 0, 200, 100}));
+}
+
+void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
+{
+    // 1. Start in-process HOST headless Phosphor compositor (320x240, black background).
+    Renderer hostRenderer;
+    QVERIFY(hostRenderer.init(&m_device));
+    const auto rendererGuard = qScopeGuard([&]() {
+        hostRenderer.shutdown();
+    });
+
+    ObserverWiring hostWiring{&hostRenderer};
+    Compositor hostComp;
+    const auto compGuard = qScopeGuard([&]() {
+        hostComp.shutdown();
+    });
+    hostComp.setObserver(CompositorObserver{
+        &hostWiring,
+        &wireOutputAdded,
+        &wireOutputUpdated,
+        &wireOutputRemoved,
+        &wireSurfaceDestroyed,
+    });
+    hostComp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+
+    std::vector<OutputSpec> hostSpecs;
+    hostSpecs.push_back(OutputSpec{"HOST-1", 320, 240, 60000, 0, 0, 1.0});
+    QVERIFY(hostComp.init(std::make_unique<HeadlessBackend>(std::move(hostSpecs))));
+
+    OutputId hostOutId;
+    hostComp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold&) {
+        hostOutId = id;
+    });
+    QVERIFY(hostOutId.isValid());
+    const QString hostWaylandSock = QString::fromStdString(hostComp.display().socketName());
+
+    QElapsedTimer hostClock;
+    hostClock.start();
+
+    // Pump hostComp on a short timer while the child nested Phosphor starts and communicates.
+    auto pumpHost = [&](int ms) {
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < ms) {
+            hostComp.display().dispatchPending(2);
+            (void)hostRenderer.renderFrame(hostComp, static_cast<std::uint32_t>(hostClock.elapsed()));
+        }
+    };
+
+    // 2. Spawn NESTED Phosphor (--backend=wayland --output 200x160 --test-mode) pointing at HOST.
+    QProcess nestedProc;
+    const auto procGuard = qScopeGuard([&]() {
+        stopProcess(nestedProc);
+    });
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
+    env.insert(QStringLiteral("WAYLAND_DISPLAY"), hostWaylandSock);
+    env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+    nestedProc.setProcessEnvironment(env);
+    nestedProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
+                     {QStringLiteral("--backend=wayland"), QStringLiteral("--output"), QStringLiteral("200x160"),
+                      QStringLiteral("--test-mode"), QStringLiteral("--print-socket"),
+                      QStringLiteral("--print-ipc-socket")});
+    QVERIFY2(nestedProc.waitForStarted(5000), qPrintable(nestedProc.errorString()));
+
+    QByteArray stdoutBuf;
+    QStringList nestedLines;
+    QElapsedTimer deadline;
+    deadline.start();
+    while (nestedLines.size() < 2 && deadline.elapsed() < 10000) {
+        hostComp.display().dispatchPending(5);
+        (void)hostRenderer.renderFrame(hostComp, static_cast<std::uint32_t>(hostClock.elapsed()));
+        if (nestedProc.waitForReadyRead(10) || nestedProc.bytesAvailable() > 0) {
+            stdoutBuf.append(nestedProc.readAllStandardOutput());
+            int nl = -1;
+            while ((nl = stdoutBuf.indexOf('\n')) != -1) {
+                const QString line = QString::fromUtf8(stdoutBuf.left(nl)).trimmed();
+                stdoutBuf.remove(0, nl + 1);
+                if (!line.isEmpty()) {
+                    nestedLines.append(line);
+                }
+            }
+        }
+    }
+    QVERIFY2(nestedLines.size() >= 2,
+             qPrintable(QStringLiteral("nested stderr: ") + QString::fromUtf8(nestedProc.readAllStandardError())));
+    const QString nestedWaylandSock = nestedLines[0];
+    const QString nestedIpcSock = nestedLines[1];
+    QVERIFY(!nestedWaylandSock.isEmpty());
+    QVERIFY(!nestedIpcSock.isEmpty());
+
+    // 3. Connect a Wayland SHM client to NESTED Phosphor drawing solid bright green (120x100).
+    SimpleClient innerClient;
+    const auto clientGuard = qScopeGuard([&]() {
+        innerClient.destroy();
+    });
+    const QByteArray nestedSockUtf8 = nestedWaylandSock.toUtf8();
+    QVERIFY(innerClient.mapSolidRect(nestedSockUtf8.constData(), 120, 100, 0xFF00FF00u));
+
+    // Pump host compositor so nested Phosphor renders innerClient, reads back to host SHM,
+    // commits to host xdg_toplevel, and host Phosphor renders that xdg_toplevel.
+    auto runCtl = [&](const QStringList& args, QByteArray& outStdout) -> int {
+        QProcess ctl;
+        const auto ctlGuard = qScopeGuard([&]() {
+            stopProcess(ctl);
+        });
+        ctl.setProcessEnvironment(env);
+        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH), args);
+        QElapsedTimer waitT;
+        waitT.start();
+        while (ctl.state() != QProcess::NotRunning && waitT.elapsed() < 10000) {
+            hostComp.display().dispatchPending(5);
+            (void)hostRenderer.renderFrame(hostComp, static_cast<std::uint32_t>(hostClock.elapsed()));
+            ctl.waitForFinished(10);
+        }
+        if (ctl.state() != QProcess::NotRunning) {
+            ctl.kill();
+            ctl.waitForFinished(2000);
+            return -1;
+        }
+        if (ctl.exitStatus() != QProcess::NormalExit) {
+            return -2;
+        }
+        outStdout = ctl.readAllStandardOutput();
+        return ctl.exitCode();
+    };
+
+    QByteArray renderNowOut;
+    QCOMPARE(
+        runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"), QStringLiteral("test.renderNow")},
+               renderNowOut),
+        0);
+
+    // Wait for host compositor to see the mapped nested xdg_toplevel and receive its green SHM pixels.
+    deadline.restart();
+    bool sawGreenOnHost = false;
+    QImage hostImg;
+    while (deadline.elapsed() < 5000 && !sawGreenOnHost) {
+        pumpHost(20);
+        if (hostRenderer.captureOutput(hostComp, hostOutId, hostImg) && hostImg.width() == 320
+            && hostImg.height() == 240) {
+            const uchar* px = hostImg.constScanLine(40) + 40 * 4;
+            if (px[0] <= 5 && px[1] >= 250 && px[2] <= 5 && px[3] == 255) {
+                sawGreenOnHost = true;
+            }
+        }
+    }
+    QVERIFY2(sawGreenOnHost, "Host compositor did not receive green client pixels presented by nested Phosphor");
+    verifyPixelNear(hostImg, 40, 40, 0, 255, 0, 255);
+    // Outside nested 200x160 window on host 320x240 output: host black background.
+    verifyPixelNear(hostImg, 280, 200, 0, 0, 0, 255);
+
+    // 4. Send a same-size configure(200, 160) and verify nested Phosphor commits the ack cleanly.
+    QVERIFY(!hostComp.stackingOrder().empty());
+    const ViewId hostViewId = hostComp.stackingOrder().front();
+    const ViewHot* const hostView = hostComp.views().hot(hostViewId);
+    QVERIFY(hostView != nullptr);
+    const XdgToplevelId hostTlId = hostView->toplevel;
+    QVERIFY(hostTlId.isValid());
+    const XdgToplevelHot* const hostTl = hostComp.xdgToplevels().hot(hostTlId);
+    QVERIFY(hostTl != nullptr);
+    const XdgSurfaceId hostXdgSurfId = hostTl->xdgSurface;
+    QVERIFY(hostXdgSurfId.isValid());
+
+    const std::uint32_t sameSizeSerial = hostComp.xdgShell().sendToplevelConfigure(hostTlId, 200, 160);
+    hostComp.display().flushClients();
+    bool sameSizeAcked = false;
+    deadline.restart();
+    while (deadline.elapsed() < 3000 && !sameSizeAcked) {
+        pumpHost(20);
+        if (const XdgSurfaceHot* xsh = hostComp.xdgSurfaces().hot(hostXdgSurfId)) {
+            if (xsh->lastAckedSerial == sameSizeSerial) {
+                sameSizeAcked = true;
+            }
+        }
+    }
+    QVERIFY2(sameSizeAcked, "Nested Phosphor did not commit ack_configure for same-size configure");
+
+    // 5. Send host xdg_toplevel.configure(121, 91) and verify nested output resizes to 121x91.
+    hostComp.xdgShell().sendToplevelConfigure(hostTlId, 121, 91);
+    hostComp.display().flushClients();
+
+    bool resizedObserved = false;
+    deadline.restart();
+    while (deadline.elapsed() < 5000 && !resizedObserved) {
+        pumpHost(30);
+        QByteArray dumpOut;
+        if (runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"), QStringLiteral("test.dump")},
+                   dumpOut)
+            == 0) {
+            const QJsonDocument doc = QJsonDocument::fromJson(dumpOut);
+            const QJsonArray outputs = doc.object().value(QStringLiteral("outputs")).toArray();
+            if (!outputs.isEmpty()) {
+                const QJsonObject out0 = outputs.at(0).toObject();
+                if (out0.value(QStringLiteral("pixelWidth")).toInt() == 121
+                    && out0.value(QStringLiteral("pixelHeight")).toInt() == 91) {
+                    QCOMPARE(doc.object().value(QStringLiteral("validationErrors")).toInt(-1), 0);
+                    resizedObserved = true;
+                }
+            }
+        }
+    }
+    QVERIFY2(resizedObserved, "Nested Phosphor did not resize output on host xdg_toplevel.configure(121, 91)");
+
+    // 6. Send host xdg_toplevel.close and verify closing the last host window stops nested Phosphor cleanly.
+    hostComp.xdgShell().sendToplevelClose(hostTlId);
+    hostComp.display().flushClients();
+
+    deadline.restart();
+    while (nestedProc.state() != QProcess::NotRunning && deadline.elapsed() < 5000) {
+        hostComp.display().dispatchPending(5);
+        nestedProc.waitForFinished(20);
+    }
+    QCOMPARE(nestedProc.state(), QProcess::NotRunning);
+    QCOMPARE(nestedProc.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(nestedProc.exitCode(), 0);
+
+    QCOMPARE(m_device.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
+{
+    QProcess compositorProc;
+    const auto procGuard = qScopeGuard([&]() {
+        stopProcess(compositorProc);
+    });
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
+    env.remove(QStringLiteral("WAYLAND_DISPLAY"));
+    env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+    compositorProc.setProcessEnvironment(env);
+    compositorProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
+                         {QStringLiteral("--backend=headless"), QStringLiteral("--test-mode"),
+                          QStringLiteral("--output"), QStringLiteral("144x96"), QStringLiteral("--print-socket"),
+                          QStringLiteral("--print-ipc-socket")});
+    QVERIFY2(compositorProc.waitForStarted(5000), qPrintable(compositorProc.errorString()));
+
+    const QStringList lines = readCompleteStdoutLines(compositorProc, 2, 10000);
+    QVERIFY2(lines.size() >= 2,
+             qPrintable(QStringLiteral("stderr: ") + QString::fromUtf8(compositorProc.readAllStandardError())));
+
+    QProcessEnvironment scriptEnv = env;
+    scriptEnv.insert(QStringLiteral("PHOSPHOR_SOCKET"), lines[1]);
+    scriptEnv.insert(QStringLiteral("PHOSPHORCTL_BIN"), QStringLiteral(PHOSPHORCTL_BINARY_PATH));
+
+    // Verify scripts/nested/dump-windows.sh
+    QProcess dumpProc;
+    const auto dumpGuard = qScopeGuard([&]() {
+        stopProcess(dumpProc);
+    });
+    dumpProc.setProcessEnvironment(scriptEnv);
+    dumpProc.start(QStringLiteral(PHOSPHOR_NESTED_SCRIPTS_DIR "/dump-windows.sh"));
+    QVERIFY2(dumpProc.waitForFinished(10000), qPrintable(dumpProc.errorString()));
+    QCOMPARE(dumpProc.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(dumpProc.exitCode(), 0);
+    const QJsonDocument dumpDoc = QJsonDocument::fromJson(dumpProc.readAllStandardOutput());
+    QVERIFY(dumpDoc.isObject());
+    QCOMPARE(dumpDoc.object().value(QStringLiteral("outputs")).toArray().size(), 1);
+
+    // Verify scripts/nested/capture.sh with a relative path
+    QProcess capProc;
+    const auto capGuard = qScopeGuard([&]() {
+        stopProcess(capProc);
+    });
+    capProc.setProcessEnvironment(scriptEnv);
+    capProc.setWorkingDirectory(m_runtimeDir->path());
+    capProc.start(QStringLiteral(PHOSPHOR_NESTED_SCRIPTS_DIR "/capture.sh"), {QStringLiteral("harness-capture.png")});
+    QVERIFY2(capProc.waitForFinished(10000), qPrintable(capProc.errorString()));
+    QCOMPARE(capProc.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(capProc.exitCode(), 0);
+
+    const QString pngPath = m_runtimeDir->path() + QStringLiteral("/harness-capture.png");
+    QImage img(pngPath);
+    QVERIFY(!img.isNull());
+    QCOMPARE(img.size(), QSize(144, 96));
+}
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    TestPhase3Nested tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase3_nested.moc"

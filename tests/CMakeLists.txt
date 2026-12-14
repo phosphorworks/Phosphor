@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 find_package(Qt6 6.11.0 REQUIRED COMPONENTS Test)
-pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.22)
 
 function(phosphor_configure_test_properties target)
     set(test_env_dir "${CMAKE_BINARY_DIR}/test-env/${target}")
@@ -40,17 +39,7 @@ phosphor_add_test(test_dod_core test_dod_core.cpp)
 phosphor_add_test(test_commit_queue test_commit_queue.cpp)
 phosphor_add_test(test_phase2_core test_phase2_core.cpp)
 
-set(XDG_SHELL_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-shell-client-protocol.h")
 set(XDG_OUTPUT_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-output-unstable-v1-client-protocol.h")
-
-add_custom_command(
-    OUTPUT "${XDG_SHELL_CLIENT_HEADER}"
-    COMMAND "${WAYLAND_SCANNER}" client-header
-            "${WAYLAND_PROTOCOLS_DATADIR}/stable/xdg-shell/xdg-shell.xml"
-            "${XDG_SHELL_CLIENT_HEADER}"
-    DEPENDS "${WAYLAND_PROTOCOLS_DATADIR}/stable/xdg-shell/xdg-shell.xml"
-    VERBATIM
-)
 
 add_custom_command(
     OUTPUT "${XDG_OUTPUT_CLIENT_HEADER}"
@@ -63,10 +52,9 @@ add_custom_command(
 
 add_executable(test_wayland_protocols
     test_wayland_protocols.cpp
-    "${XDG_SHELL_CLIENT_HEADER}"
     "${XDG_OUTPUT_CLIENT_HEADER}"
 )
-add_dependencies(test_wayland_protocols phosphor)
+add_dependencies(test_wayland_protocols phosphor phosphor_wayland_backend)
 target_link_libraries(test_wayland_protocols
     PRIVATE
         phosphor_core
@@ -87,9 +75,8 @@ phosphor_configure_test_properties(test_wayland_protocols)
 
 add_executable(test_phase2_gpu
     test_phase2_gpu.cpp
-    "${XDG_SHELL_CLIENT_HEADER}"
 )
-add_dependencies(test_phase2_gpu phosphor phosphorctl)
+add_dependencies(test_phase2_gpu phosphor phosphorctl phosphor_wayland_backend)
 target_link_libraries(test_phase2_gpu
     PRIVATE
         phosphor_core
@@ -111,3 +98,31 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase2_gpu COMMAND test_phase2_gpu)
 phosphor_configure_test_properties(test_phase2_gpu)
+
+add_executable(test_phase3_nested
+    test_phase3_nested.cpp
+)
+add_dependencies(test_phase3_nested phosphor phosphorctl)
+target_link_libraries(test_phase3_nested
+    PRIVATE
+        phosphor_core
+        phosphor_wayland_backend
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+target_compile_definitions(test_phase3_nested
+    PRIVATE
+        PHOSPHOR_BINARY_PATH="$<TARGET_FILE:phosphor>"
+        PHOSPHORCTL_BINARY_PATH="$<TARGET_FILE:phosphorctl>"
+        PHOSPHOR_NESTED_SCRIPTS_DIR="${PROJECT_SOURCE_DIR}/scripts/nested"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase3_nested PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase3_nested COMMAND test_phase3_nested)
+phosphor_configure_test_properties(test_phase3_nested)

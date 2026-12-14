@@ -71,6 +71,7 @@ public:
 
     /// Notify renderer of compositor entity lifecycle changes.
     void onOutputAdded(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight);
+    void onOutputUpdated(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight);
     void onOutputRemoved(OutputId id);
     void onSurfaceDestroyed(SurfaceId id);
 
@@ -168,7 +169,8 @@ private:
                   const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb, const RectI& scissorTopLeft);
     [[nodiscard]] std::uint32_t submitFramePlan(Compositor& compositor, const FramePlan& plan,
                                                 const std::vector<HeadlessSwapchain::Slot*>& preAcquiredSlots,
-                                                std::uint64_t presentTimeNs);
+                                                std::uint64_t presentTimeNs,
+                                                std::vector<std::size_t>* presentedPassIndices = nullptr);
 
     GpuDevice* m_device = nullptr;
     RenderTargetPool m_rtPool;
