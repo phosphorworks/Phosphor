@@ -1852,6 +1852,204 @@ private Q_SLOTS:
         client.pump(comp);
         QCOMPARE(hostObs.closedCount, 1);
     }
+
+    void testSsdInsetsAndInteractiveResizeCoalescing()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        comp.setClockOverrideNs(40'000'000'000ULL);
+
+        DecorationStyle style = comp.decorationStyle();
+        style.enabled = true;
+        style.titleBarHeight = 28;
+        style.borderWidth = 2;
+        comp.setDecorationStyle(style);
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-ssd-coalesce");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-test-split-ssd"), new DeterministicSplitAlgorithm(algoReg));
+        rt->settings()->setAutotileEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                              QStringLiteral("autotile:p6-test-split-ssd"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        TestToplevel winA;
+        TestToplevel winB;
+        // Use mixed-case appIds (like real "Alacritty") to verify canonicalIdForView lookup during resize.
+        QVERIFY(winA.create(client, comp, "Alacritty.A", "Left", 500, 500));
+        QVERIFY(winB.create(client, comp, "Alacritty.B", "Right", 500, 500));
+        QCoreApplication::processEvents();
+        client.pump(comp);
+
+        QVERIFY(comp.stackingOrder().size() >= 2);
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const ViewId viewB = comp.stackingOrder().at(1);
+        comp.setViewServerDecorations(viewA, true);
+        comp.setViewServerDecorations(viewB, true);
+        // Trigger a retile now that both views have SSD enabled so PlacementController applies SSD insets.
+        autotile->retile(QStringLiteral("OUT-1"));
+        QCoreApplication::processEvents();
+        client.pump(comp);
+        if (winA.lastConfigureWidth > 0 && winA.lastConfigureHeight > 0) {
+            QVERIFY(winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight,
+                                    winA.lastConfigureSerial));
+        }
+        if (winB.lastConfigureWidth > 0 && winB.lastConfigureHeight > 0) {
+            QVERIFY(winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight,
+                                    winB.lastConfigureSerial));
+        }
+
+        // 1. SSD frame geometry fits cleanly inside the tile slot (titlebar + border never clipped above y=0).
+        const ExclusiveInsets insetsA = comp.viewDecorationInsets(viewA);
+        QCOMPARE(insetsA.top, 30); // titleBarHeight (28) + borderWidth (2)
+        QCOMPARE(insetsA.bottom, 2);
+        QCOMPARE(insetsA.left, 2);
+        QCOMPARE(insetsA.right, 2);
+
+        const RectI contentA = comp.views().hot(viewA)->geometry;
+        const RectI frameA = comp.viewFrameGeometry(viewA);
+        QCOMPARE(contentA.x, frameA.x + insetsA.left);
+        QCOMPARE(contentA.y, frameA.y + insetsA.top);
+        QCOMPARE(contentA.width, frameA.width - insetsA.left - insetsA.right);
+        QCOMPARE(contentA.height, frameA.height - insetsA.top - insetsA.bottom);
+        QVERIFY(frameA.y >= 0);
+        QVERIFY(contentA.y >= style.titleBarHeight + style.borderWidth);
+
+        const auto snapA = placement.host()->windowSnapshot(PhosphorHost::toWindowId(viewA));
+        QVERIFY(snapA.has_value());
+        QCOMPARE(snapA->frameGeometry.toRect(), QRect(frameA.x, frameA.y, frameA.width, frameA.height));
+
+        // 2. Rapid unacked pointer motion during tiled interactive resize must coalesce rather than
+        //    canceling the in-flight LayoutTransaction before clients can commit.
+        const int startWidthA = contentA.width;
+        const int startSumWidth = contentA.width + comp.views().hot(viewB)->geometry.width;
+        comp.injectPointerMotionAbsolute(100, static_cast<double>(frameA.right()), 400.0);
+        comp.injectPointerButton(101, BTN_LEFT, true);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::Resize);
+        QCOMPARE(comp.interactiveGrab().view, viewA);
+        QVERIFY(comp.interactiveGrab().handledByPlacement);
+
+        const std::uint64_t txBefore = placement.interactiveResizeTransactionsStarted();
+        comp.injectPointerMotionAbsolute(110, static_cast<double>(frameA.right() + 20), 400.0);
+        client.pump(comp);
+        const std::uint64_t firstTxId = comp.layoutTransactions().activeTransactionId();
+        QVERIFY(firstTxId != 0);
+        const std::int32_t firstConfigureW = winA.lastConfigureWidth;
+        QCOMPARE(placement.interactiveResizeTransactionsStarted() - txBefore, std::uint64_t{1});
+
+        // Burst 4 more motion events while tx1 is still unacked. The compositor must not cancel tx1.
+        for (int step : {40, 60, 80, 120}) {
+            comp.injectPointerMotionAbsolute(static_cast<std::uint32_t>(110 + step),
+                                             static_cast<double>(frameA.right() + step), 400.0);
+            client.pump(comp);
+            QCOMPARE(comp.layoutTransactions().activeTransactionId(), firstTxId);
+        }
+        QCOMPARE(placement.interactiveResizeTransactionsStarted() - txBefore, std::uint64_t{1});
+
+        // Committing tx1 completes it and immediately flushes the coalesced +120px proposal as tx2.
+        QVERIFY(
+            winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight, winA.lastConfigureSerial));
+        QVERIFY(
+            winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight, winB.lastConfigureSerial));
+        QCOMPARE(comp.views().hot(viewA)->geometry.width, firstConfigureW);
+        QCOMPARE(placement.interactiveResizeTransactionsStarted() - txBefore, std::uint64_t{2});
+        QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+        QVERIFY(winA.lastConfigureWidth > firstConfigureW);
+
+        // Committing tx2 applies the final +120px width atomically across both windows.
+        const std::int32_t secondConfigureW = winA.lastConfigureWidth;
+        QVERIFY(
+            winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight, winA.lastConfigureSerial));
+        QVERIFY(
+            winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight, winB.lastConfigureSerial));
+        QCOMPARE(comp.views().hot(viewA)->geometry.width, secondConfigureW);
+        QVERIFY(comp.views().hot(viewA)->geometry.width >= startWidthA + 100);
+        QCOMPARE(comp.views().hot(viewA)->geometry.width + comp.views().hot(viewB)->geometry.width, startSumWidth);
+
+        comp.injectPointerButton(300, BTN_LEFT, false);
+        QCoreApplication::processEvents();
+        client.pump(comp);
+        if (winA.lastConfigureWidth > 0 && winA.lastConfigureHeight > 0) {
+            QVERIFY(winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight,
+                                    winA.lastConfigureSerial));
+        }
+        if (winB.lastConfigureWidth > 0 && winB.lastConfigureHeight > 0) {
+            QVERIFY(winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight,
+                                    winB.lastConfigureSerial));
+        }
+
+        // 3. Free / floating interactive resize also coalesces rapid unacked motion and commits
+        //    lastRequestedGeometry on release even when the final transaction is still in flight.
+        const QString winAId = placement.canonicalIdForView(viewA);
+        rt->windowTracker()->setWindowFloating(winAId, true);
+        QCoreApplication::processEvents();
+        QVERIFY(comp.views().hot(viewA)->floating);
+        QVERIFY(comp.setViewGeometry(viewA, RectI{40, 60, 400, 300}, /*interactive=*/false, /*forceConfigure=*/true));
+        client.pump(comp);
+        QVERIFY(winA.commitSize(client, comp, 400, 300, winA.lastConfigureSerial));
+
+        comp.injectPointerMotionAbsolute(400, 442.0, 200.0);
+        comp.injectPointerButton(401, BTN_LEFT, true);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::Resize);
+        QCOMPARE(comp.interactiveGrab().view, viewA);
+        QVERIFY(!comp.interactiveGrab().handledByPlacement);
+
+        comp.injectPointerMotionAbsolute(410, 472.0, 200.0); // +30 -> 430
+        client.pump(comp);
+        const std::uint64_t floatTx1 = comp.layoutTransactions().activeTransactionId();
+        QVERIFY(floatTx1 != 0);
+        QCOMPARE(winA.lastConfigureWidth, 430);
+
+        // Rapid burst while floatTx1 is unacked must coalesce without canceling floatTx1.
+        comp.injectPointerMotionAbsolute(420, 502.0, 200.0); // +60 -> 460
+        comp.injectPointerMotionAbsolute(430, 562.0, 200.0); // +120 -> 520
+        client.pump(comp);
+        QCOMPARE(comp.layoutTransactions().activeTransactionId(), floatTx1);
+
+        // Commit floatTx1 and verify the coalesced 520px configure flushes as floatTx2.
+        QVERIFY(winA.commitSize(client, comp, 430, 300, winA.lastConfigureSerial));
+        QCOMPARE(comp.views().hot(viewA)->geometry.width, 430);
+        QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+        QCOMPARE(winA.lastConfigureWidth, 520);
+
+        // Release mouse button before the client commits floatTx2. Geometry must settle at 520.
+        comp.injectPointerButton(450, BTN_LEFT, false);
+        client.pump(comp);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QCOMPARE(comp.views().hot(viewA)->geometry.width, 520);
+        QCOMPARE(winA.lastConfigureWidth, 520);
+
+        // 4. CSD / noBorder view has zero decoration insets.
+        QVERIFY(comp.setViewNoBorder(viewA, true));
+        const ExclusiveInsets noBorderInsets = comp.viewDecorationInsets(viewA);
+        QCOMPARE(noBorderInsets, ExclusiveInsets{});
+        QCOMPARE(comp.viewFrameGeometry(viewA), comp.views().hot(viewA)->geometry);
+
+        winB.destroy();
+        winA.destroy();
+        client.pump(comp);
+    }
 };
 
 int main(int argc, char** argv)

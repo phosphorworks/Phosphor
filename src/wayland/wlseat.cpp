@@ -334,9 +334,10 @@ void WlSeatGlobal::setPointerFocus(SurfaceId surfaceId, double localX, double lo
                              /*applyCursorHint=*/!surfaceId.isValid(), /*sendHintMotion=*/false);
     }
 
+    wl_client* oldClient = nullptr;
     if (oldFocus.isValid()) {
         if (wl_resource* oldRes = surfaceResource(oldFocus)) {
-            wl_client* const oldClient = wl_resource_get_client(oldRes);
+            oldClient = wl_resource_get_client(oldRes);
             const std::uint32_t leaveSerial = m_compositor->display().nextSerial();
             for (auto& [res, binding] : m_pointerBindings) {
                 if (binding && binding->client == oldClient) {
@@ -353,6 +354,7 @@ void WlSeatGlobal::setPointerFocus(SurfaceId surfaceId, double localX, double lo
 
     m_compositor->input().setPointerFocus(surfaceId);
 
+    wl_client* newClient = nullptr;
     if (surfaceId.isValid()) {
         if (wl_resource* newRes = surfaceResource(surfaceId)) {
             double wireX = localX;
@@ -362,10 +364,15 @@ void WlSeatGlobal::setPointerFocus(SurfaceId surfaceId, double localX, double lo
                 wireX *= sh->committed.xwaylandScale;
                 wireY *= sh->committed.xwaylandScale;
             }
-            wl_client* const newClient = wl_resource_get_client(newRes);
+            newClient = wl_resource_get_client(newRes);
             const std::uint32_t enterSerial = m_compositor->display().nextSerial();
             sendPointerEnterToClient(newClient, newRes, wireX, wireY, enterSerial);
         }
+    }
+
+    if (!surfaceId.isValid() || oldClient != newClient) {
+        m_compositor->input().cursorState() = PointerCursorState{};
+        m_compositor->notifyCursorChanged();
     }
 
     // Activate any matching constraint strictly AFTER wl_pointer.enter + frame
@@ -917,14 +924,27 @@ void WlSeatGlobal::onSurfaceUnmapped(SurfaceId surfaceId)
         m_lastButtonCode = 0;
     }
     if (m_compositor->input().cursorState().surface == surfaceId) {
-        m_compositor->input().cursorState().surface = SurfaceId{};
-        m_compositor->input().cursorState().hasSurface = false;
+        // Keep surface bound so a subsequent buffer commit re-shows the cursor per wl_pointer.set_cursor.
+        m_compositor->notifyCursorChanged();
     }
 }
 
 void WlSeatGlobal::onSurfaceDestroyed(SurfaceId surfaceId)
 {
+    if (!m_compositor || !surfaceId.isValid()) {
+        return;
+    }
+    const bool wasActiveCursorSurface = (m_compositor->input().cursorState().surface == surfaceId);
     onSurfaceUnmapped(surfaceId);
+    if (wasActiveCursorSurface && m_compositor) {
+        PointerCursorState& cs = m_compositor->input().cursorState();
+        cs.surface = SurfaceId{};
+        cs.hotspotX = 0;
+        cs.hotspotY = 0;
+        cs.hasSurface = false;
+        cs.hidden = m_compositor->input().pointerFocus().isValid();
+        m_compositor->notifyCursorChanged();
+    }
     for (auto& [res, binding] : m_constraintBindings) {
         if (binding && binding->surface == surfaceId) {
             if (binding->active) {
@@ -1100,11 +1120,11 @@ void WlSeatGlobal::pointerSetCursor(wl_client* client, wl_resource* resource, st
     PointerCursorState& cs = comp.input().cursorState();
     if (!surfaceRes) {
         cs.surface = SurfaceId{};
+        cs.hotspotX = 0;
+        cs.hotspotY = 0;
         cs.hasSurface = false;
         cs.hidden = true;
-        SoftwareCursorState sw = comp.softwareCursor();
-        sw.visible = false;
-        comp.setSoftwareCursor(sw);
+        comp.notifyCursorChanged();
         return;
     }
 
@@ -1126,10 +1146,7 @@ void WlSeatGlobal::pointerSetCursor(wl_client* client, wl_resource* resource, st
     cs.hasSurface = true;
     cs.hidden = false;
 
-    SoftwareCursorState sw = comp.softwareCursor();
-    sw.visible = true;
-    comp.setSoftwareCursor(sw);
-    comp.syncSoftwareCursorPosition();
+    comp.notifyCursorChanged(/*ensureVisible=*/true);
 }
 
 void WlSeatGlobal::pointerRelease(wl_client*, wl_resource* resource)
@@ -1475,16 +1492,12 @@ void WlSeatGlobal::cursorShapeDeviceSetShape(wl_client* client, wl_resource* res
 
     PointerCursorState& cs = comp.input().cursorState();
     cs.surface = SurfaceId{};
+    cs.hotspotX = 0;
+    cs.hotspotY = 0;
     cs.hasSurface = false;
     cs.hidden = false;
     cs.shape = shape;
-    SoftwareCursorState sw = comp.softwareCursor();
-    sw.surface = SurfaceId{};
-    sw.visible = true;
-    comp.setSoftwareCursor(sw);
-    if (IBackend* const bk = comp.backend()) {
-        bk->setHostCursorShape(shape);
-    }
+    comp.notifyCursorChanged(/*ensureVisible=*/true);
 }
 
 void WlSeatGlobal::cursorShapeMgrGetPointer(wl_client* client, wl_resource* resource, std::uint32_t id,

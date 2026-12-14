@@ -1080,9 +1080,7 @@ void WlTabletV2Global::toolSetCursor(wl_client* client, wl_resource* resource, s
         cursor.hotspotY = 0;
         cursor.hasSurface = false;
         cursor.hidden = true;
-        SoftwareCursorState sw = self->m_compositor->softwareCursor();
-        sw.visible = false;
-        self->m_compositor->setSoftwareCursor(sw);
+        self->m_compositor->notifyCursorChanged();
         return;
     }
 
@@ -1105,10 +1103,7 @@ void WlTabletV2Global::toolSetCursor(wl_client* client, wl_resource* resource, s
     cursor.hasSurface = true;
     cursor.hidden = false;
 
-    SoftwareCursorState sw = self->m_compositor->softwareCursor();
-    sw.visible = true;
-    self->m_compositor->setSoftwareCursor(sw);
-    self->m_compositor->syncSoftwareCursorPosition();
+    self->m_compositor->notifyCursorChanged(/*ensureVisible=*/true);
 }
 
 void WlTabletV2Global::toolDestroy(wl_client*, wl_resource* resource)

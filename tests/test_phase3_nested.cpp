@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <backend/HeadlessBackend.h>
+#include <backend/WaylandBackend.h>
 #include <core/Compositor.h>
+#include <core/FramePlan.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
+#include "cursor-shape-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include <linux/input-event-codes.h>
 #include <wayland-client.h>
 
 #include <QDir>
@@ -23,11 +27,13 @@
 #include <QTest>
 #include <QtPlugin>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -383,6 +389,7 @@ private Q_SLOTS:
     void outputSpecFlagsAndResizeOutputRegressions();
     void nestedPhosphorInsideHostPhosphorEndToEnd();
     void nestedHarnessScriptsCaptureAndDump();
+    void nestedWaylandCursorShapeAndHardwareCursor();
 
 private:
     std::unique_ptr<ScopedRuntimeDir> m_runtimeDir;
@@ -756,6 +763,465 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     QImage img(pngPath);
     QVERIFY(!img.isNull());
     QCOMPARE(img.size(), QSize(144, 96));
+}
+
+void TestPhase3Nested::nestedWaylandCursorShapeAndHardwareCursor()
+{
+    // 1. Start in-process HOST headless Phosphor compositor (640x480).
+    Compositor hostComp;
+    const auto hostGuard = qScopeGuard([&]() {
+        hostComp.shutdown();
+    });
+    std::vector<OutputSpec> hostSpecs{OutputSpec{"HOST-1", 640, 480, 60000, 0, 0, 1.0}};
+    QVERIFY(hostComp.init(std::make_unique<HeadlessBackend>(std::move(hostSpecs))));
+
+    // 2. Start in-process NESTED Phosphor compositor using WaylandBackend connected to hostComp.
+    Compositor nestedComp;
+    const auto nestedGuard = qScopeGuard([&]() {
+        nestedComp.shutdown();
+    });
+
+    const std::string hostSocket = hostComp.display().socketName();
+    std::atomic<bool> initDone{false};
+    std::thread hostPump([&]() {
+        while (!initDone.load(std::memory_order_acquire)) {
+            hostComp.display().dispatchPending(2);
+            hostComp.applyCommits();
+            hostComp.display().flushClients();
+        }
+    });
+    const auto pumpJoinGuard = qScopeGuard([&]() {
+        initDone.store(true, std::memory_order_release);
+        if (hostPump.joinable()) {
+            hostPump.join();
+        }
+    });
+    std::vector<OutputSpec> nestedSpecs{OutputSpec{"WL-1", 640, 480, 60000, 0, 0, 1.0}};
+    const bool nestedOk =
+        nestedComp.init(std::make_unique<WaylandBackend>(std::move(nestedSpecs), hostSocket, /*forceShmPresent=*/true));
+    initDone.store(true, std::memory_order_release);
+    hostPump.join();
+    QVERIFY(nestedOk);
+
+    // Enable software cursor flag just like src/main.cpp does in a real session.
+    SoftwareCursorState sw = nestedComp.softwareCursor();
+    sw.visible = true;
+    nestedComp.setSoftwareCursor(sw);
+
+    DecorationStyle style = nestedComp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 28;
+    style.borderWidth = 2;
+    nestedComp.setDecorationStyle(style);
+
+    auto pumpPair = [&]() {
+        for (int i = 0; i < 6; ++i) {
+            hostComp.display().dispatchPending(0);
+            hostComp.applyCommits();
+            hostComp.display().flushClients();
+            if (nestedComp.backend()) {
+                (void)nestedComp.backend()->dispatchEvents();
+            }
+            nestedComp.display().dispatchPending(0);
+            nestedComp.applyCommits();
+            nestedComp.display().flushClients();
+        }
+    };
+
+    pumpPair();
+    QVERIFY(!nestedComp.outputs().ids().empty());
+    const OutputId nestedOut = nestedComp.outputs().ids().front();
+
+    // Wait for host window to map so host pointer enters nested surface cleanly.
+    QVERIFY(!hostComp.stackingOrder().empty());
+    const ViewId hostView = hostComp.stackingOrder().front();
+    QVERIFY(hostComp.setViewGeometry(hostView, RectI{0, 0, 640, 480}));
+    // Force an initial SHM frame so hostView's wl_surface is mapped and hit-testable.
+    const std::vector<std::uint8_t> blackFrame(640u * 480u * 4u, 0u);
+    QVERIFY(nestedComp.backend()->presentShmFrame(nestedOut, blackFrame.data(), 640, 480, 640 * 4, {}));
+    pumpPair();
+
+    // 3. Connect a Wayland client with pointer + cursor-shape to nestedComp and map a 200x150 toplevel at (100, 100).
+    struct NestedClient
+    {
+        wl_display* display = nullptr;
+        wl_registry* registry = nullptr;
+        wl_compositor* compositor = nullptr;
+        wl_shm* shm = nullptr;
+        xdg_wm_base* wmBase = nullptr;
+        wl_seat* seat = nullptr;
+        wl_pointer* pointer = nullptr;
+        wp_cursor_shape_manager_v1* cursorShapeMgr = nullptr;
+        wp_cursor_shape_device_v1* cursorShapeDev = nullptr;
+        wl_surface* surface = nullptr;
+        xdg_surface* xdgSurface = nullptr;
+        xdg_toplevel* toplevel = nullptr;
+        wl_shm_pool* pool = nullptr;
+        wl_buffer* buffer = nullptr;
+        wl_surface* cursorSurface = nullptr;
+        wl_shm_pool* cursorPool = nullptr;
+        wl_buffer* cursorBuffer = nullptr;
+        std::uint32_t pointerEnterSerial = 0;
+        bool configured = false;
+        bool pointerEntered = false;
+
+        ~NestedClient()
+        {
+            if (cursorBuffer) {
+                wl_buffer_destroy(cursorBuffer);
+            }
+            if (cursorPool) {
+                wl_shm_pool_destroy(cursorPool);
+            }
+            if (cursorSurface) {
+                wl_surface_destroy(cursorSurface);
+            }
+            if (buffer) {
+                wl_buffer_destroy(buffer);
+            }
+            if (pool) {
+                wl_shm_pool_destroy(pool);
+            }
+            if (toplevel) {
+                xdg_toplevel_destroy(toplevel);
+            }
+            if (xdgSurface) {
+                xdg_surface_destroy(xdgSurface);
+            }
+            if (surface) {
+                wl_surface_destroy(surface);
+            }
+            if (cursorShapeDev) {
+                wp_cursor_shape_device_v1_destroy(cursorShapeDev);
+            }
+            if (cursorShapeMgr) {
+                wp_cursor_shape_manager_v1_destroy(cursorShapeMgr);
+            }
+            if (pointer) {
+                wl_pointer_destroy(pointer);
+            }
+            if (seat) {
+                wl_seat_destroy(seat);
+            }
+            if (wmBase) {
+                xdg_wm_base_destroy(wmBase);
+            }
+            if (shm) {
+                wl_shm_destroy(shm);
+            }
+            if (compositor) {
+                wl_compositor_destroy(compositor);
+            }
+            if (registry) {
+                wl_registry_destroy(registry);
+            }
+            if (display) {
+                wl_display_disconnect(display);
+            }
+        }
+    };
+
+    NestedClient nc;
+    nc.display = wl_display_connect(nestedComp.display().socketName().c_str());
+    QVERIFY(nc.display != nullptr);
+
+    static const wl_pointer_listener kPtrListener = []() {
+        wl_pointer_listener l{};
+        l.enter = [](void* data, wl_pointer*, std::uint32_t serial, wl_surface*, wl_fixed_t, wl_fixed_t) {
+            auto* c = static_cast<NestedClient*>(data);
+            c->pointerEnterSerial = serial;
+            c->pointerEntered = true;
+        };
+        l.leave = [](void* data, wl_pointer*, std::uint32_t, wl_surface*) {
+            static_cast<NestedClient*>(data)->pointerEntered = false;
+        };
+        l.motion = [](void*, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t) { };
+        l.button = [](void*, wl_pointer*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { };
+        l.axis = [](void*, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t) { };
+        l.frame = [](void*, wl_pointer*) { };
+        l.axis_source = [](void*, wl_pointer*, std::uint32_t) { };
+        l.axis_stop = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+        l.axis_discrete = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+        l.axis_value120 = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+        l.axis_relative_direction = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+        return l;
+    }();
+    static const wl_seat_listener kSeatListener = {
+        .capabilities =
+            [](void* data, wl_seat* seat, std::uint32_t caps) {
+                auto* c = static_cast<NestedClient*>(data);
+                if ((caps & WL_SEAT_CAPABILITY_POINTER) != 0 && !c->pointer) {
+                    c->pointer = wl_seat_get_pointer(seat);
+                    wl_pointer_add_listener(c->pointer, &kPtrListener, c);
+                }
+            },
+        .name = [](void*, wl_seat*, const char*) { },
+    };
+    static const xdg_wm_base_listener kWmListener = {
+        .ping =
+            [](void*, xdg_wm_base* base, std::uint32_t serial) {
+                xdg_wm_base_pong(base, serial);
+            },
+    };
+    static const xdg_surface_listener kXdgSurfListener = {
+        .configure =
+            [](void* data, xdg_surface* xs, std::uint32_t serial) {
+                xdg_surface_ack_configure(xs, serial);
+                static_cast<NestedClient*>(data)->configured = true;
+            },
+    };
+    static const xdg_toplevel_listener kToplevelListener = {
+        .configure = [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+        .close = [](void*, xdg_toplevel*) { },
+        .configure_bounds = [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+        .wm_capabilities = [](void*, xdg_toplevel*, wl_array*) { },
+    };
+    static const wl_registry_listener kRegListener = {
+        .global =
+            [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t version) {
+                auto* c = static_cast<NestedClient*>(data);
+                if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                    c->compositor =
+                        static_cast<wl_compositor*>(wl_registry_bind(reg, name, &wl_compositor_interface, 4));
+                } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                    c->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+                } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                    c->wmBase = static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, 1));
+                    xdg_wm_base_add_listener(c->wmBase, &kWmListener, c);
+                } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+                    c->seat = static_cast<wl_seat*>(
+                        wl_registry_bind(reg, name, &wl_seat_interface, std::min<std::uint32_t>(version, 5)));
+                    wl_seat_add_listener(c->seat, &kSeatListener, c);
+                } else if (std::strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+                    c->cursorShapeMgr = static_cast<wp_cursor_shape_manager_v1*>(
+                        wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1));
+                }
+            },
+        .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+    };
+
+    auto pumpAll = [&]() {
+        for (int i = 0; i < 6; ++i) {
+            wl_display_flush(nc.display);
+            nestedComp.display().dispatchPending(0);
+            nestedComp.applyCommits();
+            nestedComp.display().flushClients();
+            if (wl_display_dispatch_pending(nc.display) < 0) {
+                break;
+            }
+            int prep = wl_display_prepare_read(nc.display);
+            while (prep != 0) {
+                if (wl_display_dispatch_pending(nc.display) < 0) {
+                    break;
+                }
+                prep = wl_display_prepare_read(nc.display);
+            }
+            if (prep == 0) {
+                wl_display_flush(nc.display);
+                struct pollfd pfd{wl_display_get_fd(nc.display), POLLIN, 0};
+                if (::poll(&pfd, 1, 0) > 0) {
+                    (void)wl_display_read_events(nc.display);
+                    (void)wl_display_dispatch_pending(nc.display);
+                } else {
+                    wl_display_cancel_read(nc.display);
+                }
+            }
+            hostComp.display().dispatchPending(0);
+            hostComp.applyCommits();
+            hostComp.display().flushClients();
+            if (nestedComp.backend()) {
+                (void)nestedComp.backend()->dispatchEvents();
+            }
+        }
+    };
+
+    nc.registry = wl_display_get_registry(nc.display);
+    wl_registry_add_listener(nc.registry, &kRegListener, &nc);
+    pumpAll();
+    QVERIFY(nc.compositor != nullptr);
+    QVERIFY(nc.shm != nullptr);
+    QVERIFY(nc.wmBase != nullptr);
+    QVERIFY(nc.pointer != nullptr);
+    QVERIFY(nc.cursorShapeMgr != nullptr);
+    nc.cursorShapeDev = wp_cursor_shape_manager_v1_get_pointer(nc.cursorShapeMgr, nc.pointer);
+
+    nc.surface = wl_compositor_create_surface(nc.compositor);
+    nc.xdgSurface = xdg_wm_base_get_xdg_surface(nc.wmBase, nc.surface);
+    xdg_surface_add_listener(nc.xdgSurface, &kXdgSurfListener, &nc);
+    nc.toplevel = xdg_surface_get_toplevel(nc.xdgSurface);
+    xdg_toplevel_add_listener(nc.toplevel, &kToplevelListener, &nc);
+    wl_surface_commit(nc.surface);
+    pumpAll();
+    QVERIFY(nc.configured);
+
+    const int bufFd = createShmFile(200u * 150u * 4u);
+    QVERIFY(bufFd >= 0);
+    nc.pool = wl_shm_create_pool(nc.shm, bufFd, 200 * 150 * 4);
+    close(bufFd);
+    nc.buffer = wl_shm_pool_create_buffer(nc.pool, 0, 200, 150, 200 * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_surface_attach(nc.surface, nc.buffer, 0, 0);
+    wl_surface_damage_buffer(nc.surface, 0, 0, 200, 150);
+    wl_surface_commit(nc.surface);
+    pumpAll();
+
+    QVERIFY(!nestedComp.stackingOrder().empty());
+    const ViewId nestedView = nestedComp.stackingOrder().front();
+    nestedComp.setViewServerDecorations(nestedView, true);
+    QVERIFY(nestedComp.setViewGeometry(nestedView, RectI{100, 100, 200, 150}));
+    pumpAll();
+
+    // 4. WaylandBackend uses the host cursor so OutputFramePlan emits no 16x16 white fallback square.
+    hostComp.injectPointerMotionAbsolute(10, 20.0, 20.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QVERIFY(nestedComp.backend()->usesHardwareCursor(nestedOut));
+
+    OutputFramePlan plan(std::pmr::get_default_resource());
+    nestedComp.damageAllOutputs();
+    nestedComp.buildOutputPlan(nestedOut, 1, plan);
+    const bool hasWhiteCursorFallback = std::any_of(plan.draws.begin(), plan.draws.end(), [](const QuadDrawItem& q) {
+        return q.op == DrawOpKind::SolidRect && q.dstPixels.width == 16 && q.dstPixels.height == 16
+            && q.colorRgba[0] > 0.99f && q.colorRgba[1] > 0.99f && q.colorRgba[2] > 0.99f;
+    });
+    QVERIFY2(!hasWhiteCursorFallback, "WaylandBackend must not draw the 16x16 white fallback cursor square");
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT});
+
+    // 5. SSD resize edges, corners, titlebar buttons, titlebar, and move or resize grabs update the host cursor.
+    // Right resize edge of [100, 100, 200, 150] (x = 301, y = 160) shows E_RESIZE.
+    hostComp.injectPointerMotionAbsolute(20, 301.0, 160.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE});
+
+    // Pressing on the right resize edge starts an interactive resize grab and keeps E_RESIZE.
+    hostComp.injectPointerButton(21, BTN_LEFT, true);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(nestedComp.interactiveGrab().kind, InteractiveGrabKind::Resize);
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE});
+
+    hostComp.injectPointerButton(22, BTN_LEFT, false);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(nestedComp.interactiveGrab().kind, InteractiveGrabKind::None);
+
+    // Bottom-right corner (x = 301, y = 251) shows SE_RESIZE.
+    hostComp.injectPointerMotionAbsolute(30, 301.0, 251.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE});
+
+    // Hovering the SSD close button shows POINTER.
+    const NodeId closeBtnNode = nestedComp.views().hot(nestedView)->ssdBtnCloseNode;
+    QVERIFY(closeBtnNode.isValid());
+    const RectI closeBtnRect = nestedComp.scene().globalGeometry(closeBtnNode);
+    QVERIFY(!closeBtnRect.isEmpty());
+    hostComp.injectPointerMotionAbsolute(35, static_cast<double>(closeBtnRect.x + closeBtnRect.width / 2),
+                                         static_cast<double>(closeBtnRect.y + closeBtnRect.height / 2));
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER});
+
+    // Titlebar body (x = 120, y = 85) shows DEFAULT. Pressing starts a move grab and shows GRABBING.
+    hostComp.injectPointerMotionAbsolute(40, 120.0, 85.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT});
+
+    hostComp.injectPointerButton(41, BTN_LEFT, true);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(nestedComp.interactiveGrab().kind, InteractiveGrabKind::Move);
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING});
+
+    hostComp.injectPointerButton(42, BTN_LEFT, false);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(nestedComp.interactiveGrab().kind, InteractiveGrabKind::None);
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT});
+
+    // Move into client surface (x = 150, y = 150) and set TEXT shape on the host.
+    hostComp.injectPointerMotionAbsolute(50, 150.0, 150.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QVERIFY(nc.pointerEntered);
+    wp_cursor_shape_device_v1_set_shape(nc.cursorShapeDev, nc.pointerEnterSerial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+    pumpAll();
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT});
+    QVERIFY(nestedComp.backend()->usesHardwareCursor(nestedOut));
+
+    // Attach a mapped custom cursor surface so the host hides its cursor and the frame plan draws the client texture.
+    nc.cursorSurface = wl_compositor_create_surface(nc.compositor);
+    const int curFd = createShmFile(24u * 24u * 4u);
+    QVERIFY(curFd >= 0);
+    nc.cursorPool = wl_shm_create_pool(nc.shm, curFd, 24 * 24 * 4);
+    close(curFd);
+    nc.cursorBuffer = wl_shm_pool_create_buffer(nc.cursorPool, 0, 24, 24, 24 * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_pointer_set_cursor(nc.pointer, nc.pointerEnterSerial, nc.cursorSurface, 4, 5);
+    wl_surface_attach(nc.cursorSurface, nc.cursorBuffer, 0, 0);
+    wl_surface_damage_buffer(nc.cursorSurface, 0, 0, 24, 24);
+    wl_surface_commit(nc.cursorSurface);
+    pumpAll();
+    QVERIFY(!nestedComp.backend()->usesHardwareCursor(nestedOut));
+    QVERIFY(hostComp.input().cursorState().hidden);
+
+    OutputFramePlan clientCursorPlan(std::pmr::get_default_resource());
+    nestedComp.damageAllOutputs();
+    nestedComp.buildOutputPlan(nestedOut, 2, clientCursorPlan);
+    const bool hasClientCursorQuad =
+        std::any_of(clientCursorPlan.draws.begin(), clientCursorPlan.draws.end(), [](const QuadDrawItem& q) {
+            return q.op == DrawOpKind::TexturedSurface && q.dstPixels.width == 24 && q.dstPixels.height == 24;
+        });
+    QVERIFY2(hasClientCursorQuad, "Mapped custom client cursor surface must render as a 24x24 TexturedSurface quad");
+
+    // Committing a NULL buffer hides the cursor while keeping the surface bound for reuse.
+    wl_surface_attach(nc.cursorSurface, nullptr, 0, 0);
+    wl_surface_commit(nc.cursorSurface);
+    pumpAll();
+    QVERIFY(nestedComp.backend()->usesHardwareCursor(nestedOut));
+    QVERIFY(hostComp.input().cursorState().hidden);
+
+    // Re-attaching a buffer without another set_cursor re-shows the custom cursor surface.
+    wl_surface_attach(nc.cursorSurface, nc.cursorBuffer, 0, 0);
+    wl_surface_damage_buffer(nc.cursorSurface, 0, 0, 24, 24);
+    wl_surface_commit(nc.cursorSurface);
+    pumpAll();
+    QVERIFY(!nestedComp.backend()->usesHardwareCursor(nestedOut));
+    QVERIFY(hostComp.input().cursorState().hidden);
+
+    // Destroying the active cursor surface while focused keeps the host cursor hidden.
+    wl_surface_destroy(nc.cursorSurface);
+    nc.cursorSurface = nullptr;
+    pumpAll();
+    QVERIFY(nestedComp.backend()->usesHardwareCursor(nestedOut));
+    QVERIFY(hostComp.input().cursorState().hidden);
+
+    // Moving back onto the SSD right resize edge restores the host cursor and updates shape to E_RESIZE.
+    hostComp.injectPointerMotionAbsolute(60, 301.0, 160.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QVERIFY(nestedComp.backend()->usesHardwareCursor(nestedOut));
+    QVERIFY(!hostComp.input().cursorState().hidden);
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE});
+
+    // Locking the session during an active move grab must not send wl_pointer.enter to the regular client.
+    hostComp.injectPointerMotionAbsolute(600, 120.0, 85.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    hostComp.injectPointerButton(601, BTN_LEFT, true);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QCOMPARE(nestedComp.interactiveGrab().kind, InteractiveGrabKind::Move);
+    QVERIFY(!nc.pointerEntered);
+    nestedComp.setSessionLocked(true);
+    pumpAll();
+    QCOMPARE(nestedComp.interactiveGrab().kind, InteractiveGrabKind::None);
+    QVERIFY(!nc.pointerEntered);
+    QCOMPARE(hostComp.input().cursorState().shape, std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT});
+    nestedComp.setSessionLocked(false);
+    hostComp.injectPointerButton(602, BTN_LEFT, false);
+    hostComp.injectPointerFrame();
+    pumpAll();
 }
 
 int main(int argc, char** argv)

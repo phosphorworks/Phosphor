@@ -97,6 +97,8 @@ public:
     void setQuitCallback(void (*fn)(void*), void* userData) override;
     void setFrameReadyCallback(void (*fn)(void*, OutputId), void* userData) override;
     void setHostCursorShape(std::uint32_t shape) override;
+    void onCursorChanged(const PointerCursorState& cursor) override;
+    [[nodiscard]] bool usesHardwareCursor(OutputId outputId) const noexcept override;
 
     [[nodiscard]] std::size_t hostWindowCount() const noexcept
     {
@@ -211,6 +213,7 @@ private:
     [[nodiscard]] HostOutputWindow* findWindowBySurface(wl_surface* surface) noexcept;
     void destroyHostSeat();
     void attachHostCursorShapeDevice();
+    void resetHostCursorCache() noexcept;
     void releaseHostPressedKeys();
     void releaseHostPressedButtons();
     [[nodiscard]] bool createHostWindow(const OutputSpec& spec, bool explicitScale);
@@ -313,6 +316,11 @@ private:
     HostOutputWindow* m_pointerWindow = nullptr;
     HostOutputWindow* m_keyboardWindow = nullptr;
     std::uint32_t m_pointerEnterSerial = 0;
+    bool m_softwareCursorActive = false;
+    bool m_hasLastHostCursor = false;
+    bool m_lastHostCursorHidden = false;
+    std::uint32_t m_lastHostCursorShape = 0;
+    std::uint32_t m_lastHostCursorSerial = 0;
     std::vector<std::uint32_t> m_hostPressedKeys;
     std::vector<std::uint32_t> m_hostPressedButtons;
 #ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ

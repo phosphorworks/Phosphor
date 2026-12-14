@@ -19,6 +19,7 @@
 
 namespace Phosphor {
 
+struct PointerCursorState;
 struct SoftwareCursorState;
 struct TouchpadConfig;
 struct TabletConfig;
@@ -354,6 +355,12 @@ public:
     /// Optional hook to mirror the active wp_cursor_shape_v1 shape onto a
     /// nested host compositor seat.
     virtual void setHostCursorShape(std::uint32_t /*shape*/)
+    {
+    }
+
+    /// Optional hook invoked whenever the effective cursor state changes
+    /// (client cursor surface, client cursor shape, compositor hover/grab shape, or hidden).
+    virtual void onCursorChanged(const PointerCursorState& /*cursor*/)
     {
     }
 

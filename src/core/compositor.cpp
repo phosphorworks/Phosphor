@@ -3,6 +3,7 @@
 
 #include <core/Compositor.h>
 
+#include "cursor-shape-v1-server-protocol.h"
 #include "ext-session-lock-v1-server-protocol.h"
 #include "presentation-time-server-protocol.h"
 #include "viewporter-server-protocol.h"
@@ -423,6 +424,8 @@ void Compositor::shutdown()
     m_outputDamageRings = {};
     m_outputSchedulers = {};
     m_cursor = SoftwareCursorState{};
+    m_compositorCursorShape = 0;
+    m_cursorHiddenByClient = false;
     m_sessionLocked = false;
     m_sessionLockLatchedNotified = false;
     m_ssdConsumedButtonCount = 0;
@@ -1742,10 +1745,10 @@ bool Compositor::commitSurface(SurfaceId id)
     }
     if (hasAckedConfigure) {
         (void)m_layoutTransactions.onSurfaceCommitQueued(id, ackedConfigureSerial, commitId, m_commitQueues);
-        (void)m_layoutTransactions.tryComplete(*this, currentMonotonicNs());
+        (void)tryCompleteLayoutTransaction(currentMonotonicNs());
     } else if (sh->role == SurfaceRole::XwaylandSurface) {
         (void)m_layoutTransactions.onXwaylandSurfaceCommitQueued(id, commitId, m_commitQueues);
-        (void)m_layoutTransactions.tryComplete(*this, currentMonotonicNs());
+        (void)tryCompleteLayoutTransaction(currentMonotonicNs());
     }
 
     drainCommits();
@@ -2758,8 +2761,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
         if (isCursorRole) {
             sc->committedRegions.accumulatedDamage.clear();
-            syncSoftwareCursorPosition();
-            m_extImageCopyCapture.onCursorUpdated();
+            notifyCursorChanged();
             if (m_cursor.visible && m_cursor.surface == surfaceId && m_cursor.width > 0 && m_cursor.height > 0) {
                 damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                        m_cursor.width, m_cursor.height});
@@ -3983,7 +3985,7 @@ void Compositor::applyCommits()
 {
     const std::uint64_t nowNs = currentMonotonicNs();
     (void)m_wlCommitTiming.advanceTime(nowNs);
-    (void)m_layoutTransactions.tryComplete(*this, nowNs);
+    (void)tryCompleteLayoutTransaction(nowNs);
     drainCommits();
     if (m_scene.isDirty()) {
         damageAllOutputs();
@@ -4735,6 +4737,7 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         return;
     }
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
@@ -4744,6 +4747,7 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         return;
     }
     m_pointerOverOverlay = false;
@@ -4787,12 +4791,137 @@ void Compositor::clampPointerToOutputs(double& globalX, double& globalY) const n
     }
 }
 
+namespace {
+
+[[nodiscard]] std::uint32_t cursorShapeForDecorationPart(DecorationHitPart part) noexcept
+{
+    switch (part) {
+    case DecorationHitPart::ResizeTop:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE;
+    case DecorationHitPart::ResizeBottom:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE;
+    case DecorationHitPart::ResizeLeft:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE;
+    case DecorationHitPart::ResizeRight:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE;
+    case DecorationHitPart::ResizeTopLeft:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE;
+    case DecorationHitPart::ResizeTopRight:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE;
+    case DecorationHitPart::ResizeBottomLeft:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE;
+    case DecorationHitPart::ResizeBottomRight:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE;
+    case DecorationHitPart::ButtonClose:
+    case DecorationHitPart::ButtonMaximize:
+    case DecorationHitPart::ButtonMinimize:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
+    case DecorationHitPart::TitleBar:
+    case DecorationHitPart::None:
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+    }
+    return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+}
+
+[[nodiscard]] std::uint32_t cursorShapeForResizeEdges(std::uint32_t edges) noexcept
+{
+    const bool top = (edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) != 0;
+    const bool bottom = (edges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) != 0;
+    const bool left = (edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) != 0;
+    const bool right = (edges & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) != 0;
+    if (top && left) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE;
+    }
+    if (top && right) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE;
+    }
+    if (bottom && left) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE;
+    }
+    if (bottom && right) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE;
+    }
+    if (top) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE;
+    }
+    if (bottom) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE;
+    }
+    if (left) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE;
+    }
+    if (right) {
+        return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE;
+    }
+    return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+}
+
+} // namespace
+
+PointerCursorState Compositor::effectiveCursorState() const noexcept
+{
+    if (m_compositorCursorShape != 0) {
+        PointerCursorState overrideCursor;
+        overrideCursor.shape = m_compositorCursorShape;
+        overrideCursor.hasSurface = false;
+        overrideCursor.hidden = false;
+        return overrideCursor;
+    }
+    return m_input.cursorState();
+}
+
+void Compositor::setCompositorCursorShape(std::uint32_t shape) noexcept
+{
+    if (m_compositorCursorShape == shape) {
+        return;
+    }
+    m_compositorCursorShape = shape;
+    notifyCursorChanged();
+}
+
+void Compositor::notifyCursorChanged(bool ensureVisible) noexcept
+{
+    const PointerCursorState cs = effectiveCursorState();
+    const SurfaceHot* const cursorSh = (cs.hasSurface && cs.surface.isValid()) ? m_surfaces.hot(cs.surface) : nullptr;
+    const bool hasMappedSurface = (cursorSh != nullptr && cursorSh->committed.mapped);
+    const bool effectivelyHidden = cs.hidden || (cs.hasSurface && !hasMappedSurface);
+
+    SoftwareCursorState sw = m_cursor;
+    if (effectivelyHidden) {
+        if (sw.visible || ensureVisible) {
+            m_cursorHiddenByClient = true;
+        }
+        sw.visible = false;
+    } else if (ensureVisible || m_cursorHiddenByClient) {
+        sw.visible = true;
+        m_cursorHiddenByClient = false;
+    }
+    sw.logicalX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
+    sw.logicalY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
+    sw.hotspotX = cs.hotspotX;
+    sw.hotspotY = cs.hotspotY;
+    if (hasMappedSurface) {
+        sw.surface = cs.surface;
+        sw.width = std::max<std::int32_t>(1, cursorSh->committed.surfaceWidth);
+        sw.height = std::max<std::int32_t>(1, cursorSh->committed.surfaceHeight);
+    } else {
+        sw.surface = SurfaceId{};
+        sw.width = 16;
+        sw.height = 16;
+    }
+    setSoftwareCursor(sw);
+    m_extImageCopyCapture.onCursorUpdated();
+    if (m_backend) {
+        m_backend->onCursorChanged(cs);
+    }
+}
+
 void Compositor::syncSoftwareCursorPosition() noexcept
 {
     SoftwareCursorState sw = m_cursor;
     sw.logicalX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
     sw.logicalY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
-    const PointerCursorState& cs = m_input.cursorState();
+    const PointerCursorState cs = effectiveCursorState();
     sw.hotspotX = cs.hotspotX;
     sw.hotspotY = cs.hotspotY;
     if (cs.hasSurface && cs.surface.isValid()) {
@@ -4883,6 +5012,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
             m_wlPointerGestures.onPointerFocusChanged(SurfaceId{}, timeMs);
             m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
         }
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         return;
     }
     double localX = 0.0;
@@ -4890,6 +5020,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
     ViewId hitView;
     SurfaceId hitSurf = surfaceAt(globalX, globalY, localX, localY, &hitView);
     ViewId focusTargetView = hitView;
+    DecorationHitPart activeDecPart = DecorationHitPart::None;
 
     if (!m_sessionLocked) {
         ViewId decView;
@@ -4900,6 +5031,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
             localX = 0.0;
             localY = 0.0;
             focusTargetView = decView;
+            activeDecPart = decPart;
         }
     }
 
@@ -4911,6 +5043,14 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
     } else if (sendMotion && hitSurf.isValid()) {
         m_wlSeat.sendPointerMotion(timeMs, localX, localY);
         m_wlSeat.onPointerMoved(globalX, globalY);
+    }
+
+    if (activeDecPart != DecorationHitPart::None) {
+        setCompositorCursorShape(cursorShapeForDecorationPart(activeDecPart));
+    } else if (hitSurf.isValid()) {
+        setCompositorCursorShape(0);
+    } else {
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
     }
 
     const FocusPolicy policy = m_input.focusPolicy();
@@ -4985,6 +5125,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         return;
     }
     m_pointerOverOverlay = false;
@@ -5036,6 +5177,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         return;
     }
     m_pointerOverOverlay = false;
@@ -5068,7 +5210,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
             || m_input.pressedButtons().empty()) {
-            endInteractiveGrab(/*cancelled=*/false);
+            endInteractiveGrab(/*cancelled=*/false, /*restorePointerFocus=*/false);
             updatePointerAfterGrabOrUnlock(timeMs);
             return;
         }
@@ -6118,8 +6260,12 @@ bool Compositor::setViewNoBorder(ViewId viewId, bool noBorder)
     if (vh->noBorder == noBorder) {
         return true;
     }
+    const ExclusiveInsets prevInsets = viewDecorationInsets(viewId);
     vh->noBorder = noBorder;
     syncViewDecorations(viewId);
+    if (vh->mapped && prevInsets != viewDecorationInsets(viewId) && m_placementObserver.onViewGeometryChanged) {
+        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, vh->geometry);
+    }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
@@ -6171,8 +6317,12 @@ void Compositor::setDecorationMode(DecorationMode mode)
     m_xdgDecoration.reconfigureAll();
     for (const ViewId vid : m_views.ids()) {
         if (ViewHot* const vh = m_views.hot(vid); vh && vh->isXwayland) {
+            const ExclusiveInsets prevInsets = viewDecorationInsets(vid);
             vh->serverDecorations = (mode != DecorationMode::ClientSide);
             syncViewDecorations(vid);
+            if (vh->mapped && prevInsets != viewDecorationInsets(vid) && m_placementObserver.onViewGeometryChanged) {
+                m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, vid, vh->geometry);
+            }
         }
     }
     damageAllOutputs();
@@ -6181,15 +6331,24 @@ void Compositor::setDecorationMode(DecorationMode mode)
 void Compositor::setDecorationStyle(const DecorationStyle& style)
 {
     const bool enabledChanged = (m_decorationStyle.enabled != style.enabled);
+    const std::int32_t prevTbH = m_decorationStyle.titleBarHeight;
+    const std::int32_t prevBw = m_decorationStyle.borderWidth;
     m_decorationStyle = style;
     m_decorationStyle.titleBarHeight = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
     m_decorationStyle.borderWidth = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
     m_decorationStyle.shadowRadius = std::clamp<std::int32_t>(m_decorationStyle.shadowRadius, 0, 128);
+    const bool insetsMayHaveChanged =
+        enabledChanged || (prevTbH != m_decorationStyle.titleBarHeight) || (prevBw != m_decorationStyle.borderWidth);
     if (enabledChanged) {
         m_xdgDecoration.reconfigureAll();
     }
     for (const ViewId vid : m_views.ids()) {
         syncViewDecorations(vid);
+        if (insetsMayHaveChanged && m_placementObserver.onViewGeometryChanged) {
+            if (const ViewHot* const vh = m_views.hot(vid); vh && vh->mapped && vh->serverDecorations) {
+                m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, vid, vh->geometry);
+            }
+        }
     }
     damageAllOutputs();
 }
@@ -6203,8 +6362,66 @@ void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
     if (vh->serverDecorations == enabled) {
         return;
     }
+    const ExclusiveInsets prevInsets = viewDecorationInsets(viewId);
     vh->serverDecorations = enabled;
     syncViewDecorations(viewId);
+    if (vh->mapped && prevInsets != viewDecorationInsets(viewId) && m_placementObserver.onViewGeometryChanged) {
+        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, vh->geometry);
+    }
+}
+
+ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !m_decorationStyle.enabled || !vh->serverDecorations || vh->noBorder || isViewFullscreen(viewId)) {
+        return {};
+    }
+    const bool maximized = isViewMaximized(viewId);
+    const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+    const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+    return ExclusiveInsets{
+        .top = tbH + bw,
+        .bottom = bw,
+        .left = bw,
+        .right = bw,
+    };
+}
+
+RectI Compositor::contentToFrameGeometry(ViewId viewId, const RectI& contentGeometry) const noexcept
+{
+    if (contentGeometry.isEmpty()) {
+        return contentGeometry;
+    }
+    const ExclusiveInsets insets = viewDecorationInsets(viewId);
+    return RectI{
+        contentGeometry.x - insets.left,
+        contentGeometry.y - insets.top,
+        contentGeometry.width + insets.left + insets.right,
+        contentGeometry.height + insets.top + insets.bottom,
+    };
+}
+
+RectI Compositor::frameToContentGeometry(ViewId viewId, const RectI& frameGeometry) const noexcept
+{
+    if (frameGeometry.isEmpty()) {
+        return frameGeometry;
+    }
+    const ExclusiveInsets insets = viewDecorationInsets(viewId);
+    return RectI{
+        frameGeometry.x + insets.left,
+        frameGeometry.y + insets.top,
+        std::max<std::int32_t>(1, frameGeometry.width - insets.left - insets.right),
+        std::max<std::int32_t>(1, frameGeometry.height - insets.top - insets.bottom),
+    };
+}
+
+RectI Compositor::viewFrameGeometry(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    return contentToFrameGeometry(viewId, vh->geometry);
 }
 
 void Compositor::syncViewDecorations(ViewId viewId)
@@ -6955,7 +7172,7 @@ bool Compositor::beginXwaylandTransactionConfigure(ViewId viewId, const RectI& t
 void Compositor::onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial)
 {
     if (m_layoutTransactions.onXwaylandSyncAcked(viewId, syncSerial, m_commitQueues)) {
-        (void)m_layoutTransactions.tryComplete(*this, currentMonotonicNs());
+        (void)tryCompleteLayoutTransaction(currentMonotonicNs());
     }
 }
 
@@ -6972,13 +7189,44 @@ void Compositor::notifyViewMetadataChanged(ViewId viewId)
     }
 }
 
+bool Compositor::tryCompleteLayoutTransaction(std::uint64_t nowNs)
+{
+    const std::uint64_t activeId = m_layoutTransactions.activeTransactionId();
+    const std::uint64_t prevTimedOut = m_layoutTransactions.timedOutCount();
+    if (!m_layoutTransactions.tryComplete(*this, nowNs)) {
+        return false;
+    }
+    const bool timedOut = (m_layoutTransactions.timedOutCount() > prevTimedOut);
+
+    if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
+        && m_interactiveGrab.inFlightResizeTxId == activeId) {
+        m_interactiveGrab.inFlightResizeTxId = 0;
+    }
+
+    if (m_placementObserver.onLayoutTransactionCompleted) {
+        m_placementObserver.onLayoutTransactionCompleted(m_placementObserver.userData, activeId, timedOut);
+    }
+
+    if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
+        && m_interactiveGrab.hasPendingResizeGeometry && !m_layoutTransactions.hasActiveTransaction()) {
+        const RectI pending = m_interactiveGrab.pendingResizeGeometry;
+        m_interactiveGrab.hasPendingResizeGeometry = false;
+        const LayoutTransactionTarget target{m_interactiveGrab.view, pending, /*resizing=*/true};
+        const std::uint64_t nextTx = beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+        if (m_layoutTransactions.hasActiveTransaction() && m_layoutTransactions.activeTransactionId() == nextTx) {
+            m_interactiveGrab.inFlightResizeTxId = nextTx;
+        }
+    }
+    return true;
+}
+
 std::uint64_t Compositor::beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
                                                  std::uint64_t timeoutNs)
 {
     const std::uint64_t nowNs = currentMonotonicNs();
     const std::uint64_t txId = m_layoutTransactions.beginTransaction(*this, targets, nowNs, timeoutNs);
     if (txId != 0) {
-        (void)m_layoutTransactions.tryComplete(*this, nowNs);
+        (void)tryCompleteLayoutTransaction(nowNs);
     }
     return txId;
 }
@@ -7091,11 +7339,19 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     if (m_sessionLocked || !isViewVisibleOnActiveWorkspace(viewId)) {
         return false;
     }
-    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
-        endInteractiveGrab(/*cancelled=*/true);
+    const bool endedPriorGrab = (m_interactiveGrab.kind != InteractiveGrabKind::None);
+    if (endedPriorGrab) {
+        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
     }
     ViewHot* vh = m_views.hot(viewId);
     if (!vh || !isViewVisibleOnActiveWorkspace(viewId)) {
+        if (endedPriorGrab && !m_shuttingDown) {
+            if (m_sessionLocked) {
+                setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+            } else {
+                updatePointerAfterGrabOrUnlock(0);
+            }
+        }
         return false;
     }
 
@@ -7116,6 +7372,7 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
     clearOverlayPointerFocus();
     m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+    setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
     raiseView(viewId);
     focusView(viewId);
 
@@ -7140,11 +7397,19 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
         || (edges & kHorizontalBoth) == kHorizontalBoth || !isViewVisibleOnActiveWorkspace(viewId)) {
         return false;
     }
-    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
-        endInteractiveGrab(/*cancelled=*/true);
+    const bool endedPriorGrab = (m_interactiveGrab.kind != InteractiveGrabKind::None);
+    if (endedPriorGrab) {
+        endInteractiveGrab(/*cancelled=*/true, /*restorePointerFocus=*/false);
     }
     ViewHot* vh = m_views.hot(viewId);
     if (!vh || !isViewVisibleOnActiveWorkspace(viewId)) {
+        if (endedPriorGrab && !m_shuttingDown) {
+            if (m_sessionLocked) {
+                setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+            } else {
+                updatePointerAfterGrabOrUnlock(0);
+            }
+        }
         return false;
     }
 
@@ -7164,10 +7429,12 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     m_interactiveGrab.startPointerX = m_input.pointerX();
     m_interactiveGrab.startPointerY = m_input.pointerY();
     m_interactiveGrab.startGeometry = vh->geometry;
+    m_interactiveGrab.lastRequestedGeometry = vh->geometry;
 
     // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
     clearOverlayPointerFocus();
     m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+    setCompositorCursorShape(cursorShapeForResizeEdges(edges));
     raiseView(viewId);
     focusView(viewId);
 
@@ -7325,8 +7592,26 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
         } else {
             const RectI nextRect = computeInteractiveResizeRect(*vh, m_interactiveGrab.startGeometry,
                                                                 m_interactiveGrab.edges, dxTotal, dyTotal);
-            const LayoutTransactionTarget target{m_interactiveGrab.view, nextRect, /*resizing=*/true};
-            (void)beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+            if (nextRect != m_interactiveGrab.lastRequestedGeometry) {
+                m_interactiveGrab.lastRequestedGeometry = nextRect;
+                const bool resizeTxInFlight = m_interactiveGrab.inFlightResizeTxId != 0
+                    && m_layoutTransactions.hasActiveTransaction()
+                    && m_layoutTransactions.activeTransactionId() == m_interactiveGrab.inFlightResizeTxId;
+                if (resizeTxInFlight) {
+                    m_interactiveGrab.pendingResizeGeometry = nextRect;
+                    m_interactiveGrab.hasPendingResizeGeometry = true;
+                } else {
+                    m_interactiveGrab.hasPendingResizeGeometry = false;
+                    m_interactiveGrab.inFlightResizeTxId = 0;
+                    const LayoutTransactionTarget target{m_interactiveGrab.view, nextRect, /*resizing=*/true};
+                    const std::uint64_t txId =
+                        beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+                    if (m_layoutTransactions.hasActiveTransaction()
+                        && m_layoutTransactions.activeTransactionId() == txId) {
+                        m_interactiveGrab.inFlightResizeTxId = txId;
+                    }
+                }
+            }
             if (m_placementObserver.onViewMoveResizeUpdated) {
                 m_placementObserver.onViewMoveResizeUpdated(m_placementObserver.userData, m_interactiveGrab.view,
                                                             /*isResize=*/true, m_interactiveGrab.edges, globalX,
@@ -7336,7 +7621,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
     }
 }
 
-void Compositor::endInteractiveGrab(bool cancelled)
+void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
 {
     if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
         return;
@@ -7353,7 +7638,7 @@ void Compositor::endInteractiveGrab(bool cancelled)
         if (isResize) {
             if (!grab.handledByPlacement) {
                 m_layoutTransactions.cancel(*this);
-                const RectI finalRect = cancelled ? grab.startGeometry : vh->geometry;
+                const RectI finalRect = cancelled ? grab.startGeometry : grab.lastRequestedGeometry;
                 (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false, /*forceConfigure=*/true);
             } else if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
                 tl->resizing = false;
@@ -7365,6 +7650,13 @@ void Compositor::endInteractiveGrab(bool cancelled)
 
     if (m_placementObserver.onViewMoveResizeFinished) {
         m_placementObserver.onViewMoveResizeFinished(m_placementObserver.userData, grab.view, isResize, cancelled);
+    }
+    if (!m_shuttingDown) {
+        if (m_sessionLocked) {
+            setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        } else if (restorePointerFocus) {
+            updatePointerAfterGrabOrUnlock(0);
+        }
     }
 }
 

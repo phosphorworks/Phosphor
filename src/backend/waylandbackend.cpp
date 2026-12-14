@@ -473,6 +473,14 @@ void WaylandBackend::releaseHostPressedButtons()
     m_hostPressedButtons.clear();
 }
 
+void WaylandBackend::resetHostCursorCache() noexcept
+{
+    m_hasLastHostCursor = false;
+    m_lastHostCursorHidden = false;
+    m_lastHostCursorShape = 0;
+    m_lastHostCursorSerial = 0;
+}
+
 void WaylandBackend::destroyHostSeat()
 {
     releaseHostPressedKeys();
@@ -509,6 +517,12 @@ void WaylandBackend::destroyHostSeat()
     m_pointerWindow = nullptr;
     m_keyboardWindow = nullptr;
     m_pointerEnterSerial = 0;
+    const bool hadSoftwareCursor = m_softwareCursorActive;
+    m_softwareCursorActive = false;
+    resetHostCursorCache();
+    if (hadSoftwareCursor && m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
 }
 
 void WaylandBackend::attachHostCursorShapeDevice()
@@ -517,6 +531,10 @@ void WaylandBackend::attachHostCursorShapeDevice()
         return;
     }
     m_hostCursorShapeDevice = wp_cursor_shape_manager_v1_get_pointer(m_hostCursorShapeMgr, m_hostPointer);
+    if (m_hostCursorShapeDevice && m_pointerWindow && m_compositor) {
+        resetHostCursorCache();
+        onCursorChanged(m_compositor->effectiveCursorState());
+    }
 }
 
 void WaylandBackend::disconnectHost()
@@ -1186,8 +1204,65 @@ void WaylandBackend::setHostCursorShape(std::uint32_t shape)
     if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT || shape > WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT) {
         return;
     }
+    if (m_hasLastHostCursor && !m_lastHostCursorHidden && m_lastHostCursorSerial == m_pointerEnterSerial
+        && m_lastHostCursorShape == shape) {
+        return;
+    }
     wp_cursor_shape_device_v1_set_shape(m_hostCursorShapeDevice, m_pointerEnterSerial, shape);
+    m_hasLastHostCursor = true;
+    m_lastHostCursorHidden = false;
+    m_lastHostCursorShape = shape;
+    m_lastHostCursorSerial = m_pointerEnterSerial;
     (void)flushHostDisplay(m_hostDisplay);
+}
+
+bool WaylandBackend::usesHardwareCursor(OutputId /*outputId*/) const noexcept
+{
+    // The host Wayland compositor displays shape cursors when wp_cursor_shape_manager_v1
+    // is available, and hides cursors when hidden or outside nested windows. Fall back to
+    // software cursor compositing when a nested client attaches a mapped custom cursor
+    // surface or when the host lacks wp_cursor_shape_manager_v1 for a visible cursor.
+    return !m_pointerWindow || !m_softwareCursorActive;
+}
+
+void WaylandBackend::onCursorChanged(const PointerCursorState& cursor)
+{
+    bool hasMappedClientSurface = false;
+    if (!cursor.hidden && cursor.hasSurface && cursor.surface.isValid() && m_compositor) {
+        if (const SurfaceHot* const sh = m_compositor->surfaces().hot(cursor.surface); sh && sh->committed.mapped) {
+            hasMappedClientSurface = true;
+        }
+    }
+
+    const bool shapeCursorWithoutHostProtocol = !cursor.hidden && !cursor.hasSurface && !m_hostCursorShapeDevice;
+    const bool wantSoftwareCursor = hasMappedClientSurface || shapeCursorWithoutHostProtocol;
+    const bool swModeChanged = (m_softwareCursorActive != wantSoftwareCursor);
+    m_softwareCursorActive = wantSoftwareCursor;
+    if (swModeChanged && m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+
+    if (!m_hostDisplay || !m_pointerWindow || !m_hostPointer) {
+        return;
+    }
+
+    if (cursor.hidden || cursor.hasSurface || !m_hostCursorShapeDevice) {
+        if (!m_hasLastHostCursor || !m_lastHostCursorHidden || m_lastHostCursorSerial != m_pointerEnterSerial) {
+            wl_pointer_set_cursor(m_hostPointer, m_pointerEnterSerial, nullptr, 0, 0);
+            m_hasLastHostCursor = true;
+            m_lastHostCursorHidden = true;
+            m_lastHostCursorShape = 0;
+            m_lastHostCursorSerial = m_pointerEnterSerial;
+            (void)flushHostDisplay(m_hostDisplay);
+        }
+        return;
+    }
+
+    const std::uint32_t shape = (cursor.shape >= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
+                                 && cursor.shape <= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT)
+        ? cursor.shape
+        : std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT};
+    setHostCursorShape(shape);
 }
 
 WaylandBackend::HostOutputWindow* WaylandBackend::findWindowBySurface(wl_surface* surface) noexcept
@@ -1390,6 +1465,10 @@ void WaylandBackend::destroyHostWindow(HostOutputWindow& win)
         releaseHostPressedButtons();
         m_pointerWindow = nullptr;
         m_pointerEnterSerial = 0;
+        resetHostCursorCache();
+        if (m_softwareCursorActive && m_compositor) {
+            m_compositor->damageAllOutputs();
+        }
     }
     if (m_keyboardWindow == &win) {
         releaseHostPressedKeys();
@@ -1611,6 +1690,10 @@ void WaylandBackend::onRegistryRemove(void* data, wl_registry* /*registry*/, std
         wp_cursor_shape_manager_v1_destroy(self->m_hostCursorShapeMgr);
         self->m_hostCursorShapeMgr = nullptr;
         self->m_hostCursorShapeMgrName = 0;
+        self->resetHostCursorCache();
+        if (self->m_compositor) {
+            self->onCursorChanged(self->m_compositor->effectiveCursorState());
+        }
     }
 }
 
@@ -1929,6 +2012,10 @@ void WaylandBackend::onSeatCapabilities(void* data, wl_seat* seat, std::uint32_t
         self->m_hostPointer = nullptr;
         self->m_pointerWindow = nullptr;
         self->m_pointerEnterSerial = 0;
+        self->resetHostCursorCache();
+        if (self->m_softwareCursorActive && self->m_compositor) {
+            self->m_compositor->damageAllOutputs();
+        }
     }
 
     if (hasKeyboard && !self->m_hostKeyboard) {
@@ -1973,7 +2060,10 @@ void WaylandBackend::onPointerEnter(void* data, wl_pointer* /*ptr*/, std::uint32
     self->m_compositor->injectPointerMotionAbsolute(0, ox + wl_fixed_to_double(sx), oy + wl_fixed_to_double(sy));
     self->m_compositor->injectPointerFrame();
     self->m_compositor->display().flushClients();
-    self->setHostCursorShape(self->m_compositor->input().cursorState().shape);
+    self->onCursorChanged(self->m_compositor->effectiveCursorState());
+    if (self->m_softwareCursorActive) {
+        self->m_compositor->damageAllOutputs();
+    }
 }
 
 void WaylandBackend::onPointerLeave(void* data, wl_pointer* /*ptr*/, std::uint32_t /*serial*/, wl_surface* surface)
@@ -1985,6 +2075,10 @@ void WaylandBackend::onPointerLeave(void* data, wl_pointer* /*ptr*/, std::uint32
     if (self->m_pointerWindow && self->m_pointerWindow->surface == surface) {
         self->m_pointerWindow = nullptr;
         self->m_pointerEnterSerial = 0;
+        self->resetHostCursorCache();
+        if (self->m_softwareCursorActive && self->m_compositor) {
+            self->m_compositor->damageAllOutputs();
+        }
     }
 }
 

@@ -299,10 +299,8 @@ bool WindowsIpcTarget::setFloating(const QString& windowId, bool floating)
         return false;
     }
     if (m_placement && m_placement->isRunning() && m_placement->runtime() && m_placement->runtime()->windowTracker()) {
-        if (const ViewCold* const vc = m_compositor->views().cold(vid)) {
-            const QString stableId = toQString(vc->stableId);
-            const QString appId = toQString(vc->appId);
-            const QString canonicalId = appId.isEmpty() ? stableId : (appId + QLatin1Char('|') + stableId);
+        const QString canonicalId = m_placement->canonicalIdForView(vid);
+        if (!canonicalId.isEmpty()) {
             m_placement->runtime()->windowTracker()->setWindowFloating(canonicalId, floating);
             // Keep compositor view state in sync even if the screen is unmanaged by a tiling engine.
             (void)m_compositor->setViewFloating(vid, floating);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace Phosphor {
 
@@ -206,9 +207,11 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     WindowSnapshot snap;
     snap.id = id;
     snap.outputId = toOutputId(vh->output);
-    snap.frameGeometry = QRectF(vh->geometry.x, vh->geometry.y, vh->geometry.width, vh->geometry.height);
-    const RectI pending = vh->pendingGeometry.isEmpty() ? vh->geometry : vh->pendingGeometry;
-    snap.pendingGeometry = QRectF(pending.x, pending.y, pending.width, pending.height);
+    const RectI frameGeom = m_compositor->contentToFrameGeometry(vid, vh->geometry);
+    snap.frameGeometry = QRectF(frameGeom.x, frameGeom.y, frameGeom.width, frameGeom.height);
+    const RectI pendingContent = vh->pendingGeometry.isEmpty() ? vh->geometry : vh->pendingGeometry;
+    const RectI pendingFrame = m_compositor->contentToFrameGeometry(vid, pendingContent);
+    snap.pendingGeometry = QRectF(pendingFrame.x, pendingFrame.y, pendingFrame.width, pendingFrame.height);
     snap.protocol = ClientProtocol::Wayland;
     snap.stableId = toQString(vc->stableId);
     snap.appId = toQString(vc->appId);
@@ -251,8 +254,19 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     }
 
     const ViewSizeHints hints = m_compositor->effectiveViewSizeHints(vid);
-    snap.minSize = QSizeF(hints.minWidth, hints.minHeight);
-    snap.maxSize = QSizeF(hints.maxWidth, hints.maxHeight);
+    const ExclusiveInsets insets = m_compositor->viewDecorationInsets(vid);
+    const auto addClamped = [](std::int32_t base, std::int64_t inset) noexcept -> double {
+        if (base <= 0) {
+            return 0.0;
+        }
+        const std::int64_t sum = static_cast<std::int64_t>(base) + inset;
+        return static_cast<double>(
+            std::min<std::int64_t>(sum, static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())));
+    };
+    const std::int64_t insetW = static_cast<std::int64_t>(insets.left) + static_cast<std::int64_t>(insets.right);
+    const std::int64_t insetH = static_cast<std::int64_t>(insets.top) + static_cast<std::int64_t>(insets.bottom);
+    snap.minSize = QSizeF(addClamped(hints.minWidth, insetW), addClamped(hints.minHeight, insetH));
+    snap.maxSize = QSizeF(addClamped(hints.maxWidth, insetW), addClamped(hints.maxHeight, insetH));
     if (m_compositor->isViewMaximized(vid)) {
         state |= WindowStateFlags::Maximized | WindowStateFlags::RequestedMaximized;
     }
@@ -396,13 +410,15 @@ void PhosphorHost::applyGeometry(WindowId id, const QRectF& geometry, GeometryAp
     if (!m_compositor || !id.isValid() || !geometry.isValid()) {
         return;
     }
-    const RectI rect{
+    const ViewId vid = toViewId(id);
+    const RectI frameRect{
         static_cast<std::int32_t>(std::lround(geometry.x())),
         static_cast<std::int32_t>(std::lround(geometry.y())),
         std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(geometry.width()))),
         std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(geometry.height()))),
     };
-    (void)m_compositor->setViewGeometry(toViewId(id), rect, hasFlag(flags, GeometryApplyFlags::Interactive));
+    const RectI contentRect = m_compositor->frameToContentGeometry(vid, frameRect);
+    (void)m_compositor->setViewGeometry(vid, contentRect, hasFlag(flags, GeometryApplyFlags::Interactive));
 }
 
 void PhosphorHost::moveToOutput(WindowId id, PhosphorCompositor::OutputId outputId)
