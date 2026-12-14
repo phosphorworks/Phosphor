@@ -126,3 +126,52 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase3_nested COMMAND test_phase3_nested)
 phosphor_configure_test_properties(test_phase3_nested)
+
+set(LINUX_DMABUF_SERVER_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/linux-dmabuf-v1-server-protocol.h")
+add_custom_command(
+    OUTPUT "${LINUX_DMABUF_SERVER_HEADER}"
+    COMMAND "${WAYLAND_SCANNER}" server-header
+            "${PHOSPHOR_LINUX_DMABUF_XML}"
+            "${LINUX_DMABUF_SERVER_HEADER}"
+    DEPENDS "${PHOSPHOR_LINUX_DMABUF_XML}"
+    VERBATIM
+)
+
+set(TEST_PHASE3_DMABUF_EXTRA_SOURCES)
+if(EXISTS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}")
+    set(LINUX_DRM_SYNCOBJ_SERVER_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/linux-drm-syncobj-v1-server-protocol.h")
+    add_custom_command(
+        OUTPUT "${LINUX_DRM_SYNCOBJ_SERVER_HEADER}"
+        COMMAND "${WAYLAND_SCANNER}" server-header
+                "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}"
+                "${LINUX_DRM_SYNCOBJ_SERVER_HEADER}"
+        DEPENDS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}"
+        VERBATIM
+    )
+    list(APPEND TEST_PHASE3_DMABUF_EXTRA_SOURCES "${LINUX_DRM_SYNCOBJ_SERVER_HEADER}")
+endif()
+
+add_executable(test_phase3_dmabuf
+    test_phase3_dmabuf.cpp
+    "${LINUX_DMABUF_SERVER_HEADER}"
+    ${TEST_PHASE3_DMABUF_EXTRA_SOURCES}
+)
+target_link_libraries(test_phase3_dmabuf
+    PRIVATE
+        phosphor_core
+        phosphor_wayland_backend
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::LIBDRM
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase3_dmabuf PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase3_dmabuf COMMAND test_phase3_dmabuf)
+phosphor_configure_test_properties(test_phase3_dmabuf)

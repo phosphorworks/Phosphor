@@ -33,7 +33,7 @@ Build requirements:
 - A C/C++20 compiler
 - Qt 6.11 or newer (`Core`, `Gui` with private headers, `Network`, `Qml`, `ShaderTools`, and `Test`)
 - Vulkan headers and a Vulkan driver (with Khronos validation layers for tests)
-- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, and `wayland-protocols` 1.32 or newer
+- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.32 or newer, and `libdrm` 2.4.100 or newer
 - `wayland-scanner` and optional `wayland-info`
 
 1. Run the `dev` workflow to configure, build, and test:

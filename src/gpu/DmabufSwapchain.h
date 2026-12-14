@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <backend/DmabufTypes.h>
+#include <gpu/GpuDevice.h>
+
+#include <QImage>
+#include <QSize>
+
+#include <rhi/qrhi.h>
+#include <vulkan/vulkan.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace Phosphor {
+
+/**
+ * @brief Three-buffer Vulkan-exported dma-buf output swapchain (workspace#32
+ *        section 10, Phase 3b).
+ *
+ * Allocates exportable VkImages with negotiated DRM format modifiers, wraps
+ * them in QRhiTexture::createFrom() + QRhiTextureRenderTarget with
+ * PreserveColorContents, and handles:
+ *   - Post-render foreign-queue release barrier + sync_file export via
+ *     VK_KHR_external_semaphore_fd (zero per-frame Vulkan object allocations).
+ *   - Pre-render host read-fence wait (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) +
+ *     foreign-queue acquire barrier so Vulkan writes never race host reads.
+ *   - Optional CPU readback (readbackLastPresented) for test.capture.
+ */
+class DmabufSwapchain
+{
+public:
+    static constexpr std::size_t BufferCount = 3;
+
+    struct Slot
+    {
+        std::size_t index = 0;
+        std::uint64_t bufferKey = 0;
+
+        VkImage vkImage = VK_NULL_HANDLE;
+        VkDeviceMemory vkMemory = VK_NULL_HANDLE;
+        int ownedFd = -1;
+        DmabufExportInfo exportInfo{};
+
+        std::unique_ptr<QRhiTexture> texture;
+        std::unique_ptr<QRhiRenderPassDescriptor> renderPassDesc;
+        std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
+
+        VkCommandBuffer exportCmdBuf = VK_NULL_HANDLE;
+        VkFence exportFence = VK_NULL_HANDLE;
+        VkSemaphore exportSemaphore = VK_NULL_HANDLE;
+        VkCommandBuffer acquireCmdBuf = VK_NULL_HANDLE;
+        VkFence acquireFence = VK_NULL_HANDLE;
+
+        bool exportFenceSubmitted = false;
+        bool acquireFenceSubmitted = false;
+        bool exportedToForeign = false;
+    };
+
+    using BusyFn = bool (*)(void* userData, std::uint64_t bufferKey) noexcept;
+    using RetireFn = void (*)(void* userData, std::uint64_t bufferKey);
+
+    DmabufSwapchain() = default;
+    ~DmabufSwapchain();
+
+    DmabufSwapchain(const DmabufSwapchain&) = delete;
+    DmabufSwapchain& operator=(const DmabufSwapchain&) = delete;
+
+    /// Allocate or resize the 3 dma-buf swapchain slots using @p preferredFormats
+    /// intersected with Vulkan's exportable DRM format modifiers.
+    [[nodiscard]] bool ensureSize(GpuDevice& device, const QSize& size,
+                                  const std::vector<DrmFormatModifier>& preferredFormats, RetireFn onRetire = nullptr,
+                                  void* retireUserData = nullptr);
+
+    /// Release all GPU and dma-buf resources held by this swapchain.
+    void reset(RetireFn onRetire = nullptr, void* retireUserData = nullptr);
+
+    [[nodiscard]] bool isValid() const noexcept
+    {
+        return !m_pixelSize.isEmpty() && m_slots[0].renderTarget != nullptr;
+    }
+
+    [[nodiscard]] QSize pixelSize() const noexcept
+    {
+        return m_pixelSize;
+    }
+
+    [[nodiscard]] std::uint32_t drmFormat() const noexcept
+    {
+        return m_drmFormat;
+    }
+
+    [[nodiscard]] std::uint64_t drmModifier() const noexcept
+    {
+        return isValid() ? m_slots[0].exportInfo.modifier : kDrmFormatModInvalid;
+    }
+
+    [[nodiscard]] QRhiTexture::Format qrhiFormat() const noexcept
+    {
+        return m_qrhiFormat;
+    }
+
+    /// Acquire the next swapchain slot that is not reported busy by @p isBusy.
+    /// Returns nullptr if all slots are currently held by the host.
+    [[nodiscard]] Slot* acquireNext(BusyFn isBusy = nullptr, void* busyUserData = nullptr) noexcept;
+
+    /// Wait on host implicit read fences (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) and
+    /// re-acquire queue ownership from VK_QUEUE_FAMILY_FOREIGN_EXT before QRhi
+    /// renders into @p slot.
+    [[nodiscard]] bool prepareSlotForRender(GpuDevice& device, Slot& slot);
+
+    /// Release @p slot to VK_QUEUE_FAMILY_FOREIGN_EXT (when supported) after
+    /// QRhi's endOffscreenFrame() and export a render-done sync_file fd into
+    /// @p outSyncFd (-1 if sync_file export is unavailable, in which case the
+    /// queue submission is awaited before returning).
+    [[nodiscard]] bool exportSlotAfterRender(GpuDevice& device, Slot& slot, int& outSyncFd);
+
+    void markPresented(std::size_t slotIndex) noexcept;
+    [[nodiscard]] const Slot* lastPresented() const noexcept;
+
+    /// Read the most recently presented slot back into a CPU QImage
+    /// (Format_RGBA8888_Premultiplied, top-left origin).
+    [[nodiscard]] bool readbackLastPresented(GpuDevice& device, QImage& outImage);
+
+private:
+    struct VkProcs
+    {
+        PFN_vkGetPhysicalDeviceFormatProperties2 getPhysFormatProps2 = nullptr;
+        PFN_vkGetPhysicalDeviceImageFormatProperties2 getPhysImageFormatProps2 = nullptr;
+        PFN_vkGetPhysicalDeviceMemoryProperties getPhysMemProps = nullptr;
+        PFN_vkGetPhysicalDeviceExternalSemaphoreProperties getPhysExtSemProps = nullptr;
+        PFN_vkCreateImage createImage = nullptr;
+        PFN_vkDestroyImage destroyImage = nullptr;
+        PFN_vkGetImageMemoryRequirements getImageMemReqs = nullptr;
+        PFN_vkAllocateMemory allocateMemory = nullptr;
+        PFN_vkFreeMemory freeMemory = nullptr;
+        PFN_vkBindImageMemory bindImageMemory = nullptr;
+        PFN_vkGetImageSubresourceLayout getImageSubresourceLayout = nullptr;
+        PFN_vkGetImageDrmFormatModifierPropertiesEXT getImageDrmModProps = nullptr;
+        PFN_vkGetMemoryFdKHR getMemoryFd = nullptr;
+        PFN_vkCreateCommandPool createCmdPool = nullptr;
+        PFN_vkDestroyCommandPool destroyCmdPool = nullptr;
+        PFN_vkAllocateCommandBuffers allocCmdBufs = nullptr;
+        PFN_vkBeginCommandBuffer beginCmdBuf = nullptr;
+        PFN_vkEndCommandBuffer endCmdBuf = nullptr;
+        PFN_vkResetCommandBuffer resetCmdBuf = nullptr;
+        PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
+        PFN_vkCreateFence createFence = nullptr;
+        PFN_vkDestroyFence destroyFence = nullptr;
+        PFN_vkWaitForFences waitForFences = nullptr;
+        PFN_vkResetFences resetFences = nullptr;
+        PFN_vkCreateSemaphore createSemaphore = nullptr;
+        PFN_vkDestroySemaphore destroySemaphore = nullptr;
+        PFN_vkGetSemaphoreFdKHR getSemaphoreFd = nullptr;
+        PFN_vkQueueSubmit queueSubmit = nullptr;
+        PFN_vkQueueWaitIdle queueWaitIdle = nullptr;
+    };
+
+    [[nodiscard]] bool loadProcs(GpuDevice& device);
+    [[nodiscard]] bool allocateSlot(GpuDevice& device, Slot& slot, const QSize& size, std::uint32_t drmFormat,
+                                    VkFormat vkFormat, QRhiTexture::Format qrhiFormat,
+                                    const std::vector<std::uint64_t>& candidateModifiers,
+                                    const std::vector<VkDrmFormatModifierPropertiesEXT>& modProps);
+    void destroySlot(Slot& slot);
+
+    GpuDevice* m_device = nullptr;
+    VkDevice m_vkDevice = VK_NULL_HANDLE;
+    VkProcs m_vk{};
+    VkCommandPool m_cmdPool = VK_NULL_HANDLE;
+
+    std::array<Slot, BufferCount> m_slots{};
+    QSize m_pixelSize;
+    std::uint32_t m_drmFormat = 0;
+    QRhiTexture::Format m_qrhiFormat = QRhiTexture::BGRA8;
+    std::size_t m_nextAcquire = 0;
+    std::size_t m_lastPresented = 0;
+    bool m_hasPresented = false;
+    std::uint64_t m_nextBufferKey = 1;
+};
+
+} // namespace Phosphor
