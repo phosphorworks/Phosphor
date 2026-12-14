@@ -14,6 +14,7 @@
 #include <ipc/WorkspacesIpcTarget.h>
 #include <placement/PlacementController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
+#include <xwayland/XwaylandManager.h>
 
 #include <PhosphorIpc/IpcRouter.h>
 
@@ -108,7 +109,37 @@ struct CommandRunnerContext
 {
     QString waylandDisplay;
     QString ipcSocketPath;
+    QString x11Display;
+    QString xauthorityPath;
+    Phosphor::XwaylandManager* xwaylandManager = nullptr;
+    bool printX11Display = false;
 };
+
+void handleXwaylandReady(void* userData, std::string_view displayName)
+{
+    if (auto* ctx = static_cast<CommandRunnerContext*>(userData)) {
+        ctx->x11Display = QString::fromUtf8(displayName.data(), static_cast<qsizetype>(displayName.size()));
+        if (ctx->xwaylandManager && !ctx->xwaylandManager->authFilePath().empty()) {
+            const std::string& auth = ctx->xwaylandManager->authFilePath();
+            ctx->xauthorityPath = QString::fromUtf8(auth.data(), static_cast<qsizetype>(auth.size()));
+        } else {
+            ctx->xauthorityPath.clear();
+        }
+        if (ctx->printX11Display && !ctx->x11Display.isEmpty()) {
+            QTextStream out(stdout);
+            out << ctx->x11Display << "\n";
+            out.flush();
+        }
+    }
+}
+
+void handleXwaylandStopped(void* userData)
+{
+    if (auto* ctx = static_cast<CommandRunnerContext*>(userData)) {
+        ctx->x11Display.clear();
+        ctx->xauthorityPath.clear();
+    }
+}
 
 void handleUserCommandBind(void* userData, const std::vector<std::string>& command)
 {
@@ -131,6 +162,16 @@ void handleUserCommandBind(void* userData, const std::vector<std::string>& comma
         }
         if (!ctx->waylandDisplay.isEmpty()) {
             env.insert(QStringLiteral("WAYLAND_DISPLAY"), ctx->waylandDisplay);
+        }
+        if (!ctx->x11Display.isEmpty()) {
+            env.insert(QStringLiteral("DISPLAY"), ctx->x11Display);
+            if (!ctx->xauthorityPath.isEmpty()) {
+                env.insert(QStringLiteral("XAUTHORITY"), ctx->xauthorityPath);
+            }
+        } else {
+            // Remove any inherited host DISPLAY and XAUTHORITY until Phosphor's own XWayland is ready.
+            env.remove(QStringLiteral("DISPLAY"));
+            env.remove(QStringLiteral("XAUTHORITY"));
         }
         if (!ctx->ipcSocketPath.isEmpty()) {
             env.insert(QStringLiteral("PHOSPHOR_SOCKET"), ctx->ipcSocketPath);
@@ -222,6 +263,15 @@ int main(int argc, char* argv[])
     QCommandLineOption bindOption(QStringLiteral("bind"),
                                   QStringLiteral("User keybind COMBO=COMMAND (repeatable, e.g. Super+Return=foot)."),
                                   QStringLiteral("spec"));
+    QCommandLineOption noXwaylandOption(QStringLiteral("no-xwayland"),
+                                        QStringLiteral("Disable rootless XWayland startup."));
+    QCommandLineOption xwaylandScaleModeOption(
+        QStringLiteral("xwayland-scale-mode"),
+        QStringLiteral("X11 scaling policy: app (default, Xft.dpi + scaled X11 space) or compositor."),
+        QStringLiteral("mode"));
+    QCommandLineOption printX11DisplayOption(
+        QStringLiteral("print-x11-display"),
+        QStringLiteral("Print the bound XWayland DISPLAY name to stdout once ready."));
 
     parser.addOption(backendOption);
     parser.addOption(drmCardOption);
@@ -239,6 +289,9 @@ int main(int argc, char* argv[])
     parser.addOption(repeatRateOption);
     parser.addOption(repeatDelayOption);
     parser.addOption(bindOption);
+    parser.addOption(noXwaylandOption);
+    parser.addOption(xwaylandScaleModeOption);
+    parser.addOption(printX11DisplayOption);
     parser.process(app);
 
     QString backendName = parser.value(backendOption).trimmed().toLower();
@@ -285,6 +338,17 @@ int main(int argc, char* argv[])
         if (!Phosphor::parseFocusPolicy(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
                                         focusPolicy)) {
             QTextStream(stderr) << "Invalid --focus-policy value: " << parser.value(focusPolicyOption) << "\n";
+            return 2;
+        }
+    }
+
+    Phosphor::XwaylandScaleMode xwaylandScaleMode = Phosphor::XwaylandScaleMode::AppScale;
+    if (parser.isSet(xwaylandScaleModeOption)) {
+        const QByteArray utf8 = parser.value(xwaylandScaleModeOption).trimmed().toLower().toUtf8();
+        if (!Phosphor::parseXwaylandScaleMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                                              xwaylandScaleMode)) {
+            QTextStream(stderr) << "Invalid --xwayland-scale-mode value: " << parser.value(xwaylandScaleModeOption)
+                                << "\n";
             return 2;
         }
     }
@@ -439,8 +503,22 @@ int main(int argc, char* argv[])
 
     const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
     const QString ipcSocketPath = resolveIpcSocketPath(waylandDisplayName);
-    CommandRunnerContext cmdRunnerCtx{waylandDisplayName, ipcSocketPath};
+    CommandRunnerContext cmdRunnerCtx{};
+    cmdRunnerCtx.waylandDisplay = waylandDisplayName;
+    cmdRunnerCtx.ipcSocketPath = ipcSocketPath;
+    cmdRunnerCtx.printX11Display = parser.isSet(printX11DisplayOption);
     compositor.input().setCommandRunner(&handleUserCommandBind, &cmdRunnerCtx);
+
+    Phosphor::XwaylandManager xwaylandManager;
+    cmdRunnerCtx.xwaylandManager = &xwaylandManager;
+    if (!parser.isSet(noXwaylandOption)) {
+        Phosphor::XwaylandOptions xwOpts;
+        xwOpts.scaleMode = xwaylandScaleMode;
+        Phosphor::XwaylandManagerCallbacks xwCbs{&cmdRunnerCtx, &handleXwaylandReady, &handleXwaylandStopped};
+        if (!xwaylandManager.start(compositor, xwOpts, xwCbs)) {
+            QTextStream(stderr) << "Warning: failed to start rootless XWayland\n";
+        }
+    }
 
     const auto monotonicNowMs = [&compositor]() -> std::uint32_t {
         return static_cast<std::uint32_t>(compositor.currentMonotonicNs() / 1'000'000ULL);
@@ -575,6 +653,7 @@ int main(int argc, char* argv[])
     if (sigTermSource) {
         wl_event_source_remove(sigTermSource);
     }
+    xwaylandManager.stop();
     compositor.input().setCommandRunner(nullptr, nullptr);
     renderer.detachCompositor(compositor);
     compositor.shutdown();

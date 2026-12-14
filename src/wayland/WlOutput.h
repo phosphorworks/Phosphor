@@ -36,6 +36,13 @@ public:
     void unpublishOutput(OutputId outputId);
     void notifyOutputUpdated(OutputId outputId);
 
+    void setXwaylandClient(wl_client* client) noexcept;
+    void setXwaylandScale(double scale);
+    [[nodiscard]] double xwaylandScale() const noexcept
+    {
+        return m_xwaylandScale;
+    }
+
     [[nodiscard]] std::vector<wl_resource*> outputResourcesForClient(OutputId outputId, wl_client* client) const;
     [[nodiscard]] OutputId outputIdFromResource(wl_resource* outputResource) const noexcept;
 
@@ -55,13 +62,17 @@ private:
     static void bindWlOutput(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
     static void bindXdgOutputManager(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
     static void sendWlOutputInfo(Compositor& compositor, OutputId outputId, wl_resource* resource, bool isInitial,
-                                 bool sendDone);
+                                 bool sendDone, double xwaylandScale = 1.0);
     static void sendXdgOutputInfo(Compositor& compositor, OutputId outputId, wl_resource* xdgResource,
-                                  wl_resource* wlOutputResource, bool isInitial);
+                                  wl_resource* wlOutputResource, bool isInitial, double xwaylandScale = 1.0);
+
+    [[nodiscard]] double scaleForClient(const wl_client* client) const noexcept;
 
     Compositor* m_compositor = nullptr;
     wl_display* m_display = nullptr;
     wl_global* m_xdgOutputManagerGlobal = nullptr;
+    wl_client* m_xwaylandClient = nullptr;
+    double m_xwaylandScale = 1.0;
     std::unordered_map<OutputId, std::unique_ptr<OutputBindingData>> m_outputs;
 };
 

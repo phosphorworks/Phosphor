@@ -8,6 +8,7 @@
 #include <wayland-server-protocol.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 namespace Phosphor {
@@ -78,7 +79,56 @@ void WlOutputManager::destroy()
         m_xdgOutputManagerGlobal = nullptr;
     }
     m_display = nullptr;
+    m_xwaylandClient = nullptr;
+    m_xwaylandScale = 1.0;
     m_compositor = nullptr;
+}
+
+double WlOutputManager::scaleForClient(const wl_client* client) const noexcept
+{
+    if (client && m_xwaylandClient && client == m_xwaylandClient && std::isfinite(m_xwaylandScale)
+        && m_xwaylandScale >= 1.0) {
+        return m_xwaylandScale;
+    }
+    return 1.0;
+}
+
+void WlOutputManager::setXwaylandClient(wl_client* client) noexcept
+{
+    m_xwaylandClient = client;
+}
+
+void WlOutputManager::setXwaylandScale(double scale)
+{
+    const double clamped = (std::isfinite(scale) && scale >= 1.0) ? std::clamp(scale, 1.0, 4.0) : 1.0;
+    if (std::abs(clamped - m_xwaylandScale) < 1e-6) {
+        return;
+    }
+    m_xwaylandScale = clamped;
+    if (!m_compositor || !m_xwaylandClient) {
+        return;
+    }
+    for (const auto& [outId, binding] : m_outputs) {
+        if (!binding) {
+            continue;
+        }
+        for (wl_resource* res : binding->wlOutputResources) {
+            if (wl_resource_get_client(res) == m_xwaylandClient) {
+                sendWlOutputInfo(*m_compositor, outId, res, /*isInitial=*/false, /*sendDone=*/false, clamped);
+            }
+        }
+        for (wl_resource* xdgRes : binding->xdgOutputResources) {
+            if (wl_resource_get_client(xdgRes) == m_xwaylandClient) {
+                sendXdgOutputInfo(*m_compositor, outId, xdgRes, nullptr, /*isInitial=*/false, clamped);
+            }
+        }
+        for (wl_resource* res : binding->wlOutputResources) {
+            if (wl_resource_get_client(res) == m_xwaylandClient
+                && wl_resource_get_version(res) >= WL_OUTPUT_DONE_SINCE_VERSION) {
+                wl_output_send_done(res);
+            }
+        }
+    }
 }
 
 bool WlOutputManager::publishOutput(OutputId outputId)
@@ -127,10 +177,12 @@ void WlOutputManager::notifyOutputUpdated(OutputId outputId)
     // zxdg_output.done only for v < 3), then a single wl_output.done per bound
     // wl_output so v3 zxdg_output clients receive one synchronized commit.
     for (wl_resource* res : it->second->wlOutputResources) {
-        sendWlOutputInfo(*m_compositor, outputId, res, /*isInitial=*/false, /*sendDone=*/false);
+        const double s = scaleForClient(wl_resource_get_client(res));
+        sendWlOutputInfo(*m_compositor, outputId, res, /*isInitial=*/false, /*sendDone=*/false, s);
     }
     for (wl_resource* xdgRes : it->second->xdgOutputResources) {
-        sendXdgOutputInfo(*m_compositor, outputId, xdgRes, nullptr, /*isInitial=*/false);
+        const double s = scaleForClient(wl_resource_get_client(xdgRes));
+        sendXdgOutputInfo(*m_compositor, outputId, xdgRes, nullptr, /*isInitial=*/false, s);
     }
     for (wl_resource* res : it->second->wlOutputResources) {
         if (wl_resource_get_version(res) >= WL_OUTPUT_DONE_SINCE_VERSION) {
@@ -155,7 +207,7 @@ std::vector<wl_resource*> WlOutputManager::outputResourcesForClient(OutputId out
 }
 
 void WlOutputManager::sendWlOutputInfo(Compositor& compositor, OutputId outputId, wl_resource* resource, bool isInitial,
-                                       bool sendDone)
+                                       bool sendDone, double xwaylandScale)
 {
     const OutputHot* const hot = compositor.outputs().hot(outputId);
     const OutputCold* const cold = compositor.outputs().cold(outputId);
@@ -163,14 +215,36 @@ void WlOutputManager::sendWlOutputInfo(Compositor& compositor, OutputId outputId
         return;
     }
     const int version = wl_resource_get_version(resource);
+    const bool scaledForXwayland = (xwaylandScale > 1.0001);
+    const std::int32_t geomX = scaledForXwayland
+        ? static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.x) * xwaylandScale))
+        : hot->logicalGeometry.x;
+    const std::int32_t geomY = scaledForXwayland
+        ? static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.y) * xwaylandScale))
+        : hot->logicalGeometry.y;
+    std::int32_t modeW = scaledForXwayland
+        ? std::max<std::int32_t>(
+              1,
+              static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.width) * xwaylandScale)))
+        : hot->pixelWidth;
+    std::int32_t modeH = scaledForXwayland
+        ? std::max<std::int32_t>(
+              1,
+              static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.height) * xwaylandScale)))
+        : hot->pixelHeight;
+    if (scaledForXwayland
+        && (hot->transform == WL_OUTPUT_TRANSFORM_90 || hot->transform == WL_OUTPUT_TRANSFORM_270
+            || hot->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || hot->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270)) {
+        std::swap(modeW, modeH);
+    }
+    const std::int32_t wlScale = scaledForXwayland ? 1 : hot->wlScale;
 
-    wl_output_send_geometry(resource, hot->logicalGeometry.x, hot->logicalGeometry.y, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                            cold->make.c_str(), cold->model.c_str(), hot->transform);
-    wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, hot->pixelWidth, hot->pixelHeight,
-                        hot->refreshMilliHz);
+    wl_output_send_geometry(resource, geomX, geomY, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN, cold->make.c_str(),
+                            cold->model.c_str(), hot->transform);
+    wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, modeW, modeH, hot->refreshMilliHz);
 
     if (version >= WL_OUTPUT_SCALE_SINCE_VERSION) {
-        wl_output_send_scale(resource, hot->wlScale);
+        wl_output_send_scale(resource, wlScale);
     }
     if (isInitial && version >= WL_OUTPUT_NAME_SINCE_VERSION) {
         wl_output_send_name(resource, cold->name.c_str());
@@ -184,7 +258,7 @@ void WlOutputManager::sendWlOutputInfo(Compositor& compositor, OutputId outputId
 }
 
 void WlOutputManager::sendXdgOutputInfo(Compositor& compositor, OutputId outputId, wl_resource* xdgResource,
-                                        wl_resource* wlOutputResource, bool isInitial)
+                                        wl_resource* wlOutputResource, bool isInitial, double xwaylandScale)
 {
     const OutputHot* const hot = compositor.outputs().hot(outputId);
     const OutputCold* const cold = compositor.outputs().cold(outputId);
@@ -192,9 +266,26 @@ void WlOutputManager::sendXdgOutputInfo(Compositor& compositor, OutputId outputI
         return;
     }
     const int version = wl_resource_get_version(xdgResource);
+    const bool scaledForXwayland = (xwaylandScale > 1.0001);
+    const std::int32_t lx = scaledForXwayland
+        ? static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.x) * xwaylandScale))
+        : hot->logicalGeometry.x;
+    const std::int32_t ly = scaledForXwayland
+        ? static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.y) * xwaylandScale))
+        : hot->logicalGeometry.y;
+    const std::int32_t lw = scaledForXwayland
+        ? std::max<std::int32_t>(
+              1,
+              static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.width) * xwaylandScale)))
+        : hot->logicalGeometry.width;
+    const std::int32_t lh = scaledForXwayland
+        ? std::max<std::int32_t>(
+              1,
+              static_cast<std::int32_t>(std::lround(static_cast<double>(hot->logicalGeometry.height) * xwaylandScale)))
+        : hot->logicalGeometry.height;
 
-    zxdg_output_v1_send_logical_position(xdgResource, hot->logicalGeometry.x, hot->logicalGeometry.y);
-    zxdg_output_v1_send_logical_size(xdgResource, hot->logicalGeometry.width, hot->logicalGeometry.height);
+    zxdg_output_v1_send_logical_position(xdgResource, lx, ly);
+    zxdg_output_v1_send_logical_size(xdgResource, lw, lh);
 
     if (isInitial && version >= ZXDG_OUTPUT_V1_NAME_SINCE_VERSION) {
         zxdg_output_v1_send_name(xdgResource, cold->name.c_str());
@@ -232,7 +323,9 @@ void WlOutputManager::bindWlOutput(wl_client* client, void* data, std::uint32_t 
         }
     });
     binding->wlOutputResources.push_back(res);
-    sendWlOutputInfo(*binding->manager->m_compositor, binding->outputId, res, /*isInitial=*/true, /*sendDone=*/true);
+    const double xwScale = binding->manager->scaleForClient(client);
+    sendWlOutputInfo(*binding->manager->m_compositor, binding->outputId, res, /*isInitial=*/true, /*sendDone=*/true,
+                     xwScale);
     binding->manager->m_compositor->onWlOutputResourceBound(binding->outputId, res);
 }
 
@@ -265,7 +358,9 @@ void WlOutputManager::bindXdgOutputManager(wl_client* client, void* data, std::u
                 });
                 if (mgr && mgr->m_compositor && binding) {
                     binding->xdgOutputResources.push_back(xdgRes);
-                    sendXdgOutputInfo(*mgr->m_compositor, binding->outputId, xdgRes, wlOutputRes, /*isInitial=*/true);
+                    const double xwScale = mgr->scaleForClient(c);
+                    sendXdgOutputInfo(*mgr->m_compositor, binding->outputId, xdgRes, wlOutputRes, /*isInitial=*/true,
+                                      xwScale);
                 }
             },
     };

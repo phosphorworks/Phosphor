@@ -77,17 +77,27 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
         entry.view = target.view;
         entry.surface = vh->surface;
         entry.toplevel = vh->toplevel;
-        entry.targetGeometry = target.targetGeometry;
+        entry.isXwayland = vh->isXwayland;
         entry.resizing = target.resizing;
 
-        vh->pendingGeometry = target.targetGeometry;
+        const ViewSizeHints effectiveHints = compositor.effectiveViewSizeHints(target.view);
+        const RectI clampedGeom = clampRectToSizeHints(target.targetGeometry, effectiveHints);
+        entry.targetGeometry = clampedGeom;
+
+        vh->pendingGeometry = clampedGeom;
 
         if (XdgToplevelHot* const tl = compositor.xdgToplevels().hot(vh->toplevel)) {
             tl->resizing = target.resizing;
-            const std::uint32_t serial = compositor.xdgShell().sendToplevelConfigure(
-                vh->toplevel, target.targetGeometry.width, target.targetGeometry.height);
+            const std::uint32_t serial =
+                compositor.xdgShell().sendToplevelConfigure(vh->toplevel, clampedGeom.width, clampedGeom.height);
             entry.configureSerial = serial;
             entry.committed = (serial == 0);
+        } else if (vh->isXwayland) {
+            std::uint64_t syncSerial = 0;
+            const bool waitingSync =
+                compositor.beginXwaylandTransactionConfigure(target.view, clampedGeom, target.resizing, syncSerial);
+            entry.xwaylandSyncSerial = syncSerial;
+            entry.committed = !(waitingSync && syncSerial != 0);
         } else {
             // Synthetic headless view with no Wayland toplevel client applies immediately.
             entry.committed = true;
@@ -116,7 +126,7 @@ bool LayoutTransactionManager::onSurfaceCommitQueued(SurfaceId surface, std::uin
     }
 
     for (LayoutTransactionEntry& entry : m_entries) {
-        if (entry.surface != surface || entry.committed) {
+        if (entry.isXwayland || entry.surface != surface || entry.committed) {
             continue;
         }
         if (serialReached(ackedSerial, entry.configureSerial)) {
@@ -125,6 +135,46 @@ bool LayoutTransactionManager::onSurfaceCommitQueued(SurfaceId surface, std::uin
                 entry.committed = true;
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+bool LayoutTransactionManager::onXwaylandSyncAcked(ViewId view, std::uint64_t ackedSerial,
+                                                   CommitQueueManager& /*queues*/)
+{
+    if (!m_active || !view.isValid() || ackedSerial == 0) {
+        return false;
+    }
+    for (LayoutTransactionEntry& entry : m_entries) {
+        if (!entry.isXwayland || entry.view != view || entry.committed) {
+            continue;
+        }
+        if (entry.xwaylandSyncSerial != 0 && ackedSerial >= entry.xwaylandSyncSerial) {
+            entry.xwaylandSyncAcked = true;
+            // Mark committed once the sync counter advances; if a Wayland commit
+            // arrives concurrently it is also locked cleanly in onXwaylandSurfaceCommitQueued.
+            entry.committed = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LayoutTransactionManager::onXwaylandSurfaceCommitQueued(SurfaceId surface, CommitId commitId,
+                                                             CommitQueueManager& queues)
+{
+    if (!m_active || !surface.isValid() || !commitId.isValid()) {
+        return false;
+    }
+    for (LayoutTransactionEntry& entry : m_entries) {
+        if (!entry.isXwayland || entry.surface != surface || !entry.xwaylandSyncAcked || entry.lockedCommit.isValid()) {
+            continue;
+        }
+        if (queues.lock(commitId)) {
+            entry.lockedCommit = commitId;
+            entry.committed = true;
+            return true;
         }
     }
     return false;

@@ -31,7 +31,10 @@ struct LayoutTransactionEntry
     XdgToplevelId toplevel;
     RectI targetGeometry;
     std::uint32_t configureSerial = 0;
+    std::uint64_t xwaylandSyncSerial = 0;
     CommitId lockedCommit;
+    bool isXwayland = false;
+    bool xwaylandSyncAcked = false;
     bool committed = false;
     bool resizing = false;
 };
@@ -64,6 +67,14 @@ public:
     /// Locks @p commitId in @p queues if it satisfies an active transaction entry.
     bool onSurfaceCommitQueued(SurfaceId surface, std::uint32_t ackedSerial, CommitId commitId,
                                CommitQueueManager& queues);
+
+    /// Record an X11 _NET_WM_SYNC_REQUEST counter ack for @p view and lock its next
+    /// (or already-queued) commit until the transaction completes.
+    bool onXwaylandSyncAcked(ViewId view, std::uint64_t ackedSerial, CommitQueueManager& queues);
+
+    /// Intercept a queued commit for an XWayland surface whose _NET_WM_SYNC_REQUEST
+    /// counter was already acknowledged.
+    bool onXwaylandSurfaceCommitQueued(SurfaceId surface, CommitId commitId, CommitQueueManager& queues);
 
     /// Remove a view from the active transaction when it closes or unmaps.
     void onViewDestroyed(ViewId view, CommitQueueManager& queues);

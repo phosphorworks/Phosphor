@@ -1,0 +1,2109 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <core/Compositor.h>
+#include <xwayland/XwaylandManager.h>
+
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
+#include "primary-selection-unstable-v1-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+#include "xwayland-shell-v1-client-protocol.h"
+
+#include <QScopeGuard>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <xcb/sync.h>
+#include <xcb/xcb.h>
+#include <xcb/xcb_icccm.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace Phosphor;
+
+namespace {
+
+// ── Isolated XDG_RUNTIME_DIR guard ───────────────────────────────────────────
+
+struct ScopedTestEnv
+{
+    QTemporaryDir tempDir;
+    QByteArray prevRuntime;
+    bool hadRuntime = false;
+
+    ScopedTestEnv()
+    {
+        hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+        prevRuntime = qgetenv("XDG_RUNTIME_DIR");
+        if (tempDir.isValid()) {
+            (void)::chmod(tempDir.path().toUtf8().constData(), 0700);
+            qputenv("XDG_RUNTIME_DIR", tempDir.path().toUtf8());
+        }
+    }
+
+    ~ScopedTestEnv()
+    {
+        if (hadRuntime) {
+            qputenv("XDG_RUNTIME_DIR", prevRuntime);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+    }
+};
+
+void pumpOnce(Compositor& comp, wl_display* clientDisp, int timeoutMs = 5)
+{
+    if (clientDisp) {
+        (void)wl_display_flush(clientDisp);
+        (void)wl_display_dispatch_pending(clientDisp);
+    }
+    wl_event_loop_dispatch(comp.display().eventLoop(), timeoutMs);
+    comp.applyCommits();
+    comp.display().flushClients();
+    if (clientDisp) {
+        if (wl_display_prepare_read(clientDisp) == 0) {
+            (void)wl_display_flush(clientDisp);
+            struct pollfd pfd{};
+            pfd.fd = wl_display_get_fd(clientDisp);
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 2) > 0 && (pfd.revents & POLLIN) != 0) {
+                (void)wl_display_read_events(clientDisp);
+            } else {
+                wl_display_cancel_read(clientDisp);
+            }
+            (void)wl_display_dispatch_pending(clientDisp);
+        } else {
+            (void)wl_display_dispatch_pending(clientDisp);
+        }
+    }
+}
+
+template<typename Pred>
+bool pumpUntil(Compositor& comp, wl_display* clientDisp, Pred&& pred, int maxMs = 4000)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) {
+            return true;
+        }
+        pumpOnce(comp, clientDisp, 5);
+    }
+    return pred();
+}
+
+struct ScopedXauthEnv
+{
+    QByteArray prev;
+    bool hadPrev = false;
+
+    explicit ScopedXauthEnv(const std::string& authPath)
+    {
+        hadPrev = qEnvironmentVariableIsSet("XAUTHORITY");
+        prev = qgetenv("XAUTHORITY");
+        if (!authPath.empty()) {
+            qputenv("XAUTHORITY", QByteArray(authPath.data(), static_cast<qsizetype>(authPath.size())));
+        }
+    }
+
+    ~ScopedXauthEnv()
+    {
+        if (hadPrev) {
+            qputenv("XAUTHORITY", prev);
+        } else {
+            qunsetenv("XAUTHORITY");
+        }
+    }
+};
+
+[[nodiscard]] bool hasXwaylandBinary()
+{
+    return !QStandardPaths::findExecutable(QStringLiteral("Xwayland")).isEmpty();
+}
+
+[[nodiscard]] int createMemFd(std::size_t bytes)
+{
+    const int fd = ::memfd_create("phosphor-p10-test", MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(bytes)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+[[nodiscard]] wl_buffer* createShmBuffer(wl_shm* shm, std::int32_t w, std::int32_t h)
+{
+    const std::int32_t stride = w * 4;
+    const std::size_t bytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
+    const int fd = createMemFd(bytes);
+    if (fd < 0) {
+        return nullptr;
+    }
+    wl_shm_pool* pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(bytes));
+    wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    ::close(fd);
+    return buf;
+}
+
+[[nodiscard]] xcb_connection_t* connectXcbWhilePumping(Compositor& comp, wl_display* wlDisp,
+                                                       const std::string& displayName)
+{
+    // Xwayland may issue a wl_display_roundtrip during initial X11 client/XKB setup.
+    // Running xcb_connect on a short worker thread while pumping the compositor avoids
+    // any single-threaded AB-BA deadlock between the in-process compositor and Xwayland.
+    std::atomic<bool> done{false};
+    xcb_connection_t* conn = nullptr;
+    std::thread connector([&]() {
+        int screenNum = 0;
+        conn = xcb_connect(displayName.c_str(), &screenNum);
+        done.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        pumpOnce(comp, wlDisp, 5);
+    }
+    connector.join();
+    return conn;
+}
+
+[[nodiscard]] xcb_atom_t internXAtom(xcb_connection_t* conn, const char* name)
+{
+    const xcb_intern_atom_cookie_t c = xcb_intern_atom(conn, 0, static_cast<std::uint16_t>(std::strlen(name)), name);
+    xcb_intern_atom_reply_t* const r = xcb_intern_atom_reply(conn, c, nullptr);
+    if (!r) {
+        return XCB_ATOM_NONE;
+    }
+    const xcb_atom_t a = r->atom;
+    std::free(r);
+    return a;
+}
+
+[[nodiscard]] std::string readXStringProp(xcb_connection_t* conn, xcb_window_t win, xcb_atom_t prop)
+{
+    const xcb_get_property_cookie_t c = xcb_get_property(conn, 0, win, prop, XCB_GET_PROPERTY_TYPE_ANY, 0, 4096);
+    xcb_get_property_reply_t* const r = xcb_get_property_reply(conn, c, nullptr);
+    if (!r) {
+        return {};
+    }
+    std::string out;
+    const int len = xcb_get_property_value_length(r);
+    if (len > 0) {
+        out.assign(static_cast<const char*>(xcb_get_property_value(r)), static_cast<std::size_t>(len));
+    }
+    std::free(r);
+    return out;
+}
+
+[[nodiscard]] std::vector<std::uint32_t> readXU32ListProp(xcb_connection_t* conn, xcb_window_t win, xcb_atom_t prop)
+{
+    const xcb_get_property_cookie_t c = xcb_get_property(conn, 0, win, prop, XCB_GET_PROPERTY_TYPE_ANY, 0, 256);
+    xcb_get_property_reply_t* const r = xcb_get_property_reply(conn, c, nullptr);
+    if (!r) {
+        return {};
+    }
+    std::vector<std::uint32_t> out;
+    const std::size_t n = static_cast<std::size_t>(xcb_get_property_value_length(r)) / sizeof(std::uint32_t);
+    const auto* ptr = static_cast<const std::uint32_t*>(xcb_get_property_value(r));
+    out.assign(ptr, ptr + n);
+    std::free(r);
+    return out;
+}
+
+// ── Wayland Client Fixture for Shell, Clipboard, Primary & DnD ───────────────
+
+struct Phase10WlClient
+{
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+    wl_keyboard* keyboard = nullptr;
+    xdg_wm_base* xdgWmBase = nullptr;
+    xwayland_shell_v1* xwShell = nullptr;
+    wl_data_device_manager* dataMgr = nullptr;
+    wl_data_device* dataDev = nullptr;
+    zwp_primary_selection_device_manager_v1* primaryMgr = nullptr;
+    zwp_primary_selection_device_v1* primaryDev = nullptr;
+    ext_foreign_toplevel_list_v1* foreignList = nullptr;
+    std::vector<ext_foreign_toplevel_handle_v1*> foreignHandles;
+    std::vector<std::string> foreignTitles;
+    std::vector<std::string> foreignAppIds;
+
+    // Selection & DnD tracking
+    wl_data_offer* currentClipboardOffer = nullptr;
+    std::vector<std::string> clipboardOfferMimes;
+    zwp_primary_selection_offer_v1* currentPrimaryOffer = nullptr;
+    std::vector<std::string> primaryOfferMimes;
+
+    wl_data_offer* activeDndOffer = nullptr;
+    std::vector<std::string> dndOfferMimes;
+    int dndEnterCount = 0;
+    int dndDropCount = 0;
+    std::uint32_t lastDndEnterSerial = 0;
+    std::uint32_t lastButtonSerial = 0;
+
+    std::string outgoingPayload;
+    int sourceTargetCount = 0;
+    std::string lastSourceTarget;
+    std::uint32_t lastSourceAction = 0;
+    int sourceDropPerformedCount = 0;
+    int sourceFinishedCount = 0;
+    int sourceCancelledCount = 0;
+};
+
+const xdg_wm_base_listener kXdgWmListener = {
+    .ping =
+        [](void*, xdg_wm_base* wm, uint32_t serial) {
+            xdg_wm_base_pong(wm, serial);
+        },
+};
+
+const xdg_surface_listener kXdgSurfaceListener = {
+    .configure =
+        [](void*, xdg_surface* xs, uint32_t serial) {
+            xdg_surface_ack_configure(xs, serial);
+        },
+};
+
+const xdg_toplevel_listener kXdgToplevelListener = {
+    .configure = [](void*, xdg_toplevel*, int32_t, int32_t, wl_array*) { },
+    .close = [](void*, xdg_toplevel*) { },
+    .configure_bounds = [](void*, xdg_toplevel*, int32_t, int32_t) { },
+    .wm_capabilities = [](void*, xdg_toplevel*, wl_array*) { },
+};
+
+const wl_pointer_listener kPointerListener = {
+    .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t) { },
+    .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) { },
+    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t, wl_fixed_t) { },
+    .button =
+        [](void* data, wl_pointer*, uint32_t serial, uint32_t, uint32_t, uint32_t state) {
+            if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+                static_cast<Phase10WlClient*>(data)->lastButtonSerial = serial;
+            }
+        },
+    .axis = [](void*, wl_pointer*, uint32_t, uint32_t, wl_fixed_t) { },
+    .frame = [](void*, wl_pointer*) { },
+    .axis_source = [](void*, wl_pointer*, uint32_t) { },
+    .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) { },
+    .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) { },
+    .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) { },
+    .axis_relative_direction = [](void*, wl_pointer*, uint32_t, uint32_t) { },
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+    .warp = [](void*, wl_pointer*, wl_fixed_t, wl_fixed_t) { },
+#endif
+};
+
+struct OfferMimesCollector
+{
+    Phase10WlClient* client = nullptr;
+    std::vector<std::string> mimes;
+};
+
+const wl_data_offer_listener kDataOfferListener = {
+    .offer =
+        [](void* data, wl_data_offer*, const char* mime) {
+            if (auto* col = static_cast<OfferMimesCollector*>(data); col && mime) {
+                col->mimes.emplace_back(mime);
+            }
+        },
+    .source_actions = [](void*, wl_data_offer*, uint32_t) { },
+    .action = [](void*, wl_data_offer*, uint32_t) { },
+};
+
+const wl_data_device_listener kDataDeviceListener = {
+    .data_offer =
+        [](void* data, wl_data_device*, wl_data_offer* offer) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            auto* col = new OfferMimesCollector{c, {}};
+            wl_data_offer_add_listener(offer, &kDataOfferListener, col);
+        },
+    .enter =
+        [](void* data, wl_data_device*, uint32_t serial, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer* offer) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            if (c->activeDndOffer && c->activeDndOffer != offer) {
+                delete static_cast<OfferMimesCollector*>(wl_data_offer_get_user_data(c->activeDndOffer));
+                wl_data_offer_destroy(c->activeDndOffer);
+            }
+            c->activeDndOffer = offer;
+            c->lastDndEnterSerial = serial;
+            ++c->dndEnterCount;
+            c->dndOfferMimes.clear();
+            if (offer) {
+                if (auto* col = static_cast<OfferMimesCollector*>(wl_data_offer_get_user_data(offer))) {
+                    c->dndOfferMimes = col->mimes;
+                }
+            }
+        },
+    .leave = [](void*, wl_data_device*) { },
+    .motion = [](void*, wl_data_device*, uint32_t, wl_fixed_t, wl_fixed_t) { },
+    .drop =
+        [](void* data, wl_data_device*) {
+            ++static_cast<Phase10WlClient*>(data)->dndDropCount;
+        },
+    .selection =
+        [](void* data, wl_data_device*, wl_data_offer* offer) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            if (c->currentClipboardOffer && c->currentClipboardOffer != offer) {
+                delete static_cast<OfferMimesCollector*>(wl_data_offer_get_user_data(c->currentClipboardOffer));
+                wl_data_offer_destroy(c->currentClipboardOffer);
+            }
+            c->currentClipboardOffer = offer;
+            c->clipboardOfferMimes.clear();
+            if (offer) {
+                if (auto* col = static_cast<OfferMimesCollector*>(wl_data_offer_get_user_data(offer))) {
+                    c->clipboardOfferMimes = col->mimes;
+                }
+            }
+        },
+};
+
+const zwp_primary_selection_offer_v1_listener kPrimaryOfferListener = {
+    .offer =
+        [](void* data, zwp_primary_selection_offer_v1*, const char* mime) {
+            if (auto* col = static_cast<OfferMimesCollector*>(data); col && mime) {
+                col->mimes.emplace_back(mime);
+            }
+        },
+};
+
+const zwp_primary_selection_device_v1_listener kPrimaryDeviceListener = {
+    .data_offer =
+        [](void* data, zwp_primary_selection_device_v1*, zwp_primary_selection_offer_v1* offer) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            auto* col = new OfferMimesCollector{c, {}};
+            zwp_primary_selection_offer_v1_add_listener(offer, &kPrimaryOfferListener, col);
+        },
+    .selection =
+        [](void* data, zwp_primary_selection_device_v1*, zwp_primary_selection_offer_v1* offer) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            if (c->currentPrimaryOffer && c->currentPrimaryOffer != offer) {
+                delete static_cast<OfferMimesCollector*>(
+                    zwp_primary_selection_offer_v1_get_user_data(c->currentPrimaryOffer));
+                zwp_primary_selection_offer_v1_destroy(c->currentPrimaryOffer);
+            }
+            c->currentPrimaryOffer = offer;
+            c->primaryOfferMimes.clear();
+            if (offer) {
+                if (auto* col =
+                        static_cast<OfferMimesCollector*>(zwp_primary_selection_offer_v1_get_user_data(offer))) {
+                    c->primaryOfferMimes = col->mimes;
+                }
+            }
+        },
+};
+
+const wl_data_source_listener kDataSourceListener = {
+    .target =
+        [](void* data, wl_data_source*, const char* mime) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            ++c->sourceTargetCount;
+            c->lastSourceTarget = mime ? mime : "";
+        },
+    .send =
+        [](void* data, wl_data_source*, const char*, int32_t fd) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            std::size_t written = 0;
+            while (written < c->outgoingPayload.size()) {
+                const ssize_t n = ::write(fd, c->outgoingPayload.data() + written, c->outgoingPayload.size() - written);
+                if (n > 0) {
+                    written += static_cast<std::size_t>(n);
+                } else if (n < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            ::close(fd);
+        },
+    .cancelled =
+        [](void* data, wl_data_source*) {
+            ++static_cast<Phase10WlClient*>(data)->sourceCancelledCount;
+        },
+    .dnd_drop_performed =
+        [](void* data, wl_data_source*) {
+            ++static_cast<Phase10WlClient*>(data)->sourceDropPerformedCount;
+        },
+    .dnd_finished =
+        [](void* data, wl_data_source*) {
+            ++static_cast<Phase10WlClient*>(data)->sourceFinishedCount;
+        },
+    .action =
+        [](void* data, wl_data_source*, uint32_t action) {
+            static_cast<Phase10WlClient*>(data)->lastSourceAction = action;
+        },
+};
+
+const ext_foreign_toplevel_handle_v1_listener kForeignHandleListener = {
+    .closed = [](void*, ext_foreign_toplevel_handle_v1*) { },
+    .done = [](void*, ext_foreign_toplevel_handle_v1*) { },
+    .title =
+        [](void* data, ext_foreign_toplevel_handle_v1*, const char* title) {
+            if (auto* c = static_cast<Phase10WlClient*>(data); c && title) {
+                c->foreignTitles.emplace_back(title);
+            }
+        },
+    .app_id =
+        [](void* data, ext_foreign_toplevel_handle_v1*, const char* appId) {
+            if (auto* c = static_cast<Phase10WlClient*>(data); c && appId) {
+                c->foreignAppIds.emplace_back(appId);
+            }
+        },
+    .identifier = [](void*, ext_foreign_toplevel_handle_v1*, const char*) { },
+};
+
+const ext_foreign_toplevel_list_v1_listener kForeignListListener = {
+    .toplevel =
+        [](void* data, ext_foreign_toplevel_list_v1*, ext_foreign_toplevel_handle_v1* handle) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            c->foreignHandles.push_back(handle);
+            ext_foreign_toplevel_handle_v1_add_listener(handle, &kForeignHandleListener, c);
+        },
+    .finished = [](void*, ext_foreign_toplevel_list_v1*) { },
+};
+
+const wl_registry_listener kRegistryListener = {
+    .global =
+        [](void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
+            auto* c = static_cast<Phase10WlClient*>(data);
+            if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                c->compositor = static_cast<wl_compositor*>(
+                    wl_registry_bind(reg, name, &wl_compositor_interface, std::min<uint32_t>(ver, 6)));
+            } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                c->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+            } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+                c->seat =
+                    static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min<uint32_t>(ver, 8)));
+            } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                c->xdgWmBase = static_cast<xdg_wm_base*>(
+                    wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<uint32_t>(ver, 5)));
+                xdg_wm_base_add_listener(c->xdgWmBase, &kXdgWmListener, c);
+            } else if (std::strcmp(iface, xwayland_shell_v1_interface.name) == 0) {
+                c->xwShell =
+                    static_cast<xwayland_shell_v1*>(wl_registry_bind(reg, name, &xwayland_shell_v1_interface, 1));
+            } else if (std::strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+                c->dataMgr = static_cast<wl_data_device_manager*>(
+                    wl_registry_bind(reg, name, &wl_data_device_manager_interface, std::min<uint32_t>(ver, 3)));
+            } else if (std::strcmp(iface, zwp_primary_selection_device_manager_v1_interface.name) == 0) {
+                c->primaryMgr = static_cast<zwp_primary_selection_device_manager_v1*>(
+                    wl_registry_bind(reg, name, &zwp_primary_selection_device_manager_v1_interface, 1));
+            } else if (std::strcmp(iface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
+                c->foreignList = static_cast<ext_foreign_toplevel_list_v1*>(
+                    wl_registry_bind(reg, name, &ext_foreign_toplevel_list_v1_interface, 1));
+                ext_foreign_toplevel_list_v1_add_listener(c->foreignList, &kForeignListListener, c);
+            }
+        },
+    .global_remove = [](void*, wl_registry*, uint32_t) { },
+};
+
+void destroyWlClient(Phase10WlClient& c)
+{
+    for (ext_foreign_toplevel_handle_v1* h : c.foreignHandles) {
+        ext_foreign_toplevel_handle_v1_destroy(h);
+    }
+    c.foreignHandles.clear();
+    if (c.foreignList) {
+        ext_foreign_toplevel_list_v1_destroy(c.foreignList);
+        c.foreignList = nullptr;
+    }
+    if (c.currentClipboardOffer) {
+        delete static_cast<OfferMimesCollector*>(wl_data_offer_get_user_data(c.currentClipboardOffer));
+        wl_data_offer_destroy(c.currentClipboardOffer);
+        c.currentClipboardOffer = nullptr;
+    }
+    if (c.activeDndOffer) {
+        delete static_cast<OfferMimesCollector*>(wl_data_offer_get_user_data(c.activeDndOffer));
+        wl_data_offer_destroy(c.activeDndOffer);
+        c.activeDndOffer = nullptr;
+    }
+    if (c.currentPrimaryOffer) {
+        delete static_cast<OfferMimesCollector*>(zwp_primary_selection_offer_v1_get_user_data(c.currentPrimaryOffer));
+        zwp_primary_selection_offer_v1_destroy(c.currentPrimaryOffer);
+        c.currentPrimaryOffer = nullptr;
+    }
+    if (c.primaryDev) {
+        zwp_primary_selection_device_v1_destroy(c.primaryDev);
+    }
+    if (c.primaryMgr) {
+        zwp_primary_selection_device_manager_v1_destroy(c.primaryMgr);
+    }
+    if (c.dataDev) {
+        wl_data_device_release(c.dataDev);
+    }
+    if (c.dataMgr) {
+        wl_data_device_manager_destroy(c.dataMgr);
+    }
+    if (c.xwShell) {
+        xwayland_shell_v1_destroy(c.xwShell);
+    }
+    if (c.xdgWmBase) {
+        xdg_wm_base_destroy(c.xdgWmBase);
+    }
+    if (c.keyboard) {
+        wl_keyboard_release(c.keyboard);
+    }
+    if (c.pointer) {
+        wl_pointer_release(c.pointer);
+    }
+    if (c.seat) {
+        wl_seat_release(c.seat);
+    }
+    if (c.shm) {
+        wl_shm_destroy(c.shm);
+    }
+    if (c.compositor) {
+        wl_compositor_destroy(c.compositor);
+    }
+}
+
+void drawSolidX11Window(xcb_connection_t* conn, xcb_window_t win, std::uint16_t w, std::uint16_t h, std::uint32_t pixel)
+{
+    const xcb_gcontext_t gc = xcb_generate_id(conn);
+    const std::uint32_t vals[2] = {pixel, pixel};
+    xcb_create_gc(conn, gc, win, XCB_GC_FOREGROUND | XCB_GC_BACKGROUND, vals);
+    const xcb_rectangle_t rect{0, 0, w, h};
+    xcb_poly_fill_rectangle(conn, win, gc, 1, &rect);
+    xcb_free_gc(conn, gc);
+    xcb_flush(conn);
+}
+
+} // namespace
+
+class TestPhase10Xwayland : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void xwaylandShellProtocolAndErrors();
+    void sizeHintsClampingAndBackoffPolicy();
+    void realXwaylandWindowLifecycleEwmhAndOverrideRedirect();
+    void netWmSyncRequestAndSizeHintsInLayoutTransaction();
+    void clipboardAndPrimaryBridgeWithIncrBothDirections();
+    void xdndV5DragAndDropBridgeBothDirections();
+    void mixedScaleAppScaleAndCompositorScale();
+    void xwaylandCrashRecoveryWithBackoff();
+};
+
+void TestPhase10Xwayland::xwaylandShellProtocolAndErrors()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-shell"));
+    auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    // 1. Regular non-XWayland client must NOT see xwayland_shell_v1 in wl_registry.
+    {
+        wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+        QVERIFY(cDisp != nullptr);
+        Phase10WlClient c;
+        wl_registry* reg = wl_display_get_registry(cDisp);
+        auto cGuard = qScopeGuard([&]() {
+            destroyWlClient(c);
+            wl_registry_destroy(reg);
+            wl_display_disconnect(cDisp);
+        });
+        wl_registry_add_listener(reg, &kRegistryListener, &c);
+        QVERIFY(pumpUntil(
+            comp, cDisp,
+            [&]() {
+                return c.compositor != nullptr;
+            },
+            2000));
+        QVERIFY(c.compositor != nullptr);
+        QVERIFY(c.xwShell == nullptr);
+    }
+
+    // 2. Enable testMode so unit test client can bind xwayland_shell_v1 and verify protocol errors.
+    comp.setTestMode(true);
+
+    // 2a. Zero serial posts INVALID_SERIAL.
+    {
+        wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+        QVERIFY(cDisp != nullptr);
+        Phase10WlClient c;
+        wl_registry* reg = wl_display_get_registry(cDisp);
+        wl_surface* s = nullptr;
+        xwayland_surface_v1* xws = nullptr;
+        auto cGuard = qScopeGuard([&]() {
+            if (xws) {
+                xwayland_surface_v1_destroy(xws);
+            }
+            if (s) {
+                wl_surface_destroy(s);
+            }
+            destroyWlClient(c);
+            wl_registry_destroy(reg);
+            wl_display_disconnect(cDisp);
+        });
+        wl_registry_add_listener(reg, &kRegistryListener, &c);
+        QVERIFY(pumpUntil(
+            comp, cDisp,
+            [&]() {
+                return c.compositor != nullptr && c.xwShell != nullptr;
+            },
+            2000));
+
+        s = wl_compositor_create_surface(c.compositor);
+        xws = xwayland_shell_v1_get_xwayland_surface(c.xwShell, s);
+        xwayland_surface_v1_set_serial(xws, 0, 0);
+        QVERIFY(pumpUntil(
+            comp, cDisp,
+            [&]() {
+                return wl_display_get_error(cDisp) != 0;
+            },
+            2000));
+        QCOMPARE(wl_display_get_error(cDisp), EPROTO);
+        const wl_interface* errIface = nullptr;
+        uint32_t errId = 0;
+        const uint32_t errCode = wl_display_get_protocol_error(cDisp, &errIface, &errId);
+        QVERIFY(errIface != nullptr);
+        QCOMPARE(std::string(errIface->name), std::string(xwayland_surface_v1_interface.name));
+        QCOMPARE(errCode, static_cast<uint32_t>(XWAYLAND_SURFACE_V1_ERROR_INVALID_SERIAL));
+    }
+
+    // 2b. Double committed serial posts ALREADY_ASSOCIATED.
+    {
+        wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+        QVERIFY(cDisp != nullptr);
+        Phase10WlClient c;
+        wl_registry* reg = wl_display_get_registry(cDisp);
+        wl_surface* s = nullptr;
+        xwayland_surface_v1* xws = nullptr;
+        auto cGuard = qScopeGuard([&]() {
+            if (xws) {
+                xwayland_surface_v1_destroy(xws);
+            }
+            if (s) {
+                wl_surface_destroy(s);
+            }
+            destroyWlClient(c);
+            wl_registry_destroy(reg);
+            wl_display_disconnect(cDisp);
+        });
+        wl_registry_add_listener(reg, &kRegistryListener, &c);
+        QVERIFY(pumpUntil(
+            comp, cDisp,
+            [&]() {
+                return c.compositor != nullptr && c.xwShell != nullptr;
+            },
+            2000));
+
+        s = wl_compositor_create_surface(c.compositor);
+        xws = xwayland_shell_v1_get_xwayland_surface(c.xwShell, s);
+        xwayland_surface_v1_set_serial(xws, 42, 0);
+        wl_surface_commit(s);
+        for (int i = 0; i < 6; ++i) {
+            pumpOnce(comp, cDisp, 2);
+        }
+        QCOMPARE(wl_display_get_error(cDisp), 0);
+
+        xwayland_surface_v1_set_serial(xws, 43, 0);
+        wl_surface_commit(s);
+        QVERIFY(pumpUntil(
+            comp, cDisp,
+            [&]() {
+                return wl_display_get_error(cDisp) != 0;
+            },
+            2000));
+        QCOMPARE(wl_display_get_error(cDisp), EPROTO);
+        const wl_interface* errIface = nullptr;
+        uint32_t errId = 0;
+        const uint32_t errCode = wl_display_get_protocol_error(cDisp, &errIface, &errId);
+        QVERIFY(errIface != nullptr);
+        QCOMPARE(std::string(errIface->name), std::string(xwayland_surface_v1_interface.name));
+        QCOMPARE(errCode, static_cast<uint32_t>(XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED));
+    }
+
+    // 2c. Attaching xwayland_surface_v1 to an xdg_surface posts ROLE error.
+    {
+        wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+        QVERIFY(cDisp != nullptr);
+        Phase10WlClient c;
+        wl_registry* reg = wl_display_get_registry(cDisp);
+        wl_surface* s = nullptr;
+        xdg_surface* xs = nullptr;
+        xdg_toplevel* tl = nullptr;
+        xwayland_surface_v1* xws = nullptr;
+        auto cGuard = qScopeGuard([&]() {
+            if (xws) {
+                xwayland_surface_v1_destroy(xws);
+            }
+            if (tl) {
+                xdg_toplevel_destroy(tl);
+            }
+            if (xs) {
+                xdg_surface_destroy(xs);
+            }
+            if (s) {
+                wl_surface_destroy(s);
+            }
+            destroyWlClient(c);
+            wl_registry_destroy(reg);
+            wl_display_disconnect(cDisp);
+        });
+        wl_registry_add_listener(reg, &kRegistryListener, &c);
+        QVERIFY(pumpUntil(
+            comp, cDisp,
+            [&]() {
+                return c.compositor != nullptr && c.xdgWmBase != nullptr && c.xwShell != nullptr;
+            },
+            2000));
+
+        s = wl_compositor_create_surface(c.compositor);
+        xs = xdg_wm_base_get_xdg_surface(c.xdgWmBase, s);
+        tl = xdg_surface_get_toplevel(xs);
+        xws = xwayland_shell_v1_get_xwayland_surface(c.xwShell, s);
+        QVERIFY(pumpUntil(
+            comp, cDisp,
+            [&]() {
+                return wl_display_get_error(cDisp) != 0;
+            },
+            2000));
+        QCOMPARE(wl_display_get_error(cDisp), EPROTO);
+        const wl_interface* errIface = nullptr;
+        uint32_t errId = 0;
+        const uint32_t errCode = wl_display_get_protocol_error(cDisp, &errIface, &errId);
+        QVERIFY(errIface != nullptr);
+        QCOMPARE(std::string(errIface->name), std::string(xwayland_shell_v1_interface.name));
+        QCOMPARE(errCode, static_cast<uint32_t>(XWAYLAND_SHELL_V1_ERROR_ROLE));
+    }
+}
+
+void TestPhase10Xwayland::sizeHintsClampingAndBackoffPolicy()
+{
+    ViewSizeHints hints{};
+    hints.minWidth = 200;
+    hints.minHeight = 150;
+    hints.maxWidth = 600;
+    hints.maxHeight = 450;
+    hints.baseWidth = 200;
+    hints.baseHeight = 150;
+    hints.widthInc = 20;
+    hints.heightInc = 10;
+
+    QCOMPARE(clampRectToSizeHints(RectI{5, 10, 100, 80}, hints), (RectI{5, 10, 200, 150}));
+    QCOMPARE(clampRectToSizeHints(RectI{5, 10, 900, 800}, hints), (RectI{5, 10, 600, 450}));
+    QCOMPARE(clampRectToSizeHints(RectI{5, 10, 315, 227}, hints), (RectI{5, 10, 300, 220}));
+
+    ViewSizeHints fixed{};
+    fixed.minWidth = 320;
+    fixed.minHeight = 240;
+    fixed.maxWidth = 320;
+    fixed.maxHeight = 240;
+    fixed.fixedSize = true;
+    QCOMPARE(clampRectToSizeHints(RectI{0, 0, 800, 600}, fixed), (RectI{0, 0, 320, 240}));
+
+    XwaylandScaleMode parsed = XwaylandScaleMode::AppScale;
+    QVERIFY(parseXwaylandScaleMode("compositor", parsed));
+    QCOMPARE(parsed, XwaylandScaleMode::CompositorScale);
+    QVERIFY(parseXwaylandScaleMode("app", parsed));
+    QCOMPARE(parsed, XwaylandScaleMode::AppScale);
+    QVERIFY(!parseXwaylandScaleMode("invalid", parsed));
+
+    QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::AppScale, 1.0), 1.0);
+    QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::AppScale, 1.5), 2.0);
+    QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::AppScale, 2.0), 2.0);
+    QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::CompositorScale, 2.0), 1.0);
+
+    QCOMPARE(computeXwaylandBackoffMs(500, 1), 500u);
+    QCOMPARE(computeXwaylandBackoffMs(500, 2), 1000u);
+    QCOMPARE(computeXwaylandBackoffMs(500, 3), 2000u);
+}
+
+void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-ewmh"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 50;
+    QVERIFY(xwMgr.start(comp, opts));
+
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    QVERIFY(!xwMgr.displayName().empty());
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+
+    wl_display* obsDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(obsDisp != nullptr);
+    Phase10WlClient obsClient;
+    wl_registry* obsReg = wl_display_get_registry(obsDisp);
+    auto obsGuard = qScopeGuard([&]() {
+        destroyWlClient(obsClient);
+        wl_registry_destroy(obsReg);
+        wl_display_disconnect(obsDisp);
+    });
+    wl_registry_add_listener(obsReg, &kRegistryListener, &obsClient);
+    QVERIFY(pumpUntil(
+        comp, obsDisp,
+        [&]() {
+            return obsClient.foreignList != nullptr;
+        },
+        2000));
+
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, obsDisp, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    // Check EWMH root properties & RESOURCE_MANAGER Xft.dpi.
+    const xcb_atom_t aCheck = internXAtom(xconn, "_NET_SUPPORTING_WM_CHECK");
+    const xcb_atom_t aSupported = internXAtom(xconn, "_NET_SUPPORTED");
+    const xcb_atom_t aResMgr = internXAtom(xconn, "RESOURCE_MANAGER");
+    const xcb_atom_t aNetWmName = internXAtom(xconn, "_NET_WM_NAME");
+    const xcb_atom_t aUtf8 = internXAtom(xconn, "UTF8_STRING");
+    const xcb_atom_t aWmProtocols = internXAtom(xconn, "WM_PROTOCOLS");
+    const xcb_atom_t aWmDelete = internXAtom(xconn, "WM_DELETE_WINDOW");
+    const xcb_atom_t aClientList = internXAtom(xconn, "_NET_CLIENT_LIST");
+    const xcb_atom_t aActiveWin = internXAtom(xconn, "_NET_ACTIVE_WINDOW");
+    const xcb_atom_t aNetWmState = internXAtom(xconn, "_NET_WM_STATE");
+    const xcb_atom_t aMaxHorz = internXAtom(xconn, "_NET_WM_STATE_MAXIMIZED_HORZ");
+    const xcb_atom_t aFullscreen = internXAtom(xconn, "_NET_WM_STATE_FULLSCREEN");
+
+    QVERIFY(!readXU32ListProp(xconn, screen->root, aCheck).empty());
+    QVERIFY(!readXU32ListProp(xconn, screen->root, aSupported).empty());
+    const std::string resMgr = readXStringProp(xconn, screen->root, aResMgr);
+    QVERIFY(resMgr.find("Xft.dpi:\t96") != std::string::npos);
+
+    // Create and map a managed X11 window.
+    const xcb_window_t win = xcb_generate_id(xconn);
+    const std::uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, win, screen->root, 40, 50, 400, 300, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
+
+    const char title[] = "X11 Test App";
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, aNetWmName, aUtf8, 8, sizeof(title) - 1, title);
+    const char wmClass[] = "xtest\0XTest";
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, sizeof(wmClass),
+                        wmClass);
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, aWmProtocols, XCB_ATOM_ATOM, 32, 1, &aWmDelete);
+    xcb_map_window(xconn, win);
+    drawSolidX11Window(xconn, win, 400, 300, 0xFF336699u);
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            if (comp.views().ids().empty()) {
+                return false;
+            }
+            const ViewHot* vh = comp.views().hot(comp.views().ids().front());
+            return vh && vh->mapped && vh->isXwayland;
+        },
+        4000));
+
+    const ViewId vid = comp.views().ids().front();
+    const ViewHot* vh = comp.views().hot(vid);
+    const ViewCold* vc = comp.views().cold(vid);
+    QVERIFY(vh != nullptr && vc != nullptr);
+    QCOMPARE(vc->title, std::string("X11 Test App"));
+    QCOMPARE(vc->appId, std::string("XTest"));
+    QCOMPARE(vh->geometry.width, 400);
+    QCOMPARE(vh->geometry.height, 300);
+
+    // Hit-testing must resolve the XWayland ViewId on scene nodes, and foreign-toplevel must list it.
+    double hitLx = 0.0;
+    double hitLy = 0.0;
+    ViewId hitVid;
+    const SurfaceId hitSurf = comp.surfaceAt(static_cast<double>(vh->geometry.x + 20),
+                                             static_cast<double>(vh->geometry.y + 20), hitLx, hitLy, &hitVid);
+    QVERIFY(hitSurf.isValid());
+    QCOMPARE(hitVid, vid);
+    QVERIFY(pumpUntil(
+        comp, obsDisp,
+        [&]() {
+            return std::find(obsClient.foreignTitles.begin(), obsClient.foreignTitles.end(),
+                             std::string("X11 Test App"))
+                != obsClient.foreignTitles.end()
+                && std::find(obsClient.foreignAppIds.begin(), obsClient.foreignAppIds.end(), std::string("XTest"))
+                != obsClient.foreignAppIds.end();
+        },
+        3000));
+
+    // _NET_CLIENT_LIST contains our window and _NET_ACTIVE_WINDOW tracks focus.
+    comp.focusView(vid);
+    QVERIFY(pumpUntil(
+        comp, obsDisp,
+        [&]() {
+            const auto clientList = readXU32ListProp(xconn, screen->root, aClientList);
+            const auto activeWins = readXU32ListProp(xconn, screen->root, aActiveWin);
+            return std::find(clientList.begin(), clientList.end(), win) != clientList.end() && !activeWins.empty()
+                && activeWins[0] == win;
+        },
+        3000));
+
+    // Maximize & fullscreen update _NET_WM_STATE on X11.
+    QVERIFY(comp.setViewMaximized(vid, true));
+    QVERIFY(comp.isViewMaximized(vid));
+    QVERIFY(pumpUntil(
+        comp, obsDisp,
+        [&]() {
+            const auto states = readXU32ListProp(xconn, win, aNetWmState);
+            return std::find(states.begin(), states.end(), aMaxHorz) != states.end();
+        },
+        3000));
+
+    QVERIFY(comp.setViewFullscreen(vid, true));
+    QVERIFY(comp.isViewFullscreen(vid));
+    QVERIFY(pumpUntil(
+        comp, obsDisp,
+        [&]() {
+            const auto states = readXU32ListProp(xconn, win, aNetWmState);
+            return std::find(states.begin(), states.end(), aFullscreen) != states.end();
+        },
+        3000));
+
+    // Override-redirect popup window maps above views without creating a managed view or stealing focus.
+    const xcb_window_t popup = xcb_generate_id(xconn);
+    const std::uint32_t orMask = XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT;
+    const std::uint32_t orVals[2] = {screen->black_pixel, 1};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, popup, screen->root, 60, 70, 120, 80, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, orMask, orVals);
+    xcb_map_window(xconn, popup);
+    drawSolidX11Window(xconn, popup, 120, 80, 0xFFCC4422u);
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            bool foundOr = false;
+            comp.surfaces().forEach([&](SurfaceId, const SurfaceHot& sh, const SurfaceCold&) {
+                if (sh.xwaylandOverrideRedirect && sh.committed.mapped) {
+                    foundOr = true;
+                }
+            });
+            return foundOr;
+        },
+        3000));
+    QCOMPARE(comp.views().ids().size(), std::size_t{1});
+    QCOMPARE(comp.activeView(), vid);
+
+    // closeView sends WM_DELETE_WINDOW client message.
+    comp.closeView(vid);
+    bool gotDelete = false;
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                if ((ev->response_type & ~0x80u) == XCB_CLIENT_MESSAGE) {
+                    const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                    if (cm->window == win && cm->type == aWmProtocols && cm->data.data32[0] == aWmDelete) {
+                        gotDelete = true;
+                    }
+                }
+                std::free(ev);
+            }
+            return gotDelete;
+        },
+        2000));
+    QVERIFY(gotDelete);
+
+    xcb_destroy_window(xconn, popup);
+    xcb_destroy_window(xconn, win);
+    xcb_flush(xconn);
+}
+
+void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-sync"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.displayNumberStart = 55;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    const xcb_atom_t aWmProtocols = internXAtom(xconn, "WM_PROTOCOLS");
+    const xcb_atom_t aSyncReq = internXAtom(xconn, "_NET_WM_SYNC_REQUEST");
+    const xcb_atom_t aSyncCounter = internXAtom(xconn, "_NET_WM_SYNC_REQUEST_COUNTER");
+
+    // Initialize SYNC extension on client side and create counter.
+    const xcb_sync_initialize_cookie_t sc = xcb_sync_initialize(xconn, 3, 1);
+    xcb_sync_initialize_reply_t* sr = xcb_sync_initialize_reply(xconn, sc, nullptr);
+    QVERIFY(sr != nullptr);
+    std::free(sr);
+
+    const xcb_sync_counter_t counter = xcb_generate_id(xconn);
+    xcb_sync_create_counter(xconn, counter, xcb_sync_int64_t{0, 0});
+
+    const xcb_window_t win = xcb_generate_id(xconn);
+    const std::uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, win, screen->root, 0, 0, 300, 200, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                      screen->root_visual, mask, vals);
+
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, aWmProtocols, XCB_ATOM_ATOM, 32, 1, &aSyncReq);
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, aSyncCounter, XCB_ATOM_CARDINAL, 32, 1, &counter);
+
+    xcb_size_hints_t sh{};
+    xcb_icccm_size_hints_set_min_size(&sh, 200, 150);
+    xcb_icccm_size_hints_set_max_size(&sh, 600, 450);
+    xcb_icccm_size_hints_set_base_size(&sh, 200, 150);
+    xcb_icccm_size_hints_set_resize_inc(&sh, 20, 10);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
+
+    xcb_map_window(xconn, win);
+    drawSolidX11Window(xconn, win, 300, 200, 0xFF228844u);
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            if (comp.views().ids().empty()) {
+                return false;
+            }
+            const ViewHot* vh = comp.views().hot(comp.views().ids().front());
+            return vh && vh->mapped;
+        },
+        4000));
+
+    const ViewId vid = comp.views().ids().front();
+
+    // Begin an atomic layout transaction with an unaligned target (315x227).
+    // WM_NORMAL_HINTS must clamp it to 300x220 and hold the transaction until _NET_WM_SYNC_REQUEST is acked.
+    const LayoutTransactionTarget target{vid, RectI{10, 20, 315, 227}, true};
+    const std::uint64_t txId = comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+    QVERIFY(txId != 0);
+    QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+    QCOMPARE(comp.layoutTransactions().activeEntries().size(), std::size_t{1});
+    QCOMPARE(comp.layoutTransactions().activeEntries()[0].targetGeometry, (RectI{10, 20, 300, 220}));
+
+    // X11 client receives _NET_WM_SYNC_REQUEST and advances its XSyncCounter.
+    bool gotSyncReq = false;
+    xcb_sync_int64_t requestedVal{0, 0};
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                if ((ev->response_type & ~0x80u) == XCB_CLIENT_MESSAGE) {
+                    const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                    if (cm->window == win && cm->type == aWmProtocols && cm->data.data32[0] == aSyncReq) {
+                        requestedVal.lo = cm->data.data32[2];
+                        requestedVal.hi = static_cast<std::int32_t>(cm->data.data32[3]);
+                        gotSyncReq = true;
+                    }
+                }
+                std::free(ev);
+            }
+            return gotSyncReq;
+        },
+        3000));
+    QVERIFY(gotSyncReq);
+    // ConfigureNotify arrives before the XSyncCounter ack; geometry must remain at the pre-transaction rect until ack.
+    QCOMPARE(comp.views().hot(vid)->geometry, (RectI{0, 0, 300, 200}));
+
+    drawSolidX11Window(xconn, win, 300, 220, 0xFF228844u);
+    xcb_sync_set_counter(xconn, counter, requestedVal);
+    xcb_flush(xconn);
+
+    // Transaction must complete cleanly on the alarm notification without timing out.
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.layoutTransactions().hasActiveTransaction();
+        },
+        3000));
+    QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
+    const ViewHot* vh = comp.views().hot(vid);
+    QVERIFY(vh != nullptr);
+    QCOMPARE(vh->geometry, (RectI{10, 20, 300, 220}));
+
+    xcb_sync_destroy_counter(xconn, counter);
+    xcb_destroy_window(xconn, win);
+    xcb_flush(xconn);
+}
+
+void TestPhase10Xwayland::clipboardAndPrimaryBridgeWithIncrBothDirections()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-clip"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.displayNumberStart = 60;
+    opts.incrChunkThresholdBytes = 2048; // Low threshold so 10 KiB tests full INCR chunking
+    QVERIFY(xwMgr.start(comp, opts));
+
+    wl_display* wlDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(wlDisp != nullptr);
+    Phase10WlClient wlC;
+    wl_registry* reg = wl_display_get_registry(wlDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &wlC);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyWlClient(wlC);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(wlDisp);
+        xwMgr.stop();
+        comp.shutdown();
+    });
+
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return xwMgr.isReady() && wlC.dataMgr && wlC.primaryMgr && wlC.seat;
+        },
+        5000));
+
+    wlC.dataDev = wl_data_device_manager_get_data_device(wlC.dataMgr, wlC.seat);
+    wl_data_device_add_listener(wlC.dataDev, &kDataDeviceListener, &wlC);
+    wlC.primaryDev = zwp_primary_selection_device_manager_v1_get_device(wlC.primaryMgr, wlC.seat);
+    zwp_primary_selection_device_v1_add_listener(wlC.primaryDev, &kPrimaryDeviceListener, &wlC);
+
+    // Map a Wayland toplevel so the Wayland client has keyboard focus for selections.
+    wl_surface* wlSurf = wl_compositor_create_surface(wlC.compositor);
+    xdg_surface* xSurf = xdg_wm_base_get_xdg_surface(wlC.xdgWmBase, wlSurf);
+    xdg_surface_add_listener(xSurf, &kXdgSurfaceListener, &wlC);
+    xdg_toplevel* xTop = xdg_surface_get_toplevel(xSurf);
+    xdg_toplevel_add_listener(xTop, &kXdgToplevelListener, &wlC);
+    wl_buffer* shmBuf = nullptr;
+    auto wlSurfGuard = qScopeGuard([&]() {
+        xdg_toplevel_destroy(xTop);
+        xdg_surface_destroy(xSurf);
+        if (shmBuf) {
+            wl_buffer_destroy(shmBuf);
+        }
+        wl_surface_destroy(wlSurf);
+    });
+    wl_surface_commit(wlSurf);
+    for (int i = 0; i < 6; ++i) {
+        pumpOnce(comp, wlDisp, 2);
+    }
+    shmBuf = createShmBuffer(wlC.shm, 300, 200);
+    QVERIFY(shmBuf != nullptr);
+    wl_surface_attach(wlSurf, shmBuf, 0, 0);
+    wl_surface_commit(wlSurf);
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return !comp.views().ids().empty();
+        },
+        2000));
+    comp.focusView(comp.views().ids().front());
+    for (int i = 0; i < 4; ++i) {
+        pumpOnce(comp, wlDisp, 2);
+    }
+
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, wlDisp, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    const xcb_atom_t aClipboard = internXAtom(xconn, "CLIPBOARD");
+    const xcb_atom_t aPrimary = internXAtom(xconn, "PRIMARY");
+    const xcb_atom_t aUtf8 = internXAtom(xconn, "UTF8_STRING");
+    const xcb_atom_t aTargets = internXAtom(xconn, "TARGETS");
+    const xcb_atom_t aIncr = internXAtom(xconn, "INCR");
+    const xcb_atom_t aDestProp = internXAtom(xconn, "_TEST_CLIP_DEST");
+
+    const xcb_window_t xwin = xcb_generate_id(xconn);
+    const std::uint32_t evMask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, xwin, screen->root, 0, 0, 10, 10, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
+                      XCB_COPY_FROM_PARENT, XCB_CW_EVENT_MASK, &evMask);
+    xcb_flush(xconn);
+
+    // 1. Wayland -> X11 large INCR clipboard (10 KiB).
+    std::string largeWlData;
+    largeWlData.reserve(10240);
+    for (int i = 0; i < 1024; ++i) {
+        largeWlData += "0123456789";
+    }
+    wlC.outgoingPayload = largeWlData;
+    wl_data_source* wlSrc = wl_data_device_manager_create_data_source(wlC.dataMgr);
+    auto wlSrcGuard = qScopeGuard([&]() {
+        wl_data_source_destroy(wlSrc);
+    });
+    wl_data_source_add_listener(wlSrc, &kDataSourceListener, &wlC);
+    wl_data_source_offer(wlSrc, "text/plain;charset=utf-8");
+    wl_data_device_set_selection(wlC.dataDev, wlSrc, 1);
+    for (int i = 0; i < 8; ++i) {
+        pumpOnce(comp, wlDisp, 5);
+    }
+
+    xcb_convert_selection(xconn, xwin, aClipboard, aUtf8, aDestProp, XCB_CURRENT_TIME);
+    xcb_flush(xconn);
+
+    std::string receivedInX11;
+    bool x11IncrMode = false;
+    bool x11Done = false;
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                const std::uint8_t t = ev->response_type & ~0x80u;
+                if (t == XCB_SELECTION_NOTIFY) {
+                    const auto* sn = reinterpret_cast<const xcb_selection_notify_event_t*>(ev);
+                    if (sn->property == aDestProp) {
+                        xcb_get_property_reply_t* r = xcb_get_property_reply(
+                            xconn,
+                            xcb_get_property(xconn, 1, xwin, aDestProp, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1FFFFFFFu),
+                            nullptr);
+                        if (r) {
+                            if (r->type == aIncr) {
+                                x11IncrMode = true;
+                            } else {
+                                const int len = xcb_get_property_value_length(r);
+                                if (len > 0) {
+                                    receivedInX11.append(static_cast<const char*>(xcb_get_property_value(r)),
+                                                         static_cast<std::size_t>(len));
+                                }
+                                x11Done = true;
+                            }
+                            std::free(r);
+                            xcb_flush(xconn);
+                        }
+                    }
+                } else if (t == XCB_PROPERTY_NOTIFY && x11IncrMode) {
+                    const auto* pn = reinterpret_cast<const xcb_property_notify_event_t*>(ev);
+                    if (pn->window == xwin && pn->atom == aDestProp && pn->state == XCB_PROPERTY_NEW_VALUE) {
+                        xcb_get_property_reply_t* r = xcb_get_property_reply(
+                            xconn,
+                            xcb_get_property(xconn, 1, xwin, aDestProp, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1FFFFFFFu),
+                            nullptr);
+                        if (r) {
+                            const int len = xcb_get_property_value_length(r);
+                            if (len <= 0) {
+                                x11Done = true;
+                            } else {
+                                receivedInX11.append(static_cast<const char*>(xcb_get_property_value(r)),
+                                                     static_cast<std::size_t>(len));
+                            }
+                            std::free(r);
+                            xcb_flush(xconn);
+                        }
+                    }
+                }
+                std::free(ev);
+            }
+            return x11Done;
+        },
+        4000));
+
+    QVERIFY(x11IncrMode);
+    QCOMPARE(receivedInX11, largeWlData);
+    QVERIFY(xwMgr.selection().outgoingIncrCount() >= 1);
+
+    // 2. X11 -> Wayland PRIMARY (small) and CLIPBOARD (large 10 KiB INCR).
+    std::string largeX11Data;
+    largeX11Data.reserve(10240);
+    for (int i = 0; i < 1024; ++i) {
+        largeX11Data += "ABCDEFGHIJ";
+    }
+    const std::string smallPrimaryData = "primary-from-x11";
+
+    xcb_set_selection_owner(xconn, xwin, aPrimary, XCB_CURRENT_TIME);
+    xcb_set_selection_owner(xconn, xwin, aClipboard, XCB_CURRENT_TIME);
+    xcb_flush(xconn);
+
+    // State for X11 side responding to TARGETS and INCR SelectionRequests.
+    xcb_window_t incrRequestor = XCB_WINDOW_NONE;
+    xcb_atom_t incrProp = XCB_ATOM_NONE;
+    std::size_t incrOffset = 0;
+    bool incrActive = false;
+
+    auto serveX11Events = [&]() {
+        while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+            const std::uint8_t t = ev->response_type & ~0x80u;
+            if (t == XCB_SELECTION_REQUEST) {
+                const auto* sr = reinterpret_cast<const xcb_selection_request_event_t*>(ev);
+                const xcb_atom_t prop = (sr->property != XCB_ATOM_NONE) ? sr->property : sr->target;
+                if (sr->target == aTargets) {
+                    const xcb_atom_t list[2] = {aTargets, aUtf8};
+                    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, sr->requestor, prop, XCB_ATOM_ATOM, 32, 2, list);
+                } else if (sr->selection == aPrimary) {
+                    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, sr->requestor, prop, sr->target, 8,
+                                        static_cast<std::uint32_t>(smallPrimaryData.size()), smallPrimaryData.data());
+                } else {
+                    // Send CLIPBOARD via INCR!
+                    const std::uint32_t maskReq = XCB_EVENT_MASK_PROPERTY_CHANGE;
+                    xcb_change_window_attributes(xconn, sr->requestor, XCB_CW_EVENT_MASK, &maskReq);
+                    const std::uint32_t totalLen = static_cast<std::uint32_t>(largeX11Data.size());
+                    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, sr->requestor, prop, aIncr, 32, 1, &totalLen);
+                    incrRequestor = sr->requestor;
+                    incrProp = prop;
+                    incrOffset = 0;
+                    incrActive = true;
+                }
+                xcb_selection_notify_event_t sn{};
+                sn.response_type = XCB_SELECTION_NOTIFY;
+                sn.time = sr->time;
+                sn.requestor = sr->requestor;
+                sn.selection = sr->selection;
+                sn.target = sr->target;
+                sn.property = prop;
+                xcb_send_event(xconn, 0, sr->requestor, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&sn));
+                xcb_flush(xconn);
+            } else if (t == XCB_PROPERTY_NOTIFY && incrActive) {
+                const auto* pn = reinterpret_cast<const xcb_property_notify_event_t*>(ev);
+                if (pn->window == incrRequestor && pn->atom == incrProp && pn->state == XCB_PROPERTY_DELETE) {
+                    if (incrOffset < largeX11Data.size()) {
+                        const std::size_t chunk = std::min<std::size_t>(2048, largeX11Data.size() - incrOffset);
+                        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, incrRequestor, incrProp, aUtf8, 8,
+                                            static_cast<std::uint32_t>(chunk), largeX11Data.data() + incrOffset);
+                        incrOffset += chunk;
+                    } else {
+                        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, incrRequestor, incrProp, aUtf8, 8, 0,
+                                            nullptr);
+                        incrActive = false;
+                    }
+                    xcb_flush(xconn);
+                }
+            }
+            std::free(ev);
+        }
+    };
+
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            serveX11Events();
+            return wlC.currentClipboardOffer != nullptr && wlC.currentPrimaryOffer != nullptr;
+        },
+        4000));
+
+    // Read PRIMARY selection from X11 in Wayland client.
+    int pFds[2] = {-1, -1};
+    QCOMPARE(::pipe2(pFds, O_CLOEXEC | O_NONBLOCK), 0);
+    auto pFdGuard = qScopeGuard([&]() {
+        if (pFds[0] >= 0) {
+            ::close(pFds[0]);
+        }
+    });
+    zwp_primary_selection_offer_v1_receive(wlC.currentPrimaryOffer, "text/plain;charset=utf-8", pFds[1]);
+    ::close(pFds[1]);
+
+    std::string gotPrimary;
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            serveX11Events();
+            char buf[512];
+            while (true) {
+                const ssize_t n = ::read(pFds[0], buf, sizeof(buf));
+                if (n > 0) {
+                    gotPrimary.append(buf, static_cast<std::size_t>(n));
+                } else if (n == 0) {
+                    return true;
+                } else {
+                    break;
+                }
+            }
+            return false;
+        },
+        3000));
+    ::close(pFds[0]);
+    pFds[0] = -1;
+    QCOMPARE(gotPrimary, smallPrimaryData);
+
+    // Read large 10 KiB INCR CLIPBOARD from X11 in Wayland client.
+    int cFds[2] = {-1, -1};
+    QCOMPARE(::pipe2(cFds, O_CLOEXEC | O_NONBLOCK), 0);
+    auto cFdGuard = qScopeGuard([&]() {
+        if (cFds[0] >= 0) {
+            ::close(cFds[0]);
+        }
+    });
+    wl_data_offer_receive(wlC.currentClipboardOffer, "text/plain;charset=utf-8", cFds[1]);
+    ::close(cFds[1]);
+
+    std::string gotClip;
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            serveX11Events();
+            char buf[2048];
+            while (true) {
+                const ssize_t n = ::read(cFds[0], buf, sizeof(buf));
+                if (n > 0) {
+                    gotClip.append(buf, static_cast<std::size_t>(n));
+                } else if (n == 0) {
+                    return true;
+                } else {
+                    break;
+                }
+            }
+            return false;
+        },
+        4000));
+    ::close(cFds[0]);
+    cFds[0] = -1;
+    QCOMPARE(gotClip, largeX11Data);
+    QVERIFY(xwMgr.selection().incomingIncrCount() >= 1);
+
+    xcb_destroy_window(xconn, xwin);
+    xcb_flush(xconn);
+}
+
+void TestPhase10Xwayland::xdndV5DragAndDropBridgeBothDirections()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-dnd"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.displayNumberStart = 65;
+    QVERIFY(xwMgr.start(comp, opts));
+
+    wl_display* wlDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(wlDisp != nullptr);
+    Phase10WlClient wlC;
+    wl_registry* reg = wl_display_get_registry(wlDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &wlC);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyWlClient(wlC);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(wlDisp);
+        xwMgr.stop();
+        comp.shutdown();
+    });
+
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return xwMgr.isReady() && wlC.dataMgr && wlC.seat && wlC.xdgWmBase;
+        },
+        5000));
+
+    wlC.pointer = wl_seat_get_pointer(wlC.seat);
+    wl_pointer_add_listener(wlC.pointer, &kPointerListener, &wlC);
+    wlC.dataDev = wl_data_device_manager_get_data_device(wlC.dataMgr, wlC.seat);
+    wl_data_device_add_listener(wlC.dataDev, &kDataDeviceListener, &wlC);
+
+    // Map a Wayland window at (0, 0, 300, 300).
+    wl_surface* wlSurf = wl_compositor_create_surface(wlC.compositor);
+    xdg_surface* xSurf = xdg_wm_base_get_xdg_surface(wlC.xdgWmBase, wlSurf);
+    xdg_surface_add_listener(xSurf, &kXdgSurfaceListener, &wlC);
+    xdg_toplevel* xTop = xdg_surface_get_toplevel(xSurf);
+    xdg_toplevel_add_listener(xTop, &kXdgToplevelListener, &wlC);
+    wl_buffer* shmBuf = nullptr;
+    auto wlSurfGuard = qScopeGuard([&]() {
+        xdg_toplevel_destroy(xTop);
+        xdg_surface_destroy(xSurf);
+        if (shmBuf) {
+            wl_buffer_destroy(shmBuf);
+        }
+        wl_surface_destroy(wlSurf);
+    });
+    wl_surface_commit(wlSurf);
+    for (int i = 0; i < 6; ++i) {
+        pumpOnce(comp, wlDisp, 2);
+    }
+    shmBuf = createShmBuffer(wlC.shm, 300, 300);
+    QVERIFY(shmBuf != nullptr);
+    wl_surface_attach(wlSurf, shmBuf, 0, 0);
+    wl_surface_commit(wlSurf);
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return !comp.views().ids().empty();
+        },
+        2000));
+    const ViewId wlView = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(wlView, RectI{0, 0, 300, 300}));
+
+    // Connect X11 client and map an XdndAware window at (400, 0, 300, 300).
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, wlDisp, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    const xcb_atom_t aXdndAware = internXAtom(xconn, "XdndAware");
+    const xcb_atom_t aXdndEnter = internXAtom(xconn, "XdndEnter");
+    const xcb_atom_t aXdndPosition = internXAtom(xconn, "XdndPosition");
+    const xcb_atom_t aXdndStatus = internXAtom(xconn, "XdndStatus");
+    const xcb_atom_t aXdndDrop = internXAtom(xconn, "XdndDrop");
+    const xcb_atom_t aXdndFinished = internXAtom(xconn, "XdndFinished");
+    const xcb_atom_t aXdndSelection = internXAtom(xconn, "XdndSelection");
+    const xcb_atom_t aXdndActionCopy = internXAtom(xconn, "XdndActionCopy");
+    const xcb_atom_t aUtf8 = internXAtom(xconn, "UTF8_STRING");
+    const xcb_atom_t aDropProp = internXAtom(xconn, "_TEST_DROP_PROP");
+
+    const xcb_window_t xwin = xcb_generate_id(xconn);
+    const std::uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    const std::uint32_t vals[2] = {screen->white_pixel,
+                                   XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, xwin, screen->root, 400, 0, 300, 300, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
+    const std::uint32_t ver5 = 5;
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, xwin, aXdndAware, XCB_ATOM_ATOM, 32, 1, &ver5);
+    xcb_map_window(xconn, xwin);
+    drawSolidX11Window(xconn, xwin, 300, 300, 0xFF5577AAu);
+
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            if (comp.views().ids().size() < 2) {
+                return false;
+            }
+            for (const ViewId vid : comp.views().ids()) {
+                if (const ViewHot* vh = comp.views().hot(vid); vh && vh->isXwayland && vh->mapped) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        4000));
+
+    // 1. Wayland -> X11 DnD.
+    comp.injectPointerMotionAbsolute(10, 50.0, 50.0);
+    comp.injectPointerButton(15, 272 /*BTN_LEFT*/, true);
+    comp.injectPointerFrame();
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return wlC.lastButtonSerial != 0;
+        },
+        2000));
+
+    wlC.outgoingPayload = "dropped-from-wl";
+    wl_data_source* dragSrc = wl_data_device_manager_create_data_source(wlC.dataMgr);
+    auto dragSrcGuard = qScopeGuard([&]() {
+        if (dragSrc) {
+            wl_data_source_destroy(dragSrc);
+        }
+    });
+    wl_data_source_add_listener(dragSrc, &kDataSourceListener, &wlC);
+    wl_data_source_offer(dragSrc, "text/plain;charset=utf-8");
+    wl_data_source_set_actions(dragSrc, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    wl_data_device_start_drag(wlC.dataDev, dragSrc, wlSurf, nullptr, wlC.lastButtonSerial);
+    for (int i = 0; i < 6; ++i) {
+        pumpOnce(comp, wlDisp, 2);
+    }
+
+    // Move pointer over X11 window at (450, 50).
+    comp.injectPointerMotionAbsolute(20, 450.0, 50.0);
+    comp.injectPointerFrame();
+
+    bool gotXdndEnter = false;
+    bool gotXdndPos = false;
+    xcb_window_t xdndSrcWin = XCB_WINDOW_NONE;
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                if ((ev->response_type & ~0x80u) == XCB_CLIENT_MESSAGE) {
+                    const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                    if (cm->type == aXdndEnter) {
+                        gotXdndEnter = true;
+                        xdndSrcWin = cm->data.data32[0];
+                    } else if (cm->type == aXdndPosition) {
+                        gotXdndPos = true;
+                        xdndSrcWin = cm->data.data32[0];
+                        // Reply XdndStatus (accepted, COPY).
+                        xcb_client_message_event_t st{};
+                        st.response_type = XCB_CLIENT_MESSAGE;
+                        st.format = 32;
+                        st.window = xdndSrcWin;
+                        st.type = aXdndStatus;
+                        st.data.data32[0] = xwin;
+                        st.data.data32[1] = 1u;
+                        st.data.data32[4] = aXdndActionCopy;
+                        xcb_send_event(xconn, 0, xdndSrcWin, XCB_EVENT_MASK_NO_EVENT,
+                                       reinterpret_cast<const char*>(&st));
+                        xcb_flush(xconn);
+                    }
+                }
+                std::free(ev);
+            }
+            return gotXdndEnter && gotXdndPos && wlC.sourceTargetCount > 0;
+        },
+        3000));
+    QCOMPARE(wlC.lastSourceAction, static_cast<std::uint32_t>(WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY));
+
+    // Release pointer button to drop.
+    comp.injectPointerButton(30, 272 /*BTN_LEFT*/, false);
+    comp.injectPointerFrame();
+
+    std::string droppedInX11;
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                const std::uint8_t t = ev->response_type & ~0x80u;
+                if (t == XCB_CLIENT_MESSAGE) {
+                    const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                    if (cm->type == aXdndDrop) {
+                        xcb_convert_selection(xconn, xwin, aXdndSelection, aUtf8, aDropProp, XCB_CURRENT_TIME);
+                        xcb_flush(xconn);
+                    }
+                } else if (t == XCB_SELECTION_NOTIFY) {
+                    const auto* sn = reinterpret_cast<const xcb_selection_notify_event_t*>(ev);
+                    if (sn->property == aDropProp) {
+                        droppedInX11 = readXStringProp(xconn, xwin, aDropProp);
+                        xcb_client_message_event_t fin{};
+                        fin.response_type = XCB_CLIENT_MESSAGE;
+                        fin.format = 32;
+                        fin.window = xdndSrcWin;
+                        fin.type = aXdndFinished;
+                        fin.data.data32[0] = xwin;
+                        fin.data.data32[1] = 1u;
+                        fin.data.data32[2] = aXdndActionCopy;
+                        xcb_send_event(xconn, 0, xdndSrcWin, XCB_EVENT_MASK_NO_EVENT,
+                                       reinterpret_cast<const char*>(&fin));
+                        xcb_flush(xconn);
+                    }
+                }
+                std::free(ev);
+            }
+            return !droppedInX11.empty() && wlC.sourceFinishedCount > 0;
+        },
+        3000));
+    QCOMPARE(droppedInX11, std::string("dropped-from-wl"));
+    wl_data_source_destroy(dragSrc);
+    dragSrc = nullptr;
+
+    // 2. X11 -> Wayland DnD.
+    if (wlC.activeDndOffer) {
+        delete static_cast<OfferMimesCollector*>(wl_data_offer_get_user_data(wlC.activeDndOffer));
+        wl_data_offer_destroy(wlC.activeDndOffer);
+        wlC.activeDndOffer = nullptr;
+    }
+    wlC.dndEnterCount = 0;
+    wlC.dndDropCount = 0;
+    const xcb_window_t proxyWin = xwMgr.selection().selectionWindow();
+    QVERIFY(proxyWin != XCB_WINDOW_NONE);
+    xcb_set_selection_owner(xconn, xwin, aXdndSelection, XCB_CURRENT_TIME);
+    const std::string x11DropPayload = "dropped-from-x11";
+
+    auto sendToProxy = [&](xcb_atom_t type, std::uint32_t d0, std::uint32_t d1, std::uint32_t d2, std::uint32_t d3,
+                           std::uint32_t d4) {
+        xcb_client_message_event_t cm{};
+        cm.response_type = XCB_CLIENT_MESSAGE;
+        cm.format = 32;
+        cm.window = proxyWin;
+        cm.type = type;
+        cm.data.data32[0] = d0;
+        cm.data.data32[1] = d1;
+        cm.data.data32[2] = d2;
+        cm.data.data32[3] = d3;
+        cm.data.data32[4] = d4;
+        xcb_send_event(xconn, 0, proxyWin, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&cm));
+        xcb_flush(xconn);
+    };
+
+    sendToProxy(aXdndEnter, xwin, 5u << 24, aUtf8, XCB_ATOM_NONE, XCB_ATOM_NONE);
+    sendToProxy(aXdndPosition, xwin, 0u, (50u << 16) | 50u, 100u, aXdndActionCopy);
+
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return wlC.dndEnterCount > 0 && wlC.activeDndOffer != nullptr;
+        },
+        3000));
+
+    wl_data_offer_accept(wlC.activeDndOffer, wlC.lastDndEnterSerial, "text/plain;charset=utf-8");
+    wl_data_offer_set_actions(wlC.activeDndOffer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                              WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    for (int i = 0; i < 6; ++i) {
+        pumpOnce(comp, wlDisp, 2);
+    }
+
+    sendToProxy(aXdndDrop, xwin, 0u, XCB_CURRENT_TIME, 0u, 0u);
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return wlC.dndDropCount > 0;
+        },
+        3000));
+
+    int dFds[2] = {-1, -1};
+    QCOMPARE(::pipe2(dFds, O_CLOEXEC | O_NONBLOCK), 0);
+    auto dFdGuard = qScopeGuard([&]() {
+        if (dFds[0] >= 0) {
+            ::close(dFds[0]);
+        }
+    });
+    wl_data_offer_receive(wlC.activeDndOffer, "text/plain;charset=utf-8", dFds[1]);
+    ::close(dFds[1]);
+
+    std::string droppedInWl;
+    bool gotX11Status = false;
+    bool gotX11Finished = false;
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                const std::uint8_t t = ev->response_type & ~0x80u;
+                if (t == XCB_SELECTION_REQUEST) {
+                    const auto* sr = reinterpret_cast<const xcb_selection_request_event_t*>(ev);
+                    const xcb_atom_t prop = (sr->property != XCB_ATOM_NONE) ? sr->property : sr->target;
+                    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, sr->requestor, prop, sr->target, 8,
+                                        static_cast<std::uint32_t>(x11DropPayload.size()), x11DropPayload.data());
+                    xcb_selection_notify_event_t sn{};
+                    sn.response_type = XCB_SELECTION_NOTIFY;
+                    sn.time = sr->time;
+                    sn.requestor = sr->requestor;
+                    sn.selection = sr->selection;
+                    sn.target = sr->target;
+                    sn.property = prop;
+                    xcb_send_event(xconn, 0, sr->requestor, XCB_EVENT_MASK_NO_EVENT,
+                                   reinterpret_cast<const char*>(&sn));
+                    xcb_flush(xconn);
+                } else if (t == XCB_CLIENT_MESSAGE) {
+                    const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                    if (cm->type == aXdndStatus && (cm->data.data32[1] & 1u) != 0) {
+                        gotX11Status = true;
+                    } else if (cm->type == aXdndFinished && (cm->data.data32[1] & 1u) != 0) {
+                        gotX11Finished = true;
+                    }
+                }
+                std::free(ev);
+            }
+            char buf[256];
+            while (true) {
+                const ssize_t n = ::read(dFds[0], buf, sizeof(buf));
+                if (n > 0) {
+                    droppedInWl.append(buf, static_cast<std::size_t>(n));
+                } else {
+                    break;
+                }
+            }
+            return droppedInWl == x11DropPayload;
+        },
+        3000));
+    ::close(dFds[0]);
+    dFds[0] = -1;
+
+    wl_data_offer_finish(wlC.activeDndOffer);
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                if ((ev->response_type & ~0x80u) == XCB_CLIENT_MESSAGE) {
+                    const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                    if (cm->type == aXdndStatus && (cm->data.data32[1] & 1u) != 0) {
+                        gotX11Status = true;
+                    } else if (cm->type == aXdndFinished && (cm->data.data32[1] & 1u) != 0) {
+                        gotX11Finished = true;
+                    }
+                }
+                std::free(ev);
+            }
+            return gotX11Finished;
+        },
+        3000));
+
+    QVERIFY(gotX11Status);
+    QVERIFY(gotX11Finished);
+
+    // Regression: start a second X11 -> Wayland drag while the first dropped wl_data_offer is still alive.
+    const int prevEnterCount = wlC.dndEnterCount;
+    sendToProxy(aXdndEnter, xwin, 5u << 24, aUtf8, XCB_ATOM_NONE, XCB_ATOM_NONE);
+    sendToProxy(aXdndPosition, xwin, 0u, (60u << 16) | 60u, 200u, aXdndActionCopy);
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return wlC.dndEnterCount > prevEnterCount;
+        },
+        3000));
+    const xcb_atom_t aXdndLeave = internXAtom(xconn, "XdndLeave");
+    sendToProxy(aXdndLeave, xwin, 0u, 0u, 0u, 0u);
+    for (int i = 0; i < 6; ++i) {
+        pumpOnce(comp, wlDisp, 2);
+    }
+
+    xcb_destroy_window(xconn, xwin);
+    xcb_flush(xconn);
+}
+
+void TestPhase10Xwayland::mixedScaleAppScaleAndCompositorScale()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    OutputSpec out1;
+    out1.name = "DP-1";
+    out1.width = 1280;
+    out1.height = 720;
+    out1.scale = 1.0;
+    out1.x = 0;
+    out1.y = 0;
+    out1.hasExplicitPosition = true;
+
+    OutputSpec out2;
+    out2.name = "DP-2";
+    out2.width = 2560;
+    out2.height = 1440;
+    out2.scale = 2.0;
+    out2.x = 1280;
+    out2.y = 0;
+    out2.hasExplicitPosition = true;
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{out1, out2}), "phosphor-p10-mixed"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 70;
+    QVERIFY(xwMgr.start(comp, opts));
+
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    QCOMPARE(xwMgr.effectiveScale(), 2.0);
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    const xcb_atom_t aResMgr = internXAtom(xconn, "RESOURCE_MANAGER");
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return readXStringProp(xconn, screen->root, aResMgr).find("Xft.dpi:\t192") != std::string::npos;
+        },
+        3000));
+
+    // Map an X11 window positioned on DP-2 in 2x X11 coordinates: (2560, 0, 800, 600).
+    // In Phosphor logical space this maps to (1280, 0, 400, 300) with native 800x600 buffer.
+    const xcb_window_t win = xcb_generate_id(xconn);
+    const std::uint32_t mask = XCB_CW_BACK_PIXEL;
+    const std::uint32_t vals[1] = {screen->white_pixel};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, win, screen->root, 2560, 0, 800, 600, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
+    xcb_map_window(xconn, win);
+    drawSolidX11Window(xconn, win, 800, 600, 0xFF4488CCu);
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            if (comp.views().ids().empty()) {
+                return false;
+            }
+            const ViewHot* vh = comp.views().hot(comp.views().ids().front());
+            return vh && vh->mapped && vh->surface.isValid();
+        },
+        4000));
+
+    const ViewId vid = comp.views().ids().front();
+    const ViewHot* vh = comp.views().hot(vid);
+    QVERIFY(vh != nullptr);
+    const SurfaceHot* sh = comp.surfaces().hot(vh->surface);
+    QVERIFY(sh != nullptr);
+
+    QCOMPARE(vh->geometry, (RectI{1280, 0, 400, 300}));
+    QCOMPARE(sh->committed.bufferWidth, 800);
+    QCOMPARE(sh->committed.bufferHeight, 600);
+    QCOMPARE(sh->committed.surfaceWidth, 400);
+    QCOMPARE(sh->committed.surfaceHeight, 300);
+
+    // Hit-test inside the 2x-scaled X11 window resolves ViewId in logical space.
+    double hitLx = 0.0;
+    double hitLy = 0.0;
+    ViewId hitVid;
+    QVERIFY(comp.surfaceAt(1280.0 + 100.0, 100.0, hitLx, hitLy, &hitVid).isValid());
+    QCOMPARE(hitVid, vid);
+
+    // Switch live to CompositorScale mode -> effectiveScale becomes 1.0 and Xft.dpi updates to 96.
+    xwMgr.setScaleMode(XwaylandScaleMode::CompositorScale);
+    QCOMPARE(xwMgr.effectiveScale(), 1.0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return readXStringProp(xconn, screen->root, aResMgr).find("Xft.dpi:\t96") != std::string::npos;
+        },
+        3000));
+
+    xcb_destroy_window(xconn, win);
+    xcb_flush(xconn);
+}
+
+void TestPhase10Xwayland::xwaylandCrashRecoveryWithBackoff()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-crash"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.displayNumberStart = 75;
+    opts.initialBackoffMs = 50;
+    opts.maxCrashRestarts = 3;
+    QVERIFY(xwMgr.start(comp, opts));
+
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    const pid_t firstPid = xwMgr.server().pid();
+    const std::string firstDisplay = xwMgr.displayName();
+    QVERIFY(firstPid > 0);
+
+    // Force-kill Xwayland and verify automatic backoff restart onto the exact same DISPLAY.
+    QCOMPARE(::kill(firstPid, SIGKILL), 0);
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady() && xwMgr.server().pid() > 0 && xwMgr.server().pid() != firstPid
+                && xwMgr.server().restartCount() == 1;
+        },
+        5000));
+
+    QCOMPARE(xwMgr.server().crashCount(), 1u);
+    QCOMPARE(xwMgr.server().restartCount(), 1u);
+    QCOMPARE(xwMgr.displayName(), firstDisplay);
+
+    // Verify a fresh X11 client connects cleanly to the restarted XWayland instance.
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+}
+
+QTEST_GUILESS_MAIN(TestPhase10Xwayland)
+#include "test_phase10_xwayland.moc"

@@ -63,6 +63,7 @@ pkg_check_modules(LIBUDEV REQUIRED IMPORTED_TARGET libudev)
 pkg_check_modules(LIBINPUT REQUIRED IMPORTED_TARGET libinput)
 pkg_check_modules(LIBSEAT REQUIRED IMPORTED_TARGET libseat)
 pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon>=1.5.0)
+pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb xcb-composite xcb-icccm xcb-sync xcb-xfixes)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 pkg_get_variable(WAYLAND_PROTOCOLS_DATADIR wayland-protocols pkgdatadir)
@@ -233,6 +234,8 @@ add_library(phosphor_core STATIC
     src/wayland/xdgtoplevelicon.cpp
     src/wayland/XdgForeign.h
     src/wayland/xdgforeign.cpp
+    src/wayland/XwaylandShell.h
+    src/wayland/xwaylandshell.cpp
 )
 
 phosphor_add_wayland_server_protocol(phosphor_core "stable/xdg-shell/xdg-shell.xml" "xdg-shell")
@@ -258,6 +261,7 @@ phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-activation/xdg-a
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-dialog/xdg-dialog-v1.xml" "xdg-dialog-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml" "xdg-toplevel-icon-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/xdg-foreign/xdg-foreign-unstable-v2.xml" "xdg-foreign-unstable-v2")
+phosphor_add_wayland_server_protocol(phosphor_core "staging/xwayland-shell/xwayland-shell-v1.xml" "xwayland-shell-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/xdg-output/xdg-output-unstable-v1.xml" "xdg-output-unstable-v1")
 if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/tablet/tablet-v2.xml")
     phosphor_add_wayland_server_protocol(phosphor_core "stable/tablet/tablet-v2.xml" "tablet-v2")
@@ -576,6 +580,32 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# Rootless XWayland server, X11 WM (EWMH/ICCCM/_NET_WM_SYNC_REQUEST), and
+# CLIPBOARD/PRIMARY/XDND selection bridge (Qt-free, links libxcb, Phase 10).
+add_library(phosphor_xwayland STATIC
+    src/xwayland/XwaylandTypes.h
+    src/xwayland/XwaylandServer.h
+    src/xwayland/xwaylandserver.cpp
+    src/xwayland/XwaylandWm.h
+    src/xwayland/xwaylandwm.cpp
+    src/xwayland/XwaylandSelection.h
+    src/xwayland/xwaylandselection.cpp
+    src/xwayland/XwaylandManager.h
+    src/xwayland/xwaylandmanager.cpp
+)
+
+target_link_libraries(phosphor_xwayland
+    PUBLIC
+        phosphor_core
+        PkgConfig::XCB
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_xwayland PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
 add_executable(phosphor
     src/main.cpp
 )
@@ -585,6 +615,7 @@ target_link_libraries(phosphor
         phosphor_core
         phosphor_wayland_backend
         phosphor_drm_backend
+        phosphor_xwayland
         phosphor_qpa
         phosphor_gpu
         phosphor_input

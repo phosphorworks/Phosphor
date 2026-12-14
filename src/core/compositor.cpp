@@ -180,7 +180,7 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
         || !m_wlrLayerShell.init(this, dpy) || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy)
         || !m_foreignToplevel.init(*this, dpy) || !m_extWorkspace.init(*this, dpy)
         || !m_wlrOutputManagement.init(*this, dpy) || !m_wlrOutputPower.init(*this, dpy)
-        || !m_wlrGammaControl.init(*this, dpy)) {
+        || !m_wlrGammaControl.init(*this, dpy) || !m_xwaylandShell.init(*this, dpy)) {
         shutdown();
         return false;
     }
@@ -236,6 +236,10 @@ void Compositor::shutdown()
         }
     }
 
+    m_xwaylandHooks = XwaylandHooks{};
+    m_wlDataDevice.setBridgeHooks(DataBridgeHooks{});
+    setXwaylandClient(nullptr);
+    m_xwaylandShell.destroy();
     m_wlrGammaControl.destroy();
     m_wlrOutputPower.destroy();
     m_wlrOutputManagement.destroy();
@@ -300,6 +304,7 @@ void Compositor::shutdown()
     m_wlFractionalScale.clearBindings();
     m_wlViewporter.clearBindings();
     m_wlSeat.clearBindings();
+    m_xwaylandShell.clearBindings();
     m_wlPointerGestures.clearBindings();
     m_wlTabletV2.clearBindings();
     m_padToTabletId.clear();
@@ -433,6 +438,9 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     }
     syncLockBackdrops();
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     m_foreignToplevel.onOutputsChanged();
     m_extWorkspace.notifyWorkspacesChanged();
     if (m_observer.onOutputAdded || m_placementObserver.onOutputAdded) {
@@ -491,6 +499,9 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
 
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
@@ -551,6 +562,9 @@ bool Compositor::setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_
     if (refreshChanged) {
         m_outputManager.notifyOutputUpdated(id);
         m_wlrOutputManagement.notifyOutputsChanged();
+        if (m_xwaylandHooks.onOutputsChanged) {
+            m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+        }
         if (m_observer.onOutputUpdated) {
             m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
         }
@@ -576,6 +590,9 @@ bool Compositor::setOutputModes(OutputId id, std::vector<OutputModeInfo> modes)
     }
     oc->modes = std::move(modes);
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     return true;
 }
 bool Compositor::setOutputScale(OutputId id, double fractionalScale)
@@ -617,6 +634,9 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     }
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
@@ -665,6 +685,9 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     }
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
         const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid);
@@ -713,6 +736,9 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     syncLockBackdrops();
     m_extSessionLock.onOutputAvailabilityChanged();
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     m_foreignToplevel.onOutputsChanged();
     m_extWorkspace.notifyWorkspacesChanged();
     if (m_observer.onOutputUpdated) {
@@ -768,6 +794,9 @@ bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
     }
     oh->adaptiveSync = enabled;
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     return true;
 }
 
@@ -1058,6 +1087,9 @@ bool Compositor::removeOutput(OutputId id)
     syncLockBackdrops();
     m_extSessionLock.onOutputAvailabilityChanged();
     m_wlrOutputManagement.notifyOutputsChanged();
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
     m_extWorkspace.notifyWorkspacesChanged();
     if (bitIndex < 64) {
         if (!m_pendingFlipFeedbacks[bitIndex].empty()) {
@@ -1140,6 +1172,17 @@ void Compositor::destroySurface(SurfaceId id)
     m_wlPointerGestures.onSurfaceDestroyed(id);
     m_wlTabletV2.onSurfaceDestroyed(id);
     m_wlDataDevice.onSurfaceDestroyed(id);
+    m_xwaylandShell.onSurfaceDestroyed(id);
+    if (h->xwaylandView.isValid()) {
+        if (ViewHot* const vh = m_views.hot(h->xwaylandView); vh && vh->surface == id) {
+            vh->surface = {};
+        }
+        h->xwaylandView = {};
+    }
+    h->xwaylandOverrideRedirect = false;
+    if (m_xwaylandHooks.onSurfaceDestroyed) {
+        m_xwaylandHooks.onSurfaceDestroyed(m_xwaylandHooks.userData, id);
+    }
     for (std::uint32_t bit = 0; bit < 64; ++bit) {
         auto& st = m_outputScanoutStates[bit];
         if (st.candidateSurface == id) {
@@ -1572,6 +1615,9 @@ bool Compositor::commitSurface(SurfaceId id)
     if (hasAckedConfigure) {
         (void)m_layoutTransactions.onSurfaceCommitQueued(id, ackedConfigureSerial, commitId, m_commitQueues);
         (void)m_layoutTransactions.tryComplete(*this, currentMonotonicNs());
+    } else if (sh->role == SurfaceRole::XwaylandSurface) {
+        (void)m_layoutTransactions.onXwaylandSurfaceCommitQueued(id, commitId, m_commitQueues);
+        (void)m_layoutTransactions.tryComplete(*this, currentMonotonicNs());
     }
 
     drainCommits();
@@ -1623,8 +1669,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         clearSyncPointRefs(snapshot.syncPoints);
     };
 
-    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
-    SurfaceCold* const sc = m_surfaces.cold(surfaceId);
+    SurfaceHot* sh = m_surfaces.hot(surfaceId);
+    SurfaceCold* sc = m_surfaces.cold(surfaceId);
     if (!sh || !sc) {
         discardUnsignaledRelease();
         destroyFrameCallbackList(snapshot.frameCallbacks);
@@ -1664,7 +1710,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
     // Process xdg_surface ack_configure before validating buffer attachment so
     // ack_configure + attach + commit in the same commit is valid.
-    XdgSurfaceHot* const xdg = sh->xdgSurface.isValid() ? m_xdgSurfaces.hot(sh->xdgSurface) : nullptr;
+    XdgSurfaceHot* xdg = sh->xdgSurface.isValid() ? m_xdgSurfaces.hot(sh->xdgSurface) : nullptr;
     XdgSurfaceCold* const xdgc = sh->xdgSurface.isValid() ? m_xdgSurfaces.cold(sh->xdgSurface) : nullptr;
     if (xdg && snapshot.xdgState.hasAckedSerial) {
         xdg->lastAckedSerial = snapshot.xdgState.ackedSerial;
@@ -1693,7 +1739,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         return;
     }
 
-    LayerSurfaceHot* const layerSurf = sh->layerSurface.isValid() ? m_layerSurfaces.hot(sh->layerSurface) : nullptr;
+    LayerSurfaceHot* layerSurf = sh->layerSurface.isValid() ? m_layerSurfaces.hot(sh->layerSurface) : nullptr;
     LayerSurfaceCold* const layerSurfCold =
         sh->layerSurface.isValid() ? m_layerSurfaces.cold(sh->layerSurface) : nullptr;
     if (layerSurf && !layerSurf->closed && snapshot.layerState.hasAckedSerial) {
@@ -1713,8 +1759,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         return;
     }
 
-    SessionLockSurfaceHot* const lockSurf =
-        sh->lockSurface.isValid() ? m_sessionLockSurfaces.hot(sh->lockSurface) : nullptr;
+    SessionLockSurfaceHot* lockSurf = sh->lockSurface.isValid() ? m_sessionLockSurfaces.hot(sh->lockSurface) : nullptr;
     SessionLockSurfaceCold* const lockSurfCold =
         sh->lockSurface.isValid() ? m_sessionLockSurfaces.cold(sh->lockSurface) : nullptr;
     if (lockSurf) {
@@ -1753,6 +1798,27 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                        "ext_session_lock_surface_v1 committed with null buffer");
             }
             return;
+        }
+    }
+
+    bool xwaylandScaleChanged = false;
+    if (snapshot.hasXwaylandSerial) {
+        if (sh->committed.xwaylandSerial != 0) {
+            discardUnsignaledRelease();
+            destroyFrameCallbackList(snapshot.frameCallbacks);
+            m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+            if (!m_xwaylandShell.postAlreadyAssociatedError(surfaceId) && sc->resource) {
+                wl_client_post_implementation_error(wl_resource_get_client(sc->resource),
+                                                    "wl_surface is already associated with an X11 window");
+            }
+            return;
+        }
+        sh->committed.xwaylandSerial = snapshot.xwaylandSerial;
+    }
+    if (sh->role == SurfaceRole::XwaylandSurface) {
+        if (std::abs(sh->committed.xwaylandScale - m_xwaylandScale) > 1e-6) {
+            sh->committed.xwaylandScale = m_xwaylandScale;
+            xwaylandScaleChanged = true;
         }
     }
 
@@ -1856,7 +1922,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
     if (!isNullBufferUnmap
         && (snapshot.bufferAttached || snapshot.scaleChanged || snapshot.transformChanged
-            || snapshot.viewportSourceChanged || snapshot.viewportDestChanged)) {
+            || snapshot.viewportSourceChanged || snapshot.viewportDestChanged || xwaylandScaleChanged)) {
         std::int32_t bufW = 0;
         std::int32_t bufH = 0;
         bool hasBufferDims = false;
@@ -1886,8 +1952,12 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
                 return;
             }
-            double baseW = static_cast<double>(bufW) / static_cast<double>(scale);
-            double baseH = static_cast<double>(bufH) / static_cast<double>(scale);
+            const double xwScale = (sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001)
+                ? sh->committed.xwaylandScale
+                : 1.0;
+            const double effectiveScale = static_cast<double>(scale) * xwScale;
+            double baseW = static_cast<double>(bufW) / effectiveScale;
+            double baseH = static_cast<double>(bufH) / effectiveScale;
             if (isRotated90Or270(sh->committed.bufferTransform)) {
                 std::swap(baseW, baseH);
             }
@@ -2006,19 +2076,62 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         return;
     }
 
+    const double xwScale = (sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001)
+        ? sh->committed.xwaylandScale
+        : 1.0;
+    auto scaleRectOutward = [](const RectI& r, double s) -> RectI {
+        if (r.isEmpty() || !(s > 1.0001)) {
+            return r;
+        }
+        const std::int64_t x0 = static_cast<std::int64_t>(std::floor(static_cast<double>(r.x) / s));
+        const std::int64_t y0 = static_cast<std::int64_t>(std::floor(static_cast<double>(r.y) / s));
+        const std::int64_t x1 = static_cast<std::int64_t>(std::ceil(static_cast<double>(r.right64()) / s));
+        const std::int64_t y1 = static_cast<std::int64_t>(std::ceil(static_cast<double>(r.bottom64()) / s));
+        return RectI::fromEdges(x0, y0, x1, y1);
+    };
+    auto scaleRectInward = [](const RectI& r, double s) -> RectI {
+        if (r.isEmpty() || !(s > 1.0001)) {
+            return r;
+        }
+        const std::int64_t x0 = static_cast<std::int64_t>(std::ceil(static_cast<double>(r.x) / s));
+        const std::int64_t y0 = static_cast<std::int64_t>(std::ceil(static_cast<double>(r.y) / s));
+        const std::int64_t x1 = static_cast<std::int64_t>(std::floor(static_cast<double>(r.right64()) / s));
+        const std::int64_t y1 = static_cast<std::int64_t>(std::floor(static_cast<double>(r.bottom64()) / s));
+        return (x1 > x0 && y1 > y0) ? RectI::fromEdges(x0, y0, x1, y1) : RectI{};
+    };
+
     if (snapshot.opaqueRegionChanged) {
-        sc->committedRegions.opaqueRegion = std::move(snapshot.opaqueRegion);
+        if (xwScale > 1.0001) {
+            sc->committedRegions.opaqueRegion.clear();
+            for (const RectI& r : snapshot.opaqueRegion.rects()) {
+                const RectI scaled = scaleRectInward(r, xwScale);
+                if (!scaled.isEmpty()) {
+                    sc->committedRegions.opaqueRegion.add(scaled);
+                }
+            }
+        } else {
+            sc->committedRegions.opaqueRegion = std::move(snapshot.opaqueRegion);
+        }
     }
     if (snapshot.inputRegionChanged) {
         sh->committed.hasInputRegion = snapshot.hasInputRegion;
         sc->committedRegions.inputRegion = std::move(snapshot.inputRegion);
     }
     if (!snapshot.surfaceDamage.isEmpty()) {
-        sc->committedRegions.accumulatedDamage.unite(snapshot.surfaceDamage);
+        if (xwScale > 1.0001) {
+            for (const RectI& r : snapshot.surfaceDamage.rects()) {
+                const RectI scaled = scaleRectOutward(r, xwScale);
+                if (!scaled.isEmpty()) {
+                    sc->committedRegions.accumulatedDamage.add(scaled);
+                }
+            }
+        } else {
+            sc->committedRegions.accumulatedDamage.unite(snapshot.surfaceDamage);
+        }
     }
     if (!snapshot.bufferDamage.isEmpty() && sh->committed.bufferWidth > 0 && sh->committed.bufferHeight > 0) {
         if (sh->committed.hasViewportSource || sh->committed.hasViewportDest) {
-            const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+            const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale)) * xwScale;
             double baseW = static_cast<double>(sh->committed.bufferWidth) / scale;
             double baseH = static_cast<double>(sh->committed.bufferHeight) / scale;
             if (isRotated90Or270(sh->committed.bufferTransform)) {
@@ -2035,8 +2148,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 const double sx = dstW / srcW;
                 const double sy = dstH / srcH;
                 for (const RectI& r : snapshot.bufferDamage.rects()) {
-                    const RectI t = bufferRectToSurfaceRect(r, sh->committed.bufferWidth, sh->committed.bufferHeight,
-                                                            sh->committed.bufferScale, sh->committed.bufferTransform);
+                    const RectI t = scaleRectOutward(
+                        bufferRectToSurfaceRect(r, sh->committed.bufferWidth, sh->committed.bufferHeight,
+                                                sh->committed.bufferScale, sh->committed.bufferTransform),
+                        xwScale);
                     if (t.isEmpty()) {
                         continue;
                     }
@@ -2057,8 +2172,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         } else {
             for (const RectI& r : snapshot.bufferDamage.rects()) {
                 const RectI transformed =
-                    bufferRectToSurfaceRect(r, sh->committed.bufferWidth, sh->committed.bufferHeight,
-                                            sh->committed.bufferScale, sh->committed.bufferTransform);
+                    scaleRectOutward(bufferRectToSurfaceRect(r, sh->committed.bufferWidth, sh->committed.bufferHeight,
+                                                             sh->committed.bufferScale, sh->committed.bufferTransform),
+                                     xwScale);
                 if (!transformed.isEmpty()) {
                     sc->committedRegions.accumulatedDamage.add(transformed);
                 }
@@ -2240,6 +2356,24 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
     }
 
+    // Notify XWayland WM before computing visibility so WL_SURFACE_SERIAL
+    // association and initial map take effect for this commit's visibility,
+    // output enter, and presentation feedback latching.
+    if (snapshot.hasXwaylandSerial && m_xwaylandHooks.onSurfaceSerialCommitted) {
+        m_xwaylandHooks.onSurfaceSerialCommitted(m_xwaylandHooks.userData, surfaceId, sh->committed.xwaylandSerial);
+    }
+    if (sh->role == SurfaceRole::XwaylandSurface && m_xwaylandHooks.onSurfaceCommitted) {
+        m_xwaylandHooks.onSurfaceCommitted(m_xwaylandHooks.userData, surfaceId);
+    }
+    sh = m_surfaces.hot(surfaceId);
+    sc = m_surfaces.cold(surfaceId);
+    if (!sh || !sc) {
+        return;
+    }
+    xdg = sh->xdgSurface.isValid() ? m_xdgSurfaces.hot(sh->xdgSurface) : nullptr;
+    layerSurf = sh->layerSurface.isValid() ? m_layerSurfaces.hot(sh->layerSurface) : nullptr;
+    lockSurf = sh->lockSurface.isValid() ? m_sessionLockSurfaces.hot(sh->lockSurface) : nullptr;
+
     bool hasLiveMappableRole = (sh->role != SurfaceRole::None);
     if (sh->role == SurfaceRole::Subsurface) {
         const SubsurfaceHot* const sub = m_subsurfaces.hot(sh->subsurface);
@@ -2255,6 +2389,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         hasLiveMappableRole = (lockSurf != nullptr && lockSurf->active && lockSurf->configured && m_sessionLocked);
     } else if (sh->role == SurfaceRole::DragIcon) {
         hasLiveMappableRole = (m_wlDataDevice.isDragActive() && m_wlDataDevice.dragIconSurface() == surfaceId);
+    } else if (sh->role == SurfaceRole::XwaylandSurface) {
+        const ViewHot* const xvh = sh->xwaylandView.isValid() ? m_views.hot(sh->xwaylandView) : nullptr;
+        hasLiveMappableRole = (xvh != nullptr && xvh->mapped) || sh->xwaylandOverrideRedirect;
     }
     const bool isCursorRole = (sh->role == SurfaceRole::Cursor);
     const bool contentVisible = sh->committed.mapped && hasLiveMappableRole && (!xdg || xdg->configured);
@@ -2342,6 +2479,17 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
     }
 
+    if (sh->role == SurfaceRole::XwaylandSurface && sh->xwaylandView.isValid()) {
+        if (ViewHot* const vh = m_views.hot(sh->xwaylandView); vh && contentVisible && vh->croppedLateClient) {
+            if (sh->committed.surfaceWidth <= vh->geometry.width
+                && sh->committed.surfaceHeight <= vh->geometry.height) {
+                vh->croppedLateClient = false;
+                vh->cropExpectedSerial = 0;
+                m_scene.setClipChildren(vh->viewRootNode, false);
+            }
+        }
+    }
+
     if (contentVisible) {
         if (isCursorRole) {
             sc->committedRegions.accumulatedDamage.clear();
@@ -2416,11 +2564,14 @@ void Compositor::sendPreferredOutputHints(SurfaceId surfaceId, OutputId outputId
     if (!sh || !sc || !sc->resource || !oh) {
         return;
     }
+    const bool isScaledXwayland = (sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001);
+    const std::int32_t prefScale = isScaledXwayland ? 1 : oh->wlScale;
+    const double prefFracScale = isScaledXwayland ? 1.0 : oh->fractionalScale;
     const int surfaceVersion = wl_resource_get_version(sc->resource);
     if (surfaceVersion >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
-        && sh->committed.lastSentPreferredScale != oh->wlScale) {
-        sh->committed.lastSentPreferredScale = oh->wlScale;
-        wl_surface_send_preferred_buffer_scale(sc->resource, oh->wlScale);
+        && sh->committed.lastSentPreferredScale != prefScale) {
+        sh->committed.lastSentPreferredScale = prefScale;
+        wl_surface_send_preferred_buffer_scale(sc->resource, prefScale);
     }
     const std::int32_t prefTransform =
         (sh->committed.isDmabuf && isSurfaceScanoutCandidate(surfaceId)) ? oh->transform : WL_OUTPUT_TRANSFORM_NORMAL;
@@ -2429,7 +2580,7 @@ void Compositor::sendPreferredOutputHints(SurfaceId surfaceId, OutputId outputId
         sh->committed.lastSentPreferredTransform = prefTransform;
         wl_surface_send_preferred_buffer_transform(sc->resource, static_cast<std::uint32_t>(prefTransform));
     }
-    m_wlFractionalScale.sendPreferredScale(surfaceId, oh->fractionalScale);
+    m_wlFractionalScale.sendPreferredScale(surfaceId, prefFracScale);
 }
 
 void Compositor::clearSurfaceOutputs(SurfaceId surfaceId)
@@ -2670,8 +2821,8 @@ void Compositor::finishDmabufAsyncRelease(BufferId bufferId)
 
 void Compositor::markSurfaceShmUploaded(SurfaceId surfaceId)
 {
-    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
-    SurfaceCold* const sc = m_surfaces.cold(surfaceId);
+    SurfaceHot* sh = m_surfaces.hot(surfaceId);
+    SurfaceCold* sc = m_surfaces.cold(surfaceId);
     if (!sh || !sc) {
         return;
     }
@@ -3968,6 +4119,9 @@ bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, 
     if (!self || !global) {
         return false;
     }
+    if (self->m_xwaylandShell.isGlobal(global)) {
+        return self->m_xwaylandShell.isClientAllowed(client);
+    }
     if (self->m_wlSeat.isPrivilegedGlobal(global) || self->m_extSessionLock.isPrivilegedGlobal(global)
         || self->m_wlSecurityContext.isPrivilegedGlobal(global) || self->m_wlDataDevice.isPrivilegedGlobal(global)
         || self->m_foreignToplevel.isPrivilegedGlobal(global) || self->m_wlrOutputManagement.isPrivilegedGlobal(global)
@@ -4084,8 +4238,12 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
                 && ly < static_cast<double>(nh->localGeometry.height)) {
                 bool inInput = true;
                 if (sh->committed.hasInputRegion) {
-                    const std::int32_t ix = static_cast<std::int32_t>(std::floor(lx));
-                    const std::int32_t iy = static_cast<std::int32_t>(std::floor(ly));
+                    const double inputScale =
+                        (sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001)
+                        ? sh->committed.xwaylandScale
+                        : 1.0;
+                    const std::int32_t ix = static_cast<std::int32_t>(std::floor(lx * inputScale));
+                    const std::int32_t iy = static_cast<std::int32_t>(std::floor(ly * inputScale));
                     inInput = false;
                     for (const RectI& r : sc->committedRegions.inputRegion.rects()) {
                         if (r.contains(ix, iy)) {
@@ -4176,6 +4334,8 @@ void Compositor::focusView(ViewId viewId)
     if (const ViewHot* prevVh = m_views.hot(prevView)) {
         if (prevVh->toplevel.isValid()) {
             sendToplevelActivation(prevVh->toplevel, false);
+        } else if (prevVh->isXwayland && m_xwaylandHooks.onViewActivated) {
+            m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, prevView, false);
         }
         m_foreignToplevel.onViewUpdated(prevView);
     }
@@ -4207,6 +4367,8 @@ void Compositor::focusView(ViewId viewId)
     m_input.setActiveView(viewId);
     if (nextVh->toplevel.isValid()) {
         sendToplevelActivation(nextVh->toplevel, true);
+    } else if (nextVh->isXwayland && m_xwaylandHooks.onViewActivated) {
+        m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, viewId, true);
     }
     if (!suppressWaylandKb) {
         m_wlSeat.setKeyboardFocus(nextVh->surface);
@@ -4891,7 +5053,13 @@ ViewId Compositor::viewIdFromStableId(std::string_view stableId) const noexcept
 ViewId Compositor::viewIdFromSurface(SurfaceId surface) const noexcept
 {
     const SurfaceHot* const sh = m_surfaces.hot(surface);
-    if (!sh || !sh->xdgSurface.isValid()) {
+    if (!sh) {
+        return {};
+    }
+    if (sh->xwaylandView.isValid()) {
+        return sh->xwaylandView;
+    }
+    if (!sh->xdgSurface.isValid()) {
         return {};
     }
     const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(sh->xdgSurface);
@@ -4900,6 +5068,127 @@ ViewId Compositor::viewIdFromSurface(SurfaceId surface) const noexcept
     }
     const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel);
     return tl ? tl->view : ViewId{};
+}
+
+RectI clampRectToSizeHints(const RectI& target, const ViewSizeHints& hints) noexcept
+{
+    if (target.width <= 0 || target.height <= 0) {
+        return target;
+    }
+    std::int64_t w = target.width;
+    std::int64_t h = target.height;
+
+    const std::int64_t minW = (hints.minWidth > 0) ? hints.minWidth : 1;
+    const std::int64_t minH = (hints.minHeight > 0) ? hints.minHeight : 1;
+    const std::int64_t maxW = (hints.maxWidth > 0) ? std::max(minW, static_cast<std::int64_t>(hints.maxWidth)) : 0;
+    const std::int64_t maxH = (hints.maxHeight > 0) ? std::max(minH, static_cast<std::int64_t>(hints.maxHeight)) : 0;
+
+    if (hints.fixedSize && hints.minWidth > 0 && hints.minHeight > 0) {
+        return RectI{target.x, target.y, hints.minWidth, hints.minHeight};
+    }
+
+    if (w < minW) {
+        w = minW;
+    }
+    if (h < minH) {
+        h = minH;
+    }
+    if (maxW > 0 && w > maxW) {
+        w = maxW;
+    }
+    if (maxH > 0 && h > maxH) {
+        h = maxH;
+    }
+
+    if (hints.minAspectNum > 0 && hints.minAspectDen > 0) {
+        const double minAspect = static_cast<double>(hints.minAspectNum) / static_cast<double>(hints.minAspectDen);
+        if (static_cast<double>(w) / static_cast<double>(h) < minAspect) {
+            const std::int64_t adjH =
+                std::max<std::int64_t>(minH, static_cast<std::int64_t>(std::floor(static_cast<double>(w) / minAspect)));
+            h = (maxH > 0) ? std::min(adjH, maxH) : adjH;
+        }
+    }
+    if (hints.maxAspectNum > 0 && hints.maxAspectDen > 0) {
+        const double maxAspect = static_cast<double>(hints.maxAspectNum) / static_cast<double>(hints.maxAspectDen);
+        if (static_cast<double>(w) / static_cast<double>(h) > maxAspect) {
+            const std::int64_t adjW =
+                std::max<std::int64_t>(minW, static_cast<std::int64_t>(std::floor(static_cast<double>(h) * maxAspect)));
+            w = (maxW > 0) ? std::min(adjW, maxW) : adjW;
+        }
+    }
+
+    if (hints.widthInc > 1) {
+        const std::int64_t baseW = (hints.baseWidth > 0) ? hints.baseWidth : minW;
+        if (w > baseW) {
+            const std::int64_t steps = (w - baseW) / hints.widthInc;
+            w = std::max(minW, baseW + steps * hints.widthInc);
+        }
+    }
+    if (hints.heightInc > 1) {
+        const std::int64_t baseH = (hints.baseHeight > 0) ? hints.baseHeight : minH;
+        if (h > baseH) {
+            const std::int64_t steps = (h - baseH) / hints.heightInc;
+            h = std::max(minH, baseH + steps * hints.heightInc);
+        }
+    }
+
+    if (maxW > 0 && w > maxW) {
+        w = maxW;
+    }
+    if (maxH > 0 && h > maxH) {
+        h = maxH;
+    }
+    w = std::max<std::int64_t>(1, w);
+    h = std::max<std::int64_t>(1, h);
+    return RectI{target.x, target.y, static_cast<std::int32_t>(w), static_cast<std::int32_t>(h)};
+}
+
+bool Compositor::isViewMaximized(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (const XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+        return tl->maximized;
+    }
+    return vh->xwaylandMaximized;
+}
+
+bool Compositor::isViewFullscreen(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (const XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+        return tl->fullscreen;
+    }
+    return vh->xwaylandFullscreen;
+}
+
+ViewSizeHints Compositor::effectiveViewSizeHints(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    ViewSizeHints hints = vh->sizeHints;
+    if (const XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+        if (tl->minWidth > hints.minWidth) {
+            hints.minWidth = tl->minWidth;
+        }
+        if (tl->minHeight > hints.minHeight) {
+            hints.minHeight = tl->minHeight;
+        }
+        if (tl->maxWidth > 0 && (hints.maxWidth == 0 || tl->maxWidth < hints.maxWidth)) {
+            hints.maxWidth = tl->maxWidth;
+        }
+        if (tl->maxHeight > 0 && (hints.maxHeight == 0 || tl->maxHeight < hints.maxHeight)) {
+            hints.maxHeight = tl->maxHeight;
+        }
+    }
+    return hints;
 }
 
 bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure)
@@ -4929,6 +5218,10 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
             if ((sizeChanged || resizingChanged || forceConfigure) && xdg && xdg->initialConfigureSent) {
                 (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, geometry.width, geometry.height);
             }
+        }
+    } else if (vh->isXwayland && m_xwaylandHooks.onViewConfigure) {
+        if (oldGeom != geometry || forceConfigure) {
+            m_xwaylandHooks.onViewConfigure(m_xwaylandHooks.userData, viewId, geometry, interactive);
         }
     }
 
@@ -4973,7 +5266,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     }
     XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
     const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
-    const bool prevMax = tl ? tl->maximized : false;
+    const bool prevMax = tl ? tl->maximized : vh->xwaylandMaximized;
     if (prevMax == maximized) {
         if (forceConfigure && tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
             (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
@@ -4982,6 +5275,8 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     }
     if (tl) {
         tl->maximized = maximized;
+    } else if (vh->isXwayland) {
+        vh->xwaylandMaximized = maximized;
     }
 
     RectI target = vh->geometry;
@@ -4998,6 +5293,10 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
         (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
     } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
         (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+    }
+    if (vh->isXwayland && m_xwaylandHooks.onViewStateChanged) {
+        m_xwaylandHooks.onViewStateChanged(m_xwaylandHooks.userData, viewId, vh->xwaylandMaximized,
+                                           vh->xwaylandFullscreen, vh->minimized);
     }
 
     m_foreignToplevel.onViewUpdated(viewId);
@@ -5017,7 +5316,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     const bool outputChanged = hasValidTargetOutput && vh->output != targetOutput;
     XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
     const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
-    const bool prevFs = tl ? tl->fullscreen : false;
+    const bool prevFs = tl ? tl->fullscreen : vh->xwaylandFullscreen;
     if (prevFs == fullscreen && !outputChanged) {
         if (forceConfigure && tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
             (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
@@ -5029,6 +5328,8 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     }
     if (tl) {
         tl->fullscreen = fullscreen;
+    } else if (vh->isXwayland) {
+        vh->xwaylandFullscreen = fullscreen;
     }
 
     RectI target = vh->geometry;
@@ -5047,6 +5348,10 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
     } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
         (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+    }
+    if (vh->isXwayland && m_xwaylandHooks.onViewStateChanged) {
+        m_xwaylandHooks.onViewStateChanged(m_xwaylandHooks.userData, viewId, vh->xwaylandMaximized,
+                                           vh->xwaylandFullscreen, vh->minimized);
     }
 
     m_foreignToplevel.onViewUpdated(viewId);
@@ -5070,6 +5375,10 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     damageAllOutputs();
     if (minimized && m_input.activeView() == viewId) {
         focusTopmostMappedView();
+    }
+    if (vh->isXwayland && m_xwaylandHooks.onViewStateChanged) {
+        m_xwaylandHooks.onViewStateChanged(m_xwaylandHooks.userData, viewId, vh->xwaylandMaximized,
+                                           vh->xwaylandFullscreen, vh->minimized);
     }
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
@@ -5178,8 +5487,412 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
 void Compositor::closeView(ViewId viewId)
 {
     const ViewHot* const vh = m_views.hot(viewId);
-    if (vh && vh->toplevel.isValid()) {
+    if (!vh) {
+        return;
+    }
+    if (vh->toplevel.isValid()) {
         m_xdgShell.sendToplevelClose(vh->toplevel);
+    } else if (vh->isXwayland && m_xwaylandHooks.onViewClose) {
+        m_xwaylandHooks.onViewClose(m_xwaylandHooks.userData, viewId);
+    }
+}
+
+void Compositor::onXwaylandClientDestroyed(wl_listener* listener, void* /*data*/)
+{
+    auto* node = reinterpret_cast<XwaylandClientDestroyNode*>(reinterpret_cast<char*>(listener)
+                                                              - offsetof(XwaylandClientDestroyNode, listener));
+    if (node && node->owner) {
+        node->owner->m_xwaylandClientDestroyHooked = false;
+        node->owner->m_xwaylandClient = nullptr;
+        node->owner->m_xwaylandShell.setAllowedClient(nullptr);
+        node->owner->m_outputManager.setXwaylandClient(nullptr);
+        node->owner->m_wlDataDevice.setXwaylandClient(nullptr);
+    }
+}
+
+void Compositor::setXwaylandClient(wl_client* client) noexcept
+{
+    if (m_xwaylandClientDestroyHooked) {
+        wl_list_remove(&m_xwaylandClientDestroyNode.listener.link);
+        m_xwaylandClientDestroyHooked = false;
+    }
+    m_xwaylandClient = client;
+    if (client) {
+        m_xwaylandClientDestroyNode.owner = this;
+        m_xwaylandClientDestroyNode.listener.notify = &Compositor::onXwaylandClientDestroyed;
+        wl_client_add_destroy_listener(client, &m_xwaylandClientDestroyNode.listener);
+        m_xwaylandClientDestroyHooked = true;
+    }
+    m_xwaylandShell.setAllowedClient(client);
+    m_outputManager.setXwaylandClient(client);
+    m_wlDataDevice.setXwaylandClient(client);
+}
+
+void Compositor::setXwaylandScale(double scale)
+{
+    const double clamped = (std::isfinite(scale) && scale >= 1.0) ? std::clamp(scale, 1.0, 4.0) : 1.0;
+    m_xwaylandScale = clamped;
+    m_outputManager.setXwaylandScale(clamped);
+
+    // Update existing XWayland surfaces' logical sizes cleanly when the global X11 scale changes.
+    for (const SurfaceId sid : m_surfaces.ids()) {
+        SurfaceHot* const sh = m_surfaces.hot(sid);
+        if (!sh || sh->role != SurfaceRole::XwaylandSurface) {
+            continue;
+        }
+        sh->committed.xwaylandScale = clamped;
+        if (sh->committed.bufferWidth > 0 && sh->committed.bufferHeight > 0 && !sh->committed.hasViewportDest) {
+            const double effectiveScale =
+                static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale)) * clamped;
+            const std::int32_t newW =
+                std::max<std::int32_t>(1,
+                                       static_cast<std::int32_t>(std::lround(
+                                           static_cast<double>(sh->committed.bufferWidth) / effectiveScale)));
+            const std::int32_t newH =
+                std::max<std::int32_t>(1,
+                                       static_cast<std::int32_t>(std::lround(
+                                           static_cast<double>(sh->committed.bufferHeight) / effectiveScale)));
+            sh->committed.surfaceWidth = newW;
+            sh->committed.surfaceHeight = newH;
+            m_scene.setSize(sh->contentNode, newW, newH);
+        }
+    }
+    damageAllOutputs();
+}
+
+ViewId Compositor::createXwaylandView(SurfaceId surfaceId, const RectI& geometry, std::string_view title,
+                                      std::string_view appId, const ViewSizeHints& hints)
+{
+    ViewHot vh;
+    vh.surface = surfaceId;
+    vh.viewRootNode = m_scene.createNode(NodeKind::ViewRoot, m_layerWindows);
+    vh.workspace = m_activeWorkspace;
+    vh.geometry = geometry;
+    vh.pendingGeometry = geometry;
+    vh.sizeHints = hints;
+    vh.isXwayland = true;
+    vh.mapped = false;
+
+    OutputId initialOut;
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid)) {
+            if (!initialOut.isValid()
+                || (!geometry.isEmpty() && !oh->logicalGeometry.intersected(geometry).isEmpty())) {
+                initialOut = oid;
+            }
+        }
+    }
+    vh.output = initialOut;
+    if (geometry.width > 0 && geometry.height > 0) {
+        m_scene.setGeometry(vh.viewRootNode, geometry);
+    }
+    m_scene.setEnabled(vh.viewRootNode, false);
+
+    ViewCold vc;
+    vc.stableId = "x11-" + std::to_string(m_nextStableViewId++);
+    vc.title = std::string(title);
+    vc.appId = std::string(appId);
+
+    const ViewId viewId = m_views.emplace(vh, std::move(vc));
+    m_scene.setView(vh.viewRootNode, viewId);
+    m_stackingOrder.push_back(viewId);
+
+    if (surfaceId.isValid()) {
+        attachXwaylandViewSurface(viewId, surfaceId);
+    }
+    return viewId;
+}
+
+void Compositor::attachXwaylandViewSurface(ViewId viewId, SurfaceId surfaceId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    if (!vh || !sh || !vh->isXwayland) {
+        return;
+    }
+    if (vh->surface.isValid() && vh->surface != surfaceId) {
+        detachXwaylandViewSurface(viewId);
+    }
+    vh->surface = surfaceId;
+    sh->role = SurfaceRole::XwaylandSurface;
+    sh->xwaylandView = viewId;
+    sh->xwaylandOverrideRedirect = false;
+    const bool scaleChanged = std::abs(sh->committed.xwaylandScale - m_xwaylandScale) > 1e-6;
+    sh->committed.xwaylandScale = m_xwaylandScale;
+    if (scaleChanged && sh->committed.bufferWidth > 0 && sh->committed.bufferHeight > 0
+        && !sh->committed.hasViewportDest) {
+        const double effectiveScale =
+            static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale)) * m_xwaylandScale;
+        double baseW = static_cast<double>(sh->committed.bufferWidth) / effectiveScale;
+        double baseH = static_cast<double>(sh->committed.bufferHeight) / effectiveScale;
+        if (isRotated90Or270(sh->committed.bufferTransform)) {
+            std::swap(baseW, baseH);
+        }
+        sh->committed.surfaceWidth = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(baseW)));
+        sh->committed.surfaceHeight = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(baseH)));
+        m_scene.setSize(sh->contentNode, sh->committed.surfaceWidth, sh->committed.surfaceHeight);
+    }
+    m_scene.setView(sh->contentNode, viewId);
+    m_scene.reparent(sh->containerNode, vh->viewRootNode);
+    m_scene.setPosition(sh->containerNode, 0, 0);
+    if (sh->committed.mapped) {
+        m_scene.setEnabled(sh->containerNode, vh->mapped);
+        m_scene.setEnabled(sh->contentNode, vh->mapped);
+        updateSurfacePrimaryOutput(surfaceId);
+    }
+}
+
+void Compositor::detachXwaylandViewSurface(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->surface.isValid()) {
+        return;
+    }
+    const SurfaceId oldSurface = vh->surface;
+    if (SurfaceHot* const sh = m_surfaces.hot(oldSurface)) {
+        if (sh->xwaylandView == viewId) {
+            sh->xwaylandView = {};
+        }
+        m_scene.setView(sh->contentNode, ViewId{});
+        m_wlSeat.onSurfaceUnmapped(oldSurface);
+        clearSurfaceOutputs(oldSurface);
+        m_scene.setEnabled(sh->containerNode, false);
+        m_scene.setEnabled(sh->contentNode, false);
+        m_scene.reparent(sh->containerNode, m_scene.root());
+    }
+    vh->surface = {};
+}
+
+void Compositor::updateXwaylandViewMetadata(ViewId viewId, std::string_view title, std::string_view appId,
+                                            const ViewSizeHints& hints)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    ViewCold* const vc = m_views.cold(viewId);
+    if (!vh || !vc) {
+        return;
+    }
+    const bool metaChanged = (vc->title != title || vc->appId != appId);
+    vh->sizeHints = hints;
+    vc->title = std::string(title);
+    vc->appId = std::string(appId);
+    if (metaChanged) {
+        notifyViewMetadataChanged(viewId);
+    }
+}
+
+void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI& geometry)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || geometry.width <= 0 || geometry.height <= 0) {
+        return;
+    }
+    const RectI oldGeom = vh->geometry;
+    vh->geometry = geometry;
+    vh->pendingGeometry = geometry;
+    m_scene.setGeometry(vh->viewRootNode, geometry);
+    if (!oldGeom.isEmpty()) {
+        damageGlobalRect(oldGeom);
+    }
+    damageGlobalRect(geometry);
+    if (vh->surface.isValid()) {
+        const OutputId prevOutput = vh->output;
+        updateSurfacePrimaryOutput(vh->surface);
+        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
+            vh->output = sh->committed.primaryOutput;
+        }
+        if (vh->output != prevOutput) {
+            m_foreignToplevel.onViewUpdated(viewId);
+        }
+    }
+    if (oldGeom != geometry && m_placementObserver.onViewGeometryChanged) {
+        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, geometry);
+    }
+}
+
+void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->isXwayland) {
+        return;
+    }
+    const bool wasMapped = vh->mapped;
+    bool surfaceShowChanged = false;
+    vh->mapped = mapped;
+    if (vh->surface.isValid()) {
+        if (SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
+            const bool show = mapped && sh->committed.mapped;
+            const NodeHot* const nh = m_scene.hot(sh->contentNode);
+            const bool wasShown = nh && hasNodeFlag(nh->flags, NodeFlags::Enabled);
+            surfaceShowChanged = (show != wasShown);
+            m_scene.setEnabled(sh->containerNode, show);
+            m_scene.setEnabled(sh->contentNode, show);
+            if (!mapped) {
+                m_wlSeat.onSurfaceUnmapped(vh->surface);
+            }
+        }
+    }
+    if (!mapped) {
+        vh->croppedLateClient = false;
+        vh->cropExpectedSerial = 0;
+        m_scene.setClipChildren(vh->viewRootNode, false);
+        if (m_interactiveGrab.view == viewId) {
+            endInteractiveGrab(/*cancelled=*/true);
+        }
+        m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+    }
+    syncViewVisibility(viewId);
+    if (wasMapped != mapped || surfaceShowChanged) {
+        damageGlobalRect(vh->geometry);
+    }
+
+    if (mapped && !wasMapped) {
+        if (!m_input.activeView().isValid()) {
+            focusView(viewId);
+        }
+        m_foreignToplevel.onViewMapped(viewId);
+        if (m_placementObserver.onViewMapped) {
+            m_placementObserver.onViewMapped(m_placementObserver.userData, viewId);
+        }
+    } else if (!mapped && wasMapped) {
+        m_foreignToplevel.onViewClosed(viewId);
+        if (m_input.activeView() == viewId) {
+            focusTopmostMappedView();
+        }
+        if (m_placementObserver.onViewUnmapped) {
+            m_placementObserver.onViewUnmapped(m_placementObserver.userData, viewId);
+        }
+    }
+}
+
+void Compositor::destroyXwaylandView(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->isXwayland) {
+        return;
+    }
+    const NodeId rootNode = vh->viewRootNode;
+    const bool wasMapped = vh->mapped;
+    const bool wasActive = (m_input.activeView() == viewId);
+    if (wasMapped) {
+        setXwaylandViewMapped(viewId, false);
+    } else {
+        if (m_interactiveGrab.view == viewId) {
+            endInteractiveGrab(/*cancelled=*/true);
+        }
+        m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+    }
+    detachXwaylandViewSurface(viewId);
+    if (m_placementObserver.onViewDestroyed) {
+        m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
+    }
+    m_stackingOrder.erase(std::remove(m_stackingOrder.begin(), m_stackingOrder.end(), viewId), m_stackingOrder.end());
+    m_views.erase(viewId);
+    if (rootNode.isValid()) {
+        m_scene.destroyNode(rootNode);
+    }
+    if (wasActive && m_input.activeView() == viewId) {
+        focusTopmostMappedView();
+    }
+}
+
+void Compositor::mapXwaylandOverrideRedirect(SurfaceId surfaceId, const RectI& geometry)
+{
+    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    if (!sh) {
+        return;
+    }
+    const bool wasOr = sh->xwaylandOverrideRedirect;
+    const NodeHot* const nh = m_scene.hot(sh->containerNode);
+    const bool alreadyInTop = nh && nh->parent == m_layerTop;
+    const bool posChanged = !nh || nh->localGeometry.x != geometry.x || nh->localGeometry.y != geometry.y;
+    const bool wasShown = nh && hasNodeFlag(nh->flags, NodeFlags::Enabled);
+
+    sh->role = SurfaceRole::XwaylandSurface;
+    sh->xwaylandOverrideRedirect = true;
+    const bool scaleChanged = std::abs(sh->committed.xwaylandScale - m_xwaylandScale) > 1e-6;
+    sh->committed.xwaylandScale = m_xwaylandScale;
+    if (scaleChanged && sh->committed.bufferWidth > 0 && sh->committed.bufferHeight > 0
+        && !sh->committed.hasViewportDest) {
+        const double effectiveScale =
+            static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale)) * m_xwaylandScale;
+        double baseW = static_cast<double>(sh->committed.bufferWidth) / effectiveScale;
+        double baseH = static_cast<double>(sh->committed.bufferHeight) / effectiveScale;
+        if (isRotated90Or270(sh->committed.bufferTransform)) {
+            std::swap(baseW, baseH);
+        }
+        sh->committed.surfaceWidth = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(baseW)));
+        sh->committed.surfaceHeight = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(baseH)));
+        m_scene.setSize(sh->contentNode, sh->committed.surfaceWidth, sh->committed.surfaceHeight);
+    }
+    if (!alreadyInTop) {
+        m_scene.reparent(sh->containerNode, m_layerTop);
+    }
+    if (posChanged) {
+        m_scene.setPosition(sh->containerNode, geometry.x, geometry.y);
+    }
+    const bool show = sh->committed.mapped;
+    m_scene.setEnabled(sh->containerNode, show);
+    m_scene.setEnabled(sh->contentNode, show);
+    if ((!wasOr || !wasShown || posChanged || scaleChanged) && !geometry.isEmpty()) {
+        damageGlobalRect(geometry);
+    }
+    if (!wasOr || posChanged || !wasShown) {
+        updateSurfacePrimaryOutput(surfaceId);
+    }
+}
+
+void Compositor::updateXwaylandOverrideRedirect(SurfaceId surfaceId, const RectI& geometry)
+{
+    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    if (!sh || !sh->xwaylandOverrideRedirect) {
+        return;
+    }
+    const RectI oldRect = m_scene.globalGeometry(sh->contentNode);
+    m_scene.setPosition(sh->containerNode, geometry.x, geometry.y);
+    if (!oldRect.isEmpty()) {
+        damageGlobalRect(oldRect);
+    }
+    if (!geometry.isEmpty()) {
+        damageGlobalRect(geometry);
+    }
+    updateSurfacePrimaryOutput(surfaceId);
+}
+
+void Compositor::unmapXwaylandOverrideRedirect(SurfaceId surfaceId)
+{
+    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    if (!sh) {
+        return;
+    }
+    const RectI oldRect = m_scene.globalGeometry(sh->contentNode);
+    sh->xwaylandOverrideRedirect = false;
+    m_wlSeat.onSurfaceUnmapped(surfaceId);
+    m_scene.setEnabled(sh->containerNode, false);
+    m_scene.setEnabled(sh->contentNode, false);
+    m_scene.reparent(sh->containerNode, m_scene.root());
+    if (!oldRect.isEmpty()) {
+        damageGlobalRect(oldRect);
+    }
+}
+
+bool Compositor::beginXwaylandTransactionConfigure(ViewId viewId, const RectI& targetRect, bool resizing,
+                                                   std::uint64_t& outSyncSerial)
+{
+    outSyncSerial = 0;
+    if (!m_xwaylandHooks.onBeginTransactionConfigure) {
+        if (m_xwaylandHooks.onViewConfigure) {
+            m_xwaylandHooks.onViewConfigure(m_xwaylandHooks.userData, viewId, targetRect, resizing);
+        }
+        return false;
+    }
+    return m_xwaylandHooks.onBeginTransactionConfigure(m_xwaylandHooks.userData, viewId, targetRect, resizing,
+                                                       &outSyncSerial);
+}
+
+void Compositor::onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial)
+{
+    if (m_layoutTransactions.onXwaylandSyncAcked(viewId, syncSerial, m_commitQueues)) {
+        (void)m_layoutTransactions.tryComplete(*this, currentMonotonicNs());
     }
 }
 
@@ -5389,6 +6102,14 @@ RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& s
     std::int64_t minH = 32;
     std::int64_t maxW = 0;
     std::int64_t maxH = 0;
+    if (vh.sizeHints.minWidth > minW) {
+        minW = vh.sizeHints.minWidth;
+    }
+    if (vh.sizeHints.minHeight > minH) {
+        minH = vh.sizeHints.minHeight;
+    }
+    maxW = vh.sizeHints.maxWidth;
+    maxH = vh.sizeHints.maxHeight;
     if (const XdgToplevelHot* const tl = vh.toplevel.isValid() ? m_xdgToplevels.hot(vh.toplevel) : nullptr) {
         if (tl->minWidth > minW) {
             minW = tl->minWidth;
@@ -5396,8 +6117,12 @@ RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& s
         if (tl->minHeight > minH) {
             minH = tl->minHeight;
         }
-        maxW = tl->maxWidth;
-        maxH = tl->maxHeight;
+        if (tl->maxWidth > 0 && (maxW == 0 || tl->maxWidth < maxW)) {
+            maxW = tl->maxWidth;
+        }
+        if (tl->maxHeight > 0 && (maxH == 0 || tl->maxHeight < maxH)) {
+            maxH = tl->maxHeight;
+        }
     }
     if (maxW > 0) {
         minW = std::max<std::int64_t>(1, std::min(minW, maxW));

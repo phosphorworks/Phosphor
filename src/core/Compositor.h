@@ -53,6 +53,7 @@
 #include <wayland/XdgForeign.h>
 #include <wayland/XdgShell.h>
 #include <wayland/XdgToplevelIcon.h>
+#include <wayland/XwaylandShell.h>
 
 #include <cstdint>
 #include <memory>
@@ -76,6 +77,7 @@ enum class SurfaceRole : std::uint8_t {
     LayerSurface = 5,
     SessionLock = 6,
     DragIcon = 7,
+    XwaylandSurface = 8,
 };
 
 /// Hot per-surface data (POD + handles only; region vectors live in SurfaceCold).
@@ -89,8 +91,10 @@ struct SurfaceHot
     XdgSurfaceId xdgSurface;
     LayerSurfaceId layerSurface;
     SessionLockSurfaceId lockSurface;
+    ViewId xwaylandView;
     CommittedSurfaceHot committed;
     SurfaceRole role = SurfaceRole::None;
+    bool xwaylandOverrideRedirect = false;
     /// Cursor role owner tag: 0 = unclaimed, 1 = wl_pointer, 0x80000000 | toolId = tablet tool.
     std::uint32_t cursorRoleOwner = 0;
 };
@@ -410,6 +414,27 @@ struct InteractiveGrabState
     bool handledByPlacement = false;
 };
 
+/// Window size hints shared by X11 WM_NORMAL_HINTS and Wayland toplevel constraints.
+struct ViewSizeHints
+{
+    std::int32_t minWidth = 0;
+    std::int32_t minHeight = 0;
+    std::int32_t maxWidth = 0;
+    std::int32_t maxHeight = 0;
+    std::int32_t baseWidth = 0;
+    std::int32_t baseHeight = 0;
+    std::int32_t widthInc = 0;
+    std::int32_t heightInc = 0;
+    std::int32_t minAspectNum = 0;
+    std::int32_t minAspectDen = 0;
+    std::int32_t maxAspectNum = 0;
+    std::int32_t maxAspectDen = 0;
+    bool fixedSize = false;
+};
+
+/// Clamp @p target geometry to @p hints (min/max, base + resize increment, aspect ratio).
+[[nodiscard]] RectI clampRectToSizeHints(const RectI& target, const ViewSizeHints& hints) noexcept;
+
 /// Stacking-order window entry in the compositor's flat view table.
 struct ViewHot
 {
@@ -422,7 +447,11 @@ struct ViewHot
     RectI pendingGeometry;
     RectI preMaximizedGeometry;
     RectI preFullscreenGeometry;
+    ViewSizeHints sizeHints{};
     bool mapped = false;
+    bool isXwayland = false;
+    bool xwaylandMaximized = false;
+    bool xwaylandFullscreen = false;
     bool floating = false;
     bool minimized = false;
     bool sticky = false;
@@ -500,6 +529,23 @@ struct OverlayInputHooks
     /// Returns true if an in-process overlay consumed the key event.
     bool (*onKey)(void* userData, std::uint32_t timeMs, std::uint32_t evdevKeycode, std::uint32_t keysym,
                   std::uint32_t mods, std::string_view utf8Text, bool pressed) = nullptr;
+};
+
+/// Plain function-pointer bridge between Qt-free phosphor_core and phosphor_xwayland.
+struct XwaylandHooks
+{
+    void* userData = nullptr;
+    void (*onSurfaceSerialCommitted)(void* userData, SurfaceId surfaceId, std::uint64_t serial) = nullptr;
+    void (*onSurfaceCommitted)(void* userData, SurfaceId surfaceId) = nullptr;
+    void (*onSurfaceDestroyed)(void* userData, SurfaceId surfaceId) = nullptr;
+    void (*onViewActivated)(void* userData, ViewId viewId, bool active) = nullptr;
+    void (*onViewConfigure)(void* userData, ViewId viewId, const RectI& geometry, bool interactive) = nullptr;
+    bool (*onBeginTransactionConfigure)(void* userData, ViewId viewId, const RectI& geometry, bool resizing,
+                                        std::uint64_t* outSyncSerial) = nullptr;
+    void (*onViewStateChanged)(void* userData, ViewId viewId, bool maximized, bool fullscreen,
+                               bool minimized) = nullptr;
+    void (*onViewClose)(void* userData, ViewId viewId) = nullptr;
+    void (*onOutputsChanged)(void* userData) = nullptr;
 };
 
 /**
@@ -908,6 +954,10 @@ public:
     [[nodiscard]] ViewId viewIdFromStableId(std::string_view stableId) const noexcept;
     [[nodiscard]] ViewId viewIdFromSurface(SurfaceId surface) const noexcept;
 
+    [[nodiscard]] bool isViewMaximized(ViewId viewId) const noexcept;
+    [[nodiscard]] bool isViewFullscreen(ViewId viewId) const noexcept;
+    [[nodiscard]] ViewSizeHints effectiveViewSizeHints(ViewId viewId) const noexcept;
+
     bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false);
     bool setViewFloating(ViewId viewId, bool floating);
     bool setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure = false);
@@ -920,6 +970,37 @@ public:
     bool moveViewToOutput(ViewId viewId, OutputId outputId);
     void closeView(ViewId viewId);
     void notifyViewMetadataChanged(ViewId viewId);
+
+    // ── XWayland integration (Phase 10) ──────────────────────────────────
+    void setXwaylandHooks(const XwaylandHooks& hooks) noexcept
+    {
+        m_xwaylandHooks = hooks;
+    }
+    void setXwaylandClient(wl_client* client) noexcept;
+    void setXwaylandScale(double scale);
+    [[nodiscard]] double xwaylandScale() const noexcept
+    {
+        return m_xwaylandScale;
+    }
+    [[nodiscard]] XwaylandShellGlobal& xwaylandShell() noexcept
+    {
+        return m_xwaylandShell;
+    }
+    [[nodiscard]] ViewId createXwaylandView(SurfaceId surfaceId, const RectI& geometry, std::string_view title,
+                                            std::string_view appId, const ViewSizeHints& hints);
+    void attachXwaylandViewSurface(ViewId viewId, SurfaceId surfaceId);
+    void detachXwaylandViewSurface(ViewId viewId);
+    void updateXwaylandViewMetadata(ViewId viewId, std::string_view title, std::string_view appId,
+                                    const ViewSizeHints& hints);
+    void updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI& geometry);
+    void setXwaylandViewMapped(ViewId viewId, bool mapped);
+    void destroyXwaylandView(ViewId viewId);
+    void mapXwaylandOverrideRedirect(SurfaceId surfaceId, const RectI& geometry);
+    void updateXwaylandOverrideRedirect(SurfaceId surfaceId, const RectI& geometry);
+    void unmapXwaylandOverrideRedirect(SurfaceId surfaceId);
+    [[nodiscard]] bool beginXwaylandTransactionConfigure(ViewId viewId, const RectI& targetRect, bool resizing,
+                                                         std::uint64_t& outSyncSerial);
+    void onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial);
 
     /// Start an atomic multi-window layout transaction. Returns 0 if no live views were targeted.
     std::uint64_t beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
@@ -1370,6 +1451,7 @@ private:
     WlrOutputManagementGlobal m_wlrOutputManagement;
     WlrOutputPowerGlobal m_wlrOutputPower;
     WlrGammaControlGlobal m_wlrGammaControl;
+    XwaylandShellGlobal m_xwaylandShell;
     OutputConfigStore m_outputConfigStore;
     InputManager m_input;
 
@@ -1418,6 +1500,18 @@ private:
     CompositorObserver m_observer{};
     PlacementObserver m_placementObserver{};
     OverlayInputHooks m_overlayInputHooks{};
+    struct XwaylandClientDestroyNode
+    {
+        Compositor* owner = nullptr;
+        wl_listener listener{};
+    };
+    static void onXwaylandClientDestroyed(wl_listener* listener, void* data);
+
+    XwaylandHooks m_xwaylandHooks{};
+    wl_client* m_xwaylandClient = nullptr;
+    XwaylandClientDestroyNode m_xwaylandClientDestroyNode{};
+    bool m_xwaylandClientDestroyHooked = false;
+    double m_xwaylandScale = 1.0;
     bool m_pointerOverOverlay = false;
     InteractiveGrabState m_interactiveGrab{};
     WorkspaceId m_activeWorkspace;

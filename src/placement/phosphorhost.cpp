@@ -250,15 +250,17 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
         state |= WindowStateFlags::Active;
     }
 
+    const ViewSizeHints hints = m_compositor->effectiveViewSizeHints(vid);
+    snap.minSize = QSizeF(hints.minWidth, hints.minHeight);
+    snap.maxSize = QSizeF(hints.maxWidth, hints.maxHeight);
+    if (m_compositor->isViewMaximized(vid)) {
+        state |= WindowStateFlags::Maximized | WindowStateFlags::RequestedMaximized;
+    }
+    if (m_compositor->isViewFullscreen(vid)) {
+        state |= WindowStateFlags::Fullscreen | WindowStateFlags::RequestedFullscreen;
+    }
+
     if (const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel)) {
-        snap.minSize = QSizeF(tl->minWidth, tl->minHeight);
-        snap.maxSize = QSizeF(tl->maxWidth, tl->maxHeight);
-        if (tl->maximized) {
-            state |= WindowStateFlags::Maximized | WindowStateFlags::RequestedMaximized;
-        }
-        if (tl->fullscreen) {
-            state |= WindowStateFlags::Fullscreen | WindowStateFlags::RequestedFullscreen;
-        }
         if (tl->isDialog) {
             role = WindowRoleFlags::Dialog;
         }
