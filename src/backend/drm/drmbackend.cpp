@@ -21,11 +21,22 @@ constexpr std::uint32_t kEpollTagSeat = 1;
 constexpr std::uint32_t kEpollTagDrm = 2;
 constexpr std::uint32_t kEpollTagUdev = 3;
 constexpr std::uint32_t kEpollTagLibinput = 4;
+constexpr std::uint32_t kEpollTagSecondaryDrmBase = 100;
+
+[[nodiscard]] std::string cardBaseName(std::string_view path)
+{
+    const std::size_t slash = path.find_last_of('/');
+    if (slash == std::string_view::npos || slash + 1 >= path.size()) {
+        return std::string(path);
+    }
+    return std::string(path.substr(slash + 1));
+}
 
 } // namespace
 
 DrmBackend::DrmBackend(DrmBackendOptions options)
     : m_options(std::move(options))
+    , m_hasCustomKmsOps(m_options.kmsOps != nullptr)
     , m_seat(std::move(m_options.seatOps))
     , m_kms(std::move(m_options.kmsOps))
 {
@@ -37,6 +48,7 @@ DrmBackend::~DrmBackend()
         stop(*m_compositor);
     } else {
         m_libinput.stop();
+        shutdownSecondaryCards(nullptr);
         m_kms.shutdown();
         if (m_drmDeviceSeatId >= 0) {
             (void)m_seat.closeDevice(m_drmDeviceSeatId);
@@ -74,10 +86,14 @@ void DrmBackend::unregisterEpollFd(int fd)
     (void)::epoll_ctl(m_epollFd, EPOLL_CTL_DEL, fd, nullptr);
 }
 
-OutputSpec DrmBackend::buildOutputSpec(const KmsConnectorInfo& conn, const KmsOutput& out, std::int32_t posX) const
+OutputSpec DrmBackend::buildOutputSpec(const KmsConnectorInfo& conn, const KmsOutput& out, std::int32_t posX,
+                                       std::string_view cardLabel) const
 {
     OutputSpec spec;
     spec.name = conn.name.empty() ? ("DRM-" + std::to_string(conn.connectorId)) : conn.name;
+    if (!cardLabel.empty()) {
+        spec.name = std::string(cardLabel) + "-" + spec.name;
+    }
     spec.width = out.currentMode.width > 0 ? out.currentMode.width : 1920;
     spec.height = out.currentMode.height > 0 ? out.currentMode.height : 1080;
     spec.refreshMilliHz = out.currentMode.refreshMilliHz > 0 ? out.currentMode.refreshMilliHz : 60000;
@@ -163,6 +179,7 @@ bool DrmBackend::start(Compositor& compositor)
         candidateCards.emplace_back("/dev/dri/card1");
     }
 
+    std::string openedPrimaryPath;
     for (const std::string& cardPath : candidateCards) {
         int fd = -1;
         const int devId = m_seat.openDevice(cardPath.c_str(), fd);
@@ -178,8 +195,11 @@ bool DrmBackend::start(Compositor& compositor)
         if (m_kms.init(fd)) {
             m_drmDeviceSeatId = devId;
             m_drmFd = fd;
+            openedPrimaryPath = cardPath;
             struct stat st{};
-            if (::fstat(m_drmFd, &st) == 0) {
+            if (m_options.primaryDrmDeviceIdOverride != 0) {
+                m_drmDeviceId = m_options.primaryDrmDeviceIdOverride;
+            } else if (::fstat(m_drmFd, &st) == 0) {
                 m_drmDeviceId = st.st_rdev;
             }
             break;
@@ -194,18 +214,98 @@ bool DrmBackend::start(Compositor& compositor)
     }
     registerEpollFd(m_drmFd, kEpollTagDrm);
 
-    std::int32_t cursorX = 0;
-    for (const KmsOutput& out : m_kms.outputs()) {
-        const KmsConnectorInfo* const conn = m_kms.findConnector(out.connectorId);
-        if (!conn) {
-            continue;
+    auto openSecondaryCard = [&](const std::string& cardPath, dev_t overrideDevId, std::unique_ptr<IKmsOps> ops) {
+        int fd = -1;
+        const int devId = m_seat.openDevice(cardPath.c_str(), fd);
+        if (devId < 0 || fd < 0) {
+            if (devId >= 0) {
+                (void)m_seat.closeDevice(devId);
+            }
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            return;
         }
-        const OutputSpec spec = buildOutputSpec(*conn, out, cursorX);
-        const OutputId oid = compositor.addOutput(spec);
-        if (oid.isValid()) {
-            m_kms.bindOutputId(out.connectorId, oid);
-            compositor.syncBackendOutputHdr(oid);
-            cursorX += spec.width;
+        dev_t resolvedDev = overrideDevId;
+        if (resolvedDev == 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0) {
+                resolvedDev = st.st_rdev;
+            }
+        }
+        if (resolvedDev != 0 && resolvedDev == m_drmDeviceId) {
+            (void)m_seat.closeDevice(devId);
+            ::close(fd);
+            return;
+        }
+        if (resolvedDev != 0) {
+            for (const SecondaryGpuCard& existing : m_secondaryCards) {
+                if (existing.drmDeviceId == resolvedDev) {
+                    (void)m_seat.closeDevice(devId);
+                    ::close(fd);
+                    return;
+                }
+            }
+        }
+        auto secKms = std::make_unique<KmsDevice>(std::move(ops));
+        if (!secKms->init(fd)) {
+            (void)m_seat.closeDevice(devId);
+            ::close(fd);
+            return;
+        }
+        SecondaryGpuCard card;
+        card.kms = std::move(secKms);
+        card.seatDevId = devId;
+        card.drmFd = fd;
+        card.drmDeviceId = resolvedDev;
+        card.epollTag = m_nextSecondaryEpollTag++;
+        card.cardLabel = cardBaseName(cardPath);
+        registerEpollFd(card.drmFd, card.epollTag);
+        m_secondaryCards.push_back(std::move(card));
+    };
+
+    if (!m_options.secondaryCards.empty()) {
+        for (SecondaryCardConfig& cfg : m_options.secondaryCards) {
+            if (!cfg.cardPath.empty()) {
+                openSecondaryCard(cfg.cardPath, cfg.overrideDrmDeviceId, std::move(cfg.kmsOps));
+            }
+        }
+    } else if (m_options.discoverSecondaryCards && !m_hasCustomKmsOps) {
+        std::vector<std::string> discoveredCards;
+        if (m_options.enableUdev) {
+            discoveredCards = m_udev.findDrmCardPaths(m_seat.seatName());
+        }
+        if (discoveredCards.empty()) {
+            discoveredCards = {"/dev/dri/card0", "/dev/dri/card1"};
+        }
+        for (const std::string& cardPath : discoveredCards) {
+            if (cardPath == openedPrimaryPath) {
+                continue;
+            }
+            openSecondaryCard(cardPath, 0, nullptr);
+        }
+    }
+
+    std::int32_t cursorX = 0;
+    auto publishCardOutputs = [&](KmsDevice& kms, std::string_view label) {
+        for (const KmsOutput& out : kms.outputs()) {
+            const KmsConnectorInfo* const conn = kms.findConnector(out.connectorId);
+            if (!conn) {
+                continue;
+            }
+            const OutputSpec spec = buildOutputSpec(*conn, out, cursorX, label);
+            const OutputId oid = compositor.addOutput(spec);
+            if (oid.isValid()) {
+                kms.bindOutputId(out.connectorId, oid);
+                compositor.syncBackendOutputHdr(oid);
+                cursorX += spec.width;
+            }
+        }
+    };
+    publishCardOutputs(m_kms, {});
+    for (SecondaryGpuCard& card : m_secondaryCards) {
+        if (card.kms) {
+            publishCardOutputs(*card.kms, card.cardLabel);
         }
     }
 
@@ -227,6 +327,100 @@ bool DrmBackend::start(Compositor& compositor)
     return true;
 }
 
+void DrmBackend::shutdownSecondaryCards(std::vector<OutputId>* outRemovedOutputs)
+{
+    for (SecondaryGpuCard& card : m_secondaryCards) {
+        if (card.kms) {
+            if (outRemovedOutputs) {
+                for (const KmsOutput& out : card.kms->outputs()) {
+                    if (out.outputId.isValid()) {
+                        outRemovedOutputs->push_back(out.outputId);
+                    }
+                }
+            }
+            unregisterEpollFd(card.drmFd);
+            card.kms->shutdown();
+            card.kms.reset();
+        }
+        if (card.seatDevId >= 0) {
+            (void)m_seat.closeDevice(card.seatDevId);
+            card.seatDevId = -1;
+        }
+        if (card.drmFd >= 0) {
+            ::close(card.drmFd);
+            card.drmFd = -1;
+        }
+        card.drmDeviceId = 0;
+    }
+    m_secondaryCards.clear();
+}
+
+KmsDevice* DrmBackend::kmsForOutput(OutputId outputId, dev_t* outDev, bool* outIsSecondary) noexcept
+{
+    if (m_kms.findOutputById(outputId) != nullptr) {
+        if (outDev) {
+            *outDev = m_drmDeviceId;
+        }
+        if (outIsSecondary) {
+            *outIsSecondary = false;
+        }
+        return &m_kms;
+    }
+    for (SecondaryGpuCard& card : m_secondaryCards) {
+        if (card.kms && card.kms->findOutputById(outputId) != nullptr) {
+            if (outDev) {
+                *outDev = card.drmDeviceId;
+            }
+            if (outIsSecondary) {
+                *outIsSecondary = true;
+            }
+            return card.kms.get();
+        }
+    }
+    return nullptr;
+}
+
+const KmsDevice* DrmBackend::kmsForOutput(OutputId outputId, dev_t* outDev, bool* outIsSecondary) const noexcept
+{
+    if (m_kms.findOutputById(outputId) != nullptr) {
+        if (outDev) {
+            *outDev = m_drmDeviceId;
+        }
+        if (outIsSecondary) {
+            *outIsSecondary = false;
+        }
+        return &m_kms;
+    }
+    for (const SecondaryGpuCard& card : m_secondaryCards) {
+        if (card.kms && card.kms->findOutputById(outputId) != nullptr) {
+            if (outDev) {
+                *outDev = card.drmDeviceId;
+            }
+            if (outIsSecondary) {
+                *outIsSecondary = true;
+            }
+            return card.kms.get();
+        }
+    }
+    return nullptr;
+}
+
+dev_t DrmBackend::outputDrmDeviceId(OutputId outputId) const noexcept
+{
+    dev_t dev = m_drmDeviceId;
+    (void)kmsForOutput(outputId, &dev, nullptr);
+    return dev;
+}
+
+bool DrmBackend::isSecondaryGpuOutput(OutputId outputId) const noexcept
+{
+    bool isSec = false;
+    if (kmsForOutput(outputId, nullptr, &isSec) != nullptr) {
+        return isSec;
+    }
+    return false;
+}
+
 void DrmBackend::stop(Compositor& compositor)
 {
     m_started = false;
@@ -240,6 +434,7 @@ void DrmBackend::stop(Compositor& compositor)
             toRemove.push_back(out.outputId);
         }
     }
+    shutdownSecondaryCards(&toRemove);
 
     unregisterEpollFd(m_drmFd);
     m_kms.shutdown();
@@ -287,10 +482,12 @@ bool DrmBackend::dispatchEvents()
         }
         bool needSeat = false;
         bool needDrm = false;
+        std::vector<std::uint32_t> firedSecondaryTags;
         bool needUdev = false;
         bool needInput = false;
         for (int i = 0; i < n; ++i) {
-            switch (events[i].data.u32) {
+            const std::uint32_t tag = events[i].data.u32;
+            switch (tag) {
             case kEpollTagSeat:
                 needSeat = true;
                 break;
@@ -304,6 +501,11 @@ bool DrmBackend::dispatchEvents()
                 needInput = true;
                 break;
             default:
+                if (tag >= kEpollTagSecondaryDrmBase
+                    && std::find(firedSecondaryTags.begin(), firedSecondaryTags.end(), tag)
+                        == firedSecondaryTags.end()) {
+                    firedSecondaryTags.push_back(tag);
+                }
                 break;
             }
         }
@@ -311,8 +513,25 @@ bool DrmBackend::dispatchEvents()
             return false;
         }
         if (needDrm && m_kms.isSessionActive()) {
-            if (!dispatchPageFlips() && m_kms.isSessionActive()) {
+            if (!dispatchPageFlipsForKms(m_kms) && m_kms.isSessionActive()) {
                 return false;
+            }
+        }
+        bool secondaryDetached = false;
+        if (!firedSecondaryTags.empty() && m_kms.isSessionActive()) {
+            for (const std::uint32_t tag : firedSecondaryTags) {
+                for (std::size_t idx = 0; idx < m_secondaryCards.size(); ++idx) {
+                    if (m_secondaryCards[idx].epollTag != tag) {
+                        continue;
+                    }
+                    if (m_secondaryCards[idx].kms && m_secondaryCards[idx].kms->isSessionActive()) {
+                        if (!dispatchPageFlipsForKms(*m_secondaryCards[idx].kms) && m_kms.isSessionActive()) {
+                            detachSecondaryCard(idx);
+                            secondaryDetached = true;
+                        }
+                    }
+                    break;
+                }
             }
         }
         bool hotplugSeen = false;
@@ -321,7 +540,16 @@ bool DrmBackend::dispatchEvents()
             m_udev.drainEvents(uevents);
             for (const DrmUdevEvent& ev : uevents) {
                 if (ev.hotplug || ev.action == "change" || ev.action == "add" || ev.action == "remove") {
-                    if (ev.devnum == 0 || m_drmDeviceId == 0 || ev.devnum == m_drmDeviceId) {
+                    bool matchesAnyCard = (ev.devnum == 0 || m_drmDeviceId == 0 || ev.devnum == m_drmDeviceId);
+                    if (!matchesAnyCard) {
+                        for (const SecondaryGpuCard& card : m_secondaryCards) {
+                            if (card.drmDeviceId != 0 && ev.devnum == card.drmDeviceId) {
+                                matchesAnyCard = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchesAnyCard) {
                         hotplugSeen = true;
                     }
                 }
@@ -333,7 +561,7 @@ bool DrmBackend::dispatchEvents()
         if (needInput && !m_libinput.dispatch()) {
             return false;
         }
-        if ((needInput || hotplugSeen) && m_compositor) {
+        if ((needInput || hotplugSeen || secondaryDetached) && m_compositor) {
             m_compositor->display().flushClients();
         }
         return true;
@@ -342,16 +570,57 @@ bool DrmBackend::dispatchEvents()
     return true;
 }
 
-bool DrmBackend::dispatchPageFlips()
+void DrmBackend::detachSecondaryCard(std::size_t index)
+{
+    if (index >= m_secondaryCards.size()) {
+        return;
+    }
+    SecondaryGpuCard card = std::move(m_secondaryCards[index]);
+    m_secondaryCards.erase(m_secondaryCards.begin() + static_cast<std::ptrdiff_t>(index));
+
+    std::vector<OutputId> removedOutputs;
+    if (card.kms) {
+        for (const KmsOutput& out : card.kms->outputs()) {
+            if (out.outputId.isValid()) {
+                removedOutputs.push_back(out.outputId);
+            }
+        }
+        card.kms->shutdown();
+        card.kms.reset();
+    }
+    if (card.drmFd >= 0) {
+        unregisterEpollFd(card.drmFd);
+    }
+    if (card.seatDevId >= 0) {
+        (void)m_seat.closeDevice(card.seatDevId);
+        card.seatDevId = -1;
+    }
+    if (card.drmFd >= 0) {
+        ::close(card.drmFd);
+        card.drmFd = -1;
+    }
+    if (m_compositor) {
+        for (const OutputId oid : removedOutputs) {
+            if (m_compositor->outputs().alive(oid)) {
+                (void)m_compositor->removeOutput(oid);
+            }
+        }
+        if (!removedOutputs.empty()) {
+            (void)m_compositor->applyStoredOutputConfigForCurrentSet();
+        }
+    }
+}
+
+bool DrmBackend::dispatchPageFlipsForKms(KmsDevice& kms)
 {
     std::vector<KmsPageFlipEvent> flips;
-    if (!m_kms.drainPageFlips(flips)) {
+    if (!kms.drainPageFlips(flips)) {
         return false;
     }
-    const bool monotonicHwClock = m_kms.hasMonotonicTimestamps();
+    const bool monotonicHwClock = kms.hasMonotonicTimestamps();
     for (const KmsPageFlipEvent& ev : flips) {
         ++m_pageFlipsCompleted;
-        if (const KmsOutput* const out = m_kms.findOutputByCrtc(ev.crtcId); out && out->outputId.isValid()) {
+        if (const KmsOutput* const out = kms.findOutputByCrtc(ev.crtcId); out && out->outputId.isValid()) {
             if (m_compositor) {
                 const std::uint64_t tsNs = monotonicHwClock ? ev.presentTimeNs : 0;
                 std::uint32_t flipFlags = static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION)
@@ -371,19 +640,32 @@ bool DrmBackend::dispatchPageFlips()
     return true;
 }
 
-bool DrmBackend::handleHotplug()
+bool DrmBackend::dispatchPageFlips()
 {
-    if (!m_compositor || !m_kms.isInitialized()) {
+    const bool primaryOk = dispatchPageFlipsForKms(m_kms);
+    for (std::size_t idx = m_secondaryCards.size(); idx-- > 0;) {
+        if (m_secondaryCards[idx].kms && m_secondaryCards[idx].kms->isSessionActive()) {
+            if (!dispatchPageFlipsForKms(*m_secondaryCards[idx].kms) && m_kms.isSessionActive()) {
+                detachSecondaryCard(idx);
+            }
+        }
+    }
+    return primaryOk;
+}
+
+bool DrmBackend::handleHotplugForKms(KmsDevice& kms, std::string_view cardLabel, bool& outTopologyChanged)
+{
+    if (!m_compositor || !kms.isInitialized()) {
         return false;
     }
     // Snapshot OutputIds of connectors before reprobe so removed outputs can be unpublished cleanly.
     std::unordered_map<std::uint32_t, OutputId> oldOutputIds;
-    for (const KmsOutput& out : m_kms.outputs()) {
+    for (const KmsOutput& out : kms.outputs()) {
         oldOutputIds[out.connectorId] = out.outputId;
     }
 
     KmsHotplugResult diff;
-    if (!m_kms.reprobeConnectors(diff)) {
+    if (!kms.reprobeConnectors(diff)) {
         return false;
     }
 
@@ -396,15 +678,15 @@ bool DrmBackend::handleHotplug()
     }
 
     for (const std::uint32_t addedConnId : diff.addedConnectors) {
-        const KmsOutput* const out = m_kms.findOutputByConnector(addedConnId);
-        const KmsConnectorInfo* const conn = m_kms.findConnector(addedConnId);
+        const KmsOutput* const out = kms.findOutputByConnector(addedConnId);
+        const KmsConnectorInfo* const conn = kms.findConnector(addedConnId);
         if (!out || !conn) {
             continue;
         }
-        const OutputSpec spec = buildOutputSpec(*conn, *out, nextOutputX());
+        const OutputSpec spec = buildOutputSpec(*conn, *out, nextOutputX(), cardLabel);
         const OutputId oid = m_compositor->addOutput(spec);
         if (oid.isValid()) {
-            m_kms.bindOutputId(addedConnId, oid);
+            kms.bindOutputId(addedConnId, oid);
             m_compositor->syncBackendOutputHdr(oid);
             if (m_frameReadyCallback) {
                 m_frameReadyCallback(m_frameReadyUserData, oid);
@@ -413,16 +695,15 @@ bool DrmBackend::handleHotplug()
     }
 
     for (const std::uint32_t reassignedConnId : diff.reassignedConnectors) {
-        if (const KmsOutput* const out = m_kms.findOutputByConnector(reassignedConnId);
-            out && out->outputId.isValid()) {
+        if (const KmsOutput* const out = kms.findOutputByConnector(reassignedConnId); out && out->outputId.isValid()) {
             m_compositor->onBackendPageFlipDiscarded(out->outputId);
             m_compositor->invalidateOutputBuffers(out->outputId);
         }
     }
 
     for (const std::uint32_t changedConnId : diff.modeChangedConnectors) {
-        const KmsOutput* const out = m_kms.findOutputByConnector(changedConnId);
-        const KmsConnectorInfo* const conn = m_kms.findConnector(changedConnId);
+        const KmsOutput* const out = kms.findOutputByConnector(changedConnId);
+        const KmsConnectorInfo* const conn = kms.findConnector(changedConnId);
         if (!out || !conn || !out->outputId.isValid()) {
             continue;
         }
@@ -441,34 +722,53 @@ bool DrmBackend::handleHotplug()
     }
 
     if (!diff.addedConnectors.empty() || !diff.removedConnectors.empty()) {
-        (void)m_compositor->applyStoredOutputConfigForCurrentSet();
+        outTopologyChanged = true;
     }
     return true;
 }
 
+bool DrmBackend::handleHotplug()
+{
+    bool anyTopologyChanged = false;
+    bool ok = handleHotplugForKms(m_kms, {}, anyTopologyChanged);
+    for (SecondaryGpuCard& card : m_secondaryCards) {
+        if (card.kms && card.kms->isInitialized()) {
+            ok = handleHotplugForKms(*card.kms, card.cardLabel, anyTopologyChanged) && ok;
+        }
+    }
+    if (anyTopologyChanged && m_compositor) {
+        (void)m_compositor->applyStoredOutputConfigForCurrentSet();
+    }
+    return ok;
+}
+
 bool DrmBackend::hasPendingPageFlip(OutputId outputId) const noexcept
 {
-    const KmsOutput* const out = m_kms.findOutputById(outputId);
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    const KmsOutput* const out = kms ? kms->findOutputById(outputId) : nullptr;
     return out && out->flipPending;
 }
 
 bool DrmBackend::canPresentOutput(OutputId outputId) const noexcept
 {
-    if (!m_started || !m_kms.isSessionActive()) {
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    if (!m_started || !kms || !kms->isSessionActive()) {
         return false;
     }
-    const KmsOutput* const out = m_kms.findOutputById(outputId);
+    const KmsOutput* const out = kms->findOutputById(outputId);
     return out && out->enabled && out->powerOn && !out->flipPending;
 }
 
 std::vector<DrmFormatModifier> DrmBackend::preferredDmabufFormats(OutputId outputId) const
 {
-    return m_kms.preferredFormats(outputId);
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms ? kms->preferredFormats(outputId) : std::vector<DrmFormatModifier>{};
 }
 
 bool DrmBackend::isDmabufBufferBusy(OutputId outputId, std::uint64_t bufferKey) const noexcept
 {
-    return m_kms.isBufferBusy(outputId, bufferKey);
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->isBufferBusy(outputId, bufferKey);
 }
 
 void DrmBackend::waitForDmabufRelease(OutputId /*outputId*/, std::uint64_t /*bufferKey*/)
@@ -477,20 +777,29 @@ void DrmBackend::waitForDmabufRelease(OutputId /*outputId*/, std::uint64_t /*buf
 
 void DrmBackend::retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey)
 {
-    m_kms.retireBuffer(outputId, bufferKey);
+    if (KmsDevice* const kms = kmsForOutput(outputId)) {
+        kms->retireBuffer(outputId, bufferKey);
+    }
 }
 
 bool DrmBackend::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
                                     const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
-    return m_kms.presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, this, allowAsyncFlip);
+    if (KmsDevice* const kms = kmsForOutput(outputId)) {
+        return kms->presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, this, allowAsyncFlip);
+    }
+    if (renderDoneSyncFd >= 0) {
+        ::close(renderDoneSyncFd);
+    }
+    return false;
 }
 
 bool DrmBackend::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
                                  std::int32_t height, std::int32_t strideBytes,
                                  const OutputDamageRing::DamageList& damagePx)
 {
-    return m_kms.presentShmFrame(outputId, rgbaPremul, width, height, strideBytes, damagePx, this);
+    KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->presentShmFrame(outputId, rgbaPremul, width, height, strideBytes, damagePx, this);
 }
 
 void DrmBackend::setQuitCallback(void (*fn)(void*), void* userData)
@@ -507,33 +816,81 @@ void DrmBackend::setFrameReadyCallback(void (*fn)(void*, OutputId), void* userDa
 
 bool DrmBackend::applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals, bool commit)
 {
-    return m_kms.applyOutputConfiguration(proposals, commit);
+    if (m_secondaryCards.empty()) {
+        return m_kms.applyOutputConfiguration(proposals, commit);
+    }
+    std::vector<OutputConfigProposal> primaryProps;
+    std::vector<std::vector<OutputConfigProposal>> secProps(m_secondaryCards.size());
+    for (const OutputConfigProposal& prop : proposals) {
+        if (m_kms.findOutputById(prop.output) != nullptr) {
+            primaryProps.push_back(prop);
+            continue;
+        }
+        bool matched = false;
+        for (std::size_t i = 0; i < m_secondaryCards.size(); ++i) {
+            if (m_secondaryCards[i].kms && m_secondaryCards[i].kms->findOutputById(prop.output) != nullptr) {
+                secProps[i].push_back(prop);
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            return false;
+        }
+    }
+    // Always validate every touched card first before committing any card.
+    if (!primaryProps.empty() && !m_kms.applyOutputConfiguration(primaryProps, /*commit=*/false)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < m_secondaryCards.size(); ++i) {
+        if (!secProps[i].empty() && !m_secondaryCards[i].kms->applyOutputConfiguration(secProps[i], /*commit=*/false)) {
+            return false;
+        }
+    }
+    if (!commit) {
+        return true;
+    }
+    bool ok = true;
+    if (!primaryProps.empty()) {
+        ok = m_kms.applyOutputConfiguration(primaryProps, /*commit=*/true) && ok;
+    }
+    for (std::size_t i = 0; i < m_secondaryCards.size(); ++i) {
+        if (!secProps[i].empty()) {
+            ok = m_secondaryCards[i].kms->applyOutputConfiguration(secProps[i], /*commit=*/true) && ok;
+        }
+    }
+    return ok;
 }
 
 bool DrmBackend::setOutputPowerMode(OutputId outputId, bool powerOn)
 {
-    return m_kms.setOutputPowerMode(outputId, powerOn);
+    KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->setOutputPowerMode(outputId, powerOn);
 }
 
 bool DrmBackend::supportsHardwareGamma(OutputId outputId) const noexcept
 {
-    return m_kms.supportsHardwareGamma(outputId);
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->supportsHardwareGamma(outputId);
 }
 
 std::uint32_t DrmBackend::hardwareGammaSize(OutputId outputId) const noexcept
 {
-    return m_kms.hardwareGammaSize(outputId);
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms ? kms->hardwareGammaSize(outputId) : 0;
 }
 
 bool DrmBackend::setOutputGammaLut(OutputId outputId, std::span<const std::uint16_t> red,
                                    std::span<const std::uint16_t> green, std::span<const std::uint16_t> blue)
 {
-    return m_kms.setOutputGammaLut(outputId, red, green, blue);
+    KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->setOutputGammaLut(outputId, red, green, blue);
 }
 
 bool DrmBackend::usesHardwareCursor(OutputId outputId) const noexcept
 {
-    const KmsOutput* const out = m_kms.findOutputById(outputId);
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    const KmsOutput* const out = kms ? kms->findOutputById(outputId) : nullptr;
     return out && out->hwCursorActive;
 }
 
@@ -545,39 +902,126 @@ bool DrmBackend::updateHardwareCursor(OutputId outputId, const SoftwareCursorSta
         return false;
     }
     const OutputHot* const oh = m_compositor->outputs().hot(outputId);
-    if (!oh) {
+    KmsDevice* const kms = kmsForOutput(outputId);
+    if (!oh || !kms) {
         return false;
     }
-    return m_kms.updateHardwareCursor(outputId, oh->logicalGeometry, oh->fractionalScale, oh->transform, cursor,
-                                      rgbaPremul, width, height, strideBytes, contentSerial);
+    return kms->updateHardwareCursor(outputId, oh->logicalGeometry, oh->fractionalScale, oh->transform, cursor,
+                                     rgbaPremul, width, height, strideBytes, contentSerial);
 }
 
 void DrmBackend::flushHardwareCursor(OutputId outputId)
 {
-    m_kms.flushPendingCursor(outputId, this);
+    if (KmsDevice* const kms = kmsForOutput(outputId)) {
+        kms->flushPendingCursor(outputId, this);
+    }
 }
 
 bool DrmBackend::supportsDirectScanout(OutputId outputId) const noexcept
 {
-    const KmsOutput* const out = m_kms.findOutputById(outputId);
-    return m_kms.isInitialized() && m_kms.isSessionActive() && out && out->enabled && out->powerOn
+    bool isSecondary = false;
+    const KmsDevice* const kms = kmsForOutput(outputId, nullptr, &isSecondary);
+    if (!kms || isSecondary) {
+        return false;
+    }
+    const KmsOutput* const out = kms->findOutputById(outputId);
+    return kms->isInitialized() && kms->isSessionActive() && out && out->enabled && out->powerOn
         && out->primaryPlaneId != 0;
 }
 
 std::vector<DrmFormatModifier> DrmBackend::scanoutDmabufFormats(OutputId outputId) const
 {
-    return m_kms.preferredFormats(outputId);
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms ? kms->preferredFormats(outputId) : std::vector<DrmFormatModifier>{};
 }
 
 bool DrmBackend::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer)
 {
-    return m_kms.testDirectScanout(outputId, buffer);
+    bool isSecondary = false;
+    KmsDevice* const kms = kmsForOutput(outputId, nullptr, &isSecondary);
+    if (!kms || isSecondary) {
+        return false;
+    }
+    return kms->testDirectScanout(outputId, buffer);
 }
 
 bool DrmBackend::presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
                                       const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
-    return m_kms.presentDirectScanout(outputId, buffer, acquireSyncFd, damagePx, this, allowAsyncFlip);
+    bool isSecondary = false;
+    KmsDevice* const kms = kmsForOutput(outputId, nullptr, &isSecondary);
+    if (!kms || isSecondary) {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+        }
+        return false;
+    }
+    return kms->presentDirectScanout(outputId, buffer, acquireSyncFd, damagePx, this, allowAsyncFlip);
+}
+
+bool DrmBackend::supportsVrr(OutputId outputId) const noexcept
+{
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->supportsVrr(outputId);
+}
+
+bool DrmBackend::setOutputAdaptiveSync(OutputId outputId, bool enabled)
+{
+    KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->setOutputAdaptiveSync(outputId, enabled);
+}
+
+bool DrmBackend::supportsHdr(OutputId outputId) const noexcept
+{
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->supportsHdr(outputId);
+}
+
+bool DrmBackend::setOutputHdr(OutputId outputId, bool enabled, const ColorImageDescription& description)
+{
+    KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->setOutputHdr(outputId, enabled, description);
+}
+
+bool DrmBackend::supportsOverlayPlanes(OutputId outputId) const noexcept
+{
+    bool isSecondary = false;
+    const KmsDevice* const kms = kmsForOutput(outputId, nullptr, &isSecondary);
+    return kms && !isSecondary && kms->supportsOverlayPlanes(outputId);
+}
+
+std::vector<DrmFormatModifier> DrmBackend::overlayPlaneFormats(OutputId outputId) const
+{
+    bool isSecondary = false;
+    const KmsDevice* const kms = kmsForOutput(outputId, nullptr, &isSecondary);
+    return (kms && !isSecondary) ? kms->overlayPlaneFormats(outputId) : std::vector<DrmFormatModifier>{};
+}
+
+bool DrmBackend::testOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer)
+{
+    bool isSecondary = false;
+    KmsDevice* const kms = kmsForOutput(outputId, nullptr, &isSecondary);
+    return kms && !isSecondary && kms->testOverlayPlane(outputId, buffer);
+}
+
+bool DrmBackend::stageOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer, int acquireSyncFd)
+{
+    bool isSecondary = false;
+    KmsDevice* const kms = kmsForOutput(outputId, nullptr, &isSecondary);
+    if (!kms || isSecondary) {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+        }
+        return false;
+    }
+    return kms->stageOverlayPlane(outputId, buffer, acquireSyncFd);
+}
+
+void DrmBackend::clearOverlayPlanes(OutputId outputId)
+{
+    if (KmsDevice* const kms = kmsForOutput(outputId)) {
+        kms->clearOverlayPlanes(outputId);
+    }
 }
 
 void DrmBackend::applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet)
@@ -597,14 +1041,27 @@ void DrmBackend::onSeatDisabled(void* userData)
     }
     self->m_libinput.suspend();
     if (self->m_compositor) {
-        for (const KmsOutput& out : self->m_kms.outputs()) {
-            if (out.flipPending && out.outputId.isValid()) {
-                self->m_compositor->onBackendPageFlipDiscarded(out.outputId);
+        auto discardCardFlips = [&](KmsDevice& kms) {
+            for (const KmsOutput& out : kms.outputs()) {
+                if (out.flipPending && out.outputId.isValid()) {
+                    self->m_compositor->onBackendPageFlipDiscarded(out.outputId);
+                }
+            }
+        };
+        discardCardFlips(self->m_kms);
+        for (SecondaryGpuCard& card : self->m_secondaryCards) {
+            if (card.kms) {
+                discardCardFlips(*card.kms);
             }
         }
         self->m_compositor->releaseAllDirectScanoutPins();
     }
     self->m_kms.onSessionPaused();
+    for (SecondaryGpuCard& card : self->m_secondaryCards) {
+        if (card.kms) {
+            card.kms->onSessionPaused();
+        }
+    }
     (void)self->m_seat.acknowledgeDisable();
 }
 
@@ -615,14 +1072,27 @@ void DrmBackend::onSeatEnabled(void* userData)
         return;
     }
     self->m_kms.onSessionResumed();
+    for (SecondaryGpuCard& card : self->m_secondaryCards) {
+        if (card.kms) {
+            card.kms->onSessionResumed();
+        }
+    }
     (void)self->m_libinput.resume();
     if (self->m_compositor) {
-        for (const KmsOutput& out : self->m_kms.outputs()) {
-            if (out.outputId.isValid()) {
-                self->m_compositor->invalidateOutputBuffers(out.outputId);
-                if (self->m_frameReadyCallback) {
-                    self->m_frameReadyCallback(self->m_frameReadyUserData, out.outputId);
+        auto resumeCardOutputs = [&](KmsDevice& kms) {
+            for (const KmsOutput& out : kms.outputs()) {
+                if (out.outputId.isValid()) {
+                    self->m_compositor->invalidateOutputBuffers(out.outputId);
+                    if (self->m_frameReadyCallback) {
+                        self->m_frameReadyCallback(self->m_frameReadyUserData, out.outputId);
+                    }
                 }
+            }
+        };
+        resumeCardOutputs(self->m_kms);
+        for (SecondaryGpuCard& card : self->m_secondaryCards) {
+            if (card.kms) {
+                resumeCardOutputs(*card.kms);
             }
         }
         self->m_compositor->damageAllOutputs();

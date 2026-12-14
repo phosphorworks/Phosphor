@@ -492,6 +492,8 @@ add_library(phosphor_gpu STATIC
     src/gpu/headlessswapchain.cpp
     src/gpu/DmabufSwapchain.h
     src/gpu/dmabufswapchain.cpp
+    src/gpu/SecondaryGpuBlitter.h
+    src/gpu/secondarygpublitter.cpp
     src/gpu/Renderer.h
     src/gpu/renderer.cpp
 )

@@ -548,6 +548,8 @@ void Renderer::shutdown()
     m_externalTextures.clear();
     m_ownedSnapshots.clear();
     m_surfaceTextures.clear();
+    m_secondaryGpuBlitter.shutdown();
+    m_secondaryGpuOutputs.clear();
     m_dmabufSwapchains.clear();
     m_swapchains.clear();
     m_rtPool.clear();
@@ -636,7 +638,46 @@ void Renderer::onOutputRemoved(OutputId id)
     m_lastPresentedWasDirectScanout.erase(id);
     m_lastPresentedUsedOverlay.erase(id);
     m_lastOverlayRectPx.erase(id);
-    m_dmabufSwapchains.erase(id);
+    if (m_secondaryGpuOutputs.erase(id) > 0 || m_secondaryGpuBlitter.hasOutput(id)) {
+        if (auto dit = m_dmabufSwapchains.find(id); dit != m_dmabufSwapchains.end()) {
+            if (dit->second) {
+                struct PrimaryRetireCtx
+                {
+                    SecondaryGpuBlitter* blitter = nullptr;
+                    OutputId outputId;
+                } pctx{&m_secondaryGpuBlitter, id};
+                dit->second->reset(
+                    [](void* ud, std::uint64_t key) {
+                        auto* c = static_cast<PrimaryRetireCtx*>(ud);
+                        if (c && c->blitter) {
+                            c->blitter->retirePrimaryBuffer(c->outputId, key);
+                        }
+                    },
+                    &pctx);
+            }
+            m_dmabufSwapchains.erase(dit);
+        }
+        if (IBackend* const backend = m_attachedCompositor ? m_attachedCompositor->backend() : nullptr) {
+            struct BackendRetireCtx
+            {
+                IBackend* backend = nullptr;
+                OutputId outputId;
+            } bctx{backend, id};
+            m_secondaryGpuBlitter.onOutputRemoved(
+                id,
+                [](void* ud, std::uint64_t key) {
+                    auto* c = static_cast<BackendRetireCtx*>(ud);
+                    if (c && c->backend) {
+                        c->backend->retireDmabufBuffer(c->outputId, key);
+                    }
+                },
+                &bctx);
+        } else {
+            m_secondaryGpuBlitter.onOutputRemoved(id);
+        }
+    } else {
+        m_dmabufSwapchains.erase(id);
+    }
     if (auto it = m_swapchains.find(id); it != m_swapchains.end()) {
         if (m_device && m_device->rhi()) {
             m_device->rhi()->finish();
@@ -3021,6 +3062,11 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         IBackend* backend = nullptr;
         OutputId outputId;
     };
+    struct SecondaryBlitterCtx
+    {
+        SecondaryGpuBlitter* blitter = nullptr;
+        OutputId outputId;
+    };
     const auto retireFn = [](void* userData, std::uint64_t bufferKey) {
         auto* ctx = static_cast<BackendOutputCtx*>(userData);
         if (ctx && ctx->backend) {
@@ -3030,6 +3076,22 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     const auto isBusyFn = [](void* userData, std::uint64_t bufferKey) noexcept -> bool {
         auto* ctx = static_cast<BackendOutputCtx*>(userData);
         return ctx && ctx->backend && ctx->backend->isDmabufBufferBusy(ctx->outputId, bufferKey);
+    };
+    const auto waitReleaseFn = [](void* userData, std::uint64_t bufferKey) {
+        auto* ctx = static_cast<BackendOutputCtx*>(userData);
+        if (ctx && ctx->backend) {
+            ctx->backend->waitForDmabufRelease(ctx->outputId, bufferKey);
+        }
+    };
+    const auto retirePrimaryFn = [](void* userData, std::uint64_t bufferKey) {
+        auto* ctx = static_cast<SecondaryBlitterCtx*>(userData);
+        if (ctx && ctx->blitter) {
+            ctx->blitter->retirePrimaryBuffer(ctx->outputId, bufferKey);
+        }
+    };
+    const auto isPrimaryBusyFn = [](void* userData, std::uint64_t bufferKey) noexcept -> bool {
+        auto* ctx = static_cast<SecondaryBlitterCtx*>(userData);
+        return ctx && ctx->blitter && ctx->blitter->isPrimarySlotBusy(ctx->outputId, bufferKey);
     };
 
     compositor.outputs().forEach([&](OutputId outId, const OutputHot& oh, const OutputCold&) {
@@ -3045,11 +3107,13 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         const OutputDamageRing* ring = compositor.outputDamageRing(outId);
         const bool forceRerender =
             forceRenderAll || hasDebugMode(compositor.debugRenderMode(), DebugRenderMode::DamageRerender);
+        const bool isSecondaryOutput = backend && backend->isSecondaryGpuOutput(outId);
+        const dev_t secondaryDev = isSecondaryOutput ? backend->outputDrmDeviceId(outId) : 0;
 
         // Evaluate direct scanout candidacy (updates debounced dmabuf_feedback and
         // preferred_buffer_transform) and attempt zero-copy primary-plane flip first
-        // only on backends that support direct scanout.
-        if (backend && backend->supportsDirectScanout(outId)) {
+        // only on primary-GPU backends that support direct scanout.
+        if (backend && !isSecondaryOutput && backend->supportsDirectScanout(outId)) {
             const DirectScanoutPlan scanoutPlan = compositor.evaluateOutputDirectScanout(outId);
             const bool hasDirectDamage = !ring || ring->hasCurrentDamage() || forceRerender;
             if (hasDirectDamage && scanoutPlan.status == DirectScanoutStatus::Candidate && scanoutPlan.isDmabuf
@@ -3069,7 +3133,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
         const QSize outSize(oh.pixelWidth, oh.pixelHeight);
         BackendOutputCtx cbCtx{backend, outId};
+        SecondaryBlitterCtx secCtx{&m_secondaryGpuBlitter, outId};
         bool useDmabuf = false;
+        bool useSecondaryBlit = false;
         if (backendWantsDmabuf) {
             auto failedIt = m_dmabufFailedSizes.find(outId);
             const bool skipDmabufRetry = (failedIt != m_dmabufFailedSizes.end() && failedIt->second == outSize);
@@ -3077,34 +3143,111 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 if (failedIt != m_dmabufFailedSizes.end()) {
                     m_dmabufFailedSizes.erase(failedIt);
                 }
-                auto& dscPtr = m_dmabufSwapchains[outId];
-                if (!dscPtr) {
-                    dscPtr = std::make_unique<DmabufSwapchain>();
-                }
-                const bool resized =
-                    !dscPtr->isValid() || dscPtr->pixelSize() != outSize || dscPtr->prefer10Bit() != oh.hdrEnabled;
-                bool ready = true;
-                if (resized) {
-                    const auto preferred = backend->preferredDmabufFormats(outId);
-                    ready = dscPtr->ensureSize(*m_device, outSize, preferred, retireFn, &cbCtx, oh.hdrEnabled);
-                }
-                if (ready) {
-                    if (auto scIt = m_swapchains.find(outId); scIt != m_swapchains.end()) {
-                        rhi->finish();
-                        m_swapchains.erase(scIt);
+                if (isSecondaryOutput) {
+                    const bool secValidation = m_device->capabilities().validationEnabled;
+                    const bool secPreferSoftware = (m_device->capabilities().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+                    const bool secReady = (secondaryDev != 0)
+                        && m_secondaryGpuBlitter.ensureOutput(outId, secondaryDev, outSize,
+                                                              backend->preferredDmabufFormats(outId), retireFn, &cbCtx,
+                                                              oh.hdrEnabled, secValidation, secPreferSoftware);
+                    if (secReady) {
+                        const bool wasSecondary = m_secondaryGpuOutputs.contains(outId);
+                        auto& dscPtr = m_dmabufSwapchains[outId];
+                        if (!dscPtr) {
+                            dscPtr = std::make_unique<DmabufSwapchain>();
+                        }
+                        if (!wasSecondary && dscPtr->isValid()) {
+                            // Retire primary-GPU backend FBs before switching this output to linear staging.
+                            dscPtr->reset(retireFn, &cbCtx);
+                        }
+                        const bool resized = !dscPtr->isValid() || dscPtr->pixelSize() != outSize
+                            || dscPtr->prefer10Bit() != oh.hdrEnabled || dscPtr->drmModifier() != DRM_FORMAT_MOD_LINEAR
+                            || !wasSecondary;
+                        bool ready = true;
+                        if (resized) {
+                            const auto linearFormats = m_secondaryGpuBlitter.preferredPrimaryLinearFormats(outId);
+                            ready = dscPtr->ensureSize(*m_device, outSize, linearFormats, retirePrimaryFn, &secCtx,
+                                                       oh.hdrEnabled);
+                        }
+                        if (ready) {
+                            m_secondaryGpuOutputs.insert(outId);
+                            if (auto scIt = m_swapchains.find(outId); scIt != m_swapchains.end()) {
+                                rhi->finish();
+                                m_swapchains.erase(scIt);
+                            }
+                            if (resized) {
+                                compositor.invalidateOutputBuffers(outId);
+                            }
+                            useDmabuf = true;
+                            useSecondaryBlit = true;
+                        } else {
+                            if (dscPtr) {
+                                dscPtr->reset(retirePrimaryFn, &secCtx);
+                            }
+                            m_dmabufSwapchains.erase(outId);
+                            m_secondaryGpuOutputs.erase(outId);
+                            m_secondaryGpuBlitter.onOutputRemoved(outId, retireFn, &cbCtx);
+                            m_dmabufFailedSizes[outId] = outSize;
+                        }
+                    } else {
+                        if (auto dit = m_dmabufSwapchains.find(outId); dit != m_dmabufSwapchains.end()) {
+                            if (dit->second) {
+                                dit->second->reset(m_secondaryGpuOutputs.contains(outId) ? retirePrimaryFn : retireFn,
+                                                   m_secondaryGpuOutputs.contains(outId) ? static_cast<void*>(&secCtx)
+                                                                                         : static_cast<void*>(&cbCtx));
+                            }
+                            m_dmabufSwapchains.erase(dit);
+                        }
+                        m_secondaryGpuOutputs.erase(outId);
+                        m_dmabufFailedSizes[outId] = outSize;
                     }
-                    if (resized) {
-                        compositor.invalidateOutputBuffers(outId);
-                    }
-                    useDmabuf = true;
                 } else {
-                    m_dmabufSwapchains.erase(outId);
-                    m_dmabufFailedSizes[outId] = outSize;
+                    if (m_secondaryGpuOutputs.erase(outId) > 0 || m_secondaryGpuBlitter.hasOutput(outId)) {
+                        if (auto dit = m_dmabufSwapchains.find(outId); dit != m_dmabufSwapchains.end()) {
+                            if (dit->second) {
+                                dit->second->reset(retirePrimaryFn, &secCtx);
+                            }
+                            m_dmabufSwapchains.erase(dit);
+                        }
+                        m_secondaryGpuBlitter.onOutputRemoved(outId, retireFn, &cbCtx);
+                    }
+                    auto& dscPtr = m_dmabufSwapchains[outId];
+                    if (!dscPtr) {
+                        dscPtr = std::make_unique<DmabufSwapchain>();
+                    }
+                    const bool resized =
+                        !dscPtr->isValid() || dscPtr->pixelSize() != outSize || dscPtr->prefer10Bit() != oh.hdrEnabled;
+                    bool ready = true;
+                    if (resized) {
+                        const auto preferred = backend->preferredDmabufFormats(outId);
+                        ready = dscPtr->ensureSize(*m_device, outSize, preferred, retireFn, &cbCtx, oh.hdrEnabled);
+                    }
+                    if (ready) {
+                        if (auto scIt = m_swapchains.find(outId); scIt != m_swapchains.end()) {
+                            rhi->finish();
+                            m_swapchains.erase(scIt);
+                        }
+                        if (resized) {
+                            compositor.invalidateOutputBuffers(outId);
+                        }
+                        useDmabuf = true;
+                    } else {
+                        m_dmabufSwapchains.erase(outId);
+                        m_dmabufFailedSizes[outId] = outSize;
+                    }
                 }
             }
         } else {
             m_dmabufFailedSizes.erase(outId);
-            if (auto it = m_dmabufSwapchains.find(outId); it != m_dmabufSwapchains.end()) {
+            if (m_secondaryGpuOutputs.erase(outId) > 0 || m_secondaryGpuBlitter.hasOutput(outId)) {
+                if (auto dit = m_dmabufSwapchains.find(outId); dit != m_dmabufSwapchains.end()) {
+                    if (dit->second) {
+                        dit->second->reset(retirePrimaryFn, &secCtx);
+                    }
+                    m_dmabufSwapchains.erase(dit);
+                }
+                m_secondaryGpuBlitter.onOutputRemoved(outId, retireFn, &cbCtx);
+            } else if (auto it = m_dmabufSwapchains.find(outId); it != m_dmabufSwapchains.end()) {
                 if (backend && it->second) {
                     it->second->reset(retireFn, &cbCtx);
                 }
@@ -3120,7 +3263,11 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 ++m_stats.outputsSkippedNoDamage;
                 return;
             }
-            DmabufSwapchain::Slot* slot = dsc->acquireNext(isBusyFn, &cbCtx);
+            if (useSecondaryBlit && !m_secondaryGpuBlitter.hasFreeScanoutSlot(outId, isBusyFn, &cbCtx)) {
+                return;
+            }
+            DmabufSwapchain::Slot* slot =
+                useSecondaryBlit ? dsc->acquireNext(isPrimaryBusyFn, &secCtx) : dsc->acquireNext(isBusyFn, &cbCtx);
             if (!slot) {
                 return;
             }
@@ -3145,7 +3292,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     return;
                 }
                 bool overlayStagedForPass = false;
-                if (outPlan.overlayPlane.eligible && compositor.tryStageOverlayPlane(outId, outPlan.overlayPlane)) {
+                if (!useSecondaryBlit && outPlan.overlayPlane.eligible
+                    && compositor.tryStageOverlayPlane(outId, outPlan.overlayPlane)) {
                     overlayStagedForPass = true;
                     const auto prevIt = m_lastOverlayRectPx.find(outId);
                     if (prevIt != m_lastOverlayRectPx.end() && prevIt->second != outPlan.overlayPlane.dstPixels) {
@@ -3200,14 +3348,22 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 }
             }
 
-            backend->waitForDmabufRelease(outId, slot->bufferKey);
+            if (useSecondaryBlit) {
+                m_secondaryGpuBlitter.waitPrimarySlot(outId, slot->bufferKey);
+            } else {
+                backend->waitForDmabufRelease(outId, slot->bufferKey);
+            }
             if (!dsc->prepareSlotForRender(*m_device, *slot)) {
                 compositor.clearStagedOverlayPlane(outId);
                 m_lastPresentedUsedOverlay.erase(outId);
                 plan.outputPasses.pop_back();
                 return;
             }
-            m_acquiredTargetsScratch.push_back(AcquiredTarget{nullptr, nullptr, dsc, slot});
+            AcquiredTarget acq;
+            acq.dmabufSwapchain = dsc;
+            acq.dmabufSlot = slot;
+            acq.isSecondaryGpu = useSecondaryBlit;
+            m_acquiredTargetsScratch.push_back(acq);
             return;
         }
 
@@ -3304,9 +3460,30 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     bool presentOk = false;
                     if (exported) {
                         const bool allowAsync = compositor.shouldAllowAsyncFlip(outPlan.output);
-                        presentOk = backend->presentDmabufFrame(outPlan.output, target.dmabufSlot->exportInfo, syncFd,
-                                                                presentDamage, allowAsync);
-                        syncFd = -1; // presentDmabufFrame took ownership
+                        if (target.isSecondaryGpu) {
+                            BackendOutputCtx cbCtx{backend, outPlan.output};
+                            DmabufExportInfo secondaryExport{};
+                            int secondarySyncFd = -1;
+                            const bool blitted = m_secondaryGpuBlitter.blitAndExport(
+                                outPlan.output, target.dmabufSlot->exportInfo, syncFd, isBusyFn, &cbCtx, waitReleaseFn,
+                                &cbCtx, secondaryExport, secondarySyncFd);
+                            syncFd = -1; // blitAndExport took ownership
+                            if (blitted) {
+                                presentOk = backend->presentDmabufFrame(outPlan.output, secondaryExport,
+                                                                        secondarySyncFd, presentDamage, allowAsync);
+                                secondarySyncFd = -1; // presentDmabufFrame took ownership
+                                if (presentOk) {
+                                    ++m_stats.secondaryGpuBlitFrames;
+                                }
+                            }
+                            if (secondarySyncFd >= 0) {
+                                ::close(secondarySyncFd);
+                            }
+                        } else {
+                            presentOk = backend->presentDmabufFrame(outPlan.output, target.dmabufSlot->exportInfo,
+                                                                    syncFd, presentDamage, allowAsync);
+                            syncFd = -1; // presentDmabufFrame took ownership
+                        }
                     }
                     if (syncFd >= 0) {
                         ::close(syncFd);
@@ -3412,6 +3589,36 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
             if (!dsc) {
                 continue;
             }
+            if (m_secondaryGpuOutputs.contains(outId)) {
+                struct PrimaryRetireCtx
+                {
+                    SecondaryGpuBlitter* blitter = nullptr;
+                    OutputId id;
+                } pctx{&m_secondaryGpuBlitter, outId};
+                dsc->reset(
+                    [](void* ud, std::uint64_t key) {
+                        auto* c = static_cast<PrimaryRetireCtx*>(ud);
+                        if (c && c->blitter) {
+                            c->blitter->retirePrimaryBuffer(c->id, key);
+                        }
+                    },
+                    &pctx);
+                struct SecRetireCtx
+                {
+                    IBackend* b = nullptr;
+                    OutputId id;
+                } sctx{backend, outId};
+                m_secondaryGpuBlitter.onOutputRemoved(
+                    outId,
+                    [](void* ud, std::uint64_t key) {
+                        auto* c = static_cast<SecRetireCtx*>(ud);
+                        if (c && c->b) {
+                            c->b->retireDmabufBuffer(c->id, key);
+                        }
+                    },
+                    &sctx);
+                continue;
+            }
             struct Ctx
             {
                 IBackend* b;
@@ -3426,6 +3633,7 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
                 },
                 &ctx);
         }
+        m_secondaryGpuOutputs.clear();
     }
 
     compositor.cancelAllLayoutCrossfades();
@@ -3498,6 +3706,15 @@ bool Renderer::captureOutput(Compositor& compositor, OutputId outputId, QImage& 
         return true;
     }
     auto tryReadback = [&]() -> bool {
+        if (m_secondaryGpuOutputs.contains(outputId) && m_secondaryGpuBlitter.hasOutput(outputId)) {
+            const std::uint64_t secKey = m_secondaryGpuBlitter.lastPresentedBufferKey(outputId);
+            if (secKey != 0) {
+                if (IBackend* const backend = compositor.backend()) {
+                    backend->waitForDmabufRelease(outputId, secKey);
+                }
+                return m_secondaryGpuBlitter.readbackLastPresented(outputId, outImage);
+            }
+        }
         if (auto dit = m_dmabufSwapchains.find(outputId);
             dit != m_dmabufSwapchains.end() && dit->second && dit->second->lastPresented()) {
             if (IBackend* const backend = compositor.backend()) {
@@ -3598,8 +3815,16 @@ bool Renderer::tryReadbackSwapchainToRgba(Compositor& compositor, OutputId outpu
     }
     QImage img;
     bool readOk = false;
-    if (auto dit = m_dmabufSwapchains.find(outputId);
-        dit != m_dmabufSwapchains.end() && dit->second && dit->second->lastPresented()) {
+    if (m_secondaryGpuOutputs.contains(outputId) && m_secondaryGpuBlitter.hasOutput(outputId)) {
+        const std::uint64_t secKey = m_secondaryGpuBlitter.lastPresentedBufferKey(outputId);
+        if (secKey != 0) {
+            if (IBackend* const backend = compositor.backend()) {
+                backend->waitForDmabufRelease(outputId, secKey);
+            }
+            readOk = m_secondaryGpuBlitter.readbackLastPresented(outputId, img);
+        }
+    } else if (auto dit = m_dmabufSwapchains.find(outputId);
+               dit != m_dmabufSwapchains.end() && dit->second && dit->second->lastPresented()) {
         if (IBackend* const backend = compositor.backend()) {
             backend->waitForDmabufRelease(outputId, dit->second->lastPresented()->bufferKey);
         }
