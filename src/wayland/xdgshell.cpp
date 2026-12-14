@@ -771,7 +771,7 @@ std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, st
     if (!m_compositor) {
         return 0;
     }
-    const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(toplevelId);
+    XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(toplevelId);
     const XdgToplevelCold* const tlc = m_compositor->xdgToplevels().cold(toplevelId);
     if (!tl || !tlc || !tlc->resource) {
         return 0;
@@ -819,6 +819,10 @@ std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, st
     }
     xdg_toplevel_send_configure(tlc->resource, width, height, &states);
     wl_array_release(&states);
+
+    tl->lastConfiguredWidth = width;
+    tl->lastConfiguredHeight = height;
+    tl->lastConfiguredResizing = tl->resizing;
 
     const std::uint32_t serial = m_compositor->display().nextSerial();
     xdg->lastSentSerial = serial;

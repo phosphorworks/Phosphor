@@ -434,6 +434,7 @@ void Compositor::shutdown()
     m_frameArena.reset();
     m_usedOutputBits = 0;
     m_lastFlattenedDrawCount = 0;
+    m_presentedFrameSequence = 0;
     m_initialized = false;
     m_shuttingDown = false;
 }
@@ -4410,6 +4411,14 @@ void Compositor::finishFrame(std::uint32_t timestampMs)
 {
     m_wlFifo.releaseOccludedBarriers();
     flushFrameCallbacks(timestampMs);
+    ++m_presentedFrameSequence;
+    if (m_placementObserver.onFrameFinished) {
+        m_placementObserver.onFrameFinished(m_placementObserver.userData, m_presentedFrameSequence);
+    }
+    if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
+        && m_interactiveGrab.hasPendingResizeGeometry && !m_layoutTransactions.hasActiveTransaction()) {
+        dispatchInteractiveResizeGeometry(m_interactiveGrab.pendingResizeGeometry);
+    }
     m_display.flushClients();
     m_frameArena.reset();
 }
@@ -4624,7 +4633,16 @@ void Compositor::sendToplevelActivation(XdgToplevelId toplevelId, bool activated
     if (!xdg || !xdg->configured || !vh || !vh->mapped) {
         return;
     }
-    (void)m_xdgShell.sendToplevelConfigure(toplevelId, vh->geometry.width, vh->geometry.height);
+    RectI cfgGeom = vh->geometry;
+    if (m_layoutTransactions.hasActiveTransaction()) {
+        for (const LayoutTransactionEntry& entry : m_layoutTransactions.activeEntries()) {
+            if (entry.view == tl->view && !entry.targetGeometry.isEmpty()) {
+                cfgGeom = entry.targetGeometry;
+                break;
+            }
+        }
+    }
+    (void)m_xdgShell.sendToplevelConfigure(toplevelId, cfgGeom.width, cfgGeom.height);
 }
 
 void Compositor::focusView(ViewId viewId)
@@ -7208,16 +7226,31 @@ bool Compositor::tryCompleteLayoutTransaction(std::uint64_t nowNs)
     }
 
     if (m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
-        && m_interactiveGrab.hasPendingResizeGeometry && !m_layoutTransactions.hasActiveTransaction()) {
-        const RectI pending = m_interactiveGrab.pendingResizeGeometry;
-        m_interactiveGrab.hasPendingResizeGeometry = false;
-        const LayoutTransactionTarget target{m_interactiveGrab.view, pending, /*resizing=*/true};
-        const std::uint64_t nextTx = beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
-        if (m_layoutTransactions.hasActiveTransaction() && m_layoutTransactions.activeTransactionId() == nextTx) {
-            m_interactiveGrab.inFlightResizeTxId = nextTx;
-        }
+        && m_interactiveGrab.hasPendingResizeGeometry && !m_layoutTransactions.hasActiveTransaction()
+        && (m_presentedFrameSequence == 0 || m_interactiveGrab.lastResizeTxFrame != m_presentedFrameSequence)) {
+        dispatchInteractiveResizeGeometry(m_interactiveGrab.pendingResizeGeometry);
     }
     return true;
+}
+
+void Compositor::dispatchInteractiveResizeGeometry(const RectI& geometry)
+{
+    if (m_interactiveGrab.kind != InteractiveGrabKind::Resize || m_interactiveGrab.handledByPlacement) {
+        return;
+    }
+    const ViewId grabbedView = m_interactiveGrab.view;
+    m_interactiveGrab.hasPendingResizeGeometry = false;
+    m_interactiveGrab.inFlightResizeTxId = 0;
+    const LayoutTransactionTarget target{grabbedView, geometry, /*resizing=*/true};
+    const std::uint64_t txId = beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
+                                                      LayoutTransactionManager::kInteractiveResizeTimeoutNs);
+    if (txId != 0 && m_interactiveGrab.kind == InteractiveGrabKind::Resize && !m_interactiveGrab.handledByPlacement
+        && m_interactiveGrab.view == grabbedView) {
+        m_interactiveGrab.lastResizeTxFrame = m_presentedFrameSequence;
+        if (m_layoutTransactions.hasActiveTransaction() && m_layoutTransactions.activeTransactionId() == txId) {
+            m_interactiveGrab.inFlightResizeTxId = txId;
+        }
+    }
 }
 
 std::uint64_t Compositor::beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
@@ -7227,6 +7260,9 @@ std::uint64_t Compositor::beginLayoutTransaction(std::span<const LayoutTransacti
     const std::uint64_t txId = m_layoutTransactions.beginTransaction(*this, targets, nowNs, timeoutNs);
     if (txId != 0) {
         (void)tryCompleteLayoutTransaction(nowNs);
+        if (m_layoutTransactions.hasActiveTransaction()) {
+            m_display.flushClients();
+        }
     }
     return txId;
 }
@@ -7597,19 +7633,13 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 const bool resizeTxInFlight = m_interactiveGrab.inFlightResizeTxId != 0
                     && m_layoutTransactions.hasActiveTransaction()
                     && m_layoutTransactions.activeTransactionId() == m_interactiveGrab.inFlightResizeTxId;
-                if (resizeTxInFlight) {
+                const bool sameFramePaced =
+                    m_presentedFrameSequence > 0 && m_interactiveGrab.lastResizeTxFrame == m_presentedFrameSequence;
+                if (resizeTxInFlight || sameFramePaced) {
                     m_interactiveGrab.pendingResizeGeometry = nextRect;
                     m_interactiveGrab.hasPendingResizeGeometry = true;
                 } else {
-                    m_interactiveGrab.hasPendingResizeGeometry = false;
-                    m_interactiveGrab.inFlightResizeTxId = 0;
-                    const LayoutTransactionTarget target{m_interactiveGrab.view, nextRect, /*resizing=*/true};
-                    const std::uint64_t txId =
-                        beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
-                    if (m_layoutTransactions.hasActiveTransaction()
-                        && m_layoutTransactions.activeTransactionId() == txId) {
-                        m_interactiveGrab.inFlightResizeTxId = txId;
-                    }
+                    dispatchInteractiveResizeGeometry(nextRect);
                 }
             }
             if (m_placementObserver.onViewMoveResizeUpdated) {

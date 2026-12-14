@@ -54,6 +54,7 @@ class LayoutTransactionManager
 {
 public:
     static constexpr std::uint64_t kDefaultTimeoutNs = 200'000'000ULL; // 200 ms
+    static constexpr std::uint64_t kInteractiveResizeTimeoutNs = 80'000'000ULL; // 80 ms
 
     LayoutTransactionManager() = default;
 

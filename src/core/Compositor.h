@@ -297,10 +297,13 @@ struct XdgToplevelHot
     std::int32_t minHeight = 0;
     std::int32_t maxWidth = 0;
     std::int32_t maxHeight = 0;
+    std::int32_t lastConfiguredWidth = 0;
+    std::int32_t lastConfiguredHeight = 0;
     bool maximized = false;
     bool fullscreen = false;
     bool activated = false;
     bool resizing = false;
+    bool lastConfiguredResizing = false;
     bool isDialog = false;
     bool isModal = false;
 };
@@ -423,6 +426,7 @@ struct InteractiveGrabState
     RectI lastRequestedGeometry;
     RectI pendingResizeGeometry;
     std::uint64_t inFlightResizeTxId = 0;
+    std::uint64_t lastResizeTxFrame = 0;
     bool hasPendingResizeGeometry = false;
     bool handledByPlacement = false;
 };
@@ -571,6 +575,7 @@ struct PlacementObserver
                                     double pointerY, std::int32_t dxTotal, std::int32_t dyTotal) = nullptr;
     void (*onViewMoveResizeFinished)(void* userData, ViewId id, bool isResize, bool cancelled) = nullptr;
     void (*onLayoutTransactionCompleted)(void* userData, std::uint64_t txId, bool timedOut) = nullptr;
+    void (*onFrameFinished)(void* userData, std::uint64_t frameSequence) = nullptr;
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
     void (*onWorkspacesUpdated)(void* userData) = nullptr;
     void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
@@ -892,6 +897,10 @@ public:
     void releaseAllPressedInput(std::uint32_t timeMs);
     void markSurfaceShmUploaded(SurfaceId surfaceId);
     void finishFrame(std::uint32_t timestampMs);
+    [[nodiscard]] std::uint64_t presentedFrameSequence() const noexcept
+    {
+        return m_presentedFrameSequence;
+    }
 
     /// Current CLOCK_MONOTONIC time in nanoseconds (or test override when set).
     [[nodiscard]] std::uint64_t currentMonotonicNs() const noexcept;
@@ -1747,6 +1756,7 @@ private:
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
     void setViewContentClipped(ViewHot& vh, bool clipped);
+    void dispatchInteractiveResizeGeometry(const RectI& geometry);
     [[nodiscard]] bool isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept;
     void startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom);
     void beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double pointerY);
@@ -1948,6 +1958,7 @@ private:
     std::optional<std::uint64_t> m_clockOverrideNs;
     std::uint64_t m_usedOutputBits = 0;
     std::size_t m_lastFlattenedDrawCount = 0;
+    std::uint64_t m_presentedFrameSequence = 0;
     bool m_testMode = false;
     bool m_initialized = false;
 };

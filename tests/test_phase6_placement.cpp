@@ -2050,6 +2050,299 @@ private Q_SLOTS:
         winA.destroy();
         client.pump(comp);
     }
+
+    void testFluidInteractiveResizeOptimization()
+    {
+        // Part 1: Verify unchanged-size scrolling neighbors skip redundant configures
+        // and move atomically. Verify rapid drag motion runs at most one transaction per frame.
+        {
+            ScopedTestEnv env;
+            QVERIFY(env.dir.isValid());
+
+            Compositor comp;
+            std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+            QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+            comp.setDecorationMode(DecorationMode::ClientSide);
+
+            PlacementControllerOptions opts;
+            opts.registerOnSessionBus = false;
+            opts.appDirectoryName = QStringLiteral("phosphor-test-p6-fluid-scroll");
+            PlacementController placement(&comp, opts);
+            QVERIFY(placement.start());
+            const auto stopGuard = qScopeGuard([&placement]() {
+                placement.stop();
+            });
+
+            auto* rt = placement.runtime();
+            QVERIFY(rt != nullptr);
+            QVERIFY(rt->settings() != nullptr);
+            QVERIFY(rt->layoutManager() != nullptr);
+            auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+            QVERIFY(scrollEngine != nullptr);
+
+            rt->settings()->setScrollingEnabled(true);
+            rt->settings()->setScrollingDefaultColumnWidthKind(0);
+            rt->settings()->setScrollingDefaultColumnWidthValue(0.45);
+            rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
+            QCoreApplication::processEvents();
+            QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
+
+            TestClient client;
+            QVERIFY(client.connect(comp.display().socketName(), comp));
+
+            TestToplevel winA;
+            TestToplevel winB;
+            std::uint32_t ackedA = 0;
+            std::uint32_t ackedB = 0;
+            const auto settleBoth = [&]() -> bool {
+                for (int round = 0; round < 6; ++round) {
+                    QCoreApplication::processEvents();
+                    client.pump(comp);
+                    bool anyCommitted = false;
+                    auto syncOne = [&](TestToplevel& w, std::uint32_t& lastAcked) -> bool {
+                        if (!w.toplevel || w.lastConfigureSerial == 0 || w.lastConfigureSerial == lastAcked) {
+                            return true;
+                        }
+                        const std::int32_t cw = w.lastConfigureWidth > 0 ? w.lastConfigureWidth : w.shmBuf.width;
+                        const std::int32_t ch = w.lastConfigureHeight > 0 ? w.lastConfigureHeight : w.shmBuf.height;
+                        if (cw <= 0 || ch <= 0) {
+                            return false;
+                        }
+                        const std::uint32_t serial = w.lastConfigureSerial;
+                        if (!w.commitSize(client, comp, cw, ch, serial)) {
+                            return false;
+                        }
+                        lastAcked = serial;
+                        anyCommitted = true;
+                        return true;
+                    };
+                    if (!syncOne(winA, ackedA) || !syncOne(winB, ackedB)) {
+                        return false;
+                    }
+                    comp.applyCommits();
+                    if (!anyCommitted && !comp.layoutTransactions().hasActiveTransaction()) {
+                        return true;
+                    }
+                }
+                return !comp.layoutTransactions().hasActiveTransaction();
+            };
+
+            QVERIFY(winA.create(client, comp, "org.phosphor.fluidA", "Fluid A", 400, 400));
+            QVERIFY(settleBoth());
+            QVERIFY(winB.create(client, comp, "org.phosphor.fluidB", "Fluid B", 400, 400));
+            QVERIFY(settleBoth());
+
+            QVERIFY(comp.stackingOrder().size() >= 2);
+            const ViewId viewA = comp.stackingOrder().at(0);
+            const ViewId viewB = comp.stackingOrder().at(1);
+            QVERIFY(viewA.isValid());
+            QVERIFY(viewB.isValid());
+
+            comp.focusView(viewA);
+            QVERIFY(settleBoth());
+            const ViewHot* vhA = comp.views().hot(viewA);
+            const ViewHot* vhB = comp.views().hot(viewB);
+            QVERIFY(vhA != nullptr);
+            QVERIFY(vhB != nullptr);
+            const RectI beforeA = vhA->geometry;
+            const RectI beforeB = vhB->geometry;
+            QVERIFY(beforeB.x > beforeA.x);
+
+            // Enter live-presenting mode so frame pacing activates.
+            comp.finishFrame(16);
+            QCOMPARE(comp.presentedFrameSequence(), std::uint64_t{1});
+
+            comp.injectPointerMotionAbsolute(100, static_cast<double>(beforeA.x + beforeA.width), 400.0);
+            comp.injectPointerButton(101, BTN_LEFT, true);
+            QVERIFY(comp.beginInteractiveResize(viewA, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+            QVERIFY(comp.interactiveGrab().handledByPlacement);
+            client.pump(comp);
+
+            const int bConfiguresBefore = winB.configureCount;
+            const std::uint64_t txBefore = placement.interactiveResizeTransactionsStarted();
+
+            // Drag winA wider by 60px. winA receives a resizing configure, while winB
+            // keeps the same size and receives no redundant configure.
+            comp.injectPointerMotionAbsolute(110, static_cast<double>(beforeA.x + beforeA.width + 60), 400.0);
+            client.pump(comp);
+            QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+            QCOMPARE(placement.interactiveResizeTransactionsStarted() - txBefore, std::uint64_t{1});
+            QVERIFY(winA.lastConfigureWidth > beforeA.width);
+            QVERIFY(winA.lastConfigureResizing);
+            QCOMPARE(winB.configureCount, bConfiguresBefore);
+            QVERIFY(!winB.lastConfigureResizing);
+            vhB = comp.views().hot(viewB);
+            QVERIFY(vhB != nullptr);
+            QCOMPARE(vhB->geometry, beforeB);
+
+            // Committing winA alone completes the transaction and shifts winB atomically.
+            QVERIFY(winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight,
+                                    winA.lastConfigureSerial));
+            ackedA = winA.lastConfigureSerial;
+            QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+            vhA = comp.views().hot(viewA);
+            vhB = comp.views().hot(viewB);
+            QVERIFY(vhA != nullptr);
+            QVERIFY(vhB != nullptr);
+            QCOMPARE(vhA->geometry.width, winA.lastConfigureWidth);
+            QVERIFY(vhB->geometry.x > beforeB.x);
+            QCOMPARE(vhB->geometry.width, beforeB.width);
+            QCOMPARE(vhB->geometry.height, beforeB.height);
+            QCOMPARE(winB.configureCount, bConfiguresBefore);
+
+            // Rapid motion within the same presented frame coalesces until finishFrame().
+            for (int dx : {80, 100, 120}) {
+                comp.injectPointerMotionAbsolute(static_cast<std::uint32_t>(110 + dx),
+                                                 static_cast<double>(beforeA.x + beforeA.width + dx), 400.0);
+                client.pump(comp);
+            }
+            QCOMPARE(placement.interactiveResizeTransactionsStarted() - txBefore, std::uint64_t{1});
+
+            // Advancing the frame dispatches the coalesced 120px proposal immediately.
+            comp.finishFrame(32);
+            client.pump(comp);
+            QCOMPARE(placement.interactiveResizeTransactionsStarted() - txBefore, std::uint64_t{2});
+            QVERIFY(winA.lastConfigureWidth >= beforeA.width + 100);
+            QVERIFY(winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight,
+                                    winA.lastConfigureSerial));
+            ackedA = winA.lastConfigureSerial;
+            QCOMPARE(winB.configureCount, bConfiguresBefore);
+
+            // Releasing the button sends a final configure clearing resizing on winA.
+            comp.injectPointerButton(250, BTN_LEFT, false);
+            QVERIFY(settleBoth());
+            QVERIFY(!winA.lastConfigureResizing);
+
+            winB.destroy();
+            winA.destroy();
+            client.pump(comp);
+        }
+
+        // Part 2: Verify an interactive resize transaction times out at 80ms and crops
+        // the late client while updating the fast neighbor.
+        {
+            ScopedTestEnv env;
+            QVERIFY(env.dir.isValid());
+
+            Compositor comp;
+            std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+            QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+            comp.setDecorationMode(DecorationMode::ClientSide);
+            comp.setClockOverrideNs(1'000'000'000ULL);
+
+            PlacementControllerOptions opts;
+            opts.registerOnSessionBus = false;
+            opts.appDirectoryName = QStringLiteral("phosphor-test-p6-fluid-timeout");
+            PlacementController placement(&comp, opts);
+            QVERIFY(placement.start());
+            const auto stopGuard = qScopeGuard([&placement]() {
+                placement.stop();
+            });
+
+            auto* rt = placement.runtime();
+            QVERIFY(rt != nullptr);
+            QVERIFY(rt->settings() != nullptr);
+            QVERIFY(rt->layoutManager() != nullptr);
+            auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+            QVERIFY(autotile != nullptr);
+            auto* algoReg = autotile->algorithmRegistry();
+            QVERIFY(algoReg != nullptr);
+            algoReg->registerAlgorithm(QStringLiteral("p6-fluid-timeout"), new DeterministicSplitAlgorithm(algoReg));
+            rt->settings()->setAutotileEnabled(true);
+            rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                                  QStringLiteral("autotile:p6-fluid-timeout"));
+            QCoreApplication::processEvents();
+            QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+            TestClient client;
+            QVERIFY(client.connect(comp.display().socketName(), comp));
+
+            TestToplevel winA;
+            TestToplevel winB;
+            QVERIFY(winA.create(client, comp, "org.phosphor.toA", "Timeout A", 600, 800));
+            QVERIFY(winB.create(client, comp, "org.phosphor.toB", "Timeout B", 600, 800));
+            QCoreApplication::processEvents();
+            client.pump(comp);
+
+            QVERIFY(comp.stackingOrder().size() >= 2);
+            const ViewId viewA = comp.stackingOrder().at(0);
+            const ViewId viewB = comp.stackingOrder().at(1);
+            QVERIFY(viewA.isValid());
+            QVERIFY(viewB.isValid());
+
+            std::uint32_t ackedA = 0;
+            std::uint32_t ackedB = 0;
+            for (int round = 0; round < 6; ++round) {
+                QCoreApplication::processEvents();
+                client.pump(comp);
+                bool anyCommitted = false;
+                auto syncOne = [&](TestToplevel& w, std::uint32_t& lastAcked) -> bool {
+                    if (!w.toplevel || w.lastConfigureSerial == 0 || w.lastConfigureSerial == lastAcked) {
+                        return true;
+                    }
+                    const std::int32_t cw = w.lastConfigureWidth > 0 ? w.lastConfigureWidth : w.shmBuf.width;
+                    const std::int32_t ch = w.lastConfigureHeight > 0 ? w.lastConfigureHeight : w.shmBuf.height;
+                    if (cw <= 0 || ch <= 0) {
+                        return false;
+                    }
+                    const std::uint32_t serial = w.lastConfigureSerial;
+                    if (!w.commitSize(client, comp, cw, ch, serial)) {
+                        return false;
+                    }
+                    lastAcked = serial;
+                    anyCommitted = true;
+                    return true;
+                };
+                QVERIFY(syncOne(winA, ackedA));
+                QVERIFY(syncOne(winB, ackedB));
+                comp.applyCommits();
+                if (!anyCommitted && !comp.layoutTransactions().hasActiveTransaction()) {
+                    break;
+                }
+            }
+            QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+
+            const ViewHot* vhA = comp.views().hot(viewA);
+            QVERIFY(vhA != nullptr);
+            const RectI startA = vhA->geometry;
+
+            comp.injectPointerMotionAbsolute(100, static_cast<double>(startA.x + startA.width), 400.0);
+            comp.injectPointerButton(101, BTN_LEFT, true);
+            QVERIFY(comp.beginInteractiveResize(viewA, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+            QVERIFY(comp.interactiveGrab().handledByPlacement);
+            comp.injectPointerMotionAbsolute(110, static_cast<double>(startA.x + startA.width + 100), 400.0);
+            client.pump(comp);
+            QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+
+            // Fast client A commits. Slow client B does not commit.
+            QVERIFY(winA.lastConfigureWidth > 0 && winA.lastConfigureHeight > 0);
+            QVERIFY(winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight,
+                                    winA.lastConfigureSerial));
+            QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+
+            // At 70ms (under 80ms), the transaction stays active.
+            comp.setClockOverrideNs(1'070'000'000ULL);
+            comp.applyCommits();
+            QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+
+            // At 85ms (past 80ms kInteractiveResizeTimeoutNs), the transaction completes and crops late B.
+            comp.setClockOverrideNs(1'085'000'000ULL);
+            comp.applyCommits();
+            QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+            vhA = comp.views().hot(viewA);
+            const ViewHot* vhB = comp.views().hot(viewB);
+            QVERIFY(vhA != nullptr);
+            QVERIFY(vhB != nullptr);
+            QVERIFY(!vhA->croppedLateClient);
+            QVERIFY(vhB->croppedLateClient);
+            QCOMPARE(vhA->geometry.width, winA.lastConfigureWidth);
+
+            comp.injectPointerButton(200, BTN_LEFT, false);
+            winB.destroy();
+            winA.destroy();
+            client.pump(comp);
+        }
+    }
 };
 
 int main(int argc, char** argv)
