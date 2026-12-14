@@ -1119,6 +1119,7 @@ void WlDataDeviceGlobal::wlDeviceStartDrag(wl_client* client, wl_resource* resou
         src->used = true;
     }
 
+    comp.clearOverlayPointerFocus();
     comp.seat().setPointerFocus(SurfaceId{}, 0.0, 0.0);
 
     const SurfaceId originId = originRes ? comp.surfaceIdFromResource(originRes) : SurfaceId{};

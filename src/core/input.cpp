@@ -319,6 +319,31 @@ void XkbKeymapState::lookupMatchKeysyms(std::uint32_t evdevKeycode, std::uint32_
     }
 }
 
+std::size_t XkbKeymapState::lookupKeyUtf8(std::uint32_t evdevKeycode, std::uint32_t& outKeysym, char* buf,
+                                          std::size_t bufSize) const noexcept
+{
+    outKeysym = 0;
+    if (buf && bufSize > 0) {
+        buf[0] = '\0';
+    }
+    if (!m_state) {
+        return 0;
+    }
+    const xkb_keycode_t xkbCode = evdevKeycode + 8u;
+    outKeysym = static_cast<std::uint32_t>(xkb_state_key_get_one_sym(m_state, xkbCode));
+    if (!buf || bufSize == 0) {
+        return 0;
+    }
+    const int n = xkb_state_key_get_utf8(m_state, xkbCode, buf, bufSize);
+    if (n <= 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    const std::size_t written = std::min<std::size_t>(static_cast<std::size_t>(n), bufSize - 1);
+    buf[written] = '\0';
+    return written;
+}
+
 bool parseKeyCombo(std::string_view spec, std::uint32_t& outMods, std::uint32_t& outKeysym) noexcept
 {
     outMods = ModNone;

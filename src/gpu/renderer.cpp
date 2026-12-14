@@ -223,6 +223,7 @@ void Renderer::shutdown()
     m_transientOffscreenSrbs.clear();
     m_pipelines.clear();
     m_outputGammaLuts.clear();
+    m_externalTextures.clear();
     m_surfaceTextures.clear();
     m_dmabufSwapchains.clear();
     m_swapchains.clear();
@@ -244,6 +245,9 @@ void Renderer::shutdown()
     m_presentedPassIndicesScratch.clear();
     m_uboCapacityDraws = 0;
     m_uboGeneration = 0;
+    m_nextExternalTextureId = 1;
+    m_preFrameCb = nullptr;
+    m_preFrameUserData = nullptr;
     m_staticUploaded = false;
     m_initialized = false;
     m_device = nullptr;
@@ -308,6 +312,98 @@ void Renderer::onSurfaceDestroyed(SurfaceId id)
         m_device->deferredDestroy().enqueue(std::move(it->second.texture), m_frameSerial);
     }
     m_surfaceTextures.erase(it);
+}
+
+std::uint64_t Renderer::registerExternalTexture(QRhiTexture* texture, bool yInverted)
+{
+    if (!m_initialized) {
+        return 0;
+    }
+    const std::uint64_t id = m_nextExternalTextureId++;
+    ExternalTextureEntry entry;
+    entry.texture = texture;
+    entry.yInverted = yInverted;
+    m_externalTextures.emplace(id, std::move(entry));
+    return id;
+}
+
+void Renderer::updateExternalTexture(std::uint64_t id, QRhiTexture* texture, bool yInverted)
+{
+    auto it = m_externalTextures.find(id);
+    if (it == m_externalTextures.end()) {
+        return;
+    }
+    if (it->second.texture != texture) {
+        if (m_device && it->second.srb) {
+            m_device->deferredDestroy().enqueue(std::move(it->second.srb), m_frameSerial);
+        } else {
+            it->second.srb.reset();
+        }
+        it->second.texture = texture;
+        it->second.srbUboGeneration = 0;
+    }
+    it->second.yInverted = yInverted;
+}
+
+void Renderer::unregisterExternalTexture(std::uint64_t id)
+{
+    auto it = m_externalTextures.find(id);
+    if (it == m_externalTextures.end()) {
+        return;
+    }
+    if (m_device && it->second.srb) {
+        m_device->deferredDestroy().enqueue(std::move(it->second.srb), m_frameSerial);
+    }
+    m_externalTextures.erase(it);
+}
+
+QRhiTexture* Renderer::surfaceTextureForView(const Compositor& compositor, ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->mapped || !vh->surface.isValid()) {
+        return nullptr;
+    }
+    const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface);
+    if (!sh || !sh->committed.mapped) {
+        return nullptr;
+    }
+    if (sh->committed.isDmabuf) {
+        if (!sh->committed.buffer.isValid()) {
+            return nullptr;
+        }
+        const ClientDmabufPool::ImportedEntry* dmabuf = m_dmabufPool.entry(sh->committed.buffer);
+        return (dmabuf && dmabuf->acquired) ? dmabuf->texture.get() : nullptr;
+    }
+    if (const auto it = m_surfaceTextures.find(vh->surface); it != m_surfaceTextures.end()) {
+        return it->second.texture.get();
+    }
+    return nullptr;
+}
+
+bool Renderer::ensureExternalSrb(ExternalTextureEntry& entry)
+{
+    if (!entry.texture || !m_ubo || !m_sampler || !m_device || !m_device->rhi()) {
+        return false;
+    }
+    if (entry.srb && entry.srbUboGeneration == m_uboGeneration) {
+        return true;
+    }
+    if (entry.srb) {
+        m_device->deferredDestroy().enqueue(std::move(entry.srb), m_frameSerial);
+    }
+    entry.srb.reset(m_device->rhi()->newShaderResourceBindings());
+    const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
+    entry.srb->setBindings({
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(), sizeof(QuadParamsStd140)),
+        QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, entry.texture,
+                                                  m_sampler.get()),
+    });
+    if (!entry.srb->create()) {
+        entry.srb.reset();
+        return false;
+    }
+    entry.srbUboGeneration = m_uboGeneration;
+    return true;
 }
 
 bool Renderer::ensureUboCapacity(std::size_t requiredDraws)
@@ -624,10 +720,16 @@ Renderer::SurfaceTextureEntry* Renderer::uploadSurfaceShm(Compositor& compositor
         return entry.texture ? &entry : nullptr;
     }
 
+    const std::uint32_t shmFormat = wl_shm_buffer_get_format(shmBuf);
+    const QRhiTexture::Format desiredFormat =
+        (shmFormat == WL_SHM_FORMAT_ARGB8888 || shmFormat == WL_SHM_FORMAT_XRGB8888) ? QRhiTexture::BGRA8
+                                                                                     : QRhiTexture::RGBA8;
+
     QRhi* rhi = m_device->rhi();
     bool recreated = false;
-    if (!entry.texture || entry.width != w || entry.height != h) {
-        auto newTex = std::unique_ptr<QRhiTexture>(rhi->newTexture(QRhiTexture::RGBA8, QSize(w, h)));
+    if (!entry.texture || entry.width != w || entry.height != h || entry.format != desiredFormat) {
+        auto newTex = std::unique_ptr<QRhiTexture>(
+            rhi->newTexture(desiredFormat, QSize(w, h), 1, QRhiTexture::UsedAsTransferSource));
         if (!newTex || !newTex->create()) {
             return nullptr;
         }
@@ -638,6 +740,7 @@ Renderer::SurfaceTextureEntry* Renderer::uploadSurfaceShm(Compositor& compositor
             m_device->deferredDestroy().enqueue(std::move(entry.texture), m_frameSerial);
         }
         entry.texture = std::move(newTex);
+        entry.format = desiredFormat;
         entry.width = w;
         entry.height = h;
         entry.srbUboGeneration = 0;
@@ -763,7 +866,9 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
     QRhiShaderResourceBindings* srb = overrideSrb;
     if (!srb) {
         if (textured) {
-            srb = draw.dmabufTex ? draw.dmabufTex->srb.get() : (draw.surfaceTex ? draw.surfaceTex->srb.get() : nullptr);
+            srb = draw.dmabufTex ? draw.dmabufTex->srb.get()
+                                 : (draw.surfaceTex ? draw.surfaceTex->srb.get()
+                                                    : (draw.externalTex ? draw.externalTex->srb.get() : nullptr));
         } else {
             srb = m_solidSrb.get();
         }
@@ -923,8 +1028,18 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 pd.offscreenSrc = it->second;
+            } else if (item.op == DrawOpKind::ExternalTexture) {
+                auto it = m_externalTextures.find(item.externalTextureId);
+                if (it == m_externalTextures.end() || !ensureExternalSrb(it->second)) {
+                    continue;
+                }
+                pd.externalTex = &it->second;
             }
-            pd.uboSlot = pushUbo(item, off.pixelWidth, off.pixelHeight);
+            QuadDrawItem uboItem = item;
+            if (pd.externalTex && pd.externalTex->yInverted) {
+                uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
+            }
+            pd.uboSlot = pushUbo(uboItem, off.pixelWidth, off.pixelHeight);
             list.push_back(pd);
         }
     }
@@ -1014,8 +1129,18 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 pd.offscreenSrc = it->second;
+            } else if (item.op == DrawOpKind::ExternalTexture) {
+                auto it = m_externalTextures.find(item.externalTextureId);
+                if (it == m_externalTextures.end() || !ensureExternalSrb(it->second)) {
+                    continue;
+                }
+                pd.externalTex = &it->second;
             }
-            pd.uboSlot = pushUbo(item, out.pixelWidth, out.pixelHeight);
+            QuadDrawItem uboItem = item;
+            if (pd.externalTex && pd.externalTex->yInverted) {
+                uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
+            }
+            pd.uboSlot = pushUbo(uboItem, out.pixelWidth, out.pixelHeight);
             po.draws.push_back(pd);
         }
 
@@ -1243,6 +1368,11 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
     // 1. Apply ready Wayland commits.
     compositor.applyCommits();
+
+    // 1b. Sync in-process QQuickRenderControl overlays before visibility/damage planning.
+    if (m_preFrameCb) {
+        m_preFrameCb(m_preFrameUserData, timestampMs);
+    }
 
     // 2. Visibility + per-surface primary output + damage propagation.
     compositor.runVisibilityAndDamage();

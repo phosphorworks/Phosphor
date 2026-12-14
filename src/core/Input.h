@@ -117,6 +117,11 @@ public:
     void lookupMatchKeysyms(std::uint32_t evdevKeycode, std::uint32_t& outBaseSym,
                             std::uint32_t& outStateSym) const noexcept;
 
+    /// Resolve the current-state keysym and UTF-8 text for @p evdevKeycode into
+    /// caller-supplied @p buf. Returns byte length written (excluding NUL).
+    [[nodiscard]] std::size_t lookupKeyUtf8(std::uint32_t evdevKeycode, std::uint32_t& outKeysym, char* buf,
+                                            std::size_t bufSize) const noexcept;
+
 private:
     bool installKeymap(xkb_keymap* keymap);
     void refreshModifierIndices() noexcept;

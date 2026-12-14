@@ -397,6 +397,19 @@ bool Scene::setOutput(NodeId id, OutputId output)
     return true;
 }
 
+bool Scene::setExternalTextureId(NodeId id, std::uint64_t textureId)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->externalTextureId != textureId) {
+        h->externalTextureId = textureId;
+        m_dirty = true;
+    }
+    return true;
+}
+
 bool Scene::setOpacity(NodeId id, float opacity)
 {
     NodeHot* const h = m_nodes.hot(id);
@@ -523,6 +536,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                 entry.node = frame.node;
                 entry.surface = h->surface;
                 entry.view = h->view;
+                entry.externalTextureId = h->externalTextureId;
                 entry.globalGeometry = clippedGeom;
                 entry.srcUv = srcUv;
                 entry.colorRgba = h->colorRgba;

@@ -449,3 +449,32 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase7b_shell COMMAND test_phase7b_shell)
 phosphor_configure_test_properties(test_phase7b_shell)
+
+add_executable(test_phase7c_overlays
+    test_phase7c_overlays.cpp
+)
+add_dependencies(test_phase7c_overlays phosphor_wayland_backend)
+target_link_libraries(test_phase7c_overlays
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_placement
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Qml
+        Qt6::Quick
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase7c_overlays PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase7c_overlays COMMAND test_phase7c_overlays)
+phosphor_configure_test_properties(test_phase7c_overlays)
+set_property(TEST test_phase7c_overlays APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+)

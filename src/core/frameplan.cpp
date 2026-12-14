@@ -16,13 +16,12 @@ namespace {
 
 [[nodiscard]] QuadFormatFlags formatFlagsForShm(std::uint32_t format) noexcept
 {
+    // ARGB8888 and XRGB8888 upload into QRhiTexture::BGRA8 (hardware swizzled).
     switch (format) {
-    case WL_SHM_FORMAT_ARGB8888:
-        return QuadFormatFlags::SwizzleRB;
     case WL_SHM_FORMAT_XRGB8888:
-        return QuadFormatFlags::SwizzleRB | QuadFormatFlags::IgnoreAlpha;
     case WL_SHM_FORMAT_XBGR8888:
         return QuadFormatFlags::IgnoreAlpha;
+    case WL_SHM_FORMAT_ARGB8888:
     case WL_SHM_FORMAT_ABGR8888:
     default:
         return QuadFormatFlags::None;
@@ -198,6 +197,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         if (e.kind == NodeKind::Rect) {
             item.op = DrawOpKind::SolidRect;
             item.colorRgba = e.colorRgba;
+            outPlan.draws.push_back(item);
+        } else if (e.kind == NodeKind::Overlay && e.externalTextureId != 0) {
+            item.op = DrawOpKind::ExternalTexture;
+            item.externalTextureId = e.externalTextureId;
+            item.opaque = false;
             outPlan.draws.push_back(item);
         } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
             const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);

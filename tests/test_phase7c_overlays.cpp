@@ -1,0 +1,1128 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+#include <placement/InProcessOverlayHost.h>
+#include <placement/PlacementController.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+
+#include <PhosphorEngineRuntime/OverlayService.h>
+
+#include "xdg-shell-client-protocol.h"
+#include <wayland-client.h>
+
+#include <QColor>
+#include <QCoreApplication>
+#include <QDir>
+#include <QGuiApplication>
+#include <QImage>
+#include <QMouseEvent>
+#include <QQmlComponent>
+#include <QQmlEngine>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QWheelEvent>
+#include <QtPlugin>
+#include <QtTest>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace Phosphor;
+
+namespace {
+
+struct ScopedTestEnv
+{
+    QTemporaryDir dir;
+    struct SavedVar
+    {
+        QByteArray name;
+        QByteArray value;
+        bool wasSet = false;
+    };
+    std::vector<SavedVar> saved;
+
+    void setVar(const char* name, const QByteArray& val)
+    {
+        SavedVar s;
+        s.name = name;
+        s.wasSet = qEnvironmentVariableIsSet(name);
+        if (s.wasSet) {
+            s.value = qgetenv(name);
+        }
+        saved.push_back(std::move(s));
+        qputenv(name, val);
+    }
+
+    void unsetVar(const char* name)
+    {
+        SavedVar s;
+        s.name = name;
+        s.wasSet = qEnvironmentVariableIsSet(name);
+        if (s.wasSet) {
+            s.value = qgetenv(name);
+        }
+        saved.push_back(std::move(s));
+        qunsetenv(name);
+    }
+
+    ScopedTestEnv()
+    {
+        dir.setAutoRemove(true);
+        if (dir.isValid()) {
+            const QString base = dir.path();
+            const QString runtime = base + QStringLiteral("/runtime");
+            const QString home = base + QStringLiteral("/home");
+            const QString config = base + QStringLiteral("/config");
+            const QString data = base + QStringLiteral("/data");
+            const QString cache = base + QStringLiteral("/cache");
+            const QString state = base + QStringLiteral("/state");
+            QDir().mkpath(runtime);
+            (void)::chmod(runtime.toUtf8().constData(), 0700);
+            QDir().mkpath(home);
+            QDir().mkpath(config);
+            QDir().mkpath(data);
+            QDir().mkpath(cache);
+            QDir().mkpath(state);
+            setVar("XDG_RUNTIME_DIR", runtime.toUtf8());
+            setVar("HOME", home.toUtf8());
+            setVar("XDG_CONFIG_HOME", config.toUtf8());
+            setVar("XDG_DATA_HOME", data.toUtf8());
+            setVar("XDG_CACHE_HOME", cache.toUtf8());
+            setVar("XDG_STATE_HOME", state.toUtf8());
+            unsetVar("DBUS_SESSION_BUS_ADDRESS");
+            unsetVar("WAYLAND_DISPLAY");
+            unsetVar("DISPLAY");
+            unsetVar("QT_QPA_PLATFORMTHEME");
+            unsetVar("QSG_RHI_BACKEND");
+        }
+    }
+
+    ~ScopedTestEnv()
+    {
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+            if (it->wasSet) {
+                qputenv(it->name.constData(), it->value);
+            } else {
+                qunsetenv(it->name.constData());
+            }
+        }
+    }
+};
+
+struct QpaSyncObserverCtx
+{
+    Renderer* renderer = nullptr;
+};
+
+void syncQpaOutputAdded(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    if (auto* qpa = PhosphorPlatformIntegration::instance()) {
+        qpa->syncOutputAdded(id, hot, cold);
+    }
+    if (auto* ctx = static_cast<QpaSyncObserverCtx*>(userData);
+        ctx && ctx->renderer && ctx->renderer->isInitialized()) {
+        ctx->renderer->onOutputAdded(id, hot.pixelWidth, hot.pixelHeight);
+    }
+}
+
+void syncQpaOutputUpdated(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold)
+{
+    if (auto* qpa = PhosphorPlatformIntegration::instance()) {
+        qpa->syncOutputUpdated(id, hot, cold);
+    }
+    if (auto* ctx = static_cast<QpaSyncObserverCtx*>(userData);
+        ctx && ctx->renderer && ctx->renderer->isInitialized()) {
+        ctx->renderer->onOutputUpdated(id, hot.pixelWidth, hot.pixelHeight);
+    }
+}
+
+void syncQpaOutputRemoved(void* userData, OutputId id)
+{
+    if (auto* qpa = PhosphorPlatformIntegration::instance()) {
+        qpa->syncOutputRemoved(id);
+    }
+    if (auto* ctx = static_cast<QpaSyncObserverCtx*>(userData);
+        ctx && ctx->renderer && ctx->renderer->isInitialized()) {
+        ctx->renderer->onOutputRemoved(id);
+    }
+}
+
+void syncQpaSurfaceDestroyed(void* userData, SurfaceId id)
+{
+    if (auto* ctx = static_cast<QpaSyncObserverCtx*>(userData);
+        ctx && ctx->renderer && ctx->renderer->isInitialized()) {
+        ctx->renderer->onSurfaceDestroyed(id);
+    }
+}
+
+struct SimpleClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+    wl_keyboard* keyboard = nullptr;
+
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurf = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    wl_buffer* buffer = nullptr;
+    std::uint32_t configureSerial = 0;
+    bool configured = false;
+
+    int pointerEnterCount = 0;
+    int pointerLeaveCount = 0;
+    int pointerButtonCount = 0;
+    int pointerAxisCount = 0;
+    int keyPressCount = 0;
+    bool hasKeyboardFocus = false;
+
+    ~SimpleClient()
+    {
+        disconnect();
+    }
+
+    void disconnect()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurf) {
+            xdg_surface_destroy(xdgSurf);
+            xdgSurf = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+        if (pointer) {
+            wl_pointer_destroy(pointer);
+            pointer = nullptr;
+        }
+        if (keyboard) {
+            wl_keyboard_destroy(keyboard);
+            keyboard = nullptr;
+        }
+        if (seat) {
+            wl_seat_destroy(seat);
+            seat = nullptr;
+        }
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+            wmBase = nullptr;
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+            shm = nullptr;
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+            compositor = nullptr;
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+            registry = nullptr;
+        }
+        if (display) {
+            wl_display_disconnect(display);
+            display = nullptr;
+        }
+    }
+
+    bool connect(const std::string& socketName)
+    {
+        display = wl_display_connect(socketName.c_str());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        static const wl_registry_listener kRegL = {
+            .global =
+                [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver) {
+                    auto* c = static_cast<SimpleClient*>(data);
+                    if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                        c->compositor = static_cast<wl_compositor*>(
+                            wl_registry_bind(reg, name, &wl_compositor_interface, std::min(ver, 4u)));
+                    } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                        c->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+                    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                        c->wmBase = static_cast<xdg_wm_base*>(
+                            wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(ver, 2u)));
+                        static const xdg_wm_base_listener kWmL = {
+                            .ping =
+                                [](void*, xdg_wm_base* base, std::uint32_t serial) {
+                                    xdg_wm_base_pong(base, serial);
+                                },
+                        };
+                        xdg_wm_base_add_listener(c->wmBase, &kWmL, c);
+                    } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+                        c->seat =
+                            static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 7u)));
+                        static const wl_seat_listener kSeatL = {
+                            .capabilities =
+                                [](void* d, wl_seat* s, std::uint32_t caps) {
+                                    auto* cl = static_cast<SimpleClient*>(d);
+                                    if ((caps & WL_SEAT_CAPABILITY_POINTER) != 0 && !cl->pointer) {
+                                        cl->pointer = wl_seat_get_pointer(s);
+                                        static const wl_pointer_listener kPtrL = {
+                                            .enter =
+                                                [](void* pd, wl_pointer*, std::uint32_t, wl_surface*, wl_fixed_t,
+                                                   wl_fixed_t) {
+                                                    ++static_cast<SimpleClient*>(pd)->pointerEnterCount;
+                                                },
+                                            .leave =
+                                                [](void* pd, wl_pointer*, std::uint32_t, wl_surface*) {
+                                                    ++static_cast<SimpleClient*>(pd)->pointerLeaveCount;
+                                                },
+                                            .motion = [](void*, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t) { },
+                                            .button =
+                                                [](void* pd, wl_pointer*, std::uint32_t, std::uint32_t, std::uint32_t,
+                                                   std::uint32_t) {
+                                                    ++static_cast<SimpleClient*>(pd)->pointerButtonCount;
+                                                },
+                                            .axis =
+                                                [](void* pd, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t) {
+                                                    ++static_cast<SimpleClient*>(pd)->pointerAxisCount;
+                                                },
+                                            .frame = [](void*, wl_pointer*) { },
+                                            .axis_source = [](void*, wl_pointer*, std::uint32_t) { },
+                                            .axis_stop = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { },
+                                            .axis_discrete = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { },
+                                            .axis_value120 = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { },
+                                            .axis_relative_direction = [](void*, wl_pointer*, std::uint32_t,
+                                                                          std::uint32_t) { },
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+                                            .warp = nullptr,
+#endif
+                                        };
+                                        wl_pointer_add_listener(cl->pointer, &kPtrL, cl);
+                                    }
+                                    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && !cl->keyboard) {
+                                        cl->keyboard = wl_seat_get_keyboard(s);
+                                        static const wl_keyboard_listener kKbL = {
+                                            .keymap =
+                                                [](void*, wl_keyboard*, std::uint32_t, std::int32_t fd, std::uint32_t) {
+                                                    if (fd >= 0) {
+                                                        ::close(fd);
+                                                    }
+                                                },
+                                            .enter =
+                                                [](void* kd, wl_keyboard*, std::uint32_t, wl_surface*, wl_array*) {
+                                                    static_cast<SimpleClient*>(kd)->hasKeyboardFocus = true;
+                                                },
+                                            .leave =
+                                                [](void* kd, wl_keyboard*, std::uint32_t, wl_surface*) {
+                                                    static_cast<SimpleClient*>(kd)->hasKeyboardFocus = false;
+                                                },
+                                            .key =
+                                                [](void* kd, wl_keyboard*, std::uint32_t, std::uint32_t, std::uint32_t,
+                                                   std::uint32_t state) {
+                                                    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+                                                        ++static_cast<SimpleClient*>(kd)->keyPressCount;
+                                                    }
+                                                },
+                                            .modifiers = [](void*, wl_keyboard*, std::uint32_t, std::uint32_t,
+                                                            std::uint32_t, std::uint32_t, std::uint32_t) { },
+                                            .repeat_info = [](void*, wl_keyboard*, std::int32_t, std::int32_t) { },
+                                        };
+                                        wl_keyboard_add_listener(cl->keyboard, &kKbL, cl);
+                                    }
+                                },
+                            .name = [](void*, wl_seat*, const char*) { },
+                        };
+                        wl_seat_add_listener(c->seat, &kSeatL, c);
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(registry, &kRegL, this);
+        return true;
+    }
+
+    void flushAndDispatch()
+    {
+        if (!display || wl_display_get_error(display) != 0) {
+            return;
+        }
+        wl_display_flush(display);
+        wl_display_dispatch_pending(display);
+        if (wl_display_prepare_read(display) == 0) {
+            pollfd pfd{};
+            pfd.fd = wl_display_get_fd(display);
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0) {
+                wl_display_read_events(display);
+                wl_display_dispatch_pending(display);
+            } else {
+                wl_display_cancel_read(display);
+            }
+        }
+    }
+
+    bool createShmBuffer(std::int32_t w, std::int32_t h, std::uint32_t argb)
+    {
+        if (!shm) {
+            return false;
+        }
+        const std::size_t stride = static_cast<std::size_t>(w) * 4u;
+        const std::size_t total = stride * static_cast<std::size_t>(h);
+        const int fd = ::memfd_create("phosphor-p7c-shm", MFD_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        if (::ftruncate(fd, static_cast<off_t>(total)) != 0) {
+            ::close(fd);
+            return false;
+        }
+        void* mem = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mem == MAP_FAILED) {
+            ::close(fd);
+            return false;
+        }
+        auto* px = static_cast<std::uint32_t*>(mem);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(w) * static_cast<std::size_t>(h); ++i) {
+            px[i] = argb;
+        }
+        ::munmap(mem, total);
+        wl_shm_pool* pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(total));
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, static_cast<std::int32_t>(stride), WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_destroy(pool);
+        ::close(fd);
+        return buffer != nullptr;
+    }
+};
+
+void pump(Compositor& comp, const std::vector<SimpleClient*>& clients, int rounds = 6)
+{
+    for (int i = 0; i < rounds; ++i) {
+        for (SimpleClient* c : clients) {
+            if (c && c->display) {
+                wl_display_flush(c->display);
+            }
+        }
+        comp.display().dispatchPending(0);
+        comp.applyCommits();
+        comp.display().flushClients();
+        for (SimpleClient* c : clients) {
+            if (c) {
+                c->flushAndDispatch();
+            }
+        }
+        QCoreApplication::processEvents();
+    }
+}
+
+[[nodiscard]] bool mapToplevel(Compositor& comp, SimpleClient& c, std::int32_t w, std::int32_t h, std::uint32_t argb,
+                               const char* appId)
+{
+    if (!c.compositor || !c.wmBase) {
+        return false;
+    }
+    c.surface = wl_compositor_create_surface(c.compositor);
+    c.xdgSurf = xdg_wm_base_get_xdg_surface(c.wmBase, c.surface);
+    static const xdg_surface_listener kXdgL = {
+        .configure =
+            [](void* d, xdg_surface* xs, std::uint32_t serial) {
+                auto* cl = static_cast<SimpleClient*>(d);
+                cl->configureSerial = serial;
+                cl->configured = true;
+                xdg_surface_ack_configure(xs, serial);
+            },
+    };
+    xdg_surface_add_listener(c.xdgSurf, &kXdgL, &c);
+    c.toplevel = xdg_surface_get_toplevel(c.xdgSurf);
+    xdg_toplevel_set_app_id(c.toplevel, appId);
+    wl_surface_commit(c.surface);
+    pump(comp, {&c});
+
+    if (!c.configured || !c.createShmBuffer(w, h, argb)) {
+        return false;
+    }
+    wl_surface_attach(c.surface, c.buffer, 0, 0);
+    wl_surface_damage_buffer(c.surface, 0, 0, w, h);
+    wl_surface_commit(c.surface);
+    pump(comp, {&c});
+    return true;
+}
+
+class OverlayEventRecorder final : public QObject
+{
+public:
+    int moveCount = 0;
+    int pressCount = 0;
+    int releaseCount = 0;
+    int wheelCount = 0;
+    QPointF lastPressLocal;
+    QPoint lastWheelAngleDelta;
+
+    bool eventFilter(QObject* /*watched*/, QEvent* event) override
+    {
+        switch (event->type()) {
+        case QEvent::MouseMove:
+            ++moveCount;
+            break;
+        case QEvent::MouseButtonPress: {
+            auto* me = static_cast<QMouseEvent*>(event);
+            ++pressCount;
+            lastPressLocal = me->position();
+            break;
+        }
+        case QEvent::MouseButtonRelease:
+            ++releaseCount;
+            break;
+        case QEvent::Wheel: {
+            auto* we = static_cast<QWheelEvent*>(event);
+            ++wheelCount;
+            lastWheelAngleDelta = we->angleDelta();
+            break;
+        }
+        default:
+            break;
+        }
+        return false;
+    }
+};
+
+QQuickItem* findCheatsheetContent(QQuickItem* item)
+{
+    if (!item) {
+        return nullptr;
+    }
+    if (item->metaObject()->indexOfProperty("query") >= 0 && item->metaObject()->indexOfProperty("shortcuts") >= 0) {
+        return item;
+    }
+    const auto children = item->childItems();
+    for (QQuickItem* child : children) {
+        if (QQuickItem* found = findCheatsheetContent(child)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+class TestPhase7cOverlays : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void testOffscreenOverlayPixelOrientationAndAnchors()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 640;
+        outSpec.height = 480;
+
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        comp.setBackgroundColor({0.05f, 0.06f, 0.09f, 1.0f});
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        InProcessOverlayManager manager(&comp, &gpu, &renderer);
+        manager.start();
+        auto shutdownMgr = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+
+        auto transport = manager.createTransport();
+        QVERIFY(transport->isSupported());
+        QVERIFY(transport->providesWindows());
+
+        QScreen* targetScreen = nullptr;
+        for (QScreen* s : QGuiApplication::screens()) {
+            if (s && s->name() == QLatin1String("HEADLESS-1")) {
+                targetScreen = s;
+                break;
+            }
+        }
+        QVERIFY(targetScreen != nullptr);
+
+        PhosphorLayer::WindowCreateArgs wArgs;
+        wArgs.screen = targetScreen;
+        wArgs.layer = PhosphorLayer::Layer::Overlay;
+        wArgs.scope = QStringLiteral("test-pixel-overlay");
+
+        std::unique_ptr<QQuickWindow> win(transport->createWindow(wArgs));
+        QVERIFY(win != nullptr);
+        win->setColor(Qt::transparent);
+
+        // Populate Item root with red top half and blue bottom half to verify exact Y orientation.
+        QQmlEngine qmlEngine;
+        QQmlComponent component(&qmlEngine);
+        component.setData(QByteArrayLiteral(R"(
+            import QtQuick
+            Item {
+                width: 200
+                height: 120
+                Rectangle {
+                    x: 0; y: 0; width: 200; height: 60
+                    color: "#ff0000"
+                }
+                Rectangle {
+                    x: 0; y: 60; width: 200; height: 60
+                    color: "#0000ff"
+                }
+            }
+        )"),
+                          QUrl(QStringLiteral("qrc:/test_overlay.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QQuickItem> rootItem(qobject_cast<QQuickItem*>(component.create()));
+        QVERIFY(rootItem != nullptr);
+        rootItem->setParentItem(win->contentItem());
+
+        PhosphorLayer::TransportAttachArgs aArgs;
+        aArgs.screen = targetScreen;
+        aArgs.layer = PhosphorLayer::Layer::Overlay;
+        aArgs.anchors = PhosphorLayer::Anchor::Top | PhosphorLayer::Anchor::Left;
+        aArgs.margins = QMargins(20, 30, 0, 0);
+        aArgs.exclusiveZone = -1;
+        aArgs.keyboard = PhosphorLayer::KeyboardInteractivity::None;
+        aArgs.scope = wArgs.scope;
+
+        auto handle = transport->attach(win.get(), aArgs);
+        QVERIFY(handle != nullptr);
+        QVERIFY(handle->isConfigured());
+        handle->setDesiredSize(QSize(200, 120));
+        QCOMPARE(handle->configuredSize(), QSize(200, 120));
+        QCOMPARE(manager.globalGeometryForWindow(win.get()), (RectI{20, 30, 200, 120}));
+
+        QSignalSpy frameSwappedSpy(win.get(), &QQuickWindow::frameSwapped);
+        win->show();
+
+        const OutputId outId = comp.outputByName("HEADLESS-1");
+        QVERIFY(outId.isValid());
+        QVERIFY(renderer.renderFrame(comp, 16, /*forceRenderAll=*/true) >= 1);
+        // Verify frameSwapped is emitted queued, never synchronously inside renderFrame().
+        QCOMPARE(frameSwappedSpy.count(), 0);
+        QCoreApplication::processEvents();
+        QCOMPARE(frameSwappedSpy.count(), 1);
+
+        // Regression test: continuous animations calling win->update() during beforeRendering
+        // must keep dirty latched so the next frame renders too.
+        bool requestOneMore = true;
+        QObject::connect(win.get(), &QQuickWindow::beforeRendering, win.get(), [&]() {
+            if (requestOneMore) {
+                requestOneMore = false;
+                win->update();
+            }
+        });
+        win->update();
+        QCoreApplication::processEvents();
+        const std::uint64_t beforeAnimFrames = manager.presentedOverlayFrameCount();
+        QVERIFY(renderer.renderFrame(comp, 32, /*forceRenderAll=*/false) >= 1);
+        QVERIFY(manager.presentedOverlayFrameCount() == beforeAnimFrames + 1);
+        QVERIFY(renderer.renderFrame(comp, 48, /*forceRenderAll=*/false) >= 1);
+        QVERIFY(manager.presentedOverlayFrameCount() == beforeAnimFrames + 2);
+        QCoreApplication::processEvents();
+
+        QImage captured;
+        QVERIFY(renderer.captureOutput(comp, outId, captured));
+        QCOMPARE(captured.size(), QSize(640, 480));
+
+        // Background pixel outside overlay must remain compositor background (dark).
+        const QColor bgPx = captured.pixelColor(5, 5);
+        QVERIFY2(bgPx.red() < 40 && bgPx.blue() < 50,
+                 qPrintable(QStringLiteral("Unexpected background pixel: %1").arg(bgPx.name())));
+
+        // Top half of overlay at (120, 60) must be bright red (verifies non-inverted Y).
+        const QColor topPx = captured.pixelColor(120, 60);
+        QVERIFY2(topPx.red() > 220 && topPx.green() < 20 && topPx.blue() < 20,
+                 qPrintable(QStringLiteral("Expected red at (120,60), got %1").arg(topPx.name())));
+
+        // Bottom half of overlay at (120, 120) must be bright blue.
+        const QColor botPx = captured.pixelColor(120, 120);
+        QVERIFY2(botPx.blue() > 220 && botPx.red() < 20 && botPx.green() < 20,
+                 qPrintable(QStringLiteral("Expected blue at (120,120), got %1").arg(botPx.name())));
+
+        // Regression test: HiDPI scale=2.0 sets QQuickRenderTarget::devicePixelRatio so
+        // logical QML coordinates render full-resolution into the physical 2x target.
+        QVERIFY(comp.setOutputScale(outId, 2.0));
+        manager.onOutputChanged(outId);
+        QVERIFY(renderer.renderFrame(comp, 64, /*forceRenderAll=*/true) >= 1);
+        QCoreApplication::processEvents();
+        QImage hidpiCap;
+        QVERIFY(renderer.captureOutput(comp, outId, hidpiCap));
+        QCOMPARE(hidpiCap.size(), QSize(640, 480));
+        // At 2x scale, logical (20, 30, 200, 120) maps to physical (40, 60, 400, 240):
+        // top red band y in [60, 180), bottom blue band y in [180, 300).
+        const QColor hiTop = hidpiCap.pixelColor(240, 120);
+        QVERIFY2(hiTop.red() > 220 && hiTop.green() < 20 && hiTop.blue() < 20,
+                 qPrintable(QStringLiteral("Expected HiDPI red at (240,120), got %1").arg(hiTop.name())));
+        const QColor hiBot = hidpiCap.pixelColor(240, 240);
+        QVERIFY2(hiBot.blue() > 220 && hiBot.red() < 20 && hiBot.green() < 20,
+                 qPrintable(QStringLiteral("Expected HiDPI blue at (240,240), got %1").arg(hiBot.name())));
+        QVERIFY(comp.setOutputScale(outId, 1.0));
+        manager.onOutputChanged(outId);
+        QVERIFY(renderer.renderFrame(comp, 80, /*forceRenderAll=*/true) >= 1);
+        QCoreApplication::processEvents();
+
+        // Hiding the overlay must disable the scene node and restore background pixels.
+        win->hide();
+        QVERIFY(renderer.renderFrame(comp, 96, /*forceRenderAll=*/false) >= 1);
+        QImage afterHide;
+        QVERIFY(renderer.captureOutput(comp, outId, afterHide));
+        const QColor clearedPx = afterHide.pixelColor(120, 60);
+        QVERIFY2(clearedPx.red() < 40 && clearedPx.blue() < 50,
+                 qPrintable(QStringLiteral("Overlay pixels not cleared on hide: %1").arg(clearedPx.name())));
+
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+
+        handle.reset();
+        rootItem.reset();
+        win.reset();
+        // Verify onWindowDestroyed removed the entry cleanly (entryId match, not cleared QPointer).
+        QCOMPARE(manager.overlayWindowCount(), std::size_t{0});
+    }
+
+    void testOverlayPointerClickThroughAndModalRouting()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        QVERIFY(gpu.initNull());
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 640;
+        outSpec.height = 480;
+
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        InProcessOverlayManager manager(&comp, &gpu, &renderer);
+        manager.start();
+        auto shutdownMgr = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF224466u, "under-app"));
+
+        auto transport = manager.createTransport();
+        PhosphorLayer::WindowCreateArgs wArgs;
+        wArgs.layer = PhosphorLayer::Layer::Overlay;
+        wArgs.scope = QStringLiteral("test-input-overlay");
+
+        std::unique_ptr<QQuickWindow> win(transport->createWindow(wArgs));
+        QVERIFY(win != nullptr);
+        OverlayEventRecorder recorder;
+        win->installEventFilter(&recorder);
+
+        PhosphorLayer::TransportAttachArgs aArgs;
+        aArgs.layer = PhosphorLayer::Layer::Overlay;
+        aArgs.anchors = PhosphorLayer::Anchor::Top | PhosphorLayer::Anchor::Left;
+        aArgs.margins = QMargins(100, 80, 0, 0);
+        aArgs.keyboard = PhosphorLayer::KeyboardInteractivity::None;
+        aArgs.scope = wArgs.scope;
+
+        auto handle = transport->attach(win.get(), aArgs);
+        QVERIFY(handle != nullptr);
+        handle->setDesiredSize(QSize(200, 150));
+
+        // Case A: Click-through overlay (WindowTransparentForInput set) lets events reach Wayland client.
+        win->setFlag(Qt::WindowTransparentForInput, true);
+        win->show();
+        comp.injectPointerMotionAbsolute(10, 150.0, 120.0);
+        comp.injectPointerButton(11, BTN_LEFT, true);
+        comp.injectPointerButton(12, BTN_LEFT, false);
+        comp.injectPointerFrame();
+        pump(comp, {&client});
+
+        QCOMPARE(recorder.pressCount, 0);
+        QVERIFY(client.pointerEnterCount >= 1);
+        QCOMPARE(client.pointerButtonCount, 2);
+
+        // Case B: Pointer-modal overlay (WindowTransparentForInput cleared) intercepts pointer and wheel.
+        const int prevClientButtons = client.pointerButtonCount;
+        const int prevClientAxis = client.pointerAxisCount;
+        win->setFlag(Qt::WindowTransparentForInput, false);
+
+        comp.injectPointerMotionAbsolute(20, 145.0, 110.0);
+        comp.injectPointerButton(21, BTN_LEFT, true);
+        comp.injectPointerButton(22, BTN_LEFT, false);
+        comp.injectPointerAxis(23, WL_POINTER_AXIS_VERTICAL_SCROLL, 10.0);
+        comp.injectPointerFrame();
+        pump(comp, {&client});
+
+        QCOMPARE(recorder.pressCount, 1);
+        QCOMPARE(recorder.releaseCount, 1);
+        QCOMPARE(recorder.lastPressLocal, QPointF(45.0, 30.0));
+        QCOMPARE(recorder.wheelCount, 1);
+        QCOMPARE(recorder.lastWheelAngleDelta, QPoint(0, -120));
+        QVERIFY(client.pointerLeaveCount >= 1);
+        QCOMPARE(client.pointerButtonCount, prevClientButtons);
+        QCOMPARE(client.pointerAxisCount, prevClientAxis);
+
+        handle.reset();
+        win.reset();
+    }
+
+    void testEngineRuntimeCheatsheetExclusiveKeyboardAndSessionLock()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 1280;
+        outSpec.height = 720;
+
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+
+        InProcessOverlayManager* mgr = controller.overlayManager();
+        QVERIFY(mgr != nullptr);
+        QVERIFY(controller.runtime() != nullptr);
+        auto* overlaySvc = controller.runtime()->overlayService();
+        QVERIFY(overlaySvc != nullptr);
+
+        // Map a Wayland client behind the overlay so we verify keyboard isolation and restoration.
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFF334455u, "bg-app"));
+        QVERIFY(client.hasKeyboardFocus);
+
+        // Warm up overlays and pump one frame so primeSurfaceRenderPipeline receives frameSwapped.
+        overlaySvc->warmUpNotifications();
+        QCoreApplication::processEvents();
+        (void)renderer.renderFrame(comp, 16, /*forceRenderAll=*/true);
+        QCoreApplication::processEvents();
+
+        // Open the real shortcut cheatsheet on HEADLESS-1.
+        QVariantMap row;
+        row.insert(QStringLiteral("id"), QStringLiteral("cycle_layout"));
+        row.insert(QStringLiteral("label"), QStringLiteral("Cycle Zone Layout"));
+        row.insert(QStringLiteral("category"), QStringLiteral("Layouts"));
+        row.insert(QStringLiteral("categoryOrder"), 1);
+        row.insert(QStringLiteral("rowOrder"), 1);
+        row.insert(QStringLiteral("triggers"), QStringList{QStringLiteral("Meta+Tab")});
+        row.insert(QStringLiteral("assigned"), true);
+        row.insert(QStringLiteral("mode"), QStringLiteral("all"));
+        row.insert(QStringLiteral("description"), QStringLiteral("Cycle through zone layouts"));
+
+        overlaySvc->showCheatsheet(QStringLiteral("HEADLESS-1"), QVariantList{row}, QStringLiteral("snapping"), true,
+                                   true, true, false);
+        QCoreApplication::processEvents();
+        QVERIFY(overlaySvc->isCheatsheetVisible());
+
+        // Render one compositor frame -> emits queued frameSwapped -> ShellHost promotes
+        // the cheatsheet to KeyboardInteractivity::Exclusive.
+        (void)renderer.renderFrame(comp, 32, /*forceRenderAll=*/true);
+        QCoreApplication::processEvents();
+        (void)renderer.renderFrame(comp, 48, /*forceRenderAll=*/false);
+        QCoreApplication::processEvents();
+
+        QVERIFY(mgr->hasExclusiveKeyboardOverlay());
+        QQuickWindow* cheatsheetWin = mgr->exclusiveKeyboardWindow();
+        QVERIFY(cheatsheetWin != nullptr);
+        QVERIFY(!cheatsheetWin->flags().testFlag(Qt::WindowTransparentForInput));
+        pump(comp, {&client});
+        QVERIFY(!client.hasKeyboardFocus);
+
+        // Regression test: focusing a background view while an exclusive overlay holds keyboard
+        // must not grant wl_keyboard focus to the Wayland client.
+        ViewId bgView;
+        for (const ViewId vid : comp.views().ids()) {
+            if (const ViewCold* vc = comp.views().cold(vid); vc && vc->appId == "bg-app") {
+                bgView = vid;
+                break;
+            }
+        }
+        QVERIFY(bgView.isValid());
+        comp.focusView(bgView);
+        pump(comp, {&client});
+        QVERIFY(!client.hasKeyboardFocus);
+
+        QQuickItem* cheatsheetContent = findCheatsheetContent(cheatsheetWin->contentItem());
+        QVERIFY2(cheatsheetContent != nullptr, "CheatsheetContent did not load in offscreen overlay window");
+
+        // Type "zone" through real compositor evdev key injection.
+        const int keysBefore = client.keyPressCount;
+        auto sendEvdev = [&](std::uint32_t code, std::uint32_t t) {
+            comp.injectKey(t, code, true);
+            comp.injectKey(t + 1, code, false);
+        };
+        sendEvdev(KEY_Z, 100);
+        sendEvdev(KEY_O, 110);
+        sendEvdev(KEY_N, 120);
+        sendEvdev(KEY_E, 130);
+        pump(comp, {&client});
+
+        QCOMPARE(cheatsheetContent->property("query").toString(), QStringLiteral("zone"));
+        QCOMPARE(client.keyPressCount, keysBefore);
+
+        // Session lock must suppress overlay key delivery.
+        comp.setSessionLocked(true);
+        sendEvdev(KEY_X, 140);
+        QCoreApplication::processEvents();
+        QCOMPARE(cheatsheetContent->property("query").toString(), QStringLiteral("zone"));
+        comp.setSessionLocked(false);
+
+        // Hiding the cheatsheet releases exclusive keyboard grab and restores client focus.
+        overlaySvc->hideCheatsheet();
+        QCoreApplication::processEvents();
+        QVERIFY(!mgr->hasExclusiveKeyboardOverlay());
+        pump(comp, {&client});
+        QVERIFY(client.hasKeyboardFocus);
+
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void testInProcessThumbnailTextureImport()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 320;
+        outSpec.height = 240;
+
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        InProcessOverlayManager manager(&comp, &gpu, &renderer);
+        manager.start();
+        auto shutdownMgr = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 160, 120, 0xFF00CC44u, "thumb-app"));
+
+        QVERIFY(renderer.renderFrame(comp, 16, /*forceRenderAll=*/true) >= 1);
+
+        ViewId targetView;
+        for (const ViewId vid : comp.views().ids()) {
+            if (const ViewCold* vc = comp.views().cold(vid); vc && vc->appId == "thumb-app") {
+                targetView = vid;
+                break;
+            }
+        }
+        QVERIFY(targetView.isValid());
+
+        QRhiTexture* srcTex = renderer.surfaceTextureForView(comp, targetView);
+        QVERIFY(srcTex != nullptr);
+
+        auto presentation = manager.createPresentationHost();
+        QString revealedUrl;
+        const QString handle = QStringLiteral("view-thumb-1");
+        QVERIFY(presentation->importThumbnailTexture(handle, srcTex, [&](const QString& url) {
+            revealedUrl = url;
+        }));
+        QVERIFY(revealedUrl.startsWith(QStringLiteral("image://phosphor-inproc-thumb/")));
+        QCOMPARE(presentation->thumbnailUrlFor(handle), revealedUrl);
+
+        // Render the imported thumbnail through a real QML Image inside an offscreen overlay
+        // to exercise InProcessThumbnailProvider / BorrowedRhiSGTexture lifetime and pixels.
+        auto transport = manager.createTransport();
+        PhosphorLayer::WindowCreateArgs wArgs;
+        wArgs.layer = PhosphorLayer::Layer::Overlay;
+        wArgs.scope = QStringLiteral("test-thumb-overlay");
+        std::unique_ptr<QQuickWindow> thumbWin(transport->createWindow(wArgs));
+        QVERIFY(thumbWin != nullptr);
+        thumbWin->setColor(Qt::transparent);
+
+        QQmlEngine qmlEngine;
+        presentation->configureQmlEngine(qmlEngine);
+        QQmlComponent imgComp(&qmlEngine);
+        const QByteArray qmlSrc =
+            QByteArrayLiteral("import QtQuick\nImage { width: 120; height: 90; asynchronous: false; source: \"")
+            + revealedUrl.toUtf8() + QByteArrayLiteral("\" }\n");
+        imgComp.setData(qmlSrc, QUrl(QStringLiteral("qrc:/test_thumb_image.qml")));
+        QVERIFY2(imgComp.isReady(), qPrintable(imgComp.errorString()));
+        std::unique_ptr<QQuickItem> imgItem(qobject_cast<QQuickItem*>(imgComp.create()));
+        QVERIFY(imgItem != nullptr);
+        imgItem->setParentItem(thumbWin->contentItem());
+
+        PhosphorLayer::TransportAttachArgs aArgs;
+        aArgs.layer = PhosphorLayer::Layer::Overlay;
+        aArgs.anchors = PhosphorLayer::Anchor::Top | PhosphorLayer::Anchor::Left;
+        aArgs.margins = QMargins(180, 10, 0, 0);
+        aArgs.scope = wArgs.scope;
+        auto thumbHandle = transport->attach(thumbWin.get(), aArgs);
+        QVERIFY(thumbHandle != nullptr);
+        thumbHandle->setDesiredSize(QSize(120, 90));
+        thumbWin->show();
+
+        const OutputId outId = comp.outputByName("HEADLESS-1");
+        QVERIFY(renderer.renderFrame(comp, 32, /*forceRenderAll=*/true) >= 1);
+        QCoreApplication::processEvents();
+
+        QImage thumbCap;
+        QVERIFY(renderer.captureOutput(comp, outId, thumbCap));
+        // Pixel inside the thumbnail overlay at (220, 50) must match the green SHM surface (0x00CC44).
+        const QColor thumbPx = thumbCap.pixelColor(220, 50);
+        QVERIFY2(thumbPx.green() > 180 && thumbPx.red() < 40 && thumbPx.blue() > 40 && thumbPx.blue() < 110,
+                 qPrintable(QStringLiteral("Expected green thumbnail pixel at (220,50), got %1").arg(thumbPx.name())));
+
+        // Overwrite and clear while the Image is still live, then tear down cleanly (no double-free).
+        QVERIFY(presentation->importThumbnailTexture(handle, srcTex, [&](const QString& url) {
+            revealedUrl = url;
+        }));
+        presentation->clearThumbnails();
+        QVERIFY(presentation->thumbnailUrlFor(handle).isEmpty());
+
+        thumbHandle.reset();
+        imgItem.reset();
+        thumbWin.reset();
+        QVERIFY(renderer.renderFrame(comp, 48, /*forceRenderAll=*/true) >= 1);
+        QVERIFY(renderer.renderFrame(comp, 64, /*forceRenderAll=*/true) >= 1);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+};
+
+int main(int argc, char* argv[])
+{
+    ScopedTestEnv bootEnv;
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    TestPhase7cOverlays tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase7c_overlays.moc"

@@ -57,7 +57,7 @@ struct SoftwareCursorState
 enum class QuadFormatFlags : std::uint8_t {
     None = 0,
     IgnoreAlpha = 1u << 0, ///< Force alpha = 1.0 (XRGB8888 / XBGR8888 / XRGB2101010)
-    SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB8888 / XRGB8888 / ARGB2101010)
+    SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB2101010 / XRGB2101010)
     YInvert = 1u << 2, ///< Flip buffer V coordinate (ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT)
 };
 
@@ -75,6 +75,7 @@ enum class DrawOpKind : std::uint8_t {
     TexturedSurface = 0,
     SolidRect = 1,
     OffscreenTexture = 2,
+    ExternalTexture = 3,
 };
 
 /// One flat draw item emitted in back-to-front execution order into FrameArena.
@@ -85,6 +86,7 @@ struct QuadDrawItem
     SurfaceId surface;
     BufferId buffer;
     std::uint32_t offscreenTargetId = 0; ///< Non-zero for DrawOpKind::OffscreenTexture
+    std::uint64_t externalTextureId = 0; ///< Non-zero for DrawOpKind::ExternalTexture
 
     /// Destination rectangle in output framebuffer pixels (top-left origin).
     RectI dstPixels;

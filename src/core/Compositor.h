@@ -474,6 +474,27 @@ struct PlacementObserver
     void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
 };
 
+/// Plain function-pointer hooks for in-process overlay pointer and keyboard routing (no QObject in core).
+struct OverlayInputHooks
+{
+    void* userData = nullptr;
+    /// Returns true if an interactive in-process overlay handled pointer motion at (globalX, globalY).
+    bool (*onPointerMotion)(void* userData, std::uint32_t timeMs, double globalX, double globalY) = nullptr;
+    /// Called when the pointer leaves in-process overlays (e.g. session lock or grab start).
+    void (*onPointerLeave)(void* userData) = nullptr;
+    /// Returns true if an interactive in-process overlay consumed the pointer button event.
+    bool (*onPointerButton)(void* userData, std::uint32_t timeMs, std::uint32_t button, bool pressed, double globalX,
+                            double globalY) = nullptr;
+    /// Returns true if an interactive in-process overlay consumed the pointer axis event.
+    bool (*onPointerAxis)(void* userData, std::uint32_t timeMs, std::uint32_t axis, double value, double globalX,
+                          double globalY) = nullptr;
+    /// Returns true if an in-process overlay currently holds exclusive keyboard interactivity.
+    bool (*hasExclusiveKeyboard)(void* userData) = nullptr;
+    /// Returns true if an in-process overlay consumed the key event.
+    bool (*onKey)(void* userData, std::uint32_t timeMs, std::uint32_t evdevKeycode, std::uint32_t keysym,
+                  std::uint32_t mods, std::string_view utf8Text, bool pressed) = nullptr;
+};
+
 /**
  * @brief Data-oriented compositor core owning all entity slot maps, scene tree,
  *        commit queues, frame arena, Wayland display, protocols, and backend.
@@ -499,6 +520,14 @@ public:
     void setPlacementObserver(const PlacementObserver& observer) noexcept
     {
         m_placementObserver = observer;
+    }
+
+    void setOverlayInputHooks(const OverlayInputHooks& hooks) noexcept
+    {
+        m_overlayInputHooks = hooks;
+        if (!hooks.onPointerMotion) {
+            m_pointerOverOverlay = false;
+        }
     }
 
     [[nodiscard]] bool init(std::unique_ptr<IBackend> backend, std::string_view preferredSocket = {});
@@ -953,6 +982,24 @@ public:
 
     void attachDragIconNode(NodeId nodeId);
 
+    /// Scene root node for a layer-shell layer (0=Background, 1=Bottom, 2=Top, 3=Overlay).
+    [[nodiscard]] NodeId layerRoot(std::uint32_t layer) const noexcept
+    {
+        return layerRootNode(layer);
+    }
+
+    /// Re-evaluate keyboard focus across session lock, in-process overlays, layer surfaces, and active view.
+    void refreshKeyboardFocus()
+    {
+        updateLayerKeyboardFocus();
+    }
+
+    /// True when an in-process overlay currently holds exclusive keyboard interactivity (and session is unlocked).
+    [[nodiscard]] bool hasExclusiveOverlayKeyboard() const noexcept;
+
+    /// Clear pointer hover/grab on in-process overlays (called when a grab, DnD, or session lock starts).
+    void clearOverlayPointerFocus();
+
     [[nodiscard]] SlotMap<LayerSurfaceId, LayerSurfaceHot, LayerSurfaceCold>& layerSurfaces() noexcept
     {
         return m_layerSurfaces;
@@ -1134,6 +1181,7 @@ private:
                                                double& outLocalX, double& outLocalY, ViewId* outView,
                                                ViewId excludeView = {}) const noexcept;
     void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion);
+    void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs);
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
     void focusTopmostMappedView();
     void sendToplevelActivation(XdgToplevelId toplevelId, bool activated);
@@ -1244,6 +1292,8 @@ private:
     std::array<OutputFrameScheduler, 64> m_outputSchedulers{};
     CompositorObserver m_observer{};
     PlacementObserver m_placementObserver{};
+    OverlayInputHooks m_overlayInputHooks{};
+    bool m_pointerOverOverlay = false;
     InteractiveGrabState m_interactiveGrab{};
     WorkspaceId m_activeWorkspace;
     std::uint32_t m_nextWorkspaceNumber = 1;

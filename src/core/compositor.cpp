@@ -219,6 +219,8 @@ void Compositor::shutdown()
 
     m_layoutTransactions.cancel(*this);
     m_interactiveGrab = InteractiveGrabState{};
+    clearOverlayPointerFocus();
+    m_overlayInputHooks = OverlayInputHooks{};
 
     if (m_observer.onOutputRemoved || m_placementObserver.onOutputRemoved) {
         const std::vector<OutputId> remainingOutputs = m_outputs.ids();
@@ -3688,20 +3690,21 @@ void Compositor::focusView(ViewId viewId)
         return;
     }
     const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
+    const bool suppressWaylandKb = exclusiveLayer.isValid() || hasExclusiveOverlayKeyboard();
     const ViewId prevView = m_input.activeView();
     if (prevView == viewId) {
         if (viewId.isValid()) {
             if (const ViewHot* vh = m_views.hot(viewId); vh && isViewVisibleOnActiveWorkspace(viewId)) {
-                if (!exclusiveLayer.isValid()) {
+                if (!suppressWaylandKb) {
                     m_wlSeat.setKeyboardFocus(vh->surface);
                 }
             } else {
                 m_input.setActiveView(ViewId{});
-                if (!exclusiveLayer.isValid()) {
+                if (!suppressWaylandKb) {
                     m_wlSeat.setKeyboardFocus(SurfaceId{});
                 }
             }
-        } else if (!exclusiveLayer.isValid()) {
+        } else if (!suppressWaylandKb) {
             m_wlSeat.setKeyboardFocus(SurfaceId{});
         }
         return;
@@ -3716,7 +3719,7 @@ void Compositor::focusView(ViewId viewId)
 
     if (!viewId.isValid()) {
         m_input.setActiveView(ViewId{});
-        if (!exclusiveLayer.isValid()) {
+        if (!suppressWaylandKb) {
             m_wlSeat.setKeyboardFocus(SurfaceId{});
         }
         if (m_placementObserver.onViewFocusChanged) {
@@ -3728,7 +3731,7 @@ void Compositor::focusView(ViewId viewId)
     ViewHot* const nextVh = m_views.hot(viewId);
     if (!nextVh || !isViewVisibleOnActiveWorkspace(viewId)) {
         m_input.setActiveView(ViewId{});
-        if (!exclusiveLayer.isValid()) {
+        if (!suppressWaylandKb) {
             m_wlSeat.setKeyboardFocus(SurfaceId{});
         }
         if (m_placementObserver.onViewFocusChanged) {
@@ -3742,13 +3745,43 @@ void Compositor::focusView(ViewId viewId)
     if (nextVh->toplevel.isValid()) {
         sendToplevelActivation(nextVh->toplevel, true);
     }
-    if (!exclusiveLayer.isValid()) {
+    if (!suppressWaylandKb) {
         m_wlSeat.setKeyboardFocus(nextVh->surface);
     }
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewFocusChanged) {
         m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
     }
+}
+
+bool Compositor::hasExclusiveOverlayKeyboard() const noexcept
+{
+    return !m_sessionLocked && m_overlayInputHooks.hasExclusiveKeyboard
+        && m_overlayInputHooks.hasExclusiveKeyboard(m_overlayInputHooks.userData);
+}
+
+void Compositor::clearOverlayPointerFocus()
+{
+    const bool wasOver = m_pointerOverOverlay;
+    m_pointerOverOverlay = false;
+    if (wasOver && m_overlayInputHooks.onPointerLeave) {
+        m_overlayInputHooks.onPointerLeave(m_overlayInputHooks.userData);
+    }
+}
+
+void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
+{
+    if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
+        && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, m_input.pointerX(),
+                                               m_input.pointerY())) {
+        m_pointerOverOverlay = true;
+        if (m_input.pointerFocus().isValid()) {
+            m_wlSeat.setPointerFocus({}, 0.0, 0.0);
+        }
+        return;
+    }
+    m_pointerOverOverlay = false;
+    updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
 }
 
 void Compositor::clampPointerToOutputs(double& globalX, double& globalY) const noexcept
@@ -3887,6 +3920,15 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
         m_wlDataDevice.onPointerMotion(timeMs, globalX, globalY);
         return;
     }
+    if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
+        && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, globalX, globalY)) {
+        m_pointerOverOverlay = true;
+        if (m_input.pointerFocus().isValid()) {
+            m_wlSeat.setPointerFocus({}, 0.0, 0.0);
+        }
+        return;
+    }
+    m_pointerOverOverlay = false;
     updatePointerFocusAt(globalX, globalY, timeMs, /*sendMotion=*/true);
 }
 
@@ -3928,6 +3970,15 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
         m_wlDataDevice.onPointerMotion(timeMs, nextX, nextY);
         return;
     }
+    if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
+        && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, nextX, nextY)) {
+        m_pointerOverOverlay = true;
+        if (m_input.pointerFocus().isValid()) {
+            m_wlSeat.setPointerFocus({}, 0.0, 0.0);
+        }
+        return;
+    }
+    m_pointerOverOverlay = false;
     updatePointerFocusAt(nextX, nextY, timeMs, /*sendMotion=*/true);
 }
 
@@ -3940,7 +3991,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (m_wlDataDevice.isDragActive()) {
         if (!pressed && m_input.pressedButtons().empty()) {
             m_wlDataDevice.onPointerButtonReleased();
-            updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
+            updatePointerAfterGrabOrUnlock(timeMs);
         }
         return;
     }
@@ -3948,9 +3999,21 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
             || m_input.pressedButtons().empty()) {
             endInteractiveGrab(/*cancelled=*/false);
-            updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
+            updatePointerAfterGrabOrUnlock(timeMs);
             return;
         }
+    }
+    if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
+        && m_overlayInputHooks.onPointerButton) {
+        if (m_overlayInputHooks.onPointerButton(m_overlayInputHooks.userData, timeMs, button, pressed,
+                                                m_input.pointerX(), m_input.pointerY())) {
+            m_pointerOverOverlay = true;
+            if (m_input.pointerFocus().isValid()) {
+                m_wlSeat.setPointerFocus({}, 0.0, 0.0);
+            }
+            return;
+        }
+        m_pointerOverOverlay = false;
     }
     if (pressed) {
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
@@ -3974,7 +4037,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             focusView(hitView);
         } else if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::LayerSurface) {
             const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
-            if (!exclusiveLayer.isValid() || exclusiveLayer == hitSurf) {
+            if (!hasExclusiveOverlayKeyboard() && (!exclusiveLayer.isValid() || exclusiveLayer == hitSurf)) {
                 if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(sh->layerSurface); lh && !lh->closed
                     && lh->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
                     m_wlSeat.setKeyboardFocus(hitSurf);
@@ -3988,33 +4051,57 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
     notifyUserActivity();
+    if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
+        && !m_wlDataDevice.isDragActive() && m_overlayInputHooks.onPointerAxis) {
+        if (m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs, axis, value, m_input.pointerX(),
+                                              m_input.pointerY())) {
+            m_pointerOverOverlay = true;
+            return;
+        }
+        m_pointerOverOverlay = false;
+    }
     m_wlSeat.sendPointerAxis(timeMs, axis, value);
 }
 
 void Compositor::injectPointerAxisSource(std::uint32_t source)
 {
+    if (m_pointerOverOverlay) {
+        return;
+    }
     m_wlSeat.sendPointerAxisSource(source);
 }
 
 void Compositor::injectPointerAxisStop(std::uint32_t timeMs, std::uint32_t axis)
 {
+    if (m_pointerOverOverlay) {
+        return;
+    }
     m_wlSeat.sendPointerAxisStop(timeMs, axis);
 }
 
 void Compositor::injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t discrete)
 {
     notifyUserActivity();
+    if (m_pointerOverOverlay) {
+        return;
+    }
     m_wlSeat.sendPointerAxisDiscrete(axis, discrete);
 }
 
 void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120)
 {
     notifyUserActivity();
+    if (m_pointerOverOverlay) {
+        return;
+    }
     m_wlSeat.sendPointerAxisValue120(axis, value120);
 }
 
 void Compositor::injectPointerFrame()
 {
+    if (m_pointerOverOverlay) {
+        return;
+    }
     m_wlSeat.sendPointerFrame();
 }
 
@@ -4032,12 +4119,26 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         return;
     }
 
+    // Resolve keysym and UTF-8 text against the pre-key modifier state (for key events)
+    // before updating modifier state.
+    char utf8Buf[32];
+    std::uint32_t keysym = 0;
+    const std::size_t utf8Len = m_input.keymap().lookupKeyUtf8(evdevKeycode, keysym, utf8Buf, sizeof(utf8Buf));
+    const std::uint32_t modsBefore = m_input.keymap().activeModifiers();
+
     // Never invoke global shortcuts while the session is locked.
     const bool inhibited = m_sessionLocked || m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
     const bool consumed = m_sessionLocked ? false : m_input.interceptKey(evdevKeycode, pressed, inhibited);
     const bool modsChanged = m_input.keymap().updateKey(evdevKeycode, pressed);
 
-    if (!consumed) {
+    bool overlayConsumed = false;
+    if (!consumed && !m_sessionLocked && m_overlayInputHooks.hasExclusiveKeyboard && m_overlayInputHooks.onKey
+        && m_overlayInputHooks.hasExclusiveKeyboard(m_overlayInputHooks.userData)) {
+        overlayConsumed = m_overlayInputHooks.onKey(m_overlayInputHooks.userData, timeMs, evdevKeycode, keysym,
+                                                    modsBefore, std::string_view(utf8Buf, utf8Len), pressed);
+    }
+
+    if (!consumed && !overlayConsumed) {
         m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
     }
     if (modsChanged) {
@@ -4689,7 +4790,8 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     m_interactiveGrab.startPointerY = m_input.pointerY();
     m_interactiveGrab.startGeometry = vh->geometry;
 
-    // Revoke client pointer focus while the compositor owns the interactive grab.
+    // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
+    clearOverlayPointerFocus();
     m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
     raiseView(viewId);
     focusView(viewId);
@@ -4739,7 +4841,8 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     m_interactiveGrab.startPointerY = m_input.pointerY();
     m_interactiveGrab.startGeometry = vh->geometry;
 
-    // Revoke client pointer focus while the compositor owns the interactive grab.
+    // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
+    clearOverlayPointerFocus();
     m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
     raiseView(viewId);
     focusView(viewId);
@@ -5410,6 +5513,7 @@ void Compositor::setSessionLocked(bool locked)
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             endInteractiveGrab(/*cancelled=*/true);
         }
+        clearOverlayPointerFocus();
         m_scene.setEnabled(m_layerBackground, false);
         m_scene.setEnabled(m_layerBottom, false);
         m_scene.setEnabled(m_layerWindows, false);
@@ -5444,7 +5548,7 @@ void Compositor::setSessionLocked(bool locked)
         m_scene.setEnabled(m_layerTop, true);
         m_scene.setEnabled(m_layerOverlay, true);
         updateLayerKeyboardFocus();
-        updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), 0, /*sendMotion=*/false);
+        updatePointerAfterGrabOrUnlock(0);
     }
     m_wlDataDevice.onSessionLockChanged(locked);
     damageAllOutputs();
@@ -5494,6 +5598,12 @@ void Compositor::updateLayerKeyboardFocus()
 {
     if (m_sessionLocked) {
         focusLockSurface();
+        return;
+    }
+    if (hasExclusiveOverlayKeyboard()) {
+        if (m_input.keyboardFocus().isValid()) {
+            m_wlSeat.setKeyboardFocus({});
+        }
         return;
     }
     const SurfaceId exclusiveTarget = exclusiveLayerKeyboardTarget();

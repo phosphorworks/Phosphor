@@ -685,6 +685,12 @@ ClientDmabufPool::ImportedEntry* ClientDmabufPool::entry(BufferId bufferId) noex
     return it == m_entries.end() ? nullptr : &it->second;
 }
 
+const ClientDmabufPool::ImportedEntry* ClientDmabufPool::entry(BufferId bufferId) const noexcept
+{
+    auto it = m_entries.find(bufferId);
+    return it == m_entries.end() ? nullptr : &it->second;
+}
+
 void ClientDmabufPool::pollCmdSlots() noexcept
 {
     if (!m_initialized || m_vkDevice == VK_NULL_HANDLE) {

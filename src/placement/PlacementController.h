@@ -6,6 +6,7 @@
 #include <core/Compositor.h>
 #include <placement/PhosphorHost.h>
 
+#include <PhosphorAnimation/QtQuickClockManager.h>
 #include <PhosphorCompositor/PlacementDragTracker.h>
 #include <PhosphorEngine/InteractiveResize.h>
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
@@ -25,9 +26,12 @@
 
 namespace Phosphor {
 
+class GpuDevice;
+class InProcessOverlayManager;
 class PhosphorPhysicalScreenSource;
 class PhosphorPanelSource;
 class PhosphorVirtualDesktopBackend;
+class Renderer;
 
 /// Configuration for embedding EngineRuntime inside Phosphor.
 struct PlacementControllerOptions
@@ -39,6 +43,14 @@ struct PlacementControllerOptions
 
     /// App directory name passed to PhosphorPaths::setAppDirectoryName when non-empty.
     QString appDirectoryName = QStringLiteral("phosphor");
+
+    /// Optional shared GPU device and compositor renderer for in-process
+    /// QQuickRenderControl overlays (workspace#6 Phase 7c). When both are set
+    /// and enableInProcessOverlays is true, EngineRuntime overlays render
+    /// directly as compositor scene nodes on the shared QRhi.
+    GpuDevice* gpuDevice = nullptr;
+    Renderer* renderer = nullptr;
+    bool enableInProcessOverlays = true;
 };
 
 /**
@@ -95,6 +107,11 @@ public:
     [[nodiscard]] PhosphorCompositor::PlacementDragTracker* dragTracker() const noexcept
     {
         return m_dragTracker.get();
+    }
+
+    [[nodiscard]] InProcessOverlayManager* overlayManager() const noexcept
+    {
+        return m_overlayManager.get();
     }
 
     [[nodiscard]] std::uint64_t interactiveResizeTransactionsStarted() const noexcept
@@ -178,6 +195,8 @@ private:
     PhosphorPhysicalScreenSource* m_screenSource = nullptr;
     PhosphorPanelSource* m_panelSource = nullptr;
     PhosphorVirtualDesktopBackend* m_desktopBackend = nullptr;
+    std::unique_ptr<InProcessOverlayManager> m_overlayManager;
+    PhosphorAnimation::QtQuickClockManager m_clockManager;
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;
     std::unique_ptr<PhosphorCompositor::PlacementDragTracker> m_dragTracker;
