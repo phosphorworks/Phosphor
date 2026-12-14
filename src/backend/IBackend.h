@@ -19,6 +19,24 @@
 namespace Phosphor {
 
 struct SoftwareCursorState;
+struct TouchpadConfig;
+struct TabletConfig;
+
+/// Client dma-buf + primary-plane geometry submitted for direct scanout.
+struct DirectScanoutBuffer
+{
+    DmabufExportInfo dmabuf;
+    std::int32_t crtcX = 0;
+    std::int32_t crtcY = 0;
+    std::int32_t crtcW = 0;
+    std::int32_t crtcH = 0;
+    std::uint32_t srcX16 = 0; ///< 16.16 fixed-point buffer source X
+    std::uint32_t srcY16 = 0; ///< 16.16 fixed-point buffer source Y
+    std::uint32_t srcW16 = 0; ///< 16.16 fixed-point buffer source width
+    std::uint32_t srcH16 = 0; ///< 16.16 fixed-point buffer source height
+    std::int32_t bufferTransform = 0;
+    std::int32_t outputTransform = 0;
+};
 
 /// One advertised display mode for an output.
 struct OutputModeInfo
@@ -339,6 +357,41 @@ public:
     /// Commit any staged hardware cursor plane change on @p outputId when no
     /// primary frame flip ran for that output this tick.
     virtual void flushHardwareCursor(OutputId /*outputId*/)
+    {
+    }
+
+    /// Whether the backend supports zero-copy primary-plane direct scanout on @p outputId.
+    [[nodiscard]] virtual bool supportsDirectScanout(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
+    /// All (fourcc, modifier) pairs supported by @p outputId's primary scanout plane
+    /// (may include plane-only formats such as NV12 that QRhi cannot sample).
+    [[nodiscard]] virtual std::vector<DrmFormatModifier> scanoutDmabufFormats(OutputId outputId) const
+    {
+        return preferredDmabufFormats(outputId);
+    }
+
+    /// Validate whether @p buffer can scan out directly on @p outputId (via TEST_ONLY + cache).
+    [[nodiscard]] virtual bool testDirectScanout(OutputId /*outputId*/, const DirectScanoutBuffer& /*buffer*/)
+    {
+        return false;
+    }
+
+    /// Submit a zero-copy direct-scanout page flip for @p outputId.
+    /// Takes ownership of @p acquireSyncFd (closes it even on failure) when >= 0.
+    virtual bool presentDirectScanout(OutputId /*outputId*/, const DirectScanoutBuffer& /*buffer*/, int acquireSyncFd,
+                                      const OutputDamageRing::DamageList& /*damagePx*/)
+    {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+        }
+        return false;
+    }
+
+    /// Apply updated touchpad and drawing-tablet device configurations to active input devices.
+    virtual void applyInputDeviceConfig(const TouchpadConfig& /*touchpad*/, const TabletConfig& /*tablet*/)
     {
     }
 };

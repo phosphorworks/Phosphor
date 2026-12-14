@@ -168,6 +168,15 @@ struct KmsStagedOutputState
     std::int32_t primaryFbWidth = 0;
     std::int32_t primaryFbHeight = 0;
     std::uint32_t primaryDrmFormat = DRM_FORMAT_XRGB8888;
+    bool hasCustomPrimaryRect = false;
+    std::int32_t primaryCrtcX = 0;
+    std::int32_t primaryCrtcY = 0;
+    std::int32_t primaryCrtcW = 0;
+    std::int32_t primaryCrtcH = 0;
+    std::uint32_t primarySrcX16 = 0;
+    std::uint32_t primarySrcY16 = 0;
+    std::uint32_t primarySrcW16 = 0;
+    std::uint32_t primarySrcH16 = 0;
     int inFenceFd = -1;
     std::vector<drm_mode_rect> damageClips;
 

@@ -101,6 +101,8 @@ private:
         WlSeatGlobal* owner = nullptr;
         wl_client* client = nullptr;
         SeatResourceBinding* pointerBinding = nullptr;
+        wl_resource* tabletToolRes = nullptr;
+        wl_listener tabletToolDestroyListener{};
     };
 
     struct ConstraintBinding

@@ -603,7 +603,7 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
         if (hostRenderer.captureOutput(hostComp, hostOutId, hostImg) && hostImg.width() == 320
             && hostImg.height() == 240) {
             const uchar* px = hostImg.constScanLine(40) + 40 * 4;
-            if (px[0] <= 5 && px[1] >= 250 && px[2] <= 5 && px[3] == 255) {
+            if (px[0] <= 3 && px[1] >= 252 && px[2] <= 3 && px[3] == 255) {
                 sawGreenOnHost = true;
             }
         }

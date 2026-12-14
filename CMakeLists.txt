@@ -175,6 +175,10 @@ add_library(phosphor_core STATIC
     src/wayland/wloutput.cpp
     src/wayland/WlSeat.h
     src/wayland/wlseat.cpp
+    src/wayland/WlPointerGestures.h
+    src/wayland/wlpointergestures.cpp
+    src/wayland/WlTabletV2.h
+    src/wayland/wltabletv2.cpp
     src/wayland/WlDmabuf.h
     src/wayland/wldmabuf.cpp
     src/wayland/WlSyncObj.h
@@ -263,6 +267,7 @@ endif()
 phosphor_add_wayland_server_protocol(phosphor_core "staging/cursor-shape/cursor-shape-v1.xml" "cursor-shape-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml" "keyboard-shortcuts-inhibit-unstable-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/pointer-constraints/pointer-constraints-unstable-v1.xml" "pointer-constraints-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/pointer-gestures/pointer-gestures-unstable-v1.xml" "pointer-gestures-unstable-v1")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/relative-pointer/relative-pointer-unstable-v1.xml" "relative-pointer-unstable-v1")
 phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml" "virtual-keyboard-unstable-v1")
 phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml" "wlr-virtual-pointer-unstable-v1")

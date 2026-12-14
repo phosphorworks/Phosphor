@@ -3,13 +3,19 @@
 
 #pragma once
 
+#include <core/Input.h>
+
 #include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 struct libinput;
+struct libinput_device;
+struct libinput_device_group;
 struct libinput_event;
+struct libinput_tablet_tool;
 struct udev;
 
 namespace Phosphor {
@@ -92,19 +98,44 @@ public:
     void suspend();
     [[nodiscard]] bool resume();
 
+    /// Update touchpad and tablet configuration and apply immediately to all connected devices.
+    void applyDeviceConfigs(const TouchpadConfig& touchpad, const TabletConfig& tablet);
+
 private:
     static int openRestricted(const char* path, int flags, void* userData);
     static void closeRestricted(int fd, void* userData);
 
     void handleEvent(struct libinput_event* ev);
+    void onDeviceAdded(struct libinput_device* dev);
+    void onDeviceRemoved(struct libinput_device* dev);
+    void applyConfigToDevice(struct libinput_device* dev);
+    [[nodiscard]] std::uint32_t ensureTabletToolId(struct libinput_tablet_tool* tool);
 
     Compositor* m_compositor = nullptr;
     SeatSession* m_seat = nullptr;
     struct libinput* m_libinput = nullptr;
     LibinputSessionCallbacks m_callbacks{};
     SessionHotkeyTracker m_hotkeys;
+    TouchpadConfig m_touchpadConfig;
+    TabletConfig m_tabletConfig;
+    struct PadControlLoc
+    {
+        std::uint32_t groupIndex = 0;
+        std::uint32_t localIndex = 0;
+    };
+
     std::unordered_set<std::uint32_t> m_swallowedKeys;
     std::unordered_map<int, int> m_fdToSeatDeviceId;
+    std::vector<struct libinput_device*> m_devices;
+    std::unordered_map<struct libinput_device*, std::uint32_t> m_deviceToTabletId;
+    std::unordered_map<struct libinput_device*, std::uint32_t> m_deviceToPadId;
+    std::unordered_map<struct libinput_device_group*, std::uint32_t> m_groupToTabletId;
+    std::unordered_map<struct libinput_device*, std::unordered_map<std::uint32_t, PadControlLoc>> m_padRingMap;
+    std::unordered_map<struct libinput_device*, std::unordered_map<std::uint32_t, PadControlLoc>> m_padStripMap;
+    std::unordered_map<struct libinput_tablet_tool*, std::uint32_t> m_toolToId;
+    std::uint32_t m_nextTabletId = 1;
+    std::uint32_t m_nextToolId = 1;
+    std::uint32_t m_nextPadId = 1;
     bool m_suspended = false;
 };
 

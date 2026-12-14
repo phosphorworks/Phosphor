@@ -420,6 +420,14 @@ public:
         addWhole();
     }
 
+    /// Drop tracked per-buffer damage history without marking new current damage.
+    /// Used after direct scanout so composed swapchain buffers redraw fully when
+    /// composition resumes, without triggering an idle redraw loop.
+    void invalidateTrackedBuffers() noexcept
+    {
+        m_bufferCount = 0;
+    }
+
     void invalidateBuffer(std::uint64_t bufferKey) noexcept
     {
         for (std::size_t i = 0; i < m_bufferCount; ++i) {

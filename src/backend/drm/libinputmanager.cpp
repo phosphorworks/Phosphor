@@ -5,12 +5,15 @@
 #include <backend/drm/SeatSession.h>
 #include <core/Compositor.h>
 
+#include "tablet-v2-server-protocol.h"
+
 #include <fcntl.h>
 #include <libinput.h>
 #include <linux/input-event-codes.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 
@@ -153,6 +156,35 @@ bool LibinputManager::start(Compositor& compositor, SeatSession& seat, struct ud
 
 void LibinputManager::stop()
 {
+    if (m_compositor) {
+        for (const auto& [_, padId] : m_deviceToPadId) {
+            m_compositor->removeTabletPad(padId);
+        }
+        for (const auto& [_, toolId] : m_toolToId) {
+            m_compositor->removeTabletTool(toolId);
+        }
+        for (const auto& [_, tabId] : m_deviceToTabletId) {
+            m_compositor->removeTabletDevice(tabId);
+        }
+    }
+    for (auto& [tool, _] : m_toolToId) {
+        if (tool) {
+            libinput_tablet_tool_unref(tool);
+        }
+    }
+    m_toolToId.clear();
+    m_deviceToPadId.clear();
+    m_deviceToTabletId.clear();
+    m_groupToTabletId.clear();
+    m_padRingMap.clear();
+    m_padStripMap.clear();
+    for (struct libinput_device* dev : m_devices) {
+        if (dev) {
+            libinput_device_unref(dev);
+        }
+    }
+    m_devices.clear();
+
     if (m_libinput) {
         libinput_unref(m_libinput);
         m_libinput = nullptr;
@@ -356,9 +388,526 @@ void LibinputManager::handleEvent(struct libinput_event* ev)
                                                horizVal, isWheel, horizV120, horizStop);
         break;
     }
+    case LIBINPUT_EVENT_DEVICE_ADDED:
+        onDeviceAdded(libinput_event_get_device(ev));
+        break;
+    case LIBINPUT_EVENT_DEVICE_REMOVED:
+        onDeviceRemoved(libinput_event_get_device(ev));
+        break;
+    case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerSwipeBegin(libinput_event_gesture_get_time(g),
+                                              static_cast<std::uint32_t>(libinput_event_gesture_get_finger_count(g)));
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerSwipeUpdate(libinput_event_gesture_get_time(g), libinput_event_gesture_get_dx(g),
+                                               libinput_event_gesture_get_dy(g));
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_SWIPE_END: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerSwipeEnd(libinput_event_gesture_get_time(g),
+                                            libinput_event_gesture_get_cancelled(g) != 0);
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerPinchBegin(libinput_event_gesture_get_time(g),
+                                              static_cast<std::uint32_t>(libinput_event_gesture_get_finger_count(g)));
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerPinchUpdate(libinput_event_gesture_get_time(g), libinput_event_gesture_get_dx(g),
+                                               libinput_event_gesture_get_dy(g), libinput_event_gesture_get_scale(g),
+                                               libinput_event_gesture_get_angle_delta(g));
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_PINCH_END: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerPinchEnd(libinput_event_gesture_get_time(g),
+                                            libinput_event_gesture_get_cancelled(g) != 0);
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_HOLD_BEGIN: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerHoldBegin(libinput_event_gesture_get_time(g),
+                                             static_cast<std::uint32_t>(libinput_event_gesture_get_finger_count(g)));
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_HOLD_END: {
+        struct libinput_event_gesture* const g = libinput_event_get_gesture_event(ev);
+        m_compositor->injectPointerHoldEnd(libinput_event_gesture_get_time(g),
+                                           libinput_event_gesture_get_cancelled(g) != 0);
+        break;
+    }
+    case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY: {
+        struct libinput_event_tablet_tool* const t = libinput_event_get_tablet_tool_event(ev);
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const std::uint32_t toolId = ensureTabletToolId(libinput_event_tablet_tool_get_tool(t));
+        const auto tabIt = m_deviceToTabletId.find(dev);
+        const std::uint32_t tabletId = (tabIt != m_deviceToTabletId.end()) ? tabIt->second : 0u;
+        const bool inProx =
+            (libinput_event_tablet_tool_get_proximity_state(t) == LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN);
+        const bool hasCalib = dev && libinput_device_config_calibration_has_matrix(dev) != 0;
+        const bool hasLeftHanded = dev && libinput_device_config_left_handed_is_available(dev) != 0;
+        const double nx = libinput_event_tablet_tool_get_x_transformed(t, 1);
+        const double ny = libinput_event_tablet_tool_get_y_transformed(t, 1);
+        m_compositor->injectTabletToolProximity(toolId, tabletId, inProx, nx, ny,
+                                                libinput_event_tablet_tool_get_time(t),
+                                                /*alreadyCalibrated=*/hasCalib,
+                                                /*libinputLeftHandedApplied=*/hasLeftHanded);
+        break;
+    }
+    case LIBINPUT_EVENT_TABLET_TOOL_AXIS: {
+        struct libinput_event_tablet_tool* const t = libinput_event_get_tablet_tool_event(ev);
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const std::uint32_t toolId = ensureTabletToolId(libinput_event_tablet_tool_get_tool(t));
+        const auto tabIt = m_deviceToTabletId.find(dev);
+        const std::uint32_t tabletId = (tabIt != m_deviceToTabletId.end()) ? tabIt->second : 0u;
+        const bool hasCalib = dev && libinput_device_config_calibration_has_matrix(dev) != 0;
+        const bool hasLeftHanded = dev && libinput_device_config_left_handed_is_available(dev) != 0;
+
+        TabletToolAxisEvent axisEv;
+        axisEv.timeMs = libinput_event_tablet_tool_get_time(t);
+        if (libinput_event_tablet_tool_x_has_changed(t) || libinput_event_tablet_tool_y_has_changed(t)) {
+            axisEv.hasPosition = true;
+            axisEv.normX = libinput_event_tablet_tool_get_x_transformed(t, 1);
+            axisEv.normY = libinput_event_tablet_tool_get_y_transformed(t, 1);
+            axisEv.dx = libinput_event_tablet_tool_get_dx(t);
+            axisEv.dy = libinput_event_tablet_tool_get_dy(t);
+        }
+        if (libinput_event_tablet_tool_pressure_has_changed(t)) {
+            axisEv.hasPressure = true;
+            axisEv.pressure = libinput_event_tablet_tool_get_pressure(t);
+        }
+        if (libinput_event_tablet_tool_distance_has_changed(t)) {
+            axisEv.hasDistance = true;
+            axisEv.distance = libinput_event_tablet_tool_get_distance(t);
+        }
+        if (libinput_event_tablet_tool_tilt_x_has_changed(t) || libinput_event_tablet_tool_tilt_y_has_changed(t)) {
+            axisEv.hasTilt = true;
+            axisEv.tiltX = libinput_event_tablet_tool_get_tilt_x(t);
+            axisEv.tiltY = libinput_event_tablet_tool_get_tilt_y(t);
+        }
+        if (libinput_event_tablet_tool_rotation_has_changed(t)) {
+            axisEv.hasRotation = true;
+            axisEv.rotation = libinput_event_tablet_tool_get_rotation(t);
+        }
+        if (libinput_event_tablet_tool_slider_has_changed(t)) {
+            axisEv.hasSlider = true;
+            axisEv.slider = libinput_event_tablet_tool_get_slider_position(t);
+        }
+        if (libinput_event_tablet_tool_wheel_has_changed(t)) {
+            axisEv.hasWheel = true;
+            axisEv.wheelDegrees = libinput_event_tablet_tool_get_wheel_delta(t);
+            axisEv.wheelClicks = libinput_event_tablet_tool_get_wheel_delta_discrete(t);
+        }
+        m_compositor->injectTabletToolAxis(toolId, tabletId, axisEv, /*alreadyCalibrated=*/hasCalib,
+                                           /*libinputLeftHandedApplied=*/hasLeftHanded);
+        break;
+    }
+    case LIBINPUT_EVENT_TABLET_TOOL_TIP: {
+        struct libinput_event_tablet_tool* const t = libinput_event_get_tablet_tool_event(ev);
+        const std::uint32_t toolId = ensureTabletToolId(libinput_event_tablet_tool_get_tool(t));
+        const bool down = (libinput_event_tablet_tool_get_tip_state(t) == LIBINPUT_TABLET_TOOL_TIP_DOWN);
+        m_compositor->injectTabletToolTip(toolId, down, libinput_event_tablet_tool_get_time(t));
+        break;
+    }
+    case LIBINPUT_EVENT_TABLET_TOOL_BUTTON: {
+        struct libinput_event_tablet_tool* const t = libinput_event_get_tablet_tool_event(ev);
+        const std::uint32_t toolId = ensureTabletToolId(libinput_event_tablet_tool_get_tool(t));
+        const bool pressed = (libinput_event_tablet_tool_get_button_state(t) == LIBINPUT_BUTTON_STATE_PRESSED);
+        m_compositor->injectTabletToolButton(toolId, libinput_event_tablet_tool_get_button(t), pressed,
+                                             libinput_event_tablet_tool_get_time(t));
+        break;
+    }
+    case LIBINPUT_EVENT_TABLET_PAD_BUTTON: {
+        struct libinput_event_tablet_pad* const p = libinput_event_get_tablet_pad_event(ev);
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const auto padIt = m_deviceToPadId.find(dev);
+        if (padIt == m_deviceToPadId.end()) {
+            break;
+        }
+        const std::uint32_t timeMs = libinput_event_tablet_pad_get_time(p);
+        const std::uint32_t btn = libinput_event_tablet_pad_get_button_number(p);
+        const bool pressed = (libinput_event_tablet_pad_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED);
+        struct libinput_tablet_pad_mode_group* const grp = libinput_event_tablet_pad_get_mode_group(p);
+        if (grp && libinput_tablet_pad_mode_group_button_is_toggle(grp, btn) != 0) {
+            if (pressed) {
+                m_compositor->injectTabletPadModeSwitch(padIt->second, libinput_tablet_pad_mode_group_get_index(grp),
+                                                        timeMs, libinput_event_tablet_pad_get_mode(p));
+            }
+        } else {
+            m_compositor->injectTabletPadButton(padIt->second, timeMs, btn, pressed);
+        }
+        break;
+    }
+    case LIBINPUT_EVENT_TABLET_PAD_RING: {
+        struct libinput_event_tablet_pad* const p = libinput_event_get_tablet_pad_event(ev);
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const auto padIt = m_deviceToPadId.find(dev);
+        if (padIt == m_deviceToPadId.end()) {
+            break;
+        }
+        struct libinput_tablet_pad_mode_group* const grp = libinput_event_tablet_pad_get_mode_group(p);
+        std::uint32_t groupIdx = grp ? libinput_tablet_pad_mode_group_get_index(grp) : 0u;
+        std::uint32_t ringIdx = libinput_event_tablet_pad_get_ring_number(p);
+        if (const auto devMapIt = m_padRingMap.find(dev); devMapIt != m_padRingMap.end()) {
+            if (const auto locIt = devMapIt->second.find(ringIdx); locIt != devMapIt->second.end()) {
+                groupIdx = locIt->second.groupIndex;
+                ringIdx = locIt->second.localIndex;
+            }
+        }
+        const double angle = libinput_event_tablet_pad_get_ring_position(p);
+        const std::uint32_t source =
+            (libinput_event_tablet_pad_get_ring_source(p) == LIBINPUT_TABLET_PAD_RING_SOURCE_FINGER)
+            ? static_cast<std::uint32_t>(ZWP_TABLET_PAD_RING_V2_SOURCE_FINGER)
+            : 0u;
+        m_compositor->injectTabletPadRing(padIt->second, groupIdx, ringIdx, source, angle, angle < 0.0,
+                                          libinput_event_tablet_pad_get_time(p));
+        break;
+    }
+    case LIBINPUT_EVENT_TABLET_PAD_STRIP: {
+        struct libinput_event_tablet_pad* const p = libinput_event_get_tablet_pad_event(ev);
+        struct libinput_device* const dev = libinput_event_get_device(ev);
+        const auto padIt = m_deviceToPadId.find(dev);
+        if (padIt == m_deviceToPadId.end()) {
+            break;
+        }
+        struct libinput_tablet_pad_mode_group* const grp = libinput_event_tablet_pad_get_mode_group(p);
+        std::uint32_t groupIdx = grp ? libinput_tablet_pad_mode_group_get_index(grp) : 0u;
+        std::uint32_t stripIdx = libinput_event_tablet_pad_get_strip_number(p);
+        if (const auto devMapIt = m_padStripMap.find(dev); devMapIt != m_padStripMap.end()) {
+            if (const auto locIt = devMapIt->second.find(stripIdx); locIt != devMapIt->second.end()) {
+                groupIdx = locIt->second.groupIndex;
+                stripIdx = locIt->second.localIndex;
+            }
+        }
+        const double pos = libinput_event_tablet_pad_get_strip_position(p);
+        const std::uint32_t source =
+            (libinput_event_tablet_pad_get_strip_source(p) == LIBINPUT_TABLET_PAD_STRIP_SOURCE_FINGER)
+            ? static_cast<std::uint32_t>(ZWP_TABLET_PAD_STRIP_V2_SOURCE_FINGER)
+            : 0u;
+        m_compositor->injectTabletPadStrip(padIt->second, groupIdx, stripIdx, source, pos, pos < 0.0,
+                                           libinput_event_tablet_pad_get_time(p));
+        break;
+    }
     default:
         break;
     }
+}
+
+void LibinputManager::applyDeviceConfigs(const TouchpadConfig& touchpad, const TabletConfig& tablet)
+{
+    m_touchpadConfig = touchpad;
+    m_tabletConfig = tablet;
+    for (struct libinput_device* dev : m_devices) {
+        if (dev) {
+            applyConfigToDevice(dev);
+        }
+    }
+}
+
+void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
+{
+    if (!dev) {
+        return;
+    }
+
+    const bool isTablet = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_TOOL) != 0
+        || libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_PAD) != 0;
+    const bool isTouchpad = !isTablet
+        && (libinput_device_config_tap_get_finger_count(dev) > 0
+            || libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_GESTURE) != 0);
+
+    // Touchpad configuration applies strictly to touchpads so keyboards, external mice,
+    // and drawing tablets are never disabled or altered by touchpad settings.
+    if (isTouchpad) {
+        if (libinput_device_config_tap_get_finger_count(dev) > 0) {
+            (void)libinput_device_config_tap_set_enabled(
+                dev, m_touchpadConfig.tapToClick ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED);
+            (void)libinput_device_config_tap_set_drag_enabled(
+                dev, m_touchpadConfig.tapAndDrag ? LIBINPUT_CONFIG_DRAG_ENABLED : LIBINPUT_CONFIG_DRAG_DISABLED);
+            (void)libinput_device_config_tap_set_drag_lock_enabled(
+                dev,
+                m_touchpadConfig.tapDragLock ? LIBINPUT_CONFIG_DRAG_LOCK_ENABLED : LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
+            (void)libinput_device_config_tap_set_button_map(dev,
+                                                            m_touchpadConfig.tapButtonMap == TapButtonMap::Lmr
+                                                                ? LIBINPUT_CONFIG_TAP_MAP_LMR
+                                                                : LIBINPUT_CONFIG_TAP_MAP_LRM);
+        }
+        if (libinput_device_config_scroll_has_natural_scroll(dev) != 0) {
+            (void)libinput_device_config_scroll_set_natural_scroll_enabled(dev, m_touchpadConfig.naturalScroll ? 1 : 0);
+        }
+        if (libinput_device_config_dwt_is_available(dev) != 0) {
+            (void)libinput_device_config_dwt_set_enabled(
+                dev, m_touchpadConfig.disableWhileTyping ? LIBINPUT_CONFIG_DWT_ENABLED : LIBINPUT_CONFIG_DWT_DISABLED);
+        }
+        if (libinput_device_config_middle_emulation_is_available(dev) != 0) {
+            (void)libinput_device_config_middle_emulation_set_enabled(dev,
+                                                                      m_touchpadConfig.middleEmulation
+                                                                          ? LIBINPUT_CONFIG_MIDDLE_EMULATION_ENABLED
+                                                                          : LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED);
+        }
+        if (const std::uint32_t scrollMethods = libinput_device_config_scroll_get_methods(dev); scrollMethods != 0) {
+            enum libinput_config_scroll_method want = LIBINPUT_CONFIG_SCROLL_NO_SCROLL;
+            switch (m_touchpadConfig.scrollMethod) {
+            case ScrollMethod::TwoFinger:
+                want = LIBINPUT_CONFIG_SCROLL_2FG;
+                break;
+            case ScrollMethod::Edge:
+                want = LIBINPUT_CONFIG_SCROLL_EDGE;
+                break;
+            case ScrollMethod::OnButtonDown:
+                want = LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN;
+                break;
+            case ScrollMethod::None:
+            default:
+                want = LIBINPUT_CONFIG_SCROLL_NO_SCROLL;
+                break;
+            }
+            if (want == LIBINPUT_CONFIG_SCROLL_NO_SCROLL || (scrollMethods & static_cast<std::uint32_t>(want)) != 0) {
+                (void)libinput_device_config_scroll_set_method(dev, want);
+            }
+        }
+        if (const std::uint32_t clickMethods = libinput_device_config_click_get_methods(dev); clickMethods != 0) {
+            enum libinput_config_click_method want = LIBINPUT_CONFIG_CLICK_METHOD_NONE;
+            switch (m_touchpadConfig.clickMethod) {
+            case ClickMethod::ButtonAreas:
+                want = LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS;
+                break;
+            case ClickMethod::Clickfinger:
+                want = LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER;
+                break;
+            case ClickMethod::None:
+            default:
+                want = LIBINPUT_CONFIG_CLICK_METHOD_NONE;
+                break;
+            }
+            if (want == LIBINPUT_CONFIG_CLICK_METHOD_NONE || (clickMethods & static_cast<std::uint32_t>(want)) != 0) {
+                (void)libinput_device_config_click_set_method(dev, want);
+            }
+        }
+        if (libinput_device_config_accel_is_available(dev) != 0) {
+            const std::uint32_t profiles = libinput_device_config_accel_get_profiles(dev);
+            const enum libinput_config_accel_profile wantProf = (m_touchpadConfig.accelProfile == AccelProfile::Flat)
+                ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
+                : LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
+            if ((profiles & static_cast<std::uint32_t>(wantProf)) != 0) {
+                (void)libinput_device_config_accel_set_profile(dev, wantProf);
+            }
+            (void)libinput_device_config_accel_set_speed(dev, std::clamp(m_touchpadConfig.accelSpeed, -1.0, 1.0));
+        }
+        if (const std::uint32_t modes = libinput_device_config_send_events_get_modes(dev); modes != 0) {
+            std::uint32_t wantMode = LIBINPUT_CONFIG_SEND_EVENTS_ENABLED;
+            if (m_touchpadConfig.sendEventsMode == SendEventsMode::Disabled) {
+                wantMode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED;
+            } else if (m_touchpadConfig.sendEventsMode == SendEventsMode::DisabledOnExternalMouse) {
+                wantMode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE;
+            }
+            if (wantMode == LIBINPUT_CONFIG_SEND_EVENTS_ENABLED || (modes & wantMode) != 0) {
+                (void)libinput_device_config_send_events_set_mode(dev, wantMode);
+            }
+        }
+        if (libinput_device_config_left_handed_is_available(dev) != 0) {
+            (void)libinput_device_config_left_handed_set(dev, m_touchpadConfig.leftHanded ? 1 : 0);
+        }
+    }
+
+    // Left-handed mode and calibration matrix for drawing tablets.
+    // Avoid applying left-handed 180-degree rotation twice when both APIs are available.
+    if (isTablet) {
+        const bool hasLeftHanded = libinput_device_config_left_handed_is_available(dev) != 0;
+        if (hasLeftHanded) {
+            (void)libinput_device_config_left_handed_set(dev, m_tabletConfig.leftHanded ? 1 : 0);
+        }
+        if (libinput_device_config_calibration_has_matrix(dev) != 0) {
+            TabletConfig matrixCfg = m_tabletConfig;
+            if (hasLeftHanded) {
+                matrixCfg.leftHanded = false;
+            }
+            const std::array<float, 6> matrix = computeTabletCalibrationMatrix(matrixCfg);
+            (void)libinput_device_config_calibration_set_matrix(dev, matrix.data());
+        }
+    }
+}
+
+void LibinputManager::onDeviceAdded(struct libinput_device* dev)
+{
+    if (!dev || !m_compositor) {
+        return;
+    }
+    if (std::find(m_devices.begin(), m_devices.end(), dev) == m_devices.end()) {
+        libinput_device_ref(dev);
+        m_devices.push_back(dev);
+    }
+    applyConfigToDevice(dev);
+
+    const char* const name = libinput_device_get_name(dev);
+    const char* const sysname = libinput_device_get_sysname(dev);
+    const std::string devPath = sysname ? (std::string("/dev/input/") + sysname) : std::string{};
+    struct libinput_device_group* const devGroup = libinput_device_get_device_group(dev);
+
+    if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_TOOL) != 0) {
+        TabletDeviceInfo info;
+        info.id = m_nextTabletId++;
+        info.name = name ? name : "Tablet";
+        info.vendorId = libinput_device_get_id_vendor(dev);
+        info.productId = libinput_device_get_id_product(dev);
+        info.path = devPath;
+        m_deviceToTabletId[dev] = info.id;
+        if (devGroup) {
+            m_groupToTabletId[devGroup] = info.id;
+        }
+        m_compositor->addTabletDevice(info);
+    }
+
+    if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_PAD) != 0) {
+        TabletPadInfo pad;
+        pad.id = m_nextPadId++;
+        pad.path = devPath;
+        pad.buttonCount = static_cast<std::uint32_t>(std::max(0, libinput_device_tablet_pad_get_num_buttons(dev)));
+        if (const auto tabIt = m_deviceToTabletId.find(dev); tabIt != m_deviceToTabletId.end()) {
+            pad.tabletId = tabIt->second;
+        } else if (devGroup) {
+            if (const auto grpIt = m_groupToTabletId.find(devGroup); grpIt != m_groupToTabletId.end()) {
+                pad.tabletId = grpIt->second;
+            }
+        }
+        auto& ringMap = m_padRingMap[dev];
+        auto& stripMap = m_padStripMap[dev];
+        ringMap.clear();
+        stripMap.clear();
+        const int numGroups = libinput_device_tablet_pad_get_num_mode_groups(dev);
+        for (int g = 0; g < numGroups; ++g) {
+            struct libinput_tablet_pad_mode_group* const mg = libinput_device_tablet_pad_get_mode_group(dev, g);
+            if (!mg) {
+                continue;
+            }
+            const std::uint32_t groupIndex = static_cast<std::uint32_t>(pad.groups.size());
+            TabletPadGroupInfo gInfo;
+            gInfo.modeCount = std::max<std::uint32_t>(1, libinput_tablet_pad_mode_group_get_num_modes(mg));
+            gInfo.activeMode = libinput_tablet_pad_mode_group_get_mode(mg);
+            for (std::uint32_t b = 0; b < pad.buttonCount; ++b) {
+                if (libinput_tablet_pad_mode_group_has_button(mg, b) != 0) {
+                    gInfo.buttons.push_back(b);
+                }
+            }
+            const int rings = libinput_device_tablet_pad_get_num_rings(dev);
+            for (int r = 0; r < rings; ++r) {
+                const auto rawRing = static_cast<std::uint32_t>(r);
+                if (libinput_tablet_pad_mode_group_has_ring(mg, rawRing) != 0) {
+                    ringMap[rawRing] = PadControlLoc{groupIndex, gInfo.ringCount};
+                    ++gInfo.ringCount;
+                }
+            }
+            const int strips = libinput_device_tablet_pad_get_num_strips(dev);
+            for (int s = 0; s < strips; ++s) {
+                const auto rawStrip = static_cast<std::uint32_t>(s);
+                if (libinput_tablet_pad_mode_group_has_strip(mg, rawStrip) != 0) {
+                    stripMap[rawStrip] = PadControlLoc{groupIndex, gInfo.stripCount};
+                    ++gInfo.stripCount;
+                }
+            }
+            pad.groups.push_back(std::move(gInfo));
+        }
+        m_deviceToPadId[dev] = pad.id;
+        m_compositor->addTabletPad(pad);
+    }
+}
+
+void LibinputManager::onDeviceRemoved(struct libinput_device* dev)
+{
+    if (!dev) {
+        return;
+    }
+    m_padRingMap.erase(dev);
+    m_padStripMap.erase(dev);
+    if (const auto padIt = m_deviceToPadId.find(dev); padIt != m_deviceToPadId.end()) {
+        if (m_compositor) {
+            m_compositor->removeTabletPad(padIt->second);
+        }
+        m_deviceToPadId.erase(padIt);
+    }
+    if (const auto tabIt = m_deviceToTabletId.find(dev); tabIt != m_deviceToTabletId.end()) {
+        if (struct libinput_device_group* const devGroup = libinput_device_get_device_group(dev)) {
+            if (const auto grpIt = m_groupToTabletId.find(devGroup);
+                grpIt != m_groupToTabletId.end() && grpIt->second == tabIt->second) {
+                m_groupToTabletId.erase(grpIt);
+            }
+        }
+        if (m_compositor) {
+            m_compositor->removeTabletDevice(tabIt->second);
+        }
+        m_deviceToTabletId.erase(tabIt);
+    }
+    if (const auto it = std::find(m_devices.begin(), m_devices.end(), dev); it != m_devices.end()) {
+        libinput_device_unref(*it);
+        m_devices.erase(it);
+    }
+}
+
+std::uint32_t LibinputManager::ensureTabletToolId(struct libinput_tablet_tool* tool)
+{
+    if (!tool || !m_compositor) {
+        return 0;
+    }
+    if (const auto it = m_toolToId.find(tool); it != m_toolToId.end()) {
+        return it->second;
+    }
+    libinput_tablet_tool_ref(tool);
+    TabletToolInfo info;
+    info.id = m_nextToolId++;
+    switch (libinput_tablet_tool_get_type(tool)) {
+    case LIBINPUT_TABLET_TOOL_TYPE_ERASER:
+        info.type = ZWP_TABLET_TOOL_V2_TYPE_ERASER;
+        break;
+    case LIBINPUT_TABLET_TOOL_TYPE_BRUSH:
+        info.type = ZWP_TABLET_TOOL_V2_TYPE_BRUSH;
+        break;
+    case LIBINPUT_TABLET_TOOL_TYPE_PENCIL:
+        info.type = ZWP_TABLET_TOOL_V2_TYPE_PENCIL;
+        break;
+    case LIBINPUT_TABLET_TOOL_TYPE_AIRBRUSH:
+        info.type = ZWP_TABLET_TOOL_V2_TYPE_AIRBRUSH;
+        break;
+    case LIBINPUT_TABLET_TOOL_TYPE_MOUSE:
+        info.type = ZWP_TABLET_TOOL_V2_TYPE_MOUSE;
+        break;
+    case LIBINPUT_TABLET_TOOL_TYPE_LENS:
+        info.type = ZWP_TABLET_TOOL_V2_TYPE_LENS;
+        break;
+    case LIBINPUT_TABLET_TOOL_TYPE_PEN:
+    default:
+        info.type = ZWP_TABLET_TOOL_V2_TYPE_PEN;
+        break;
+    }
+    info.hardwareSerial = libinput_tablet_tool_get_serial(tool);
+    info.hardwareIdWacom = libinput_tablet_tool_get_tool_id(tool);
+    if (libinput_tablet_tool_has_tilt(tool) != 0) {
+        info.capabilities |= TabletCapTilt;
+    }
+    if (libinput_tablet_tool_has_distance(tool) != 0) {
+        info.capabilities |= TabletCapDistance;
+    }
+    if (libinput_tablet_tool_has_rotation(tool) != 0) {
+        info.capabilities |= TabletCapRotation;
+    }
+    if (libinput_tablet_tool_has_slider(tool) != 0) {
+        info.capabilities |= TabletCapSlider;
+    }
+    if (libinput_tablet_tool_has_wheel(tool) != 0) {
+        info.capabilities |= TabletCapWheel;
+    }
+    if (libinput_tablet_tool_has_pressure(tool) != 0) {
+        info.capabilities |= TabletCapPressure;
+    }
+    m_toolToId.emplace(tool, info.id);
+    m_compositor->addTabletTool(info);
+    return info.id;
 }
 
 } // namespace Phosphor

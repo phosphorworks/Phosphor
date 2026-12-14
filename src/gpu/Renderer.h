@@ -38,6 +38,7 @@ struct RendererStats
     std::uint64_t shmPartialRectsUploaded = 0;
     std::uint64_t deviceLostCount = 0;
     std::uint64_t deviceRecoveries = 0;
+    std::uint64_t directScanoutFrames = 0;
 };
 
 /**

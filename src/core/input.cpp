@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -685,6 +686,175 @@ bool InputManager::spawnDetachedCommand(const std::vector<std::string>& command)
         spawnedChildPids().push_back(pid);
     }
     return rc == 0;
+}
+
+bool parseTapButtonMap(std::string_view spec, TapButtonMap& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "lrm")) {
+        outValue = TapButtonMap::Lrm;
+        return true;
+    }
+    if (iequalsAscii(s, "lmr")) {
+        outValue = TapButtonMap::Lmr;
+        return true;
+    }
+    return false;
+}
+
+bool parseScrollMethod(std::string_view spec, ScrollMethod& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "two-finger") || iequalsAscii(s, "two_finger") || iequalsAscii(s, "2fg")) {
+        outValue = ScrollMethod::TwoFinger;
+        return true;
+    }
+    if (iequalsAscii(s, "edge")) {
+        outValue = ScrollMethod::Edge;
+        return true;
+    }
+    if (iequalsAscii(s, "on-button-down") || iequalsAscii(s, "on_button_down") || iequalsAscii(s, "button")) {
+        outValue = ScrollMethod::OnButtonDown;
+        return true;
+    }
+    if (iequalsAscii(s, "none") || iequalsAscii(s, "no-scroll") || iequalsAscii(s, "off")) {
+        outValue = ScrollMethod::None;
+        return true;
+    }
+    return false;
+}
+
+bool parseClickMethod(std::string_view spec, ClickMethod& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "button-areas") || iequalsAscii(s, "button_areas") || iequalsAscii(s, "areas")) {
+        outValue = ClickMethod::ButtonAreas;
+        return true;
+    }
+    if (iequalsAscii(s, "clickfinger") || iequalsAscii(s, "click-finger")) {
+        outValue = ClickMethod::Clickfinger;
+        return true;
+    }
+    if (iequalsAscii(s, "none") || iequalsAscii(s, "off")) {
+        outValue = ClickMethod::None;
+        return true;
+    }
+    return false;
+}
+
+bool parseAccelProfile(std::string_view spec, AccelProfile& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "adaptive")) {
+        outValue = AccelProfile::Adaptive;
+        return true;
+    }
+    if (iequalsAscii(s, "flat")) {
+        outValue = AccelProfile::Flat;
+        return true;
+    }
+    return false;
+}
+
+bool parseSendEventsMode(std::string_view spec, SendEventsMode& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "enabled") || iequalsAscii(s, "on")) {
+        outValue = SendEventsMode::Enabled;
+        return true;
+    }
+    if (iequalsAscii(s, "disabled") || iequalsAscii(s, "off")) {
+        outValue = SendEventsMode::Disabled;
+        return true;
+    }
+    if (iequalsAscii(s, "disabled-on-external-mouse") || iequalsAscii(s, "disabled_on_external_mouse")) {
+        outValue = SendEventsMode::DisabledOnExternalMouse;
+        return true;
+    }
+    return false;
+}
+
+std::array<float, 6> computeTabletCalibrationMatrix(const TabletConfig& config) noexcept
+{
+    if (config.hasCalibrationMatrix) {
+        return config.calibrationMatrix;
+    }
+    int rot = ((config.rotationDegrees % 360) + 360) % 360;
+    if (config.leftHanded) {
+        rot = (rot + 180) % 360;
+    }
+    switch (rot) {
+    case 90:
+        return {0.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+    case 180:
+        return {-1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 1.0f};
+    case 270:
+        return {0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 1.0f};
+    case 0:
+    default:
+        return {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    }
+}
+
+void mapTabletNormalizedToGlobal(const TabletConfig& config, double normX, double normY, const RectI& targetBounds,
+                                 double& outGlobalX, double& outGlobalY) noexcept
+{
+    const double cx = std::isfinite(normX) ? std::clamp(normX, 0.0, 1.0) : 0.0;
+    const double cy = std::isfinite(normY) ? std::clamp(normY, 0.0, 1.0) : 0.0;
+
+    // Apply calibration matrix in normalized [0, 1] tablet space.
+    std::array<float, 6> m = computeTabletCalibrationMatrix(config);
+    for (const float coeff : m) {
+        if (!std::isfinite(coeff)) {
+            m = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+            break;
+        }
+    }
+    double mx = static_cast<double>(m[0]) * cx + static_cast<double>(m[1]) * cy + static_cast<double>(m[2]);
+    double my = static_cast<double>(m[3]) * cx + static_cast<double>(m[4]) * cy + static_cast<double>(m[5]);
+    mx = std::isfinite(mx) ? std::clamp(mx, 0.0, 1.0) : 0.0;
+    my = std::isfinite(my) ? std::clamp(my, 0.0, 1.0) : 0.0;
+
+    // Map configured tablet active sub-region [regionX, regionX + regionW] onto [0, 1].
+    constexpr double kMinRegionSpan = 1e-4;
+    const double rx = std::isfinite(config.regionX) ? std::clamp(config.regionX, 0.0, 1.0 - kMinRegionSpan) : 0.0;
+    const double ry = std::isfinite(config.regionY) ? std::clamp(config.regionY, 0.0, 1.0 - kMinRegionSpan) : 0.0;
+    const double maxW = std::max(kMinRegionSpan, 1.0 - rx);
+    const double maxH = std::max(kMinRegionSpan, 1.0 - ry);
+    const double rw = std::isfinite(config.regionW) ? std::clamp(config.regionW, kMinRegionSpan, maxW) : maxW;
+    const double rh = std::isfinite(config.regionH) ? std::clamp(config.regionH, kMinRegionSpan, maxH) : maxH;
+
+    const double u = std::clamp((mx - rx) / rw, 0.0, 1.0);
+    const double v = std::clamp((my - ry) / rh, 0.0, 1.0);
+
+    if (targetBounds.isEmpty()) {
+        outGlobalX = u;
+        outGlobalY = v;
+        return;
+    }
+    outGlobalX = static_cast<double>(targetBounds.x) + u * static_cast<double>(targetBounds.width);
+    outGlobalY = static_cast<double>(targetBounds.y) + v * static_cast<double>(targetBounds.height);
+}
+
+void InputManager::setTouchpadConfig(const TouchpadConfig& config) noexcept
+{
+    m_touchpadConfig = config;
+    if (!std::isfinite(m_touchpadConfig.accelSpeed)) {
+        m_touchpadConfig.accelSpeed = 0.0;
+    } else {
+        m_touchpadConfig.accelSpeed = std::clamp(m_touchpadConfig.accelSpeed, -1.0, 1.0);
+    }
+}
+
+void InputManager::setTabletConfig(const TabletConfig& config)
+{
+    m_tabletConfig = config;
+    m_tabletConfig.regionX = std::isfinite(config.regionX) ? std::clamp(config.regionX, 0.0, 0.999) : 0.0;
+    m_tabletConfig.regionY = std::isfinite(config.regionY) ? std::clamp(config.regionY, 0.0, 0.999) : 0.0;
+    m_tabletConfig.regionW =
+        std::isfinite(config.regionW) ? std::clamp(config.regionW, 1e-4, 1.0 - m_tabletConfig.regionX) : 1.0;
+    m_tabletConfig.regionH =
+        std::isfinite(config.regionH) ? std::clamp(config.regionH, 1e-4, 1.0 - m_tabletConfig.regionY) : 1.0;
 }
 
 } // namespace Phosphor

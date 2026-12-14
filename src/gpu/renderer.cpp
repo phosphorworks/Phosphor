@@ -1028,6 +1028,11 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     }
                     pd.dmabufTex = dmabuf;
                 } else {
+                    const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
+                    if (bh && bh->isDmabuf) {
+                        // Never fall back to a stale SHM texture for a scanout-only or unimported dma-buf.
+                        continue;
+                    }
                     auto it = m_surfaceTextures.find(item.surface);
                     if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
                         continue;
@@ -1129,6 +1134,11 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     }
                     pd.dmabufTex = dmabuf;
                 } else {
+                    const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
+                    if (bh && bh->isDmabuf) {
+                        // Never fall back to a stale SHM texture for a scanout-only or unimported dma-buf.
+                        continue;
+                    }
                     auto it = m_surfaceTextures.find(item.surface);
                     if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
                         continue;
@@ -1398,12 +1408,16 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         compositor.damageAllOutputs();
     }
 
-    // 3. Build per-output plans using each output's next swapchain buffer key.
+    // 3. Build per-output plans using each output's next swapchain buffer key,
+    // attempting zero-copy primary-plane direct scanout first where eligible.
     FramePlan plan(compositor.frameArena().resource());
     m_acquiredTargetsScratch.clear();
     QRhi* rhi = m_device->rhi();
     IBackend* const backend = compositor.backend();
     const bool backendWantsDmabuf = backend && backend->supportsDmabufPresent() && m_device->canExportDmabuf();
+    const std::uint64_t presentNs = compositor.currentMonotonicNs();
+    std::uint32_t directScanoutOutputs = 0;
+    auto directScanoutFlipped = compositor.frameArena().makeVector<OutputId>(compositor.outputs().size());
 
     struct BackendOutputCtx
     {
@@ -1428,6 +1442,28 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         if (backend && !backend->canPresentOutput(outId)) {
             if (!forceRenderAll || backend->deliversAsyncPresentation()) {
                 return;
+            }
+        }
+
+        const OutputDamageRing* ring = compositor.outputDamageRing(outId);
+        const bool forceRerender =
+            forceRenderAll || hasDebugMode(compositor.debugRenderMode(), DebugRenderMode::DamageRerender);
+
+        // Evaluate direct scanout candidacy (updates debounced dmabuf_feedback and
+        // preferred_buffer_transform) and attempt zero-copy primary-plane flip first
+        // only on backends that support direct scanout.
+        if (backend && backend->supportsDirectScanout(outId)) {
+            const DirectScanoutPlan scanoutPlan = compositor.evaluateOutputDirectScanout(outId);
+            const bool hasDirectDamage = !ring || ring->hasCurrentDamage() || forceRerender;
+            if (hasDirectDamage && scanoutPlan.status == DirectScanoutStatus::Candidate && scanoutPlan.isDmabuf
+                && scanoutPlan.transformMatchesOutput) {
+                if (compositor.trySubmitDirectScanout(outId, scanoutPlan, presentNs)) {
+                    ++m_stats.directScanoutFrames;
+                    ++m_stats.outputsPresented;
+                    ++directScanoutOutputs;
+                    directScanoutFlipped.push_back(outId);
+                    return;
+                }
             }
         }
 
@@ -1475,11 +1511,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             }
         }
 
-        const OutputDamageRing* ring = compositor.outputDamageRing(outId);
-        const bool forceRerender =
-            forceRenderAll || hasDebugMode(compositor.debugRenderMode(), DebugRenderMode::DamageRerender);
-
-        if (useDmabuf) {
+        const bool useDmabufFinal = useDmabuf;
+        if (useDmabufFinal) {
             DmabufSwapchain* const dsc = m_dmabufSwapchains[outId].get();
             const bool hasRingDamage = ring && (ring->hasCurrentDamage() || !dsc->lastPresented());
             if (!forceRerender && !hasRingDamage) {
@@ -1544,7 +1577,6 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     std::uint32_t renderedOutputs = 0;
     m_presentedPassIndicesScratch.clear();
     if (!plan.outputPasses.empty()) {
-        const std::uint64_t presentNs = compositor.currentMonotonicNs();
         renderedOutputs =
             submitFramePlan(compositor, plan, m_acquiredTargetsScratch, presentNs, &m_presentedPassIndicesScratch);
         if (renderedOutputs > 0 && backend) {
@@ -1599,6 +1631,12 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 return;
             }
             bool flippedThisTick = false;
+            for (const OutputId dsOut : directScanoutFlipped) {
+                if (dsOut == outId) {
+                    flippedThisTick = true;
+                    break;
+                }
+            }
             for (const std::size_t passIdx : m_presentedPassIndicesScratch) {
                 if (passIdx < plan.outputPasses.size() && plan.outputPasses[passIdx].output == outId) {
                     flippedThisTick = true;
@@ -1611,7 +1649,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         });
     }
 
-    // Even when no output rendered this tick (e.g. occluded/DPMS/no damage),
+    // Even when no output rendered this tick (e.g. occluded/DPMS/no damage/direct scanout),
     // flush pending client dma-buf release barriers and poll deferred cleanup (workspace#32).
     if (renderedOutputs == 0) {
         if (m_dmabufPool.hasPendingReleases()) {
@@ -1628,7 +1666,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
     // 4. Send frame callbacks for visible surfaces, flush Wayland clients, reset FrameArena.
     compositor.finishFrame(timestampMs);
-    return renderedOutputs;
+    return renderedOutputs + directScanoutOutputs;
 }
 
 bool Renderer::recoverFromDeviceLoss(Compositor& compositor)

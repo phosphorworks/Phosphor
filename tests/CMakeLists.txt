@@ -535,3 +535,44 @@ set_property(TEST test_phase8_gpu_recovery APPEND PROPERTY ENVIRONMENT_MODIFICAT
     "QT_QPA_PLATFORMTHEME=unset:"
     "QSG_RHI_BACKEND=unset:"
 )
+
+phosphor_add_test_client_header(TEST_POINTER_GESTURES_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml"
+    "pointer-gestures-unstable-v1")
+if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/tablet/tablet-v2.xml")
+    phosphor_add_test_client_header(TEST_TABLET_V2_CLIENT_HDR
+        "${WAYLAND_PROTOCOLS_DATADIR}/stable/tablet/tablet-v2.xml"
+        "tablet-v2")
+else()
+    phosphor_add_test_client_header(TEST_TABLET_V2_CLIENT_HDR
+        "${WAYLAND_PROTOCOLS_DATADIR}/unstable/tablet/tablet-unstable-v2.xml"
+        "tablet-v2")
+endif()
+
+add_executable(test_phase9_scanout_input
+    test_phase9_scanout_input.cpp
+    "${TEST_SINGLE_PIXEL_CLIENT_HDR}"
+    "${TEST_POINTER_GESTURES_CLIENT_HDR}"
+    "${TEST_TABLET_V2_CLIENT_HDR}"
+)
+add_dependencies(test_phase9_scanout_input phosphor_wayland_backend)
+target_include_directories(test_phase9_scanout_input
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase9_scanout_input
+    PRIVATE
+        phosphor_core
+        phosphor_drm_backend
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::LIBDRM
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase9_scanout_input PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase9_scanout_input COMMAND test_phase9_scanout_input)
+phosphor_configure_test_properties(test_phase9_scanout_input)

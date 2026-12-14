@@ -50,7 +50,254 @@ namespace {
     return std::abs(scale - std::round(scale)) > 1e-4;
 }
 
+[[nodiscard]] bool isPureBlackColor(const std::array<float, 4>& rgba) noexcept
+{
+    return rgba[0] <= 1e-4f && rgba[1] <= 1e-4f && rgba[2] <= 1e-4f && rgba[3] >= 0.999f;
+}
+
+[[nodiscard]] bool isZeroCorners(const std::array<std::uint16_t, 4>& radii) noexcept
+{
+    return radii[0] == 0 && radii[1] == 0 && radii[2] == 0 && radii[3] == 0;
+}
+
+[[nodiscard]] bool isPureBlackOpaqueBackgroundEntry(const Compositor& compositor, const DrawListEntry& e,
+                                                    const DrawVisibilityInfo& vis) noexcept
+{
+    if (!vis.fullyOpaque || e.opacity < 0.999f || !isZeroCorners(e.cornerRadii)) {
+        return false;
+    }
+    if (e.kind == NodeKind::Rect) {
+        return isPureBlackColor(e.colorRgba);
+    }
+    if (e.kind == NodeKind::Surface && e.surface.isValid()) {
+        const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
+        return sh && sh->committed.mapped && sh->committed.isSinglePixel
+            && isPureBlackColor(sh->committed.singlePixelRgba);
+    }
+    return false;
+}
+
+[[nodiscard]] bool edgesAlignToIntegerPixels(const RectI& logicalRect, const RectI& outputBounds, double scale) noexcept
+{
+    if (!isFractionalScale(scale)) {
+        return true;
+    }
+    const auto isInt = [](double v) noexcept {
+        return std::abs(v - std::round(v)) <= 1e-4;
+    };
+    const double x0 = static_cast<double>(logicalRect.x - outputBounds.x) * scale;
+    const double y0 = static_cast<double>(logicalRect.y - outputBounds.y) * scale;
+    const double x1 = static_cast<double>(logicalRect.right64() - outputBounds.x) * scale;
+    const double y1 = static_cast<double>(logicalRect.bottom64() - outputBounds.y) * scale;
+    return isInt(x0) && isInt(y0) && isInt(x1) && isInt(y1);
+}
+
+[[nodiscard]] RectI transformLogicalPixelsToPhysical(const RectI& r, std::int32_t logicalPixelW,
+                                                     std::int32_t logicalPixelH, std::int32_t transform) noexcept
+{
+    if (r.isEmpty() || logicalPixelW <= 0 || logicalPixelH <= 0) {
+        return {};
+    }
+    const std::int64_t x0 = r.x;
+    const std::int64_t y0 = r.y;
+    const std::int64_t x1 = r.right64();
+    const std::int64_t y1 = r.bottom64();
+    switch (transform) {
+    case WL_OUTPUT_TRANSFORM_90:
+        return RectI::fromEdges(y0, logicalPixelW - x1, y1, logicalPixelW - x0);
+    case WL_OUTPUT_TRANSFORM_180:
+        return RectI::fromEdges(logicalPixelW - x1, logicalPixelH - y1, logicalPixelW - x0, logicalPixelH - y0);
+    case WL_OUTPUT_TRANSFORM_270:
+        return RectI::fromEdges(logicalPixelH - y1, x0, logicalPixelH - y0, x1);
+    case WL_OUTPUT_TRANSFORM_FLIPPED:
+        return RectI::fromEdges(logicalPixelW - x1, y0, logicalPixelW - x0, y1);
+    case WL_OUTPUT_TRANSFORM_FLIPPED_90:
+        return RectI::fromEdges(y0, x0, y1, x1);
+    case WL_OUTPUT_TRANSFORM_FLIPPED_180:
+        return RectI::fromEdges(x0, logicalPixelH - y1, x1, logicalPixelH - y0);
+    case WL_OUTPUT_TRANSFORM_FLIPPED_270:
+        return RectI::fromEdges(logicalPixelH - y1, logicalPixelW - x1, logicalPixelH - y0, logicalPixelW - x0);
+    case WL_OUTPUT_TRANSFORM_NORMAL:
+    default:
+        return r;
+    }
+}
+
 } // namespace
+
+DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outputId,
+                                     const std::pmr::vector<DrawListEntry>& drawList,
+                                     const std::pmr::vector<DrawVisibilityInfo>& visInfo, bool cursorOnOutput,
+                                     bool gammaLutActive, DebugRenderMode debugMode,
+                                     const std::array<float, 4>& backgroundColor) noexcept
+{
+    DirectScanoutPlan plan;
+    const OutputHot* const oh = compositor.outputs().hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+        return plan;
+    }
+    if (cursorOnOutput || gammaLutActive || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
+        return plan;
+    }
+    if (drawList.size() != visInfo.size() || drawList.empty()) {
+        return plan;
+    }
+
+    const RectI outputBounds = oh->logicalGeometry;
+    const bool allowBlackElision = !isFractionalScale(oh->fractionalScale);
+
+    // Find the single non-black visible candidate surface, eliding pure-black
+    // opaque rects and black opaque single-pixel surfaces strictly below it.
+    std::size_t candidateIdx = drawList.size();
+    bool sawCandidate = false;
+    bool elidedAnyBlack = false;
+    UnderApproxRectList blackCoveredLogical;
+
+    for (std::size_t i = 0; i < drawList.size(); ++i) {
+        if (!visInfo[i].visible) {
+            continue;
+        }
+        const DrawListEntry& e = drawList[i];
+        if (!sawCandidate && isPureBlackOpaqueBackgroundEntry(compositor, e, visInfo[i])) {
+            if (!allowBlackElision && !edgesAlignToIntegerPixels(e.globalGeometry, outputBounds, oh->fractionalScale)) {
+                return plan;
+            }
+            const RectI clipped = e.globalGeometry.intersected(outputBounds);
+            if (!clipped.isEmpty()) {
+                blackCoveredLogical.add(clipped);
+            }
+            elidedAnyBlack = true;
+            continue;
+        }
+        if (sawCandidate) {
+            // Any second visible entry (including anything above the candidate) makes scanout ineligible.
+            return plan;
+        }
+        candidateIdx = i;
+        sawCandidate = true;
+    }
+
+    if (!sawCandidate || candidateIdx >= drawList.size()) {
+        return plan;
+    }
+
+    const DrawListEntry& cand = drawList[candidateIdx];
+    const DrawVisibilityInfo& candVis = visInfo[candidateIdx];
+    if (cand.kind != NodeKind::Surface || !cand.surface.isValid() || !candVis.fullyOpaque || cand.opacity < 0.999f
+        || !isZeroCorners(cand.cornerRadii)) {
+        return plan;
+    }
+
+    const SurfaceHot* const sh = compositor.surfaces().hot(cand.surface);
+    if (!sh || !sh->committed.mapped || sh->committed.isSinglePixel || !sh->committed.buffer.isValid()
+        || sh->committed.bufferWidth <= 0 || sh->committed.bufferHeight <= 0) {
+        return plan;
+    }
+    if (sh->committed.isDmabuf && (sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+        return plan;
+    }
+
+    // Fractional-scale edge expansion prevents exact letterboxed scanout when
+    // the candidate surface edges do not land on integer framebuffer pixels.
+    if (elidedAnyBlack && !edgesAlignToIntegerPixels(cand.globalGeometry, outputBounds, oh->fractionalScale)) {
+        return plan;
+    }
+
+    const double sx = static_cast<double>(cand.globalGeometry.x - outputBounds.x) * oh->fractionalScale;
+    const double sy = static_cast<double>(cand.globalGeometry.y - outputBounds.y) * oh->fractionalScale;
+    const double ex = static_cast<double>(cand.globalGeometry.right64() - outputBounds.x) * oh->fractionalScale;
+    const double ey = static_cast<double>(cand.globalGeometry.bottom64() - outputBounds.y) * oh->fractionalScale;
+    const RectI dstLogicalPx =
+        RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
+                         static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
+    const bool swappedAxes =
+        (oh->transform == WL_OUTPUT_TRANSFORM_90 || oh->transform == WL_OUTPUT_TRANSFORM_270
+         || oh->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || oh->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270);
+    const std::int32_t logicalPixelW = swappedAxes ? oh->pixelHeight : oh->pixelWidth;
+    const std::int32_t logicalPixelH = swappedAxes ? oh->pixelWidth : oh->pixelHeight;
+    if (dstLogicalPx.isEmpty() || dstLogicalPx.x < 0 || dstLogicalPx.y < 0 || dstLogicalPx.right64() > logicalPixelW
+        || dstLogicalPx.bottom64() > logicalPixelH) {
+        return plan;
+    }
+    const RectI dstPx = transformLogicalPixelsToPhysical(dstLogicalPx, logicalPixelW, logicalPixelH, oh->transform);
+    if (dstPx.isEmpty() || dstPx.x < 0 || dstPx.y < 0 || dstPx.right64() > oh->pixelWidth
+        || dstPx.bottom64() > oh->pixelHeight) {
+        return plan;
+    }
+
+    const bool coversFullOutput =
+        (dstPx.x == 0 && dstPx.y == 0 && dstPx.width == oh->pixelWidth && dstPx.height == oh->pixelHeight);
+    if (!coversFullOutput) {
+        // Letterboxed/centered scanout is valid only when every uncovered pixel on the
+        // output is pure black (covered by elided black opaque entries or black clear color).
+        if (!isPureBlackColor(backgroundColor)) {
+            OutputDamageRing::DamageList uncovered;
+            uncovered.add(outputBounds);
+            uncovered.subtract(cand.globalGeometry.intersected(outputBounds));
+            for (std::size_t b = 0; b < blackCoveredLogical.size() && !uncovered.isEmpty(); ++b) {
+                uncovered.subtract(blackCoveredLogical[b]);
+            }
+            if (!uncovered.isEmpty()) {
+                return plan;
+            }
+        }
+    }
+
+    // Compute source crop in buffer pixels (supporting wp_viewport source rects and scene clip UVs).
+    const bool hasSubUv = (cand.srcUv != std::array<float, 4>{0.0f, 0.0f, 1.0f, 1.0f});
+    if ((sh->committed.hasViewportSource || hasSubUv) && sh->committed.bufferTransform != WL_OUTPUT_TRANSFORM_NORMAL) {
+        // Non-normal rotated buffer with viewport or scene crop falls back to composition.
+        return plan;
+    }
+    double srcX = 0.0;
+    double srcY = 0.0;
+    double srcW = static_cast<double>(sh->committed.bufferWidth);
+    double srcH = static_cast<double>(sh->committed.bufferHeight);
+    if (sh->committed.hasViewportSource) {
+        const double bScale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+        srcX = sh->committed.viewportSrcX * bScale;
+        srcY = sh->committed.viewportSrcY * bScale;
+        srcW = sh->committed.viewportSrcW * bScale;
+        srcH = sh->committed.viewportSrcH * bScale;
+    }
+    if (hasSubUv) {
+        const double baseX = srcX;
+        const double baseY = srcY;
+        const double baseW = srcW;
+        const double baseH = srcH;
+        srcX = baseX + static_cast<double>(cand.srcUv[0]) * baseW;
+        srcY = baseY + static_cast<double>(cand.srcUv[1]) * baseH;
+        srcW = static_cast<double>(cand.srcUv[2] - cand.srcUv[0]) * baseW;
+        srcH = static_cast<double>(cand.srcUv[3] - cand.srcUv[1]) * baseH;
+    }
+
+    if (srcW <= 0.0 || srcH <= 0.0 || srcX < 0.0 || srcY < 0.0
+        || srcX + srcW > static_cast<double>(sh->committed.bufferWidth) + 1e-3
+        || srcY + srcH > static_cast<double>(sh->committed.bufferHeight) + 1e-3) {
+        return plan;
+    }
+    srcW = std::min(srcW, static_cast<double>(sh->committed.bufferWidth) - srcX);
+    srcH = std::min(srcH, static_cast<double>(sh->committed.bufferHeight) - srcY);
+
+    plan.status = DirectScanoutStatus::Candidate;
+    plan.surface = cand.surface;
+    plan.buffer = sh->committed.buffer;
+    plan.bufferTransform = sh->committed.bufferTransform;
+    plan.drmFormat = sh->committed.drmFormat;
+    if (const BufferHot* const bh = compositor.buffers().hot(sh->committed.buffer)) {
+        plan.dmabufModifier = bh->dmabufModifier;
+    }
+    plan.dstPixels = dstPx;
+    plan.srcX = srcX;
+    plan.srcY = srcY;
+    plan.srcW = srcW;
+    plan.srcH = srcH;
+    plan.isDmabuf = sh->committed.isDmabuf;
+    plan.transformMatchesOutput = (sh->committed.bufferTransform == oh->transform);
+    plan.elidedBlackBackground = elidedAnyBlack;
+    return plan;
+}
 
 RectI logicalToOutputPixels(const RectI& logicalRect, const RectI& outputLogicalBounds, std::int32_t outputPixelW,
                             std::int32_t outputPixelH, double scale, bool expandForFractionalFilter) noexcept
@@ -95,6 +342,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.clearDamagePx.clear();
     outPlan.needsBackgroundClear = false;
     outPlan.directScanoutEligible = false;
+    outPlan.directScanout = DirectScanoutPlan{};
     outPlan.backgroundColor = backgroundColor;
 
     const OutputHot* const oh = compositor.outputs().hot(outputId);
@@ -354,17 +602,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         }
     }
 
-    // Direct scanout requires exactly one visible opaque full-output surface,
-    // matching output transform, no cursor on output, no debug overlays, and no software gamma LUT.
-    outPlan.directScanoutEligible = totalVisibleEntries == 1 && !cursorOnOutput && !gammaLutActive
-        && outPlan.debugOverlays.empty() && outPlan.draws.size() == 1
-        && outPlan.draws[0].op == DrawOpKind::TexturedSurface && outPlan.draws[0].opaque
-        && outPlan.draws[0].opacity >= 0.999f && outPlan.draws[0].bufferTransform == oh->transform
-        && !hasQuadFormatFlag(outPlan.draws[0].formatFlags, QuadFormatFlags::YInvert)
-        && outPlan.draws[0].dstPixels.x == 0 && outPlan.draws[0].dstPixels.y == 0
-        && outPlan.draws[0].dstPixels.width == oh->pixelWidth && outPlan.draws[0].dstPixels.height == oh->pixelHeight
-        && outPlan.draws[0].srcUv == std::array<float, 4>{0.0f, 0.0f, 1.0f, 1.0f}
-        && outPlan.draws[0].cornerRadiiPx == std::array<std::uint16_t, 4>{0, 0, 0, 0};
+    outPlan.directScanout = queryDirectScanout(compositor, outputId, drawList, visInfo, cursorOnOutput, gammaLutActive,
+                                               debugMode, outPlan.backgroundColor);
+    outPlan.directScanoutEligible = (outPlan.directScanout.status == DirectScanoutStatus::Candidate)
+        && outPlan.directScanout.isDmabuf && outPlan.directScanout.transformMatchesOutput;
+    (void)totalVisibleEntries;
 }
 
 } // namespace Phosphor

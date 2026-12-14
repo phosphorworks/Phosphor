@@ -1,0 +1,2080 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <backend/drm/DrmBackend.h>
+#include <backend/drm/KmsDevice.h>
+#include <backend/drm/KmsOps.h>
+#include <backend/drm/SeatSession.h>
+#include <core/Compositor.h>
+#include <core/FramePlan.h>
+#include <core/Input.h>
+
+#include "cursor-shape-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
+#include "pointer-gestures-unstable-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
+#include "single-pixel-buffer-v1-client-protocol.h"
+#include "tablet-v2-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <QTest>
+
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wayland-client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+using namespace Phosphor;
+
+namespace {
+
+// ── Isolated XDG_RUNTIME_DIR guard ───────────────────────────────────────────
+
+struct ScopedTestEnv
+{
+    QTemporaryDir tempDir;
+    QByteArray prevRuntime;
+    bool hadRuntime = false;
+
+    ScopedTestEnv()
+    {
+        hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+        prevRuntime = qgetenv("XDG_RUNTIME_DIR");
+        if (tempDir.isValid()) {
+            (void)::chmod(tempDir.path().toUtf8().constData(), 0700);
+            qputenv("XDG_RUNTIME_DIR", tempDir.path().toUtf8());
+        }
+    }
+
+    ~ScopedTestEnv()
+    {
+        if (hadRuntime) {
+            qputenv("XDG_RUNTIME_DIR", prevRuntime);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+    }
+};
+
+void pumpWayland(Compositor& comp, wl_display* clientDisp, int iterations = 12)
+{
+    for (int i = 0; i < iterations; ++i) {
+        if (clientDisp) {
+            (void)wl_display_flush(clientDisp);
+            (void)wl_display_dispatch_pending(clientDisp);
+        }
+        wl_event_loop_dispatch(comp.display().eventLoop(), 0);
+        comp.applyCommits();
+        comp.display().flushClients();
+        if (clientDisp) {
+            if (wl_display_prepare_read(clientDisp) == 0) {
+                (void)wl_display_flush(clientDisp);
+                struct pollfd pfd{};
+                pfd.fd = wl_display_get_fd(clientDisp);
+                pfd.events = POLLIN;
+                if (::poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLIN) != 0) {
+                    (void)wl_display_read_events(clientDisp);
+                } else {
+                    wl_display_cancel_read(clientDisp);
+                }
+                (void)wl_display_dispatch_pending(clientDisp);
+            } else {
+                (void)wl_display_dispatch_pending(clientDisp);
+            }
+        }
+    }
+}
+
+[[nodiscard]] int createMemFd(std::size_t bytes)
+{
+    const int fd = ::memfd_create("phosphor-p9-test", MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(bytes)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// ── Fake Seat & KMS Ops for Direct Scanout Tests ─────────────────────────────
+
+struct FakeSeatState
+{
+    SeatSessionCallbacks cbs{};
+    bool active = true;
+    int nextDevId = 1;
+};
+
+class FakeSeatOps final : public ISeatOps
+{
+public:
+    explicit FakeSeatOps(std::shared_ptr<FakeSeatState> state)
+        : m_state(std::move(state))
+    {
+    }
+
+    bool open(const SeatSessionCallbacks& callbacks) override
+    {
+        m_state->cbs = callbacks;
+        if (m_state->active && m_state->cbs.onEnableSeat) {
+            m_state->cbs.onEnableSeat(m_state->cbs.userData);
+        }
+        return true;
+    }
+
+    void close() override
+    {
+    }
+
+    int fd() const noexcept override
+    {
+        return -1;
+    }
+
+    std::string seatName() const override
+    {
+        return "seat0";
+    }
+
+    bool dispatch(int) override
+    {
+        return true;
+    }
+
+    int openDevice(const char*, int& outFd) override
+    {
+        outFd = createMemFd(4096);
+        return outFd >= 0 ? m_state->nextDevId++ : -1;
+    }
+
+    bool closeDevice(int) override
+    {
+        return true;
+    }
+
+    bool acknowledgeDisable() override
+    {
+        m_state->active = false;
+        return true;
+    }
+
+    bool switchSession(int) override
+    {
+        return true;
+    }
+
+private:
+    std::shared_ptr<FakeSeatState> m_state;
+};
+
+struct FakeKmsState
+{
+    std::vector<KmsConnectorInfo> connectors;
+    std::vector<KmsCrtcInfo> crtcs;
+    std::vector<KmsPlaneInfo> planes;
+
+    std::uint32_t nextBlobId = 100;
+    std::uint32_t nextHandle = 500;
+    std::uint32_t nextFbId = 900;
+    bool failTestOnly = false;
+    bool failCommit = false;
+
+    std::vector<AtomicPropUpdate> lastCommitUpdates;
+    std::uint64_t commitCount = 0;
+    std::uint64_t testOnlyCount = 0;
+    std::vector<KmsPageFlipEvent> queuedFlips;
+    std::unordered_map<std::uint32_t, std::uint32_t> activeFbs;
+    std::uint32_t closedHandles = 0;
+
+    void populateSingleOutput(std::int32_t w = 1920, std::int32_t h = 1080, bool includeNv12 = true)
+    {
+        connectors.clear();
+        crtcs.clear();
+        planes.clear();
+
+        KmsCrtcInfo crtc;
+        crtc.crtcId = 31;
+        crtc.pipeIndex = 0;
+        crtc.active = true;
+        crtc.props.active = 1001;
+        crtc.props.modeId = 1002;
+        crtc.props.vrrEnabled = 1005;
+        crtcs.push_back(crtc);
+
+        KmsConnectorInfo conn;
+        conn.connectorId = 51;
+        conn.connectorType = DRM_MODE_CONNECTOR_DisplayPort;
+        conn.connectorTypeId = 1;
+        conn.name = "DP-1";
+        conn.connected = true;
+        conn.currentCrtcId = 31;
+        conn.possibleCrtcsMask = 0x1;
+        conn.props.crtcId = 2001;
+        conn.props.linkStatus = 2004;
+        conn.hasLinkStatus = true;
+        conn.linkStatus = DRM_MODE_LINK_STATUS_GOOD;
+
+        KmsMode mode;
+        mode.width = w;
+        mode.height = h;
+        mode.refreshMilliHz = 60000;
+        mode.preferred = true;
+        mode.name = "1920x1080";
+        mode.raw.hdisplay = static_cast<std::uint16_t>(w);
+        mode.raw.vdisplay = static_cast<std::uint16_t>(h);
+        mode.raw.vrefresh = 60;
+        conn.modes.push_back(mode);
+        connectors.push_back(conn);
+
+        KmsPlaneInfo primary;
+        primary.planeId = 71;
+        primary.possibleCrtcsMask = 0x1;
+        primary.type = KmsPlaneType::Primary;
+        primary.props.type = 3001;
+        primary.props.fbId = 3002;
+        primary.props.crtcId = 3003;
+        primary.props.crtcX = 3004;
+        primary.props.crtcY = 3005;
+        primary.props.crtcW = 3006;
+        primary.props.crtcH = 3007;
+        primary.props.srcX = 3008;
+        primary.props.srcY = 3009;
+        primary.props.srcW = 3010;
+        primary.props.srcH = 3011;
+        primary.props.inFenceFd = 3013;
+        primary.props.fbDamageClips = 3014;
+        primary.formats = {
+            DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR},
+            DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR},
+        };
+        if (includeNv12) {
+            primary.formats.push_back(DrmFormatModifier{DRM_FORMAT_NV12, DRM_FORMAT_MOD_LINEAR});
+        }
+        planes.push_back(primary);
+
+        KmsPlaneInfo cursor;
+        cursor.planeId = 81;
+        cursor.possibleCrtcsMask = 0x1;
+        cursor.type = KmsPlaneType::Cursor;
+        cursor.props.type = 4001;
+        cursor.props.fbId = 4002;
+        cursor.props.crtcId = 4003;
+        cursor.props.crtcX = 4004;
+        cursor.props.crtcY = 4005;
+        cursor.props.crtcW = 4006;
+        cursor.props.crtcH = 4007;
+        cursor.props.srcX = 4008;
+        cursor.props.srcY = 4009;
+        cursor.props.srcW = 4010;
+        cursor.props.srcH = 4011;
+        cursor.formats = {DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR}};
+        planes.push_back(cursor);
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> lastPropValue(std::uint32_t objId, std::uint32_t propId) const noexcept
+    {
+        for (const AtomicPropUpdate& u : lastCommitUpdates) {
+            if (u.objectId == objId && u.propId == propId) {
+                return u.value;
+            }
+        }
+        return std::nullopt;
+    }
+};
+
+class FakeKmsOps final : public IKmsOps
+{
+public:
+    explicit FakeKmsOps(std::shared_ptr<FakeKmsState> state)
+        : m_state(std::move(state))
+    {
+    }
+
+    bool initCaps(int, std::uint32_t& outCursorW, std::uint32_t& outCursorH, bool& outAddFb2Modifiers,
+                  bool& outTimestampMonotonic) override
+    {
+        outCursorW = 64;
+        outCursorH = 64;
+        outAddFb2Modifiers = true;
+        outTimestampMonotonic = true;
+        return true;
+    }
+
+    bool probeResources(int, std::vector<KmsConnectorInfo>& outConnectors, std::vector<KmsCrtcInfo>& outCrtcs,
+                        std::vector<KmsPlaneInfo>& outPlanes) override
+    {
+        outConnectors = m_state->connectors;
+        outCrtcs = m_state->crtcs;
+        outPlanes = m_state->planes;
+        return true;
+    }
+
+    bool createPropertyBlob(int, const void*, std::size_t, std::uint32_t& outBlobId) override
+    {
+        outBlobId = m_state->nextBlobId++;
+        return true;
+    }
+
+    bool destroyPropertyBlob(int, std::uint32_t) override
+    {
+        return true;
+    }
+
+    int atomicCommit(int, std::span<const AtomicPropUpdate> updates, std::uint32_t flags, void*) override
+    {
+        if ((flags & DRM_MODE_ATOMIC_TEST_ONLY) != 0) {
+            ++m_state->testOnlyCount;
+            return m_state->failTestOnly ? -EINVAL : 0;
+        }
+        if (m_state->failCommit) {
+            return -EIO;
+        }
+        ++m_state->commitCount;
+        m_state->lastCommitUpdates.assign(updates.begin(), updates.end());
+        return 0;
+    }
+
+    bool primeFdToHandle(int, int, std::uint32_t& outHandle) override
+    {
+        outHandle = m_state->nextHandle++;
+        return true;
+    }
+
+    bool closeBufferHandle(int, std::uint32_t) override
+    {
+        ++m_state->closedHandles;
+        return true;
+    }
+
+    bool addFb2(int, std::uint32_t, std::uint32_t, std::uint32_t, const std::array<std::uint32_t, 4>&,
+                const std::array<std::uint32_t, 4>&, const std::array<std::uint32_t, 4>&,
+                const std::array<std::uint64_t, 4>&, bool, std::uint32_t& outFbId) override
+    {
+        outFbId = m_state->nextFbId++;
+        m_state->activeFbs[outFbId] = 1;
+        return true;
+    }
+
+    bool removeFb(int, std::uint32_t fbId) override
+    {
+        m_state->activeFbs.erase(fbId);
+        return true;
+    }
+
+    bool createDumbBuffer(int, std::uint32_t width, std::uint32_t height, std::uint32_t, KmsDumbBuffer& outBuf) override
+    {
+        outBuf.handle = m_state->nextHandle++;
+        outBuf.fbId = m_state->nextFbId++;
+        outBuf.width = width;
+        outBuf.height = height;
+        outBuf.pitch = width * 4;
+        outBuf.size = static_cast<std::uint64_t>(outBuf.pitch) * height;
+        outBuf.mapped = new std::uint8_t[outBuf.size]();
+        return true;
+    }
+
+    void destroyDumbBuffer(int, KmsDumbBuffer& buf) override
+    {
+        delete[] buf.mapped;
+        buf = KmsDumbBuffer{};
+    }
+
+    bool handleDrmEvents(int, std::vector<KmsPageFlipEvent>& outFlips) override
+    {
+        outFlips.swap(m_state->queuedFlips);
+        m_state->queuedFlips.clear();
+        return true;
+    }
+
+private:
+    std::shared_ptr<FakeKmsState> m_state;
+};
+
+// ── Headless backend spy for dynamic input config verification ───────────────
+
+class ConfigSpyBackend final : public IBackend
+{
+public:
+    explicit ConfigSpyBackend(std::vector<OutputSpec> specs)
+        : m_inner(std::move(specs))
+    {
+    }
+
+    std::string_view name() const noexcept override
+    {
+        return "config-spy";
+    }
+
+    bool start(Compositor& compositor) override
+    {
+        return m_inner.start(compositor);
+    }
+
+    void stop(Compositor& compositor) override
+    {
+        m_inner.stop(compositor);
+    }
+
+    void applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet) override
+    {
+        lastTouchpad = touchpad;
+        lastTablet = tablet;
+        ++applyCount;
+    }
+
+    HeadlessBackend m_inner;
+    TouchpadConfig lastTouchpad{};
+    TabletConfig lastTablet{};
+    int applyCount = 0;
+};
+
+// ── Wayland Client State ─────────────────────────────────────────────────────
+
+struct FeedbackTrancheRecord
+{
+    std::uint32_t flags = 0;
+    std::vector<DrmFormatModifier> formats;
+};
+
+struct FeedbackBatchRecord
+{
+    std::vector<DrmFormatModifier> table;
+    std::vector<FeedbackTrancheRecord> tranches;
+};
+
+struct Phase9Client
+{
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+    xdg_wm_base* xdgWmBase = nullptr;
+    wp_single_pixel_buffer_manager_v1* singlePixelMgr = nullptr;
+    zwp_linux_dmabuf_v1* dmabuf = nullptr;
+    wp_presentation* presentation = nullptr;
+    zwp_pointer_gestures_v1* pointerGestures = nullptr;
+    zwp_tablet_manager_v2* tabletMgr = nullptr;
+    wp_cursor_shape_manager_v1* cursorShapeMgr = nullptr;
+
+    // Feedback tracking
+    std::vector<DrmFormatModifier> pendingTable;
+    FeedbackTrancheRecord pendingTranche;
+    std::vector<FeedbackTrancheRecord> pendingTranches;
+    std::vector<FeedbackBatchRecord> feedbackBatches;
+
+    // Preferred transform tracking
+    std::vector<std::uint32_t> preferredTransforms;
+
+    // Presentation tracking
+    int presentedCount = 0;
+    std::uint32_t lastPresentationFlags = 0;
+
+    // Buffer release tracking
+    int bufferAReleases = 0;
+    int bufferBReleases = 0;
+
+    // Pointer gestures tracking
+    int swipeBegins = 0;
+    int swipeUpdates = 0;
+    int swipeEnds = 0;
+    int swipeCancelled = 0;
+    double lastSwipeDx = 0.0;
+    double lastSwipeDy = 0.0;
+
+    int pinchBegins = 0;
+    int pinchUpdates = 0;
+    int pinchEnds = 0;
+    double lastPinchScale = 0.0;
+    double lastPinchRotation = 0.0;
+
+    int holdBegins = 0;
+    int holdEnds = 0;
+    int holdCancelled = 0;
+
+    // Tablet v2 tracking
+    zwp_tablet_seat_v2* tabletSeat = nullptr;
+    std::vector<zwp_tablet_v2*> tablets;
+    std::vector<zwp_tablet_tool_v2*> tools;
+    std::vector<zwp_tablet_pad_v2*> pads;
+    std::vector<zwp_tablet_pad_group_v2*> padGroups;
+    std::vector<zwp_tablet_pad_ring_v2*> padRings;
+    std::vector<zwp_tablet_pad_strip_v2*> padStrips;
+
+    std::string tabletName;
+    int tabletDoneCount = 0;
+    int tabletRemovedCount = 0;
+    int toolDoneCount = 0;
+    int toolRemovedCount = 0;
+    int toolCapabilitiesCount = 0;
+    int toolProxInCount = 0;
+    int toolProxOutCount = 0;
+    std::uint32_t lastProxSerial = 0;
+    int toolDownCount = 0;
+    int toolUpCount = 0;
+    int toolFrameCount = 0;
+    double lastToolX = 0.0;
+    double lastToolY = 0.0;
+    std::uint32_t lastPressure = 0;
+    std::uint32_t lastDistance = 0;
+    double lastTiltX = 0.0;
+    double lastTiltY = 0.0;
+    double lastRotation = 0.0;
+    std::int32_t lastSlider = 0;
+    double lastWheelDeg = 0.0;
+    std::int32_t lastWheelClicks = 0;
+    int toolButtonCount = 0;
+
+    int padDoneCount = 0;
+    int padRemovedCount = 0;
+    int padEnterCount = 0;
+    int padLeaveCount = 0;
+    int padButtonCount = 0;
+    int padRingAngleCount = 0;
+    double lastRingAngle = 0.0;
+    int padStripPosCount = 0;
+    std::uint32_t lastStripPos = 0;
+    int padModeSwitchCount = 0;
+    std::uint32_t lastPadMode = 0;
+};
+
+struct RawFormatEntry
+{
+    std::uint32_t format;
+    std::uint32_t pad;
+    std::uint64_t modifier;
+};
+
+const zwp_linux_dmabuf_feedback_v1_listener kFeedbackListener = {
+    .done =
+        [](void* data, zwp_linux_dmabuf_feedback_v1*) {
+            auto* c = static_cast<Phase9Client*>(data);
+            FeedbackBatchRecord batch;
+            batch.table = c->pendingTable;
+            batch.tranches = c->pendingTranches;
+            c->feedbackBatches.push_back(std::move(batch));
+            c->pendingTranches.clear();
+        },
+    .format_table =
+        [](void* data, zwp_linux_dmabuf_feedback_v1*, int32_t fd, uint32_t size) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->pendingTable.clear();
+            if (fd >= 0 && size >= sizeof(RawFormatEntry)) {
+                void* mapped = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (mapped != MAP_FAILED) {
+                    const std::size_t n = size / sizeof(RawFormatEntry);
+                    const auto* entries = static_cast<const RawFormatEntry*>(mapped);
+                    c->pendingTable.reserve(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        c->pendingTable.push_back(DrmFormatModifier{entries[i].format, entries[i].modifier});
+                    }
+                    ::munmap(mapped, size);
+                }
+            }
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        },
+    .main_device = [](void*, zwp_linux_dmabuf_feedback_v1*, wl_array*) { },
+    .tranche_done =
+        [](void* data, zwp_linux_dmabuf_feedback_v1*) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->pendingTranches.push_back(std::move(c->pendingTranche));
+            c->pendingTranche = FeedbackTrancheRecord{};
+        },
+    .tranche_target_device = [](void*, zwp_linux_dmabuf_feedback_v1*, wl_array*) { },
+    .tranche_formats =
+        [](void* data, zwp_linux_dmabuf_feedback_v1*, wl_array* indices) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->pendingTranche.formats.clear();
+            const std::size_t n = indices->size / sizeof(std::uint16_t);
+            const auto* idxPtr = static_cast<const std::uint16_t*>(indices->data);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (idxPtr[i] < c->pendingTable.size()) {
+                    c->pendingTranche.formats.push_back(c->pendingTable[idxPtr[i]]);
+                }
+            }
+        },
+    .tranche_flags =
+        [](void* data, zwp_linux_dmabuf_feedback_v1*, uint32_t flags) {
+            static_cast<Phase9Client*>(data)->pendingTranche.flags = flags;
+        },
+};
+
+const wl_surface_listener kSurfaceListener = {
+    .enter = [](void*, wl_surface*, wl_output*) { },
+    .leave = [](void*, wl_surface*, wl_output*) { },
+    .preferred_buffer_scale = [](void*, wl_surface*, int32_t) { },
+    .preferred_buffer_transform =
+        [](void* data, wl_surface*, uint32_t transform) {
+            static_cast<Phase9Client*>(data)->preferredTransforms.push_back(transform);
+        },
+};
+
+const wp_presentation_feedback_listener kPresListener = {
+    .sync_output = [](void*, struct wp_presentation_feedback*, wl_output*) { },
+    .presented =
+        [](void* data, struct wp_presentation_feedback* fb, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+           uint32_t flags) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->presentedCount;
+            c->lastPresentationFlags = flags;
+            wp_presentation_feedback_destroy(fb);
+        },
+    .discarded =
+        [](void*, struct wp_presentation_feedback* fb) {
+            wp_presentation_feedback_destroy(fb);
+        },
+};
+
+const zwp_pointer_gesture_swipe_v1_listener kSwipeListener = {
+    .begin =
+        [](void* data, zwp_pointer_gesture_swipe_v1*, uint32_t, uint32_t, wl_surface*, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->swipeBegins;
+        },
+    .update =
+        [](void* data, zwp_pointer_gesture_swipe_v1*, uint32_t, wl_fixed_t dx, wl_fixed_t dy) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->swipeUpdates;
+            c->lastSwipeDx = wl_fixed_to_double(dx);
+            c->lastSwipeDy = wl_fixed_to_double(dy);
+        },
+    .end =
+        [](void* data, zwp_pointer_gesture_swipe_v1*, uint32_t, uint32_t, int32_t cancelled) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->swipeEnds;
+            if (cancelled != 0) {
+                ++c->swipeCancelled;
+            }
+        },
+};
+
+const zwp_pointer_gesture_pinch_v1_listener kPinchListener = {
+    .begin =
+        [](void* data, zwp_pointer_gesture_pinch_v1*, uint32_t, uint32_t, wl_surface*, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->pinchBegins;
+        },
+    .update =
+        [](void* data, zwp_pointer_gesture_pinch_v1*, uint32_t, wl_fixed_t, wl_fixed_t, wl_fixed_t scale,
+           wl_fixed_t rotation) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->pinchUpdates;
+            c->lastPinchScale = wl_fixed_to_double(scale);
+            c->lastPinchRotation = wl_fixed_to_double(rotation);
+        },
+    .end =
+        [](void* data, zwp_pointer_gesture_pinch_v1*, uint32_t, uint32_t, int32_t) {
+            ++static_cast<Phase9Client*>(data)->pinchEnds;
+        },
+};
+
+const zwp_pointer_gesture_hold_v1_listener kHoldListener = {
+    .begin =
+        [](void* data, zwp_pointer_gesture_hold_v1*, uint32_t, uint32_t, wl_surface*, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->holdBegins;
+        },
+    .end =
+        [](void* data, zwp_pointer_gesture_hold_v1*, uint32_t, uint32_t, int32_t cancelled) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->holdEnds;
+            if (cancelled != 0) {
+                ++c->holdCancelled;
+            }
+        },
+};
+
+const zwp_tablet_v2_listener kTabletListener = {
+    .name =
+        [](void* data, zwp_tablet_v2*, const char* name) {
+            static_cast<Phase9Client*>(data)->tabletName = name ? name : "";
+        },
+    .id = [](void*, zwp_tablet_v2*, uint32_t, uint32_t) { },
+    .path = [](void*, zwp_tablet_v2*, const char*) { },
+    .done =
+        [](void* data, zwp_tablet_v2*) {
+            ++static_cast<Phase9Client*>(data)->tabletDoneCount;
+        },
+    .removed =
+        [](void* data, zwp_tablet_v2*) {
+            ++static_cast<Phase9Client*>(data)->tabletRemovedCount;
+        },
+#ifdef ZWP_TABLET_V2_BUSTYPE_SINCE_VERSION
+    .bustype = [](void*, zwp_tablet_v2*, uint32_t) { },
+#endif
+};
+
+const zwp_tablet_tool_v2_listener kToolListener = {
+    .type = [](void*, zwp_tablet_tool_v2*, uint32_t) { },
+    .hardware_serial = [](void*, zwp_tablet_tool_v2*, uint32_t, uint32_t) { },
+    .hardware_id_wacom = [](void*, zwp_tablet_tool_v2*, uint32_t, uint32_t) { },
+    .capability =
+        [](void* data, zwp_tablet_tool_v2*, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->toolCapabilitiesCount;
+        },
+    .done =
+        [](void* data, zwp_tablet_tool_v2*) {
+            ++static_cast<Phase9Client*>(data)->toolDoneCount;
+        },
+    .removed =
+        [](void* data, zwp_tablet_tool_v2*) {
+            ++static_cast<Phase9Client*>(data)->toolRemovedCount;
+        },
+    .proximity_in =
+        [](void* data, zwp_tablet_tool_v2*, uint32_t serial, zwp_tablet_v2*, wl_surface*) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->toolProxInCount;
+            c->lastProxSerial = serial;
+        },
+    .proximity_out =
+        [](void* data, zwp_tablet_tool_v2*) {
+            ++static_cast<Phase9Client*>(data)->toolProxOutCount;
+        },
+    .down =
+        [](void* data, zwp_tablet_tool_v2*, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->toolDownCount;
+        },
+    .up =
+        [](void* data, zwp_tablet_tool_v2*) {
+            ++static_cast<Phase9Client*>(data)->toolUpCount;
+        },
+    .motion =
+        [](void* data, zwp_tablet_tool_v2*, wl_fixed_t x, wl_fixed_t y) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->lastToolX = wl_fixed_to_double(x);
+            c->lastToolY = wl_fixed_to_double(y);
+        },
+    .pressure =
+        [](void* data, zwp_tablet_tool_v2*, uint32_t p) {
+            static_cast<Phase9Client*>(data)->lastPressure = p;
+        },
+    .distance =
+        [](void* data, zwp_tablet_tool_v2*, uint32_t d) {
+            static_cast<Phase9Client*>(data)->lastDistance = d;
+        },
+    .tilt =
+        [](void* data, zwp_tablet_tool_v2*, wl_fixed_t tx, wl_fixed_t ty) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->lastTiltX = wl_fixed_to_double(tx);
+            c->lastTiltY = wl_fixed_to_double(ty);
+        },
+    .rotation =
+        [](void* data, zwp_tablet_tool_v2*, wl_fixed_t r) {
+            static_cast<Phase9Client*>(data)->lastRotation = wl_fixed_to_double(r);
+        },
+    .slider =
+        [](void* data, zwp_tablet_tool_v2*, int32_t s) {
+            static_cast<Phase9Client*>(data)->lastSlider = s;
+        },
+    .wheel =
+        [](void* data, zwp_tablet_tool_v2*, wl_fixed_t deg, int32_t clicks) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->lastWheelDeg = wl_fixed_to_double(deg);
+            c->lastWheelClicks = clicks;
+        },
+    .button =
+        [](void* data, zwp_tablet_tool_v2*, uint32_t, uint32_t, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->toolButtonCount;
+        },
+    .frame =
+        [](void* data, zwp_tablet_tool_v2*, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->toolFrameCount;
+        },
+};
+
+const zwp_tablet_pad_ring_v2_listener kPadRingListener = {
+    .source = [](void*, zwp_tablet_pad_ring_v2*, uint32_t) { },
+    .angle =
+        [](void* data, zwp_tablet_pad_ring_v2*, wl_fixed_t deg) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->padRingAngleCount;
+            c->lastRingAngle = wl_fixed_to_double(deg);
+        },
+    .stop = [](void*, zwp_tablet_pad_ring_v2*) { },
+    .frame = [](void*, zwp_tablet_pad_ring_v2*, uint32_t) { },
+};
+
+const zwp_tablet_pad_strip_v2_listener kPadStripListener = {
+    .source = [](void*, zwp_tablet_pad_strip_v2*, uint32_t) { },
+    .position =
+        [](void* data, zwp_tablet_pad_strip_v2*, uint32_t pos) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->padStripPosCount;
+            c->lastStripPos = pos;
+        },
+    .stop = [](void*, zwp_tablet_pad_strip_v2*) { },
+    .frame = [](void*, zwp_tablet_pad_strip_v2*, uint32_t) { },
+};
+
+const zwp_tablet_pad_group_v2_listener kPadGroupListener = {
+    .buttons = [](void*, zwp_tablet_pad_group_v2*, wl_array*) { },
+    .ring =
+        [](void* data, zwp_tablet_pad_group_v2*, zwp_tablet_pad_ring_v2* ring) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->padRings.push_back(ring);
+            zwp_tablet_pad_ring_v2_add_listener(ring, &kPadRingListener, c);
+        },
+    .strip =
+        [](void* data, zwp_tablet_pad_group_v2*, zwp_tablet_pad_strip_v2* strip) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->padStrips.push_back(strip);
+            zwp_tablet_pad_strip_v2_add_listener(strip, &kPadStripListener, c);
+        },
+    .modes = [](void*, zwp_tablet_pad_group_v2*, uint32_t) { },
+    .done = [](void*, zwp_tablet_pad_group_v2*) { },
+    .mode_switch =
+        [](void* data, zwp_tablet_pad_group_v2*, uint32_t, uint32_t, uint32_t mode) {
+            auto* c = static_cast<Phase9Client*>(data);
+            ++c->padModeSwitchCount;
+            c->lastPadMode = mode;
+        },
+#ifdef ZWP_TABLET_PAD_GROUP_V2_DIAL_SINCE_VERSION
+    .dial = [](void*, zwp_tablet_pad_group_v2*, zwp_tablet_pad_dial_v2*) { },
+#endif
+};
+
+const zwp_tablet_pad_v2_listener kPadListener = {
+    .group =
+        [](void* data, zwp_tablet_pad_v2*, zwp_tablet_pad_group_v2* grp) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->padGroups.push_back(grp);
+            zwp_tablet_pad_group_v2_add_listener(grp, &kPadGroupListener, c);
+        },
+    .path = [](void*, zwp_tablet_pad_v2*, const char*) { },
+    .buttons = [](void*, zwp_tablet_pad_v2*, uint32_t) { },
+    .done =
+        [](void* data, zwp_tablet_pad_v2*) {
+            ++static_cast<Phase9Client*>(data)->padDoneCount;
+        },
+    .button =
+        [](void* data, zwp_tablet_pad_v2*, uint32_t, uint32_t, uint32_t) {
+            ++static_cast<Phase9Client*>(data)->padButtonCount;
+        },
+    .enter =
+        [](void* data, zwp_tablet_pad_v2*, uint32_t, zwp_tablet_v2*, wl_surface*) {
+            ++static_cast<Phase9Client*>(data)->padEnterCount;
+        },
+    .leave =
+        [](void* data, zwp_tablet_pad_v2*, uint32_t, wl_surface*) {
+            ++static_cast<Phase9Client*>(data)->padLeaveCount;
+        },
+    .removed =
+        [](void* data, zwp_tablet_pad_v2*) {
+            ++static_cast<Phase9Client*>(data)->padRemovedCount;
+        },
+};
+
+const zwp_tablet_seat_v2_listener kTabletSeatListener = {
+    .tablet_added =
+        [](void* data, zwp_tablet_seat_v2*, zwp_tablet_v2* tab) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->tablets.push_back(tab);
+            zwp_tablet_v2_add_listener(tab, &kTabletListener, c);
+        },
+    .tool_added =
+        [](void* data, zwp_tablet_seat_v2*, zwp_tablet_tool_v2* tool) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->tools.push_back(tool);
+            zwp_tablet_tool_v2_add_listener(tool, &kToolListener, c);
+        },
+    .pad_added =
+        [](void* data, zwp_tablet_seat_v2*, zwp_tablet_pad_v2* pad) {
+            auto* c = static_cast<Phase9Client*>(data);
+            c->pads.push_back(pad);
+            zwp_tablet_pad_v2_add_listener(pad, &kPadListener, c);
+        },
+};
+
+const xdg_wm_base_listener kXdgWmListener = {
+    .ping =
+        [](void*, xdg_wm_base* wm, uint32_t serial) {
+            xdg_wm_base_pong(wm, serial);
+        },
+};
+
+const xdg_surface_listener kXdgSurfaceListener = {
+    .configure =
+        [](void*, xdg_surface* xs, uint32_t serial) {
+            xdg_surface_ack_configure(xs, serial);
+        },
+};
+
+const xdg_toplevel_listener kXdgToplevelListener = {
+    .configure = [](void*, xdg_toplevel*, int32_t, int32_t, wl_array*) { },
+    .close = [](void*, xdg_toplevel*) { },
+    .configure_bounds = [](void*, xdg_toplevel*, int32_t, int32_t) { },
+    .wm_capabilities = [](void*, xdg_toplevel*, wl_array*) { },
+};
+
+const wl_registry_listener kRegistryListener = {
+    .global =
+        [](void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
+            auto* c = static_cast<Phase9Client*>(data);
+            if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                c->compositor = static_cast<wl_compositor*>(
+                    wl_registry_bind(reg, name, &wl_compositor_interface, std::min<uint32_t>(ver, 6)));
+            } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                c->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+            } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+                c->seat =
+                    static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min<uint32_t>(ver, 8)));
+            } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                c->xdgWmBase = static_cast<xdg_wm_base*>(
+                    wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<uint32_t>(ver, 5)));
+                xdg_wm_base_add_listener(c->xdgWmBase, &kXdgWmListener, c);
+            } else if (std::strcmp(iface, wp_single_pixel_buffer_manager_v1_interface.name) == 0) {
+                c->singlePixelMgr = static_cast<wp_single_pixel_buffer_manager_v1*>(
+                    wl_registry_bind(reg, name, &wp_single_pixel_buffer_manager_v1_interface, 1));
+            } else if (std::strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0) {
+                c->dmabuf = static_cast<zwp_linux_dmabuf_v1*>(
+                    wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, std::min<uint32_t>(ver, 5)));
+            } else if (std::strcmp(iface, wp_presentation_interface.name) == 0) {
+                c->presentation = static_cast<wp_presentation*>(
+                    wl_registry_bind(reg, name, &wp_presentation_interface, std::min<uint32_t>(ver, 2)));
+            } else if (std::strcmp(iface, zwp_pointer_gestures_v1_interface.name) == 0) {
+                c->pointerGestures = static_cast<zwp_pointer_gestures_v1*>(
+                    wl_registry_bind(reg, name, &zwp_pointer_gestures_v1_interface, std::min<uint32_t>(ver, 3)));
+            } else if (std::strcmp(iface, zwp_tablet_manager_v2_interface.name) == 0) {
+                c->tabletMgr = static_cast<zwp_tablet_manager_v2*>(
+                    wl_registry_bind(reg, name, &zwp_tablet_manager_v2_interface, 1));
+            } else if (std::strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+                c->cursorShapeMgr = static_cast<wp_cursor_shape_manager_v1*>(
+                    wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1));
+            }
+        },
+    .global_remove = [](void*, wl_registry*, uint32_t) { },
+};
+
+void destroyClientGlobals(Phase9Client& c)
+{
+    for (auto* r : c.padRings) {
+        zwp_tablet_pad_ring_v2_destroy(r);
+    }
+    for (auto* s : c.padStrips) {
+        zwp_tablet_pad_strip_v2_destroy(s);
+    }
+    for (auto* g : c.padGroups) {
+        zwp_tablet_pad_group_v2_destroy(g);
+    }
+    for (auto* p : c.pads) {
+        zwp_tablet_pad_v2_destroy(p);
+    }
+    for (auto* t : c.tools) {
+        zwp_tablet_tool_v2_destroy(t);
+    }
+    for (auto* tab : c.tablets) {
+        zwp_tablet_v2_destroy(tab);
+    }
+    if (c.tabletSeat) {
+        zwp_tablet_seat_v2_destroy(c.tabletSeat);
+    }
+    if (c.cursorShapeMgr) {
+        wp_cursor_shape_manager_v1_destroy(c.cursorShapeMgr);
+    }
+    if (c.tabletMgr) {
+        zwp_tablet_manager_v2_destroy(c.tabletMgr);
+    }
+    if (c.pointerGestures) {
+        zwp_pointer_gestures_v1_release(c.pointerGestures);
+    }
+    if (c.presentation) {
+        wp_presentation_destroy(c.presentation);
+    }
+    if (c.dmabuf) {
+        zwp_linux_dmabuf_v1_destroy(c.dmabuf);
+    }
+    if (c.singlePixelMgr) {
+        wp_single_pixel_buffer_manager_v1_destroy(c.singlePixelMgr);
+    }
+    if (c.xdgWmBase) {
+        xdg_wm_base_destroy(c.xdgWmBase);
+    }
+    if (c.pointer) {
+        wl_pointer_release(c.pointer);
+    }
+    if (c.seat) {
+        wl_seat_release(c.seat);
+    }
+    if (c.shm) {
+        wl_shm_destroy(c.shm);
+    }
+    if (c.compositor) {
+        wl_compositor_destroy(c.compositor);
+    }
+}
+
+[[nodiscard]] wl_buffer* createLinearDmabuf(zwp_linux_dmabuf_v1* dmabuf, std::int32_t w, std::int32_t h,
+                                            std::uint32_t fourcc = DRM_FORMAT_XRGB8888)
+{
+    const std::uint32_t stride = static_cast<std::uint32_t>(w) * 4u;
+    const int fd = createMemFd(static_cast<std::size_t>(stride) * static_cast<std::size_t>(h));
+    if (fd < 0) {
+        return nullptr;
+    }
+    zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(dmabuf);
+    zwp_linux_buffer_params_v1_add(params, fd, 0, 0, stride, 0, 0);
+    wl_buffer* buf = zwp_linux_buffer_params_v1_create_immed(params, w, h, fourcc, 0);
+    zwp_linux_buffer_params_v1_destroy(params);
+    ::close(fd);
+    return buf;
+}
+
+[[nodiscard]] wl_buffer* createNv12Dmabuf(zwp_linux_dmabuf_v1* dmabuf, std::int32_t w, std::int32_t h)
+{
+    const std::uint32_t yStride = static_cast<std::uint32_t>(w);
+    const std::size_t ySize = static_cast<std::size_t>(yStride) * static_cast<std::size_t>(h);
+    const std::size_t uvSize = ySize / 2;
+    const int fd = createMemFd(ySize + uvSize);
+    if (fd < 0) {
+        return nullptr;
+    }
+    zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(dmabuf);
+    zwp_linux_buffer_params_v1_add(params, fd, 0, 0, yStride, 0, 0);
+    zwp_linux_buffer_params_v1_add(params, fd, 1, static_cast<std::uint32_t>(ySize), yStride, 0, 0);
+    wl_buffer* buf = zwp_linux_buffer_params_v1_create_immed(params, w, h, DRM_FORMAT_NV12, 0);
+    zwp_linux_buffer_params_v1_destroy(params);
+    ::close(fd);
+    return buf;
+}
+
+[[nodiscard]] wl_buffer* createShmBuffer(wl_shm* shm, std::int32_t w, std::int32_t h)
+{
+    const std::int32_t stride = w * 4;
+    const std::size_t bytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
+    const int fd = createMemFd(bytes);
+    if (fd < 0) {
+        return nullptr;
+    }
+    wl_shm_pool* pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(bytes));
+    wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    ::close(fd);
+    return buf;
+}
+
+} // namespace
+
+class TestPhase9ScanoutInput : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void blackBackgroundElisionAndIneligibility();
+    void kmsDirectScanoutCacheAndZeroCopyPresentation();
+    void directScanoutBufferReleaseOwnership();
+    void debouncedScanoutDmabufFeedbackAndPreferredTransform();
+    void pointerGesturesV3Protocol();
+    void tabletV2ProtocolAndConfigMapping();
+    void touchpadAndTabletConfigParsersAndDynamicApply();
+};
+
+void TestPhase9ScanoutInput::blackBackgroundElisionAndIneligibility()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1920;
+    spec.height = 1080;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-elision"));
+
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+    DmabufBackendHooks hooks{};
+    comp.setDmabufConfig(static_cast<dev_t>(0xE200), {},
+                         {DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR},
+                          DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR}},
+                         hooks);
+
+    wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+    Phase9Client c;
+    wl_registry* reg = wl_display_get_registry(cDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &c);
+    pumpWayland(comp, cDisp);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyClientGlobals(c);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(cDisp);
+        comp.shutdown();
+    });
+
+    QVERIFY(c.compositor != nullptr);
+    QVERIFY(c.dmabuf != nullptr);
+    QVERIFY(c.singlePixelMgr != nullptr);
+
+    // 1. Fullscreen opaque dma-buf surface -> Candidate.
+    wl_surface* videoSurf = wl_compositor_create_surface(c.compositor);
+    wl_buffer* fullBuf = createLinearDmabuf(c.dmabuf, 1920, 1080);
+    QVERIFY(fullBuf != nullptr);
+    wl_surface_attach(videoSurf, fullBuf, 0, 0);
+    wl_surface_commit(videoSurf);
+    pumpWayland(comp, cDisp);
+
+    SurfaceId videoSid;
+    comp.surfaces().forEach([&](SurfaceId sid, const SurfaceHot& sh, const SurfaceCold&) {
+        if (sh.committed.mapped && sh.committed.isDmabuf) {
+            videoSid = sid;
+        }
+    });
+    QVERIFY(videoSid.isValid());
+    const SurfaceHot* videoHot = comp.surfaces().hot(videoSid);
+    QVERIFY(videoHot != nullptr);
+    comp.scene().reparent(videoHot->containerNode, comp.scene().root());
+    comp.scene().setEnabled(videoHot->containerNode, true);
+    comp.scene().setEnabled(videoHot->contentNode, true);
+    comp.scene().setGeometry(videoHot->containerNode, RectI{0, 0, 1920, 1080});
+    comp.scene().setGeometry(videoHot->contentNode, RectI{0, 0, 1920, 1080});
+
+    DirectScanoutPlan plan = comp.evaluateOutputDirectScanout(outId);
+    QCOMPARE(plan.status, DirectScanoutStatus::Candidate);
+    QVERIFY(plan.isDmabuf);
+    QVERIFY(plan.transformMatchesOutput);
+    QCOMPARE(plan.dstPixels, (RectI{0, 0, 1920, 1080}));
+    QVERIFY(!plan.elidedBlackBackground);
+
+    // 2. Letterboxed surface (1920x800 centered at y=140) over non-black desktop clear color -> Ineligible.
+    wl_buffer* letterBuf = createLinearDmabuf(c.dmabuf, 1920, 800);
+    QVERIFY(letterBuf != nullptr);
+    wl_surface_attach(videoSurf, letterBuf, 0, 0);
+    wl_surface_commit(videoSurf);
+    pumpWayland(comp, cDisp);
+    comp.scene().setEnabled(videoHot->containerNode, true);
+    comp.scene().setEnabled(videoHot->contentNode, true);
+    comp.scene().setGeometry(videoHot->containerNode, RectI{0, 140, 1920, 800});
+    comp.scene().setGeometry(videoHot->contentNode, RectI{0, 0, 1920, 800});
+
+    plan = comp.evaluateOutputDirectScanout(outId);
+    QCOMPARE(plan.status, DirectScanoutStatus::Ineligible);
+
+    // 3. Add a pure-black opaque NodeKind::Rect below -> Elided, Candidate with letterboxed CRTC rect!
+    const NodeId blackRect = comp.scene().createNode(NodeKind::Rect, comp.scene().root());
+    comp.scene().setGeometry(blackRect, RectI{0, 0, 1920, 1080});
+    comp.scene().setColor(blackRect, {0.0f, 0.0f, 0.0f, 1.0f});
+    // Keep blackRect strictly below videoHot->containerNode in stacking order.
+    comp.scene().reparent(videoHot->containerNode, comp.scene().root());
+
+    plan = comp.evaluateOutputDirectScanout(outId);
+    QCOMPARE(plan.status, DirectScanoutStatus::Candidate);
+    QVERIFY(plan.elidedBlackBackground);
+    QCOMPARE(plan.dstPixels, (RectI{0, 140, 1920, 800}));
+    QCOMPARE(plan.srcW, 1920.0);
+    QCOMPARE(plan.srcH, 800.0);
+
+    // 4. Non-black rect below -> Ineligible.
+    comp.scene().setColor(blackRect, {0.1f, 0.0f, 0.0f, 1.0f});
+    plan = comp.evaluateOutputDirectScanout(outId);
+    QCOMPARE(plan.status, DirectScanoutStatus::Ineligible);
+    comp.scene().destroyNode(blackRect);
+
+    // 5. Pure-black opaque wp_single_pixel_buffer_v1 surface below -> Elided, Candidate!
+    wl_surface* spSurf = wl_compositor_create_surface(c.compositor);
+    wl_buffer* spBuf = wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(c.singlePixelMgr, 0, 0, 0, 0xFFFFFFFFu);
+    wl_surface_attach(spSurf, spBuf, 0, 0);
+    wl_surface_commit(spSurf);
+    pumpWayland(comp, cDisp);
+
+    SurfaceId spSid;
+    comp.surfaces().forEach([&](SurfaceId sid, const SurfaceHot& sh, const SurfaceCold&) {
+        if (sh.committed.mapped && sh.committed.isSinglePixel) {
+            spSid = sid;
+        }
+    });
+    QVERIFY(spSid.isValid());
+    const SurfaceHot* spHot = comp.surfaces().hot(spSid);
+    QVERIFY(spHot != nullptr);
+    comp.scene().reparent(spHot->containerNode, comp.scene().root());
+    comp.scene().setEnabled(spHot->containerNode, true);
+    comp.scene().setEnabled(spHot->contentNode, true);
+    comp.scene().setGeometry(spHot->containerNode, RectI{0, 0, 1920, 1080});
+    comp.scene().setGeometry(spHot->contentNode, RectI{0, 0, 1920, 1080});
+    comp.scene().reparent(videoHot->containerNode, comp.scene().root());
+
+    plan = comp.evaluateOutputDirectScanout(outId);
+    QCOMPARE(plan.status, DirectScanoutStatus::Candidate);
+    QVERIFY(plan.elidedBlackBackground);
+    QCOMPARE(plan.dstPixels, (RectI{0, 140, 1920, 800}));
+
+    // 6. Non-zero corner radii -> Ineligible.
+    comp.scene().setCornerRadii(videoHot->contentNode, {8, 8, 8, 8});
+    QCOMPARE(comp.evaluateOutputDirectScanout(outId).status, DirectScanoutStatus::Ineligible);
+    comp.scene().setCornerRadii(videoHot->contentNode, {0, 0, 0, 0});
+
+    // 7. Active software gamma LUT -> Ineligible.
+    std::vector<std::uint16_t> lut(256, 32768);
+    QVERIFY(comp.setOutputGammaLut(outId, lut, lut, lut));
+    QCOMPARE(comp.evaluateOutputDirectScanout(outId).status, DirectScanoutStatus::Ineligible);
+    QVERIFY(comp.clearOutputGammaLut(outId));
+
+    // 8. Software cursor on output -> Ineligible.
+    SoftwareCursorState swCur;
+    swCur.visible = true;
+    swCur.logicalX = 100;
+    swCur.logicalY = 100;
+    swCur.width = 16;
+    swCur.height = 16;
+    comp.setSoftwareCursor(swCur);
+    QCOMPARE(comp.evaluateOutputDirectScanout(outId).status, DirectScanoutStatus::Ineligible);
+    swCur.visible = false;
+    comp.setSoftwareCursor(swCur);
+
+    // 9. DebugRenderMode::DamageHighlight -> Ineligible.
+    comp.setDebugRenderMode(DebugRenderMode::DamageHighlight);
+    QCOMPARE(comp.evaluateOutputDirectScanout(outId).status, DirectScanoutStatus::Ineligible);
+    comp.setDebugRenderMode(DebugRenderMode::None);
+
+    // 10. Fractional scale with non-integer scaled letterbox edge -> Ineligible.
+    QVERIFY(comp.setOutputScale(outId, 1.5));
+    comp.scene().setGeometry(videoHot->containerNode, RectI{0, 1, 1280, 501});
+    comp.scene().setGeometry(videoHot->contentNode, RectI{0, 0, 1280, 501});
+    QCOMPARE(comp.evaluateOutputDirectScanout(outId).status, DirectScanoutStatus::Ineligible);
+
+    wl_buffer_destroy(spBuf);
+    wl_surface_destroy(spSurf);
+    wl_buffer_destroy(letterBuf);
+    wl_buffer_destroy(fullBuf);
+    wl_surface_destroy(videoSurf);
+    pumpWayland(comp, cDisp);
+}
+
+void TestPhase9ScanoutInput::kmsDirectScanoutCacheAndZeroCopyPresentation()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    auto seatState = std::make_shared<FakeSeatState>();
+    auto kmsState = std::make_shared<FakeKmsState>();
+    kmsState->populateSingleOutput(1920, 1080, true);
+
+    DrmBackendOptions opts;
+    opts.preferredCardPath = "/dev/dri/card0";
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<FakeSeatOps>(seatState);
+    opts.kmsOps = std::make_unique<FakeKmsOps>(kmsState);
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts)), "phosphor-p9-kms"));
+    auto* drm = static_cast<DrmBackend*>(comp.backend());
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    DmabufBackendHooks hooks{};
+    comp.setDmabufConfig(drm->drmDeviceId(), {},
+                         {DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR},
+                          DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR}},
+                         hooks);
+
+    wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+    Phase9Client c;
+    wl_registry* reg = wl_display_get_registry(cDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &c);
+    pumpWayland(comp, cDisp);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyClientGlobals(c);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(cDisp);
+        comp.shutdown();
+    });
+
+    QVERIFY(c.compositor != nullptr);
+    QVERIFY(c.xdgWmBase != nullptr);
+    QVERIFY(c.dmabuf != nullptr);
+    QVERIFY(c.presentation != nullptr);
+
+    // Letterboxed video (1920x800 centered at y=140) over pure-black opaque rect.
+    const NodeId blackRect = comp.scene().createNode(NodeKind::Rect, comp.scene().root());
+    comp.scene().setGeometry(blackRect, RectI{0, 0, 1920, 1080});
+    comp.scene().setColor(blackRect, {0.0f, 0.0f, 0.0f, 1.0f});
+
+    wl_surface* surf = wl_compositor_create_surface(c.compositor);
+    xdg_surface* xSurf = xdg_wm_base_get_xdg_surface(c.xdgWmBase, surf);
+    xdg_surface_add_listener(xSurf, &kXdgSurfaceListener, &c);
+    xdg_toplevel* xTop = xdg_surface_get_toplevel(xSurf);
+    xdg_toplevel_add_listener(xTop, &kXdgToplevelListener, &c);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    wl_buffer* buf = createLinearDmabuf(c.dmabuf, 1920, 800);
+    QVERIFY(buf != nullptr);
+    struct wp_presentation_feedback* fb1 = wp_presentation_feedback(c.presentation, surf);
+    wp_presentation_feedback_add_listener(fb1, &kPresListener, &c);
+    wl_surface_attach(surf, buf, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{0, 140, 1920, 800}));
+    const ViewHot* vh = comp.views().hot(vid);
+    QVERIFY(vh != nullptr);
+    comp.scene().placeBefore(blackRect, vh->viewRootNode);
+
+    // Record a clean swapchain buffer key in OutputDamageRing first.
+    comp.runVisibilityAndDamage();
+    OutputDamageRing* ring = comp.outputDamageRing(outId);
+    QVERIFY(ring != nullptr);
+    ring->commitFrame(42);
+
+    const DirectScanoutPlan plan = comp.evaluateOutputDirectScanout(outId);
+    QCOMPARE(plan.status, DirectScanoutStatus::Candidate);
+    QVERIFY(comp.trySubmitDirectScanout(outId, plan, 1'000'000'000ULL));
+
+    // Verify primary plane CRTC_* and SRC_* properties in atomic commit!
+    QCOMPARE(kmsState->lastPropValue(71, 3004).value_or(999), std::uint64_t{0});
+    QCOMPARE(kmsState->lastPropValue(71, 3005).value_or(999), std::uint64_t{140});
+    QCOMPARE(kmsState->lastPropValue(71, 3006).value_or(999), std::uint64_t{1920});
+    QCOMPARE(kmsState->lastPropValue(71, 3007).value_or(999), std::uint64_t{800});
+    QCOMPARE(kmsState->lastPropValue(71, 3010).value_or(999), std::uint64_t{1920} << 16);
+    QCOMPARE(kmsState->lastPropValue(71, 3011).value_or(999), std::uint64_t{800} << 16);
+
+    // OutputDamageRing must require full redraw for composed swapchain key 42 after direct scanout,
+    // without leaving idle current-frame damage that would trigger redundant page flips.
+    QVERIFY(!ring->hasCurrentDamage());
+    OutputDamageRing::DamageList dmgAfterScanout;
+    ring->acquireBufferDamage(42, dmgAfterScanout);
+    QCOMPARE(dmgAfterScanout.extents(), (RectI{0, 0, 1920, 1080}));
+
+    // Complete the page flip -> ZERO_COPY flag delivered on wp_presentation.presented.
+    kmsState->queuedFlips.push_back(KmsPageFlipEvent{31, 1'016'666'667ULL, 10, false, false});
+    QVERIFY(drm->dispatchPageFlips());
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.presentedCount, 1);
+    QVERIFY((c.lastPresentationFlags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY) != 0);
+
+    // Second flip establishes the steady-state (non-modeset) scanout config cache entry.
+    // The third identical flip hits the cache with zero additional TEST_ONLY calls.
+    QVERIFY(comp.trySubmitDirectScanout(outId, plan, 1'033'333'333ULL));
+    kmsState->queuedFlips.push_back(KmsPageFlipEvent{31, 1'050'000'000ULL, 11, false, false});
+    QVERIFY(drm->dispatchPageFlips());
+    const std::uint64_t testsAfterSteadyState = drm->kms().scanoutTestOnlyCalls();
+    QVERIFY(comp.trySubmitDirectScanout(outId, plan, 1'066'666'666ULL));
+    QCOMPARE(drm->kms().scanoutTestOnlyCalls(), testsAfterSteadyState);
+    kmsState->queuedFlips.push_back(KmsPageFlipEvent{31, 1'083'333'333ULL, 12, false, false});
+    QVERIFY(drm->dispatchPageFlips());
+
+    // Simulate KMS TEST_ONLY rejection on a new config -> trySubmitDirectScanout fails cleanly.
+    drm->kms().clearScanoutConfigCache();
+    kmsState->failTestOnly = true;
+    QVERIFY(!comp.trySubmitDirectScanout(outId, plan, 1'066'666'666ULL));
+    kmsState->failTestOnly = false;
+
+    xdg_toplevel_destroy(xTop);
+    xdg_surface_destroy(xSurf);
+    wl_buffer_destroy(buf);
+    wl_surface_destroy(surf);
+    pumpWayland(comp, cDisp);
+}
+
+void TestPhase9ScanoutInput::directScanoutBufferReleaseOwnership()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    auto seatState = std::make_shared<FakeSeatState>();
+    auto kmsState = std::make_shared<FakeKmsState>();
+    kmsState->populateSingleOutput(1920, 1080, true);
+
+    DrmBackendOptions opts;
+    opts.preferredCardPath = "/dev/dri/card0";
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<FakeSeatOps>(seatState);
+    opts.kmsOps = std::make_unique<FakeKmsOps>(kmsState);
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts)), "phosphor-p9-release"));
+    auto* drm = static_cast<DrmBackend*>(comp.backend());
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    DmabufBackendHooks hooks{};
+    comp.setDmabufConfig(drm->drmDeviceId(), {}, {DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR}},
+                         hooks);
+
+    wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+    Phase9Client c;
+    wl_registry* reg = wl_display_get_registry(cDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &c);
+    pumpWayland(comp, cDisp);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyClientGlobals(c);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(cDisp);
+        comp.shutdown();
+    });
+
+    static const wl_buffer_listener kBufAListener = {
+        .release =
+            [](void* data, wl_buffer*) {
+                ++static_cast<Phase9Client*>(data)->bufferAReleases;
+            },
+    };
+    static const wl_buffer_listener kBufBListener = {
+        .release =
+            [](void* data, wl_buffer*) {
+                ++static_cast<Phase9Client*>(data)->bufferBReleases;
+            },
+    };
+
+    QVERIFY(c.compositor != nullptr);
+    QVERIFY(c.dmabuf != nullptr);
+
+    wl_surface* surf = wl_compositor_create_surface(c.compositor);
+    wl_buffer* bufA = createLinearDmabuf(c.dmabuf, 1920, 1080);
+    wl_buffer* bufB = createLinearDmabuf(c.dmabuf, 1920, 1080);
+    QVERIFY(bufA != nullptr);
+    QVERIFY(bufB != nullptr);
+    wl_buffer_add_listener(bufA, &kBufAListener, &c);
+    wl_buffer_add_listener(bufB, &kBufBListener, &c);
+
+    // Commit buffer A and scan it out directly.
+    wl_surface_attach(surf, bufA, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    QVERIFY(!comp.surfaces().ids().empty());
+    const SurfaceId sid = comp.surfaces().ids().front();
+    const SurfaceHot* sh = comp.surfaces().hot(sid);
+    QVERIFY(sh != nullptr);
+    comp.scene().reparent(sh->containerNode, comp.scene().root());
+    comp.scene().setEnabled(sh->containerNode, true);
+    comp.scene().setEnabled(sh->contentNode, true);
+    comp.scene().setGeometry(sh->containerNode, RectI{0, 0, 1920, 1080});
+    comp.scene().setGeometry(sh->contentNode, RectI{0, 0, 1920, 1080});
+
+    const DirectScanoutPlan planA = comp.evaluateOutputDirectScanout(outId);
+    QVERIFY(comp.trySubmitDirectScanout(outId, planA, 100));
+    kmsState->queuedFlips.push_back(KmsPageFlipEvent{31, 200, 1, false, false});
+    QVERIFY(drm->dispatchPageFlips());
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.bufferAReleases, 0);
+
+    // Client commits buffer B while buffer A is still active on the KMS plane!
+    wl_surface_attach(surf, bufB, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+    comp.scene().setEnabled(sh->containerNode, true);
+    comp.scene().setEnabled(sh->contentNode, true);
+
+    // Buffer A MUST NOT be released yet because KMS is still scanning it out!
+    QCOMPARE(c.bufferAReleases, 0);
+
+    // Submit buffer B for direct scanout. Before its flip completes, buffer A stays pinned.
+    const DirectScanoutPlan planB = comp.evaluateOutputDirectScanout(outId);
+    QVERIFY(comp.trySubmitDirectScanout(outId, planB, 300));
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.bufferAReleases, 0);
+
+    // Complete buffer B's page flip -> NOW buffer A is replaced and released!
+    kmsState->queuedFlips.push_back(KmsPageFlipEvent{31, 400, 2, false, false});
+    QVERIFY(drm->dispatchPageFlips());
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.bufferAReleases, 1);
+    QCOMPARE(c.bufferBReleases, 0);
+
+    // VT switch away releases active pin on buffer B once unreferenced by surface.
+    wl_surface_attach(surf, nullptr, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.bufferBReleases, 0);
+    if (seatState->cbs.onDisableSeat) {
+        seatState->cbs.onDisableSeat(seatState->cbs.userData);
+    }
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.bufferBReleases, 1);
+
+    wl_buffer_destroy(bufB);
+    wl_buffer_destroy(bufA);
+    wl_surface_destroy(surf);
+    pumpWayland(comp, cDisp);
+}
+
+void TestPhase9ScanoutInput::debouncedScanoutDmabufFeedbackAndPreferredTransform()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    auto seatState = std::make_shared<FakeSeatState>();
+    auto kmsState = std::make_shared<FakeKmsState>();
+    kmsState->populateSingleOutput(1920, 1080, /*includeNv12=*/true);
+
+    DrmBackendOptions opts;
+    opts.preferredCardPath = "/dev/dri/card0";
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<FakeSeatOps>(seatState);
+    opts.kmsOps = std::make_unique<FakeKmsOps>(kmsState);
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts)), "phosphor-p9-feedback"));
+    auto* drm = static_cast<DrmBackend*>(comp.backend());
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    // Rotate output 90 degrees so preferred_buffer_transform transitions are observable.
+    QVERIFY(comp.setOutputTransform(outId, WL_OUTPUT_TRANSFORM_90));
+
+    // Default QRhi tranche only supports XRGB8888 (not NV12). The primary plane also supports NV12.
+    DmabufBackendHooks hooks{};
+    hooks.importDmabuf = [](void*, BufferId, const ClientDmabufDesc& desc) -> bool {
+        return desc.drmFormat != DRM_FORMAT_NV12; // Simulate QRhi refusing NV12
+    };
+    comp.setDmabufConfig(drm->drmDeviceId(), {}, {DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR}},
+                         hooks);
+
+    wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+    Phase9Client c;
+    wl_registry* reg = wl_display_get_registry(cDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &c);
+    pumpWayland(comp, cDisp);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyClientGlobals(c);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(cDisp);
+        comp.shutdown();
+    });
+
+    QVERIFY(c.compositor != nullptr);
+    QVERIFY(c.dmabuf != nullptr);
+
+    wl_surface* surf = wl_compositor_create_surface(c.compositor);
+    wl_surface_add_listener(surf, &kSurfaceListener, &c);
+    zwp_linux_dmabuf_feedback_v1* fb = zwp_linux_dmabuf_v1_get_surface_feedback(c.dmabuf, surf);
+    zwp_linux_dmabuf_feedback_v1_add_listener(fb, &kFeedbackListener, &c);
+    wl_buffer* buf = createLinearDmabuf(c.dmabuf, 1080, 1920);
+    QVERIFY(buf != nullptr);
+    wl_surface_attach(surf, buf, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    // Initial feedback: 1 tranche (default composition only, no SCANOUT flag).
+    QCOMPARE(c.feedbackBatches.size(), std::size_t{1});
+    QCOMPARE(c.feedbackBatches.back().tranches.size(), std::size_t{1});
+    QCOMPARE(c.feedbackBatches.back().tranches[0].flags, 0u);
+
+    QVERIFY(!comp.surfaces().ids().empty());
+    const SurfaceId sid = comp.surfaces().ids().front();
+    const SurfaceHot* sh = comp.surfaces().hot(sid);
+    QVERIFY(sh != nullptr);
+    comp.scene().reparent(sh->containerNode, comp.scene().root());
+    comp.scene().setEnabled(sh->containerNode, true);
+    comp.scene().setEnabled(sh->contentNode, true);
+    const OutputHot* oh = comp.outputs().hot(outId);
+    QVERIFY(oh != nullptr);
+    const RectI outGeom = oh->logicalGeometry;
+    comp.scene().setGeometry(sh->containerNode, outGeom);
+    comp.scene().setGeometry(sh->contentNode, RectI{0, 0, outGeom.width, outGeom.height});
+
+    // Run visibility first: not yet a scanout candidate -> preferred_buffer_transform is NORMAL (0).
+    comp.runVisibilityAndDamage();
+    pumpWayland(comp, cDisp);
+    QVERIFY(!c.preferredTransforms.empty());
+    QCOMPARE(c.preferredTransforms.back(), static_cast<std::uint32_t>(WL_OUTPUT_TRANSFORM_NORMAL));
+
+    // Frames 1 & 2 of candidacy: debounce counter < 3 -> no feedback churn yet!
+    (void)comp.evaluateOutputDirectScanout(outId);
+    (void)comp.evaluateOutputDirectScanout(outId);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.feedbackBatches.size(), std::size_t{1});
+
+    // Frame 3: debounce counter reaches 3 -> SCANOUT tranche (including plane-only NV12) + rotated transform!
+    (void)comp.evaluateOutputDirectScanout(outId);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.feedbackBatches.size(), std::size_t{2});
+    QCOMPARE(c.feedbackBatches.back().tranches.size(), std::size_t{2});
+    QCOMPARE(c.feedbackBatches.back().tranches[0].flags,
+             static_cast<std::uint32_t>(ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT));
+    bool foundNv12 = false;
+    for (const DrmFormatModifier& fm : c.feedbackBatches.back().tranches[0].formats) {
+        if (fm.drmFormat == DRM_FORMAT_NV12) {
+            foundNv12 = true;
+            break;
+        }
+    }
+    QVERIFY(foundNv12);
+    QCOMPARE(c.preferredTransforms.back(), static_cast<std::uint32_t>(WL_OUTPUT_TRANSFORM_90));
+
+    // Client can now allocate a plane-only NV12 dma-buf wl_buffer even though QRhi refuses NV12!
+    wl_buffer* nv12Buf = createNv12Dmabuf(c.dmabuf, 1920, 1080);
+    QVERIFY(nv12Buf != nullptr);
+    pumpWayland(comp, cDisp);
+    QVERIFY(wl_display_get_error(cDisp) == 0);
+
+    // Frames 4 & 5: duplicate feedback MUST be suppressed!
+    (void)comp.evaluateOutputDirectScanout(outId);
+    (void)comp.evaluateOutputDirectScanout(outId);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.feedbackBatches.size(), std::size_t{2});
+
+    // Transient 1-frame popup overlay: counter drops 3 -> 2, does NOT churn feedback!
+    const NodeId popupRect = comp.scene().createNode(NodeKind::Rect, comp.scene().root());
+    comp.scene().setGeometry(popupRect, RectI{50, 50, 100, 100});
+    comp.scene().setColor(popupRect, {0.8f, 0.2f, 0.2f, 1.0f});
+    (void)comp.evaluateOutputDirectScanout(outId);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.feedbackBatches.size(), std::size_t{2});
+
+    // Sustained overlay for 2 more frames (counter 2 -> 1 -> 0): drops scanout tranche & restores NORMAL transform!
+    (void)comp.evaluateOutputDirectScanout(outId);
+    (void)comp.evaluateOutputDirectScanout(outId);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.feedbackBatches.size(), std::size_t{3});
+    QCOMPARE(c.feedbackBatches.back().tranches.size(), std::size_t{1});
+    QCOMPARE(c.feedbackBatches.back().tranches[0].flags, 0u);
+    QCOMPARE(c.preferredTransforms.back(), static_cast<std::uint32_t>(WL_OUTPUT_TRANSFORM_NORMAL));
+
+    // In-flight NV12 buffer creation right after tranche deactivation must not cause a protocol error.
+    wl_buffer* lateNv12Buf = createNv12Dmabuf(c.dmabuf, 1920, 1080);
+    QVERIFY(lateNv12Buf != nullptr);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(wl_display_get_error(cDisp), 0);
+
+    comp.scene().destroyNode(popupRect);
+    wl_buffer_destroy(lateNv12Buf);
+    wl_buffer_destroy(nv12Buf);
+    zwp_linux_dmabuf_feedback_v1_destroy(fb);
+    wl_buffer_destroy(buf);
+    wl_surface_destroy(surf);
+    pumpWayland(comp, cDisp);
+}
+
+void TestPhase9ScanoutInput::pointerGesturesV3Protocol()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-gestures"));
+
+    wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+    Phase9Client c;
+    wl_registry* reg = wl_display_get_registry(cDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &c);
+    pumpWayland(comp, cDisp);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyClientGlobals(c);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(cDisp);
+        comp.shutdown();
+    });
+
+    QVERIFY(c.compositor != nullptr);
+    QVERIFY(c.shm != nullptr);
+    QVERIFY(c.xdgWmBase != nullptr);
+    QVERIFY(c.pointerGestures != nullptr);
+    QVERIFY(c.seat != nullptr);
+    c.pointer = wl_seat_get_pointer(c.seat);
+
+    zwp_pointer_gesture_swipe_v1* swipe = zwp_pointer_gestures_v1_get_swipe_gesture(c.pointerGestures, c.pointer);
+    zwp_pointer_gesture_pinch_v1* pinch = zwp_pointer_gestures_v1_get_pinch_gesture(c.pointerGestures, c.pointer);
+    zwp_pointer_gesture_hold_v1* hold = zwp_pointer_gestures_v1_get_hold_gesture(c.pointerGestures, c.pointer);
+    zwp_pointer_gesture_swipe_v1_add_listener(swipe, &kSwipeListener, &c);
+    zwp_pointer_gesture_pinch_v1_add_listener(pinch, &kPinchListener, &c);
+    zwp_pointer_gesture_hold_v1_add_listener(hold, &kHoldListener, &c);
+
+    wl_surface* surf = wl_compositor_create_surface(c.compositor);
+    xdg_surface* xSurf = xdg_wm_base_get_xdg_surface(c.xdgWmBase, surf);
+    xdg_surface_add_listener(xSurf, &kXdgSurfaceListener, &c);
+    xdg_toplevel* xTop = xdg_surface_get_toplevel(xSurf);
+    xdg_toplevel_add_listener(xTop, &kXdgToplevelListener, &c);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    wl_buffer* shmBuf = createShmBuffer(c.shm, 400, 300);
+    QVERIFY(shmBuf != nullptr);
+    wl_surface_attach(surf, shmBuf, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    // Move pointer onto the mapped surface to acquire pointer focus.
+    comp.injectPointerMotionAbsolute(10, 50.0, 50.0);
+    comp.injectPointerFrame();
+    pumpWayland(comp, cDisp);
+
+    // 1. Swipe sequence.
+    comp.injectPointerSwipeBegin(20, 3);
+    comp.injectPointerSwipeUpdate(25, 12.5, -4.0);
+    comp.injectPointerSwipeEnd(30, false);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.swipeBegins, 1);
+    QCOMPARE(c.swipeUpdates, 1);
+    QCOMPARE(c.swipeEnds, 1);
+    QCOMPARE(c.swipeCancelled, 0);
+    QVERIFY(std::abs(c.lastSwipeDx - 12.5) < 0.05);
+    QVERIFY(std::abs(c.lastSwipeDy + 4.0) < 0.05);
+
+    // 2. Pinch sequence.
+    comp.injectPointerPinchBegin(40, 2);
+    comp.injectPointerPinchUpdate(45, 1.0, 2.0, 1.5, 22.5);
+    comp.injectPointerPinchEnd(50, false);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.pinchBegins, 1);
+    QCOMPARE(c.pinchUpdates, 1);
+    QCOMPARE(c.pinchEnds, 1);
+    QVERIFY(std::abs(c.lastPinchScale - 1.5) < 0.05);
+    QVERIFY(std::abs(c.lastPinchRotation - 22.5) < 0.05);
+
+    // 3. Hold sequence (v3).
+    comp.injectPointerHoldBegin(60, 3);
+    comp.injectPointerHoldEnd(70, false);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.holdBegins, 1);
+    QCOMPARE(c.holdEnds, 1);
+    QCOMPARE(c.holdCancelled, 0);
+
+    // 4. Focus loss mid-gesture cancels cleanly with cancelled=1!
+    comp.injectPointerSwipeBegin(80, 3);
+    comp.releaseAllPressedInput(85);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.swipeEnds, 2);
+    QCOMPARE(c.swipeCancelled, 1);
+
+    zwp_pointer_gesture_hold_v1_destroy(hold);
+    zwp_pointer_gesture_pinch_v1_destroy(pinch);
+    zwp_pointer_gesture_swipe_v1_destroy(swipe);
+    xdg_toplevel_destroy(xTop);
+    xdg_surface_destroy(xSurf);
+    wl_buffer_destroy(shmBuf);
+    wl_surface_destroy(surf);
+    pumpWayland(comp, cDisp);
+}
+
+void TestPhase9ScanoutInput::tabletV2ProtocolAndConfigMapping()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec out1;
+    out1.name = "DP-1";
+    out1.width = 1000;
+    out1.height = 800;
+    out1.x = 0;
+    out1.y = 0;
+    out1.hasExplicitPosition = true;
+    OutputSpec out2;
+    out2.name = "DP-2";
+    out2.width = 1000;
+    out2.height = 800;
+    out2.x = 1000;
+    out2.y = 0;
+    out2.hasExplicitPosition = true;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{out1, out2}), "phosphor-p9-tablet"));
+
+    wl_display* cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+    Phase9Client c;
+    wl_registry* reg = wl_display_get_registry(cDisp);
+    wl_registry_add_listener(reg, &kRegistryListener, &c);
+    pumpWayland(comp, cDisp);
+
+    auto cleanup = qScopeGuard([&]() {
+        destroyClientGlobals(c);
+        wl_registry_destroy(reg);
+        wl_display_disconnect(cDisp);
+        comp.shutdown();
+    });
+
+    QVERIFY(c.compositor != nullptr);
+    QVERIFY(c.shm != nullptr);
+    QVERIFY(c.seat != nullptr);
+    QVERIFY(c.xdgWmBase != nullptr);
+    QVERIFY(c.tabletMgr != nullptr);
+    QVERIFY(c.cursorShapeMgr != nullptr);
+
+    // Bind tablet seat and register tablet, tool, and pad.
+    c.tabletSeat = zwp_tablet_manager_v2_get_tablet_seat(c.tabletMgr, c.seat);
+    zwp_tablet_seat_v2_add_listener(c.tabletSeat, &kTabletSeatListener, &c);
+    pumpWayland(comp, cDisp);
+
+    TabletDeviceInfo tabInfo;
+    tabInfo.id = 1;
+    tabInfo.name = "Wacom Intuos Pro";
+    tabInfo.vendorId = 0x056a;
+    tabInfo.productId = 0x0357;
+    tabInfo.path = "/dev/input/event12";
+    comp.addTabletDevice(tabInfo);
+
+    TabletToolInfo toolInfo;
+    toolInfo.id = 10;
+    toolInfo.type = ZWP_TABLET_TOOL_V2_TYPE_PEN;
+    toolInfo.hardwareSerial = 0x123456789ULL;
+    toolInfo.capabilities =
+        TabletCapTilt | TabletCapDistance | TabletCapRotation | TabletCapSlider | TabletCapWheel | TabletCapPressure;
+    comp.addTabletTool(toolInfo);
+
+    TabletPadInfo padInfo;
+    padInfo.id = 20;
+    padInfo.tabletId = 1;
+    padInfo.path = "/dev/input/event13";
+    padInfo.buttonCount = 4;
+    TabletPadGroupInfo grp;
+    grp.buttons = {0, 1, 2, 3};
+    grp.ringCount = 1;
+    grp.stripCount = 1;
+    grp.modeCount = 2;
+    padInfo.groups.push_back(grp);
+    comp.addTabletPad(padInfo);
+    pumpWayland(comp, cDisp);
+
+    QCOMPARE(c.tabletDoneCount, 1);
+    QCOMPARE(c.tabletName, std::string("Wacom Intuos Pro"));
+    QCOMPARE(c.toolDoneCount, 1);
+    QCOMPARE(c.toolCapabilitiesCount, 6);
+    QCOMPARE(c.padDoneCount, 1);
+    QCOMPARE(c.padGroups.size(), std::size_t{1});
+    QCOMPARE(c.padRings.size(), std::size_t{1});
+    QCOMPARE(c.padStrips.size(), std::size_t{1});
+
+    // Map a surface positioned on DP-2 at (1000, 0, 1000, 800).
+    wl_surface* surf = wl_compositor_create_surface(c.compositor);
+    xdg_surface* xSurf = xdg_wm_base_get_xdg_surface(c.xdgWmBase, surf);
+    xdg_surface_add_listener(xSurf, &kXdgSurfaceListener, &c);
+    xdg_toplevel* xTop = xdg_surface_get_toplevel(xSurf);
+    xdg_toplevel_add_listener(xTop, &kXdgToplevelListener, &c);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    wl_buffer* shmBuf = createShmBuffer(c.shm, 1000, 800);
+    QVERIFY(shmBuf != nullptr);
+    wl_surface_attach(surf, shmBuf, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{1000, 0, 1000, 800}));
+
+    // Bind tablet output to DP-2 with active sub-region [0.25..0.75] x [0.0..1.0].
+    TabletConfig tCfg;
+    tCfg.outputName = "DP-2";
+    tCfg.regionX = 0.25;
+    tCfg.regionW = 0.5;
+    comp.setTabletConfig(tCfg);
+
+    // normX = 0.5 -> center of [0.25..0.75] -> u = 0.5 -> global X = 1500 -> local X = 500.
+    comp.injectTabletToolProximity(10, 1, true, 0.5, 0.25, 100);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.toolProxInCount, 1);
+    QCOMPARE(c.padEnterCount, 1);
+    QCOMPARE(c.padModeSwitchCount, 1);
+    QCOMPARE(c.lastPadMode, 0u);
+    QVERIFY(std::abs(c.lastToolX - 500.0) < 0.5);
+    QVERIFY(std::abs(c.lastToolY - 200.0) < 0.5);
+
+    // Verify wp_cursor_shape_manager_v1::get_tablet_tool_v2 accepts proximity serial.
+    QVERIFY(!c.tools.empty());
+    wp_cursor_shape_device_v1* toolShapeDev =
+        wp_cursor_shape_manager_v1_get_tablet_tool_v2(c.cursorShapeMgr, c.tools[0]);
+    wp_cursor_shape_device_v1_set_shape(toolShapeDev, c.lastProxSerial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(comp.input().cursorState().shape, static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR));
+
+    // Verify zwp_tablet_tool_v2::set_cursor with a fresh cursor surface syncs SoftwareCursorState.
+    wl_surface* curSurf = wl_compositor_create_surface(c.compositor);
+    wl_buffer* curBuf = createShmBuffer(c.shm, 24, 24);
+    QVERIFY(curBuf != nullptr);
+    wl_surface_attach(curSurf, curBuf, 0, 0);
+    wl_surface_commit(curSurf);
+    zwp_tablet_tool_v2_set_cursor(c.tools[0], c.lastProxSerial, curSurf, 4, 5);
+    pumpWayland(comp, cDisp);
+    QVERIFY(comp.input().cursorState().hasSurface);
+    QCOMPARE(comp.input().cursorState().hotspotX, 4);
+    QCOMPARE(comp.input().cursorState().hotspotY, 5);
+    QVERIFY(comp.softwareCursor().visible);
+    QCOMPARE(comp.softwareCursor().hotspotX, 4);
+    QCOMPARE(comp.softwareCursor().hotspotY, 5);
+
+    // Inject full axis frame (motion, pressure, distance, tilt, rotation, slider, wheel), tip, button.
+    TabletToolAxisEvent ax;
+    ax.timeMs = 110;
+    ax.hasPosition = true;
+    ax.normX = 0.75; // maps to u=1.0 -> globalX=2000 (clamped 1999) -> localX ~ 999
+    ax.normY = 0.5;
+    ax.hasPressure = true;
+    ax.pressure = 0.5;
+    ax.hasDistance = true;
+    ax.distance = 0.25;
+    ax.hasTilt = true;
+    ax.tiltX = 15.0;
+    ax.tiltY = -10.0;
+    ax.hasRotation = true;
+    ax.rotation = 90.0;
+    ax.hasSlider = true;
+    ax.slider = -0.5;
+    ax.hasWheel = true;
+    ax.wheelDegrees = 30.0;
+    ax.wheelClicks = 2;
+    comp.injectTabletToolAxis(10, 1, ax);
+    comp.injectTabletToolTip(10, true, 120);
+    comp.injectTabletToolButton(10, 0x14b, true, 125);
+    comp.injectTabletToolTip(10, false, 130);
+    pumpWayland(comp, cDisp);
+
+    QCOMPARE(c.toolDownCount, 1);
+    QCOMPARE(c.toolUpCount, 1);
+    QCOMPARE(c.toolButtonCount, 1);
+    QVERIFY(c.lastPressure >= 32760u && c.lastPressure <= 32776u);
+    QVERIFY(c.lastDistance >= 16380u && c.lastDistance <= 16390u);
+    QVERIFY(std::abs(c.lastTiltX - 15.0) < 0.05);
+    QVERIFY(std::abs(c.lastTiltY + 10.0) < 0.05);
+    QVERIFY(std::abs(c.lastRotation - 90.0) < 0.05);
+    QVERIFY(c.lastSlider <= -32760 && c.lastSlider >= -32776);
+    QVERIFY(std::abs(c.lastWheelDeg - 30.0) < 0.05);
+    QCOMPARE(c.lastWheelClicks, 2);
+
+    // Pad button, ring, strip, mode switch.
+    comp.injectTabletPadButton(20, 140, 0, true);
+    comp.injectTabletPadRing(20, 0, 0, ZWP_TABLET_PAD_RING_V2_SOURCE_FINGER, 180.0, false, 145);
+    comp.injectTabletPadStrip(20, 0, 0, ZWP_TABLET_PAD_STRIP_V2_SOURCE_FINGER, 0.5, false, 150);
+    comp.injectTabletPadModeSwitch(20, 0, 155, 1);
+    pumpWayland(comp, cDisp);
+
+    QCOMPARE(c.padButtonCount, 1);
+    QCOMPARE(c.padRingAngleCount, 1);
+    QVERIFY(std::abs(c.lastRingAngle - 180.0) < 0.05);
+    QCOMPARE(c.padStripPosCount, 1);
+    QVERIFY(c.lastStripPos >= 32760u && c.lastStripPos <= 32776u);
+    QCOMPARE(c.padModeSwitchCount, 2);
+    QCOMPARE(c.lastPadMode, 1u);
+
+    // Unmapping the focused surface sends zwp_tablet_pad_v2.leave cleanly.
+    wl_surface_attach(surf, nullptr, 0, 0);
+    wl_surface_commit(surf);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(c.padLeaveCount, 1);
+
+    // Proximity out + device removals send clean protocol events.
+    comp.injectTabletToolProximity(10, 1, false, 0.0, 0.0, 160);
+    comp.removeTabletPad(20);
+    comp.removeTabletTool(10);
+    comp.removeTabletDevice(1);
+    pumpWayland(comp, cDisp);
+
+    QCOMPARE(c.toolProxOutCount, 1);
+    QCOMPARE(c.padLeaveCount, 1);
+    QCOMPARE(c.padRemovedCount, 1);
+    QCOMPARE(c.toolRemovedCount, 1);
+    QCOMPARE(c.tabletRemovedCount, 1);
+
+    wp_cursor_shape_device_v1_destroy(toolShapeDev);
+    wl_buffer_destroy(curBuf);
+    wl_surface_destroy(curSurf);
+    xdg_toplevel_destroy(xTop);
+    xdg_surface_destroy(xSurf);
+    wl_buffer_destroy(shmBuf);
+    wl_surface_destroy(surf);
+    pumpWayland(comp, cDisp);
+}
+
+void TestPhase9ScanoutInput::touchpadAndTabletConfigParsersAndDynamicApply()
+{
+    TapButtonMap tapMap = TapButtonMap::Lrm;
+    QVERIFY(parseTapButtonMap("lmr", tapMap));
+    QCOMPARE(tapMap, TapButtonMap::Lmr);
+    QVERIFY(!parseTapButtonMap("bad", tapMap));
+
+    ScrollMethod scroll = ScrollMethod::TwoFinger;
+    QVERIFY(parseScrollMethod("edge", scroll));
+    QCOMPARE(scroll, ScrollMethod::Edge);
+    QVERIFY(parseScrollMethod("on-button-down", scroll));
+    QCOMPARE(scroll, ScrollMethod::OnButtonDown);
+    QVERIFY(parseScrollMethod("none", scroll));
+    QCOMPARE(scroll, ScrollMethod::None);
+
+    ClickMethod click = ClickMethod::ButtonAreas;
+    QVERIFY(parseClickMethod("clickfinger", click));
+    QCOMPARE(click, ClickMethod::Clickfinger);
+
+    AccelProfile accel = AccelProfile::Adaptive;
+    QVERIFY(parseAccelProfile("flat", accel));
+    QCOMPARE(accel, AccelProfile::Flat);
+
+    SendEventsMode sem = SendEventsMode::Enabled;
+    QVERIFY(parseSendEventsMode("disabled-on-external-mouse", sem));
+    QCOMPARE(sem, SendEventsMode::DisabledOnExternalMouse);
+
+    // Calibration matrix for 90 deg + leftHanded (= 270 deg).
+    TabletConfig tCfg;
+    tCfg.rotationDegrees = 90;
+    tCfg.leftHanded = true;
+    const auto m = computeTabletCalibrationMatrix(tCfg);
+    QVERIFY(std::abs(m[1] - 1.0f) < 1e-4f);
+    QVERIFY(std::abs(m[3] + 1.0f) < 1e-4f);
+
+    double gx = 0.0;
+    double gy = 0.0;
+    mapTabletNormalizedToGlobal(tCfg, 0.0, 1.0, RectI{0, 0, 1000, 500}, gx, gy);
+    QVERIFY(std::abs(gx - 1000.0) < 0.5);
+    QVERIFY(std::abs(gy - 500.0) < 0.5);
+
+    // Degenerate sub-region (regionX == 1.0) and non-finite inputs clamp safely to finite bounds.
+    TabletConfig edgeCfg;
+    edgeCfg.regionX = 1.0;
+    edgeCfg.regionW = 0.5;
+    mapTabletNormalizedToGlobal(edgeCfg, 0.5, 0.5, RectI{0, 0, 1000, 500}, gx, gy);
+    QVERIFY(std::isfinite(gx) && gx >= 0.0 && gx <= 1000.0);
+    QVERIFY(std::isfinite(gy) && gy >= 0.0 && gy <= 500.0);
+    mapTabletNormalizedToGlobal(edgeCfg, std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity(), RectI{0, 0, 1000, 500}, gx, gy);
+    QVERIFY(std::isfinite(gx) && gx >= 0.0 && gx <= 1000.0);
+    QVERIFY(std::isfinite(gy) && gy >= 0.0 && gy <= 500.0);
+
+    // Dynamic backend notification + accelSpeed clamping.
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 800;
+    spec.height = 600;
+    auto spy = std::make_unique<ConfigSpyBackend>(std::vector<OutputSpec>{spec});
+    ConfigSpyBackend* spyRaw = spy.get();
+    QVERIFY(comp.init(std::move(spy), "phosphor-p9-cfg"));
+
+    TouchpadConfig tp;
+    tp.naturalScroll = true;
+    tp.accelProfile = AccelProfile::Flat;
+    tp.accelSpeed = 5.0; // must clamp to 1.0
+    tp.clickMethod = ClickMethod::Clickfinger;
+    comp.setTouchpadConfig(tp);
+
+    QCOMPARE(spyRaw->applyCount, 1);
+    QVERIFY(spyRaw->lastTouchpad.naturalScroll);
+    QCOMPARE(spyRaw->lastTouchpad.accelProfile, AccelProfile::Flat);
+    QCOMPARE(spyRaw->lastTouchpad.accelSpeed, 1.0);
+    QCOMPARE(spyRaw->lastTouchpad.clickMethod, ClickMethod::Clickfinger);
+
+    comp.setTabletConfig(tCfg);
+    QCOMPARE(spyRaw->applyCount, 2);
+    QVERIFY(spyRaw->lastTablet.leftHanded);
+    QCOMPARE(spyRaw->lastTablet.rotationDegrees, 90);
+
+    comp.shutdown();
+}
+
+QTEST_GUILESS_MAIN(TestPhase9ScanoutInput)
+#include "test_phase9_scanout_input.moc"

@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <backend/DmabufTypes.h>
 #include <core/DamageRing.h>
 #include <core/FrameArena.h>
 #include <core/Handle.h>
 #include <core/Scene.h>
+#include <core/Visibility.h>
 
 #include <array>
 #include <cstdint>
@@ -119,6 +121,34 @@ struct OffscreenPassPlan
     }
 };
 
+/// Direct scanout query result for one output draw list (workspace#32 section 1 & 2).
+enum class DirectScanoutStatus : std::uint8_t {
+    Ineligible = 0,
+    Candidate = 1,
+    Success = 2,
+};
+
+/// Direct scanout candidate parameters derived from an output draw list.
+struct DirectScanoutPlan
+{
+    DirectScanoutStatus status = DirectScanoutStatus::Ineligible;
+    SurfaceId surface;
+    BufferId buffer;
+    std::int32_t bufferTransform = 0;
+    std::uint32_t drmFormat = 0;
+    std::uint64_t dmabufModifier = kDrmFormatModInvalid;
+    /// Destination rectangle on the output primary plane in framebuffer pixels (CRTC_X/Y/W/H).
+    RectI dstPixels;
+    /// Source crop rectangle in buffer pixels (converted to 16.16 fixed point for SRC_X/Y/W/H).
+    double srcX = 0.0;
+    double srcY = 0.0;
+    double srcW = 0.0;
+    double srcH = 0.0;
+    bool isDmabuf = false;
+    bool transformMatchesOutput = false;
+    bool elidedBlackBackground = false;
+};
+
 /// Planned work for one output render pass, allocated entirely in FrameArena.
 struct OutputFramePlan
 {
@@ -135,6 +165,7 @@ struct OutputFramePlan
     OutputDamageRing::DamageList clearDamagePx;
     bool needsBackgroundClear = false;
     bool directScanoutEligible = false;
+    DirectScanoutPlan directScanout;
 
     /// Back-to-front scene draws (including software cursor if visible).
     std::pmr::vector<QuadDrawItem> draws;
@@ -167,6 +198,15 @@ struct FramePlan
 [[nodiscard]] RectI logicalToOutputPixels(const RectI& logicalRect, const RectI& outputLogicalBounds,
                                           std::int32_t outputPixelW, std::int32_t outputPixelH, double scale,
                                           bool expandForFractionalFilter = false) noexcept;
+
+/// Query direct scanout eligibility for one output's flattened draw list,
+/// applying pure-black opaque background elision for letterboxed surfaces
+/// when fractional-scale edge expansion allows it (workspace#32 section 2).
+[[nodiscard]] DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outputId,
+                                                   const std::pmr::vector<DrawListEntry>& drawList,
+                                                   const std::pmr::vector<DrawVisibilityInfo>& visInfo,
+                                                   bool cursorOnOutput, bool gammaLutActive, DebugRenderMode debugMode,
+                                                   const std::array<float, 4>& backgroundColor) noexcept;
 
 /// Build one OutputFramePlan into @p arena from the compositor's current
 /// flattened draw list, visibility, buffer-keyed damage, cursor, and debug mode.
