@@ -47,8 +47,8 @@ struct RendererStats
  *     releases the client wl_buffer once copied into QRhi's staging buffer.
  *   - Packs all draw uniforms into one dynamic aligned UBO (zero per-draw
  *     SRB allocations in steady state).
- *   - Caches graphics pipelines by (renderPassFormat, textured, blendEnabled)
- *     so opaque draws run with BLEND_MODE_NONE.
+ *   - Caches graphics pipelines by (renderPassFormat, textured, blendEnabled,
+ *     gammaLut) so opaque draws run with BLEND_MODE_NONE.
  *   - Preserves undamaged swapchain pixels with PreserveColorContents and
  *     clips draws to damage scissor rects.
  *   - Supports pooled offscreen passes (minimal frame graph) and CPU readback
@@ -141,15 +141,28 @@ private:
         std::uint64_t srbUboGeneration = 0;
     };
 
+    struct GammaLutEntry
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        std::unique_ptr<QRhiShaderResourceBindings> srb;
+        std::int32_t lutSize = 0;
+        std::uint64_t uploadedGeneration = 0;
+        std::uint64_t srbUboGeneration = 0;
+        std::uint32_t srbSceneTargetId = 0;
+        QRhiTexture* srbSceneTexture = nullptr;
+    };
+
     struct PipelineKey
     {
         QVector<quint32> rpFormat;
         bool textured = false;
         bool blendEnabled = false;
+        bool gammaLut = false;
 
         [[nodiscard]] bool operator==(const PipelineKey& other) const noexcept
         {
-            return textured == other.textured && blendEnabled == other.blendEnabled && rpFormat == other.rpFormat;
+            return textured == other.textured && blendEnabled == other.blendEnabled && gammaLut == other.gammaLut
+                && rpFormat == other.rpFormat;
         }
     };
 
@@ -203,7 +216,10 @@ private:
     [[nodiscard]] bool ensureUboCapacity(std::size_t requiredDraws);
     [[nodiscard]] bool ensureSurfaceSrb(SurfaceTextureEntry& entry);
     [[nodiscard]] bool ensureDmabufSrb(ClientDmabufPool::ImportedEntry& entry);
-    [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled);
+    [[nodiscard]] GammaLutEntry* uploadOutputGammaLut(Compositor& compositor, OutputId outputId, QRhiCommandBuffer* cb);
+    [[nodiscard]] bool ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt);
+    [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled,
+                                                    bool gammaLut = false);
     [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
                                                         QRhiCommandBuffer* cb);
     static bool handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc);
@@ -226,6 +242,7 @@ private:
     std::unordered_map<OutputId, std::unique_ptr<DmabufSwapchain>> m_dmabufSwapchains;
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
+    std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
     std::vector<BufferId> m_frameDmabufScratch;
     std::vector<AcquiredTarget> m_acquiredTargetsScratch;
     std::vector<std::size_t> m_presentedPassIndicesScratch;
@@ -234,11 +251,14 @@ private:
     QShader m_quadFrag;
     QShader m_solidVert;
     QShader m_solidFrag;
+    QShader m_gammaFrag;
 
     std::unique_ptr<QRhiBuffer> m_quadVbo;
     std::unique_ptr<QRhiSampler> m_sampler;
+    std::unique_ptr<QRhiSampler> m_nearestSampler;
     std::unique_ptr<QRhiShaderResourceBindings> m_solidLayoutSrb;
     std::unique_ptr<QRhiShaderResourceBindings> m_texturedLayoutSrb;
+    std::unique_ptr<QRhiShaderResourceBindings> m_gammaLayoutSrb;
 
     std::unique_ptr<QRhiBuffer> m_ubo;
     std::unique_ptr<QRhiShaderResourceBindings> m_solidSrb;

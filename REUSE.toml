@@ -30,3 +30,28 @@ SPDX-License-Identifier = "MIT"
 path = "protocols/wlr-layer-shell-unstable-v1.xml"
 SPDX-FileCopyrightText = ["2017 Drew DeVault"]
 SPDX-License-Identifier = "HPND-sell-variant"
+
+[[annotations]]
+path = "protocols/wlr-data-control-unstable-v1.xml"
+SPDX-FileCopyrightText = ["2018 Simon Ser", "2019 Ivan Molodetskikh"]
+SPDX-License-Identifier = "HPND-sell-variant"
+
+[[annotations]]
+path = "protocols/wlr-foreign-toplevel-management-unstable-v1.xml"
+SPDX-FileCopyrightText = ["2018 Ilia Bozhinov"]
+SPDX-License-Identifier = "HPND-sell-variant"
+
+[[annotations]]
+path = "protocols/wlr-gamma-control-unstable-v1.xml"
+SPDX-FileCopyrightText = ["2015 Giulio camuffo", "2018 Simon Ser"]
+SPDX-License-Identifier = "HPND-sell-variant"
+
+[[annotations]]
+path = "protocols/wlr-output-management-unstable-v1.xml"
+SPDX-FileCopyrightText = ["2019 Purism SPC"]
+SPDX-License-Identifier = "HPND-sell-variant"
+
+[[annotations]]
+path = "protocols/wlr-output-power-management-unstable-v1.xml"
+SPDX-FileCopyrightText = ["2019 Purism SPC"]
+SPDX-License-Identifier = "MIT"

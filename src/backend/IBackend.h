@@ -16,10 +16,21 @@
 
 namespace Phosphor {
 
+/// One advertised display mode for an output.
+struct OutputModeInfo
+{
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::int32_t refreshMilliHz = 60000;
+    bool preferred = false;
+
+    [[nodiscard]] constexpr bool operator==(const OutputModeInfo&) const noexcept = default;
+};
+
 /// Specification for one output (parsed from `--output WxH@scale[+x,y]`).
 struct OutputSpec
 {
-    std::string name;
+    std::string name{};
     std::int32_t width = 1920;
     std::int32_t height = 1080;
     std::int32_t refreshMilliHz = 60000;
@@ -28,6 +39,12 @@ struct OutputSpec
     double scale = 1.0;
     bool hasExplicitPosition = false;
     bool hasExplicitScale = false;
+    std::string make{};
+    std::string model{};
+    std::string serial{};
+    std::int32_t physicalWidthMm = 0;
+    std::int32_t physicalHeightMm = 0;
+    std::vector<OutputModeInfo> modes{};
 };
 
 /**
@@ -63,15 +80,20 @@ struct OutputHot
     std::int32_t pixelWidth = 1920;
     std::int32_t pixelHeight = 1080;
     std::int32_t refreshMilliHz = 60000;
+    std::int32_t physicalWidthMm = 0;
+    std::int32_t physicalHeightMm = 0;
     std::int32_t wlScale = 1;
     double fractionalScale = 1.0;
     std::int32_t transform = 0;
     std::uint32_t bitIndex = 0;
+    std::uint64_t gammaGeneration = 0;
     NodeId sceneNode;
     bool enabled = true;
+    bool powerOn = true;
+    bool adaptiveSync = false;
 };
 
-/// Cold per-output metadata (strings, EDID identifiers, Wayland global handle).
+/// Cold per-output metadata (strings, EDID identifiers, modes, gamma LUT).
 struct OutputCold
 {
     std::string name;
@@ -79,6 +101,10 @@ struct OutputCold
     std::string make;
     std::string model;
     std::string serial;
+    std::vector<OutputModeInfo> modes;
+    std::vector<std::uint16_t> gammaRed;
+    std::vector<std::uint16_t> gammaGreen;
+    std::vector<std::uint16_t> gammaBlue;
 };
 
 class Compositor;

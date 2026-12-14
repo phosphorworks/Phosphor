@@ -108,8 +108,21 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.scale = oh->fractionalScale;
     outPlan.transform = oh->transform;
 
+    // DPMS power off (zwlr_output_power_v1): blank the output to opaque black with no surface draws.
+    if (!oh->powerOn) {
+        const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
+        outPlan.backgroundColor = {0.0f, 0.0f, 0.0f, 1.0f};
+        outPlan.renderDamagePx.add(fullPx);
+        outPlan.clearDamagePx.add(fullPx);
+        outPlan.needsBackgroundClear = true;
+        return;
+    }
+
     const RectI outputBounds = oh->logicalGeometry;
     const bool forceRerender = hasDebugMode(debugMode, DebugRenderMode::DamageRerender);
+
+    const OutputCold* const oc = compositor.outputs().cold(outputId);
+    const bool gammaLutActive = (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
 
     OutputDamageRing::DamageList logicalDamage;
     if (forceRerender) {
@@ -335,9 +348,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     }
 
     // Direct scanout requires exactly one visible opaque full-output surface,
-    // matching output transform, no cursor on output, and no debug overlays.
-    outPlan.directScanoutEligible = totalVisibleEntries == 1 && !cursorOnOutput && outPlan.debugOverlays.empty()
-        && outPlan.draws.size() == 1 && outPlan.draws[0].op == DrawOpKind::TexturedSurface && outPlan.draws[0].opaque
+    // matching output transform, no cursor on output, no debug overlays, and no software gamma LUT.
+    outPlan.directScanoutEligible = totalVisibleEntries == 1 && !cursorOnOutput && !gammaLutActive
+        && outPlan.debugOverlays.empty() && outPlan.draws.size() == 1
+        && outPlan.draws[0].op == DrawOpKind::TexturedSurface && outPlan.draws[0].opaque
         && outPlan.draws[0].opacity >= 0.999f && outPlan.draws[0].bufferTransform == oh->transform
         && !hasQuadFormatFlag(outPlan.draws[0].formatFlags, QuadFormatFlags::YInvert)
         && outPlan.draws[0].dstPixels.x == 0 && outPlan.draws[0].dstPixels.y == 0
