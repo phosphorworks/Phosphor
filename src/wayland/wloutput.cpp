@@ -269,4 +269,22 @@ void WlOutputManager::bindXdgOutputManager(wl_client* client, void* data, std::u
     wl_resource_set_implementation(res, &kManagerImpl, manager, nullptr);
 }
 
+OutputId WlOutputManager::outputIdFromResource(wl_resource* outputResource) const noexcept
+{
+    if (!outputResource) {
+        return {};
+    }
+    for (const auto& [outId, data] : m_outputs) {
+        if (!data) {
+            continue;
+        }
+        for (wl_resource* r : data->wlOutputResources) {
+            if (r == outputResource) {
+                return outId;
+            }
+        }
+    }
+    return {};
+}
+
 } // namespace Phosphor

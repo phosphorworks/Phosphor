@@ -93,10 +93,10 @@ endif()
 
 # ─── Configure mode ──────────────────────────────────────────────────────────
 # Adds only the phosphor-libs sub-libraries Phosphor currently links
-# (PhosphorIpc + PhosphorIpcCli), or reuses them if the workspace superbuild
-# already added phosphor-libs.
+# (PhosphorIpc + PhosphorIpcCli + PhosphorShortcuts), or reuses them if the
+# workspace superbuild already added phosphor-libs.
 macro(phosphor_compositor_add_phosphor_ipc)
-    if(TARGET PhosphorIpc AND TARGET PhosphorIpcCli)
+    if(TARGET PhosphorIpc AND TARGET PhosphorIpcCli AND TARGET PhosphorShortcuts)
         # Already added by the workspace superbuild or an outer project.
     else()
         if(PHOSPHOR_DEPS_ARCHIVES)
@@ -164,17 +164,27 @@ macro(phosphor_compositor_add_phosphor_ipc)
         if(NOT EXISTS "${phosphor-libs_SOURCE_DIR}/libs/phosphor-ipc/CMakeLists.txt")
             message(FATAL_ERROR "phosphor-libs at ${phosphor-libs_SOURCE_DIR} has no libs/phosphor-ipc")
         endif()
-        # Add only phosphor-ipc (Core + Qml + Network) as embedded shared libraries
-        # of phosphor, with its own standalone project() so its ELF repository note
-        # stamps PhosphorIpc rather than Phosphor.
-        function(_phosphor_compositor_add_ipc_subdir source_dir binary_dir)
+        if(NOT EXISTS "${phosphor-libs_SOURCE_DIR}/libs/phosphor-shortcuts/CMakeLists.txt")
+            message(FATAL_ERROR "phosphor-libs at ${phosphor-libs_SOURCE_DIR} has no libs/phosphor-shortcuts")
+        endif()
+        # Add phosphor-ipc and phosphor-shortcuts as embedded shared libraries of
+        # phosphor, each with its own standalone project() so ELF repository notes
+        # stamp the library rather than Phosphor.
+        function(_phosphor_compositor_add_lib_subdir source_dir binary_dir)
             unset(PROJECT_VERSION)
             set(PHOSPHOR_LIBS_TESTS OFF)
+            set(PHOSPHORSHORTCUTS_USE_KGLOBALACCEL OFF)
             set(PHOSPHOR_EMBED_APP "phosphor")
             add_subdirectory("${source_dir}" "${binary_dir}")
         endfunction()
-        _phosphor_compositor_add_ipc_subdir("${phosphor-libs_SOURCE_DIR}/libs/phosphor-ipc"
-                                            "${CMAKE_BINARY_DIR}/_deps/phosphor-ipc-build")
+        if(NOT TARGET PhosphorIpc OR NOT TARGET PhosphorIpcCli)
+            _phosphor_compositor_add_lib_subdir("${phosphor-libs_SOURCE_DIR}/libs/phosphor-ipc"
+                                                "${CMAKE_BINARY_DIR}/_deps/phosphor-ipc-build")
+        endif()
+        if(NOT TARGET PhosphorShortcuts)
+            _phosphor_compositor_add_lib_subdir("${phosphor-libs_SOURCE_DIR}/libs/phosphor-shortcuts"
+                                                "${CMAKE_BINARY_DIR}/_deps/phosphor-shortcuts-build")
+        endif()
         include("${phosphor-libs_SOURCE_DIR}/cmake/PhosphorSuite.cmake")
         set(PHOSPHOR_COMPOSITOR_EMBEDDED_IPC ON)
     endif()

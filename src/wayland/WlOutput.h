@@ -37,6 +37,7 @@ public:
     void notifyOutputUpdated(OutputId outputId);
 
     [[nodiscard]] std::vector<wl_resource*> outputResourcesForClient(OutputId outputId, wl_client* client) const;
+    [[nodiscard]] OutputId outputIdFromResource(wl_resource* outputResource) const noexcept;
 
     static constexpr std::uint32_t WlOutputVersion = 4;
     static constexpr std::uint32_t XdgOutputManagerVersion = 3;

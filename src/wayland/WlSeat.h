@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Handle.h>
+#include <core/Input.h>
+#include <core/RectRegion.h>
+
+#include <wayland-server-core.h>
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace Phosphor {
+
+class Compositor;
+
+/**
+ * @brief Implements Phase 4 Wayland seat and input protocols:
+ *   - wl_seat (v9), wl_pointer (v9), wl_keyboard (v9), wl_touch (v9)
+ *   - zwp_relative_pointer_manager_v1 (v1)
+ *   - zwp_pointer_constraints_v1 (v1: lock_pointer, confine_pointer)
+ *   - wp_cursor_shape_manager_v1 (v1)
+ *   - zwp_keyboard_shortcuts_inhibit_manager_v1 (v1)
+ *   - zwp_virtual_keyboard_manager_v1 (v1, privileged)
+ *   - zwlr_virtual_pointer_manager_v1 (v2, privileged)
+ *
+ * Owns all resource bindings as member maps (destroyed after Display::destroy).
+ */
+class WlSeatGlobal
+{
+public:
+    WlSeatGlobal() = default;
+    ~WlSeatGlobal();
+
+    WlSeatGlobal(const WlSeatGlobal&) = delete;
+    WlSeatGlobal& operator=(const WlSeatGlobal&) = delete;
+
+    [[nodiscard]] bool init(Compositor& compositor, wl_display* display);
+    void destroy();
+    void clearBindings();
+
+    /// Returns true if @p global is one of the privileged virtual-input globals.
+    [[nodiscard]] bool isPrivilegedGlobal(const wl_global* global) const noexcept;
+
+    // ── Keyboard delivery ────────────────────────────────────────────────
+    void broadcastKeymap();
+    void broadcastRepeatInfo();
+    void setKeyboardFocus(SurfaceId surfaceId);
+    void sendKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
+    void sendModifiers(const XkbModifierWireState& mods);
+
+    // ── Pointer delivery ─────────────────────────────────────────────────
+    void setPointerFocus(SurfaceId surfaceId, double localX, double localY);
+    void sendPointerMotion(std::uint32_t timeMs, double localX, double localY);
+    void sendRelativeMotion(std::uint64_t timeUsec, double dx, double dy, double dxUnaccel, double dyUnaccel);
+    void sendPointerButton(std::uint32_t timeMs, std::uint32_t button, bool pressed);
+    void sendPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value);
+    void sendPointerAxisSource(std::uint32_t source);
+    void sendPointerAxisStop(std::uint32_t timeMs, std::uint32_t axis);
+    void sendPointerAxisDiscrete(std::uint32_t axis, std::int32_t discrete);
+    void sendPointerAxisValue120(std::uint32_t axis, std::int32_t value120);
+    void sendPointerFrame();
+
+    // ── Pointer constraints & shortcut inhibitors ────────────────────────
+    [[nodiscard]] bool isPointerLocked() const noexcept;
+    [[nodiscard]] bool clampConfinedPointer(double& globalX, double& globalY) const noexcept;
+    [[nodiscard]] bool isShortcutsInhibited(SurfaceId surfaceId) const noexcept;
+    void onPointerMoved(double globalX, double globalY);
+    void onSurfaceCommitted(SurfaceId surfaceId);
+    void onSurfaceDestroyed(SurfaceId surfaceId);
+    void onSurfaceUnmapped(SurfaceId surfaceId);
+
+    static constexpr std::uint32_t SeatVersion = 9;
+    static constexpr std::uint32_t RelativePointerVersion = 1;
+    static constexpr std::uint32_t PointerConstraintsVersion = 1;
+    static constexpr std::uint32_t CursorShapeVersion = 1;
+    static constexpr std::uint32_t ShortcutsInhibitVersion = 1;
+    static constexpr std::uint32_t VirtualKeyboardVersion = 1;
+    static constexpr std::uint32_t VirtualPointerVersion = 2;
+
+private:
+    struct SeatResourceBinding
+    {
+        WlSeatGlobal* owner = nullptr;
+        wl_client* client = nullptr;
+        wl_resource* resource = nullptr;
+        bool hasEnterSerial = false;
+        std::uint32_t lastEnterSerial = 0;
+    };
+
+    struct CursorShapeDeviceBinding
+    {
+        WlSeatGlobal* owner = nullptr;
+        wl_client* client = nullptr;
+        SeatResourceBinding* pointerBinding = nullptr;
+    };
+
+    struct ConstraintBinding
+    {
+        WlSeatGlobal* owner = nullptr;
+        wl_client* client = nullptr;
+        wl_resource* resource = nullptr;
+        SurfaceId surface;
+        bool isLock = false;
+        bool oneshot = false;
+        bool active = false;
+        bool defunct = false;
+        bool hasRegion = false;
+        RectRegion region;
+        bool hasCursorHint = false;
+        double cursorHintX = 0.0;
+        double cursorHintY = 0.0;
+        bool pendingRegionChanged = false;
+        bool pendingHasRegion = false;
+        RectRegion pendingRegion;
+        bool pendingCursorHintChanged = false;
+        double pendingCursorHintX = 0.0;
+        double pendingCursorHintY = 0.0;
+    };
+
+    struct InhibitorBinding
+    {
+        WlSeatGlobal* owner = nullptr;
+        wl_client* client = nullptr;
+        wl_resource* resource = nullptr;
+        SurfaceId surface;
+        bool active = false;
+    };
+
+    struct VirtualKeyboardBinding
+    {
+        WlSeatGlobal* owner = nullptr;
+        bool hasKeymap = false;
+        std::vector<std::uint32_t> pressedKeys;
+    };
+
+    struct VirtualPointerBinding
+    {
+        WlSeatGlobal* owner = nullptr;
+        OutputId boundOutput;
+        std::vector<std::uint32_t> pressedButtons;
+    };
+
+    void sendKeymapToKeyboard(wl_resource* keyboardRes);
+    void sendRepeatInfoToKeyboard(wl_resource* keyboardRes);
+    void sendKeyboardEnterToClient(wl_client* client, wl_resource* surfaceRes, std::uint32_t serial);
+    void sendPointerEnterToClient(wl_client* client, wl_resource* surfaceRes, double localX, double localY,
+                                  std::uint32_t serial);
+    [[nodiscard]] bool constraintContainsPointer(const ConstraintBinding& c, double globalX,
+                                                 double globalY) const noexcept;
+    void activateConstraintForFocus(SurfaceId pointerFocus);
+    void deactivateConstraint(ConstraintBinding& c, bool sendEvent, bool applyCursorHint = true,
+                              bool sendHintMotion = true);
+    void updateInhibitorsForFocus(SurfaceId newKeyboardFocus);
+    [[nodiscard]] wl_client* surfaceClient(SurfaceId surfaceId) const noexcept;
+    [[nodiscard]] wl_resource* surfaceResource(SurfaceId surfaceId) const noexcept;
+    [[nodiscard]] RectI surfaceGlobalRect(SurfaceId surfaceId) const noexcept;
+
+    // Bind handlers
+    static void bindSeat(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void bindRelativePointerMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void bindPointerConstraints(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void bindCursorShapeMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void bindShortcutsInhibitMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void bindVirtualKeyboardMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void bindVirtualPointerMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+
+    // wl_seat / wl_pointer / wl_keyboard / wl_touch requests
+    static void seatGetPointer(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void seatGetKeyboard(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void seatGetTouch(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void seatRelease(wl_client* client, wl_resource* resource);
+    static void pointerSetCursor(wl_client* client, wl_resource* resource, std::uint32_t serial,
+                                 wl_resource* surfaceRes, std::int32_t hotspotX, std::int32_t hotspotY);
+    static void pointerRelease(wl_client* client, wl_resource* resource);
+    static void keyboardRelease(wl_client* client, wl_resource* resource);
+    static void touchRelease(wl_client* client, wl_resource* resource);
+
+    // Relative pointer requests
+    static void relPtrMgrDestroy(wl_client* client, wl_resource* resource);
+    static void relPtrMgrGetRelPtr(wl_client* client, wl_resource* resource, std::uint32_t id, wl_resource* pointerRes);
+    static void relPtrDestroy(wl_client* client, wl_resource* resource);
+
+    // Pointer constraints requests
+    static void constraintsDestroy(wl_client* client, wl_resource* resource);
+    static void constraintsLockPointer(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                       wl_resource* surfaceRes, wl_resource* pointerRes, wl_resource* regionRes,
+                                       std::uint32_t lifetime);
+    static void constraintsConfinePointer(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                          wl_resource* surfaceRes, wl_resource* pointerRes, wl_resource* regionRes,
+                                          std::uint32_t lifetime);
+    static void lockedPointerDestroy(wl_client* client, wl_resource* resource);
+    static void lockedPointerSetCursorHint(wl_client* client, wl_resource* resource, wl_fixed_t sx, wl_fixed_t sy);
+    static void lockedPointerSetRegion(wl_client* client, wl_resource* resource, wl_resource* regionRes);
+    static void confinedPointerDestroy(wl_client* client, wl_resource* resource);
+    static void confinedPointerSetRegion(wl_client* client, wl_resource* resource, wl_resource* regionRes);
+
+    // Cursor shape requests
+    static void cursorShapeMgrDestroy(wl_client* client, wl_resource* resource);
+    static void cursorShapeMgrGetPointer(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                         wl_resource* pointerRes);
+    static void cursorShapeMgrGetTabletTool(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                            wl_resource* toolRes);
+    static void cursorShapeDeviceDestroy(wl_client* client, wl_resource* resource);
+    static void cursorShapeDeviceSetShape(wl_client* client, wl_resource* resource, std::uint32_t serial,
+                                          std::uint32_t shape);
+
+    // Shortcuts inhibit requests
+    static void inhibitMgrDestroy(wl_client* client, wl_resource* resource);
+    static void inhibitMgrInhibit(wl_client* client, wl_resource* resource, std::uint32_t id, wl_resource* surfaceRes,
+                                  wl_resource* seatRes);
+    static void inhibitorDestroy(wl_client* client, wl_resource* resource);
+
+    // Virtual keyboard requests
+    static void vkbMgrCreate(wl_client* client, wl_resource* resource, wl_resource* seatRes, std::uint32_t id);
+    static void vkbKeymap(wl_client* client, wl_resource* resource, std::uint32_t format, std::int32_t fd,
+                          std::uint32_t size);
+    static void vkbKey(wl_client* client, wl_resource* resource, std::uint32_t time, std::uint32_t key,
+                       std::uint32_t state);
+    static void vkbModifiers(wl_client* client, wl_resource* resource, std::uint32_t depressed, std::uint32_t latched,
+                             std::uint32_t locked, std::uint32_t group);
+    static void vkbDestroy(wl_client* client, wl_resource* resource);
+
+    // Virtual pointer requests
+    static void vptrMgrCreate(wl_client* client, wl_resource* resource, wl_resource* seatRes, std::uint32_t id);
+    static void vptrMgrCreateWithOutput(wl_client* client, wl_resource* resource, wl_resource* seatRes,
+                                        wl_resource* outputRes, std::uint32_t id);
+    static void vptrMgrDestroy(wl_client* client, wl_resource* resource);
+    static void vptrMotion(wl_client* client, wl_resource* resource, std::uint32_t time, wl_fixed_t dx, wl_fixed_t dy);
+    static void vptrMotionAbsolute(wl_client* client, wl_resource* resource, std::uint32_t time, std::uint32_t x,
+                                   std::uint32_t y, std::uint32_t xExtent, std::uint32_t yExtent);
+    static void vptrButton(wl_client* client, wl_resource* resource, std::uint32_t time, std::uint32_t button,
+                           std::uint32_t state);
+    static void vptrAxis(wl_client* client, wl_resource* resource, std::uint32_t time, std::uint32_t axis,
+                         wl_fixed_t value);
+    static void vptrFrame(wl_client* client, wl_resource* resource);
+    static void vptrAxisSource(wl_client* client, wl_resource* resource, std::uint32_t axisSource);
+    static void vptrAxisStop(wl_client* client, wl_resource* resource, std::uint32_t time, std::uint32_t axis);
+    static void vptrAxisDiscrete(wl_client* client, wl_resource* resource, std::uint32_t time, std::uint32_t axis,
+                                 wl_fixed_t value, std::int32_t discrete);
+    static void vptrDestroy(wl_client* client, wl_resource* resource);
+
+    Compositor* m_compositor = nullptr;
+    wl_global* m_seatGlobal = nullptr;
+    wl_global* m_relPtrGlobal = nullptr;
+    wl_global* m_constraintsGlobal = nullptr;
+    wl_global* m_cursorShapeGlobal = nullptr;
+    wl_global* m_shortcutsInhibitGlobal = nullptr;
+    wl_global* m_virtualKeyboardGlobal = nullptr;
+    wl_global* m_virtualPointerGlobal = nullptr;
+
+    std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_seatBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_pointerBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_keyboardBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_touchBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<SeatResourceBinding>> m_relPtrBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<CursorShapeDeviceBinding>> m_cursorShapeBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<ConstraintBinding>> m_constraintBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<InhibitorBinding>> m_inhibitorBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<VirtualKeyboardBinding>> m_virtualKeyboardBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<VirtualPointerBinding>> m_virtualPointerBindings;
+
+    ConstraintBinding* m_activeConstraint = nullptr;
+    bool m_pointerFrameDirty = false;
+};
+
+} // namespace Phosphor

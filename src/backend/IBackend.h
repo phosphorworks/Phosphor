@@ -180,6 +180,12 @@ public:
     virtual void setFrameReadyCallback(void (* /*fn*/)(void*, OutputId), void* /*userData*/)
     {
     }
+
+    /// Optional hook to mirror the active wp_cursor_shape_v1 shape onto a
+    /// nested host compositor seat.
+    virtual void setHostCursorShape(std::uint32_t /*shape*/)
+    {
+    }
 };
 
 } // namespace Phosphor

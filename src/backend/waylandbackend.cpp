@@ -4,6 +4,7 @@
 #include <backend/WaylandBackend.h>
 #include <core/Compositor.h>
 
+#include "cursor-shape-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
@@ -197,6 +198,40 @@ struct WaylandBackendListeners
         .sync_output = &WaylandBackend::onFeedbackSyncOutput,
         .presented = &WaylandBackend::onFeedbackPresented,
         .discarded = &WaylandBackend::onFeedbackDiscarded,
+    };
+
+    static constexpr wl_seat_listener kSeatListener = {
+        .capabilities = &WaylandBackend::onSeatCapabilities,
+        .name = &WaylandBackend::onSeatName,
+    };
+
+    static const wl_pointer_listener& pointerListener() noexcept
+    {
+        static const wl_pointer_listener listener = []() {
+            wl_pointer_listener v{};
+            v.enter = &WaylandBackend::onPointerEnter;
+            v.leave = &WaylandBackend::onPointerLeave;
+            v.motion = &WaylandBackend::onPointerMotion;
+            v.button = &WaylandBackend::onPointerButton;
+            v.axis = &WaylandBackend::onPointerAxis;
+            v.frame = &WaylandBackend::onPointerFrame;
+            v.axis_source = &WaylandBackend::onPointerAxisSource;
+            v.axis_stop = &WaylandBackend::onPointerAxisStop;
+            v.axis_discrete = &WaylandBackend::onPointerAxisDiscrete;
+            v.axis_value120 = &WaylandBackend::onPointerAxisValue120;
+            v.axis_relative_direction = &WaylandBackend::onPointerAxisRelDir;
+            return v;
+        }();
+        return listener;
+    }
+
+    static constexpr wl_keyboard_listener kKeyboardListener = {
+        .keymap = &WaylandBackend::onKeyboardKeymap,
+        .enter = &WaylandBackend::onKeyboardEnter,
+        .leave = &WaylandBackend::onKeyboardLeave,
+        .key = &WaylandBackend::onKeyboardKey,
+        .modifiers = &WaylandBackend::onKeyboardModifiers,
+        .repeat_info = &WaylandBackend::onKeyboardRepeatInfo,
     };
 };
 
@@ -409,6 +444,81 @@ bool WaylandBackend::isEntryBusy(const HostOutputWindow& win, const DmabufBuffer
     return true;
 }
 
+void WaylandBackend::releaseHostPressedKeys()
+{
+    if (m_hostPressedKeys.empty()) {
+        return;
+    }
+    if (!m_stopping && m_compositor) {
+        for (const std::uint32_t key : m_hostPressedKeys) {
+            m_compositor->injectKey(0, key, false);
+        }
+        m_compositor->display().flushClients();
+    }
+    m_hostPressedKeys.clear();
+}
+
+void WaylandBackend::releaseHostPressedButtons()
+{
+    if (m_hostPressedButtons.empty()) {
+        return;
+    }
+    if (!m_stopping && m_compositor) {
+        for (const std::uint32_t btn : m_hostPressedButtons) {
+            m_compositor->injectPointerButton(0, btn, false);
+        }
+        m_compositor->injectPointerFrame();
+        m_compositor->display().flushClients();
+    }
+    m_hostPressedButtons.clear();
+}
+
+void WaylandBackend::destroyHostSeat()
+{
+    releaseHostPressedKeys();
+    releaseHostPressedButtons();
+    if (m_hostCursorShapeDevice) {
+        wp_cursor_shape_device_v1_destroy(m_hostCursorShapeDevice);
+        m_hostCursorShapeDevice = nullptr;
+    }
+    if (m_hostPointer) {
+        if (wl_pointer_get_version(m_hostPointer) >= WL_POINTER_RELEASE_SINCE_VERSION) {
+            wl_pointer_release(m_hostPointer);
+        } else {
+            wl_pointer_destroy(m_hostPointer);
+        }
+        m_hostPointer = nullptr;
+    }
+    if (m_hostKeyboard) {
+        if (wl_keyboard_get_version(m_hostKeyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) {
+            wl_keyboard_release(m_hostKeyboard);
+        } else {
+            wl_keyboard_destroy(m_hostKeyboard);
+        }
+        m_hostKeyboard = nullptr;
+    }
+    if (m_hostSeat) {
+        if (wl_seat_get_version(m_hostSeat) >= WL_SEAT_RELEASE_SINCE_VERSION) {
+            wl_seat_release(m_hostSeat);
+        } else {
+            wl_seat_destroy(m_hostSeat);
+        }
+        m_hostSeat = nullptr;
+    }
+    m_hostSeatName = 0;
+    m_pointerWindow = nullptr;
+    m_keyboardWindow = nullptr;
+    m_pointerEnterSerial = 0;
+}
+
+void WaylandBackend::attachHostCursorShapeDevice()
+{
+    if (m_hostCursorShapeDevice || !m_hostCursorShapeMgr || !m_hostPointer) {
+        return;
+    }
+    m_hostCursorShapeDevice = wp_cursor_shape_manager_v1_get_pointer(m_hostCursorShapeMgr, m_hostPointer);
+}
+
 void WaylandBackend::disconnectHost()
 {
     for (auto& win : m_windows) {
@@ -417,6 +527,13 @@ void WaylandBackend::disconnectHost()
         }
     }
     m_windows.clear();
+
+    destroyHostSeat();
+    if (m_hostCursorShapeMgr) {
+        wp_cursor_shape_manager_v1_destroy(m_hostCursorShapeMgr);
+        m_hostCursorShapeMgr = nullptr;
+    }
+    m_hostCursorShapeMgrName = 0;
 
     destroyFeedbackState(m_defaultDmabufFeedback);
     m_v3DmabufFormats.clear();
@@ -1061,6 +1178,31 @@ void WaylandBackend::setFrameReadyCallback(void (*fn)(void*, OutputId), void* us
     m_frameReadyUserData = userData;
 }
 
+void WaylandBackend::setHostCursorShape(std::uint32_t shape)
+{
+    if (!m_hostDisplay || !m_hostCursorShapeDevice || !m_pointerWindow) {
+        return;
+    }
+    if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT || shape > WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT) {
+        return;
+    }
+    wp_cursor_shape_device_v1_set_shape(m_hostCursorShapeDevice, m_pointerEnterSerial, shape);
+    (void)flushHostDisplay(m_hostDisplay);
+}
+
+WaylandBackend::HostOutputWindow* WaylandBackend::findWindowBySurface(wl_surface* surface) noexcept
+{
+    if (!surface) {
+        return nullptr;
+    }
+    for (auto& win : m_windows) {
+        if (win && win->surface == surface) {
+            return win.get();
+        }
+    }
+    return nullptr;
+}
+
 WaylandBackend::HostOutputWindow* WaylandBackend::findWindow(OutputId outputId) noexcept
 {
     for (auto& win : m_windows) {
@@ -1244,6 +1386,16 @@ bool WaylandBackend::ensureSlotSize(ShmSlot& slot, std::int32_t width, std::int3
 
 void WaylandBackend::destroyHostWindow(HostOutputWindow& win)
 {
+    if (m_pointerWindow == &win) {
+        releaseHostPressedButtons();
+        m_pointerWindow = nullptr;
+        m_pointerEnterSerial = 0;
+    }
+    if (m_keyboardWindow == &win) {
+        releaseHostPressedKeys();
+        m_keyboardWindow = nullptr;
+    }
+
     for (auto& rec : win.activeFeedbacks) {
         if (rec && rec->feedback) {
             wp_presentation_feedback_destroy(rec->feedback);
@@ -1387,6 +1539,19 @@ void WaylandBackend::onRegistryGlobal(void* data, wl_registry* registry, std::ui
         self->m_syncobjManagerName = name;
     }
 #endif
+    else if (std::strcmp(interface, wl_seat_interface.name) == 0 && !self->m_hostSeat) {
+        self->m_hostSeat =
+            static_cast<wl_seat*>(wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 9u)));
+        self->m_hostSeatName = name;
+        if (self->m_hostSeat) {
+            wl_seat_add_listener(self->m_hostSeat, &WaylandBackendListeners::kSeatListener, self);
+        }
+    } else if (std::strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0 && !self->m_hostCursorShapeMgr) {
+        self->m_hostCursorShapeMgr = static_cast<wp_cursor_shape_manager_v1*>(
+            wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, std::min(version, 1u)));
+        self->m_hostCursorShapeMgrName = name;
+        self->attachHostCursorShapeDevice();
+    }
 }
 
 void WaylandBackend::onRegistryRemove(void* data, wl_registry* /*registry*/, std::uint32_t name)
@@ -1436,6 +1601,17 @@ void WaylandBackend::onRegistryRemove(void* data, wl_registry* /*registry*/, std
         self->m_syncobjManagerName = 0;
     }
 #endif
+    else if (self->m_hostSeat && name == self->m_hostSeatName) {
+        self->destroyHostSeat();
+    } else if (self->m_hostCursorShapeMgr && name == self->m_hostCursorShapeMgrName) {
+        if (self->m_hostCursorShapeDevice) {
+            wp_cursor_shape_device_v1_destroy(self->m_hostCursorShapeDevice);
+            self->m_hostCursorShapeDevice = nullptr;
+        }
+        wp_cursor_shape_manager_v1_destroy(self->m_hostCursorShapeMgr);
+        self->m_hostCursorShapeMgr = nullptr;
+        self->m_hostCursorShapeMgrName = 0;
+    }
 }
 
 void WaylandBackend::onWmBasePing(void* /*data*/, xdg_wm_base* base, std::uint32_t serial)
@@ -1722,6 +1898,304 @@ void WaylandBackend::onFeedbackDiscarded(void* data, struct wp_presentation_feed
                    list.end());
     }
     wp_presentation_feedback_destroy(fb);
+}
+
+void WaylandBackend::onSeatCapabilities(void* data, wl_seat* seat, std::uint32_t caps)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || seat != self->m_hostSeat) {
+        return;
+    }
+    const bool hasPointer = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
+    const bool hasKeyboard = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
+
+    if (hasPointer && !self->m_hostPointer) {
+        self->m_hostPointer = wl_seat_get_pointer(seat);
+        if (self->m_hostPointer) {
+            wl_pointer_add_listener(self->m_hostPointer, &WaylandBackendListeners::pointerListener(), self);
+            self->attachHostCursorShapeDevice();
+        }
+    } else if (!hasPointer && self->m_hostPointer) {
+        self->releaseHostPressedButtons();
+        if (self->m_hostCursorShapeDevice) {
+            wp_cursor_shape_device_v1_destroy(self->m_hostCursorShapeDevice);
+            self->m_hostCursorShapeDevice = nullptr;
+        }
+        if (wl_pointer_get_version(self->m_hostPointer) >= WL_POINTER_RELEASE_SINCE_VERSION) {
+            wl_pointer_release(self->m_hostPointer);
+        } else {
+            wl_pointer_destroy(self->m_hostPointer);
+        }
+        self->m_hostPointer = nullptr;
+        self->m_pointerWindow = nullptr;
+        self->m_pointerEnterSerial = 0;
+    }
+
+    if (hasKeyboard && !self->m_hostKeyboard) {
+        self->m_hostKeyboard = wl_seat_get_keyboard(seat);
+        if (self->m_hostKeyboard) {
+            wl_keyboard_add_listener(self->m_hostKeyboard, &WaylandBackendListeners::kKeyboardListener, self);
+        }
+    } else if (!hasKeyboard && self->m_hostKeyboard) {
+        self->releaseHostPressedKeys();
+        if (wl_keyboard_get_version(self->m_hostKeyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) {
+            wl_keyboard_release(self->m_hostKeyboard);
+        } else {
+            wl_keyboard_destroy(self->m_hostKeyboard);
+        }
+        self->m_hostKeyboard = nullptr;
+        self->m_keyboardWindow = nullptr;
+    }
+}
+
+void WaylandBackend::onSeatName(void* /*data*/, wl_seat* /*seat*/, const char* /*name*/)
+{
+}
+
+void WaylandBackend::onPointerEnter(void* data, wl_pointer* /*ptr*/, std::uint32_t serial, wl_surface* surface,
+                                    std::int32_t sx, std::int32_t sy)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self) {
+        return;
+    }
+    self->m_pointerWindow = self->findWindowBySurface(surface);
+    self->m_pointerEnterSerial = serial;
+    if (!self->m_pointerWindow || !self->m_compositor) {
+        return;
+    }
+    double ox = 0.0;
+    double oy = 0.0;
+    if (const OutputHot* oh = self->m_compositor->outputs().hot(self->m_pointerWindow->outputId)) {
+        ox = static_cast<double>(oh->logicalGeometry.x);
+        oy = static_cast<double>(oh->logicalGeometry.y);
+    }
+    self->m_compositor->injectPointerMotionAbsolute(0, ox + wl_fixed_to_double(sx), oy + wl_fixed_to_double(sy));
+    self->m_compositor->injectPointerFrame();
+    self->m_compositor->display().flushClients();
+    self->setHostCursorShape(self->m_compositor->input().cursorState().shape);
+}
+
+void WaylandBackend::onPointerLeave(void* data, wl_pointer* /*ptr*/, std::uint32_t /*serial*/, wl_surface* surface)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self) {
+        return;
+    }
+    if (self->m_pointerWindow && self->m_pointerWindow->surface == surface) {
+        self->m_pointerWindow = nullptr;
+        self->m_pointerEnterSerial = 0;
+    }
+}
+
+void WaylandBackend::onPointerMotion(void* data, wl_pointer* ptr, std::uint32_t time, std::int32_t sx, std::int32_t sy)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_pointerWindow || !self->m_compositor) {
+        return;
+    }
+    double ox = 0.0;
+    double oy = 0.0;
+    if (const OutputHot* oh = self->m_compositor->outputs().hot(self->m_pointerWindow->outputId)) {
+        ox = static_cast<double>(oh->logicalGeometry.x);
+        oy = static_cast<double>(oh->logicalGeometry.y);
+    }
+    self->m_compositor->injectPointerMotionAbsolute(time, ox + wl_fixed_to_double(sx), oy + wl_fixed_to_double(sy));
+    if (ptr && wl_pointer_get_version(ptr) < WL_POINTER_FRAME_SINCE_VERSION) {
+        self->m_compositor->injectPointerFrame();
+        self->m_compositor->display().flushClients();
+    }
+}
+
+void WaylandBackend::onPointerButton(void* data, wl_pointer* ptr, std::uint32_t /*serial*/, std::uint32_t time,
+                                     std::uint32_t button, std::uint32_t state)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    const bool pressed = (state == WL_POINTER_BUTTON_STATE_PRESSED);
+    auto it = std::find(self->m_hostPressedButtons.begin(), self->m_hostPressedButtons.end(), button);
+    if (pressed) {
+        if (it == self->m_hostPressedButtons.end()
+            && self->m_hostPressedButtons.size() < InputManager::MaxPressedButtons) {
+            self->m_hostPressedButtons.push_back(button);
+        }
+    } else if (it != self->m_hostPressedButtons.end()) {
+        self->m_hostPressedButtons.erase(it);
+    }
+    self->m_compositor->injectPointerButton(time, button, pressed);
+    if (ptr && wl_pointer_get_version(ptr) < WL_POINTER_FRAME_SINCE_VERSION) {
+        self->m_compositor->injectPointerFrame();
+        self->m_compositor->display().flushClients();
+    }
+}
+
+void WaylandBackend::onPointerAxis(void* data, wl_pointer* ptr, std::uint32_t time, std::uint32_t axis,
+                                   std::int32_t value)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectPointerAxis(time, axis, wl_fixed_to_double(value));
+    if (ptr && wl_pointer_get_version(ptr) < WL_POINTER_FRAME_SINCE_VERSION) {
+        self->m_compositor->injectPointerFrame();
+        self->m_compositor->display().flushClients();
+    }
+}
+
+void WaylandBackend::onPointerFrame(void* data, wl_pointer* /*ptr*/)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectPointerFrame();
+    self->m_compositor->display().flushClients();
+}
+
+void WaylandBackend::onPointerAxisSource(void* data, wl_pointer* /*ptr*/, std::uint32_t source)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectPointerAxisSource(source);
+}
+
+void WaylandBackend::onPointerAxisStop(void* data, wl_pointer* /*ptr*/, std::uint32_t time, std::uint32_t axis)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectPointerAxisStop(time, axis);
+}
+
+void WaylandBackend::onPointerAxisDiscrete(void* data, wl_pointer* /*ptr*/, std::uint32_t axis, std::int32_t discrete)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectPointerAxisDiscrete(axis, discrete);
+}
+
+void WaylandBackend::onPointerAxisValue120(void* data, wl_pointer* /*ptr*/, std::uint32_t axis, std::int32_t value120)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectPointerAxisValue120(axis, value120);
+}
+
+void WaylandBackend::onPointerAxisRelDir(void* /*data*/, wl_pointer* /*ptr*/, std::uint32_t /*axis*/,
+                                         std::uint32_t /*direction*/)
+{
+}
+
+void WaylandBackend::onKeyboardKeymap(void* data, wl_keyboard* /*kb*/, std::uint32_t format, std::int32_t fd,
+                                      std::uint32_t size)
+{
+    ScopedFd keymapFd(fd);
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor || format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || keymapFd.fd < 0 || size == 0
+        || size > MaxFormatTableBytes) {
+        return;
+    }
+    std::string text(size, '\0');
+    std::size_t offset = 0;
+    while (offset < size) {
+        const ssize_t rc = ::pread(keymapFd.fd, text.data() + offset, size - offset, static_cast<off_t>(offset));
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        if (rc == 0) {
+            break;
+        }
+        offset += static_cast<std::size_t>(rc);
+    }
+    if (offset == 0) {
+        return;
+    }
+    text.resize(offset);
+    if (self->m_compositor->input().keymap().setKeymapFromString(text)) {
+        self->m_compositor->seat().broadcastKeymap();
+        self->m_compositor->display().flushClients();
+    }
+}
+
+void WaylandBackend::onKeyboardEnter(void* data, wl_keyboard* /*kb*/, std::uint32_t /*serial*/, wl_surface* surface,
+                                     wl_array* /*keys*/)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self) {
+        return;
+    }
+    self->m_keyboardWindow = self->findWindowBySurface(surface);
+}
+
+void WaylandBackend::onKeyboardLeave(void* data, wl_keyboard* /*kb*/, std::uint32_t /*serial*/, wl_surface* surface)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self) {
+        return;
+    }
+    if (self->m_keyboardWindow && self->m_keyboardWindow->surface == surface) {
+        self->releaseHostPressedKeys();
+        self->m_keyboardWindow = nullptr;
+    }
+}
+
+void WaylandBackend::onKeyboardKey(void* data, wl_keyboard* /*kb*/, std::uint32_t /*serial*/, std::uint32_t time,
+                                   std::uint32_t key, std::uint32_t state)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    const bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    auto it = std::find(self->m_hostPressedKeys.begin(), self->m_hostPressedKeys.end(), key);
+    if (pressed) {
+        if (it == self->m_hostPressedKeys.end() && self->m_hostPressedKeys.size() < InputManager::MaxPressedKeys) {
+            self->m_hostPressedKeys.push_back(key);
+        }
+    } else if (it != self->m_hostPressedKeys.end()) {
+        self->m_hostPressedKeys.erase(it);
+    }
+    self->m_compositor->injectKey(time, key, pressed);
+    self->m_compositor->display().flushClients();
+}
+
+void WaylandBackend::onKeyboardModifiers(void* data, wl_keyboard* /*kb*/, std::uint32_t /*serial*/,
+                                         std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked,
+                                         std::uint32_t group)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    self->m_compositor->injectModifiers(depressed, latched, locked, group);
+    self->m_compositor->display().flushClients();
+}
+
+void WaylandBackend::onKeyboardRepeatInfo(void* data, wl_keyboard* /*kb*/, std::int32_t rate, std::int32_t delay)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    const KeyboardConfig& cfg = self->m_compositor->input().keyboardConfig();
+    if (cfg.repeatRate == rate && cfg.repeatDelayMs == delay) {
+        return;
+    }
+    self->m_compositor->setKeyboardRepeat(rate, delay);
+    self->m_compositor->display().flushClients();
 }
 
 } // namespace Phosphor

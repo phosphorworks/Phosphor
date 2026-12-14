@@ -30,6 +30,7 @@ pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server>=1.22)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client>=1.22)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.32)
 pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm>=2.4.100)
+pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon>=1.5.0)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 pkg_get_variable(WAYLAND_PROTOCOLS_DATADIR wayland-protocols pkgdatadir)
@@ -47,8 +48,7 @@ phosphor_compositor_add_phosphor_ipc()
 set(PHOSPHOR_GENERATED_PROTOCOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-protocols")
 file(MAKE_DIRECTORY "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}")
 
-function(phosphor_add_wayland_server_protocol target xml_rel_path base_name)
-    set(xml_path "${WAYLAND_PROTOCOLS_DATADIR}/${xml_rel_path}")
+function(phosphor_add_wayland_server_protocol_file target xml_path base_name)
     set(header_path "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/${base_name}-server-protocol.h")
     set(code_path "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/${base_name}-protocol.c")
 
@@ -67,6 +67,10 @@ function(phosphor_add_wayland_server_protocol target xml_rel_path base_name)
         VERBATIM
     )
     target_sources(${target} PRIVATE "${header_path}" "${code_path}")
+endfunction()
+
+function(phosphor_add_wayland_server_protocol target xml_rel_path base_name)
+    phosphor_add_wayland_server_protocol_file(${target} "${WAYLAND_PROTOCOLS_DATADIR}/${xml_rel_path}" "${base_name}")
 endfunction()
 
 function(phosphor_add_wayland_client_protocol target xml_rel_path base_name generate_code)
@@ -113,6 +117,8 @@ add_library(phosphor_core STATIC
     src/core/visibility.cpp
     src/core/FramePlan.h
     src/core/frameplan.cpp
+    src/core/Input.h
+    src/core/input.cpp
     src/core/Compositor.h
     src/core/compositor.cpp
     src/backend/DmabufTypes.h
@@ -129,12 +135,25 @@ add_library(phosphor_core STATIC
     src/wayland/wlshm.cpp
     src/wayland/WlOutput.h
     src/wayland/wloutput.cpp
+    src/wayland/WlSeat.h
+    src/wayland/wlseat.cpp
     src/wayland/XdgShell.h
     src/wayland/xdgshell.cpp
 )
 
 phosphor_add_wayland_server_protocol(phosphor_core "stable/xdg-shell/xdg-shell.xml" "xdg-shell")
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/xdg-output/xdg-output-unstable-v1.xml" "xdg-output-unstable-v1")
+if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/tablet/tablet-v2.xml")
+    phosphor_add_wayland_server_protocol(phosphor_core "stable/tablet/tablet-v2.xml" "tablet-v2")
+else()
+    phosphor_add_wayland_server_protocol(phosphor_core "unstable/tablet/tablet-unstable-v2.xml" "tablet-v2")
+endif()
+phosphor_add_wayland_server_protocol(phosphor_core "staging/cursor-shape/cursor-shape-v1.xml" "cursor-shape-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml" "keyboard-shortcuts-inhibit-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/pointer-constraints/pointer-constraints-unstable-v1.xml" "pointer-constraints-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "unstable/relative-pointer/relative-pointer-unstable-v1.xml" "relative-pointer-unstable-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml" "virtual-keyboard-unstable-v1")
+phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml" "wlr-virtual-pointer-unstable-v1")
 
 target_include_directories(phosphor_core
     PUBLIC
@@ -145,6 +164,7 @@ target_include_directories(phosphor_core
 target_link_libraries(phosphor_core
     PUBLIC
         PkgConfig::WAYLAND_SERVER
+        PkgConfig::XKBCOMMON
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -153,14 +173,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# Nested Wayland client backend (Qt-free, links wayland-client, Phases 3a & 3b).
-# Reuses xdg-shell-protocol.c from phosphor_core to avoid duplicate interface symbols.
+# Nested Wayland client backend (Qt-free, links wayland-client, Phases 3a, 3b & 4).
+# Reuses protocol glue from phosphor_core for shared protocols to avoid duplicate interface symbols.
 add_library(phosphor_wayland_backend STATIC
     src/backend/WaylandBackend.h
     src/backend/waylandbackend.cpp
 )
 
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/xdg-shell/xdg-shell.xml" "xdg-shell" OFF)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/cursor-shape/cursor-shape-v1.xml" "cursor-shape-v1" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1" ON)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/presentation-time/presentation-time.xml" "presentation-time" ON)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1" ON)
@@ -275,6 +296,27 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# Qt-boundary global shortcut backend implementing PhosphorShortcuts::IBackend.
+add_library(phosphor_input STATIC
+    src/input/PhosphorShortcutBackend.h
+    src/input/phosphorshortcutbackend.cpp
+)
+
+target_link_libraries(phosphor_input
+    PUBLIC
+        phosphor_core
+        PhosphorShortcuts::PhosphorShortcuts
+        PkgConfig::XKBCOMMON
+        Qt6::Core
+        Qt6::Gui
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_input PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
 add_executable(phosphor
     src/main.cpp
 )
@@ -286,7 +328,9 @@ target_link_libraries(phosphor
         phosphor_qpa
         phosphor_gpu
         phosphor_ipc_targets
+        phosphor_input
         PhosphorIpc::PhosphorIpc
+        PhosphorShortcuts::PhosphorShortcuts
         Qt6::Core
         Qt6::Gui
 )
@@ -330,6 +374,40 @@ if(PHOSPHOR_COMPOSITOR_EMBEDDED_IPC)
     phosphor_install_embedded(FOR phosphor phosphorctl)
 endif()
 install(TARGETS phosphor phosphorctl RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+# Extract and install upstream copyright notices for bundled Wayland protocol XMLs.
+file(GLOB _phosphor_proto_files LIST_DIRECTORIES false CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/protocols/*.xml")
+list(SORT _phosphor_proto_files)
+if(_phosphor_proto_files)
+    string(CONCAT _phosphor_proto_license_text
+        "The license notices of the Wayland protocols compiled into phosphor from the\n"
+        "<copyright> block of each protocol XML in protocols/.\n")
+    foreach(_phosphor_proto_file IN LISTS _phosphor_proto_files)
+        get_filename_component(_phosphor_proto_name "${_phosphor_proto_file}" NAME)
+        file(READ "${_phosphor_proto_file}" _phosphor_proto_xml)
+        string(REGEX MATCH "<copyright>(.*)</copyright>" _phosphor_proto_match "${_phosphor_proto_xml}")
+        if(NOT _phosphor_proto_match)
+            message(FATAL_ERROR
+                "Protocol ${_phosphor_proto_name} has no <copyright> block for LICENSE.wayland-protocols.")
+        endif()
+        set(_phosphor_proto_notice "${CMAKE_MATCH_1}")
+        string(REGEX REPLACE "\n[ \t]+" "\n" _phosphor_proto_notice "${_phosphor_proto_notice}")
+        string(STRIP "${_phosphor_proto_notice}" _phosphor_proto_notice)
+        string(REGEX REPLACE "[ \t\n]+" " " _phosphor_proto_flat "${_phosphor_proto_notice}")
+        if(_phosphor_proto_flat MATCHES "Permission is hereby granted, free of charge, to any person obtaining a copy")
+            set(_phosphor_proto_spdx "MIT")
+        else()
+            message(FATAL_ERROR
+                "Protocol ${_phosphor_proto_name} uses an unrecognized license; update CMakeLists.txt.")
+        endif()
+        string(APPEND _phosphor_proto_license_text
+            "\n----\n\n${_phosphor_proto_name} (${_phosphor_proto_spdx}):\n\n${_phosphor_proto_notice}\n")
+    endforeach()
+    set(_phosphor_proto_license_file "${CMAKE_CURRENT_BINARY_DIR}/LICENSE.wayland-protocols")
+    file(WRITE "${_phosphor_proto_license_file}" "${_phosphor_proto_license_text}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_phosphor_proto_files})
+    install(FILES "${_phosphor_proto_license_file}" DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/phosphor")
+endif()
 
 if(BUILD_TESTING)
     enable_testing()

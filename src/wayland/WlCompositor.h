@@ -31,6 +31,7 @@ public:
     void clearBindings();
 
     [[nodiscard]] SurfaceId surfaceIdFromResource(wl_resource* surfaceResource) const noexcept;
+    [[nodiscard]] RegionId regionIdFromResource(wl_resource* regionResource) const noexcept;
 
     static constexpr std::uint32_t Version = 6;
     static constexpr std::size_t MaxPendingFrameCallbacks = 64;

@@ -138,11 +138,17 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     }
     wl_display* const dpy = m_display.wlDisplay();
 
-    if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
-        || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy)) {
+    if (!m_input.init()) {
         shutdown();
         return false;
     }
+
+    if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
+        || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_wlSeat.init(*this, dpy)) {
+        shutdown();
+        return false;
+    }
+    wl_display_set_global_filter(dpy, &Compositor::filterGlobal, this);
 
     m_backend = std::move(backend);
     if (!m_backend->start(*this)) {
@@ -173,6 +179,7 @@ void Compositor::shutdown()
         }
     }
 
+    m_wlSeat.destroy();
     m_xdgShell.destroy();
     m_outputManager.destroy();
     m_wlSubcompositor.destroy();
@@ -182,9 +189,11 @@ void Compositor::shutdown()
     // and protocol binding maps are still alive.
     m_display.destroy();
 
+    m_wlSeat.clearBindings();
     m_xdgShell.clearBindings();
     m_wlSubcompositor.clearBindings();
     m_wlCompositor.clearBindings();
+    m_input.shutdown();
 
     for (auto& [id, node] : m_bufferDestroyNodes) {
         if (node) {
@@ -427,6 +436,7 @@ void Compositor::destroySurface(SurfaceId id)
     if (m_observer.onSurfaceDestroyed) {
         m_observer.onSurfaceDestroyed(m_observer.userData, id);
     }
+    m_wlSeat.onSurfaceDestroyed(id);
 
     // Detach and unmap child subsurfaces before destroying this surface's containerNode.
     std::vector<SurfaceId> orphanedSubsurfaces;
@@ -437,6 +447,7 @@ void Compositor::destroySurface(SurfaceId id)
         }
         sub->parentSurface = {};
         if (SurfaceHot* const childSurf = m_surfaces.hot(sub->surface)) {
+            m_wlSeat.onSurfaceUnmapped(sub->surface);
             childSurf->committed.mapped = false;
             m_scene.setEnabled(childSurf->containerNode, false);
             m_scene.setEnabled(childSurf->contentNode, false);
@@ -460,6 +471,7 @@ void Compositor::destroySurface(SurfaceId id)
             if (XdgPopupHot* const pop = m_xdgPopups.hot(popId)) {
                 pop->parentXdgSurface = {};
                 if (SurfaceHot* const popSurf = m_surfaces.hot(pop->surface)) {
+                    m_wlSeat.onSurfaceUnmapped(pop->surface);
                     popSurf->committed.mapped = false;
                     m_scene.setEnabled(popSurf->containerNode, false);
                     m_scene.setEnabled(popSurf->contentNode, false);
@@ -1010,46 +1022,71 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         const SubsurfaceHot* const sub = m_subsurfaces.hot(sh->subsurface);
         hasLiveMappableRole = (sub != nullptr && sub->parentSurface.isValid() && m_surfaces.alive(sub->parentSurface));
     }
+    const bool isCursorRole = (sh->role == SurfaceRole::Cursor);
     const bool contentVisible = sh->committed.mapped && hasLiveMappableRole && (!xdg || xdg->configured);
-    m_scene.setEnabled(sh->containerNode, contentVisible);
-    m_scene.setEnabled(sh->contentNode, contentVisible);
+    const bool sceneVisible = contentVisible && !isCursorRole;
+    m_scene.setEnabled(sh->containerNode, sceneVisible);
+    m_scene.setEnabled(sh->contentNode, sceneVisible);
 
     if (xdg && xdg->toplevel.isValid()) {
         if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
             if (ViewHot* const vh = m_views.hot(tl->view)) {
+                const bool viewWasMapped = vh->mapped;
                 vh->mapped = contentVisible;
                 vh->geometry.width = sh->committed.surfaceWidth;
                 vh->geometry.height = sh->committed.surfaceHeight;
                 m_scene.setEnabled(vh->viewRootNode, vh->mapped);
+                if (contentVisible && !viewWasMapped && !m_input.activeView().isValid()) {
+                    focusView(tl->view);
+                } else if (!contentVisible && viewWasMapped && m_input.activeView() == tl->view) {
+                    focusTopmostMappedView();
+                }
             }
         }
     }
 
     if (contentVisible) {
-        const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
-        if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
-            || snapshot.opaqueRegionChanged) {
-            if (!oldGlobalRect.isEmpty()) {
-                damageGlobalRect(oldGlobalRect);
-            }
-            if (!newGlobalRect.isEmpty()) {
-                damageGlobalRect(newGlobalRect);
-            }
+        if (isCursorRole) {
             sc->committedRegions.accumulatedDamage.clear();
-        } else if (!sc->committedRegions.accumulatedDamage.isEmpty()) {
-            for (const RectI& r : sc->committedRegions.accumulatedDamage.rects()) {
-                const RectI globalDmg = r.translated(newGlobalRect.x, newGlobalRect.y).intersected(newGlobalRect);
-                if (!globalDmg.isEmpty()) {
-                    damageGlobalRect(globalDmg);
+            syncSoftwareCursorPosition();
+            if (m_cursor.visible && m_cursor.surface == surfaceId && m_cursor.width > 0 && m_cursor.height > 0) {
+                damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
+                                       m_cursor.width, m_cursor.height});
+            }
+        } else {
+            const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
+            if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
+                || snapshot.opaqueRegionChanged) {
+                if (!oldGlobalRect.isEmpty()) {
+                    damageGlobalRect(oldGlobalRect);
                 }
+                if (!newGlobalRect.isEmpty()) {
+                    damageGlobalRect(newGlobalRect);
+                }
+                sc->committedRegions.accumulatedDamage.clear();
+            } else if (!sc->committedRegions.accumulatedDamage.isEmpty()) {
+                for (const RectI& r : sc->committedRegions.accumulatedDamage.rects()) {
+                    const RectI globalDmg = r.translated(newGlobalRect.x, newGlobalRect.y).intersected(newGlobalRect);
+                    if (!globalDmg.isEmpty()) {
+                        damageGlobalRect(globalDmg);
+                    }
+                }
+                sc->committedRegions.accumulatedDamage.clear();
             }
-            sc->committedRegions.accumulatedDamage.clear();
-        }
-        if (!wasMapped) {
-            updateSurfacePrimaryOutput(surfaceId);
+            if (!wasMapped) {
+                updateSurfacePrimaryOutput(surfaceId);
+            }
         }
     } else {
-        if (!oldGlobalRect.isEmpty()) {
+        if (wasMapped) {
+            m_wlSeat.onSurfaceUnmapped(surfaceId);
+        }
+        if (isCursorRole) {
+            if (m_cursor.visible && m_cursor.surface == surfaceId && m_cursor.width > 0 && m_cursor.height > 0) {
+                damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
+                                       m_cursor.width, m_cursor.height});
+            }
+        } else if (!oldGlobalRect.isEmpty()) {
             damageGlobalRect(oldGlobalRect);
         }
         if (isNullBufferUnmap) {
@@ -1057,6 +1094,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
         clearSurfaceOutputs(surfaceId);
     }
+
+    // Apply double-buffered pointer constraint region/hint committed with this surface.
+    m_wlSeat.onSurfaceCommitted(surfaceId);
 
     // Unlock any synchronized child subsurface commits gated on this parent commit.
     unlockSynchronizedChildren(surfaceId);
@@ -1318,6 +1358,15 @@ const OutputFrameScheduler* Compositor::outputScheduler(OutputId outputId) const
 
 void Compositor::setSoftwareCursor(const SoftwareCursorState& cursor) noexcept
 {
+    const bool bothHidden = !m_cursor.visible && !cursor.visible;
+    const bool identical = (m_cursor.visible == cursor.visible && m_cursor.surface == cursor.surface
+                            && m_cursor.logicalX == cursor.logicalX && m_cursor.logicalY == cursor.logicalY
+                            && m_cursor.hotspotX == cursor.hotspotX && m_cursor.hotspotY == cursor.hotspotY
+                            && m_cursor.width == cursor.width && m_cursor.height == cursor.height);
+    if (bothHidden || identical) {
+        m_cursor = cursor;
+        return;
+    }
     if (m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
         damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                m_cursor.width, m_cursor.height});
@@ -1385,6 +1434,7 @@ void Compositor::destroySubsurface(SubsurfaceId id)
     const SurfaceId surfId = sub->surface;
     const SurfaceId parentId = sub->parentSurface;
     if (SurfaceHot* const sh = m_surfaces.hot(surfId)) {
+        m_wlSeat.onSurfaceUnmapped(surfId);
         sh->subsurface = {};
         if (sh->role == SurfaceRole::Subsurface) {
             sh->role = SurfaceRole::None;
@@ -1633,6 +1683,11 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
         return;
     }
     const ViewId viewId = tl->view;
+    const bool wasActive = (m_input.activeView() == viewId);
+    const SurfaceId surfId = tl->surface;
+    if (surfId.isValid()) {
+        m_wlSeat.onSurfaceUnmapped(surfId);
+    }
     if (XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(tl->xdgSurface)) {
         xdg->toplevel = {};
     }
@@ -1655,6 +1710,10 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     m_stackingOrder.erase(std::remove(m_stackingOrder.begin(), m_stackingOrder.end(), viewId), m_stackingOrder.end());
     m_views.erase(viewId);
     m_xdgToplevels.erase(id);
+    if (wasActive) {
+        m_input.setActiveView(ViewId{});
+        focusTopmostMappedView();
+    }
 }
 
 XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId parentXdgSurface, const RectI& geometry,
@@ -1702,6 +1761,7 @@ void Compositor::destroyXdgPopup(XdgPopupId id)
         xdg->popup = {};
     }
     if (SurfaceHot* const sh = m_surfaces.hot(pop->surface)) {
+        m_wlSeat.onSurfaceUnmapped(pop->surface);
         if (sh->role == SurfaceRole::XdgPopup) {
             sh->role = SurfaceRole::None;
         }
@@ -1846,6 +1906,465 @@ void Compositor::tickFrame(std::uint32_t timestampMs)
     applyCommits();
     runVisibilityAndDamage();
     finishFrame(timestampMs);
+}
+
+const RegionCold* Compositor::regionColdFromResource(wl_resource* resource) const noexcept
+{
+    const RegionId id = m_wlCompositor.regionIdFromResource(resource);
+    return id.isValid() ? m_regions.cold(id) : nullptr;
+}
+
+bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, void* data)
+{
+    const auto* self = static_cast<const Compositor*>(data);
+    if (!self || !global) {
+        return false;
+    }
+    if (self->m_wlSeat.isPrivilegedGlobal(global)) {
+        return self->isClientPrivileged(const_cast<wl_client*>(client));
+    }
+    return true;
+}
+
+bool Compositor::isClientPrivileged(wl_client* client) const noexcept
+{
+    if (m_testMode) {
+        return true;
+    }
+    if (!client) {
+        return false;
+    }
+    const ClientId cid = m_display.findClient(client);
+    if (!cid.isValid()) {
+        return false;
+    }
+    return !m_display.isClientSandboxed(client);
+}
+
+void Compositor::setClientSandboxed(wl_client* client, bool sandboxed) noexcept
+{
+    m_display.setClientSandboxed(client, sandboxed);
+}
+
+bool Compositor::setKeyboardConfig(const KeyboardConfig& config)
+{
+    if (!m_input.setKeyboardConfig(config)) {
+        return false;
+    }
+    for (const std::uint32_t keycode : m_input.pressedKeys()) {
+        (void)m_input.keymap().updateKey(keycode, true);
+    }
+    m_wlSeat.broadcastKeymap();
+    m_wlSeat.broadcastRepeatInfo();
+    m_wlSeat.sendModifiers(m_input.keymap().wireState());
+    return true;
+}
+
+void Compositor::setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs)
+{
+    m_input.setKeyboardRepeat(rate, delayMs);
+    m_wlSeat.broadcastRepeatInfo();
+}
+
+void Compositor::setFocusPolicy(FocusPolicy policy) noexcept
+{
+    m_input.setFocusPolicy(policy);
+}
+
+void Compositor::setRaiseOnClick(bool enabled) noexcept
+{
+    m_input.setRaiseOnClick(enabled);
+}
+
+void Compositor::setRaiseOnFocus(bool enabled) noexcept
+{
+    m_input.setRaiseOnFocus(enabled);
+}
+
+SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY, double globalX,
+                                         double globalY, ViewId currentView, std::uint32_t depth, double& outLocalX,
+                                         double& outLocalY, ViewId* outView) const noexcept
+{
+    constexpr std::uint32_t MaxSceneDepth = 128;
+    if (depth >= MaxSceneDepth) {
+        return {};
+    }
+    const NodeHot* const nh = m_scene.hot(nodeId);
+    if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled)) {
+        return {};
+    }
+    const std::int64_t gx = originX + static_cast<std::int64_t>(nh->localGeometry.x);
+    const std::int64_t gy = originY + static_cast<std::int64_t>(nh->localGeometry.y);
+    const ViewId effectiveView = nh->view.isValid() ? nh->view : currentView;
+
+    // Walk children top-to-bottom (lastChild -> prevSibling).
+    for (NodeId child = nh->lastChild; child.isValid();) {
+        const NodeHot* const ch = m_scene.hot(child);
+        if (!ch) {
+            break;
+        }
+        const NodeId prev = ch->prevSibling;
+        const SurfaceId hit = hitTestNodeReverse(child, gx, gy, globalX, globalY, effectiveView, depth + 1, outLocalX,
+                                                 outLocalY, outView);
+        if (hit.isValid()) {
+            return hit;
+        }
+        child = prev;
+    }
+
+    if (nh->kind == NodeKind::Surface && nh->surface.isValid()) {
+        const SurfaceHot* const sh = m_surfaces.hot(nh->surface);
+        const SurfaceCold* const sc = m_surfaces.cold(nh->surface);
+        if (sh && sc && sh->committed.mapped && sh->role != SurfaceRole::Cursor) {
+            const double lx = globalX - static_cast<double>(gx);
+            const double ly = globalY - static_cast<double>(gy);
+            if (lx >= 0.0 && ly >= 0.0 && lx < static_cast<double>(nh->localGeometry.width)
+                && ly < static_cast<double>(nh->localGeometry.height)) {
+                bool inInput = true;
+                if (sh->committed.hasInputRegion) {
+                    const std::int32_t ix = static_cast<std::int32_t>(std::floor(lx));
+                    const std::int32_t iy = static_cast<std::int32_t>(std::floor(ly));
+                    inInput = false;
+                    for (const RectI& r : sc->committedRegions.inputRegion.rects()) {
+                        if (r.contains(ix, iy)) {
+                            inInput = true;
+                            break;
+                        }
+                    }
+                }
+                if (inInput) {
+                    outLocalX = lx;
+                    outLocalY = ly;
+                    if (outView) {
+                        *outView = effectiveView;
+                    }
+                    return nh->surface;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+SurfaceId Compositor::surfaceAt(double globalX, double globalY, double& outLocalX, double& outLocalY,
+                                ViewId* outView) const noexcept
+{
+    outLocalX = 0.0;
+    outLocalY = 0.0;
+    if (outView) {
+        *outView = ViewId{};
+    }
+    return hitTestNodeReverse(m_scene.root(), 0, 0, globalX, globalY, ViewId{}, 0, outLocalX, outLocalY, outView);
+}
+
+void Compositor::focusTopmostMappedView()
+{
+    for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+        if (const ViewHot* nextVh = m_views.hot(*it); nextVh && nextVh->mapped) {
+            focusView(*it);
+            return;
+        }
+    }
+    focusView(ViewId{});
+}
+
+void Compositor::sendToplevelActivation(XdgToplevelId toplevelId, bool activated)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl || tl->activated == activated) {
+        return;
+    }
+    tl->activated = activated;
+    const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(tl->xdgSurface);
+    const ViewHot* const vh = m_views.hot(tl->view);
+    if (!xdg || !xdg->configured || !vh || !vh->mapped) {
+        return;
+    }
+    (void)m_xdgShell.sendToplevelConfigure(toplevelId, vh->geometry.width, vh->geometry.height);
+}
+
+void Compositor::focusView(ViewId viewId)
+{
+    const ViewId prevView = m_input.activeView();
+    if (prevView == viewId) {
+        if (viewId.isValid()) {
+            if (const ViewHot* vh = m_views.hot(viewId); vh && vh->mapped) {
+                m_wlSeat.setKeyboardFocus(vh->surface);
+            } else {
+                m_input.setActiveView(ViewId{});
+                m_wlSeat.setKeyboardFocus(SurfaceId{});
+            }
+        } else {
+            m_wlSeat.setKeyboardFocus(SurfaceId{});
+        }
+        return;
+    }
+
+    if (const ViewHot* prevVh = m_views.hot(prevView)) {
+        if (prevVh->toplevel.isValid()) {
+            sendToplevelActivation(prevVh->toplevel, false);
+        }
+    }
+
+    if (!viewId.isValid()) {
+        m_input.setActiveView(ViewId{});
+        m_wlSeat.setKeyboardFocus(SurfaceId{});
+        return;
+    }
+
+    const ViewHot* const nextVh = m_views.hot(viewId);
+    if (!nextVh || !nextVh->mapped) {
+        m_input.setActiveView(ViewId{});
+        m_wlSeat.setKeyboardFocus(SurfaceId{});
+        return;
+    }
+
+    m_input.setActiveView(viewId);
+    if (nextVh->toplevel.isValid()) {
+        sendToplevelActivation(nextVh->toplevel, true);
+    }
+    m_wlSeat.setKeyboardFocus(nextVh->surface);
+}
+
+void Compositor::clampPointerToOutputs(double& globalX, double& globalY) const noexcept
+{
+    bool insideAny = false;
+    bool haveBest = false;
+    double bestDistSq = std::numeric_limits<double>::infinity();
+    double bestX = globalX;
+    double bestY = globalY;
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (insideAny || !oh.enabled || oh.logicalGeometry.isEmpty()) {
+            return;
+        }
+        const double ox0 = static_cast<double>(oh.logicalGeometry.x);
+        const double oy0 = static_cast<double>(oh.logicalGeometry.y);
+        const double ox1 = static_cast<double>(oh.logicalGeometry.right() - 1);
+        const double oy1 = static_cast<double>(oh.logicalGeometry.bottom() - 1);
+        const double cx = std::clamp(globalX, ox0, std::max(ox0, ox1));
+        const double cy = std::clamp(globalY, oy0, std::max(oy0, oy1));
+        const double dx = globalX - cx;
+        const double dy = globalY - cy;
+        const double distSq = dx * dx + dy * dy;
+        if (distSq == 0.0) {
+            insideAny = true;
+            return;
+        }
+        if (!haveBest || distSq < bestDistSq) {
+            haveBest = true;
+            bestDistSq = distSq;
+            bestX = cx;
+            bestY = cy;
+        }
+    });
+    if (!insideAny && haveBest) {
+        globalX = bestX;
+        globalY = bestY;
+    }
+}
+
+void Compositor::syncSoftwareCursorPosition() noexcept
+{
+    SoftwareCursorState sw = m_cursor;
+    sw.logicalX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
+    sw.logicalY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
+    const PointerCursorState& cs = m_input.cursorState();
+    sw.hotspotX = cs.hotspotX;
+    sw.hotspotY = cs.hotspotY;
+    if (cs.hasSurface && cs.surface.isValid()) {
+        sw.surface = cs.surface;
+        if (const SurfaceHot* sh = m_surfaces.hot(cs.surface); sh && sh->committed.mapped) {
+            sw.width = std::max<std::int32_t>(1, sh->committed.surfaceWidth);
+            sw.height = std::max<std::int32_t>(1, sh->committed.surfaceHeight);
+        }
+    } else {
+        sw.surface = SurfaceId{};
+        sw.width = 16;
+        sw.height = 16;
+    }
+    setSoftwareCursor(sw);
+}
+
+void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion)
+{
+    double localX = 0.0;
+    double localY = 0.0;
+    ViewId hitView;
+    const SurfaceId hitSurf = surfaceAt(globalX, globalY, localX, localY, &hitView);
+    const SurfaceId prevFocus = m_input.pointerFocus();
+
+    if (hitSurf != prevFocus) {
+        m_wlSeat.setPointerFocus(hitSurf, localX, localY);
+    } else if (sendMotion && hitSurf.isValid()) {
+        m_wlSeat.sendPointerMotion(timeMs, localX, localY);
+        m_wlSeat.onPointerMoved(globalX, globalY);
+    }
+
+    const FocusPolicy policy = m_input.focusPolicy();
+    if (policy == FocusPolicy::FollowMouse) {
+        if (hitView.isValid()) {
+            if (m_input.activeView() != hitView) {
+                focusView(hitView);
+                if (m_input.raiseOnFocus()) {
+                    raiseView(hitView);
+                }
+            }
+        } else if (m_input.activeView().isValid()) {
+            focusView(ViewId{});
+        }
+    } else if (policy == FocusPolicy::Sloppy) {
+        if (hitView.isValid() && m_input.activeView() != hitView) {
+            focusView(hitView);
+            if (m_input.raiseOnFocus()) {
+                raiseView(hitView);
+            }
+        }
+    }
+}
+
+void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double globalX, double globalY, double dxUnaccel,
+                                             double dyUnaccel)
+{
+    if (!std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return;
+    }
+    if (!std::isfinite(dxUnaccel)) {
+        dxUnaccel = 0.0;
+    }
+    if (!std::isfinite(dyUnaccel)) {
+        dyUnaccel = 0.0;
+    }
+
+    const double dx = globalX - m_input.pointerX();
+    const double dy = globalY - m_input.pointerY();
+    const std::uint64_t timeUsec = static_cast<std::uint64_t>(timeMs) * 1000ULL;
+    const double unaccelX = (dxUnaccel != 0.0 || dyUnaccel != 0.0) ? dxUnaccel : dx;
+    const double unaccelY = (dxUnaccel != 0.0 || dyUnaccel != 0.0) ? dyUnaccel : dy;
+
+    if (dx != 0.0 || dy != 0.0 || unaccelX != 0.0 || unaccelY != 0.0) {
+        m_wlSeat.sendRelativeMotion(timeUsec, dx, dy, unaccelX, unaccelY);
+    }
+    if (m_wlSeat.isPointerLocked()) {
+        return;
+    }
+
+    if (!m_wlSeat.clampConfinedPointer(globalX, globalY)) {
+        clampPointerToOutputs(globalX, globalY);
+    }
+    m_input.setPointerPosition(globalX, globalY);
+    syncSoftwareCursorPosition();
+    updatePointerFocusAt(globalX, globalY, timeMs, /*sendMotion=*/true);
+}
+
+void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, double dy, double dxUnaccel,
+                                             double dyUnaccel)
+{
+    if (!std::isfinite(dx) || !std::isfinite(dy)) {
+        return;
+    }
+    if (!std::isfinite(dxUnaccel)) {
+        dxUnaccel = 0.0;
+    }
+    if (!std::isfinite(dyUnaccel)) {
+        dyUnaccel = 0.0;
+    }
+
+    const std::uint64_t timeUsec = static_cast<std::uint64_t>(timeMs) * 1000ULL;
+    const double unaccelX = (dxUnaccel != 0.0 || dyUnaccel != 0.0) ? dxUnaccel : dx;
+    const double unaccelY = (dxUnaccel != 0.0 || dyUnaccel != 0.0) ? dyUnaccel : dy;
+    m_wlSeat.sendRelativeMotion(timeUsec, dx, dy, unaccelX, unaccelY);
+
+    if (m_wlSeat.isPointerLocked()) {
+        return;
+    }
+
+    double nextX = m_input.pointerX() + dx;
+    double nextY = m_input.pointerY() + dy;
+    if (!m_wlSeat.clampConfinedPointer(nextX, nextY)) {
+        clampPointerToOutputs(nextX, nextY);
+    }
+    m_input.setPointerPosition(nextX, nextY);
+    syncSoftwareCursorPosition();
+    updatePointerFocusAt(nextX, nextY, timeMs, /*sendMotion=*/true);
+}
+
+void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button, bool pressed)
+{
+    if (!m_input.trackButtonState(button, pressed)) {
+        return;
+    }
+    if (pressed) {
+        double lx = 0.0;
+        double ly = 0.0;
+        ViewId hitView;
+        const SurfaceId hitSurf = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitView);
+        if (hitSurf != m_input.pointerFocus()) {
+            m_wlSeat.setPointerFocus(hitSurf, lx, ly);
+        }
+        if (hitView.isValid()) {
+            if (m_input.raiseOnClick()) {
+                raiseView(hitView);
+            }
+            focusView(hitView);
+        }
+    }
+    m_wlSeat.sendPointerButton(timeMs, button, pressed);
+}
+
+void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
+{
+    m_wlSeat.sendPointerAxis(timeMs, axis, value);
+}
+
+void Compositor::injectPointerAxisSource(std::uint32_t source)
+{
+    m_wlSeat.sendPointerAxisSource(source);
+}
+
+void Compositor::injectPointerAxisStop(std::uint32_t timeMs, std::uint32_t axis)
+{
+    m_wlSeat.sendPointerAxisStop(timeMs, axis);
+}
+
+void Compositor::injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t discrete)
+{
+    m_wlSeat.sendPointerAxisDiscrete(axis, discrete);
+}
+
+void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120)
+{
+    m_wlSeat.sendPointerAxisValue120(axis, value120);
+}
+
+void Compositor::injectPointerFrame()
+{
+    m_wlSeat.sendPointerFrame();
+}
+
+void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed)
+{
+    if (!m_input.trackKeyState(evdevKeycode, pressed)) {
+        return;
+    }
+
+    const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+    const bool consumed = m_input.interceptKey(evdevKeycode, pressed, inhibited);
+    const bool modsChanged = m_input.keymap().updateKey(evdevKeycode, pressed);
+
+    if (!consumed) {
+        m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
+    }
+    if (modsChanged) {
+        m_wlSeat.sendModifiers(m_input.keymap().wireState());
+    }
+}
+
+void Compositor::injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked,
+                                 std::uint32_t group)
+{
+    if (m_input.keymap().updateMask(depressed, latched, locked, group)) {
+        m_wlSeat.sendModifiers(m_input.keymap().wireState());
+    }
 }
 
 } // namespace Phosphor

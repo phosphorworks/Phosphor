@@ -15,8 +15,11 @@ struct wl_buffer;
 struct wl_callback;
 struct wl_compositor;
 struct wl_display;
+struct wl_keyboard;
 struct wl_output;
+struct wl_pointer;
 struct wl_registry;
+struct wl_seat;
 struct wl_shm;
 struct wl_shm_pool;
 struct wl_surface;
@@ -25,6 +28,8 @@ struct xdg_surface;
 struct xdg_toplevel;
 struct zxdg_decoration_manager_v1;
 struct zxdg_toplevel_decoration_v1;
+struct wp_cursor_shape_manager_v1;
+struct wp_cursor_shape_device_v1;
 struct wp_presentation;
 struct wp_presentation_feedback;
 struct wp_fractional_scale_manager_v1;
@@ -91,6 +96,7 @@ public:
 
     void setQuitCallback(void (*fn)(void*), void* userData) override;
     void setFrameReadyCallback(void (*fn)(void*, OutputId), void* userData) override;
+    void setHostCursorShape(std::uint32_t shape) override;
 
     [[nodiscard]] std::size_t hostWindowCount() const noexcept
     {
@@ -202,6 +208,11 @@ private:
 
     [[nodiscard]] HostOutputWindow* findWindow(OutputId outputId) noexcept;
     [[nodiscard]] const HostOutputWindow* findWindow(OutputId outputId) const noexcept;
+    [[nodiscard]] HostOutputWindow* findWindowBySurface(wl_surface* surface) noexcept;
+    void destroyHostSeat();
+    void attachHostCursorShapeDevice();
+    void releaseHostPressedKeys();
+    void releaseHostPressedButtons();
     [[nodiscard]] bool createHostWindow(const OutputSpec& spec, bool explicitScale);
     void destroyHostWindow(HostOutputWindow& win);
     void destroySlot(ShmSlot& slot);
@@ -252,6 +263,30 @@ private:
                                     std::uint32_t tvSecLo, std::uint32_t tvNsec, std::uint32_t refreshNs,
                                     std::uint32_t seqHi, std::uint32_t seqLo, std::uint32_t flags);
     static void onFeedbackDiscarded(void* data, struct wp_presentation_feedback* fb);
+    static void onSeatCapabilities(void* data, wl_seat* seat, std::uint32_t caps);
+    static void onSeatName(void* data, wl_seat* seat, const char* name);
+    static void onPointerEnter(void* data, wl_pointer* ptr, std::uint32_t serial, wl_surface* surface, std::int32_t sx,
+                               std::int32_t sy);
+    static void onPointerLeave(void* data, wl_pointer* ptr, std::uint32_t serial, wl_surface* surface);
+    static void onPointerMotion(void* data, wl_pointer* ptr, std::uint32_t time, std::int32_t sx, std::int32_t sy);
+    static void onPointerButton(void* data, wl_pointer* ptr, std::uint32_t serial, std::uint32_t time,
+                                std::uint32_t button, std::uint32_t state);
+    static void onPointerAxis(void* data, wl_pointer* ptr, std::uint32_t time, std::uint32_t axis, std::int32_t value);
+    static void onPointerFrame(void* data, wl_pointer* ptr);
+    static void onPointerAxisSource(void* data, wl_pointer* ptr, std::uint32_t source);
+    static void onPointerAxisStop(void* data, wl_pointer* ptr, std::uint32_t time, std::uint32_t axis);
+    static void onPointerAxisDiscrete(void* data, wl_pointer* ptr, std::uint32_t axis, std::int32_t discrete);
+    static void onPointerAxisValue120(void* data, wl_pointer* ptr, std::uint32_t axis, std::int32_t value120);
+    static void onPointerAxisRelDir(void* data, wl_pointer* ptr, std::uint32_t axis, std::uint32_t direction);
+    static void onKeyboardKeymap(void* data, wl_keyboard* kb, std::uint32_t format, std::int32_t fd,
+                                 std::uint32_t size);
+    static void onKeyboardEnter(void* data, wl_keyboard* kb, std::uint32_t serial, wl_surface* surface, wl_array* keys);
+    static void onKeyboardLeave(void* data, wl_keyboard* kb, std::uint32_t serial, wl_surface* surface);
+    static void onKeyboardKey(void* data, wl_keyboard* kb, std::uint32_t serial, std::uint32_t time, std::uint32_t key,
+                              std::uint32_t state);
+    static void onKeyboardModifiers(void* data, wl_keyboard* kb, std::uint32_t serial, std::uint32_t depressed,
+                                    std::uint32_t latched, std::uint32_t locked, std::uint32_t group);
+    static void onKeyboardRepeatInfo(void* data, wl_keyboard* kb, std::int32_t rate, std::int32_t delay);
 
     std::vector<OutputSpec> m_initialSpecs;
     std::string m_hostDisplayName;
@@ -270,6 +305,16 @@ private:
     zwp_linux_dmabuf_v1* m_linuxDmabuf = nullptr;
     DmabufFeedbackState m_defaultDmabufFeedback;
     std::vector<DrmFormatModifier> m_v3DmabufFormats;
+    wl_seat* m_hostSeat = nullptr;
+    wl_pointer* m_hostPointer = nullptr;
+    wl_keyboard* m_hostKeyboard = nullptr;
+    wp_cursor_shape_manager_v1* m_hostCursorShapeMgr = nullptr;
+    wp_cursor_shape_device_v1* m_hostCursorShapeDevice = nullptr;
+    HostOutputWindow* m_pointerWindow = nullptr;
+    HostOutputWindow* m_keyboardWindow = nullptr;
+    std::uint32_t m_pointerEnterSerial = 0;
+    std::vector<std::uint32_t> m_hostPressedKeys;
+    std::vector<std::uint32_t> m_hostPressedButtons;
 #ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
     wp_linux_drm_syncobj_manager_v1* m_syncobjManager = nullptr;
     std::uint32_t m_syncobjManagerName = 0;
@@ -280,6 +325,8 @@ private:
     std::uint32_t m_fractionalScaleMgrName = 0;
     std::uint32_t m_viewporterName = 0;
     std::uint32_t m_linuxDmabufName = 0;
+    std::uint32_t m_hostSeatName = 0;
+    std::uint32_t m_hostCursorShapeMgrName = 0;
 
     std::vector<std::unique_ptr<HostOutputWindow>> m_windows;
 

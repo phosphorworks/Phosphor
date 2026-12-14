@@ -22,6 +22,7 @@ struct ClientHot
     pid_t pid = 0;
     uid_t uid = 0;
     gid_t gid = 0;
+    bool sandboxed = false;
 };
 
 struct ClientCold
@@ -81,6 +82,17 @@ public:
 
     [[nodiscard]] ClientId trackClient(wl_client* client);
     [[nodiscard]] ClientId findClient(wl_client* client) const noexcept;
+    void setClientSandboxed(wl_client* client, bool sandboxed) noexcept
+    {
+        if (ClientHot* ch = m_clients.hot(findClient(client))) {
+            ch->sandboxed = sandboxed;
+        }
+    }
+    [[nodiscard]] bool isClientSandboxed(wl_client* client) const noexcept
+    {
+        const ClientHot* ch = m_clients.hot(findClient(client));
+        return ch != nullptr && ch->sandboxed;
+    }
     [[nodiscard]] std::size_t clientCount() const noexcept
     {
         return m_clients.size();
