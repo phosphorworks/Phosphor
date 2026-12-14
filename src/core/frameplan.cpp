@@ -139,7 +139,7 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
         return plan;
     }
     if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActive()
-        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -331,7 +331,7 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
         return plan;
     }
     if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActive()
-        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -521,6 +521,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.directScanoutEligible = false;
     outPlan.directScanout = DirectScanoutPlan{};
     outPlan.overlayPlane = OverlayPlanePlan{};
+    outPlan.accessibilityZoom = kMinZoomFactor;
+    outPlan.accessibilityCenterX = 0.5f;
+    outPlan.accessibilityCenterY = 0.5f;
+    outPlan.accessibilityInvertColors = false;
+    outPlan.accessibilityGrayscale = false;
     outPlan.backgroundColor = backgroundColor;
 
     const OutputHot* const oh = compositor.outputs().hot(outputId);
@@ -536,7 +541,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.sdrBrightnessNits = oh->sdrBrightnessNits;
     outPlan.colorDescription = oh->colorDescription;
 
-    // DPMS power off (zwlr_output_power_v1): blank the output to opaque black with no surface draws.
+    // DPMS power off (zwlr_output_power_v1): blank the output to opaque black with no surface draws
+    // and without applying accessibility zoom or color inversion.
     if (!oh->powerOn) {
         const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
         outPlan.backgroundColor = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -546,6 +552,13 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         outPlan.needsBackgroundClear = true;
         return;
     }
+
+    const AccessibilityState& a11y = compositor.accessibilityState();
+    outPlan.accessibilityZoom = a11y.zoomFactor;
+    outPlan.accessibilityCenterX = a11y.centerX;
+    outPlan.accessibilityCenterY = a11y.centerY;
+    outPlan.accessibilityInvertColors = a11y.invertColors;
+    outPlan.accessibilityGrayscale = a11y.grayscale;
 
     const RectI outputBounds = oh->logicalGeometry;
     const bool forceRerender = hasDebugMode(debugMode, DebugRenderMode::DamageRerender);
@@ -564,6 +577,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
 
     if (logicalDamage.isEmpty()) {
         return;
+    }
+    if (outPlan.hasAccessibilityPostPass()) {
+        logicalDamage.clear();
+        logicalDamage.add(outputBounds);
     }
 
     auto drawList = arena.makeVector<DrawListEntry>(compositor.scene().nodeCount());
@@ -966,7 +983,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     // Software cursor drawn on top of all scene layers when intersecting this output
     // (omitted when the backend is actively displaying the hardware cursor plane).
     bool cursorOnOutput = false;
-    const bool hwCursor = compositor.backend() && compositor.backend()->usesHardwareCursor(outputId);
+    const bool hwCursor = !compositor.hasAccessibilityPostPass() && compositor.backend()
+        && compositor.backend()->usesHardwareCursor(outputId);
     if (!hwCursor && cursor.visible && cursor.width > 0 && cursor.height > 0) {
         const RectI cursorLogical{cursor.logicalX - cursor.hotspotX, cursor.logicalY - cursor.hotspotY, cursor.width,
                                   cursor.height};

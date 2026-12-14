@@ -815,3 +815,51 @@ set_property(TEST test_phase13b_hdr_color_yuv APPEND PROPERTY ENVIRONMENT_MODIFI
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+phosphor_add_test_client_header(TEST_TEXT_INPUT_V3_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/text-input/text-input-unstable-v3.xml"
+    "text-input-unstable-v3")
+phosphor_add_test_client_header(TEST_INPUT_METHOD_V2_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/input-method-unstable-v2.xml"
+    "input-method-unstable-v2")
+
+add_executable(test_phase13c_input_method_zoom
+    test_phase13c_input_method_zoom.cpp
+    "${TEST_TEXT_INPUT_V3_CLIENT_HDR}"
+    "${TEST_INPUT_METHOD_V2_CLIENT_HDR}"
+    "${TEST_VKB_CLIENT_HDR}"
+)
+add_dependencies(test_phase13c_input_method_zoom phosphor_wayland_backend)
+target_include_directories(test_phase13c_input_method_zoom
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase13c_input_method_zoom
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_session
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase13c_input_method_zoom PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase13c_input_method_zoom COMMAND test_phase13c_input_method_zoom)
+phosphor_configure_test_properties(test_phase13c_input_method_zoom)
+set_property(TEST test_phase13c_input_method_zoom APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13c_input_method_zoom/config"
+)
+set_property(TEST test_phase13c_input_method_zoom APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

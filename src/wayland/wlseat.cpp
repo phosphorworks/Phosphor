@@ -205,7 +205,7 @@ void WlSeatGlobal::sendKeyboardEnterToClient(wl_client* client, wl_resource* sur
     wl_array keys;
     wl_array_init(&keys);
     for (const std::uint32_t keycode : m_compositor->input().pressedKeys()) {
-        if (m_compositor->input().isKeySuppressed(keycode)) {
+        if (m_compositor->input().isKeySuppressed(keycode) || m_compositor->textInputMethod().isKeyGrabbed(keycode)) {
             continue;
         }
         if (void* ptr = wl_array_add(&keys, sizeof(std::uint32_t))) {
@@ -255,6 +255,7 @@ void WlSeatGlobal::setKeyboardFocus(SurfaceId surfaceId)
             sendKeyboardEnterToClient(newClient, newRes, enterSerial);
         }
     }
+    m_compositor->textInputMethod().onKeyboardFocusChanged(oldFocus, surfaceId);
 }
 
 void WlSeatGlobal::sendKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed)
@@ -1055,7 +1056,8 @@ void WlSeatGlobal::seatGetKeyboard(wl_client* client, wl_resource* resource, std
             wl_array keys;
             wl_array_init(&keys);
             for (const std::uint32_t keycode : self->m_compositor->input().pressedKeys()) {
-                if (self->m_compositor->input().isKeySuppressed(keycode)) {
+                if (self->m_compositor->input().isKeySuppressed(keycode)
+                    || self->m_compositor->textInputMethod().isKeyGrabbed(keycode)) {
                     continue;
                 }
                 if (void* ptr = wl_array_add(&keys, sizeof(std::uint32_t))) {
@@ -1727,13 +1729,17 @@ void WlSeatGlobal::vkbKey(wl_client*, wl_resource* resource, std::uint32_t time,
     const bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
     auto it = std::find(bind->pressedKeys.begin(), bind->pressedKeys.end(), key);
     if (pressed) {
-        if (it == bind->pressedKeys.end() && bind->pressedKeys.size() < InputManager::MaxPressedKeys) {
-            bind->pressedKeys.push_back(key);
+        if (it != bind->pressedKeys.end() || bind->pressedKeys.size() >= InputManager::MaxPressedKeys) {
+            return;
         }
-    } else if (it != bind->pressedKeys.end()) {
+        bind->pressedKeys.push_back(key);
+    } else {
+        if (it == bind->pressedKeys.end()) {
+            return;
+        }
         bind->pressedKeys.erase(it);
     }
-    bind->owner->m_compositor->injectKey(time, key, pressed);
+    bind->owner->m_compositor->injectKey(time, key, pressed, /*fromVirtualKeyboard=*/true);
 }
 
 void WlSeatGlobal::vkbModifiers(wl_client*, wl_resource* resource, std::uint32_t depressed, std::uint32_t latched,
@@ -1748,7 +1754,7 @@ void WlSeatGlobal::vkbModifiers(wl_client*, wl_resource* resource, std::uint32_t
                                "keymap must be set before sending virtual keyboard modifiers");
         return;
     }
-    bind->owner->m_compositor->injectModifiers(depressed, latched, locked, group);
+    bind->owner->m_compositor->injectModifiers(depressed, latched, locked, group, /*fromVirtualKeyboard=*/true);
 }
 
 void WlSeatGlobal::vkbDestroy(wl_client*, wl_resource* resource)
@@ -1789,7 +1795,7 @@ void WlSeatGlobal::vkbMgrCreate(wl_client* client, wl_resource* resource, wl_res
         if (bind && bind->owner) {
             if (bind->owner->m_compositor) {
                 for (const std::uint32_t k : bind->pressedKeys) {
-                    bind->owner->m_compositor->injectKey(0, k, false);
+                    bind->owner->m_compositor->injectKey(0, k, false, /*fromVirtualKeyboard=*/true);
                 }
             }
             bind->owner->m_virtualKeyboardBindings.erase(r);

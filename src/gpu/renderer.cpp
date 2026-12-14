@@ -266,10 +266,12 @@ bool Renderer::loadShaders()
     m_colorQuadFrag = loadQsbShader(QStringLiteral(":/phosphor/shaders/color_quad.frag.qsb"));
     m_hdrEncodeFrag = loadQsbShader(QStringLiteral(":/phosphor/shaders/hdr_encode.frag.qsb"));
     m_yuvQuadFrag = loadQsbShader(QStringLiteral(":/phosphor/shaders/yuv_quad.frag.qsb"));
+    m_accessibilityZoomFrag = loadQsbShader(QStringLiteral(":/phosphor/shaders/accessibility_zoom.frag.qsb"));
     return m_quadVert.isValid() && m_quadFrag.isValid() && m_solidVert.isValid() && m_solidFrag.isValid()
         && m_gammaFrag.isValid() && m_boxShadowFrag.isValid() && m_kawaseDownFrag.isValid() && m_kawaseUpFrag.isValid()
         && m_blurCompositeFrag.isValid() && m_wobblyVert.isValid() && m_wobblyFrag.isValid()
-        && m_colorQuadFrag.isValid() && m_hdrEncodeFrag.isValid() && m_yuvQuadFrag.isValid();
+        && m_colorQuadFrag.isValid() && m_hdrEncodeFrag.isValid() && m_yuvQuadFrag.isValid()
+        && m_accessibilityZoomFrag.isValid();
 }
 
 bool Renderer::init(GpuDevice* device)
@@ -971,23 +973,24 @@ Renderer::GammaLutEntry* Renderer::uploadOutputGammaLut(Compositor& compositor, 
     return &entry;
 }
 
-bool Renderer::ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt)
+bool Renderer::ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt, bool useLinearSampler)
 {
     QRhiTexture* const sceneTexture = sceneRt.texture.get();
     if (!entry.texture || !sceneTexture || !m_ubo || sceneRt.id == 0) {
         return false;
     }
     if (entry.srb && entry.srbUboGeneration == m_uboGeneration && entry.srbSceneTargetId == sceneRt.id
-        && entry.srbSceneTexture == sceneTexture) {
+        && entry.srbSceneTexture == sceneTexture && entry.srbLinearSampler == useLinearSampler) {
         return true;
     }
     QRhi* const rhi = m_device->rhi();
     const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
     auto newSrb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
+    QRhiSampler* const sceneSampler = useLinearSampler ? m_sampler.get() : m_nearestSampler.get();
     newSrb->setBindings({
         QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(), sizeof(QuadParamsStd140)),
         QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, sceneTexture,
-                                                  m_nearestSampler.get()),
+                                                  sceneSampler),
         QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage, entry.texture.get(),
                                                   m_nearestSampler.get()),
     });
@@ -1001,6 +1004,7 @@ bool Renderer::ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sc
     entry.srbUboGeneration = m_uboGeneration;
     entry.srbSceneTargetId = sceneRt.id;
     entry.srbSceneTexture = sceneTexture;
+    entry.srbLinearSampler = useLinearSampler;
     return true;
 }
 
@@ -1084,6 +1088,13 @@ QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, Pi
         pipe->setShaderStages({
             {QRhiShaderStage::Vertex, m_quadVert},
             {QRhiShaderStage::Fragment, m_hdrEncodeFrag},
+        });
+        pipe->setShaderResourceBindings(m_texturedLayoutSrb.get());
+        break;
+    case PipelineKind::AccessibilityZoom:
+        pipe->setShaderStages({
+            {QRhiShaderStage::Vertex, m_quadVert},
+            {QRhiShaderStage::Fragment, m_accessibilityZoomFrag},
         });
         pipe->setShaderResourceBindings(m_texturedLayoutSrb.get());
         break;
@@ -1674,7 +1685,9 @@ void Renderer::fillHdrEncodeParams(const OutputFramePlan& outPlan, bool encodeTo
     QuadDrawItem quad;
     quad.op = DrawOpKind::OffscreenTexture;
     quad.dstPixels = RectI{0, 0, outPlan.pixelWidth, outPlan.pixelHeight};
-    quad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+    const ZoomSrcUv uv =
+        computeZoomSrcUv(outPlan.accessibilityZoom, outPlan.accessibilityCenterX, outPlan.accessibilityCenterY);
+    quad.srcUv = {uv.u0, uv.v0, uv.u1, uv.v1};
     quad.opacity = 1.0f;
     quad.opaque = true;
     quad.formatFlags = QuadFormatFlags::IgnoreAlpha;
@@ -1687,6 +1700,7 @@ void Renderer::fillHdrEncodeParams(const OutputFramePlan& outPlan, bool encodeTo
 
     QuadParamsStd140 base{};
     fillQuadParams(quad, outPlan.pixelWidth, outPlan.pixelHeight, base);
+    base.flags[2] = static_cast<std::int32_t>(outPlan.accessibilityFilterFlags());
     std::memcpy(&outParams, &base, sizeof(base));
 
     const std::array<float, 12> mat = encodeToSrgbCapture
@@ -2044,6 +2058,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         PooledRenderTarget* gammaSceneRt = nullptr;
         GammaLutEntry* gammaLut = nullptr;
         std::uint32_t gammaUboSlot = 0;
+        PooledRenderTarget* zoomSceneRt = nullptr;
+        QRhiGraphicsPipeline* zoomPipe = nullptr;
+        QRhiShaderResourceBindings* zoomSrb = nullptr;
+        std::uint32_t zoomUboSlot = 0;
         PooledRenderTarget* hdrSceneRt = nullptr;
         QRhiGraphicsPipeline* hdrPipe = nullptr;
         QRhiShaderResourceBindings* hdrSrb = nullptr;
@@ -2106,11 +2124,14 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 const auto uboStages =
                     QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
                 auto srb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
+                const OutputHot* const ohHdr = compositor.outputs().hot(out.output);
+                const bool hdrA11yZoom = (!ohHdr || ohHdr->powerOn) && out.isAccessibilityZoomed();
+                QRhiSampler* const hdrSampler = hdrA11yZoom ? m_sampler.get() : m_nearestSampler.get();
                 srb->setBindings({
                     QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
                                                                               sizeof(ColorParamsStd140)),
                     QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage,
-                                                              hdrRt->texture.get(), m_nearestSampler.get()),
+                                                              hdrRt->texture.get(), hdrSampler),
                 });
                 if (srb->create()) {
                     po.hdrSceneRt = hdrRt;
@@ -2378,6 +2399,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             po.debugOverlays.push_back(pd);
         }
 
+        const OutputHot* const ohPower = compositor.outputs().hot(out.output);
+        const bool outputPowered = !ohPower || ohPower->powerOn;
         if (po.effectiveHdr && po.hdrSceneRt) {
             const bool isCapture = po.target.isCaptureTarget();
             const bool swizzle10Rb = !isCapture && po.target.dmabufSwapchain
@@ -2386,20 +2409,33 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             const std::uint32_t hSlot = nextUboSlot++;
             ColorParamsStd140 hParams{};
             fillHdrEncodeParams(out, isCapture, swizzle10Rb, hParams);
+            if (!outputPowered) {
+                hParams.srcUv[0] = 0.0f;
+                hParams.srcUv[1] = 0.0f;
+                hParams.srcUv[2] = 1.0f;
+                hParams.srcUv[3] = 1.0f;
+                hParams.flags[2] = 0;
+            }
             std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(hSlot) * m_uboStride, &hParams, sizeof(hParams));
             po.hdrEncodeUboSlot = hSlot;
         } else if (!po.effectiveHdr) {
+            const bool a11yActive = outputPowered && out.hasAccessibilityPostPass();
+            const bool isZoomed = outputPowered && out.isAccessibilityZoomed();
+            const ZoomSrcUv uv = a11yActive
+                ? computeZoomSrcUv(out.accessibilityZoom, out.accessibilityCenterX, out.accessibilityCenterY)
+                : ZoomSrcUv{};
+            const std::int32_t a11yFlags = a11yActive ? static_cast<std::int32_t>(out.accessibilityFilterFlags()) : 0;
             if (GammaLutEntry* const lut = uploadOutputGammaLut(compositor, out.output, cb)) {
                 if (PooledRenderTarget* const sceneRt =
                         m_rtPool.acquire(rhi, QSize(out.pixelWidth, out.pixelHeight), QRhiTexture::RGBA8, m_frameSerial,
                                          /*preserveContents=*/out.hasLiveBlur)) {
-                    if (ensureGammaSrb(*lut, *sceneRt)) {
+                    if (ensureGammaSrb(*lut, *sceneRt, isZoomed)) {
                         po.gammaSceneRt = sceneRt;
                         po.gammaLut = lut;
                         QuadDrawItem gammaQuad;
                         gammaQuad.op = DrawOpKind::OffscreenTexture;
                         gammaQuad.dstPixels = RectI{0, 0, out.pixelWidth, out.pixelHeight};
-                        gammaQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+                        gammaQuad.srcUv = {uv.u0, uv.v0, uv.u1, uv.v1};
                         gammaQuad.colorRgba = {1.0f / static_cast<float>(lut->lutSize), 0.0f, 0.0f, 1.0f};
                         gammaQuad.opacity = 1.0f;
                         gammaQuad.opaque = true;
@@ -2411,9 +2447,53 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                         QuadParamsStd140 gParams{};
                         fillQuadParams(gammaQuad, out.pixelWidth, out.pixelHeight, gParams);
                         gParams.flags[2] = lut->lutSize;
+                        gParams.flags[3] = a11yFlags;
                         std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(gSlot) * m_uboStride, &gParams,
                                     sizeof(gParams));
                         po.gammaUboSlot = gSlot;
+                    }
+                }
+            }
+            if (!po.gammaSceneRt && a11yActive) {
+                QRhiGraphicsPipeline* const zp =
+                    pipelineFor(target.renderPassDesc(), PipelineKind::AccessibilityZoom, /*blendEnabled=*/false);
+                PooledRenderTarget* const zRt = zp
+                    ? m_rtPool.acquire(rhi, QSize(out.pixelWidth, out.pixelHeight), QRhiTexture::RGBA8, m_frameSerial,
+                                       /*preserveContents=*/out.hasLiveBlur)
+                    : nullptr;
+                if (zRt && zRt->texture && zp) {
+                    const auto uboStages =
+                        QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
+                    QRhiSampler* const zoomSampler = isZoomed ? m_sampler.get() : m_nearestSampler.get();
+                    auto srb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
+                    srb->setBindings({
+                        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
+                                                                                  sizeof(QuadParamsStd140)),
+                        QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage,
+                                                                  zRt->texture.get(), zoomSampler),
+                    });
+                    if (srb->create()) {
+                        po.zoomSceneRt = zRt;
+                        po.zoomPipe = zp;
+                        po.zoomSrb = srb.get();
+                        m_transientOffscreenSrbs.push_back(std::move(srb));
+                        QuadDrawItem zoomQuad;
+                        zoomQuad.op = DrawOpKind::OffscreenTexture;
+                        zoomQuad.dstPixels = RectI{0, 0, out.pixelWidth, out.pixelHeight};
+                        zoomQuad.srcUv = {uv.u0, uv.v0, uv.u1, uv.v1};
+                        zoomQuad.opacity = 1.0f;
+                        zoomQuad.opaque = true;
+                        zoomQuad.formatFlags = QuadFormatFlags::IgnoreAlpha;
+                        if (rhi->isYUpInFramebuffer()) {
+                            zoomQuad.formatFlags = zoomQuad.formatFlags | QuadFormatFlags::YInvert;
+                        }
+                        const std::uint32_t zSlot = nextUboSlot++;
+                        QuadParamsStd140 zParams{};
+                        fillQuadParams(zoomQuad, out.pixelWidth, out.pixelHeight, zParams);
+                        zParams.flags[2] = a11yFlags;
+                        std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(zSlot) * m_uboStride, &zParams,
+                                    sizeof(zParams));
+                        po.zoomUboSlot = zSlot;
                     }
                 }
             }
@@ -2578,8 +2658,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             ? pipelineFor(finalRpDesc, PipelineKind::GammaLut, /*blendEnabled=*/false)
             : nullptr;
         const bool useGammaPass = (gPipe != nullptr);
-        const bool useIntermediateScene = useHdrEncodePass || useGammaPass;
-        PooledRenderTarget* const intermediateRt = useHdrEncodePass ? po.hdrSceneRt : po.gammaSceneRt;
+        const bool useZoomPass = (!useHdrEncodePass && !useGammaPass && po.zoomSceneRt && po.zoomPipe && po.zoomSrb);
+        const bool useIntermediateScene = useHdrEncodePass || useGammaPass || useZoomPass;
+        PooledRenderTarget* const intermediateRt =
+            useHdrEncodePass ? po.hdrSceneRt : (useGammaPass ? po.gammaSceneRt : po.zoomSceneRt);
         QRhiTextureRenderTarget* const sceneRt = useIntermediateScene ? intermediateRt->renderTarget.get() : finalRt;
         QRhiRenderPassDescriptor* const sceneRpDesc =
             useIntermediateScene ? intermediateRt->renderPassDesc.get() : finalRpDesc;
@@ -2594,7 +2676,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             passClear = QColor::fromRgbF(std::max(0.0f, m[0] * lr + m[4] * lg + m[8] * lb),
                                          std::max(0.0f, m[1] * lr + m[5] * lg + m[9] * lb),
                                          std::max(0.0f, m[2] * lr + m[6] * lg + m[10] * lb), 1.0f);
-        } else if (useGammaPass) {
+        } else if (useGammaPass || useZoomPass) {
             passClear = QColor::fromRgbF(out.backgroundColor[0], out.backgroundColor[1], out.backgroundColor[2], 1.0f);
         }
 
@@ -2765,21 +2847,27 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             cb->setShaderResources(hdrSrb, 1, &dynOffset);
             const QRhiCommandBuffer::VertexInput vbufBinding(m_quadVbo.get(), 0);
             cb->setVertexInput(0, 1, &vbufBinding);
-            const auto& hdrClips = !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
-            for (std::size_t r = 0; r < hdrClips.size(); ++r) {
-                const RectI clipped = clampToTarget(hdrClips[r], out.pixelWidth, out.pixelHeight);
-                if (clipped.isEmpty()) {
-                    continue;
-                }
-                cb->setScissor(toRhiScissor(clipped, out.pixelHeight));
+            if (out.hasAccessibilityPostPass()) {
+                cb->setScissor(toRhiScissor(RectI{0, 0, out.pixelWidth, out.pixelHeight}, out.pixelHeight));
                 cb->draw(4);
                 ++m_stats.drawsSubmitted;
+            } else {
+                const auto& hdrClips = !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
+                for (std::size_t r = 0; r < hdrClips.size(); ++r) {
+                    const RectI clipped = clampToTarget(hdrClips[r], out.pixelWidth, out.pixelHeight);
+                    if (clipped.isEmpty()) {
+                        continue;
+                    }
+                    cb->setScissor(toRhiScissor(clipped, out.pixelHeight));
+                    cb->draw(4);
+                    ++m_stats.drawsSubmitted;
+                }
             }
             cb->endPass();
             ++m_stats.hdrFramesRendered;
         } else if (useGammaPass) {
             // finalRt preserves undamaged swapchain pixels (PreserveColorContents), so
-            // scissor the 1:1 gamma LUT blit strictly to fbDamageClipsPx (or renderDamagePx).
+            // scissor the 1:1 gamma LUT blit to fbDamageClipsPx (or full output when zoomed/filtered).
             cb->beginPass(finalRt, QColor(0, 0, 0, 0), {1.0f, 0});
             cb->setGraphicsPipeline(gPipe);
             cb->setViewport(
@@ -2788,16 +2876,35 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             cb->setShaderResources(po.gammaLut->srb.get(), 1, &dynOffset);
             const QRhiCommandBuffer::VertexInput vbufBinding(m_quadVbo.get(), 0);
             cb->setVertexInput(0, 1, &vbufBinding);
-            const auto& gammaClips = !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
-            for (std::size_t r = 0; r < gammaClips.size(); ++r) {
-                const RectI clipped = clampToTarget(gammaClips[r], out.pixelWidth, out.pixelHeight);
-                if (clipped.isEmpty()) {
-                    continue;
-                }
-                cb->setScissor(toRhiScissor(clipped, out.pixelHeight));
+            if (out.hasAccessibilityPostPass()) {
+                cb->setScissor(toRhiScissor(RectI{0, 0, out.pixelWidth, out.pixelHeight}, out.pixelHeight));
                 cb->draw(4);
                 ++m_stats.drawsSubmitted;
+            } else {
+                const auto& gammaClips = !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
+                for (std::size_t r = 0; r < gammaClips.size(); ++r) {
+                    const RectI clipped = clampToTarget(gammaClips[r], out.pixelWidth, out.pixelHeight);
+                    if (clipped.isEmpty()) {
+                        continue;
+                    }
+                    cb->setScissor(toRhiScissor(clipped, out.pixelHeight));
+                    cb->draw(4);
+                    ++m_stats.drawsSubmitted;
+                }
             }
+            cb->endPass();
+        } else if (useZoomPass) {
+            cb->beginPass(finalRt, QColor(0, 0, 0, 0), {1.0f, 0});
+            cb->setGraphicsPipeline(po.zoomPipe);
+            cb->setViewport(
+                QRhiViewport(0.0f, 0.0f, static_cast<float>(out.pixelWidth), static_cast<float>(out.pixelHeight)));
+            const QRhiCommandBuffer::DynamicOffset dynOffset(0, static_cast<quint32>(po.zoomUboSlot * m_uboStride));
+            cb->setShaderResources(po.zoomSrb, 1, &dynOffset);
+            const QRhiCommandBuffer::VertexInput vbufBinding(m_quadVbo.get(), 0);
+            cb->setVertexInput(0, 1, &vbufBinding);
+            cb->setScissor(toRhiScissor(RectI{0, 0, out.pixelWidth, out.pixelHeight}, out.pixelHeight));
+            cb->draw(4);
+            ++m_stats.drawsSubmitted;
             cb->endPass();
         }
         if (po.target.captureReadback && po.target.texture()) {
@@ -4068,7 +4175,8 @@ bool Renderer::handleCaptureOutputRgba(void* userData, OutputId outputId, bool p
     const bool cursorOnOutput = cur.visible && cur.width > 0 && cur.height > 0
         && RectI{cur.logicalX - cur.hotspotX, cur.logicalY - cur.hotspotY, cur.width, cur.height}.intersects(
             oh->logicalGeometry);
-    const bool hwCursor = comp.backend() && comp.backend()->usesHardwareCursor(outputId);
+    const bool hwCursor =
+        !comp.hasAccessibilityPostPass() && comp.backend() && comp.backend()->usesHardwareCursor(outputId);
     const bool swapchainHasCursor = cursorOnOutput && !hwCursor;
 
     // Use the already-presented swapchain buffer when direct scanout, overlay promotion, and HDR

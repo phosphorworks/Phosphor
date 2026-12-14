@@ -14,7 +14,7 @@ layout(std140, binding = 0) uniform ColorParams {
     vec4 srcUv;
     vec4 colorRgba;
     vec4 cornerRadiiPx;
-    ivec4 flags;          // y bit1 = swizzleRB (XRGB2101010 / ARGB2101010)
+    ivec4 flags;          // y bit1 = swizzleRB (XRGB2101010 / ARGB2101010), z bit0 = invertColors, z bit1 = grayscale
     vec4 cutoutRectPx;
     vec4 cutoutRadiiPx;
     vec4 shadowParams;
@@ -65,6 +65,11 @@ void main()
 {
     vec4 c = texture(uTexture, vTexCoord);
     vec3 lin = sanitizeNonNeg(c.rgb);
+    if ((flags.z & 2) != 0) {
+        // Rec. 2020 luminance weights for the linear BT.2020 scene buffer.
+        float luma = dot(lin, vec3(0.2627, 0.6780, 0.0593));
+        lin = vec3(luma);
+    }
 
     vec3 outRgb;
     if (colorFlags.y == 5) {
@@ -72,6 +77,10 @@ void main()
         float maxNits = max(dstLuminance.y, refNits);
         vec3 nits = min(lin * refNits, vec3(maxNits));
         outRgb = pqOetfFromNits(nits);
+        if ((flags.z & 1) != 0) {
+            vec3 pqMax = pqOetfFromNits(vec3(maxNits));
+            outRgb = max(pqMax - outRgb, vec3(0.0));
+        }
     } else {
         // Tone-map HDR linear scene (BT.2020) to SDR sRGB (for 8-bit capture readback).
         mat3 primMat = mat3(primariesCol0.xyz, primariesCol1.xyz, primariesCol2.xyz);
@@ -82,6 +91,9 @@ void main()
             srgbLin *= (mappedY / y);
         }
         outRgb = srgbOetf(srgbLin);
+        if ((flags.z & 1) != 0) {
+            outRgb = vec3(1.0) - clamp(outRgb, 0.0, 1.0);
+        }
     }
 
     vec4 outColor = vec4(outRgb, 1.0);

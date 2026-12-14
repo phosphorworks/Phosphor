@@ -473,6 +473,72 @@ bool PhosphorConfigManager::reload()
         }
     }
 
+    if (root.contains(QLatin1String("accessibility"))) {
+        const QJsonValue a11yVal = root.value(QLatin1String("accessibility"));
+        if (!a11yVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object accessibility section";
+        } else {
+            const QJsonObject a11yObj = a11yVal.toObject();
+            if (a11yObj.contains(QLatin1String("zoom"))) {
+                const QJsonValue v = a11yObj.value(QLatin1String("zoom"));
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid accessibility.zoom setting";
+                } else {
+                    const double clamped = std::clamp(v.toDouble(), static_cast<double>(kMinZoomFactor),
+                                                      static_cast<double>(kMaxZoomFactor));
+                    next.accessibility.zoomFactor = clampZoomFactor(static_cast<float>(clamped));
+                }
+            }
+            if (a11yObj.contains(QLatin1String("zoomStep"))) {
+                const QJsonValue v = a11yObj.value(QLatin1String("zoomStep"));
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid accessibility.zoomStep setting";
+                } else {
+                    const double clamped =
+                        std::clamp(v.toDouble(), kMinZoomStepDouble, static_cast<double>(kMaxZoomStep));
+                    next.accessibility.zoomStep = clampZoomStep(static_cast<float>(clamped));
+                }
+            }
+            if (a11yObj.contains(QLatin1String("zoomTracking"))) {
+                const QJsonValue v = a11yObj.value(QLatin1String("zoomTracking"));
+                if (!v.isString()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-string accessibility.zoomTracking setting";
+                } else {
+                    const std::string modeStr = v.toString().trimmed().toStdString();
+                    if (const auto parsed = parseZoomTrackingMode(modeStr)) {
+                        next.accessibility.trackingMode = *parsed;
+                    } else {
+                        qCWarning(lcPhosphorConfig) << "Ignoring unknown accessibility.zoomTracking setting";
+                    }
+                }
+            }
+            if (a11yObj.contains(QLatin1String("followPointer"))) {
+                const QJsonValue v = a11yObj.value(QLatin1String("followPointer"));
+                if (!v.isBool()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean accessibility.followPointer setting";
+                } else {
+                    next.accessibility.followPointer = v.toBool();
+                }
+            }
+            if (a11yObj.contains(QLatin1String("invertColors"))) {
+                const QJsonValue v = a11yObj.value(QLatin1String("invertColors"));
+                if (!v.isBool()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean accessibility.invertColors setting";
+                } else {
+                    next.accessibility.invertColors = v.toBool();
+                }
+            }
+            if (a11yObj.contains(QLatin1String("grayscale"))) {
+                const QJsonValue v = a11yObj.value(QLatin1String("grayscale"));
+                if (!v.isBool()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean accessibility.grayscale setting";
+                } else {
+                    next.accessibility.grayscale = v.toBool();
+                }
+            }
+        }
+    }
+
     m_data = std::move(next);
     m_usingDefaults = false;
     m_hasLoadedValidConfig = true;
@@ -488,6 +554,10 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setAllowTearing(m_data.allowTearing);
     compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits));
     compositor.setGlobalHdr(m_data.hdr);
+    AccessibilityState nextAccessibility = m_data.accessibility;
+    nextAccessibility.centerX = compositor.accessibilityState().centerX;
+    nextAccessibility.centerY = compositor.accessibilityState().centerY;
+    compositor.setAccessibilityState(nextAccessibility);
 
     compositor.input().setFocusPolicy(m_data.focusPolicy);
     compositor.input().setRaiseOnClick(m_data.raiseOnClick);
@@ -589,10 +659,20 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     disp.insert(QStringLiteral("hdr"), m_data.hdr);
     disp.insert(QStringLiteral("sdrBrightnessNits"), m_data.sdrBrightnessNits);
 
+    QVariantMap a11y;
+    a11y.insert(QStringLiteral("zoom"), static_cast<double>(m_data.accessibility.zoomFactor));
+    a11y.insert(QStringLiteral("zoomStep"), static_cast<double>(m_data.accessibility.zoomStep));
+    a11y.insert(QStringLiteral("zoomTracking"),
+                QString::fromLatin1(zoomTrackingModeName(m_data.accessibility.trackingMode)));
+    a11y.insert(QStringLiteral("followPointer"), m_data.accessibility.followPointer);
+    a11y.insert(QStringLiteral("invertColors"), m_data.accessibility.invertColors);
+    a11y.insert(QStringLiteral("grayscale"), m_data.accessibility.grayscale);
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
     root.insert(QStringLiteral("lastError"), m_lastError);
+    root.insert(QStringLiteral("accessibility"), a11y);
     root.insert(QStringLiteral("decorations"), dec);
     root.insert(QStringLiteral("display"), disp);
     root.insert(QStringLiteral("effects"), fx);

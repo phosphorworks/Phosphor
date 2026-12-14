@@ -228,6 +228,7 @@ private:
         ColorTextured = 8,
         YuvTextured = 9,
         HdrEncode = 10,
+        AccessibilityZoom = 11,
     };
 
     struct StaticBlurCacheEntry
@@ -273,6 +274,7 @@ private:
         std::uint64_t srbUboGeneration = 0;
         std::uint32_t srbSceneTargetId = 0;
         QRhiTexture* srbSceneTexture = nullptr;
+        bool srbLinearSampler = false;
     };
 
     struct ExternalTextureEntry
@@ -376,7 +378,8 @@ private:
     [[nodiscard]] bool ensureDmabufYuvSrb(ClientDmabufPool::ImportedEntry& entry);
     [[nodiscard]] bool ensureExternalSrb(ExternalTextureEntry& entry);
     [[nodiscard]] GammaLutEntry* uploadOutputGammaLut(Compositor& compositor, OutputId outputId, QRhiCommandBuffer* cb);
-    [[nodiscard]] bool ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt);
+    [[nodiscard]] bool ensureGammaSrb(GammaLutEntry& entry, const PooledRenderTarget& sceneRt,
+                                      bool useLinearSampler = false);
     [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, PipelineKind kind,
                                                     bool blendEnabled);
     [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
@@ -475,6 +478,7 @@ private:
     QShader m_colorQuadFrag;
     QShader m_hdrEncodeFrag;
     QShader m_yuvQuadFrag;
+    QShader m_accessibilityZoomFrag;
 
     std::unique_ptr<QRhiBuffer> m_quadVbo;
     std::unique_ptr<QRhiBuffer> m_wobblyVbo;
