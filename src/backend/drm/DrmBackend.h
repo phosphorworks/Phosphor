@@ -137,6 +137,34 @@ public:
     {
         return m_kms.setOutputAdaptiveSync(outputId, enabled);
     }
+    [[nodiscard]] bool supportsHdr(OutputId outputId) const noexcept override
+    {
+        return m_kms.supportsHdr(outputId);
+    }
+    bool setOutputHdr(OutputId outputId, bool enabled, const ColorImageDescription& description) override
+    {
+        return m_kms.setOutputHdr(outputId, enabled, description);
+    }
+    [[nodiscard]] bool supportsOverlayPlanes(OutputId outputId) const noexcept override
+    {
+        return m_kms.supportsOverlayPlanes(outputId);
+    }
+    [[nodiscard]] std::vector<DrmFormatModifier> overlayPlaneFormats(OutputId outputId) const override
+    {
+        return m_kms.overlayPlaneFormats(outputId);
+    }
+    [[nodiscard]] bool testOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer) override
+    {
+        return m_kms.testOverlayPlane(outputId, buffer);
+    }
+    bool stageOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer, int acquireSyncFd) override
+    {
+        return m_kms.stageOverlayPlane(outputId, buffer, acquireSyncFd);
+    }
+    void clearOverlayPlanes(OutputId outputId) override
+    {
+        m_kms.clearOverlayPlanes(outputId);
+    }
     void applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet) override;
 
     /// Trigger a connector hotplug / link-status reprobe explicitly (also called from udev).

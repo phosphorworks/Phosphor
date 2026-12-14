@@ -42,8 +42,13 @@ public:
     struct ImportedEntry
     {
         std::unique_ptr<QRhiTexture> texture;
+        std::unique_ptr<QRhiTexture> yuvPlane1Tex;
+        std::unique_ptr<QRhiTexture> yuvPlane2Tex;
         std::unique_ptr<QRhiShaderResourceBindings> srb;
+        std::unique_ptr<QRhiShaderResourceBindings> yuvSrb;
         VkImage image = VK_NULL_HANDLE;
+        std::array<VkImage, 3> images{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        std::uint32_t imageCount = 0;
         std::array<VkDeviceMemory, 4> memories{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         std::uint32_t memoryCount = 0;
         std::int32_t width = 0;
@@ -51,6 +56,8 @@ public:
         std::uint32_t drmFormat = 0;
         std::uint64_t modifier = kDrmFormatModInvalid;
         std::uint64_t srbUboGeneration = 0;
+        std::uint64_t yuvSrbUboGeneration = 0;
+        bool isYuv = false;
         bool acquired = false;
         bool sampledEver = false;
     };
@@ -139,7 +146,8 @@ private:
 
     struct RetiredVulkanEntry
     {
-        VkImage image = VK_NULL_HANDLE;
+        std::array<VkImage, 3> images{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        std::uint32_t imageCount = 0;
         std::array<VkDeviceMemory, 4> memories{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         std::uint32_t memoryCount = 0;
         std::uint64_t retireFrameSerial = 0;
@@ -188,9 +196,11 @@ private:
     };
 
     [[nodiscard]] bool loadProcs(GpuDevice& device);
+    [[nodiscard]] bool importYuvBuffer(BufferId bufferId, const ClientDmabufDesc& desc);
     [[nodiscard]] CmdSlot* acquireCmdSlot();
     void pollCmdSlots() noexcept;
-    void freeVulkanEntry(VkImage image, const std::array<VkDeviceMemory, 4>& memories, std::uint32_t count) noexcept;
+    void freeVulkanEntry(const std::array<VkImage, 3>& images, std::uint32_t imageCount,
+                         const std::array<VkDeviceMemory, 4>& memories, std::uint32_t memCount) noexcept;
 
     GpuDevice* m_device = nullptr;
     VkDevice m_vkDevice = VK_NULL_HANDLE;

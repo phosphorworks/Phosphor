@@ -215,17 +215,21 @@ bool ClientDmabufPool::init(GpuDevice* device)
     return true;
 }
 
-void ClientDmabufPool::freeVulkanEntry(VkImage image, const std::array<VkDeviceMemory, 4>& memories,
-                                       std::uint32_t count) noexcept
+void ClientDmabufPool::freeVulkanEntry(const std::array<VkImage, 3>& images, std::uint32_t imageCount,
+                                       const std::array<VkDeviceMemory, 4>& memories, std::uint32_t memCount) noexcept
 {
     if (m_vkDevice == VK_NULL_HANDLE) {
         return;
     }
-    if (image != VK_NULL_HANDLE && m_vk.destroyImage) {
-        m_vk.destroyImage(m_vkDevice, image, nullptr);
+    if (m_vk.destroyImage) {
+        for (std::uint32_t i = 0; i < imageCount && i < 3; ++i) {
+            if (images[i] != VK_NULL_HANDLE) {
+                m_vk.destroyImage(m_vkDevice, images[i], nullptr);
+            }
+        }
     }
     if (m_vk.freeMemory) {
-        for (std::uint32_t i = 0; i < count && i < 4; ++i) {
+        for (std::uint32_t i = 0; i < memCount && i < 4; ++i) {
             if (memories[i] != VK_NULL_HANDLE) {
                 m_vk.freeMemory(m_vkDevice, memories[i], nullptr);
             }
@@ -254,14 +258,17 @@ void ClientDmabufPool::shutdown()
     m_releaseBarriersScratch.clear();
 
     for (auto& [bid, entry] : m_entries) {
+        entry.yuvSrb.reset();
         entry.srb.reset();
+        entry.yuvPlane2Tex.reset();
+        entry.yuvPlane1Tex.reset();
         entry.texture.reset();
-        freeVulkanEntry(entry.image, entry.memories, entry.memoryCount);
+        freeVulkanEntry(entry.images, entry.imageCount, entry.memories, entry.memoryCount);
     }
     m_entries.clear();
 
     for (const RetiredVulkanEntry& r : m_retired) {
-        freeVulkanEntry(r.image, r.memories, r.memoryCount);
+        freeVulkanEntry(r.images, r.imageCount, r.memories, r.memoryCount);
     }
     m_retired.clear();
 
@@ -365,7 +372,312 @@ std::vector<DrmFormatModifier> ClientDmabufPool::queryImportableFormats() const
         }
     }
 
+    // Probe multi-plane YUV formats (NV12, P010, YUV420, YVU420) backed by per-plane single-plane VkImages.
+    const auto querySinglePlaneMods = [&](VkFormat vkFmt) -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> mods;
+        VkDrmFormatModifierPropertiesListEXT modList{};
+        modList.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+        VkFormatProperties2 fmtProps2{};
+        fmtProps2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        fmtProps2.pNext = &modList;
+        m_vk.getPhysFormatProps2(m_device->physicalDevice(), vkFmt, &fmtProps2);
+        if (modList.drmFormatModifierCount == 0) {
+            return mods;
+        }
+        std::vector<VkDrmFormatModifierPropertiesEXT> rawMods(modList.drmFormatModifierCount);
+        modList.pDrmFormatModifierProperties = rawMods.data();
+        m_vk.getPhysFormatProps2(m_device->physicalDevice(), vkFmt, &fmtProps2);
+        for (const auto& mp : rawMods) {
+            if (mp.drmFormatModifierPlaneCount != 1
+                || (mp.drmFormatModifierTilingFeatures & kRequiredSampledFeatures) != kRequiredSampledFeatures) {
+                continue;
+            }
+            VkPhysicalDeviceImageDrmFormatModifierInfoEXT drmModInfo{};
+            drmModInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+            drmModInfo.drmFormatModifier = mp.drmFormatModifier;
+            drmModInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            VkPhysicalDeviceExternalImageFormatInfo extInfo{};
+            extInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+            extInfo.pNext = &drmModInfo;
+            extInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            VkPhysicalDeviceImageFormatInfo2 imgFmtInfo{};
+            imgFmtInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+            imgFmtInfo.pNext = &extInfo;
+            imgFmtInfo.format = vkFmt;
+            imgFmtInfo.type = VK_IMAGE_TYPE_2D;
+            imgFmtInfo.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            imgFmtInfo.usage = kClientImageUsage;
+            VkExternalImageFormatProperties extProps{};
+            extProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+            VkImageFormatProperties2 imgFmtProps{};
+            imgFmtProps.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+            imgFmtProps.pNext = &extProps;
+            if (m_vk.getPhysImageFormatProps2(m_device->physicalDevice(), &imgFmtInfo, &imgFmtProps) == VK_SUCCESS
+                && (extProps.externalMemoryProperties.externalMemoryFeatures
+                    & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+                    != 0) {
+                mods.push_back(mp.drmFormatModifier);
+            }
+        }
+        return mods;
+    };
+
+    const auto r8Mods = querySinglePlaneMods(VK_FORMAT_R8_UNORM);
+    const auto rg8Mods = querySinglePlaneMods(VK_FORMAT_R8G8_UNORM);
+    for (const std::uint64_t mod : r8Mods) {
+        if (std::find(rg8Mods.begin(), rg8Mods.end(), mod) != rg8Mods.end()) {
+            result.push_back(DrmFormatModifier{DRM_FORMAT_NV12, mod});
+        }
+        result.push_back(DrmFormatModifier{DRM_FORMAT_YUV420, mod});
+        result.push_back(DrmFormatModifier{DRM_FORMAT_YVU420, mod});
+    }
+    const auto r16Mods = querySinglePlaneMods(VK_FORMAT_R16_UNORM);
+    const auto rg16Mods = querySinglePlaneMods(VK_FORMAT_R16G16_UNORM);
+    for (const std::uint64_t mod : r16Mods) {
+        if (std::find(rg16Mods.begin(), rg16Mods.end(), mod) != rg16Mods.end()) {
+            result.push_back(DrmFormatModifier{DRM_FORMAT_P010, mod});
+        }
+    }
+
     return result;
+}
+
+bool ClientDmabufPool::importYuvBuffer(BufferId bufferId, const ClientDmabufDesc& desc)
+{
+    const bool isBiplanar = (desc.drmFormat == DRM_FORMAT_NV12 || desc.drmFormat == DRM_FORMAT_P010);
+    const bool isP010 = (desc.drmFormat == DRM_FORMAT_P010);
+    const std::uint32_t expectedPlanes = isBiplanar ? 2u : 3u;
+    if (desc.planeCount != expectedPlanes || desc.width < 2 || desc.height < 2 || (desc.width & 1) != 0
+        || (desc.height & 1) != 0) {
+        ++m_stats.importFailures;
+        return false;
+    }
+
+    const std::uint64_t effectiveModifier =
+        (desc.modifier == DRM_FORMAT_MOD_INVALID) ? DRM_FORMAT_MOD_LINEAR : desc.modifier;
+
+    struct PlaneSpec
+    {
+        std::int32_t w = 0;
+        std::int32_t h = 0;
+        VkFormat vkFmt = VK_FORMAT_R8_UNORM;
+        QRhiTexture::Format qrhiFmt = QRhiTexture::R8;
+    };
+    std::array<PlaneSpec, 3> specs{};
+    specs[0] = PlaneSpec{desc.width, desc.height, isP010 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM,
+                         isP010 ? QRhiTexture::R16 : QRhiTexture::R8};
+    if (isBiplanar) {
+        specs[1] = PlaneSpec{desc.width / 2, desc.height / 2, isP010 ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM,
+                             isP010 ? QRhiTexture::RG16 : QRhiTexture::RG8};
+    } else {
+        specs[1] = PlaneSpec{desc.width / 2, desc.height / 2, VK_FORMAT_R8_UNORM, QRhiTexture::R8};
+        specs[2] = PlaneSpec{desc.width / 2, desc.height / 2, VK_FORMAT_R8_UNORM, QRhiTexture::R8};
+    }
+
+    VkPhysicalDeviceMemoryProperties memProps{};
+    m_vk.getPhysMemProps(m_device->physicalDevice(), &memProps);
+
+    std::array<VkImage, 3> images{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::array<VkDeviceMemory, 4> memories{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::array<std::unique_ptr<QRhiTexture>, 3> texes{};
+    std::uint32_t imageCount = 0;
+    std::uint32_t memCount = 0;
+
+    auto cleanupFail = [&]() {
+        for (auto& t : texes) {
+            t.reset();
+        }
+        freeVulkanEntry(images, imageCount, memories, memCount);
+        ++m_stats.importFailures;
+        return false;
+    };
+
+    for (std::uint32_t p = 0; p < expectedPlanes; ++p) {
+        if (desc.planes[p].fd < 0 || desc.planes[p].stride == 0) {
+            return cleanupFail();
+        }
+        const PlaneSpec& sp = specs[p];
+
+        VkDrmFormatModifierPropertiesListEXT modList{};
+        modList.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+        VkFormatProperties2 fmtProps2{};
+        fmtProps2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        fmtProps2.pNext = &modList;
+        m_vk.getPhysFormatProps2(m_device->physicalDevice(), sp.vkFmt, &fmtProps2);
+        if (modList.drmFormatModifierCount == 0) {
+            return cleanupFail();
+        }
+        std::vector<VkDrmFormatModifierPropertiesEXT> rawMods(modList.drmFormatModifierCount);
+        modList.pDrmFormatModifierProperties = rawMods.data();
+        m_vk.getPhysFormatProps2(m_device->physicalDevice(), sp.vkFmt, &fmtProps2);
+        bool modSupported = false;
+        for (const auto& mp : rawMods) {
+            if (mp.drmFormatModifier == effectiveModifier && mp.drmFormatModifierPlaneCount == 1
+                && (mp.drmFormatModifierTilingFeatures & kRequiredSampledFeatures) == kRequiredSampledFeatures) {
+                modSupported = true;
+                break;
+            }
+        }
+        if (!modSupported) {
+            return cleanupFail();
+        }
+
+        if (m_vk.getPhysImageFormatProps2) {
+            VkPhysicalDeviceImageDrmFormatModifierInfoEXT qModInfo{};
+            qModInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+            qModInfo.drmFormatModifier = effectiveModifier;
+            qModInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+            VkPhysicalDeviceExternalImageFormatInfo qExtInfo{};
+            qExtInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+            qExtInfo.pNext = &qModInfo;
+            qExtInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+            VkPhysicalDeviceImageFormatInfo2 qImgInfo{};
+            qImgInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+            qImgInfo.pNext = &qExtInfo;
+            qImgInfo.format = sp.vkFmt;
+            qImgInfo.type = VK_IMAGE_TYPE_2D;
+            qImgInfo.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            qImgInfo.usage = kClientImageUsage;
+
+            VkExternalImageFormatProperties qExtProps{};
+            qExtProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+            VkImageFormatProperties2 qImgProps{};
+            qImgProps.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+            qImgProps.pNext = &qExtProps;
+
+            if (m_vk.getPhysImageFormatProps2(m_device->physicalDevice(), &qImgInfo, &qImgProps) != VK_SUCCESS
+                || (qExtProps.externalMemoryProperties.externalMemoryFeatures
+                    & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+                    == 0
+                || static_cast<std::uint32_t>(sp.w) > qImgProps.imageFormatProperties.maxExtent.width
+                || static_cast<std::uint32_t>(sp.h) > qImgProps.imageFormatProperties.maxExtent.height) {
+                return cleanupFail();
+            }
+        }
+
+        VkSubresourceLayout planeLayout{};
+        planeLayout.offset = desc.planes[p].offset;
+        planeLayout.rowPitch = desc.planes[p].stride;
+
+        VkImageDrmFormatModifierExplicitCreateInfoEXT modCi{};
+        modCi.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+        modCi.drmFormatModifier = effectiveModifier;
+        modCi.drmFormatModifierPlaneCount = 1;
+        modCi.pPlaneLayouts = &planeLayout;
+
+        VkExternalMemoryImageCreateInfo extImgCi{};
+        extImgCi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        extImgCi.pNext = &modCi;
+        extImgCi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkImageCreateInfo imgCi{};
+        imgCi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imgCi.pNext = &extImgCi;
+        imgCi.imageType = VK_IMAGE_TYPE_2D;
+        imgCi.format = sp.vkFmt;
+        imgCi.extent = {static_cast<std::uint32_t>(sp.w), static_cast<std::uint32_t>(sp.h), 1};
+        imgCi.mipLevels = 1;
+        imgCi.arrayLayers = 1;
+        imgCi.samples = VK_SAMPLE_COUNT_1_BIT;
+        imgCi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        imgCi.usage = kClientImageUsage;
+        imgCi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        imgCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkImage img = VK_NULL_HANDLE;
+        if (m_vk.createImage(m_vkDevice, &imgCi, nullptr, &img) != VK_SUCCESS || img == VK_NULL_HANDLE) {
+            return cleanupFail();
+        }
+        images[imageCount++] = img;
+
+        VkImageMemoryRequirementsInfo2 memReqInfo{};
+        memReqInfo.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+        memReqInfo.image = img;
+        VkMemoryDedicatedRequirements dedReqs{};
+        dedReqs.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        VkMemoryRequirements2 memReqs2{};
+        memReqs2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        memReqs2.pNext = &dedReqs;
+        m_vk.getImageMemReqs2(m_vkDevice, &memReqInfo, &memReqs2);
+
+        VkMemoryFdPropertiesKHR fdProps{};
+        fdProps.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        if (m_vk.getMemoryFdProps(m_vkDevice, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, desc.planes[p].fd,
+                                  &fdProps)
+            != VK_SUCCESS) {
+            return cleanupFail();
+        }
+        const std::uint32_t typeBits = memReqs2.memoryRequirements.memoryTypeBits & fdProps.memoryTypeBits;
+        const std::uint32_t memTypeIdx = findMemoryType(memProps, typeBits);
+        if (memTypeIdx == UINT32_MAX) {
+            return cleanupFail();
+        }
+        const off_t fdSize = ::lseek(desc.planes[p].fd, 0, SEEK_END);
+        if (fdSize >= 0) {
+            (void)::lseek(desc.planes[p].fd, 0, SEEK_SET);
+            if (static_cast<std::uint64_t>(fdSize) < memReqs2.memoryRequirements.size) {
+                return cleanupFail();
+            }
+        }
+        const int dupFd = ::fcntl(desc.planes[p].fd, F_DUPFD_CLOEXEC, 0);
+        if (dupFd < 0) {
+            return cleanupFail();
+        }
+
+        VkMemoryDedicatedAllocateInfo dedAlloc{};
+        dedAlloc.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedAlloc.image = img;
+
+        VkImportMemoryFdInfoKHR importInfo{};
+        importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        importInfo.pNext = dedReqs.requiresDedicatedAllocation ? &dedAlloc : nullptr;
+        importInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        importInfo.fd = dupFd;
+
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.pNext = &importInfo;
+        allocInfo.allocationSize = memReqs2.memoryRequirements.size;
+        allocInfo.memoryTypeIndex = memTypeIdx;
+
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (m_vk.allocateMemory(m_vkDevice, &allocInfo, nullptr, &mem) != VK_SUCCESS || mem == VK_NULL_HANDLE) {
+            ::close(dupFd);
+            return cleanupFail();
+        }
+        memories[memCount++] = mem;
+
+        if (m_vk.bindImageMemory(m_vkDevice, img, mem, 0) != VK_SUCCESS) {
+            return cleanupFail();
+        }
+
+        texes[p] = std::unique_ptr<QRhiTexture>(m_device->rhi()->newTexture(sp.qrhiFmt, QSize(sp.w, sp.h), 1));
+        if (!texes[p]
+            || !texes[p]->createFrom(
+                QRhiTexture::NativeTexture{reinterpret_cast<quint64>(img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL})) {
+            return cleanupFail();
+        }
+    }
+
+    ImportedEntry entry;
+    entry.texture = std::move(texes[0]);
+    entry.yuvPlane1Tex = std::move(texes[1]);
+    entry.yuvPlane2Tex = std::move(texes[2]);
+    entry.image = images[0];
+    entry.images = images;
+    entry.imageCount = imageCount;
+    entry.memories = memories;
+    entry.memoryCount = memCount;
+    entry.width = desc.width;
+    entry.height = desc.height;
+    entry.drmFormat = desc.drmFormat;
+    entry.modifier = effectiveModifier;
+    entry.isYuv = true;
+    m_entries[bufferId] = std::move(entry);
+    ++m_stats.importedCount;
+    return true;
 }
 
 bool ClientDmabufPool::importBuffer(BufferId bufferId, const ClientDmabufDesc& desc)
@@ -378,6 +690,10 @@ bool ClientDmabufPool::importBuffer(BufferId bufferId, const ClientDmabufDesc& d
     if (m_entries.find(bufferId) != m_entries.end()) {
         ++m_stats.importFailures;
         return false;
+    }
+
+    if (isDrmFormatYuv(desc.drmFormat)) {
+        return importYuvBuffer(bufferId, desc);
     }
 
     const ClientFormatInfo* const fmtInfo = findClientFormat(desc.drmFormat);
@@ -540,7 +856,8 @@ bool ClientDmabufPool::importBuffer(BufferId bufferId, const ClientDmabufDesc& d
     std::uint32_t memCount = 0;
 
     auto cleanupFail = [&]() {
-        freeVulkanEntry(image, memories, memCount);
+        const std::array<VkImage, 3> imgs{image, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        freeVulkanEntry(imgs, image != VK_NULL_HANDLE ? 1u : 0u, memories, memCount);
         ++m_stats.importFailures;
         return false;
     };
@@ -646,6 +963,8 @@ bool ClientDmabufPool::importBuffer(BufferId bufferId, const ClientDmabufDesc& d
     ImportedEntry entry;
     entry.texture = std::move(tex);
     entry.image = image;
+    entry.images = {image, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    entry.imageCount = 1;
     entry.memories = memories;
     entry.memoryCount = memCount;
     entry.width = desc.width;
@@ -671,11 +990,14 @@ void ClientDmabufPool::destroyBuffer(BufferId bufferId, std::uint64_t currentFra
     }
 
     if (m_device) {
+        m_device->deferredDestroy().enqueue(std::move(it->second.yuvSrb), currentFrameSerial);
         m_device->deferredDestroy().enqueue(std::move(it->second.srb), currentFrameSerial);
+        m_device->deferredDestroy().enqueue(std::move(it->second.yuvPlane2Tex), currentFrameSerial);
+        m_device->deferredDestroy().enqueue(std::move(it->second.yuvPlane1Tex), currentFrameSerial);
         m_device->deferredDestroy().enqueue(std::move(it->second.texture), currentFrameSerial);
     }
-    m_retired.push_back(RetiredVulkanEntry{it->second.image, it->second.memories, it->second.memoryCount,
-                                           currentFrameSerial, m_submitSerial});
+    m_retired.push_back(RetiredVulkanEntry{it->second.images, it->second.imageCount, it->second.memories,
+                                           it->second.memoryCount, currentFrameSerial, m_submitSerial});
     m_entries.erase(it);
 }
 
@@ -765,18 +1087,23 @@ bool ClientDmabufPool::acquireBuffersForFrame(const std::vector<BufferId>& buffe
 
     m_acquireBarriersScratch.clear();
     for (ImportedEntry* const e : m_toAcquireScratch) {
-        VkImageMemoryBarrier b{};
-        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b.srcAccessMask = 0;
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        // Never use UNDEFINED as oldLayout on external dma-bufs (workspace#32: driver may discard contents).
-        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        b.srcQueueFamilyIndex = foreignFamily;
-        b.dstQueueFamilyIndex = gfxFamily;
-        b.image = e->image;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        m_acquireBarriersScratch.push_back(b);
+        for (std::uint32_t p = 0; p < e->imageCount && p < 3; ++p) {
+            if (e->images[p] == VK_NULL_HANDLE) {
+                continue;
+            }
+            VkImageMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.srcAccessMask = 0;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            // Never use UNDEFINED as oldLayout on external dma-bufs (workspace#32: driver may discard contents).
+            b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b.srcQueueFamilyIndex = foreignFamily;
+            b.dstQueueFamilyIndex = gfxFamily;
+            b.image = e->images[p];
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            m_acquireBarriersScratch.push_back(b);
+        }
     }
 
     m_vk.cmdPipelineBarrier(slot->cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
@@ -801,6 +1128,12 @@ bool ClientDmabufPool::acquireBuffersForFrame(const std::vector<BufferId>& buffe
         e->acquired = true;
         if (e->texture) {
             e->texture->setNativeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        if (e->yuvPlane1Tex) {
+            e->yuvPlane1Tex->setNativeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        if (e->yuvPlane2Tex) {
+            e->yuvPlane2Tex->setNativeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }
     m_stats.acquireBarriersSubmitted += m_toAcquireScratch.size();
@@ -862,17 +1195,22 @@ void ClientDmabufPool::flushPendingReleases(Compositor& compositor)
 
                 m_releaseBarriersScratch.clear();
                 for (ImportedEntry* const e : m_toReleaseScratch) {
-                    VkImageMemoryBarrier b{};
-                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    b.dstAccessMask = 0;
-                    b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    b.srcQueueFamilyIndex = gfxFamily;
-                    b.dstQueueFamilyIndex = foreignFamily;
-                    b.image = e->image;
-                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    m_releaseBarriersScratch.push_back(b);
+                    for (std::uint32_t p = 0; p < e->imageCount && p < 3; ++p) {
+                        if (e->images[p] == VK_NULL_HANDLE) {
+                            continue;
+                        }
+                        VkImageMemoryBarrier b{};
+                        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        b.dstAccessMask = 0;
+                        b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        b.srcQueueFamilyIndex = gfxFamily;
+                        b.dstQueueFamilyIndex = foreignFamily;
+                        b.image = e->images[p];
+                        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        m_releaseBarriersScratch.push_back(b);
+                    }
                 }
 
                 m_vk.cmdPipelineBarrier(slot->cmdBuf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -935,6 +1273,12 @@ void ClientDmabufPool::flushPendingReleases(Compositor& compositor)
                             if (e->texture) {
                                 e->texture->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
                             }
+                            if (e->yuvPlane1Tex) {
+                                e->yuvPlane1Tex->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
+                            }
+                            if (e->yuvPlane2Tex) {
+                                e->yuvPlane2Tex->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
+                            }
                         }
                         m_stats.releaseBarriersSubmitted += m_toReleaseScratch.size();
                     }
@@ -984,7 +1328,8 @@ void ClientDmabufPool::collectDeferred(std::uint64_t currentFrameSerial, std::ui
             }
         }
         if (!barrierInFlight && currentFrameSerial >= m_retired[i].retireFrameSerial + framesInFlight) {
-            freeVulkanEntry(m_retired[i].image, m_retired[i].memories, m_retired[i].memoryCount);
+            freeVulkanEntry(m_retired[i].images, m_retired[i].imageCount, m_retired[i].memories,
+                            m_retired[i].memoryCount);
         } else {
             if (write != i) {
                 m_retired[write] = m_retired[i];

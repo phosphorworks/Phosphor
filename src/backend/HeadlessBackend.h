@@ -30,6 +30,11 @@ public:
     [[nodiscard]] bool start(Compositor& compositor) override;
     void stop(Compositor& compositor) override;
 
+    [[nodiscard]] bool setOutputHdr(OutputId, bool, const ColorImageDescription&) override
+    {
+        return true;
+    }
+
     [[nodiscard]] const std::vector<OutputId>& createdOutputs() const noexcept
     {
         return m_outputIds;

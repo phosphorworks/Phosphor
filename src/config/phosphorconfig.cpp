@@ -419,7 +419,7 @@ bool PhosphorConfigManager::reload()
             static_cast<std::uint32_t>(std::clamp<int>(fxObj.value(QLatin1String("windowAnimMs")).toInt(180), 0, 2000));
     }
 
-    // 7. Display (VRR and async tearing policy, Phase 13a).
+    // 7. Display (VRR, async tearing, HDR, and SDR brightness policy).
     if (root.contains(QLatin1String("display"))) {
         const QJsonValue dispVal = root.value(QLatin1String("display"));
         if (!dispVal.isObject()) {
@@ -448,6 +448,28 @@ bool PhosphorConfigManager::reload()
                     next.allowTearing = tearVal.toBool();
                 }
             }
+            if (dispObj.contains(QLatin1String("hdr"))) {
+                const QJsonValue hdrVal = dispObj.value(QLatin1String("hdr"));
+                if (!hdrVal.isBool()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean display.hdr setting";
+                } else {
+                    next.hdr = hdrVal.toBool();
+                }
+            }
+            if (dispObj.contains(QLatin1String("sdrBrightnessNits"))) {
+                const QJsonValue sdrVal = dispObj.value(QLatin1String("sdrBrightnessNits"));
+                if (!sdrVal.isDouble()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-numeric display.sdrBrightnessNits setting";
+                } else {
+                    const double nits = sdrVal.toDouble(static_cast<double>(kDefaultSdrBrightnessNits));
+                    if (!std::isfinite(nits)) {
+                        qCWarning(lcPhosphorConfig) << "Ignoring non-finite display.sdrBrightnessNits setting";
+                    } else {
+                        next.sdrBrightnessNits = std::clamp(nits, static_cast<double>(kMinSdrBrightnessNits),
+                                                            static_cast<double>(kMaxSdrBrightnessNits));
+                    }
+                }
+            }
         }
     }
 
@@ -464,6 +486,8 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setEffectsConfig(m_data.effects);
     compositor.setVrrMode(m_data.vrrMode);
     compositor.setAllowTearing(m_data.allowTearing);
+    compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits));
+    compositor.setGlobalHdr(m_data.hdr);
 
     compositor.input().setFocusPolicy(m_data.focusPolicy);
     compositor.input().setRaiseOnClick(m_data.raiseOnClick);
@@ -562,6 +586,8 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     QVariantMap disp;
     disp.insert(QStringLiteral("vrr"), QString::fromLatin1(vrrModeName(m_data.vrrMode)));
     disp.insert(QStringLiteral("allowTearing"), m_data.allowTearing);
+    disp.insert(QStringLiteral("hdr"), m_data.hdr);
+    disp.insert(QStringLiteral("sdrBrightnessNits"), m_data.sdrBrightnessNits);
 
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);

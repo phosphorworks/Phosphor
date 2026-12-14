@@ -27,6 +27,8 @@
 #include <wayland/ExtSessionLock.h>
 #include <wayland/ExtWorkspace.h>
 #include <wayland/ForeignToplevel.h>
+#include <wayland/WpColorManagement.h>
+#include <wayland/WpColorRepresentation.h>
 #include <wayland/WpTearingControl.h>
 #include <wayland/WlAlphaModifier.h>
 #include <wayland/WlCommitTiming.h>
@@ -694,6 +696,43 @@ public:
     }
 
     void setSurfacePendingTearingHint(SurfaceId surfaceId, TearingHint hint);
+    void setSurfacePendingColorDescription(SurfaceId surfaceId, const ColorImageDescription& desc, RenderIntent intent);
+    void clearSurfacePendingColorDescription(SurfaceId surfaceId);
+    void setSurfacePendingColorRepresentation(SurfaceId surfaceId, const ColorRepresentationState& state);
+
+    [[nodiscard]] const OutputHot* outputHot(OutputId id) const noexcept
+    {
+        return m_outputs.hot(id);
+    }
+
+    [[nodiscard]] OutputId preferredOutputForSurface(SurfaceId surfaceId) const noexcept;
+    [[nodiscard]] ColorImageDescription preferredColorDescriptionForSurface(SurfaceId surfaceId) const noexcept;
+
+    bool setOutputHdr(OutputId id, bool enabled);
+    void syncBackendOutputHdr(OutputId id);
+    bool setOutputSdrBrightness(OutputId id, float nits);
+    void setGlobalHdr(bool enabled);
+    [[nodiscard]] bool globalHdrEnabled() const noexcept
+    {
+        return m_globalHdrEnabled;
+    }
+    void setGlobalSdrBrightness(float nits);
+    [[nodiscard]] float globalSdrBrightnessNits() const noexcept
+    {
+        return m_globalSdrBrightnessNits;
+    }
+
+    [[nodiscard]] bool tryStageOverlayPlane(OutputId outputId, const OverlayPlanePlan& plan);
+    void clearStagedOverlayPlane(OutputId outputId);
+
+    [[nodiscard]] WpColorManagementGlobal& colorManagement() noexcept
+    {
+        return m_wpColorManagement;
+    }
+    [[nodiscard]] WpColorRepresentationGlobal& colorRepresentation() noexcept
+    {
+        return m_wpColorRepresentation;
+    }
 
     void setVrrMode(VrrMode mode);
     [[nodiscard]] VrrMode vrrMode() const noexcept
@@ -1676,12 +1715,15 @@ private:
         bool feedbackActive = false;
         BufferId activeScanoutBuffer;
         BufferId pendingScanoutBuffer;
+        BufferId activeOverlayBuffer;
+        BufferId pendingOverlayBuffer;
     };
 
     void updateOutputScanoutDebounce(OutputId outputId, const DirectScanoutPlan& plan);
     void clearOutputScanoutFeedback(std::uint32_t bitIndex);
     void updateSurfacePreferredTransform(SurfaceId surfaceId, std::int32_t transform);
     void pinDirectScanoutBuffer(OutputId outputId, BufferId bufferId);
+    void pinOverlayBuffer(OutputId outputId, BufferId bufferId);
     void unpinDirectScanoutBuffer(BufferId bufferId);
     void syncTabletPadsFocusForTablet(std::uint32_t tabletId, SurfaceId surfaceId);
     [[nodiscard]] bool backendSupportsDirectScanoutAny() const noexcept;
@@ -1701,6 +1743,8 @@ private:
     WlContentTypeGlobal m_wlContentType;
     ExtBackgroundEffectGlobal m_extBackgroundEffect;
     ExtImageCopyCaptureGlobal m_extImageCopyCapture;
+    WpColorManagementGlobal m_wpColorManagement;
+    WpColorRepresentationGlobal m_wpColorRepresentation;
     WpTearingControlGlobal m_wpTearingControl;
     WlSecurityContextGlobal m_wlSecurityContext;
     ExtIdleGlobal m_extIdle;
@@ -1720,6 +1764,9 @@ private:
     DisplayPolicyObserver m_displayPolicyObserver;
     VrrMode m_vrrMode = VrrMode::Off;
     bool m_allowTearing = false;
+    bool m_globalHdrEnabled = false;
+    float m_globalSdrBrightnessNits = kDefaultSdrBrightnessNits;
+    ColorImageDescription m_fallbackSdrColorDesc = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
 
     std::unique_ptr<IBackend> m_backend;
 

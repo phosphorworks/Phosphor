@@ -26,7 +26,18 @@ struct FormatCandidate
     QRhiTexture::Format qrhiFormat;
 };
 
-constexpr FormatCandidate kSupportedFormats[] = {
+constexpr FormatCandidate kSupportedFormats8Bit[] = {
+    {DRM_FORMAT_XRGB8888, VK_FORMAT_B8G8R8A8_UNORM, QRhiTexture::BGRA8},
+    {DRM_FORMAT_ARGB8888, VK_FORMAT_B8G8R8A8_UNORM, QRhiTexture::BGRA8},
+    {DRM_FORMAT_XBGR8888, VK_FORMAT_R8G8B8A8_UNORM, QRhiTexture::RGBA8},
+    {DRM_FORMAT_ABGR8888, VK_FORMAT_R8G8B8A8_UNORM, QRhiTexture::RGBA8},
+};
+
+constexpr FormatCandidate kSupportedFormats10Bit[] = {
+    {DRM_FORMAT_XBGR2101010, VK_FORMAT_A2B10G10R10_UNORM_PACK32, QRhiTexture::RGB10A2},
+    {DRM_FORMAT_ABGR2101010, VK_FORMAT_A2B10G10R10_UNORM_PACK32, QRhiTexture::RGB10A2},
+    {DRM_FORMAT_XRGB2101010, VK_FORMAT_A2B10G10R10_UNORM_PACK32, QRhiTexture::RGB10A2},
+    {DRM_FORMAT_ARGB2101010, VK_FORMAT_A2B10G10R10_UNORM_PACK32, QRhiTexture::RGB10A2},
     {DRM_FORMAT_XRGB8888, VK_FORMAT_B8G8R8A8_UNORM, QRhiTexture::BGRA8},
     {DRM_FORMAT_ARGB8888, VK_FORMAT_B8G8R8A8_UNORM, QRhiTexture::BGRA8},
     {DRM_FORMAT_XBGR8888, VK_FORMAT_R8G8B8A8_UNORM, QRhiTexture::RGBA8},
@@ -119,12 +130,12 @@ bool DmabufSwapchain::loadProcs(GpuDevice& device)
 
 bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
                                  const std::vector<DrmFormatModifier>& preferredFormats, RetireFn onRetire,
-                                 void* retireUserData)
+                                 void* retireUserData, bool prefer10Bit)
 {
     if (!device.canExportDmabuf() || !device.rhi() || device.graphicsQueue() == VK_NULL_HANDLE || size.isEmpty()) {
         return false;
     }
-    if (m_pixelSize == size && isValid() && m_device == &device) {
+    if (m_pixelSize == size && m_prefer10Bit == prefer10Bit && isValid() && m_device == &device) {
         return true;
     }
 
@@ -206,7 +217,11 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
         }
     };
 
-    for (const FormatCandidate& cand : kSupportedFormats) {
+    const FormatCandidate* const candidates = prefer10Bit ? kSupportedFormats10Bit : kSupportedFormats8Bit;
+    const std::size_t candidateCount =
+        prefer10Bit ? std::size(kSupportedFormats10Bit) : std::size(kSupportedFormats8Bit);
+    for (std::size_t ci = 0; ci < candidateCount; ++ci) {
+        const FormatCandidate& cand = candidates[ci];
         std::vector<VkDrmFormatModifierPropertiesEXT> availProps;
         queryExportableModifiers(cand.vkFormat, availProps);
         if (availProps.empty()) {
@@ -283,6 +298,7 @@ bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
     m_pixelSize = size;
     m_drmFormat = chosenFmt->drmFormat;
     m_qrhiFormat = chosenFmt->qrhiFormat;
+    m_prefer10Bit = prefer10Bit;
     m_nextAcquire = 0;
     m_lastPresented = 0;
     m_hasPresented = false;
@@ -567,6 +583,7 @@ void DmabufSwapchain::reset(RetireFn onRetire, void* retireUserData)
     m_nextAcquire = 0;
     m_lastPresented = 0;
     m_hasPresented = false;
+    m_prefer10Bit = false;
     m_device = nullptr;
     m_vkDevice = VK_NULL_HANDLE;
 }
@@ -836,11 +853,26 @@ bool DmabufSwapchain::readbackLastPresented(GpuDevice& device, QImage& outImage)
     const auto* src = reinterpret_cast<const std::uint8_t*>(result.data.constData());
     const bool flipY = rhi->isYUpInFramebuffer();
     const bool isBgra = (m_qrhiFormat == QRhiTexture::BGRA8);
+    const bool isRgb10A2 = (m_qrhiFormat == QRhiTexture::RGB10A2);
+    const bool swizzle10Rb = (m_drmFormat == DRM_FORMAT_XRGB2101010 || m_drmFormat == DRM_FORMAT_ARGB2101010);
     for (int y = 0; y < height; ++y) {
         const int srcRow = flipY ? (height - 1 - y) : y;
         const std::uint8_t* srcLine = src + static_cast<qsizetype>(srcRow) * rowBytes;
         std::uint8_t* dstLine = img.scanLine(y);
-        if (!isBgra) {
+        if (isRgb10A2) {
+            for (int x = 0; x < width; ++x) {
+                std::uint32_t packed = 0;
+                std::memcpy(&packed, srcLine + static_cast<std::size_t>(x) * 4, 4);
+                const std::uint32_t c0 = (packed & 0x3FFu) >> 2;
+                const std::uint32_t c1 = ((packed >> 10) & 0x3FFu) >> 2;
+                const std::uint32_t c2 = ((packed >> 20) & 0x3FFu) >> 2;
+                const std::size_t off = static_cast<std::size_t>(x) * 4;
+                dstLine[off + 0] = static_cast<std::uint8_t>(swizzle10Rb ? c2 : c0);
+                dstLine[off + 1] = static_cast<std::uint8_t>(c1);
+                dstLine[off + 2] = static_cast<std::uint8_t>(swizzle10Rb ? c0 : c2);
+                dstLine[off + 3] = 255u;
+            }
+        } else if (!isBgra) {
             std::memcpy(dstLine, srcLine, static_cast<std::size_t>(rowBytes));
         } else {
             for (int x = 0; x < width; ++x) {

@@ -94,6 +94,23 @@ struct DmabufBackendHooks
     case DRM_FORMAT_BGRX1010102:
     case DRM_FORMAT_XBGR16161616F:
     case DRM_FORMAT_XRGB16161616F:
+    case DRM_FORMAT_NV12:
+    case DRM_FORMAT_P010:
+    case DRM_FORMAT_YUV420:
+    case DRM_FORMAT_YVU420:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] inline bool isDrmFormatYuv(std::uint32_t drmFormat) noexcept
+{
+    switch (drmFormat) {
+    case DRM_FORMAT_NV12:
+    case DRM_FORMAT_P010:
+    case DRM_FORMAT_YUV420:
+    case DRM_FORMAT_YVU420:
         return true;
     default:
         return false;

@@ -45,6 +45,9 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
 - Screen capture, VRR, and tearing (`outputs` IPC target): privileged `ext_image_capture_source_v1` and
   `ext_image_copy_capture_v1` output, foreign-toplevel, and pointer-cursor capture, conditional
   `wp_tearing_control_manager_v1`, DRM VRR policy (`off`, `fullscreen`, `on`), and validated async atomic page flips.
+- HDR, color management, and YUV scanout: `wp_color_manager_v1` v1, `wp_color_representation_manager_v1` v1, linear
+  `RGBA16F` HDR compositing, and 10-bit ST.2084 PQ encode. Supports multi-plane `NV12`, `P010`, and `YUV420` dma-buf
+  import, EDID HDR parsing, DRM `HDR_OUTPUT_METADATA`, and KMS overlay planes.
 
 ## Install
 
@@ -75,7 +78,7 @@ Build requirements:
 
 ## Documentation
 
-See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
+See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/hdr-and-color.md](docs/hdr-and-color.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

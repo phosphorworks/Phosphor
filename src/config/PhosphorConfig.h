@@ -64,6 +64,8 @@ struct PhosphorConfigData
 
     VrrMode vrrMode = VrrMode::Off;
     bool allowTearing = false;
+    bool hdr = false;
+    double sdrBrightnessNits = static_cast<double>(kDefaultSdrBrightnessNits);
 };
 
 /**
