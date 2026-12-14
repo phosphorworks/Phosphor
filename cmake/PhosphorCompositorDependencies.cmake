@@ -195,7 +195,8 @@ endfunction()
 
 macro(phosphor_compositor_add_phosphor_libs)
     if(TARGET PhosphorIpc::PhosphorIpc AND TARGET PhosphorIpc::PhosphorIpcCli
-       AND TARGET PhosphorShortcuts::PhosphorShortcuts AND TARGET PhosphorCompositor::PhosphorCompositor)
+       AND TARGET PhosphorShortcuts::PhosphorShortcuts AND TARGET PhosphorCompositor::PhosphorCompositor
+       AND TARGET PhosphorScripting::PhosphorScripting)
         # Already added by the workspace superbuild or an outer project.
     else()
         set(PHOSPHORSHORTCUTS_USE_KGLOBALACCEL OFF)

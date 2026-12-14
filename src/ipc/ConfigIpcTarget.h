@@ -6,6 +6,7 @@
 #include <PhosphorIpc/IpcCallContext.h>
 
 #include <QObject>
+#include <QPointer>
 #include <QVariantMap>
 
 #include <functional>
@@ -18,6 +19,7 @@ namespace Phosphor {
 
 class Compositor;
 class PhosphorConfigManager;
+class PluginHost;
 class SessionManager;
 class XwaylandManager;
 
@@ -36,6 +38,7 @@ public:
     ~ConfigIpcTarget() override = default;
 
     void setOnReloadedCallback(std::function<void()> callback);
+    void setPluginHost(PluginHost* pluginHost);
 
     Q_INVOKABLE QVariantMap list();
     Q_INVOKABLE QVariantMap reload();
@@ -51,6 +54,7 @@ private:
     XwaylandManager* m_xwayland = nullptr;
     SessionManager* m_session = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    QPointer<PluginHost> m_pluginHost;
     std::function<void()> m_onReloaded;
 };
 

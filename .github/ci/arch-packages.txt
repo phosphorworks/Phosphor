@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The Arch packages CI installs to configure, build, and test Phosphor and the
+# phosphor-libs, phosphor-engine-libs, and phosphor-components trees it pins.
+# One package per line. A comment after `#` is ignored.
+base-devel
+git
+ccache
+cmake
+ninja
+extra-cmake-modules
+pkgconf
+qt6-base
+qt6-declarative
+qt6-shadertools
+qt6-svg
+qt6-wayland
+# KF6: phosphor-components draws icons through Kirigami.
+kirigami
+# Wayland server, client, protocols, and compositor hardware/session libraries.
+wayland
+wayland-protocols
+libdrm
+systemd-libs
+libinput
+seatd
+libxkbcommon
+xkeyboard-config
+# Rootless XWayland window management and selection bridges.
+libxcb
+xcb-util-wm
+xorg-xwayland
+# Vulkan headers, software lavapipe driver, and validation layers for GPU tests.
+vulkan-headers
+vulkan-icd-loader
+vulkan-swrast
+vulkan-validation-layers
+mesa
+# Font family for QML overlay tests.
+ttf-dejavu

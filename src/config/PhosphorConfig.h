@@ -34,6 +34,22 @@ struct ConfigBindEntry
     std::vector<std::string> command;
 };
 
+struct PluginsConfig
+{
+    static constexpr std::int32_t kMinTimeoutMs = 10;
+    static constexpr std::int32_t kMaxTimeoutMs = 5000;
+    static constexpr std::int32_t kDefaultTimeoutMs = 100;
+    static constexpr std::int32_t kMinMemoryCapMiB = 1;
+    static constexpr std::int32_t kMaxMemoryCapMiB = 256;
+    static constexpr std::int32_t kDefaultMemoryCapMiB = 16;
+
+    bool enabled = true;
+    QStringList paths;
+    QStringList disabled;
+    std::int32_t timeoutMs = kDefaultTimeoutMs;
+    std::int32_t memoryCapMiB = kDefaultMemoryCapMiB;
+};
+
 struct PhosphorConfigData
 {
     DecorationMode decorationMode = DecorationMode::ServerSide;
@@ -68,6 +84,7 @@ struct PhosphorConfigData
     bool hdr = false;
     double sdrBrightnessNits = static_cast<double>(kDefaultSdrBrightnessNits);
     AccessibilityState accessibility{};
+    PluginsConfig plugins{};
 };
 
 /**

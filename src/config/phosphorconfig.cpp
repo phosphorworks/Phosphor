@@ -539,6 +539,82 @@ bool PhosphorConfigManager::reload()
         }
     }
 
+    // 9. Luau scripting plugins (Phase 13d).
+    if (root.contains(QLatin1String("plugins"))) {
+        const QJsonValue plugVal = root.value(QLatin1String("plugins"));
+        if (!plugVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object plugins section";
+        } else {
+            const QJsonObject plugObj = plugVal.toObject();
+            if (plugObj.contains(QLatin1String("enabled"))) {
+                const QJsonValue v = plugObj.value(QLatin1String("enabled"));
+                if (!v.isBool()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean plugins.enabled setting";
+                } else {
+                    next.plugins.enabled = v.toBool();
+                }
+            }
+            if (plugObj.contains(QLatin1String("paths"))) {
+                const QJsonValue v = plugObj.value(QLatin1String("paths"));
+                if (!v.isArray()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-array plugins.paths setting";
+                } else {
+                    for (const QJsonValue& item : v.toArray()) {
+                        if (!item.isString()) {
+                            qCWarning(lcPhosphorConfig) << "Ignoring non-string entry in plugins.paths";
+                            continue;
+                        }
+                        const QString trimmed = item.toString().trimmed();
+                        if (!trimmed.isEmpty()) {
+                            const QString cleaned = QDir::cleanPath(trimmed);
+                            if (!cleaned.isEmpty() && !next.plugins.paths.contains(cleaned)) {
+                                next.plugins.paths.append(cleaned);
+                            }
+                        }
+                    }
+                }
+            }
+            if (plugObj.contains(QLatin1String("disabled"))) {
+                const QJsonValue v = plugObj.value(QLatin1String("disabled"));
+                if (!v.isArray()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-array plugins.disabled setting";
+                } else {
+                    for (const QJsonValue& item : v.toArray()) {
+                        if (!item.isString()) {
+                            qCWarning(lcPhosphorConfig) << "Ignoring non-string entry in plugins.disabled";
+                            continue;
+                        }
+                        const QString trimmed = item.toString().trimmed();
+                        if (!trimmed.isEmpty() && !next.plugins.disabled.contains(trimmed)) {
+                            next.plugins.disabled.append(trimmed);
+                        }
+                    }
+                }
+            }
+            if (plugObj.contains(QLatin1String("timeoutMs"))) {
+                const QJsonValue v = plugObj.value(QLatin1String("timeoutMs"));
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid plugins.timeoutMs setting";
+                } else {
+                    const double clamped = std::clamp(v.toDouble(), static_cast<double>(PluginsConfig::kMinTimeoutMs),
+                                                      static_cast<double>(PluginsConfig::kMaxTimeoutMs));
+                    next.plugins.timeoutMs = static_cast<std::int32_t>(std::lround(clamped));
+                }
+            }
+            if (plugObj.contains(QLatin1String("memoryCapMiB"))) {
+                const QJsonValue v = plugObj.value(QLatin1String("memoryCapMiB"));
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid plugins.memoryCapMiB setting";
+                } else {
+                    const double clamped =
+                        std::clamp(v.toDouble(), static_cast<double>(PluginsConfig::kMinMemoryCapMiB),
+                                   static_cast<double>(PluginsConfig::kMaxMemoryCapMiB));
+                    next.plugins.memoryCapMiB = static_cast<std::int32_t>(std::lround(clamped));
+                }
+            }
+        }
+    }
+
     m_data = std::move(next);
     m_usingDefaults = false;
     m_hasLoadedValidConfig = true;
@@ -668,6 +744,13 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     a11y.insert(QStringLiteral("invertColors"), m_data.accessibility.invertColors);
     a11y.insert(QStringLiteral("grayscale"), m_data.accessibility.grayscale);
 
+    QVariantMap plug;
+    plug.insert(QStringLiteral("enabled"), m_data.plugins.enabled);
+    plug.insert(QStringLiteral("paths"), m_data.plugins.paths);
+    plug.insert(QStringLiteral("disabled"), m_data.plugins.disabled);
+    plug.insert(QStringLiteral("timeoutMs"), m_data.plugins.timeoutMs);
+    plug.insert(QStringLiteral("memoryCapMiB"), m_data.plugins.memoryCapMiB);
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
@@ -677,6 +760,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     root.insert(QStringLiteral("display"), disp);
     root.insert(QStringLiteral("effects"), fx);
     root.insert(QStringLiteral("input"), inp);
+    root.insert(QStringLiteral("plugins"), plug);
     root.insert(QStringLiteral("xwayland"), xw);
     root.insert(QStringLiteral("session"), sess);
     root.insert(QStringLiteral("bindCount"), static_cast<int>(m_data.binds.size() + m_cliBinds.size()));

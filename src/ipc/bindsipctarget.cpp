@@ -5,6 +5,7 @@
 
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <scripting/PluginHost.h>
 #include <session/SessionManager.h>
 #include <xwayland/XwaylandManager.h>
 
@@ -90,6 +91,11 @@ void BindsIpcTarget::setOnReloadedCallback(std::function<void(bool)> callback)
     m_onReloaded = std::move(callback);
 }
 
+void BindsIpcTarget::setPluginHost(PluginHost* pluginHost)
+{
+    m_pluginHost = pluginHost;
+}
+
 QVariantList BindsIpcTarget::list()
 {
     QVariantList result;
@@ -122,6 +128,9 @@ QVariantMap BindsIpcTarget::reload()
     }
     const bool ok = m_config->reload();
     m_config->applyTo(*m_compositor, m_xwayland, m_session);
+    if (ok && m_pluginHost) {
+        m_pluginHost->applyConfig(m_config->data().plugins);
+    }
     emitReloaded();
     if (m_onReloaded) {
         m_onReloaded(ok);
