@@ -1,0 +1,1361 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <config/PhosphorConfig.h>
+#include <config/SurfacePackTheme.h>
+#include <core/Compositor.h>
+#include <core/DecorationStyle.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+#include <ipc/BindsIpcTarget.h>
+#include <ipc/ConfigIpcTarget.h>
+#include <ipc/SessionIpcTarget.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+#include <session/SessionManager.h>
+
+#include <PhosphorIpc/IpcRouter.h>
+
+#include <QColor>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QGuiApplication>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalSocket>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QtPlugin>
+
+#include <wayland-client.h>
+
+#ifndef Q_MOC_RUN
+#define namespace layer_namespace
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+#endif
+#include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
+
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <set>
+#include <vector>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+using namespace Phosphor;
+
+namespace {
+
+struct ScopedEnvVar
+{
+    QByteArray name;
+    bool hadPrev = false;
+    QByteArray prevVal;
+
+    ScopedEnvVar(const char* key, const QByteArray& val, bool unset = false)
+        : name(key)
+        , hadPrev(qEnvironmentVariableIsSet(key))
+        , prevVal(hadPrev ? qgetenv(key) : QByteArray{})
+    {
+        if (unset) {
+            qunsetenv(key);
+        } else {
+            qputenv(key, val);
+        }
+    }
+
+    ~ScopedEnvVar()
+    {
+        if (hadPrev) {
+            qputenv(name.constData(), prevVal);
+        } else {
+            qunsetenv(name.constData());
+        }
+    }
+};
+
+struct ScopedTestEnv
+{
+    QTemporaryDir dir;
+    std::vector<std::unique_ptr<ScopedEnvVar>> vars;
+
+    ScopedTestEnv()
+    {
+        if (!dir.isValid()) {
+            return;
+        }
+        const QString root = dir.path();
+        const QString runtime = root + QStringLiteral("/runtime");
+        const QString home = root + QStringLiteral("/home");
+        const QString config = root + QStringLiteral("/config");
+        const QString data = root + QStringLiteral("/data");
+        QDir().mkpath(runtime);
+        QDir().mkpath(home);
+        QDir().mkpath(config);
+        QDir().mkpath(data);
+        ::chmod(runtime.toUtf8().constData(), 0700);
+        // Preserve Vulkan ICD discovery while keeping XDG_DATA_DIRS isolated from host phosphor-works packs.
+        if (QDir(QStringLiteral("/usr/share/vulkan")).exists()) {
+            (void)QFile::link(QStringLiteral("/usr/share/vulkan"), data + QStringLiteral("/vulkan"));
+        }
+
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_RUNTIME_DIR", runtime.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("HOME", home.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_CONFIG_HOME", config.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_CONFIG_DIRS", config.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_DATA_HOME", data.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_DATA_DIRS", data.toUtf8()));
+        vars.push_back(std::make_unique<ScopedEnvVar>("DBUS_SESSION_BUS_ADDRESS", QByteArray{}, /*unset=*/true));
+        vars.push_back(std::make_unique<ScopedEnvVar>("XDG_SESSION_ID", QByteArray{}, /*unset=*/true));
+    }
+
+    [[nodiscard]] QString runtimePath(const QString& rel) const
+    {
+        return dir.path() + QStringLiteral("/runtime/") + rel;
+    }
+};
+
+int createShmFd(std::size_t size)
+{
+    int fd = ::memfd_create("phosphor-p11-shm", MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(size)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void pumpWayland(wl_display* clientDisplay, Compositor& comp, int rounds = 6)
+{
+    for (int i = 0; i < rounds; ++i) {
+        if (clientDisplay) {
+            wl_display_flush(clientDisplay);
+        }
+        comp.display().dispatchPending(0);
+        comp.display().flushClients();
+        if (clientDisplay) {
+            wl_display_dispatch_pending(clientDisplay);
+            if (wl_display_prepare_read(clientDisplay) == 0) {
+                pollfd pfd{};
+                pfd.fd = wl_display_get_fd(clientDisplay);
+                pfd.events = POLLIN;
+                if (::poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN)) {
+                    wl_display_read_events(clientDisplay);
+                    wl_display_dispatch_pending(clientDisplay);
+                } else {
+                    wl_display_cancel_read(clientDisplay);
+                }
+            }
+        }
+    }
+}
+
+struct ClientShmBuf
+{
+    wl_buffer* buffer = nullptr;
+    wl_shm_pool* pool = nullptr;
+    void* data = nullptr;
+    std::size_t size = 0;
+    int fd = -1;
+
+    bool create(wl_shm* shm, std::int32_t w, std::int32_t h, std::uint32_t argb)
+    {
+        const std::int32_t stride = w * 4;
+        size = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
+        fd = createShmFd(size);
+        if (fd < 0) {
+            return false;
+        }
+        data = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            data = nullptr;
+            ::close(fd);
+            fd = -1;
+            return false;
+        }
+        auto* px = static_cast<std::uint32_t*>(data);
+        for (std::size_t i = 0; i < size / 4; ++i) {
+            px[i] = argb;
+        }
+        pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(size));
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        return buffer != nullptr;
+    }
+
+    void destroy()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (data) {
+            ::munmap(data, size);
+            data = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+
+    ~ClientShmBuf()
+    {
+        destroy();
+    }
+};
+
+struct DecoTestClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+    zxdg_decoration_manager_v1* decoMgr = nullptr;
+    zwlr_layer_shell_v1* layerShell = nullptr;
+
+    int pointerButtonPressCount = 0;
+    int pointerButtonReleaseCount = 0;
+
+    static void onRegistryGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface,
+                                 std::uint32_t version)
+    {
+        auto* self = static_cast<DecoTestClient*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            self->compositor = static_cast<wl_compositor*>(
+                wl_registry_bind(reg, name, &wl_compositor_interface, std::min(version, 6u)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+            self->seat = static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(version, 5u)));
+            static constexpr wl_seat_listener seatListener{
+                [](void* d, wl_seat* s, std::uint32_t caps) {
+                    auto* c = static_cast<DecoTestClient*>(d);
+                    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !c->pointer) {
+                        c->pointer = wl_seat_get_pointer(s);
+                        static const wl_pointer_listener ptrListener = []() {
+                            wl_pointer_listener l{};
+                            l.enter = [](void*, wl_pointer*, std::uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t) { };
+                            l.leave = [](void*, wl_pointer*, std::uint32_t, wl_surface*) { };
+                            l.motion = [](void*, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t) { };
+                            l.button = [](void* pd, wl_pointer*, std::uint32_t, std::uint32_t, std::uint32_t,
+                                          std::uint32_t state) {
+                                auto* cli = static_cast<DecoTestClient*>(pd);
+                                if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+                                    ++cli->pointerButtonPressCount;
+                                } else if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
+                                    ++cli->pointerButtonReleaseCount;
+                                }
+                            };
+                            l.axis = [](void*, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t) { };
+                            l.frame = [](void*, wl_pointer*) { };
+                            l.axis_source = [](void*, wl_pointer*, std::uint32_t) { };
+                            l.axis_stop = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+                            l.axis_discrete = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+                            return l;
+                        }();
+                        wl_pointer_add_listener(c->pointer, &ptrListener, c);
+                    }
+                },
+                [](void*, wl_seat*, const char*) { },
+            };
+            wl_seat_add_listener(self->seat, &seatListener, self);
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            self->wmBase =
+                static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(version, 6u)));
+            static constexpr xdg_wm_base_listener wmListener{
+                [](void*, xdg_wm_base* base, std::uint32_t serial) {
+                    xdg_wm_base_pong(base, serial);
+                },
+            };
+            xdg_wm_base_add_listener(self->wmBase, &wmListener, self);
+        } else if (std::strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0) {
+            self->decoMgr = static_cast<zxdg_decoration_manager_v1*>(
+                wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1));
+        } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+            self->layerShell = static_cast<zwlr_layer_shell_v1*>(
+                wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, std::min(version, 4u)));
+        }
+    }
+
+    static void onRegistryRemove(void*, wl_registry*, std::uint32_t)
+    {
+    }
+
+    bool connect(const std::string& socketName, Compositor& comp)
+    {
+        display = wl_display_connect(socketName.c_str());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        static constexpr wl_registry_listener regListener{&onRegistryGlobal, &onRegistryRemove};
+        wl_registry_add_listener(registry, &regListener, this);
+        pumpWayland(display, comp, 12);
+        return compositor && shm && wmBase && decoMgr && seat && pointer && layerShell;
+    }
+
+    ~DecoTestClient()
+    {
+        if (pointer) {
+            wl_pointer_destroy(pointer);
+        }
+        if (seat) {
+            wl_seat_destroy(seat);
+        }
+        if (layerShell) {
+            zwlr_layer_shell_v1_destroy(layerShell);
+        }
+        if (decoMgr) {
+            zxdg_decoration_manager_v1_destroy(decoMgr);
+        }
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+        }
+        if (display) {
+            wl_display_disconnect(display);
+        }
+    }
+};
+
+struct BackgroundLayerSurface
+{
+    wl_surface* surface = nullptr;
+    zwlr_layer_surface_v1* layerSurf = nullptr;
+    ClientShmBuf shmBuf;
+    std::uint32_t configureSerial = 0;
+
+    bool create(DecoTestClient& client, Compositor& comp, std::int32_t w, std::int32_t h)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        layerSurf = zwlr_layer_shell_v1_get_layer_surface(client.layerShell, surface, nullptr,
+                                                          ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "wallpaper");
+        zwlr_layer_surface_v1_set_size(layerSurf, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
+        zwlr_layer_surface_v1_set_anchor(layerSurf,
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                                             | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        static constexpr zwlr_layer_surface_v1_listener listener{
+            [](void* data, zwlr_layer_surface_v1* ls, std::uint32_t serial, std::uint32_t, std::uint32_t) {
+                auto* self = static_cast<BackgroundLayerSurface*>(data);
+                self->configureSerial = serial;
+                zwlr_layer_surface_v1_ack_configure(ls, serial);
+            },
+            [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(layerSurf, &listener, this);
+        wl_surface_commit(surface);
+        pumpWayland(client.display, comp, 10);
+        if (!shmBuf.create(client.shm, w, h, 0xFF101820u)) {
+            return false;
+        }
+        wl_surface_attach(surface, shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        pumpWayland(client.display, comp, 10);
+        comp.tickFrame(16);
+        return true;
+    }
+
+    ~BackgroundLayerSurface()
+    {
+        if (layerSurf) {
+            zwlr_layer_surface_v1_destroy(layerSurf);
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+        }
+    }
+};
+
+struct DecoWindow
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurf = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    zxdg_toplevel_decoration_v1* decoration = nullptr;
+    ClientShmBuf shmBuf;
+    std::uint32_t lastConfigureSerial = 0;
+    std::uint32_t configuredDecoMode = 0;
+    int decoConfigureCount = 0;
+    int closeCount = 0;
+
+    bool create(DecoTestClient& client, Compositor& comp, std::int32_t w, std::int32_t h)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
+        static constexpr xdg_surface_listener xdgSurfListener{
+            [](void* data, xdg_surface* xs, std::uint32_t serial) {
+                auto* self = static_cast<DecoWindow*>(data);
+                self->lastConfigureSerial = serial;
+                xdg_surface_ack_configure(xs, serial);
+            },
+        };
+        xdg_surface_add_listener(xdgSurf, &xdgSurfListener, this);
+
+        toplevel = xdg_surface_get_toplevel(xdgSurf);
+        static constexpr xdg_toplevel_listener tlListener{
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            [](void* data, xdg_toplevel*) {
+                static_cast<DecoWindow*>(data)->closeCount++;
+            },
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            [](void*, xdg_toplevel*, wl_array*) { },
+        };
+        xdg_toplevel_add_listener(toplevel, &tlListener, this);
+
+        decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(client.decoMgr, toplevel);
+        static constexpr zxdg_toplevel_decoration_v1_listener decoListener{
+            [](void* data, zxdg_toplevel_decoration_v1*, std::uint32_t mode) {
+                auto* self = static_cast<DecoWindow*>(data);
+                self->configuredDecoMode = mode;
+                self->decoConfigureCount++;
+            },
+        };
+        zxdg_toplevel_decoration_v1_add_listener(decoration, &decoListener, this);
+
+        wl_surface_commit(surface);
+        pumpWayland(client.display, comp, 10);
+        if (!shmBuf.create(client.shm, w, h, 0xFF336699u)) {
+            return false;
+        }
+        wl_surface_attach(surface, shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        pumpWayland(client.display, comp, 10);
+        comp.tickFrame(16);
+        pumpWayland(client.display, comp, 6);
+        return true;
+    }
+
+    void destroyDecoration()
+    {
+        if (decoration) {
+            zxdg_toplevel_decoration_v1_destroy(decoration);
+            decoration = nullptr;
+        }
+    }
+
+    ~DecoWindow()
+    {
+        destroyDecoration();
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+        }
+        if (xdgSurf) {
+            xdg_surface_destroy(xdgSurf);
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+        }
+    }
+};
+
+bool writeTextFile(const QString& path, const QByteArray& content)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return f.write(content) == content.size();
+}
+
+NodeId createSolidNode(Scene& scene, NodeId parent, const RectI& geom, const std::array<float, 4>& rgba,
+                       const std::array<std::uint16_t, 4>& radii, bool opaque = true)
+{
+    const NodeId id = scene.createNode(NodeKind::Rect, parent, "test-solid");
+    scene.setGeometry(id, geom);
+    scene.setColor(id, rgba);
+    scene.setCornerRadii(id, radii);
+    scene.setOpaque(id, opaque);
+    return id;
+}
+
+bool isNodeEnabled(const Scene& scene, NodeId id)
+{
+    const NodeHot* nh = scene.hot(id);
+    return nh && hasNodeFlag(nh->flags, NodeFlags::Enabled);
+}
+
+OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h, double scale = 1.0, std::int32_t x = 0, std::int32_t y = 0)
+{
+    OutputSpec os;
+    os.width = w;
+    os.height = h;
+    os.scale = scale;
+    os.x = x;
+    os.y = y;
+    return os;
+}
+
+} // namespace
+
+class TestPhase11Session : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void initTestCase()
+    {
+        m_env = std::make_unique<ScopedTestEnv>();
+        QVERIFY(m_env->dir.isValid());
+    }
+
+    void cleanupTestCase()
+    {
+        m_env.reset();
+    }
+
+    void testCornerRadiiRotationAndOpaqueRegion()
+    {
+        const std::array<std::uint16_t, 4> base{10, 20, 30, 40}; // TL, TR, BR, BL
+        // Wayland WL_OUTPUT_TRANSFORM_90 is 90 degrees counter-clockwise.
+        QCOMPARE(rotateCornerRadii(base, 0), (std::array<std::uint16_t, 4>{10, 20, 30, 40}));
+        QCOMPARE(rotateCornerRadii(base, 1), (std::array<std::uint16_t, 4>{20, 30, 40, 10}));
+        QCOMPARE(rotateCornerRadii(base, 2), (std::array<std::uint16_t, 4>{30, 40, 10, 20}));
+        QCOMPARE(rotateCornerRadii(base, 3), (std::array<std::uint16_t, 4>{40, 10, 20, 30}));
+        QCOMPARE(rotateCornerRadii(base, 4), (std::array<std::uint16_t, 4>{20, 10, 40, 30}));
+        QCOMPARE(rotateCornerRadii(base, 5), (std::array<std::uint16_t, 4>{10, 40, 30, 20}));
+        QCOMPARE(rotateCornerRadii(base, 6), (std::array<std::uint16_t, 4>{40, 30, 20, 10}));
+        QCOMPARE(rotateCornerRadii(base, 7), (std::array<std::uint16_t, 4>{30, 20, 10, 40}));
+
+        // Inscribed cutout interior picks the larger of horizontal/vertical guaranteed-interior strips.
+        const RectI cutout{100, 100, 200, 150};
+        const RectI inner = inscribedCutoutInterior(cutout, {12, 8, 16, 4});
+        QCOMPARE(inner, (RectI{113, 101, 170, 148}));
+
+        // Verify FramePlan keeps cornerRadiiPx aligned with unrotated dstPixels/cutoutPixels,
+        // preserves background clear in rounded corners, and keeps partially off-screen cutout unclamped.
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(200, 100)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        const OutputId outId = comp.outputs().ids().front();
+        comp.outputs().hot(outId)->transform = 1; // 90 deg
+
+        const NodeId solid = createSolidNode(comp.scene(), comp.layerRoot(2), RectI{-40, 0, 200, 100},
+                                             {1.0f, 0.0f, 0.0f, 1.0f}, {16, 0, 8, 4}, true);
+        comp.scene().setCutout(solid, RectI{10, 10, 180, 80}, {12, 12, 12, 12});
+        QVERIFY(solid.isValid());
+
+        comp.runVisibilityAndDamage();
+        OutputFramePlan plan(comp.frameArena().resource());
+        comp.buildOutputPlan(outId, 1, plan);
+        QVERIFY(plan.needsBackgroundClear);
+        QCOMPARE(plan.draws.size(), std::size_t{1});
+        // Corner radii stay in the same unrotated logical-oriented pixel space as dstPixels.
+        QCOMPARE(plan.draws[0].cornerRadiiPx, (std::array<std::uint16_t, 4>{16, 0, 8, 4}));
+        // Cutout stays unclamped at x = -30 (matching unclamped dstPixels x = -40).
+        QCOMPARE(plan.draws[0].dstPixels, (RectI{-40, 0, 200, 100}));
+        QCOMPARE(plan.draws[0].cutoutPixels, (RectI{-30, 10, 180, 80}));
+    }
+
+    void testRoundedCornersAndCutoutShadowPixels()
+    {
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/false, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        auto gpuGuard = qScopeGuard([&gpu]() {
+            gpu.shutdown();
+        });
+
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto rendGuard = qScopeGuard([&renderer]() {
+            renderer.shutdown();
+        });
+
+        Compositor comp;
+        comp.setBackgroundColor({0.10f, 0.20f, 0.80f, 1.0f});
+        std::vector<OutputSpec> specs{makeOutputSpec(320, 240)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto compGuard = qScopeGuard([&comp, &renderer]() {
+            renderer.detachCompositor(comp);
+            comp.shutdown();
+        });
+
+        const OutputId outId = comp.outputs().ids().front();
+        renderer.onOutputAdded(outId, 320, 240);
+        renderer.attachCompositor(comp);
+
+        // Part A: Per-corner rounded solid quad (TL=24, TR=0, BR=24, BL=0).
+        const NodeId rounded = createSolidNode(comp.scene(), comp.layerRoot(2), RectI{40, 40, 120, 100},
+                                               {0.90f, 0.10f, 0.10f, 1.0f}, {24, 0, 24, 0}, true);
+        QVERIFY(rounded.isValid());
+        QVERIFY(renderer.renderFrame(comp, 16, /*forceRenderAll=*/true));
+
+        QImage img;
+        QVERIFY(renderer.captureOutput(comp, outId, img));
+        QCOMPARE(img.size(), QSize(320, 240));
+
+        const QColor center = img.pixelColor(100, 90);
+        const QColor tlOutside = img.pixelColor(42, 42);
+        const QColor trSquare = img.pixelColor(158, 42);
+        const QColor brOutside = img.pixelColor(158, 138);
+
+        QVERIFY2(center.red() > 200 && center.blue() < 50, qPrintable(center.name()));
+        QVERIFY2(tlOutside.blue() > 170 && tlOutside.red() < 50,
+                 qPrintable(QStringLiteral("TL rounded corner should show background, got ") + tlOutside.name()));
+        QVERIFY2(trSquare.red() > 200 && trSquare.blue() < 50,
+                 qPrintable(QStringLiteral("TR radius=0 corner should stay red, got ") + trSquare.name()));
+        QVERIFY2(brOutside.blue() > 170 && brOutside.red() < 50,
+                 qPrintable(QStringLiteral("BR rounded corner should show background, got ") + brOutside.name()));
+
+        // Part B: Cutout-clipped drop shadow with vertical offset (shadowOffsetY = 8) under a transparent interior.
+        comp.scene().destroyNode(rounded);
+        // Cutout global rect: (50, 50, 140, 100). Shadow quad shifted by (0, +8) with radius 16 -> (34, 42, 172, 132).
+        const NodeId shadow = createSolidNode(comp.scene(), comp.layerRoot(2), RectI{34, 42, 172, 132},
+                                              {0.0f, 0.0f, 0.0f, 0.85f}, {12, 12, 12, 12}, false);
+        comp.scene().setCutout(shadow, RectI{16, 8, 140, 100}, {12, 12, 12, 12});
+        comp.scene().setShadowParams(shadow, 16.0f, 0.0f, 8.0f);
+
+        QVERIFY(renderer.renderFrame(comp, 32, /*forceRenderAll=*/true));
+        QImage shadowImg;
+        QVERIFY(renderer.captureOutput(comp, outId, shadowImg));
+
+        const QColor bgRef = shadowImg.pixelColor(10, 10);
+        const QColor insideCutout = shadowImg.pixelColor(120, 100);
+        const QColor belowCutout = shadowImg.pixelColor(120, 158); // 8px below cutout bottom (y=150), peak of +8 offset
+        const QColor topBoundary = shadowImg.pixelColor(120, 42); // top boundary of shadow quad (y=42)
+
+        QVERIFY2(
+            std::abs(insideCutout.red() - bgRef.red()) <= 2 && std::abs(insideCutout.green() - bgRef.green()) <= 2
+                && std::abs(insideCutout.blue() - bgRef.blue()) <= 2,
+            qPrintable(
+                QStringLiteral("Shadow bled inside cutout: inside=%1 bg=%2").arg(insideCutout.name(), bgRef.name())));
+        QVERIFY2(belowCutout.blue() < bgRef.blue() - 60,
+                 qPrintable(QStringLiteral("Expected strong downward offset shadow: below=%1 bg=%2")
+                                .arg(belowCutout.name(), bgRef.name())));
+        QVERIFY2(std::abs(topBoundary.blue() - bgRef.blue()) <= 4,
+                 qPrintable(QStringLiteral("Shadow top edge should fade cleanly to 0, not hard-clip: top=%1 bg=%2")
+                                .arg(topBoundary.name(), bgRef.name())));
+
+        // Part C: Partially off-screen cutout (x = -40) and wholly off-screen cutout shadow (bottom = -2).
+        comp.scene().destroyNode(shadow);
+        const NodeId offscreenBorder = createSolidNode(comp.scene(), comp.layerRoot(2), RectI{-44, 60, 128, 88},
+                                                       {0.95f, 0.95f, 0.95f, 1.0f}, {10, 10, 10, 10}, false);
+        comp.scene().setCutout(offscreenBorder, RectI{4, 4, 120, 80}, {8, 8, 8, 8});
+        // Wholly off-screen cutout above top of output while its shadow extends onto y=[0..12].
+        const NodeId topShadow = createSolidNode(comp.scene(), comp.layerRoot(2), RectI{180, -118, 120, 130},
+                                                 {0.0f, 0.0f, 0.0f, 0.85f}, {8, 8, 8, 8}, false);
+        comp.scene().setCutout(topShadow, RectI{16, 16, 88, 98}, {8, 8, 8, 8});
+        comp.scene().setShadowParams(topShadow, 16.0f, 0.0f, 0.0f);
+
+        QVERIFY(renderer.renderFrame(comp, 48, /*forceRenderAll=*/true));
+        QImage edgeImg;
+        QVERIFY(renderer.captureOutput(comp, outId, edgeImg));
+        // x=2, y=100 is INSIDE the partially off-screen cutout (global x=-40..80) -> must show background blue, NOT
+        // white border!
+        const QColor insideOffscreenCutout = edgeImg.pixelColor(2, 100);
+        QVERIFY2(std::abs(insideOffscreenCutout.blue() - bgRef.blue()) <= 2,
+                 qPrintable(QStringLiteral("Clamped cutout painted false border at x=2: got=%1 bg=%2")
+                                .arg(insideOffscreenCutout.name(), bgRef.name())));
+        // y=10 under the wholly off-screen cutout shadow should be softly shadowed, NOT a flat opaque black bar!
+        const QColor topEdgeShadow = edgeImg.pixelColor(220, 10);
+        QVERIFY2(topEdgeShadow.blue() > 80 && topEdgeShadow.blue() < bgRef.blue(),
+                 qPrintable(QStringLiteral("Expected soft shadow penumbra, not flat solid fill: got=%1 bg=%2")
+                                .arg(topEdgeShadow.name(), bgRef.name())));
+    }
+
+    void testServerSideDecorationsAndXdgDecoration()
+    {
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(1280, 720)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        QCOMPARE(comp.decorationMode(), DecorationMode::ServerSide);
+
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        // Map a fullscreen BACKGROUND layer-shell wallpaper to verify it NEVER blocks SSD clicks or hovers.
+        BackgroundLayerSurface wallpaper;
+        QVERIFY(wallpaper.create(client, comp, 1280, 720));
+
+        DecoWindow win;
+        QVERIFY(win.create(client, comp, 400, 300));
+        QCOMPARE(win.configuredDecoMode, static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE));
+
+        QCOMPARE(comp.views().ids().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{200, 150, 400, 300}));
+
+        const ViewHot* vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(vh->serverDecorations);
+        QVERIFY(vh->ssdTitleBarNode.isValid());
+        QVERIFY(vh->ssdBorderNode.isValid());
+        QVERIFY(vh->ssdShadowNode.isValid());
+        QVERIFY(isNodeEnabled(comp.scene(), vh->ssdTitleBarNode));
+        QVERIFY(isNodeEnabled(comp.scene(), vh->ssdShadowNode));
+
+        // Verify client surface containerNode sits LAST (topmost) inside viewRootNode so xdg_popups draw above SSDs.
+        const SurfaceHot* sh = comp.surfaces().hot(vh->surface);
+        QVERIFY(sh != nullptr);
+        QCOMPARE(comp.scene().hot(vh->viewRootNode)->lastChild, sh->containerNode);
+
+        // Active vs inactive titlebar color.
+        comp.focusView(vid);
+        const auto activeTitleColor = comp.scene().hot(vh->ssdTitleBarNode)->colorRgba;
+        comp.focusView(ViewId{});
+        const auto inactiveTitleColor = comp.scene().hot(vh->ssdTitleBarNode)->colorRgba;
+        QVERIFY(activeTitleColor != inactiveTitleColor);
+        comp.focusView(vid);
+
+        // Hovering over SSD titlebar over the wallpaper clears client pointer focus (wallpaper does NOT get motion).
+        const DecorationStyle style = comp.decorationStyle();
+        const double titleX = 200.0 + 80.0;
+        const double titleY = 150.0 - static_cast<double>(style.titleBarHeight) * 0.5;
+        ViewId hitView;
+        QCOMPARE(comp.hitTestDecoration(titleX, titleY, hitView), DecorationHitPart::TitleBar);
+        QCOMPARE(hitView, vid);
+
+        comp.injectPointerMotionAbsolute(100, titleX, titleY);
+        QVERIFY(!comp.input().pointerFocus().isValid());
+
+        // Drag-move via titlebar updates geometry AND ssdBounds.
+        const RectI oldSsdBounds = comp.views().hot(vid)->ssdBounds;
+        comp.injectPointerButton(101, BTN_LEFT, true);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::Move);
+        comp.injectPointerMotionAbsolute(102, titleX + 40.0, titleY + 25.0);
+        comp.injectPointerButton(103, BTN_LEFT, false);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QCOMPARE(comp.views().hot(vid)->geometry.x, 240);
+        QCOMPARE(comp.views().hot(vid)->geometry.y, 175);
+        QCOMPARE(comp.views().hot(vid)->ssdBounds.x, oldSsdBounds.x + 40);
+        QCOMPARE(comp.views().hot(vid)->ssdBounds.y, oldSsdBounds.y + 25);
+
+        // Border right-edge drag starts interactive resize.
+        const double rightEdgeX = static_cast<double>(comp.views().hot(vid)->geometry.right64() + 1);
+        const double rightEdgeY = static_cast<double>(comp.views().hot(vid)->geometry.y + 100);
+        QCOMPARE(comp.hitTestDecoration(rightEdgeX, rightEdgeY, hitView), DecorationHitPart::ResizeRight);
+        comp.injectPointerMotionAbsolute(104, rightEdgeX, rightEdgeY);
+        comp.injectPointerButton(105, BTN_LEFT, true);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::Resize);
+        comp.injectPointerButton(106, BTN_LEFT, false);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+
+        // applyTransactionViewGeometry with cropLateClient=true clips containerNode (NOT viewRootNode) and updates
+        // SSDs.
+        comp.applyTransactionViewGeometry(vid, RectI{240, 175, 450, 320}, /*cropLateClient=*/true, 1);
+        QVERIFY(!hasNodeFlag(comp.scene().hot(comp.views().hot(vid)->viewRootNode)->flags, NodeFlags::ClipChildren));
+        QVERIFY(hasNodeFlag(comp.scene().hot(sh->containerNode)->flags, NodeFlags::ClipChildren));
+        QCOMPARE(comp.scene().hot(comp.views().hot(vid)->ssdTitleBarNode)->localGeometry.width, 450);
+        comp.applyTransactionViewGeometry(vid, RectI{240, 175, 400, 300}, /*cropLateClient=*/false, 0);
+
+        // Clicking maximize toggles maximized, insets content below title bar so title bar stays on-screen,
+        // and sends ZERO unpaired wl_pointer.button events to the client.
+        const int pressBefore = client.pointerButtonPressCount;
+        const int releaseBefore = client.pointerButtonReleaseCount;
+        const RectI maxRect = comp.scene().hot(comp.views().hot(vid)->ssdBtnMaxNode)->localGeometry;
+        const double maxX = static_cast<double>(comp.views().hot(vid)->geometry.x + maxRect.x + maxRect.width / 2);
+        const double maxY = static_cast<double>(comp.views().hot(vid)->geometry.y + maxRect.y + maxRect.height / 2);
+        QCOMPARE(comp.hitTestDecoration(maxX, maxY, hitView), DecorationHitPart::ButtonMaximize);
+        comp.injectPointerMotionAbsolute(110, maxX, maxY);
+        comp.injectPointerButton(111, BTN_LEFT, true);
+        comp.injectPointerButton(112, BTN_LEFT, false);
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(comp.isViewMaximized(vid));
+        QCOMPARE(comp.views().hot(vid)->geometry.y, style.titleBarHeight);
+        QCOMPARE(comp.views().hot(vid)->geometry.height, 720 - style.titleBarHeight);
+        QVERIFY(!isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdShadowNode));
+        QCOMPARE(comp.scene().hot(comp.views().hot(vid)->ssdTitleBarNode)->cornerRadii,
+                 (std::array<std::uint16_t, 4>{0, 0, 0, 0}));
+        QCOMPARE(client.pointerButtonPressCount, pressBefore);
+        QCOMPARE(client.pointerButtonReleaseCount, releaseBefore);
+
+        // Clicking minimize button minimizes the view (while maximized, titlebar is on-screen at y=[0..tbH)!).
+        const RectI minRect = comp.scene().hot(comp.views().hot(vid)->ssdBtnMinNode)->localGeometry;
+        const double minX = static_cast<double>(comp.views().hot(vid)->geometry.x + minRect.x + minRect.width / 2);
+        const double minY = static_cast<double>(comp.views().hot(vid)->geometry.y + minRect.y + minRect.height / 2);
+        QVERIFY(minY >= 0.0);
+        QCOMPARE(comp.hitTestDecoration(minX, minY, hitView), DecorationHitPart::ButtonMinimize);
+        comp.injectPointerMotionAbsolute(114, minX, minY);
+        comp.injectPointerButton(115, BTN_LEFT, true);
+        comp.injectPointerButton(116, BTN_LEFT, false);
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(comp.views().hot(vid)->minimized);
+        QCOMPARE(client.pointerButtonReleaseCount, releaseBefore);
+        QVERIFY(comp.setViewMinimized(vid, false));
+
+        // Unmaximize, then verify fullscreen and noBorder hide SSDs.
+        QVERIFY(comp.setViewMaximized(vid, false));
+        QVERIFY(comp.setViewFullscreen(vid, true));
+        QVERIFY(!isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdTitleBarNode));
+        QVERIFY(comp.setViewFullscreen(vid, false));
+        QVERIFY(isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdTitleBarNode));
+
+        QVERIFY(comp.setViewNoBorder(vid, true));
+        QVERIFY(!isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdTitleBarNode));
+        QVERIFY(comp.setViewNoBorder(vid, false));
+        QVERIFY(isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdTitleBarNode));
+
+        // Clicking close button sends xdg_toplevel.close without leaking a button release event.
+        const RectI closeRect = comp.scene().hot(comp.views().hot(vid)->ssdBtnCloseNode)->localGeometry;
+        const double closeX =
+            static_cast<double>(comp.views().hot(vid)->geometry.x + closeRect.x + closeRect.width / 2);
+        const double closeY =
+            static_cast<double>(comp.views().hot(vid)->geometry.y + closeRect.y + closeRect.height / 2);
+        QCOMPARE(comp.hitTestDecoration(closeX, closeY, hitView), DecorationHitPart::ButtonClose);
+        comp.injectPointerMotionAbsolute(120, closeX, closeY);
+        comp.injectPointerButton(121, BTN_LEFT, true);
+        comp.injectPointerButton(122, BTN_LEFT, false);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(win.closeCount, 1);
+        QCOMPARE(client.pointerButtonReleaseCount, releaseBefore);
+
+        // DecorationMode::Auto honors client set_mode(CLIENT_SIDE) and unset_mode() -> SERVER_SIDE.
+        comp.setDecorationMode(DecorationMode::Auto);
+        pumpWayland(client.display, comp, 8);
+        zxdg_toplevel_decoration_v1_set_mode(win.decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(win.configuredDecoMode, static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE));
+        QVERIFY(!comp.views().hot(vid)->serverDecorations);
+
+        zxdg_toplevel_decoration_v1_unset_mode(win.decoration);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(win.configuredDecoMode, static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE));
+        QVERIFY(comp.views().hot(vid)->serverDecorations);
+
+        // Disabling style.enabled forces CLIENT_SIDE; palette-only changes do NOT send redundant configures.
+        const int cfgCountBeforePalette = win.decoConfigureCount;
+        DecorationStyle recolored = comp.decorationStyle();
+        recolored.borderWidth = 4;
+        comp.setDecorationStyle(recolored);
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(win.decoConfigureCount, cfgCountBeforePalette);
+
+        recolored.enabled = false;
+        comp.setDecorationStyle(recolored);
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(win.configuredDecoMode, static_cast<std::uint32_t>(ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE));
+        QVERIFY(!comp.views().hot(vid)->serverDecorations);
+
+        recolored.enabled = true;
+        comp.setDecorationStyle(recolored);
+        pumpWayland(client.display, comp, 8);
+        QVERIFY(comp.views().hot(vid)->serverDecorations);
+
+        // Destroying zxdg_toplevel_decoration_v1 while toplevel stays mapped disables SSD cleanly.
+        win.destroyDecoration();
+        pumpWayland(client.display, comp, 8);
+        QVERIFY(!comp.views().hot(vid)->serverDecorations);
+        QVERIFY(!isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdTitleBarNode));
+    }
+
+    void testSurfacePackThemeLoading()
+    {
+        QTemporaryDir packRoot;
+        QVERIFY(packRoot.isValid());
+        const QString sysDir = packRoot.filePath(QStringLiteral("sys"));
+        const QString userDir = packRoot.filePath(QStringLiteral("user"));
+        QVERIFY(QDir().mkpath(sysDir + QStringLiteral("/border")));
+        QVERIFY(QDir().mkpath(userDir + QStringLiteral("/border")));
+        QVERIFY(QDir().mkpath(userDir + QStringLiteral("/shadow")));
+
+        const QByteArray sysBorderMeta = R"json({
+            "id": "border",
+            "name": "SysBorder",
+            "author": "Test",
+            "version": "1.0",
+            "description": "System border pack",
+            "fragmentShader": "effect.frag",
+            "parameters": [
+                { "id": "borderWidth", "name": "Border width", "type": "float", "default": 1.0, "min": 0.0, "max": 24.0 },
+                { "id": "cornerRadius", "name": "Corner radius", "type": "float", "default": 2.0, "min": 0.0, "max": 48.0 }
+            ]
+        })json";
+        const QByteArray userBorderMeta = R"json({
+            "id": "border",
+            "name": "Border",
+            "author": "Test",
+            "version": "1.0",
+            "description": "User border pack",
+            "fragmentShader": "effect.frag",
+            "parameters": [
+                { "id": "borderWidth", "name": "Border width", "type": "float", "default": 4.0, "min": 0.0, "max": 24.0 },
+                { "id": "cornerRadius", "name": "Corner radius", "type": "float", "default": 14.0, "min": 0.0, "max": 48.0 },
+                { "id": "roundBottomCorners", "name": "Round bottom", "type": "bool", "default": false },
+                { "id": "activeColor", "name": "Active", "type": "color", "default": "#ff2288ee" },
+                { "id": "inactiveColor", "name": "Inactive", "type": "color", "default": "#ff334455" }
+            ]
+        })json";
+        const QByteArray shadowMeta = R"json({
+            "id": "shadow",
+            "name": "Shadow",
+            "author": "Test",
+            "version": "1.0",
+            "description": "Test shadow pack",
+            "fragmentShader": "effect.frag",
+            "parameters": [
+                { "id": "shadowSize", "name": "Shadow size", "type": "float", "default": 22.0, "min": 0.0, "max": 96.0 },
+                { "id": "shadowStrength", "name": "Strength", "type": "float", "default": 1.0, "min": 0.0, "max": 2.0 },
+                { "id": "offsetX", "name": "Offset X", "type": "float", "default": 2.0, "min": -32.0, "max": 32.0 },
+                { "id": "offsetY", "name": "Offset Y", "type": "float", "default": 8.0, "min": -32.0, "max": 32.0 },
+                { "id": "shadowColor", "name": "Color", "type": "color", "default": "#ff000000" }
+            ]
+        })json";
+
+        QVERIFY(writeTextFile(sysDir + QStringLiteral("/border/metadata.json"), sysBorderMeta));
+        QVERIFY(writeTextFile(sysDir + QStringLiteral("/border/effect.frag"), QByteArrayLiteral("// stub\n")));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/border/metadata.json"), userBorderMeta));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/border/effect.frag"), QByteArrayLiteral("// stub\n")));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/shadow/metadata.json"), shadowMeta));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/shadow/effect.frag"), QByteArrayLiteral("// stub\n")));
+
+        QVariantMap overrides;
+        overrides.insert(QStringLiteral("borderWidth"), 5);
+        // Verify QColor with alpha preserves alpha when passed as QVariant(QColor).
+        overrides.insert(QStringLiteral("shadowColor"), QVariant::fromValue(QColor(0, 0, 0, 128)));
+
+        // Pass sysDir before userDir (LowestPriorityFirst) -> userDir wins over sysDir!
+        const auto res = resolveDecorationStyleFromSurfacePacks(QStringList{sysDir, userDir}, QStringLiteral("border"),
+                                                                QStringLiteral("shadow"), overrides);
+        QVERIFY(res.loadedPacks.contains(QStringLiteral("border")));
+        QVERIFY(res.loadedPacks.contains(QStringLiteral("shadow")));
+        QCOMPARE(res.style.borderWidth, 5);
+        QCOMPARE(res.style.cornerRadii, (std::array<std::uint16_t, 4>{14, 14, 0, 0}));
+        QCOMPARE(res.style.shadowRadius, 22);
+        QCOMPARE(res.style.shadowOffsetX, 2);
+        QCOMPARE(res.style.shadowOffsetY, 8);
+        // shadowStrength=1.0 -> strength=0.5; shadowColor alpha=128/255 (~0.502) -> combined alpha ~0.251.
+        QVERIFY(std::abs(res.style.shadowColor[3] - 0.251f) < 0.02f);
+    }
+
+    void testConfigReloadAndIpcTargets()
+    {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+        const QString cfgPath = cfgDir.filePath(QStringLiteral("config.json"));
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(1280, 720)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        PhosphorConfigManager cfgMgr(cfgPath);
+        ConfigBindEntry cliBind;
+        cliBind.id = "cli-bind-0";
+        cliBind.mods = ModSuper;
+        cliBind.keysym = XKB_KEY_Return;
+        cliBind.command = {"foot"};
+        cfgMgr.setCliBinds({cliBind});
+
+        // 1. Missing file falls back cleanly to defaults.
+        QVERIFY(cfgMgr.reload());
+        QVERIFY(cfgMgr.usingDefaults());
+
+        // 2. Corrupt JSON on initial load fails reload() and keeps safe defaults active.
+        QVERIFY(writeTextFile(cfgPath, QByteArrayLiteral("{ not valid json")));
+        QVERIFY(!cfgMgr.reload());
+        QVERIFY(cfgMgr.usingDefaults());
+        QVERIFY(!cfgMgr.lastError().isEmpty());
+
+        // 3. Valid JSON applies cleanly and preserves CLI binds (and quoted command args).
+        const QByteArray validCfg =
+            "{\n"
+            "  \"decorations\": {\n"
+            "    \"mode\": \"server\",\n"
+            "    \"titleBarHeight\": 32,\n"
+            "    \"borderWidth\": 3,\n"
+            "    \"cornerRadii\": [12, 12, 6, 6],\n"
+            "    \"shadowRadius\": 20\n"
+            "  },\n"
+            "  \"input\": {\n"
+            "    \"focusPolicy\": \"sloppy\",\n"
+            "    \"repeatRate\": 35,\n"
+            "    \"repeatDelayMs\": 400\n"
+            "  },\n"
+            "  \"binds\": [\n"
+            "    { \"id\": \"launch-term\", \"combo\": \"Super+t\", \"command\": \"sh -c \\\"echo hello world\\\"\" }\n"
+            "  ],\n"
+            "  \"session\": {\n"
+            "    \"lockCommand\": [\"custom-locker\", \"--now\"],\n"
+            "    \"lockBeforeSleep\": true\n"
+            "  }\n"
+            "}\n";
+        QVERIFY(writeTextFile(cfgPath, validCfg));
+        QVERIFY(cfgMgr.reload());
+        QVERIFY(!cfgMgr.usingDefaults());
+        QCOMPARE(cfgMgr.data().binds.size(), std::size_t{1});
+        QCOMPARE(cfgMgr.data().binds[0].command, (std::vector<std::string>{"sh", "-c", "echo hello world"}));
+
+        // 4. Corrupt JSON on live reload preserves last-known-good configuration!
+        QVERIFY(writeTextFile(cfgPath, QByteArrayLiteral("{ broken live edit")));
+        QVERIFY(!cfgMgr.reload());
+        QVERIFY(!cfgMgr.usingDefaults());
+        QCOMPARE(cfgMgr.data().decorationStyle.titleBarHeight, 32);
+        QVERIFY(writeTextFile(cfgPath, validCfg));
+        QVERIFY(cfgMgr.reload());
+
+        QStringList launchedLockArgs;
+        QProcessEnvironment launchedLockEnv;
+        int quitCalls = 0;
+
+        SessionManagerOptions sessOpts;
+        sessOpts.waylandDisplay = QString::fromStdString(comp.display().socketName());
+        sessOpts.ipcSocketPath = m_env->runtimePath(QStringLiteral("p11-ipc.sock"));
+        sessOpts.processLauncher = [&](const QStringList& args, const QProcessEnvironment& env, const QString&) {
+            launchedLockArgs = args;
+            launchedLockEnv = env;
+            return true;
+        };
+        sessOpts.quitCallback = [&]() {
+            ++quitCalls;
+        };
+
+        SessionManager sessionMgr(&comp, std::move(sessOpts));
+        QVERIFY(sessionMgr.start());
+        auto sessGuard = qScopeGuard([&sessionMgr]() {
+            sessionMgr.stop();
+        });
+
+        cfgMgr.applyTo(comp, nullptr, &sessionMgr);
+        QCOMPARE(comp.decorationStyle().titleBarHeight, 32);
+        QCOMPARE(comp.decorationStyle().borderWidth, 3);
+        QCOMPARE(comp.decorationStyle().cornerRadii, (std::array<std::uint16_t, 4>{12, 12, 6, 6}));
+        QCOMPARE(comp.input().focusPolicy(), FocusPolicy::Sloppy);
+        QCOMPARE(comp.input().keyboardConfig().repeatRate, 35);
+        QCOMPARE(sessionMgr.lockCommand(), (QStringList{QStringLiteral("custom-locker"), QStringLiteral("--now")}));
+
+        // 5. Register session, config, and binds IPC targets on IpcRouter.
+        PhosphorIpc::IpcRouter router;
+        SessionIpcTarget sessionTarget(&comp, &sessionMgr, &router);
+        ConfigIpcTarget configTarget(&cfgMgr, &comp, nullptr, &sessionMgr, &router);
+        BindsIpcTarget bindsTarget(&comp, &cfgMgr, nullptr, &sessionMgr, &router);
+        configTarget.setOnReloadedCallback([&bindsTarget]() {
+            bindsTarget.emitReloaded();
+        });
+        bindsTarget.setOnReloadedCallback([&configTarget](bool ok) {
+            configTarget.emitReloaded(ok);
+        });
+
+        QVERIFY(router.registerTarget(QStringLiteral("session"), &sessionTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("config"), &configTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("binds"), &bindsTarget));
+        const QString sockPath = m_env->runtimePath(QStringLiteral("p11-ipc.sock"));
+        QVERIFY(router.start(sockPath));
+        auto routerGuard = qScopeGuard([&]() {
+            router.stop();
+            router.unregisterTarget(QStringLiteral("binds"), &bindsTarget);
+            router.unregisterTarget(QStringLiteral("config"), &configTarget);
+            router.unregisterTarget(QStringLiteral("session"), &sessionTarget);
+        });
+
+        QLocalSocket sub;
+        sub.connectToServer(sockPath);
+        QVERIFY(sub.waitForConnected(2000));
+        sub.write("{\"id\":1,\"type\":\"subscribe\",\"target\":\"config\",\"signal\":\"reloaded\"}\n");
+        sub.write("{\"id\":2,\"type\":\"subscribe\",\"target\":\"binds\",\"signal\":\"reloaded\"}\n");
+        sub.write("{\"id\":3,\"type\":\"subscribe\",\"target\":\"session\",\"signal\":\"lockedChanged\"}\n");
+        QVERIFY(sub.waitForBytesWritten(2000));
+        QTRY_VERIFY(router.hasSubscribers(QStringLiteral("config"), QStringLiteral("reloaded")));
+        QTRY_VERIFY(router.hasSubscribers(QStringLiteral("binds"), QStringLiteral("reloaded")));
+        QTRY_VERIFY(router.hasSubscribers(QStringLiteral("session"), QStringLiteral("lockedChanged")));
+
+        // Verify config.list and binds.list.
+        const QVariantMap listedCfg = router.invoke(QStringLiteral("config"), QStringLiteral("list"), {}).toMap();
+        QCOMPARE(listedCfg.value(QStringLiteral("decorations")).toMap().value(QStringLiteral("titleBarHeight")).toInt(),
+                 32);
+        QCOMPARE(router.invoke(QStringLiteral("binds"), QStringLiteral("list"), {}).toList().size(), 2);
+
+        // Update config on disk and invoke config.reload.
+        const QByteArray updatedCfg = R"json({
+            "decorations": { "titleBarHeight": 40, "borderWidth": 4 },
+            "binds": [
+                { "id": "b1", "combo": "Super+a", "command": ["app-a"] },
+                { "id": "b2", "combo": "Super+b", "command": ["app-b"] }
+            ]
+        })json";
+        QVERIFY(writeTextFile(cfgPath, updatedCfg));
+        const QVariantMap reloadRes = router.invoke(QStringLiteral("config"), QStringLiteral("reload"), {}).toMap();
+        QVERIFY(reloadRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(comp.decorationStyle().titleBarHeight, 40);
+        QCOMPARE(router.invoke(QStringLiteral("binds"), QStringLiteral("list"), {}).toList().size(), 3);
+
+        // Invoke binds.reload directly too.
+        const QVariantMap bindsReloadRes = router.invoke(QStringLiteral("binds"), QStringLiteral("reload"), {}).toMap();
+        QVERIFY(bindsReloadRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(bindsReloadRes.value(QStringLiteral("count")).toInt(), 3);
+
+        // Invoke session.status, session.lock, session.quit, and lock state broadcast.
+        const QVariantMap status = router.invoke(QStringLiteral("session"), QStringLiteral("status"), {}).toMap();
+        QVERIFY(status.value(QStringLiteral("running")).toBool());
+        QVERIFY(!status.value(QStringLiteral("locked")).toBool());
+
+        QVERIFY(router.invoke(QStringLiteral("session"), QStringLiteral("lock"), {}).toBool());
+        QCOMPARE(launchedLockArgs, (QStringList{QStringLiteral("lambent-lock")}));
+        QCOMPARE(launchedLockEnv.value(QStringLiteral("WAYLAND_DISPLAY")),
+                 QString::fromStdString(comp.display().socketName()));
+
+        comp.setSessionLocked(true);
+        QVERIFY(router.invoke(QStringLiteral("session"), QStringLiteral("quit"), {}).toBool());
+        QCOMPARE(quitCalls, 1);
+
+        // Verify subscriber received all three distinct events (subscriptionId 1=config.reloaded,
+        // 2=binds.reloaded, 3=session.lockedChanged).
+        QByteArray payload;
+        std::set<int> seenSubscriptionIds;
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&]() {
+                if (sub.bytesAvailable() > 0 || sub.waitForReadyRead(20)) {
+                    payload.append(sub.readAll());
+                }
+                for (const QByteArray& line : payload.split('\n')) {
+                    if (line.trimmed().isEmpty()) {
+                        continue;
+                    }
+                    const QJsonObject obj = QJsonDocument::fromJson(line).object();
+                    if (obj.value(QStringLiteral("type")).toString() == QLatin1String("event")) {
+                        const int subId = obj.value(QStringLiteral("subscriptionId")).toInt(0);
+                        if (subId > 0) {
+                            seenSubscriptionIds.insert(subId);
+                        }
+                    }
+                }
+                return seenSubscriptionIds.count(1) == 1 && seenSubscriptionIds.count(2) == 1
+                    && seenSubscriptionIds.count(3) == 1;
+            }(),
+            2000);
+    }
+
+    void testSessionManagerLifecycleAutostartSleepAndScreenSaver()
+    {
+        // 1. XDG autostart discovery rules.
+        QTemporaryDir autostartRoot;
+        QVERIFY(autostartRoot.isValid());
+        const QString userDir = autostartRoot.filePath(QStringLiteral("user"));
+        const QString sysDir = autostartRoot.filePath(QStringLiteral("sys"));
+        QVERIFY(QDir().mkpath(userDir));
+        QVERIFY(QDir().mkpath(sysDir));
+
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/app-ok.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=OkApp\n"
+                              "Exec=sh -c \"echo hi\" %u\nOnlyShowIn=Phosphor;KDE;\n"));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/app-hidden.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=Hidden\nExec=sh\nHidden=true\n"));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/app-gnome-off.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=GnomeOff\nExec=sh\n"
+                              "X-GNOME-Autostart-enabled=false\n"));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/app-other-de.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=OtherDe\nExec=sh\nOnlyShowIn=GNOME;\n"));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/app-not-phosphor.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=NotP\nExec=sh\nNotShowIn=Phosphor;\n"));
+        QVERIFY(writeTextFile(userDir + QStringLiteral("/app-masked.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=Masked\nExec=sh\nHidden=true\n"));
+        QVERIFY(writeTextFile(sysDir + QStringLiteral("/app-masked.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=Masked\nExec=sh\n"));
+        QVERIFY(writeTextFile(sysDir + QStringLiteral("/app-missing-tryexec.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=Missing\n"
+                              "TryExec=/nonexistent/phosphor-missing-binary\nExec=sh\n"));
+        QVERIFY(writeTextFile(sysDir + QStringLiteral("/app-sys-ok.desktop"),
+                              "[Desktop Entry]\nType=Application\nName=SysOk\nExec=/bin/sh -c true\n"));
+
+        const auto discovered =
+            SessionManager::discoverAutostartEntries(QStringList{userDir, sysDir}, QStringLiteral("Phosphor"));
+        QCOMPARE(discovered.size(), std::size_t{2});
+        QCOMPARE(discovered[0].id, QStringLiteral("app-ok.desktop"));
+        QCOMPARE(discovered[0].execArgs,
+                 (QStringList{QStringLiteral("sh"), QStringLiteral("-c"), QStringLiteral("echo hi")}));
+        QCOMPARE(discovered[1].id, QStringLiteral("app-sys-ok.desktop"));
+
+        // 2. Startup LockedHint + ordered env export/unset + PrepareForSleep delay inhibitor + ScreenSaver bridge.
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        int lockLaunchCount = 0;
+        int inhibitorAcquireCount = 0;
+        int pipeReadEnd = -1;
+        std::vector<QStringList> spawnedCommands;
+        auto closeReadPipe = qScopeGuard([&]() {
+            if (pipeReadEnd >= 0) {
+                ::close(pipeReadEnd);
+            }
+        });
+
+        SessionManagerOptions opts;
+        opts.waylandDisplay = QString::fromStdString(comp.display().socketName());
+        opts.ipcSocketPath = m_env->runtimePath(QStringLiteral("p11-sess.sock"));
+        opts.lockCommand = QStringList{QStringLiteral("mock-lock")};
+        opts.lockBeforeSleep = true;
+        opts.sleepLockTimeoutMs = 150;
+        opts.exportEnvironment = true;
+        opts.lockedHintReader = []() {
+            return true;
+        };
+        opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+            spawnedCommands.push_back(args);
+            if (!args.isEmpty() && args.first() == QLatin1String("mock-lock")) {
+                ++lockLaunchCount;
+            }
+            return true;
+        };
+        opts.sleepInhibitorAcquirer = [&]() -> int {
+            int fds[2]{-1, -1};
+            if (::pipe2(fds, O_CLOEXEC) != 0) {
+                return -1;
+            }
+            if (pipeReadEnd >= 0) {
+                ::close(pipeReadEnd);
+            }
+            pipeReadEnd = fds[0];
+            ++inhibitorAcquireCount;
+            return fds[1];
+        };
+
+        SessionManager mgr(&comp, std::move(opts));
+        QSignalSpy lockedSpy(&mgr, &SessionManager::lockedChanged);
+        QSignalSpy inhibitCountSpy(&mgr, &SessionManager::screenSaverInhibitCountChanged);
+        QVERIFY(mgr.start());
+
+        // Verify ordered env export: dbus-update-activation-environment -> import-environment -> start target.
+        QVERIFY(spawnedCommands.size() >= 4);
+        QCOMPARE(spawnedCommands[0].first(), QStringLiteral("dbus-update-activation-environment"));
+        QCOMPARE(spawnedCommands[1].first(), QStringLiteral("systemctl"));
+        QVERIFY(spawnedCommands[1].contains(QStringLiteral("import-environment")));
+        QCOMPARE(spawnedCommands[2].first(), QStringLiteral("systemctl"));
+        QVERIFY(spawnedCommands[2].contains(QStringLiteral("start")));
+        QVERIFY(spawnedCommands[2].contains(QStringLiteral("phosphor-session.target")));
+
+        // Verify updateX11Environment exports DISPLAY/XAUTHORITY and unsets on empty.
+        spawnedCommands.clear();
+        mgr.updateX11Environment(QStringLiteral(":7"), QStringLiteral("/tmp/xauth"));
+        QCOMPARE(spawnedCommands.size(), std::size_t{2});
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("DISPLAY")));
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("XAUTHORITY")));
+        spawnedCommands.clear();
+        mgr.updateX11Environment({}, {});
+        QCOMPARE(spawnedCommands.size(), std::size_t{1});
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("unset-environment")));
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("DISPLAY")));
+
+        // Startup LockedHint triggered an immediate lock request, and sleep inhibitor was acquired.
+        QCOMPARE(lockLaunchCount, 1);
+        QCOMPARE(inhibitorAcquireCount, 1);
+        QVERIFY(mgr.isSleepInhibitorHeld());
+
+        // PrepareForSleep(true) spawns lock and holds inhibitor until session locks.
+        mgr.handlePrepareForSleep(true);
+        QCOMPARE(lockLaunchCount, 2);
+        QVERIFY(mgr.isWaitingForSleepLock());
+        QVERIFY(mgr.isSleepInhibitorHeld());
+
+        // Locking the session immediately releases the delay inhibitor FD (observable via pipe EOF).
+        comp.setSessionLocked(true);
+        QVERIFY(!mgr.isWaitingForSleepLock());
+        QVERIFY(!mgr.isSleepInhibitorHeld());
+        QCOMPARE(lockedSpy.count(), 1);
+        char eofByte = 0;
+        QCOMPARE(::read(pipeReadEnd, &eofByte, 1), ssize_t{0});
+
+        // Turn output off, then PrepareForSleep(false) wakes output and re-acquires sleep inhibitor.
+        const OutputId outId = comp.outputs().ids().front();
+        QVERIFY(comp.setOutputPowerMode(outId, false));
+        QVERIFY(!comp.outputs().hot(outId)->powerOn);
+        comp.setSessionLocked(false);
+        mgr.handlePrepareForSleep(false);
+        QVERIFY(comp.outputs().hot(outId)->powerOn);
+        QCOMPARE(inhibitorAcquireCount, 2);
+        QVERIFY(mgr.isSleepInhibitorHeld());
+
+        // PrepareForSleep(true) timeout safety fallback releases inhibitor if lock never arrives.
+        mgr.handlePrepareForSleep(true);
+        QVERIFY(mgr.isWaitingForSleepLock());
+        QTRY_VERIFY_WITH_TIMEOUT(!mgr.isSleepInhibitorHeld(), 1000);
+        QVERIFY(!mgr.isWaitingForSleepLock());
+
+        // org.freedesktop.ScreenSaver bridge updates ExtIdleGlobal::isInhibited(), enforces per-owner cap,
+        // deduplicates count signals, and cleans up on owner disconnect.
+        QVERIFY(!comp.idle().isInhibited());
+        const quint32 cookie =
+            mgr.inhibitScreenSaver(QStringLiteral(":1.42"), QStringLiteral("mpv"), QStringLiteral("Playing video"));
+        QVERIFY(cookie != 0);
+        QCOMPARE(mgr.screenSaverInhibitCount(), 1u);
+        QCOMPARE(inhibitCountSpy.count(), 1);
+        QVERIFY(comp.idle().isInhibited());
+
+        // Wrong peer cannot uninhibit another peer's cookie.
+        QVERIFY(!mgr.uninhibitScreenSaver(cookie, QStringLiteral(":1.99")));
+        QCOMPARE(mgr.screenSaverInhibitCount(), 1u);
+
+        // Per-owner cap rejects inhibit #33.
+        for (std::size_t i = 1; i < SessionManager::MaxScreenSaverInhibitsPerOwner; ++i) {
+            QVERIFY(mgr.inhibitScreenSaver(QStringLiteral(":1.42"), QStringLiteral("mpv"), QStringLiteral("r")) != 0);
+        }
+        QCOMPARE(mgr.inhibitScreenSaver(QStringLiteral(":1.42"), QStringLiteral("mpv"), QStringLiteral("cap")),
+                 quint32{0});
+
+        // Peer disconnect automatically clears all of its inhibits.
+        mgr.removeScreenSaverInhibitsForOwner(QStringLiteral(":1.42"));
+        QCOMPARE(mgr.screenSaverInhibitCount(), 0u);
+        QVERIFY(!comp.idle().isInhibited());
+
+        // stop() stops phosphor-session.target and unsets exported vars without redundant count signals.
+        const int countSpiesBeforeStop = inhibitCountSpy.count();
+        spawnedCommands.clear();
+        mgr.stop();
+        QCOMPARE(inhibitCountSpy.count(), countSpiesBeforeStop);
+        QCOMPARE(spawnedCommands.size(), std::size_t{2});
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("stop")));
+        QVERIFY(spawnedCommands[1].contains(QStringLiteral("unset-environment")));
+    }
+
+private:
+    std::unique_ptr<ScopedTestEnv> m_env;
+};
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    TestPhase11Session tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase11_session.moc"

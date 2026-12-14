@@ -30,7 +30,8 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
     }
 
     if (entry.kind == NodeKind::Rect) {
-        if (hasNodeFlag(entry.flags, NodeFlags::Opaque) || entry.colorRgba[3] >= 0.999f) {
+        if (entry.shadowSoftness <= 0.0f
+            && (hasNodeFlag(entry.flags, NodeFlags::Opaque) || entry.colorRgba[3] >= 0.999f)) {
             outOpaque.add(entry.globalGeometry);
         }
     } else if (entry.kind == NodeKind::Surface && entry.surface.isValid()) {
@@ -56,6 +57,9 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
     }
 
     if (!outOpaque.isEmpty()) {
+        if (!entry.cutoutGlobalGeometry.isEmpty()) {
+            outOpaque.subtract(entry.cutoutGlobalGeometry);
+        }
         subtractCornerSquares(outOpaque, entry.globalGeometry, entry.cornerRadii);
         outOpaque.intersectWith(clipBounds);
     }

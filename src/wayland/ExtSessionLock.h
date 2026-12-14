@@ -49,6 +49,11 @@ public:
         return m_locked;
     }
 
+    [[nodiscard]] bool hasPendingLockedOutputs() const noexcept
+    {
+        return m_pendingLockedOutputsMask != 0;
+    }
+
     /// Send ext_session_lock_surface_v1.configure and return its serial.
     std::uint32_t sendSurfaceConfigure(SessionLockSurfaceId lockSurfId, std::uint32_t width, std::uint32_t height);
 

@@ -1,0 +1,116 @@
+<!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Session, configuration, and window decorations
+
+This page documents Phosphor's desktop session lifecycle, JSON configuration, IPC control targets, and basic
+server-side decorations. Read it when packaging Phosphor, writing a session config, or integrating shell tools.
+
+## Session files
+
+Phosphor installs three session integration files for display managers, `systemd --user`, and `xdg-desktop-portal`.
+
+| Installed path | Purpose |
+| --- | --- |
+| `${CMAKE_INSTALL_DATADIR}/wayland-sessions/phosphor.desktop` | Display manager entry that starts `phosphor --session` with `DesktopNames=Phosphor` |
+| `lib/systemd/user/phosphor-session.target` | User unit (`BindsTo=graphical-session.target`, `Before=graphical-session.target`) |
+| `${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/phosphor-portals.conf` | Portal backend selection (`wlr` for ScreenCast and Screenshot, `gtk;kde` default) |
+
+## Session lifecycle
+
+Pass `--session` to enable full desktop session integration. The native `drm` backend enables it automatically unless
+`--test-mode` is set. Headless and nested sessions leave host systemd and logind untouched unless `--session` is set.
+
+When session integration is active, Phosphor performs these steps at startup:
+
+1. Export `WAYLAND_DISPLAY`, `PHOSPHOR_SOCKET`, `XDG_CURRENT_DESKTOP`, and `XDG_SESSION_TYPE` to D-Bus and `systemd --user`.
+2. Start `phosphor-session.target` after the environment export finishes.
+3. Re-export `DISPLAY` and `XAUTHORITY` after rootless XWayland binds its socket.
+4. Register `org.freedesktop.ScreenSaver` (`Inhibit` and `UnInhibit`) on the session D-Bus and forward active inhibits to `ExtIdleGlobal`.
+5. Acquire a `systemd-logind` sleep delay inhibitor asynchronously and subscribe to `PrepareForSleep`.
+6. Read the session's logind `LockedHint` property asynchronously and launch the lock client when it is `true`.
+7. Discover and launch XDG autostart entries from `$XDG_CONFIG_HOME/autostart` and `$XDG_CONFIG_DIRS/autostart`.
+
+Before system suspend, `PrepareForSleep(true)` launches `session.lockCommand` when `session.lockBeforeSleep` is `true`.
+Phosphor holds the sleep delay inhibitor until `ext_session_lock_v1.locked` latches on all outputs or the 2000 ms
+timeout expires. On `PrepareForSleep(false)`, Phosphor turns all outputs back on, notifies user activity, and
+re-acquires the delay inhibitor.
+
+On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`, and
+`PHOSPHOR_SOCKET` from the `systemd --user` environment.
+
+## Configuration
+
+Phosphor reads JSON configuration from `--config <path>` or `$XDG_CONFIG_HOME/phosphor/config.json`. When the file is
+missing, Phosphor uses safe defaults silently. When the file cannot be opened or contains invalid JSON, Phosphor logs a
+warning and keeps the previous valid configuration (or falls back to defaults at startup).
+
+| Section | Keys | Default |
+| --- | --- | --- |
+| `decorations` | `mode` (`server`, `client`, `auto`), `enabled`, `titleBarHeight`, `borderWidth`, `cornerRadius`, `cornerRadii`, `activeTitleColor`, `inactiveTitleColor`, `activeBorderColor`, `inactiveBorderColor`, `shadowEnabled`, `shadowRadius`, `shadowOffsetX`, `shadowOffsetY`, `shadowColor`, `borderPack`, `shadowPack`, `surfacePackPaths`, `packParameters` | `server`, 28 px title bar, 2 px border, 10 px radii, 16 px shadow |
+| `input` | `focusPolicy`, `raiseOnClick`, `raiseOnFocus`, `xkbLayout`, `xkbVariant`, `xkbOptions`, `repeatRate`, `repeatDelayMs` | `click`, `us`, 25 keys/s, 600 ms delay |
+| `binds` | Array of `{ "id", "combo", "command" }` objects | Empty (CLI `--bind` entries stay active across reloads) |
+| `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`) | `true`, `app` |
+| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec` (exposed in `config.list`), `idleDpmsTimeoutSec` (exposed in `config.list`) | `["lambent-lock"]`, `true`, 300 s, 600 s |
+
+Explicit CLI flags override loaded configuration values at startup. External idle daemons can read `idleLockTimeoutSec`
+and `idleDpmsTimeoutSec` from `config.list`.
+
+## IPC targets
+
+Phosphor registers three session and configuration targets on `IpcRouter` alongside `outputs`, `windows`, `workspaces`,
+and `placement`.
+
+| Target | Verbs | Events |
+| --- | --- | --- |
+| `session` | `quit`, `lock`, `status` | `lockedChanged` |
+| `config` | `list`, `reload` | `reloaded` |
+| `binds` | `list`, `reload` | `reloaded` |
+
+Call `config.reload` or `binds.reload` to reload the JSON file live. Both targets broadcast their `reloaded` event after
+reapplying the active configuration.
+
+## Server-side decorations
+
+Phosphor answers `SERVER_SIDE` to `xdg-decoration-unstable-v1` by default. Clients that do not bind
+`zxdg_toplevel_decoration_v1` keep client-side decorations.
+
+At startup and on reload, `SurfacePackTheme` queries `PhosphorSurface::SurfaceShaderRegistry` for the configured
+`border` and `shadow` surface packs and reads their parameter defaults and overrides into `DecorationStyle`.
+
+Each decorated view owns title bar, border, button, and drop shadow scene nodes:
+
+- Per-corner radii (`uint16_t[4]`, clockwise from top-left) subtract corner squares from opaque regions.
+- Drop shadows use an inner rounded-rectangle cutout (`cutoutLocalGeometry` and `cutoutCornerRadii`) with CPU interior
+  scissor subtraction and fragment shader discard so shadows never tint translucent windows.
+- Maximized views inset content below the title bar and drop rounded corners and shadows. Fullscreen and borderless
+  views hide all decoration nodes.
+- Clicking title bar buttons closes, maximizes, or minimizes the view. Dragging the title bar starts an interactive
+  move, and dragging a border edge or corner starts an interactive resize.
+
+## Limits
+
+| Limit | Value | Behavior at the limit |
+| --- | --- | --- |
+| `titleBarHeight` | 0 to 128 px | Clamped to the range on config load |
+| `borderWidth` | 0 to 32 px | Clamped to the range on config load |
+| `cornerRadius` / `cornerRadii` | 0 to 64 px | Clamped to the range on config load |
+| `shadowRadius` | 0 to 128 px | Clamped to the range on config load |
+| `shadowOffsetX` / `shadowOffsetY` | -64 to 64 px | Clamped to the range on config load |
+| `repeatRate` | 0 to 200 keys/s | Clamped to the range on config load |
+| `repeatDelayMs` | 100 to 5000 ms | Clamped to the range on config load |
+| `idleLockTimeoutSec` / `idleDpmsTimeoutSec` | 0 to 86400 s | Clamped to the range on config load |
+| Sleep lock wait timeout | 2000 ms | Releases the logind delay inhibitor so suspend does not hang |
+| Active ScreenSaver inhibits | 256 total, 32 per D-Bus peer | Rejects further `Inhibit` calls with `LimitsExceeded` |
+
+## Troubleshooting
+
+- If `phosphor` keeps defaults after a config edit, run `phosphorctl call config.list`. Check `lastError` for the JSON
+  parse error and byte offset.
+- If a media player does not inhibit idle timers, verify `phosphor` runs with `--session`. Then run
+  `phosphorctl call session.status` and check `screenSaverInhibitCount`.
+
+## See also
+
+- [xwayland.md](xwayland.md)
+- [README.md](../README.md)

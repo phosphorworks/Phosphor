@@ -9,4 +9,5 @@ This index lists the technical documentation pages for Phosphor.
 
 | Page | Description |
 | --- | --- |
+| [session.md](session.md) | Desktop session lifecycle, JSON configuration, IPC targets, and server-side decorations. |
 | [xwayland.md](xwayland.md) | Rootless XWayland window management, selection bridges, and HiDPI scaling policy. |

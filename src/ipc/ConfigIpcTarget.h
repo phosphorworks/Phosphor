@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <PhosphorIpc/IpcCallContext.h>
+
+#include <QObject>
+#include <QVariantMap>
+
+#include <functional>
+
+namespace PhosphorIpc {
+class IpcRouter;
+} // namespace PhosphorIpc
+
+namespace Phosphor {
+
+class Compositor;
+class PhosphorConfigManager;
+class SessionManager;
+class XwaylandManager;
+
+/**
+ * @brief IPC target registered under "config" (workspace#6 Phase 11).
+ *
+ * Exposes config.list and config.reload, and broadcasts config.reloaded events.
+ */
+class ConfigIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
+{
+    Q_OBJECT
+
+public:
+    ConfigIpcTarget(PhosphorConfigManager* config, Compositor* compositor, XwaylandManager* xwayland,
+                    SessionManager* session, PhosphorIpc::IpcRouter* router, QObject* parent = nullptr);
+    ~ConfigIpcTarget() override = default;
+
+    void setOnReloadedCallback(std::function<void()> callback);
+
+    Q_INVOKABLE QVariantMap list();
+    Q_INVOKABLE QVariantMap reload();
+
+    void emitReloaded(bool ok);
+
+Q_SIGNALS:
+    void reloaded(const QVariantMap& state);
+
+private:
+    PhosphorConfigManager* m_config = nullptr;
+    Compositor* m_compositor = nullptr;
+    XwaylandManager* m_xwayland = nullptr;
+    SessionManager* m_session = nullptr;
+    PhosphorIpc::IpcRouter* m_router = nullptr;
+    std::function<void()> m_onReloaded;
+};
+
+} // namespace Phosphor

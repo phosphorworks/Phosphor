@@ -55,6 +55,63 @@ void XdgDecorationGlobal::clearBindings()
     m_compositor = nullptr;
 }
 
+void XdgDecorationGlobal::reconfigureAll()
+{
+    if (!m_compositor) {
+        return;
+    }
+    for (auto& [res, binding] : m_bindings) {
+        if (res && binding && binding->toplevel.isValid()) {
+            applyConfiguredMode(res, *binding, /*sendToplevelConfigure=*/true, /*onlyIfChanged=*/true);
+        }
+    }
+}
+
+std::uint32_t XdgDecorationGlobal::resolveConfiguredMode(std::uint32_t requestedMode) const noexcept
+{
+    if (!m_compositor || !m_compositor->decorationStyle().enabled) {
+        return ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+    }
+    switch (m_compositor->decorationMode()) {
+    case DecorationMode::ServerSide:
+        return ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    case DecorationMode::ClientSide:
+        return ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+    case DecorationMode::Auto:
+        if (requestedMode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE) {
+            return ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+        }
+        return ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    }
+    return ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+}
+
+void XdgDecorationGlobal::applyConfiguredMode(wl_resource* resource, DecorationBinding& binding,
+                                              bool sendToplevelConfigure, bool onlyIfChanged)
+{
+    if (!m_compositor || !resource || !binding.toplevel.isValid()) {
+        return;
+    }
+    const std::uint32_t configured = resolveConfiguredMode(binding.requestedMode);
+    if (onlyIfChanged && binding.lastConfiguredMode == configured) {
+        return;
+    }
+    binding.lastConfiguredMode = configured;
+    zxdg_toplevel_decoration_v1_send_configure(resource, configured);
+    if (const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(binding.toplevel)) {
+        m_compositor->setViewServerDecorations(tl->view, configured == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        if (sendToplevelConfigure) {
+            if (const XdgSurfaceHot* const xdg = m_compositor->xdgSurfaces().hot(tl->xdgSurface);
+                xdg && xdg->initialConfigureSent) {
+                const ViewHot* const vh = m_compositor->views().hot(tl->view);
+                const std::int32_t w = vh ? vh->geometry.width : 0;
+                const std::int32_t h = vh ? vh->geometry.height : 0;
+                (void)m_compositor->xdgShell().sendToplevelConfigure(binding.toplevel, w, h);
+            }
+        }
+    }
+}
+
 void XdgDecorationGlobal::onToplevelClientDestroyed(XdgToplevelId toplevelId)
 {
     const auto it = m_toplevelToRes.find(toplevelId);
@@ -169,18 +226,16 @@ void XdgDecorationGlobal::mgrGetToplevelDecoration(wl_client* client, wl_resourc
             if (it != owner->m_toplevelToRes.end() && it->second == r) {
                 owner->m_toplevelToRes.erase(it);
             }
+            if (owner->m_compositor) {
+                if (const XdgToplevelHot* const tl = owner->m_compositor->xdgToplevels().hot(tid)) {
+                    owner->m_compositor->setViewServerDecorations(tl->view, false);
+                }
+            }
         }
         owner->m_bindings.erase(r);
     });
 
-    zxdg_toplevel_decoration_v1_send_configure(decRes, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-    if (const XdgSurfaceHot* const xdg = self->m_compositor->xdgSurfaces().hot(tl->xdgSurface);
-        xdg && xdg->initialConfigureSent) {
-        const ViewHot* const vh = self->m_compositor->views().hot(tl->view);
-        const std::int32_t w = vh ? vh->geometry.width : 0;
-        const std::int32_t h = vh ? vh->geometry.height : 0;
-        (void)self->m_compositor->xdgShell().sendToplevelConfigure(tlId, w, h);
-    }
+    self->applyConfiguredMode(decRes, *raw, /*sendToplevelConfigure=*/true);
 }
 
 void XdgDecorationGlobal::decDestroy(wl_client*, wl_resource* resource)
@@ -199,16 +254,8 @@ void XdgDecorationGlobal::decSetMode(wl_client*, wl_resource* resource, std::uin
                                "invalid xdg_toplevel_decoration mode");
         return;
     }
-    zxdg_toplevel_decoration_v1_send_configure(resource, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-    if (const XdgToplevelHot* const tl = bind->owner->m_compositor->xdgToplevels().hot(bind->toplevel)) {
-        if (const XdgSurfaceHot* const xdg = bind->owner->m_compositor->xdgSurfaces().hot(tl->xdgSurface);
-            xdg && xdg->initialConfigureSent) {
-            const ViewHot* const vh = bind->owner->m_compositor->views().hot(tl->view);
-            const std::int32_t w = vh ? vh->geometry.width : 0;
-            const std::int32_t h = vh ? vh->geometry.height : 0;
-            (void)bind->owner->m_compositor->xdgShell().sendToplevelConfigure(bind->toplevel, w, h);
-        }
-    }
+    bind->requestedMode = mode;
+    bind->owner->applyConfiguredMode(resource, *bind, /*sendToplevelConfigure=*/true);
 }
 
 void XdgDecorationGlobal::decUnsetMode(wl_client*, wl_resource* resource)
@@ -217,16 +264,8 @@ void XdgDecorationGlobal::decUnsetMode(wl_client*, wl_resource* resource)
     if (!bind || !bind->owner || !bind->owner->m_compositor) {
         return;
     }
-    zxdg_toplevel_decoration_v1_send_configure(resource, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-    if (const XdgToplevelHot* const tl = bind->owner->m_compositor->xdgToplevels().hot(bind->toplevel)) {
-        if (const XdgSurfaceHot* const xdg = bind->owner->m_compositor->xdgSurfaces().hot(tl->xdgSurface);
-            xdg && xdg->initialConfigureSent) {
-            const ViewHot* const vh = bind->owner->m_compositor->views().hot(tl->view);
-            const std::int32_t w = vh ? vh->geometry.width : 0;
-            const std::int32_t h = vh ? vh->geometry.height : 0;
-            (void)bind->owner->m_compositor->xdgShell().sendToplevelConfigure(bind->toplevel, w, h);
-        }
-    }
+    bind->requestedMode = 0;
+    bind->owner->applyConfiguredMode(resource, *bind, /*sendToplevelConfigure=*/true);
 }
 
 } // namespace Phosphor

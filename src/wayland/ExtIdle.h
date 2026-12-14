@@ -46,8 +46,16 @@ public:
 
     void onSurfaceDestroyed(SurfaceId surfaceId);
 
-    /// True if at least one active idle inhibitor is attached to a mapped visible surface.
+    /// True if at least one active idle inhibitor is attached to a mapped visible surface
+    /// or held externally (for example via org.freedesktop.ScreenSaver).
     [[nodiscard]] bool isInhibited() const noexcept;
+
+    /// Set count of active external idle inhibitors (such as org.freedesktop.ScreenSaver).
+    void setExternalInhibitCount(std::uint32_t count);
+    [[nodiscard]] std::uint32_t externalInhibitCount() const noexcept
+    {
+        return m_externalInhibitCount;
+    }
 
     // ── Internal compositor watchers (for PhosphorIdleSource / IIdleSource) ──
     [[nodiscard]] std::uint64_t addInternalWatcher(std::uint32_t timeoutMs, bool respectInhibitors, void* userData,
@@ -117,6 +125,7 @@ private:
     std::uint64_t m_nextInternalId = 1;
     std::uint64_t m_lastActivityNs = 0;
     std::uint64_t m_lastUninhibitedNs = 0;
+    std::uint32_t m_externalInhibitCount = 0;
     bool m_wasInhibited = false;
     bool m_destroyed = false;
 };

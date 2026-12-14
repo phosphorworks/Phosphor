@@ -4,16 +4,21 @@
 #include <backend/HeadlessBackend.h>
 #include <backend/WaylandBackend.h>
 #include <backend/drm/DrmBackend.h>
+#include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <ipc/BindsIpcTarget.h>
+#include <ipc/ConfigIpcTarget.h>
 #include <ipc/OutputsIpcTarget.h>
 #include <ipc/PlacementIpcTarget.h>
+#include <ipc/SessionIpcTarget.h>
 #include <ipc/TestIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
 #include <ipc/WorkspacesIpcTarget.h>
 #include <placement/PlacementController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
+#include <session/SessionManager.h>
 #include <xwayland/XwaylandManager.h>
 
 #include <PhosphorIpc/IpcRouter.h>
@@ -112,6 +117,7 @@ struct CommandRunnerContext
     QString x11Display;
     QString xauthorityPath;
     Phosphor::XwaylandManager* xwaylandManager = nullptr;
+    Phosphor::SessionManager* sessionManager = nullptr;
     bool printX11Display = false;
 };
 
@@ -124,6 +130,9 @@ void handleXwaylandReady(void* userData, std::string_view displayName)
             ctx->xauthorityPath = QString::fromUtf8(auth.data(), static_cast<qsizetype>(auth.size()));
         } else {
             ctx->xauthorityPath.clear();
+        }
+        if (ctx->sessionManager) {
+            ctx->sessionManager->updateX11Environment(ctx->x11Display, ctx->xauthorityPath);
         }
         if (ctx->printX11Display && !ctx->x11Display.isEmpty()) {
             QTextStream out(stdout);
@@ -138,6 +147,9 @@ void handleXwaylandStopped(void* userData)
     if (auto* ctx = static_cast<CommandRunnerContext*>(userData)) {
         ctx->x11Display.clear();
         ctx->xauthorityPath.clear();
+        if (ctx->sessionManager) {
+            ctx->sessionManager->updateX11Environment({}, {});
+        }
     }
 }
 
@@ -156,27 +168,31 @@ void handleUserCommandBind(void* userData, const std::vector<std::string>& comma
     proc.setProgram(program);
     proc.setArguments(args);
     if (const auto* ctx = static_cast<const CommandRunnerContext*>(userData)) {
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        if (env.value(QStringLiteral("QT_QPA_PLATFORM")) == QLatin1String("phosphor")) {
-            env.remove(QStringLiteral("QT_QPA_PLATFORM"));
-        }
-        if (!ctx->waylandDisplay.isEmpty()) {
-            env.insert(QStringLiteral("WAYLAND_DISPLAY"), ctx->waylandDisplay);
-        }
-        if (!ctx->x11Display.isEmpty()) {
-            env.insert(QStringLiteral("DISPLAY"), ctx->x11Display);
-            if (!ctx->xauthorityPath.isEmpty()) {
-                env.insert(QStringLiteral("XAUTHORITY"), ctx->xauthorityPath);
-            }
+        if (ctx->sessionManager) {
+            proc.setProcessEnvironment(ctx->sessionManager->childProcessEnvironment());
         } else {
-            // Remove any inherited host DISPLAY and XAUTHORITY until Phosphor's own XWayland is ready.
-            env.remove(QStringLiteral("DISPLAY"));
-            env.remove(QStringLiteral("XAUTHORITY"));
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            if (env.value(QStringLiteral("QT_QPA_PLATFORM")) == QLatin1String("phosphor")) {
+                env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+            }
+            if (!ctx->waylandDisplay.isEmpty()) {
+                env.insert(QStringLiteral("WAYLAND_DISPLAY"), ctx->waylandDisplay);
+            }
+            if (!ctx->x11Display.isEmpty()) {
+                env.insert(QStringLiteral("DISPLAY"), ctx->x11Display);
+                if (!ctx->xauthorityPath.isEmpty()) {
+                    env.insert(QStringLiteral("XAUTHORITY"), ctx->xauthorityPath);
+                }
+            } else {
+                // Remove any inherited host DISPLAY and XAUTHORITY until Phosphor's own XWayland is ready.
+                env.remove(QStringLiteral("DISPLAY"));
+                env.remove(QStringLiteral("XAUTHORITY"));
+            }
+            if (!ctx->ipcSocketPath.isEmpty()) {
+                env.insert(QStringLiteral("PHOSPHOR_SOCKET"), ctx->ipcSocketPath);
+            }
+            proc.setProcessEnvironment(env);
         }
-        if (!ctx->ipcSocketPath.isEmpty()) {
-            env.insert(QStringLiteral("PHOSPHOR_SOCKET"), ctx->ipcSocketPath);
-        }
-        proc.setProcessEnvironment(env);
     }
     (void)proc.startDetached();
 }
@@ -272,6 +288,17 @@ int main(int argc, char* argv[])
     QCommandLineOption printX11DisplayOption(
         QStringLiteral("print-x11-display"),
         QStringLiteral("Print the bound XWayland DISPLAY name to stdout once ready."));
+    QCommandLineOption configOption(
+        QStringLiteral("config"),
+        QStringLiteral("Path to Phosphor JSON config file (default: $XDG_CONFIG_HOME/phosphor/config.json)."),
+        QStringLiteral("path"));
+    QCommandLineOption sessionOption(
+        QStringLiteral("session"),
+        QStringLiteral("Enable full desktop session integration (systemd/D-Bus env export, XDG autostart, logind, "
+                       "and org.freedesktop.ScreenSaver)."));
+    QCommandLineOption decorationModeOption(
+        QStringLiteral("decoration-mode"), QStringLiteral("Window decoration mode: server (default), client, or auto."),
+        QStringLiteral("mode"));
 
     parser.addOption(backendOption);
     parser.addOption(drmCardOption);
@@ -292,6 +319,9 @@ int main(int argc, char* argv[])
     parser.addOption(noXwaylandOption);
     parser.addOption(xwaylandScaleModeOption);
     parser.addOption(printX11DisplayOption);
+    parser.addOption(configOption);
+    parser.addOption(sessionOption);
+    parser.addOption(decorationModeOption);
     parser.process(app);
 
     QString backendName = parser.value(backendOption).trimmed().toLower();
@@ -343,12 +373,24 @@ int main(int argc, char* argv[])
     }
 
     Phosphor::XwaylandScaleMode xwaylandScaleMode = Phosphor::XwaylandScaleMode::AppScale;
-    if (parser.isSet(xwaylandScaleModeOption)) {
+    const bool hasXwaylandScaleOverride = parser.isSet(xwaylandScaleModeOption);
+    if (hasXwaylandScaleOverride) {
         const QByteArray utf8 = parser.value(xwaylandScaleModeOption).trimmed().toLower().toUtf8();
         if (!Phosphor::parseXwaylandScaleMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
                                               xwaylandScaleMode)) {
             QTextStream(stderr) << "Invalid --xwayland-scale-mode value: " << parser.value(xwaylandScaleModeOption)
                                 << "\n";
+            return 2;
+        }
+    }
+
+    Phosphor::DecorationMode cliDecorationMode = Phosphor::DecorationMode::ServerSide;
+    const bool hasDecorationModeOverride = parser.isSet(decorationModeOption);
+    if (hasDecorationModeOverride) {
+        const QByteArray utf8 = parser.value(decorationModeOption).trimmed().toLower().toUtf8();
+        if (!Phosphor::parseDecorationMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                                           cliDecorationMode)) {
+            QTextStream(stderr) << "Invalid --decoration-mode value: " << parser.value(decorationModeOption) << "\n";
             return 2;
         }
     }
@@ -479,6 +521,68 @@ int main(int argc, char* argv[])
         });
     renderer.attachCompositor(compositor);
 
+    Phosphor::PhosphorConfigManager configManager(parser.value(configOption));
+    {
+        std::vector<Phosphor::ConfigBindEntry> cliBinds;
+        cliBinds.reserve(userBinds.size());
+        for (std::size_t i = 0; i < userBinds.size(); ++i) {
+            Phosphor::ConfigBindEntry entry;
+            entry.id = "cli-bind-" + std::to_string(i);
+            entry.mods = userBinds[i].mods;
+            entry.keysym = userBinds[i].keysym;
+            entry.command = userBinds[i].command;
+            cliBinds.push_back(std::move(entry));
+        }
+        configManager.setCliBinds(std::move(cliBinds));
+        (void)configManager.reload();
+    }
+
+    const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
+    const QString ipcSocketPath = resolveIpcSocketPath(waylandDisplayName);
+
+    const bool fullSession =
+        parser.isSet(sessionOption) || (backendName == QLatin1String("drm") && !parser.isSet(testModeOption));
+    Phosphor::SessionManagerOptions sessionOpts;
+    sessionOpts.waylandDisplay = waylandDisplayName;
+    sessionOpts.ipcSocketPath = ipcSocketPath;
+    sessionOpts.lockCommand = configManager.data().lockCommand;
+    sessionOpts.lockBeforeSleep = configManager.data().lockBeforeSleep;
+    sessionOpts.exportEnvironment = fullSession;
+    sessionOpts.enableAutostart = fullSession;
+    sessionOpts.connectLogind = fullSession;
+    sessionOpts.enableScreenSaverBridge = fullSession;
+    Phosphor::SessionManager sessionManager(&compositor, std::move(sessionOpts));
+
+    CommandRunnerContext cmdRunnerCtx{};
+    cmdRunnerCtx.waylandDisplay = waylandDisplayName;
+    cmdRunnerCtx.ipcSocketPath = ipcSocketPath;
+    cmdRunnerCtx.sessionManager = &sessionManager;
+    cmdRunnerCtx.printX11Display = parser.isSet(printX11DisplayOption);
+    compositor.input().setCommandRunner(&handleUserCommandBind, &cmdRunnerCtx);
+
+    Phosphor::XwaylandManager xwaylandManager;
+    cmdRunnerCtx.xwaylandManager = &xwaylandManager;
+    const bool startXwayland = !parser.isSet(noXwaylandOption) && configManager.data().xwaylandEnabled;
+    if (startXwayland) {
+        Phosphor::XwaylandOptions xwOpts;
+        xwOpts.scaleMode = hasXwaylandScaleOverride ? xwaylandScaleMode : configManager.data().xwaylandScaleMode;
+        Phosphor::XwaylandManagerCallbacks xwCbs{&cmdRunnerCtx, &handleXwaylandReady, &handleXwaylandStopped};
+        if (!xwaylandManager.start(compositor, xwOpts, xwCbs)) {
+            QTextStream(stderr) << "Warning: failed to start rootless XWayland\n";
+        }
+    }
+
+    // Apply loaded JSON config, then re-apply explicit CLI flags so CLI wins at startup.
+    configManager.applyTo(compositor, startXwayland ? &xwaylandManager : nullptr, &sessionManager);
+    if (hasDecorationModeOverride) {
+        compositor.setDecorationMode(cliDecorationMode);
+    }
+    if (parser.isSet(focusPolicyOption)) {
+        compositor.setFocusPolicy(focusPolicy);
+    }
+    if (hasXwaylandScaleOverride && startXwayland) {
+        xwaylandManager.setScaleMode(xwaylandScaleMode);
+    }
     if (hasXkbOverride) {
         const Phosphor::KeyboardConfig currentKb = compositor.input().keyboardConfig();
         if (!hasRepeatRateOverride) {
@@ -495,29 +599,6 @@ int main(int argc, char* argv[])
         const std::int32_t rate = hasRepeatRateOverride ? kbConfig.repeatRate : currentKb.repeatRate;
         const std::int32_t delay = hasRepeatDelayOverride ? kbConfig.repeatDelayMs : currentKb.repeatDelayMs;
         compositor.setKeyboardRepeat(rate, delay);
-    }
-    for (std::size_t i = 0; i < userBinds.size(); ++i) {
-        compositor.input().addUserCommandBind("cli-bind-" + std::to_string(i), userBinds[i].mods, userBinds[i].keysym,
-                                              userBinds[i].command);
-    }
-
-    const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
-    const QString ipcSocketPath = resolveIpcSocketPath(waylandDisplayName);
-    CommandRunnerContext cmdRunnerCtx{};
-    cmdRunnerCtx.waylandDisplay = waylandDisplayName;
-    cmdRunnerCtx.ipcSocketPath = ipcSocketPath;
-    cmdRunnerCtx.printX11Display = parser.isSet(printX11DisplayOption);
-    compositor.input().setCommandRunner(&handleUserCommandBind, &cmdRunnerCtx);
-
-    Phosphor::XwaylandManager xwaylandManager;
-    cmdRunnerCtx.xwaylandManager = &xwaylandManager;
-    if (!parser.isSet(noXwaylandOption)) {
-        Phosphor::XwaylandOptions xwOpts;
-        xwOpts.scaleMode = xwaylandScaleMode;
-        Phosphor::XwaylandManagerCallbacks xwCbs{&cmdRunnerCtx, &handleXwaylandReady, &handleXwaylandStopped};
-        if (!xwaylandManager.start(compositor, xwOpts, xwCbs)) {
-            QTextStream(stderr) << "Warning: failed to start rootless XWayland\n";
-        }
     }
 
     const auto monotonicNowMs = [&compositor]() -> std::uint32_t {
@@ -538,10 +619,25 @@ int main(int argc, char* argv[])
     Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::PlacementIpcTarget placementIpcTarget(&compositor, &placementController);
+    Phosphor::SessionIpcTarget sessionIpcTarget(&compositor, &sessionManager, &ipcRouter);
+    Phosphor::ConfigIpcTarget configIpcTarget(&configManager, &compositor, startXwayland ? &xwaylandManager : nullptr,
+                                              &sessionManager, &ipcRouter);
+    Phosphor::BindsIpcTarget bindsIpcTarget(&compositor, &configManager, startXwayland ? &xwaylandManager : nullptr,
+                                            &sessionManager, &ipcRouter);
+    configIpcTarget.setOnReloadedCallback([&bindsIpcTarget]() {
+        bindsIpcTarget.emitReloaded();
+    });
+    bindsIpcTarget.setOnReloadedCallback([&configIpcTarget](bool ok) {
+        configIpcTarget.emitReloaded(ok);
+    });
+
     (void)ipcRouter.registerTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("placement"), &placementIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("session"), &sessionIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("config"), &configIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("binds"), &bindsIpcTarget);
 
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
     if (parser.isSet(testModeOption)) {
@@ -553,6 +649,8 @@ int main(int argc, char* argv[])
             QTextStream(stderr) << "Warning: failed to bind IPC socket at " << ipcSocketPath << "\n";
         }
     }
+
+    (void)sessionManager.start();
 
     if (parser.isSet(printSocketOption)) {
         QTextStream out(stdout);
@@ -642,10 +740,15 @@ int main(int argc, char* argv[])
         ipcRouter.unregisterTarget(QStringLiteral("test"), testIpcTarget.get());
         testIpcTarget.reset();
     }
+    ipcRouter.unregisterTarget(QStringLiteral("binds"), &bindsIpcTarget);
+    ipcRouter.unregisterTarget(QStringLiteral("config"), &configIpcTarget);
+    ipcRouter.unregisterTarget(QStringLiteral("session"), &sessionIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("placement"), &placementIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);
+    sessionManager.stop();
+    cmdRunnerCtx.sessionManager = nullptr;
     placementController.stop();
     if (sigIntSource) {
         wl_event_source_remove(sigIntSource);

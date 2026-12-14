@@ -15,6 +15,9 @@ layout(std140, binding = 0) uniform QuadParams {
     vec4 colorRgba;      // x = precomputed 1.0 / lutSize
     vec4 cornerRadiiPx;
     ivec4 flags;         // y bit0 = ignoreAlpha, z = gammaLutSize
+    vec4 cutoutRectPx;
+    vec4 cutoutRadiiPx;
+    vec4 shadowParams;
 };
 
 layout(binding = 1) uniform sampler2D uTexture;

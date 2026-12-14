@@ -14,6 +14,9 @@ layout(std140, binding = 0) uniform QuadParams {
     vec4 colorRgba;
     vec4 cornerRadiiPx;
     ivec4 flags;
+    vec4 cutoutRectPx;
+    vec4 cutoutRadiiPx;
+    vec4 shadowParams;
 };
 
 void main()

@@ -21,8 +21,7 @@ class Compositor;
 /**
  * @brief Server implementation of zxdg_decoration_manager_v1 / zxdg_toplevel_decoration_v1 (version 1).
  *
- * Advertises client-side decorations by default so clients decorate themselves
- * without waiting indefinitely for negotiation.
+ * Negotiates server-side vs client-side decorations according to Compositor::decorationMode().
  */
 class XdgDecorationGlobal
 {
@@ -37,6 +36,9 @@ public:
     void destroy();
     void clearBindings();
 
+    /// Re-evaluate and send configure to all active decoration bindings after policy changes.
+    void reconfigureAll();
+
     /// Called when client explicitly sends xdg_toplevel.destroy. Posts ORPHANED if decoration is still alive.
     void onToplevelClientDestroyed(XdgToplevelId toplevelId);
 
@@ -48,7 +50,13 @@ private:
     {
         XdgDecorationGlobal* owner = nullptr;
         XdgToplevelId toplevel;
+        std::uint32_t requestedMode = 0;
+        std::uint32_t lastConfiguredMode = 0;
     };
+
+    [[nodiscard]] std::uint32_t resolveConfiguredMode(std::uint32_t requestedMode) const noexcept;
+    void applyConfiguredMode(wl_resource* resource, DecorationBinding& binding, bool sendToplevelConfigure,
+                             bool onlyIfChanged = false);
 
     static void bindManager(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
     static void mgrDestroy(wl_client* client, wl_resource* resource);
