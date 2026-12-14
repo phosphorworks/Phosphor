@@ -48,6 +48,19 @@ public:
         return true;
     }
 
+    bool supportsAtomicAsyncPageFlip(int drmFd) override
+    {
+        if (drmFd < 0) {
+            return false;
+        }
+#ifdef DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP
+        std::uint64_t val = 0;
+        return drmGetCap(drmFd, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, &val) == 0 && val != 0;
+#else
+        return false;
+#endif
+    }
+
     bool probeResources(int drmFd, std::vector<KmsConnectorInfo>& outConnectors, std::vector<KmsCrtcInfo>& outCrtcs,
                         std::vector<KmsPlaneInfo>& outPlanes) override
     {

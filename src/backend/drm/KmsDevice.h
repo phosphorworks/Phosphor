@@ -53,6 +53,7 @@ struct KmsOutput
     bool enabled = true;
     bool powerOn = true;
     bool adaptiveSync = false;
+    bool desiredAdaptiveSync = false;
     bool fullModesetRequired = true;
     bool clearLinkStatus = false;
     KmsMode currentMode{};
@@ -69,6 +70,7 @@ struct KmsOutput
     std::uint32_t currentFbId = 0;
     KmsPendingFlipKind pendingFlipKind = KmsPendingFlipKind::None;
     bool flipPending = false;
+    bool pendingWasAsyncFlip = false;
 
     // Active and pending primary-plane geometry (preserved across cursor-only flips during letterboxed scanout).
     bool currentHasCustomRect = false;
@@ -158,6 +160,19 @@ public:
         return m_hasMonotonicTimestamps;
     }
 
+    [[nodiscard]] bool supportsAsyncPageFlip() const noexcept
+    {
+        return m_supportsAtomicAsyncPageFlip;
+    }
+
+    [[nodiscard]] std::uint64_t asyncPageFlipsSubmitted() const noexcept
+    {
+        return m_asyncPageFlipsSubmitted;
+    }
+
+    [[nodiscard]] bool supportsVrr(OutputId outputId) const noexcept;
+    [[nodiscard]] bool setOutputAdaptiveSync(OutputId outputId, bool enabled);
+
     [[nodiscard]] const std::vector<KmsConnectorInfo>& connectors() const noexcept
     {
         return m_connectors;
@@ -226,7 +241,8 @@ public:
     /// Submit an atomic page flip for @p outputId using @p buffer, optional
     /// @p renderDoneSyncFd (taken and closed by this method), and framebuffer-coordinate damage.
     [[nodiscard]] bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                                          const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
+                                          const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr,
+                                          bool allowAsyncFlip = false);
 
     /// Validate whether @p buffer can scan out directly on @p outputId's primary plane.
     /// Uses DRM_MODE_ATOMIC_TEST_ONLY and caches results by configuration key.
@@ -235,7 +251,8 @@ public:
     /// Submit an atomic zero-copy direct-scanout page flip on @p outputId using
     /// custom primary-plane SRC_* and CRTC_* properties. Takes ownership of @p acquireSyncFd.
     [[nodiscard]] bool presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
-                                            const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
+                                            const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr,
+                                            bool allowAsyncFlip = false);
 
     /// Clear cached direct-scanout TEST_ONLY configurations (called on modeset or hotplug).
     void clearScanoutConfigCache() noexcept
@@ -338,14 +355,19 @@ private:
     [[nodiscard]] bool ensureCursorBuffers(KmsOutput& out);
     [[nodiscard]] bool ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, std::uint32_t height);
 
+    [[nodiscard]] bool tryAsyncAtomicFlip(KmsOutput& out, std::uint32_t fbId, int atomicInFence,
+                                          const std::vector<drm_mode_rect>& damageClips, void* flipUserData);
+
     std::unique_ptr<IKmsOps> m_ops;
     int m_drmFd = -1;
     std::uint32_t m_cursorWidth = 64;
     std::uint32_t m_cursorHeight = 64;
     bool m_supportsAddFb2Modifiers = false;
+    bool m_supportsAtomicAsyncPageFlip = false;
     bool m_hasMonotonicTimestamps = true;
     bool m_sessionActive = true;
     bool m_initialized = false;
+    std::uint64_t m_asyncPageFlipsSubmitted = 0;
 
     std::vector<KmsConnectorInfo> m_connectors;
     std::vector<KmsCrtcInfo> m_crtcs;

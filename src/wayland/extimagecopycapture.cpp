@@ -1,0 +1,1372 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <wayland/ExtImageCopyCapture.h>
+
+#include <core/Compositor.h>
+
+#include <wayland-server-protocol.h>
+
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+#include "ext-image-capture-source-v1-server-protocol.h"
+#include "ext-image-copy-capture-v1-server-protocol.h"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace Phosphor {
+
+namespace {
+
+[[nodiscard]] bool isSupportedCaptureShmFormat(std::uint32_t fmt) noexcept
+{
+    return fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888;
+}
+
+[[nodiscard]] bool isTransformAxesSwapped(std::int32_t transform) noexcept
+{
+    return transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270
+        || transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+}
+
+[[nodiscard]] RectI transformLogicalPixelsToPhysical(const RectI& r, std::int32_t logicalPixelW,
+                                                     std::int32_t logicalPixelH, std::int32_t transform) noexcept
+{
+    if (r.isEmpty() || logicalPixelW <= 0 || logicalPixelH <= 0) {
+        return {};
+    }
+    const std::int64_t x0 = r.x;
+    const std::int64_t y0 = r.y;
+    const std::int64_t x1 = r.right64();
+    const std::int64_t y1 = r.bottom64();
+    switch (transform) {
+    case WL_OUTPUT_TRANSFORM_90:
+        return RectI::fromEdges(y0, logicalPixelW - x1, y1, logicalPixelW - x0);
+    case WL_OUTPUT_TRANSFORM_180:
+        return RectI::fromEdges(logicalPixelW - x1, logicalPixelH - y1, logicalPixelW - x0, logicalPixelH - y0);
+    case WL_OUTPUT_TRANSFORM_270:
+        return RectI::fromEdges(logicalPixelH - y1, x0, logicalPixelH - y0, x1);
+    case WL_OUTPUT_TRANSFORM_FLIPPED:
+        return RectI::fromEdges(logicalPixelW - x1, y0, logicalPixelW - x0, y1);
+    case WL_OUTPUT_TRANSFORM_FLIPPED_90:
+        return RectI::fromEdges(y0, x0, y1, x1);
+    case WL_OUTPUT_TRANSFORM_FLIPPED_180:
+        return RectI::fromEdges(x0, logicalPixelH - y1, x1, logicalPixelH - y0);
+    case WL_OUTPUT_TRANSFORM_FLIPPED_270:
+        return RectI::fromEdges(logicalPixelH - y1, logicalPixelW - x1, logicalPixelH - y0, logicalPixelW - x0);
+    case WL_OUTPUT_TRANSFORM_NORMAL:
+    default:
+        return r;
+    }
+}
+
+void transformLogicalPointToPhysical(double lx, double ly, std::int32_t logicalPixelW, std::int32_t logicalPixelH,
+                                     std::int32_t transform, std::int32_t& outX, std::int32_t& outY) noexcept
+{
+    double px = lx;
+    double py = ly;
+    switch (transform) {
+    case WL_OUTPUT_TRANSFORM_90:
+        px = ly;
+        py = static_cast<double>(logicalPixelW) - lx;
+        break;
+    case WL_OUTPUT_TRANSFORM_180:
+        px = static_cast<double>(logicalPixelW) - lx;
+        py = static_cast<double>(logicalPixelH) - ly;
+        break;
+    case WL_OUTPUT_TRANSFORM_270:
+        px = static_cast<double>(logicalPixelH) - ly;
+        py = lx;
+        break;
+    case WL_OUTPUT_TRANSFORM_FLIPPED:
+        px = static_cast<double>(logicalPixelW) - lx;
+        py = ly;
+        break;
+    case WL_OUTPUT_TRANSFORM_FLIPPED_90:
+        px = ly;
+        py = lx;
+        break;
+    case WL_OUTPUT_TRANSFORM_FLIPPED_180:
+        px = lx;
+        py = static_cast<double>(logicalPixelH) - ly;
+        break;
+    case WL_OUTPUT_TRANSFORM_FLIPPED_270:
+        px = static_cast<double>(logicalPixelH) - ly;
+        py = static_cast<double>(logicalPixelW) - lx;
+        break;
+    case WL_OUTPUT_TRANSFORM_NORMAL:
+    default:
+        break;
+    }
+    outX = static_cast<std::int32_t>(std::lround(px));
+    outY = static_cast<std::int32_t>(std::lround(py));
+}
+
+void convertRgbaPremulToShmFormat(const std::uint8_t* srcRgba, std::uint8_t* dst, std::int32_t width,
+                                  std::int32_t height, std::int32_t dstStride, std::uint32_t shmFormat) noexcept
+{
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * 4u;
+    for (std::int32_t y = 0; y < height; ++y) {
+        const std::uint8_t* const sRow = srcRgba + static_cast<std::size_t>(y) * rowBytes;
+        std::uint8_t* const dRow = dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride);
+        if (shmFormat == WL_SHM_FORMAT_ABGR8888) {
+            std::memcpy(dRow, sRow, rowBytes);
+        } else if (shmFormat == WL_SHM_FORMAT_XBGR8888) {
+            for (std::int32_t x = 0; x < width; ++x) {
+                dRow[x * 4 + 0] = sRow[x * 4 + 0];
+                dRow[x * 4 + 1] = sRow[x * 4 + 1];
+                dRow[x * 4 + 2] = sRow[x * 4 + 2];
+                dRow[x * 4 + 3] = 0xFFu;
+            }
+        } else if (shmFormat == WL_SHM_FORMAT_ARGB8888) {
+            for (std::int32_t x = 0; x < width; ++x) {
+                dRow[x * 4 + 0] = sRow[x * 4 + 2];
+                dRow[x * 4 + 1] = sRow[x * 4 + 1];
+                dRow[x * 4 + 2] = sRow[x * 4 + 0];
+                dRow[x * 4 + 3] = sRow[x * 4 + 3];
+            }
+        } else {
+            // WL_SHM_FORMAT_XRGB8888
+            for (std::int32_t x = 0; x < width; ++x) {
+                dRow[x * 4 + 0] = sRow[x * 4 + 2];
+                dRow[x * 4 + 1] = sRow[x * 4 + 1];
+                dRow[x * 4 + 2] = sRow[x * 4 + 0];
+                dRow[x * 4 + 3] = 0xFFu;
+            }
+        }
+    }
+}
+
+} // namespace
+
+ExtImageCopyCaptureGlobal::~ExtImageCopyCaptureGlobal()
+{
+    destroy();
+}
+
+bool ExtImageCopyCaptureGlobal::init(Compositor& compositor, wl_display* display)
+{
+    destroy();
+    m_compositor = &compositor;
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    if (!display) {
+        return false;
+    }
+    m_outputSourceGlobal =
+        wl_global_create(display, &ext_output_image_capture_source_manager_v1_interface, static_cast<int>(Version),
+                         this, &ExtImageCopyCaptureGlobal::bindOutputSourceMgr);
+    m_toplevelSourceGlobal =
+        wl_global_create(display, &ext_foreign_toplevel_image_capture_source_manager_v1_interface,
+                         static_cast<int>(Version), this, &ExtImageCopyCaptureGlobal::bindToplevelSourceMgr);
+    m_captureMgrGlobal = wl_global_create(display, &ext_image_copy_capture_manager_v1_interface,
+                                          static_cast<int>(Version), this, &ExtImageCopyCaptureGlobal::bindCaptureMgr);
+    if (!m_outputSourceGlobal || !m_toplevelSourceGlobal || !m_captureMgrGlobal) {
+        destroy();
+        return false;
+    }
+    return true;
+#else
+    (void)display;
+    return true;
+#endif
+}
+
+void ExtImageCopyCaptureGlobal::clearBindings()
+{
+    for (auto& [res, f] : m_frames) {
+        if (f) {
+            detachFrameBuffer(*f);
+        }
+        wl_resource_set_user_data(res, nullptr);
+    }
+    m_frames.clear();
+    for (auto& [res, _] : m_cursorSessions) {
+        wl_resource_set_user_data(res, nullptr);
+    }
+    m_cursorSessions.clear();
+    for (auto& [res, _] : m_sessions) {
+        wl_resource_set_user_data(res, nullptr);
+    }
+    m_sessions.clear();
+    for (auto& [res, _] : m_sources) {
+        wl_resource_set_user_data(res, nullptr);
+    }
+    m_sources.clear();
+    m_pixelStaging.clear();
+}
+
+void ExtImageCopyCaptureGlobal::destroy()
+{
+    if (m_captureMgrGlobal) {
+        wl_global_destroy(m_captureMgrGlobal);
+        m_captureMgrGlobal = nullptr;
+    }
+    if (m_toplevelSourceGlobal) {
+        wl_global_destroy(m_toplevelSourceGlobal);
+        m_toplevelSourceGlobal = nullptr;
+    }
+    if (m_outputSourceGlobal) {
+        wl_global_destroy(m_outputSourceGlobal);
+        m_outputSourceGlobal = nullptr;
+    }
+    clearBindings();
+    m_compositor = nullptr;
+}
+
+void ExtImageCopyCaptureGlobal::detachFrameBuffer(CaptureFrame& frame) noexcept
+{
+    if (frame.bufferListenerLinked) {
+        wl_list_remove(&frame.bufferDestroy.listener.link);
+        frame.bufferListenerLinked = false;
+    }
+    frame.bufferRes = nullptr;
+}
+
+void ExtImageCopyCaptureGlobal::handleBufferDestroy(wl_listener* listener, void*)
+{
+    auto* const node = wl_container_of(listener, static_cast<BufferDestroyNode*>(nullptr), listener);
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
+    if (!node || !node->frame) {
+        return;
+    }
+    node->frame->bufferListenerLinked = false;
+    node->frame->bufferRes = nullptr;
+}
+
+bool ExtImageCopyCaptureGlobal::resolveSourceSize(SourceKind kind, OutputId output, ViewId view, std::int32_t& outW,
+                                                  std::int32_t& outH) const noexcept
+{
+    outW = 0;
+    outH = 0;
+    if (!m_compositor) {
+        return false;
+    }
+    if (kind == SourceKind::Output) {
+        const OutputHot* const oh = m_compositor->outputs().hot(output);
+        if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+            return false;
+        }
+        outW = oh->pixelWidth;
+        outH = oh->pixelHeight;
+        return true;
+    }
+    if (kind == SourceKind::Toplevel) {
+        const ViewHot* const vh = m_compositor->views().hot(view);
+        if (!vh || !vh->mapped || !vh->surface.isValid()) {
+            return false;
+        }
+        const SurfaceHot* const sh = m_compositor->surfaces().hot(vh->surface);
+        if (!sh || !sh->committed.mapped) {
+            return false;
+        }
+        const std::int32_t w = vh->geometry.width > 0 ? vh->geometry.width : sh->committed.surfaceWidth;
+        const std::int32_t h = vh->geometry.height > 0 ? vh->geometry.height : sh->committed.surfaceHeight;
+        if (w <= 0 || h <= 0) {
+            return false;
+        }
+        outW = w;
+        outH = h;
+        return true;
+    }
+    // Cursor capture session dimensions.
+    const SoftwareCursorState& cur = m_compositor->softwareCursor();
+    outW = cur.width > 0 ? cur.width : 24;
+    outH = cur.height > 0 ? cur.height : 24;
+    return true;
+}
+
+void ExtImageCopyCaptureGlobal::sendSessionConstraints(CaptureSession& session)
+{
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    if (!session.resource || session.stopped || session.width <= 0 || session.height <= 0) {
+        return;
+    }
+    ext_image_copy_capture_session_v1_send_buffer_size(session.resource, static_cast<std::uint32_t>(session.width),
+                                                       static_cast<std::uint32_t>(session.height));
+    ext_image_copy_capture_session_v1_send_shm_format(session.resource, WL_SHM_FORMAT_ARGB8888);
+    ext_image_copy_capture_session_v1_send_shm_format(session.resource, WL_SHM_FORMAT_XRGB8888);
+    ext_image_copy_capture_session_v1_send_done(session.resource);
+#else
+    (void)session;
+#endif
+}
+
+void ExtImageCopyCaptureGlobal::stopSession(CaptureSession& session)
+{
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    if (session.stopped) {
+        return;
+    }
+    session.stopped = true;
+    if (session.activeFrameRes) {
+        if (const auto fit = m_frames.find(session.activeFrameRes);
+            fit != m_frames.end() && fit->second && fit->second->captured && !fit->second->finished) {
+            fit->second->finished = true;
+            detachFrameBuffer(*fit->second);
+            ext_image_copy_capture_frame_v1_send_failed(fit->second->resource,
+                                                        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
+        }
+    }
+    if (session.resource) {
+        ext_image_copy_capture_session_v1_send_stopped(session.resource);
+    }
+#else
+    session.stopped = true;
+#endif
+}
+
+void ExtImageCopyCaptureGlobal::stopCursorSession(CursorSession& cursorSession)
+{
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    if (cursorSession.stopped) {
+        return;
+    }
+    cursorSession.stopped = true;
+    if (cursorSession.entered && cursorSession.resource) {
+        cursorSession.entered = false;
+        ext_image_copy_capture_cursor_session_v1_send_leave(cursorSession.resource);
+    }
+    if (cursorSession.childSessionRes) {
+        if (const auto sit = m_sessions.find(cursorSession.childSessionRes); sit != m_sessions.end() && sit->second) {
+            stopSession(*sit->second);
+        }
+    }
+#else
+    cursorSession.stopped = true;
+#endif
+}
+
+void ExtImageCopyCaptureGlobal::updateCursorSessionState(CursorSession& cs, bool forceNotify)
+{
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    if (!m_compositor || cs.stopped || !cs.resource) {
+        return;
+    }
+    RectI areaLogical;
+    double scale = 1.0;
+    std::int32_t transform = WL_OUTPUT_TRANSFORM_NORMAL;
+    std::int32_t logicalPixelW = 0;
+    std::int32_t logicalPixelH = 0;
+    if (cs.sourceKind == SourceKind::Output) {
+        const OutputHot* const oh = m_compositor->outputs().hot(cs.output);
+        if (!oh || !oh->enabled || !oh->powerOn) {
+            if (cs.entered) {
+                cs.entered = false;
+                ext_image_copy_capture_cursor_session_v1_send_leave(cs.resource);
+            }
+            return;
+        }
+        areaLogical = oh->logicalGeometry;
+        scale = oh->fractionalScale;
+        transform = oh->transform;
+        const bool swapped = isTransformAxesSwapped(transform);
+        logicalPixelW = swapped ? oh->pixelHeight : oh->pixelWidth;
+        logicalPixelH = swapped ? oh->pixelWidth : oh->pixelHeight;
+    } else if (cs.sourceKind == SourceKind::Toplevel) {
+        if (m_compositor->isSessionLocked()) {
+            if (cs.entered) {
+                cs.entered = false;
+                ext_image_copy_capture_cursor_session_v1_send_leave(cs.resource);
+            }
+            return;
+        }
+        const ViewHot* const vh = m_compositor->views().hot(cs.view);
+        if (!vh || !vh->mapped) {
+            if (cs.entered) {
+                cs.entered = false;
+                ext_image_copy_capture_cursor_session_v1_send_leave(cs.resource);
+            }
+            return;
+        }
+        areaLogical = vh->geometry;
+        scale = 1.0;
+        logicalPixelW = areaLogical.width;
+        logicalPixelH = areaLogical.height;
+    }
+
+    const SoftwareCursorState& cur = m_compositor->softwareCursor();
+    const RectI curRect{cur.logicalX - cur.hotspotX, cur.logicalY - cur.hotspotY, std::max(1, cur.width),
+                        std::max(1, cur.height)};
+    const bool inside = cur.visible && !areaLogical.isEmpty() && curRect.intersects(areaLogical);
+    if (!inside) {
+        if (cs.entered) {
+            cs.entered = false;
+            ext_image_copy_capture_cursor_session_v1_send_leave(cs.resource);
+        }
+        return;
+    }
+
+    const double logicalPxX = static_cast<double>(cur.logicalX - areaLogical.x) * scale;
+    const double logicalPxY = static_cast<double>(cur.logicalY - areaLogical.y) * scale;
+    std::int32_t relX = 0;
+    std::int32_t relY = 0;
+    transformLogicalPointToPhysical(logicalPxX, logicalPxY, logicalPixelW, logicalPixelH, transform, relX, relY);
+    const std::int32_t hotX = static_cast<std::int32_t>(std::lround(cur.hotspotX * scale));
+    const std::int32_t hotY = static_cast<std::int32_t>(std::lround(cur.hotspotY * scale));
+
+    const bool justEntered = !cs.entered;
+    if (justEntered) {
+        cs.entered = true;
+        ext_image_copy_capture_cursor_session_v1_send_enter(cs.resource);
+    }
+    if (justEntered || forceNotify || relX != cs.lastX || relY != cs.lastY) {
+        cs.lastX = relX;
+        cs.lastY = relY;
+        ext_image_copy_capture_cursor_session_v1_send_position(cs.resource, relX, relY);
+    }
+    if (justEntered || forceNotify || hotX != cs.lastHotX || hotY != cs.lastHotY) {
+        cs.lastHotX = hotX;
+        cs.lastHotY = hotY;
+        ext_image_copy_capture_cursor_session_v1_send_hotspot(cs.resource, hotX, hotY);
+    }
+#else
+    (void)cs;
+    (void)forceNotify;
+#endif
+}
+
+void ExtImageCopyCaptureGlobal::onOutputUpdated(OutputId outputId)
+{
+    const OutputHot* const oh = m_compositor ? m_compositor->outputs().hot(outputId) : nullptr;
+    const std::int32_t curTransform = oh ? oh->transform : WL_OUTPUT_TRANSFORM_NORMAL;
+    for (auto& [res, s] : m_sessions) {
+        if (!s || s->stopped || s->kind != SourceKind::Output || s->output != outputId) {
+            continue;
+        }
+        std::int32_t newW = 0;
+        std::int32_t newH = 0;
+        if (!resolveSourceSize(SourceKind::Output, outputId, ViewId{}, newW, newH)) {
+            continue;
+        }
+        if (newW != s->width || newH != s->height) {
+            s->width = newW;
+            s->height = newH;
+            s->lastTransform = curTransform;
+            s->firstFramePending = true;
+            s->dirty = true;
+            s->pendingDamage.clear();
+            sendSessionConstraints(*s);
+        } else if (curTransform != s->lastTransform) {
+            s->lastTransform = curTransform;
+            s->dirty = true;
+            s->pendingDamage.add(RectI{0, 0, s->width, s->height});
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (!f || !f->session || f->session->resource || f->session->stopped || f->session->kind != SourceKind::Output
+            || f->session->output != outputId) {
+            continue;
+        }
+        std::int32_t newW = 0;
+        std::int32_t newH = 0;
+        if (!resolveSourceSize(SourceKind::Output, outputId, ViewId{}, newW, newH)) {
+            continue;
+        }
+        if (newW != f->session->width || newH != f->session->height) {
+            f->session->width = newW;
+            f->session->height = newH;
+            f->session->lastTransform = curTransform;
+            f->session->firstFramePending = true;
+            f->session->dirty = true;
+            f->session->pendingDamage.clear();
+        } else if (curTransform != f->session->lastTransform) {
+            f->session->lastTransform = curTransform;
+            f->session->dirty = true;
+            f->session->pendingDamage.add(RectI{0, 0, f->session->width, f->session->height});
+        }
+    }
+    for (auto& [res, cs] : m_cursorSessions) {
+        if (cs && !cs->stopped && cs->sourceKind == SourceKind::Output && cs->output == outputId) {
+            updateCursorSessionState(*cs, /*forceNotify=*/false);
+        }
+    }
+}
+
+void ExtImageCopyCaptureGlobal::stopSessionsForOutput(OutputId outputId)
+{
+    for (auto& [res, s] : m_sessions) {
+        if (s && s->originSourceKind == SourceKind::Output && s->output == outputId) {
+            stopSession(*s);
+        }
+    }
+    // Also stop orphaned one-shot frames whose session resource was already destroyed by the client.
+    for (auto& [res, f] : m_frames) {
+        if (f && f->session && !f->session->stopped && f->session->originSourceKind == SourceKind::Output
+            && f->session->output == outputId) {
+            stopSession(*f->session);
+        }
+    }
+    for (auto& [res, cs] : m_cursorSessions) {
+        if (cs && cs->sourceKind == SourceKind::Output && cs->output == outputId) {
+            stopCursorSession(*cs);
+        }
+    }
+}
+
+void ExtImageCopyCaptureGlobal::onOutputDisabled(OutputId outputId)
+{
+    // Stop active sessions without poisoning reusable ext_image_capture_source_v1 objects across DPMS/enable toggles.
+    stopSessionsForOutput(outputId);
+}
+
+void ExtImageCopyCaptureGlobal::onOutputRemoved(OutputId outputId)
+{
+    for (auto& [res, src] : m_sources) {
+        if (src && src->kind == SourceKind::Output && src->output == outputId) {
+            src->stopped = true;
+        }
+    }
+    stopSessionsForOutput(outputId);
+}
+
+void ExtImageCopyCaptureGlobal::onOutputDamaged(OutputId outputId, const RectI& logicalRect)
+{
+    if (!m_compositor || logicalRect.isEmpty()) {
+        return;
+    }
+    const OutputHot* const oh = m_compositor->outputs().hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn) {
+        return;
+    }
+    const RectI clipped = logicalRect.intersected(oh->logicalGeometry);
+    if (clipped.isEmpty()) {
+        return;
+    }
+    const double scale = oh->fractionalScale;
+    const bool swapped = isTransformAxesSwapped(oh->transform);
+    const std::int32_t logicalPixelW = swapped ? oh->pixelHeight : oh->pixelWidth;
+    const std::int32_t logicalPixelH = swapped ? oh->pixelWidth : oh->pixelHeight;
+    const std::int32_t px0 = std::clamp<std::int32_t>(
+        static_cast<std::int32_t>(std::floor((clipped.x - oh->logicalGeometry.x) * scale)), 0, logicalPixelW);
+    const std::int32_t py0 = std::clamp<std::int32_t>(
+        static_cast<std::int32_t>(std::floor((clipped.y - oh->logicalGeometry.y) * scale)), 0, logicalPixelH);
+    const std::int32_t px1 = std::clamp<std::int32_t>(
+        static_cast<std::int32_t>(std::ceil((clipped.right64() - oh->logicalGeometry.x) * scale)), 0, logicalPixelW);
+    const std::int32_t py1 = std::clamp<std::int32_t>(
+        static_cast<std::int32_t>(std::ceil((clipped.bottom64() - oh->logicalGeometry.y) * scale)), 0, logicalPixelH);
+    const RectI logicalDmgPx = RectI::fromEdges(px0, py0, px1, py1);
+    const RectI dmgPx = transformLogicalPixelsToPhysical(logicalDmgPx, logicalPixelW, logicalPixelH, oh->transform);
+    if (dmgPx.isEmpty()) {
+        return;
+    }
+
+    for (auto& [res, s] : m_sessions) {
+        if (s && !s->stopped && s->kind == SourceKind::Output && s->output == outputId) {
+            s->dirty = true;
+            s->pendingDamage.add(dmgPx);
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (f && f->session && !f->session->resource && !f->session->stopped && f->session->kind == SourceKind::Output
+            && f->session->output == outputId) {
+            f->session->dirty = true;
+            f->session->pendingDamage.add(dmgPx);
+        }
+    }
+}
+
+void ExtImageCopyCaptureGlobal::onOutputPresented(OutputId outputId)
+{
+    for (auto& [res, s] : m_sessions) {
+        if (s && !s->stopped && s->kind == SourceKind::Output && s->output == outputId) {
+            s->dirty = true;
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (f && f->session && !f->session->resource && !f->session->stopped && f->session->kind == SourceKind::Output
+            && f->session->output == outputId) {
+            f->session->dirty = true;
+        }
+    }
+}
+
+void ExtImageCopyCaptureGlobal::onViewUpdated(ViewId viewId)
+{
+    for (auto& [res, s] : m_sessions) {
+        if (!s || s->stopped || s->kind != SourceKind::Toplevel || s->view != viewId) {
+            continue;
+        }
+        std::int32_t newW = 0;
+        std::int32_t newH = 0;
+        if (!resolveSourceSize(SourceKind::Toplevel, OutputId{}, viewId, newW, newH)) {
+            continue;
+        }
+        if (newW != s->width || newH != s->height) {
+            s->width = newW;
+            s->height = newH;
+            s->firstFramePending = true;
+            s->dirty = true;
+            s->pendingDamage.clear();
+            sendSessionConstraints(*s);
+        } else {
+            s->dirty = true;
+            s->pendingDamage.add(RectI{0, 0, s->width, s->height});
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (f && f->session && !f->session->resource && !f->session->stopped && f->session->kind == SourceKind::Toplevel
+            && f->session->view == viewId) {
+            std::int32_t newW = 0;
+            std::int32_t newH = 0;
+            if (resolveSourceSize(SourceKind::Toplevel, OutputId{}, viewId, newW, newH)) {
+                f->session->width = newW;
+                f->session->height = newH;
+                f->session->dirty = true;
+                f->session->pendingDamage.add(RectI{0, 0, newW, newH});
+            }
+        }
+    }
+}
+
+void ExtImageCopyCaptureGlobal::onViewClosed(ViewId viewId)
+{
+    for (auto& [res, src] : m_sources) {
+        if (src && src->kind == SourceKind::Toplevel && src->view == viewId) {
+            src->stopped = true;
+        }
+    }
+    for (auto& [res, s] : m_sessions) {
+        if (s && s->originSourceKind == SourceKind::Toplevel && s->view == viewId) {
+            stopSession(*s);
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (f && f->session && !f->session->stopped && f->session->originSourceKind == SourceKind::Toplevel
+            && f->session->view == viewId) {
+            stopSession(*f->session);
+        }
+    }
+    for (auto& [res, cs] : m_cursorSessions) {
+        if (cs && cs->sourceKind == SourceKind::Toplevel && cs->view == viewId) {
+            stopCursorSession(*cs);
+        }
+    }
+}
+
+void ExtImageCopyCaptureGlobal::onCursorUpdated()
+{
+    for (auto& [res, cs] : m_cursorSessions) {
+        if (cs && !cs->stopped) {
+            updateCursorSessionState(*cs, /*forceNotify=*/false);
+        }
+    }
+    std::int32_t cw = 0;
+    std::int32_t ch = 0;
+    if (!resolveSourceSize(SourceKind::Cursor, OutputId{}, ViewId{}, cw, ch)) {
+        return;
+    }
+    for (auto& [res, s] : m_sessions) {
+        if (!s || s->stopped) {
+            continue;
+        }
+        if (s->kind == SourceKind::Cursor) {
+            if (cw != s->width || ch != s->height) {
+                s->width = cw;
+                s->height = ch;
+                s->firstFramePending = true;
+                s->pendingDamage.clear();
+                sendSessionConstraints(*s);
+            }
+            s->dirty = true;
+            s->pendingDamage.add(RectI{0, 0, s->width, s->height});
+        } else if (s->kind == SourceKind::Output && s->paintCursors) {
+            s->dirty = true;
+            s->pendingDamage.add(RectI{0, 0, s->width, s->height});
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (!f || !f->session || f->session->resource || f->session->stopped) {
+            continue;
+        }
+        if (f->session->kind == SourceKind::Cursor) {
+            if (cw != f->session->width || ch != f->session->height) {
+                f->session->width = cw;
+                f->session->height = ch;
+                f->session->firstFramePending = true;
+                f->session->pendingDamage.clear();
+            }
+            f->session->dirty = true;
+            f->session->pendingDamage.add(RectI{0, 0, f->session->width, f->session->height});
+        } else if (f->session->kind == SourceKind::Output && f->session->paintCursors) {
+            f->session->dirty = true;
+            f->session->pendingDamage.add(RectI{0, 0, f->session->width, f->session->height});
+        }
+    }
+}
+
+void ExtImageCopyCaptureGlobal::onSessionLockChanged(bool /*locked*/)
+{
+    for (auto& [res, cs] : m_cursorSessions) {
+        if (cs && !cs->stopped) {
+            updateCursorSessionState(*cs, /*forceNotify=*/false);
+        }
+    }
+    bool anyToplevelDirty = false;
+    for (auto& [res, s] : m_sessions) {
+        if (s && !s->stopped && s->kind == SourceKind::Toplevel) {
+            s->dirty = true;
+            s->pendingDamage.add(RectI{0, 0, s->width, s->height});
+            anyToplevelDirty = true;
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (f && f->session && !f->session->resource && !f->session->stopped
+            && f->session->kind == SourceKind::Toplevel) {
+            f->session->dirty = true;
+            f->session->pendingDamage.add(RectI{0, 0, f->session->width, f->session->height});
+            anyToplevelDirty = true;
+        }
+    }
+    if (anyToplevelDirty && m_compositor && hasPendingCaptures()) {
+        m_compositor->scheduleCaptureTick();
+    }
+}
+
+bool ExtImageCopyCaptureGlobal::hasPendingCaptures() const noexcept
+{
+    for (const auto& [res, f] : m_frames) {
+        if (f && f->captured && !f->finished) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ExtImageCopyCaptureGlobal::fulfillPendingFrames(std::uint64_t presentTimeNs)
+{
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    if (!m_compositor || m_frames.empty()) {
+        return;
+    }
+    std::vector<wl_resource*> pending;
+    pending.reserve(m_frames.size());
+    for (const auto& [res, f] : m_frames) {
+        if (f && f->captured && !f->finished) {
+            pending.push_back(res);
+        }
+    }
+    if (pending.empty()) {
+        return;
+    }
+
+    const ImageCaptureHooks& hooks = m_compositor->imageCaptureHooks();
+    const std::uint64_t tvSec = presentTimeNs / 1'000'000'000ULL;
+    const std::uint32_t tvSecHi = static_cast<std::uint32_t>(tvSec >> 32);
+    const std::uint32_t tvSecLo = static_cast<std::uint32_t>(tvSec & 0xFFFFFFFFULL);
+    const std::uint32_t tvNsec = static_cast<std::uint32_t>(presentTimeNs % 1'000'000'000ULL);
+
+    for (wl_resource* frameRes : pending) {
+        const auto fit = m_frames.find(frameRes);
+        if (fit == m_frames.end() || !fit->second || fit->second->finished) {
+            continue;
+        }
+        CaptureFrame& frame = *fit->second;
+        if (!frame.session || frame.session->stopped) {
+            frame.finished = true;
+            detachFrameBuffer(frame);
+            ext_image_copy_capture_frame_v1_send_failed(frameRes,
+                                                        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
+            continue;
+        }
+        CaptureSession& session = *frame.session;
+        if (!session.firstFramePending && !session.dirty) {
+            continue;
+        }
+        if (!frame.bufferRes) {
+            frame.finished = true;
+            ext_image_copy_capture_frame_v1_send_failed(frameRes,
+                                                        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+            continue;
+        }
+        wl_shm_buffer* const shmBuf = wl_shm_buffer_get(frame.bufferRes);
+        if (!shmBuf) {
+            frame.finished = true;
+            detachFrameBuffer(frame);
+            ext_image_copy_capture_frame_v1_send_failed(
+                frameRes, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
+            continue;
+        }
+        const std::int32_t bw = wl_shm_buffer_get_width(shmBuf);
+        const std::int32_t bh = wl_shm_buffer_get_height(shmBuf);
+        const std::int32_t bStride = wl_shm_buffer_get_stride(shmBuf);
+        const std::uint32_t bFormat = wl_shm_buffer_get_format(shmBuf);
+        if (bw != session.width || bh != session.height
+            || static_cast<std::int64_t>(bStride) < static_cast<std::int64_t>(bw) * 4
+            || !isSupportedCaptureShmFormat(bFormat)) {
+            frame.finished = true;
+            detachFrameBuffer(frame);
+            ext_image_copy_capture_frame_v1_send_failed(
+                frameRes, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
+            continue;
+        }
+
+        const std::size_t neededBytes = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh) * 4u;
+        m_pixelStaging.assign(neededBytes, 0u);
+        bool capturedOk = false;
+
+        if (session.kind == SourceKind::Output) {
+            if (hooks.captureOutputRgba) {
+                capturedOk = hooks.captureOutputRgba(hooks.userData, session.output, session.paintCursors,
+                                                     m_pixelStaging.data(), bw, bh, bw * 4);
+            }
+        } else if (session.kind == SourceKind::Toplevel) {
+            if (m_compositor->isSessionLocked()) {
+                // Session lock privacy invariant: never expose user toplevel contents while locked.
+                for (std::size_t i = 3; i < neededBytes; i += 4) {
+                    m_pixelStaging[i] = 0xFFu;
+                }
+                capturedOk = true;
+            } else if (hooks.captureViewRgba) {
+                capturedOk = hooks.captureViewRgba(hooks.userData, session.view, m_pixelStaging.data(), bw, bh, bw * 4);
+            }
+        } else if (session.kind == SourceKind::Cursor) {
+            if (hooks.captureCursorRgba) {
+                capturedOk = hooks.captureCursorRgba(hooks.userData, m_pixelStaging.data(), bw, bh, bw * 4);
+            } else {
+                // Fallback cursor swatch when renderer hooks are not attached.
+                const auto& col = m_compositor->softwareCursor().fallbackColor;
+                const auto r = static_cast<std::uint8_t>(std::clamp(col[0], 0.0f, 1.0f) * 255.0f);
+                const auto g = static_cast<std::uint8_t>(std::clamp(col[1], 0.0f, 1.0f) * 255.0f);
+                const auto b = static_cast<std::uint8_t>(std::clamp(col[2], 0.0f, 1.0f) * 255.0f);
+                const auto a = static_cast<std::uint8_t>(std::clamp(col[3], 0.0f, 1.0f) * 255.0f);
+                for (std::size_t i = 0; i < neededBytes; i += 4) {
+                    m_pixelStaging[i + 0] = r;
+                    m_pixelStaging[i + 1] = g;
+                    m_pixelStaging[i + 2] = b;
+                    m_pixelStaging[i + 3] = a;
+                }
+                capturedOk = true;
+            }
+        }
+
+        if (!capturedOk) {
+            frame.finished = true;
+            detachFrameBuffer(frame);
+            ext_image_copy_capture_frame_v1_send_failed(frameRes,
+                                                        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+            continue;
+        }
+
+        wl_shm_buffer_begin_access(shmBuf);
+        auto* const dstPtr = static_cast<std::uint8_t*>(wl_shm_buffer_get_data(shmBuf));
+        if (dstPtr) {
+            convertRgbaPremulToShmFormat(m_pixelStaging.data(), dstPtr, bw, bh, bStride, bFormat);
+        }
+        wl_shm_buffer_end_access(shmBuf);
+
+        if (!dstPtr) {
+            frame.finished = true;
+            detachFrameBuffer(frame);
+            ext_image_copy_capture_frame_v1_send_failed(frameRes,
+                                                        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+            continue;
+        }
+
+        std::uint32_t outTransform = WL_OUTPUT_TRANSFORM_NORMAL;
+        if (session.kind == SourceKind::Output) {
+            if (const OutputHot* const oh = m_compositor->outputs().hot(session.output)) {
+                outTransform = static_cast<std::uint32_t>(oh->transform);
+            }
+        }
+        ext_image_copy_capture_frame_v1_send_transform(frameRes, outTransform);
+        const RectI fullRect{0, 0, bw, bh};
+        if (session.firstFramePending || session.pendingDamage.isEmpty()) {
+            ext_image_copy_capture_frame_v1_send_damage(frameRes, 0, 0, bw, bh);
+        } else {
+            bool anyEmitted = false;
+            for (const RectI& r : session.pendingDamage.rects()) {
+                const RectI c = r.intersected(fullRect);
+                if (!c.isEmpty()) {
+                    ext_image_copy_capture_frame_v1_send_damage(frameRes, c.x, c.y, c.width, c.height);
+                    anyEmitted = true;
+                }
+            }
+            if (!anyEmitted) {
+                ext_image_copy_capture_frame_v1_send_damage(frameRes, 0, 0, bw, bh);
+            }
+        }
+        ext_image_copy_capture_frame_v1_send_presentation_time(frameRes, tvSecHi, tvSecLo, tvNsec);
+        ext_image_copy_capture_frame_v1_send_ready(frameRes);
+
+        frame.finished = true;
+        detachFrameBuffer(frame);
+        session.firstFramePending = false;
+        session.dirty = false;
+        session.pendingDamage.clear();
+    }
+#else
+    (void)presentTimeNs;
+#endif
+}
+
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+
+void ExtImageCopyCaptureGlobal::bindOutputSourceMgr(wl_client* client, void* data, std::uint32_t version,
+                                                    std::uint32_t id)
+{
+    auto* self = static_cast<ExtImageCopyCaptureGlobal*>(data);
+    if (!self) {
+        return;
+    }
+    wl_resource* res = wl_resource_create(client, &ext_output_image_capture_source_manager_v1_interface,
+                                          static_cast<int>(std::min(version, Version)), id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    static constexpr struct ext_output_image_capture_source_manager_v1_interface kIface = {
+        .create_source = &outputSourceMgrCreateSource,
+        .destroy = &genericDestroy,
+    };
+    wl_resource_set_implementation(res, &kIface, self, nullptr);
+}
+
+void ExtImageCopyCaptureGlobal::bindToplevelSourceMgr(wl_client* client, void* data, std::uint32_t version,
+                                                      std::uint32_t id)
+{
+    auto* self = static_cast<ExtImageCopyCaptureGlobal*>(data);
+    if (!self) {
+        return;
+    }
+    wl_resource* res = wl_resource_create(client, &ext_foreign_toplevel_image_capture_source_manager_v1_interface,
+                                          static_cast<int>(std::min(version, Version)), id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    static constexpr struct ext_foreign_toplevel_image_capture_source_manager_v1_interface kIface = {
+        .create_source = &toplevelSourceMgrCreateSource,
+        .destroy = &genericDestroy,
+    };
+    wl_resource_set_implementation(res, &kIface, self, nullptr);
+}
+
+void ExtImageCopyCaptureGlobal::bindCaptureMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
+{
+    auto* self = static_cast<ExtImageCopyCaptureGlobal*>(data);
+    if (!self) {
+        return;
+    }
+    wl_resource* res = wl_resource_create(client, &ext_image_copy_capture_manager_v1_interface,
+                                          static_cast<int>(std::min(version, Version)), id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    static constexpr struct ext_image_copy_capture_manager_v1_interface kIface = {
+        .create_session = &captureMgrCreateSession,
+        .create_pointer_cursor_session = &captureMgrCreatePointerCursorSession,
+        .destroy = &genericDestroy,
+    };
+    wl_resource_set_implementation(res, &kIface, self, nullptr);
+}
+
+void ExtImageCopyCaptureGlobal::genericDestroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+
+void ExtImageCopyCaptureGlobal::outputSourceMgrCreateSource(wl_client* client, wl_resource* resource,
+                                                            std::uint32_t sourceId, wl_resource* outputRes)
+{
+    auto* self = static_cast<ExtImageCopyCaptureGlobal*>(wl_resource_get_user_data(resource));
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    wl_resource* srcRes = wl_resource_create(client, &ext_image_capture_source_v1_interface, 1, sourceId);
+    if (!srcRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    auto src = std::make_unique<CaptureSource>();
+    src->owner = self;
+    src->resource = srcRes;
+    src->kind = SourceKind::Output;
+    src->output = self->m_compositor->outputIdFromResource(outputRes);
+    src->stopped = !src->output.isValid();
+    CaptureSource* raw = src.get();
+    self->m_sources.emplace(srcRes, std::move(src));
+
+    static constexpr struct ext_image_capture_source_v1_interface kSrcIface = {
+        .destroy = &genericDestroy,
+    };
+    wl_resource_set_implementation(srcRes, &kSrcIface, raw, [](wl_resource* r) {
+        auto* s = static_cast<CaptureSource*>(wl_resource_get_user_data(r));
+        if (s && s->owner) {
+            s->owner->m_sources.erase(r);
+        }
+    });
+}
+
+void ExtImageCopyCaptureGlobal::toplevelSourceMgrCreateSource(wl_client* client, wl_resource* resource,
+                                                              std::uint32_t sourceId, wl_resource* toplevelHandleRes)
+{
+    auto* self = static_cast<ExtImageCopyCaptureGlobal*>(wl_resource_get_user_data(resource));
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    wl_resource* srcRes = wl_resource_create(client, &ext_image_capture_source_v1_interface, 1, sourceId);
+    if (!srcRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    auto src = std::make_unique<CaptureSource>();
+    src->owner = self;
+    src->resource = srcRes;
+    src->kind = SourceKind::Toplevel;
+    src->view = self->m_compositor->viewIdFromForeignToplevelHandle(toplevelHandleRes);
+    src->stopped = !src->view.isValid();
+    CaptureSource* raw = src.get();
+    self->m_sources.emplace(srcRes, std::move(src));
+
+    static constexpr struct ext_image_capture_source_v1_interface kSrcIface = {
+        .destroy = &genericDestroy,
+    };
+    wl_resource_set_implementation(srcRes, &kSrcIface, raw, [](wl_resource* r) {
+        auto* s = static_cast<CaptureSource*>(wl_resource_get_user_data(r));
+        if (s && s->owner) {
+            s->owner->m_sources.erase(r);
+        }
+    });
+}
+
+void ExtImageCopyCaptureGlobal::captureMgrCreateSession(wl_client* client, wl_resource* resource,
+                                                        std::uint32_t sessionId, wl_resource* sourceRes,
+                                                        std::uint32_t options)
+{
+    auto* self = static_cast<ExtImageCopyCaptureGlobal*>(wl_resource_get_user_data(resource));
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    if ((options & ~static_cast<std::uint32_t>(EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS)) != 0u) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_ERROR_INVALID_OPTION,
+                               "unknown ext_image_copy_capture_manager_v1 option bit");
+        return;
+    }
+    const auto srcIt = self->m_sources.find(sourceRes);
+    wl_resource* sessRes = wl_resource_create(client, &ext_image_copy_capture_session_v1_interface,
+                                              wl_resource_get_version(resource), sessionId);
+    if (!sessRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    auto sess = std::make_shared<CaptureSession>();
+    sess->owner = self;
+    sess->resource = sessRes;
+    sess->paintCursors =
+        (options & static_cast<std::uint32_t>(EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS)) != 0u;
+    if (srcIt != self->m_sources.end() && srcIt->second) {
+        sess->kind = srcIt->second->kind;
+        sess->originSourceKind = srcIt->second->kind;
+        sess->output = srcIt->second->output;
+        sess->view = srcIt->second->view;
+        sess->stopped = srcIt->second->stopped;
+        if (sess->kind == SourceKind::Output) {
+            if (const OutputHot* const oh = self->m_compositor->outputs().hot(sess->output)) {
+                sess->lastTransform = oh->transform;
+            }
+        }
+    } else {
+        sess->stopped = true;
+    }
+
+    CaptureSession* raw = sess.get();
+    self->m_sessions.emplace(sessRes, std::move(sess));
+
+    static constexpr struct ext_image_copy_capture_session_v1_interface kSessIface = {
+        .create_frame = &sessionCreateFrame,
+        .destroy = &genericDestroy,
+    };
+    wl_resource_set_implementation(sessRes, &kSessIface, raw, [](wl_resource* r) {
+        auto* s = static_cast<CaptureSession*>(wl_resource_get_user_data(r));
+        if (!s || !s->owner) {
+            return;
+        }
+        ExtImageCopyCaptureGlobal* owner = s->owner;
+        s->resource = nullptr;
+        if (s->cursorSessionRes) {
+            if (const auto cit = owner->m_cursorSessions.find(s->cursorSessionRes);
+                cit != owner->m_cursorSessions.end() && cit->second) {
+                cit->second->childSessionRes = nullptr;
+            }
+        }
+        // Live CaptureFrames hold their own std::shared_ptr<CaptureSession> so destroying
+        // the session object does not affect already-created frames.
+        owner->m_sessions.erase(r);
+    });
+
+    if (raw->stopped || !self->resolveSourceSize(raw->kind, raw->output, raw->view, raw->width, raw->height)) {
+        raw->stopped = true;
+        ext_image_copy_capture_session_v1_send_stopped(sessRes);
+    } else {
+        self->sendSessionConstraints(*raw);
+    }
+}
+
+void ExtImageCopyCaptureGlobal::captureMgrCreatePointerCursorSession(wl_client* client, wl_resource* resource,
+                                                                     std::uint32_t sessionId, wl_resource* sourceRes,
+                                                                     wl_resource* /*pointerRes*/)
+{
+    auto* self = static_cast<ExtImageCopyCaptureGlobal*>(wl_resource_get_user_data(resource));
+    if (!self || !self->m_compositor) {
+        return;
+    }
+    const auto srcIt = self->m_sources.find(sourceRes);
+    wl_resource* csRes = wl_resource_create(client, &ext_image_copy_capture_cursor_session_v1_interface,
+                                            wl_resource_get_version(resource), sessionId);
+    if (!csRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    auto cs = std::make_unique<CursorSession>();
+    cs->owner = self;
+    cs->resource = csRes;
+    if (srcIt != self->m_sources.end() && srcIt->second) {
+        cs->sourceKind = srcIt->second->kind;
+        cs->output = srcIt->second->output;
+        cs->view = srcIt->second->view;
+        cs->stopped = srcIt->second->stopped;
+    } else {
+        cs->stopped = true;
+    }
+    CursorSession* raw = cs.get();
+    self->m_cursorSessions.emplace(csRes, std::move(cs));
+
+    static constexpr struct ext_image_copy_capture_cursor_session_v1_interface kCsIface = {
+        .destroy = &genericDestroy,
+        .get_capture_session = &cursorSessionGetCaptureSession,
+    };
+    wl_resource_set_implementation(csRes, &kCsIface, raw, [](wl_resource* r) {
+        auto* c = static_cast<CursorSession*>(wl_resource_get_user_data(r));
+        if (!c || !c->owner) {
+            return;
+        }
+        ExtImageCopyCaptureGlobal* owner = c->owner;
+        if (c->childSessionRes) {
+            if (const auto sit = owner->m_sessions.find(c->childSessionRes);
+                sit != owner->m_sessions.end() && sit->second) {
+                sit->second->cursorSessionRes = nullptr;
+            }
+        }
+        owner->m_cursorSessions.erase(r);
+    });
+
+    if (!raw->stopped) {
+        self->updateCursorSessionState(*raw, /*forceNotify=*/true);
+    }
+}
+
+void ExtImageCopyCaptureGlobal::cursorSessionGetCaptureSession(wl_client* client, wl_resource* resource,
+                                                               std::uint32_t sessionId)
+{
+    auto* cs = static_cast<CursorSession*>(wl_resource_get_user_data(resource));
+    if (!cs || !cs->owner) {
+        return;
+    }
+    if (cs->captureSessionCreated) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_ERROR_DUPLICATE_SESSION,
+                               "get_capture_session may only be called once");
+        return;
+    }
+    cs->captureSessionCreated = true;
+
+    ExtImageCopyCaptureGlobal* self = cs->owner;
+    wl_resource* sessRes = wl_resource_create(client, &ext_image_copy_capture_session_v1_interface,
+                                              wl_resource_get_version(resource), sessionId);
+    if (!sessRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    auto sess = std::make_shared<CaptureSession>();
+    sess->owner = self;
+    sess->resource = sessRes;
+    sess->kind = SourceKind::Cursor;
+    sess->originSourceKind = cs->sourceKind;
+    sess->output = cs->output;
+    sess->view = cs->view;
+    sess->stopped = cs->stopped;
+    sess->cursorSessionRes = resource;
+    cs->childSessionRes = sessRes;
+
+    CaptureSession* raw = sess.get();
+    self->m_sessions.emplace(sessRes, std::move(sess));
+
+    static constexpr struct ext_image_copy_capture_session_v1_interface kSessIface = {
+        .create_frame = &sessionCreateFrame,
+        .destroy = &genericDestroy,
+    };
+    wl_resource_set_implementation(sessRes, &kSessIface, raw, [](wl_resource* r) {
+        auto* s = static_cast<CaptureSession*>(wl_resource_get_user_data(r));
+        if (!s || !s->owner) {
+            return;
+        }
+        ExtImageCopyCaptureGlobal* owner = s->owner;
+        s->resource = nullptr;
+        if (s->cursorSessionRes) {
+            if (const auto cit = owner->m_cursorSessions.find(s->cursorSessionRes);
+                cit != owner->m_cursorSessions.end() && cit->second) {
+                cit->second->childSessionRes = nullptr;
+            }
+        }
+        owner->m_sessions.erase(r);
+    });
+
+    if (raw->stopped || !self->resolveSourceSize(SourceKind::Cursor, OutputId{}, ViewId{}, raw->width, raw->height)) {
+        raw->stopped = true;
+        ext_image_copy_capture_session_v1_send_stopped(sessRes);
+    } else {
+        self->sendSessionConstraints(*raw);
+    }
+}
+
+void ExtImageCopyCaptureGlobal::sessionCreateFrame(wl_client* client, wl_resource* resource, std::uint32_t frameId)
+{
+    auto* sess = static_cast<CaptureSession*>(wl_resource_get_user_data(resource));
+    if (!sess || !sess->owner) {
+        return;
+    }
+    if (sess->activeFrameRes != nullptr) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_SESSION_V1_ERROR_DUPLICATE_FRAME,
+                               "previous ext_image_copy_capture_frame_v1 must be destroyed before create_frame");
+        return;
+    }
+
+    ExtImageCopyCaptureGlobal* self = sess->owner;
+    const auto sit = self->m_sessions.find(resource);
+    if (sit == self->m_sessions.end() || !sit->second) {
+        return;
+    }
+    wl_resource* frameRes = wl_resource_create(client, &ext_image_copy_capture_frame_v1_interface,
+                                               wl_resource_get_version(resource), frameId);
+    if (!frameRes) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    auto frame = std::make_unique<CaptureFrame>();
+    frame->owner = self;
+    frame->resource = frameRes;
+    frame->session = sit->second;
+    sess->activeFrameRes = frameRes;
+
+    CaptureFrame* raw = frame.get();
+    self->m_frames.emplace(frameRes, std::move(frame));
+
+    static constexpr struct ext_image_copy_capture_frame_v1_interface kFrameIface = {
+        .destroy = &genericDestroy,
+        .attach_buffer = &frameAttachBuffer,
+        .damage_buffer = &frameDamageBuffer,
+        .capture = &frameCapture,
+    };
+    wl_resource_set_implementation(frameRes, &kFrameIface, raw, [](wl_resource* r) {
+        auto* f = static_cast<CaptureFrame*>(wl_resource_get_user_data(r));
+        if (!f || !f->owner) {
+            return;
+        }
+        ExtImageCopyCaptureGlobal* owner = f->owner;
+        owner->detachFrameBuffer(*f);
+        if (f->session && f->session->activeFrameRes == r) {
+            f->session->activeFrameRes = nullptr;
+        }
+        owner->m_frames.erase(r);
+    });
+}
+
+void ExtImageCopyCaptureGlobal::frameAttachBuffer(wl_client*, wl_resource* resource, wl_resource* bufferRes)
+{
+    auto* f = static_cast<CaptureFrame*>(wl_resource_get_user_data(resource));
+    if (!f || !f->owner) {
+        return;
+    }
+    if (f->captured) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED,
+                               "attach_buffer sent after capture");
+        return;
+    }
+    f->owner->detachFrameBuffer(*f);
+    f->bufferRes = bufferRes;
+    if (bufferRes) {
+        f->bufferDestroy.frame = f;
+        f->bufferDestroy.listener.notify = &handleBufferDestroy;
+        wl_resource_add_destroy_listener(bufferRes, &f->bufferDestroy.listener);
+        f->bufferListenerLinked = true;
+    }
+}
+
+void ExtImageCopyCaptureGlobal::frameDamageBuffer(wl_client*, wl_resource* resource, std::int32_t x, std::int32_t y,
+                                                  std::int32_t width, std::int32_t height)
+{
+    auto* f = static_cast<CaptureFrame*>(wl_resource_get_user_data(resource));
+    if (!f || !f->owner) {
+        return;
+    }
+    if (f->captured) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED,
+                               "damage_buffer sent after capture");
+        return;
+    }
+    if (x < 0 || y < 0 || width <= 0 || height <= 0) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_INVALID_BUFFER_DAMAGE,
+                               "damage_buffer requires non-negative origin and positive size");
+        return;
+    }
+    f->clientBufferDamage.add(RectI{x, y, width, height});
+}
+
+void ExtImageCopyCaptureGlobal::frameCapture(wl_client*, wl_resource* resource)
+{
+    auto* f = static_cast<CaptureFrame*>(wl_resource_get_user_data(resource));
+    if (!f || !f->owner) {
+        return;
+    }
+    if (f->captured) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED,
+                               "capture may only be sent once per frame");
+        return;
+    }
+    if (!f->bufferRes) {
+        wl_resource_post_error(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_NO_BUFFER,
+                               "capture sent without attach_buffer");
+        return;
+    }
+
+    ExtImageCopyCaptureGlobal* self = f->owner;
+    f->captured = true;
+
+    if (!f->session || f->session->stopped) {
+        f->finished = true;
+        self->detachFrameBuffer(*f);
+        ext_image_copy_capture_frame_v1_send_failed(resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
+        return;
+    }
+    CaptureSession& sess = *f->session;
+
+    wl_shm_buffer* const shmBuf = wl_shm_buffer_get(f->bufferRes);
+    if (!shmBuf || wl_shm_buffer_get_width(shmBuf) != sess.width || wl_shm_buffer_get_height(shmBuf) != sess.height
+        || static_cast<std::int64_t>(wl_shm_buffer_get_stride(shmBuf)) < static_cast<std::int64_t>(sess.width) * 4
+        || !isSupportedCaptureShmFormat(wl_shm_buffer_get_format(shmBuf))) {
+        f->finished = true;
+        self->detachFrameBuffer(*f);
+        ext_image_copy_capture_frame_v1_send_failed(resource,
+                                                    EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
+        return;
+    }
+
+    // Wake output scheduler(s) directly without injecting synthetic damage into output damage rings.
+    if ((sess.firstFramePending || sess.dirty) && self->m_compositor) {
+        if (sess.kind == SourceKind::Output && sess.output.isValid()) {
+            self->m_compositor->scheduleCaptureTick(sess.output);
+        } else {
+            self->m_compositor->scheduleCaptureTick();
+        }
+    }
+}
+
+#endif // PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+
+} // namespace Phosphor

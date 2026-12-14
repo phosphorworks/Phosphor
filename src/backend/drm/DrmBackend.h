@@ -83,7 +83,7 @@ public:
     void waitForDmabufRelease(OutputId outputId, std::uint64_t bufferKey) override;
     void retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey) override;
     bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                            const OutputDamageRing::DamageList& damagePx) override;
+                            const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip = false) override;
 
     [[nodiscard]] bool needsReadbackPresent() const noexcept override
     {
@@ -124,7 +124,19 @@ public:
     [[nodiscard]] std::vector<DrmFormatModifier> scanoutDmabufFormats(OutputId outputId) const override;
     [[nodiscard]] bool testDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer) override;
     bool presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
-                              const OutputDamageRing::DamageList& damagePx) override;
+                              const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip = false) override;
+    [[nodiscard]] bool supportsAsyncPageFlip() const noexcept override
+    {
+        return m_kms.supportsAsyncPageFlip();
+    }
+    [[nodiscard]] bool supportsVrr(OutputId outputId) const noexcept override
+    {
+        return m_kms.supportsVrr(outputId);
+    }
+    bool setOutputAdaptiveSync(OutputId outputId, bool enabled) override
+    {
+        return m_kms.setOutputAdaptiveSync(outputId, enabled);
+    }
     void applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet) override;
 
     /// Trigger a connector hotplug / link-status reprobe explicitly (also called from udev).

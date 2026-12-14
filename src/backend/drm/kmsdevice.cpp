@@ -46,6 +46,8 @@ bool KmsDevice::init(int drmFd)
         m_drmFd = -1;
         return false;
     }
+    m_supportsAtomicAsyncPageFlip = m_ops->supportsAtomicAsyncPageFlip(m_drmFd);
+    m_asyncPageFlipsSubmitted = 0;
     if (!m_ops->probeResources(m_drmFd, m_connectors, m_crtcs, m_planes)) {
         m_drmFd = -1;
         return false;
@@ -115,6 +117,8 @@ void KmsDevice::shutdown()
     m_crtcs.clear();
     m_planes.clear();
     m_inheritedModeBlobs.clear();
+    m_supportsAtomicAsyncPageFlip = false;
+    m_asyncPageFlipsSubmitted = 0;
     m_drmFd = -1;
     m_initialized = false;
     m_sessionActive = true;
@@ -158,6 +162,7 @@ void KmsDevice::destroyOutputResources(KmsOutput& out)
     out.cursorFbId = 0;
     out.lastCursorContentSerial = 0;
     out.flipPending = false;
+    out.pendingWasAsyncFlip = false;
     out.pendingFlipKind = KmsPendingFlipKind::None;
     out.currentFbKey = 0;
     out.pendingFbKey = 0;
@@ -304,6 +309,90 @@ bool KmsDevice::supportsHardwareGamma(OutputId outputId) const noexcept
     }
     const KmsCrtcInfo* const crtc = findCrtc(out->crtcId);
     return crtc && crtc->props.gammaLut != 0 && crtc->gammaLutSize > 0 && crtc->gammaLutSize <= kMaxGammaLutSize;
+}
+
+bool KmsDevice::supportsVrr(OutputId outputId) const noexcept
+{
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+    const KmsCrtcInfo* const crtc = findCrtc(out->crtcId);
+    return conn && crtc && conn->vrrCapable && crtc->props.vrrEnabled != 0;
+}
+
+bool KmsDevice::setOutputAdaptiveSync(OutputId outputId, bool enabled)
+{
+    KmsOutput* const out = findOutputById(outputId);
+    if (!out) {
+        return false;
+    }
+    const bool effective = enabled && supportsVrr(outputId);
+    out->desiredAdaptiveSync = effective;
+    return true;
+}
+
+bool KmsDevice::tryAsyncAtomicFlip(KmsOutput& out, std::uint32_t fbId, int atomicInFence,
+                                   const std::vector<drm_mode_rect>& damageClips, void* flipUserData)
+{
+    if (!m_initialized || !m_ops || m_drmFd < 0 || !m_supportsAtomicAsyncPageFlip || !m_sessionActive || fbId == 0
+        || out.currentFbId == 0 || out.fullModesetRequired || out.hasPendingGammaOnResume || out.cursorCommitPending
+        || out.desiredAdaptiveSync != out.adaptiveSync) {
+        return false;
+    }
+    const KmsPlaneInfo* const primary = findPlane(out.primaryPlaneId);
+    if (!primary || primary->props.fbId == 0) {
+        return false;
+    }
+
+    // Strict workspace#32 section 8 async atomic flip contract:
+    // ONLY primary-plane FB_ID, optional IN_FENCE_FD, and optional FB_DAMAGE_CLIPS
+    // may appear in an asynchronous atomic page flip. Never include VRR_ENABLED,
+    // OUT_FENCE_PTR, CRTC/mode properties, or cursor plane properties.
+    std::vector<AtomicPropUpdate> updates;
+    updates.reserve(3);
+    updates.push_back(AtomicPropUpdate{primary->planeId, primary->props.fbId, fbId});
+    if (atomicInFence >= 0 && primary->props.inFenceFd != 0) {
+        updates.push_back(
+            AtomicPropUpdate{primary->planeId, primary->props.inFenceFd, static_cast<std::uint64_t>(atomicInFence)});
+    }
+    std::uint32_t damageBlobId = 0;
+    std::size_t damageUpdateIndex = updates.size();
+    if (!damageClips.empty() && primary->props.fbDamageClips != 0) {
+        if (m_ops->createPropertyBlob(m_drmFd, damageClips.data(), damageClips.size() * sizeof(drm_mode_rect),
+                                      damageBlobId)) {
+            damageUpdateIndex = updates.size();
+            updates.push_back(AtomicPropUpdate{primary->planeId, primary->props.fbDamageClips, damageBlobId});
+        }
+    }
+
+    const std::uint32_t testFlags = DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_PAGE_FLIP_ASYNC;
+    if (m_ops->atomicCommit(m_drmFd, updates, testFlags, nullptr) != 0) {
+        bool retryOk = false;
+        if (damageBlobId != 0 && damageUpdateIndex < updates.size()) {
+            destroyCompositorBlob(damageBlobId);
+            damageBlobId = 0;
+            updates.erase(updates.begin() + static_cast<std::ptrdiff_t>(damageUpdateIndex));
+            retryOk = (m_ops->atomicCommit(m_drmFd, updates, testFlags, nullptr) == 0);
+        }
+        if (!retryOk) {
+            destroyCompositorBlob(damageBlobId);
+            return false;
+        }
+    }
+
+    const std::uint32_t commitFlags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC;
+    const int rc = m_ops->atomicCommit(m_drmFd, updates, commitFlags, flipUserData);
+    destroyCompositorBlob(damageBlobId);
+    if (rc != 0) {
+        return false;
+    }
+
+    out.currentFbId = fbId;
+    out.pendingWasAsyncFlip = true;
+    ++m_asyncPageFlipsSubmitted;
+    return true;
 }
 
 std::uint32_t KmsDevice::hardwareGammaSize(OutputId outputId) const noexcept
@@ -550,6 +639,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
         out->enabled = st.enabled;
         out->powerOn = st.powerOn;
         out->adaptiveSync = st.adaptiveSync;
+        out->desiredAdaptiveSync = st.adaptiveSync;
         if (st.hasMode) {
             out->currentMode = st.mode;
         }
@@ -574,6 +664,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
         if (!wantActive) {
             out->currentFbId = 0;
             out->currentFbKey = 0;
+            out->pendingWasAsyncFlip = false;
             out->pendingFbKey = 0;
             out->pendingFlipKind = KmsPendingFlipKind::None;
             out->flipPending = false;
@@ -652,7 +743,7 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
         st.enabled = prop.enabled;
         // Keep powerOn independent of enabled so disable-then-enable restores ACTIVE=1.
         st.powerOn = out->powerOn;
-        st.adaptiveSync = prop.hasAdaptiveSync ? prop.adaptiveSync : out->adaptiveSync;
+        st.adaptiveSync = prop.hasAdaptiveSync ? prop.adaptiveSync : out->desiredAdaptiveSync;
         st.fullModesetRequired = true;
         st.clearLinkStatus = out->clearLinkStatus;
         if (conn->hasMaxBpc) {
@@ -705,7 +796,7 @@ bool KmsDevice::setOutputPowerMode(OutputId outputId, bool powerOn)
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.fullModesetRequired = true;
     if (powerOn && out->enabled && out->currentMode.width > 0 && out->currentMode.height > 0) {
         st.hasMode = true;
@@ -760,7 +851,7 @@ bool KmsDevice::setOutputGammaLut(OutputId outputId, std::span<const std::uint16
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = out->powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.primaryFbId = out->currentFbId;
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
@@ -910,7 +1001,8 @@ bool KmsDevice::isBufferBusy(OutputId outputId, std::uint64_t bufferKey) const n
 }
 
 bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                                   const OutputDamageRing::DamageList& damagePx, void* flipUserData)
+                                   const OutputDamageRing::DamageList& damagePx, void* flipUserData,
+                                   bool allowAsyncFlip)
 {
     auto closeFence = [&]() {
         if (renderDoneSyncFd >= 0) {
@@ -952,6 +1044,37 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
         }
     }
 
+    std::vector<drm_mode_rect> damageClips;
+    if (primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
+        damageClips.reserve(damagePx.size());
+        for (std::size_t i = 0; i < damagePx.size(); ++i) {
+            const RectI& r = damagePx[i];
+            if (r.isEmpty()) {
+                continue;
+            }
+            drm_mode_rect clip{};
+            clip.x1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.x, 0, buffer.width));
+            clip.y1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.y, 0, buffer.height));
+            clip.x2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.right64(), 0, buffer.width));
+            clip.y2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.bottom64(), 0, buffer.height));
+            if (clip.x2 > clip.x1 && clip.y2 > clip.y1) {
+                damageClips.push_back(clip);
+            }
+        }
+    }
+
+    // Fast path: asynchronous tearing page flip when requested and safe under workspace#32 section 8.
+    const bool asyncSafe = allowAsyncFlip && !out->currentHasCustomRect && buffer.drmFormat == out->currentScanoutFormat
+        && buffer.width == out->currentMode.width && buffer.height == out->currentMode.height;
+    if (asyncSafe && tryAsyncAtomicFlip(*out, fbId, atomicInFence, damageClips, flipUserData)) {
+        closeFence();
+        out->pendingFbKey = buffer.bufferKey;
+        out->pendingHasCustomRect = false;
+        out->pendingFlipKind = KmsPendingFlipKind::Dmabuf;
+        out->flipPending = true;
+        return true;
+    }
+
     KmsStagedOutputState st;
     st.connectorId = out->connectorId;
     st.crtcId = out->crtcId;
@@ -959,7 +1082,7 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = out->powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.primaryFbId = fbId;
     st.primaryFbWidth = buffer.width;
     st.primaryFbHeight = buffer.height;
@@ -989,24 +1112,7 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
         st.cursorW = m_cursorWidth;
         st.cursorH = m_cursorHeight;
     }
-
-    if (primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
-        st.damageClips.reserve(damagePx.size());
-        for (std::size_t i = 0; i < damagePx.size(); ++i) {
-            const RectI& r = damagePx[i];
-            if (r.isEmpty()) {
-                continue;
-            }
-            drm_mode_rect clip{};
-            clip.x1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.x, 0, buffer.width));
-            clip.y1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.y, 0, buffer.height));
-            clip.x2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.right64(), 0, buffer.width));
-            clip.y2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.bottom64(), 0, buffer.height));
-            if (clip.x2 > clip.x1 && clip.y2 > clip.y1) {
-                st.damageClips.push_back(clip);
-            }
-        }
-    }
+    st.damageClips = std::move(damageClips);
 
     const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
     closeFence();
@@ -1018,6 +1124,7 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
     out->pendingFbKey = buffer.bufferKey;
     out->pendingHasCustomRect = false;
     out->pendingFlipKind = KmsPendingFlipKind::Dmabuf;
+    out->pendingWasAsyncFlip = false;
     out->flipPending = true;
     out->cursorCommitPending = false;
     return true;
@@ -1097,7 +1204,7 @@ bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& 
         buffer.srcW16,
         buffer.srcH16,
         out->fullModesetRequired,
-        out->adaptiveSync,
+        out->desiredAdaptiveSync,
         cursorActive,
         out->hasPendingGammaOnResume,
     };
@@ -1122,7 +1229,7 @@ bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& 
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = out->powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.primaryFbId = fbId;
     st.primaryFbWidth = buffer.dmabuf.width;
     st.primaryFbHeight = buffer.dmabuf.height;
@@ -1173,7 +1280,8 @@ bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& 
 }
 
 bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
-                                     const OutputDamageRing::DamageList& damagePx, void* flipUserData)
+                                     const OutputDamageRing::DamageList& damagePx, void* flipUserData,
+                                     bool allowAsyncFlip)
 {
     auto closeFence = [&]() {
         if (acquireSyncFd >= 0) {
@@ -1211,6 +1319,49 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         }
     }
 
+    std::vector<drm_mode_rect> damageClips;
+    if (primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
+        damageClips.reserve(damagePx.size());
+        for (std::size_t i = 0; i < damagePx.size(); ++i) {
+            const RectI& r = damagePx[i];
+            if (r.isEmpty()) {
+                continue;
+            }
+            drm_mode_rect clip{};
+            clip.x1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.x, 0, buffer.dmabuf.width));
+            clip.y1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.y, 0, buffer.dmabuf.height));
+            clip.x2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.right64(), 0, buffer.dmabuf.width));
+            clip.y2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.bottom64(), 0, buffer.dmabuf.height));
+            if (clip.x2 > clip.x1 && clip.y2 > clip.y1) {
+                damageClips.push_back(clip);
+            }
+        }
+    }
+
+    // Async direct scanout requires identical primary-plane geometry and pixel format as active scanout.
+    const bool samePrimaryGeometry = out->currentHasCustomRect && out->currentCrtcX == buffer.crtcX
+        && out->currentCrtcY == buffer.crtcY && out->currentCrtcW == buffer.crtcW && out->currentCrtcH == buffer.crtcH
+        && out->currentSrcX16 == buffer.srcX16 && out->currentSrcY16 == buffer.srcY16
+        && out->currentSrcW16 == buffer.srcW16 && out->currentSrcH16 == buffer.srcH16
+        && buffer.dmabuf.drmFormat == out->currentScanoutFormat;
+    if (allowAsyncFlip && samePrimaryGeometry
+        && tryAsyncAtomicFlip(*out, fbId, atomicInFence, damageClips, flipUserData)) {
+        closeFence();
+        out->pendingFbKey = buffer.dmabuf.bufferKey;
+        out->pendingHasCustomRect = true;
+        out->pendingCrtcX = buffer.crtcX;
+        out->pendingCrtcY = buffer.crtcY;
+        out->pendingCrtcW = buffer.crtcW;
+        out->pendingCrtcH = buffer.crtcH;
+        out->pendingSrcX16 = buffer.srcX16;
+        out->pendingSrcY16 = buffer.srcY16;
+        out->pendingSrcW16 = buffer.srcW16;
+        out->pendingSrcH16 = buffer.srcH16;
+        out->pendingFlipKind = KmsPendingFlipKind::DirectScanout;
+        out->flipPending = true;
+        return true;
+    }
+
     KmsStagedOutputState st;
     st.connectorId = out->connectorId;
     st.crtcId = out->crtcId;
@@ -1218,7 +1369,7 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = out->powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.primaryFbId = fbId;
     st.primaryFbWidth = buffer.dmabuf.width;
     st.primaryFbHeight = buffer.dmabuf.height;
@@ -1256,24 +1407,7 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         st.cursorW = m_cursorWidth;
         st.cursorH = m_cursorHeight;
     }
-
-    if (primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
-        st.damageClips.reserve(damagePx.size());
-        for (std::size_t i = 0; i < damagePx.size(); ++i) {
-            const RectI& r = damagePx[i];
-            if (r.isEmpty()) {
-                continue;
-            }
-            drm_mode_rect clip{};
-            clip.x1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.x, 0, buffer.dmabuf.width));
-            clip.y1 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.y, 0, buffer.dmabuf.height));
-            clip.x2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.right64(), 0, buffer.dmabuf.width));
-            clip.y2 = static_cast<std::int32_t>(std::clamp<std::int64_t>(r.bottom64(), 0, buffer.dmabuf.height));
-            if (clip.x2 > clip.x1 && clip.y2 > clip.y1) {
-                st.damageClips.push_back(clip);
-            }
-        }
-    }
+    st.damageClips = std::move(damageClips);
 
     const bool cursorActive = (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0);
     const ScanoutConfigKey cacheKey{
@@ -1291,7 +1425,7 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         buffer.srcW16,
         buffer.srcH16,
         out->fullModesetRequired,
-        out->adaptiveSync,
+        out->desiredAdaptiveSync,
         cursorActive,
         out->hasPendingGammaOnResume,
     };
@@ -1315,6 +1449,7 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
     out->pendingSrcW16 = buffer.srcW16;
     out->pendingSrcH16 = buffer.srcH16;
     out->pendingFlipKind = KmsPendingFlipKind::DirectScanout;
+    out->pendingWasAsyncFlip = false;
     out->flipPending = true;
     out->cursorCommitPending = false;
     return true;
@@ -1374,7 +1509,7 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = out->powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.primaryFbId = dst.fbId;
     st.primaryFbWidth = width;
     st.primaryFbHeight = height;
@@ -1426,6 +1561,7 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
         return false;
     }
     out->currentScanoutFormat = DRM_FORMAT_XRGB8888;
+    out->pendingWasAsyncFlip = false;
     out->pendingFbKey = 0;
     out->pendingHasCustomRect = false;
     out->pendingFlipKind = KmsPendingFlipKind::ShmFallback;
@@ -1536,7 +1672,7 @@ bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogic
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = out->powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.primaryFbId = out->currentFbId;
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
@@ -1613,7 +1749,7 @@ void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
     st.cursorPlaneId = out->cursorPlaneId;
     st.enabled = out->enabled;
     st.powerOn = out->powerOn;
-    st.adaptiveSync = out->adaptiveSync;
+    st.adaptiveSync = out->desiredAdaptiveSync;
     st.primaryFbId = out->currentFbId;
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
@@ -1632,6 +1768,7 @@ void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
 
     if (testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData)) {
         out->cursorCommitPending = false;
+        out->pendingWasAsyncFlip = false;
         out->pendingFbKey = 0;
         out->pendingFlipKind = KmsPendingFlipKind::CursorOnly;
         out->flipPending = true;
@@ -1670,6 +1807,8 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
             } else if (out->pendingFlipKind == KmsPendingFlipKind::CursorOnly) {
                 ev.wasCursorOnly = true;
             }
+            ev.wasAsyncFlip = out->pendingWasAsyncFlip;
+            out->pendingWasAsyncFlip = false;
             out->pendingFbKey = 0;
             out->pendingHasCustomRect = false;
             out->pendingFlipKind = KmsPendingFlipKind::None;
@@ -1758,6 +1897,7 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
                 existing->cursorPlaneId = asgn.cursorPlaneId;
                 existing->fullModesetRequired = true;
                 existing->flipPending = false;
+                existing->pendingWasAsyncFlip = false;
                 existing->pendingFbKey = 0;
                 existing->pendingFlipKind = KmsPendingFlipKind::None;
                 outResult.reassignedConnectors.push_back(asgn.connectorId);
@@ -1810,6 +1950,7 @@ void KmsDevice::onSessionPaused()
     // Stop commits and drop pending flips while keeping cached imports alive.
     for (KmsOutput& out : m_outputs) {
         out.flipPending = false;
+        out.pendingWasAsyncFlip = false;
         out.pendingFbKey = 0;
         out.pendingHasCustomRect = false;
         out.pendingFlipKind = KmsPendingFlipKind::None;
@@ -1824,6 +1965,7 @@ void KmsDevice::onSessionResumed()
     for (KmsOutput& out : m_outputs) {
         out.fullModesetRequired = true;
         out.flipPending = false;
+        out.pendingWasAsyncFlip = false;
         out.pendingFbKey = 0;
         out.pendingFlipKind = KmsPendingFlipKind::None;
         out.lastCursorContentSerial = 0;

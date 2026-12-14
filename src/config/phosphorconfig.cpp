@@ -419,6 +419,38 @@ bool PhosphorConfigManager::reload()
             static_cast<std::uint32_t>(std::clamp<int>(fxObj.value(QLatin1String("windowAnimMs")).toInt(180), 0, 2000));
     }
 
+    // 7. Display (VRR and async tearing policy, Phase 13a).
+    if (root.contains(QLatin1String("display"))) {
+        const QJsonValue dispVal = root.value(QLatin1String("display"));
+        if (!dispVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object display configuration section";
+        } else {
+            const QJsonObject dispObj = dispVal.toObject();
+            if (dispObj.contains(QLatin1String("vrr"))) {
+                const QJsonValue vrrVal = dispObj.value(QLatin1String("vrr"));
+                if (!vrrVal.isString()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-string display.vrr setting";
+                } else {
+                    const QByteArray raw = vrrVal.toString().toUtf8();
+                    VrrMode parsed = VrrMode::Off;
+                    if (parseVrrMode(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), parsed)) {
+                        next.vrrMode = parsed;
+                    } else {
+                        qCWarning(lcPhosphorConfig) << "Ignoring invalid display.vrr value:" << vrrVal.toString();
+                    }
+                }
+            }
+            if (dispObj.contains(QLatin1String("allowTearing"))) {
+                const QJsonValue tearVal = dispObj.value(QLatin1String("allowTearing"));
+                if (!tearVal.isBool()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean display.allowTearing setting";
+                } else {
+                    next.allowTearing = tearVal.toBool();
+                }
+            }
+        }
+    }
+
     m_data = std::move(next);
     m_usingDefaults = false;
     m_hasLoadedValidConfig = true;
@@ -430,6 +462,8 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setDecorationMode(m_data.decorationMode);
     compositor.setDecorationStyle(m_data.decorationStyle);
     compositor.setEffectsConfig(m_data.effects);
+    compositor.setVrrMode(m_data.vrrMode);
+    compositor.setAllowTearing(m_data.allowTearing);
 
     compositor.input().setFocusPolicy(m_data.focusPolicy);
     compositor.input().setRaiseOnClick(m_data.raiseOnClick);
@@ -525,11 +559,16 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     fx.insert(QStringLiteral("workspaceSwitchMs"), static_cast<int>(m_data.effects.workspaceSwitchMs));
     fx.insert(QStringLiteral("windowAnimMs"), static_cast<int>(m_data.effects.windowAnimMs));
 
+    QVariantMap disp;
+    disp.insert(QStringLiteral("vrr"), QString::fromLatin1(vrrModeName(m_data.vrrMode)));
+    disp.insert(QStringLiteral("allowTearing"), m_data.allowTearing);
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
     root.insert(QStringLiteral("lastError"), m_lastError);
     root.insert(QStringLiteral("decorations"), dec);
+    root.insert(QStringLiteral("display"), disp);
     root.insert(QStringLiteral("effects"), fx);
     root.insert(QStringLiteral("input"), inp);
     root.insert(QStringLiteral("xwayland"), xw);

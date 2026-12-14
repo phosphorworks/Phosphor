@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <backend/IBackend.h>
 #include <core/DecorationStyle.h>
 #include <core/Effects.h>
 #include <core/Input.h>
@@ -60,6 +61,9 @@ struct PhosphorConfigData
         cfg.animationsEnabled = true;
         return cfg;
     }()};
+
+    VrrMode vrrMode = VrrMode::Off;
+    bool allowTearing = false;
 };
 
 /**

@@ -22,6 +22,62 @@ struct SoftwareCursorState;
 struct TouchpadConfig;
 struct TabletConfig;
 
+/// Global Variable Refresh Rate policy (Phase 13a).
+enum class VrrMode : std::uint8_t {
+    Off = 0,
+    Fullscreen = 1,
+    On = 2,
+};
+
+[[nodiscard]] constexpr const char* vrrModeName(VrrMode mode) noexcept
+{
+    switch (mode) {
+    case VrrMode::Off:
+        return "off";
+    case VrrMode::Fullscreen:
+        return "fullscreen";
+    case VrrMode::On:
+        return "on";
+    }
+    return "off";
+}
+
+[[nodiscard]] inline bool parseVrrMode(std::string_view text, VrrMode& outMode) noexcept
+{
+    while (!text.empty()
+           && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    auto eqLower = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            if (ca != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (eqLower(text, "off")) {
+        outMode = VrrMode::Off;
+        return true;
+    }
+    if (eqLower(text, "fullscreen")) {
+        outMode = VrrMode::Fullscreen;
+        return true;
+    }
+    if (eqLower(text, "on")) {
+        outMode = VrrMode::On;
+        return true;
+    }
+    return false;
+}
+
 /// Client dma-buf + primary-plane geometry submitted for direct scanout.
 struct DirectScanoutBuffer
 {
@@ -226,7 +282,7 @@ public:
     /// Takes ownership of @p renderDoneSyncFd (closes it even on failure) when
     /// @p renderDoneSyncFd >= 0.
     virtual bool presentDmabufFrame(OutputId /*outputId*/, const DmabufExportInfo& /*buffer*/, int renderDoneSyncFd,
-                                    const OutputDamageRing::DamageList& /*damagePx*/)
+                                    const OutputDamageRing::DamageList& /*damagePx*/, bool /*allowAsyncFlip*/ = false)
     {
         if (renderDoneSyncFd >= 0) {
             ::close(renderDoneSyncFd);
@@ -382,12 +438,30 @@ public:
     /// Submit a zero-copy direct-scanout page flip for @p outputId.
     /// Takes ownership of @p acquireSyncFd (closes it even on failure) when >= 0.
     virtual bool presentDirectScanout(OutputId /*outputId*/, const DirectScanoutBuffer& /*buffer*/, int acquireSyncFd,
-                                      const OutputDamageRing::DamageList& /*damagePx*/)
+                                      const OutputDamageRing::DamageList& /*damagePx*/, bool /*allowAsyncFlip*/ = false)
     {
         if (acquireSyncFd >= 0) {
             ::close(acquireSyncFd);
         }
         return false;
+    }
+
+    /// Whether the backend supports asynchronous tearing atomic page flips.
+    [[nodiscard]] virtual bool supportsAsyncPageFlip() const noexcept
+    {
+        return false;
+    }
+
+    /// Whether @p outputId is VRR-capable (connector vrr_capable + CRTC VRR_ENABLED).
+    [[nodiscard]] virtual bool supportsVrr(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
+    /// Update desired adaptive-sync (VRR_ENABLED) state on @p outputId.
+    virtual bool setOutputAdaptiveSync(OutputId /*outputId*/, bool /*enabled*/)
+    {
+        return true;
     }
 
     /// Apply updated touchpad and drawing-tablet device configurations to active input devices.

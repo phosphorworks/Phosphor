@@ -88,7 +88,7 @@ public:
     void waitForDmabufRelease(OutputId outputId, std::uint64_t bufferKey) override;
     void retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey) override;
     bool presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                            const OutputDamageRing::DamageList& damagePx) override;
+                            const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip = false) override;
 
     [[nodiscard]] bool needsReadbackPresent() const noexcept override;
     bool presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width, std::int32_t height,

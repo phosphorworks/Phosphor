@@ -23,9 +23,11 @@
 #include <wayland/Display.h>
 #include <wayland/ExtBackgroundEffect.h>
 #include <wayland/ExtIdle.h>
+#include <wayland/ExtImageCopyCapture.h>
 #include <wayland/ExtSessionLock.h>
 #include <wayland/ExtWorkspace.h>
 #include <wayland/ForeignToplevel.h>
+#include <wayland/WpTearingControl.h>
 #include <wayland/WlAlphaModifier.h>
 #include <wayland/WlCommitTiming.h>
 #include <wayland/WlCompositor.h>
@@ -602,6 +604,23 @@ struct XwaylandHooks
     void (*onOutputsChanged)(void* userData) = nullptr;
 };
 
+struct ImageCaptureHooks
+{
+    void* userData = nullptr;
+    bool (*captureOutputRgba)(void* userData, OutputId outputId, bool paintCursors, std::uint8_t* dstRgba,
+                              std::int32_t width, std::int32_t height, std::int32_t dstStride) = nullptr;
+    bool (*captureViewRgba)(void* userData, ViewId viewId, std::uint8_t* dstRgba, std::int32_t width,
+                            std::int32_t height, std::int32_t dstStride) = nullptr;
+    bool (*captureCursorRgba)(void* userData, std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
+                              std::int32_t dstStride) = nullptr;
+};
+
+struct DisplayPolicyObserver
+{
+    void* userData = nullptr;
+    void (*onDisplayPolicyChanged)(void* userData) = nullptr;
+};
+
 /**
  * @brief Data-oriented compositor core owning all entity slot maps, scene tree,
  *        commit queues, frame arena, Wayland display, protocols, and backend.
@@ -638,6 +657,68 @@ public:
     {
         m_snapshotHooks = hooks;
     }
+
+    void setDisplayPolicyObserver(const DisplayPolicyObserver& observer) noexcept
+    {
+        m_displayPolicyObserver = observer;
+    }
+
+    void setImageCaptureHooks(const ImageCaptureHooks& hooks) noexcept
+    {
+        m_imageCaptureHooks = hooks;
+    }
+
+    [[nodiscard]] const ImageCaptureHooks& imageCaptureHooks() const noexcept
+    {
+        return m_imageCaptureHooks;
+    }
+
+    [[nodiscard]] bool hasPendingImageCaptures() const noexcept
+    {
+        return m_extImageCopyCapture.hasPendingCaptures();
+    }
+
+    void fulfillPendingImageCaptures(std::uint64_t presentTimeNs)
+    {
+        m_extImageCopyCapture.fulfillPendingFrames(presentTimeNs);
+    }
+
+    [[nodiscard]] OutputId outputIdFromResource(wl_resource* outputRes) const noexcept
+    {
+        return m_outputManager.outputIdFromResource(outputRes);
+    }
+
+    [[nodiscard]] ViewId viewIdFromForeignToplevelHandle(wl_resource* handleRes) const noexcept
+    {
+        return m_foreignToplevel.viewIdFromExtHandle(handleRes);
+    }
+
+    void setSurfacePendingTearingHint(SurfaceId surfaceId, TearingHint hint);
+
+    void setVrrMode(VrrMode mode);
+    [[nodiscard]] VrrMode vrrMode() const noexcept
+    {
+        return m_vrrMode;
+    }
+
+    void setAllowTearing(bool allow);
+
+    [[nodiscard]] bool allowTearing() const noexcept
+    {
+        return m_allowTearing;
+    }
+
+    /// Wake output scheduler(s) for pending screen capture without injecting synthetic output damage.
+    void scheduleCaptureTick(OutputId onlyOutput = {}) noexcept;
+
+    [[nodiscard]] bool isTearingControlPublished() const noexcept
+    {
+        return m_wpTearingControl.isPublished();
+    }
+
+    [[nodiscard]] bool resolveOutputAdaptiveSync(OutputId outputId) const noexcept;
+    [[nodiscard]] bool shouldAllowAsyncFlip(OutputId outputId, SurfaceId directScanoutSurface = {}) const noexcept;
+    void syncOutputsAdaptiveSync();
 
     void setPlacementObserver(const PlacementObserver& observer) noexcept
     {
@@ -1619,6 +1700,8 @@ private:
     WlSinglePixelBufferGlobal m_wlSinglePixelBuffer;
     WlContentTypeGlobal m_wlContentType;
     ExtBackgroundEffectGlobal m_extBackgroundEffect;
+    ExtImageCopyCaptureGlobal m_extImageCopyCapture;
+    WpTearingControlGlobal m_wpTearingControl;
     WlSecurityContextGlobal m_wlSecurityContext;
     ExtIdleGlobal m_extIdle;
     WlrLayerShellGlobal m_wlrLayerShell;
@@ -1632,6 +1715,11 @@ private:
     XwaylandShellGlobal m_xwaylandShell;
     OutputConfigStore m_outputConfigStore;
     InputManager m_input;
+
+    ImageCaptureHooks m_imageCaptureHooks;
+    DisplayPolicyObserver m_displayPolicyObserver;
+    VrrMode m_vrrMode = VrrMode::Off;
+    bool m_allowTearing = false;
 
     std::unique_ptr<IBackend> m_backend;
 

@@ -344,16 +344,17 @@ bool DrmBackend::dispatchPageFlips()
         return false;
     }
     const bool monotonicHwClock = m_kms.hasMonotonicTimestamps();
-    const std::uint32_t hwPresentationFlags = static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_VSYNC)
-        | static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION)
-        | (monotonicHwClock ? static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK) : 0u);
     for (const KmsPageFlipEvent& ev : flips) {
         ++m_pageFlipsCompleted;
         if (const KmsOutput* const out = m_kms.findOutputByCrtc(ev.crtcId); out && out->outputId.isValid()) {
             if (m_compositor) {
                 const std::uint64_t tsNs = monotonicHwClock ? ev.presentTimeNs : 0;
-                const std::uint32_t flipFlags = hwPresentationFlags
+                std::uint32_t flipFlags = static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION)
+                    | (monotonicHwClock ? static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK) : 0u)
                     | (ev.wasDirectScanout ? static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY) : 0u);
+                if (!ev.wasAsyncFlip) {
+                    flipFlags |= static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+                }
                 m_compositor->onBackendPageFlipped(out->outputId, tsNs, ev.sequence, flipFlags,
                                                    /*primaryPlaneFlipped=*/!ev.wasCursorOnly);
             }
@@ -474,9 +475,9 @@ void DrmBackend::retireDmabufBuffer(OutputId outputId, std::uint64_t bufferKey)
 }
 
 bool DrmBackend::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                                    const OutputDamageRing::DamageList& damagePx)
+                                    const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
-    return m_kms.presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, this);
+    return m_kms.presentDmabufFrame(outputId, buffer, renderDoneSyncFd, damagePx, this, allowAsyncFlip);
 }
 
 bool DrmBackend::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremul, std::int32_t width,
@@ -568,9 +569,9 @@ bool DrmBackend::testDirectScanout(OutputId outputId, const DirectScanoutBuffer&
 }
 
 bool DrmBackend::presentDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer, int acquireSyncFd,
-                                      const OutputDamageRing::DamageList& damagePx)
+                                      const OutputDamageRing::DamageList& damagePx, bool allowAsyncFlip)
 {
-    return m_kms.presentDirectScanout(outputId, buffer, acquireSyncFd, damagePx, this);
+    return m_kms.presentDirectScanout(outputId, buffer, acquireSyncFd, damagePx, this, allowAsyncFlip);
 }
 
 void DrmBackend::applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet)

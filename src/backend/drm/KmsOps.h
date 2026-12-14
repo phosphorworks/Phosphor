@@ -22,6 +22,7 @@ struct KmsPageFlipEvent
     std::uint64_t sequence = 0;
     bool wasDirectScanout = false;
     bool wasCursorOnly = false;
+    bool wasAsyncFlip = false;
 };
 
 /// Abstract kernel KMS/DRM operations seam.
@@ -39,6 +40,13 @@ public:
     /// and timestamp clock capabilities.
     [[nodiscard]] virtual bool initCaps(int drmFd, std::uint32_t& outCursorW, std::uint32_t& outCursorH,
                                         bool& outAddFb2Modifiers, bool& outTimestampMonotonic) = 0;
+
+    /// Query whether the DRM driver supports atomic asynchronous page flips
+    /// (DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, workspace#32 section 8).
+    [[nodiscard]] virtual bool supportsAtomicAsyncPageFlip(int /*drmFd*/)
+    {
+        return false;
+    }
 
     /// Snapshot all connectors, CRTCs, and planes (including properties, EDID, IN_FORMATS).
     [[nodiscard]] virtual bool probeResources(int drmFd, std::vector<KmsConnectorInfo>& outConnectors,

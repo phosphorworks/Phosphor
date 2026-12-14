@@ -42,6 +42,9 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
 - Effects (`effects` IPC target): single-pass analytical Gaussian rounded-box shadows, cached static-background and
   Dual-Kawase live backdrop blur with two-step blur damage and alpha masking, 2D view animations, layout snapshot
   crossfades, 4x4 spring-lattice wobbly windows, window shading, tab groups, and zoom-scaled workspace streams.
+- Screen capture, VRR, and tearing (`outputs` IPC target): privileged `ext_image_capture_source_v1` and
+  `ext_image_copy_capture_v1` output, foreign-toplevel, and pointer-cursor capture, conditional
+  `wp_tearing_control_manager_v1`, DRM VRR policy (`off`, `fullscreen`, `on`), and validated async atomic page flips.
 
 ## Install
 
@@ -72,7 +75,7 @@ Build requirements:
 
 ## Documentation
 
-See [docs/README.md](docs/README.md), [docs/effects.md](docs/effects.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
+See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

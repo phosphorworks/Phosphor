@@ -54,6 +54,18 @@ void ForeignToplevelGlobal::clearBindings()
     m_extLists.clear();
 }
 
+ViewId ForeignToplevelGlobal::viewIdFromExtHandle(wl_resource* handleRes) const noexcept
+{
+    if (!handleRes) {
+        return {};
+    }
+    const auto it = m_extHandles.find(handleRes);
+    if (it == m_extHandles.end() || !it->second || it->second->closed) {
+        return {};
+    }
+    return it->second->view;
+}
+
 void ForeignToplevelGlobal::onViewMapped(ViewId viewId)
 {
     if (!m_compositor) {
