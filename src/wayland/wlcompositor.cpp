@@ -351,6 +351,15 @@ void WlCompositorGlobal::destroy()
     m_compositor = nullptr;
 }
 
+RegionId WlCompositorGlobal::regionIdFromResource(wl_resource* regionResource) const noexcept
+{
+    if (!regionResource) {
+        return {};
+    }
+    const auto it = m_regionBindings.find(regionResource);
+    return (it != m_regionBindings.end() && it->second) ? it->second->id : RegionId{};
+}
+
 void WlCompositorGlobal::clearBindings()
 {
     m_callbackBindings.clear();

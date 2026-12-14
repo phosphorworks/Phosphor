@@ -10,6 +10,7 @@
 #include <core/FramePlan.h>
 #include <core/FrameScheduler.h>
 #include <core/Handle.h>
+#include <core/Input.h>
 #include <core/RectRegion.h>
 #include <core/Scene.h>
 #include <core/SlotMap.h>
@@ -18,6 +19,7 @@
 #include <wayland/Display.h>
 #include <wayland/WlCompositor.h>
 #include <wayland/WlOutput.h>
+#include <wayland/WlSeat.h>
 #include <wayland/WlShm.h>
 #include <wayland/WlSubcompositor.h>
 #include <wayland/XdgShell.h>
@@ -330,6 +332,70 @@ public:
 
     [[nodiscard]] RegionId createRegion(wl_resource* resource);
     void destroyRegion(RegionId id);
+    [[nodiscard]] const RegionCold* regionColdFromResource(wl_resource* resource) const noexcept;
+
+    // ── Input, Seat, Focus & Privileges (Phase 4) ────────────────────────
+    void setTestMode(bool enabled) noexcept
+    {
+        m_testMode = enabled;
+    }
+
+    [[nodiscard]] bool isTestMode() const noexcept
+    {
+        return m_testMode;
+    }
+
+    [[nodiscard]] bool isClientPrivileged(wl_client* client) const noexcept;
+    void setClientSandboxed(wl_client* client, bool sandboxed) noexcept;
+
+    [[nodiscard]] InputManager& input() noexcept
+    {
+        return m_input;
+    }
+
+    [[nodiscard]] const InputManager& input() const noexcept
+    {
+        return m_input;
+    }
+
+    [[nodiscard]] WlSeatGlobal& seat() noexcept
+    {
+        return m_wlSeat;
+    }
+
+    [[nodiscard]] const WlSeatGlobal& seat() const noexcept
+    {
+        return m_wlSeat;
+    }
+
+    [[nodiscard]] bool setKeyboardConfig(const KeyboardConfig& config);
+    void setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs);
+    void setFocusPolicy(FocusPolicy policy) noexcept;
+    void setRaiseOnClick(bool enabled) noexcept;
+    void setRaiseOnFocus(bool enabled) noexcept;
+
+    /// Top-down hit test in global logical coordinates (zero heap allocations).
+    [[nodiscard]] SurfaceId surfaceAt(double globalX, double globalY, double& outLocalX, double& outLocalY,
+                                      ViewId* outView = nullptr) const noexcept;
+
+    /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus).
+    void focusView(ViewId viewId);
+
+    /// Input injection entry points (called by WaylandBackend, virtual input, and tests).
+    void injectPointerMotionAbsolute(std::uint32_t timeMs, double globalX, double globalY, double dxUnaccel = 0.0,
+                                     double dyUnaccel = 0.0);
+    void injectPointerMotionRelative(std::uint32_t timeMs, double dx, double dy, double dxUnaccel = 0.0,
+                                     double dyUnaccel = 0.0);
+    void injectPointerButton(std::uint32_t timeMs, std::uint32_t button, bool pressed);
+    void injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value);
+    void injectPointerAxisSource(std::uint32_t source);
+    void injectPointerAxisStop(std::uint32_t timeMs, std::uint32_t axis);
+    void injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t discrete);
+    void injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120);
+    void injectPointerFrame();
+    void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
+    void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group);
+    void syncSoftwareCursorPosition() noexcept;
 
     // ── XDG Shell Entities ───────────────────────────────────────────────
     [[nodiscard]] XdgPositionerId createXdgPositioner(wl_resource* resource);
@@ -499,6 +565,15 @@ private:
     };
 
     static void handleBufferDestroyed(wl_listener* listener, void* data);
+    static bool filterGlobal(const wl_client* client, const wl_global* global, void* data);
+
+    [[nodiscard]] SurfaceId hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY,
+                                               double globalX, double globalY, ViewId currentView, std::uint32_t depth,
+                                               double& outLocalX, double& outLocalY, ViewId* outView) const noexcept;
+    void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion);
+    void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
+    void focusTopmostMappedView();
+    void sendToplevelActivation(XdgToplevelId toplevelId, bool activated);
 
     void applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapshot&& snapshot);
     void unlockSynchronizedChildren(SurfaceId parentSurface);
@@ -523,6 +598,8 @@ private:
     WlShmManager m_shmManager;
     WlOutputManager m_outputManager;
     XdgShellGlobal m_xdgShell;
+    WlSeatGlobal m_wlSeat;
+    InputManager m_input;
 
     std::unique_ptr<IBackend> m_backend;
 
@@ -551,6 +628,7 @@ private:
     std::array<float, 4> m_backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
     std::uint64_t m_usedOutputBits = 0;
     std::size_t m_lastFlattenedDrawCount = 0;
+    bool m_testMode = false;
     bool m_initialized = false;
 };
 

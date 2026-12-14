@@ -15,7 +15,7 @@ function(phosphor_configure_test_properties target)
     set_tests_properties(${target} PROPERTIES
         TIMEOUT 60
         ENVIRONMENT "HOME=${test_env_dir}/home;XDG_CONFIG_HOME=${test_env_dir}/config;XDG_CACHE_HOME=${test_env_dir}/cache;XDG_DATA_HOME=${test_env_dir}/data;XDG_STATE_HOME=${test_env_dir}/state"
-        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_VK_VALIDATION=unset:"
+        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_VK_VALIDATION=unset:;XKB_DEFAULT_RULES=unset:;XKB_DEFAULT_MODEL=unset:;XKB_DEFAULT_LAYOUT=unset:;XKB_DEFAULT_VARIANT=unset:;XKB_DEFAULT_OPTIONS=unset:"
     )
 endfunction()
 
@@ -175,3 +175,65 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase3_dmabuf COMMAND test_phase3_dmabuf)
 phosphor_configure_test_properties(test_phase3_dmabuf)
+
+set(PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-test-protocols")
+file(MAKE_DIRECTORY "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}")
+
+function(phosphor_add_test_client_header out_var xml_path base_name)
+    set(hdr "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}/${base_name}-client-protocol.h")
+    add_custom_command(
+        OUTPUT "${hdr}"
+        COMMAND "${WAYLAND_SCANNER}" client-header "${xml_path}" "${hdr}"
+        DEPENDS "${xml_path}"
+        VERBATIM
+    )
+    set(${out_var} "${hdr}" PARENT_SCOPE)
+endfunction()
+
+phosphor_add_test_client_header(TEST_SHORTCUTS_INHIBIT_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml"
+    "keyboard-shortcuts-inhibit-unstable-v1")
+phosphor_add_test_client_header(TEST_POINTER_CONSTRAINTS_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml"
+    "pointer-constraints-unstable-v1")
+phosphor_add_test_client_header(TEST_REL_PTR_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml"
+    "relative-pointer-unstable-v1")
+phosphor_add_test_client_header(TEST_VKB_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml"
+    "virtual-keyboard-unstable-v1")
+phosphor_add_test_client_header(TEST_VPTR_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml"
+    "wlr-virtual-pointer-unstable-v1")
+
+add_executable(test_phase4_input
+    test_phase4_input.cpp
+    "${TEST_SHORTCUTS_INHIBIT_CLIENT_HDR}"
+    "${TEST_POINTER_CONSTRAINTS_CLIENT_HDR}"
+    "${TEST_REL_PTR_CLIENT_HDR}"
+    "${TEST_VKB_CLIENT_HDR}"
+    "${TEST_VPTR_CLIENT_HDR}"
+)
+target_include_directories(test_phase4_input
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase4_input
+    PRIVATE
+        phosphor_core
+        phosphor_wayland_backend
+        phosphor_input
+        PhosphorShortcuts::PhosphorShortcuts
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::XKBCOMMON
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase4_input PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase4_input COMMAND test_phase4_input)
+phosphor_configure_test_properties(test_phase4_input)

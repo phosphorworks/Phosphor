@@ -16,6 +16,8 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QGuiApplication>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QSocketNotifier>
 #include <QTextStream>
 #include <QTimer>
@@ -97,6 +99,42 @@ void handleHostFrameReady(void* userData, Phosphor::OutputId /*outputId*/)
     }
 }
 
+struct CommandRunnerContext
+{
+    QString waylandDisplay;
+    QString ipcSocketPath;
+};
+
+void handleUserCommandBind(void* userData, const std::vector<std::string>& command)
+{
+    if (command.empty() || command[0].empty()) {
+        return;
+    }
+    const QString program = QString::fromUtf8(command[0].c_str(), static_cast<qsizetype>(command[0].size()));
+    QStringList args;
+    args.reserve(static_cast<qsizetype>(command.size() - 1));
+    for (std::size_t i = 1; i < command.size(); ++i) {
+        args.push_back(QString::fromUtf8(command[i].c_str(), static_cast<qsizetype>(command[i].size())));
+    }
+    QProcess proc;
+    proc.setProgram(program);
+    proc.setArguments(args);
+    if (const auto* ctx = static_cast<const CommandRunnerContext*>(userData)) {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        if (env.value(QStringLiteral("QT_QPA_PLATFORM")) == QLatin1String("phosphor")) {
+            env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+        }
+        if (!ctx->waylandDisplay.isEmpty()) {
+            env.insert(QStringLiteral("WAYLAND_DISPLAY"), ctx->waylandDisplay);
+        }
+        if (!ctx->ipcSocketPath.isEmpty()) {
+            env.insert(QStringLiteral("PHOSPHOR_SOCKET"), ctx->ipcSocketPath);
+        }
+        proc.setProcessEnvironment(env);
+    }
+    (void)proc.startDetached();
+}
+
 QString resolveIpcSocketPath(const QString& waylandDisplayName)
 {
     const QString envSocket = qEnvironmentVariable("PHOSPHOR_SOCKET");
@@ -115,12 +153,18 @@ QString resolveIpcSocketPath(const QString& waylandDisplayName)
 
 int main(int argc, char* argv[])
 {
-    // Default to Phosphor's static QPA platform plugin (workspace#32 section 9).
-    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+    // Default to Phosphor's static QPA platform plugin (workspace#32 section 9),
+    // then unset it after QGuiApplication initializes so spawned child Qt apps
+    // do not inherit the compositor-only static plugin name.
+    const bool injectedPhosphorQpa = qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM");
+    if (injectedPhosphorQpa) {
         qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
     }
 
     QGuiApplication app(argc, argv);
+    if (injectedPhosphorQpa) {
+        qunsetenv("QT_QPA_PLATFORM");
+    }
     QCoreApplication::setApplicationName(QStringLiteral("phosphor"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
 
@@ -152,6 +196,24 @@ int main(int argc, char* argv[])
         QStringLiteral("modes"));
     QCommandLineOption nullRhiOption(QStringLiteral("null-rhi"),
                                      QStringLiteral("Use QRhi::Null instead of Vulkan (no pixel output)."));
+    QCommandLineOption focusPolicyOption(QStringLiteral("focus-policy"),
+                                         QStringLiteral("Window focus policy: click, follow-mouse, or sloppy."),
+                                         QStringLiteral("policy"));
+    QCommandLineOption xkbLayoutOption(QStringLiteral("xkb-layout"),
+                                       QStringLiteral("XKB keyboard layout (default: us)."), QStringLiteral("layout"));
+    QCommandLineOption xkbVariantOption(QStringLiteral("xkb-variant"), QStringLiteral("XKB keyboard variant."),
+                                        QStringLiteral("variant"));
+    QCommandLineOption xkbOptionsOption(QStringLiteral("xkb-options"), QStringLiteral("XKB keyboard options."),
+                                        QStringLiteral("options"));
+    QCommandLineOption repeatRateOption(QStringLiteral("repeat-rate"),
+                                        QStringLiteral("Keyboard repeat rate in keys/sec (default: 25)."),
+                                        QStringLiteral("rate"));
+    QCommandLineOption repeatDelayOption(QStringLiteral("repeat-delay"),
+                                         QStringLiteral("Keyboard repeat delay in ms (default: 600)."),
+                                         QStringLiteral("ms"));
+    QCommandLineOption bindOption(QStringLiteral("bind"),
+                                  QStringLiteral("User keybind COMBO=COMMAND (repeatable, e.g. Super+Return=foot)."),
+                                  QStringLiteral("spec"));
 
     parser.addOption(backendOption);
     parser.addOption(outputOption);
@@ -161,6 +223,13 @@ int main(int argc, char* argv[])
     parser.addOption(testModeOption);
     parser.addOption(debugModeOption);
     parser.addOption(nullRhiOption);
+    parser.addOption(focusPolicyOption);
+    parser.addOption(xkbLayoutOption);
+    parser.addOption(xkbVariantOption);
+    parser.addOption(xkbOptionsOption);
+    parser.addOption(repeatRateOption);
+    parser.addOption(repeatDelayOption);
+    parser.addOption(bindOption);
     parser.process(app);
 
     QString backendName = parser.value(backendOption).trimmed().toLower();
@@ -196,6 +265,78 @@ int main(int argc, char* argv[])
             QTextStream(stderr) << "Invalid --debug-mode value: " << parser.value(debugModeOption) << "\n";
             return 2;
         }
+    }
+
+    Phosphor::FocusPolicy focusPolicy = Phosphor::FocusPolicy::Click;
+    if (parser.isSet(focusPolicyOption)) {
+        const QByteArray utf8 = parser.value(focusPolicyOption).toUtf8();
+        if (!Phosphor::parseFocusPolicy(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                                        focusPolicy)) {
+            QTextStream(stderr) << "Invalid --focus-policy value: " << parser.value(focusPolicyOption) << "\n";
+            return 2;
+        }
+    }
+
+    Phosphor::KeyboardConfig kbConfig;
+    const bool hasXkbOverride =
+        parser.isSet(xkbLayoutOption) || parser.isSet(xkbVariantOption) || parser.isSet(xkbOptionsOption);
+    const bool hasRepeatRateOverride = parser.isSet(repeatRateOption);
+    const bool hasRepeatDelayOverride = parser.isSet(repeatDelayOption);
+    if (parser.isSet(xkbLayoutOption)) {
+        kbConfig.layout = parser.value(xkbLayoutOption).toUtf8().toStdString();
+    }
+    if (parser.isSet(xkbVariantOption)) {
+        kbConfig.variant = parser.value(xkbVariantOption).toUtf8().toStdString();
+    }
+    if (parser.isSet(xkbOptionsOption)) {
+        kbConfig.options = parser.value(xkbOptionsOption).toUtf8().toStdString();
+    }
+    if (hasRepeatRateOverride) {
+        bool ok = false;
+        const int val = parser.value(repeatRateOption).toInt(&ok);
+        if (!ok || val < 0) {
+            QTextStream(stderr) << "Invalid --repeat-rate value: " << parser.value(repeatRateOption) << "\n";
+            return 2;
+        }
+        kbConfig.repeatRate = val;
+    }
+    if (hasRepeatDelayOverride) {
+        bool ok = false;
+        const int val = parser.value(repeatDelayOption).toInt(&ok);
+        if (!ok || val < 0) {
+            QTextStream(stderr) << "Invalid --repeat-delay value: " << parser.value(repeatDelayOption) << "\n";
+            return 2;
+        }
+        kbConfig.repeatDelayMs = val;
+    }
+
+    struct ParsedBind
+    {
+        std::uint32_t mods = Phosphor::ModNone;
+        std::uint32_t keysym = 0;
+        std::vector<std::string> command;
+    };
+    std::vector<ParsedBind> userBinds;
+    for (const QString& rawBind : parser.values(bindOption)) {
+        const qsizetype eq = rawBind.indexOf(QLatin1Char('='));
+        if (eq <= 0 || eq + 1 >= rawBind.size()) {
+            QTextStream(stderr) << "Invalid --bind specification (expected COMBO=COMMAND): " << rawBind << "\n";
+            return 2;
+        }
+        const QByteArray comboUtf8 = rawBind.left(eq).toUtf8();
+        const QStringList parts = QProcess::splitCommand(rawBind.mid(eq + 1));
+        ParsedBind pb;
+        if (parts.isEmpty() || parts.first().isEmpty()
+            || !Phosphor::parseKeyCombo(
+                std::string_view(comboUtf8.constData(), static_cast<std::size_t>(comboUtf8.size())), pb.mods,
+                pb.keysym)) {
+            QTextStream(stderr) << "Invalid --bind specification: " << rawBind << "\n";
+            return 2;
+        }
+        for (const QString& p : parts) {
+            pb.command.push_back(p.toUtf8().toStdString());
+        }
+        userBinds.push_back(std::move(pb));
     }
 
     const QByteArray socketUtf8 = parser.value(socketOption).toUtf8();
@@ -236,7 +377,9 @@ int main(int argc, char* argv[])
         &handleOutputRemoved,
         &handleSurfaceDestroyed,
     });
+    compositor.setTestMode(parser.isSet(testModeOption));
     compositor.setDebugRenderMode(initialDebugMode);
+    compositor.setFocusPolicy(focusPolicy);
 
     if (!compositor.init(std::move(backend), preferredSocket)) {
         QTextStream(stderr) << "Failed to initialize Phosphor compositor (backend=" << backendName << ")\n";
@@ -245,8 +388,32 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    if (hasXkbOverride) {
+        const Phosphor::KeyboardConfig currentKb = compositor.input().keyboardConfig();
+        if (!hasRepeatRateOverride) {
+            kbConfig.repeatRate = currentKb.repeatRate;
+        }
+        if (!hasRepeatDelayOverride) {
+            kbConfig.repeatDelayMs = currentKb.repeatDelayMs;
+        }
+        if (!compositor.setKeyboardConfig(kbConfig)) {
+            QTextStream(stderr) << "Warning: failed to apply XKB keyboard configuration\n";
+        }
+    } else if (hasRepeatRateOverride || hasRepeatDelayOverride) {
+        const Phosphor::KeyboardConfig currentKb = compositor.input().keyboardConfig();
+        const std::int32_t rate = hasRepeatRateOverride ? kbConfig.repeatRate : currentKb.repeatRate;
+        const std::int32_t delay = hasRepeatDelayOverride ? kbConfig.repeatDelayMs : currentKb.repeatDelayMs;
+        compositor.setKeyboardRepeat(rate, delay);
+    }
+    for (std::size_t i = 0; i < userBinds.size(); ++i) {
+        compositor.input().addUserCommandBind("cli-bind-" + std::to_string(i), userBinds[i].mods, userBinds[i].keysym,
+                                              userBinds[i].command);
+    }
+
     const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
     const QString ipcSocketPath = resolveIpcSocketPath(waylandDisplayName);
+    CommandRunnerContext cmdRunnerCtx{waylandDisplayName, ipcSocketPath};
+    compositor.input().setCommandRunner(&handleUserCommandBind, &cmdRunnerCtx);
 
     QElapsedTimer clock;
     clock.start();
@@ -359,6 +526,7 @@ int main(int argc, char* argv[])
     if (sigTermSource) {
         wl_event_source_remove(sigTermSource);
     }
+    compositor.input().setCommandRunner(nullptr, nullptr);
     compositor.shutdown();
     renderer.shutdown();
     gpuDevice.shutdown();

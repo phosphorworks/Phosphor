@@ -33,17 +33,19 @@ Plans live in workspace issues:
 
 | Path | What |
 | --- | --- |
-| `src/core/` | Qt-free data-oriented core: `Handle`, `SlotMap`, `RectRegion`, `FrameArena`, `DamageRing`, `FrameScheduler`, `Visibility`, `FramePlan`, index-array `Scene`, `CommitQueueManager`, and `Compositor` |
-| `src/backend/` | `IBackend`, `DmabufTypes`, `--output` spec parser, `HeadlessBackend`, and nested Wayland client `WaylandBackend` (`zwp_linux_dmabuf_v1` with explicit/implicit sync and SHM fallback) |
-| `src/wayland/` | `Display`, `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4, `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6 |
+| `src/core/` | Qt-free data-oriented core: `Handle`, `SlotMap`, `RectRegion`, `FrameArena`, `DamageRing`, `FrameScheduler`, `Visibility`, `FramePlan`, `Input`, index-array `Scene`, `CommitQueueManager`, and `Compositor` |
+| `src/backend/` | `IBackend`, `DmabufTypes`, `--output` spec parser, `HeadlessBackend`, and nested Wayland client `WaylandBackend` (`zwp_linux_dmabuf_v1`, host `wl_seat` input, and SHM fallback) |
+| `src/wayland/` | `Display`, `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4, `zxdg_output_manager_v1` v3, `xdg_wm_base` v6, `wl_seat` v9, pointer constraints, relative pointer, cursor shape, shortcut inhibit, and virtual input |
+| `src/input/` | Qt-boundary `PhosphorShortcutBackend` implementing `PhosphorShortcuts::IBackend` over `InputManager` |
 | `src/qpa/` | Static `phosphor` Qt QPA platform plugin (`QVulkanInstance`, dynamic `QScreen` sync, offscreen windows) |
 | `src/gpu/` | `GpuDevice` (`VkDevice` wrapped into `QRhi::Vulkan`), `DeferredDestroyQueue`, `RenderTargetPool`, `HeadlessSwapchain`, `DmabufSwapchain`, `Renderer`, and GLSL 450 shaders (`shaders/`) |
 | `src/ipc/` | Test-only IPC target (`TestIpcTarget`: `test.capture`, `test.dump`, `test.setDebugMode`, `test.renderNow`), registered only with `--test-mode` |
 | `src/ctl/` | `phosphorctl` command-line client built on `PhosphorIpc::PhosphorIpcCli` |
-| `src/main.cpp` | CLI entry point wiring `--backend=headless|wayland`, `QGuiApplication` (`phosphor` QPA), `GpuDevice`, `Renderer`, `IpcRouter`, and `wl_event_loop` |
+| `src/main.cpp` | CLI entry point wiring `--backend=headless|wayland`, focus/XKB/bind options, `QGuiApplication` (`phosphor` QPA), `GpuDevice`, `Renderer`, `IpcRouter`, and `wl_event_loop` |
+| `protocols/` | Bundled upstream MIT Wayland virtual-input protocol XMLs (`virtual-keyboard-unstable-v1.xml`, `wlr-virtual-pointer-unstable-v1.xml`) |
 | `scripts/nested/` | Isolated nested/headless test harness (`run-nested.sh`, `capture.sh`, `dump-windows.sh`) |
 | `cmake/` | `PhosphorCompositorDependencies.cmake` pinning `phosphor-libs` |
-| `tests/` | Core DOD tests (`test_dod_core`, `test_commit_queue`, `test_phase2_core`), protocol tests (`test_wayland_protocols`), Vulkan/QPA/IPC pixel tests (`test_phase2_gpu`), and nested Wayland SHM/dma-buf tests (`test_phase3_nested`, `test_phase3_dmabuf`) |
+| `tests/` | Core DOD tests (`test_dod_core`, `test_commit_queue`, `test_phase2_core`), protocol tests (`test_wayland_protocols`), Vulkan/QPA/IPC pixel tests (`test_phase2_gpu`), nested Wayland SHM/dma-buf tests (`test_phase3_nested`, `test_phase3_dmabuf`), and input/seat/bind tests (`test_phase4_input`) |
 
 ## Build and test
 

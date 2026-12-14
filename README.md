@@ -18,8 +18,12 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
   rounded-corner shaders, software cursor, and debug modes.
 - Headless and nested Wayland backends (`--backend=headless|wayland`) with repeatable `--output WxH[@scale][+x,y]`
   definitions, `--test-mode` IPC (`test.capture`, `test.dump`), `phosphorctl`, and `scripts/nested/`.
-- Core Wayland protocols: `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4,
-  `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6 (`xdg_toplevel` and `xdg_popup`).
+- Core shell and output protocols: `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4,
+  `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6.
+- Seat and input protocols: `wl_seat` v9, relative pointer, pointer constraints, cursor shape, keyboard shortcut
+  inhibit, and privileged virtual input (`zwp_virtual_keyboard_manager_v1` v1, `zwlr_virtual_pointer_manager_v1` v2).
+- Input and binds: `xkbcommon` keymaps and repeat configuration, click/follow-mouse/sloppy focus policies,
+  `PhosphorShortcuts::IBackend` integration, user command binds, and host seat forwarding in nested mode.
 
 ## Install
 
@@ -31,9 +35,9 @@ Build requirements:
 
 - CMake 3.25 or newer and Ninja
 - A C/C++20 compiler
-- Qt 6.11 or newer (`Core`, `Gui` with private headers, `Network`, `Qml`, `ShaderTools`, and `Test`)
+- Qt 6.11 or newer (`Core`, `Gui` with private headers, `DBus`, `Network`, `Qml`, `ShaderTools`, and `Test`)
 - Vulkan headers and a Vulkan driver (with Khronos validation layers for tests)
-- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.32 or newer, and `libdrm` 2.4.100 or newer
+- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.32 or newer, `libdrm` 2.4.100 or newer, and `xkbcommon` 1.5 or newer
 - `wayland-scanner` and optional `wayland-info`
 
 1. Run the `dev` workflow to configure, build, and test:
