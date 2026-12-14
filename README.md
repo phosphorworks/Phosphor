@@ -32,6 +32,9 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
   v1, `wp_fifo_manager_v1` v1, `wp_commit_timing_manager_v1` v1, `wp_presentation` v2, and `wp_alpha_modifier_v1` v1.
 - Client dma-buf ownership: Vulkan import at buffer creation, CPU-side fence waits before latch, acquire and release
   queue-family barriers, and `SYNC_FD` release signaling.
+- Rootless XWayland (`phosphor_xwayland`): `xwayland_shell_v1` v1, ICCCM/EWMH window management, `_NET_WM_SYNC_REQUEST`
+  layout transactions, and `WM_NORMAL_HINTS` constraints. Bidirectional `CLIPBOARD`, `PRIMARY`, and XDND v5 bridges with
+  `INCR`, crash restarts, and configurable HiDPI scaling (`--xwayland-scale-mode=app|compositor`).
 
 ## Install
 
@@ -45,8 +48,8 @@ Build requirements:
 - A C/C++20 compiler
 - Qt 6.11 or newer (`Concurrent`, `Core`, `DBus`, `Gui` with private headers, `Network`, `Qml`, `Quick`, `QuickControls2`, `ShaderTools` with private headers, `Svg`, `WaylandClient` with private headers, `Widgets`, and `Test`)
 - Vulkan headers and a Vulkan driver (with Khronos validation layers for tests)
-- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.37 or newer, `libdrm` 2.4.100 or newer, `libudev`, `libinput`, `libseat`, and `xkbcommon` 1.5 or newer
-- `wayland-scanner` and optional `wayland-info`
+- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.37 or newer, `libdrm` 2.4.100 or newer, `libudev`, `libinput`, `libseat`, `xkbcommon` 1.5 or newer, and `libxcb` (`xcb`, `xcb-composite`, `xcb-icccm`, `xcb-sync`, `xcb-xfixes`)
+- `wayland-scanner`, optional `Xwayland` for X11 clients, and optional `wayland-info`
 
 1. Run the `dev` workflow to configure, build, and test:
 
@@ -59,6 +62,10 @@ Build requirements:
    ```sh
    ./build/phosphor --output 1920x1080@1+0,0 --output 2560x1440@2+1920,0 --print-socket
    ```
+
+## Documentation
+
+See [docs/README.md](docs/README.md) and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

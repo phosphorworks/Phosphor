@@ -993,8 +993,9 @@ void PlacementController::publishViewMetadata(ViewId id)
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsFocused),
                         m_compositor->activeView() == id);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsFullscreen),
-                        tl ? tl->fullscreen : false);
-        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsMaximized), tl ? tl->maximized : false);
+                        m_compositor->isViewFullscreen(id));
+        extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsMaximized),
+                        m_compositor->isViewMaximized(id));
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsModal), tl ? tl->isModal : false);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::IsTransient), isTransient);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Width), vh->geometry.width);

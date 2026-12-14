@@ -188,6 +188,10 @@ struct SurfaceStateSnapshot
     /// Synced ext_session_lock_surface_v1 extension state snapshot.
     SessionLockSurfaceSyncState lockState;
 
+    /// Double-buffered xwayland_surface_v1 serial (xwayland_shell_v1).
+    bool hasXwaylandSerial = false;
+    std::uint64_t xwaylandSerial = 0;
+
     /// Synced subsurface child z-order ops queued on this parent surface.
     std::vector<SubsurfaceOrderOp> subsurfaceOrderOps;
 
@@ -234,6 +238,8 @@ struct CommittedSurfaceHot
     double viewportSrcY = 0.0;
     double viewportSrcW = 0.0;
     double viewportSrcH = 0.0;
+    double xwaylandScale = 1.0;
+    std::uint64_t xwaylandSerial = 0;
     std::int32_t viewportDestW = 0;
     std::int32_t viewportDestH = 0;
     bool isShm = false;

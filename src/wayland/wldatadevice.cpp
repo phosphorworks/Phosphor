@@ -99,6 +99,10 @@ void WlDataDeviceGlobal::clearBindings()
     m_drag = ActiveDragState{};
     m_clipboardSource = nullptr;
     m_primarySource = nullptr;
+    m_droppedWaylandDragSource = nullptr;
+    m_externalClipboard.reset();
+    m_externalPrimary.reset();
+    m_externalDrag.reset();
     m_focusedClient = nullptr;
     m_toplevelDrags.clear();
     m_offers.clear();
@@ -125,10 +129,13 @@ WlDataDeviceGlobal::DataSourceBinding* WlDataDeviceGlobal::findSource(wl_resourc
 
 void WlDataDeviceGlobal::sendSourceCancelled(DataSourceBinding& src)
 {
-    if (src.cancelled || !src.resource) {
+    if (src.cancelled) {
         return;
     }
     src.cancelled = true;
+    if (!src.resource) {
+        return;
+    }
     switch (src.kind) {
     case SourceKind::WlDataSource:
         wl_data_source_send_cancelled(src.resource);
@@ -144,6 +151,7 @@ void WlDataDeviceGlobal::sendSourceCancelled(DataSourceBinding& src)
         ext_data_control_source_v1_send_cancelled(src.resource);
 #endif
         break;
+    case SourceKind::External:
     case SourceKind::None:
         break;
     }
@@ -151,10 +159,28 @@ void WlDataDeviceGlobal::sendSourceCancelled(DataSourceBinding& src)
 
 void WlDataDeviceGlobal::sendSourceSend(DataSourceBinding& src, const char* mimeType, std::int32_t fd)
 {
-    if (!src.resource || fd < 0) {
-        if (fd >= 0) {
+    if (fd < 0) {
+        return;
+    }
+    if (src.kind == SourceKind::External) {
+        if (!mimeType) {
             ::close(fd);
+            return;
         }
+        if (src.isExternalDrag) {
+            if (m_bridgeHooks.onExternalDragReceive) {
+                m_bridgeHooks.onExternalDragReceive(m_bridgeHooks.userData, mimeType, fd);
+                return;
+            }
+        } else if (m_bridgeHooks.onReceiveExternalSelection) {
+            m_bridgeHooks.onReceiveExternalSelection(m_bridgeHooks.userData, src.isExternalPrimary, mimeType, fd);
+            return;
+        }
+        ::close(fd);
+        return;
+    }
+    if (!src.resource) {
+        ::close(fd);
         return;
     }
     switch (src.kind) {
@@ -172,20 +198,21 @@ void WlDataDeviceGlobal::sendSourceSend(DataSourceBinding& src, const char* mime
         ext_data_control_source_v1_send_send(src.resource, mimeType, fd);
 #endif
         break;
+    case SourceKind::External:
     case SourceKind::None:
         break;
     }
     ::close(fd);
 }
 
-void WlDataDeviceGlobal::invalidateOffersForSource(wl_resource* sourceRes, bool includeDnd)
+void WlDataDeviceGlobal::invalidateOffersForSource(DataSourceBinding* src, bool includeDnd)
 {
-    if (!sourceRes) {
+    if (!src) {
         return;
     }
     for (auto& [ores, offer] : m_offers) {
-        if (offer && offer->sourceResource == sourceRes && (includeDnd || !offer->isDnd)) {
-            offer->sourceResource = nullptr;
+        if (offer && offer->source == src && (includeDnd || !offer->isDnd)) {
+            offer->source = nullptr;
         }
     }
 }
@@ -200,47 +227,272 @@ void WlDataDeviceGlobal::invalidateClientSelectionOffers(wl_client* client)
             continue;
         }
         if (!client || wl_resource_get_client(ores) == client) {
-            offer->sourceResource = nullptr;
+            offer->source = nullptr;
         }
     }
 }
 
-void WlDataDeviceGlobal::setClipboardSource(wl_resource* sourceRes)
+void WlDataDeviceGlobal::setClipboardSource(DataSourceBinding* src, bool notifyBridge)
 {
-    if (m_clipboardSource == sourceRes) {
+    if (m_clipboardSource == src) {
         return;
     }
     if (m_clipboardSource) {
         invalidateOffersForSource(m_clipboardSource, /*includeDnd=*/false);
+        sendSourceCancelled(*m_clipboardSource);
     }
-    if (DataSourceBinding* const prev = findSource(m_clipboardSource)) {
-        sendSourceCancelled(*prev);
-    }
-    m_clipboardSource = sourceRes;
-    if (DataSourceBinding* const cur = findSource(m_clipboardSource)) {
-        cur->used = true;
+    m_clipboardSource = src;
+    if (m_clipboardSource) {
+        m_clipboardSource->used = true;
     }
     broadcastClipboardToFocused();
     broadcastClipboardToControls();
+    if (notifyBridge && m_bridgeHooks.onWaylandClipboardChanged) {
+        const bool isExternal = (src && src->kind == SourceKind::External);
+        if (!isExternal && (!src || !m_xwaylandClient || src->client != m_xwaylandClient)) {
+            const std::span<const std::string> mimes =
+                src ? std::span<const std::string>(src->mimeTypes) : std::span<const std::string>{};
+            m_bridgeHooks.onWaylandClipboardChanged(m_bridgeHooks.userData, mimes);
+        }
+    }
 }
 
-void WlDataDeviceGlobal::setPrimarySource(wl_resource* sourceRes)
+void WlDataDeviceGlobal::setPrimarySource(DataSourceBinding* src, bool notifyBridge)
 {
-    if (m_primarySource == sourceRes) {
+    if (m_primarySource == src) {
         return;
     }
     if (m_primarySource) {
         invalidateOffersForSource(m_primarySource, /*includeDnd=*/false);
+        sendSourceCancelled(*m_primarySource);
     }
-    if (DataSourceBinding* const prev = findSource(m_primarySource)) {
-        sendSourceCancelled(*prev);
-    }
-    m_primarySource = sourceRes;
-    if (DataSourceBinding* const cur = findSource(m_primarySource)) {
-        cur->used = true;
+    m_primarySource = src;
+    if (m_primarySource) {
+        m_primarySource->used = true;
     }
     broadcastPrimaryToFocused();
     broadcastPrimaryToControls();
+    if (notifyBridge && m_bridgeHooks.onWaylandPrimaryChanged) {
+        const bool isExternal = (src && src->kind == SourceKind::External);
+        if (!isExternal && (!src || !m_xwaylandClient || src->client != m_xwaylandClient)) {
+            const std::span<const std::string> mimes =
+                src ? std::span<const std::string>(src->mimeTypes) : std::span<const std::string>{};
+            m_bridgeHooks.onWaylandPrimaryChanged(m_bridgeHooks.userData, mimes);
+        }
+    }
+}
+
+void WlDataDeviceGlobal::setExternalSelection(bool isPrimary, std::vector<std::string> mimeTypes)
+{
+    auto ext = std::make_unique<DataSourceBinding>();
+    ext->owner = this;
+    ext->kind = SourceKind::External;
+    ext->isExternalPrimary = isPrimary;
+    ext->mimeTypes = std::move(mimeTypes);
+    DataSourceBinding* const raw = ext.get();
+    if (isPrimary) {
+        if (m_primarySource == m_externalPrimary.get()) {
+            invalidateOffersForSource(m_primarySource, /*includeDnd=*/false);
+            m_primarySource = nullptr;
+        }
+        m_externalPrimary = std::move(ext);
+        setPrimarySource(raw, /*notifyBridge=*/false);
+    } else {
+        if (m_clipboardSource == m_externalClipboard.get()) {
+            invalidateOffersForSource(m_clipboardSource, /*includeDnd=*/false);
+            m_clipboardSource = nullptr;
+        }
+        m_externalClipboard = std::move(ext);
+        setClipboardSource(raw, /*notifyBridge=*/false);
+    }
+}
+
+void WlDataDeviceGlobal::clearExternalSelection(bool isPrimary)
+{
+    if (isPrimary) {
+        if (m_primarySource && m_primarySource == m_externalPrimary.get()) {
+            setPrimarySource(nullptr, /*notifyBridge=*/false);
+        }
+        m_externalPrimary.reset();
+    } else {
+        if (m_clipboardSource && m_clipboardSource == m_externalClipboard.get()) {
+            setClipboardSource(nullptr, /*notifyBridge=*/false);
+        }
+        m_externalClipboard.reset();
+    }
+}
+
+bool WlDataDeviceGlobal::requestWaylandSelectionData(bool isPrimary, std::string_view mimeType, int writeFd)
+{
+    if (writeFd < 0) {
+        return false;
+    }
+    if (!m_compositor || m_compositor->isSessionLocked()) {
+        ::close(writeFd);
+        return false;
+    }
+    DataSourceBinding* const src = isPrimary ? m_primarySource : m_clipboardSource;
+    if (!src || src->kind == SourceKind::External || !src->resource || src->cancelled) {
+        ::close(writeFd);
+        return false;
+    }
+    const std::string mimeStr(mimeType);
+    sendSourceSend(*src, mimeStr.c_str(), writeFd);
+    return true;
+}
+
+bool WlDataDeviceGlobal::requestWaylandDragData(std::string_view mimeType, int writeFd)
+{
+    if (writeFd < 0) {
+        return false;
+    }
+    if (!m_compositor || m_compositor->isSessionLocked()) {
+        ::close(writeFd);
+        return false;
+    }
+    DataSourceBinding* src = m_drag.active ? m_drag.source : nullptr;
+    if (!src) {
+        src = m_droppedWaylandDragSource;
+    }
+    if (!src || src->kind == SourceKind::External || !src->resource || src->cancelled) {
+        ::close(writeFd);
+        return false;
+    }
+    const std::string mimeStr(mimeType);
+    sendSourceSend(*src, mimeStr.c_str(), writeFd);
+    return true;
+}
+
+void WlDataDeviceGlobal::notifyWaylandDragStatus(bool accepted, std::uint32_t chosenAction, const char* acceptedMime)
+{
+    if (!m_drag.active || !m_drag.hoveredIsXwayland) {
+        return;
+    }
+    DataSourceBinding* const src = m_drag.source;
+    std::uint32_t validatedAction = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+    if (accepted && src) {
+        const std::uint32_t allowed =
+            src->actionsSet ? src->dndActions : static_cast<std::uint32_t>(WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        const std::uint32_t masked = chosenAction & allowed;
+        if (masked & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) {
+            validatedAction = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+        } else if (masked & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) {
+            validatedAction = WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+        } else if (masked & WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK) {
+            validatedAction = WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
+        }
+    }
+    m_drag.xwaylandAccepted = accepted;
+    m_drag.xwaylandChosenAction = validatedAction;
+    if (src && src->kind == SourceKind::WlDataSource && src->resource) {
+        const char* targetMime = nullptr;
+        if (accepted) {
+            if (acceptedMime && acceptedMime[0] != '\0') {
+                targetMime = acceptedMime;
+            } else if (!src->mimeTypes.empty()) {
+                targetMime = src->mimeTypes.front().c_str();
+            }
+        }
+        wl_data_source_send_target(src->resource, targetMime);
+        if (wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_ACTION_SINCE_VERSION) {
+            wl_data_source_send_action(src->resource, validatedAction);
+        }
+    }
+}
+
+void WlDataDeviceGlobal::notifyWaylandDragFinished(bool success)
+{
+    DataSourceBinding* const src = m_droppedWaylandDragSource;
+    m_droppedWaylandDragSource = nullptr;
+    if (!src || src->kind != SourceKind::WlDataSource || !src->resource) {
+        return;
+    }
+    if (success) {
+        if (wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_DND_FINISHED_SINCE_VERSION) {
+            wl_data_source_send_dnd_finished(src->resource);
+        }
+    } else {
+        sendSourceCancelled(*src);
+    }
+}
+
+void WlDataDeviceGlobal::startExternalDrag(std::vector<std::string> mimeTypes, std::uint32_t sourceActions)
+{
+    if (!m_compositor || m_compositor->isSessionLocked()) {
+        return;
+    }
+    if (m_drag.active) {
+        cancelActiveDrag();
+    }
+    if (m_externalDrag) {
+        invalidateOffersForSource(m_externalDrag.get(), /*includeDnd=*/true);
+    }
+    auto ext = std::make_unique<DataSourceBinding>();
+    ext->owner = this;
+    ext->kind = SourceKind::External;
+    ext->isExternalDrag = true;
+    ext->mimeTypes = std::move(mimeTypes);
+    ext->dndActions =
+        sourceActions != 0 ? sourceActions : static_cast<std::uint32_t>(WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    ext->actionsSet = true;
+    ext->used = true;
+    m_externalDrag = std::move(ext);
+
+    m_compositor->clearOverlayPointerFocus();
+    m_compositor->seat().setPointerFocus(SurfaceId{}, 0.0, 0.0);
+
+    m_drag = ActiveDragState{};
+    m_drag.active = true;
+    m_drag.source = m_externalDrag.get();
+    onPointerMotion(0, m_compositor->input().pointerX(), m_compositor->input().pointerY());
+}
+
+void WlDataDeviceGlobal::updateExternalDragActions(std::uint32_t sourceActions)
+{
+    if (!m_drag.active || !m_externalDrag || m_drag.source != m_externalDrag.get()) {
+        return;
+    }
+    const std::uint32_t effective =
+        sourceActions != 0 ? sourceActions : static_cast<std::uint32_t>(WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    if (m_externalDrag->dndActions == effective) {
+        return;
+    }
+    m_externalDrag->dndActions = effective;
+    if (m_drag.hoveredOffer) {
+        if (const auto it = m_offers.find(m_drag.hoveredOffer); it != m_offers.end() && it->second) {
+            if (wl_resource_get_version(m_drag.hoveredOffer) >= WL_DATA_OFFER_SOURCE_ACTIONS_SINCE_VERSION) {
+                wl_data_offer_send_source_actions(m_drag.hoveredOffer, effective);
+            }
+            updateDragOfferActions(*it->second);
+        }
+    }
+}
+
+void WlDataDeviceGlobal::updateExternalDragMotion(std::uint32_t timeMs, double globalX, double globalY)
+{
+    if (!m_drag.active || m_drag.source != m_externalDrag.get()) {
+        return;
+    }
+    onPointerMotion(timeMs, globalX, globalY);
+}
+
+void WlDataDeviceGlobal::dropExternalDrag()
+{
+    if (!m_drag.active || m_drag.source != m_externalDrag.get()) {
+        return;
+    }
+    onPointerButtonReleased();
+}
+
+void WlDataDeviceGlobal::cancelExternalDrag()
+{
+    if (m_drag.active && m_drag.source == m_externalDrag.get()) {
+        cancelActiveDrag();
+    }
+    if (m_externalDrag) {
+        invalidateOffersForSource(m_externalDrag.get(), /*includeDnd=*/true);
+        m_externalDrag.reset();
+    }
 }
 
 void WlDataDeviceGlobal::broadcastClipboardToFocused()
@@ -248,7 +500,7 @@ void WlDataDeviceGlobal::broadcastClipboardToFocused()
     if (!m_compositor || !m_focusedClient) {
         return;
     }
-    DataSourceBinding* const src = m_compositor->isSessionLocked() ? nullptr : findSource(m_clipboardSource);
+    DataSourceBinding* const src = m_compositor->isSessionLocked() ? nullptr : m_clipboardSource;
     for (auto& [res, dev] : m_devices) {
         if (dev && dev->kind == SourceKind::WlDataSource && dev->client == m_focusedClient) {
             sendClipboardToDevice(*dev, src);
@@ -258,7 +510,7 @@ void WlDataDeviceGlobal::broadcastClipboardToFocused()
 
 void WlDataDeviceGlobal::broadcastClipboardToControls()
 {
-    DataSourceBinding* const src = findSource(m_clipboardSource);
+    DataSourceBinding* const src = m_clipboardSource;
     for (auto& [res, dev] : m_devices) {
         if (dev && (dev->kind == SourceKind::WlrDataControl || dev->kind == SourceKind::ExtDataControl)) {
             sendControlSelectionToDevice(*dev, src, /*isPrimary=*/false);
@@ -271,7 +523,7 @@ void WlDataDeviceGlobal::broadcastPrimaryToFocused()
     if (!m_compositor || !m_focusedClient) {
         return;
     }
-    DataSourceBinding* const src = m_compositor->isSessionLocked() ? nullptr : findSource(m_primarySource);
+    DataSourceBinding* const src = m_compositor->isSessionLocked() ? nullptr : m_primarySource;
     for (auto& [res, dev] : m_devices) {
         if (dev && dev->kind == SourceKind::PrimarySelection && dev->client == m_focusedClient) {
             sendPrimaryToDevice(*dev, src);
@@ -281,7 +533,7 @@ void WlDataDeviceGlobal::broadcastPrimaryToFocused()
 
 void WlDataDeviceGlobal::broadcastPrimaryToControls()
 {
-    DataSourceBinding* const src = findSource(m_primarySource);
+    DataSourceBinding* const src = m_primarySource;
     for (auto& [res, dev] : m_devices) {
         if (dev && (dev->kind == SourceKind::WlrDataControl || dev->kind == SourceKind::ExtDataControl)) {
             sendControlSelectionToDevice(*dev, src, /*isPrimary=*/true);
@@ -304,7 +556,7 @@ void WlDataDeviceGlobal::sendClipboardToDevice(DeviceBinding& dev, DataSourceBin
     ob->owner = this;
     ob->resource = offerRes;
     ob->offerKind = SourceKind::WlDataSource;
-    ob->sourceResource = src->resource;
+    ob->source = src;
     DataOfferBinding* const raw = ob.get();
     m_offers.emplace(offerRes, std::move(ob));
 
@@ -344,7 +596,7 @@ void WlDataDeviceGlobal::sendPrimaryToDevice(DeviceBinding& dev, DataSourceBindi
     ob->owner = this;
     ob->resource = offerRes;
     ob->offerKind = SourceKind::PrimarySelection;
-    ob->sourceResource = src->resource;
+    ob->source = src;
     DataOfferBinding* const raw = ob.get();
     m_offers.emplace(offerRes, std::move(ob));
 
@@ -389,7 +641,7 @@ void WlDataDeviceGlobal::sendControlSelectionToDevice(DeviceBinding& dev, DataSo
         ob->owner = this;
         ob->resource = offerRes;
         ob->offerKind = SourceKind::WlrDataControl;
-        ob->sourceResource = src->resource;
+        ob->source = src;
         DataOfferBinding* const raw = ob.get();
         m_offers.emplace(offerRes, std::move(ob));
 
@@ -433,7 +685,7 @@ void WlDataDeviceGlobal::sendControlSelectionToDevice(DeviceBinding& dev, DataSo
         ob->owner = this;
         ob->resource = offerRes;
         ob->offerKind = SourceKind::ExtDataControl;
-        ob->sourceResource = src->resource;
+        ob->source = src;
         DataOfferBinding* const raw = ob.get();
         m_offers.emplace(offerRes, std::move(ob));
 
@@ -581,7 +833,7 @@ std::uint32_t WlDataDeviceGlobal::chooseDndAction(const DataSourceBinding* src,
 
 void WlDataDeviceGlobal::updateDragOfferActions(DataOfferBinding& offer)
 {
-    DataSourceBinding* const src = findSource(offer.sourceResource);
+    DataSourceBinding* const src = offer.source;
     const std::uint32_t chosen = chooseDndAction(src, offer);
     if (chosen == offer.selectedAction) {
         return;
@@ -590,16 +842,30 @@ void WlDataDeviceGlobal::updateDragOfferActions(DataOfferBinding& offer)
     if (wl_resource_get_version(offer.resource) >= WL_DATA_OFFER_ACTION_SINCE_VERSION) {
         wl_data_offer_send_action(offer.resource, chosen);
     }
-    if (src && src->kind == SourceKind::WlDataSource
+    if (src && src->kind == SourceKind::WlDataSource && src->resource
         && wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_ACTION_SINCE_VERSION) {
         wl_data_source_send_action(src->resource, chosen);
+    } else if (src && src->kind == SourceKind::External && src->isExternalDrag && m_bridgeHooks.onExternalDragStatus) {
+        m_bridgeHooks.onExternalDragStatus(m_bridgeHooks.userData, offer.accepted, chosen);
     }
 }
 
 void WlDataDeviceGlobal::leaveDragTarget()
 {
+    if (m_drag.hoveredIsXwayland) {
+        if (m_bridgeHooks.onWaylandDragLeave) {
+            m_bridgeHooks.onWaylandDragLeave(m_bridgeHooks.userData);
+        }
+        m_drag.hoveredIsXwayland = false;
+        m_drag.xwaylandAccepted = false;
+        m_drag.xwaylandChosenAction = 0;
+    }
     if (m_drag.hoveredDevice && m_devices.find(m_drag.hoveredDevice) != m_devices.end()) {
         wl_data_device_send_leave(m_drag.hoveredDevice);
+    }
+    if (m_drag.hoveredSurface.isValid() && m_drag.source && m_drag.source->kind == SourceKind::External
+        && m_drag.source->isExternalDrag && m_bridgeHooks.onExternalDragStatus) {
+        m_bridgeHooks.onExternalDragStatus(m_bridgeHooks.userData, false, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
     }
     m_drag.hoveredSurface = SurfaceId{};
     m_drag.hoveredClient = nullptr;
@@ -651,22 +917,60 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
         leaveDragTarget();
         return;
     }
+    const SurfaceHot* const hitSh = m_compositor->surfaces().hot(hitSurf);
     const SurfaceCold* const sc = m_compositor->surfaces().cold(hitSurf);
-    if (!sc || !sc->resource) {
+    if (!hitSh || !sc || !sc->resource) {
         leaveDragTarget();
         return;
     }
     wl_client* const targetClient = wl_resource_get_client(sc->resource);
     // Per wl_data_device.start_drag, a NULL-source internal drag delivers events only
     // to the initiating client.
-    if (!m_drag.sourceResource && targetClient != m_drag.originClient) {
+    if (!m_drag.source && targetClient != m_drag.originClient) {
         leaveDragTarget();
         return;
     }
 
+    const bool targetIsXwayland =
+        (hitSh->role == SurfaceRole::XwaylandSurface) || (m_xwaylandClient && targetClient == m_xwaylandClient);
+    const bool sourceIsWayland = (m_drag.source && m_drag.source->kind != SourceKind::External);
+
+    // X11 -> X11 drags are handled directly by the X11 clients without entering Wayland wl_data_device.
+    if (targetIsXwayland && m_drag.source && m_drag.source->kind == SourceKind::External) {
+        leaveDragTarget();
+        return;
+    }
+
+    // Bridge Wayland-originated drags into X11 XDND when hovering an XWayland surface.
+    if (targetIsXwayland && sourceIsWayland && m_bridgeHooks.onWaylandDragEnter) {
+        const std::uint32_t srcActions = m_drag.source->actionsSet
+            ? m_drag.source->dndActions
+            : static_cast<std::uint32_t>(WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        if (hitSurf == m_drag.hoveredSurface && m_drag.hoveredIsXwayland) {
+            if (m_bridgeHooks.onWaylandDragMotion) {
+                m_bridgeHooks.onWaylandDragMotion(m_bridgeHooks.userData, timeMs, localX, localY, srcActions);
+            }
+            return;
+        }
+        leaveDragTarget();
+        const std::uint32_t enterSerial = m_compositor->display().nextSerial();
+        m_drag.hoveredSurface = hitSurf;
+        m_drag.hoveredClient = targetClient;
+        m_drag.hoveredIsXwayland = true;
+        m_drag.xwaylandAccepted = false;
+        m_drag.xwaylandChosenAction = 0;
+        m_bridgeHooks.onWaylandDragEnter(m_bridgeHooks.userData, hitSurf, enterSerial, localX, localY,
+                                         m_drag.source->mimeTypes, srcActions);
+        return;
+    }
+
+    const double scale = (hitSh->committed.xwaylandScale > 1.0001) ? hitSh->committed.xwaylandScale : 1.0;
+    const double wireX = localX * scale;
+    const double wireY = localY * scale;
+
     if (hitSurf == m_drag.hoveredSurface && m_drag.hoveredDevice) {
-        wl_data_device_send_motion(m_drag.hoveredDevice, timeMs, wl_fixed_from_double(localX),
-                                   wl_fixed_from_double(localY));
+        wl_data_device_send_motion(m_drag.hoveredDevice, timeMs, wl_fixed_from_double(wireX),
+                                   wl_fixed_from_double(wireY));
         return;
     }
 
@@ -685,7 +989,7 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
     }
 
     wl_resource* offerRes = nullptr;
-    if (DataSourceBinding* const src = findSource(m_drag.sourceResource)) {
+    if (DataSourceBinding* const src = m_drag.source) {
         offerRes =
             wl_resource_create(targetClient, &wl_data_offer_interface, wl_resource_get_version(targetDev->resource), 0);
         if (offerRes) {
@@ -693,7 +997,7 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
             ob->owner = this;
             ob->resource = offerRes;
             ob->offerKind = SourceKind::WlDataSource;
-            ob->sourceResource = src->resource;
+            ob->source = src;
             ob->isDnd = true;
             DataOfferBinding* const raw = ob.get();
             m_offers.emplace(offerRes, std::move(ob));
@@ -711,10 +1015,18 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
                     return;
                 }
                 WlDataDeviceGlobal* const owner = o->owner;
-                if (o->isDnd && o->dropPerformed && !o->finished
-                    && wl_resource_get_version(r) >= WL_DATA_OFFER_FINISH_SINCE_VERSION) {
-                    if (DataSourceBinding* const s = owner->findSource(o->sourceResource)) {
-                        owner->sendSourceCancelled(*s);
+                if (o->isDnd && o->dropPerformed && !o->finished) {
+                    const bool hasFinishRequest = (wl_resource_get_version(r) >= WL_DATA_OFFER_FINISH_SINCE_VERSION);
+                    if (DataSourceBinding* const s = o->source) {
+                        if (s->kind == SourceKind::External && s->isExternalDrag) {
+                            if (owner->m_bridgeHooks.onExternalDragFinished) {
+                                // v1/v2 offers have no finish request, so destruction after drop completes the drop.
+                                owner->m_bridgeHooks.onExternalDragFinished(owner->m_bridgeHooks.userData,
+                                                                            !hasFinishRequest);
+                            }
+                        } else if (hasFinishRequest) {
+                            owner->sendSourceCancelled(*s);
+                        }
                     }
                 }
                 if (owner->m_drag.hoveredOffer == r) {
@@ -741,8 +1053,8 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
     m_drag.hoveredClient = targetClient;
     m_drag.hoveredDevice = targetDev->resource;
     m_drag.hoveredOffer = offerRes;
-    wl_data_device_send_enter(targetDev->resource, enterSerial, sc->resource, wl_fixed_from_double(localX),
-                              wl_fixed_from_double(localY), offerRes);
+    wl_data_device_send_enter(targetDev->resource, enterSerial, sc->resource, wl_fixed_from_double(wireX),
+                              wl_fixed_from_double(wireY), offerRes);
 }
 
 void WlDataDeviceGlobal::onPointerButtonReleased()
@@ -750,7 +1062,39 @@ void WlDataDeviceGlobal::onPointerButtonReleased()
     if (!m_drag.active) {
         return;
     }
-    DataSourceBinding* const src = findSource(m_drag.sourceResource);
+    DataSourceBinding* const src = m_drag.source;
+
+    if (m_drag.hoveredIsXwayland) {
+        const bool isV3Source = src && src->kind == SourceKind::WlDataSource && src->resource
+            && wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_ACTION_SINCE_VERSION;
+        const bool canDrop = m_drag.xwaylandAccepted && m_bridgeHooks.onWaylandDragDrop
+            && (!isV3Source || m_drag.xwaylandChosenAction != WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
+        if (canDrop) {
+            if (m_droppedWaylandDragSource && m_droppedWaylandDragSource != src) {
+                sendSourceCancelled(*m_droppedWaylandDragSource);
+            }
+            m_droppedWaylandDragSource = src;
+            m_bridgeHooks.onWaylandDragDrop(m_bridgeHooks.userData);
+            if (src && src->kind == SourceKind::WlDataSource && src->resource
+                && wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_DND_DROP_PERFORMED_SINCE_VERSION) {
+                wl_data_source_send_dnd_drop_performed(src->resource);
+            }
+            if (m_drag.iconSurface.isValid() && m_compositor) {
+                if (const SurfaceHot* const iconSh = m_compositor->surfaces().hot(m_drag.iconSurface)) {
+                    if (iconSh->containerNode.isValid()) {
+                        m_compositor->scene().setEnabled(iconSh->containerNode, false);
+                        m_compositor->scene().reparent(iconSh->containerNode, m_compositor->scene().root());
+                        m_compositor->damageAllOutputs();
+                    }
+                }
+            }
+            m_drag = ActiveDragState{};
+            return;
+        }
+        cancelActiveDrag();
+        return;
+    }
+
     DataOfferBinding* offer = nullptr;
     if (m_drag.hoveredOffer) {
         if (const auto it = m_offers.find(m_drag.hoveredOffer); it != m_offers.end()) {
@@ -759,7 +1103,7 @@ void WlDataDeviceGlobal::onPointerButtonReleased()
     }
 
     bool canDrop = false;
-    if (!m_drag.sourceResource) {
+    if (!src) {
         canDrop = (m_drag.hoveredDevice != nullptr && m_drag.hoveredClient == m_drag.originClient);
     } else if (m_drag.hoveredDevice && offer) {
         const int offerVer = wl_resource_get_version(offer->resource);
@@ -773,7 +1117,7 @@ void WlDataDeviceGlobal::onPointerButtonReleased()
             offer->dropPerformed = true;
         }
         wl_data_device_send_drop(m_drag.hoveredDevice);
-        if (src && src->kind == SourceKind::WlDataSource
+        if (src && src->kind == SourceKind::WlDataSource && src->resource
             && wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_DND_DROP_PERFORMED_SINCE_VERSION) {
             wl_data_source_send_dnd_drop_performed(src->resource);
         }
@@ -800,8 +1144,14 @@ void WlDataDeviceGlobal::cancelActiveDrag()
         return;
     }
     leaveDragTarget();
-    if (DataSourceBinding* const src = findSource(m_drag.sourceResource)) {
-        sendSourceCancelled(*src);
+    if (DataSourceBinding* const src = m_drag.source) {
+        if (src->kind == SourceKind::External && src->isExternalDrag) {
+            if (m_bridgeHooks.onExternalDragFinished) {
+                m_bridgeHooks.onExternalDragFinished(m_bridgeHooks.userData, false);
+            }
+        } else {
+            sendSourceCancelled(*src);
+        }
     }
     if (m_drag.iconSurface.isValid() && m_compositor) {
         if (const SurfaceHot* const iconSh = m_compositor->surfaces().hot(m_drag.iconSurface)) {
@@ -817,9 +1167,13 @@ void WlDataDeviceGlobal::cancelActiveDrag()
 
 void WlDataDeviceGlobal::onSourceDestroyed(wl_resource* sourceRes)
 {
+    DataSourceBinding* const src = findSource(sourceRes);
+    if (!src) {
+        return;
+    }
     for (auto& [ores, offer] : m_offers) {
-        if (offer && offer->sourceResource == sourceRes) {
-            offer->sourceResource = nullptr;
+        if (offer && offer->source == src) {
+            offer->source = nullptr;
         }
     }
     for (auto& [tdRes, td] : m_toplevelDrags) {
@@ -827,19 +1181,18 @@ void WlDataDeviceGlobal::onSourceDestroyed(wl_resource* sourceRes)
             td->sourceResource = nullptr;
         }
     }
-    if (m_drag.active && m_drag.sourceResource == sourceRes) {
-        m_drag.sourceResource = nullptr;
+    if (m_droppedWaylandDragSource == src) {
+        m_droppedWaylandDragSource = nullptr;
+    }
+    if (m_drag.active && m_drag.source == src) {
+        m_drag.source = nullptr;
         cancelActiveDrag();
     }
-    if (m_clipboardSource == sourceRes) {
-        m_clipboardSource = nullptr;
-        broadcastClipboardToFocused();
-        broadcastClipboardToControls();
+    if (m_clipboardSource == src) {
+        setClipboardSource(nullptr, /*notifyBridge=*/true);
     }
-    if (m_primarySource == sourceRes) {
-        m_primarySource = nullptr;
-        broadcastPrimaryToFocused();
-        broadcastPrimaryToControls();
+    if (m_primarySource == src) {
+        setPrimarySource(nullptr, /*notifyBridge=*/true);
     }
 }
 
@@ -943,7 +1296,7 @@ void WlDataDeviceGlobal::dmGetDataDevice(wl_client* client, wl_resource* resourc
     });
 
     if (client == self->m_focusedClient && !self->m_compositor->isSessionLocked()) {
-        self->sendClipboardToDevice(*raw, self->findSource(self->m_clipboardSource));
+        self->sendClipboardToDevice(*raw, self->m_clipboardSource);
     }
 }
 
@@ -992,9 +1345,25 @@ void WlDataDeviceGlobal::wlOfferAccept(wl_client*, wl_resource* resource, std::u
         return;
     }
     o->accepted = (mimeType != nullptr);
-    if (DataSourceBinding* const src = o->owner->findSource(o->sourceResource)) {
-        if (src->kind == SourceKind::WlDataSource) {
+    if (DataSourceBinding* const src = o->source) {
+        if (src->kind == SourceKind::WlDataSource && src->resource) {
             wl_data_source_send_target(src->resource, mimeType);
+        } else if (src->kind == SourceKind::External && src->isExternalDrag
+                   && o->owner->m_bridgeHooks.onExternalDragStatus) {
+            std::uint32_t reportedAction = o->selectedAction;
+            if (o->accepted && wl_resource_get_version(resource) < WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION) {
+                const std::uint32_t srcActs = src->actionsSet
+                    ? src->dndActions
+                    : static_cast<std::uint32_t>(WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+                if (srcActs & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) {
+                    reportedAction = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+                } else if (srcActs & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) {
+                    reportedAction = WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+                } else {
+                    reportedAction = srcActs;
+                }
+            }
+            o->owner->m_bridgeHooks.onExternalDragStatus(o->owner->m_bridgeHooks.userData, o->accepted, reportedAction);
         }
     }
 }
@@ -1008,7 +1377,7 @@ void WlDataDeviceGlobal::wlOfferReceive(wl_client*, wl_resource* resource, const
         }
         return;
     }
-    DataSourceBinding* const src = o->owner->findSource(o->sourceResource);
+    DataSourceBinding* const src = o->source;
     if (!src || !mimeType || (!o->isDnd && src->cancelled)) {
         if (fd >= 0) {
             ::close(fd);
@@ -1036,10 +1405,13 @@ void WlDataDeviceGlobal::wlOfferFinish(wl_client*, wl_resource* resource)
         return;
     }
     o->finished = true;
-    if (DataSourceBinding* const src = o->owner->findSource(o->sourceResource)) {
-        if (src->kind == SourceKind::WlDataSource
+    if (DataSourceBinding* const src = o->source) {
+        if (src->kind == SourceKind::WlDataSource && src->resource
             && wl_resource_get_version(src->resource) >= WL_DATA_SOURCE_DND_FINISHED_SINCE_VERSION) {
             wl_data_source_send_dnd_finished(src->resource);
+        } else if (src->kind == SourceKind::External && src->isExternalDrag
+                   && o->owner->m_bridgeHooks.onExternalDragFinished) {
+            o->owner->m_bridgeHooks.onExternalDragFinished(o->owner->m_bridgeHooks.userData, true);
         }
     }
 }
@@ -1126,7 +1498,7 @@ void WlDataDeviceGlobal::wlDeviceStartDrag(wl_client* client, wl_resource* resou
     self->m_drag = ActiveDragState{};
     self->m_drag.active = true;
     self->m_drag.originClient = client;
-    self->m_drag.sourceResource = src ? src->resource : nullptr;
+    self->m_drag.source = src;
     self->m_drag.toplevelDragResource = src ? src->toplevelDragResource : nullptr;
     self->m_drag.originSurface = originId;
     self->m_drag.iconSurface = iconId;
@@ -1168,7 +1540,7 @@ void WlDataDeviceGlobal::wlDeviceSetSelection(wl_client* client, wl_resource* re
         }
         return;
     }
-    self->setClipboardSource(sourceRes);
+    self->setClipboardSource(s, /*notifyBridge=*/true);
 }
 
 void WlDataDeviceGlobal::wlDeviceRelease(wl_client*, wl_resource* resource)
@@ -1264,7 +1636,7 @@ void WlDataDeviceGlobal::pmGetDevice(wl_client* client, wl_resource* resource, s
     });
 
     if (client == self->m_focusedClient && !self->m_compositor->isSessionLocked()) {
-        self->sendPrimaryToDevice(*raw, self->findSource(self->m_primarySource));
+        self->sendPrimaryToDevice(*raw, self->m_primarySource);
     }
 }
 
@@ -1310,7 +1682,7 @@ void WlDataDeviceGlobal::psDeviceSetSelection(wl_client* client, wl_resource* re
         }
         return;
     }
-    self->setPrimarySource(sourceRes);
+    self->setPrimarySource(self->findSource(sourceRes), /*notifyBridge=*/true);
 }
 
 void WlDataDeviceGlobal::psDeviceDestroy(wl_client*, wl_resource* resource)
@@ -1409,8 +1781,8 @@ void WlDataDeviceGlobal::wlrDcGetDevice(wl_client* client, wl_resource* resource
         }
     });
 
-    self->sendControlSelectionToDevice(*raw, self->findSource(self->m_clipboardSource), /*isPrimary=*/false);
-    self->sendControlSelectionToDevice(*raw, self->findSource(self->m_primarySource), /*isPrimary=*/true);
+    self->sendControlSelectionToDevice(*raw, self->m_clipboardSource, /*isPrimary=*/false);
+    self->sendControlSelectionToDevice(*raw, self->m_primarySource, /*isPrimary=*/true);
 }
 
 void WlDataDeviceGlobal::wlrDcDestroy(wl_client*, wl_resource* resource)
@@ -1458,7 +1830,7 @@ void WlDataDeviceGlobal::wlrDcDeviceSetSelection(wl_client*, wl_resource* resour
                                "data control source was already used");
         return;
     }
-    dev->owner->setClipboardSource(sourceRes);
+    dev->owner->setClipboardSource(dev->owner->findSource(sourceRes), /*notifyBridge=*/true);
 }
 
 void WlDataDeviceGlobal::wlrDcDeviceDestroy(wl_client*, wl_resource* resource)
@@ -1477,7 +1849,7 @@ void WlDataDeviceGlobal::wlrDcDeviceSetPrimarySelection(wl_client*, wl_resource*
                                "data control source was already used");
         return;
     }
-    dev->owner->setPrimarySource(sourceRes);
+    dev->owner->setPrimarySource(dev->owner->findSource(sourceRes), /*notifyBridge=*/true);
 }
 
 // ── ext_data_control_manager_v1 (privileged) ────────────────────────────────
@@ -1573,8 +1945,8 @@ void WlDataDeviceGlobal::extDcGetDevice(wl_client* client, wl_resource* resource
         }
     });
 
-    self->sendControlSelectionToDevice(*raw, self->findSource(self->m_clipboardSource), /*isPrimary=*/false);
-    self->sendControlSelectionToDevice(*raw, self->findSource(self->m_primarySource), /*isPrimary=*/true);
+    self->sendControlSelectionToDevice(*raw, self->m_clipboardSource, /*isPrimary=*/false);
+    self->sendControlSelectionToDevice(*raw, self->m_primarySource, /*isPrimary=*/true);
 }
 
 void WlDataDeviceGlobal::extDcDestroy(wl_client*, wl_resource* resource)
@@ -1622,7 +1994,7 @@ void WlDataDeviceGlobal::extDcDeviceSetSelection(wl_client*, wl_resource* resour
                                "data control source was already used");
         return;
     }
-    dev->owner->setClipboardSource(sourceRes);
+    dev->owner->setClipboardSource(dev->owner->findSource(sourceRes), /*notifyBridge=*/true);
 }
 
 void WlDataDeviceGlobal::extDcDeviceDestroy(wl_client*, wl_resource* resource)
@@ -1641,7 +2013,7 @@ void WlDataDeviceGlobal::extDcDeviceSetPrimarySelection(wl_client*, wl_resource*
                                "data control source was already used");
         return;
     }
-    dev->owner->setPrimarySource(sourceRes);
+    dev->owner->setPrimarySource(dev->owner->findSource(sourceRes), /*notifyBridge=*/true);
 }
 
 #endif
@@ -1683,7 +2055,7 @@ void WlDataDeviceGlobal::tdManagerGetDrag(wl_client* client, wl_resource* resour
     }
     DataSourceBinding* const src = self->findSource(sourceRes);
     const bool validSource = src && src->kind == SourceKind::WlDataSource && src->toplevelDragResource == nullptr
-        && (!src->used || (self->m_drag.active && self->m_drag.sourceResource == sourceRes));
+        && (!src->used || (self->m_drag.active && self->m_drag.source == src));
     if (!validSource) {
         wl_resource_post_error(resource, XDG_TOPLEVEL_DRAG_MANAGER_V1_ERROR_INVALID_SOURCE,
                                "data_source is invalid or already bound to an xdg_toplevel_drag");
@@ -1703,7 +2075,7 @@ void WlDataDeviceGlobal::tdManagerGetDrag(wl_client* client, wl_resource* resour
     ToplevelDragBinding* const raw = tdb.get();
     self->m_toplevelDrags.emplace(tdRes, std::move(tdb));
     src->toplevelDragResource = tdRes;
-    if (self->m_drag.active && self->m_drag.sourceResource == sourceRes) {
+    if (self->m_drag.active && self->m_drag.source == src) {
         self->m_drag.toplevelDragResource = tdRes;
     }
 

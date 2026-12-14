@@ -9,13 +9,35 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace Phosphor {
 
 class Compositor;
+
+/// Plain function-pointer bridge hooks connecting WlDataDeviceGlobal to XWayland
+/// clipboard, primary selection, and XDND without pulling libxcb into phosphor_core.
+struct DataBridgeHooks
+{
+    void* userData = nullptr;
+    void (*onWaylandClipboardChanged)(void* userData, std::span<const std::string> mimeTypes) = nullptr;
+    void (*onWaylandPrimaryChanged)(void* userData, std::span<const std::string> mimeTypes) = nullptr;
+    void (*onReceiveExternalSelection)(void* userData, bool isPrimary, std::string_view mimeType, int fd) = nullptr;
+    void (*onWaylandDragEnter)(void* userData, SurfaceId targetSurface, std::uint32_t serial, double localX,
+                               double localY, std::span<const std::string> mimeTypes,
+                               std::uint32_t sourceActions) = nullptr;
+    void (*onWaylandDragMotion)(void* userData, std::uint32_t timeMs, double localX, double localY,
+                                std::uint32_t sourceActions) = nullptr;
+    void (*onWaylandDragLeave)(void* userData) = nullptr;
+    void (*onWaylandDragDrop)(void* userData) = nullptr;
+    void (*onExternalDragReceive)(void* userData, std::string_view mimeType, int fd) = nullptr;
+    void (*onExternalDragStatus)(void* userData, bool accepted, std::uint32_t chosenAction) = nullptr;
+    void (*onExternalDragFinished)(void* userData, bool performed) = nullptr;
+};
 
 /**
  * @brief Implements Wayland data transfer, clipboard, primary selection,
@@ -67,6 +89,34 @@ public:
     void onPointerButtonReleased();
     void cancelActiveDrag();
 
+    // ── External data bridge API (used by XWayland clipboard/primary/XDND) ──
+    void setBridgeHooks(const DataBridgeHooks& hooks) noexcept
+    {
+        m_bridgeHooks = hooks;
+    }
+    void setXwaylandClient(wl_client* client) noexcept
+    {
+        m_xwaylandClient = client;
+    }
+    void setExternalSelection(bool isPrimary, std::vector<std::string> mimeTypes);
+    void clearExternalSelection(bool isPrimary);
+    /// Request data from the currently active Wayland clipboard/primary source.
+    /// Always takes ownership of @p writeFd (closes it on return or failure).
+    bool requestWaylandSelectionData(bool isPrimary, std::string_view mimeType, int writeFd);
+    /// Request data from the active (or just-dropped) Wayland DnD source.
+    /// Always takes ownership of @p writeFd.
+    bool requestWaylandDragData(std::string_view mimeType, int writeFd);
+    /// Report XDND target status back to the active Wayland DnD source.
+    void notifyWaylandDragStatus(bool accepted, std::uint32_t chosenAction, const char* acceptedMime = nullptr);
+    /// Complete or cancel the dropped Wayland DnD source after XdndFinished.
+    void notifyWaylandDragFinished(bool success);
+    /// Drive an X11-originated drag-and-drop over Wayland surfaces.
+    void startExternalDrag(std::vector<std::string> mimeTypes, std::uint32_t sourceActions);
+    void updateExternalDragActions(std::uint32_t sourceActions);
+    void updateExternalDragMotion(std::uint32_t timeMs, double globalX, double globalY);
+    void dropExternalDrag();
+    void cancelExternalDrag();
+
     static constexpr std::uint32_t DataDeviceManagerVersion = 3;
     static constexpr std::uint32_t PrimarySelectionVersion = 1;
     static constexpr std::uint32_t ExtDataControlVersion = 1;
@@ -80,6 +130,7 @@ private:
         PrimarySelection = 2,
         ExtDataControl = 3,
         WlrDataControl = 4,
+        External = 5,
     };
 
     struct DataSourceBinding
@@ -93,6 +144,8 @@ private:
         bool actionsSet = false;
         bool used = false;
         bool cancelled = false;
+        bool isExternalPrimary = false;
+        bool isExternalDrag = false;
         wl_resource* toplevelDragResource = nullptr;
     };
 
@@ -101,7 +154,7 @@ private:
         WlDataDeviceGlobal* owner = nullptr;
         wl_resource* resource = nullptr;
         SourceKind offerKind = SourceKind::None;
-        wl_resource* sourceResource = nullptr;
+        DataSourceBinding* source = nullptr;
         bool isDnd = false;
         bool accepted = false;
         bool finished = false;
@@ -133,7 +186,7 @@ private:
     {
         bool active = false;
         wl_client* originClient = nullptr;
-        wl_resource* sourceResource = nullptr;
+        DataSourceBinding* source = nullptr;
         wl_resource* toplevelDragResource = nullptr;
         SurfaceId originSurface;
         SurfaceId iconSurface;
@@ -141,13 +194,16 @@ private:
         wl_client* hoveredClient = nullptr;
         wl_resource* hoveredDevice = nullptr;
         wl_resource* hoveredOffer = nullptr;
+        bool hoveredIsXwayland = false;
+        bool xwaylandAccepted = false;
+        std::uint32_t xwaylandChosenAction = 0;
         std::uint32_t serial = 0;
     };
 
     // Selection helpers
-    void setClipboardSource(wl_resource* sourceRes);
-    void setPrimarySource(wl_resource* sourceRes);
-    void invalidateOffersForSource(wl_resource* sourceRes, bool includeDnd = false);
+    void setClipboardSource(DataSourceBinding* src, bool notifyBridge = true);
+    void setPrimarySource(DataSourceBinding* src, bool notifyBridge = true);
+    void invalidateOffersForSource(DataSourceBinding* src, bool includeDnd = false);
     void invalidateClientSelectionOffers(wl_client* client);
     void sendSourceCancelled(DataSourceBinding& src);
     void sendSourceSend(DataSourceBinding& src, const char* mimeType, std::int32_t fd);
@@ -241,8 +297,14 @@ private:
     wl_global* m_toplevelDragGlobal = nullptr;
 
     wl_client* m_focusedClient = nullptr;
-    wl_resource* m_clipboardSource = nullptr;
-    wl_resource* m_primarySource = nullptr;
+    wl_client* m_xwaylandClient = nullptr;
+    DataBridgeHooks m_bridgeHooks{};
+    DataSourceBinding* m_clipboardSource = nullptr;
+    DataSourceBinding* m_primarySource = nullptr;
+    DataSourceBinding* m_droppedWaylandDragSource = nullptr;
+    std::unique_ptr<DataSourceBinding> m_externalClipboard;
+    std::unique_ptr<DataSourceBinding> m_externalPrimary;
+    std::unique_ptr<DataSourceBinding> m_externalDrag;
     ActiveDragState m_drag;
 
     std::unordered_map<wl_resource*, std::unique_ptr<DataSourceBinding>> m_sources;

@@ -576,3 +576,35 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase9_scanout_input COMMAND test_phase9_scanout_input)
 phosphor_configure_test_properties(test_phase9_scanout_input)
+
+phosphor_add_test_client_header(TEST_XWAYLAND_SHELL_CLIENT_HDR
+    "${WAYLAND_PROTOCOLS_DATADIR}/staging/xwayland-shell/xwayland-shell-v1.xml"
+    "xwayland-shell-v1")
+
+add_executable(test_phase10_xwayland
+    test_phase10_xwayland.cpp
+    "${TEST_XWAYLAND_SHELL_CLIENT_HDR}"
+    "${TEST_PRIMARY_SELECTION_CLIENT_HDR}"
+    "${TEST_EXT_FOREIGN_TOPLEVEL_CLIENT_HDR}"
+)
+add_dependencies(test_phase10_xwayland phosphor_wayland_backend)
+target_include_directories(test_phase10_xwayland
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase10_xwayland
+    PRIVATE
+        phosphor_core
+        phosphor_xwayland
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::XCB
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase10_xwayland PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase10_xwayland COMMAND test_phase10_xwayland)
+phosphor_configure_test_properties(test_phase10_xwayland)

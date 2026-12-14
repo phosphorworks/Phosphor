@@ -60,7 +60,7 @@ void ForeignToplevelGlobal::onViewMapped(ViewId viewId)
         return;
     }
     const ViewHot* const vh = m_compositor->views().hot(viewId);
-    if (!vh || !vh->mapped || !vh->toplevel.isValid()) {
+    if (!vh || !vh->mapped || (!vh->toplevel.isValid() && !vh->isXwayland)) {
         return;
     }
     // Per ext-foreign-toplevel-list-v1, allocate a fresh identifier for each mapped session
@@ -86,7 +86,7 @@ void ForeignToplevelGlobal::onViewUpdated(ViewId viewId)
         return;
     }
     const ViewHot* const vh = m_compositor->views().hot(viewId);
-    if (!vh || !vh->mapped || !vh->toplevel.isValid()) {
+    if (!vh || !vh->mapped || (!vh->toplevel.isValid() && !vh->isXwayland)) {
         return;
     }
     for (auto& [res, list] : m_extLists) {
@@ -317,16 +317,17 @@ void ForeignToplevelGlobal::sendWlrHandleUpdate(WlrManagerBinding& mgr, WlrHandl
             *p = st;
         }
     };
-    if (tl && tl->maximized) {
+    if (m_compositor->isViewMaximized(hb.view)) {
         pushState(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED);
     }
     if (vh->minimized) {
         pushState(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED);
     }
-    if (tl && tl->activated) {
+    if ((tl && tl->activated) || (!tl && m_compositor->activeView() == hb.view)) {
         pushState(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED);
     }
-    if (tl && tl->fullscreen && ver >= ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN_SINCE_VERSION) {
+    if (m_compositor->isViewFullscreen(hb.view)
+        && ver >= ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN_SINCE_VERSION) {
         pushState(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN);
     }
     zwlr_foreign_toplevel_handle_v1_send_state(hb.resource, &states);
@@ -382,7 +383,7 @@ void ForeignToplevelGlobal::bindExt(wl_client* client, void* data, std::uint32_t
 
     for (const ViewId vid : self->m_compositor->views().ids()) {
         if (const ViewHot* const vh = self->m_compositor->views().hot(vid);
-            vh && vh->mapped && vh->toplevel.isValid()) {
+            vh && vh->mapped && (vh->toplevel.isValid() || vh->isXwayland)) {
             self->sendExtHandleCreateAndUpdate(*raw, vid);
         }
     }
@@ -447,7 +448,7 @@ void ForeignToplevelGlobal::bindWlr(wl_client* client, void* data, std::uint32_t
     std::vector<ViewId> mappedViews;
     for (const ViewId vid : self->m_compositor->views().ids()) {
         if (const ViewHot* const vh = self->m_compositor->views().hot(vid);
-            vh && vh->mapped && vh->toplevel.isValid()) {
+            vh && vh->mapped && (vh->toplevel.isValid() || vh->isXwayland)) {
             mappedViews.push_back(vid);
             self->sendWlrHandleCreateAndUpdate(*raw, vid);
         }

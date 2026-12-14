@@ -354,9 +354,16 @@ void WlSeatGlobal::setPointerFocus(SurfaceId surfaceId, double localX, double lo
 
     if (surfaceId.isValid()) {
         if (wl_resource* newRes = surfaceResource(surfaceId)) {
+            double wireX = localX;
+            double wireY = localY;
+            if (const SurfaceHot* const sh = m_compositor->surfaces().hot(surfaceId);
+                sh && sh->committed.xwaylandScale > 1.0001) {
+                wireX *= sh->committed.xwaylandScale;
+                wireY *= sh->committed.xwaylandScale;
+            }
             wl_client* const newClient = wl_resource_get_client(newRes);
             const std::uint32_t enterSerial = m_compositor->display().nextSerial();
-            sendPointerEnterToClient(newClient, newRes, localX, localY, enterSerial);
+            sendPointerEnterToClient(newClient, newRes, wireX, wireY, enterSerial);
         }
     }
 
@@ -375,8 +382,14 @@ void WlSeatGlobal::sendPointerMotion(std::uint32_t timeMs, double localX, double
     if (!client) {
         return;
     }
-    const wl_fixed_t fx = wl_fixed_from_double(localX);
-    const wl_fixed_t fy = wl_fixed_from_double(localY);
+    double wireX = localX;
+    double wireY = localY;
+    if (const SurfaceHot* const sh = m_compositor->surfaces().hot(focus); sh && sh->committed.xwaylandScale > 1.0001) {
+        wireX *= sh->committed.xwaylandScale;
+        wireY *= sh->committed.xwaylandScale;
+    }
+    const wl_fixed_t fx = wl_fixed_from_double(wireX);
+    const wl_fixed_t fy = wl_fixed_from_double(wireY);
     for (auto& [res, binding] : m_pointerBindings) {
         if (binding && binding->client == client) {
             wl_pointer_send_motion(res, timeMs, fx, fy);
@@ -622,8 +635,15 @@ bool WlSeatGlobal::constraintContainsPointer(const ConstraintBinding& c, double 
     if (c.region.isEmpty()) {
         return false;
     }
-    const std::int32_t ix = static_cast<std::int32_t>(std::floor(lx));
-    const std::int32_t iy = static_cast<std::int32_t>(std::floor(ly));
+    double scale = 1.0;
+    if (m_compositor) {
+        if (const SurfaceHot* const sh = m_compositor->surfaces().hot(c.surface);
+            sh && sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001) {
+            scale = sh->committed.xwaylandScale;
+        }
+    }
+    const std::int32_t ix = static_cast<std::int32_t>(std::floor(lx * scale));
+    const std::int32_t iy = static_cast<std::int32_t>(std::floor(ly * scale));
     for (const RectI& r : c.region.rects()) {
         if (r.contains(ix, iy)) {
             return true;
@@ -646,12 +666,24 @@ bool WlSeatGlobal::clampConfinedPointer(double& globalX, double& globalY) const 
         if (m_activeConstraint->region.isEmpty()) {
             return false;
         }
+        double scale = 1.0;
+        if (m_compositor) {
+            if (const SurfaceHot* const sh = m_compositor->surfaces().hot(m_activeConstraint->surface);
+                sh && sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001) {
+                scale = sh->committed.xwaylandScale;
+            }
+        }
         bool haveBest = false;
         double bestDistSq = 0.0;
         double bestX = globalX;
         double bestY = globalY;
         for (const RectI& r : m_activeConstraint->region.rects()) {
-            const RectI regGlobal{surfRect.x + r.x, surfRect.y + r.y, r.width, r.height};
+            const std::int32_t rx = static_cast<std::int32_t>(std::floor(static_cast<double>(r.x) / scale));
+            const std::int32_t ry = static_cast<std::int32_t>(std::floor(static_cast<double>(r.y) / scale));
+            const std::int32_t rx2 = static_cast<std::int32_t>(std::ceil(static_cast<double>(r.right64()) / scale));
+            const std::int32_t ry2 = static_cast<std::int32_t>(std::ceil(static_cast<double>(r.bottom64()) / scale));
+            const RectI regGlobal{surfRect.x + rx, surfRect.y + ry, std::max<std::int32_t>(0, rx2 - rx),
+                                  std::max<std::int32_t>(0, ry2 - ry)};
             const RectI clipped = surfRect.intersected(regGlobal);
             if (clipped.isEmpty()) {
                 continue;
@@ -718,12 +750,17 @@ void WlSeatGlobal::deactivateConstraint(ConstraintBinding& c, bool sendEvent, bo
         && m_compositor) {
         const RectI surfRect = surfaceGlobalRect(c.surface);
         if (!surfRect.isEmpty()) {
+            double scale = 1.0;
+            if (const SurfaceHot* const sh = m_compositor->surfaces().hot(c.surface);
+                sh && sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001) {
+                scale = sh->committed.xwaylandScale;
+            }
             const double minX = static_cast<double>(surfRect.x);
             const double minY = static_cast<double>(surfRect.y);
             const double maxX = static_cast<double>(surfRect.right() - 1);
             const double maxY = static_cast<double>(surfRect.bottom() - 1);
-            const double gx = std::clamp(minX + c.cursorHintX, minX, std::max(minX, maxX));
-            const double gy = std::clamp(minY + c.cursorHintY, minY, std::max(minY, maxY));
+            const double gx = std::clamp(minX + (c.cursorHintX / scale), minX, std::max(minX, maxX));
+            const double gy = std::clamp(minY + (c.cursorHintY / scale), minY, std::max(minY, maxY));
             m_compositor->input().setPointerPosition(gx, gy);
             m_compositor->syncSoftwareCursorPosition();
             if (sendHintMotion && m_compositor->input().pointerFocus() == c.surface) {
@@ -962,8 +999,13 @@ void WlSeatGlobal::seatGetPointer(wl_client* client, wl_resource* resource, std:
         const SurfaceId focus = self->m_compositor->input().pointerFocus();
         if (wl_resource* surfRes = self->surfaceResource(focus); surfRes && wl_resource_get_client(surfRes) == client) {
             const RectI rect = self->surfaceGlobalRect(focus);
-            const double lx = self->m_compositor->input().pointerX() - static_cast<double>(rect.x);
-            const double ly = self->m_compositor->input().pointerY() - static_cast<double>(rect.y);
+            double lx = self->m_compositor->input().pointerX() - static_cast<double>(rect.x);
+            double ly = self->m_compositor->input().pointerY() - static_cast<double>(rect.y);
+            if (const SurfaceHot* const sh = self->m_compositor->surfaces().hot(focus);
+                sh && sh->committed.xwaylandScale > 1.0001) {
+                lx *= sh->committed.xwaylandScale;
+                ly *= sh->committed.xwaylandScale;
+            }
             const std::uint32_t serial = self->m_compositor->display().nextSerial();
             raw->hasEnterSerial = true;
             raw->lastEnterSerial = serial;
