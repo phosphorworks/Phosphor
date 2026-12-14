@@ -5,9 +5,16 @@
 
 #include <core/Compositor.h>
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
 #define namespace namespace_
 #include "wlr-layer-shell-unstable-v1-server-protocol.h"
 #undef namespace
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 #include <wayland-server-core.h>
 
 #include <algorithm>

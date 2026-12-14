@@ -1345,11 +1345,17 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
 
         const QString pngPath = m_runtimeDir->path() + QStringLiteral("/capture.png");
         QByteArray capOut;
-        QCOMPARE(runCtl({QStringLiteral("--socket"), ipcSock, QStringLiteral("call"), QStringLiteral("test.capture"),
-                         QStringLiteral("--arg"), QStringLiteral("outputName="), QStringLiteral("--arg"),
-                         QStringLiteral("pngPath=") + pngPath},
-                        capOut),
-                 0);
+        const int capRc =
+            runCtl({QStringLiteral("--socket"), ipcSock, QStringLiteral("call"), QStringLiteral("test.capture"),
+                    QStringLiteral("--arg"), QStringLiteral("outputName="), QStringLiteral("--arg"),
+                    QStringLiteral("pngPath=") + pngPath},
+                   capOut);
+        QVERIFY2(capRc == 0,
+                 qPrintable(QStringLiteral("test.capture rc=%1 out=%2 compositorState=%3 stderr=%4")
+                                .arg(capRc)
+                                .arg(QString::fromUtf8(capOut))
+                                .arg(static_cast<int>(compositorProc.state()))
+                                .arg(QString::fromUtf8(compositorProc.readAllStandardError()))));
         QImage capturedPng(pngPath);
         QVERIFY2(!capturedPng.isNull(), qPrintable(QStringLiteral("Failed to load PNG: ") + QString::fromUtf8(capOut)));
         QCOMPARE(capturedPng.size(), QSize(160, 120));

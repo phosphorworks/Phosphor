@@ -1595,21 +1595,21 @@ void Phase13bHdrColorYuvTest::multiPlaneYuvDmabufRendering()
     if (hasP010) {
         // 10-bit BT.709 limited red: Y = 64 + round(876*0.2126)=250, Cb = 512 - round(448*0.2126/0.9278)=409, Cr = 960.
         // MSB-aligned in 16-bit LE: val << 6.
-        const std::uint16_t y16 = static_cast<std::uint16_t>(250u << 6);
-        const std::uint16_t cb16 = static_cast<std::uint16_t>(409u << 6);
-        const std::uint16_t cr16 = static_cast<std::uint16_t>(960u << 6);
+        static constexpr std::uint16_t y16 = static_cast<std::uint16_t>(250u << 6);
+        static constexpr std::uint16_t cb16 = static_cast<std::uint16_t>(409u << 6);
+        static constexpr std::uint16_t cr16 = static_cast<std::uint16_t>(960u << 6);
         ExportedPlaneDmabuf p010Y;
         ExportedPlaneDmabuf p010Uv;
         QVERIFY(createVulkanLinearPlane(
             gpu, 64, 64, VK_FORMAT_R16_UNORM,
-            [y16](std::uint8_t* row, std::int32_t) {
+            [](std::uint8_t* row, std::int32_t) {
                 auto* r16 = reinterpret_cast<std::uint16_t*>(row);
                 std::fill(r16, r16 + 64, y16);
             },
             p010Y));
         QVERIFY(createVulkanLinearPlane(
             gpu, 32, 32, VK_FORMAT_R16G16_UNORM,
-            [cb16, cr16](std::uint8_t* row, std::int32_t) {
+            [](std::uint8_t* row, std::int32_t) {
                 auto* rg16 = reinterpret_cast<std::uint16_t*>(row);
                 for (int x = 0; x < 32; ++x) {
                     rg16[x * 2 + 0] = cb16;

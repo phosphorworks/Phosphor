@@ -113,11 +113,13 @@ struct TestShmBuffer
     int fd = -1;
     bool released = false;
 
+    static void onBufferRelease(void* data, wl_buffer*)
+    {
+        static_cast<TestShmBuffer*>(data)->released = true;
+    }
+
     static constexpr struct wl_buffer_listener kBufListener = {
-        .release =
-            [](void* data, wl_buffer*) {
-                static_cast<TestShmBuffer*>(data)->released = true;
-            },
+        .release = &TestShmBuffer::onBufferRelease,
     };
 
     bool create(wl_shm* shm, std::int32_t w, std::int32_t h, std::uint32_t argbPixel)
@@ -667,11 +669,13 @@ struct DmabufWlBufferHandle
     wl_buffer* buffer = nullptr;
     bool released = false;
 
+    static void onBufferRelease(void* d, wl_buffer*)
+    {
+        static_cast<DmabufWlBufferHandle*>(d)->released = true;
+    }
+
     static constexpr struct wl_buffer_listener kListener = {
-        .release =
-            [](void* d, wl_buffer*) {
-                static_cast<DmabufWlBufferHandle*>(d)->released = true;
-            },
+        .release = &DmabufWlBufferHandle::onBufferRelease,
     };
 
     void attachListener()
