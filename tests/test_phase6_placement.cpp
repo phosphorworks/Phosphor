@@ -1,0 +1,1479 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <core/Compositor.h>
+#include <core/LayoutTransaction.h>
+#include <ipc/PlacementIpcTarget.h>
+#include <ipc/WindowsIpcTarget.h>
+#include <ipc/WorkspacesIpcTarget.h>
+#include <placement/PhosphorHost.h>
+#include <placement/PlacementController.h>
+
+#include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorTileEngine/AutotileEngine.h>
+#include <PhosphorTiles/AlgorithmRegistry.h>
+#include <PhosphorTiles/SplitTree.h>
+#include <PhosphorTiles/TilingAlgorithm.h>
+#include <PhosphorTiles/TilingState.h>
+#include <PhosphorZones/LayoutRegistry.h>
+
+#include "xdg-activation-v1-client-protocol.h"
+#include "xdg-dialog-v1-client-protocol.h"
+#include "xdg-foreign-unstable-v2-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+#include "xdg-shell-server-protocol.h"
+#include "xdg-toplevel-icon-v1-client-protocol.h"
+#include <wayland-client.h>
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalSocket>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QtPlugin>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+#include <linux/input-event-codes.h>
+#include <memory>
+#include <poll.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+using namespace Phosphor;
+
+namespace Phase6Test {
+
+struct ScopedTestEnv
+{
+    struct SavedVar
+    {
+        QByteArray name;
+        QByteArray value;
+        bool wasSet = false;
+    };
+
+    QTemporaryDir dir;
+    std::vector<SavedVar> saved;
+
+    void setVar(const char* name, const QByteArray& value)
+    {
+        SavedVar sv;
+        sv.name = name;
+        sv.wasSet = qEnvironmentVariableIsSet(name);
+        if (sv.wasSet) {
+            sv.value = qgetenv(name);
+        }
+        saved.push_back(std::move(sv));
+        qputenv(name, value);
+    }
+
+    void unsetVar(const char* name)
+    {
+        SavedVar sv;
+        sv.name = name;
+        sv.wasSet = qEnvironmentVariableIsSet(name);
+        if (sv.wasSet) {
+            sv.value = qgetenv(name);
+        }
+        saved.push_back(std::move(sv));
+        qunsetenv(name);
+    }
+
+    ScopedTestEnv()
+    {
+        dir.setAutoRemove(true);
+        if (dir.isValid()) {
+            const QString base = dir.path();
+            const QString runtime = base + QStringLiteral("/runtime");
+            const QString home = base + QStringLiteral("/home");
+            const QString config = base + QStringLiteral("/config");
+            const QString cache = base + QStringLiteral("/cache");
+            const QString data = base + QStringLiteral("/data");
+            const QString state = base + QStringLiteral("/state");
+            QDir().mkpath(runtime);
+            QDir().mkpath(home);
+            QDir().mkpath(config);
+            QDir().mkpath(cache);
+            QDir().mkpath(data);
+            QDir().mkpath(state);
+            ::chmod(runtime.toUtf8().constData(), 0700);
+            setVar("XDG_RUNTIME_DIR", runtime.toUtf8());
+            setVar("HOME", home.toUtf8());
+            setVar("XDG_CONFIG_HOME", config.toUtf8());
+            setVar("XDG_CACHE_HOME", cache.toUtf8());
+            setVar("XDG_DATA_HOME", data.toUtf8());
+            setVar("XDG_STATE_HOME", state.toUtf8());
+            unsetVar("DBUS_SESSION_BUS_ADDRESS");
+        }
+    }
+
+    ~ScopedTestEnv()
+    {
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+            if (it->wasSet) {
+                qputenv(it->name.constData(), it->value);
+            } else {
+                qunsetenv(it->name.constData());
+            }
+        }
+    }
+};
+
+struct TestShmBuffer
+{
+    wl_shm_pool* pool = nullptr;
+    wl_buffer* buffer = nullptr;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+
+    bool create(wl_shm* shm, std::int32_t w, std::int32_t h)
+    {
+        destroy();
+        width = w;
+        height = h;
+        const std::size_t size = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u;
+        int fd = ::memfd_create("phosphor-p6-shm", MFD_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+            ::close(fd);
+            return false;
+        }
+        pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(size));
+        ::close(fd);
+        if (!pool) {
+            return false;
+        }
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
+        return buffer != nullptr;
+    }
+
+    void destroy()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+    }
+
+    ~TestShmBuffer()
+    {
+        destroy();
+    }
+};
+
+struct TestClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+    xdg_activation_v1* activation = nullptr;
+    xdg_wm_dialog_v1* wmDialog = nullptr;
+    xdg_toplevel_icon_manager_v1* iconManager = nullptr;
+    zxdg_exporter_v2* exporter = nullptr;
+    zxdg_importer_v2* importer = nullptr;
+
+    std::vector<std::int32_t> advertisedIconSizes;
+    bool iconSizesDone = false;
+    int pointerEnterCount = 0;
+    int pointerLeaveCount = 0;
+    std::uint32_t lastButtonSerial = 0;
+
+    bool connect(const std::string& socketName, Compositor& comp)
+    {
+        display = wl_display_connect(socketName.c_str());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        static const wl_registry_listener kRegListener = {
+            .global =
+                [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t version) {
+                    auto* self = static_cast<TestClient*>(data);
+                    const std::string_view sv(iface);
+                    if (sv == wl_compositor_interface.name) {
+                        self->compositor = static_cast<wl_compositor*>(
+                            wl_registry_bind(reg, name, &wl_compositor_interface, std::min<std::uint32_t>(version, 6)));
+                    } else if (sv == wl_shm_interface.name) {
+                        self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+                    } else if (sv == wl_seat_interface.name) {
+                        self->seat = static_cast<wl_seat*>(
+                            wl_registry_bind(reg, name, &wl_seat_interface, std::min<std::uint32_t>(version, 7)));
+                        self->pointer = wl_seat_get_pointer(self->seat);
+                        static const wl_pointer_listener kPtrListener = []() {
+                            wl_pointer_listener l{};
+                            l.enter = [](void* d, wl_pointer*, std::uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t) {
+                                ++static_cast<TestClient*>(d)->pointerEnterCount;
+                            };
+                            l.leave = [](void* d, wl_pointer*, std::uint32_t, wl_surface*) {
+                                ++static_cast<TestClient*>(d)->pointerLeaveCount;
+                            };
+                            l.motion = [](void*, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t) { };
+                            l.button = [](void* d, wl_pointer*, std::uint32_t serial, std::uint32_t, std::uint32_t,
+                                          std::uint32_t state) {
+                                if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+                                    static_cast<TestClient*>(d)->lastButtonSerial = serial;
+                                }
+                            };
+                            l.axis = [](void*, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t) { };
+                            l.frame = [](void*, wl_pointer*) { };
+                            l.axis_source = [](void*, wl_pointer*, std::uint32_t) { };
+                            l.axis_stop = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+                            l.axis_discrete = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+                            l.axis_value120 = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+                            l.axis_relative_direction = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+                            return l;
+                        }();
+                        wl_pointer_add_listener(self->pointer, &kPtrListener, self);
+                    } else if (sv == xdg_wm_base_interface.name) {
+                        self->wmBase = static_cast<xdg_wm_base*>(
+                            wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(version, 6)));
+                    } else if (sv == xdg_activation_v1_interface.name) {
+                        self->activation = static_cast<xdg_activation_v1*>(
+                            wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1));
+                    } else if (sv == xdg_wm_dialog_v1_interface.name) {
+                        self->wmDialog =
+                            static_cast<xdg_wm_dialog_v1*>(wl_registry_bind(reg, name, &xdg_wm_dialog_v1_interface, 1));
+                    } else if (sv == xdg_toplevel_icon_manager_v1_interface.name) {
+                        self->iconManager = static_cast<xdg_toplevel_icon_manager_v1*>(
+                            wl_registry_bind(reg, name, &xdg_toplevel_icon_manager_v1_interface, 1));
+                        static const xdg_toplevel_icon_manager_v1_listener kIconMgrListener = {
+                            .icon_size =
+                                [](void* d, xdg_toplevel_icon_manager_v1*, std::int32_t sz) {
+                                    static_cast<TestClient*>(d)->advertisedIconSizes.push_back(sz);
+                                },
+                            .done =
+                                [](void* d, xdg_toplevel_icon_manager_v1*) {
+                                    static_cast<TestClient*>(d)->iconSizesDone = true;
+                                },
+                        };
+                        xdg_toplevel_icon_manager_v1_add_listener(self->iconManager, &kIconMgrListener, self);
+                    } else if (sv == zxdg_exporter_v2_interface.name) {
+                        self->exporter =
+                            static_cast<zxdg_exporter_v2*>(wl_registry_bind(reg, name, &zxdg_exporter_v2_interface, 1));
+                    } else if (sv == zxdg_importer_v2_interface.name) {
+                        self->importer =
+                            static_cast<zxdg_importer_v2*>(wl_registry_bind(reg, name, &zxdg_importer_v2_interface, 1));
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(registry, &kRegListener, this);
+        pump(comp);
+        pump(comp);
+        return compositor && shm && wmBase;
+    }
+
+    void pump(Compositor& comp, int iterations = 4)
+    {
+        for (int i = 0; i < iterations; ++i) {
+            if (display) {
+                wl_display_flush(display);
+            }
+            comp.display().dispatchPending(0);
+            comp.display().flushClients();
+            if (display) {
+                wl_display_dispatch_pending(display);
+                if (wl_display_prepare_read(display) == 0) {
+                    struct pollfd pfd{};
+                    pfd.fd = wl_display_get_fd(display);
+                    pfd.events = POLLIN;
+                    if (::poll(&pfd, 1, 2) > 0) {
+                        wl_display_read_events(display);
+                    } else {
+                        wl_display_cancel_read(display);
+                    }
+                    wl_display_dispatch_pending(display);
+                }
+            }
+            QCoreApplication::processEvents();
+        }
+    }
+
+    ~TestClient()
+    {
+        if (importer) {
+            zxdg_importer_v2_destroy(importer);
+        }
+        if (exporter) {
+            zxdg_exporter_v2_destroy(exporter);
+        }
+        if (iconManager) {
+            xdg_toplevel_icon_manager_v1_destroy(iconManager);
+        }
+        if (wmDialog) {
+            xdg_wm_dialog_v1_destroy(wmDialog);
+        }
+        if (activation) {
+            xdg_activation_v1_destroy(activation);
+        }
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+        }
+        if (pointer) {
+            wl_pointer_destroy(pointer);
+        }
+        if (seat) {
+            wl_seat_destroy(seat);
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+        }
+        if (display) {
+            wl_display_disconnect(display);
+        }
+    }
+};
+
+struct TestToplevel
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurf = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    TestShmBuffer shmBuf;
+
+    std::uint32_t lastConfigureSerial = 0;
+    std::int32_t lastConfigureWidth = 0;
+    std::int32_t lastConfigureHeight = 0;
+    bool lastConfigureResizing = false;
+    bool lastConfigureActivated = false;
+    bool closeReceived = false;
+    int configureCount = 0;
+
+    bool create(TestClient& client, Compositor& comp, const char* appId, const char* title, std::int32_t w,
+                std::int32_t h)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
+        toplevel = xdg_surface_get_toplevel(xdgSurf);
+        if (!surface || !xdgSurf || !toplevel) {
+            return false;
+        }
+        xdg_toplevel_set_app_id(toplevel, appId);
+        xdg_toplevel_set_title(toplevel, title);
+
+        static const xdg_surface_listener kXdgSurfListener = {
+            .configure =
+                [](void* data, xdg_surface*, std::uint32_t serial) {
+                    auto* self = static_cast<TestToplevel*>(data);
+                    self->lastConfigureSerial = serial;
+                    ++self->configureCount;
+                },
+        };
+        static const xdg_toplevel_listener kToplevelListener = {
+            .configure =
+                [](void* data, xdg_toplevel*, std::int32_t width, std::int32_t height, wl_array* states) {
+                    auto* self = static_cast<TestToplevel*>(data);
+                    self->lastConfigureWidth = width;
+                    self->lastConfigureHeight = height;
+                    self->lastConfigureResizing = false;
+                    self->lastConfigureActivated = false;
+                    if (states) {
+                        const auto* begin = static_cast<const std::uint32_t*>(states->data);
+                        const auto* end = begin + (states->size / sizeof(std::uint32_t));
+                        for (const std::uint32_t* it = begin; it != end; ++it) {
+                            if (*it == XDG_TOPLEVEL_STATE_RESIZING) {
+                                self->lastConfigureResizing = true;
+                            } else if (*it == XDG_TOPLEVEL_STATE_ACTIVATED) {
+                                self->lastConfigureActivated = true;
+                            }
+                        }
+                    }
+                },
+            .close =
+                [](void* data, xdg_toplevel*) {
+                    static_cast<TestToplevel*>(data)->closeReceived = true;
+                },
+            .configure_bounds = [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            .wm_capabilities = [](void*, xdg_toplevel*, wl_array*) { },
+        };
+        xdg_surface_add_listener(xdgSurf, &kXdgSurfListener, this);
+        xdg_toplevel_add_listener(toplevel, &kToplevelListener, this);
+
+        // Initial empty commit triggers initial configure.
+        wl_surface_commit(surface);
+        client.pump(comp);
+        if (configureCount == 0) {
+            return false;
+        }
+
+        // Ack + attach buffer + commit -> mapped!
+        return commitSize(client, comp, w, h, lastConfigureSerial);
+    }
+
+    bool commitSize(TestClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t ackSerial)
+    {
+        if (!shmBuf.create(client.shm, w, h)) {
+            return false;
+        }
+        if (ackSerial != 0) {
+            xdg_surface_ack_configure(xdgSurf, ackSerial);
+        }
+        wl_surface_attach(surface, shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        client.pump(comp);
+        return true;
+    }
+
+    void destroy()
+    {
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurf) {
+            xdg_surface_destroy(xdgSurf);
+            xdgSurf = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+        shmBuf.destroy();
+    }
+
+    ~TestToplevel()
+    {
+        destroy();
+    }
+};
+
+class DeterministicSplitAlgorithm final : public PhosphorTiles::TilingAlgorithm
+{
+    Q_OBJECT
+
+public:
+    explicit DeterministicSplitAlgorithm(QObject* parent = nullptr)
+        : PhosphorTiles::TilingAlgorithm(parent)
+    {
+    }
+
+    QString name() const override
+    {
+        return QStringLiteral("Phase6 Test Split");
+    }
+
+    QString description() const override
+    {
+        return QStringLiteral("Deterministic SplitTree test algorithm");
+    }
+
+    bool supportsMemory() const noexcept override
+    {
+        return true;
+    }
+
+    void prepareTilingState(PhosphorTiles::TilingState* state) const override
+    {
+        if (!state) {
+            return;
+        }
+        if (!state->splitTree()) {
+            state->setSplitTree(std::make_unique<PhosphorTiles::SplitTree>());
+        }
+        PhosphorTiles::SplitTree* tree = state->splitTree();
+        if (!tree) {
+            return;
+        }
+        const QStringList tiled = state->tiledWindows();
+        if (tree->leafOrder() != tiled) {
+            tree->rebuildFromOrder(tiled, state->splitRatio());
+        }
+    }
+
+    QVector<QRect> calculateZones(const PhosphorTiles::TilingParams& params) const override
+    {
+        if (!params.state || !params.state->splitTree() || params.windowCount <= 0) {
+            return {};
+        }
+        const QRect area(params.screenGeometry.x() + params.outerGaps.left,
+                         params.screenGeometry.y() + params.outerGaps.top,
+                         params.screenGeometry.width() - params.outerGaps.left - params.outerGaps.right,
+                         params.screenGeometry.height() - params.outerGaps.top - params.outerGaps.bottom);
+        return params.state->splitTree()->applyGeometry(area, params.innerGap);
+    }
+};
+
+class MockHostObserver final : public PhosphorCompositor::IHostObserver
+{
+public:
+    int addedCount = 0;
+    int closedCount = 0;
+    int timerFiredCount = 0;
+    PhosphorCompositor::TimerToken lastFiredToken;
+
+    void onWindowAdded(PhosphorCompositor::WindowId) override
+    {
+        ++addedCount;
+    }
+    void onWindowClosed(PhosphorCompositor::WindowId) override
+    {
+        ++closedCount;
+    }
+    void onOutputTimerFired(PhosphorCompositor::OutputId, PhosphorCompositor::TimerToken token) override
+    {
+        ++timerFiredCount;
+        lastFiredToken = token;
+    }
+};
+
+} // namespace Phase6Test
+
+using namespace Phase6Test;
+
+class TestPhase6Placement final : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void testXdgActivationV1()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        comp.setClockOverrideNs(1'000'000'000ULL);
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.activation != nullptr);
+
+        TestToplevel winA;
+        TestToplevel winB;
+        QVERIFY(winA.create(client, comp, "app.a", "Window A", 400, 300));
+        QVERIFY(winB.create(client, comp, "app.b", "Window B", 400, 300));
+        QCOMPARE(comp.views().size(), std::size_t{2});
+
+        QVERIFY(comp.stackingOrder().size() >= 2);
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const ViewId viewB = comp.stackingOrder().at(1);
+        comp.focusView(viewA);
+        QCOMPARE(comp.activeView(), viewA);
+
+        // Request an activation token and use it to activate winB.
+        std::string receivedToken;
+        xdg_activation_token_v1* tokenObj = xdg_activation_v1_get_activation_token(client.activation);
+        static const xdg_activation_token_v1_listener kTokListener = {
+            .done =
+                [](void* data, xdg_activation_token_v1*, const char* token) {
+                    *static_cast<std::string*>(data) = token ? token : "";
+                },
+        };
+        xdg_activation_token_v1_add_listener(tokenObj, &kTokListener, &receivedToken);
+        xdg_activation_token_v1_set_app_id(tokenObj, "app.b");
+        xdg_activation_token_v1_set_surface(tokenObj, winA.surface);
+        xdg_activation_token_v1_commit(tokenObj);
+        client.pump(comp);
+
+        QVERIFY(!receivedToken.empty());
+        QCOMPARE(comp.xdgActivation().activeTokenCount(), std::size_t{1});
+
+        xdg_activation_v1_activate(client.activation, receivedToken.c_str(), winB.surface);
+        client.pump(comp);
+
+        QCOMPARE(comp.activeView(), viewB);
+        QCOMPARE(comp.xdgActivation().activeTokenCount(), std::size_t{0});
+
+        // Reusing a consumed one-shot token does not change focus back to winA.
+        xdg_activation_v1_activate(client.activation, receivedToken.c_str(), winA.surface);
+        client.pump(comp);
+        QCOMPARE(comp.activeView(), viewB);
+
+        xdg_activation_token_v1_destroy(tokenObj);
+        winB.destroy();
+        winA.destroy();
+        client.pump(comp);
+    }
+
+    void testXdgDialogIconAndForeign()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        TestClient clientA;
+        TestClient clientB;
+        QVERIFY(clientA.connect(comp.display().socketName(), comp));
+        QVERIFY(clientB.connect(comp.display().socketName(), comp));
+        QVERIFY(clientA.wmDialog != nullptr);
+        QVERIFY(clientA.iconManager != nullptr);
+        QVERIFY(clientA.iconSizesDone);
+        QVERIFY(!clientA.advertisedIconSizes.empty());
+        QVERIFY(clientA.exporter != nullptr);
+        QVERIFY(clientB.importer != nullptr);
+
+        TestToplevel parentWin;
+        TestToplevel childWin;
+        QVERIFY(parentWin.create(clientA, comp, "app.parent", "Parent", 600, 400));
+        QVERIFY(childWin.create(clientB, comp, "app.child", "Child", 300, 200));
+
+        QVERIFY(comp.stackingOrder().size() >= 2);
+        const ViewId parentView = comp.stackingOrder().at(0);
+        const ViewId childView = comp.stackingOrder().at(1);
+        QVERIFY(comp.views().hot(parentView) != nullptr);
+        QVERIFY(comp.views().hot(childView) != nullptr);
+        const XdgToplevelId parentTl = comp.views().hot(parentView)->toplevel;
+        const XdgToplevelId childTl = comp.views().hot(childView)->toplevel;
+
+        // 1. xdg_dialog_v1 + modal state reflected in core and PhosphorHost snapshot.
+        xdg_dialog_v1* dlg = xdg_wm_dialog_v1_get_xdg_dialog(clientB.wmDialog, childWin.toplevel);
+        xdg_dialog_v1_set_modal(dlg);
+        clientB.pump(comp);
+
+        QVERIFY(comp.xdgToplevels().hot(childTl)->isDialog);
+        QVERIFY(comp.xdgToplevels().hot(childTl)->isModal);
+        QVERIFY(comp.views().hot(childView)->floating);
+
+        PhosphorHost host(&comp);
+        auto snap = host.windowSnapshot(PhosphorHost::toWindowId(childView));
+        QVERIFY(snap.has_value());
+        QVERIFY(PhosphorCompositor::hasRole(snap->role, PhosphorCompositor::WindowRoleFlags::Dialog));
+        QVERIFY(PhosphorCompositor::hasRole(snap->role, PhosphorCompositor::WindowRoleFlags::Modal));
+
+        xdg_dialog_v1_unset_modal(dlg);
+        clientB.pump(comp);
+        QVERIFY(!comp.xdgToplevels().hot(childTl)->isModal);
+
+        xdg_dialog_v1_destroy(dlg);
+        clientB.pump(comp);
+        QVERIFY(!comp.xdgToplevels().hot(childTl)->isDialog);
+
+        // 2. xdg_toplevel_icon_v1 name + square SHM buffer (double-buffered until wl_surface.commit).
+        TestShmBuffer iconBuf;
+        QVERIFY(iconBuf.create(clientA.shm, 32, 32));
+        xdg_toplevel_icon_v1* icon = xdg_toplevel_icon_manager_v1_create_icon(clientA.iconManager);
+        xdg_toplevel_icon_v1_set_name(icon, "utilities-terminal");
+        xdg_toplevel_icon_v1_add_buffer(icon, iconBuf.buffer, 1);
+        xdg_toplevel_icon_manager_v1_set_icon(clientA.iconManager, parentWin.toplevel, icon);
+        clientA.pump(comp);
+
+        const XdgToplevelCold* parentTlc = comp.xdgToplevels().cold(parentTl);
+        QVERIFY(parentTlc != nullptr);
+        QVERIFY(parentTlc->icon.name.empty());
+
+        wl_surface_commit(parentWin.surface);
+        clientA.pump(comp);
+        parentTlc = comp.xdgToplevels().cold(parentTl);
+        QVERIFY(parentTlc != nullptr);
+        QCOMPARE(parentTlc->icon.name, std::string("utilities-terminal"));
+        QCOMPARE(parentTlc->icon.buffers.size(), std::size_t{1});
+        QCOMPARE(parentTlc->icon.buffers.front().scale, 1);
+        QCOMPARE(parentTlc->icon.buffers.front().width, 32);
+        QCOMPARE(parentTlc->icon.buffers.front().pixels.size(), std::size_t{32 * 32 * 4});
+        xdg_toplevel_icon_v1_destroy(icon);
+
+        // 3. xdg_foreign_v2 cross-client export, import, set_parent_of, and revocation.
+        std::string exportedHandle;
+        zxdg_exported_v2* exp = zxdg_exporter_v2_export_toplevel(clientA.exporter, parentWin.surface);
+        static const zxdg_exported_v2_listener kExpListener = {
+            .handle =
+                [](void* data, zxdg_exported_v2*, const char* handle) {
+                    *static_cast<std::string*>(data) = handle ? handle : "";
+                },
+        };
+        zxdg_exported_v2_add_listener(exp, &kExpListener, &exportedHandle);
+        clientA.pump(comp);
+        QVERIFY(!exportedHandle.empty());
+        QCOMPARE(comp.xdgForeign().exportedCount(), std::size_t{1});
+
+        bool importedDestroyed = false;
+        zxdg_imported_v2* imp = zxdg_importer_v2_import_toplevel(clientB.importer, exportedHandle.c_str());
+        static const zxdg_imported_v2_listener kImpListener = {
+            .destroyed =
+                [](void* data, zxdg_imported_v2*) {
+                    *static_cast<bool*>(data) = true;
+                },
+        };
+        zxdg_imported_v2_add_listener(imp, &kImpListener, &importedDestroyed);
+        zxdg_imported_v2_set_parent_of(imp, childWin.surface);
+        clientB.pump(comp);
+
+        QCOMPARE(comp.xdgToplevels().hot(childTl)->foreignParent, parentTl);
+        auto childSnap = host.windowSnapshot(PhosphorHost::toWindowId(childView));
+        QVERIFY(childSnap.has_value());
+        QVERIFY(PhosphorCompositor::hasRole(childSnap->role, PhosphorCompositor::WindowRoleFlags::Transient));
+        QVERIFY(!importedDestroyed);
+
+        // Destroying exporter revokes foreign parent and notifies importer.
+        zxdg_exported_v2_destroy(exp);
+        clientA.pump(comp);
+        clientB.pump(comp);
+        QVERIFY(importedDestroyed);
+        QVERIFY(!comp.xdgToplevels().hot(childTl)->foreignParent.isValid());
+
+        zxdg_imported_v2_destroy(imp);
+        childWin.destroy();
+        parentWin.destroy();
+        clientA.pump(comp);
+        clientB.pump(comp);
+    }
+
+    void testLayoutTransactionAtomicAndTimeoutCrop()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        comp.setClockOverrideNs(10'000'000'000ULL);
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        TestToplevel winA;
+        TestToplevel winB;
+        QVERIFY(winA.create(client, comp, "app.a", "A", 600, 800));
+        QVERIFY(winB.create(client, comp, "app.b", "B", 600, 800));
+
+        QVERIFY(comp.stackingOrder().size() >= 2);
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const ViewId viewB = comp.stackingOrder().at(1);
+        QVERIFY(comp.setViewGeometry(viewA, RectI{0, 0, 600, 800}));
+        QVERIFY(comp.setViewGeometry(viewB, RectI{600, 0, 600, 800}));
+        client.pump(comp);
+
+        // Transaction 1: resize winA -> 800x800 and winB -> 400x800 atomically.
+        const std::array<LayoutTransactionTarget, 2> targets{
+            LayoutTransactionTarget{viewA, RectI{0, 0, 800, 800}, /*resizing=*/true},
+            LayoutTransactionTarget{viewB, RectI{800, 0, 400, 800}, /*resizing=*/true},
+        };
+        const std::uint64_t tx1 = comp.beginLayoutTransaction(targets);
+        QVERIFY(tx1 != 0);
+        QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+        client.pump(comp);
+
+        QCOMPARE(winA.lastConfigureWidth, 800);
+        QCOMPARE(winA.lastConfigureHeight, 800);
+        QVERIFY(winA.lastConfigureResizing);
+        QCOMPARE(winB.lastConfigureWidth, 400);
+        QCOMPARE(winB.lastConfigureHeight, 800);
+
+        // Only winA commits so far -> its commit MUST remain locked and neither view updates early!
+        QVERIFY(winA.commitSize(client, comp, 800, 800, winA.lastConfigureSerial));
+        comp.applyCommits();
+        QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+        QCOMPARE(comp.views().hot(viewA)->geometry, RectI(0, 0, 600, 800));
+        QCOMPARE(comp.views().hot(viewB)->geometry, RectI(600, 0, 600, 800));
+        QCOMPARE(comp.surfaces().hot(comp.views().hot(viewA)->surface)->committed.surfaceWidth, 600);
+
+        // Now winB commits -> BOTH update atomically in the exact same turn!
+        QVERIFY(winB.commitSize(client, comp, 400, 800, winB.lastConfigureSerial));
+        QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+        QCOMPARE(comp.layoutTransactions().completedCount(), std::uint64_t{1});
+        QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
+        QCOMPARE(comp.views().hot(viewA)->geometry, RectI(0, 0, 800, 800));
+        QCOMPARE(comp.views().hot(viewB)->geometry, RectI(800, 0, 400, 800));
+        QCOMPARE(comp.surfaces().hot(comp.views().hot(viewA)->surface)->committed.surfaceWidth, 800);
+        QCOMPARE(comp.surfaces().hot(comp.views().hot(viewB)->surface)->committed.surfaceWidth, 400);
+
+        // Transaction 2: winA commits on time, winB stalls past 200 ms deadline -> cropped, not stretched!
+        const std::array<LayoutTransactionTarget, 2> targets2{
+            LayoutTransactionTarget{viewA, RectI{0, 0, 1000, 800}, /*resizing=*/true},
+            LayoutTransactionTarget{viewB, RectI{1000, 0, 200, 800}, /*resizing=*/true},
+        };
+        const std::uint64_t tx2 = comp.beginLayoutTransaction(targets2);
+        QVERIFY(tx2 != 0);
+        client.pump(comp);
+
+        QVERIFY(winA.commitSize(client, comp, 1000, 800, winA.lastConfigureSerial));
+        comp.applyCommits();
+        QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+
+        // Advance clock 250 ms past deadline.
+        comp.setClockOverrideNs(10'250'000'000ULL);
+        comp.applyCommits();
+        QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+        QCOMPARE(comp.layoutTransactions().completedCount(), std::uint64_t{2});
+        QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{1});
+
+        QCOMPARE(comp.views().hot(viewA)->geometry, RectI(0, 0, 1000, 800));
+        QVERIFY(!comp.views().hot(viewA)->croppedLateClient);
+        QCOMPARE(comp.views().hot(viewB)->geometry, RectI(1000, 0, 200, 800));
+        QVERIFY(comp.views().hot(viewB)->croppedLateClient);
+        QVERIFY(hasNodeFlag(comp.scene().hot(comp.views().hot(viewB)->viewRootNode)->flags, NodeFlags::ClipChildren));
+
+        // Verify Scene::flatten crops winB's 400x800 surface to 200x800 with srcUv.u1 == 0.5 (zero stretching!).
+        auto drawList = comp.frameArena().makeVector<DrawListEntry>(16);
+        comp.scene().flattenAll(drawList);
+        bool foundCroppedB = false;
+        for (const DrawListEntry& e : drawList) {
+            if (e.view == viewB && e.kind == NodeKind::Surface) {
+                foundCroppedB = true;
+                QCOMPARE(e.globalGeometry, RectI(1000, 0, 200, 800));
+                QVERIFY(std::abs(e.srcUv[0] - 0.0f) < 1e-4f);
+                QVERIFY(std::abs(e.srcUv[2] - 0.5f) < 1e-4f);
+            }
+        }
+        QVERIFY(foundCroppedB);
+
+        // Once late client winB catches up, crop flag clears cleanly.
+        QVERIFY(winB.commitSize(client, comp, 200, 800, winB.lastConfigureSerial));
+        QVERIFY(!comp.views().hot(viewB)->croppedLateClient);
+        QVERIFY(!hasNodeFlag(comp.scene().hot(comp.views().hot(viewB)->viewRootNode)->flags, NodeFlags::ClipChildren));
+
+        winB.destroy();
+        winA.destroy();
+        client.pump(comp);
+    }
+
+    void testLiveInteractiveResizeTiledAtomicTransaction()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        comp.setClockOverrideNs(20'000'000'000ULL);
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-resize");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        // Put OUT-1 into deterministic autotile mode through EngineRuntime's real settings/layout router.
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        QVERIFY(rt->settings() != nullptr);
+        QVERIFY(rt->layoutManager() != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-test-split"), new DeterministicSplitAlgorithm(algoReg));
+        rt->settings()->setAutotileEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                              QStringLiteral("autotile:p6-test-split"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        TestToplevel winA;
+        TestToplevel winB;
+        QVERIFY(winA.create(client, comp, "app.a", "Left", 600, 800));
+        QVERIFY(winB.create(client, comp, "app.b", "Right", 600, 800));
+        QCoreApplication::processEvents();
+        client.pump(comp);
+
+        QVERIFY(comp.stackingOrder().size() >= 2);
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const ViewId viewB = comp.stackingOrder().at(1);
+        QCoreApplication::processEvents();
+        client.pump(comp);
+        if (winA.lastConfigureWidth > 0 && winA.lastConfigureHeight > 0) {
+            QVERIFY(winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight,
+                                    winA.lastConfigureSerial));
+        }
+        if (winB.lastConfigureWidth > 0 && winB.lastConfigureHeight > 0) {
+            QVERIFY(winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight,
+                                    winB.lastConfigureSerial));
+        }
+        const int initialWidthA = comp.views().hot(viewA)->geometry.width;
+        const int initialWidthB = comp.views().hot(viewB)->geometry.width;
+        QVERIFY(initialWidthA > 0 && initialWidthB > 0);
+        const int initialSumWidth = initialWidthA + initialWidthB;
+
+        // Start interactive resize drag on winA's right edge.
+        comp.injectPointerMotionAbsolute(100, static_cast<double>(initialWidthA), 400.0);
+        comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(comp.beginInteractiveResize(viewA, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+        QVERIFY(comp.interactiveGrab().handledByPlacement);
+
+        // Step 1, Step 2, Step 3 -> 1 atomic LayoutTransaction per pointer step!
+        const std::uint64_t txBefore = placement.interactiveResizeTransactionsStarted();
+        for (int dx : {40, 100, 160}) {
+            comp.injectPointerMotionAbsolute(static_cast<std::uint32_t>(110 + dx),
+                                             static_cast<double>(initialWidthA + dx), 400.0);
+            client.pump(comp);
+            QVERIFY(winA.lastConfigureWidth > initialWidthA);
+            QVERIFY(winB.lastConfigureWidth < initialWidthB);
+            QVERIFY(winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight,
+                                    winA.lastConfigureSerial));
+            QVERIFY(winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight,
+                                    winB.lastConfigureSerial));
+        }
+        QCOMPARE(placement.interactiveResizeTransactionsStarted() - txBefore, std::uint64_t{3});
+        QVERIFY(comp.views().hot(viewA)->geometry.width > initialWidthA);
+        QVERIFY(comp.views().hot(viewB)->geometry.width < initialWidthB);
+        QCOMPARE(comp.views().hot(viewA)->geometry.width + comp.views().hot(viewB)->geometry.width, initialSumWidth);
+
+        // Release button commits the interactive resize session.
+        comp.injectPointerButton(300, BTN_LEFT, false);
+        QCoreApplication::processEvents();
+        client.pump(comp);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QVERIFY(!comp.views().hot(viewA)->interactiveResizing);
+
+        // Start a second drag and cancel with Escape -> pre-resize geometries restore atomically.
+        const int committedWidthA = comp.views().hot(viewA)->geometry.width;
+        comp.injectPointerMotionAbsolute(310, static_cast<double>(committedWidthA), 400.0);
+        comp.injectPointerButton(311, BTN_LEFT, true);
+        QVERIFY(comp.beginInteractiveResize(viewA, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+        comp.injectPointerMotionAbsolute(320, static_cast<double>(committedWidthA - 100), 400.0);
+        client.pump(comp);
+        QVERIFY(
+            winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight, winA.lastConfigureSerial));
+        QVERIFY(
+            winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight, winB.lastConfigureSerial));
+        QVERIFY(comp.views().hot(viewA)->geometry.width < committedWidthA);
+
+        comp.injectKey(330, KEY_ESC, true);
+        comp.injectKey(331, KEY_ESC, false);
+        QCoreApplication::processEvents();
+        client.pump(comp);
+        QVERIFY(
+            winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight, winA.lastConfigureSerial));
+        QVERIFY(
+            winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight, winB.lastConfigureSerial));
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QCOMPARE(comp.views().hot(viewA)->geometry.width, committedWidthA);
+
+        winB.destroy();
+        winA.destroy();
+        client.pump(comp);
+    }
+
+    void testPhosphorHostAndIpcTargets()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{
+            OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .x = 0, .y = 0, .scale = 1.0},
+            OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 1280, .y = 0, .scale = 1.0},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-ipc");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        MockHostObserver hostObs;
+        placement.host()->addObserver(&hostObs);
+        auto removeObsGuard = qScopeGuard([&placement, &hostObs]() {
+            placement.host()->removeObserver(&hostObs);
+        });
+
+        // Verify per-output timers on PhosphorHost.
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId out1 = comp.outputs().ids().front();
+        const auto token = placement.host()->scheduleOutputTimer(PhosphorHost::toOutputId(out1), 1);
+        QVERIFY(token.isValid());
+        QTRY_COMPARE(hostObs.timerFiredCount, 1);
+        QCOMPARE(hostObs.lastFiredToken, token);
+
+        // Register windows, workspaces, placement IPC targets on IpcRouter.
+        PhosphorIpc::IpcRouter router;
+        WindowsIpcTarget windowsTarget(&comp, &placement, &router);
+        WorkspacesIpcTarget workspacesTarget(&comp, &placement, &router);
+        PlacementIpcTarget placementTarget(&comp, &placement);
+        QVERIFY(router.registerTarget(QStringLiteral("windows"), &windowsTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("workspaces"), &workspacesTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("placement"), &placementTarget));
+        auto unregisterTargets = qScopeGuard([&router]() {
+            router.unregisterTarget(QStringLiteral("placement"));
+            router.unregisterTarget(QStringLiteral("workspaces"));
+            router.unregisterTarget(QStringLiteral("windows"));
+        });
+
+        const QString sockPath = runtimeDir.dir.filePath(QStringLiteral("p6-ipc.sock"));
+        QVERIFY(router.start(sockPath));
+        auto stopRouter = qScopeGuard([&router]() {
+            router.stop();
+        });
+
+        // Connect a subscriber socket to verify workspaceChanged and windowOpened broadcasts.
+        QLocalSocket sub;
+        sub.connectToServer(sockPath);
+        QVERIFY(sub.waitForConnected(2000));
+        sub.write("{\"id\":1,\"type\":\"subscribe\",\"target\":\"windows\",\"signal\":\"windowOpened\"}\n");
+        sub.write("{\"id\":2,\"type\":\"subscribe\",\"target\":\"workspaces\",\"signal\":\"workspaceChanged\"}\n");
+        QVERIFY(sub.waitForBytesWritten(2000));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(router.hasSubscribers(QStringLiteral("windows"), QStringLiteral("windowOpened")));
+        QTRY_VERIFY(router.hasSubscribers(QStringLiteral("workspaces"), QStringLiteral("workspaceChanged")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "org.example.demo", "Demo App", 500, 350));
+        QCOMPARE(hostObs.addedCount, 1);
+
+        // Query windows.list via router.invoke().
+        const QVariantList winList = router.invoke(QStringLiteral("windows"), QStringLiteral("list"), {}).toList();
+        QCOMPARE(winList.size(), 1);
+        const QVariantMap winInfo = winList.first().toMap();
+        const QString stableId = winInfo.value(QStringLiteral("stableId")).toString();
+        QCOMPARE(winInfo.value(QStringLiteral("appId")).toString(), QStringLiteral("org.example.demo"));
+        QCOMPARE(winInfo.value(QStringLiteral("title")).toString(), QStringLiteral("Demo App"));
+
+        // Workspaces IPC: create workspace 2, move window there, activate workspace 2.
+        const QVariantMap ws2 =
+            router.invoke(QStringLiteral("workspaces"), QStringLiteral("create"), {QStringLiteral("Dev")}).toMap();
+        QCOMPARE(ws2.value(QStringLiteral("number")).toInt(), 2);
+        QVERIFY(
+            router.invoke(QStringLiteral("windows"), QStringLiteral("moveToWorkspace"), {stableId, QStringLiteral("2")})
+                .toBool());
+        QVERIFY(
+            router.invoke(QStringLiteral("workspaces"), QStringLiteral("activate"), {QStringLiteral("2")}).toBool());
+        QCOMPARE(comp.workspaces().hot(comp.activeWorkspace())->number, 2u);
+
+        // Windows IPC: setFloating, setFullscreen, moveToOutput, close.
+        QVERIFY(router.invoke(QStringLiteral("windows"), QStringLiteral("setFloating"), {stableId, true}).toBool());
+        QVERIFY(router.invoke(QStringLiteral("windows"), QStringLiteral("setFullscreen"), {stableId, true}).toBool());
+        QVERIFY(router.invoke(QStringLiteral("windows"), QStringLiteral("setFullscreen"), {stableId, false}).toBool());
+        QVERIFY(
+            router
+                .invoke(QStringLiteral("windows"), QStringLiteral("moveToOutput"), {stableId, QStringLiteral("OUT-2")})
+                .toBool());
+
+        // Placement IPC status check.
+        const QVariantMap status = router.invoke(QStringLiteral("placement"), QStringLiteral("status"), {}).toMap();
+        QVERIFY(status.value(QStringLiteral("running")).toBool());
+        QVERIFY(status.value(QStringLiteral("inProcess")).toBool());
+
+        // Verify broadcast event frames arrived on the subscriber socket (NDJSON event frames carry subscriptionId +
+        // args).
+        QByteArray payload;
+        bool sawWindowOpenedEvent = false;
+        bool sawWorkspaceChangedEvent = false;
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&]() {
+                if (sub.bytesAvailable() > 0 || sub.waitForReadyRead(20)) {
+                    payload.append(sub.readAll());
+                }
+                const QList<QByteArray> lines = payload.split('\n');
+                for (const QByteArray& line : lines) {
+                    if (line.trimmed().isEmpty()) {
+                        continue;
+                    }
+                    const QJsonObject obj = QJsonDocument::fromJson(line).object();
+                    if (obj.value(QStringLiteral("type")).toString() != QLatin1String("event")) {
+                        continue;
+                    }
+                    const QJsonArray args = obj.value(QStringLiteral("args")).toArray();
+                    if (args.isEmpty()) {
+                        continue;
+                    }
+                    const QJsonObject first = args.at(0).toObject();
+                    if (first.value(QStringLiteral("appId")).toString() == QLatin1String("org.example.demo")) {
+                        sawWindowOpenedEvent = true;
+                    }
+                    if (first.value(QStringLiteral("name")).toString() == QLatin1String("Dev")
+                        && first.value(QStringLiteral("active")).toBool()) {
+                        sawWorkspaceChangedEvent = true;
+                    }
+                }
+                return sawWindowOpenedEvent && sawWorkspaceChangedEvent;
+            }(),
+            3000);
+
+        // Close window via IPC sends xdg_toplevel.close.
+        QVERIFY(router.invoke(QStringLiteral("windows"), QStringLiteral("close"), {stableId}).toBool());
+        client.pump(comp);
+        QVERIFY(win.closeReceived);
+
+        win.destroy();
+        client.pump(comp);
+        QCOMPARE(hostObs.closedCount, 1);
+    }
+
+    void testCommitQueueReentrancyAndStaleCropGuard()
+    {
+        // 1. Re-entrant drainReady() from inside an apply callback must not corrupt the wave.
+        CommitQueueManager queues;
+        const SurfaceId surfA = SurfaceId::pack(1, 1);
+        const SurfaceId surfB = SurfaceId::pack(2, 1);
+        const CommitId cA = queues.enqueue(surfA, SurfaceStateSnapshot{}, 0);
+        const CommitId cB = queues.enqueue(surfB, SurfaceStateSnapshot{}, 1);
+        QVERIFY(cA.isValid() && cB.isValid());
+
+        std::vector<SurfaceId> appliedOrder;
+        bool unlockedB = false;
+        std::size_t reentrantApplied = 99;
+        const std::size_t applied = queues.drainReady([&](SurfaceId sid, SurfaceStateSnapshot&&) {
+            appliedOrder.push_back(sid);
+            if (sid == surfA) {
+                unlockedB = queues.unlock(cB);
+                // Re-entrant call must be a safe no-op; outer loop drains surfB on the next wave.
+                reentrantApplied = queues.drainReady([&](SurfaceId, SurfaceStateSnapshot&&) {
+                    appliedOrder.push_back(SurfaceId::pack(99, 1));
+                });
+            }
+        });
+        QVERIFY(unlockedB);
+        QCOMPARE(reentrantApplied, std::size_t{0});
+        QCOMPARE(applied, std::size_t{2});
+        QCOMPARE(appliedOrder.size(), std::size_t{2});
+        QCOMPARE(appliedOrder[0], surfA);
+        QCOMPARE(appliedOrder[1], surfB);
+
+        // 2. Stale ack_configure must not uncrop a late client before its transaction configure serial is acked.
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        comp.setClockOverrideNs(50'000'000'000ULL);
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.stale", "Stale", 600, 400));
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+
+        // Trigger an earlier configure serial, then start a transaction that times out.
+        QVERIFY(comp.setViewGeometry(vid, RectI{0, 0, 500, 400}));
+        client.pump(comp);
+        const std::uint32_t earlierSerial = win.lastConfigureSerial;
+
+        const LayoutTransactionTarget target{vid, RectI{0, 0, 250, 400}, /*resizing=*/true};
+        QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        client.pump(comp);
+        const std::uint32_t txSerial = win.lastConfigureSerial;
+        QVERIFY(txSerial != earlierSerial);
+
+        comp.setClockOverrideNs(50'300'000'000ULL);
+        comp.applyCommits();
+        QVERIFY(comp.views().hot(vid)->croppedLateClient);
+
+        // Acking the earlier (stale) serial MUST keep croppedLateClient set.
+        QVERIFY(win.commitSize(client, comp, 200, 400, earlierSerial));
+        QVERIFY(comp.views().hot(vid)->croppedLateClient);
+
+        // Acking the transaction serial clears croppedLateClient.
+        QVERIFY(win.commitSize(client, comp, 250, 400, txSerial));
+        QVERIFY(!comp.views().hot(vid)->croppedLateClient);
+
+        // 3. Externally locked committed entry that times out must still set croppedLateClient.
+        const LayoutTransactionTarget targetExt{vid, RectI{0, 0, 180, 400}, /*resizing=*/true};
+        QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&targetExt, 1)) != 0);
+        client.pump(comp);
+        const std::uint32_t extSerial = win.lastConfigureSerial;
+        const SurfaceId surfId = comp.views().hot(vid)->surface;
+        SurfaceStateSnapshot extSnap;
+        extSnap.xdgState.hasAckedSerial = true;
+        extSnap.xdgState.ackedSerial = extSerial;
+        // Enqueue with an external lock (e.g., explicit sync fence / commit timing) and register with transaction.
+        const CommitId extCommit = comp.commitQueues().enqueue(surfId, std::move(extSnap), /*initialLocks=*/1);
+        QVERIFY(extCommit.isValid());
+        QVERIFY(comp.layoutTransactions().onSurfaceCommitQueued(surfId, extSerial, extCommit, comp.commitQueues()));
+        QCOMPARE(comp.commitQueues().lockCount(extCommit), 2u);
+        // Must NOT complete early while external lock is held.
+        QVERIFY(!comp.layoutTransactions().tryComplete(comp, 50'350'000'000ULL));
+        // On timeout, transaction unlocks its own lock (leaving external lock == 1) and MUST crop.
+        comp.setClockOverrideNs(50'600'000'000ULL);
+        comp.applyCommits();
+        QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+        QVERIFY(comp.views().hot(vid)->croppedLateClient);
+        // Once external lock releases and drains, crop clears cleanly.
+        QVERIFY(comp.commitQueues().unlock(extCommit));
+        comp.applyCommits();
+        QVERIFY(!comp.views().hot(vid)->croppedLateClient);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    void testXdgShellProtocolAndInteractiveGrabs()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.proto", "Proto", 400, 300));
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 400, 300}));
+        client.pump(comp);
+
+        // 1. Idempotent set_maximized must still send a configure event per xdg-shell spec.
+        const int beforeFirstMax = win.configureCount;
+        xdg_toplevel_set_maximized(win.toplevel);
+        client.pump(comp);
+        QVERIFY(win.configureCount > beforeFirstMax);
+        const int beforeSecondMax = win.configureCount;
+        xdg_toplevel_set_maximized(win.toplevel);
+        client.pump(comp);
+        QVERIFY(win.configureCount > beforeSecondMax);
+        xdg_toplevel_unset_maximized(win.toplevel);
+        client.pump(comp);
+        QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 400, 300}));
+        client.pump(comp);
+
+        // 2. Interactive resize grab revokes pointer focus and emits post-resize configure without RESIZING.
+        comp.injectPointerMotionAbsolute(10, 200.0, 200.0);
+        client.pump(comp);
+        QVERIFY(client.pointerEnterCount >= 1);
+        const int leavesBeforeGrab = client.pointerLeaveCount;
+
+        comp.injectPointerButton(20, BTN_LEFT, true);
+        client.pump(comp);
+        QVERIFY(client.lastButtonSerial != 0);
+
+        xdg_toplevel_resize(win.toplevel, client.seat, client.lastButtonSerial, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT);
+        client.pump(comp);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::Resize);
+        QVERIFY(client.pointerLeaveCount > leavesBeforeGrab);
+
+        const int cfgBeforeRelease = win.configureCount;
+        comp.injectPointerButton(30, BTN_LEFT, false);
+        client.pump(comp);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QVERIFY(win.configureCount > cfgBeforeRelease);
+        QVERIFY(!win.lastConfigureResizing);
+
+        // 2b. Cancelling a non-placement interactive resize while an in-flight resize transaction is
+        // pending must cancel that transaction so the restored startGeometry is not overwritten.
+        const RectI startBeforeCancel = comp.views().hot(vid)->geometry;
+        const std::uint32_t staleSerial = client.lastButtonSerial;
+        // Replaying the released button's serial while pressing on empty background must be rejected.
+        comp.injectPointerMotionAbsolute(35, 5.0, 5.0);
+        comp.injectPointerButton(36, BTN_LEFT, true);
+        client.pump(comp);
+        xdg_toplevel_resize(win.toplevel, client.seat, staleSerial, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT);
+        client.pump(comp);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        comp.injectPointerButton(37, BTN_LEFT, false);
+        client.pump(comp);
+
+        // Start a real resize, move pointer (starts in-flight transaction), then cancel with Escape.
+        comp.injectPointerMotionAbsolute(40, 200.0, 200.0);
+        comp.injectPointerButton(41, BTN_LEFT, true);
+        client.pump(comp);
+        xdg_toplevel_resize(win.toplevel, client.seat, client.lastButtonSerial, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT);
+        client.pump(comp);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::Resize);
+        comp.injectPointerMotionAbsolute(42, 320.0, 200.0);
+        client.pump(comp);
+        QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+        const int cfgBeforeCancel = win.configureCount;
+        comp.injectKey(43, KEY_ESC, true);
+        comp.injectKey(44, KEY_ESC, false);
+        client.pump(comp);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+        QCOMPARE(comp.views().hot(vid)->geometry, startBeforeCancel);
+        QVERIFY(win.configureCount > cfgBeforeCancel);
+        QVERIFY(!win.lastConfigureResizing);
+        comp.injectPointerButton(45, BTN_LEFT, false);
+        client.pump(comp);
+
+        // 3. Invalid resize edges (TOP | BOTTOM) posts XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE protocol error.
+        TestClient badClient;
+        QVERIFY(badClient.connect(comp.display().socketName(), comp));
+        TestToplevel badWin;
+        QVERIFY(badWin.create(badClient, comp, "app.bad", "Bad", 200, 200));
+        xdg_toplevel_resize(badWin.toplevel, badClient.seat, 1,
+                            XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM);
+        badClient.pump(comp);
+        QVERIFY(wl_display_get_error(badClient.display) == EPROTO);
+        const std::uint32_t errCode = wl_display_get_protocol_error(badClient.display, nullptr, nullptr);
+        QCOMPARE(errCode, static_cast<std::uint32_t>(XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE));
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    void testIconNoBufferAndForeignToplevelDestroy()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        // 1. Destroying wl_buffer while attached to live xdg_toplevel_icon_v1 posts NO_BUFFER error.
+        {
+            TestClient iconClient;
+            QVERIFY(iconClient.connect(comp.display().socketName(), comp));
+            QVERIFY(iconClient.iconManager != nullptr);
+            TestShmBuffer buf;
+            QVERIFY(buf.create(iconClient.shm, 16, 16));
+            xdg_toplevel_icon_v1* icon = xdg_toplevel_icon_manager_v1_create_icon(iconClient.iconManager);
+            xdg_toplevel_icon_v1_add_buffer(icon, buf.buffer, 1);
+            iconClient.pump(comp);
+            buf.destroy();
+            iconClient.pump(comp);
+            QVERIFY(wl_display_get_error(iconClient.display) == EPROTO);
+            const std::uint32_t errCode = wl_display_get_protocol_error(iconClient.display, nullptr, nullptr);
+            QCOMPARE(errCode, static_cast<std::uint32_t>(XDG_TOPLEVEL_ICON_V1_ERROR_NO_BUFFER));
+            xdg_toplevel_icon_v1_destroy(icon);
+        }
+
+        // 2. Destroying the exported xdg_toplevel (while keeping wl_surface alive) revokes the export.
+        TestClient clientA;
+        TestClient clientB;
+        QVERIFY(clientA.connect(comp.display().socketName(), comp));
+        QVERIFY(clientB.connect(comp.display().socketName(), comp));
+        TestToplevel parentWin;
+        QVERIFY(parentWin.create(clientA, comp, "app.fgnp", "FgnParent", 400, 300));
+
+        std::string handle;
+        zxdg_exported_v2* exp = zxdg_exporter_v2_export_toplevel(clientA.exporter, parentWin.surface);
+        static const zxdg_exported_v2_listener kExpL = {
+            .handle =
+                [](void* d, zxdg_exported_v2*, const char* h) {
+                    *static_cast<std::string*>(d) = h ? h : "";
+                },
+        };
+        zxdg_exported_v2_add_listener(exp, &kExpL, &handle);
+        clientA.pump(comp);
+        QVERIFY(!handle.empty());
+
+        bool revoked = false;
+        zxdg_imported_v2* imp = zxdg_importer_v2_import_toplevel(clientB.importer, handle.c_str());
+        static const zxdg_imported_v2_listener kImpL = {
+            .destroyed =
+                [](void* d, zxdg_imported_v2*) {
+                    *static_cast<bool*>(d) = true;
+                },
+        };
+        zxdg_imported_v2_add_listener(imp, &kImpL, &revoked);
+        clientB.pump(comp);
+        QVERIFY(!revoked);
+
+        // Destroy ONLY xdg_toplevel while keeping parentWin.surface alive.
+        xdg_toplevel_destroy(parentWin.toplevel);
+        parentWin.toplevel = nullptr;
+        clientA.pump(comp);
+        clientB.pump(comp);
+        QVERIFY(revoked);
+
+        zxdg_imported_v2_destroy(imp);
+        zxdg_exported_v2_destroy(exp);
+        parentWin.destroy();
+        clientA.pump(comp);
+        clientB.pump(comp);
+    }
+
+    void testLiveViewsPreservedAndWorkspaceOrderingAndDragTransport()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-regressions");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        // 1. Ordered workspaces stay in creation order after removing a middle workspace.
+        const WorkspaceId ws1 = comp.activeWorkspace();
+        const WorkspaceId ws2 = comp.createWorkspace("Two");
+        const WorkspaceId ws3 = comp.createWorkspace("Three");
+        QCOMPARE(comp.orderedWorkspaces().size(), std::size_t{3});
+        QCOMPARE(comp.workspacePosition(ws1), 1u);
+        QCOMPARE(comp.workspacePosition(ws2), 2u);
+        QCOMPARE(comp.workspacePosition(ws3), 3u);
+        QVERIFY(comp.removeWorkspace(ws2));
+        QCOMPARE(comp.orderedWorkspaces().size(), std::size_t{2});
+        QCOMPARE(comp.orderedWorkspaces()[0], ws1);
+        QCOMPARE(comp.orderedWorkspaces()[1], ws3);
+        QCOMPARE(comp.workspacePosition(ws3), 2u);
+        QCOMPARE(comp.workspaceAtPosition(2), ws3);
+
+        // 2. WindowDrag transport methods (beginDrag / updateDragCursor / endDrag) execute cleanly.
+        MockHostObserver hostObs;
+        placement.host()->addObserver(&hostObs);
+        auto removeObs = qScopeGuard([&placement, &hostObs]() {
+            placement.host()->removeObserver(&hostObs);
+        });
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.drag", "DragWin", 400, 300));
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        const QString stableId = QString::fromStdString(comp.views().cold(vid)->stableId);
+
+        placement.onDragStarted(PhosphorHost::toWindowId(vid), stableId, QRectF(0, 0, 400, 300));
+        placement.onDragMoved(stableId, QPointF(200, 200));
+        placement.onDragStopped(PhosphorHost::toWindowId(vid), stableId, /*cancelled=*/true);
+        QCoreApplication::processEvents();
+
+        // 3. Closing a view after an interactive resize MUST still emit onWindowClosed (m_liveViews preserved!).
+        comp.injectPointerMotionAbsolute(10, 400.0, 150.0);
+        comp.injectPointerButton(11, BTN_LEFT, true);
+        QVERIFY(comp.beginInteractiveResize(vid, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+        comp.injectPointerButton(12, BTN_LEFT, false);
+        client.pump(comp);
+
+        win.destroy();
+        client.pump(comp);
+        QCOMPARE(hostObs.closedCount, 1);
+    }
+};
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    TestPhase6Placement tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase6_placement.moc"

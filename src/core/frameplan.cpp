@@ -174,6 +174,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.node = e.node;
         item.surface = e.surface;
         item.dstPixels = dstPx;
+        item.srcUv = e.srcUv;
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;
         for (std::size_t c = 0; c < 4; ++c) {
@@ -278,6 +279,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         && !hasQuadFormatFlag(outPlan.draws[0].formatFlags, QuadFormatFlags::YInvert)
         && outPlan.draws[0].dstPixels.x == 0 && outPlan.draws[0].dstPixels.y == 0
         && outPlan.draws[0].dstPixels.width == oh->pixelWidth && outPlan.draws[0].dstPixels.height == oh->pixelHeight
+        && outPlan.draws[0].srcUv == std::array<float, 4>{0.0f, 0.0f, 1.0f, 1.0f}
         && outPlan.draws[0].cornerRadiiPx == std::array<std::uint16_t, 4>{0, 0, 0, 0};
 }
 

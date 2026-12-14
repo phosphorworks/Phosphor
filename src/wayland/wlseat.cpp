@@ -113,6 +113,11 @@ void WlSeatGlobal::clearBindings()
     m_seatBindings.clear();
     m_compositor = nullptr;
     m_pointerFrameDirty = false;
+    m_hasLastButtonPress = false;
+    m_lastButtonSerial = 0;
+    m_lastButtonClient = nullptr;
+    m_lastButtonSurface = {};
+    m_lastButtonCode = 0;
 }
 
 bool WlSeatGlobal::isPrivilegedGlobal(const wl_global* global) const noexcept
@@ -399,19 +404,60 @@ void WlSeatGlobal::sendPointerButton(std::uint32_t timeMs, std::uint32_t button,
     if (!m_compositor) {
         return;
     }
+    auto clearLastButtonPress = [this]() {
+        m_hasLastButtonPress = false;
+        m_lastButtonSerial = 0;
+        m_lastButtonClient = nullptr;
+        m_lastButtonSurface = {};
+        m_lastButtonCode = 0;
+    };
+    if (!pressed && m_hasLastButtonPress && button == m_lastButtonCode) {
+        clearLastButtonPress();
+    }
     const SurfaceId focus = m_compositor->input().pointerFocus();
     wl_client* const client = surfaceClient(focus);
     if (!client) {
+        if (pressed) {
+            clearLastButtonPress();
+        }
         return;
     }
     const std::uint32_t serial = m_compositor->display().nextSerial();
     const std::uint32_t state = pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
+    bool delivered = false;
     for (auto& [res, binding] : m_pointerBindings) {
         if (binding && binding->client == client) {
             wl_pointer_send_button(res, serial, timeMs, button, state);
             m_pointerFrameDirty = true;
+            delivered = true;
         }
     }
+    if (pressed) {
+        if (delivered) {
+            m_hasLastButtonPress = true;
+            m_lastButtonSerial = serial;
+            m_lastButtonClient = client;
+            m_lastButtonSurface = focus;
+            m_lastButtonCode = button;
+        } else {
+            clearLastButtonPress();
+        }
+    }
+}
+
+bool WlSeatGlobal::matchesLastButtonPress(wl_client* client, std::uint32_t serial,
+                                          std::uint32_t* outButton) const noexcept
+{
+    if (!m_hasLastButtonPress || !client || serial == 0) {
+        return false;
+    }
+    if (m_lastButtonClient != client || m_lastButtonSerial != serial) {
+        return false;
+    }
+    if (outButton) {
+        *outButton = m_lastButtonCode;
+    }
+    return true;
 }
 
 void WlSeatGlobal::sendPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
@@ -814,6 +860,13 @@ void WlSeatGlobal::onSurfaceUnmapped(SurfaceId surfaceId)
     if (m_compositor->input().keyboardFocus() == surfaceId) {
         setKeyboardFocus(SurfaceId{});
     }
+    if (m_hasLastButtonPress && m_lastButtonSurface == surfaceId) {
+        m_hasLastButtonPress = false;
+        m_lastButtonSerial = 0;
+        m_lastButtonClient = nullptr;
+        m_lastButtonSurface = {};
+        m_lastButtonCode = 0;
+    }
     if (m_compositor->input().cursorState().surface == surfaceId) {
         m_compositor->input().cursorState().surface = SurfaceId{};
         m_compositor->input().cursorState().hasSurface = false;
@@ -872,6 +925,22 @@ void WlSeatGlobal::seatGetPointer(wl_client* client, wl_resource* resource, std:
             for (auto& [csRes, csBind] : bind->owner->m_cursorShapeBindings) {
                 if (csBind && csBind->pointerBinding == bind) {
                     csBind->pointerBinding = nullptr;
+                }
+            }
+            if (bind->owner->m_hasLastButtonPress && bind->owner->m_lastButtonClient == bind->client) {
+                bool otherPointerForClient = false;
+                for (const auto& [otherRes, otherBind] : bind->owner->m_pointerBindings) {
+                    if (otherRes != r && otherBind && otherBind->client == bind->client) {
+                        otherPointerForClient = true;
+                        break;
+                    }
+                }
+                if (!otherPointerForClient) {
+                    bind->owner->m_hasLastButtonPress = false;
+                    bind->owner->m_lastButtonSerial = 0;
+                    bind->owner->m_lastButtonClient = nullptr;
+                    bind->owner->m_lastButtonSurface = {};
+                    bind->owner->m_lastButtonCode = 0;
                 }
             }
             bind->owner->m_pointerBindings.erase(r);

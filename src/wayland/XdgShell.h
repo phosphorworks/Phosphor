@@ -48,6 +48,9 @@ public:
     /// Send xdg_popup.popup_done when a popup is dismissed (e.g. parent destroyed).
     void sendPopupDone(XdgPopupId popupId);
 
+    /// Resolve an xdg_toplevel wl_resource* back to its generational XdgToplevelId.
+    [[nodiscard]] XdgToplevelId toplevelIdFromResource(wl_resource* resource) const noexcept;
+
     static constexpr std::uint32_t Version = 6;
 
 private:

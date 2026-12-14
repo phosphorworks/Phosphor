@@ -77,7 +77,14 @@ public:
 
     [[nodiscard]] std::uint32_t nextSerial() noexcept
     {
-        return m_display ? wl_display_next_serial(m_display) : 0;
+        if (!m_display) {
+            return 0;
+        }
+        std::uint32_t serial = wl_display_next_serial(m_display);
+        if (serial == 0) {
+            serial = wl_display_next_serial(m_display);
+        }
+        return serial;
     }
 
     [[nodiscard]] ClientId trackClient(wl_client* client);

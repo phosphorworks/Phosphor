@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Handle.h>
+#include <core/RectRegion.h>
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace Phosphor {
+
+class CommitQueueManager;
+class Compositor;
+
+/// One window's target rectangle inside an atomic multi-window layout transaction.
+struct LayoutTransactionTarget
+{
+    ViewId view;
+    RectI targetGeometry;
+    bool resizing = false;
+};
+
+/// Active per-window tracking entry inside a running layout transaction.
+struct LayoutTransactionEntry
+{
+    ViewId view;
+    SurfaceId surface;
+    XdgToplevelId toplevel;
+    RectI targetGeometry;
+    std::uint32_t configureSerial = 0;
+    CommitId lockedCommit;
+    bool committed = false;
+    bool resizing = false;
+};
+
+/**
+ * @brief Atomic multi-window layout transaction coordinator (workspace#32, #39).
+ *
+ * Sends xdg_toplevel configures to all affected windows, locks their matching
+ * queued commits via CommitQueueManager::lock() so no window visibly updates
+ * early, and unlocks + repositions every window in the exact same frame once
+ * all clients commit or the deadline expires (cropping late clients rather than
+ * stretching their buffers).
+ *
+ * Non-QObject Qt-free core component.
+ */
+class LayoutTransactionManager
+{
+public:
+    static constexpr std::uint64_t kDefaultTimeoutNs = 200'000'000ULL; // 200 ms
+
+    LayoutTransactionManager() = default;
+
+    /// Start a new atomic layout transaction covering @p targets.
+    /// Supersedes any in-flight transaction (unlocking its held commits first).
+    /// Returns the non-zero transaction id, or 0 if no live views were targeted.
+    std::uint64_t beginTransaction(Compositor& compositor, std::span<const LayoutTransactionTarget> targets,
+                                   std::uint64_t nowNs, std::uint64_t timeoutNs = kDefaultTimeoutNs);
+
+    /// Intercept a queued commit whose xdg_surface acked @p ackedSerial.
+    /// Locks @p commitId in @p queues if it satisfies an active transaction entry.
+    bool onSurfaceCommitQueued(SurfaceId surface, std::uint32_t ackedSerial, CommitId commitId,
+                               CommitQueueManager& queues);
+
+    /// Remove a view from the active transaction when it closes or unmaps.
+    void onViewDestroyed(ViewId view, CommitQueueManager& queues);
+
+    /// Complete the active transaction if all live entries committed or nowNs >= deadline.
+    /// Atomically applies view geometry + crop flags and unlocks all held commits.
+    /// Returns true if a transaction completed on this call.
+    bool tryComplete(Compositor& compositor, std::uint64_t nowNs);
+
+    /// Cancel any in-flight transaction, reset resizing flags, and unlock all held commits.
+    void cancel(Compositor& compositor);
+
+    [[nodiscard]] bool hasActiveTransaction() const noexcept
+    {
+        return m_active;
+    }
+
+    [[nodiscard]] std::uint64_t activeTransactionId() const noexcept
+    {
+        return m_active ? m_activeId : 0;
+    }
+
+    [[nodiscard]] std::uint64_t completedCount() const noexcept
+    {
+        return m_completedCount;
+    }
+
+    [[nodiscard]] std::uint64_t timedOutCount() const noexcept
+    {
+        return m_timedOutCount;
+    }
+
+    [[nodiscard]] const std::vector<LayoutTransactionEntry>& activeEntries() const noexcept
+    {
+        return m_entries;
+    }
+
+private:
+    static bool serialReached(std::uint32_t acked, std::uint32_t expected) noexcept
+    {
+        return static_cast<std::int32_t>(acked - expected) >= 0;
+    }
+
+    std::uint64_t m_nextId = 1;
+    std::uint64_t m_activeId = 0;
+    std::uint64_t m_startNs = 0;
+    std::uint64_t m_deadlineNs = 0;
+    std::uint64_t m_completedCount = 0;
+    std::uint64_t m_timedOutCount = 0;
+    bool m_active = false;
+    std::vector<LayoutTransactionEntry> m_entries;
+};
+
+} // namespace Phosphor

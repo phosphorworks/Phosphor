@@ -11,7 +11,7 @@ SPDX-FileCopyrightText = "2026 Phosphor Works Team"
 SPDX-License-Identifier = "CC0-1.0"
 
 [[annotations]]
-path = ["src/qpa/phosphor_qpa.json"]
+path = ["src/qpa/phosphor_qpa.json", "data/placement-hosts/phosphor.json"]
 SPDX-FileCopyrightText = "2026 Phosphor Works Team"
 SPDX-License-Identifier = "GPL-3.0-or-later"
 

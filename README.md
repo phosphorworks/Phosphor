@@ -37,11 +37,11 @@ Phosphor does not publish packages yet. Build Phosphor from source during develo
 
 Build requirements:
 
-- CMake 3.25 or newer and Ninja
+- CMake 3.25 or newer, Ninja, and Extra CMake Modules (ECM) 6.26 or newer
 - A C/C++20 compiler
-- Qt 6.11 or newer (`Core`, `Gui` with private headers, `DBus`, `Network`, `Qml`, `ShaderTools`, and `Test`)
+- Qt 6.11 or newer (`Concurrent`, `Core`, `DBus`, `Gui` with private headers, `Network`, `Qml`, `Quick`, `QuickControls2`, `ShaderTools` with private headers, `Svg`, `WaylandClient` with private headers, `Widgets`, and `Test`)
 - Vulkan headers and a Vulkan driver (with Khronos validation layers for tests)
-- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.32 or newer, `libdrm` 2.4.100 or newer, and `xkbcommon` 1.5 or newer
+- `pkg-config`, `wayland-server` 1.22 or newer, `wayland-client` 1.22 or newer, `wayland-protocols` 1.37 or newer, `libdrm` 2.4.100 or newer, and `xkbcommon` 1.5 or newer
 - `wayland-scanner` and optional `wayland-info`
 
 1. Run the `dev` workflow to configure, build, and test:

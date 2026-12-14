@@ -421,6 +421,7 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                 }
                 if (XdgToplevelHot* tl = tb->compositor->xdgToplevels().hot(tb->id)) {
                     tl->parent = parentId;
+                    tl->foreignParent = {};
                 }
             },
         .set_title =
@@ -436,6 +437,7 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                     if (ViewCold* vc = tb->compositor->views().cold(h->view)) {
                         vc->title = title ? title : "";
                     }
+                    tb->compositor->notifyViewMetadataChanged(h->view);
                 }
             },
         .set_app_id =
@@ -451,11 +453,34 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                     if (ViewCold* vc = tb->compositor->views().cold(h->view)) {
                         vc->appId = appId ? appId : "";
                     }
+                    tb->compositor->notifyViewMetadataChanged(h->view);
                 }
             },
         .show_window_menu = [](wl_client*, wl_resource*, wl_resource*, std::uint32_t, std::int32_t, std::int32_t) { },
-        .move = [](wl_client*, wl_resource*, wl_resource*, std::uint32_t) { },
-        .resize = [](wl_client*, wl_resource*, wl_resource*, std::uint32_t, std::uint32_t) { },
+        .move =
+            [](wl_client* c, wl_resource* r, wl_resource* /*seat*/, std::uint32_t serial) {
+                auto* tb = static_cast<ResourceBinding<XdgToplevelId>*>(wl_resource_get_user_data(r));
+                if (tb && tb->compositor) {
+                    tb->compositor->requestInteractiveMove(tb->id, c, serial);
+                }
+            },
+        .resize =
+            [](wl_client* c, wl_resource* r, wl_resource* /*seat*/, std::uint32_t serial, std::uint32_t edges) {
+                constexpr std::uint32_t kAllEdges = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM
+                    | XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+                constexpr std::uint32_t kVerticalBoth = XDG_TOPLEVEL_RESIZE_EDGE_TOP | XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+                constexpr std::uint32_t kHorizontalBoth =
+                    XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+                if ((edges & ~kAllEdges) != 0 || (edges & kVerticalBoth) == kVerticalBoth
+                    || (edges & kHorizontalBoth) == kHorizontalBoth) {
+                    wl_resource_post_error(r, XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE, "invalid resize edges");
+                    return;
+                }
+                auto* tb = static_cast<ResourceBinding<XdgToplevelId>*>(wl_resource_get_user_data(r));
+                if (tb && tb->compositor) {
+                    tb->compositor->requestInteractiveResize(tb->id, c, serial, edges);
+                }
+            },
         .set_max_size =
             [](wl_client* /*c*/, wl_resource* r, std::int32_t width, std::int32_t height) {
                 if (width < 0 || height < 0) {
@@ -499,11 +524,11 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                     return;
                 }
                 if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    h->maximized = true;
-                    if (const XdgSurfaceHot* xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface)) {
-                        if (xdg->initialConfigureSent) {
-                            tb->compositor->xdgShell().sendToplevelConfigure(tb->id, 0, 0);
-                        }
+                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
+                    if (xdg && xdg->initialConfigureSent) {
+                        tb->compositor->setViewMaximized(h->view, true, /*forceConfigure=*/true);
+                    } else {
+                        h->maximized = true;
                     }
                 }
             },
@@ -514,11 +539,11 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                     return;
                 }
                 if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    h->maximized = false;
-                    if (const XdgSurfaceHot* xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface)) {
-                        if (xdg->initialConfigureSent) {
-                            tb->compositor->xdgShell().sendToplevelConfigure(tb->id, 0, 0);
-                        }
+                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
+                    if (xdg && xdg->initialConfigureSent) {
+                        tb->compositor->setViewMaximized(h->view, false, /*forceConfigure=*/true);
+                    } else {
+                        h->maximized = false;
                     }
                 }
             },
@@ -529,11 +554,11 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                     return;
                 }
                 if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    h->fullscreen = true;
-                    if (const XdgSurfaceHot* xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface)) {
-                        if (xdg->initialConfigureSent) {
-                            tb->compositor->xdgShell().sendToplevelConfigure(tb->id, 0, 0);
-                        }
+                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
+                    if (xdg && xdg->initialConfigureSent) {
+                        tb->compositor->setViewFullscreen(h->view, true, /*forceConfigure=*/true);
+                    } else {
+                        h->fullscreen = true;
                     }
                 }
             },
@@ -544,15 +569,24 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                     return;
                 }
                 if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    h->fullscreen = false;
-                    if (const XdgSurfaceHot* xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface)) {
-                        if (xdg->initialConfigureSent) {
-                            tb->compositor->xdgShell().sendToplevelConfigure(tb->id, 0, 0);
-                        }
+                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
+                    if (xdg && xdg->initialConfigureSent) {
+                        tb->compositor->setViewFullscreen(h->view, false, /*forceConfigure=*/true);
+                    } else {
+                        h->fullscreen = false;
                     }
                 }
             },
-        .set_minimized = [](wl_client*, wl_resource*) { },
+        .set_minimized =
+            [](wl_client* /*c*/, wl_resource* r) {
+                auto* tb = static_cast<ResourceBinding<XdgToplevelId>*>(wl_resource_get_user_data(r));
+                if (!tb || !tb->compositor) {
+                    return;
+                }
+                if (const XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
+                    tb->compositor->setViewMinimized(h->view, true);
+                }
+            },
     };
 
     auto binding = std::make_unique<ResourceBinding<XdgToplevelId>>(
@@ -833,6 +867,18 @@ void XdgShellGlobal::sendPopupDone(XdgPopupId popupId)
             xdg_popup_send_popup_done(popc->resource);
         }
     }
+}
+
+XdgToplevelId XdgShellGlobal::toplevelIdFromResource(wl_resource* resource) const noexcept
+{
+    if (!resource) {
+        return {};
+    }
+    const auto it = m_toplevelBindings.find(resource);
+    if (it == m_toplevelBindings.end() || !it->second) {
+        return {};
+    }
+    return it->second->id;
 }
 
 void XdgShellGlobal::bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)

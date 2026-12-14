@@ -76,6 +76,7 @@ private:
     std::vector<SurfaceId> m_surfacesWithReadyCommits;
     std::unordered_set<SurfaceId> m_readySet;
     std::vector<SurfaceId> m_waveScratch;
+    bool m_draining = false;
 };
 
 } // namespace Phosphor

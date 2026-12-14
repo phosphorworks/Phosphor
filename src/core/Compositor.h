@@ -11,6 +11,7 @@
 #include <core/FrameScheduler.h>
 #include <core/Handle.h>
 #include <core/Input.h>
+#include <core/LayoutTransaction.h>
 #include <core/RectRegion.h>
 #include <core/Scene.h>
 #include <core/SlotMap.h>
@@ -28,11 +29,16 @@
 #include <wayland/WlShm.h>
 #include <wayland/WlSubcompositor.h>
 #include <wayland/WlSyncObj.h>
+#include <wayland/XdgActivation.h>
+#include <wayland/XdgDialog.h>
+#include <wayland/XdgForeign.h>
 #include <wayland/XdgShell.h>
+#include <wayland/XdgToplevelIcon.h>
 
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -242,6 +248,7 @@ struct XdgToplevelHot
     SurfaceId surface;
     ViewId view;
     XdgToplevelId parent;
+    XdgToplevelId foreignParent;
     std::int32_t minWidth = 0;
     std::int32_t minHeight = 0;
     std::int32_t maxWidth = 0;
@@ -250,6 +257,8 @@ struct XdgToplevelHot
     bool fullscreen = false;
     bool activated = false;
     bool resizing = false;
+    bool isDialog = false;
+    bool isModal = false;
 };
 
 struct XdgToplevelCold
@@ -257,6 +266,7 @@ struct XdgToplevelCold
     wl_resource* resource = nullptr;
     std::string title;
     std::string appId;
+    ToplevelIconData icon;
 };
 
 struct XdgPopupHot
@@ -276,6 +286,38 @@ struct XdgPopupCold
     wl_resource* resource = nullptr;
 };
 
+/// Hot per-workspace state in the compositor's flat workspace table.
+struct WorkspaceHot
+{
+    std::uint32_t number = 0;
+    bool active = false;
+};
+
+struct WorkspaceCold
+{
+    std::string name;
+    std::string uuid;
+};
+
+/// Active pointer move/resize grab state (zero heap allocations).
+enum class InteractiveGrabKind : std::uint8_t {
+    None = 0,
+    Move = 1,
+    Resize = 2,
+};
+
+struct InteractiveGrabState
+{
+    InteractiveGrabKind kind = InteractiveGrabKind::None;
+    ViewId view;
+    std::uint32_t edges = 0;
+    std::uint32_t triggerButton = 0;
+    double startPointerX = 0.0;
+    double startPointerY = 0.0;
+    RectI startGeometry;
+    bool handledByPlacement = false;
+};
+
 /// Stacking-order window entry in the compositor's flat view table.
 struct ViewHot
 {
@@ -283,12 +325,29 @@ struct ViewHot
     XdgToplevelId toplevel;
     NodeId viewRootNode;
     OutputId output;
+    WorkspaceId workspace;
     RectI geometry;
+    RectI pendingGeometry;
+    RectI preMaximizedGeometry;
+    RectI preFullscreenGeometry;
     bool mapped = false;
+    bool floating = false;
+    bool minimized = false;
+    bool sticky = false;
+    bool keepAbove = false;
+    bool keepBelow = false;
+    bool noBorder = false;
+    bool urgent = false;
+    bool interactiveMoving = false;
+    bool interactiveResizing = false;
+    bool croppedLateClient = false;
+    std::uint32_t cropExpectedSerial = 0;
+    std::uint32_t resizeEdges = 0;
 };
 
 struct ViewCold
 {
+    std::string stableId;
     std::string title;
     std::string appId;
 };
@@ -301,6 +360,31 @@ struct CompositorObserver
     void (*onOutputUpdated)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
     void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
     void (*onSurfaceDestroyed)(void* userData, SurfaceId id) = nullptr;
+};
+
+/// Plain function-pointer observer for placement, workspace, and IPC boundaries (no QObject in core).
+struct PlacementObserver
+{
+    void* userData = nullptr;
+    void (*onOutputAdded)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
+    void (*onOutputUpdated)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
+    void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
+    void (*onViewMapped)(void* userData, ViewId id) = nullptr;
+    void (*onViewUnmapped)(void* userData, ViewId id) = nullptr;
+    void (*onViewDestroyed)(void* userData, ViewId id) = nullptr;
+    void (*onViewGeometryChanged)(void* userData, ViewId id, const RectI& geometry) = nullptr;
+    void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
+    void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
+    void (*onViewStateChanged)(void* userData, ViewId id) = nullptr;
+    /// Returns true if the placement controller takes ownership of the resize session.
+    bool (*onViewMoveResizeStarted)(void* userData, ViewId id, bool isResize, std::uint32_t edges,
+                                    const RectI& startGeometry) = nullptr;
+    void (*onViewMoveResizeUpdated)(void* userData, ViewId id, bool isResize, std::uint32_t edges, double pointerX,
+                                    double pointerY, std::int32_t dxTotal, std::int32_t dyTotal) = nullptr;
+    void (*onViewMoveResizeFinished)(void* userData, ViewId id, bool isResize, bool cancelled) = nullptr;
+    void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
+    void (*onWorkspacesUpdated)(void* userData) = nullptr;
+    void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
 };
 
 /**
@@ -323,6 +407,11 @@ public:
     void setObserver(const CompositorObserver& observer) noexcept
     {
         m_observer = observer;
+    }
+
+    void setPlacementObserver(const PlacementObserver& observer) noexcept
+    {
+        m_placementObserver = observer;
     }
 
     [[nodiscard]] bool init(std::unique_ptr<IBackend> backend, std::string_view preferredSocket = {});
@@ -561,6 +650,110 @@ public:
                                             const RectI& geometry, wl_resource* resource);
     void destroyXdgPopup(XdgPopupId id);
 
+    // ── Placement, Workspaces, Transactions & Phase 6 Protocols ──────────
+    [[nodiscard]] WorkspaceId createWorkspace(std::string_view name = {});
+    bool removeWorkspace(WorkspaceId id);
+    bool activateWorkspace(WorkspaceId id);
+    bool activateWorkspaceByNumber(std::uint32_t number);
+    [[nodiscard]] WorkspaceId activeWorkspace() const noexcept
+    {
+        return m_activeWorkspace;
+    }
+    [[nodiscard]] WorkspaceId workspaceByNumber(std::uint32_t number) const noexcept;
+    [[nodiscard]] WorkspaceId workspaceByUuid(std::string_view uuid) const noexcept;
+    [[nodiscard]] const std::vector<WorkspaceId>& orderedWorkspaces() const noexcept
+    {
+        return m_workspaceOrder;
+    }
+    /// 1-based position of @p id in creation/display order, or 0 if not found.
+    [[nodiscard]] std::uint32_t workspacePosition(WorkspaceId id) const noexcept;
+    /// Workspace at 1-based @p position in display order, or invalid if out of range.
+    [[nodiscard]] WorkspaceId workspaceAtPosition(std::uint32_t position) const noexcept;
+    bool moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId);
+    [[nodiscard]] bool isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept;
+
+    [[nodiscard]] ViewId activeView() const noexcept
+    {
+        return m_input.activeView();
+    }
+    [[nodiscard]] ViewId viewIdFromStableId(std::string_view stableId) const noexcept;
+    [[nodiscard]] ViewId viewIdFromSurface(SurfaceId surface) const noexcept;
+
+    bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false);
+    bool setViewFloating(ViewId viewId, bool floating);
+    bool setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure = false);
+    bool setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure = false);
+    bool setViewMinimized(ViewId viewId, bool minimized);
+    bool setViewSticky(ViewId viewId, bool sticky);
+    bool setViewKeepAbove(ViewId viewId, bool keepAbove);
+    bool setViewKeepBelow(ViewId viewId, bool keepBelow);
+    bool setViewNoBorder(ViewId viewId, bool noBorder);
+    bool moveViewToOutput(ViewId viewId, OutputId outputId);
+    void closeView(ViewId viewId);
+    void notifyViewMetadataChanged(ViewId viewId);
+
+    /// Start an atomic multi-window layout transaction. Returns 0 if no live views were targeted.
+    std::uint64_t beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
+                                         std::uint64_t timeoutNs = LayoutTransactionManager::kDefaultTimeoutNs);
+    void applyTransactionViewGeometry(ViewId viewId, const RectI& targetRect, bool cropLateClient,
+                                      std::uint32_t expectedSerial = 0);
+    void drainUnlockedCommits();
+
+    [[nodiscard]] LayoutTransactionManager& layoutTransactions() noexcept
+    {
+        return m_layoutTransactions;
+    }
+    [[nodiscard]] const LayoutTransactionManager& layoutTransactions() const noexcept
+    {
+        return m_layoutTransactions;
+    }
+
+    // Client/compositor interactive move and resize grabs.
+    void requestInteractiveMove(XdgToplevelId toplevelId, wl_client* client, std::uint32_t serial);
+    void requestInteractiveResize(XdgToplevelId toplevelId, wl_client* client, std::uint32_t serial,
+                                  std::uint32_t edges);
+    bool beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton = 0);
+    bool beginInteractiveResize(ViewId viewId, std::uint32_t edges, std::uint32_t triggerButton = 0);
+    void endInteractiveGrab(bool cancelled);
+    [[nodiscard]] const InteractiveGrabState& interactiveGrab() const noexcept
+    {
+        return m_interactiveGrab;
+    }
+
+    // Phase 6 Wayland protocol callbacks into core.
+    void handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId sourceSurface, std::string_view appId);
+    void setToplevelDialog(XdgToplevelId toplevelId, bool isDialog);
+    void setToplevelModal(XdgToplevelId toplevelId, bool isModal);
+    void setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon);
+    void setForeignParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel);
+    void clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId expectedParent);
+
+    [[nodiscard]] XdgActivationGlobal& xdgActivation() noexcept
+    {
+        return m_xdgActivation;
+    }
+    [[nodiscard]] XdgDialogGlobal& xdgDialog() noexcept
+    {
+        return m_xdgDialog;
+    }
+    [[nodiscard]] XdgToplevelIconGlobal& xdgToplevelIcon() noexcept
+    {
+        return m_xdgToplevelIcon;
+    }
+    [[nodiscard]] XdgForeignGlobal& xdgForeign() noexcept
+    {
+        return m_xdgForeign;
+    }
+
+    [[nodiscard]] SlotMap<WorkspaceId, WorkspaceHot, WorkspaceCold>& workspaces() noexcept
+    {
+        return m_workspaces;
+    }
+    [[nodiscard]] const SlotMap<WorkspaceId, WorkspaceHot, WorkspaceCold>& workspaces() const noexcept
+    {
+        return m_workspaces;
+    }
+
     // ── Stacking List & Accessors ────────────────────────────────────────
     [[nodiscard]] const std::vector<ViewId>& stackingOrder() const noexcept
     {
@@ -568,6 +761,7 @@ public:
     }
 
     void raiseView(ViewId id);
+    void lowerView(ViewId id);
 
     [[nodiscard]] Display& display() noexcept
     {
@@ -738,17 +932,26 @@ private:
     void destroyFrameCallbackList(std::vector<FrameCallbackId>& callbacks);
     void flushFrameCallbacks(std::uint32_t timestampMs);
     void drainCommits();
+    void syncViewVisibility(ViewId viewId);
+    void updateInteractiveGrabMotion(double globalX, double globalY);
+    [[nodiscard]] RectI computeInteractiveResizeRect(const ViewHot& vh, const RectI& startGeom, std::uint32_t edges,
+                                                     std::int32_t dxTotal, std::int32_t dyTotal) const noexcept;
 
     Display m_display;
     Scene m_scene;
     FrameArena m_frameArena;
     CommitQueueManager m_commitQueues;
+    LayoutTransactionManager m_layoutTransactions;
 
     WlCompositorGlobal m_wlCompositor;
     WlSubcompositorGlobal m_wlSubcompositor;
     WlShmManager m_shmManager;
     WlOutputManager m_outputManager;
     XdgShellGlobal m_xdgShell;
+    XdgActivationGlobal m_xdgActivation;
+    XdgDialogGlobal m_xdgDialog;
+    XdgToplevelIconGlobal m_xdgToplevelIcon;
+    XdgForeignGlobal m_xdgForeign;
     WlSeatGlobal m_wlSeat;
     WlDmabufGlobal m_wlDmabuf;
     WlSyncObjGlobal m_wlSyncObj;
@@ -761,6 +964,7 @@ private:
     std::unique_ptr<IBackend> m_backend;
 
     SlotMap<OutputId, OutputHot, OutputCold> m_outputs;
+    SlotMap<WorkspaceId, WorkspaceHot, WorkspaceCold> m_workspaces;
     SlotMap<SurfaceId, SurfaceHot, SurfaceCold> m_surfaces;
     SlotMap<SubsurfaceId, SubsurfaceHot, SubsurfaceCold> m_subsurfaces;
     SlotMap<BufferId, BufferHot, BufferCold> m_buffers;
@@ -777,12 +981,18 @@ private:
     std::unordered_map<wl_resource*, BufferId> m_bufferResourceMap;
     std::unordered_map<BufferId, std::unique_ptr<BufferDestroyNode>> m_bufferDestroyNodes;
     std::vector<ViewId> m_stackingOrder;
+    std::vector<WorkspaceId> m_workspaceOrder;
     std::vector<FrameCallbackId> m_pendingFrameCallbacks;
     std::vector<FrameCallbackId> m_flushCallbacksScratch;
     std::vector<PresentationFeedbackId> m_presentedFeedbacksScratch;
     std::array<OutputDamageRing, 64> m_outputDamageRings{};
     std::array<OutputFrameScheduler, 64> m_outputSchedulers{};
     CompositorObserver m_observer{};
+    PlacementObserver m_placementObserver{};
+    InteractiveGrabState m_interactiveGrab{};
+    WorkspaceId m_activeWorkspace;
+    std::uint32_t m_nextWorkspaceNumber = 1;
+    std::uint64_t m_nextStableViewId = 1;
     DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
     DebugRenderMode m_debugMode = DebugRenderMode::None;

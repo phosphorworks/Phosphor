@@ -644,13 +644,16 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     hostComp.display().flushClients();
 
     bool resizedObserved = false;
+    QByteArray lastDumpOut;
+    int lastDumpRc = 0;
     deadline.restart();
     while (deadline.elapsed() < 5000 && !resizedObserved) {
         pumpHost(30);
         QByteArray dumpOut;
-        if (runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"), QStringLiteral("test.dump")},
-                   dumpOut)
-            == 0) {
+        lastDumpRc = runCtl(
+            {QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"), QStringLiteral("test.dump")}, dumpOut);
+        if (lastDumpRc == 0) {
+            lastDumpOut = dumpOut;
             const QJsonDocument doc = QJsonDocument::fromJson(dumpOut);
             const QJsonArray outputs = doc.object().value(QStringLiteral("outputs")).toArray();
             if (!outputs.isEmpty()) {
@@ -663,7 +666,13 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
             }
         }
     }
-    QVERIFY2(resizedObserved, "Nested Phosphor did not resize output on host xdg_toplevel.configure(121, 91)");
+    QVERIFY2(resizedObserved,
+             qPrintable(QStringLiteral("Nested Phosphor did not resize output on host xdg_toplevel.configure(121, 91); "
+                                       "lastDumpRc=%1 lastDump=%2 procState=%3 stderr=%4")
+                            .arg(lastDumpRc)
+                            .arg(QString::fromUtf8(lastDumpOut))
+                            .arg(static_cast<int>(nestedProc.state()))
+                            .arg(QString::fromUtf8(nestedProc.readAllStandardError()))));
 
     // 6. Send host xdg_toplevel.close and verify closing the last host window stops nested Phosphor cleanly.
     hostComp.xdgShell().sendToplevelClose(hostTlId);

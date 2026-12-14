@@ -8,9 +8,27 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace Phosphor {
+
+struct ToplevelIconBufferEntry
+{
+    BufferId buffer;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::int32_t stride = 0;
+    std::uint32_t shmFormat = 0;
+    std::int32_t scale = 1;
+    std::vector<std::uint8_t> pixels;
+};
+
+struct ToplevelIconData
+{
+    std::string name;
+    std::vector<ToplevelIconBufferEntry> buffers;
+};
 
 /// Double-buffered extension state for an xdg_surface synchronized with wl_surface.commit.
 struct XdgSurfaceSyncState
@@ -27,6 +45,8 @@ struct XdgSurfaceSyncState
     std::int32_t maxHeight = 0;
     bool hasPendingPopupGeometry = false;
     RectI pendingPopupGeometry;
+    bool hasIcon = false;
+    ToplevelIconData icon;
 };
 
 /// Synced subsurface child z-order op applied when the parent surface commits.
