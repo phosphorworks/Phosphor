@@ -1,0 +1,463 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <core/Scene.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace Phosphor {
+
+namespace {
+
+struct FlattenFrame
+{
+    NodeId node;
+    std::int32_t offsetX = 0;
+    std::int32_t offsetY = 0;
+    float opacity = 1.0f;
+};
+
+[[nodiscard]] bool isRenderableKind(NodeKind kind) noexcept
+{
+    switch (kind) {
+    case NodeKind::Surface:
+    case NodeKind::Rect:
+    case NodeKind::Overlay:
+    case NodeKind::Snapshot:
+        return true;
+    case NodeKind::Root:
+    case NodeKind::Output:
+    case NodeKind::Layer:
+    case NodeKind::WorkspaceSet:
+    case NodeKind::ViewRoot:
+        return false;
+    }
+    return false;
+}
+
+} // namespace
+
+Scene::Scene()
+{
+    m_nodes.reserve(256);
+    clear();
+}
+
+void Scene::clear()
+{
+    m_nodes.clear();
+    NodeHot rootHot;
+    rootHot.kind = NodeKind::Root;
+    rootHot.flags = NodeFlags::Enabled;
+    NodeCold rootCold;
+    rootCold.debugName = "root";
+    m_root = m_nodes.emplace(std::move(rootHot), std::move(rootCold));
+    m_dirty = true;
+}
+
+RectI Scene::globalGeometry(NodeId id) const noexcept
+{
+    const NodeHot* const leaf = m_nodes.hot(id);
+    if (!leaf) {
+        return {};
+    }
+    std::int64_t gx = leaf->localGeometry.x;
+    std::int64_t gy = leaf->localGeometry.y;
+    NodeId cur = leaf->parent;
+    std::uint32_t depth = 0;
+    while (cur.isValid() && depth < 128) {
+        const NodeHot* const p = m_nodes.hot(cur);
+        if (!p) {
+            break;
+        }
+        gx += p->localGeometry.x;
+        gy += p->localGeometry.y;
+        cur = p->parent;
+        ++depth;
+    }
+    return RectI{RectI::clampInt32(gx), RectI::clampInt32(gy), leaf->localGeometry.width, leaf->localGeometry.height};
+}
+
+NodeId Scene::createNode(NodeKind kind, NodeId parent, std::string debugName)
+{
+    const NodeId targetParent = parent.isValid() && m_nodes.alive(parent) ? parent : m_root;
+    NodeHot hot;
+    hot.kind = kind;
+    hot.flags = NodeFlags::Enabled;
+    NodeCold cold;
+    cold.debugName = std::move(debugName);
+    const NodeId id = m_nodes.emplace(std::move(hot), std::move(cold));
+    linkAsLastChild(id, targetParent);
+    m_dirty = true;
+    return id;
+}
+
+bool Scene::destroyNode(NodeId id)
+{
+    if (!id.isValid() || id == m_root || !m_nodes.alive(id)) {
+        return false;
+    }
+    unlink(id);
+    destroySubtree(id);
+    m_dirty = true;
+    return true;
+}
+
+void Scene::destroySubtree(NodeId id)
+{
+    std::vector<NodeId> stack;
+    stack.push_back(id);
+    while (!stack.empty()) {
+        const NodeId current = stack.back();
+        stack.pop_back();
+        const NodeHot* const h = m_nodes.hot(current);
+        if (!h) {
+            continue;
+        }
+        NodeId child = h->firstChild;
+        while (child.isValid()) {
+            const NodeHot* const ch = m_nodes.hot(child);
+            const NodeId next = ch ? ch->nextSibling : NodeId{};
+            stack.push_back(child);
+            child = next;
+        }
+        m_nodes.erase(current);
+    }
+}
+
+bool Scene::isAncestor(NodeId candidateAncestor, NodeId node) const noexcept
+{
+    NodeId cur = node;
+    while (cur.isValid()) {
+        if (cur == candidateAncestor) {
+            return true;
+        }
+        const NodeHot* const h = m_nodes.hot(cur);
+        cur = h ? h->parent : NodeId{};
+    }
+    return false;
+}
+
+void Scene::unlink(NodeId id)
+{
+    NodeHot* const node = m_nodes.hot(id);
+    if (!node || !node->parent.isValid()) {
+        return;
+    }
+    NodeHot* const parent = m_nodes.hot(node->parent);
+    if (parent) {
+        if (parent->firstChild == id) {
+            parent->firstChild = node->nextSibling;
+        }
+        if (parent->lastChild == id) {
+            parent->lastChild = node->prevSibling;
+        }
+    }
+    if (node->prevSibling.isValid()) {
+        if (NodeHot* const prev = m_nodes.hot(node->prevSibling)) {
+            prev->nextSibling = node->nextSibling;
+        }
+    }
+    if (node->nextSibling.isValid()) {
+        if (NodeHot* const next = m_nodes.hot(node->nextSibling)) {
+            next->prevSibling = node->prevSibling;
+        }
+    }
+    node->parent = {};
+    node->prevSibling = {};
+    node->nextSibling = {};
+}
+
+void Scene::linkAsLastChild(NodeId id, NodeId parentId)
+{
+    NodeHot* const node = m_nodes.hot(id);
+    NodeHot* const parent = m_nodes.hot(parentId);
+    if (!node || !parent) {
+        return;
+    }
+    node->parent = parentId;
+    node->prevSibling = parent->lastChild;
+    node->nextSibling = {};
+    if (parent->lastChild.isValid()) {
+        if (NodeHot* const oldLast = m_nodes.hot(parent->lastChild)) {
+            oldLast->nextSibling = id;
+        }
+    } else {
+        parent->firstChild = id;
+    }
+    parent->lastChild = id;
+}
+
+bool Scene::reparent(NodeId child, NodeId newParent)
+{
+    if (!child.isValid() || child == m_root || !m_nodes.alive(child) || !m_nodes.alive(newParent)) {
+        return false;
+    }
+    if (child == newParent || isAncestor(child, newParent)) {
+        return false;
+    }
+    unlink(child);
+    linkAsLastChild(child, newParent);
+    m_dirty = true;
+    return true;
+}
+
+bool Scene::placeBefore(NodeId node, NodeId sibling)
+{
+    if (!node.isValid() || !sibling.isValid() || node == sibling) {
+        return false;
+    }
+    const NodeHot* const nh = m_nodes.hot(node);
+    const NodeHot* const sh = m_nodes.hot(sibling);
+    if (!nh || !sh || !sh->parent.isValid() || isAncestor(node, sh->parent)) {
+        return false;
+    }
+    const NodeId parentId = sh->parent;
+    unlink(node);
+
+    NodeHot* const n = m_nodes.hot(node);
+    NodeHot* const s = m_nodes.hot(sibling);
+    NodeHot* const p = m_nodes.hot(parentId);
+    n->parent = parentId;
+    n->nextSibling = sibling;
+    n->prevSibling = s->prevSibling;
+    if (s->prevSibling.isValid()) {
+        if (NodeHot* const prev = m_nodes.hot(s->prevSibling)) {
+            prev->nextSibling = node;
+        }
+    } else if (p) {
+        p->firstChild = node;
+    }
+    s->prevSibling = node;
+    m_dirty = true;
+    return true;
+}
+
+bool Scene::placeAfter(NodeId node, NodeId sibling)
+{
+    if (!node.isValid() || !sibling.isValid() || node == sibling) {
+        return false;
+    }
+    const NodeHot* const nh = m_nodes.hot(node);
+    const NodeHot* const sh = m_nodes.hot(sibling);
+    if (!nh || !sh || !sh->parent.isValid() || isAncestor(node, sh->parent)) {
+        return false;
+    }
+    const NodeId parentId = sh->parent;
+    unlink(node);
+
+    NodeHot* const n = m_nodes.hot(node);
+    NodeHot* const s = m_nodes.hot(sibling);
+    NodeHot* const p = m_nodes.hot(parentId);
+    n->parent = parentId;
+    n->prevSibling = sibling;
+    n->nextSibling = s->nextSibling;
+    if (s->nextSibling.isValid()) {
+        if (NodeHot* const next = m_nodes.hot(s->nextSibling)) {
+            next->prevSibling = node;
+        }
+    } else if (p) {
+        p->lastChild = node;
+    }
+    s->nextSibling = node;
+    m_dirty = true;
+    return true;
+}
+
+bool Scene::raiseToTop(NodeId node)
+{
+    const NodeHot* const nh = m_nodes.hot(node);
+    if (!nh || !nh->parent.isValid()) {
+        return false;
+    }
+    const NodeId parentId = nh->parent;
+    const NodeHot* const ph = m_nodes.hot(parentId);
+    if (!ph || ph->lastChild == node) {
+        return true;
+    }
+    unlink(node);
+    linkAsLastChild(node, parentId);
+    m_dirty = true;
+    return true;
+}
+
+bool Scene::lowerToBottom(NodeId node)
+{
+    const NodeHot* const nh = m_nodes.hot(node);
+    if (!nh || !nh->parent.isValid()) {
+        return false;
+    }
+    const NodeHot* const ph = m_nodes.hot(nh->parent);
+    if (!ph || ph->firstChild == node) {
+        return true;
+    }
+    return placeBefore(node, ph->firstChild);
+}
+
+bool Scene::setGeometry(NodeId id, const RectI& localGeometry)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->localGeometry != localGeometry) {
+        h->localGeometry = localGeometry;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setPosition(NodeId id, std::int32_t x, std::int32_t y)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->localGeometry.x != x || h->localGeometry.y != y) {
+        h->localGeometry.x = x;
+        h->localGeometry.y = y;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setSize(NodeId id, std::int32_t width, std::int32_t height)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->localGeometry.width != width || h->localGeometry.height != height) {
+        h->localGeometry.width = width;
+        h->localGeometry.height = height;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setEnabled(NodeId id, bool enabled)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    const bool wasEnabled = hasNodeFlag(h->flags, NodeFlags::Enabled);
+    if (wasEnabled != enabled) {
+        if (enabled) {
+            h->flags = h->flags | NodeFlags::Enabled;
+        } else {
+            h->flags =
+                static_cast<NodeFlags>(static_cast<std::uint16_t>(h->flags)
+                                       & static_cast<std::uint16_t>(~static_cast<std::uint16_t>(NodeFlags::Enabled)));
+        }
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setSurface(NodeId id, SurfaceId surface)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->surface != surface) {
+        h->surface = surface;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setView(NodeId id, ViewId view)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->view != view) {
+        h->view = view;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setOutput(NodeId id, OutputId output)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->output != output) {
+        h->output = output;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setOpacity(NodeId id, float opacity)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
+    if (h->opacity != clamped) {
+        h->opacity = clamped;
+        m_dirty = true;
+    }
+    return true;
+}
+
+void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const
+{
+    out.clear();
+    if (!m_nodes.alive(subtreeRoot)) {
+        return;
+    }
+
+    // Use the caller's pmr memory resource so steady-state flatten performs zero heap allocations.
+    std::pmr::vector<FlattenFrame> stack(out.get_allocator().resource());
+    stack.reserve(64);
+    stack.push_back(FlattenFrame{subtreeRoot, 0, 0, 1.0f});
+
+    while (!stack.empty()) {
+        const FlattenFrame frame = stack.back();
+        stack.pop_back();
+
+        const NodeHot* const h = m_nodes.hot(frame.node);
+        if (!h || !hasNodeFlag(h->flags, NodeFlags::Enabled)) {
+            continue;
+        }
+
+        const std::int32_t gx = frame.offsetX + h->localGeometry.x;
+        const std::int32_t gy = frame.offsetY + h->localGeometry.y;
+        const RectI globalGeom{gx, gy, h->localGeometry.width, h->localGeometry.height};
+        const float combinedOpacity = frame.opacity * h->opacity;
+
+        if (isRenderableKind(h->kind)) {
+            if (clipBounds.isEmpty() || globalGeom.intersects(clipBounds)) {
+                DrawListEntry entry;
+                entry.node = frame.node;
+                entry.surface = h->surface;
+                entry.view = h->view;
+                entry.globalGeometry = globalGeom;
+                entry.opacity = combinedOpacity;
+                entry.cornerRadii = h->cornerRadii;
+                entry.flags = h->flags;
+                entry.kind = h->kind;
+                out.push_back(entry);
+            }
+        }
+
+        // Push children in reverse sibling order so firstChild pops first (bottom-to-top stacking).
+        NodeId child = h->lastChild;
+        while (child.isValid()) {
+            const NodeHot* const ch = m_nodes.hot(child);
+            stack.push_back(FlattenFrame{child, gx, gy, combinedOpacity});
+            child = ch ? ch->prevSibling : NodeId{};
+        }
+    }
+}
+
+} // namespace Phosphor

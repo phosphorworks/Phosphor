@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Handle.h>
+
+#include <wayland-server-core.h>
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+
+namespace Phosphor {
+
+class Compositor;
+
+/**
+ * @brief Implements xdg_wm_base (v6), xdg_positioner (v6), xdg_surface (v6),
+ *        xdg_toplevel (v6), and xdg_popup (v6).
+ *
+ * Owns all protocol resource bindings as member maps (destroyed after
+ * Display::destroy so resource destructors remain valid during shutdown).
+ */
+class XdgShellGlobal
+{
+public:
+    XdgShellGlobal() = default;
+    ~XdgShellGlobal();
+
+    XdgShellGlobal(const XdgShellGlobal&) = delete;
+    XdgShellGlobal& operator=(const XdgShellGlobal&) = delete;
+
+    [[nodiscard]] bool init(Compositor& compositor, wl_display* display);
+    void destroy();
+    void clearBindings();
+
+    /// Send an xdg_toplevel.configure + xdg_surface.configure pair and return the serial.
+    std::uint32_t sendToplevelConfigure(XdgToplevelId toplevelId, std::int32_t width, std::int32_t height);
+
+    /// Send an xdg_popup.configure + xdg_surface.configure pair and return the serial.
+    std::uint32_t sendPopupConfigure(XdgPopupId popupId, std::int32_t x, std::int32_t y, std::int32_t width,
+                                     std::int32_t height);
+
+    /// Send xdg_toplevel.close.
+    void sendToplevelClose(XdgToplevelId toplevelId);
+
+    /// Send xdg_popup.popup_done when a popup is dismissed (e.g. parent destroyed).
+    void sendPopupDone(XdgPopupId popupId);
+
+    static constexpr std::uint32_t Version = 6;
+
+private:
+    struct WmBaseBinding
+    {
+        XdgShellGlobal* owner = nullptr;
+        Compositor* compositor = nullptr;
+        wl_resource* resource = nullptr;
+        std::uint32_t liveSurfaceCount = 0;
+    };
+
+    template<typename IdType>
+    struct ResourceBinding
+    {
+        XdgShellGlobal* owner = nullptr;
+        Compositor* compositor = nullptr;
+        WmBaseBinding* wmBase = nullptr;
+        IdType id;
+    };
+
+    static void bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void wmBaseDestroy(wl_client* client, wl_resource* resource);
+    static void wmBaseCreatePositioner(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void wmBaseGetXdgSurface(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                    wl_resource* surfaceResource);
+    static void xdgSurfaceGetToplevel(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void xdgSurfaceGetPopup(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                   wl_resource* parentResource, wl_resource* positionerResource);
+    static void popupReposition(wl_client* client, wl_resource* resource, wl_resource* positionerResource,
+                                std::uint32_t token);
+
+    Compositor* m_compositor = nullptr;
+    wl_global* m_global = nullptr;
+    std::unordered_map<wl_resource*, std::unique_ptr<WmBaseBinding>> m_wmBaseBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<ResourceBinding<XdgPositionerId>>> m_positionerBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<ResourceBinding<XdgSurfaceId>>> m_surfaceBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<ResourceBinding<XdgToplevelId>>> m_toplevelBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<ResourceBinding<XdgPopupId>>> m_popupBindings;
+};
+
+} // namespace Phosphor
