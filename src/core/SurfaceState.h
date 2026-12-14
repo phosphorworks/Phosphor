@@ -14,6 +14,12 @@
 
 namespace Phosphor {
 
+/// Double-buffered tearing hint from wp_tearing_control_v1.
+enum class TearingHint : std::uint8_t {
+    Vsync = 0,
+    Async = 1,
+};
+
 struct ToplevelIconBufferEntry
 {
     BufferId buffer;
@@ -174,6 +180,10 @@ struct SurfaceStateSnapshot
     bool contentTypeChanged = false;
     std::uint32_t contentType = 0;
 
+    /// Double-buffered tearing hint (wp_tearing_control_v1).
+    bool tearingHintChanged = false;
+    TearingHint tearingHint = TearingHint::Vsync;
+
     /// Double-buffered blur region (ext_background_effect_v1).
     bool blurRegionChanged = false;
     bool hasBlurRegion = false;
@@ -232,6 +242,7 @@ struct CommittedSurfaceHot
     std::uint32_t drmFormat = 0;
     std::uint32_t dmabufFlags = 0;
     std::uint32_t contentType = 0;
+    TearingHint tearingHint = TearingHint::Vsync;
     float alphaMultiplier = 1.0f;
     std::array<float, 4> singlePixelRgba{0.0f, 0.0f, 0.0f, 0.0f};
     double viewportSrcX = 0.0;

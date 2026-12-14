@@ -24,8 +24,9 @@ class PlacementController;
 /**
  * @brief IPC target registered under "outputs" (workspace#6 Phase 7).
  *
- * Exposes output inspection and live mode, scale, transform, position, and
- * enablement control, and broadcasts outputAdded / outputRemoved / outputChanged.
+ * Exposes output inspection and live mode, scale, transform, position,
+ * enablement, VRR mode, and tearing control, and broadcasts outputAdded /
+ * outputRemoved / outputChanged.
  */
 class OutputsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -34,7 +35,7 @@ class OutputsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallCon
 public:
     OutputsIpcTarget(Compositor* compositor, PlacementController* placement, PhosphorIpc::IpcRouter* router,
                      QObject* parent = nullptr);
-    ~OutputsIpcTarget() override = default;
+    ~OutputsIpcTarget() override;
 
     Q_INVOKABLE QVariantList list();
     Q_INVOKABLE bool setMode(const QString& name, int width, int height, int refreshMilliHz = 60000);
@@ -42,6 +43,8 @@ public:
     Q_INVOKABLE bool setTransform(const QString& name, const QString& transform);
     Q_INVOKABLE bool setPosition(const QString& name, int x, int y);
     Q_INVOKABLE bool setEnabled(const QString& name, bool enabled);
+    Q_INVOKABLE bool setVrrMode(const QString& mode);
+    Q_INVOKABLE bool setAllowTearing(bool allow);
 
 Q_SIGNALS:
     void outputAdded(const QVariantMap& output);
@@ -51,6 +54,9 @@ Q_SIGNALS:
 private:
     [[nodiscard]] OutputId resolveOutput(const QString& name) const;
     [[nodiscard]] QVariantMap describeOutput(OutputId id) const;
+    void emitOutputChanged(OutputId id);
+    void broadcastAllOutputsChanged();
+    static void handleDisplayPolicyChanged(void* userData);
     [[nodiscard]] static bool parseTransform(const QString& transform, std::int32_t& outTransform);
 
     Compositor* m_compositor = nullptr;

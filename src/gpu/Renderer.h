@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Phosphor {
@@ -289,20 +290,36 @@ private:
         HeadlessSwapchain::Slot* headlessSlot = nullptr;
         DmabufSwapchain* dmabufSwapchain = nullptr;
         DmabufSwapchain::Slot* dmabufSlot = nullptr;
+        PooledRenderTarget* captureTarget = nullptr;
+        QRhiReadbackResult* captureReadback = nullptr;
+
+        [[nodiscard]] bool isCaptureTarget() const noexcept
+        {
+            return captureTarget != nullptr;
+        }
 
         [[nodiscard]] QRhiTexture* texture() const noexcept
         {
+            if (captureTarget) {
+                return captureTarget->texture.get();
+            }
             return dmabufSlot ? dmabufSlot->texture.get() : (headlessSlot ? headlessSlot->texture.get() : nullptr);
         }
 
         [[nodiscard]] QRhiTextureRenderTarget* renderTarget() const noexcept
         {
+            if (captureTarget) {
+                return captureTarget->renderTarget.get();
+            }
             return dmabufSlot ? dmabufSlot->renderTarget.get()
                               : (headlessSlot ? headlessSlot->renderTarget.get() : nullptr);
         }
 
         [[nodiscard]] QRhiRenderPassDescriptor* renderPassDesc() const noexcept
         {
+            if (captureTarget) {
+                return captureTarget->renderPassDesc.get();
+            }
             return dmabufSlot ? dmabufSlot->renderPassDesc.get()
                               : (headlessSlot ? headlessSlot->renderPassDesc.get() : nullptr);
         }
@@ -314,7 +331,8 @@ private:
 
         [[nodiscard]] bool isValid() const noexcept
         {
-            return (dmabufSwapchain && dmabufSlot) || (headlessSwapchain && headlessSlot);
+            return (captureTarget != nullptr && captureTarget->renderTarget != nullptr)
+                || (dmabufSwapchain && dmabufSlot) || (headlessSwapchain && headlessSlot);
         }
     };
 
@@ -342,6 +360,24 @@ private:
                           std::int32_t rtHeight, WobblyParamsStd140& outParams) const noexcept;
     static std::uint64_t handleCaptureViewSnapshot(void* userData, ViewId viewId);
     static void handleReleaseSnapshot(void* userData, std::uint64_t textureId);
+    static bool handleCaptureOutputRgba(void* userData, OutputId outputId, bool paintCursors, std::uint8_t* dstRgba,
+                                        std::int32_t width, std::int32_t height, std::int32_t dstStride);
+    static bool handleCaptureViewRgba(void* userData, ViewId viewId, std::uint8_t* dstRgba, std::int32_t width,
+                                      std::int32_t height, std::int32_t dstStride);
+    static bool handleCaptureCursorRgba(void* userData, std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
+                                        std::int32_t dstStride);
+    [[nodiscard]] bool readbackTextureToRgba(QRhiTexture* texture, std::uint8_t* dstRgba, std::int32_t width,
+                                             std::int32_t height, std::int32_t dstStride);
+    [[nodiscard]] bool tryReadbackSwapchainToRgba(Compositor& compositor, OutputId outputId, std::uint8_t* dstRgba,
+                                                  std::int32_t width, std::int32_t height, std::int32_t dstStride);
+    [[nodiscard]] bool renderOutputOffscreenCapture(Compositor& compositor, OutputId outputId, bool paintCursors,
+                                                    std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
+                                                    std::int32_t dstStride);
+    [[nodiscard]] bool renderViewOffscreenCapture(Compositor& compositor, ViewId viewId, std::uint8_t* dstRgba,
+                                                  std::int32_t width, std::int32_t height, std::int32_t dstStride);
+    [[nodiscard]] bool renderDmabufTextureToRgba(ClientDmabufPool::ImportedEntry& entry, QuadFormatFlags formatFlags,
+                                                 std::int32_t bufferTransform, std::uint8_t* dstRgba,
+                                                 std::int32_t width, std::int32_t height, std::int32_t dstStride);
     static bool handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc);
     static void handleDestroyDmabuf(void* userData, BufferId bufferId);
     static bool handleQueueDmabufRelease(void* userData, BufferId bufferId, SyncTimelineId releaseTimeline,
@@ -361,6 +397,7 @@ private:
     std::unordered_map<OutputId, std::unique_ptr<HeadlessSwapchain>> m_swapchains;
     std::unordered_map<OutputId, std::unique_ptr<DmabufSwapchain>> m_dmabufSwapchains;
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
+    std::unordered_set<OutputId> m_lastPresentedWasDirectScanout;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
     std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
     std::unordered_map<OutputId, StaticBlurCacheEntry> m_staticBlurCaches;

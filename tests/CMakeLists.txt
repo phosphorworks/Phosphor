@@ -695,3 +695,67 @@ set_property(TEST test_phase12_effects APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+set(TEST_PHASE13A_EXTRA_HEADERS
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_SECURITY_CONTEXT_CLIENT_HDR}"
+    "${TEST_EXT_FOREIGN_TOPLEVEL_CLIENT_HDR}"
+)
+if(EXISTS "${PHOSPHOR_TEARING_CONTROL_V1_XML}")
+    phosphor_add_test_client_header(TEST_TEARING_CONTROL_CLIENT_HDR
+        "${PHOSPHOR_TEARING_CONTROL_V1_XML}"
+        "tearing-control-v1")
+    list(APPEND TEST_PHASE13A_EXTRA_HEADERS "${TEST_TEARING_CONTROL_CLIENT_HDR}")
+endif()
+if(EXISTS "${PHOSPHOR_EXT_IMAGE_CAPTURE_SOURCE_V1_XML}" AND EXISTS "${PHOSPHOR_EXT_IMAGE_COPY_CAPTURE_V1_XML}")
+    phosphor_add_test_client_header(TEST_EXT_IMAGE_CAPTURE_SOURCE_CLIENT_HDR
+        "${PHOSPHOR_EXT_IMAGE_CAPTURE_SOURCE_V1_XML}"
+        "ext-image-capture-source-v1")
+    phosphor_add_test_client_header(TEST_EXT_IMAGE_COPY_CAPTURE_CLIENT_HDR
+        "${PHOSPHOR_EXT_IMAGE_COPY_CAPTURE_V1_XML}"
+        "ext-image-copy-capture-v1")
+    list(APPEND TEST_PHASE13A_EXTRA_HEADERS
+        "${TEST_EXT_IMAGE_CAPTURE_SOURCE_CLIENT_HDR}"
+        "${TEST_EXT_IMAGE_COPY_CAPTURE_CLIENT_HDR}")
+endif()
+
+add_executable(test_phase13a_capture_vrr_tearing
+    test_phase13a_capture_vrr_tearing.cpp
+    ${TEST_PHASE13A_EXTRA_HEADERS}
+)
+add_dependencies(test_phase13a_capture_vrr_tearing phosphor_wayland_backend)
+target_include_directories(test_phase13a_capture_vrr_tearing
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase13a_capture_vrr_tearing
+    PRIVATE
+        phosphor_core
+        phosphor_drm_backend
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_session
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::LIBDRM
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase13a_capture_vrr_tearing PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase13a_capture_vrr_tearing COMMAND test_phase13a_capture_vrr_tearing)
+phosphor_configure_test_properties(test_phase13a_capture_vrr_tearing)
+set_property(TEST test_phase13a_capture_vrr_tearing APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13a_capture_vrr_tearing/config"
+)
+set_property(TEST test_phase13a_capture_vrr_tearing APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

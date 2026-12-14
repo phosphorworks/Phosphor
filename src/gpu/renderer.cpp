@@ -8,6 +8,7 @@
 
 #include <QFile>
 #include <QLoggingCategory>
+#include <QScopeGuard>
 
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
@@ -254,6 +255,14 @@ void Renderer::attachCompositor(Compositor& compositor)
     };
     compositor.setSnapshotHooks(snapHooks);
 
+    const ImageCaptureHooks captureHooks{
+        this,
+        &Renderer::handleCaptureOutputRgba,
+        &Renderer::handleCaptureViewRgba,
+        &Renderer::handleCaptureCursorRgba,
+    };
+    compositor.setImageCaptureHooks(captureHooks);
+
     if (!m_dmabufPool.isInitialized()) {
         return;
     }
@@ -272,6 +281,7 @@ void Renderer::attachCompositor(Compositor& compositor)
 void Renderer::detachCompositor(Compositor& compositor) noexcept
 {
     compositor.setSnapshotHooks(SnapshotHooks{});
+    compositor.setImageCaptureHooks(ImageCaptureHooks{});
     compositor.clearDmabufHooks();
     if (m_attachedCompositor == &compositor) {
         m_attachedCompositor = nullptr;
@@ -392,6 +402,7 @@ void Renderer::shutdown()
 
     m_uboStaging.clear();
     m_dmabufFailedSizes.clear();
+    m_lastPresentedWasDirectScanout.clear();
     m_frameDmabufScratch.clear();
     m_acquiredTargetsScratch.clear();
     m_presentedPassIndicesScratch.clear();
@@ -452,6 +463,7 @@ void Renderer::onOutputRemoved(OutputId id)
         m_staticBlurCaches.erase(bit);
     }
     m_dmabufFailedSizes.erase(id);
+    m_lastPresentedWasDirectScanout.erase(id);
     m_dmabufSwapchains.erase(id);
     if (auto it = m_swapchains.find(id); it != m_swapchains.end()) {
         if (m_device && m_device->rhi()) {
@@ -2189,9 +2201,25 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
             cb->endPass();
         }
+        if (po.target.captureReadback && po.target.texture()) {
+            QRhiResourceUpdateBatch* rbBatch = rhi->nextResourceUpdateBatch();
+            rbBatch->readBackTexture(QRhiReadbackDescription(po.target.texture()), po.target.captureReadback);
+            cb->resourceUpdate(rbBatch);
+        }
     }
 
     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+
+    bool anyCaptureReadback = false;
+    for (const auto& po : preparedOutputs) {
+        if (po.target.captureReadback) {
+            anyCaptureReadback = true;
+            break;
+        }
+    }
+    if (anyCaptureReadback && endRes == QRhi::FrameOpSuccess) {
+        rhi->finish();
+    }
 
     for (auto& srb : m_transientOffscreenSrbs) {
         m_device->deferredDestroy().enqueue(std::move(srb), m_frameSerial);
@@ -2204,11 +2232,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             presentedPassIndices->reserve(preparedOutputs.size());
         }
         for (auto& po : preparedOutputs) {
+            if (po.target.isCaptureTarget()) {
+                ++presented;
+                continue;
+            }
             if (po.target.dmabufSwapchain && po.target.dmabufSlot) {
                 po.target.dmabufSwapchain->markPresented(po.target.dmabufSlot->index);
             } else if (po.target.headlessSwapchain && po.target.headlessSlot) {
                 po.target.headlessSwapchain->markPresented(po.target.headlessSlot->index);
             }
+            m_lastPresentedWasDirectScanout.erase(po.plan->output);
             compositor.commitOutputFrame(po.plan->output, po.target.bufferKey(), presentTimeNs);
             if (presentedPassIndices) {
                 presentedPassIndices->push_back(po.passIndex);
@@ -2223,8 +2256,10 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             ++m_stats.deviceLostCount;
         }
         for (auto& po : preparedOutputs) {
-            if (OutputDamageRing* ring = compositor.outputDamageRing(po.plan->output)) {
-                ring->invalidateBuffer(po.target.bufferKey());
+            if (!po.target.isCaptureTarget()) {
+                if (OutputDamageRing* ring = compositor.outputDamageRing(po.plan->output)) {
+                    ring->invalidateBuffer(po.target.bufferKey());
+                }
             }
         }
     }
@@ -2256,9 +2291,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     const std::uint64_t presentNs = compositor.currentMonotonicNs();
     (void)compositor.advanceEffects(presentNs);
 
-    // 2. Visibility + per-surface primary output + damage propagation.
+    // 2. Visibility + per-surface primary output + damage propagation + VRR sync.
     compositor.runVisibilityAndDamage();
     compositor.syncBackendHardwareCursor();
+    compositor.syncOutputsAdaptiveSync();
 
     if (forceRenderAll) {
         compositor.damageAllOutputs();
@@ -2313,6 +2349,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             if (hasDirectDamage && scanoutPlan.status == DirectScanoutStatus::Candidate && scanoutPlan.isDmabuf
                 && scanoutPlan.transformMatchesOutput) {
                 if (compositor.trySubmitDirectScanout(outId, scanoutPlan, presentNs)) {
+                    m_lastPresentedWasDirectScanout.insert(outId);
                     ++m_stats.directScanoutFrames;
                     ++m_stats.outputsPresented;
                     ++directScanoutOutputs;
@@ -2491,8 +2528,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         target.dmabufSwapchain->exportSlotAfterRender(*m_device, *target.dmabufSlot, syncFd);
                     bool presentOk = false;
                     if (exported) {
+                        const bool allowAsync = compositor.shouldAllowAsyncFlip(outPlan.output);
                         presentOk = backend->presentDmabufFrame(outPlan.output, target.dmabufSlot->exportInfo, syncFd,
-                                                                presentDamage);
+                                                                presentDamage, allowAsync);
                         syncFd = -1; // presentDmabufFrame took ownership
                     }
                     if (syncFd >= 0) {
@@ -2558,6 +2596,11 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     if (m_pendingDeviceLost) {
         m_pendingDeviceLost = false;
         (void)recoverFromDeviceLoss(compositor);
+    }
+
+    // 3b. Fulfill pending ext_image_copy_capture_v1 frames before flushing clients.
+    if (compositor.hasPendingImageCaptures()) {
+        compositor.fulfillPendingImageCaptures(presentNs);
     }
 
     // 4. Send frame callbacks for visible surfaces, flush Wayland clients, reset FrameArena.
@@ -2680,6 +2723,690 @@ bool Renderer::captureOutput(Compositor& compositor, OutputId outputId, QImage& 
     }
     (void)renderFrame(compositor, 0, /*forceRenderAll=*/true);
     return tryReadback();
+}
+
+bool Renderer::readbackTextureToRgba(QRhiTexture* texture, std::uint8_t* dstRgba, std::int32_t width,
+                                     std::int32_t height, std::int32_t dstStride)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !texture || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    const QRhiTexture::Format fmt = texture->format();
+    if (fmt != QRhiTexture::RGBA8 && fmt != QRhiTexture::BGRA8) {
+        return false;
+    }
+    QRhi* const rhi = m_device->rhi();
+    QRhiReadbackResult result;
+    bool completed = false;
+    result.completed = [&completed]() {
+        completed = true;
+    };
+
+    QRhiCommandBuffer* cb = nullptr;
+    const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+    if (beginRes != QRhi::FrameOpSuccess || !cb) {
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+    QRhiResourceUpdateBatch* batch = rhi->nextResourceUpdateBatch();
+    batch->readBackTexture(QRhiReadbackDescription(texture), &result);
+    cb->resourceUpdate(batch);
+    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+    if (endRes == QRhi::FrameOpDeviceLost) {
+        m_pendingDeviceLost = true;
+        ++m_stats.deviceLostCount;
+        return false;
+    }
+    rhi->finish();
+
+    if (!completed || result.pixelSize.width() != width || result.pixelSize.height() != height) {
+        return false;
+    }
+    const qsizetype rowBytes = static_cast<qsizetype>(width) * 4;
+    if (result.data.size() < rowBytes * height) {
+        return false;
+    }
+
+    const auto* const src = reinterpret_cast<const std::uint8_t*>(result.data.constData());
+    const bool flipY = rhi->isYUpInFramebuffer();
+    const bool isBgra = (fmt == QRhiTexture::BGRA8);
+    for (std::int32_t y = 0; y < height; ++y) {
+        const std::int32_t srcY = flipY ? (height - 1 - y) : y;
+        const std::uint8_t* const sRow = src + static_cast<std::size_t>(srcY) * static_cast<std::size_t>(rowBytes);
+        std::uint8_t* const dRow = dstRgba + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride);
+        if (!isBgra) {
+            std::memcpy(dRow, sRow, static_cast<std::size_t>(rowBytes));
+        } else {
+            for (std::int32_t x = 0; x < width; ++x) {
+                dRow[x * 4 + 0] = sRow[x * 4 + 2];
+                dRow[x * 4 + 1] = sRow[x * 4 + 1];
+                dRow[x * 4 + 2] = sRow[x * 4 + 0];
+                dRow[x * 4 + 3] = sRow[x * 4 + 3];
+            }
+        }
+    }
+    return true;
+}
+
+bool Renderer::tryReadbackSwapchainToRgba(Compositor& compositor, OutputId outputId, std::uint8_t* dstRgba,
+                                          std::int32_t width, std::int32_t height, std::int32_t dstStride)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !outputId.isValid() || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    if (m_lastPresentedWasDirectScanout.contains(outputId)) {
+        return false;
+    }
+    QImage img;
+    bool readOk = false;
+    if (auto dit = m_dmabufSwapchains.find(outputId);
+        dit != m_dmabufSwapchains.end() && dit->second && dit->second->lastPresented()) {
+        if (IBackend* const backend = compositor.backend()) {
+            backend->waitForDmabufRelease(outputId, dit->second->lastPresented()->bufferKey);
+        }
+        readOk = dit->second->readbackLastPresented(*m_device, img);
+    } else if (auto it = m_swapchains.find(outputId);
+               it != m_swapchains.end() && it->second && it->second->lastPresented()) {
+        readOk = it->second->readbackLastPresented(m_device->rhi(), img);
+    }
+    if (!readOk || img.isNull() || img.width() != width || img.height() != height) {
+        return false;
+    }
+    const QImage rgba = (img.format() == QImage::Format_RGBA8888_Premultiplied)
+        ? img
+        : img.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * 4u;
+    for (std::int32_t y = 0; y < height; ++y) {
+        std::memcpy(dstRgba + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride), rgba.constScanLine(y),
+                    rowBytes);
+    }
+    return true;
+}
+
+bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId outputId, bool paintCursors,
+                                            std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
+                                            std::int32_t dstStride)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    const OutputHot* const oh = compositor.outputs().hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth != width || oh->pixelHeight != height) {
+        return false;
+    }
+
+    QRhi* const rhi = m_device->rhi();
+    FrameArena captureArena;
+    FramePlan capturePlan(captureArena.resource());
+    if (compositor.isWorkspaceStreamActive()) {
+        compositor.buildWorkspaceStreamPlan(outputId, captureArena, capturePlan);
+    }
+    if (capturePlan.outputPasses.empty()) {
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(oh->logicalGeometry);
+        const SoftwareCursorState cursorState = paintCursors ? compositor.softwareCursor() : SoftwareCursorState{};
+        capturePlan.outputPasses.emplace_back(captureArena.resource());
+        OutputFramePlan& outPlan = capturePlan.outputPasses.back();
+        buildOutputFramePlan(compositor, outputId, fullDmg, cursorState, DebugRenderMode::None,
+                             compositor.backgroundColor(), captureArena, outPlan);
+        if (outPlan.hasStaticBlur) {
+            const auto cit = m_staticBlurCaches.find(outputId);
+            const QSize outSize(width, height);
+            const bool stale = cit == m_staticBlurCaches.end() || !cit->second.valid || cit->second.pixelSize != outSize
+                || cit->second.cachedRevision != outPlan.staticBlurCacheRevision
+                || cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx;
+            if (stale) {
+                compositor.buildStaticBackdropDraws(outputId, captureArena, outPlan.staticBackdropDraws);
+                outPlan.rebuildStaticBlurCache = true;
+            }
+        }
+    }
+
+    PooledRenderTarget* const targetRt =
+        m_rtPool.acquire(rhi, QSize(width, height), QRhiTexture::RGBA8, m_frameSerial + 1, /*preserveContents=*/true);
+    if (!targetRt || !targetRt->renderTarget || !targetRt->renderPassDesc || !targetRt->texture) {
+        return false;
+    }
+    auto releasePoolGuard = qScopeGuard([this]() {
+        m_rtPool.endFrame(m_frameSerial);
+    });
+
+    QRhiReadbackResult rbResult;
+    bool rbCompleted = false;
+    rbResult.completed = [&rbCompleted]() {
+        rbCompleted = true;
+    };
+
+    AcquiredTarget acq;
+    acq.captureTarget = targetRt;
+    acq.captureReadback = &rbResult;
+    const std::vector<AcquiredTarget> preAcquired{acq};
+
+    if (submitFramePlan(compositor, capturePlan, preAcquired, /*presentTimeNs=*/0) == 0) {
+        return false;
+    }
+    if (!rbCompleted || rbResult.pixelSize.width() != width || rbResult.pixelSize.height() != height) {
+        return false;
+    }
+    const qsizetype rowBytes = static_cast<qsizetype>(width) * 4;
+    if (rbResult.data.size() < rowBytes * height) {
+        return false;
+    }
+    const auto* const src = reinterpret_cast<const std::uint8_t*>(rbResult.data.constData());
+    const bool flipY = rhi->isYUpInFramebuffer();
+    for (std::int32_t y = 0; y < height; ++y) {
+        const std::int32_t srcY = flipY ? (height - 1 - y) : y;
+        const std::uint8_t* const sRow = src + static_cast<std::size_t>(srcY) * static_cast<std::size_t>(rowBytes);
+        std::uint8_t* const dRow = dstRgba + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride);
+        std::memcpy(dRow, sRow, static_cast<std::size_t>(rowBytes));
+    }
+    return true;
+}
+
+bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId, std::uint8_t* dstRgba,
+                                          std::int32_t width, std::int32_t height, std::int32_t dstStride)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->mapped || !vh->surface.isValid()) {
+        return false;
+    }
+    const SurfaceHot* const rootSh = compositor.surfaces().hot(vh->surface);
+    if (!rootSh || !rootSh->committed.mapped || !rootSh->containerNode.isValid()) {
+        return false;
+    }
+
+    const NodeHot* const containerHot = compositor.scene().hot(rootSh->containerNode);
+    const std::int32_t originX = containerHot ? containerHot->localGeometry.x : 0;
+    const std::int32_t originY = containerHot ? containerHot->localGeometry.y : 0;
+
+    FrameArena captureArena;
+    auto entries = captureArena.makeVector<DrawListEntry>(32);
+    const RectI sourceBounds{originX, originY, width, height};
+    compositor.scene().flatten(rootSh->containerNode, sourceBounds, entries);
+
+    std::vector<QuadDrawItem> items;
+    items.reserve(entries.size());
+    for (const DrawListEntry& e : entries) {
+        const RectI clipped = e.globalGeometry.intersected(sourceBounds);
+        if (clipped.isEmpty()) {
+            continue;
+        }
+        std::array<float, 4> uv = e.srcUv;
+        if (clipped != e.globalGeometry && e.globalGeometry.width > 0 && e.globalGeometry.height > 0) {
+            const float invW = 1.0f / static_cast<float>(e.globalGeometry.width);
+            const float invH = 1.0f / static_cast<float>(e.globalGeometry.height);
+            const float t0x = static_cast<float>(clipped.x - e.globalGeometry.x) * invW;
+            const float t0y = static_cast<float>(clipped.y - e.globalGeometry.y) * invH;
+            const float t1x = static_cast<float>(clipped.right64() - e.globalGeometry.x) * invW;
+            const float t1y = static_cast<float>(clipped.bottom64() - e.globalGeometry.y) * invH;
+            const float du = uv[2] - uv[0];
+            const float dv = uv[3] - uv[1];
+            uv = {
+                uv[0] + t0x * du,
+                uv[1] + t0y * dv,
+                uv[0] + t1x * du,
+                uv[1] + t1y * dv,
+            };
+        }
+        QuadDrawItem item;
+        item.dstPixels = clipped.translated(-originX, -originY);
+        item.srcUv = uv;
+        item.opacity = e.opacity;
+        item.opaque = hasNodeFlag(e.flags, NodeFlags::Opaque);
+        item.cornerRadiiPx = e.cornerRadii;
+        if (e.kind == NodeKind::Rect) {
+            item.op = DrawOpKind::SolidRect;
+            item.colorRgba = e.colorRgba;
+            items.push_back(item);
+        } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
+            const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
+            if (!sh || !sh->committed.mapped) {
+                continue;
+            }
+            if (sh->committed.isSinglePixel) {
+                item.op = DrawOpKind::SolidRect;
+                item.colorRgba = sh->committed.singlePixelRgba;
+                item.opacity *= sh->committed.alphaMultiplier;
+                items.push_back(item);
+            } else {
+                item.op = DrawOpKind::TexturedSurface;
+                item.surface = e.surface;
+                item.buffer = sh->committed.buffer;
+                item.bufferTransform = sh->committed.bufferTransform;
+                item.opacity *= sh->committed.alphaMultiplier;
+                if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
+                    && sh->committed.bufferHeight > 0) {
+                    const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+                    double baseW = static_cast<double>(sh->committed.bufferWidth) / scale;
+                    double baseH = static_cast<double>(sh->committed.bufferHeight) / scale;
+                    if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+                        std::swap(baseW, baseH);
+                    }
+                    if (baseW > 0.0 && baseH > 0.0) {
+                        const float vu0 = static_cast<float>(sh->committed.viewportSrcX / baseW);
+                        const float vv0 = static_cast<float>(sh->committed.viewportSrcY / baseH);
+                        const float vu1 =
+                            static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW) / baseW);
+                        const float vv1 =
+                            static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH) / baseH);
+                        const float vw = vu1 - vu0;
+                        const float vhh = vv1 - vv0;
+                        item.srcUv = {
+                            vu0 + uv[0] * vw,
+                            vv0 + uv[1] * vhh,
+                            vu0 + uv[2] * vw,
+                            vv0 + uv[3] * vhh,
+                        };
+                    }
+                }
+                if (sh->committed.isShm) {
+                    const std::uint32_t fmt = sh->committed.shmFormat;
+                    if (fmt == WL_SHM_FORMAT_XRGB8888 || fmt == WL_SHM_FORMAT_XBGR8888) {
+                        item.formatFlags = QuadFormatFlags::IgnoreAlpha;
+                    }
+                } else if (sh->committed.isDmabuf) {
+                    if (isDrmFormatOpaque(sh->committed.drmFormat)) {
+                        item.formatFlags = QuadFormatFlags::IgnoreAlpha;
+                    }
+                    if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+                        item.formatFlags = item.formatFlags | QuadFormatFlags::YInvert;
+                    }
+                }
+                items.push_back(item);
+            }
+        }
+    }
+
+    QRhi* const rhi = m_device->rhi();
+    ++m_frameSerial;
+    if (!ensureUboCapacity(std::max<std::size_t>(1, items.size()))) {
+        return false;
+    }
+
+    if (m_dmabufPool.isInitialized()) {
+        m_frameDmabufScratch.clear();
+        for (const auto& item : items) {
+            if (item.op == DrawOpKind::TexturedSurface && item.buffer.isValid() && m_dmabufPool.entry(item.buffer)) {
+                m_frameDmabufScratch.push_back(item.buffer);
+            }
+        }
+        if (!m_frameDmabufScratch.empty()) {
+            (void)m_dmabufPool.acquireBuffersForFrame(m_frameDmabufScratch);
+        }
+    }
+
+    PooledRenderTarget* const targetRt = m_rtPool.acquire(rhi, QSize(width, height), QRhiTexture::RGBA8, m_frameSerial);
+    if (!targetRt || !targetRt->renderTarget || !targetRt->renderPassDesc || !targetRt->texture) {
+        return false;
+    }
+    auto releasePoolGuard = qScopeGuard([this]() {
+        m_rtPool.endFrame(m_frameSerial);
+    });
+
+    QRhiCommandBuffer* cb = nullptr;
+    const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+    if (beginRes != QRhi::FrameOpSuccess || !cb) {
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+
+    if (!m_staticUploaded) {
+        QRhiResourceUpdateBatch* initBatch = rhi->nextResourceUpdateBatch();
+        initBatch->uploadStaticBuffer(m_quadVbo.get(), kUnitQuadVertices);
+        const std::vector<float> wobblyVerts = buildWobblyGridVertices();
+        initBatch->uploadStaticBuffer(m_wobblyVbo.get(), wobblyVerts.data());
+        constexpr std::uint8_t kWhitePixel[4] = {255, 255, 255, 255};
+        QRhiTextureSubresourceUploadDescription whiteSub(kWhitePixel, sizeof(kWhitePixel));
+        whiteSub.setSourceSize(QSize(1, 1));
+        initBatch->uploadTexture(m_whiteFallbackTex.get(),
+                                 QRhiTextureUploadDescription({QRhiTextureUploadEntry(0, 0, whiteSub)}));
+        cb->resourceUpdate(initBatch);
+        m_staticUploaded = true;
+    }
+
+    for (const auto& item : items) {
+        if (item.op == DrawOpKind::TexturedSurface && item.surface.isValid()
+            && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
+            (void)uploadSurfaceShm(compositor, item.surface, cb);
+        }
+    }
+
+    std::uint32_t nextUboSlot = 0;
+    std::vector<PreparedDraw> prepared;
+    prepared.reserve(items.size());
+    for (const auto& item : items) {
+        PreparedDraw pd;
+        pd.item = &item;
+        pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx);
+        if (item.op == DrawOpKind::TexturedSurface) {
+            if (ClientDmabufPool::ImportedEntry* dmabuf =
+                    item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
+                if (!dmabuf->acquired || !ensureDmabufSrb(*dmabuf)) {
+                    continue;
+                }
+                pd.dmabufTex = dmabuf;
+            } else {
+                const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
+                if (bh && bh->isDmabuf) {
+                    continue;
+                }
+                auto sit = m_surfaceTextures.find(item.surface);
+                if (sit == m_surfaceTextures.end() || !ensureSurfaceSrb(sit->second)) {
+                    continue;
+                }
+                pd.surfaceTex = &sit->second;
+            }
+        }
+        const std::uint32_t slot = nextUboSlot++;
+        QuadParamsStd140 qParams{};
+        fillQuadParams(item, width, height, qParams);
+        std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &qParams, sizeof(qParams));
+        pd.uboSlot = slot;
+        prepared.push_back(pd);
+    }
+
+    if (nextUboSlot > 0) {
+        QRhiResourceUpdateBatch* uboBatch = rhi->nextResourceUpdateBatch();
+        uboBatch->updateDynamicBuffer(m_ubo.get(), 0, static_cast<quint32>(nextUboSlot * m_uboStride),
+                                      m_uboStaging.data());
+        cb->resourceUpdate(uboBatch);
+    }
+
+    const RectI fullScissor{0, 0, width, height};
+    cb->beginPass(targetRt->renderTarget.get(), QColor(0, 0, 0, 0), {1.0f, 0});
+    for (const auto& pd : prepared) {
+        emitDraw(cb, targetRt->renderPassDesc.get(), width, height, pd, nullptr, fullScissor);
+    }
+    cb->endPass();
+
+    QRhiReadbackResult rbResult;
+    bool rbCompleted = false;
+    rbResult.completed = [&rbCompleted]() {
+        rbCompleted = true;
+    };
+    QRhiResourceUpdateBatch* rbBatch = rhi->nextResourceUpdateBatch();
+    rbBatch->readBackTexture(QRhiReadbackDescription(targetRt->texture.get()), &rbResult);
+    cb->resourceUpdate(rbBatch);
+
+    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+    if (endRes != QRhi::FrameOpSuccess) {
+        if (endRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+    rhi->finish();
+    if (!rbCompleted || rbResult.pixelSize.width() != width || rbResult.pixelSize.height() != height) {
+        return false;
+    }
+    const qsizetype rowBytes = static_cast<qsizetype>(width) * 4;
+    if (rbResult.data.size() < rowBytes * height) {
+        return false;
+    }
+    const auto* const src = reinterpret_cast<const std::uint8_t*>(rbResult.data.constData());
+    const bool flipY = rhi->isYUpInFramebuffer();
+    for (std::int32_t y = 0; y < height; ++y) {
+        const std::int32_t srcY = flipY ? (height - 1 - y) : y;
+        const std::uint8_t* const sRow = src + static_cast<std::size_t>(srcY) * static_cast<std::size_t>(rowBytes);
+        std::uint8_t* const dRow = dstRgba + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride);
+        std::memcpy(dRow, sRow, static_cast<std::size_t>(rowBytes));
+    }
+    return true;
+}
+
+bool Renderer::renderDmabufTextureToRgba(ClientDmabufPool::ImportedEntry& entry, QuadFormatFlags formatFlags,
+                                         std::int32_t bufferTransform, std::uint8_t* dstRgba, std::int32_t width,
+                                         std::int32_t height, std::int32_t dstStride)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !entry.texture || !entry.acquired || !dstRgba || width <= 0
+        || height <= 0 || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    if (formatFlags == QuadFormatFlags::None && bufferTransform == WL_OUTPUT_TRANSFORM_NORMAL
+        && (entry.texture->format() == QRhiTexture::RGBA8 || entry.texture->format() == QRhiTexture::BGRA8)) {
+        if (entry.texture->pixelSize() == QSize(width, height)) {
+            return readbackTextureToRgba(entry.texture.get(), dstRgba, width, height, dstStride);
+        }
+    }
+    if (!ensureDmabufSrb(entry)) {
+        return false;
+    }
+    QRhi* const rhi = m_device->rhi();
+    ++m_frameSerial;
+    if (!ensureUboCapacity(1)) {
+        return false;
+    }
+    PooledRenderTarget* const targetRt = m_rtPool.acquire(rhi, QSize(width, height), QRhiTexture::RGBA8, m_frameSerial);
+    if (!targetRt || !targetRt->renderTarget || !targetRt->renderPassDesc || !targetRt->texture) {
+        return false;
+    }
+    auto releasePoolGuard = qScopeGuard([this]() {
+        m_rtPool.endFrame(m_frameSerial);
+    });
+
+    QRhiCommandBuffer* cb = nullptr;
+    const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+    if (beginRes != QRhi::FrameOpSuccess || !cb) {
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+
+    if (!m_staticUploaded) {
+        QRhiResourceUpdateBatch* initBatch = rhi->nextResourceUpdateBatch();
+        initBatch->uploadStaticBuffer(m_quadVbo.get(), kUnitQuadVertices);
+        const std::vector<float> wobblyVerts = buildWobblyGridVertices();
+        initBatch->uploadStaticBuffer(m_wobblyVbo.get(), wobblyVerts.data());
+        constexpr std::uint8_t kWhitePixel[4] = {255, 255, 255, 255};
+        QRhiTextureSubresourceUploadDescription whiteSub(kWhitePixel, sizeof(kWhitePixel));
+        whiteSub.setSourceSize(QSize(1, 1));
+        initBatch->uploadTexture(m_whiteFallbackTex.get(),
+                                 QRhiTextureUploadDescription({QRhiTextureUploadEntry(0, 0, whiteSub)}));
+        cb->resourceUpdate(initBatch);
+        m_staticUploaded = true;
+    }
+
+    QuadDrawItem item;
+    item.op = DrawOpKind::TexturedSurface;
+    item.dstPixels = RectI{0, 0, width, height};
+    item.opacity = 1.0f;
+    item.opaque = false;
+    item.formatFlags = formatFlags;
+    item.bufferTransform = bufferTransform;
+    QuadParamsStd140 qParams{};
+    fillQuadParams(item, width, height, qParams);
+    std::memcpy(m_uboStaging.data(), &qParams, sizeof(qParams));
+    QRhiResourceUpdateBatch* uboBatch = rhi->nextResourceUpdateBatch();
+    uboBatch->updateDynamicBuffer(m_ubo.get(), 0, static_cast<quint32>(m_uboStride), m_uboStaging.data());
+    cb->resourceUpdate(uboBatch);
+
+    PreparedDraw pd;
+    pd.item = &item;
+    pd.dmabufTex = &entry;
+    pd.uboSlot = 0;
+    pd.blendEnabled = false;
+    cb->beginPass(targetRt->renderTarget.get(), QColor(0, 0, 0, 0), {1.0f, 0});
+    emitDraw(cb, targetRt->renderPassDesc.get(), width, height, pd, nullptr, RectI{0, 0, width, height});
+    cb->endPass();
+
+    QRhiReadbackResult rbResult;
+    bool rbCompleted = false;
+    rbResult.completed = [&rbCompleted]() {
+        rbCompleted = true;
+    };
+    QRhiResourceUpdateBatch* rbBatch = rhi->nextResourceUpdateBatch();
+    rbBatch->readBackTexture(QRhiReadbackDescription(targetRt->texture.get()), &rbResult);
+    cb->resourceUpdate(rbBatch);
+
+    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+    if (endRes != QRhi::FrameOpSuccess) {
+        if (endRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+    rhi->finish();
+    if (!rbCompleted || rbResult.pixelSize.width() != width || rbResult.pixelSize.height() != height) {
+        return false;
+    }
+    const qsizetype rowBytes = static_cast<qsizetype>(width) * 4;
+    if (rbResult.data.size() < rowBytes * height) {
+        return false;
+    }
+    const auto* const src = reinterpret_cast<const std::uint8_t*>(rbResult.data.constData());
+    const bool flipY = rhi->isYUpInFramebuffer();
+    for (std::int32_t y = 0; y < height; ++y) {
+        const std::int32_t srcY = flipY ? (height - 1 - y) : y;
+        const std::uint8_t* const sRow = src + static_cast<std::size_t>(srcY) * static_cast<std::size_t>(rowBytes);
+        std::uint8_t* const dRow = dstRgba + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride);
+        std::memcpy(dRow, sRow, static_cast<std::size_t>(rowBytes));
+    }
+    return true;
+}
+
+bool Renderer::handleCaptureOutputRgba(void* userData, OutputId outputId, bool paintCursors, std::uint8_t* dstRgba,
+                                       std::int32_t width, std::int32_t height, std::int32_t dstStride)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    if (!self || !self->m_initialized || !self->m_attachedCompositor || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    Compositor& comp = *self->m_attachedCompositor;
+    const OutputHot* const oh = comp.outputs().hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth != width || oh->pixelHeight != height) {
+        return false;
+    }
+
+    const SoftwareCursorState& cur = comp.softwareCursor();
+    const bool cursorOnOutput = cur.visible && cur.width > 0 && cur.height > 0
+        && RectI{cur.logicalX - cur.hotspotX, cur.logicalY - cur.hotspotY, cur.width, cur.height}.intersects(
+            oh->logicalGeometry);
+    const bool hwCursor = comp.backend() && comp.backend()->usesHardwareCursor(outputId);
+    const bool swapchainHasCursor = cursorOnOutput && !hwCursor;
+
+    // Use the already-presented swapchain buffer when direct scanout is inactive and its cursor
+    // composition matches paintCursors. Never invoke captureOutput() (which can re-enter renderFrame()).
+    if (!cursorOnOutput || swapchainHasCursor == paintCursors) {
+        if (self->tryReadbackSwapchainToRgba(comp, outputId, dstRgba, width, height, dstStride)) {
+            return true;
+        }
+    }
+    return self->renderOutputOffscreenCapture(comp, outputId, paintCursors, dstRgba, width, height, dstStride);
+}
+
+bool Renderer::handleCaptureViewRgba(void* userData, ViewId viewId, std::uint8_t* dstRgba, std::int32_t width,
+                                     std::int32_t height, std::int32_t dstStride)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    if (!self || !self->m_initialized || !self->m_attachedCompositor || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    return self->renderViewOffscreenCapture(*self->m_attachedCompositor, viewId, dstRgba, width, height, dstStride);
+}
+
+bool Renderer::handleCaptureCursorRgba(void* userData, std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
+                                       std::int32_t dstStride)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    if (!self || !self->m_initialized || !self->m_attachedCompositor || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
+        return false;
+    }
+    Compositor& comp = *self->m_attachedCompositor;
+    const SoftwareCursorState& cur = comp.softwareCursor();
+    if (cur.surface.isValid()) {
+        if (const SurfaceHot* const sh = comp.surfaces().hot(cur.surface); sh && sh->committed.mapped) {
+            if (sh->committed.isDmabuf && sh->committed.buffer.isValid() && self->m_dmabufPool.isInitialized()) {
+                if (auto* dm = self->m_dmabufPool.entry(sh->committed.buffer); dm && dm->texture) {
+                    self->m_frameDmabufScratch.clear();
+                    self->m_frameDmabufScratch.push_back(sh->committed.buffer);
+                    (void)self->m_dmabufPool.acquireBuffersForFrame(self->m_frameDmabufScratch);
+                    if (dm->acquired) {
+                        QuadFormatFlags fmtFlags = QuadFormatFlags::None;
+                        if (isDrmFormatOpaque(dm->drmFormat)) {
+                            fmtFlags = fmtFlags | QuadFormatFlags::IgnoreAlpha;
+                        }
+                        if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+                            fmtFlags = fmtFlags | QuadFormatFlags::YInvert;
+                        }
+                        if (self->renderDmabufTextureToRgba(*dm, fmtFlags, sh->committed.bufferTransform, dstRgba,
+                                                            width, height, dstStride)) {
+                            return true;
+                        }
+                    }
+                }
+            } else if (sh->committed.isShm && sh->committed.buffer.isValid()) {
+                const BufferCold* const bc = comp.buffers().cold(sh->committed.buffer);
+                if (wl_shm_buffer* const shmBuf = (bc && bc->resource) ? wl_shm_buffer_get(bc->resource) : nullptr) {
+                    const std::int32_t sw = wl_shm_buffer_get_width(shmBuf);
+                    const std::int32_t shH = wl_shm_buffer_get_height(shmBuf);
+                    const std::int32_t sStride = wl_shm_buffer_get_stride(shmBuf);
+                    const std::uint32_t sFmt = wl_shm_buffer_get_format(shmBuf);
+                    if (sw == width && shH == height
+                        && static_cast<std::int64_t>(sStride) >= static_cast<std::int64_t>(width) * 4
+                        && (sFmt == WL_SHM_FORMAT_ARGB8888 || sFmt == WL_SHM_FORMAT_XRGB8888)) {
+                        wl_shm_buffer_begin_access(shmBuf);
+                        const auto* const src = static_cast<const std::uint8_t*>(wl_shm_buffer_get_data(shmBuf));
+                        if (src) {
+                            for (std::int32_t y = 0; y < height; ++y) {
+                                const std::uint8_t* const sRow =
+                                    src + static_cast<std::size_t>(y) * static_cast<std::size_t>(sStride);
+                                std::uint8_t* const dRow =
+                                    dstRgba + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride);
+                                for (std::int32_t x = 0; x < width; ++x) {
+                                    dRow[x * 4 + 0] = sRow[x * 4 + 2];
+                                    dRow[x * 4 + 1] = sRow[x * 4 + 1];
+                                    dRow[x * 4 + 2] = sRow[x * 4 + 0];
+                                    dRow[x * 4 + 3] = (sFmt == WL_SHM_FORMAT_XRGB8888) ? 0xFFu : sRow[x * 4 + 3];
+                                }
+                            }
+                        }
+                        wl_shm_buffer_end_access(shmBuf);
+                        if (src) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const auto r = static_cast<std::uint8_t>(std::clamp(cur.fallbackColor[0], 0.0f, 1.0f) * 255.0f);
+    const auto g = static_cast<std::uint8_t>(std::clamp(cur.fallbackColor[1], 0.0f, 1.0f) * 255.0f);
+    const auto b = static_cast<std::uint8_t>(std::clamp(cur.fallbackColor[2], 0.0f, 1.0f) * 255.0f);
+    const auto a = static_cast<std::uint8_t>(std::clamp(cur.fallbackColor[3], 0.0f, 1.0f) * 255.0f);
+    for (std::int32_t y = 0; y < height; ++y) {
+        std::uint8_t* const row = dstRgba + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstStride);
+        for (std::int32_t x = 0; x < width; ++x) {
+            row[x * 4 + 0] = r;
+            row[x * 4 + 1] = g;
+            row[x * 4 + 2] = b;
+            row[x * 4 + 3] = a;
+        }
+    }
+    return true;
 }
 
 } // namespace Phosphor

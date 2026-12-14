@@ -48,6 +48,7 @@ public:
     void onViewClosed(ViewId viewId);
     void onOutputsChanged();
     void onWlOutputResourceDestroyed(wl_resource* outputRes);
+    [[nodiscard]] ViewId viewIdFromExtHandle(wl_resource* handleRes) const noexcept;
 
     static constexpr std::uint32_t ExtVersion = 1;
     static constexpr std::uint32_t WlrVersion = 3;

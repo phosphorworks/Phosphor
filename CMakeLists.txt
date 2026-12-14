@@ -206,6 +206,10 @@ add_library(phosphor_core STATIC
     src/wayland/wlcontenttype.cpp
     src/wayland/ExtBackgroundEffect.h
     src/wayland/extbackgroundeffect.cpp
+    src/wayland/ExtImageCopyCapture.h
+    src/wayland/extimagecopycapture.cpp
+    src/wayland/WpTearingControl.h
+    src/wayland/wptearingcontrol.cpp
     src/wayland/WlSecurityContext.h
     src/wayland/wlsecuritycontext.cpp
     src/wayland/ExtIdle.h
@@ -328,6 +332,20 @@ set(PHOSPHOR_EXT_WORKSPACE_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-work
 if(EXISTS "${PHOSPHOR_EXT_WORKSPACE_V1_XML}")
     phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-workspace/ext-workspace-v1.xml" "ext-workspace-v1")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_EXT_WORKSPACE=1)
+endif()
+
+set(PHOSPHOR_TEARING_CONTROL_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/tearing-control/tearing-control-v1.xml")
+if(EXISTS "${PHOSPHOR_TEARING_CONTROL_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/tearing-control/tearing-control-v1.xml" "tearing-control-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_TEARING_CONTROL=1)
+endif()
+
+set(PHOSPHOR_EXT_IMAGE_CAPTURE_SOURCE_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-image-capture-source/ext-image-capture-source-v1.xml")
+set(PHOSPHOR_EXT_IMAGE_COPY_CAPTURE_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml")
+if(EXISTS "${PHOSPHOR_EXT_IMAGE_CAPTURE_SOURCE_V1_XML}" AND EXISTS "${PHOSPHOR_EXT_IMAGE_COPY_CAPTURE_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-image-capture-source/ext-image-capture-source-v1.xml" "ext-image-capture-source-v1")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml" "ext-image-copy-capture-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE=1)
 endif()
 
 target_include_directories(phosphor_core

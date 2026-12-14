@@ -958,7 +958,7 @@ void WaylandBackend::commitPresentedSurface(HostOutputWindow& win)
 }
 
 bool WaylandBackend::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& buffer, int renderDoneSyncFd,
-                                        const OutputDamageRing::DamageList& damagePx)
+                                        const OutputDamageRing::DamageList& damagePx, bool /*allowAsyncFlip*/)
 {
     ScopedFd ownedSyncFd(renderDoneSyncFd);
     if (m_forceShmPresent || !m_hostDisplay || !m_linuxDmabuf || buffer.bufferKey == 0 || buffer.width <= 0

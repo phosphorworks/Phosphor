@@ -55,6 +55,12 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
     , m_placement(placement)
     , m_router(router)
 {
+    if (m_compositor) {
+        DisplayPolicyObserver obs;
+        obs.userData = this;
+        obs.onDisplayPolicyChanged = &OutputsIpcTarget::handleDisplayPolicyChanged;
+        m_compositor->setDisplayPolicyObserver(obs);
+    }
     if (m_placement) {
         QObject::connect(m_placement, &PlacementController::outputAdded, this, [this](OutputId id) {
             const QVariantMap desc = describeOutput(id);
@@ -68,15 +74,7 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
             }
         });
         QObject::connect(m_placement, &PlacementController::outputChanged, this, [this](OutputId id) {
-            const QVariantMap desc = describeOutput(id);
-            if (desc.isEmpty()) {
-                return;
-            }
-            Q_EMIT outputChanged(desc);
-            if (m_router) {
-                m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("outputChanged"),
-                                         QJsonArray{QJsonObject::fromVariantMap(desc)});
-            }
+            emitOutputChanged(id);
         });
         QObject::connect(m_placement, &PlacementController::outputRemoved, this, [this](OutputId id) {
             const QString idStr = QString::number(id.raw);
@@ -85,6 +83,43 @@ OutputsIpcTarget::OutputsIpcTarget(Compositor* compositor, PlacementController* 
                 m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("outputRemoved"), QJsonArray{idStr});
             }
         });
+    }
+}
+
+OutputsIpcTarget::~OutputsIpcTarget()
+{
+    if (m_compositor) {
+        m_compositor->setDisplayPolicyObserver(DisplayPolicyObserver{});
+    }
+}
+
+void OutputsIpcTarget::emitOutputChanged(OutputId id)
+{
+    const QVariantMap desc = describeOutput(id);
+    if (desc.isEmpty()) {
+        return;
+    }
+    Q_EMIT outputChanged(desc);
+    if (m_router) {
+        m_router->broadcastEvent(QStringLiteral("outputs"), QStringLiteral("outputChanged"),
+                                 QJsonArray{QJsonObject::fromVariantMap(desc)});
+    }
+}
+
+void OutputsIpcTarget::broadcastAllOutputsChanged()
+{
+    if (!m_compositor) {
+        return;
+    }
+    for (const OutputId oid : m_compositor->outputs().ids()) {
+        emitOutputChanged(oid);
+    }
+}
+
+void OutputsIpcTarget::handleDisplayPolicyChanged(void* userData)
+{
+    if (auto* self = static_cast<OutputsIpcTarget*>(userData)) {
+        self->broadcastAllOutputsChanged();
     }
 }
 
@@ -120,6 +155,9 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
     if (!oh || !oc) {
         return {};
     }
+    const bool vrrCapable = m_compositor->backend() && m_compositor->backend()->supportsVrr(id);
+    const bool adaptiveSync = m_compositor->resolveOutputAdaptiveSync(id);
+    const bool asyncPageFlip = m_compositor->backend() && m_compositor->backend()->supportsAsyncPageFlip();
     return QVariantMap{
         {QStringLiteral("id"), QString::number(id.raw)},
         {QStringLiteral("name"), toQString(oc->name)},
@@ -138,6 +176,11 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("wlScale"), oh->wlScale},
         {QStringLiteral("transform"), transformToString(oh->transform)},
         {QStringLiteral("enabled"), oh->enabled},
+        {QStringLiteral("vrrCapable"), vrrCapable},
+        {QStringLiteral("adaptiveSync"), adaptiveSync},
+        {QStringLiteral("vrrMode"), QString::fromLatin1(vrrModeName(m_compositor->vrrMode()))},
+        {QStringLiteral("allowTearing"), m_compositor->allowTearing()},
+        {QStringLiteral("asyncPageFlip"), asyncPageFlip},
         {QStringLiteral("usableArea"),
          QVariantMap{
              {QStringLiteral("x"), oh->usableArea.x},
@@ -272,6 +315,32 @@ bool OutputsIpcTarget::setEnabled(const QString& name, bool enabled)
         return false;
     }
     return m_compositor->setOutputEnabled(oid, enabled);
+}
+
+bool OutputsIpcTarget::setVrrMode(const QString& mode)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QByteArray utf8 = mode.toUtf8();
+    VrrMode parsed = VrrMode::Off;
+    if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), parsed)) {
+        sendErrorReply(QStringLiteral("VRR mode must be off, fullscreen, or on: %1").arg(mode));
+        return false;
+    }
+    m_compositor->setVrrMode(parsed);
+    return true;
+}
+
+bool OutputsIpcTarget::setAllowTearing(bool allow)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    m_compositor->setAllowTearing(allow);
+    return true;
 }
 
 } // namespace Phosphor

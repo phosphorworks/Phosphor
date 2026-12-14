@@ -176,11 +176,12 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
         || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy)
         || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy) || !m_wlFractionalScale.init(this, dpy)
         || !m_wlSinglePixelBuffer.init(this, dpy) || !m_wlContentType.init(this, dpy)
-        || !m_extBackgroundEffect.init(this, dpy) || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy)
-        || !m_wlrLayerShell.init(this, dpy) || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy)
-        || !m_foreignToplevel.init(*this, dpy) || !m_extWorkspace.init(*this, dpy)
-        || !m_wlrOutputManagement.init(*this, dpy) || !m_wlrOutputPower.init(*this, dpy)
-        || !m_wlrGammaControl.init(*this, dpy) || !m_xwaylandShell.init(*this, dpy)) {
+        || !m_extBackgroundEffect.init(this, dpy) || !m_extImageCopyCapture.init(*this, dpy)
+        || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy) || !m_wlrLayerShell.init(this, dpy)
+        || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy) || !m_foreignToplevel.init(*this, dpy)
+        || !m_extWorkspace.init(*this, dpy) || !m_wlrOutputManagement.init(*this, dpy)
+        || !m_wlrOutputPower.init(*this, dpy) || !m_wlrGammaControl.init(*this, dpy)
+        || !m_xwaylandShell.init(*this, dpy)) {
         shutdown();
         return false;
     }
@@ -199,6 +200,15 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     if (!m_backend->start(*this)) {
         shutdown();
         return false;
+    }
+
+    // Offer wp_tearing_control_manager_v1 only when the active backend supports
+    // asynchronous page flips (workspace#6 line 163).
+    if (m_backend->supportsAsyncPageFlip()) {
+        if (!m_wpTearingControl.init(this, dpy)) {
+            shutdown();
+            return false;
+        }
     }
 
     if (!m_display.openSocket(preferredSocket)) {
@@ -237,9 +247,15 @@ void Compositor::shutdown()
     }
 
     m_xwaylandHooks = XwaylandHooks{};
+    m_imageCaptureHooks = ImageCaptureHooks{};
+    m_displayPolicyObserver = DisplayPolicyObserver{};
+    m_vrrMode = VrrMode::Off;
+    m_allowTearing = false;
     m_wlDataDevice.setBridgeHooks(DataBridgeHooks{});
     setXwaylandClient(nullptr);
     m_xwaylandShell.destroy();
+    m_wpTearingControl.destroy();
+    m_extImageCopyCapture.destroy();
     m_wlrGammaControl.destroy();
     m_wlrOutputPower.destroy();
     m_wlrOutputManagement.destroy();
@@ -299,6 +315,8 @@ void Compositor::shutdown()
     m_wlrLayerShell.clearBindings();
     m_extIdle.clearBindings();
     m_wlSecurityContext.clearBindings();
+    m_wpTearingControl.clearBindings();
+    m_extImageCopyCapture.clearBindings();
     m_extBackgroundEffect.clearBindings();
     m_wlContentType.clearBindings();
     m_wlFractionalScale.clearBindings();
@@ -513,6 +531,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
 
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
+    m_extImageCopyCapture.onOutputUpdated(id);
     if (m_xwaylandHooks.onOutputsChanged) {
         m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
     }
@@ -649,6 +668,7 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     markStaticBackdropDirty();
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
+    m_extImageCopyCapture.onOutputUpdated(id);
     if (m_xwaylandHooks.onOutputsChanged) {
         m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
     }
@@ -701,6 +721,7 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     markStaticBackdropDirty();
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
+    m_extImageCopyCapture.onOutputUpdated(id);
     if (m_xwaylandHooks.onOutputsChanged) {
         m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
     }
@@ -743,6 +764,7 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     }
     if (!enabled) {
         releaseOutputDirectScanoutPins(id);
+        m_extImageCopyCapture.onOutputDisabled(id);
     }
     oh->enabled = enabled;
     if (oh->bitIndex < 64) {
@@ -790,6 +812,7 @@ bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
     if (!powerOn) {
         onBackendPageFlipDiscarded(id);
         releaseOutputDirectScanoutPins(id);
+        m_extImageCopyCapture.onOutputDisabled(id);
     }
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
@@ -809,9 +832,17 @@ bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
         return true;
     }
     oh->adaptiveSync = enabled;
+    syncOutputsAdaptiveSync();
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].addDamage(oh->logicalGeometry);
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
     m_wlrOutputManagement.notifyOutputsChanged();
     if (m_xwaylandHooks.onOutputsChanged) {
         m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
+    if (m_displayPolicyObserver.onDisplayPolicyChanged) {
+        m_displayPolicyObserver.onDisplayPolicyChanged(m_displayPolicyObserver.userData);
     }
     return true;
 }
@@ -1006,6 +1037,7 @@ bool Compositor::removeOutput(OutputId id)
         return false;
     }
     releaseOutputDirectScanoutPins(id);
+    m_extImageCopyCapture.onOutputRemoved(id);
     if (m_observer.onOutputRemoved) {
         m_observer.onOutputRemoved(m_observer.userData, id);
     }
@@ -1283,6 +1315,7 @@ void Compositor::destroySurface(SurfaceId id)
                 m_wlDataDevice.onToplevelUnmappedOrDestroyed(uvh->toplevel);
             }
             m_foreignToplevel.onViewClosed(unmappedView);
+            m_extImageCopyCapture.onViewClosed(unmappedView);
             if (m_input.activeView() == unmappedView) {
                 focusTopmostMappedView();
             }
@@ -1359,6 +1392,7 @@ void Compositor::destroySurface(SurfaceId id)
     m_wlFractionalScale.onSurfaceDestroyed(id);
     m_wlContentType.onSurfaceDestroyed(id);
     m_extBackgroundEffect.onSurfaceDestroyed(id);
+    m_wpTearingControl.onSurfaceDestroyed(id);
     m_extIdle.onSurfaceDestroyed(id);
     clearSyncPointRefs(sc->pending.syncPoints);
     destroyFrameCallbackList(sc->pending.frameCallbacks);
@@ -1729,6 +1763,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     }
     if (snapshot.contentTypeChanged) {
         sh->committed.contentType = snapshot.contentType;
+    }
+    if (snapshot.tearingHintChanged) {
+        sh->committed.tearingHint = snapshot.tearingHint;
     }
     if (snapshot.blurRegionChanged) {
         sh->committed.hasBlurRegion = snapshot.hasBlurRegion;
@@ -2545,6 +2582,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     clearViewEffects(tl->view);
                     m_wlDataDevice.onToplevelUnmappedOrDestroyed(xdg->toplevel);
                     m_foreignToplevel.onViewClosed(tl->view);
+                    m_extImageCopyCapture.onViewClosed(tl->view);
                     if (m_input.activeView() == tl->view) {
                         focusTopmostMappedView();
                     }
@@ -2577,9 +2615,25 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     syncSurfaceBackgroundBlur(surfaceId);
 
     if (contentVisible) {
+        SurfaceId rootSurf = surfaceId;
+        for (int depth = 0; depth < 64; ++depth) {
+            const SurfaceHot* const curSh = m_surfaces.hot(rootSurf);
+            if (!curSh || !curSh->subsurface.isValid()) {
+                break;
+            }
+            const SubsurfaceHot* const subH = m_subsurfaces.hot(curSh->subsurface);
+            if (!subH || !subH->parentSurface.isValid() || subH->parentSurface == rootSurf) {
+                break;
+            }
+            rootSurf = subH->parentSurface;
+        }
+        if (const ViewId updatedView = viewIdFromSurface(rootSurf); updatedView.isValid()) {
+            m_extImageCopyCapture.onViewUpdated(updatedView);
+        }
         if (isCursorRole) {
             sc->committedRegions.accumulatedDamage.clear();
             syncSoftwareCursorPosition();
+            m_extImageCopyCapture.onCursorUpdated();
             if (m_cursor.visible && m_cursor.surface == surfaceId && m_cursor.width > 0 && m_cursor.height > 0) {
                 damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                        m_cursor.width, m_cursor.height});
@@ -2936,6 +2990,7 @@ void Compositor::damageGlobalRect(const RectI& globalLogicalRect) noexcept
         if (!hit.isEmpty()) {
             m_outputDamageRings[oh->bitIndex].addDamage(hit);
             m_outputSchedulers[oh->bitIndex].markDamage();
+            m_extImageCopyCapture.onOutputDamaged(oid, hit);
         }
     }
 }
@@ -2949,6 +3004,7 @@ void Compositor::damageAllOutputs() noexcept
         }
         m_outputDamageRings[oh->bitIndex].addWhole();
         m_outputSchedulers[oh->bitIndex].markDamage();
+        m_extImageCopyCapture.onOutputDamaged(oid, oh->logicalGeometry);
     }
 }
 
@@ -3018,6 +3074,7 @@ void Compositor::setSoftwareCursor(const SoftwareCursorState& cursor) noexcept
         damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                m_cursor.width, m_cursor.height});
     }
+    m_extImageCopyCapture.onCursorUpdated();
 }
 
 void Compositor::setDebugRenderMode(DebugRenderMode mode) noexcept
@@ -3589,6 +3646,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
         }
     }
     m_foreignToplevel.onViewClosed(viewId);
+    m_extImageCopyCapture.onViewClosed(viewId);
     if (m_placementObserver.onViewDestroyed) {
         m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
     }
@@ -3900,6 +3958,7 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
 
     m_wlFifo.onOutputPresented(outputId);
     m_extSessionLock.onOutputPresented(outputId);
+    m_extImageCopyCapture.onOutputPresented(outputId);
 }
 
 void Compositor::onBackendPageFlipped(OutputId outputId, std::uint64_t presentTimeNs, std::uint64_t sequence,
@@ -4222,7 +4281,8 @@ bool Compositor::filterGlobal(const wl_client* client, const wl_global* global, 
     if (self->m_wlSeat.isPrivilegedGlobal(global) || self->m_extSessionLock.isPrivilegedGlobal(global)
         || self->m_wlSecurityContext.isPrivilegedGlobal(global) || self->m_wlDataDevice.isPrivilegedGlobal(global)
         || self->m_foreignToplevel.isPrivilegedGlobal(global) || self->m_wlrOutputManagement.isPrivilegedGlobal(global)
-        || self->m_wlrOutputPower.isPrivilegedGlobal(global) || self->m_wlrGammaControl.isPrivilegedGlobal(global)) {
+        || self->m_wlrOutputPower.isPrivilegedGlobal(global) || self->m_wlrGammaControl.isPrivilegedGlobal(global)
+        || self->m_extImageCopyCapture.isPrivilegedGlobal(global)) {
         return self->isClientPrivileged(const_cast<wl_client*>(client));
     }
     return true;
@@ -6526,6 +6586,7 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
         }
     } else if (!mapped && wasMapped) {
         m_foreignToplevel.onViewClosed(viewId);
+        m_extImageCopyCapture.onViewClosed(viewId);
         if (m_input.activeView() == viewId) {
             focusTopmostMappedView();
         }
@@ -7621,6 +7682,7 @@ void Compositor::setSessionLocked(bool locked)
         updatePointerAfterGrabOrUnlock(0);
     }
     m_wlDataDevice.onSessionLockChanged(locked);
+    m_extImageCopyCapture.onSessionLockChanged(locked);
     damageAllOutputs();
     if (locked) {
         if (!m_extSessionLock.hasPendingLockedOutputs()) {
@@ -8059,7 +8121,9 @@ bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPl
     // Mark KMS scanout import before calling the backend so even a rejected commit
     // still retires any cached FB when the client destroys the wl_buffer.
     bh->kmsImportedForScanout = true;
-    if (!m_backend->presentDirectScanout(outputId, dsBuf, /*acquireSyncFd=*/-1, damagePx)) {
+    syncOutputsAdaptiveSync();
+    const bool allowAsync = shouldAllowAsyncFlip(outputId, plan.surface);
+    if (!m_backend->presentDirectScanout(outputId, dsBuf, /*acquireSyncFd=*/-1, damagePx, allowAsync)) {
         return false;
     }
 
@@ -8410,6 +8474,165 @@ void Compositor::injectTabletPadModeSwitch(std::uint32_t padId, std::uint32_t gr
 {
     notifyUserActivity();
     m_wlTabletV2.sendPadModeSwitch(padId, groupIndex, timeMs, mode);
+}
+
+// ── Phase 13a: Tearing Control & Adaptive Sync (VRR) Policy ──────────────────
+
+void Compositor::setSurfacePendingTearingHint(SurfaceId surfaceId, TearingHint hint)
+{
+    SurfaceCold* const sc = m_surfaces.cold(surfaceId);
+    if (!sc) {
+        return;
+    }
+    sc->pending.tearingHintChanged = true;
+    sc->pending.tearingHint = hint;
+}
+
+void Compositor::setVrrMode(VrrMode mode)
+{
+    if (m_vrrMode == mode) {
+        return;
+    }
+    const std::vector<OutputId> outputIds = m_outputs.ids();
+    std::vector<std::pair<OutputId, bool>> beforeStates;
+    beforeStates.reserve(outputIds.size());
+    for (const OutputId oid : outputIds) {
+        beforeStates.emplace_back(oid, resolveOutputAdaptiveSync(oid));
+    }
+
+    m_vrrMode = mode;
+    syncOutputsAdaptiveSync();
+
+    bool anyAdaptiveSyncChanged = false;
+    for (const auto& [oid, prevVrr] : beforeStates) {
+        const bool nextVrr = resolveOutputAdaptiveSync(oid);
+        if (nextVrr != prevVrr) {
+            anyAdaptiveSyncChanged = true;
+            if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->bitIndex < 64) {
+                m_outputDamageRings[oh->bitIndex].addDamage(oh->logicalGeometry);
+                m_outputSchedulers[oh->bitIndex].markDamage();
+            }
+        }
+    }
+    if (anyAdaptiveSyncChanged) {
+        m_wlrOutputManagement.notifyOutputsChanged();
+    }
+    if (m_displayPolicyObserver.onDisplayPolicyChanged) {
+        m_displayPolicyObserver.onDisplayPolicyChanged(m_displayPolicyObserver.userData);
+    }
+}
+
+void Compositor::setAllowTearing(bool allow)
+{
+    if (m_allowTearing == allow) {
+        return;
+    }
+    m_allowTearing = allow;
+    if (m_displayPolicyObserver.onDisplayPolicyChanged) {
+        m_displayPolicyObserver.onDisplayPolicyChanged(m_displayPolicyObserver.userData);
+    }
+}
+
+void Compositor::scheduleCaptureTick(OutputId onlyOutput) noexcept
+{
+    if (onlyOutput.isValid()) {
+        if (const OutputHot* const oh = m_outputs.hot(onlyOutput); oh && oh->bitIndex < 64) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
+        return;
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->powerOn && oh->bitIndex < 64) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
+    }
+}
+
+bool Compositor::resolveOutputAdaptiveSync(OutputId outputId) const noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn) {
+        return false;
+    }
+    if (!m_backend || !m_backend->supportsVrr(outputId)) {
+        return false;
+    }
+    if (oh->adaptiveSync || m_vrrMode == VrrMode::On) {
+        return true;
+    }
+    if (m_vrrMode == VrrMode::Fullscreen) {
+        for (const ViewId vid : m_stackingOrder) {
+            const ViewHot* const vh = m_views.hot(vid);
+            if (!vh || !isViewVisibleOnActiveWorkspace(vid) || !isViewFullscreen(vid)) {
+                continue;
+            }
+            if (vh->geometry.intersects(oh->logicalGeometry)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Compositor::shouldAllowAsyncFlip(OutputId outputId, SurfaceId directScanoutSurface) const noexcept
+{
+    if (!m_allowTearing || m_sessionLocked || !m_backend || !m_backend->supportsAsyncPageFlip()) {
+        return false;
+    }
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn) {
+        return false;
+    }
+    if (directScanoutSurface.isValid()) {
+        const SurfaceHot* const sh = m_surfaces.hot(directScanoutSurface);
+        return sh && sh->committed.mapped && sh->committed.tearingHint == TearingHint::Async;
+    }
+    // Disallow composed tearing while any mapped top or overlay layer surface covers this output.
+    bool hasTopOrOverlay = false;
+    m_layerSurfaces.forEach([&](LayerSurfaceId, const LayerSurfaceHot& lh, const LayerSurfaceCold&) {
+        if (hasTopOrOverlay || lh.layer < 2u || !lh.surface.isValid()) {
+            return;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(lh.surface);
+        if (!sh || !sh->committed.mapped) {
+            return;
+        }
+        if (lh.output == outputId || m_scene.globalGeometry(sh->contentNode).intersects(oh->logicalGeometry)) {
+            hasTopOrOverlay = true;
+        }
+    });
+    if (hasTopOrOverlay) {
+        return false;
+    }
+    // Only allow composed tearing when the TOPMOST visible mapped view intersecting the output
+    // is fullscreen and explicitly committed TearingHint::Async.
+    for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+        const ViewId vid = *it;
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !isViewVisibleOnActiveWorkspace(vid) || !vh->surface.isValid()) {
+            continue;
+        }
+        if (!vh->geometry.intersects(oh->logicalGeometry)) {
+            continue;
+        }
+        if (!isViewFullscreen(vid)) {
+            return false;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
+        return sh && sh->committed.mapped && sh->committed.tearingHint == TearingHint::Async;
+    }
+    return false;
+}
+
+void Compositor::syncOutputsAdaptiveSync()
+{
+    if (!m_backend) {
+        return;
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        const bool wantVrr = resolveOutputAdaptiveSync(oid);
+        (void)m_backend->setOutputAdaptiveSync(oid, wantVrr);
+    }
 }
 
 } // namespace Phosphor
