@@ -7,6 +7,7 @@
 #include <core/CommitQueue.h>
 #include <core/DamageRing.h>
 #include <core/DecorationStyle.h>
+#include <core/Effects.h>
 #include <core/FrameArena.h>
 #include <core/FramePlan.h>
 #include <core/FrameScheduler.h>
@@ -448,16 +449,21 @@ struct ViewHot
     NodeId ssdBtnCloseNode;
     NodeId ssdBtnMaxNode;
     NodeId ssdBtnMinNode;
+    NodeId blurNode;
+    NodeId snapshotNode;
     OutputId output;
     WorkspaceId workspace;
+    TabGroupId tabGroup;
     RectI geometry;
     RectI pendingGeometry;
     RectI preMaximizedGeometry;
     RectI preFullscreenGeometry;
     RectI ssdBounds;
     ViewSizeHints sizeHints{};
+    std::uint64_t lastTitleBarClickMs = 0;
     bool mapped = false;
     bool serverDecorations = false;
+    bool shaded = false;
     bool isXwayland = false;
     bool xwaylandMaximized = false;
     bool xwaylandFullscreen = false;
@@ -480,6 +486,38 @@ struct ViewCold
     std::string stableId;
     std::string title;
     std::string appId;
+};
+
+/// Hot per-tab-group state (Phase 12).
+struct TabGroupHot
+{
+    ViewId activeView;
+    WorkspaceId workspace;
+    RectI geometry;
+    std::uint32_t tabCount = 0;
+};
+
+struct TabGroupCold
+{
+    std::vector<ViewId> views;
+};
+
+/// Plain function-pointer observer for effects IPC events (no QObject in core).
+struct EffectsObserver
+{
+    void* userData = nullptr;
+    void (*onOverviewChanged)(void* userData, bool active) = nullptr;
+    void (*onTabGroupsChanged)(void* userData) = nullptr;
+};
+
+/// Plain function-pointer GPU snapshot hooks owned by Renderer (no QObject in core).
+struct SnapshotHooks
+{
+    void* userData = nullptr;
+    /// Capture a GPU snapshot of @p viewId's current surface texture and return an external texture ID (0 if none).
+    std::uint64_t (*onCaptureViewSnapshot)(void* userData, ViewId viewId) = nullptr;
+    /// Release a previously captured snapshot external texture ID.
+    void (*onReleaseSnapshot)(void* userData, std::uint64_t snapshotId) = nullptr;
 };
 
 /// Plain function-pointer observer for Qt/GPU boundaries (no QObject in core).
@@ -589,6 +627,16 @@ public:
     void setSessionObserver(const SessionObserver& observer) noexcept
     {
         m_sessionObserver = observer;
+    }
+
+    void setEffectsObserver(const EffectsObserver& observer) noexcept
+    {
+        m_effectsObserver = observer;
+    }
+
+    void setSnapshotHooks(const SnapshotHooks& hooks) noexcept
+    {
+        m_snapshotHooks = hooks;
     }
 
     void setPlacementObserver(const PlacementObserver& observer) noexcept
@@ -1007,6 +1055,86 @@ public:
     void syncViewDecorations(ViewId viewId);
     [[nodiscard]] DecorationHitPart hitTestDecoration(double globalX, double globalY, ViewId& outView) const noexcept;
 
+    // ── Effects, Transformers, Shading, Tab Groups & Workspace Streams (Phase 12) ──
+    void setEffectsConfig(const EffectsConfig& config);
+    [[nodiscard]] const EffectsConfig& effectsConfig() const noexcept
+    {
+        return m_effectsConfig;
+    }
+
+    [[nodiscard]] bool isBackgroundBlurAvailable() const noexcept
+    {
+        return m_effectsConfig.blurEnabled && m_effectsConfig.blurRadiusPx > 0 && m_effectsConfig.blurStrength > 0.001f;
+    }
+
+    /// Cancel all active layout crossfades and release their GPU snapshots (called before device reset).
+    void cancelAllLayoutCrossfades();
+
+    /// Advance active 2D transformers, layout crossfades, wobbly meshes, and workspace streams.
+    /// Returns true if any effect is still animating.
+    bool advanceEffects(std::uint64_t nowNs);
+    [[nodiscard]] bool hasActiveEffects() const noexcept;
+
+    /// Window shading: collapses client body to 0 while keeping SSD title bar visible.
+    bool setViewShaded(ViewId viewId, bool shaded);
+    [[nodiscard]] bool isViewShaded(ViewId viewId) const noexcept;
+
+    /// Tab groups: stack multiple views into one shared tabbed frame.
+    [[nodiscard]] TabGroupId createTabGroup(ViewId initialView);
+    bool addViewToTabGroup(TabGroupId groupId, ViewId viewId);
+    bool removeViewFromTabGroup(ViewId viewId);
+    bool activateTabInGroup(TabGroupId groupId, ViewId viewId);
+    bool cycleTabInGroup(TabGroupId groupId, std::int32_t delta);
+    [[nodiscard]] const SlotMap<TabGroupId, TabGroupHot, TabGroupCold>& tabGroups() const noexcept
+    {
+        return m_tabGroups;
+    }
+
+    /// Workspace streams: overview wall and horizontal workspace switch slide.
+    void setWorkspaceOverview(bool active);
+    [[nodiscard]] bool isWorkspaceOverview() const noexcept
+    {
+        return m_workspaceStream.overviewActive;
+    }
+    [[nodiscard]] bool isWorkspaceStreamActive() const noexcept
+    {
+        return !m_sessionLocked && m_workspaceStream.mode != WorkspaceStreamMode::None;
+    }
+    [[nodiscard]] const WorkspaceStreamState& workspaceStream() const noexcept
+    {
+        return m_workspaceStream;
+    }
+
+    /// Query active transformers for a view (used by FramePlan and Visibility).
+    [[nodiscard]] const WobblyMesh* activeWobblyForView(ViewId viewId) const noexcept;
+    [[nodiscard]] const Transform2DState* activeTransform2DForView(ViewId viewId) const noexcept;
+    [[nodiscard]] const LayoutCrossfadeState* activeLayoutCrossfadeForView(ViewId viewId) const noexcept;
+    [[nodiscard]] bool viewHasNonOpaqueEffect(ViewId viewId) const noexcept;
+
+    /// Static BACKGROUND+BOTTOM backdrop revision for per-output optimized_blur_buffer caching.
+    void markStaticBackdropDirty() noexcept;
+    [[nodiscard]] std::uint64_t staticBackdropRevision() const noexcept
+    {
+        return m_staticBackdropRevision;
+    }
+
+    /// Populate BACKGROUND + BOTTOM draws for @p outputId (called by Renderer only on cache miss).
+    void buildStaticBackdropDraws(OutputId outputId, FrameArena& arena,
+                                  std::pmr::vector<QuadDrawItem>& outDraws) const noexcept;
+
+    /// Build a multi-pass FramePlan for an active workspace stream (overview grid or switch slide).
+    void buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept;
+
+    /// Start a 2D open/fade/scale transformer on @p viewId.
+    void startViewTransform2D(ViewId viewId, float fromScaleX, float fromScaleY, float fromOpacity,
+                              std::uint32_t durationMs);
+    /// Cancel any active layout crossfade on @p viewId (called on drag start or teardown).
+    void cancelLayoutCrossfade(ViewId viewId);
+    /// Sync optional ext-background-effect-v1 blur node for @p surfaceId.
+    void syncSurfaceBackgroundBlur(SurfaceId surfaceId);
+    /// Clean up all active effects/transformers referencing @p viewId.
+    void clearViewEffects(ViewId viewId);
+
     // ── XWayland integration (Phase 10) ──────────────────────────────────
     void setXwaylandHooks(const XwaylandHooks& hooks) noexcept
     {
@@ -1197,6 +1325,12 @@ public:
     [[nodiscard]] NodeId layerRoot(std::uint32_t layer) const noexcept
     {
         return layerRootNode(layer);
+    }
+
+    /// Scene root node for normal application windows.
+    [[nodiscard]] NodeId windowsLayerRoot() const noexcept
+    {
+        return m_layerWindows;
     }
 
     /// Re-evaluate keyboard focus across session lock, in-process overlays, layer surfaces, and active view.
@@ -1414,6 +1548,11 @@ private:
     void syncViewVisibility(ViewId viewId);
     void setViewContentClipped(ViewHot& vh, bool clipped);
     [[nodiscard]] bool isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept;
+    void startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom);
+    void beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double pointerY);
+    void updateWobblyTargetIfActive(ViewId viewId, const RectI& newGeom);
+    void endWobblyGrabIfActive(ViewId viewId);
+    [[nodiscard]] bool handleOverviewClick(double globalX, double globalY);
     void initSceneLayers();
     void syncLockBackdrops();
     [[nodiscard]] NodeId layerRootNode(std::uint32_t layer) const noexcept;
@@ -1512,6 +1651,7 @@ private:
     SlotMap<LayerSurfaceId, LayerSurfaceHot, LayerSurfaceCold> m_layerSurfaces;
     SlotMap<SessionLockSurfaceId, SessionLockSurfaceHot, SessionLockSurfaceCold> m_sessionLockSurfaces;
     SlotMap<ViewId, ViewHot, ViewCold> m_views;
+    SlotMap<TabGroupId, TabGroupHot, TabGroupCold> m_tabGroups;
 
     NodeId m_layerBackground;
     NodeId m_layerBottom;
@@ -1538,6 +1678,8 @@ private:
     std::unordered_map<std::uint32_t, std::uint32_t> m_padToTabletId;
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};
+    EffectsObserver m_effectsObserver{};
+    SnapshotHooks m_snapshotHooks{};
     PlacementObserver m_placementObserver{};
     OverlayInputHooks m_overlayInputHooks{};
     struct XwaylandClientDestroyNode
@@ -1554,6 +1696,12 @@ private:
     double m_xwaylandScale = 1.0;
     DecorationMode m_decorationMode = DecorationMode::ServerSide;
     DecorationStyle m_decorationStyle{};
+    EffectsConfig m_effectsConfig{};
+    std::vector<Transform2DState> m_transform2Ds;
+    std::vector<LayoutCrossfadeState> m_layoutCrossfades;
+    std::vector<WobblyMesh> m_wobblyMeshes;
+    WorkspaceStreamState m_workspaceStream{};
+    std::uint64_t m_staticBackdropRevision = 1;
     std::array<std::uint32_t, 8> m_ssdConsumedButtons{};
     std::uint8_t m_ssdConsumedButtonCount = 0;
     bool m_sessionLockLatchedNotified = false;

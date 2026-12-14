@@ -28,6 +28,9 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
     if (entry.opacity < 0.999f || entry.globalGeometry.isEmpty()) {
         return;
     }
+    if (entry.view.isValid() && compositor.viewHasNonOpaqueEffect(entry.view)) {
+        return;
+    }
 
     if (entry.kind == NodeKind::Rect) {
         if (entry.shadowSoftness <= 0.0f
@@ -143,7 +146,18 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
 
     for (std::size_t idx = drawList.size(); idx-- > 0;) {
         const DrawListEntry& entry = drawList[idx];
-        const RectI clippedGeom = entry.globalGeometry.intersected(outputBounds);
+        RectI entryGeom = entry.globalGeometry;
+        if (entry.kind == NodeKind::Surface && entry.view.isValid() && entry.surface.isValid()) {
+            if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && vh->surface == entry.surface) {
+                if (const WobblyMesh* const wm = compositor.activeWobblyForView(entry.view)) {
+                    const RectI wb = wm->boundingBox();
+                    if (!wb.isEmpty()) {
+                        entryGeom = wb;
+                    }
+                }
+            }
+        }
+        const RectI clippedGeom = entryGeom.intersected(outputBounds);
         if (clippedGeom.isEmpty() || entry.opacity <= 0.0f) {
             continue;
         }

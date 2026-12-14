@@ -360,6 +360,65 @@ bool PhosphorConfigManager::reload()
             std::clamp<std::int32_t>(sessObj.value(QLatin1String("idleDpmsTimeoutSec")).toInt(600), 0, 86400);
     }
 
+    // 6. Effects (Phase 12).
+    const QJsonObject fxObj = root.value(QLatin1String("effects")).toObject();
+    if (fxObj.contains(QLatin1String("animationsEnabled"))) {
+        next.effects.animationsEnabled = fxObj.value(QLatin1String("animationsEnabled")).toBool(true);
+    }
+    if (fxObj.contains(QLatin1String("blurEnabled"))) {
+        next.effects.blurEnabled = fxObj.value(QLatin1String("blurEnabled")).toBool(true);
+    }
+    if (fxObj.contains(QLatin1String("blurRadiusPx"))) {
+        next.effects.blurRadiusPx =
+            static_cast<std::uint16_t>(std::clamp<int>(fxObj.value(QLatin1String("blurRadiusPx")).toInt(12), 0, 64));
+    }
+    if (fxObj.contains(QLatin1String("blurStrength"))) {
+        next.effects.blurStrength =
+            static_cast<float>(std::clamp(fxObj.value(QLatin1String("blurStrength")).toDouble(1.0), 0.0, 1.0));
+    }
+    if (fxObj.contains(QLatin1String("blurNoise"))) {
+        next.effects.blurNoise =
+            static_cast<float>(std::clamp(fxObj.value(QLatin1String("blurNoise")).toDouble(0.0), 0.0, 0.25));
+    }
+    if (fxObj.contains(QLatin1String("blurBrightness"))) {
+        next.effects.blurBrightness =
+            static_cast<float>(std::clamp(fxObj.value(QLatin1String("blurBrightness")).toDouble(1.0), 0.2, 2.0));
+    }
+    if (fxObj.contains(QLatin1String("blurContrast"))) {
+        next.effects.blurContrast =
+            static_cast<float>(std::clamp(fxObj.value(QLatin1String("blurContrast")).toDouble(1.0), 0.2, 2.0));
+    }
+    if (fxObj.contains(QLatin1String("blurSaturation"))) {
+        next.effects.blurSaturation =
+            static_cast<float>(std::clamp(fxObj.value(QLatin1String("blurSaturation")).toDouble(1.0), 0.0, 2.0));
+    }
+    if (fxObj.contains(QLatin1String("analyticShadows"))) {
+        next.effects.analyticShadows = fxObj.value(QLatin1String("analyticShadows")).toBool(true);
+    }
+    if (fxObj.contains(QLatin1String("wobblyEnabled"))) {
+        next.effects.wobblyEnabled = fxObj.value(QLatin1String("wobblyEnabled")).toBool(false);
+    }
+    if (fxObj.contains(QLatin1String("wobblyStiffness"))) {
+        next.effects.wobblyStiffness =
+            static_cast<float>(std::clamp(fxObj.value(QLatin1String("wobblyStiffness")).toDouble(0.15), 0.02, 0.40));
+    }
+    if (fxObj.contains(QLatin1String("wobblyDrag"))) {
+        next.effects.wobblyDrag =
+            static_cast<float>(std::clamp(fxObj.value(QLatin1String("wobblyDrag")).toDouble(0.80), 0.50, 0.98));
+    }
+    if (fxObj.contains(QLatin1String("layoutTransitionMs"))) {
+        next.effects.layoutTransitionMs = static_cast<std::uint32_t>(
+            std::clamp<int>(fxObj.value(QLatin1String("layoutTransitionMs")).toInt(200), 0, 2000));
+    }
+    if (fxObj.contains(QLatin1String("workspaceSwitchMs"))) {
+        next.effects.workspaceSwitchMs = static_cast<std::uint32_t>(
+            std::clamp<int>(fxObj.value(QLatin1String("workspaceSwitchMs")).toInt(250), 0, 2000));
+    }
+    if (fxObj.contains(QLatin1String("windowAnimMs"))) {
+        next.effects.windowAnimMs =
+            static_cast<std::uint32_t>(std::clamp<int>(fxObj.value(QLatin1String("windowAnimMs")).toInt(180), 0, 2000));
+    }
+
     m_data = std::move(next);
     m_usingDefaults = false;
     m_hasLoadedValidConfig = true;
@@ -370,6 +429,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
 {
     compositor.setDecorationMode(m_data.decorationMode);
     compositor.setDecorationStyle(m_data.decorationStyle);
+    compositor.setEffectsConfig(m_data.effects);
 
     compositor.input().setFocusPolicy(m_data.focusPolicy);
     compositor.input().setRaiseOnClick(m_data.raiseOnClick);
@@ -448,11 +508,29 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     sess.insert(QStringLiteral("idleLockTimeoutSec"), m_data.idleLockTimeoutSec);
     sess.insert(QStringLiteral("idleDpmsTimeoutSec"), m_data.idleDpmsTimeoutSec);
 
+    QVariantMap fx;
+    fx.insert(QStringLiteral("animationsEnabled"), m_data.effects.animationsEnabled);
+    fx.insert(QStringLiteral("blurEnabled"), m_data.effects.blurEnabled);
+    fx.insert(QStringLiteral("blurRadiusPx"), static_cast<int>(m_data.effects.blurRadiusPx));
+    fx.insert(QStringLiteral("blurStrength"), static_cast<double>(m_data.effects.blurStrength));
+    fx.insert(QStringLiteral("blurNoise"), static_cast<double>(m_data.effects.blurNoise));
+    fx.insert(QStringLiteral("blurBrightness"), static_cast<double>(m_data.effects.blurBrightness));
+    fx.insert(QStringLiteral("blurContrast"), static_cast<double>(m_data.effects.blurContrast));
+    fx.insert(QStringLiteral("blurSaturation"), static_cast<double>(m_data.effects.blurSaturation));
+    fx.insert(QStringLiteral("analyticShadows"), m_data.effects.analyticShadows);
+    fx.insert(QStringLiteral("wobblyEnabled"), m_data.effects.wobblyEnabled);
+    fx.insert(QStringLiteral("wobblyStiffness"), static_cast<double>(m_data.effects.wobblyStiffness));
+    fx.insert(QStringLiteral("wobblyDrag"), static_cast<double>(m_data.effects.wobblyDrag));
+    fx.insert(QStringLiteral("layoutTransitionMs"), static_cast<int>(m_data.effects.layoutTransitionMs));
+    fx.insert(QStringLiteral("workspaceSwitchMs"), static_cast<int>(m_data.effects.workspaceSwitchMs));
+    fx.insert(QStringLiteral("windowAnimMs"), static_cast<int>(m_data.effects.windowAnimMs));
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
     root.insert(QStringLiteral("lastError"), m_lastError);
     root.insert(QStringLiteral("decorations"), dec);
+    root.insert(QStringLiteral("effects"), fx);
     root.insert(QStringLiteral("input"), inp);
     root.insert(QStringLiteral("xwayland"), xw);
     root.insert(QStringLiteral("session"), sess);

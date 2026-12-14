@@ -27,6 +27,7 @@ struct FlattenFrame
     case NodeKind::Rect:
     case NodeKind::Overlay:
     case NodeKind::Snapshot:
+    case NodeKind::Blur:
         return true;
     case NodeKind::Root:
     case NodeKind::Output:
@@ -525,6 +526,27 @@ bool Scene::setShadowParams(NodeId id, float softnessPx, float offsetX, float of
     return true;
 }
 
+bool Scene::setBlurParams(NodeId id, const BlurParams& params)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    BlurParams clamped = params;
+    clamped.strength = std::clamp(clamped.strength, 0.0f, 1.0f);
+    clamped.radiusPx = std::clamp<std::uint16_t>(clamped.radiusPx, 0, 64);
+    clamped.noise = std::clamp(clamped.noise, 0.0f, 0.25f);
+    clamped.brightness = std::clamp(clamped.brightness, 0.2f, 2.0f);
+    clamped.contrast = std::clamp(clamped.contrast, 0.2f, 2.0f);
+    clamped.saturation = std::clamp(clamped.saturation, 0.0f, 2.0f);
+    clamped.ignoreAlphaThreshold = std::clamp(clamped.ignoreAlphaThreshold, 0.0f, 1.0f);
+    if (h->blur != clamped) {
+        h->blur = clamped;
+        m_dirty = true;
+    }
+    return true;
+}
+
 void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const
 {
     out.clear();
@@ -582,6 +604,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                 entry.opacity = combinedOpacity;
                 entry.shadowSoftness = h->shadowSoftness;
                 entry.shadowOffset = h->shadowOffset;
+                entry.blur = h->blur;
                 entry.cornerRadii = h->cornerRadii;
                 entry.flags = h->flags;
                 entry.kind = h->kind;

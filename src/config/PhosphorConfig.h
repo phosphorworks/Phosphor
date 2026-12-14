@@ -4,6 +4,7 @@
 #pragma once
 
 #include <core/DecorationStyle.h>
+#include <core/Effects.h>
 #include <core/Input.h>
 #include <xwayland/XwaylandTypes.h>
 
@@ -53,6 +54,12 @@ struct PhosphorConfigData
     bool lockBeforeSleep = true;
     std::int32_t idleLockTimeoutSec = 300;
     std::int32_t idleDpmsTimeoutSec = 600;
+
+    EffectsConfig effects{[]() {
+        EffectsConfig cfg{};
+        cfg.animationsEnabled = true;
+        return cfg;
+    }()};
 };
 
 /**

@@ -39,6 +39,9 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
   systemd/D-Bus activation environment export, XDG autostart, logind `PrepareForSleep` delay lock, and
   `org.freedesktop.ScreenSaver` idle inhibition. Live JSON configuration reload (`session`, `config`, `binds` IPC
   targets) and surface-pack server-side decorations with per-corner radii and cutout-clipped shadows.
+- Effects (`effects` IPC target): single-pass analytical Gaussian rounded-box shadows, cached static-background and
+  Dual-Kawase live backdrop blur with two-step blur damage and alpha masking, 2D view animations, layout snapshot
+  crossfades, 4x4 spring-lattice wobbly windows, window shading, tab groups, and zoom-scaled workspace streams.
 
 ## Install
 
@@ -69,7 +72,7 @@ Build requirements:
 
 ## Documentation
 
-See [docs/README.md](docs/README.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
+See [docs/README.md](docs/README.md), [docs/effects.md](docs/effects.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

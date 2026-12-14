@@ -6,14 +6,15 @@
 namespace Phosphor {
 
 PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhiTexture::Format format,
-                                              std::uint64_t frameSerial)
+                                              std::uint64_t frameSerial, bool preserveContents)
 {
     if (!rhi || size.width() <= 0 || size.height() <= 0) {
         return nullptr;
     }
 
     for (auto& entry : m_targets) {
-        if (!entry->inUse && entry->pixelSize == size && entry->format == format) {
+        if (!entry->inUse && entry->pixelSize == size && entry->format == format
+            && entry->preserveContents == preserveContents) {
             entry->inUse = true;
             entry->lastUsedFrame = frameSerial;
             return entry.get();
@@ -24,6 +25,7 @@ PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhi
     entry->id = m_nextId++;
     entry->pixelSize = size;
     entry->format = format;
+    entry->preserveContents = preserveContents;
     entry->texture.reset(
         rhi->newTexture(format, size, 1, QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
     if (!entry->texture || !entry->texture->create()) {
@@ -31,8 +33,12 @@ PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhi
     }
 
     QRhiTextureRenderTargetDescription desc{QRhiColorAttachment(entry->texture.get())};
-    // Pooled offscreen targets clear to each pass's clearColor on beginPass().
+    // Pooled offscreen targets clear to each pass's clearColor on beginPass()
+    // unless PreserveColorContents is enabled via preserveContents.
     entry->renderTarget.reset(rhi->newTextureRenderTarget(desc));
+    if (preserveContents) {
+        entry->renderTarget->setFlags(QRhiTextureRenderTarget::PreserveColorContents);
+    }
     entry->renderPassDesc.reset(entry->renderTarget->newCompatibleRenderPassDescriptor());
     entry->renderTarget->setRenderPassDescriptor(entry->renderPassDesc.get());
     if (!entry->renderTarget->create()) {

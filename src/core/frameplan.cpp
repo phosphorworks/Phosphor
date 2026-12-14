@@ -138,7 +138,8 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
         return plan;
     }
-    if (cursorOnOutput || gammaLutActive || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+    if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActive()
+        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -187,7 +188,7 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     const DrawListEntry& cand = drawList[candidateIdx];
     const DrawVisibilityInfo& candVis = visInfo[candidateIdx];
     if (cand.kind != NodeKind::Surface || !cand.surface.isValid() || !candVis.fullyOpaque || cand.opacity < 0.999f
-        || !isZeroCorners(cand.cornerRadii)) {
+        || !isZeroCorners(cand.cornerRadii) || (cand.view.isValid() && compositor.viewHasNonOpaqueEffect(cand.view))) {
         return plan;
     }
 
@@ -341,8 +342,17 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.draws.clear();
     outPlan.debugOverlays.clear();
     outPlan.renderDamagePx.clear();
+    outPlan.fbDamageClipsPx.clear();
+    outPlan.blurPaddingPx.clear();
     outPlan.clearDamagePx.clear();
     outPlan.needsBackgroundClear = false;
+    outPlan.hasLiveBlur = false;
+    outPlan.hasStaticBlur = false;
+    outPlan.rebuildStaticBlurCache = false;
+    outPlan.maxStaticBlurRadiusPx = 0;
+    outPlan.staticBlurCacheRevision = 0;
+    outPlan.staticBackdropDraws.clear();
+    outPlan.wobblyMeshes.clear();
     outPlan.directScanoutEligible = false;
     outPlan.directScanout = DirectScanoutPlan{};
     outPlan.backgroundColor = backgroundColor;
@@ -362,6 +372,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
         outPlan.backgroundColor = {0.0f, 0.0f, 0.0f, 1.0f};
         outPlan.renderDamagePx.add(fullPx);
+        outPlan.fbDamageClipsPx.add(fullPx);
         outPlan.clearDamagePx.add(fullPx);
         outPlan.needsBackgroundClear = true;
         return;
@@ -389,15 +400,97 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     auto drawList = arena.makeVector<DrawListEntry>(compositor.scene().nodeCount());
     compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList);
 
+    // Two-step live blur damage expansion (workspace#32 section 7):
+    // 1) Expand damage by blur sampling radius and intersect with live blur bounds -> fbDamageLogical.
+    // 2) Expand that live blur region by sampling radius and subtract fbDamageLogical -> blurPaddingLogical.
+    // Static-backdrop blur nodes sample the cached BACKGROUND+BOTTOM buffer and need zero damage expansion.
+    const bool fullLogicalDamaged = (logicalDamage.size() == 1 && logicalDamage[0] == outputBounds);
+    OutputDamageRing::DamageList fbDamageLogical = logicalDamage;
+    OutputDamageRing::DamageList blurPaddingLogical;
+    for (const DrawListEntry& e : drawList) {
+        if (e.kind != NodeKind::Blur || !e.blur.isActive() || e.opacity <= 0.0f) {
+            continue;
+        }
+        const RectI blurBounds = e.globalGeometry.intersected(outputBounds);
+        if (blurBounds.isEmpty()) {
+            continue;
+        }
+        if (e.blur.optimizedStaticBackdrop) {
+            outPlan.hasStaticBlur = true;
+            outPlan.staticBlurCacheRevision = compositor.staticBackdropRevision();
+            const auto scaledRadius = static_cast<std::uint16_t>(
+                std::clamp<long>(std::lround(static_cast<double>(e.blur.radiusPx) * oh->fractionalScale), 1l, 64l));
+            outPlan.maxStaticBlurRadiusPx = std::max(outPlan.maxStaticBlurRadiusPx, scaledRadius);
+            continue;
+        }
+        outPlan.hasLiveBlur = true;
+        if (fullLogicalDamaged) {
+            continue;
+        }
+        const std::int32_t padLogical = std::max<std::int32_t>(
+            1,
+            static_cast<std::int32_t>(std::ceil(static_cast<double>(e.blur.sampleExtentPx(oh->fractionalScale))
+                                                / std::max(0.1, oh->fractionalScale))));
+        OutputDamageRing::DamageList blurStep1;
+        for (std::size_t d = 0; d < logicalDamage.size(); ++d) {
+            const RectI r = logicalDamage[d];
+            const RectI expanded = RectI::fromEdges(r.x - padLogical, r.y - padLogical, r.right64() + padLogical,
+                                                    r.bottom64() + padLogical);
+            const RectI hit = expanded.intersected(blurBounds);
+            if (!hit.isEmpty()) {
+                fbDamageLogical.add(hit);
+                blurStep1.add(hit);
+            }
+        }
+        for (std::size_t s = 0; s < blurStep1.size(); ++s) {
+            const RectI r = blurStep1[s];
+            const RectI padExpanded = RectI::fromEdges(r.x - padLogical, r.y - padLogical, r.right64() + padLogical,
+                                                       r.bottom64() + padLogical)
+                                          .intersected(outputBounds);
+            if (!padExpanded.isEmpty()) {
+                blurPaddingLogical.add(padExpanded);
+            }
+        }
+    }
+    if (!fullLogicalDamaged && !blurPaddingLogical.isEmpty()) {
+        for (std::size_t i = 0; i < fbDamageLogical.size(); ++i) {
+            (void)blurPaddingLogical.subtract(fbDamageLogical[i]);
+        }
+        blurPaddingLogical.intersectWith(outputBounds);
+    } else {
+        blurPaddingLogical.clear();
+    }
+
+    OutputDamageRing::DamageList renderDamageLogical = fbDamageLogical;
+    for (std::size_t i = 0; i < blurPaddingLogical.size(); ++i) {
+        renderDamageLogical.add(blurPaddingLogical[i]);
+    }
+
     auto visInfo = arena.makeVector<DrawVisibilityInfo>(drawList.size());
     OutputVisibilityResult visResult;
-    computeOutputVisibility(compositor, outputId, drawList, logicalDamage, visInfo, visResult);
+    computeOutputVisibility(compositor, outputId, drawList, renderDamageLogical, visInfo, visResult);
 
-    // Convert logical damage and background clear damage to framebuffer pixels.
-    for (std::size_t i = 0; i < logicalDamage.size(); ++i) {
-        outPlan.renderDamagePx.add(logicalToOutputPixels(logicalDamage[i], outputBounds, oh->pixelWidth,
-                                                         oh->pixelHeight, oh->fractionalScale,
-                                                         /*expandForFractionalFilter=*/true));
+    // Convert framebuffer clip damage, blur padding, and clear damage to framebuffer pixels.
+    for (std::size_t i = 0; i < fbDamageLogical.size(); ++i) {
+        const RectI px = logicalToOutputPixels(fbDamageLogical[i], outputBounds, oh->pixelWidth, oh->pixelHeight,
+                                               oh->fractionalScale, /*expandForFractionalFilter=*/true);
+        outPlan.fbDamageClipsPx.add(px);
+        outPlan.renderDamagePx.add(px);
+    }
+    for (std::size_t i = 0; i < blurPaddingLogical.size(); ++i) {
+        const RectI px = logicalToOutputPixels(blurPaddingLogical[i], outputBounds, oh->pixelWidth, oh->pixelHeight,
+                                               oh->fractionalScale, /*expandForFractionalFilter=*/true);
+        if (!px.isEmpty()) {
+            outPlan.blurPaddingPx.add(px);
+            outPlan.renderDamagePx.add(px);
+        }
+    }
+    // Keep blurPaddingPx strictly disjoint from fbDamageClipsPx after fractional-scale
+    // 1 px filter expansion so padding restore never overwrites rendered fbDamageClipsPx edges.
+    if (!outPlan.blurPaddingPx.isEmpty()) {
+        for (std::size_t i = 0; i < outPlan.fbDamageClipsPx.size(); ++i) {
+            (void)outPlan.blurPaddingPx.subtract(outPlan.fbDamageClipsPx[i]);
+        }
     }
     for (std::size_t i = 0; i < visResult.clearDamage.size(); ++i) {
         outPlan.clearDamagePx.add(logicalToOutputPixels(visResult.clearDamage[i], outputBounds, oh->pixelWidth,
@@ -420,10 +513,57 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
 
         // Convert destination rect without clamping to output bounds so partially
         // off-screen surfaces map their UVs cleanly and scissor clips them.
-        const double sx = static_cast<double>(e.globalGeometry.x - outputBounds.x) * oh->fractionalScale;
-        const double sy = static_cast<double>(e.globalGeometry.y - outputBounds.y) * oh->fractionalScale;
-        const double ex = static_cast<double>(e.globalGeometry.right64() - outputBounds.x) * oh->fractionalScale;
-        const double ey = static_cast<double>(e.globalGeometry.bottom64() - outputBounds.y) * oh->fractionalScale;
+        RectI geomLogical = e.globalGeometry;
+        RectI cutoutLogical = e.cutoutGlobalGeometry;
+        if (e.view.isValid()) {
+            if (const Transform2DState* const tr = compositor.activeTransform2DForView(e.view)) {
+                const bool hasScale =
+                    (std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f);
+                const bool hasOffset = (std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f);
+                if (hasScale || hasOffset) {
+                    if (const ViewHot* const vh = compositor.views().hot(e.view); vh && !vh->geometry.isEmpty()) {
+                        const double cx =
+                            static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
+                        const double cy =
+                            static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
+                        const auto xformRect = [&](const RectI& r) noexcept -> RectI {
+                            if (r.isEmpty()) {
+                                return r;
+                            }
+                            const double nx0 = cx + (static_cast<double>(r.x) - cx) * tr->curScaleX + tr->curOffsetX;
+                            const double ny0 = cy + (static_cast<double>(r.y) - cy) * tr->curScaleY + tr->curOffsetY;
+                            const double nx1 =
+                                cx + (static_cast<double>(r.right64()) - cx) * tr->curScaleX + tr->curOffsetX;
+                            const double ny1 =
+                                cy + (static_cast<double>(r.bottom64()) - cy) * tr->curScaleY + tr->curOffsetY;
+                            return RectI::fromEdges(static_cast<std::int64_t>(std::lround(nx0)),
+                                                    static_cast<std::int64_t>(std::lround(ny0)),
+                                                    static_cast<std::int64_t>(std::lround(nx1)),
+                                                    static_cast<std::int64_t>(std::lround(ny1)));
+                        };
+                        geomLogical = xformRect(geomLogical);
+                        cutoutLogical = xformRect(cutoutLogical);
+                    }
+                }
+            }
+        }
+        const WobblyMesh* wobblyMesh = nullptr;
+        if (e.kind == NodeKind::Surface && e.view.isValid() && e.surface.isValid()) {
+            if (const ViewHot* const vh = compositor.views().hot(e.view); vh && vh->surface == e.surface) {
+                wobblyMesh = compositor.activeWobblyForView(e.view);
+            }
+        }
+        if (wobblyMesh != nullptr) {
+            const RectI wb = wobblyMesh->boundingBox();
+            if (!wb.isEmpty()) {
+                geomLogical = wb;
+            }
+        }
+
+        const double sx = static_cast<double>(geomLogical.x - outputBounds.x) * oh->fractionalScale;
+        const double sy = static_cast<double>(geomLogical.y - outputBounds.y) * oh->fractionalScale;
+        const double ex = static_cast<double>(geomLogical.right64() - outputBounds.x) * oh->fractionalScale;
+        const double ey = static_cast<double>(geomLogical.bottom64() - outputBounds.y) * oh->fractionalScale;
         const RectI dstPx =
             RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
                              static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
@@ -440,6 +580,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         item.srcUv = e.srcUv;
         item.opacity = e.opacity;
         item.opaque = visInfo[i].fullyOpaque;
+        item.analyticShadow = compositor.effectsConfig().analyticShadows;
         std::array<std::uint16_t, 4> scaledRadii{0, 0, 0, 0};
         for (std::size_t c = 0; c < 4; ++c) {
             scaledRadii[c] = static_cast<std::uint16_t>(
@@ -448,15 +589,13 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         // Keep corner radii in the same unrotated logical-oriented pixel space as dstPixels/cutoutPixels.
         item.cornerRadiiPx = scaledRadii;
 
-        if (!e.cutoutGlobalGeometry.isEmpty()) {
+        if (!cutoutLogical.isEmpty()) {
             // Use the exact same unclamped std::lround edge formula as dstPx so partially or wholly
             // off-screen cutouts stay aligned with dstPx under hardware scissor clipping.
-            const double csx = static_cast<double>(e.cutoutGlobalGeometry.x - outputBounds.x) * oh->fractionalScale;
-            const double csy = static_cast<double>(e.cutoutGlobalGeometry.y - outputBounds.y) * oh->fractionalScale;
-            const double cex =
-                static_cast<double>(e.cutoutGlobalGeometry.right64() - outputBounds.x) * oh->fractionalScale;
-            const double cey =
-                static_cast<double>(e.cutoutGlobalGeometry.bottom64() - outputBounds.y) * oh->fractionalScale;
+            const double csx = static_cast<double>(cutoutLogical.x - outputBounds.x) * oh->fractionalScale;
+            const double csy = static_cast<double>(cutoutLogical.y - outputBounds.y) * oh->fractionalScale;
+            const double cex = static_cast<double>(cutoutLogical.right64() - outputBounds.x) * oh->fractionalScale;
+            const double cey = static_cast<double>(cutoutLogical.bottom64() - outputBounds.y) * oh->fractionalScale;
             const RectI cutoutPx = RectI::fromEdges(
                 static_cast<std::int64_t>(std::lround(csx)), static_cast<std::int64_t>(std::lround(csy)),
                 static_cast<std::int64_t>(std::lround(cex)), static_cast<std::int64_t>(std::lround(cey)));
@@ -481,9 +620,92 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             item.op = DrawOpKind::SolidRect;
             item.colorRgba = e.colorRgba;
             outPlan.draws.push_back(item);
-        } else if (e.kind == NodeKind::Overlay && e.externalTextureId != 0) {
+        } else if (e.kind == NodeKind::Blur && e.blur.isActive()) {
+            item.op = DrawOpKind::BlurBackdrop;
+            item.blur = e.blur;
+            // Scale logical blur radius into output framebuffer pixels (clamped to [1, 64]).
+            item.blur.radiusPx = static_cast<std::uint16_t>(
+                std::clamp<long>(std::lround(static_cast<double>(e.blur.radiusPx) * oh->fractionalScale), 1, 64));
+            if (item.blur.optimizedStaticBackdrop) {
+                outPlan.maxStaticBlurRadiusPx = std::max(outPlan.maxStaticBlurRadiusPx, item.blur.radiusPx);
+            }
+            if (e.surface.isValid()) {
+                if (const SurfaceHot* const sh = compositor.surfaces().hot(e.surface); sh && sh->committed.mapped) {
+                    item.buffer = sh->committed.buffer;
+                    item.bufferTransform = sh->committed.bufferTransform;
+                    if (sh->committed.isSinglePixel) {
+                        if (sh->committed.singlePixelRgba[3] >= 0.999f) {
+                            item.formatFlags = QuadFormatFlags::IgnoreAlpha;
+                        }
+                    } else if (sh->committed.isShm) {
+                        item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
+                    } else if (sh->committed.isDmabuf) {
+                        item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
+                    }
+                    // Map sub-region blur rect and wp_viewport crop into linked surface UV space
+                    // so blur_composite.frag samples uMaskTex accurately.
+                    std::array<float, 4> maskUv = e.srcUv;
+                    const RectI surfGlobal = compositor.scene().globalGeometry(sh->contentNode);
+                    if (!surfGlobal.isEmpty() && surfGlobal != e.globalGeometry) {
+                        const float invW = 1.0f / static_cast<float>(surfGlobal.width);
+                        const float invH = 1.0f / static_cast<float>(surfGlobal.height);
+                        maskUv = {
+                            std::clamp(static_cast<float>(e.globalGeometry.x - surfGlobal.x) * invW, 0.0f, 1.0f),
+                            std::clamp(static_cast<float>(e.globalGeometry.y - surfGlobal.y) * invH, 0.0f, 1.0f),
+                            std::clamp(static_cast<float>(e.globalGeometry.right64() - surfGlobal.x) * invW, 0.0f,
+                                       1.0f),
+                            std::clamp(static_cast<float>(e.globalGeometry.bottom64() - surfGlobal.y) * invH, 0.0f,
+                                       1.0f),
+                        };
+                    }
+                    if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
+                        && sh->committed.bufferHeight > 0) {
+                        const double scale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+                        double baseW = static_cast<double>(sh->committed.bufferWidth) / scale;
+                        double baseH = static_cast<double>(sh->committed.bufferHeight) / scale;
+                        if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
+                            || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+                            || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+                            || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+                            std::swap(baseW, baseH);
+                        }
+                        if (baseW > 0.0 && baseH > 0.0) {
+                            const float vu0 = static_cast<float>(sh->committed.viewportSrcX / baseW);
+                            const float vv0 = static_cast<float>(sh->committed.viewportSrcY / baseH);
+                            const float vu1 =
+                                static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW) / baseW);
+                            const float vv1 =
+                                static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH) / baseH);
+                            const float vw = vu1 - vu0;
+                            const float vh = vv1 - vv0;
+                            maskUv = {
+                                vu0 + maskUv[0] * vw,
+                                vv0 + maskUv[1] * vh,
+                                vu0 + maskUv[2] * vw,
+                                vv0 + maskUv[3] * vh,
+                            };
+                        }
+                    }
+                    item.srcUv = maskUv;
+                }
+            }
+            item.opaque = false;
+            outPlan.draws.push_back(item);
+        } else if ((e.kind == NodeKind::Overlay || e.kind == NodeKind::Snapshot) && e.externalTextureId != 0) {
             item.op = DrawOpKind::ExternalTexture;
             item.externalTextureId = e.externalTextureId;
+            if (e.kind == NodeKind::Snapshot && e.view.isValid()) {
+                if (const ViewHot* const vh = compositor.views().hot(e.view); vh && vh->surface.isValid()) {
+                    if (const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface)) {
+                        item.bufferTransform = sh->committed.bufferTransform;
+                        if (sh->committed.isShm) {
+                            item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
+                        } else if (sh->committed.isDmabuf) {
+                            item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
+                        }
+                    }
+                }
+            }
             item.opaque = false;
             outPlan.draws.push_back(item);
         } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
@@ -496,7 +718,23 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 item.colorRgba = sh->committed.singlePixelRgba;
                 outPlan.draws.push_back(item);
             } else {
-                item.op = DrawOpKind::TexturedSurface;
+                if (wobblyMesh != nullptr) {
+                    WobblyMeshPixels mp;
+                    for (std::size_t p = 0; p < 16; ++p) {
+                        mp.posX[p] = static_cast<float>(
+                            (static_cast<double>(wobblyMesh->posX[p]) - static_cast<double>(outputBounds.x))
+                            * oh->fractionalScale);
+                        mp.posY[p] = static_cast<float>(
+                            (static_cast<double>(wobblyMesh->posY[p]) - static_cast<double>(outputBounds.y))
+                            * oh->fractionalScale);
+                    }
+                    item.op = DrawOpKind::WobblySurface;
+                    item.wobblyMeshIndex = static_cast<std::int32_t>(outPlan.wobblyMeshes.size());
+                    item.opaque = false;
+                    outPlan.wobblyMeshes.push_back(mp);
+                } else {
+                    item.op = DrawOpKind::TexturedSurface;
+                }
                 item.buffer = sh->committed.buffer;
                 item.bufferTransform = sh->committed.bufferTransform;
                 if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0

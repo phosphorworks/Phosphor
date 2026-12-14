@@ -1,0 +1,123 @@
+<!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Effects
+
+This page describes the compositor visual effects, window transformers, workspace streams, tab groups, and shading controls in Phosphor. Users and integrators read this page to configure effects or drive them through IPC.
+
+## Analytic rounded-box shadows
+
+Phosphor renders rounded-box drop shadows in a single fragment pass (`box_shadow.frag`). The shader evaluates a 1D Gaussian error-function integral along the horizontal axis with 4 Gaussian-weighted vertical taps.
+
+Each shadow quad carries an un-offset inner cutout matching the window frame. Pixels inside the cutout discard before blending, so translucent windows never receive interior shadow tint.
+
+## Backdrop blur
+
+Phosphor wires `ext_background_effect_v1` blur regions and explicit scene `NodeKind::Blur` nodes to two blur paths:
+
+- **Static backdrop cache**: Tiled windows and top or overlay layer surfaces sample a per-output cached blur buffer (`optimized_blur_buffer`). Phosphor builds this buffer from the `BACKGROUND` and `BOTTOM` layers only, and rebuilds it only when those layers or the blur radius change. Static blur draws require zero Kawase passes per frame and zero damage expansion.
+- **Live backdrop blur**: Floating windows copy the current framebuffer backdrop, run a Dual-Kawase downscale and upscale pyramid (`kawase_down.frag`, `kawase_up.frag`), and composite the result with `blur_composite.frag`. Each Kawase pass clamps UV coordinates to texel centers (`[0.5 / tex_w, (valid_w - 0.5) / tex_w]`) to prevent edge bleed.
+
+Live backdrop blur uses two-step damage expansion:
+
+1. Expand frame damage by the blur sampling extent and intersect the result with the blur bounds (`fbDamageClipsPx`).
+2. Expand that intersected region again by the blur sampling extent and subtract `fbDamageClipsPx` (`blurPaddingPx`).
+
+When only part of an output is damaged, Phosphor saves `blurPaddingPx` before rendering the expanded backdrop and restores it after compositing the blur. When the full output is damaged, Phosphor skips the save and restore copies.
+
+Direct surface-alpha masking discards blur fragments where the linked surface alpha is at or below `ignoreAlphaThreshold`. Post-blur grading (`blurNoise`, `blurBrightness`, `blurContrast`, `blurSaturation`) runs only when at least one grading parameter differs from its neutral value.
+
+## View transformers and layout transitions
+
+Phosphor stores active view transformers in flat data-oriented arrays ordered by standard z-order:
+
+| Transformer | Z-order | Behavior |
+| --- | --- | --- |
+| `Transform2D` | 1 | Scales and fades newly mapped windows over `windowAnimMs`. |
+| `LayoutCrossfade` | 1 | Captures a GPU snapshot of a window before a programmatic geometry change and crossfades to the new rectangle over `layoutTransitionMs`. Cancels immediately when an interactive move or resize grab starts. |
+| `Wobbly` | 500 | Simulates a 4x4 damped spring-mass lattice during interactive moves and renders the window as a bicubic Bezier mesh (`wobbly.vert`). |
+| `Blur` | 1000 | Composites static or live backdrop blur behind the linked surface. |
+
+Phosphor excludes views with active non-opaque transformers from opaque occlusion culling and direct scanout until their animations settle.
+
+## Tab groups and window shading
+
+- **Window shading**: Double-clicking a server-side title bar (or calling `effects.shadeWindow`) collapses the client body to zero height. The title bar, window buttons, and border stay interactive.
+- **Tab groups**: Grouping two or more mapped windows (`effects.groupWindows`) shares one geometry rectangle and shows only the active tab. Removing tabs until one window remains dissolves the group automatically.
+
+## Workspace streams
+
+Workspace overview (`effects.setOverview`) and animated workspace switches (`workspaceSwitchMs`) render each participating workspace into a pooled offscreen render target scaled by its tile zoom factor. Phosphor then composites the tiles onto the output framebuffer. Clicking a tile in overview exits overview and activates that workspace.
+
+## Configuration
+
+Set effect options under the `"effects"` object in `$XDG_CONFIG_HOME/phosphor/config.json`:
+
+```json
+{
+  "effects": {
+    "animationsEnabled": true,
+    "blurEnabled": true,
+    "blurRadiusPx": 12,
+    "blurStrength": 1.0,
+    "blurNoise": 0.0,
+    "blurBrightness": 1.0,
+    "blurContrast": 1.0,
+    "blurSaturation": 1.0,
+    "analyticShadows": true,
+    "wobblyEnabled": false,
+    "wobblyStiffness": 0.15,
+    "wobblyDrag": 0.80,
+    "layoutTransitionMs": 200,
+    "workspaceSwitchMs": 250,
+    "windowAnimMs": 180
+  }
+}
+```
+
+## IPC verbs
+
+Drive effects at runtime through `phosphorctl` on the `effects` target:
+
+| Command | Action |
+| --- | --- |
+| `phosphorctl call effects.status` | Return active effect settings, overview state, and tab group count. |
+| `phosphorctl call effects.setOverview --arg active=true` | Enter or exit workspace overview mode. |
+| `phosphorctl call effects.toggleOverview` | Toggle workspace overview mode. |
+| `phosphorctl call effects.setWobbly --arg enabled=true` | Enable or disable wobbly window physics. |
+| `phosphorctl call effects.setAnimations --arg enabled=true` | Enable or disable view and workspace animations. |
+| `phosphorctl call effects.setBlur --arg enabled=true --arg radiusPx=12 --arg strength=1.0` | Configure blur enable state, radius in pixels, and strength. |
+| `phosphorctl call effects.shadeWindow --arg stableId=ID --arg shaded=true` | Shade or unshade a window by stable ID. |
+| `phosphorctl call effects.groupWindows --arg firstStableId=ID1 --arg secondStableId=ID2` | Place two mapped windows into a tab group. |
+| `phosphorctl call effects.ungroupWindow --arg stableId=ID` | Remove a window from its tab group. |
+| `phosphorctl call effects.activateTab --arg stableId=ID` | Switch a tab group to the named window. |
+| `phosphorctl call effects.listTabGroups` | List active tab groups and their member window IDs. |
+
+Phosphor broadcasts `effects.overviewChanged(bool)` and `effects.tabGroupsChanged()` events over IPC when overview or tab groups change.
+
+## Limits
+
+| Setting | Valid range | At the limit |
+| --- | --- | --- |
+| `blurRadiusPx` | 0 to 64 px | Phosphor clamps values to the nearest bound. A value of 0 disables blur. |
+| `blurStrength` | 0.0 to 1.0 | Phosphor clamps values to the nearest bound. A value of 0.0 bypasses blur. |
+| `blurNoise` | 0.0 to 0.25 | Phosphor clamps values to the nearest bound. |
+| `blurBrightness` | 0.2 to 2.0 | Phosphor clamps values to the nearest bound. |
+| `blurContrast` | 0.2 to 2.0 | Phosphor clamps values to the nearest bound. |
+| `blurSaturation` | 0.0 to 2.0 | Phosphor clamps values to the nearest bound. |
+| `wobblyStiffness` | 0.02 to 0.40 | Phosphor clamps values to the nearest bound. |
+| `wobblyDrag` | 0.50 to 0.98 | Phosphor clamps values to the nearest bound. |
+| `layoutTransitionMs` | 0 to 2000 ms | Phosphor clamps values to the nearest bound. A value of 0 disables layout crossfades. |
+| `workspaceSwitchMs` | 0 to 2000 ms | Phosphor clamps values to the nearest bound. A value of 0 disables workspace slide streams. |
+| `windowAnimMs` | 0 to 2000 ms | Phosphor clamps values to the nearest bound. A value of 0 disables window open animations. |
+
+## Troubleshooting
+
+- If blur does not appear behind a window, verify `effects.blurEnabled` is `true` and `effects.blurRadiusPx` is positive. Confirm that the client committed a blur region via `ext_background_effect_v1`.
+- If wobbly windows stay rigid during drags, enable `effects.wobblyEnabled` in `config.json` or call `phosphorctl call effects.setWobbly --arg enabled=true`.
+- If the static blur cache shows a stale wallpaper, make the background client commit on the `BACKGROUND` or `BOTTOM` layer.
+
+## See also
+
+- [session.md](session.md)
+- [xwayland.md](xwayland.md)

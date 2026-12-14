@@ -1244,7 +1244,7 @@ private Q_SLOTS:
 #ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
         QVERIFY(c.bgEffectMgr != nullptr);
         QVERIFY(c.gotBgEffectCapabilities);
-        QCOMPARE(c.bgEffectCapabilities, 0u);
+        QCOMPARE(c.bgEffectCapabilities, static_cast<std::uint32_t>(EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR));
 #endif
 
         ToplevelClient win;

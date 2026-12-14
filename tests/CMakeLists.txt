@@ -649,3 +649,49 @@ set_property(TEST test_phase11_session APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+set(TEST_PHASE12_EXTRA_HEADERS
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+)
+if(DEFINED TEST_BG_EFFECT_CLIENT_HDR)
+    list(APPEND TEST_PHASE12_EXTRA_HEADERS "${TEST_BG_EFFECT_CLIENT_HDR}")
+endif()
+
+add_executable(test_phase12_effects
+    test_phase12_effects.cpp
+    ${TEST_PHASE12_EXTRA_HEADERS}
+)
+add_dependencies(test_phase12_effects phosphor_wayland_backend)
+target_include_directories(test_phase12_effects
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase12_effects
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_session
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase12_effects PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase12_effects COMMAND test_phase12_effects)
+phosphor_configure_test_properties(test_phase12_effects)
+set_property(TEST test_phase12_effects APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_effects/config"
+)
+set_property(TEST test_phase12_effects APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
