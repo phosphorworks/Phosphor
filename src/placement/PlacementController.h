@@ -165,6 +165,7 @@ private:
                                         double pointerY, std::int32_t dxTotal, std::int32_t dyTotal);
     static void cbViewMoveResizeFinished(void* userData, ViewId id, bool isResize, bool cancelled);
     static void cbLayoutTransactionCompleted(void* userData, std::uint64_t txId, bool timedOut);
+    static void cbFrameFinished(void* userData, std::uint64_t frameSequence);
     static void cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
     static void cbWorkspacesUpdated(void* userData);
     static void cbActivationRequested(void* userData, ViewId id, std::string_view appId);
@@ -185,6 +186,9 @@ private:
                                      std::int32_t dxTotal, std::int32_t dyTotal);
     void handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled);
     void handleLayoutTransactionCompleted(std::uint64_t txId, bool timedOut);
+    void handleFrameFinished(std::uint64_t frameSequence);
+    [[nodiscard]] bool canDispatchInteractiveResizeTx(bool allowSupersedeOtherTx) const noexcept;
+    void dispatchInteractiveResizeFrames(const QVector<PhosphorEngine::WindowFrameProposal>& frames);
     void handleWorkspaceChanged(WorkspaceId activeWorkspace);
     void handleWorkspacesUpdated();
 
@@ -219,6 +223,7 @@ private:
     QSet<std::uint64_t> m_fullscreenViews;
     QSet<std::uint64_t> m_fullscreenHoldViews;
     std::uint64_t m_inFlightResizeTxId = 0;
+    std::uint64_t m_lastResizeTxFrame = 0;
     std::uint64_t m_interactiveResizeTxCount = 0;
 };
 

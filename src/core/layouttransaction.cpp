@@ -28,6 +28,9 @@ void LayoutTransactionManager::cancel(Compositor& compositor)
                 tl->resizing = false;
             }
         }
+        if (ViewHot* const vh = compositor.views().hot(entry.view)) {
+            vh->pendingGeometry = vh->geometry;
+        }
     }
     m_entries.clear();
     m_active = false;
@@ -87,11 +90,27 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
         vh->pendingGeometry = clampedGeom;
 
         if (XdgToplevelHot* const tl = compositor.xdgToplevels().hot(vh->toplevel)) {
-            tl->resizing = target.resizing;
-            const std::uint32_t serial =
-                compositor.xdgShell().sendToplevelConfigure(vh->toplevel, clampedGeom.width, clampedGeom.height);
-            entry.configureSerial = serial;
-            entry.committed = (serial == 0);
+            const XdgSurfaceHot* const xdg = compositor.xdgSurfaces().hot(tl->xdgSurface);
+            const bool noPendingConfigure =
+                (xdg != nullptr && xdg->configured && xdg->lastSentSerial == xdg->lastAckedSerial);
+            const bool sizeMatches =
+                (clampedGeom.width == vh->geometry.width && clampedGeom.height == vh->geometry.height)
+                && (clampedGeom.width == tl->lastConfiguredWidth && clampedGeom.height == tl->lastConfiguredHeight)
+                && !vh->croppedLateClient && noPendingConfigure;
+            const bool resizingNeedsClear = (!target.resizing && (tl->resizing || tl->lastConfiguredResizing));
+            if (sizeMatches && !resizingNeedsClear) {
+                // Skip redundant configure for unchanged-size windows so untouched
+                // or position-only neighbors do not stall the transaction. Their
+                // position updates atomically in tryComplete.
+                entry.resizing = false;
+                entry.committed = true;
+            } else {
+                tl->resizing = target.resizing;
+                const std::uint32_t serial =
+                    compositor.xdgShell().sendToplevelConfigure(vh->toplevel, clampedGeom.width, clampedGeom.height);
+                entry.configureSerial = serial;
+                entry.committed = (serial == 0);
+            }
         } else if (vh->isXwayland) {
             std::uint64_t syncSerial = 0;
             const bool waitingSync =

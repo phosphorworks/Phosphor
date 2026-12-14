@@ -694,6 +694,7 @@ bool PlacementController::start()
         .onViewMoveResizeUpdated = &PlacementController::cbViewMoveResizeUpdated,
         .onViewMoveResizeFinished = &PlacementController::cbViewMoveResizeFinished,
         .onLayoutTransactionCompleted = &PlacementController::cbLayoutTransactionCompleted,
+        .onFrameFinished = &PlacementController::cbFrameFinished,
         .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
         .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
         .onActivationRequested = &PlacementController::cbActivationRequested,
@@ -720,6 +721,7 @@ void PlacementController::stop()
     m_pendingInteractiveResizeFrames.clear();
     m_lastProposedResizeFrames.clear();
     m_inFlightResizeTxId = 0;
+    m_lastResizeTxFrame = 0;
     m_liveViews.clear();
     m_fullscreenViews.clear();
     m_fullscreenHoldViews.clear();
@@ -1076,7 +1078,9 @@ std::uint64_t PlacementController::applyAtomicLayout(const QVector<PhosphorEngin
     if (targets.empty()) {
         return 0;
     }
-    return m_compositor->beginLayoutTransaction(targets);
+    const std::uint64_t timeoutNs =
+        resizing ? LayoutTransactionManager::kInteractiveResizeTimeoutNs : LayoutTransactionManager::kDefaultTimeoutNs;
+    return m_compositor->beginLayoutTransaction(targets, timeoutNs);
 }
 
 // ── IPlacementDragObserver ───────────────────────────────────────────────────
@@ -1298,6 +1302,11 @@ void PlacementController::cbLayoutTransactionCompleted(void* userData, std::uint
     static_cast<PlacementController*>(userData)->handleLayoutTransactionCompleted(txId, timedOut);
 }
 
+void PlacementController::cbFrameFinished(void* userData, std::uint64_t frameSequence)
+{
+    static_cast<PlacementController*>(userData)->handleFrameFinished(frameSequence);
+}
+
 void PlacementController::cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace)
 {
     static_cast<PlacementController*>(userData)->handleWorkspaceChanged(activeWorkspace);
@@ -1449,6 +1458,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
         m_pendingInteractiveResizeFrames.clear();
         m_lastProposedResizeFrames.clear();
         m_inFlightResizeTxId = 0;
+        m_lastResizeTxFrame = 0;
     }
     if (m_compositor && m_runtime) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
@@ -1595,6 +1605,7 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
     m_lastProposedResizeFrames.clear();
     m_preResizeFrames.clear();
     m_inFlightResizeTxId = 0;
+    m_lastResizeTxFrame = 0;
     const ViewHot* const resizedVh = m_compositor->views().hot(id);
     const OutputId resizedOutput = resizedVh ? resizedVh->output : OutputId{};
     for (const ViewId vid : m_compositor->views().ids()) {
@@ -1652,22 +1663,51 @@ void PlacementController::handleViewMoveResizeUpdated(ViewId id, bool isResize, 
         m_lastProposedResizeFrames.insert(entry.windowId, entry.geometry);
     }
 
-    const bool resizeTxInFlight = m_compositor && m_inFlightResizeTxId != 0
-        && m_compositor->layoutTransactions().hasActiveTransaction()
-        && m_compositor->layoutTransactions().activeTransactionId() == m_inFlightResizeTxId;
-    if (resizeTxInFlight) {
+    if (!canDispatchInteractiveResizeTx(/*allowSupersedeOtherTx=*/true)) {
         m_pendingInteractiveResizeFrames = proposal.frames;
         return;
     }
 
+    dispatchInteractiveResizeFrames(proposal.frames);
+}
+
+bool PlacementController::canDispatchInteractiveResizeTx(bool allowSupersedeOtherTx) const noexcept
+{
+    if (!m_compositor) {
+        return false;
+    }
+    if (m_compositor->layoutTransactions().hasActiveTransaction()) {
+        if (!allowSupersedeOtherTx) {
+            return false;
+        }
+        if (m_inFlightResizeTxId != 0
+            && m_compositor->layoutTransactions().activeTransactionId() == m_inFlightResizeTxId) {
+            return false;
+        }
+    }
+    const std::uint64_t curFrame = m_compositor->presentedFrameSequence();
+    if (curFrame > 0 && m_lastResizeTxFrame == curFrame) {
+        return false;
+    }
+    return true;
+}
+
+void PlacementController::dispatchInteractiveResizeFrames(const QVector<PhosphorEngine::WindowFrameProposal>& frames)
+{
+    if (!m_compositor || frames.isEmpty()) {
+        return;
+    }
     m_pendingInteractiveResizeFrames.clear();
     m_inFlightResizeTxId = 0;
-    const std::uint64_t txId = applyAtomicLayout(proposal.frames, /*resizing=*/true);
+    const std::uint64_t txId = applyAtomicLayout(frames, /*resizing=*/true);
     if (txId != 0) {
         ++m_interactiveResizeTxCount;
-        if (m_compositor && m_compositor->layoutTransactions().hasActiveTransaction()
-            && m_compositor->layoutTransactions().activeTransactionId() == txId) {
-            m_inFlightResizeTxId = txId;
+        if (m_compositor && m_activeResizeSession.has_value()) {
+            m_lastResizeTxFrame = m_compositor->presentedFrameSequence();
+            if (m_compositor->layoutTransactions().hasActiveTransaction()
+                && m_compositor->layoutTransactions().activeTransactionId() == txId) {
+                m_inFlightResizeTxId = txId;
+            }
         }
     }
 }
@@ -1677,21 +1717,24 @@ void PlacementController::handleLayoutTransactionCompleted(std::uint64_t txId, b
     if (m_inFlightResizeTxId == txId) {
         m_inFlightResizeTxId = 0;
     }
-    if (!m_activeResizeSession.has_value() || m_pendingInteractiveResizeFrames.isEmpty() || !m_compositor
-        || m_compositor->layoutTransactions().hasActiveTransaction()) {
+    if (!m_activeResizeSession.has_value() || m_pendingInteractiveResizeFrames.isEmpty()
+        || !canDispatchInteractiveResizeTx(/*allowSupersedeOtherTx=*/false)) {
         return;
     }
     const auto pending = std::move(m_pendingInteractiveResizeFrames);
     m_pendingInteractiveResizeFrames.clear();
-    m_inFlightResizeTxId = 0;
-    const std::uint64_t nextTxId = applyAtomicLayout(pending, /*resizing=*/true);
-    if (nextTxId != 0) {
-        ++m_interactiveResizeTxCount;
-        if (m_compositor->layoutTransactions().hasActiveTransaction()
-            && m_compositor->layoutTransactions().activeTransactionId() == nextTxId) {
-            m_inFlightResizeTxId = nextTxId;
-        }
+    dispatchInteractiveResizeFrames(pending);
+}
+
+void PlacementController::handleFrameFinished(std::uint64_t /*frameSequence*/)
+{
+    if (!m_activeResizeSession.has_value() || m_pendingInteractiveResizeFrames.isEmpty()
+        || !canDispatchInteractiveResizeTx(/*allowSupersedeOtherTx=*/false)) {
+        return;
     }
+    const auto pending = std::move(m_pendingInteractiveResizeFrames);
+    m_pendingInteractiveResizeFrames.clear();
+    dispatchInteractiveResizeFrames(pending);
 }
 
 void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled)
@@ -1711,6 +1754,7 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
     m_pendingInteractiveResizeFrames.clear();
     m_lastProposedResizeFrames.clear();
     m_inFlightResizeTxId = 0;
+    m_lastResizeTxFrame = 0;
 
     if (m_runtime && m_runtime->windowTracker()) {
         if (cancelled) {
