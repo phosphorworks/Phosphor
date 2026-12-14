@@ -184,6 +184,24 @@ public:
         return m_cold;
     }
 
+    template<typename Fn>
+    void forEach(Fn&& fn)
+    {
+        const std::size_t count = m_ids.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            fn(m_ids[i], m_hot[i], m_cold[i]);
+        }
+    }
+
+    template<typename Fn>
+    void forEach(Fn&& fn) const
+    {
+        const std::size_t count = m_ids.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            fn(m_ids[i], m_hot[i], m_cold[i]);
+        }
+    }
+
     void clear()
     {
         for (const std::uint32_t slotIdx : m_denseToSlot) {

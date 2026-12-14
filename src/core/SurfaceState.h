@@ -111,8 +111,14 @@ struct CommittedSurfaceHot
     std::int32_t lastSentPreferredTransform = -1;
     std::uint32_t lastAckedConfigureSerial = 0;
     std::optional<RectI> windowGeometry;
+    std::uint64_t contentSerial = 0;
+    std::uint32_t shmFormat = 0;
+    bool isShm = false;
+    bool bufferHeld = false;
     bool hasInputRegion = false;
     bool mapped = false;
+    bool visible = false;
+    bool shmUploadNeeded = false;
 };
 
 /// Cold committed region vectors stored in SurfaceCold.
@@ -121,6 +127,7 @@ struct CommittedSurfaceRegions
     RectRegion opaqueRegion;
     RectRegion inputRegion;
     RectRegion accumulatedDamage;
+    RectRegion pendingUploadDamage;
 };
 
 } // namespace Phosphor

@@ -5,12 +5,16 @@
 
 #include <backend/IBackend.h>
 #include <core/CommitQueue.h>
+#include <core/DamageRing.h>
 #include <core/FrameArena.h>
+#include <core/FramePlan.h>
+#include <core/FrameScheduler.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 #include <core/Scene.h>
 #include <core/SlotMap.h>
 #include <core/SurfaceState.h>
+#include <core/Visibility.h>
 #include <wayland/Display.h>
 #include <wayland/WlCompositor.h>
 #include <wayland/WlOutput.h>
@@ -87,6 +91,7 @@ struct BufferHot
     std::int32_t stride = 0;
     std::uint32_t shmFormat = 0;
     bool isShm = false;
+    std::uint32_t busyCount = 0;
 };
 
 struct BufferCold
@@ -213,13 +218,22 @@ struct ViewCold
     std::string appId;
 };
 
+/// Plain function-pointer observer for Qt/GPU boundaries (no QObject in core).
+struct CompositorObserver
+{
+    void* userData = nullptr;
+    void (*onOutputAdded)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
+    void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
+    void (*onSurfaceDestroyed)(void* userData, SurfaceId id) = nullptr;
+};
+
 /**
  * @brief Data-oriented compositor core owning all entity slot maps, scene tree,
  *        commit queues, frame arena, Wayland display, protocols, and backend.
  *
- * Non-QObject core (workspace#32 rule 8). Runs systems in fixed order inside
- * tickFrame():
- *   applyCommits -> layoutTransactions -> flatten -> frameCallbacksAndReleases -> resetArena
+ * Non-QObject core (workspace#32 rule 8). Runs systems in fixed order:
+ *   applyCommits -> visibilityAndDamage -> buildOutputPlan -> execute(QRhi)
+ *   -> commitOutputFrame -> finishFrame (frame callbacks + client flush + arena reset)
  */
 class Compositor
 {
@@ -230,11 +244,52 @@ public:
     Compositor(const Compositor&) = delete;
     Compositor& operator=(const Compositor&) = delete;
 
+    void setObserver(const CompositorObserver& observer) noexcept
+    {
+        m_observer = observer;
+    }
+
     [[nodiscard]] bool init(std::unique_ptr<IBackend> backend, std::string_view preferredSocket = {});
     void shutdown();
 
-    /// Run one deterministic frame pass in fixed system order (workspace#32 rule 5).
+    /// Run one deterministic frame pass without GPU rendering (Phase 1 / headless core tests).
     void tickFrame(std::uint32_t timestampMs);
+
+    // ── Deterministic per-frame system stages (workspace#32 rule 5) ──────
+    void applyCommits();
+    void runVisibilityAndDamage();
+    void buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, OutputFramePlan& outPlan);
+    void commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs);
+    void markSurfaceShmUploaded(SurfaceId surfaceId);
+    void finishFrame(std::uint32_t timestampMs);
+
+    // ── Damage, cursor, debug mode, and background ───────────────────────
+    void damageGlobalRect(const RectI& globalLogicalRect) noexcept;
+    void damageAllOutputs() noexcept;
+    void invalidateOutputBuffers(OutputId outputId) noexcept;
+
+    [[nodiscard]] OutputDamageRing* outputDamageRing(OutputId outputId) noexcept;
+    [[nodiscard]] const OutputDamageRing* outputDamageRing(OutputId outputId) const noexcept;
+    [[nodiscard]] OutputFrameScheduler* outputScheduler(OutputId outputId) noexcept;
+    [[nodiscard]] const OutputFrameScheduler* outputScheduler(OutputId outputId) const noexcept;
+
+    void setSoftwareCursor(const SoftwareCursorState& cursor) noexcept;
+    [[nodiscard]] const SoftwareCursorState& softwareCursor() const noexcept
+    {
+        return m_cursor;
+    }
+
+    void setDebugRenderMode(DebugRenderMode mode) noexcept;
+    [[nodiscard]] DebugRenderMode debugRenderMode() const noexcept
+    {
+        return m_debugMode;
+    }
+
+    void setBackgroundColor(const std::array<float, 4>& rgba) noexcept;
+    [[nodiscard]] const std::array<float, 4>& backgroundColor() const noexcept
+    {
+        return m_backgroundColor;
+    }
 
     // ── Outputs ──────────────────────────────────────────────────────────
     [[nodiscard]] OutputId addOutput(const OutputSpec& spec);
@@ -362,6 +417,11 @@ public:
         return m_buffers;
     }
 
+    [[nodiscard]] const SlotMap<BufferId, BufferHot, BufferCold>& buffers() const noexcept
+    {
+        return m_buffers;
+    }
+
     [[nodiscard]] SlotMap<FrameCallbackId, FrameCallbackHot, FrameCallbackCold>& frameCallbacks() noexcept
     {
         return m_frameCallbacks;
@@ -383,6 +443,11 @@ public:
     }
 
     [[nodiscard]] SlotMap<XdgToplevelId, XdgToplevelHot, XdgToplevelCold>& xdgToplevels() noexcept
+    {
+        return m_xdgToplevels;
+    }
+
+    [[nodiscard]] const SlotMap<XdgToplevelId, XdgToplevelHot, XdgToplevelCold>& xdgToplevels() const noexcept
     {
         return m_xdgToplevels;
     }
@@ -466,6 +531,12 @@ private:
     std::vector<ViewId> m_stackingOrder;
     std::vector<FrameCallbackId> m_pendingFrameCallbacks;
     std::vector<FrameCallbackId> m_flushCallbacksScratch;
+    std::array<OutputDamageRing, 64> m_outputDamageRings{};
+    std::array<OutputFrameScheduler, 64> m_outputSchedulers{};
+    CompositorObserver m_observer{};
+    SoftwareCursorState m_cursor{};
+    DebugRenderMode m_debugMode = DebugRenderMode::None;
+    std::array<float, 4> m_backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
     std::uint64_t m_usedOutputBits = 0;
     std::size_t m_lastFlattenedDrawCount = 0;
     bool m_initialized = false;

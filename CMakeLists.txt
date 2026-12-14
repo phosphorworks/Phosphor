@@ -18,7 +18,13 @@ endif()
 
 option(BUILD_TESTING "Build the Phosphor test suite" OFF)
 
-find_package(Qt6 6.11.0 REQUIRED COMPONENTS Core)
+set(QT_NO_PRIVATE_MODULE_WARNING ON)
+find_package(Qt6 6.11.0 REQUIRED COMPONENTS Core Gui Network Qml ShaderTools)
+if(NOT TARGET Qt6::GuiPrivate)
+    find_package(Qt6GuiPrivate CONFIG REQUIRED)
+endif()
+
+find_package(Vulkan REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server>=1.22)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.32)
@@ -32,6 +38,9 @@ add_compile_definitions(
     QT_NO_CAST_FROM_BYTEARRAY
     QT_NO_KEYWORDS
 )
+
+include(cmake/PhosphorCompositorDependencies.cmake)
+phosphor_compositor_add_phosphor_ipc()
 
 set(PHOSPHOR_GENERATED_PROTOCOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-protocols")
 file(MAKE_DIRECTORY "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}")
@@ -65,11 +74,17 @@ add_library(phosphor_core STATIC
     src/core/SlotMap.h
     src/core/RectRegion.h
     src/core/FrameArena.h
+    src/core/DamageRing.h
+    src/core/FrameScheduler.h
     src/core/Scene.h
     src/core/scene.cpp
     src/core/SurfaceState.h
     src/core/CommitQueue.h
     src/core/commitqueue.cpp
+    src/core/Visibility.h
+    src/core/visibility.cpp
+    src/core/FramePlan.h
+    src/core/frameplan.cpp
     src/core/Compositor.h
     src/core/compositor.cpp
     src/backend/IBackend.h
@@ -109,6 +124,86 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+# Static `phosphor` QPA platform plugin (workspace#32 section 9).
+add_library(phosphor_qpa STATIC
+    src/qpa/PhosphorPlatformIntegration.h
+    src/qpa/phosphorplatformintegration.cpp
+)
+
+target_compile_definitions(phosphor_qpa PRIVATE QT_STATICPLUGIN)
+
+target_link_libraries(phosphor_qpa
+    PUBLIC
+        phosphor_core
+        Qt6::Core
+        Qt6::Gui
+        Qt6::GuiPrivate
+        Vulkan::Headers
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_qpa PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
+# QRhi + Vulkan device, render target pool, headless swapchain, and minimal renderer.
+add_library(phosphor_gpu STATIC
+    src/gpu/GpuDevice.h
+    src/gpu/gpudevice.cpp
+    src/gpu/RenderTargetPool.h
+    src/gpu/rendertargetpool.cpp
+    src/gpu/HeadlessSwapchain.h
+    src/gpu/headlessswapchain.cpp
+    src/gpu/Renderer.h
+    src/gpu/renderer.cpp
+)
+
+qt6_add_shaders(phosphor_gpu "phosphor_gpu_shaders"
+    PREFIX "/phosphor/shaders"
+    BASE "src/gpu/shaders"
+    FILES
+        src/gpu/shaders/quad.vert
+        src/gpu/shaders/quad.frag
+        src/gpu/shaders/solid.vert
+        src/gpu/shaders/solid.frag
+)
+
+target_link_libraries(phosphor_gpu
+    PUBLIC
+        phosphor_core
+        Qt6::Core
+        Qt6::Gui
+        Qt6::GuiPrivate
+        Vulkan::Headers
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_gpu PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
+# Test-only IPC target bridge (only registered when --test-mode is active).
+add_library(phosphor_ipc_targets STATIC
+    src/ipc/TestIpcTarget.h
+    src/ipc/testipctarget.cpp
+)
+
+target_link_libraries(phosphor_ipc_targets
+    PUBLIC
+        phosphor_gpu
+        PhosphorIpc::PhosphorIpc
+        Qt6::Core
+        Qt6::Gui
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_ipc_targets PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
 add_executable(phosphor
     src/main.cpp
 )
@@ -116,7 +211,12 @@ add_executable(phosphor
 target_link_libraries(phosphor
     PRIVATE
         phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
         Qt6::Core
+        Qt6::Gui
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -125,8 +225,39 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+add_executable(phosphorctl
+    src/ctl/main.cpp
+)
+
+target_link_libraries(phosphorctl
+    PRIVATE
+        PhosphorIpc::PhosphorIpc
+        PhosphorIpc::PhosphorIpcCli
+        Qt6::Core
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphorctl PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
 include(GNUInstallDirs)
-install(TARGETS phosphor RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(PHOSPHOR_COMPOSITOR_EMBEDDED_IPC)
+    set(PHOSPHOR_EMBED_APP "phosphor")
+    phosphor_embedded_dirs(LIBDIR PHOSPHOR_PRIVATE_LIBDIR)
+    if(IS_ABSOLUTE "${PHOSPHOR_PRIVATE_LIBDIR}")
+        set(_phosphor_private_libdir_full "${PHOSPHOR_PRIVATE_LIBDIR}")
+    else()
+        set(_phosphor_private_libdir_full "${CMAKE_INSTALL_PREFIX}/${PHOSPHOR_PRIVATE_LIBDIR}")
+    endif()
+    file(RELATIVE_PATH _phosphor_rpath "${CMAKE_INSTALL_FULL_BINDIR}" "${_phosphor_private_libdir_full}")
+    set_target_properties(phosphor phosphorctl PROPERTIES
+        INSTALL_RPATH "$ORIGIN/${_phosphor_rpath}"
+    )
+    phosphor_install_embedded(FOR phosphor phosphorctl)
+endif()
+install(TARGETS phosphor phosphorctl RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
 if(BUILD_TESTING)
     enable_testing()

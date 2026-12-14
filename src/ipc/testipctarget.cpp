@@ -1,0 +1,248 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <ipc/TestIpcTarget.h>
+
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+
+#include <QCryptographicHash>
+#include <QImage>
+#include <QVariantList>
+
+#include <utility>
+
+namespace Phosphor {
+
+TestIpcTarget::TestIpcTarget(Compositor* compositor, GpuDevice* device, Renderer* renderer,
+                             std::function<std::uint32_t()> clockMsFn, QObject* parent)
+    : QObject(parent)
+    , m_compositor(compositor)
+    , m_device(device)
+    , m_renderer(renderer)
+    , m_clockMsFn(std::move(clockMsFn))
+{
+}
+
+bool TestIpcTarget::parseDebugModeString(const QString& text, DebugRenderMode& outMode)
+{
+    DebugRenderMode mode = DebugRenderMode::None;
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty() || trimmed == QLatin1String("none")) {
+        outMode = DebugRenderMode::None;
+        return true;
+    }
+
+    const QStringList tokens = trimmed.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    for (const QString& rawToken : tokens) {
+        const QString tok = rawToken.trimmed();
+        if (tok == QLatin1String("none")) {
+            continue;
+        }
+        if (tok == QLatin1String("damage=rerender") || tok == QLatin1String("rerender")) {
+            mode = mode | DebugRenderMode::DamageRerender;
+        } else if (tok == QLatin1String("damage=highlight") || tok == QLatin1String("highlight")) {
+            mode = mode | DebugRenderMode::DamageHighlight;
+        } else if (tok == QLatin1String("highlight-transparent")) {
+            mode = mode | DebugRenderMode::HighlightTransparent;
+        } else {
+            return false;
+        }
+    }
+    outMode = mode;
+    return true;
+}
+
+QString TestIpcTarget::formatDebugModeString(DebugRenderMode mode)
+{
+    if (mode == DebugRenderMode::None) {
+        return QStringLiteral("none");
+    }
+    QStringList parts;
+    if (hasDebugMode(mode, DebugRenderMode::DamageRerender)) {
+        parts.append(QStringLiteral("damage=rerender"));
+    }
+    if (hasDebugMode(mode, DebugRenderMode::DamageHighlight)) {
+        parts.append(QStringLiteral("damage=highlight"));
+    }
+    if (hasDebugMode(mode, DebugRenderMode::HighlightTransparent)) {
+        parts.append(QStringLiteral("highlight-transparent"));
+    }
+    return parts.join(QLatin1Char(','));
+}
+
+QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& pngPath)
+{
+    if (!m_compositor || !m_renderer) {
+        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        return {};
+    }
+
+    OutputId targetId;
+    QString resolvedName;
+    m_compositor->outputs().forEach([&](OutputId id, const OutputHot& oh, const OutputCold& oc) {
+        if (targetId.isValid() || !oh.enabled) {
+            return;
+        }
+        const QString name = QString::fromStdString(oc.name);
+        if (outputName.isEmpty() || name == outputName) {
+            targetId = id;
+            resolvedName = name;
+        }
+    });
+
+    if (!targetId.isValid()) {
+        sendErrorReply(QStringLiteral("Output not found: %1").arg(outputName));
+        return {};
+    }
+
+    QImage captured;
+    if (!m_renderer->captureOutput(*m_compositor, targetId, captured) || captured.isNull()) {
+        sendErrorReply(QStringLiteral("Failed to read back output framebuffer"));
+        return {};
+    }
+
+    if (!pngPath.isEmpty()) {
+        if (!captured.save(pngPath, "PNG")) {
+            sendErrorReply(QStringLiteral("Failed to write PNG to %1").arg(pngPath));
+            return {};
+        }
+    }
+
+    QCryptographicHash hasher(QCryptographicHash::Sha256);
+    for (int y = 0; y < captured.height(); ++y) {
+        hasher.addData(QByteArrayView(reinterpret_cast<const char*>(captured.constScanLine(y)),
+                                      static_cast<qsizetype>(captured.width()) * 4));
+    }
+
+    QVariantMap out;
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("output"), resolvedName);
+    out.insert(QStringLiteral("width"), captured.width());
+    out.insert(QStringLiteral("height"), captured.height());
+    out.insert(QStringLiteral("path"), pngPath);
+    out.insert(QStringLiteral("sha256"), QString::fromLatin1(hasher.result().toHex()));
+    return out;
+}
+
+QVariantMap TestIpcTarget::dump()
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is not available"));
+        return {};
+    }
+
+    QVariantList outputsList;
+    m_compositor->outputs().forEach([&](OutputId id, const OutputHot& oh, const OutputCold& oc) {
+        QVariantMap item;
+        item.insert(QStringLiteral("id"), static_cast<qulonglong>(id.raw));
+        item.insert(QStringLiteral("name"), QString::fromStdString(oc.name));
+        item.insert(QStringLiteral("pixelWidth"), oh.pixelWidth);
+        item.insert(QStringLiteral("pixelHeight"), oh.pixelHeight);
+        item.insert(QStringLiteral("x"), oh.logicalGeometry.x);
+        item.insert(QStringLiteral("y"), oh.logicalGeometry.y);
+        item.insert(QStringLiteral("width"), oh.logicalGeometry.width);
+        item.insert(QStringLiteral("height"), oh.logicalGeometry.height);
+        item.insert(QStringLiteral("scale"), oh.fractionalScale);
+        item.insert(QStringLiteral("refreshMilliHz"), oh.refreshMilliHz);
+        item.insert(QStringLiteral("enabled"), oh.enabled);
+        outputsList.append(item);
+    });
+
+    QVariantList viewsList;
+    for (const ViewId vid : m_compositor->stackingOrder()) {
+        const ViewHot* vh = m_compositor->views().hot(vid);
+        const ViewCold* vc = m_compositor->views().cold(vid);
+        if (!vh || !vc) {
+            continue;
+        }
+        QVariantMap item;
+        item.insert(QStringLiteral("id"), static_cast<qulonglong>(vid.raw));
+        item.insert(QStringLiteral("surfaceId"), static_cast<qulonglong>(vh->surface.raw));
+        item.insert(QStringLiteral("title"), QString::fromStdString(vc->title));
+        item.insert(QStringLiteral("appId"), QString::fromStdString(vc->appId));
+        item.insert(QStringLiteral("mapped"), vh->mapped);
+        item.insert(QStringLiteral("x"), vh->geometry.x);
+        item.insert(QStringLiteral("y"), vh->geometry.y);
+        item.insert(QStringLiteral("width"), vh->geometry.width);
+        item.insert(QStringLiteral("height"), vh->geometry.height);
+        viewsList.append(item);
+    }
+
+    QVariantList surfacesList;
+    m_compositor->surfaces().forEach([&](SurfaceId sid, const SurfaceHot& sh, const SurfaceCold&) {
+        QVariantMap item;
+        item.insert(QStringLiteral("id"), static_cast<qulonglong>(sid.raw));
+        item.insert(QStringLiteral("mapped"), sh.committed.mapped);
+        item.insert(QStringLiteral("visible"), sh.committed.visible);
+        item.insert(QStringLiteral("width"), sh.committed.surfaceWidth);
+        item.insert(QStringLiteral("height"), sh.committed.surfaceHeight);
+        item.insert(QStringLiteral("bufferTransform"), sh.committed.bufferTransform);
+        item.insert(QStringLiteral("bufferScale"), sh.committed.bufferScale);
+        item.insert(QStringLiteral("activeOutputsMask"), static_cast<qulonglong>(sh.committed.activeOutputsMask));
+        surfacesList.append(item);
+    });
+
+    QVariantMap statsMap;
+    if (m_renderer) {
+        const RendererStats& s = m_renderer->stats();
+        statsMap.insert(QStringLiteral("framesRendered"), static_cast<qulonglong>(s.framesRendered));
+        statsMap.insert(QStringLiteral("outputsPresented"), static_cast<qulonglong>(s.outputsPresented));
+        statsMap.insert(QStringLiteral("outputsSkippedNoDamage"), static_cast<qulonglong>(s.outputsSkippedNoDamage));
+        statsMap.insert(QStringLiteral("drawsSubmitted"), static_cast<qulonglong>(s.drawsSubmitted));
+        statsMap.insert(QStringLiteral("backgroundClearsSubmitted"),
+                        static_cast<qulonglong>(s.backgroundClearsSubmitted));
+        statsMap.insert(QStringLiteral("backgroundClearsCulled"), static_cast<qulonglong>(s.backgroundClearsCulled));
+        statsMap.insert(QStringLiteral("shmUploads"), static_cast<qulonglong>(s.shmUploads));
+    }
+
+    QVariantMap result;
+    result.insert(QStringLiteral("socket"), QString::fromStdString(m_compositor->display().socketName()));
+    result.insert(QStringLiteral("debugMode"), formatDebugModeString(m_compositor->debugRenderMode()));
+    result.insert(QStringLiteral("outputs"), outputsList);
+    result.insert(QStringLiteral("views"), viewsList);
+    result.insert(QStringLiteral("surfaces"), surfacesList);
+    result.insert(QStringLiteral("stats"), statsMap);
+    result.insert(QStringLiteral("vulkan"), m_device && m_device->isVulkan());
+    result.insert(QStringLiteral("validationErrors"),
+                  m_device ? static_cast<qulonglong>(m_device->validationErrorCount()) : 0ULL);
+    return result;
+}
+
+QVariantMap TestIpcTarget::setDebugMode(const QString& mode)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is not available"));
+        return {};
+    }
+    DebugRenderMode parsed = DebugRenderMode::None;
+    if (!parseDebugModeString(mode, parsed)) {
+        sendErrorReply(QStringLiteral("Unknown debug mode: %1").arg(mode));
+        return {};
+    }
+    m_compositor->setDebugRenderMode(parsed);
+
+    QVariantMap result;
+    result.insert(QStringLiteral("ok"), true);
+    result.insert(QStringLiteral("debugMode"), formatDebugModeString(parsed));
+    return result;
+}
+
+QVariantMap TestIpcTarget::renderNow()
+{
+    if (!m_compositor || !m_renderer) {
+        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        return {};
+    }
+    m_compositor->display().dispatchPending(0);
+    const std::uint32_t ts = m_clockMsFn ? m_clockMsFn() : 0;
+    const std::uint32_t rendered = m_renderer->renderFrame(*m_compositor, ts, /*forceRenderAll=*/true);
+
+    QVariantMap result;
+    result.insert(QStringLiteral("ok"), true);
+    result.insert(QStringLiteral("renderedOutputs"), static_cast<int>(rendered));
+    return result;
+}
+
+} // namespace Phosphor

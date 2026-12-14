@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/FramePlan.h>
+#include <core/Handle.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/HeadlessSwapchain.h>
+#include <gpu/RenderTargetPool.h>
+
+#include <QImage>
+#include <QVector>
+
+#include <rhi/qrhi.h>
+#include <rhi/qshader.h>
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace Phosphor {
+
+class Compositor;
+
+struct RendererStats
+{
+    std::uint64_t framesRendered = 0;
+    std::uint64_t outputsPresented = 0;
+    std::uint64_t outputsSkippedNoDamage = 0;
+    std::uint64_t drawsSubmitted = 0;
+    std::uint64_t backgroundClearsSubmitted = 0;
+    std::uint64_t backgroundClearsCulled = 0;
+    std::uint64_t shmUploads = 0;
+    std::uint64_t shmPartialRectsUploaded = 0;
+};
+
+/**
+ * @brief Minimal QRhi compositor renderer (workspace#32 section 2).
+ *
+ * Consumes OutputFramePlan / FramePlan built in the compositor's FrameArena:
+ *   - Uploads dirty wl_shm surfaces into per-surface QRhiTextures using
+ *     SIGBUS-guarded zero-copy QByteArray::fromRawData views and immediately
+ *     releases the client wl_buffer once copied into QRhi's staging buffer.
+ *   - Packs all draw uniforms into one dynamic aligned UBO (zero per-draw
+ *     SRB allocations in steady state).
+ *   - Caches graphics pipelines by (renderPassFormat, textured, blendEnabled)
+ *     so opaque draws run with BLEND_MODE_NONE.
+ *   - Preserves undamaged swapchain pixels with PreserveColorContents and
+ *     clips draws to damage scissor rects.
+ *   - Supports pooled offscreen passes (minimal frame graph) and CPU readback
+ *     of the last presented frame for tests and test.capture IPC.
+ */
+class Renderer
+{
+public:
+    Renderer() = default;
+    ~Renderer();
+
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
+    [[nodiscard]] bool init(GpuDevice* device);
+    void shutdown();
+
+    [[nodiscard]] bool isInitialized() const noexcept
+    {
+        return m_initialized;
+    }
+
+    /// Notify renderer of compositor entity lifecycle changes.
+    void onOutputAdded(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight);
+    void onOutputRemoved(OutputId id);
+    void onSurfaceDestroyed(SurfaceId id);
+
+    /// Execute one full compositor frame: applyCommits -> visibility/damage ->
+    /// render damaged outputs -> commitOutputFrame -> finishFrame.
+    /// Returns the number of outputs that performed GPU rendering.
+    std::uint32_t renderFrame(Compositor& compositor, std::uint32_t timestampMs, bool forceRenderAll = false);
+
+    /// Execute an explicit FramePlan into the target output's swapchain
+    /// (useful for offscreen-pass and custom plan tests).
+    [[nodiscard]] bool executeFramePlan(Compositor& compositor, const FramePlan& plan, std::uint64_t presentTimeNs);
+
+    /// Capture the last presented framebuffer of @p outputId into @p outImage.
+    /// If the output has not been rendered yet, forces one frame first.
+    [[nodiscard]] bool captureOutput(Compositor& compositor, OutputId outputId, QImage& outImage);
+
+    [[nodiscard]] const RendererStats& stats() const noexcept
+    {
+        return m_stats;
+    }
+
+    void resetStats() noexcept
+    {
+        m_stats = RendererStats{};
+    }
+
+    [[nodiscard]] std::uint64_t frameSerial() const noexcept
+    {
+        return m_frameSerial;
+    }
+
+    [[nodiscard]] std::size_t surfaceTextureCount() const noexcept
+    {
+        return m_surfaceTextures.size();
+    }
+
+private:
+    struct alignas(16) QuadParamsStd140
+    {
+        float dstRectPx[4];
+        float outputSizePx[4];
+        float srcUv[4];
+        float colorRgba[4];
+        float cornerRadiiPx[4];
+        std::int32_t flags[4];
+    };
+    static_assert(sizeof(QuadParamsStd140) == 96);
+
+    struct SurfaceTextureEntry
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        std::unique_ptr<QRhiShaderResourceBindings> srb;
+        std::int32_t width = 0;
+        std::int32_t height = 0;
+        std::uint64_t uploadedSerial = 0;
+        std::uint64_t srbUboGeneration = 0;
+    };
+
+    struct PipelineKey
+    {
+        QVector<quint32> rpFormat;
+        bool textured = false;
+        bool blendEnabled = false;
+
+        [[nodiscard]] bool operator==(const PipelineKey& other) const noexcept
+        {
+            return textured == other.textured && blendEnabled == other.blendEnabled && rpFormat == other.rpFormat;
+        }
+    };
+
+    struct PipelineEntry
+    {
+        PipelineKey key;
+        std::unique_ptr<QRhiGraphicsPipeline> pipeline;
+    };
+
+    struct PreparedDraw
+    {
+        const QuadDrawItem* item = nullptr;
+        SurfaceTextureEntry* surfaceTex = nullptr;
+        PooledRenderTarget* offscreenSrc = nullptr;
+        std::uint32_t uboSlot = 0;
+        bool blendEnabled = false;
+    };
+
+    [[nodiscard]] bool loadShaders();
+    [[nodiscard]] bool ensureUboCapacity(std::size_t requiredDraws);
+    [[nodiscard]] bool ensureSurfaceSrb(SurfaceTextureEntry& entry);
+    [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled);
+    [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
+                                                        QRhiCommandBuffer* cb);
+    void fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, std::int32_t rtHeight,
+                        QuadParamsStd140& outParams) const noexcept;
+    void emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc, std::int32_t rtWidth, std::int32_t rtHeight,
+                  const PreparedDraw& draw, QRhiShaderResourceBindings* overrideSrb, const RectI& scissorTopLeft);
+    [[nodiscard]] std::uint32_t submitFramePlan(Compositor& compositor, const FramePlan& plan,
+                                                const std::vector<HeadlessSwapchain::Slot*>& preAcquiredSlots,
+                                                std::uint64_t presentTimeNs);
+
+    GpuDevice* m_device = nullptr;
+    RenderTargetPool m_rtPool;
+    std::unordered_map<OutputId, std::unique_ptr<HeadlessSwapchain>> m_swapchains;
+    std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
+
+    QShader m_quadVert;
+    QShader m_quadFrag;
+    QShader m_solidVert;
+    QShader m_solidFrag;
+
+    std::unique_ptr<QRhiBuffer> m_quadVbo;
+    std::unique_ptr<QRhiSampler> m_sampler;
+    std::unique_ptr<QRhiShaderResourceBindings> m_solidLayoutSrb;
+    std::unique_ptr<QRhiShaderResourceBindings> m_texturedLayoutSrb;
+
+    std::unique_ptr<QRhiBuffer> m_ubo;
+    std::unique_ptr<QRhiShaderResourceBindings> m_solidSrb;
+    std::uint32_t m_uboStride = 256;
+    std::size_t m_uboCapacityDraws = 0;
+    std::uint64_t m_uboGeneration = 0;
+    std::vector<std::byte> m_uboStaging;
+
+    std::vector<PipelineEntry> m_pipelines;
+    std::vector<std::unique_ptr<QRhiShaderResourceBindings>> m_transientOffscreenSrbs;
+
+    RendererStats m_stats{};
+    std::uint64_t m_frameSerial = 0;
+    bool m_staticUploaded = false;
+    bool m_initialized = false;
+};
+
+} // namespace Phosphor
