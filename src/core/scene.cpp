@@ -409,6 +409,52 @@ bool Scene::setOpacity(NodeId id, float opacity)
     return true;
 }
 
+bool Scene::setColor(NodeId id, const std::array<float, 4>& colorRgba)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->colorRgba != colorRgba) {
+        h->colorRgba = colorRgba;
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setOpaque(NodeId id, bool opaque)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    const bool wasOpaque = hasNodeFlag(h->flags, NodeFlags::Opaque);
+    if (wasOpaque != opaque) {
+        if (opaque) {
+            h->flags = h->flags | NodeFlags::Opaque;
+        } else {
+            h->flags =
+                static_cast<NodeFlags>(static_cast<std::uint16_t>(h->flags)
+                                       & static_cast<std::uint16_t>(~static_cast<std::uint16_t>(NodeFlags::Opaque)));
+        }
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->cornerRadii != radii) {
+        h->cornerRadii = radii;
+        m_dirty = true;
+    }
+    return true;
+}
+
 void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const
 {
     out.clear();
@@ -442,6 +488,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                 entry.surface = h->surface;
                 entry.view = h->view;
                 entry.globalGeometry = globalGeom;
+                entry.colorRgba = h->colorRgba;
                 entry.opacity = combinedOpacity;
                 entry.cornerRadii = h->cornerRadii;
                 entry.flags = h->flags;

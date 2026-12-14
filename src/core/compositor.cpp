@@ -166,6 +166,13 @@ void Compositor::shutdown()
         m_backend.reset();
     }
 
+    if (m_observer.onOutputRemoved) {
+        const std::vector<OutputId> remainingOutputs = m_outputs.ids();
+        for (const OutputId oid : remainingOutputs) {
+            m_observer.onOutputRemoved(m_observer.userData, oid);
+        }
+    }
+
     m_xdgShell.destroy();
     m_outputManager.destroy();
     m_wlSubcompositor.destroy();
@@ -202,6 +209,9 @@ void Compositor::shutdown()
     m_subsurfaces.clear();
     m_surfaces.clear();
     m_outputs.clear();
+    m_outputDamageRings = {};
+    m_outputSchedulers = {};
+    m_cursor = SoftwareCursorState{};
     m_scene.clear();
     m_frameArena.reset();
     m_usedOutputBits = 0;
@@ -253,9 +263,22 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
         h->sceneNode = outNode;
     }
 
+    m_outputDamageRings[bitIndex] = OutputDamageRing{};
+    m_outputDamageRings[bitIndex].setBounds(hot.logicalGeometry);
+    m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
+    m_outputSchedulers[bitIndex].configure(id, hot.refreshMilliHz);
+    m_outputSchedulers[bitIndex].markDamage();
+
     if (!m_outputManager.publishOutput(id)) {
         removeOutput(id);
         return {};
+    }
+    if (m_observer.onOutputAdded) {
+        if (const OutputHot* const oh = m_outputs.hot(id)) {
+            if (const OutputCold* const oc = m_outputs.cold(id)) {
+                m_observer.onOutputAdded(m_observer.userData, id, *oh, *oc);
+            }
+        }
     }
     return id;
 }
@@ -265,6 +288,9 @@ bool Compositor::removeOutput(OutputId id)
     const OutputHot* const h = m_outputs.hot(id);
     if (!h) {
         return false;
+    }
+    if (m_observer.onOutputRemoved) {
+        m_observer.onOutputRemoved(m_observer.userData, id);
     }
     const std::uint32_t bitIndex = h->bitIndex;
     const NodeId sceneNode = h->sceneNode;
@@ -298,6 +324,8 @@ bool Compositor::removeOutput(OutputId id)
     }
     m_outputs.erase(id);
     if (bitIndex < 64) {
+        m_outputDamageRings[bitIndex] = OutputDamageRing{};
+        m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
         m_usedOutputBits &= ~bit;
     }
 
@@ -345,6 +373,12 @@ void Compositor::destroySurface(SurfaceId id)
     const SubsurfaceId ownSubsurface = h->subsurface;
     const XdgSurfaceId ownXdgSurface = h->xdgSurface;
     const BufferId committedBuffer = h->committed.buffer;
+    if (h->committed.mapped) {
+        damageGlobalRect(m_scene.globalGeometry(h->contentNode));
+    }
+    if (m_observer.onSurfaceDestroyed) {
+        m_observer.onSurfaceDestroyed(m_observer.userData, id);
+    }
 
     // Detach and unmap child subsurfaces before destroying this surface's containerNode.
     std::vector<SurfaceId> orphanedSubsurfaces;
@@ -415,8 +449,12 @@ void Compositor::destroySurface(SurfaceId id)
     lockedChildren.swap(sc->syncChildLockedCommits);
 
     if (committedBuffer.isValid()) {
+        const bool wasHeld = h->committed.bufferHeld;
         h->committed.buffer = {};
-        releaseSurfaceBuffer(committedBuffer);
+        h->committed.bufferHeld = false;
+        if (wasHeld) {
+            releaseSurfaceBuffer(committedBuffer);
+        }
     }
     if (containerNode.isValid()) {
         m_scene.destroyNode(containerNode);
@@ -671,11 +709,29 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         return;
     }
 
+    const bool wasMapped = sh->committed.mapped;
+    const RectI oldGlobalRect = wasMapped ? m_scene.globalGeometry(sh->contentNode) : RectI{};
+    const std::int32_t oldBufW = sh->committed.bufferWidth;
+    const std::int32_t oldBufH = sh->committed.bufferHeight;
+
     const bool isNullBufferUnmap = snapshot.bufferAttached && !snapshot.buffer.isValid();
     if (snapshot.bufferAttached) {
         const BufferId oldBuffer = sh->committed.buffer;
+        const bool hadHold = sh->committed.bufferHeld;
         sh->committed.buffer = snapshot.buffer;
-        if (oldBuffer.isValid() && oldBuffer != snapshot.buffer) {
+        sh->committed.bufferHeld = false;
+        // Acquire new buffer hold BEFORE releasing oldBuffer so committing the
+        // same buffer twice before upload transitions busyCount 1 -> 2 -> 1
+        // without emitting a premature wl_buffer.release.
+        if (snapshot.buffer.isValid()) {
+            if (BufferHot* const newBh = m_buffers.hot(snapshot.buffer)) {
+                ++newBh->busyCount;
+                sh->committed.bufferHeld = true;
+                sh->committed.isShm = newBh->isShm;
+                sh->committed.shmFormat = newBh->shmFormat;
+            }
+        }
+        if (hadHold && oldBuffer.isValid()) {
             releaseSurfaceBuffer(oldBuffer);
         }
         if (isNullBufferUnmap) {
@@ -683,7 +739,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             sh->committed.bufferHeight = 0;
             sh->committed.surfaceWidth = 0;
             sh->committed.surfaceHeight = 0;
+            sh->committed.isShm = false;
+            sh->committed.shmFormat = 0;
             sh->committed.mapped = false;
+            sh->committed.shmUploadNeeded = false;
+            sc->committedRegions.pendingUploadDamage.clear();
             m_scene.setSize(sh->contentNode, 0, 0);
             m_scene.setEnabled(sh->containerNode, false);
             m_scene.setEnabled(sh->contentNode, false);
@@ -701,11 +761,26 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
     }
 
-    if (sh->committed.buffer.isValid()
-        && (snapshot.bufferAttached || snapshot.scaleChanged || snapshot.transformChanged)) {
-        if (const BufferHot* const bh = m_buffers.hot(sh->committed.buffer)) {
+    if (!isNullBufferUnmap && (snapshot.bufferAttached || snapshot.scaleChanged || snapshot.transformChanged)) {
+        std::int32_t bufW = 0;
+        std::int32_t bufH = 0;
+        bool hasBufferDims = false;
+        const BufferHot* bh = sh->committed.buffer.isValid() ? m_buffers.hot(sh->committed.buffer) : nullptr;
+        if (bh) {
+            bufW = bh->width;
+            bufH = bh->height;
+            hasBufferDims = true;
+        } else if (!snapshot.bufferAttached && sh->committed.mapped && sh->committed.bufferWidth > 0
+                   && sh->committed.bufferHeight > 0) {
+            // Released SHM buffer may already have been destroyed while the surface stays mapped.
+            bufW = sh->committed.bufferWidth;
+            bufH = sh->committed.bufferHeight;
+            hasBufferDims = true;
+        }
+
+        if (hasBufferDims) {
             const std::int32_t scale = std::max<std::int32_t>(1, sh->committed.bufferScale);
-            if ((bh->width % scale) != 0 || (bh->height % scale) != 0) {
+            if ((bufW % scale) != 0 || (bufH % scale) != 0) {
                 destroyFrameCallbackList(snapshot.frameCallbacks);
                 if (sc->resource) {
                     wl_resource_post_error(sc->resource, WL_SURFACE_ERROR_INVALID_SIZE,
@@ -713,17 +788,58 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
                 return;
             }
-            std::int32_t surfW = std::max<std::int32_t>(1, bh->width / scale);
-            std::int32_t surfH = std::max<std::int32_t>(1, bh->height / scale);
+            std::int32_t surfW = std::max<std::int32_t>(1, bufW / scale);
+            std::int32_t surfH = std::max<std::int32_t>(1, bufH / scale);
             if (isRotated90Or270(sh->committed.bufferTransform)) {
                 std::swap(surfW, surfH);
             }
-            sh->committed.bufferWidth = bh->width;
-            sh->committed.bufferHeight = bh->height;
+            sh->committed.bufferWidth = bufW;
+            sh->committed.bufferHeight = bufH;
             sh->committed.surfaceWidth = surfW;
             sh->committed.surfaceHeight = surfH;
             sh->committed.mapped = true;
             m_scene.setSize(sh->contentNode, surfW, surfH);
+
+            if (bh && bh->isShm && snapshot.bufferAttached) {
+                sh->committed.shmUploadNeeded = true;
+                ++sh->committed.contentSerial;
+                const RectI fullBuf{0, 0, bufW, bufH};
+                if (!wasMapped || oldBufW != bufW || oldBufH != bufH) {
+                    sc->committedRegions.pendingUploadDamage.clear();
+                    sc->committedRegions.pendingUploadDamage.add(fullBuf);
+                } else {
+                    bool anyDamage = false;
+                    if (!snapshot.bufferDamage.isEmpty()) {
+                        anyDamage = true;
+                        for (const RectI& r : snapshot.bufferDamage.rects()) {
+                            const RectI clipped = r.intersected(fullBuf);
+                            if (!clipped.isEmpty()) {
+                                sc->committedRegions.pendingUploadDamage.add(clipped);
+                            }
+                        }
+                    }
+                    if (!snapshot.surfaceDamage.isEmpty()) {
+                        anyDamage = true;
+                        if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_NORMAL) {
+                            const std::int64_t scale64 = scale;
+                            for (const RectI& r : snapshot.surfaceDamage.rects()) {
+                                const RectI scaled = RectI::fromEdges(static_cast<std::int64_t>(r.x) * scale64,
+                                                                      static_cast<std::int64_t>(r.y) * scale64,
+                                                                      r.right64() * scale64, r.bottom64() * scale64);
+                                const RectI clipped = scaled.intersected(fullBuf);
+                                if (!clipped.isEmpty()) {
+                                    sc->committedRegions.pendingUploadDamage.add(clipped);
+                                }
+                            }
+                        } else {
+                            sc->committedRegions.pendingUploadDamage.add(fullBuf);
+                        }
+                    }
+                    if (!anyDamage && sh->committed.contentSerial == 1) {
+                        sc->committedRegions.pendingUploadDamage.add(fullBuf);
+                    }
+                }
+            }
         }
     }
 
@@ -862,8 +978,35 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     }
 
     if (contentVisible) {
-        updateSurfacePrimaryOutput(surfaceId);
+        const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
+        if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
+            || snapshot.opaqueRegionChanged) {
+            if (!oldGlobalRect.isEmpty()) {
+                damageGlobalRect(oldGlobalRect);
+            }
+            if (!newGlobalRect.isEmpty()) {
+                damageGlobalRect(newGlobalRect);
+            }
+            sc->committedRegions.accumulatedDamage.clear();
+        } else if (!sc->committedRegions.accumulatedDamage.isEmpty()) {
+            for (const RectI& r : sc->committedRegions.accumulatedDamage.rects()) {
+                const RectI globalDmg = r.translated(newGlobalRect.x, newGlobalRect.y).intersected(newGlobalRect);
+                if (!globalDmg.isEmpty()) {
+                    damageGlobalRect(globalDmg);
+                }
+            }
+            sc->committedRegions.accumulatedDamage.clear();
+        }
+        if (!wasMapped) {
+            updateSurfacePrimaryOutput(surfaceId);
+        }
     } else {
+        if (!oldGlobalRect.isEmpty()) {
+            damageGlobalRect(oldGlobalRect);
+        }
+        if (isNullBufferUnmap) {
+            sc->committedRegions.accumulatedDamage.clear();
+        }
         clearSurfaceOutputs(surfaceId);
     }
 
@@ -933,33 +1076,54 @@ void Compositor::updateSurfacePrimaryOutput(SurfaceId surfaceId)
     }
 
     const RectI surfRect = m_scene.globalGeometry(sh->contentNode);
-    const std::int64_t surfArea = static_cast<std::int64_t>(std::max(1, surfRect.width))
-        * static_cast<std::int64_t>(std::max(1, surfRect.height));
+    const auto& outIds = m_outputs.ids();
+
+    std::int64_t totalOverlap = 0;
+    for (const OutputId outId : outIds) {
+        const OutputHot* const oh = m_outputs.hot(outId);
+        if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+            continue;
+        }
+        const RectI overlap = surfRect.intersected(oh->logicalGeometry);
+        totalOverlap += static_cast<std::int64_t>(overlap.width) * static_cast<std::int64_t>(overlap.height);
+    }
 
     std::uint64_t newMask = 0;
     OutputId bestOutput;
     std::int64_t bestArea = 0;
 
-    const auto& outIds = m_outputs.ids();
-    for (const OutputId outId : outIds) {
-        const OutputHot* const oh = m_outputs.hot(outId);
-        if (!oh || !oh->enabled) {
-            continue;
-        }
-        const RectI overlap = surfRect.intersected(oh->logicalGeometry);
-        const std::int64_t area = static_cast<std::int64_t>(overlap.width) * static_cast<std::int64_t>(overlap.height);
-        if (area * 10 > surfArea) {
-            newMask |= (std::uint64_t{1} << oh->bitIndex);
-            if (area > bestArea) {
-                bestArea = area;
-                bestOutput = outId;
+    if (totalOverlap > 0) {
+        for (const OutputId outId : outIds) {
+            const OutputHot* const oh = m_outputs.hot(outId);
+            if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+                continue;
+            }
+            const RectI overlap = surfRect.intersected(oh->logicalGeometry);
+            const std::int64_t area =
+                static_cast<std::int64_t>(overlap.width) * static_cast<std::int64_t>(overlap.height);
+            if (area > 0 && area * 10 > totalOverlap) {
+                newMask |= (std::uint64_t{1} << oh->bitIndex);
+                if (area > bestArea) {
+                    bestArea = area;
+                    bestOutput = outId;
+                }
             }
         }
-    }
-    if (!bestOutput.isValid() && !outIds.empty()) {
-        bestOutput = outIds.front();
-        if (const OutputHot* const oh = m_outputs.hot(bestOutput)) {
-            newMask |= (std::uint64_t{1} << oh->bitIndex);
+        if (!bestOutput.isValid()) {
+            for (const OutputId outId : outIds) {
+                const OutputHot* const oh = m_outputs.hot(outId);
+                if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+                    continue;
+                }
+                const RectI overlap = surfRect.intersected(oh->logicalGeometry);
+                const std::int64_t area =
+                    static_cast<std::int64_t>(overlap.width) * static_cast<std::int64_t>(overlap.height);
+                if (area > bestArea) {
+                    bestArea = area;
+                    bestOutput = outId;
+                    newMask = (std::uint64_t{1} << oh->bitIndex);
+                }
+            }
         }
     }
 
@@ -975,7 +1139,7 @@ void Compositor::updateSurfacePrimaryOutput(SurfaceId surfaceId)
         wl_client* const client = wl_resource_get_client(sc->resource);
         for (const OutputId outId : outIds) {
             const OutputHot* const oh = m_outputs.hot(outId);
-            if (!oh) {
+            if (!oh || oh->bitIndex >= 64) {
                 continue;
             }
             const std::uint64_t bit = std::uint64_t{1} << oh->bitIndex;
@@ -997,11 +1161,142 @@ void Compositor::updateSurfacePrimaryOutput(SurfaceId surfaceId)
 
 void Compositor::releaseSurfaceBuffer(BufferId bufferId)
 {
-    if (const BufferCold* const bc = m_buffers.cold(bufferId)) {
-        if (bc->resource) {
-            wl_buffer_send_release(bc->resource);
+    BufferHot* const bh = m_buffers.hot(bufferId);
+    if (!bh || bh->busyCount == 0) {
+        return;
+    }
+    --bh->busyCount;
+    if (bh->busyCount == 0) {
+        if (const BufferCold* const bc = m_buffers.cold(bufferId)) {
+            if (bc->resource) {
+                wl_buffer_send_release(bc->resource);
+            }
         }
     }
+}
+
+void Compositor::markSurfaceShmUploaded(SurfaceId surfaceId)
+{
+    SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    SurfaceCold* const sc = m_surfaces.cold(surfaceId);
+    if (!sh || !sc) {
+        return;
+    }
+    sh->committed.shmUploadNeeded = false;
+    sc->committedRegions.pendingUploadDamage.clear();
+    if (sh->committed.bufferHeld && sh->committed.buffer.isValid()) {
+        if (const BufferHot* const bh = m_buffers.hot(sh->committed.buffer); bh && bh->isShm) {
+            sh->committed.bufferHeld = false;
+            releaseSurfaceBuffer(sh->committed.buffer);
+        }
+    }
+}
+
+void Compositor::damageGlobalRect(const RectI& globalLogicalRect) noexcept
+{
+    if (globalLogicalRect.isEmpty()) {
+        return;
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+            continue;
+        }
+        const RectI hit = globalLogicalRect.intersected(oh->logicalGeometry);
+        if (!hit.isEmpty()) {
+            m_outputDamageRings[oh->bitIndex].addDamage(hit);
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
+    }
+}
+
+void Compositor::damageAllOutputs() noexcept
+{
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+            continue;
+        }
+        m_outputDamageRings[oh->bitIndex].addWhole();
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
+}
+
+void Compositor::invalidateOutputBuffers(OutputId outputId) noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return;
+    }
+    m_outputDamageRings[oh->bitIndex].invalidateAll();
+    m_outputSchedulers[oh->bitIndex].markDamage();
+}
+
+OutputDamageRing* Compositor::outputDamageRing(OutputId outputId) noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return nullptr;
+    }
+    return &m_outputDamageRings[oh->bitIndex];
+}
+
+const OutputDamageRing* Compositor::outputDamageRing(OutputId outputId) const noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return nullptr;
+    }
+    return &m_outputDamageRings[oh->bitIndex];
+}
+
+OutputFrameScheduler* Compositor::outputScheduler(OutputId outputId) noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return nullptr;
+    }
+    return &m_outputSchedulers[oh->bitIndex];
+}
+
+const OutputFrameScheduler* Compositor::outputScheduler(OutputId outputId) const noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return nullptr;
+    }
+    return &m_outputSchedulers[oh->bitIndex];
+}
+
+void Compositor::setSoftwareCursor(const SoftwareCursorState& cursor) noexcept
+{
+    if (m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
+        damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
+                               m_cursor.width, m_cursor.height});
+    }
+    m_cursor = cursor;
+    if (m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
+        damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
+                               m_cursor.width, m_cursor.height});
+    }
+}
+
+void Compositor::setDebugRenderMode(DebugRenderMode mode) noexcept
+{
+    if (m_debugMode == mode) {
+        return;
+    }
+    m_debugMode = mode;
+    damageAllOutputs();
+}
+
+void Compositor::setBackgroundColor(const std::array<float, 4>& rgba) noexcept
+{
+    if (m_backgroundColor == rgba) {
+        return;
+    }
+    m_backgroundColor = rgba;
+    damageAllOutputs();
 }
 
 SubsurfaceId Compositor::createSubsurface(SurfaceId surface, SurfaceId parent, wl_resource* resource)
@@ -1106,6 +1401,7 @@ void Compositor::handleBufferDestroyed(wl_listener* listener, void* /*data*/)
         if (SurfaceHot* const sh = comp->m_surfaces.hot(sid)) {
             if (sh->committed.buffer == id) {
                 sh->committed.buffer = {};
+                sh->committed.bufferHeld = false;
             }
         }
         if (SurfaceCold* const sc = comp->m_surfaces.cold(sid)) {
@@ -1125,7 +1421,9 @@ BufferId Compositor::registerBuffer(wl_resource* resource, const BufferHot& hot)
     }
     if (const BufferId existing = findBufferByResource(resource); existing.isValid()) {
         if (BufferHot* const h = m_buffers.hot(existing)) {
+            const std::uint32_t preservedBusy = h->busyCount;
             *h = hot;
+            h->busyCount = preservedBusy;
         }
         return existing;
     }
@@ -1163,6 +1461,7 @@ void Compositor::unregisterBufferByResource(wl_resource* resource)
         if (SurfaceHot* const sh = m_surfaces.hot(sid)) {
             if (sh->committed.buffer == id) {
                 sh->committed.buffer = {};
+                sh->committed.bufferHeld = false;
             }
         }
         if (SurfaceCold* const sc = m_surfaces.cold(sid)) {
@@ -1386,40 +1685,119 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs)
     if (m_pendingFrameCallbacks.empty()) {
         return;
     }
+    const bool haveOutputs = !m_outputs.empty();
     m_flushCallbacksScratch.clear();
     m_flushCallbacksScratch.swap(m_pendingFrameCallbacks);
     for (const FrameCallbackId cbId : m_flushCallbacksScratch) {
-        if (const FrameCallbackCold* const c = m_frameCallbacks.cold(cbId)) {
-            wl_resource* const res = c->resource;
-            m_frameCallbacks.erase(cbId);
-            if (res) {
-                wl_callback_send_done(res, timestampMs);
-                wl_resource_destroy(res);
+        const FrameCallbackHot* const fh = m_frameCallbacks.hot(cbId);
+        const FrameCallbackCold* const fc = m_frameCallbacks.cold(cbId);
+        if (!fh || !fc) {
+            continue;
+        }
+        // Throttle callbacks for mapped surfaces that are completely occluded
+        // or offscreen (workspace#32 section 1: visibility).
+        bool deliver = true;
+        if (haveOutputs && fh->surface.isValid()) {
+            if (const SurfaceHot* const sh = m_surfaces.hot(fh->surface); sh && sh->committed.mapped) {
+                deliver = sh->committed.visible;
             }
+        }
+        if (!deliver) {
+            m_pendingFrameCallbacks.push_back(cbId);
+            continue;
+        }
+        wl_resource* const res = fc->resource;
+        m_frameCallbacks.erase(cbId);
+        if (res) {
+            wl_callback_send_done(res, timestampMs);
+            wl_resource_destroy(res);
         }
     }
     m_flushCallbacksScratch.clear();
 }
 
-void Compositor::tickFrame(std::uint32_t timestampMs)
+void Compositor::applyCommits()
 {
-    // 1. Apply ready commits in FIFO order.
     drainCommits();
-
-    // 2. Flatten scene into the per-frame arena (drawList exits scope before arena reset).
-    {
-        auto drawList = m_frameArena.makeVector<DrawListEntry>(m_scene.nodeCount());
-        m_scene.flattenAll(drawList);
-        m_lastFlattenedDrawCount = drawList.size();
+    if (m_scene.isDirty()) {
+        damageAllOutputs();
     }
-    m_scene.clearDirty();
+}
 
-    // 3. Deliver frame callbacks and flush clients.
+void Compositor::runVisibilityAndDamage()
+{
+    updateGlobalSurfaceVisibility(*this);
+
+    // Arm frame-callback demand on outputs hosting visible surfaces with
+    // pending wl_surface.frame callbacks (workspace#32 section 2).
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->bitIndex < 64) {
+            m_outputSchedulers[oh->bitIndex].setFrameCallbackPending(false);
+        }
+    }
+    for (const FrameCallbackId cbId : m_pendingFrameCallbacks) {
+        const FrameCallbackHot* const fh = m_frameCallbacks.hot(cbId);
+        if (!fh || !fh->surface.isValid()) {
+            continue;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(fh->surface);
+        if (!sh || !sh->committed.visible || !sh->committed.primaryOutput.isValid()) {
+            continue;
+        }
+        if (const OutputHot* const oh = m_outputs.hot(sh->committed.primaryOutput); oh && oh->bitIndex < 64) {
+            m_outputSchedulers[oh->bitIndex].setFrameCallbackPending(true);
+        }
+    }
+
+    // Also update lastFlattenedDrawCount via the per-frame arena.
+    auto drawList = m_frameArena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    m_scene.flattenAll(drawList);
+    m_lastFlattenedDrawCount = drawList.size();
+    m_scene.clearDirty();
+}
+
+void Compositor::buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, OutputFramePlan& outPlan)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+        outPlan.draws.clear();
+        outPlan.debugOverlays.clear();
+        outPlan.renderDamagePx.clear();
+        outPlan.clearDamagePx.clear();
+        outPlan.needsBackgroundClear = false;
+        return;
+    }
+    OutputDamageRing::DamageList bufferDamage;
+    const bool forceFull = hasDebugMode(m_debugMode, DebugRenderMode::DamageRerender);
+    m_outputDamageRings[oh->bitIndex].acquireBufferDamage(bufferKey, bufferDamage, forceFull);
+    buildOutputFramePlan(*this, outputId, bufferDamage, m_cursor, m_debugMode, m_backgroundColor, m_frameArena,
+                         outPlan);
+}
+
+void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs)
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || oh->bitIndex >= 64) {
+        return;
+    }
+    m_outputDamageRings[oh->bitIndex].commitFrame(bufferKey);
+    m_outputSchedulers[oh->bitIndex].onFramePresented(presentTimeNs);
+}
+
+void Compositor::finishFrame(std::uint32_t timestampMs)
+{
     flushFrameCallbacks(timestampMs);
     m_display.flushClients();
-
-    // 4. Reset per-frame arena after every frame pass (workspace#32 rule 6).
     m_frameArena.reset();
+}
+
+void Compositor::tickFrame(std::uint32_t timestampMs)
+{
+    // Fixed system order (workspace#32 rule 5):
+    // applyCommits -> visibilityAndDamage -> finishFrame (callbacks + flush + arena reset)
+    applyCommits();
+    runVisibilityAndDamage();
+    finishFrame(timestampMs);
 }
 
 } // namespace Phosphor

@@ -16,7 +16,7 @@ function(phosphor_configure_test_properties target)
     set_tests_properties(${target} PROPERTIES
         TIMEOUT 60
         ENVIRONMENT "HOME=${test_env_dir}/home;XDG_CONFIG_HOME=${test_env_dir}/config;XDG_CACHE_HOME=${test_env_dir}/cache;XDG_DATA_HOME=${test_env_dir}/data;XDG_STATE_HOME=${test_env_dir}/state"
-        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:"
+        ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_VK_VALIDATION=unset:"
     )
 endfunction()
 
@@ -38,6 +38,7 @@ endfunction()
 
 phosphor_add_test(test_dod_core test_dod_core.cpp)
 phosphor_add_test(test_commit_queue test_commit_queue.cpp)
+phosphor_add_test(test_phase2_core test_phase2_core.cpp)
 
 set(XDG_SHELL_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-shell-client-protocol.h")
 set(XDG_OUTPUT_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-output-unstable-v1-client-protocol.h")
@@ -83,3 +84,30 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_wayland_protocols COMMAND test_wayland_protocols)
 phosphor_configure_test_properties(test_wayland_protocols)
+
+add_executable(test_phase2_gpu
+    test_phase2_gpu.cpp
+    "${XDG_SHELL_CLIENT_HEADER}"
+)
+add_dependencies(test_phase2_gpu phosphor phosphorctl)
+target_link_libraries(test_phase2_gpu
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+target_compile_definitions(test_phase2_gpu
+    PRIVATE
+        PHOSPHOR_BINARY_PATH="$<TARGET_FILE:phosphor>"
+        PHOSPHORCTL_BINARY_PATH="$<TARGET_FILE:phosphorctl>"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase2_gpu PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase2_gpu COMMAND test_phase2_gpu)
+phosphor_configure_test_properties(test_phase2_gpu)

@@ -9,10 +9,15 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
 ## Features
 
 - Data-oriented compositor core with generational slot maps, flat component tables, and zero-allocation steady-state
-  scene flattening.
+  frame planning.
 - Per-surface FIFO commit queues with ref-counted cached-state locks, synced extension state, and synchronized
   subsurfaces.
-- Headless backend with repeatable `--output WxH[@scale][+x,y]` output definitions for automated protocol testing.
+- Buffer-keyed output damage rings, front-to-back occlusion and background clear culling, corner-aware opaque regions,
+  and per-surface output tracking.
+- Static `phosphor` Qt QPA plugin and `QRhi::Vulkan` renderer with headless swapchains, `wl_shm` damage uploads,
+  rounded-corner shaders, software cursor, and debug modes.
+- Headless backend with repeatable `--output WxH[@scale][+x,y]` output definitions, test-only `--test-mode` IPC
+  (`test.capture`, `test.dump`), and the `phosphorctl` CLI.
 - Core Wayland protocols: `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4,
   `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6 (`xdg_toplevel` and `xdg_popup`).
 
@@ -26,7 +31,8 @@ Build requirements:
 
 - CMake 3.25 or newer and Ninja
 - A C/C++20 compiler
-- Qt 6.11 or newer (`Core` and `Test`)
+- Qt 6.11 or newer (`Core`, `Gui` with private headers, `Network`, `Qml`, `ShaderTools`, and `Test`)
+- Vulkan headers and a Vulkan driver (with Khronos validation layers for tests)
 - `pkg-config`, `wayland-server` 1.22 or newer, and `wayland-protocols` 1.32 or newer
 - `wayland-scanner`, `wayland-client` 1.22 or newer (for tests), and optional `wayland-info`
 

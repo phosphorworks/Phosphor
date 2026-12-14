@@ -1,0 +1,260 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <core/Compositor.h>
+#include <core/FramePlan.h>
+#include <core/Visibility.h>
+
+#include <wayland-server-protocol.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace Phosphor {
+
+namespace {
+
+[[nodiscard]] QuadFormatFlags formatFlagsForShm(std::uint32_t format) noexcept
+{
+    switch (format) {
+    case WL_SHM_FORMAT_ARGB8888:
+        return QuadFormatFlags::SwizzleRB;
+    case WL_SHM_FORMAT_XRGB8888:
+        return QuadFormatFlags::SwizzleRB | QuadFormatFlags::IgnoreAlpha;
+    case WL_SHM_FORMAT_XBGR8888:
+        return QuadFormatFlags::IgnoreAlpha;
+    case WL_SHM_FORMAT_ABGR8888:
+    default:
+        return QuadFormatFlags::None;
+    }
+}
+
+[[nodiscard]] bool isFractionalScale(double scale) noexcept
+{
+    return std::abs(scale - std::round(scale)) > 1e-4;
+}
+
+} // namespace
+
+RectI logicalToOutputPixels(const RectI& logicalRect, const RectI& outputLogicalBounds, std::int32_t outputPixelW,
+                            std::int32_t outputPixelH, double scale, bool expandForFractionalFilter) noexcept
+{
+    if (logicalRect.isEmpty() || outputPixelW <= 0 || outputPixelH <= 0 || scale <= 0.0) {
+        return {};
+    }
+    const double relX0 = static_cast<double>(logicalRect.x - outputLogicalBounds.x) * scale;
+    const double relY0 = static_cast<double>(logicalRect.y - outputLogicalBounds.y) * scale;
+    const double relX1 = static_cast<double>(logicalRect.right64() - outputLogicalBounds.x) * scale;
+    const double relY1 = static_cast<double>(logicalRect.bottom64() - outputLogicalBounds.y) * scale;
+
+    std::int64_t px0 = static_cast<std::int64_t>(std::floor(relX0));
+    std::int64_t py0 = static_cast<std::int64_t>(std::floor(relY0));
+    std::int64_t px1 = static_cast<std::int64_t>(std::ceil(relX1));
+    std::int64_t py1 = static_cast<std::int64_t>(std::ceil(relY1));
+
+    if (expandForFractionalFilter && isFractionalScale(scale)) {
+        px0 -= 1;
+        py0 -= 1;
+        px1 += 1;
+        py1 += 1;
+    }
+
+    px0 = std::clamp<std::int64_t>(px0, 0, outputPixelW);
+    py0 = std::clamp<std::int64_t>(py0, 0, outputPixelH);
+    px1 = std::clamp<std::int64_t>(px1, 0, outputPixelW);
+    py1 = std::clamp<std::int64_t>(py1, 0, outputPixelH);
+
+    return RectI::fromEdges(px0, py0, px1, py1);
+}
+
+void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
+                          const OutputDamageRing::DamageList& bufferDamageLogical, const SoftwareCursorState& cursor,
+                          DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
+                          OutputFramePlan& outPlan) noexcept
+{
+    outPlan.output = outputId;
+    outPlan.draws.clear();
+    outPlan.debugOverlays.clear();
+    outPlan.renderDamagePx.clear();
+    outPlan.clearDamagePx.clear();
+    outPlan.needsBackgroundClear = false;
+    outPlan.directScanoutEligible = false;
+    outPlan.backgroundColor = backgroundColor;
+
+    const OutputHot* const oh = compositor.outputs().hot(outputId);
+    if (!oh || !oh->enabled || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+        return;
+    }
+
+    outPlan.pixelWidth = oh->pixelWidth;
+    outPlan.pixelHeight = oh->pixelHeight;
+    outPlan.scale = oh->fractionalScale;
+    outPlan.transform = oh->transform;
+
+    const RectI outputBounds = oh->logicalGeometry;
+    const bool forceRerender = hasDebugMode(debugMode, DebugRenderMode::DamageRerender);
+
+    OutputDamageRing::DamageList logicalDamage;
+    if (forceRerender) {
+        logicalDamage.add(outputBounds);
+    } else {
+        logicalDamage = bufferDamageLogical;
+        logicalDamage.intersectWith(outputBounds);
+    }
+
+    if (logicalDamage.isEmpty()) {
+        return;
+    }
+
+    auto drawList = arena.makeVector<DrawListEntry>(compositor.scene().nodeCount());
+    compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList);
+
+    auto visInfo = arena.makeVector<DrawVisibilityInfo>(drawList.size());
+    OutputVisibilityResult visResult;
+    computeOutputVisibility(compositor, outputId, drawList, logicalDamage, visInfo, visResult);
+
+    // Convert logical damage and background clear damage to framebuffer pixels.
+    for (std::size_t i = 0; i < logicalDamage.size(); ++i) {
+        outPlan.renderDamagePx.add(logicalToOutputPixels(logicalDamage[i], outputBounds, oh->pixelWidth,
+                                                         oh->pixelHeight, oh->fractionalScale,
+                                                         /*expandForFractionalFilter=*/true));
+    }
+    for (std::size_t i = 0; i < visResult.clearDamage.size(); ++i) {
+        outPlan.clearDamagePx.add(logicalToOutputPixels(visResult.clearDamage[i], outputBounds, oh->pixelWidth,
+                                                        oh->pixelHeight, oh->fractionalScale,
+                                                        /*expandForFractionalFilter=*/true));
+    }
+    outPlan.needsBackgroundClear = !outPlan.clearDamagePx.isEmpty();
+
+    const bool highlightTransparent = hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent);
+    const bool damageHighlight = hasDebugMode(debugMode, DebugRenderMode::DamageHighlight);
+
+    std::size_t totalVisibleEntries = 0;
+    outPlan.draws.reserve(drawList.size() + 1);
+    for (std::size_t i = 0; i < drawList.size(); ++i) {
+        if (!visInfo[i].visible) {
+            continue;
+        }
+        ++totalVisibleEntries;
+        const DrawListEntry& e = drawList[i];
+
+        // Convert destination rect without clamping to output bounds so partially
+        // off-screen surfaces map their UVs cleanly and scissor clips them.
+        const double sx = static_cast<double>(e.globalGeometry.x - outputBounds.x) * oh->fractionalScale;
+        const double sy = static_cast<double>(e.globalGeometry.y - outputBounds.y) * oh->fractionalScale;
+        const double ex = static_cast<double>(e.globalGeometry.right64() - outputBounds.x) * oh->fractionalScale;
+        const double ey = static_cast<double>(e.globalGeometry.bottom64() - outputBounds.y) * oh->fractionalScale;
+        const RectI dstPx =
+            RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
+                             static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
+        // Filter against expanded framebuffer-pixel damage so fractional-scale
+        // 1px clear expansion never leaves abutting surfaces unredrawn.
+        if (dstPx.isEmpty() || !outPlan.renderDamagePx.intersects(dstPx)) {
+            continue;
+        }
+
+        QuadDrawItem item;
+        item.node = e.node;
+        item.surface = e.surface;
+        item.dstPixels = dstPx;
+        item.opacity = e.opacity;
+        item.opaque = visInfo[i].fullyOpaque;
+        for (std::size_t c = 0; c < 4; ++c) {
+            item.cornerRadiiPx[c] = static_cast<std::uint16_t>(
+                std::clamp<long>(std::lround(static_cast<double>(e.cornerRadii[c]) * oh->fractionalScale), 0, 65535));
+        }
+
+        if (e.kind == NodeKind::Rect) {
+            item.op = DrawOpKind::SolidRect;
+            item.colorRgba = e.colorRgba;
+            outPlan.draws.push_back(item);
+        } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
+            const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
+            if (!sh || !sh->committed.mapped) {
+                continue;
+            }
+            item.op = DrawOpKind::TexturedSurface;
+            item.buffer = sh->committed.buffer;
+            item.bufferTransform = sh->committed.bufferTransform;
+            if (sh->committed.isShm) {
+                item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
+            }
+            outPlan.draws.push_back(item);
+        }
+
+        if (highlightTransparent && !item.opaque) {
+            QuadDrawItem tint;
+            tint.op = DrawOpKind::SolidRect;
+            tint.dstPixels = dstPx;
+            tint.colorRgba = {0.35f, 0.0f, 0.35f, 0.35f}; // Premultiplied magenta tint
+            tint.opacity = 1.0f;
+            tint.opaque = false;
+            outPlan.debugOverlays.push_back(tint);
+        }
+    }
+
+    // Software cursor drawn on top of all scene layers when intersecting this output.
+    bool cursorOnOutput = false;
+    if (cursor.visible && cursor.width > 0 && cursor.height > 0) {
+        const RectI cursorLogical{cursor.logicalX - cursor.hotspotX, cursor.logicalY - cursor.hotspotY, cursor.width,
+                                  cursor.height};
+        if (cursorLogical.intersects(outputBounds)) {
+            cursorOnOutput = true;
+            const double sx = static_cast<double>(cursorLogical.x - outputBounds.x) * oh->fractionalScale;
+            const double sy = static_cast<double>(cursorLogical.y - outputBounds.y) * oh->fractionalScale;
+            const double ex = static_cast<double>(cursorLogical.right64() - outputBounds.x) * oh->fractionalScale;
+            const double ey = static_cast<double>(cursorLogical.bottom64() - outputBounds.y) * oh->fractionalScale;
+            const RectI cursorPx = RectI::fromEdges(
+                static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
+                static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
+            if (!cursorPx.isEmpty() && outPlan.renderDamagePx.intersects(cursorPx)) {
+                QuadDrawItem cursorItem;
+                cursorItem.dstPixels = cursorPx;
+                cursorItem.opacity = 1.0f;
+                cursorItem.opaque = false;
+                if (cursor.surface.isValid()) {
+                    if (const SurfaceHot* const csh = compositor.surfaces().hot(cursor.surface);
+                        csh && csh->committed.mapped) {
+                        cursorItem.op = DrawOpKind::TexturedSurface;
+                        cursorItem.surface = cursor.surface;
+                        cursorItem.buffer = csh->committed.buffer;
+                        cursorItem.bufferTransform = csh->committed.bufferTransform;
+                        if (csh->committed.isShm) {
+                            cursorItem.formatFlags = formatFlagsForShm(csh->committed.shmFormat);
+                        }
+                    } else {
+                        cursorItem.op = DrawOpKind::SolidRect;
+                        cursorItem.colorRgba = cursor.fallbackColor;
+                    }
+                } else {
+                    cursorItem.op = DrawOpKind::SolidRect;
+                    cursorItem.colorRgba = cursor.fallbackColor;
+                }
+                outPlan.draws.push_back(cursorItem);
+            }
+        }
+    }
+
+    if (damageHighlight) {
+        for (std::size_t i = 0; i < outPlan.renderDamagePx.size(); ++i) {
+            QuadDrawItem overlay;
+            overlay.op = DrawOpKind::SolidRect;
+            overlay.dstPixels = outPlan.renderDamagePx[i];
+            overlay.colorRgba = {0.4f, 0.08f, 0.0f, 0.35f}; // Premultiplied amber/red damage highlight
+            overlay.opacity = 1.0f;
+            overlay.opaque = false;
+            outPlan.debugOverlays.push_back(overlay);
+        }
+    }
+
+    // Direct scanout requires exactly one visible opaque full-output surface,
+    // matching output transform, no cursor on output, and no debug overlays.
+    outPlan.directScanoutEligible = totalVisibleEntries == 1 && !cursorOnOutput && outPlan.debugOverlays.empty()
+        && outPlan.draws.size() == 1 && outPlan.draws[0].op == DrawOpKind::TexturedSurface && outPlan.draws[0].opaque
+        && outPlan.draws[0].opacity >= 0.999f && outPlan.draws[0].bufferTransform == oh->transform
+        && outPlan.draws[0].dstPixels.x == 0 && outPlan.draws[0].dstPixels.y == 0
+        && outPlan.draws[0].dstPixels.width == oh->pixelWidth && outPlan.draws[0].dstPixels.height == oh->pixelHeight
+        && outPlan.draws[0].cornerRadiiPx == std::array<std::uint16_t, 4>{0, 0, 0, 0};
+}
+
+} // namespace Phosphor

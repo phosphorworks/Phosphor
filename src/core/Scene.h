@@ -65,6 +65,7 @@ struct NodeHot
     OutputId output;
 
     RectI localGeometry;
+    std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
     std::int32_t zOrder = 0;
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
@@ -85,6 +86,7 @@ struct DrawListEntry
     SurfaceId surface;
     ViewId view;
     RectI globalGeometry;
+    std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
     std::array<std::uint16_t, 4> cornerRadii{0, 0, 0, 0};
     NodeFlags flags = NodeFlags::None;
@@ -126,6 +128,9 @@ public:
     bool setView(NodeId id, ViewId view);
     bool setOutput(NodeId id, OutputId output);
     bool setOpacity(NodeId id, float opacity);
+    bool setColor(NodeId id, const std::array<float, 4>& colorRgba);
+    bool setOpaque(NodeId id, bool opaque);
+    bool setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii);
 
     [[nodiscard]] bool isAlive(NodeId id) const noexcept
     {

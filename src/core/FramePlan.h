@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/DamageRing.h>
+#include <core/FrameArena.h>
+#include <core/Handle.h>
+#include <core/Scene.h>
+
+#include <array>
+#include <cstdint>
+#include <memory_resource>
+
+namespace Phosphor {
+
+class Compositor;
+
+/// Debug render modes (workspace#32 section 1 & #6 section "Debugging").
+enum class DebugRenderMode : std::uint8_t {
+    None = 0,
+    DamageRerender = 1u << 0, ///< Force full output damage every frame
+    DamageHighlight = 1u << 1, ///< Draw fading highlight over damaged rects
+    HighlightTransparent = 1u << 2 ///< Tint non-opaque draw entries
+};
+
+[[nodiscard]] constexpr DebugRenderMode operator|(DebugRenderMode a, DebugRenderMode b) noexcept
+{
+    return static_cast<DebugRenderMode>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr DebugRenderMode operator&(DebugRenderMode a, DebugRenderMode b) noexcept
+{
+    return static_cast<DebugRenderMode>(static_cast<std::uint8_t>(a) & static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr bool hasDebugMode(DebugRenderMode flags, DebugRenderMode bit) noexcept
+{
+    return bit != DebugRenderMode::None && (flags & bit) == bit;
+}
+
+/// Software cursor state rendered at the top of each output pass when visible.
+struct SoftwareCursorState
+{
+    std::int32_t logicalX = 0;
+    std::int32_t logicalY = 0;
+    std::int32_t hotspotX = 0;
+    std::int32_t hotspotY = 0;
+    std::int32_t width = 16;
+    std::int32_t height = 16;
+    SurfaceId surface; ///< Optional client cursor surface; built-in fallback when invalid
+    std::array<float, 4> fallbackColor{1.0f, 1.0f, 1.0f, 1.0f};
+    bool visible = false;
+};
+
+/// Pixel format hints for the textured quad shader.
+enum class QuadFormatFlags : std::uint8_t {
+    None = 0,
+    IgnoreAlpha = 1u << 0, ///< Force alpha = 1.0 (XRGB8888 / XBGR8888)
+    SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB8888 / XRGB8888 -> RGBA)
+};
+
+[[nodiscard]] constexpr QuadFormatFlags operator|(QuadFormatFlags a, QuadFormatFlags b) noexcept
+{
+    return static_cast<QuadFormatFlags>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr bool hasQuadFormatFlag(QuadFormatFlags flags, QuadFormatFlags bit) noexcept
+{
+    return (static_cast<std::uint8_t>(flags) & static_cast<std::uint8_t>(bit)) != 0;
+}
+
+enum class DrawOpKind : std::uint8_t {
+    TexturedSurface = 0,
+    SolidRect = 1,
+    OffscreenTexture = 2,
+};
+
+/// One flat draw item emitted in back-to-front execution order into FrameArena.
+struct QuadDrawItem
+{
+    DrawOpKind op = DrawOpKind::TexturedSurface;
+    NodeId node;
+    SurfaceId surface;
+    BufferId buffer;
+    std::uint32_t offscreenTargetId = 0; ///< Non-zero for DrawOpKind::OffscreenTexture
+
+    /// Destination rectangle in output framebuffer pixels (top-left origin).
+    RectI dstPixels;
+    /// Normalized source UV rectangle (u0, v0, u1, v1).
+    std::array<float, 4> srcUv{0.0f, 0.0f, 1.0f, 1.0f};
+    /// Premultiplied RGBA color (for SolidRect / cursor / debug tint).
+    std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+    /// Per-corner radii in framebuffer pixels (clockwise TL, TR, BR, BL).
+    std::array<std::uint16_t, 4> cornerRadiiPx{0, 0, 0, 0};
+
+    float opacity = 1.0f;
+    std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
+    QuadFormatFlags formatFlags = QuadFormatFlags::None;
+    bool opaque = false; ///< True -> disable GPU alpha blending (BLEND_MODE_NONE)
+};
+
+/// Offscreen pass entry in the minimal frame graph (runs before output passes;
+/// ready for Phase 7 overlays and Phase 12 transformer captures).
+struct OffscreenPassPlan
+{
+    std::uint32_t targetId = 0;
+    std::int32_t pixelWidth = 0;
+    std::int32_t pixelHeight = 0;
+    std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
+    std::pmr::vector<QuadDrawItem> draws;
+
+    explicit OffscreenPassPlan(std::pmr::memory_resource* mr)
+        : draws(mr)
+    {
+    }
+};
+
+/// Planned work for one output render pass, allocated entirely in FrameArena.
+struct OutputFramePlan
+{
+    OutputId output;
+    std::int32_t pixelWidth = 0;
+    std::int32_t pixelHeight = 0;
+    double scale = 1.0;
+    std::int32_t transform = 0;
+    std::array<float, 4> backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
+
+    /// Final output damage in framebuffer pixels (for scissor clipping).
+    OutputDamageRing::DamageList renderDamagePx;
+    /// Uncovered background damage in framebuffer pixels (after opaque culling).
+    OutputDamageRing::DamageList clearDamagePx;
+    bool needsBackgroundClear = false;
+    bool directScanoutEligible = false;
+
+    /// Back-to-front scene draws (including software cursor if visible).
+    std::pmr::vector<QuadDrawItem> draws;
+    /// Debug overlays drawn on top (damage=highlight / highlight-transparent).
+    std::pmr::vector<QuadDrawItem> debugOverlays;
+
+    explicit OutputFramePlan(std::pmr::memory_resource* mr)
+        : draws(mr)
+        , debugOverlays(mr)
+    {
+    }
+};
+
+/// Complete arena-backed frame plan executed by the QRhi renderer.
+struct FramePlan
+{
+    std::pmr::vector<OffscreenPassPlan> offscreenPasses;
+    std::pmr::vector<OutputFramePlan> outputPasses;
+
+    explicit FramePlan(std::pmr::memory_resource* mr)
+        : offscreenPasses(mr)
+        , outputPasses(mr)
+    {
+    }
+};
+
+/// Convert a logical rectangle relative to an output's origin into framebuffer
+/// pixels, rounding outward and expanding by 1 pixel when scale is fractional
+/// (workspace#32 section 2 "Scale and transforms").
+[[nodiscard]] RectI logicalToOutputPixels(const RectI& logicalRect, const RectI& outputLogicalBounds,
+                                          std::int32_t outputPixelW, std::int32_t outputPixelH, double scale,
+                                          bool expandForFractionalFilter = false) noexcept;
+
+/// Build one OutputFramePlan into @p arena from the compositor's current
+/// flattened draw list, visibility, buffer-keyed damage, cursor, and debug mode.
+void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
+                          const OutputDamageRing::DamageList& bufferDamageLogical, const SoftwareCursorState& cursor,
+                          DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
+                          OutputFramePlan& outPlan) noexcept;
+
+} // namespace Phosphor

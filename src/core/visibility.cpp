@@ -1,0 +1,378 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <core/Compositor.h>
+#include <core/Visibility.h>
+
+#include <wayland-server-protocol.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace Phosphor {
+
+namespace {
+
+[[nodiscard]] bool isShmFormatOpaque(std::uint32_t format) noexcept
+{
+    return format == WL_SHM_FORMAT_XRGB8888 || format == WL_SHM_FORMAT_XBGR8888 || format == WL_SHM_FORMAT_RGBX8888
+        || format == WL_SHM_FORMAT_BGRX8888;
+}
+
+/// Build the under-approximated opaque region (in global logical coordinates)
+/// for one draw entry. Never over-approximates on overflow.
+void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& entry, const RectI& clipBounds,
+                            UnderApproxRectList& outOpaque) noexcept
+{
+    outOpaque.clear();
+    if (entry.opacity < 0.999f || entry.globalGeometry.isEmpty()) {
+        return;
+    }
+
+    if (entry.kind == NodeKind::Rect) {
+        if (hasNodeFlag(entry.flags, NodeFlags::Opaque) || entry.colorRgba[3] >= 0.999f) {
+            outOpaque.add(entry.globalGeometry);
+        }
+    } else if (entry.kind == NodeKind::Surface && entry.surface.isValid()) {
+        const SurfaceHot* const sh = compositor.surfaces().hot(entry.surface);
+        const SurfaceCold* const sc = compositor.surfaces().cold(entry.surface);
+        if (!sh || !sh->committed.mapped) {
+            return;
+        }
+        const bool formatOpaque = sh->committed.isShm && isShmFormatOpaque(sh->committed.shmFormat);
+        if (formatOpaque || hasNodeFlag(entry.flags, NodeFlags::Opaque)) {
+            outOpaque.add(entry.globalGeometry);
+        } else if (sc && !sc->committedRegions.opaqueRegion.isEmpty()) {
+            for (const RectI& r : sc->committedRegions.opaqueRegion.rects()) {
+                const RectI globalR = r.translated(entry.globalGeometry.x, entry.globalGeometry.y);
+                const RectI clipped = globalR.intersected(entry.globalGeometry);
+                if (!clipped.isEmpty()) {
+                    outOpaque.add(clipped);
+                }
+            }
+        }
+    }
+
+    if (!outOpaque.isEmpty()) {
+        subtractCornerSquares(outOpaque, entry.globalGeometry, entry.cornerRadii);
+        outOpaque.intersectWith(clipBounds);
+    }
+}
+
+[[nodiscard]] bool regionCoversRect(const UnderApproxRectList& region, const RectI& rect) noexcept
+{
+    if (rect.isEmpty()) {
+        return true;
+    }
+    OutputDamageRing::DamageList rem;
+    rem.add(rect);
+    for (std::size_t i = 0; i < region.size(); ++i) {
+        rem.subtract(region[i]);
+        if (rem.isEmpty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool isFractionalScale(double scale) noexcept
+{
+    return std::abs(scale - std::round(scale)) > 1e-4;
+}
+
+} // namespace
+
+void subtractCornerSquares(UnderApproxRectList& region, const RectI& bounds,
+                           const std::array<std::uint16_t, 4>& radii) noexcept
+{
+    if (region.isEmpty() || bounds.isEmpty()) {
+        return;
+    }
+    const std::int32_t maxR = std::min(bounds.width, bounds.height);
+    // Clockwise: 0=top-left, 1=top-right, 2=bottom-right, 3=bottom-left.
+    const std::int32_t rTL = std::min<std::int32_t>(radii[0], maxR);
+    const std::int32_t rTR = std::min<std::int32_t>(radii[1], maxR);
+    const std::int32_t rBR = std::min<std::int32_t>(radii[2], maxR);
+    const std::int32_t rBL = std::min<std::int32_t>(radii[3], maxR);
+
+    if (rTL > 0) {
+        region.subtract(RectI{bounds.x, bounds.y, rTL, rTL});
+    }
+    if (rTR > 0) {
+        region.subtract(RectI{RectI::clampInt32(bounds.right64() - rTR), bounds.y, rTR, rTR});
+    }
+    if (rBR > 0) {
+        region.subtract(
+            RectI{RectI::clampInt32(bounds.right64() - rBR), RectI::clampInt32(bounds.bottom64() - rBR), rBR, rBR});
+    }
+    if (rBL > 0) {
+        region.subtract(RectI{bounds.x, RectI::clampInt32(bounds.bottom64() - rBL), rBL, rBL});
+    }
+}
+
+void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
+                             const std::pmr::vector<DrawListEntry>& drawList,
+                             const OutputDamageRing::DamageList& outputDamage,
+                             std::pmr::vector<DrawVisibilityInfo>& outInfo, OutputVisibilityResult& outResult) noexcept
+{
+    outInfo.assign(drawList.size(), DrawVisibilityInfo{});
+    outResult.output = outputId;
+    outResult.clearDamage = outputDamage;
+    outResult.needsBackgroundClear = !outResult.clearDamage.isEmpty();
+
+    const OutputHot* const outHot = compositor.outputs().hot(outputId);
+    if (!outHot || !outHot->enabled || outHot->logicalGeometry.isEmpty()) {
+        return;
+    }
+    const RectI outputBounds = outHot->logicalGeometry;
+    const bool fractional = isFractionalScale(outHot->fractionalScale);
+
+    // Front-to-back walk over stacking order: accumulate under-approximated
+    // opaque occluders so overflow drops excess occluders rather than fabricating
+    // occlusion across gaps, and subtract visible opaque regions from clearDamage.
+    UnderApproxRectList occluded;
+    OutputDamageRing::DamageList visibleRegion;
+    UnderApproxRectList entryOpaque;
+    bool clearOverflowed = false;
+
+    for (std::size_t idx = drawList.size(); idx-- > 0;) {
+        const DrawListEntry& entry = drawList[idx];
+        const RectI clippedGeom = entry.globalGeometry.intersected(outputBounds);
+        if (clippedGeom.isEmpty() || entry.opacity <= 0.0f) {
+            continue;
+        }
+
+        visibleRegion.clear();
+        visibleRegion.add(clippedGeom);
+        for (std::size_t o = 0; o < occluded.size(); ++o) {
+            visibleRegion.subtract(occluded[o]);
+            if (visibleRegion.isEmpty()) {
+                break;
+            }
+        }
+        if (visibleRegion.isEmpty()) {
+            continue;
+        }
+
+        DrawVisibilityInfo& info = outInfo[idx];
+        info.visible = true;
+        info.visibleArea = visibleRegion.totalArea();
+
+        buildEntryOpaqueRegion(compositor, entry, outputBounds, entryOpaque);
+        if (!entryOpaque.isEmpty()) {
+            bool allOpaque = true;
+            for (std::size_t v = 0; v < visibleRegion.size(); ++v) {
+                if (!regionCoversRect(entryOpaque, visibleRegion[v])) {
+                    allOpaque = false;
+                    break;
+                }
+            }
+            info.fullyOpaque = allOpaque;
+
+            for (std::size_t op = 0; op < entryOpaque.size(); ++op) {
+                const RectI r = entryOpaque[op];
+                occluded.add(r);
+                if (!outResult.clearDamage.isEmpty() && !clearOverflowed) {
+                    if (fractional) {
+                        if (r.width > 2 && r.height > 2) {
+                            if (outResult.clearDamage.subtract(RectI{r.x + 1, r.y + 1, r.width - 2, r.height - 2})) {
+                                clearOverflowed = true;
+                            }
+                        }
+                    } else if (outResult.clearDamage.subtract(r)) {
+                        clearOverflowed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (clearOverflowed) {
+        // Never let clearDamage expand outside outputDamage on subtract overflow.
+        outResult.clearDamage = outputDamage;
+    }
+    outResult.clearDamage.intersectWith(outputBounds);
+    outResult.needsBackgroundClear = !outResult.clearDamage.isEmpty();
+}
+
+void updateGlobalSurfaceVisibility(Compositor& compositor) noexcept
+{
+    const auto& outputs = compositor.outputs();
+    const auto& surfaces = compositor.surfaces();
+    if (surfaces.empty()) {
+        return;
+    }
+
+    // Build compact enabled-output list and O(1) surface-index table inside FrameArena
+    // so steady-state visibility is O(outputs * drawList) with zero heap allocations.
+    struct ActiveOutputEntry
+    {
+        OutputId id;
+        std::uint32_t bitIndex = 0;
+        RectI logicalGeometry;
+    };
+
+    auto activeOutputs = compositor.frameArena().makeVector<ActiveOutputEntry>(outputs.size());
+    std::array<OutputId, 64> outputByBit{};
+    for (const OutputId oid : outputs.ids()) {
+        const OutputHot* const oh = outputs.hot(oid);
+        if (!oh || oh->bitIndex >= 64) {
+            continue;
+        }
+        // Always record outputByBit before skipping disabled outputs so
+        // disabling an output emits wl_surface.leave to surfaces that left it.
+        outputByBit[oh->bitIndex] = oid;
+        if (!oh->enabled) {
+            continue;
+        }
+        activeOutputs.push_back(ActiveOutputEntry{oid, oh->bitIndex, oh->logicalGeometry});
+    }
+
+    const std::size_t surfaceCount = surfaces.size();
+    const std::size_t outputCount = activeOutputs.size();
+
+    std::uint32_t maxSurfaceSlot = 0;
+    for (const SurfaceId sid : surfaces.ids()) {
+        maxSurfaceSlot = std::max(maxSurfaceSlot, sid.index());
+    }
+
+    auto slotToDense = compositor.frameArena().makeVector<std::int32_t>(static_cast<std::size_t>(maxSurfaceSlot) + 1);
+    slotToDense.assign(static_cast<std::size_t>(maxSurfaceSlot) + 1, -1);
+
+    auto surfaceIds = compositor.frameArena().makeVector<SurfaceId>(surfaceCount);
+    for (const SurfaceId sid : surfaces.ids()) {
+        const std::int32_t dense = static_cast<std::int32_t>(surfaceIds.size());
+        slotToDense[sid.index()] = dense;
+        surfaceIds.push_back(sid);
+    }
+
+    auto totalVisibleArea = compositor.frameArena().makeVector<std::int64_t>(surfaceCount);
+    totalVisibleArea.assign(surfaceCount, 0);
+
+    auto perOutputArea =
+        compositor.frameArena().makeVector<std::int64_t>(surfaceCount * std::max<std::size_t>(1, outputCount));
+    perOutputArea.assign(surfaceCount * std::max<std::size_t>(1, outputCount), 0);
+
+    auto drawList = compositor.frameArena().makeVector<DrawListEntry>(compositor.scene().nodeCount());
+    auto visInfo = compositor.frameArena().makeVector<DrawVisibilityInfo>(compositor.scene().nodeCount());
+
+    for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
+        const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
+        compositor.scene().flatten(compositor.scene().root(), outEntry.logicalGeometry, drawList);
+        OutputDamageRing::DamageList wholeDamage;
+        wholeDamage.add(outEntry.logicalGeometry);
+        OutputVisibilityResult visRes;
+        computeOutputVisibility(compositor, outEntry.id, drawList, wholeDamage, visInfo, visRes);
+
+        for (std::size_t i = 0; i < drawList.size(); ++i) {
+            if (!visInfo[i].visible || visInfo[i].visibleArea <= 0) {
+                continue;
+            }
+            const DrawListEntry& e = drawList[i];
+            if (e.kind != NodeKind::Surface || !e.surface.isValid() || e.surface.index() > maxSurfaceSlot) {
+                continue;
+            }
+            const std::int32_t dense = slotToDense[e.surface.index()];
+            if (dense < 0 || surfaceIds[static_cast<std::size_t>(dense)] != e.surface) {
+                continue;
+            }
+            const std::size_t d = static_cast<std::size_t>(dense);
+            perOutputArea[d * outputCount + outIdx] += visInfo[i].visibleArea;
+            totalVisibleArea[d] += visInfo[i].visibleArea;
+        }
+    }
+
+    // Apply >10% visible overlap filter and pick primaryOutput (largest overlap).
+    for (std::size_t d = 0; d < surfaceCount; ++d) {
+        const SurfaceId sid = surfaceIds[d];
+        SurfaceHot* const sh = compositor.surfaces().hot(sid);
+        const SurfaceCold* const sc = compositor.surfaces().cold(sid);
+        if (!sh) {
+            continue;
+        }
+
+        const std::int64_t totalArea = totalVisibleArea[d];
+        const bool isVisible = sh->committed.mapped && totalArea > 0;
+        sh->committed.visible = isVisible;
+
+        std::uint64_t newMask = 0;
+        OutputId newPrimary;
+        std::int64_t bestArea = 0;
+
+        if (isVisible && outputCount > 0) {
+            // Ignore outputs with <= 10% of the surface's visible area (workspace#32 sec 1 & 2).
+            for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
+                const std::int64_t area = perOutputArea[d * outputCount + outIdx];
+                if (area <= 0) {
+                    continue;
+                }
+                const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
+                if (area * 10 > totalArea) {
+                    newMask |= (std::uint64_t{1} << outEntry.bitIndex);
+                    if (area > bestArea) {
+                        bestArea = area;
+                        newPrimary = outEntry.id;
+                    }
+                }
+            }
+            // Fallback: if every output had <= 10%, pick the single largest overlap.
+            if (!newPrimary.isValid()) {
+                for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
+                    const std::int64_t area = perOutputArea[d * outputCount + outIdx];
+                    if (area > bestArea) {
+                        bestArea = area;
+                        const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
+                        newPrimary = outEntry.id;
+                        newMask = (std::uint64_t{1} << outEntry.bitIndex);
+                    }
+                }
+            }
+        }
+
+        const std::uint64_t oldMask = sh->committed.activeOutputsMask;
+        const OutputId oldPrimary = sh->committed.primaryOutput;
+        sh->committed.primaryOutput = newPrimary;
+        sh->committed.activeOutputsMask = newMask;
+
+        if (sc && sc->resource && (newMask != oldMask || newPrimary != oldPrimary)) {
+            wl_client* const client = wl_resource_get_client(sc->resource);
+            const std::uint64_t entered = newMask & ~oldMask;
+            const std::uint64_t left = oldMask & ~newMask;
+
+            for (std::uint32_t bit = 0; bit < 64; ++bit) {
+                const std::uint64_t flag = std::uint64_t{1} << bit;
+                if ((entered & flag) != 0 && outputByBit[bit].isValid()) {
+                    for (wl_resource* outRes :
+                         compositor.outputManager().outputResourcesForClient(outputByBit[bit], client)) {
+                        wl_surface_send_enter(sc->resource, outRes);
+                    }
+                }
+                if ((left & flag) != 0 && outputByBit[bit].isValid()) {
+                    for (wl_resource* outRes :
+                         compositor.outputManager().outputResourcesForClient(outputByBit[bit], client)) {
+                        wl_surface_send_leave(sc->resource, outRes);
+                    }
+                }
+            }
+
+            if (newPrimary.isValid()) {
+                if (const OutputHot* const primHot = outputs.hot(newPrimary)) {
+                    const int surfVer = wl_resource_get_version(sc->resource);
+                    if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+                        && sh->committed.lastSentPreferredScale != primHot->wlScale) {
+                        wl_surface_send_preferred_buffer_scale(sc->resource, primHot->wlScale);
+                        sh->committed.lastSentPreferredScale = primHot->wlScale;
+                    }
+                    if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION
+                        && sh->committed.lastSentPreferredTransform != primHot->transform) {
+                        wl_surface_send_preferred_buffer_transform(sc->resource,
+                                                                   static_cast<std::uint32_t>(primHot->transform));
+                        sh->committed.lastSentPreferredTransform = primHot->transform;
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace Phosphor
