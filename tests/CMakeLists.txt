@@ -863,3 +863,36 @@ set_property(TEST test_phase13c_input_method_zoom APPEND PROPERTY ENVIRONMENT_MO
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_phase13d_scripting
+    test_phase13d_scripting.cpp
+)
+target_link_libraries(test_phase13d_scripting
+    PRIVATE
+        phosphor_core
+        phosphor_session
+        phosphor_scripting
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        Qt6::Network
+        Qt6::Test
+)
+target_compile_definitions(test_phase13d_scripting
+    PRIVATE
+        PHOSPHOR_EXAMPLES_PLUGINS_DIR="${PROJECT_SOURCE_DIR}/examples/plugins"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase13d_scripting PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase13d_scripting COMMAND test_phase13d_scripting)
+phosphor_configure_test_properties(test_phase13d_scripting)
+set_property(TEST test_phase13d_scripting APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13d_scripting/config"
+)
+set_property(TEST test_phase13d_scripting APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

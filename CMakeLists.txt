@@ -659,7 +659,28 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# IPC target bridges (accessibility, outputs, windows, workspaces, placement, session, config, binds, effects, and --test-mode test target).
+# Qt-boundary sandboxed Luau scripting plugin host (Phase 13d).
+add_library(phosphor_scripting STATIC
+    src/scripting/PluginHost.h
+    src/scripting/pluginhost.cpp
+    src/scripting/phosphor_scripting.qrc
+)
+
+target_link_libraries(phosphor_scripting
+    PUBLIC
+        phosphor_core
+        phosphor_session
+        PhosphorScripting::PhosphorScripting
+        Qt6::Core
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(phosphor_scripting PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+
+# IPC target bridges (accessibility, outputs, windows, workspaces, placement, plugins, session, config, binds, effects, and --test-mode test target).
 add_library(phosphor_ipc_targets STATIC
     src/ipc/AccessibilityIpcTarget.h
     src/ipc/accessibilityipctarget.cpp
@@ -671,6 +692,8 @@ add_library(phosphor_ipc_targets STATIC
     src/ipc/effectsipctarget.cpp
     src/ipc/OutputsIpcTarget.h
     src/ipc/outputsipctarget.cpp
+    src/ipc/PluginsIpcTarget.h
+    src/ipc/pluginsipctarget.cpp
     src/ipc/SessionIpcTarget.h
     src/ipc/sessionipctarget.cpp
     src/ipc/TestIpcTarget.h
@@ -687,6 +710,7 @@ target_link_libraries(phosphor_ipc_targets
     PUBLIC
         phosphor_gpu
         phosphor_placement
+        phosphor_scripting
         phosphor_session
         PhosphorIpc::PhosphorIpc
         PkgConfig::XKBCOMMON
@@ -715,6 +739,7 @@ target_link_libraries(phosphor
         phosphor_gpu
         phosphor_input
         phosphor_placement
+        phosphor_scripting
         phosphor_ipc_targets
         PhosphorIpc::PhosphorIpc
         PhosphorShortcuts::PhosphorShortcuts

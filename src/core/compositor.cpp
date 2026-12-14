@@ -260,6 +260,8 @@ void Compositor::shutdown()
     m_xwaylandHooks = XwaylandHooks{};
     m_imageCaptureHooks = ImageCaptureHooks{};
     m_displayPolicyObserver = DisplayPolicyObserver{};
+    m_accessibilityObserver = AccessibilityObserver{};
+    m_scriptingObserver = ScriptingObserver{};
     m_vrrMode = VrrMode::Off;
     m_allowTearing = false;
     m_globalHdrEnabled = false;
@@ -525,6 +527,9 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
                 }
             }
         }
+    }
+    if (m_scriptingObserver.onOutputAdded && !m_shuttingDown) {
+        m_scriptingObserver.onOutputAdded(m_scriptingObserver.userData, id);
     }
     return id;
 }
@@ -1076,6 +1081,10 @@ bool Compositor::removeOutput(OutputId id)
     if (!h) {
         return false;
     }
+    std::string removedOutputName;
+    if (const OutputCold* const oc = m_outputs.cold(id)) {
+        removedOutputName = oc->name;
+    }
     releaseOutputDirectScanoutPins(id);
     m_wpColorManagement.onOutputRemoved(id);
     m_extImageCopyCapture.onOutputRemoved(id);
@@ -1211,6 +1220,9 @@ bool Compositor::removeOutput(OutputId id)
     }
     if (m_placementObserver.onOutputRemoved) {
         m_placementObserver.onOutputRemoved(m_placementObserver.userData, id);
+    }
+    if (m_scriptingObserver.onOutputRemoved && !m_shuttingDown) {
+        m_scriptingObserver.onOutputRemoved(m_scriptingObserver.userData, id, removedOutputName);
     }
     return true;
 }
@@ -1364,6 +1376,9 @@ void Compositor::destroySurface(SurfaceId id)
             }
             if (m_placementObserver.onViewUnmapped) {
                 m_placementObserver.onViewUnmapped(m_placementObserver.userData, unmappedView);
+            }
+            if (m_scriptingObserver.onViewUnmapped && !m_shuttingDown) {
+                m_scriptingObserver.onViewUnmapped(m_scriptingObserver.userData, unmappedView);
             }
         }
     }
@@ -2676,6 +2691,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (m_placementObserver.onViewMapped) {
                         m_placementObserver.onViewMapped(m_placementObserver.userData, tl->view);
                     }
+                    if (m_scriptingObserver.onViewMapped && !m_shuttingDown) {
+                        m_scriptingObserver.onViewMapped(m_scriptingObserver.userData, tl->view);
+                    }
                 } else if (!contentVisible && viewWasMapped) {
                     clearViewEffects(tl->view);
                     m_wlDataDevice.onToplevelUnmappedOrDestroyed(xdg->toplevel);
@@ -2686,6 +2704,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     }
                     if (m_placementObserver.onViewUnmapped) {
                         m_placementObserver.onViewUnmapped(m_placementObserver.userData, tl->view);
+                    }
+                    if (m_scriptingObserver.onViewUnmapped && !m_shuttingDown) {
+                        m_scriptingObserver.onViewUnmapped(m_scriptingObserver.userData, tl->view);
                     }
                 } else if (contentVisible && vh->geometry != prevGeom) {
                     if (m_placementObserver.onViewGeometryChanged) {
@@ -3722,6 +3743,11 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     }
     const ViewId viewId = tl->view;
     const bool wasActive = (m_input.activeView() == viewId);
+    bool wasMapped = false;
+    if (ViewHot* const vh = m_views.hot(viewId)) {
+        wasMapped = vh->mapped;
+        vh->mapped = false;
+    }
     const SurfaceId surfId = tl->surface;
     if (m_interactiveGrab.view == viewId) {
         endInteractiveGrab(/*cancelled=*/true);
@@ -3755,6 +3781,9 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     m_extImageCopyCapture.onViewClosed(viewId);
     if (m_placementObserver.onViewDestroyed) {
         m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
+    }
+    if (m_scriptingObserver.onViewDestroyed && !m_shuttingDown) {
+        m_scriptingObserver.onViewDestroyed(m_scriptingObserver.userData, viewId, wasMapped);
     }
     if (surfId.isValid()) {
         m_wlSeat.onSurfaceUnmapped(surfId);
@@ -3790,7 +3819,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     m_stackingOrder.erase(std::remove(m_stackingOrder.begin(), m_stackingOrder.end(), viewId), m_stackingOrder.end());
     m_views.erase(viewId);
     m_xdgToplevels.erase(id);
-    if (wasActive) {
+    if (wasActive || m_input.activeView() == viewId) {
         focusTopmostMappedView();
     }
 }
@@ -4636,6 +4665,9 @@ void Compositor::focusView(ViewId viewId)
         if (m_placementObserver.onViewFocusChanged) {
             m_placementObserver.onViewFocusChanged(m_placementObserver.userData, ViewId{});
         }
+        if (m_scriptingObserver.onViewFocusChanged && !m_shuttingDown) {
+            m_scriptingObserver.onViewFocusChanged(m_scriptingObserver.userData, ViewId{});
+        }
         return;
     }
 
@@ -4647,6 +4679,9 @@ void Compositor::focusView(ViewId viewId)
         }
         if (m_placementObserver.onViewFocusChanged) {
             m_placementObserver.onViewFocusChanged(m_placementObserver.userData, ViewId{});
+        }
+        if (m_scriptingObserver.onViewFocusChanged && !m_shuttingDown) {
+            m_scriptingObserver.onViewFocusChanged(m_scriptingObserver.userData, ViewId{});
         }
         return;
     }
@@ -4665,6 +4700,9 @@ void Compositor::focusView(ViewId viewId)
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewFocusChanged) {
         m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
+    }
+    if (m_scriptingObserver.onViewFocusChanged && !m_shuttingDown) {
+        m_scriptingObserver.onViewFocusChanged(m_scriptingObserver.userData, viewId);
     }
 }
 
@@ -5491,6 +5529,9 @@ bool Compositor::activateWorkspace(WorkspaceId id)
     m_extWorkspace.notifyWorkspacesChanged();
     if (m_placementObserver.onWorkspaceChanged) {
         m_placementObserver.onWorkspaceChanged(m_placementObserver.userData, m_activeWorkspace);
+    }
+    if (m_scriptingObserver.onWorkspaceChanged && !m_shuttingDown) {
+        m_scriptingObserver.onWorkspaceChanged(m_scriptingObserver.userData, m_activeWorkspace);
     }
     return true;
 }
@@ -6757,6 +6798,9 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
         if (m_placementObserver.onViewMapped) {
             m_placementObserver.onViewMapped(m_placementObserver.userData, viewId);
         }
+        if (m_scriptingObserver.onViewMapped && !m_shuttingDown) {
+            m_scriptingObserver.onViewMapped(m_scriptingObserver.userData, viewId);
+        }
     } else if (!mapped && wasMapped) {
         m_foreignToplevel.onViewClosed(viewId);
         m_extImageCopyCapture.onViewClosed(viewId);
@@ -6765,6 +6809,9 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
         }
         if (m_placementObserver.onViewUnmapped) {
             m_placementObserver.onViewUnmapped(m_placementObserver.userData, viewId);
+        }
+        if (m_scriptingObserver.onViewUnmapped && !m_shuttingDown) {
+            m_scriptingObserver.onViewUnmapped(m_scriptingObserver.userData, viewId);
         }
     }
 }
@@ -6790,6 +6837,9 @@ void Compositor::destroyXwaylandView(ViewId viewId)
     clearViewEffects(viewId);
     if (m_placementObserver.onViewDestroyed) {
         m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
+    }
+    if (m_scriptingObserver.onViewDestroyed && !m_shuttingDown) {
+        m_scriptingObserver.onViewDestroyed(m_scriptingObserver.userData, viewId, false);
     }
     m_stackingOrder.erase(std::remove(m_stackingOrder.begin(), m_stackingOrder.end(), viewId), m_stackingOrder.end());
     m_views.erase(viewId);
@@ -6908,6 +6958,9 @@ void Compositor::notifyViewMetadataChanged(ViewId viewId)
         m_foreignToplevel.onViewUpdated(viewId);
         if (m_placementObserver.onViewMetadataChanged) {
             m_placementObserver.onViewMetadataChanged(m_placementObserver.userData, viewId);
+        }
+        if (m_scriptingObserver.onViewMetadataChanged && !m_shuttingDown) {
+            m_scriptingObserver.onViewMetadataChanged(m_scriptingObserver.userData, viewId);
         }
     }
 }

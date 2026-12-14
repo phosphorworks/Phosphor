@@ -632,6 +632,20 @@ struct AccessibilityObserver
     void (*onAccessibilityChanged)(void* userData, const AccessibilityState& state) = nullptr;
 };
 
+/// Plain function-pointer observer for Qt-boundary Luau scripting plugins (no QObject in core).
+struct ScriptingObserver
+{
+    void* userData = nullptr;
+    void (*onOutputAdded)(void* userData, OutputId id) = nullptr;
+    void (*onOutputRemoved)(void* userData, OutputId id, std::string_view name) = nullptr;
+    void (*onViewMapped)(void* userData, ViewId id) = nullptr;
+    void (*onViewUnmapped)(void* userData, ViewId id) = nullptr;
+    void (*onViewDestroyed)(void* userData, ViewId id, bool wasMapped) = nullptr;
+    void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
+    void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
+    void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
+};
+
 /**
  * @brief Data-oriented compositor core owning all entity slot maps, scene tree,
  *        commit queues, frame arena, Wayland display, protocols, and backend.
@@ -771,6 +785,11 @@ public:
     void setAccessibilityObserver(const AccessibilityObserver& observer) noexcept
     {
         m_accessibilityObserver = observer;
+    }
+
+    void setScriptingObserver(const ScriptingObserver& observer) noexcept
+    {
+        m_scriptingObserver = observer;
     }
 
     [[nodiscard]] const AccessibilityState& accessibilityState() const noexcept
@@ -1813,6 +1832,7 @@ private:
     ImageCaptureHooks m_imageCaptureHooks;
     DisplayPolicyObserver m_displayPolicyObserver;
     AccessibilityObserver m_accessibilityObserver;
+    ScriptingObserver m_scriptingObserver;
     AccessibilityState m_accessibility{};
     VrrMode m_vrrMode = VrrMode::Off;
     bool m_allowTearing = false;

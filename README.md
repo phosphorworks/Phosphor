@@ -52,6 +52,9 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
   `zwp_input_method_manager_v2` v1 with overlay-layer input popups and non-looping keyboard grabs. Supports GPU output
   magnification (`1.0x` to `16.0x`), pointer tracking (`centered`, `proportional`, `push`), color inversion, and
   grayscale filtering on SDR and HDR outputs.
+- Luau scripting plugins (`plugins` IPC target): isolated per-plugin `PhosphorScripting::LuauEngine` virtual machines
+  with a shared `ThreadCpu` watchdog, configurable memory caps, frozen `phosphor` action prelude, strict host-side
+  action validation, and auto-disable on repeated timeouts or memory exhaustion.
 
 ## Install
 
@@ -82,7 +85,7 @@ Build requirements:
 
 ## Documentation
 
-See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/hdr-and-color.md](docs/hdr-and-color.md), [docs/input-methods-and-accessibility.md](docs/input-methods-and-accessibility.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
+See [docs/README.md](docs/README.md), [docs/capture-and-display.md](docs/capture-and-display.md), [docs/effects.md](docs/effects.md), [docs/hdr-and-color.md](docs/hdr-and-color.md), [docs/input-methods-and-accessibility.md](docs/input-methods-and-accessibility.md), [docs/scripting.md](docs/scripting.md), [docs/session.md](docs/session.md), and [docs/xwayland.md](docs/xwayland.md).
 
 ## Contributing
 

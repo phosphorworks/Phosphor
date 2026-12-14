@@ -14,12 +14,14 @@
 #include <ipc/EffectsIpcTarget.h>
 #include <ipc/OutputsIpcTarget.h>
 #include <ipc/PlacementIpcTarget.h>
+#include <ipc/PluginsIpcTarget.h>
 #include <ipc/SessionIpcTarget.h>
 #include <ipc/TestIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
 #include <ipc/WorkspacesIpcTarget.h>
 #include <placement/PlacementController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
+#include <scripting/PluginHost.h>
 #include <session/SessionManager.h>
 #include <xwayland/XwaylandManager.h>
 
@@ -621,6 +623,9 @@ int main(int argc, char* argv[])
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
     }
 
+    Phosphor::PluginHost pluginHost(&compositor);
+    pluginHost.applyConfig(configManager.data().plugins);
+
     PhosphorIpc::IpcRouter ipcRouter;
     Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
@@ -633,6 +638,9 @@ int main(int argc, char* argv[])
                                             &sessionManager, &ipcRouter);
     Phosphor::EffectsIpcTarget effectsIpcTarget(&compositor, &ipcRouter);
     Phosphor::AccessibilityIpcTarget accessibilityIpcTarget(&compositor, &ipcRouter);
+    Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
+    configIpcTarget.setPluginHost(&pluginHost);
+    bindsIpcTarget.setPluginHost(&pluginHost);
     configIpcTarget.setOnReloadedCallback([&bindsIpcTarget]() {
         bindsIpcTarget.emitReloaded();
     });
@@ -644,6 +652,7 @@ int main(int argc, char* argv[])
     (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("placement"), &placementIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("plugins"), &pluginsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("session"), &sessionIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("config"), &configIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("binds"), &bindsIpcTarget);
@@ -756,10 +765,12 @@ int main(int argc, char* argv[])
     ipcRouter.unregisterTarget(QStringLiteral("binds"), &bindsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("config"), &configIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("session"), &sessionIpcTarget);
+    ipcRouter.unregisterTarget(QStringLiteral("plugins"), &pluginsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("placement"), &placementIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);
+    pluginHost.unloadAll();
     sessionManager.stop();
     cmdRunnerCtx.sessionManager = nullptr;
     placementController.stop();

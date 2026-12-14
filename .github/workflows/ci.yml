@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Pull request and main CI. The jobs (Arch, Arch Clang, Lint) come from the
+# shared C++ CI workflow in the workspace repository (.github/workflows/cpp-ci.yml).
+# This file passes only what differs for Phosphor.
+#
+# phosphor-libs, phosphor-engine-libs, and phosphor-components come from the
+# commits pinned in cmake/PhosphorCompositorDependencies.cmake. Nix jobs stay
+# disabled until Phosphor adds a flake.nix.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: CI
+    # The build jobs delete the older caches of main.
+    permissions:
+      actions: write
+      contents: read
+    uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v10
+    with:
+      pin-file: cmake/PhosphorCompositorDependencies.cmake
+      # Run in the suite CI images of the packaging repository.
+      ci-images: true
+      nix: false
+      build-timeout: 90
