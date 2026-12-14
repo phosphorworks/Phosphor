@@ -32,10 +32,10 @@ float roundedBoxSdf(vec2 p, vec2 halfSize, vec4 radii)
 void main()
 {
     vec4 c = texture(uTexture, vTexCoord);
-    // Bit 1: swizzle R/B (ARGB8888 / XRGB8888 uploaded into RGBA8 texture).
+    // Bit 1: swizzle R/B (ARGB8888 / XRGB8888 in RGBA8, ARGB2101010 / XRGB2101010 in A2B10G10R10).
     c = ((flags.y & 2) != 0) ? c.bgra : c;
-    // Bit 0: ignore alpha for X* or opaque surfaces.
-    c.a = mix(c.a, 1.0, float(flags.y & 1));
+    // Bit 0: ignore alpha for X* or opaque surfaces (non-arithmetic select avoids NaN/Inf in XBGR16F).
+    c.a = ((flags.y & 1) != 0) ? 1.0 : c.a;
 
     float mask = outputSizePx.w;
     if (any(greaterThan(cornerRadiiPx, vec4(0.0)))) {

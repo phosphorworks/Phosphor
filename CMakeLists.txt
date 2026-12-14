@@ -137,6 +137,18 @@ add_library(phosphor_core STATIC
     src/wayland/wloutput.cpp
     src/wayland/WlSeat.h
     src/wayland/wlseat.cpp
+    src/wayland/WlDmabuf.h
+    src/wayland/wldmabuf.cpp
+    src/wayland/WlSyncObj.h
+    src/wayland/wlsyncobj.cpp
+    src/wayland/WlFifo.h
+    src/wayland/wlfifo.cpp
+    src/wayland/WlCommitTiming.h
+    src/wayland/wlcommittiming.cpp
+    src/wayland/WlPresentation.h
+    src/wayland/wlpresentation.cpp
+    src/wayland/WlAlphaModifier.h
+    src/wayland/wlalphamodifier.cpp
     src/wayland/XdgShell.h
     src/wayland/xdgshell.cpp
 )
@@ -154,6 +166,38 @@ phosphor_add_wayland_server_protocol(phosphor_core "unstable/pointer-constraints
 phosphor_add_wayland_server_protocol(phosphor_core "unstable/relative-pointer/relative-pointer-unstable-v1.xml" "relative-pointer-unstable-v1")
 phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml" "virtual-keyboard-unstable-v1")
 phosphor_add_wayland_server_protocol_file(phosphor_core "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml" "wlr-virtual-pointer-unstable-v1")
+phosphor_add_wayland_server_protocol(phosphor_core "stable/presentation-time/presentation-time.xml" "presentation-time")
+if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml")
+    set(PHOSPHOR_LINUX_DMABUF_REL_XML "stable/linux-dmabuf/linux-dmabuf-v1.xml")
+else()
+    set(PHOSPHOR_LINUX_DMABUF_REL_XML "unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml")
+endif()
+set(PHOSPHOR_LINUX_DMABUF_XML "${WAYLAND_PROTOCOLS_DATADIR}/${PHOSPHOR_LINUX_DMABUF_REL_XML}")
+phosphor_add_wayland_server_protocol(phosphor_core "${PHOSPHOR_LINUX_DMABUF_REL_XML}" "linux-dmabuf-v1")
+
+set(PHOSPHOR_LINUX_DRM_SYNCOBJ_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml")
+if(EXISTS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" "linux-drm-syncobj-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ=1)
+endif()
+
+set(PHOSPHOR_FIFO_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/fifo/fifo-v1.xml")
+if(EXISTS "${PHOSPHOR_FIFO_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/fifo/fifo-v1.xml" "fifo-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_FIFO_V1=1)
+endif()
+
+set(PHOSPHOR_COMMIT_TIMING_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/commit-timing/commit-timing-v1.xml")
+if(EXISTS "${PHOSPHOR_COMMIT_TIMING_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/commit-timing/commit-timing-v1.xml" "commit-timing-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_COMMIT_TIMING_V1=1)
+endif()
+
+set(PHOSPHOR_ALPHA_MODIFIER_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/alpha-modifier/alpha-modifier-v1.xml")
+if(EXISTS "${PHOSPHOR_ALPHA_MODIFIER_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/alpha-modifier/alpha-modifier-v1.xml" "alpha-modifier-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_ALPHA_MODIFIER_V1=1)
+endif()
 
 target_include_directories(phosphor_core
     PUBLIC
@@ -165,6 +209,7 @@ target_link_libraries(phosphor_core
     PUBLIC
         PkgConfig::WAYLAND_SERVER
         PkgConfig::XKBCOMMON
+        PkgConfig::LIBDRM
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -183,21 +228,13 @@ add_library(phosphor_wayland_backend STATIC
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/xdg-shell/xdg-shell.xml" "xdg-shell" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/cursor-shape/cursor-shape-v1.xml" "cursor-shape-v1" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1" ON)
-phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/presentation-time/presentation-time.xml" "presentation-time" ON)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/presentation-time/presentation-time.xml" "presentation-time" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1" ON)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/viewporter/viewporter.xml" "viewporter" ON)
-if(EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml")
-    set(PHOSPHOR_LINUX_DMABUF_REL_XML "stable/linux-dmabuf/linux-dmabuf-v1.xml")
-else()
-    set(PHOSPHOR_LINUX_DMABUF_REL_XML "unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml")
-endif()
-set(PHOSPHOR_LINUX_DMABUF_XML "${WAYLAND_PROTOCOLS_DATADIR}/${PHOSPHOR_LINUX_DMABUF_REL_XML}")
-phosphor_add_wayland_client_protocol(phosphor_wayland_backend "${PHOSPHOR_LINUX_DMABUF_REL_XML}" "linux-dmabuf-v1" ON)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "${PHOSPHOR_LINUX_DMABUF_REL_XML}" "linux-dmabuf-v1" OFF)
 
-set(PHOSPHOR_LINUX_DRM_SYNCOBJ_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml")
 if(EXISTS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}")
-    phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" "linux-drm-syncobj-v1" ON)
-    target_compile_definitions(phosphor_wayland_backend PUBLIC PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ=1)
+    phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" "linux-drm-syncobj-v1" OFF)
 endif()
 
 target_link_libraries(phosphor_wayland_backend
@@ -240,6 +277,8 @@ endif()
 add_library(phosphor_gpu STATIC
     src/gpu/GpuDevice.h
     src/gpu/gpudevice.cpp
+    src/gpu/ClientDmabufPool.h
+    src/gpu/clientdmabufpool.cpp
     src/gpu/RenderTargetPool.h
     src/gpu/rendertargetpool.cpp
     src/gpu/HeadlessSwapchain.h

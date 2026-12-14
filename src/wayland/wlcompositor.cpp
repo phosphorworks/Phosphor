@@ -111,9 +111,7 @@ void WlCompositorGlobal::compositorCreateSurface(wl_client* client, wl_resource*
                     return;
                 }
                 sc->pending.bufferAttached = true;
-                sc->pending.buffer = bufferResource
-                    ? b->compositor->shmManager().trackBufferResource(*b->compositor, bufferResource)
-                    : BufferId{};
+                sc->pending.buffer = bufferResource ? b->compositor->resolveBufferResource(bufferResource) : BufferId{};
                 if (wl_resource_get_version(r) < WL_SURFACE_OFFSET_SINCE_VERSION) {
                     sc->pending.offsetX = x;
                     sc->pending.offsetY = y;

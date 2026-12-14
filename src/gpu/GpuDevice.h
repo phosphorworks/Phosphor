@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <sys/types.h>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -83,6 +84,8 @@ struct GpuDeviceCapabilities
     bool hasAcquireUnmodified = false;
     bool hasPhysicalDeviceDrm = false;
     bool validationEnabled = false;
+    dev_t drmRenderNodeDev = 0;
+    QString drmRenderNodePath;
     QString deviceName;
     VkPhysicalDeviceType deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
 };
@@ -160,6 +163,12 @@ public:
     [[nodiscard]] PFN_vkVoidFunction getInstanceProcAddr(const char* name) const noexcept;
 
     [[nodiscard]] bool canExportDmabuf() const noexcept
+    {
+        return m_isVulkan && m_vkDevice != VK_NULL_HANDLE && m_graphicsQueue != VK_NULL_HANDLE
+            && m_caps.hasExternalMemoryFd && m_caps.hasExternalMemoryDmabuf && m_caps.hasDrmFormatModifier;
+    }
+
+    [[nodiscard]] bool canImportDmabuf() const noexcept
     {
         return m_isVulkan && m_vkDevice != VK_NULL_HANDLE && m_graphicsQueue != VK_NULL_HANDLE
             && m_caps.hasExternalMemoryFd && m_caps.hasExternalMemoryDmabuf && m_caps.hasDrmFormatModifier;

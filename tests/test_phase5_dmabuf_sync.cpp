@@ -1,0 +1,1595 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/DmabufTypes.h>
+#include <backend/HeadlessBackend.h>
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+
+#include "linux-dmabuf-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+#include "linux-drm-syncobj-v1-client-protocol.h"
+#endif
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+#include "fifo-v1-client-protocol.h"
+#endif
+#ifdef PHOSPHOR_HAVE_COMMIT_TIMING_V1
+#include "commit-timing-v1-client-protocol.h"
+#endif
+#ifdef PHOSPHOR_HAVE_ALPHA_MODIFIER_V1
+#include "alpha-modifier-v1-client-protocol.h"
+#endif
+
+#include <wayland-client.h>
+#include <xf86drm.h>
+
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
+#include <QProcess>
+#include <QScopeGuard>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QtPlugin>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#include <limits>
+#include <linux/udmabuf.h>
+#include <memory>
+#include <poll.h>
+#include <string>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+using namespace Phosphor;
+
+namespace {
+
+[[nodiscard]] std::int64_t absMonotonicTimeoutNs(std::int64_t deltaNs) noexcept
+{
+    struct timespec ts{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return deltaNs;
+    }
+    return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL + static_cast<std::int64_t>(ts.tv_nsec) + deltaNs;
+}
+
+class ScopedRuntimeDir
+{
+public:
+    ScopedRuntimeDir()
+        : m_dir(QStringLiteral("/tmp/test_phase5_dmabuf-XXXXXX"))
+    {
+        if (m_dir.isValid()) {
+            const QByteArray path = m_dir.path().toUtf8();
+            ::chmod(path.constData(), 0700);
+            m_hadPrev = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+            m_prev = qgetenv("XDG_RUNTIME_DIR");
+            qputenv("XDG_RUNTIME_DIR", path);
+        }
+    }
+
+    ~ScopedRuntimeDir()
+    {
+        if (m_hadPrev) {
+            qputenv("XDG_RUNTIME_DIR", m_prev);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+    }
+
+    [[nodiscard]] bool isValid() const noexcept
+    {
+        return m_dir.isValid();
+    }
+
+private:
+    QTemporaryDir m_dir;
+    QByteArray m_prev;
+    bool m_hadPrev = false;
+};
+
+struct TestShmBuffer
+{
+    wl_shm_pool* pool = nullptr;
+    wl_buffer* buffer = nullptr;
+    void* mapped = nullptr;
+    std::size_t size = 0;
+    int fd = -1;
+    bool released = false;
+
+    static constexpr struct wl_buffer_listener kBufListener = {
+        .release =
+            [](void* data, wl_buffer*) {
+                static_cast<TestShmBuffer*>(data)->released = true;
+            },
+    };
+
+    bool create(wl_shm* shm, std::int32_t w, std::int32_t h, std::uint32_t argbPixel)
+    {
+        reset();
+        const std::int32_t stride = w * 4;
+        size = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
+        fd = ::memfd_create("phosphor-phase5-shm", MFD_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+            reset();
+            return false;
+        }
+        mapped = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            mapped = nullptr;
+            reset();
+            return false;
+        }
+        auto* px = static_cast<std::uint32_t*>(mapped);
+        std::fill(px, px + static_cast<std::size_t>(w) * static_cast<std::size_t>(h), argbPixel);
+        pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(size));
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        if (!buffer) {
+            reset();
+            return false;
+        }
+        wl_buffer_add_listener(buffer, &kBufListener, this);
+        return true;
+    }
+
+    void reset()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (mapped) {
+            ::munmap(mapped, size);
+            mapped = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        size = 0;
+        released = false;
+    }
+
+    ~TestShmBuffer()
+    {
+        reset();
+    }
+};
+
+struct ExportedTestDmabuf
+{
+    int fd = -1;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t drmFormat = DRM_FORMAT_ARGB8888;
+    std::uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+
+    // Optional Vulkan backing objects when allocated via Vulkan export.
+    VkDevice vkDevice = VK_NULL_HANDLE;
+    VkImage vkImage = VK_NULL_HANDLE;
+    VkDeviceMemory vkMem = VK_NULL_HANDLE;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+
+    void reset() noexcept
+    {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        if (vkDevice != VK_NULL_HANDLE) {
+            if (vkImage != VK_NULL_HANDLE && destroyImage) {
+                destroyImage(vkDevice, vkImage, nullptr);
+            }
+            if (vkMem != VK_NULL_HANDLE && freeMemory) {
+                freeMemory(vkDevice, vkMem, nullptr);
+            }
+        }
+        vkDevice = VK_NULL_HANDLE;
+        vkImage = VK_NULL_HANDLE;
+        vkMem = VK_NULL_HANDLE;
+    }
+
+    ~ExportedTestDmabuf()
+    {
+        reset();
+    }
+};
+
+bool createVulkanLinearDmabuf(GpuDevice& device, std::int32_t w, std::int32_t h, std::uint32_t bgraPixel,
+                              ExportedTestDmabuf& out)
+{
+    out.reset();
+    if (!device.canExportDmabuf()) {
+        return false;
+    }
+
+    auto devProc = [&](const char* name) {
+        return device.getDeviceProcAddr(name);
+    };
+    auto instProc = [&](const char* name) {
+        return device.getInstanceProcAddr(name);
+    };
+
+    auto vkCreateImg = reinterpret_cast<PFN_vkCreateImage>(devProc("vkCreateImage"));
+    auto vkDestroyImg = reinterpret_cast<PFN_vkDestroyImage>(devProc("vkDestroyImage"));
+    auto vkGetMemReqs = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(devProc("vkGetImageMemoryRequirements"));
+    auto vkGetPhysMem =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(instProc("vkGetPhysicalDeviceMemoryProperties"));
+    auto vkAllocMem = reinterpret_cast<PFN_vkAllocateMemory>(devProc("vkAllocateMemory"));
+    auto vkFreeMem = reinterpret_cast<PFN_vkFreeMemory>(devProc("vkFreeMemory"));
+    auto vkBindImg = reinterpret_cast<PFN_vkBindImageMemory>(devProc("vkBindImageMemory"));
+    auto vkMapMem = reinterpret_cast<PFN_vkMapMemory>(devProc("vkMapMemory"));
+    auto vkUnmapMem = reinterpret_cast<PFN_vkUnmapMemory>(devProc("vkUnmapMemory"));
+    auto vkGetSubres = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(devProc("vkGetImageSubresourceLayout"));
+    auto vkGetMemFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(devProc("vkGetMemoryFdKHR"));
+
+    if (!vkCreateImg || !vkDestroyImg || !vkGetMemReqs || !vkGetPhysMem || !vkAllocMem || !vkFreeMem || !vkBindImg
+        || !vkMapMem || !vkUnmapMem || !vkGetSubres || !vkGetMemFd) {
+        return false;
+    }
+
+    const std::uint64_t linearMod = DRM_FORMAT_MOD_LINEAR;
+    VkImageDrmFormatModifierListCreateInfoEXT modList{};
+    modList.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
+    modList.drmFormatModifierCount = 1;
+    modList.pDrmFormatModifiers = &linearMod;
+
+    VkExternalMemoryImageCreateInfo extImg{};
+    extImg.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    extImg.pNext = &modList;
+    extImg.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    VkImageCreateInfo imgCi{};
+    imgCi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imgCi.pNext = &extImg;
+    imgCi.imageType = VK_IMAGE_TYPE_2D;
+    imgCi.format = VK_FORMAT_B8G8R8A8_UNORM;
+    imgCi.extent = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 1};
+    imgCi.mipLevels = 1;
+    imgCi.arrayLayers = 1;
+    imgCi.samples = VK_SAMPLE_COUNT_1_BIT;
+    imgCi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    imgCi.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    imgCi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imgCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImg(device.vkDevice(), &imgCi, nullptr, &img) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements memReqs{};
+    vkGetMemReqs(device.vkDevice(), img, &memReqs);
+
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysMem(device.physicalDevice(), &memProps);
+
+    std::uint32_t memType = UINT32_MAX;
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (std::uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+        if ((memReqs.memoryTypeBits & (1u << i)) != 0 && (memProps.memoryTypes[i].propertyFlags & want) == want) {
+            memType = i;
+            break;
+        }
+    }
+    if (memType == UINT32_MAX) {
+        vkDestroyImg(device.vkDevice(), img, nullptr);
+        return false;
+    }
+
+    VkMemoryDedicatedAllocateInfo dedAlloc{};
+    dedAlloc.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedAlloc.image = img;
+
+    VkExportMemoryAllocateInfo exportAlloc{};
+    exportAlloc.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+    exportAlloc.pNext = &dedAlloc;
+    exportAlloc.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    VkMemoryAllocateInfo allocCi{};
+    allocCi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocCi.pNext = &exportAlloc;
+    allocCi.allocationSize = memReqs.size;
+    allocCi.memoryTypeIndex = memType;
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocMem(device.vkDevice(), &allocCi, nullptr, &mem) != VK_SUCCESS) {
+        vkDestroyImg(device.vkDevice(), img, nullptr);
+        return false;
+    }
+    if (vkBindImg(device.vkDevice(), img, mem, 0) != VK_SUCCESS) {
+        vkFreeMem(device.vkDevice(), mem, nullptr);
+        vkDestroyImg(device.vkDevice(), img, nullptr);
+        return false;
+    }
+
+    VkImageSubresource sub{};
+    sub.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT;
+    VkSubresourceLayout layout{};
+    vkGetSubres(device.vkDevice(), img, &sub, &layout);
+
+    void* ptr = nullptr;
+    if (vkMapMem(device.vkDevice(), mem, 0, memReqs.size, 0, &ptr) != VK_SUCCESS || !ptr) {
+        vkFreeMem(device.vkDevice(), mem, nullptr);
+        vkDestroyImg(device.vkDevice(), img, nullptr);
+        return false;
+    }
+    auto* base = static_cast<std::uint8_t*>(ptr) + layout.offset;
+    for (std::int32_t y = 0; y < h; ++y) {
+        auto* row = reinterpret_cast<std::uint32_t*>(base + static_cast<std::size_t>(y) * layout.rowPitch);
+        std::fill(row, row + w, bgraPixel);
+    }
+    vkUnmapMem(device.vkDevice(), mem);
+
+    VkMemoryGetFdInfoKHR fdInfo{};
+    fdInfo.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+    fdInfo.memory = mem;
+    fdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int dmabufFd = -1;
+    if (vkGetMemFd(device.vkDevice(), &fdInfo, &dmabufFd) != VK_SUCCESS || dmabufFd < 0) {
+        vkFreeMem(device.vkDevice(), mem, nullptr);
+        vkDestroyImg(device.vkDevice(), img, nullptr);
+        return false;
+    }
+
+    out.fd = dmabufFd;
+    out.width = w;
+    out.height = h;
+    out.stride = static_cast<std::uint32_t>(layout.rowPitch);
+    out.offset = static_cast<std::uint32_t>(layout.offset);
+    out.drmFormat = DRM_FORMAT_ARGB8888;
+    out.modifier = DRM_FORMAT_MOD_LINEAR;
+    out.vkDevice = device.vkDevice();
+    out.vkImage = img;
+    out.vkMem = mem;
+    out.destroyImage = vkDestroyImg;
+    out.freeMemory = vkFreeMem;
+    return true;
+}
+
+bool createUdmabuf(std::int32_t w, std::int32_t h, std::uint32_t bgraPixel, ExportedTestDmabuf& out)
+{
+    out.reset();
+    const int udmabufDev = ::open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (udmabufDev < 0) {
+        return false;
+    }
+    const auto devGuard = qScopeGuard([udmabufDev]() {
+        ::close(udmabufDev);
+    });
+
+    const std::uint32_t stride = static_cast<std::uint32_t>(w) * 4u;
+    const std::size_t rawSize = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
+    const std::size_t pageSize = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    const std::size_t alignedSize = ((rawSize + pageSize - 1) / pageSize) * pageSize;
+
+    const int memfd = ::memfd_create("phosphor-test-udmabuf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (memfd < 0) {
+        return false;
+    }
+    const auto memGuard = qScopeGuard([memfd]() {
+        ::close(memfd);
+    });
+    if (::ftruncate(memfd, static_cast<off_t>(alignedSize)) != 0) {
+        return false;
+    }
+    void* ptr = ::mmap(nullptr, alignedSize, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+    if (ptr == MAP_FAILED) {
+        return false;
+    }
+    auto* px = static_cast<std::uint32_t*>(ptr);
+    std::fill(px, px + static_cast<std::size_t>(w) * static_cast<std::size_t>(h), bgraPixel);
+    ::munmap(ptr, alignedSize);
+
+    if (::fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+        return false;
+    }
+
+    struct udmabuf_create createArg{};
+    createArg.memfd = static_cast<std::uint32_t>(memfd);
+    createArg.flags = UDMABUF_FLAGS_CLOEXEC;
+    createArg.offset = 0;
+    createArg.size = alignedSize;
+    const int dmaFd = ::ioctl(udmabufDev, UDMABUF_CREATE, &createArg);
+    if (dmaFd < 0) {
+        return false;
+    }
+
+    out.fd = dmaFd;
+    out.width = w;
+    out.height = h;
+    out.stride = stride;
+    out.offset = 0;
+    out.drmFormat = DRM_FORMAT_ARGB8888;
+    out.modifier = DRM_FORMAT_MOD_LINEAR;
+    return true;
+}
+
+bool createTestDmabuf(GpuDevice& device, std::int32_t w, std::int32_t h, std::uint32_t bgraPixel,
+                      ExportedTestDmabuf& out)
+{
+    if (createVulkanLinearDmabuf(device, w, h, bgraPixel, out)) {
+        return true;
+    }
+    return createUdmabuf(w, h, bgraPixel, out);
+}
+
+struct Phase5Client
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* xdgBase = nullptr;
+    wl_output* output = nullptr;
+    zwp_linux_dmabuf_v1* dmabuf = nullptr;
+    wp_presentation* presentation = nullptr;
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    wp_linux_drm_syncobj_manager_v1* syncObjMgr = nullptr;
+#endif
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+    wp_fifo_manager_v1* fifoMgr = nullptr;
+#endif
+#ifdef PHOSPHOR_HAVE_COMMIT_TIMING_V1
+    wp_commit_timing_manager_v1* commitTimingMgr = nullptr;
+#endif
+#ifdef PHOSPHOR_HAVE_ALPHA_MODIFIER_V1
+    wp_alpha_modifier_v1* alphaModifierMgr = nullptr;
+#endif
+
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurface = nullptr;
+    xdg_toplevel* xdgToplevel = nullptr;
+    bool xdgConfigured = false;
+    std::uint32_t presentationClockId = 0xFFFFFFFFu;
+
+    // Feedback tracking
+    bool gotMainDevice = false;
+    bool gotFormatTable = false;
+    bool gotTrancheDone = false;
+    bool feedbackDone = false;
+    std::size_t formatTableCount = 0;
+    std::size_t trancheFormatCount = 0;
+
+    static void regGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
+    {
+        auto* c = static_cast<Phase5Client*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            c->compositor =
+                static_cast<wl_compositor*>(wl_registry_bind(reg, name, &wl_compositor_interface, std::min(ver, 6u)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            c->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            c->xdgBase =
+                static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(ver, 6u)));
+            static constexpr struct xdg_wm_base_listener kWm = {
+                .ping =
+                    [](void*, xdg_wm_base* wm, std::uint32_t serial) {
+                        xdg_wm_base_pong(wm, serial);
+                    },
+            };
+            xdg_wm_base_add_listener(c->xdgBase, &kWm, c);
+        } else if (std::strcmp(iface, wl_output_interface.name) == 0 && !c->output) {
+            c->output = static_cast<wl_output*>(wl_registry_bind(reg, name, &wl_output_interface, std::min(ver, 4u)));
+        } else if (std::strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0) {
+            c->dmabuf = static_cast<zwp_linux_dmabuf_v1*>(
+                wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, std::min(ver, 5u)));
+        } else if (std::strcmp(iface, wp_presentation_interface.name) == 0) {
+            c->presentation = static_cast<wp_presentation*>(
+                wl_registry_bind(reg, name, &wp_presentation_interface, std::min(ver, 2u)));
+            static constexpr struct wp_presentation_listener kPres = {
+                .clock_id =
+                    [](void* d, wp_presentation*, std::uint32_t clk) {
+                        static_cast<Phase5Client*>(d)->presentationClockId = clk;
+                    },
+            };
+            wp_presentation_add_listener(c->presentation, &kPres, c);
+        }
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+        else if (std::strcmp(iface, wp_linux_drm_syncobj_manager_v1_interface.name) == 0) {
+            c->syncObjMgr = static_cast<wp_linux_drm_syncobj_manager_v1*>(
+                wl_registry_bind(reg, name, &wp_linux_drm_syncobj_manager_v1_interface, 1));
+        }
+#endif
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        else if (std::strcmp(iface, wp_fifo_manager_v1_interface.name) == 0) {
+            c->fifoMgr =
+                static_cast<wp_fifo_manager_v1*>(wl_registry_bind(reg, name, &wp_fifo_manager_v1_interface, 1));
+        }
+#endif
+#ifdef PHOSPHOR_HAVE_COMMIT_TIMING_V1
+        else if (std::strcmp(iface, wp_commit_timing_manager_v1_interface.name) == 0) {
+            c->commitTimingMgr = static_cast<wp_commit_timing_manager_v1*>(
+                wl_registry_bind(reg, name, &wp_commit_timing_manager_v1_interface, 1));
+        }
+#endif
+#ifdef PHOSPHOR_HAVE_ALPHA_MODIFIER_V1
+        else if (std::strcmp(iface, wp_alpha_modifier_v1_interface.name) == 0) {
+            c->alphaModifierMgr =
+                static_cast<wp_alpha_modifier_v1*>(wl_registry_bind(reg, name, &wp_alpha_modifier_v1_interface, 1));
+        }
+#endif
+    }
+
+    static constexpr struct wl_registry_listener kRegListener = {
+        .global = &regGlobal,
+        .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+    };
+
+    void pump(Compositor& comp, int rounds = 3)
+    {
+        for (int i = 0; i < rounds; ++i) {
+            if (display) {
+                wl_display_flush(display);
+            }
+            comp.display().dispatchPending(0);
+            comp.display().flushClients();
+            if (display) {
+                while (wl_display_prepare_read(display) != 0) {
+                    wl_display_dispatch_pending(display);
+                }
+                struct pollfd pfd{};
+                pfd.fd = wl_display_get_fd(display);
+                pfd.events = POLLIN;
+                if (::poll(&pfd, 1, 2) > 0) {
+                    wl_display_read_events(display);
+                    wl_display_dispatch_pending(display);
+                } else {
+                    wl_display_cancel_read(display);
+                }
+            }
+        }
+    }
+
+    bool connect(const std::string& socketName, Compositor& comp)
+    {
+        display = wl_display_connect(socketName.c_str());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        wl_registry_add_listener(registry, &kRegListener, this);
+        pump(comp, 4);
+        return compositor && xdgBase && presentation;
+    }
+
+    bool createConfiguredToplevel(Compositor& comp)
+    {
+        surface = wl_compositor_create_surface(compositor);
+        xdgSurface = xdg_wm_base_get_xdg_surface(xdgBase, surface);
+        static constexpr struct xdg_surface_listener kXdgSurf = {
+            .configure =
+                [](void* d, xdg_surface* xs, std::uint32_t serial) {
+                    xdg_surface_ack_configure(xs, serial);
+                    static_cast<Phase5Client*>(d)->xdgConfigured = true;
+                },
+        };
+        xdg_surface_add_listener(xdgSurface, &kXdgSurf, this);
+        xdgToplevel = xdg_surface_get_toplevel(xdgSurface);
+        static const struct xdg_toplevel_listener kTl = {
+            .configure = [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            .close = [](void*, xdg_toplevel*) { },
+            .configure_bounds = [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            .wm_capabilities = [](void*, xdg_toplevel*, wl_array*) { },
+        };
+        xdg_toplevel_add_listener(xdgToplevel, &kTl, this);
+        wl_surface_commit(surface);
+        pump(comp, 4);
+        return xdgConfigured;
+    }
+
+    ~Phase5Client()
+    {
+        if (xdgToplevel) {
+            xdg_toplevel_destroy(xdgToplevel);
+        }
+        if (xdgSurface) {
+            xdg_surface_destroy(xdgSurface);
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+        }
+#ifdef PHOSPHOR_HAVE_ALPHA_MODIFIER_V1
+        if (alphaModifierMgr) {
+            wp_alpha_modifier_v1_destroy(alphaModifierMgr);
+        }
+#endif
+#ifdef PHOSPHOR_HAVE_COMMIT_TIMING_V1
+        if (commitTimingMgr) {
+            wp_commit_timing_manager_v1_destroy(commitTimingMgr);
+        }
+#endif
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        if (fifoMgr) {
+            wp_fifo_manager_v1_destroy(fifoMgr);
+        }
+#endif
+#ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+        if (syncObjMgr) {
+            wp_linux_drm_syncobj_manager_v1_destroy(syncObjMgr);
+        }
+#endif
+        if (presentation) {
+            wp_presentation_destroy(presentation);
+        }
+        if (dmabuf) {
+            zwp_linux_dmabuf_v1_destroy(dmabuf);
+        }
+        if (output) {
+            wl_output_destroy(output);
+        }
+        if (xdgBase) {
+            xdg_wm_base_destroy(xdgBase);
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+        }
+        if (display) {
+            wl_display_disconnect(display);
+        }
+    }
+};
+
+struct DmabufWlBufferHandle
+{
+    wl_buffer* buffer = nullptr;
+    bool released = false;
+
+    static constexpr struct wl_buffer_listener kListener = {
+        .release =
+            [](void* d, wl_buffer*) {
+                static_cast<DmabufWlBufferHandle*>(d)->released = true;
+            },
+    };
+
+    void attachListener()
+    {
+        if (buffer) {
+            wl_buffer_add_listener(buffer, &kListener, this);
+        }
+    }
+
+    ~DmabufWlBufferHandle()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+        }
+    }
+};
+
+} // namespace
+
+class TestPhase5DmabufSync : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void dmabufFeedbackImportRenderAndReleaseBarriers();
+    void explicitSyncTimelineAcquireAndRelease();
+    void fifoBarrierBlocksUntilPresentAndUnblocksOccluded();
+    void commitTimingDelaysUntilMonotonicDeadline();
+    void presentationFeedbackPresentedAndDiscarded();
+    void alphaModifierBlendsSurfaceAndResetsOnDestroy();
+    void vkcubeWaylandClientRendersOnHeadlessVulkan();
+};
+
+void TestPhase5DmabufSync::dmabufFeedbackImportRenderAndReleaseBarriers()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP("Vulkan device unavailable for Phase 5 dma-buf test");
+    }
+    const auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+    if (!gpu.canImportDmabuf()) {
+        QSKIP("Vulkan device lacks external_memory_dma_buf / drm_format_modifier");
+    }
+
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    const auto renGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 128, 128, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    renderer.attachCompositor(comp);
+    const auto compGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+    });
+    const OutputId outId = comp.outputs().ids().front();
+    renderer.onOutputAdded(outId, 128, 128);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.dmabuf != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+
+    // 1. Verify zwp_linux_dmabuf_feedback_v1 delivers main_device, sealed format_table, tranche, done.
+    zwp_linux_dmabuf_feedback_v1* fb = zwp_linux_dmabuf_v1_get_default_feedback(client.dmabuf);
+    static constexpr struct zwp_linux_dmabuf_feedback_v1_listener kFbListener = {
+        .done =
+            [](void* d, zwp_linux_dmabuf_feedback_v1*) {
+                static_cast<Phase5Client*>(d)->feedbackDone = true;
+            },
+        .format_table =
+            [](void* d, zwp_linux_dmabuf_feedback_v1*, std::int32_t fd, std::uint32_t size) {
+                auto* c = static_cast<Phase5Client*>(d);
+                bool ok = (fd >= 0 && size >= 16 && (size % 16) == 0);
+                if (ok) {
+                    const int seals = ::fcntl(fd, F_GET_SEALS);
+                    ok = (seals >= 0 && (seals & F_SEAL_SHRINK) != 0);
+                    void* map = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+                    if (map == MAP_FAILED) {
+                        ok = false;
+                    } else {
+                        ::munmap(map, size);
+                    }
+                }
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                c->gotFormatTable = ok;
+                c->formatTableCount = ok ? (size / 16) : 0;
+            },
+        .main_device =
+            [](void* d, zwp_linux_dmabuf_feedback_v1*, wl_array* dev) {
+                static_cast<Phase5Client*>(d)->gotMainDevice = (dev && dev->size == sizeof(dev_t));
+            },
+        .tranche_done =
+            [](void* d, zwp_linux_dmabuf_feedback_v1*) {
+                static_cast<Phase5Client*>(d)->gotTrancheDone = true;
+            },
+        .tranche_target_device = [](void*, zwp_linux_dmabuf_feedback_v1*, wl_array*) { },
+        .tranche_formats =
+            [](void* d, zwp_linux_dmabuf_feedback_v1*, wl_array* indices) {
+                if (indices) {
+                    static_cast<Phase5Client*>(d)->trancheFormatCount = indices->size / sizeof(std::uint16_t);
+                }
+            },
+        .tranche_flags = [](void*, zwp_linux_dmabuf_feedback_v1*, std::uint32_t) { },
+    };
+    zwp_linux_dmabuf_feedback_v1_add_listener(fb, &kFbListener, &client);
+    client.pump(comp);
+    zwp_linux_dmabuf_feedback_v1_destroy(fb);
+
+    QVERIFY(client.feedbackDone);
+    QVERIFY(client.gotMainDevice);
+    QVERIFY(client.gotFormatTable);
+    QVERIFY(client.gotTrancheDone);
+    QVERIFY(client.formatTableCount > 0);
+    QCOMPARE(client.trancheFormatCount, client.formatTableCount);
+
+    // 2. Verify params.create fails BEFORE first commit when Vulkan import rejects a non-dmabuf fd.
+    ExportedTestDmabuf greenDmabuf;
+    if (!createTestDmabuf(gpu, 64, 64, 0xFF20CC40u, greenDmabuf)) {
+        QSKIP("Could not allocate exportable linear dma-buf on this Vulkan driver");
+    }
+    bool asyncCreateFailed = false;
+    const int bogusMemFd = ::memfd_create("phosphor-bogus-dmabuf", MFD_CLOEXEC);
+    QVERIFY(bogusMemFd >= 0);
+    QCOMPARE(::ftruncate(bogusMemFd, 64 * 64 * 4), 0);
+    const auto bogusFdGuard = qScopeGuard([bogusMemFd]() {
+        ::close(bogusMemFd);
+    });
+
+    zwp_linux_buffer_params_v1* badParams = zwp_linux_dmabuf_v1_create_params(client.dmabuf);
+    static constexpr struct zwp_linux_buffer_params_v1_listener kBadListener = {
+        .created =
+            [](void*, zwp_linux_buffer_params_v1*, wl_buffer* b) {
+                wl_buffer_destroy(b);
+            },
+        .failed =
+            [](void* d, zwp_linux_buffer_params_v1*) {
+                *static_cast<bool*>(d) = true;
+            },
+    };
+    zwp_linux_buffer_params_v1_add_listener(badParams, &kBadListener, &asyncCreateFailed);
+    zwp_linux_buffer_params_v1_add(badParams, bogusMemFd, 0, 0, 64 * 4,
+                                   static_cast<std::uint32_t>(DRM_FORMAT_MOD_LINEAR >> 32),
+                                   static_cast<std::uint32_t>(DRM_FORMAT_MOD_LINEAR & 0xFFFFFFFFu));
+    zwp_linux_buffer_params_v1_create(badParams, 64, 64, DRM_FORMAT_ARGB8888, 0);
+    client.pump(comp);
+    zwp_linux_buffer_params_v1_destroy(badParams);
+    QVERIFY(asyncCreateFailed);
+
+    // 3. Import valid green ARGB8888 dma-buf via create_immed, render, and verify pixels.
+    DmabufWlBufferHandle greenBuf;
+    {
+        zwp_linux_buffer_params_v1* p = zwp_linux_dmabuf_v1_create_params(client.dmabuf);
+        zwp_linux_buffer_params_v1_add(p, greenDmabuf.fd, 0, greenDmabuf.offset, greenDmabuf.stride,
+                                       static_cast<std::uint32_t>(greenDmabuf.modifier >> 32),
+                                       static_cast<std::uint32_t>(greenDmabuf.modifier & 0xFFFFFFFFu));
+        greenBuf.buffer =
+            zwp_linux_buffer_params_v1_create_immed(p, greenDmabuf.width, greenDmabuf.height, greenDmabuf.drmFormat, 0);
+        zwp_linux_buffer_params_v1_destroy(p);
+        greenBuf.attachListener();
+    }
+    wl_surface_attach(client.surface, greenBuf.buffer, 0, 0);
+    wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    QCOMPARE(renderer.dmabufPool().stats().importedCount, std::uint64_t{1});
+    QVERIFY(renderer.renderFrame(comp, 16) >= 1);
+    QCOMPARE(renderer.dmabufPool().stats().acquireBarriersSubmitted, std::uint64_t{1});
+    QVERIFY(!greenBuf.released); // Still latched as current buffer.
+
+    QImage img1;
+    QVERIFY(renderer.captureOutput(comp, outId, img1));
+    const QRgb px1 = img1.pixel(32, 32);
+    QCOMPARE(qRed(px1), 0x20);
+    QCOMPARE(qGreen(px1), 0xCC);
+    QCOMPARE(qBlue(px1), 0x40);
+
+    // 4. Replace with blue dma-buf -> verify release barrier + wl_buffer.release on greenBuf.
+    ExportedTestDmabuf blueDmabuf;
+    QVERIFY(createTestDmabuf(gpu, 64, 64, 0xFF3050E0u, blueDmabuf));
+    DmabufWlBufferHandle blueBuf;
+    {
+        zwp_linux_buffer_params_v1* p = zwp_linux_dmabuf_v1_create_params(client.dmabuf);
+        zwp_linux_buffer_params_v1_add(p, blueDmabuf.fd, 0, blueDmabuf.offset, blueDmabuf.stride,
+                                       static_cast<std::uint32_t>(blueDmabuf.modifier >> 32),
+                                       static_cast<std::uint32_t>(blueDmabuf.modifier & 0xFFFFFFFFu));
+        blueBuf.buffer =
+            zwp_linux_buffer_params_v1_create_immed(p, blueDmabuf.width, blueDmabuf.height, blueDmabuf.drmFormat, 0);
+        zwp_linux_buffer_params_v1_destroy(p);
+        blueBuf.attachListener();
+    }
+    wl_surface_attach(client.surface, blueBuf.buffer, 0, 0);
+    wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    QVERIFY(renderer.renderFrame(comp, 32) >= 1);
+    client.pump(comp, 5);
+    QVERIFY(renderer.dmabufPool().stats().releaseBarriersSubmitted >= 1);
+    QVERIFY(greenBuf.released);
+
+    QImage img2;
+    QVERIFY(renderer.captureOutput(comp, outId, img2));
+    const QRgb px2 = img2.pixel(32, 32);
+    QCOMPARE(qRed(px2), 0x30);
+    QCOMPARE(qGreen(px2), 0x50);
+    QCOMPARE(qBlue(px2), 0xE0);
+
+    // 5. Commit a third dma-buf and supersede it BEFORE rendering -> immediate CPU release.
+    ExportedTestDmabuf neverSampledDmabuf;
+    QVERIFY(createTestDmabuf(gpu, 64, 64, 0xFFE02020u, neverSampledDmabuf));
+    DmabufWlBufferHandle neverSampledBuf;
+    {
+        zwp_linux_buffer_params_v1* p = zwp_linux_dmabuf_v1_create_params(client.dmabuf);
+        zwp_linux_buffer_params_v1_add(p, neverSampledDmabuf.fd, 0, neverSampledDmabuf.offset,
+                                       neverSampledDmabuf.stride,
+                                       static_cast<std::uint32_t>(neverSampledDmabuf.modifier >> 32),
+                                       static_cast<std::uint32_t>(neverSampledDmabuf.modifier & 0xFFFFFFFFu));
+        neverSampledBuf.buffer = zwp_linux_buffer_params_v1_create_immed(
+            p, neverSampledDmabuf.width, neverSampledDmabuf.height, neverSampledDmabuf.drmFormat, 0);
+        zwp_linux_buffer_params_v1_destroy(p);
+        neverSampledBuf.attachListener();
+    }
+    wl_surface_attach(client.surface, neverSampledBuf.buffer, 0, 0);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    wl_surface_attach(client.surface, blueBuf.buffer, 0, 0);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    QVERIFY(neverSampledBuf.released);
+    QVERIFY(renderer.dmabufPool().stats().cpuImmediateReleases >= 1);
+
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase5DmabufSync::explicitSyncTimelineAcquireAndRelease()
+{
+#ifndef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
+    QSKIP("wayland-protocols lacks linux-drm-syncobj-v1");
+#else
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP("Vulkan device unavailable");
+    }
+    const auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+    if (!gpu.canImportDmabuf()) {
+        QSKIP("Vulkan device lacks dma-buf import");
+    }
+
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    const auto renGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 128, 128, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    renderer.attachCompositor(comp);
+    const auto compGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+    });
+
+    if (comp.syncObj().drmFd() < 0) {
+        QSKIP("No DRM render node available for syncobj ioctls");
+    }
+    const OutputId outId = comp.outputs().ids().front();
+    renderer.onOutputAdded(outId, 128, 128);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.dmabuf != nullptr);
+    QVERIFY(client.syncObjMgr != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+
+    // Create a client-side DRM syncobj timeline on the same DRM render node.
+    const int clientDrmFd = ::fcntl(comp.syncObj().drmFd(), F_DUPFD_CLOEXEC, 0);
+    QVERIFY(clientDrmFd >= 0);
+    const auto drmGuard = qScopeGuard([clientDrmFd]() {
+        ::close(clientDrmFd);
+    });
+
+    std::uint32_t syncHandle = 0;
+    QCOMPARE(drmSyncobjCreate(clientDrmFd, 0, &syncHandle), 0);
+    const auto handleGuard = qScopeGuard([clientDrmFd, syncHandle]() {
+        (void)drmSyncobjDestroy(clientDrmFd, syncHandle);
+    });
+
+    int timelineFd = -1;
+    QCOMPARE(drmSyncobjHandleToFD(clientDrmFd, syncHandle, &timelineFd), 0);
+    QVERIFY(timelineFd >= 0);
+
+    wp_linux_drm_syncobj_timeline_v1* timeline =
+        wp_linux_drm_syncobj_manager_v1_import_timeline(client.syncObjMgr, timelineFd);
+    ::close(timelineFd);
+    wp_linux_drm_syncobj_surface_v1* syncSurf =
+        wp_linux_drm_syncobj_manager_v1_get_surface(client.syncObjMgr, client.surface);
+    const auto syncCleanup = qScopeGuard([&]() {
+        wp_linux_drm_syncobj_surface_v1_destroy(syncSurf);
+        wp_linux_drm_syncobj_timeline_v1_destroy(timeline);
+    });
+
+    ExportedTestDmabuf dma1;
+    ExportedTestDmabuf dma2;
+    if (!createTestDmabuf(gpu, 64, 64, 0xFF10AA90u, dma1) || !createTestDmabuf(gpu, 64, 64, 0xFF9020AAu, dma2)) {
+        QSKIP("Could not allocate test dma-bufs");
+    }
+
+    auto makeBuf = [&](const ExportedTestDmabuf& d, DmabufWlBufferHandle& h) {
+        zwp_linux_buffer_params_v1* p = zwp_linux_dmabuf_v1_create_params(client.dmabuf);
+        zwp_linux_buffer_params_v1_add(p, d.fd, 0, d.offset, d.stride, static_cast<std::uint32_t>(d.modifier >> 32),
+                                       static_cast<std::uint32_t>(d.modifier & 0xFFFFFFFFu));
+        h.buffer = zwp_linux_buffer_params_v1_create_immed(p, d.width, d.height, d.drmFormat, 0);
+        zwp_linux_buffer_params_v1_destroy(p);
+        h.attachListener();
+    };
+
+    DmabufWlBufferHandle buf1;
+    DmabufWlBufferHandle buf2;
+    makeBuf(dma1, buf1);
+    makeBuf(dma2, buf2);
+
+    // Commit buf1 with unsignaled acquire point = 1 and release point = 2.
+    wl_surface_attach(client.surface, buf1.buffer, 0, 0);
+    wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(syncSurf, timeline, 0, 1);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(syncSurf, timeline, 0, 2);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    // Surface must NOT be mapped while acquire point 1 is unsignaled!
+    const SurfaceId surfId = comp.surfaces().ids().front();
+    QVERIFY(!comp.surfaces().hot(surfId)->committed.mapped);
+    QCOMPARE(comp.commitQueues().pendingCount(surfId), std::size_t{1});
+
+    // Signal acquire point 1 on the timeline -> eventfd fires -> commit applies!
+    std::uint64_t pt1 = 1;
+    QCOMPARE(drmSyncobjTimelineSignal(clientDrmFd, &syncHandle, &pt1, 1), 0);
+    for (int i = 0; i < 20 && !comp.surfaces().hot(surfId)->committed.mapped; ++i) {
+        comp.display().dispatchPending(5);
+    }
+    QVERIFY(comp.surfaces().hot(surfId)->committed.mapped);
+
+    // Render frame so buf1 is sampled by the GPU.
+    QVERIFY(renderer.renderFrame(comp, 16) >= 1);
+
+    // Release point 2 must NOT be signaled yet while buf1 is still active.
+    std::uint64_t pt2 = 2;
+    QVERIFY(drmSyncobjTimelineWait(clientDrmFd, &syncHandle, &pt2, 1, 0, 0, nullptr) != 0);
+
+    // Signal acquire point 3 immediately, then commit buf2 (acquire=3, release=4) to replace buf1.
+    std::uint64_t pt3 = 3;
+    QCOMPARE(drmSyncobjTimelineSignal(clientDrmFd, &syncHandle, &pt3, 1), 0);
+    wl_surface_attach(client.surface, buf2.buffer, 0, 0);
+    wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(syncSurf, timeline, 0, 3);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(syncSurf, timeline, 0, 4);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    // Render next frame -> submits release barrier for buf1 and transfers render-done fence to pt=2!
+    QVERIFY(renderer.renderFrame(comp, 32) >= 1);
+    client.pump(comp, 5);
+    QCOMPARE(
+        drmSyncobjTimelineWait(clientDrmFd, &syncHandle, &pt2, 1, absMonotonicTimeoutNs(1'000'000'000LL), 0, nullptr),
+        0);
+    QVERIFY(buf1.released);
+
+    // Regression: destroying wp_linux_drm_syncobj_timeline_v1 after set_acquire/release_point
+    // must NOT drop the pending acquire wait or the release signal (linux-drm-syncobj-v1.xml).
+    std::uint32_t ephemeralHandle = 0;
+    QCOMPARE(drmSyncobjCreate(clientDrmFd, 0, &ephemeralHandle), 0);
+    const auto ephHandleGuard = qScopeGuard([clientDrmFd, ephemeralHandle]() {
+        (void)drmSyncobjDestroy(clientDrmFd, ephemeralHandle);
+    });
+    int ephFd = -1;
+    QCOMPARE(drmSyncobjHandleToFD(clientDrmFd, ephemeralHandle, &ephFd), 0);
+    wp_linux_drm_syncobj_timeline_v1* ephTl = wp_linux_drm_syncobj_manager_v1_import_timeline(client.syncObjMgr, ephFd);
+    ::close(ephFd);
+
+    wl_surface_attach(client.surface, buf1.buffer, 0, 0);
+    wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(syncSurf, ephTl, 0, 10);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(syncSurf, ephTl, 0, 11);
+    wp_linux_drm_syncobj_timeline_v1_destroy(ephTl);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    QCOMPARE(comp.commitQueues().pendingCount(surfId), std::size_t{1});
+
+    std::uint64_t pt10 = 10;
+    QCOMPARE(drmSyncobjTimelineSignal(clientDrmFd, &ephemeralHandle, &pt10, 1), 0);
+    for (int i = 0; i < 20 && comp.commitQueues().pendingCount(surfId) > 0; ++i) {
+        comp.display().dispatchPending(5);
+    }
+    QCOMPARE(comp.commitQueues().pendingCount(surfId), std::size_t{0});
+    QVERIFY(renderer.renderFrame(comp, 48) >= 1);
+
+    // Replace buf1 again -> release point 11 on the destroyed client timeline object must still signal!
+    std::uint64_t pt5 = 5;
+    QCOMPARE(drmSyncobjTimelineSignal(clientDrmFd, &syncHandle, &pt5, 1), 0);
+    wl_surface_attach(client.surface, buf2.buffer, 0, 0);
+    wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(syncSurf, timeline, 0, 5);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(syncSurf, timeline, 0, 6);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    QVERIFY(renderer.renderFrame(comp, 64) >= 1);
+    client.pump(comp, 5);
+    std::uint64_t pt11 = 11;
+    QCOMPARE(drmSyncobjTimelineWait(clientDrmFd, &ephemeralHandle, &pt11, 1, absMonotonicTimeoutNs(1'000'000'000LL), 0,
+                                    nullptr),
+             0);
+
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+#endif
+}
+
+void TestPhase5DmabufSync::fifoBarrierBlocksUntilPresentAndUnblocksOccluded()
+{
+#ifndef PHOSPHOR_HAVE_FIFO_V1
+    QSKIP("wayland-protocols lacks fifo-v1");
+#else
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    const OutputId outId = comp.outputs().ids().front();
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.fifoMgr != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+
+    wp_fifo_v1* fifo = wp_fifo_manager_v1_get_fifo(client.fifoMgr, client.surface);
+    const auto fifoGuard = qScopeGuard([fifo]() {
+        wp_fifo_v1_destroy(fifo);
+    });
+
+    TestShmBuffer b1;
+    TestShmBuffer b2;
+    TestShmBuffer b3;
+    QVERIFY(b1.create(client.shm, 64, 64, 0xFFFF0000u));
+    QVERIFY(b2.create(client.shm, 80, 64, 0xFF00FF00u));
+    QVERIFY(b3.create(client.shm, 96, 64, 0xFF0000FFu));
+
+    // Commit 1: map with set_barrier -> applies immediately and arms barrier.
+    wl_surface_attach(client.surface, b1.buffer, 0, 0);
+    wp_fifo_v1_set_barrier(fifo);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    comp.runVisibilityAndDamage();
+
+    const SurfaceId sid = comp.surfaces().ids().front();
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+    QVERIFY(comp.surfaces().hot(sid)->committed.fifoBarrierActive);
+
+    // Commit 2: wait_barrier + set_barrier (width 80) -> stays queued behind barrier!
+    wl_surface_attach(client.surface, b2.buffer, 0, 0);
+    wp_fifo_v1_wait_barrier(fifo);
+    wp_fifo_v1_set_barrier(fifo);
+    wl_surface_commit(client.surface);
+    // Commit 3: wait_barrier (width 96) -> also queued behind commit 2!
+    wl_surface_attach(client.surface, b3.buffer, 0, 0);
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+    QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{2});
+
+    // First output presentation unlocks commit 2 (width 80) and stops at commit 2's set_barrier!
+    comp.commitOutputFrame(outId, 1, 16'000'000ULL);
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 80);
+    QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{1});
+    QVERIFY(comp.surfaces().hot(sid)->committed.fifoBarrierActive);
+
+    // Second output presentation unlocks commit 3 (width 96)!
+    comp.commitOutputFrame(outId, 2, 32'000'000ULL);
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 96);
+    QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{0});
+    QVERIFY(!comp.surfaces().hot(sid)->committed.fifoBarrierActive);
+
+    // Occluded surface with active barrier still makes progress on finishFrame().
+    comp.surfaces().hot(sid)->committed.visible = false;
+    wl_surface_attach(client.surface, b1.buffer, 0, 0);
+    wp_fifo_v1_set_barrier(fifo);
+    wl_surface_commit(client.surface);
+    wl_surface_attach(client.surface, b2.buffer, 0, 0);
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+    comp.finishFrame(48);
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 80);
+
+    // Regression: pipelined set_barrier behind a commit timer must still gate a subsequent wait_barrier.
+#ifdef PHOSPHOR_HAVE_COMMIT_TIMING_V1
+    if (client.commitTimingMgr) {
+        comp.surfaces().hot(sid)->committed.visible = true;
+        const std::uint64_t baseNs = 20'000'000'000ULL;
+        comp.setClockOverrideNs(baseNs);
+        wp_commit_timer_v1* timer = wp_commit_timing_manager_v1_get_timer(client.commitTimingMgr, client.surface);
+        const auto timerGuard = qScopeGuard([timer]() {
+            wp_commit_timer_v1_destroy(timer);
+        });
+        const std::uint64_t tFuture = baseNs + 40'000'000ULL;
+        wl_surface_attach(client.surface, b1.buffer, 0, 0);
+        wp_commit_timer_v1_set_timestamp(timer, static_cast<std::uint32_t>((tFuture / 1'000'000'000ULL) >> 32),
+                                         static_cast<std::uint32_t>((tFuture / 1'000'000'000ULL) & 0xFFFFFFFFu),
+                                         static_cast<std::uint32_t>(tFuture % 1'000'000'000ULL));
+        wp_fifo_v1_set_barrier(fifo);
+        wl_surface_commit(client.surface);
+        wl_surface_attach(client.surface, b3.buffer, 0, 0);
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(client.surface);
+        client.pump(comp);
+        QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 80);
+        // Once timer expires, Commit 1 (width 64) applies and arms barrier; Commit 2 (width 96) stays gated!
+        comp.setClockOverrideNs(tFuture);
+        comp.applyCommits();
+        QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+        QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{1});
+        // Next output presentation unlocks Commit 2 (width 96).
+        comp.commitOutputFrame(outId, 3, tFuture + 16'000'000ULL);
+        QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 96);
+
+        // Regression: follower wait_barrier after a multi-locked wait_barrier (without set_barrier)
+        // must unlock cleanly once the multi-locked commit's timer expires.
+        const std::uint64_t tFuture2 = tFuture + 60'000'000ULL;
+        wl_surface_attach(client.surface, b1.buffer, 0, 0);
+        wp_fifo_v1_set_barrier(fifo);
+        wl_surface_commit(client.surface);
+        // Commit B: wait_barrier + future timer (no set_barrier).
+        wl_surface_attach(client.surface, b2.buffer, 0, 0);
+        wp_commit_timer_v1_set_timestamp(timer, static_cast<std::uint32_t>((tFuture2 / 1'000'000'000ULL) >> 32),
+                                         static_cast<std::uint32_t>((tFuture2 / 1'000'000'000ULL) & 0xFFFFFFFFu),
+                                         static_cast<std::uint32_t>(tFuture2 % 1'000'000'000ULL));
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(client.surface);
+        // Commit C: follower wait_barrier behind Commit B.
+        wl_surface_attach(client.surface, b3.buffer, 0, 0);
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(client.surface);
+        client.pump(comp);
+        QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+        // Refresh clears barrier and removes Commit B's FIFO lock, but Commit B is still timed.
+        comp.commitOutputFrame(outId, 4, tFuture + 32'000'000ULL);
+        QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+        QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{2});
+        // Once Commit B's timer expires, Commit B applies without set_barrier and unlocks Commit C!
+        comp.setClockOverrideNs(tFuture2);
+        comp.applyCommits();
+        QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 96);
+        QCOMPARE(comp.commitQueues().pendingCount(sid), std::size_t{0});
+    }
+#endif
+#endif
+}
+
+void TestPhase5DmabufSync::commitTimingDelaysUntilMonotonicDeadline()
+{
+#ifndef PHOSPHOR_HAVE_COMMIT_TIMING_V1
+    QSKIP("wayland-protocols lacks commit-timing-v1");
+#else
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const std::uint64_t t0 = 10'000'000'000ULL;
+    comp.setClockOverrideNs(t0);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.commitTimingMgr != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+
+    wp_commit_timer_v1* timer = wp_commit_timing_manager_v1_get_timer(client.commitTimingMgr, client.surface);
+    const auto timerGuard = qScopeGuard([timer]() {
+        wp_commit_timer_v1_destroy(timer);
+    });
+
+    TestShmBuffer b1;
+    TestShmBuffer b2;
+    QVERIFY(b1.create(client.shm, 64, 64, 0xFFFF0000u));
+    QVERIFY(b2.create(client.shm, 100, 64, 0xFF00FF00u));
+
+    wl_surface_attach(client.surface, b1.buffer, 0, 0);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    const SurfaceId sid = comp.surfaces().ids().front();
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+
+    // Schedule commit 2 for t0 + 50ms.
+    const std::uint64_t targetNs = t0 + 50'000'000ULL;
+    const std::uint64_t sec = targetNs / 1'000'000'000ULL;
+    const std::uint32_t nsec = static_cast<std::uint32_t>(targetNs % 1'000'000'000ULL);
+    wl_surface_attach(client.surface, b2.buffer, 0, 0);
+    wp_commit_timer_v1_set_timestamp(timer, static_cast<std::uint32_t>(sec >> 32),
+                                     static_cast<std::uint32_t>(sec & 0xFFFFFFFFu), nsec);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    // Still before deadline at t0 + 20ms.
+    comp.setClockOverrideNs(t0 + 20'000'000ULL);
+    comp.applyCommits();
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 64);
+    QCOMPARE(comp.commitTiming().pendingTimerCount(), std::size_t{1});
+
+    // At deadline t0 + 50ms -> commit applies!
+    comp.setClockOverrideNs(targetNs);
+    comp.applyCommits();
+    QCOMPARE(comp.surfaces().hot(sid)->committed.surfaceWidth, 100);
+    QCOMPARE(comp.commitTiming().pendingTimerCount(), std::size_t{0});
+#endif
+}
+
+void TestPhase5DmabufSync::presentationFeedbackPresentedAndDiscarded()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    const OutputId outId = comp.outputs().ids().front();
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QCOMPARE(client.presentationClockId, static_cast<std::uint32_t>(CLOCK_MONOTONIC));
+    QVERIFY(client.createConfiguredToplevel(comp));
+
+    TestShmBuffer b1;
+    TestShmBuffer b2;
+    QVERIFY(b1.create(client.shm, 64, 64, 0xFFFF0000u));
+    QVERIFY(b2.create(client.shm, 64, 64, 0xFF00FF00u));
+
+    struct FeedbackResult
+    {
+        bool gotSyncOutput = false;
+        bool presented = false;
+        bool discarded = false;
+        std::uint64_t timeNs = 0;
+        std::uint32_t refreshNs = 0;
+        std::uint64_t seq = 0;
+        std::uint32_t flags = 0;
+    };
+    static constexpr struct wp_presentation_feedback_listener kFb = {
+        .sync_output =
+            [](void* d, struct wp_presentation_feedback*, wl_output* o) {
+                static_cast<FeedbackResult*>(d)->gotSyncOutput = (o != nullptr);
+            },
+        .presented =
+            [](void* d, struct wp_presentation_feedback*, std::uint32_t tvSecHi, std::uint32_t tvSecLo,
+               std::uint32_t tvNsec, std::uint32_t refresh, std::uint32_t seqHi, std::uint32_t seqLo,
+               std::uint32_t flags) {
+                auto* r = static_cast<FeedbackResult*>(d);
+                r->presented = true;
+                r->timeNs = (((static_cast<std::uint64_t>(tvSecHi) << 32) | tvSecLo) * 1'000'000'000ULL) + tvNsec;
+                r->refreshNs = refresh;
+                r->seq = (static_cast<std::uint64_t>(seqHi) << 32) | seqLo;
+                r->flags = flags;
+            },
+        .discarded =
+            [](void* d, struct wp_presentation_feedback*) {
+                static_cast<FeedbackResult*>(d)->discarded = true;
+            },
+    };
+
+    FeedbackResult r1;
+    struct wp_presentation_feedback* fb1 = wp_presentation_feedback(client.presentation, client.surface);
+    const auto fb1Guard = qScopeGuard([fb1]() {
+        wp_presentation_feedback_destroy(fb1);
+    });
+    wp_presentation_feedback_add_listener(fb1, &kFb, &r1);
+    wl_surface_attach(client.surface, b1.buffer, 0, 0);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    // Supersede commit 1 before presentation -> fb1 must receive discarded.
+    FeedbackResult r2;
+    struct wp_presentation_feedback* fb2 = wp_presentation_feedback(client.presentation, client.surface);
+    const auto fb2Guard = qScopeGuard([fb2]() {
+        wp_presentation_feedback_destroy(fb2);
+    });
+    wp_presentation_feedback_add_listener(fb2, &kFb, &r2);
+    wl_surface_attach(client.surface, b2.buffer, 0, 0);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    comp.runVisibilityAndDamage();
+
+    QVERIFY(r1.discarded);
+    QVERIFY(!r1.presented);
+    QVERIFY(!r2.discarded);
+    QVERIFY(!r2.presented);
+
+    const std::uint64_t presentNs = 5'123'456'789ULL;
+    comp.commitOutputFrame(outId, 1, presentNs);
+    client.pump(comp);
+
+    QVERIFY(r2.gotSyncOutput);
+    QVERIFY(r2.presented);
+    QCOMPARE(r2.timeNs, presentNs);
+    QVERIFY(r2.refreshNs >= 16'000'000u && r2.refreshNs <= 17'000'000u);
+    QCOMPARE(r2.seq, std::uint64_t{1});
+    QVERIFY((r2.flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC) != 0);
+}
+
+void TestPhase5DmabufSync::alphaModifierBlendsSurfaceAndResetsOnDestroy()
+{
+#ifndef PHOSPHOR_HAVE_ALPHA_MODIFIER_V1
+    QSKIP("wayland-protocols lacks alpha-modifier-v1");
+#else
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP("Vulkan device unavailable");
+    }
+    const auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    const auto renGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 128, 128, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    const OutputId outId = comp.outputs().ids().front();
+    renderer.onOutputAdded(outId, 128, 128);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.alphaModifierMgr != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+
+    TestShmBuffer whiteBuf;
+    QVERIFY(whiteBuf.create(client.shm, 64, 64, 0xFFFFFFFFu));
+
+    wp_alpha_modifier_surface_v1* alphaSurf = wp_alpha_modifier_v1_get_surface(client.alphaModifierMgr, client.surface);
+    const auto alphaGuard = qScopeGuard([&alphaSurf]() {
+        if (alphaSurf) {
+            wp_alpha_modifier_surface_v1_destroy(alphaSurf);
+            alphaSurf = nullptr;
+        }
+    });
+    wp_alpha_modifier_surface_v1_set_multiplier(alphaSurf, std::numeric_limits<std::uint32_t>::max() / 2u);
+    wl_surface_attach(client.surface, whiteBuf.buffer, 0, 0);
+    wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    QVERIFY(renderer.renderFrame(comp, 16) >= 1);
+    QImage halfImg;
+    QVERIFY(renderer.captureOutput(comp, outId, halfImg));
+    const QRgb halfPx = halfImg.pixel(32, 32);
+    QVERIFY2(qRed(halfPx) >= 120 && qRed(halfPx) <= 135, qPrintable(QString::number(qRed(halfPx))));
+    QVERIFY2(qGreen(halfPx) >= 120 && qGreen(halfPx) <= 135, qPrintable(QString::number(qGreen(halfPx))));
+    QVERIFY2(qBlue(halfPx) >= 120 && qBlue(halfPx) <= 135, qPrintable(QString::number(qBlue(halfPx))));
+
+    // Destroying wp_alpha_modifier_surface_v1 resets multiplier back to 1.0 on next commit.
+    wp_alpha_modifier_surface_v1_destroy(alphaSurf);
+    alphaSurf = nullptr;
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    QVERIFY(renderer.renderFrame(comp, 32) >= 1);
+    QImage fullImg;
+    QVERIFY(renderer.captureOutput(comp, outId, fullImg));
+    const QRgb fullPx = fullImg.pixel(32, 32);
+    QCOMPARE(qRed(fullPx), 255);
+    QCOMPARE(qGreen(fullPx), 255);
+    QCOMPARE(qBlue(fullPx), 255);
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+#endif
+}
+
+void TestPhase5DmabufSync::vkcubeWaylandClientRendersOnHeadlessVulkan()
+{
+    const QString vkcubeBin = QStandardPaths::findExecutable(QStringLiteral("vkcube"));
+    if (vkcubeBin.isEmpty()) {
+        QSKIP("vkcube not found in PATH");
+    }
+
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP("Vulkan device unavailable");
+    }
+    const auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+    if (!gpu.canImportDmabuf()) {
+        QSKIP("Vulkan device lacks dma-buf import");
+    }
+
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    const auto renGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 256, 256, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    renderer.attachCompositor(comp);
+    const auto compGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+    });
+    comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    const OutputId outId = comp.outputs().ids().front();
+    renderer.onOutputAdded(outId, 256, 256);
+
+    QProcess vkcube;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("WAYLAND_DISPLAY"), QString::fromStdString(comp.display().socketName()));
+    env.remove(QStringLiteral("DISPLAY"));
+    vkcube.setProcessEnvironment(env);
+    vkcube.start(vkcubeBin,
+                 {QStringLiteral("--wsi"), QStringLiteral("wayland"), QStringLiteral("--width"), QStringLiteral("128"),
+                  QStringLiteral("--height"), QStringLiteral("128"), QStringLiteral("--c"), QStringLiteral("4")});
+    const auto procGuard = qScopeGuard([&]() {
+        if (vkcube.state() != QProcess::NotRunning) {
+            vkcube.terminate();
+            if (!vkcube.waitForFinished(1000)) {
+                vkcube.kill();
+                vkcube.waitForFinished(1000);
+            }
+        }
+    });
+    QVERIFY(vkcube.waitForStarted(5000));
+
+    bool sawNonBlackFrame = false;
+    for (int step = 0; step < 300; ++step) {
+        comp.display().dispatchPending(10);
+        const std::uint32_t rendered = renderer.renderFrame(comp, static_cast<std::uint32_t>((step + 1) * 16));
+        if (rendered > 0 && renderer.dmabufPool().stats().importedCount > 0 && !sawNonBlackFrame) {
+            QImage frame;
+            if (renderer.captureOutput(comp, outId, frame) && !frame.isNull()) {
+                for (int y = 0; y < 128 && !sawNonBlackFrame; y += 8) {
+                    for (int x = 0; x < 128; x += 8) {
+                        const QRgb px = frame.pixel(x, y);
+                        if (qRed(px) > 10 || qGreen(px) > 10 || qBlue(px) > 10) {
+                            sawNonBlackFrame = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (vkcube.waitForFinished(0)) {
+            comp.display().dispatchPending(0);
+            (void)renderer.renderFrame(comp, static_cast<std::uint32_t>((step + 2) * 16));
+            break;
+        }
+    }
+
+    if (vkcube.state() == QProcess::NotRunning && vkcube.exitCode() != 0 && !sawNonBlackFrame) {
+        const QString errOut = QString::fromUtf8(vkcube.readAllStandardError()).trimmed();
+        if (errOut.contains(QLatin1String("VK_KHR_wayland_surface")) || errOut.contains(QLatin1String("wsi"))) {
+            QSKIP(qPrintable(QStringLiteral("vkcube lacks Wayland WSI support: %1").arg(errOut)));
+        }
+        QFAIL(qPrintable(QStringLiteral("vkcube exited with code %1: %2").arg(vkcube.exitCode()).arg(errOut)));
+    }
+    QVERIFY2(renderer.dmabufPool().stats().importedCount > 0, "vkcube did not import any dma-bufs");
+    QVERIFY2(sawNonBlackFrame, "vkcube rendered only black pixels");
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    TestPhase5DmabufSync tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase5_dmabuf_sync.moc"

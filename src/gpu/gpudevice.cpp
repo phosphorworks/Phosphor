@@ -9,6 +9,8 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 namespace Phosphor {
 
@@ -342,6 +344,53 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware)
     }
 
     m_isVulkan = true;
+
+    // Resolve DRM render node dev_t and path for zwp_linux_dmabuf_feedback_v1
+    // and wp_linux_drm_syncobj_manager_v1 (workspace#6, #32).
+    if (m_caps.hasPhysicalDeviceDrm) {
+        if (auto vkGetPhysProps2 =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(getProc("vkGetPhysicalDeviceProperties2"))) {
+            VkPhysicalDeviceDrmPropertiesEXT drmProps{};
+            drmProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &drmProps;
+            vkGetPhysProps2(m_physicalDevice, &props2);
+            if (drmProps.hasRender) {
+                m_caps.drmRenderNodeDev = makedev(static_cast<unsigned int>(drmProps.renderMajor),
+                                                  static_cast<unsigned int>(drmProps.renderMinor));
+                const std::string directPath = "/dev/dri/renderD" + std::to_string(drmProps.renderMinor);
+                struct stat directSt{};
+                if (::stat(directPath.c_str(), &directSt) == 0 && directSt.st_rdev == m_caps.drmRenderNodeDev) {
+                    m_caps.drmRenderNodePath = QString::fromStdString(directPath);
+                } else {
+                    for (int idx = 128; idx < 192; ++idx) {
+                        const std::string candidate = "/dev/dri/renderD" + std::to_string(idx);
+                        struct stat st{};
+                        if (::stat(candidate.c_str(), &st) == 0 && st.st_rdev == m_caps.drmRenderNodeDev) {
+                            m_caps.drmRenderNodePath = QString::fromStdString(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (m_caps.drmRenderNodePath.isEmpty()) {
+        // Fallback for software devices (e.g. lavapipe) when a DRM render node exists on the host.
+        for (int idx = 128; idx < 192; ++idx) {
+            const std::string candidate = "/dev/dri/renderD" + std::to_string(idx);
+            struct stat st{};
+            if (::stat(candidate.c_str(), &st) == 0) {
+                m_caps.drmRenderNodePath = QString::fromStdString(candidate);
+                if (m_caps.drmRenderNodeDev == 0) {
+                    m_caps.drmRenderNodeDev = st.st_rdev;
+                }
+                break;
+            }
+        }
+    }
+
     qCInfo(lcPhosphorGpu) << "GpuDevice initialized on Vulkan device:" << m_caps.deviceName
                           << "queueFamily:" << m_graphicsQueueFamily << "validation:" << m_caps.validationEnabled;
     return true;

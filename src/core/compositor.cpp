@@ -3,11 +3,14 @@
 
 #include <core/Compositor.h>
 
+#include "presentation-time-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include <wayland-server-protocol.h>
+#include <xf86drm.h>
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <utility>
 
 namespace Phosphor {
@@ -144,7 +147,10 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     }
 
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
-        || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_wlSeat.init(*this, dpy)) {
+        || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_wlSeat.init(*this, dpy)
+        || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy)
+        || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy)
+        || !m_wlAlphaModifier.init(this, dpy)) {
         shutdown();
         return false;
     }
@@ -179,15 +185,29 @@ void Compositor::shutdown()
         }
     }
 
+    m_wlAlphaModifier.shutdown();
+    m_wlPresentation.shutdown();
+    m_wlCommitTiming.shutdown();
+    m_wlFifo.shutdown();
+    m_wlSyncObj.destroyGlobal();
+    m_wlDmabuf.shutdown();
     m_wlSeat.destroy();
     m_xdgShell.destroy();
     m_outputManager.destroy();
     m_wlSubcompositor.destroy();
     m_wlCompositor.destroy();
 
-    // Destroying the display invokes client resource destructors while slot maps
-    // and protocol binding maps are still alive.
+    // Destroying the display invokes client resource destructors while slot maps,
+    // protocol binding maps, and m_wlSyncObj's DRM fd are still alive.
     m_display.destroy();
+
+    // Release any remaining syncobj handles before m_wlSyncObj.shutdown() closes the DRM fd.
+    m_syncTimelines.forEach([this](SyncTimelineId, const SyncTimelineHot& th, const SyncTimelineCold&) {
+        if (th.drmHandle != 0) {
+            m_wlSyncObj.destroyDrmHandle(th.drmHandle);
+        }
+    });
+    m_wlSyncObj.shutdown();
 
     m_wlSeat.clearBindings();
     m_xdgShell.clearBindings();
@@ -202,9 +222,18 @@ void Compositor::shutdown()
     }
     m_bufferDestroyNodes.clear();
 
+    if (m_dmabufHooks.destroyDmabuf) {
+        for (const BufferId bid : m_buffers.ids()) {
+            if (const BufferHot* const bh = m_buffers.hot(bid); bh && bh->isDmabuf) {
+                m_dmabufHooks.destroyDmabuf(m_dmabufHooks.userData, bid);
+            }
+        }
+    }
+
     m_commitQueues.clear();
     m_pendingFrameCallbacks.clear();
     m_flushCallbacksScratch.clear();
+    m_presentedFeedbacksScratch.clear();
     m_stackingOrder.clear();
     m_bufferResourceMap.clear();
     m_views.clear();
@@ -213,6 +242,8 @@ void Compositor::shutdown()
     m_xdgSurfaces.clear();
     m_xdgPositioners.clear();
     m_regions.clear();
+    m_presentationFeedbacks.clear();
+    m_syncTimelines.clear();
     m_frameCallbacks.clear();
     m_buffers.clear();
     m_subsurfaces.clear();
@@ -498,11 +529,27 @@ void Compositor::destroySurface(SurfaceId id)
         }
     }
 
-    // Destroy uncommitted and queued frame callbacks for this surface.
+    // Destroy uncommitted and queued frame callbacks, presentation feedbacks, and sync refs for this surface.
+    m_wlDmabuf.onSurfaceDestroyed(id);
+    m_wlSyncObj.onSurfaceDestroyed(id);
+    m_wlFifo.onSurfaceDestroyed(id);
+    m_wlCommitTiming.onSurfaceDestroyed(id);
+    m_wlAlphaModifier.onSurfaceDestroyed(id);
+    clearSyncPointRefs(sc->pending.syncPoints);
     destroyFrameCallbackList(sc->pending.frameCallbacks);
+    m_wlPresentation.sendDiscarded(sc->pending.presentationFeedbacks);
+    sc->pending.presentationFeedbacks.clear();
+    m_wlPresentation.sendDiscarded(sc->latchedPresentationFeedbacks);
+    sc->latchedPresentationFeedbacks.clear();
     auto dropped = m_commitQueues.purgeSurface(id);
     for (SurfaceStateSnapshot& snap : dropped) {
+        if (snap.syncPoints.hasRelease && snap.syncPoints.releaseTimeline.isValid()) {
+            m_wlSyncObj.signalReleasePointCpu(snap.syncPoints.releaseTimeline, snap.syncPoints.releasePoint);
+        }
+        clearSyncPointRefs(snap.syncPoints);
         destroyFrameCallbackList(snap.frameCallbacks);
+        m_wlPresentation.sendDiscarded(snap.presentationFeedbacks);
+        snap.presentationFeedbacks.clear();
     }
 
     std::vector<SyncChildLock> lockedChildren;
@@ -510,10 +557,16 @@ void Compositor::destroySurface(SurfaceId id)
 
     if (committedBuffer.isValid()) {
         const bool wasHeld = h->committed.bufferHeld;
+        const bool hadRel = h->committed.hasExplicitRelease;
+        const SyncTimelineId relTl = h->committed.releaseTimeline;
+        const std::uint64_t relPt = h->committed.releasePoint;
         h->committed.buffer = {};
         h->committed.bufferHeld = false;
+        h->committed.hasExplicitRelease = false;
+        h->committed.releaseTimeline = {};
+        h->committed.releasePoint = 0;
         if (wasHeld) {
-            releaseSurfaceBuffer(committedBuffer);
+            releaseSurfaceBuffer(committedBuffer, hadRel, relTl, relPt);
         }
     }
     if (containerNode.isValid()) {
@@ -681,11 +734,34 @@ bool Compositor::commitSurface(SurfaceId id)
     SurfaceStateSnapshot snap = std::move(sc->pending);
     sc->pending = SurfaceStateSnapshot{};
 
+    const bool hasNonNullBuffer = snap.bufferAttached && snap.buffer.isValid();
+    bool isDmabufBuffer = false;
+    if (hasNonNullBuffer) {
+        if (const BufferHot* const bh = m_buffers.hot(snap.buffer)) {
+            isDmabufBuffer = bh->isDmabuf;
+        }
+    }
+    if (!m_wlSyncObj.validateCommit(id, hasNonNullBuffer, isDmabufBuffer, snap.syncPoints)) {
+        clearSyncPointRefs(snap.syncPoints);
+        destroyFrameCallbackList(snap.frameCallbacks);
+        m_wlPresentation.sendDiscarded(snap.presentationFeedbacks);
+        return false;
+    }
+
+    const BufferId attachedBuf = hasNonNullBuffer ? snap.buffer : BufferId{};
+    const SyncPointSnapshot syncPoints = snap.syncPoints;
+    const bool hasFifoSet = snap.fifoSetBarrier;
+    const bool wantFifoWait = snap.fifoWaitBarrier;
+    const bool hasCommitTs = snap.hasCommitTimestamp;
+    const std::uint64_t targetTimeNs = snap.commitTargetTimeNs;
+
     const bool syncLocked = isEffectivelySynchronized(id);
     const std::uint32_t initialLocks = syncLocked ? 1u : 0u;
     const CommitId commitId = m_commitQueues.enqueue(id, std::move(snap), initialLocks);
     if (!commitId.isValid()) {
+        clearSyncPointRefs(snap.syncPoints);
         destroyFrameCallbackList(snap.frameCallbacks);
+        m_wlPresentation.sendDiscarded(snap.presentationFeedbacks);
         if (sc->resource) {
             wl_client_post_no_memory(wl_resource_get_client(sc->resource));
         }
@@ -700,8 +776,25 @@ bool Compositor::commitSurface(SurfaceId id)
         }
     }
 
+    if (attachedBuf.isValid()) {
+        m_wlSyncObj.armAcquireWaiter(id, commitId, attachedBuf, syncPoints);
+    }
+    if (hasFifoSet || wantFifoWait) {
+        m_wlFifo.onCommitEnqueued(id, commitId, hasFifoSet, wantFifoWait);
+    }
+    if (hasCommitTs) {
+        m_wlCommitTiming.gateCommit(id, commitId, targetTimeNs, currentMonotonicNs());
+    }
+
     drainCommits();
     return true;
+}
+
+void Compositor::applyCommitsForSurface(SurfaceId surfaceId)
+{
+    m_commitQueues.drainReadyForSurface(surfaceId, [this](SurfaceId sid, SurfaceStateSnapshot&& ready) {
+        applyCommittedSnapshot(sid, std::move(ready));
+    });
 }
 
 void Compositor::drainCommits()
@@ -726,10 +819,28 @@ void Compositor::unlockSynchronizedChildren(SurfaceId parentSurface)
 
 void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapshot&& snapshot)
 {
+    m_wlFifo.onCommitApplied(surfaceId, snapshot.fifoSetBarrier);
+
+    // Acquire point has already signaled by the time this commit is applied.
+    if (snapshot.syncPoints.hasAcquire && snapshot.syncPoints.acquireTimeline.isValid()) {
+        unrefSyncTimeline(snapshot.syncPoints.acquireTimeline);
+        snapshot.syncPoints.acquireTimeline = {};
+        snapshot.syncPoints.hasAcquire = false;
+    }
+
+    auto discardUnsignaledRelease = [&]() {
+        if (snapshot.syncPoints.hasRelease && snapshot.syncPoints.releaseTimeline.isValid()) {
+            m_wlSyncObj.signalReleasePointCpu(snapshot.syncPoints.releaseTimeline, snapshot.syncPoints.releasePoint);
+        }
+        clearSyncPointRefs(snapshot.syncPoints);
+    };
+
     SurfaceHot* const sh = m_surfaces.hot(surfaceId);
     SurfaceCold* const sc = m_surfaces.cold(surfaceId);
     if (!sh || !sc) {
+        discardUnsignaledRelease();
         destroyFrameCallbackList(snapshot.frameCallbacks);
+        m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
         return;
     }
 
@@ -738,6 +849,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     }
     if (snapshot.transformChanged) {
         sh->committed.bufferTransform = snapshot.bufferTransform;
+    }
+    if (snapshot.alphaMultiplierChanged) {
+        sh->committed.alphaMultiplier = std::clamp(snapshot.alphaMultiplier, 0.0f, 1.0f);
+        m_scene.setOpacity(sh->contentNode, sh->committed.alphaMultiplier);
     }
 
     // Process xdg_surface ack_configure before validating buffer attachment so
@@ -761,7 +876,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     }
 
     if (xdg && snapshot.bufferAttached && snapshot.buffer.isValid() && !xdg->configured) {
+        discardUnsignaledRelease();
         destroyFrameCallbackList(snapshot.frameCallbacks);
+        m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
         if (xdgc && xdgc->resource) {
             wl_resource_post_error(xdgc->resource, XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,
                                    "buffer attached before xdg_surface configure was acknowledged");
@@ -778,21 +895,49 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     if (snapshot.bufferAttached) {
         const BufferId oldBuffer = sh->committed.buffer;
         const bool hadHold = sh->committed.bufferHeld;
-        sh->committed.buffer = snapshot.buffer;
+        const bool oldHasRel = sh->committed.hasExplicitRelease;
+        const SyncTimelineId oldRelTl = sh->committed.releaseTimeline;
+        const std::uint64_t oldRelPt = sh->committed.releasePoint;
+
+        sh->committed.buffer = {};
         sh->committed.bufferHeld = false;
+        sh->committed.hasExplicitRelease = false;
+        sh->committed.releaseTimeline = {};
+        sh->committed.releasePoint = 0;
+
         // Acquire new buffer hold BEFORE releasing oldBuffer so committing the
         // same buffer twice before upload transitions busyCount 1 -> 2 -> 1
         // without emitting a premature wl_buffer.release.
         if (snapshot.buffer.isValid()) {
             if (BufferHot* const newBh = m_buffers.hot(snapshot.buffer)) {
                 ++newBh->busyCount;
+                sh->committed.buffer = snapshot.buffer;
                 sh->committed.bufferHeld = true;
                 sh->committed.isShm = newBh->isShm;
                 sh->committed.shmFormat = newBh->shmFormat;
+                sh->committed.isDmabuf = newBh->isDmabuf;
+                sh->committed.drmFormat = newBh->drmFormat;
+                sh->committed.dmabufFlags = newBh->dmabufFlags;
+                if (snapshot.syncPoints.hasRelease) {
+                    sh->committed.hasExplicitRelease = true;
+                    sh->committed.releaseTimeline = snapshot.syncPoints.releaseTimeline;
+                    sh->committed.releasePoint = snapshot.syncPoints.releasePoint;
+                    snapshot.syncPoints.hasRelease = false;
+                    snapshot.syncPoints.releaseTimeline = {};
+                    snapshot.syncPoints.releasePoint = 0;
+                }
+            } else {
+                // Buffer was already destroyed before this queued commit applied.
+                discardUnsignaledRelease();
             }
+        } else {
+            discardUnsignaledRelease();
         }
         if (hadHold && oldBuffer.isValid()) {
-            releaseSurfaceBuffer(oldBuffer);
+            releaseSurfaceBuffer(oldBuffer, oldHasRel, oldRelTl, oldRelPt);
+        } else if (oldHasRel && oldRelTl.isValid()) {
+            m_wlSyncObj.signalReleasePointCpu(oldRelTl, oldRelPt);
+            unrefSyncTimeline(oldRelTl);
         }
         if (isNullBufferUnmap) {
             sh->committed.bufferWidth = 0;
@@ -801,6 +946,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             sh->committed.surfaceHeight = 0;
             sh->committed.isShm = false;
             sh->committed.shmFormat = 0;
+            sh->committed.isDmabuf = false;
+            sh->committed.drmFormat = 0;
+            sh->committed.dmabufFlags = 0;
+            sh->committed.fifoBarrierActive = false;
             sh->committed.mapped = false;
             sh->committed.shmUploadNeeded = false;
             sc->committedRegions.pendingUploadDamage.clear();
@@ -819,6 +968,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
             }
         }
+    } else if (snapshot.syncPoints.hasRelease) {
+        discardUnsignaledRelease();
     }
 
     if (!isNullBufferUnmap && (snapshot.bufferAttached || snapshot.scaleChanged || snapshot.transformChanged)) {
@@ -842,6 +993,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             const std::int32_t scale = std::max<std::int32_t>(1, sh->committed.bufferScale);
             if ((bufW % scale) != 0 || (bufH % scale) != 0) {
                 destroyFrameCallbackList(snapshot.frameCallbacks);
+                m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
                 if (sc->resource) {
                     wl_resource_post_error(sc->resource, WL_SURFACE_ERROR_INVALID_SIZE,
                                            "buffer dimensions must be a multiple of buffer scale");
@@ -860,7 +1012,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             sh->committed.mapped = true;
             m_scene.setSize(sh->contentNode, surfW, surfH);
 
-            if (bh && bh->isShm && snapshot.bufferAttached) {
+            if (bh && bh->isDmabuf && snapshot.bufferAttached) {
+                ++sh->committed.contentSerial;
+                sh->committed.shmUploadNeeded = false;
+                sc->committedRegions.pendingUploadDamage.clear();
+            } else if (bh && bh->isShm && snapshot.bufferAttached) {
                 sh->committed.shmUploadNeeded = true;
                 ++sh->committed.contentSerial;
                 const RectI fullBuf{0, 0, bufW, bufH};
@@ -927,6 +1083,18 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         if (cbId.isValid()) {
             m_pendingFrameCallbacks.push_back(cbId);
         }
+    }
+
+    // Any previous commit's presentation feedbacks that were never presented are
+    // superseded by this newly applied content update.
+    if (!sc->latchedPresentationFeedbacks.empty()) {
+        m_wlPresentation.sendDiscarded(sc->latchedPresentationFeedbacks);
+        sc->latchedPresentationFeedbacks.clear();
+    }
+    sc->latchedPresentationFeedbacks = std::move(snapshot.presentationFeedbacks);
+
+    if (snapshot.fifoSetBarrier && !isNullBufferUnmap) {
+        sh->committed.fifoBarrierActive = true;
     }
 
     // Apply synced subsurface z-order ops queued on this parent surface.
@@ -1056,7 +1224,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         } else {
             const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
             if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
-                || snapshot.opaqueRegionChanged) {
+                || snapshot.opaqueRegionChanged || snapshot.alphaMultiplierChanged) {
                 if (!oldGlobalRect.isEmpty()) {
                     damageGlobalRect(oldGlobalRect);
                 }
@@ -1081,6 +1249,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         if (wasMapped) {
             m_wlSeat.onSurfaceUnmapped(surfaceId);
         }
+        if (!sc->latchedPresentationFeedbacks.empty()) {
+            m_wlPresentation.sendDiscarded(sc->latchedPresentationFeedbacks);
+            sc->latchedPresentationFeedbacks.clear();
+        }
         if (isCursorRole) {
             if (m_cursor.visible && m_cursor.surface == surfaceId && m_cursor.width > 0 && m_cursor.height > 0) {
                 damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
@@ -1100,6 +1272,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
     // Unlock any synchronized child subsurface commits gated on this parent commit.
     unlockSynchronizedChildren(surfaceId);
+
+    // If no FIFO barrier is active (normal commit without set_barrier, or null-buffer unmap),
+    // unlock the next queued wait_barrier commit without re-entering drainReady().
+    m_wlFifo.unlockNextBlockedIfBarrierClear(surfaceId);
 }
 
 void Compositor::sendPreferredOutputHints(SurfaceId surfaceId, OutputId outputId)
@@ -1247,18 +1423,105 @@ void Compositor::updateSurfacePrimaryOutput(SurfaceId surfaceId)
     }
 }
 
-void Compositor::releaseSurfaceBuffer(BufferId bufferId)
+void Compositor::releaseSurfaceBuffer(BufferId bufferId, bool hasExplicitRelease, SyncTimelineId releaseTimeline,
+                                      std::uint64_t releasePoint)
 {
+    const SyncTimelineId relTl = hasExplicitRelease ? releaseTimeline : SyncTimelineId{};
+    const std::uint64_t relPt = hasExplicitRelease ? releasePoint : 0;
+
     BufferHot* const bh = m_buffers.hot(bufferId);
     if (!bh || bh->busyCount == 0) {
+        if (relTl.isValid()) {
+            m_wlSyncObj.signalReleasePointCpu(relTl, relPt);
+            unrefSyncTimeline(relTl);
+        }
         return;
     }
     --bh->busyCount;
-    if (bh->busyCount == 0) {
-        if (const BufferCold* const bc = m_buffers.cold(bufferId)) {
-            if (bc->resource) {
-                wl_buffer_send_release(bc->resource);
+    const bool stillHeld = (bh->busyCount > 0);
+
+    if (bh->isDmabuf) {
+        if (!stillHeld || relTl.isValid()) {
+            if (m_dmabufHooks.queueDmabufRelease
+                && m_dmabufHooks.queueDmabufRelease(m_dmabufHooks.userData, bufferId, relTl, relPt,
+                                                    /*releaseOwnership=*/!stillHeld)) {
+                ++bh->pendingAsyncReleases;
+                return;
             }
+            // Buffer was never sampled by the GPU: signal explicit release on CPU immediately.
+            if (relTl.isValid()) {
+                m_wlSyncObj.signalReleasePointCpu(relTl, relPt);
+                unrefSyncTimeline(relTl);
+            }
+        }
+        if (stillHeld) {
+            return;
+        }
+    } else {
+        if (relTl.isValid()) {
+            m_wlSyncObj.signalReleasePointCpu(relTl, relPt);
+            unrefSyncTimeline(relTl);
+        }
+        if (stillHeld) {
+            return;
+        }
+    }
+
+    if (bh->pendingAsyncReleases == 0) {
+        if (bh->clientDestroyed) {
+            finalizeDestroyedBuffer(bufferId);
+        } else if (const BufferCold* const bc = m_buffers.cold(bufferId); bc && bc->resource) {
+            wl_buffer_send_release(bc->resource);
+        }
+    }
+}
+
+void Compositor::completeDmabufRelease(BufferId bufferId, int renderDoneSyncFd, SyncTimelineId releaseTimeline,
+                                       std::uint64_t releasePoint)
+{
+    if (releaseTimeline.isValid()) {
+        m_wlSyncObj.signalReleasePointFromSyncFd(releaseTimeline, releasePoint, renderDoneSyncFd);
+        unrefSyncTimeline(releaseTimeline);
+    } else if (renderDoneSyncFd >= 0) {
+        if (const BufferCold* const bc = m_buffers.cold(bufferId)) {
+            for (std::uint32_t i = 0; i < bc->dmabuf.planeCount && i < 4; ++i) {
+                const int planeFd = bc->dmabuf.planes[i].fd;
+                if (planeFd < 0) {
+                    continue;
+                }
+                bool duplicate = false;
+                for (std::uint32_t j = 0; j < i; ++j) {
+                    if (bc->dmabuf.planes[j].fd == planeFd) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    (void)importDmabufSyncFile(planeFd, renderDoneSyncFd, /*writeFence=*/false);
+                }
+            }
+        }
+    }
+
+    // Watch the render-done fence before sending wl_buffer.release (workspace#32:
+    // never send wl_buffer.release until the release barrier frame's fence signals).
+    m_wlSyncObj.watchReleaseFence(bufferId, renderDoneSyncFd);
+}
+
+void Compositor::finishDmabufAsyncRelease(BufferId bufferId)
+{
+    BufferHot* const bh = m_buffers.hot(bufferId);
+    if (!bh) {
+        return;
+    }
+    if (bh->pendingAsyncReleases > 0) {
+        --bh->pendingAsyncReleases;
+    }
+    if (bh->busyCount == 0 && bh->pendingAsyncReleases == 0) {
+        if (bh->clientDestroyed) {
+            finalizeDestroyedBuffer(bufferId);
+        } else if (const BufferCold* const bc = m_buffers.cold(bufferId); bc && bc->resource) {
+            wl_buffer_send_release(bc->resource);
         }
     }
 }
@@ -1520,14 +1783,16 @@ BufferId Compositor::registerBuffer(wl_resource* resource, const BufferHot& hot)
     if (const BufferId existing = findBufferByResource(resource); existing.isValid()) {
         if (BufferHot* const h = m_buffers.hot(existing)) {
             const std::uint32_t preservedBusy = h->busyCount;
+            const std::uint32_t preservedAsync = h->pendingAsyncReleases;
             *h = hot;
             h->busyCount = preservedBusy;
+            h->pendingAsyncReleases = preservedAsync;
         }
         return existing;
     }
     BufferCold cold;
     cold.resource = resource;
-    const BufferId id = m_buffers.emplace(hot, cold);
+    const BufferId id = m_buffers.emplace(hot, std::move(cold));
     m_bufferResourceMap.emplace(resource, id);
 
     auto node = std::make_unique<BufferDestroyNode>();
@@ -1540,26 +1805,105 @@ BufferId Compositor::registerBuffer(wl_resource* resource, const BufferHot& hot)
     return id;
 }
 
-void Compositor::unregisterBufferByResource(wl_resource* resource)
+BufferId Compositor::createDmabufBuffer(ClientDmabufDesc&& desc, wl_resource* resource)
 {
-    const auto it = m_bufferResourceMap.find(resource);
-    if (it == m_bufferResourceMap.end()) {
+    if (!resource || desc.width <= 0 || desc.height <= 0 || desc.planeCount == 0 || desc.planeCount > 4) {
+        desc.closeFds();
+        return {};
+    }
+
+    BufferHot hot;
+    hot.width = desc.width;
+    hot.height = desc.height;
+    hot.stride = static_cast<std::int32_t>(desc.planes[0].stride);
+    hot.drmFormat = desc.drmFormat;
+    hot.dmabufModifier = desc.modifier;
+    hot.dmabufFlags = desc.flags;
+    hot.isDmabuf = true;
+
+    BufferCold cold;
+    cold.resource = resource;
+    cold.dmabuf = desc;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        desc.planes[i].fd = -1;
+    }
+    desc.planeCount = 0;
+
+    const BufferId id = m_buffers.emplace(hot, std::move(cold));
+
+    // Validate and import into Vulkan + QRhiTexture immediately at params.create
+    // so an unsupported or invalid dma-buf fails before the first commit (workspace#32).
+    if (m_dmabufHooks.importDmabuf) {
+        const BufferCold* const storedCold = m_buffers.cold(id);
+        if (!storedCold || !m_dmabufHooks.importDmabuf(m_dmabufHooks.userData, id, storedCold->dmabuf)) {
+            m_buffers.erase(id);
+            return {};
+        }
+        if (BufferHot* const storedHot = m_buffers.hot(id)) {
+            storedHot->dmabufImported = true;
+        }
+    }
+
+    m_bufferResourceMap.emplace(resource, id);
+    return id;
+}
+
+void Compositor::destroyBuffer(BufferId id)
+{
+    if (!id.isValid()) {
         return;
     }
-    const BufferId id = it->second;
-    m_bufferResourceMap.erase(it);
-
+    BufferHot* const bh = m_buffers.hot(id);
+    BufferCold* const bc = m_buffers.cold(id);
+    if (!bh || !bc) {
+        return;
+    }
+    if (bc->resource) {
+        m_bufferResourceMap.erase(bc->resource);
+        bc->resource = nullptr;
+    }
     if (const auto nodeIt = m_bufferDestroyNodes.find(id); nodeIt != m_bufferDestroyNodes.end()) {
         if (nodeIt->second) {
             wl_list_remove(&nodeIt->second->listener.link);
         }
         m_bufferDestroyNodes.erase(nodeIt);
     }
+    bh->clientDestroyed = true;
+
+    // For a dma-buf still latched on a surface or awaiting a GPU release barrier,
+    // keep the internal BufferId and Vulkan texture alive until busyCount and
+    // pendingAsyncReleases reach 0 so GPU reads and release timeline signals finish safely.
+    if (bh->isDmabuf && (bh->busyCount > 0 || bh->pendingAsyncReleases > 0)) {
+        return;
+    }
+    finalizeDestroyedBuffer(id);
+}
+
+void Compositor::finalizeDestroyedBuffer(BufferId id)
+{
+    const BufferHot* const bh = m_buffers.hot(id);
+    if (!bh) {
+        return;
+    }
+    const bool isDmabuf = bh->isDmabuf;
+
+    m_wlSyncObj.onBufferDestroyed(id);
+    if (isDmabuf && m_dmabufHooks.destroyDmabuf) {
+        m_dmabufHooks.destroyDmabuf(m_dmabufHooks.userData, id);
+    }
+
     for (const SurfaceId sid : m_surfaces.ids()) {
         if (SurfaceHot* const sh = m_surfaces.hot(sid)) {
             if (sh->committed.buffer == id) {
                 sh->committed.buffer = {};
                 sh->committed.bufferHeld = false;
+                if (sh->committed.hasExplicitRelease && sh->committed.releaseTimeline.isValid()) {
+                    m_wlSyncObj.signalReleasePointCpu(sh->committed.releaseTimeline, sh->committed.releasePoint);
+                    unrefSyncTimeline(sh->committed.releaseTimeline);
+                }
+                sh->committed.hasExplicitRelease = false;
+                sh->committed.releaseTimeline = {};
+                sh->committed.releasePoint = 0;
             }
         }
         if (SurfaceCold* const sc = m_surfaces.cold(sid)) {
@@ -1571,10 +1915,128 @@ void Compositor::unregisterBufferByResource(wl_resource* resource)
     m_buffers.erase(id);
 }
 
+void Compositor::unregisterBufferByResource(wl_resource* resource)
+{
+    const auto it = m_bufferResourceMap.find(resource);
+    if (it == m_bufferResourceMap.end()) {
+        return;
+    }
+    destroyBuffer(it->second);
+}
+
 BufferId Compositor::findBufferByResource(wl_resource* resource) const noexcept
 {
     const auto it = m_bufferResourceMap.find(resource);
     return it == m_bufferResourceMap.end() ? BufferId{} : it->second;
+}
+
+BufferId Compositor::resolveBufferResource(wl_resource* resource)
+{
+    if (!resource) {
+        return {};
+    }
+    if (const BufferId existing = findBufferByResource(resource); existing.isValid()) {
+        return existing;
+    }
+    return m_shmManager.trackBufferResource(*this, resource);
+}
+
+void Compositor::setDmabufConfig(dev_t mainDeviceId, std::string_view drmRenderNodePath,
+                                 std::vector<DrmFormatModifier> formats, const DmabufBackendHooks& hooks)
+{
+    m_dmabufHooks = hooks;
+    m_wlDmabuf.setFeedbackConfig(mainDeviceId, std::move(formats));
+    if (!drmRenderNodePath.empty()) {
+        m_wlSyncObj.setDrmRenderNodePath(drmRenderNodePath);
+    }
+}
+
+SyncTimelineId Compositor::createSyncTimeline(std::uint32_t drmHandle, wl_resource* resource)
+{
+    SyncTimelineHot hot;
+    hot.drmHandle = drmHandle;
+    hot.refCount = 1;
+    SyncTimelineCold cold;
+    cold.resource = resource;
+    return m_syncTimelines.emplace(hot, cold);
+}
+
+void Compositor::refSyncTimeline(SyncTimelineId id) noexcept
+{
+    if (SyncTimelineHot* const th = m_syncTimelines.hot(id)) {
+        ++th->refCount;
+    }
+}
+
+void Compositor::unrefSyncTimeline(SyncTimelineId id)
+{
+    SyncTimelineHot* const th = m_syncTimelines.hot(id);
+    if (!th) {
+        return;
+    }
+    if (th->refCount > 1) {
+        --th->refCount;
+        return;
+    }
+    destroySyncTimeline(id);
+}
+
+void Compositor::detachSyncTimelineResource(SyncTimelineId id)
+{
+    if (SyncTimelineCold* const tc = m_syncTimelines.cold(id)) {
+        tc->resource = nullptr;
+    }
+    unrefSyncTimeline(id);
+}
+
+void Compositor::clearSyncPointRefs(SyncPointSnapshot& points)
+{
+    if (points.hasAcquire && points.acquireTimeline.isValid()) {
+        unrefSyncTimeline(points.acquireTimeline);
+    }
+    if (points.hasRelease && points.releaseTimeline.isValid()) {
+        unrefSyncTimeline(points.releaseTimeline);
+    }
+    points = SyncPointSnapshot{};
+}
+
+void Compositor::destroySyncTimeline(SyncTimelineId id)
+{
+    const SyncTimelineHot* const th = m_syncTimelines.hot(id);
+    if (!th) {
+        return;
+    }
+    const std::uint32_t handle = th->drmHandle;
+    m_syncTimelines.erase(id);
+    if (handle != 0) {
+        m_wlSyncObj.destroyDrmHandle(handle);
+    }
+}
+
+PresentationFeedbackId Compositor::createPresentationFeedback(SurfaceId surface, wl_resource* resource)
+{
+    PresentationFeedbackHot hot;
+    hot.surface = surface;
+    PresentationFeedbackCold cold;
+    cold.resource = resource;
+    return m_presentationFeedbacks.emplace(hot, cold);
+}
+
+void Compositor::destroyPresentationFeedback(PresentationFeedbackId id)
+{
+    m_presentationFeedbacks.erase(id);
+}
+
+std::uint64_t Compositor::currentMonotonicNs() const noexcept
+{
+    if (m_clockOverrideNs.has_value()) {
+        return *m_clockOverrideNs;
+    }
+    struct timespec ts{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<std::uint64_t>(ts.tv_nsec);
 }
 
 RegionId Compositor::createRegion(wl_resource* resource)
@@ -1826,6 +2288,7 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs)
 
 void Compositor::applyCommits()
 {
+    (void)m_wlCommitTiming.advanceTime(currentMonotonicNs());
     drainCommits();
     if (m_scene.isDirty()) {
         damageAllOutputs();
@@ -1890,10 +2353,41 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
     }
     m_outputDamageRings[oh->bitIndex].commitFrame(bufferKey);
     m_outputSchedulers[oh->bitIndex].onFramePresented(presentTimeNs);
+
+    const std::uint64_t effectiveTimeNs = presentTimeNs != 0 ? presentTimeNs : currentMonotonicNs();
+    const std::uint32_t refreshNs =
+        oh->refreshMilliHz > 0 ? static_cast<std::uint32_t>(1'000'000'000'000ULL / oh->refreshMilliHz) : 16'666'667u;
+    const std::uint64_t seq = m_outputSchedulers[oh->bitIndex].frameCount;
+    const std::uint64_t outBit = std::uint64_t{1} << oh->bitIndex;
+
+    m_presentedFeedbacksScratch.clear();
+    for (const SurfaceId sid : m_surfaces.ids()) {
+        const SurfaceHot* const sh = m_surfaces.hot(sid);
+        SurfaceCold* const sc = m_surfaces.cold(sid);
+        if (!sh || !sc || sc->latchedPresentationFeedbacks.empty()) {
+            continue;
+        }
+        const bool onOutput = sh->committed.primaryOutput == outputId
+            || (!sh->committed.primaryOutput.isValid() && (sh->committed.activeOutputsMask & outBit) != 0);
+        if (onOutput) {
+            m_presentedFeedbacksScratch.insert(m_presentedFeedbacksScratch.end(),
+                                               sc->latchedPresentationFeedbacks.begin(),
+                                               sc->latchedPresentationFeedbacks.end());
+            sc->latchedPresentationFeedbacks.clear();
+        }
+    }
+    if (!m_presentedFeedbacksScratch.empty()) {
+        m_wlPresentation.sendPresented(m_presentedFeedbacksScratch, outputId, effectiveTimeNs, refreshNs, seq,
+                                       WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+        m_presentedFeedbacksScratch.clear();
+    }
+
+    m_wlFifo.onOutputPresented(outputId);
 }
 
 void Compositor::finishFrame(std::uint32_t timestampMs)
 {
+    m_wlFifo.releaseOccludedBarriers();
     flushFrameCallbacks(timestampMs);
     m_display.flushClients();
     m_frameArena.reset();
