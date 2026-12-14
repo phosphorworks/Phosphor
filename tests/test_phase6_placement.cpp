@@ -50,6 +50,7 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <poll.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -2342,6 +2343,93 @@ private Q_SLOTS:
             winA.destroy();
             client.pump(comp);
         }
+    }
+
+    void testSimultaneousClientDisconnectNoReentrantFlushUaf()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs;
+        specs.push_back(OutputSpec{"OUT-1", 1200, 800, 60000, 0, 0, 1.0});
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        const auto shutdownGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-disconnect-flush");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        const auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        QVERIFY(rt->settings() != nullptr);
+        QVERIFY(rt->layoutManager() != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-disconnect-split"), new DeterministicSplitAlgorithm(algoReg));
+        rt->settings()->setAutotileEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                              QStringLiteral("autotile:p6-disconnect-split"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+        {
+            // Connect 3 separate Wayland clients so each owns a wl_client node.
+            // Map one tiled window per client.
+            TestClient client1;
+            TestClient client2;
+            TestClient client3;
+            QVERIFY(client1.connect(comp.display().socketName(), comp));
+            QVERIFY(client2.connect(comp.display().socketName(), comp));
+            QVERIFY(client3.connect(comp.display().socketName(), comp));
+
+            TestToplevel win1;
+            TestToplevel win2;
+            TestToplevel win3;
+            QVERIFY(win1.create(client1, comp, "org.phosphor.disc1", "Disc 1", 400, 400));
+            QVERIFY(win2.create(client2, comp, "org.phosphor.disc2", "Disc 2", 400, 400));
+            QVERIFY(win3.create(client3, comp, "org.phosphor.disc3", "Disc 3", 400, 400));
+
+            for (int round = 0; round < 6; ++round) {
+                QCoreApplication::processEvents();
+                client1.pump(comp);
+                client2.pump(comp);
+                client3.pump(comp);
+                comp.applyCommits();
+            }
+            QCOMPARE(comp.display().clientCount(), std::size_t{3});
+            QCOMPARE(comp.stackingOrder().size(), std::size_t{3});
+
+            // Sever all 3 client sockets abruptly while all 3 surfaces remain
+            // mapped on the server, then clean up client-side proxies locally.
+            QCOMPARE(::shutdown(wl_display_get_fd(client1.display), SHUT_RDWR), 0);
+            QCOMPARE(::shutdown(wl_display_get_fd(client2.display), SHUT_RDWR), 0);
+            QCOMPARE(::shutdown(wl_display_get_fd(client3.display), SHUT_RDWR), 0);
+            win1.destroy();
+            win2.destroy();
+            win3.destroy();
+        }
+
+        // Dispatching and flushing tear down all 3 dead clients. Re-entrant
+        // beginLayoutTransaction() calls to flushClients() must not re-enter
+        // wl_display_flush_clients() or free the next client.
+        comp.display().dispatchPending(0);
+        QCoreApplication::processEvents();
+        comp.display().dispatchPending(0);
+        QCoreApplication::processEvents();
+
+        QCOMPARE(comp.display().clientCount(), std::size_t{0});
+        QCOMPARE(comp.stackingOrder().size(), std::size_t{0});
+        QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
     }
 };
 

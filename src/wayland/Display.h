@@ -144,6 +144,9 @@ private:
     wl_display* m_display = nullptr;
     ClientCreatedNode m_clientCreated{};
     bool m_clientListenerRegistered = false;
+    bool m_flushingClients = false;
+    bool m_flushPending = false;
+    bool m_destroying = false;
     std::string m_socketName;
     SlotMap<ClientId, ClientHot, ClientCold> m_clients;
     std::unordered_map<ClientId, std::unique_ptr<ClientDestroyNode>> m_destroyNodes;
