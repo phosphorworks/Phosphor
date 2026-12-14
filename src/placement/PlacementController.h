@@ -186,6 +186,7 @@ private:
     void connectRuntimeSignals();
     void syncInitialOutputsAndViews();
     void publishViewMetadata(ViewId id);
+    [[nodiscard]] QString canonicalIdForView(const ViewCold& vc) const;
     [[nodiscard]] QString screenIdForView(ViewId id) const;
     [[nodiscard]] static PhosphorEngine::ResizeEdges toResizeEdges(std::uint32_t xdgEdges) noexcept;
 
@@ -209,6 +210,8 @@ private:
     QVector<PhosphorEngine::WindowFrameProposal> m_preResizeFrames;
     QHash<QString, QRect> m_lastProposedResizeFrames;
     QSet<std::uint64_t> m_liveViews;
+    QSet<std::uint64_t> m_fullscreenViews;
+    QSet<std::uint64_t> m_fullscreenHoldViews;
     std::uint64_t m_interactiveResizeTxCount = 0;
 };
 

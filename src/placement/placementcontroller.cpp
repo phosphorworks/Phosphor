@@ -13,8 +13,10 @@
 #include <PhosphorEngineRuntime/DecorationSurfaces.h>
 #include <PhosphorEngineRuntime/DragResolver.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
+#include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorIdentity/WindowId.h>
 #include <PhosphorLayer/ILayerShellTransport.h>
 #include <PhosphorPaths/SuiteDirectories.h>
 #include <PhosphorProtocol/AutotileTypes.h>
@@ -715,6 +717,8 @@ void PlacementController::stop()
     m_preResizeFrames.clear();
     m_lastProposedResizeFrames.clear();
     m_liveViews.clear();
+    m_fullscreenViews.clear();
+    m_fullscreenHoldViews.clear();
 
     if (m_compositor) {
         m_compositor->setPlacementObserver(PlacementObserver{});
@@ -771,6 +775,10 @@ void PlacementController::connectRuntimeSignals()
                                  }
                                  const ViewId vid = resolveViewByWindowId(req.windowId);
                                  if (!vid.isValid()) {
+                                     continue;
+                                 }
+                                 if (m_compositor->isViewFullscreen(vid)
+                                     && (!req.windowedFullscreen || m_fullscreenHoldViews.contains(vid.raw))) {
                                      continue;
                                  }
                                  targets.push_back(LayoutTransactionTarget{
@@ -912,6 +920,9 @@ void PlacementController::syncInitialOutputsAndViews()
     for (const ViewId vid : m_compositor->views().ids()) {
         if (const ViewHot* const vh = m_compositor->views().hot(vid); vh && vh->mapped) {
             m_liveViews.insert(vid.raw);
+            if (m_compositor->isViewFullscreen(vid)) {
+                m_fullscreenViews.insert(vid.raw);
+            }
             publishViewMetadata(vid);
         }
     }
@@ -947,6 +958,18 @@ ViewId PlacementController::resolveViewByWindowId(const QString& windowId) const
         }
     }
     return {};
+}
+
+QString PlacementController::canonicalIdForView(const ViewCold& vc) const
+{
+    const QString stableId = utf8ToQString(vc.stableId);
+    if (m_runtime && m_runtime->windowTracker()) {
+        const QString shadow = m_runtime->windowTracker()->shadowWindowId(stableId);
+        if (shadow.contains(QLatin1Char('|'))) {
+            return shadow;
+        }
+    }
+    return PhosphorIdentity::WindowId::buildCompositeId(utf8ToQString(vc.appId), stableId);
 }
 
 QString PlacementController::screenIdForView(ViewId id) const
@@ -1344,18 +1367,28 @@ void PlacementController::handleOutputRemoved(OutputId id)
 void PlacementController::handleViewMapped(ViewId id)
 {
     m_liveViews.insert(id.raw);
+    if (m_compositor && m_compositor->isViewFullscreen(id)) {
+        m_fullscreenViews.insert(id.raw);
+    }
     publishViewMetadata(id);
     if (m_compositor && m_runtime && m_runtime->tilingService()) {
         const ViewHot* const vh = m_compositor->views().hot(id);
         const ViewCold* const vc = m_compositor->views().cold(id);
         if (vh && vc && !vh->floating) {
             const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel);
-            const QString stableId = utf8ToQString(vc->stableId);
+            const QString canonicalId = canonicalIdForView(*vc);
             const QString screenId = screenIdForView(id);
             if (!screenId.isEmpty() && (!tl || (!tl->isDialog && !tl->isModal))) {
                 const int minW = tl ? tl->minWidth : 0;
                 const int minH = tl ? tl->minHeight : 0;
-                m_runtime->tilingService()->windowOpened(stableId, screenId, minW, minH);
+                m_runtime->tilingService()->windowOpened(canonicalId, screenId, minW, minH);
+                if (m_fullscreenViews.contains(id.raw)) {
+                    if (auto* ss = m_runtime->scrollingService()) {
+                        if (ss->setWindowFullscreenFloat(canonicalId, screenId, true)) {
+                            m_fullscreenHoldViews.insert(id.raw);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1368,6 +1401,8 @@ void PlacementController::handleViewUnmapped(ViewId id)
     if (!m_liveViews.remove(id.raw)) {
         return;
     }
+    m_fullscreenViews.remove(id.raw);
+    m_fullscreenHoldViews.remove(id.raw);
     if (m_activeResizeSession.has_value() && m_activeResizeView == id) {
         if (m_runtime && m_runtime->windowTracker()) {
             m_runtime->windowTracker()->cancelInteractiveResize(*m_activeResizeSession);
@@ -1379,9 +1414,12 @@ void PlacementController::handleViewUnmapped(ViewId id)
     }
     if (m_compositor && m_runtime) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
-            const QString stableId = utf8ToQString(vc->stableId);
+            const QString canonicalId = canonicalIdForView(*vc);
+            if (auto* ts = m_runtime->tilingService()) {
+                ts->windowClosed(canonicalId);
+            }
             if (auto* wt = m_runtime->windowTracker()) {
-                wt->windowClosed(stableId, screenIdForView(id));
+                wt->windowClosed(canonicalId, screenIdForView(id));
             }
         }
     }
@@ -1440,6 +1478,40 @@ void PlacementController::handleViewMetadataChanged(ViewId id)
 void PlacementController::handleViewStateChanged(ViewId id)
 {
     publishViewMetadata(id);
+    if (m_compositor && m_runtime && m_liveViews.contains(id.raw)) {
+        const bool isFs = m_compositor->isViewFullscreen(id);
+        const bool wasFs = m_fullscreenViews.contains(id.raw);
+        if (isFs != wasFs) {
+            if (isFs) {
+                m_fullscreenViews.insert(id.raw);
+            } else {
+                m_fullscreenViews.remove(id.raw);
+            }
+            if (auto* ss = m_runtime->scrollingService()) {
+                if (const ViewCold* const vc = m_compositor->views().cold(id)) {
+                    const QString canonicalId = canonicalIdForView(*vc);
+                    const QString screenId = screenIdForView(id);
+                    if (isFs) {
+                        if (ss->setWindowFullscreenFloat(canonicalId, screenId, true)) {
+                            m_fullscreenHoldViews.insert(id.raw);
+                        }
+                    } else {
+                        if (m_fullscreenHoldViews.remove(id.raw)) {
+                            const bool returned = ss->setWindowFullscreenFloat(canonicalId, screenId, false);
+                            const ViewHot* const vh = m_compositor->views().hot(id);
+                            const bool isFloating = (vh && vh->floating)
+                                || (m_runtime->windowTracker()
+                                    && m_runtime->windowTracker()->isWindowFloating(canonicalId));
+                            if (!returned && !isFloating) {
+                                ss->reapplyWindowGeometry(canonicalId);
+                            }
+                        }
+                        ss->clearWindowedFullscreen(canonicalId);
+                    }
+                }
+            }
+        }
+    }
     m_host.notifyWindowChanged(
         id,
         PhosphorCompositor::WindowChangeFlags::Maximized | PhosphorCompositor::WindowChangeFlags::Fullscreen
