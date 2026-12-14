@@ -5938,10 +5938,14 @@ void Compositor::syncViewDecorations(ViewId viewId)
 
     const RectI prevSsdBounds = vh->ssdBounds;
     const bool visible = isViewVisibleOnActiveWorkspace(viewId);
+    // Keep SSD child nodes enabled for mapped non-minimized views even on inactive workspaces
+    // so zoom-scaled workspace streams (overview and switch slides) render full window chrome;
+    // vh->viewRootNode still hides the entire view subtree on normal active-workspace frames.
+    const bool renderable = vh->mapped && !vh->minimized;
     const bool fullscreen = isViewFullscreen(viewId);
     const bool maximized = isViewMaximized(viewId);
-    const bool showSsd = m_decorationStyle.enabled && vh->serverDecorations && visible && !vh->noBorder && !fullscreen
-        && vh->geometry.width > 0 && vh->geometry.height > 0;
+    const bool showSsd = m_decorationStyle.enabled && vh->serverDecorations && renderable && !vh->noBorder
+        && !fullscreen && vh->geometry.width > 0 && vh->geometry.height > 0;
 
     const auto disableNode = [&](NodeId id) {
         if (id.isValid()) {
@@ -6138,11 +6142,13 @@ void Compositor::syncViewDecorations(ViewId viewId)
 
     const RectI newSsdBounds = totalLocal.translated(vh->geometry.x, vh->geometry.y);
     vh->ssdBounds = newSsdBounds;
-    if (!prevSsdBounds.isEmpty() && prevSsdBounds != newSsdBounds) {
-        damageGlobalRect(prevSsdBounds);
-    }
-    if (!newSsdBounds.isEmpty()) {
-        damageGlobalRect(newSsdBounds);
+    if (visible || isWorkspaceStreamActive()) {
+        if (!prevSsdBounds.isEmpty() && prevSsdBounds != newSsdBounds) {
+            damageGlobalRect(prevSsdBounds);
+        }
+        if (!newSsdBounds.isEmpty()) {
+            damageGlobalRect(newSsdBounds);
+        }
     }
 }
 
