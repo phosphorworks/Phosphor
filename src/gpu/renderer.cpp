@@ -135,9 +135,58 @@ bool Renderer::init(GpuDevice* device)
         return false;
     }
 
+    if (m_device->canImportDmabuf()) {
+        (void)m_dmabufPool.init(m_device);
+    }
+
     m_staticUploaded = false;
     m_initialized = true;
     return true;
+}
+
+void Renderer::attachCompositor(Compositor& compositor)
+{
+    if (!m_initialized || !m_device) {
+        return;
+    }
+    if (!m_dmabufPool.isInitialized()) {
+        return;
+    }
+    const auto formats = m_dmabufPool.queryImportableFormats();
+    const QByteArray pathUtf8 = m_device->capabilities().drmRenderNodePath.toUtf8();
+    const std::string_view renderPath(pathUtf8.constData(), static_cast<std::size_t>(pathUtf8.size()));
+    const DmabufBackendHooks hooks{
+        this,
+        &Renderer::handleImportDmabuf,
+        &Renderer::handleDestroyDmabuf,
+        &Renderer::handleQueueDmabufRelease,
+    };
+    compositor.setDmabufConfig(m_device->capabilities().drmRenderNodeDev, renderPath, formats, hooks);
+}
+
+void Renderer::detachCompositor(Compositor& compositor) noexcept
+{
+    compositor.clearDmabufHooks();
+}
+
+bool Renderer::handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    return self && self->m_dmabufPool.importBuffer(bufferId, desc);
+}
+
+void Renderer::handleDestroyDmabuf(void* userData, BufferId bufferId)
+{
+    if (auto* self = static_cast<Renderer*>(userData)) {
+        self->m_dmabufPool.destroyBuffer(bufferId, self->m_frameSerial);
+    }
+}
+
+bool Renderer::handleQueueDmabufRelease(void* userData, BufferId bufferId, SyncTimelineId releaseTimeline,
+                                        std::uint64_t releasePoint, bool releaseOwnership)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    return self && self->m_dmabufPool.queueRelease(bufferId, releaseTimeline, releasePoint, releaseOwnership);
 }
 
 void Renderer::shutdown()
@@ -150,6 +199,7 @@ void Renderer::shutdown()
         m_device->deferredDestroy().flushAll();
     }
 
+    m_dmabufPool.shutdown();
     m_transientOffscreenSrbs.clear();
     m_pipelines.clear();
     m_surfaceTextures.clear();
@@ -166,6 +216,7 @@ void Renderer::shutdown()
 
     m_uboStaging.clear();
     m_dmabufFailedSizes.clear();
+    m_frameDmabufScratch.clear();
     m_acquiredTargetsScratch.clear();
     m_presentedPassIndicesScratch.clear();
     m_uboCapacityDraws = 0;
@@ -273,6 +324,35 @@ bool Renderer::ensureUboCapacity(std::size_t requiredDraws)
 }
 
 bool Renderer::ensureSurfaceSrb(SurfaceTextureEntry& entry)
+{
+    if (!entry.texture || !m_ubo) {
+        return false;
+    }
+    if (entry.srb && entry.srbUboGeneration == m_uboGeneration) {
+        return true;
+    }
+
+    QRhi* rhi = m_device->rhi();
+    const auto uboStages = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
+    auto newSrb = std::unique_ptr<QRhiShaderResourceBindings>(rhi->newShaderResourceBindings());
+    newSrb->setBindings({
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(), sizeof(QuadParamsStd140)),
+        QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, entry.texture.get(),
+                                                  m_sampler.get()),
+    });
+    if (!newSrb->create()) {
+        return false;
+    }
+
+    if (entry.srb) {
+        m_device->deferredDestroy().enqueue(std::move(entry.srb), m_frameSerial);
+    }
+    entry.srb = std::move(newSrb);
+    entry.srbUboGeneration = m_uboGeneration;
+    return true;
+}
+
+bool Renderer::ensureDmabufSrb(ClientDmabufPool::ImportedEntry& entry)
 {
     if (!entry.texture || !m_ubo) {
         return false;
@@ -536,7 +616,11 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
 
     QRhiShaderResourceBindings* srb = overrideSrb;
     if (!srb) {
-        srb = textured ? (draw.surfaceTex ? draw.surfaceTex->srb.get() : nullptr) : m_solidSrb.get();
+        if (textured) {
+            srb = draw.dmabufTex ? draw.dmabufTex->srb.get() : (draw.surfaceTex ? draw.surfaceTex->srb.get() : nullptr);
+        } else {
+            srb = m_solidSrb.get();
+        }
     }
     if (!srb) {
         return;
@@ -585,6 +669,33 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         return 0;
     }
 
+    // Stage 0: Submit batched Vulkan acquire barriers for any client dma-bufs
+    // sampled in this frame before starting QRhi's offscreen command buffer.
+    if (m_dmabufPool.isInitialized()) {
+        m_frameDmabufScratch.clear();
+        for (const auto& off : plan.offscreenPasses) {
+            for (const auto& item : off.draws) {
+                if (item.op == DrawOpKind::TexturedSurface && item.buffer.isValid()
+                    && m_dmabufPool.entry(item.buffer)) {
+                    m_frameDmabufScratch.push_back(item.buffer);
+                }
+            }
+        }
+        for (const auto& out : plan.outputPasses) {
+            for (const auto& item : out.draws) {
+                if (item.op == DrawOpKind::TexturedSurface && item.buffer.isValid()
+                    && m_dmabufPool.entry(item.buffer)) {
+                    m_frameDmabufScratch.push_back(item.buffer);
+                }
+            }
+        }
+        if (!m_frameDmabufScratch.empty()) {
+            if (!m_dmabufPool.acquireBuffersForFrame(m_frameDmabufScratch)) {
+                qCWarning(lcPhosphorRenderer) << "Failed to submit client dma-buf acquire barriers";
+            }
+        }
+    }
+
     QRhiCommandBuffer* cb = nullptr;
     if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess || !cb) {
         return 0;
@@ -600,14 +711,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     // Stage 1: Upload dirty SHM surfaces before encoding any render pass.
     for (const auto& off : plan.offscreenPasses) {
         for (const auto& item : off.draws) {
-            if (item.op == DrawOpKind::TexturedSurface && item.surface.isValid()) {
+            if (item.op == DrawOpKind::TexturedSurface && item.surface.isValid()
+                && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
                 (void)uploadSurfaceShm(compositor, item.surface, cb);
             }
         }
     }
     for (const auto& out : plan.outputPasses) {
         for (const auto& item : out.draws) {
-            if (item.op == DrawOpKind::TexturedSurface && item.surface.isValid()) {
+            if (item.op == DrawOpKind::TexturedSurface && item.surface.isValid()
+                && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
                 (void)uploadSurfaceShm(compositor, item.surface, cb);
             }
         }
@@ -644,11 +757,19 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             pd.item = &item;
             pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx);
             if (item.op == DrawOpKind::TexturedSurface) {
-                auto it = m_surfaceTextures.find(item.surface);
-                if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
-                    continue;
+                if (ClientDmabufPool::ImportedEntry* dmabuf =
+                        item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
+                    if (!dmabuf->acquired || !ensureDmabufSrb(*dmabuf)) {
+                        continue;
+                    }
+                    pd.dmabufTex = dmabuf;
+                } else {
+                    auto it = m_surfaceTextures.find(item.surface);
+                    if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
+                        continue;
+                    }
+                    pd.surfaceTex = &it->second;
                 }
-                pd.surfaceTex = &it->second;
             } else if (item.op == DrawOpKind::OffscreenTexture) {
                 auto it = offscreenTargets.find(item.offscreenTargetId);
                 if (it == offscreenTargets.end()) {
@@ -724,11 +845,19 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             pd.item = &item;
             pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx);
             if (item.op == DrawOpKind::TexturedSurface) {
-                auto it = m_surfaceTextures.find(item.surface);
-                if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
-                    continue;
+                if (ClientDmabufPool::ImportedEntry* dmabuf =
+                        item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
+                    if (!dmabuf->acquired || !ensureDmabufSrb(*dmabuf)) {
+                        continue;
+                    }
+                    pd.dmabufTex = dmabuf;
+                } else {
+                    auto it = m_surfaceTextures.find(item.surface);
+                    if (it == m_surfaceTextures.end() || !ensureSurfaceSrb(it->second)) {
+                        continue;
+                    }
+                    pd.surfaceTex = &it->second;
                 }
-                pd.surfaceTex = &it->second;
             } else if (item.op == DrawOpKind::OffscreenTexture) {
                 auto it = offscreenTargets.find(item.offscreenTargetId);
                 if (it == offscreenTargets.end()) {
@@ -882,7 +1011,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
     }
 
+    // Stage 5: Flush any pending client dma-buf release barriers after QRhi's
+    // render pass submit so clients receive their render-done fence and wl_buffer.release.
+    m_dmabufPool.flushPendingReleases(compositor);
+
     m_device->deferredDestroy().collect(m_frameSerial);
+    m_dmabufPool.collectDeferred(m_frameSerial);
     m_rtPool.endFrame(m_frameSerial);
     return presented;
 }
@@ -1046,7 +1180,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
     std::uint32_t renderedOutputs = 0;
     if (!plan.outputPasses.empty()) {
-        const std::uint64_t presentNs = static_cast<std::uint64_t>(timestampMs) * 1'000'000ULL;
+        const std::uint64_t presentNs = compositor.currentMonotonicNs();
         m_presentedPassIndicesScratch.clear();
         renderedOutputs =
             submitFramePlan(compositor, plan, m_acquiredTargetsScratch, presentNs, &m_presentedPassIndicesScratch);
@@ -1091,6 +1225,16 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 }
             }
         }
+    }
+
+    // Even when no output rendered this tick (e.g. occluded/DPMS/no damage),
+    // flush pending client dma-buf release barriers and poll deferred cleanup (workspace#32).
+    if (renderedOutputs == 0) {
+        if (m_dmabufPool.hasPendingReleases()) {
+            m_dmabufPool.flushPendingReleases(compositor);
+        }
+        m_device->deferredDestroy().collect(m_frameSerial);
+        m_dmabufPool.collectDeferred(m_frameSerial);
     }
 
     // 4. Send frame callbacks for visible surfaces, flush Wayland clients, reset FrameArena.

@@ -56,8 +56,9 @@ struct SoftwareCursorState
 /// Pixel format hints for the textured quad shader.
 enum class QuadFormatFlags : std::uint8_t {
     None = 0,
-    IgnoreAlpha = 1u << 0, ///< Force alpha = 1.0 (XRGB8888 / XBGR8888)
-    SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB8888 / XRGB8888 -> RGBA)
+    IgnoreAlpha = 1u << 0, ///< Force alpha = 1.0 (XRGB8888 / XBGR8888 / XRGB2101010)
+    SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB8888 / XRGB8888 / ARGB2101010)
+    YInvert = 1u << 2, ///< Flip buffer V coordinate (ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT)
 };
 
 [[nodiscard]] constexpr QuadFormatFlags operator|(QuadFormatFlags a, QuadFormatFlags b) noexcept

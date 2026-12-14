@@ -17,11 +17,17 @@
 #include <core/SurfaceState.h>
 #include <core/Visibility.h>
 #include <wayland/Display.h>
+#include <wayland/WlAlphaModifier.h>
+#include <wayland/WlCommitTiming.h>
 #include <wayland/WlCompositor.h>
+#include <wayland/WlDmabuf.h>
+#include <wayland/WlFifo.h>
 #include <wayland/WlOutput.h>
+#include <wayland/WlPresentation.h>
 #include <wayland/WlSeat.h>
 #include <wayland/WlShm.h>
 #include <wayland/WlSubcompositor.h>
+#include <wayland/WlSyncObj.h>
 #include <wayland/XdgShell.h>
 
 #include <cstdint>
@@ -70,6 +76,8 @@ struct SurfaceCold
     CommittedSurfaceRegions committedRegions;
     /// Locked commits on direct child subsurfaces held until this parent surface commits.
     std::vector<SyncChildLock> syncChildLockedCommits;
+    /// Presentation feedback handles latched on the currently committed content.
+    std::vector<PresentationFeedbackId> latchedPresentationFeedbacks;
 };
 
 struct SubsurfaceHot
@@ -94,9 +102,74 @@ struct BufferHot
     std::uint32_t shmFormat = 0;
     bool isShm = false;
     std::uint32_t busyCount = 0;
+    std::uint32_t drmFormat = 0;
+    std::uint64_t dmabufModifier = kDrmFormatModInvalid;
+    std::uint32_t dmabufFlags = 0;
+    bool isDmabuf = false;
+    bool dmabufImported = false;
+    bool clientDestroyed = false;
+    std::uint32_t pendingAsyncReleases = 0;
 };
 
 struct BufferCold
+{
+    wl_resource* resource = nullptr;
+    ClientDmabufDesc dmabuf;
+
+    BufferCold() = default;
+    explicit BufferCold(wl_resource* res) noexcept
+        : resource(res)
+    {
+    }
+    ~BufferCold()
+    {
+        dmabuf.closeFds();
+    }
+    BufferCold(const BufferCold&) = delete;
+    BufferCold& operator=(const BufferCold&) = delete;
+    BufferCold(BufferCold&& other) noexcept
+        : resource(other.resource)
+        , dmabuf(other.dmabuf)
+    {
+        other.resource = nullptr;
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            other.dmabuf.planes[i].fd = -1;
+        }
+        other.dmabuf.planeCount = 0;
+    }
+    BufferCold& operator=(BufferCold&& other) noexcept
+    {
+        if (this != &other) {
+            dmabuf.closeFds();
+            resource = other.resource;
+            dmabuf = other.dmabuf;
+            other.resource = nullptr;
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                other.dmabuf.planes[i].fd = -1;
+            }
+            other.dmabuf.planeCount = 0;
+        }
+        return *this;
+    }
+};
+
+struct SyncTimelineHot
+{
+    std::uint32_t drmHandle = 0;
+    std::uint32_t refCount = 1;
+};
+
+struct SyncTimelineCold
+{
+    wl_resource* resource = nullptr;
+};
+
+struct PresentationFeedbackHot
+{
+    SurfaceId surface;
+};
+
+struct PresentationFeedbackCold
 {
     wl_resource* resource = nullptr;
 };
@@ -260,11 +333,19 @@ public:
 
     // ── Deterministic per-frame system stages (workspace#32 rule 5) ──────
     void applyCommits();
+    void applyCommitsForSurface(SurfaceId surfaceId);
     void runVisibilityAndDamage();
     void buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, OutputFramePlan& outPlan);
     void commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs);
     void markSurfaceShmUploaded(SurfaceId surfaceId);
     void finishFrame(std::uint32_t timestampMs);
+
+    /// Current CLOCK_MONOTONIC time in nanoseconds (or test override when set).
+    [[nodiscard]] std::uint64_t currentMonotonicNs() const noexcept;
+    void setClockOverrideNs(std::optional<std::uint64_t> overrideNs) noexcept
+    {
+        m_clockOverrideNs = overrideNs;
+    }
 
     // ── Damage, cursor, debug mode, and background ───────────────────────
     void damageGlobalRect(const RectI& globalLogicalRect) noexcept;
@@ -325,10 +406,78 @@ public:
     [[nodiscard]] FrameCallbackId createFrameCallback(SurfaceId surface, wl_resource* resource);
     void unregisterFrameCallback(FrameCallbackId id);
 
-    // ── Buffers & Regions ────────────────────────────────────────────────
+    // ── Buffers, DMA-BUF, Sync & Presentation (Phase 5) ──────────────────
     [[nodiscard]] BufferId registerBuffer(wl_resource* resource, const BufferHot& hot);
+    [[nodiscard]] BufferId createDmabufBuffer(ClientDmabufDesc&& desc, wl_resource* resource);
+    void destroyBuffer(BufferId id);
     void unregisterBufferByResource(wl_resource* resource);
     [[nodiscard]] BufferId findBufferByResource(wl_resource* resource) const noexcept;
+    [[nodiscard]] BufferId resolveBufferResource(wl_resource* resource);
+
+    void setDmabufConfig(dev_t mainDeviceId, std::string_view drmRenderNodePath, std::vector<DrmFormatModifier> formats,
+                         const DmabufBackendHooks& hooks);
+    void clearDmabufHooks() noexcept
+    {
+        m_dmabufHooks = DmabufBackendHooks{};
+    }
+
+    /// Invoked by Renderer once a GPU release barrier has been submitted for a sampled dma-buf.
+    /// Takes ownership of @p renderDoneSyncFd (if >= 0).
+    void completeDmabufRelease(BufferId bufferId, int renderDoneSyncFd, SyncTimelineId releaseTimeline,
+                               std::uint64_t releasePoint);
+    /// Invoked by WlSyncObjGlobal once the release sync_file becomes readable.
+    void finishDmabufAsyncRelease(BufferId bufferId);
+
+    [[nodiscard]] SyncTimelineId createSyncTimeline(std::uint32_t drmHandle, wl_resource* resource);
+    void refSyncTimeline(SyncTimelineId id) noexcept;
+    void unrefSyncTimeline(SyncTimelineId id);
+    void detachSyncTimelineResource(SyncTimelineId id);
+    void clearSyncPointRefs(SyncPointSnapshot& points);
+    void destroySyncTimeline(SyncTimelineId id);
+
+    [[nodiscard]] PresentationFeedbackId createPresentationFeedback(SurfaceId surface, wl_resource* resource);
+    void destroyPresentationFeedback(PresentationFeedbackId id);
+
+    [[nodiscard]] WlDmabufGlobal& dmabuf() noexcept
+    {
+        return m_wlDmabuf;
+    }
+
+    [[nodiscard]] WlSyncObjGlobal& syncObj() noexcept
+    {
+        return m_wlSyncObj;
+    }
+
+    [[nodiscard]] WlFifoGlobal& fifo() noexcept
+    {
+        return m_wlFifo;
+    }
+
+    [[nodiscard]] WlCommitTimingGlobal& commitTiming() noexcept
+    {
+        return m_wlCommitTiming;
+    }
+
+    [[nodiscard]] WlPresentationGlobal& presentation() noexcept
+    {
+        return m_wlPresentation;
+    }
+
+    [[nodiscard]] SlotMap<SyncTimelineId, SyncTimelineHot, SyncTimelineCold>& syncTimelines() noexcept
+    {
+        return m_syncTimelines;
+    }
+
+    [[nodiscard]] const SlotMap<SyncTimelineId, SyncTimelineHot, SyncTimelineCold>& syncTimelines() const noexcept
+    {
+        return m_syncTimelines;
+    }
+
+    [[nodiscard]] SlotMap<PresentationFeedbackId, PresentationFeedbackHot, PresentationFeedbackCold>&
+    presentationFeedbacks() noexcept
+    {
+        return m_presentationFeedbacks;
+    }
 
     [[nodiscard]] RegionId createRegion(wl_resource* resource);
     void destroyRegion(RegionId id);
@@ -583,7 +732,9 @@ private:
     void sendPreferredOutputHints(SurfaceId surfaceId, OutputId outputId);
     void updateSurfacePrimaryOutput(SurfaceId surfaceId);
     void clearSurfaceOutputs(SurfaceId surfaceId);
-    void releaseSurfaceBuffer(BufferId bufferId);
+    void releaseSurfaceBuffer(BufferId bufferId, bool hasExplicitRelease = false, SyncTimelineId releaseTimeline = {},
+                              std::uint64_t releasePoint = 0);
+    void finalizeDestroyedBuffer(BufferId id);
     void destroyFrameCallbackList(std::vector<FrameCallbackId>& callbacks);
     void flushFrameCallbacks(std::uint32_t timestampMs);
     void drainCommits();
@@ -599,6 +750,12 @@ private:
     WlOutputManager m_outputManager;
     XdgShellGlobal m_xdgShell;
     WlSeatGlobal m_wlSeat;
+    WlDmabufGlobal m_wlDmabuf;
+    WlSyncObjGlobal m_wlSyncObj;
+    WlFifoGlobal m_wlFifo;
+    WlCommitTimingGlobal m_wlCommitTiming;
+    WlPresentationGlobal m_wlPresentation;
+    WlAlphaModifierGlobal m_wlAlphaModifier;
     InputManager m_input;
 
     std::unique_ptr<IBackend> m_backend;
@@ -608,6 +765,8 @@ private:
     SlotMap<SubsurfaceId, SubsurfaceHot, SubsurfaceCold> m_subsurfaces;
     SlotMap<BufferId, BufferHot, BufferCold> m_buffers;
     SlotMap<FrameCallbackId, FrameCallbackHot, FrameCallbackCold> m_frameCallbacks;
+    SlotMap<SyncTimelineId, SyncTimelineHot, SyncTimelineCold> m_syncTimelines;
+    SlotMap<PresentationFeedbackId, PresentationFeedbackHot, PresentationFeedbackCold> m_presentationFeedbacks;
     SlotMap<RegionId, RegionHot, RegionCold> m_regions;
     SlotMap<XdgPositionerId, XdgPositionerHot, XdgPositionerCold> m_xdgPositioners;
     SlotMap<XdgSurfaceId, XdgSurfaceHot, XdgSurfaceCold> m_xdgSurfaces;
@@ -620,12 +779,15 @@ private:
     std::vector<ViewId> m_stackingOrder;
     std::vector<FrameCallbackId> m_pendingFrameCallbacks;
     std::vector<FrameCallbackId> m_flushCallbacksScratch;
+    std::vector<PresentationFeedbackId> m_presentedFeedbacksScratch;
     std::array<OutputDamageRing, 64> m_outputDamageRings{};
     std::array<OutputFrameScheduler, 64> m_outputSchedulers{};
     CompositorObserver m_observer{};
+    DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
     DebugRenderMode m_debugMode = DebugRenderMode::None;
     std::array<float, 4> m_backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
+    std::optional<std::uint64_t> m_clockOverrideNs;
     std::uint64_t m_usedOutputBits = 0;
     std::size_t m_lastFlattenedDrawCount = 0;
     bool m_testMode = false;

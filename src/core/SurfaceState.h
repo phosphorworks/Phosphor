@@ -50,6 +50,17 @@ struct SubsurfacePositionOp
     std::int32_t y = 0;
 };
 
+/// Explicit sync timeline acquire and release points captured at wl_surface.commit.
+struct SyncPointSnapshot
+{
+    bool hasAcquire = false;
+    SyncTimelineId acquireTimeline;
+    std::uint64_t acquirePoint = 0;
+    bool hasRelease = false;
+    SyncTimelineId releaseTimeline;
+    std::uint64_t releasePoint = 0;
+};
+
 /// Double-buffered surface state snapshot captured at wl_surface.commit.
 /// Keeps synced extension state inside each queued commit so later pending
 /// requests never leak into earlier queued commits (workspace#32 section 2).
@@ -76,6 +87,24 @@ struct SurfaceStateSnapshot
     /// Generational handles for frame callbacks registered prior to this commit.
     std::vector<FrameCallbackId> frameCallbacks;
 
+    /// Generational handles for wp_presentation_feedback objects queued prior to this commit.
+    std::vector<PresentationFeedbackId> presentationFeedbacks;
+
+    /// Explicit sync points attached to this commit (wp_linux_drm_syncobj_v1).
+    SyncPointSnapshot syncPoints;
+
+    /// FIFO barrier flags captured at commit (wp_fifo_v1).
+    bool fifoSetBarrier = false;
+    bool fifoWaitBarrier = false;
+
+    /// Monotonic commit target timestamp (wp_commit_timing_v1).
+    bool hasCommitTimestamp = false;
+    std::uint64_t commitTargetTimeNs = 0;
+
+    /// Double-buffered alpha multiplier (wp_alpha_modifier_v1).
+    bool alphaMultiplierChanged = false;
+    float alphaMultiplier = 1.0f;
+
     /// Synced xdg_surface / xdg_toplevel / xdg_popup extension state snapshot.
     XdgSurfaceSyncState xdgState;
 
@@ -100,6 +129,8 @@ struct CommittedSurfaceHot
 {
     BufferId buffer;
     OutputId primaryOutput;
+    SyncTimelineId releaseTimeline;
+    std::uint64_t releasePoint = 0;
     std::uint64_t activeOutputsMask = 0;
     std::int32_t bufferWidth = 0;
     std::int32_t bufferHeight = 0;
@@ -113,7 +144,13 @@ struct CommittedSurfaceHot
     std::optional<RectI> windowGeometry;
     std::uint64_t contentSerial = 0;
     std::uint32_t shmFormat = 0;
+    std::uint32_t drmFormat = 0;
+    std::uint32_t dmabufFlags = 0;
+    float alphaMultiplier = 1.0f;
     bool isShm = false;
+    bool isDmabuf = false;
+    bool hasExplicitRelease = false;
+    bool fifoBarrierActive = false;
     bool bufferHeld = false;
     bool hasInputRegion = false;
     bool mapped = false;

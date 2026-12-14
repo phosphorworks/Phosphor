@@ -387,6 +387,7 @@ int main(int argc, char* argv[])
         gpuDevice.shutdown();
         return 1;
     }
+    renderer.attachCompositor(compositor);
 
     if (hasXkbOverride) {
         const Phosphor::KeyboardConfig currentKb = compositor.input().keyboardConfig();
@@ -527,6 +528,7 @@ int main(int argc, char* argv[])
         wl_event_source_remove(sigTermSource);
     }
     compositor.input().setCommandRunner(nullptr, nullptr);
+    renderer.detachCompositor(compositor);
     compositor.shutdown();
     renderer.shutdown();
     gpuDevice.shutdown();

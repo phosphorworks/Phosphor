@@ -95,6 +95,12 @@ struct XdgPopupTag
 struct XdgPositionerTag
 {
 };
+struct SyncTimelineTag
+{
+};
+struct PresentationFeedbackTag
+{
+};
 
 using ClientId = Handle<ClientTag>;
 using SurfaceId = Handle<SurfaceTag>;
@@ -111,6 +117,8 @@ using XdgSurfaceId = Handle<XdgSurfaceTag>;
 using XdgToplevelId = Handle<XdgToplevelTag>;
 using XdgPopupId = Handle<XdgPopupTag>;
 using XdgPositionerId = Handle<XdgPositionerTag>;
+using SyncTimelineId = Handle<SyncTimelineTag>;
+using PresentationFeedbackId = Handle<PresentationFeedbackTag>;
 
 } // namespace Phosphor
 

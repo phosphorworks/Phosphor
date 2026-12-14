@@ -29,6 +29,23 @@ namespace {
     }
 }
 
+[[nodiscard]] QuadFormatFlags formatFlagsForDmabuf(std::uint32_t drmFormat, std::uint32_t dmabufFlags) noexcept
+{
+    QuadFormatFlags flags = QuadFormatFlags::None;
+    // ARGB8888/XRGB8888 import natively as VK_FORMAT_B8G8R8A8_UNORM (hardware swizzled);
+    // ARGB2101010/XRGB2101010 import as A2B10G10R10 and swap R/B in the shader (workspace#32).
+    if (drmFormat == DRM_FORMAT_ARGB2101010 || drmFormat == DRM_FORMAT_XRGB2101010) {
+        flags = flags | QuadFormatFlags::SwizzleRB;
+    }
+    if (isDrmFormatOpaque(drmFormat)) {
+        flags = flags | QuadFormatFlags::IgnoreAlpha;
+    }
+    if ((dmabufFlags & kDmabufFlagYInvert) != 0) {
+        flags = flags | QuadFormatFlags::YInvert;
+    }
+    return flags;
+}
+
 [[nodiscard]] bool isFractionalScale(double scale) noexcept
 {
     return std::abs(scale - std::round(scale)) > 1e-4;
@@ -178,6 +195,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             item.bufferTransform = sh->committed.bufferTransform;
             if (sh->committed.isShm) {
                 item.formatFlags = formatFlagsForShm(sh->committed.shmFormat);
+            } else if (sh->committed.isDmabuf) {
+                item.formatFlags = formatFlagsForDmabuf(sh->committed.drmFormat, sh->committed.dmabufFlags);
             }
             outPlan.draws.push_back(item);
         }
@@ -219,8 +238,12 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                         cursorItem.surface = cursor.surface;
                         cursorItem.buffer = csh->committed.buffer;
                         cursorItem.bufferTransform = csh->committed.bufferTransform;
+                        cursorItem.opacity = csh->committed.alphaMultiplier;
                         if (csh->committed.isShm) {
                             cursorItem.formatFlags = formatFlagsForShm(csh->committed.shmFormat);
+                        } else if (csh->committed.isDmabuf) {
+                            cursorItem.formatFlags =
+                                formatFlagsForDmabuf(csh->committed.drmFormat, csh->committed.dmabufFlags);
                         }
                     } else {
                         cursorItem.op = DrawOpKind::SolidRect;
@@ -252,6 +275,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.directScanoutEligible = totalVisibleEntries == 1 && !cursorOnOutput && outPlan.debugOverlays.empty()
         && outPlan.draws.size() == 1 && outPlan.draws[0].op == DrawOpKind::TexturedSurface && outPlan.draws[0].opaque
         && outPlan.draws[0].opacity >= 0.999f && outPlan.draws[0].bufferTransform == oh->transform
+        && !hasQuadFormatFlag(outPlan.draws[0].formatFlags, QuadFormatFlags::YInvert)
         && outPlan.draws[0].dstPixels.x == 0 && outPlan.draws[0].dstPixels.y == 0
         && outPlan.draws[0].dstPixels.width == oh->pixelWidth && outPlan.draws[0].dstPixels.height == oh->pixelHeight
         && outPlan.draws[0].cornerRadiiPx == std::array<std::uint16_t, 4>{0, 0, 0, 0};

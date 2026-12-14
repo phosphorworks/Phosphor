@@ -127,34 +127,8 @@ endif()
 add_test(NAME test_phase3_nested COMMAND test_phase3_nested)
 phosphor_configure_test_properties(test_phase3_nested)
 
-set(LINUX_DMABUF_SERVER_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/linux-dmabuf-v1-server-protocol.h")
-add_custom_command(
-    OUTPUT "${LINUX_DMABUF_SERVER_HEADER}"
-    COMMAND "${WAYLAND_SCANNER}" server-header
-            "${PHOSPHOR_LINUX_DMABUF_XML}"
-            "${LINUX_DMABUF_SERVER_HEADER}"
-    DEPENDS "${PHOSPHOR_LINUX_DMABUF_XML}"
-    VERBATIM
-)
-
-set(TEST_PHASE3_DMABUF_EXTRA_SOURCES)
-if(EXISTS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}")
-    set(LINUX_DRM_SYNCOBJ_SERVER_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/linux-drm-syncobj-v1-server-protocol.h")
-    add_custom_command(
-        OUTPUT "${LINUX_DRM_SYNCOBJ_SERVER_HEADER}"
-        COMMAND "${WAYLAND_SCANNER}" server-header
-                "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}"
-                "${LINUX_DRM_SYNCOBJ_SERVER_HEADER}"
-        DEPENDS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}"
-        VERBATIM
-    )
-    list(APPEND TEST_PHASE3_DMABUF_EXTRA_SOURCES "${LINUX_DRM_SYNCOBJ_SERVER_HEADER}")
-endif()
-
 add_executable(test_phase3_dmabuf
     test_phase3_dmabuf.cpp
-    "${LINUX_DMABUF_SERVER_HEADER}"
-    ${TEST_PHASE3_DMABUF_EXTRA_SOURCES}
 )
 target_link_libraries(test_phase3_dmabuf
     PRIVATE
@@ -237,3 +211,46 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase4_input COMMAND test_phase4_input)
 phosphor_configure_test_properties(test_phase4_input)
+
+set(TEST_PHASE5_EXTRA_HEADERS)
+if(EXISTS "${PHOSPHOR_FIFO_V1_XML}")
+    phosphor_add_test_client_header(TEST_FIFO_CLIENT_HDR "${PHOSPHOR_FIFO_V1_XML}" "fifo-v1")
+    list(APPEND TEST_PHASE5_EXTRA_HEADERS "${TEST_FIFO_CLIENT_HDR}")
+endif()
+if(EXISTS "${PHOSPHOR_COMMIT_TIMING_V1_XML}")
+    phosphor_add_test_client_header(TEST_COMMIT_TIMING_CLIENT_HDR "${PHOSPHOR_COMMIT_TIMING_V1_XML}" "commit-timing-v1")
+    list(APPEND TEST_PHASE5_EXTRA_HEADERS "${TEST_COMMIT_TIMING_CLIENT_HDR}")
+endif()
+if(EXISTS "${PHOSPHOR_ALPHA_MODIFIER_V1_XML}")
+    phosphor_add_test_client_header(TEST_ALPHA_MODIFIER_CLIENT_HDR "${PHOSPHOR_ALPHA_MODIFIER_V1_XML}" "alpha-modifier-v1")
+    list(APPEND TEST_PHASE5_EXTRA_HEADERS "${TEST_ALPHA_MODIFIER_CLIENT_HDR}")
+endif()
+
+add_executable(test_phase5_dmabuf_sync
+    test_phase5_dmabuf_sync.cpp
+    ${TEST_PHASE5_EXTRA_HEADERS}
+)
+target_include_directories(test_phase5_dmabuf_sync
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase5_dmabuf_sync
+    PRIVATE
+        phosphor_core
+        phosphor_wayland_backend
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::LIBDRM
+        Vulkan::Headers
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase5_dmabuf_sync PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase5_dmabuf_sync COMMAND test_phase5_dmabuf_sync)
+phosphor_configure_test_properties(test_phase5_dmabuf_sync)

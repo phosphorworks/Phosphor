@@ -39,7 +39,8 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
         if (!sh || !sh->committed.mapped) {
             return;
         }
-        const bool formatOpaque = sh->committed.isShm && isShmFormatOpaque(sh->committed.shmFormat);
+        const bool formatOpaque = (sh->committed.isShm && isShmFormatOpaque(sh->committed.shmFormat))
+            || (sh->committed.isDmabuf && isDrmFormatOpaque(sh->committed.drmFormat));
         if (formatOpaque || hasNodeFlag(entry.flags, NodeFlags::Opaque)) {
             outOpaque.add(entry.globalGeometry);
         } else if (sc && !sc->committedRegions.opaqueRegion.isEmpty()) {

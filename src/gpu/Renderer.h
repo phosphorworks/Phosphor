@@ -5,6 +5,7 @@
 
 #include <core/FramePlan.h>
 #include <core/Handle.h>
+#include <gpu/ClientDmabufPool.h>
 #include <gpu/DmabufSwapchain.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/HeadlessSwapchain.h>
@@ -64,6 +65,15 @@ public:
 
     [[nodiscard]] bool init(GpuDevice* device);
     void shutdown();
+
+    /// Wire client dma-buf import, feedback formats, and release barriers into @p compositor.
+    void attachCompositor(Compositor& compositor);
+    void detachCompositor(Compositor& compositor) noexcept;
+
+    [[nodiscard]] const ClientDmabufPool& dmabufPool() const noexcept
+    {
+        return m_dmabufPool;
+    }
 
     [[nodiscard]] bool isInitialized() const noexcept
     {
@@ -153,6 +163,7 @@ private:
     {
         const QuadDrawItem* item = nullptr;
         SurfaceTextureEntry* surfaceTex = nullptr;
+        ClientDmabufPool::ImportedEntry* dmabufTex = nullptr;
         PooledRenderTarget* offscreenSrc = nullptr;
         std::uint32_t uboSlot = 0;
         bool blendEnabled = false;
@@ -191,9 +202,14 @@ private:
     [[nodiscard]] bool loadShaders();
     [[nodiscard]] bool ensureUboCapacity(std::size_t requiredDraws);
     [[nodiscard]] bool ensureSurfaceSrb(SurfaceTextureEntry& entry);
+    [[nodiscard]] bool ensureDmabufSrb(ClientDmabufPool::ImportedEntry& entry);
     [[nodiscard]] QRhiGraphicsPipeline* pipelineFor(QRhiRenderPassDescriptor* rpDesc, bool textured, bool blendEnabled);
     [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
                                                         QRhiCommandBuffer* cb);
+    static bool handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc);
+    static void handleDestroyDmabuf(void* userData, BufferId bufferId);
+    static bool handleQueueDmabufRelease(void* userData, BufferId bufferId, SyncTimelineId releaseTimeline,
+                                         std::uint64_t releasePoint, bool releaseOwnership);
     void fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, std::int32_t rtHeight,
                         QuadParamsStd140& outParams) const noexcept;
     void emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc, std::int32_t rtWidth, std::int32_t rtHeight,
@@ -205,10 +221,12 @@ private:
 
     GpuDevice* m_device = nullptr;
     RenderTargetPool m_rtPool;
+    ClientDmabufPool m_dmabufPool;
     std::unordered_map<OutputId, std::unique_ptr<HeadlessSwapchain>> m_swapchains;
     std::unordered_map<OutputId, std::unique_ptr<DmabufSwapchain>> m_dmabufSwapchains;
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
+    std::vector<BufferId> m_frameDmabufScratch;
     std::vector<AcquiredTarget> m_acquiredTargetsScratch;
     std::vector<std::size_t> m_presentedPassIndicesScratch;
 

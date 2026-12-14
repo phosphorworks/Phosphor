@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <backend/DmabufTypes.h>
+#include <core/Handle.h>
+
+#include <cstdint>
+#include <memory>
+#include <sys/types.h>
+#include <unordered_map>
+#include <vector>
+
+struct wl_client;
+struct wl_display;
+struct wl_global;
+struct wl_resource;
+
+namespace Phosphor {
+
+class Compositor;
+
+/**
+ * @brief Server implementation of zwp_linux_dmabuf_v1 (version 5) with feedback
+ *        and buffer params validation/import at creation time (workspace#6, #32).
+ */
+class WlDmabufGlobal
+{
+public:
+    WlDmabufGlobal() = default;
+    ~WlDmabufGlobal();
+
+    WlDmabufGlobal(const WlDmabufGlobal&) = delete;
+    WlDmabufGlobal& operator=(const WlDmabufGlobal&) = delete;
+
+    [[nodiscard]] bool init(Compositor* compositor, wl_display* display);
+    void shutdown();
+
+    /// Configure the advertised DRM main device and supported (format, modifier) table.
+    void setFeedbackConfig(dev_t mainDeviceId, std::vector<DrmFormatModifier> formats);
+
+    [[nodiscard]] dev_t mainDeviceId() const noexcept
+    {
+        return m_mainDeviceId;
+    }
+
+    [[nodiscard]] const std::vector<DrmFormatModifier>& formats() const noexcept
+    {
+        return m_formats;
+    }
+
+    /// Look up BufferId for a wl_buffer created by this global (returns invalid if not a dmabuf).
+    [[nodiscard]] BufferId bufferIdFromResource(wl_resource* resource) const noexcept;
+
+    /// Mark any surface feedback objects attached to @p surfaceId inert.
+    void onSurfaceDestroyed(SurfaceId surfaceId);
+
+private:
+    struct ParamsBinding
+    {
+        WlDmabufGlobal* owner = nullptr;
+        ClientDmabufDesc desc;
+        std::uint32_t planeMask = 0;
+        bool hasModifier = false;
+        bool used = false;
+
+        ~ParamsBinding()
+        {
+            desc.closeFds();
+        }
+    };
+
+    struct FeedbackBinding
+    {
+        WlDmabufGlobal* owner = nullptr;
+        SurfaceId surface;
+        bool isSurfaceFeedback = false;
+        bool inert = false;
+    };
+
+    struct BufferBinding
+    {
+        WlDmabufGlobal* owner = nullptr;
+        BufferId bufferId;
+    };
+
+    void sendFeedback(wl_resource* feedbackRes);
+    [[nodiscard]] int createSealedFormatTableFd(std::uint32_t& outByteSize) const noexcept;
+    [[nodiscard]] bool validateParams(wl_resource* paramsRes, ParamsBinding& params, std::int32_t width,
+                                      std::int32_t height, std::uint32_t format, std::uint32_t flags,
+                                      bool immediate) const;
+    [[nodiscard]] wl_resource* createDmabufWlBuffer(wl_client* client, std::uint32_t bufferIdHint,
+                                                    ParamsBinding& params, std::int32_t width, std::int32_t height,
+                                                    std::uint32_t format, std::uint32_t flags, bool immediate,
+                                                    wl_resource* paramsRes);
+
+    static void bindDmabuf(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
+    static void dmabufDestroy(wl_client* client, wl_resource* resource);
+    static void dmabufCreateParams(wl_client* client, wl_resource* resource, std::uint32_t paramsId);
+    static void dmabufGetDefaultFeedback(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void dmabufGetSurfaceFeedback(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                         wl_resource* surfaceRes);
+
+    static void paramsDestroy(wl_client* client, wl_resource* resource);
+    static void paramsAdd(wl_client* client, wl_resource* resource, std::int32_t fd, std::uint32_t planeIdx,
+                          std::uint32_t offset, std::uint32_t stride, std::uint32_t modifierHi,
+                          std::uint32_t modifierLo);
+    static void paramsCreate(wl_client* client, wl_resource* resource, std::int32_t width, std::int32_t height,
+                             std::uint32_t format, std::uint32_t flags);
+    static void paramsCreateImmed(wl_client* client, wl_resource* resource, std::uint32_t bufferId, std::int32_t width,
+                                  std::int32_t height, std::uint32_t format, std::uint32_t flags);
+
+    static void feedbackDestroy(wl_client* client, wl_resource* resource);
+    static void bufferDestroy(wl_client* client, wl_resource* resource);
+
+    Compositor* m_compositor = nullptr;
+    wl_display* m_display = nullptr;
+    wl_global* m_global = nullptr;
+    dev_t m_mainDeviceId = 0;
+    std::vector<DrmFormatModifier> m_formats;
+
+    std::unordered_map<wl_resource*, std::unique_ptr<ParamsBinding>> m_paramsBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<FeedbackBinding>> m_feedbackBindings;
+    std::unordered_map<wl_resource*, std::unique_ptr<BufferBinding>> m_bufferBindings;
+};
+
+} // namespace Phosphor

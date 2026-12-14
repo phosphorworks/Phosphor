@@ -3,16 +3,23 @@
 
 #pragma once
 
+#include <core/Handle.h>
+
 #include <array>
 #include <cerrno>
 #include <cstdint>
 
+#include <drm_fourcc.h>
 #include <linux/dma-buf.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace Phosphor {
+
+constexpr std::uint32_t kDmabufFlagYInvert = 1u << 0;
+constexpr std::uint32_t kDmabufFlagInterlaced = 1u << 1;
+constexpr std::uint32_t kDmabufFlagBottomFirst = 1u << 2;
 
 /// One DRM fourcc + 64-bit format modifier pair negotiated between host and GPU.
 struct DrmFormatModifier
@@ -23,7 +30,7 @@ struct DrmFormatModifier
     [[nodiscard]] bool operator==(const DrmFormatModifier& other) const noexcept = default;
 };
 
-/// One exported plane of a multi-plane or single-plane dma-buf image.
+/// One exported or imported plane of a multi-plane or single-plane dma-buf image.
 struct DmabufPlane
 {
     int fd = -1;
@@ -32,6 +39,66 @@ struct DmabufPlane
 };
 
 constexpr std::uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffULL;
+
+/// Client-supplied dma-buf buffer parameters (zwp_linux_buffer_params_v1).
+struct ClientDmabufDesc
+{
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::uint32_t drmFormat = 0;
+    std::uint64_t modifier = kDrmFormatModInvalid;
+    std::uint32_t flags = 0;
+    std::uint32_t planeCount = 0;
+    std::array<DmabufPlane, 4> planes{};
+
+    void closeFds() noexcept
+    {
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            if (planes[i].fd >= 0) {
+                ::close(planes[i].fd);
+                planes[i].fd = -1;
+            }
+        }
+        planeCount = 0;
+    }
+};
+
+/// Plain function-pointer hooks connecting Qt-free core Wayland dmabuf handling
+/// to the Vulkan/QRhi client dmabuf importer and release barrier tracker.
+struct DmabufBackendHooks
+{
+    void* userData = nullptr;
+    /// Import and validate a client dma-buf at params.create / create_immed time
+    /// (cached on BufferId). Does not take ownership of fds in @p desc.
+    bool (*importDmabuf)(void* userData, BufferId bufferId, const ClientDmabufDesc& desc) = nullptr;
+    /// Notify renderer that a BufferId was destroyed.
+    void (*destroyDmabuf)(void* userData, BufferId bufferId) = nullptr;
+    /// Queue an asynchronous GPU release barrier (or fence-only timeline signal when
+    /// @p releaseOwnership is false) for a previously sampled buffer.
+    /// Returns true if the renderer will invoke Compositor::completeDmabufRelease();
+    /// returns false if the buffer was never sampled and may release immediately on CPU.
+    bool (*queueDmabufRelease)(void* userData, BufferId bufferId, SyncTimelineId releaseTimeline,
+                               std::uint64_t releasePoint, bool releaseOwnership) = nullptr;
+};
+
+[[nodiscard]] inline bool isDrmFormatOpaque(std::uint32_t drmFormat) noexcept
+{
+    switch (drmFormat) {
+    case DRM_FORMAT_XRGB8888:
+    case DRM_FORMAT_XBGR8888:
+    case DRM_FORMAT_RGBX8888:
+    case DRM_FORMAT_BGRX8888:
+    case DRM_FORMAT_XRGB2101010:
+    case DRM_FORMAT_XBGR2101010:
+    case DRM_FORMAT_RGBX1010102:
+    case DRM_FORMAT_BGRX1010102:
+    case DRM_FORMAT_XBGR16161616F:
+    case DRM_FORMAT_XRGB16161616F:
+        return true;
+    default:
+        return false;
+    }
+}
 
 /// Non-owning descriptor of a GPU-exported dma-buf swapchain image.
 /// The swapchain owns the underlying file descriptors until retired.
