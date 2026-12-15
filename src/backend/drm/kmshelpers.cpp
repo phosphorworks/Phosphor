@@ -401,7 +401,8 @@ std::vector<KmsAssignment> matchConnectorsToCrtcs(const std::vector<KmsConnector
     std::vector<std::size_t> activeConnIndices;
     activeConnIndices.reserve(connectors.size());
     for (std::size_t i = 0; i < connectors.size(); ++i) {
-        if (connectors[i].connected && connectors[i].possibleCrtcsMask != 0) {
+        if (connectors[i].connected && connectors[i].possibleCrtcsMask != 0 && !connectors[i].isWriteback
+            && connectors[i].connectorType != DRM_MODE_CONNECTOR_WRITEBACK) {
             activeConnIndices.push_back(i);
         }
     }

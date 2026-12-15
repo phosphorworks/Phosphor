@@ -37,6 +37,11 @@ public:
         // Physical drivers return EOPNOTSUPP, which is expected and non-fatal.
         (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1);
 #endif
+#ifdef DRM_CLIENT_CAP_WRITEBACK_CONNECTORS
+        // Expose writeback connectors for DRM scanout capture (for example vkms).
+        // Drivers without writeback support return EOPNOTSUPP, which is non-fatal.
+        (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_WRITEBACK_CONNECTORS, 1);
+#endif
 
         std::uint64_t val = 0;
         outCursorW = (drmGetCap(drmFd, DRM_CAP_CURSOR_WIDTH, &val) == 0 && val > 0 && val <= 4096)
@@ -131,6 +136,7 @@ public:
             info.connectorTypeId = conn->connector_type_id;
             info.name = formatConnectorName(conn->connector_type, conn->connector_type_id);
             info.connected = (conn->connection == DRM_MODE_CONNECTED);
+            info.isWriteback = (conn->connector_type == DRM_MODE_CONNECTOR_WRITEBACK);
             info.currentEncoderId = conn->encoder_id;
             info.physicalWidthMm = static_cast<std::int32_t>(conn->mmWidth);
             info.physicalHeightMm = static_cast<std::int32_t>(conn->mmHeight);
@@ -223,6 +229,10 @@ public:
                     } else if (std::strcmp(prop->name, "vrr_capable") == 0) {
                         info.props.vrrCapable = prop->prop_id;
                         info.vrrCapable = (val != 0);
+                    } else if (std::strcmp(prop->name, "WRITEBACK_FB_ID") == 0) {
+                        info.props.writebackFbId = prop->prop_id;
+                    } else if (std::strcmp(prop->name, "WRITEBACK_OUT_FENCE_PTR") == 0) {
+                        info.props.writebackOutFencePtr = prop->prop_id;
                     }
                     drmModeFreeProperty(prop);
                 }

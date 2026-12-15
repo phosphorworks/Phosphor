@@ -70,6 +70,8 @@ struct ConnectorPropIds
     std::uint32_t hdrOutputMetadata = 0;
     std::uint32_t colorspace = 0;
     std::uint32_t vrrCapable = 0;
+    std::uint32_t writebackFbId = 0;
+    std::uint32_t writebackOutFencePtr = 0;
 };
 
 /// Cached property IDs for a DRM CRTC.
@@ -116,6 +118,7 @@ struct KmsConnectorInfo
     std::uint32_t connectorTypeId = 0;
     std::string name;
     bool connected = false;
+    bool isWriteback = false;
     std::uint32_t currentEncoderId = 0;
     std::uint32_t currentCrtcId = 0;
     std::uint32_t possibleCrtcsMask = 0;

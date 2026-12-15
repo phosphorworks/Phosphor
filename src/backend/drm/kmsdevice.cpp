@@ -5,10 +5,13 @@
 #include <backend/drm/KmsHelpers.h>
 
 #include <drm_fourcc.h>
+#include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drmMode.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <unordered_set>
@@ -2149,6 +2152,135 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
     out->flipPending = true;
     out->cursorCommitPending = false;
     return true;
+}
+
+const KmsConnectorInfo* KmsDevice::findWritebackConnector(const KmsOutput& out) const noexcept
+{
+    if (out.pipeIndex >= 32) {
+        return nullptr;
+    }
+    const std::uint32_t pipeBit = 1u << out.pipeIndex;
+    for (const KmsConnectorInfo& conn : m_connectors) {
+        if ((conn.isWriteback || conn.connectorType == DRM_MODE_CONNECTOR_WRITEBACK)
+            && (conn.possibleCrtcsMask & pipeBit) != 0 && conn.props.crtcId != 0 && conn.props.writebackFbId != 0
+            && conn.props.writebackOutFencePtr != 0) {
+            return &conn;
+        }
+    }
+    return nullptr;
+}
+
+bool KmsDevice::hasWritebackConnector(OutputId outputId) const noexcept
+{
+    if (!m_initialized) {
+        return false;
+    }
+    const KmsOutput* const out = findOutputById(outputId);
+    return out && findWritebackConnector(*out) != nullptr;
+}
+
+bool KmsDevice::captureWritebackFrame(OutputId outputId, std::vector<std::uint8_t>& outXrgb, std::int32_t& outWidth,
+                                      std::int32_t& outHeight, int timeoutMs)
+{
+    outXrgb.clear();
+    outWidth = 0;
+    outHeight = 0;
+    if (!m_initialized || !m_sessionActive || !m_ops || m_drmFd < 0) {
+        return false;
+    }
+    const KmsOutput* const out = findOutputById(outputId);
+    if (!out || !out->enabled || !out->powerOn || out->flipPending || out->currentFbId == 0 || out->fullModesetRequired
+        || out->pipeIndex >= 32 || out->currentMode.width <= 0 || out->currentMode.height <= 0) {
+        return false;
+    }
+    const KmsConnectorInfo* const wbConn = findWritebackConnector(*out);
+    if (!wbConn) {
+        return false;
+    }
+
+    const std::uint32_t w = static_cast<std::uint32_t>(out->currentMode.width);
+    const std::uint32_t h = static_cast<std::uint32_t>(out->currentMode.height);
+    KmsDumbBuffer wbBuf{};
+    if (!m_ops->createDumbBuffer(m_drmFd, w, h, DRM_FORMAT_XRGB8888, wbBuf)) {
+        return false;
+    }
+    const std::uint64_t rowBytes = static_cast<std::uint64_t>(w) * 4u;
+    if (!wbBuf.mapped || wbBuf.fbId == 0 || wbBuf.pitch < rowBytes
+        || wbBuf.size < static_cast<std::uint64_t>(wbBuf.pitch) * h) {
+        m_ops->destroyDumbBuffer(m_drmFd, wbBuf);
+        return false;
+    }
+
+    std::int32_t outFenceFd = -1;
+    const std::uint64_t outFencePtr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&outFenceFd));
+    const std::array<AtomicPropUpdate, 3> captureUpdates{{
+        {wbConn->connectorId, wbConn->props.crtcId, out->crtcId},
+        {wbConn->connectorId, wbConn->props.writebackFbId, wbBuf.fbId},
+        {wbConn->connectorId, wbConn->props.writebackOutFencePtr, outFencePtr},
+    }};
+    const int commitRc = m_ops->atomicCommit(m_drmFd, captureUpdates, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    if (commitRc != 0) {
+        if (outFenceFd >= 0) {
+            ::close(outFenceFd);
+        }
+        m_ops->destroyDumbBuffer(m_drmFd, wbBuf);
+        return false;
+    }
+
+    bool fenceOk = false;
+    if (outFenceFd >= 0) {
+        auto monotonicNowMs = []() noexcept -> std::int64_t {
+            struct timespec ts{};
+            if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+                return 0;
+            }
+            return static_cast<std::int64_t>(ts.tv_sec) * 1000LL + static_cast<std::int64_t>(ts.tv_nsec / 1'000'000L);
+        };
+        const std::int64_t deadlineMs = monotonicNowMs() + std::max(0, timeoutMs);
+        while (true) {
+            const std::int64_t remaining = deadlineMs - monotonicNowMs();
+            const int waitMs = remaining > 0 ? static_cast<int>(std::min<std::int64_t>(remaining, 1000LL)) : 0;
+            struct pollfd pfd{};
+            pfd.fd = outFenceFd;
+            pfd.events = POLLIN;
+            const int prc = ::poll(&pfd, 1, waitMs);
+            if (prc > 0) {
+                fenceOk = (pfd.revents & POLLIN) != 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0;
+                break;
+            }
+            if (prc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (remaining <= 0) {
+                break;
+            }
+        }
+        ::close(outFenceFd);
+        outFenceFd = -1;
+    }
+
+    const std::array<AtomicPropUpdate, 2> detachUpdates{{
+        {wbConn->connectorId, wbConn->props.crtcId, 0},
+        {wbConn->connectorId, wbConn->props.writebackFbId, 0},
+    }};
+    const int detachRc = m_ops->atomicCommit(m_drmFd, detachUpdates, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+
+    const bool ok = fenceOk && (detachRc == 0);
+    if (ok) {
+        outXrgb.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            std::memcpy(outXrgb.data() + static_cast<std::size_t>(y) * rowBytes,
+                        wbBuf.mapped + static_cast<std::size_t>(y) * wbBuf.pitch, static_cast<std::size_t>(rowBytes));
+        }
+        outWidth = out->currentMode.width;
+        outHeight = out->currentMode.height;
+    }
+
+    m_ops->destroyDumbBuffer(m_drmFd, wbBuf);
+    return ok;
 }
 
 bool KmsDevice::ensureCursorBuffers(KmsOutput& out)
