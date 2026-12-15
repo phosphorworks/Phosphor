@@ -3,6 +3,8 @@
 
 #include <placement/PhosphorHost.h>
 
+#include <PhosphorIdentity/WindowId.h>
+
 #include "xdg-shell-server-protocol.h"
 
 #include <algorithm>
@@ -23,6 +25,24 @@ using PhosphorCompositor::WindowId;
 using PhosphorCompositor::WindowRoleFlags;
 using PhosphorCompositor::WindowSnapshot;
 using PhosphorCompositor::WindowStateFlags;
+
+void PhosphorHost::setCanonicalIdResolver(CanonicalIdResolver resolver)
+{
+    m_canonicalIdResolver = std::move(resolver);
+}
+
+QString PhosphorHost::canonicalIdFor(ViewId vid, const ViewCold& vc) const
+{
+    if (m_canonicalIdResolver) {
+        const QString resolved = m_canonicalIdResolver(vid);
+        if (!resolved.isEmpty()) {
+            return resolved;
+        }
+    }
+    const QString stableId = toQString(vc.stableId);
+    const QString appId = toQString(vc.appId);
+    return appId.isEmpty() ? stableId : PhosphorIdentity::WindowId::buildCompositeId(appId, stableId);
+}
 
 PhosphorHost::PhosphorHost(Compositor* compositor, QObject* parent)
     : QObject(parent)
@@ -213,7 +233,7 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     const RectI pendingFrame = m_compositor->contentToFrameGeometry(vid, pendingContent);
     snap.pendingGeometry = QRectF(pendingFrame.x, pendingFrame.y, pendingFrame.width, pendingFrame.height);
     snap.protocol = ClientProtocol::Wayland;
-    snap.stableId = toQString(vc->stableId);
+    snap.stableId = canonicalIdFor(vid, *vc);
     snap.appId = toQString(vc->appId);
     snap.windowClass = snap.appId;
     snap.caption = toQString(vc->title);
@@ -245,6 +265,9 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     }
     if (vh->noBorder) {
         state |= WindowStateFlags::NoBorder;
+    }
+    if (vh->serverDecorations) {
+        state |= WindowStateFlags::HasServerDecoration | WindowStateFlags::UserCanSetNoBorder;
     }
     if (vh->sticky) {
         state |= WindowStateFlags::OnAllDesktops;
@@ -333,6 +356,29 @@ QVector<WindowId> PhosphorHost::stackingOrder() const
     return result;
 }
 
+WindowId PhosphorHost::findWindowByStableId(const QString& stableId) const
+{
+    if (!m_compositor || stableId.isEmpty()) {
+        return {};
+    }
+    const QString instanceId = PhosphorIdentity::WindowId::extractInstanceId(stableId);
+    if (instanceId.isEmpty()) {
+        return {};
+    }
+    const QByteArray utf8 = instanceId.toUtf8();
+    const ViewId vid =
+        m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    if (!vid.isValid()) {
+        return {};
+    }
+    const ViewHot* const vh = m_compositor->views().hot(vid);
+    const ViewCold* const vc = m_compositor->views().cold(vid);
+    if (!vh || !vh->mapped || !vc) {
+        return {};
+    }
+    return canonicalIdFor(vid, *vc) == stableId ? toWindowId(vid) : WindowId{};
+}
+
 WindowId PhosphorHost::activeWindow() const
 {
     if (!m_compositor) {
@@ -418,7 +464,10 @@ void PhosphorHost::applyGeometry(WindowId id, const QRectF& geometry, GeometryAp
         std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(geometry.height()))),
     };
     const RectI contentRect = m_compositor->frameToContentGeometry(vid, frameRect);
-    (void)m_compositor->setViewGeometry(vid, contentRect, hasFlag(flags, GeometryApplyFlags::Interactive));
+    const bool raw = hasFlag(flags, GeometryApplyFlags::Raw);
+    const bool interactive = !raw && hasFlag(flags, GeometryApplyFlags::Interactive);
+    const bool skipAnim = raw || hasFlag(flags, GeometryApplyFlags::SkipAnimation);
+    (void)m_compositor->setViewGeometry(vid, contentRect, interactive, /*forceConfigure=*/false, skipAnim);
 }
 
 void PhosphorHost::moveToOutput(WindowId id, PhosphorCompositor::OutputId outputId)

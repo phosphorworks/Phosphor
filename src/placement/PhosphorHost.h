@@ -14,6 +14,7 @@
 #include <QVector>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 
@@ -60,6 +61,10 @@ public:
     /// Convert xdg_toplevel_resize_edge bitmask to PhosphorCompositor::MoveResizeEdge.
     [[nodiscard]] static PhosphorCompositor::MoveResizeEdge toMoveResizeEdge(std::uint32_t xdgEdges) noexcept;
 
+    /// Optional resolver returning the canonical composite window ID for a live ViewId.
+    using CanonicalIdResolver = std::function<QString(ViewId)>;
+    void setCanonicalIdResolver(CanonicalIdResolver resolver);
+
     // ── Compositor -> Host observer fan-out triggers ─────────────────────
     void notifyWindowAdded(ViewId id);
     void notifyWindowClosed(ViewId id);
@@ -83,6 +88,7 @@ public:
     outputSnapshot(PhosphorCompositor::OutputId id) const override;
 
     [[nodiscard]] QVector<PhosphorCompositor::WindowId> stackingOrder() const override;
+    [[nodiscard]] PhosphorCompositor::WindowId findWindowByStableId(const QString& stableId) const override;
     [[nodiscard]] PhosphorCompositor::WindowId activeWindow() const override;
     [[nodiscard]] QPointF cursorPosition() const override;
     [[nodiscard]] QVector<PhosphorCompositor::OutputSnapshot> outputs() const override;
@@ -120,8 +126,10 @@ private:
     void dispatchToObservers(Fn&& fn);
 
     [[nodiscard]] static QString toQString(std::string_view sv);
+    [[nodiscard]] QString canonicalIdFor(ViewId vid, const ViewCold& vc) const;
 
     Compositor* m_compositor = nullptr;
+    CanonicalIdResolver m_canonicalIdResolver;
     QVector<PhosphorCompositor::IHostObserver*> m_observers;
     std::unordered_map<PhosphorCompositor::TimerToken, PendingTimer> m_timers;
     std::uint64_t m_nextTimerToken = 1;

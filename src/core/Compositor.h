@@ -558,6 +558,8 @@ struct PlacementObserver
     void* userData = nullptr;
     void (*onOutputAdded)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
     void (*onOutputUpdated)(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold) = nullptr;
+    /// Fired before removeOutput() reassigns views or erases the output so observers can capture evacuees.
+    void (*onOutputAboutToBeRemoved)(void* userData, OutputId id) = nullptr;
     void (*onOutputRemoved)(void* userData, OutputId id) = nullptr;
     void (*onOutputWorkAreaChanged)(void* userData, OutputId id, const OutputHot& hot,
                                     const OutputCold& cold) = nullptr;
@@ -1230,7 +1232,8 @@ public:
     [[nodiscard]] bool isViewFullscreen(ViewId viewId) const noexcept;
     [[nodiscard]] ViewSizeHints effectiveViewSizeHints(ViewId viewId) const noexcept;
 
-    bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false);
+    bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false,
+                         bool skipAnimation = false);
     bool setViewFloating(ViewId viewId, bool floating);
     bool setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure = false);
     bool setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure = false, OutputId targetOutput = {});

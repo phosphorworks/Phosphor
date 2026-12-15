@@ -2431,6 +2431,135 @@ private Q_SLOTS:
         QCOMPARE(comp.stackingOrder().size(), std::size_t{0});
         QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
     }
+
+    void testStage3SharedHandlersAndDecorationManager()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs;
+        specs.push_back(OutputSpec{"OUT-1", 1920, 1080, 60000, 0, 0, 1.0});
+        specs.push_back(OutputSpec{"OUT-2", 1920, 1080, 60000, 1920, 0, 1.0});
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        const auto shutdownGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        QCOMPARE(comp.outputs().ids().size(), std::size_t{2});
+        const OutputId out2 = comp.outputs().ids().at(1);
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-stage3");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        const auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        QVERIFY(placement.decorationManager() != nullptr);
+        QVERIFY(placement.snapAssistHandler() != nullptr);
+        QVERIFY(placement.snapHandler() != nullptr);
+        QVERIFY(placement.screenChangeHandler() != nullptr);
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win1;
+        TestToplevel win2;
+        TestToplevel win3;
+        // Two windows share one appId to test exact canonical-ID exclusion in Snap Assist.
+        QVERIFY(win1.create(client, comp, "org.phosphor.s3a", "Stage3 A1", 640, 480));
+        QVERIFY(win2.create(client, comp, "org.phosphor.s3a", "Stage3 A2", 640, 480));
+        QVERIFY(win3.create(client, comp, "org.phosphor.s3b", "Stage3 B", 640, 480));
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+            client.pump(comp);
+            comp.applyCommits();
+        }
+        QCOMPARE(comp.stackingOrder().size(), std::size_t{3});
+        const ViewId v1 = comp.stackingOrder().at(0);
+        const ViewId v2 = comp.stackingOrder().at(1);
+        const ViewId v3 = comp.stackingOrder().at(2);
+        const QString canon1 = placement.canonicalIdForView(v1);
+        const QString canon2 = placement.canonicalIdForView(v2);
+        const QString canon3 = placement.canonicalIdForView(v3);
+        QVERIFY(canon1.contains(QLatin1Char('|')));
+        QVERIFY(canon2.contains(QLatin1Char('|')));
+        QVERIFY(canon3.contains(QLatin1Char('|')));
+
+        // 1. PhosphorHost::findWindowByStableId matches exact canonical IDs, and DecorationManager toggles SSD.
+        QCOMPARE(placement.host()->findWindowByStableId(canon1), PhosphorHost::toWindowId(v1));
+        QCOMPARE(placement.host()->findWindowByStableId(canon2), PhosphorHost::toWindowId(v2));
+        QVERIFY(!placement.host()->findWindowByStableId(QStringLiteral("missing")).isValid());
+        // Bare instance suffix must not fuzzy-match a composite canonical ID.
+        const QString bare1 = QString::fromStdString(comp.views().cold(v1)->stableId);
+        QVERIFY(!placement.host()->findWindowByStableId(bare1).isValid());
+
+        // Enable SSD on v1 so DecorationManager physically toggles noBorder.
+        comp.setViewServerDecorations(v1, true);
+        QVERIFY(!comp.views().hot(v1)->noBorder);
+        placement.decorationManager()->setRuleOverride(canon1, true);
+        QVERIFY(placement.decorationManager()->isBorderless(canon1));
+        QVERIFY(comp.views().hot(v1)->noBorder);
+        placement.decorationManager()->setRuleOverride(canon1, std::nullopt);
+        QVERIFY(!placement.decorationManager()->isBorderless(canon1));
+        QVERIFY(!comp.views().hot(v1)->noBorder);
+
+        // 2. PlacementSnapAssistHandler excludes both the exact excluded window and snapped windows
+        //    even when two windows share the same appId.
+        const auto candidates =
+            placement.snapAssistHandler()->buildCandidates(canon1, QStringLiteral("OUT-1"), QSet<QString>{canon3});
+        QCOMPARE(candidates.size(), 1);
+        QCOMPARE(candidates[0].windowId, canon2);
+        QCOMPARE(candidates[0].compositorHandle, QString::number(PhosphorHost::toWindowId(v2).value));
+
+        // 3. PlacementSnapHandler stores pre-snap geometry under the canonical ID recognized by WindowTracker.
+        QVERIFY(placement.snapHandler()->storePreSnapGeometry(PhosphorHost::toWindowId(v1), QRectF(50, 60, 640, 480)));
+        QCoreApplication::processEvents();
+        QVERIFY(placement.runtime()->windowTracker()->hasPreTileGeometry(canon1));
+        placement.snapHandler()->adoptMinimizeFloated(canon1);
+        QVERIFY(placement.snapHandler()->isMinimizeFloated(canon1));
+
+        // 4. PlacementScreenChangeHandler captures evacuees before output removal and builds S0 settle rows.
+        QVERIFY(comp.moveViewToOutput(v2, out2));
+        QCoreApplication::processEvents();
+        QVERIFY(comp.removeOutput(out2));
+        QCoreApplication::processEvents();
+        QVERIFY(placement.screenChangeHandler()->isScreenChangeInProgress());
+        const auto settleRows = placement.screenChangeHandler()->buildSettleRows();
+        bool foundEvacueeRow = false;
+        for (const auto& row : settleRows) {
+            if (row.windowId == canon2) {
+                foundEvacueeRow = true;
+                QVERIFY(row.hasS0);
+                QCOMPARE(row.s0ScreenId, QStringLiteral("OUT-2"));
+            }
+        }
+        QVERIFY(foundEvacueeRow);
+        // Pruning the parked output record by canonical ID drops the S0 evacuee entry.
+        placement.screenChangeHandler()->noteParkDropped(canon2, QStringLiteral("OUT-2"));
+        for (const auto& row : placement.screenChangeHandler()->buildSettleRows()) {
+            if (row.windowId == canon2) {
+                QVERIFY(!row.hasS0);
+            }
+        }
+
+        // 5. Window teardown clears active DecorationManager ownership and PlacementSnapHandler state.
+        placement.decorationManager()->setRuleOverride(canon1, true);
+        QVERIFY(placement.decorationManager()->isOwned(canon1));
+        QVERIFY(placement.decorationManager()->isBorderless(canon1));
+        win1.destroy();
+        win2.destroy();
+        win3.destroy();
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(!placement.decorationManager()->isOwned(canon1));
+        QVERIFY(!placement.decorationManager()->isBorderless(canon1));
+        QVERIFY(!placement.snapHandler()->isMinimizeFloated(canon1));
+    }
 };
 
 int main(int argc, char** argv)
