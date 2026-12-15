@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <memory_resource>
+#include <type_traits>
 
 namespace Phosphor {
 
@@ -65,7 +66,144 @@ enum class DrawOpKind : std::uint8_t {
     ExternalTexture = 3,
     BlurBackdrop = 4,
     WobblySurface = 5,
+    CustomShaderQuad = 6,
+    SurfaceChainComposite = 7,
+    FullscreenTransitionPass = 8,
+    PointerTrailPass = 9,
 };
+
+[[nodiscard]] constexpr bool isCustomShaderDrawOp(DrawOpKind op) noexcept
+{
+    return op == DrawOpKind::CustomShaderQuad || op == DrawOpKind::SurfaceChainComposite
+        || op == DrawOpKind::FullscreenTransitionPass || op == DrawOpKind::PointerTrailPass;
+}
+
+/// Color blending mode for custom shader pipelines.
+enum class CustomShaderBlendMode : std::uint8_t {
+    PremultipliedAlpha = 0,
+    OpaqueReplace = 1,
+};
+
+/// Render extent mode for custom shader quads.
+enum class CustomShaderFboExtent : std::uint8_t {
+    Anchor = 0, ///< Draw strictly over the window or anchor rectangle
+    Surface = 1, ///< Span the full output with anchor geometry in extension uniforms
+};
+
+/// Pure-POD per-draw payload for custom shader ops, stored in FrameArena.
+struct CustomShaderDrawData
+{
+    static constexpr std::uint16_t kMaxBundledGridSubdivisions = 48;
+    static constexpr std::uint16_t kMaxGridSubdivisions = 255;
+
+    std::uint64_t programId = 0; ///< Baked shader program ID from AsyncShaderBaker
+    std::uint64_t programGeneration = 0; ///< Hot-reload generation for cache validation
+    std::uint64_t instanceKey = 0; ///< Stable per-leg or per-output identity for multipass buffers
+    std::uint16_t gridSubdivisions = 1; ///< Tessellated NxN mesh subdivisions (1..255)
+    CustomShaderBlendMode blendMode = CustomShaderBlendMode::PremultipliedAlpha;
+    CustomShaderFboExtent fboExtent = CustomShaderFboExtent::Anchor;
+    std::uint8_t bufferCount = 0; ///< Multipass buffer stage count (0 = single-pass)
+    bool bufferFeedback = false; ///< True for single-pass ping-pong feedback
+    bool halfFloatBuffers = true; ///< True for RGBA16F multipass targets
+    float bufferScale = 1.0f; ///< Resolution multiplier for multipass targets
+
+    bool needsBackdrop = false; ///< Bind backdrop texture at binding 15
+    bool needsAudio = false; ///< Bind audio spectrum texture at binding 10
+    bool isReversed = false; ///< iIsReversed (1 on reverse legs)
+    bool hasOldWindow = false; ///< iHasOldWindow (1 when uOldWindow is bound)
+    bool hasSurfaceLayer = false; ///< iHasSurfaceLayer (1 when uSurfaceLayer is bound)
+    bool outputLinearColor = false; ///< iOutputLinearColor (1 for HDR linear render targets)
+
+    float time = 0.0f; ///< iTime
+    float timeDelta = 0.0f; ///< iTimeDelta (seconds)
+    std::int32_t frame = 0; ///< iFrame
+    float legSeed = 0.0f; ///< iLegSeed
+    float windowOpacity = 1.0f; ///< iWindowOpacity
+    float surfaceOpacity = 1.0f; ///< BaseUniforms surfaceOpacity
+    float surfaceScale = 1.0f; ///< BaseUniforms surfaceScale
+    bool surfaceFocused = false; ///< BaseUniforms surfaceFocused
+
+    std::array<float, 2> resolution{0.0f, 0.0f}; ///< Logical iResolution
+    std::array<float, 2> mouse{-1.0f, -1.0f}; ///< Logical iMouse (-1,-1 when off-surface)
+    std::array<float, 4> surfaceScreenPos{0.0f, 0.0f, 0.0f, 0.0f}; ///< iSurfaceScreenPos (x, y, screenW, screenH)
+    std::array<float, 2> anchorSize{0.0f, 0.0f}; ///< iAnchorSize (logical card size)
+    std::array<float, 2> anchorPosInFbo{0.0f, 0.0f}; ///< iAnchorPosInFbo (logical card top-left in FBO)
+    std::array<float, 4> anchorRectInTexture{0.0f, 0.0f, 1.0f, 1.0f}; ///< iAnchorRectInTexture UV rect
+    std::array<float, 4> layerRectInTexture{0.0f, 0.0f, 1.0f, 1.0f}; ///< iLayerRectInTexture UV rect
+    std::array<float, 4> backdropRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< uBackdropRect
+    std::array<float, 4> iconRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iIconRect
+    std::array<float, 4> fromRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iFromRect
+    std::array<float, 4> toRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iToRect
+    std::array<float, 2> switchDelta{0.0f, 0.0f}; ///< iSwitchDelta
+    std::array<std::array<float, 4>, 8> customParams{};
+    std::array<std::array<float, 4>, 16> customColors{};
+
+    /// External Renderer texture ID for slot 0 (binding 11, uTexture0) when surface is invalid.
+    std::uint64_t sourceTextureId = 0;
+    /// External Renderer texture IDs or UserTextureCache handles for slots 0..3 (bindings 11..14).
+    std::array<std::uint64_t, 4> userTextureHandles{0, 0, 0, 0};
+    /// True when userTextureHandles[i] refers to UserTextureCache rather than Renderer external texture IDs.
+    std::array<bool, 4> userTextureIsCached{false, false, false, false};
+    /// External Renderer texture ID for binding 15 (uBackdrop / uWallpaper).
+    std::uint64_t backdropTextureId = 0;
+
+    /// Populate surface-extent or anchor-extent geometry uniforms for @p anchorLogical
+    /// on an output with logical bounds @p outputLogical and pixel size (@p outputPixelW, @p outputPixelH).
+    /// Returns the quad destination rectangle in output framebuffer pixels.
+    [[nodiscard]] RectI populateExtentGeometry(const RectI& anchorLogical, const RectI& outputLogical,
+                                               std::int32_t outputPixelW, std::int32_t outputPixelH, double scale,
+                                               const RectI& captureCanvasLogical = RectI{}) noexcept
+    {
+        const RectI canvasLogical = captureCanvasLogical.isEmpty() ? anchorLogical : captureCanvasLogical;
+        const float outW = static_cast<float>(std::max<std::int32_t>(1, outputLogical.width));
+        const float outH = static_cast<float>(std::max<std::int32_t>(1, outputLogical.height));
+        const float cardW = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.width));
+        const float cardH = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.height));
+        const float relX = static_cast<float>(anchorLogical.x - outputLogical.x);
+        const float relY = static_cast<float>(anchorLogical.y - outputLogical.y);
+
+        // Compute normalized anchor sub-rect inside the captured canvas texture.
+        if (!canvasLogical.isEmpty() && canvasLogical != anchorLogical) {
+            const float invCw = 1.0f / static_cast<float>(std::max<std::int32_t>(1, canvasLogical.width));
+            const float invCh = 1.0f / static_cast<float>(std::max<std::int32_t>(1, canvasLogical.height));
+            anchorRectInTexture = {
+                static_cast<float>(anchorLogical.x - canvasLogical.x) * invCw,
+                static_cast<float>(anchorLogical.y - canvasLogical.y) * invCh,
+                cardW * invCw,
+                cardH * invCh,
+            };
+        } else {
+            anchorRectInTexture = {0.0f, 0.0f, 1.0f, 1.0f};
+        }
+        layerRectInTexture = anchorRectInTexture;
+        anchorSize = {cardW, cardH};
+
+        if (fboExtent == CustomShaderFboExtent::Surface) {
+            resolution = {outW, outH};
+            surfaceScreenPos = {0.0f, 0.0f, outW, outH};
+            anchorPosInFbo = {relX, relY};
+            return RectI{0, 0, outputPixelW, outputPixelH};
+        }
+
+        const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+        resolution = {static_cast<float>(std::max<std::int32_t>(1, canvasLogical.width)),
+                      static_cast<float>(std::max<std::int32_t>(1, canvasLogical.height))};
+        surfaceScreenPos = {static_cast<float>(canvasLogical.x - outputLogical.x),
+                            static_cast<float>(canvasLogical.y - outputLogical.y), outW, outH};
+        anchorPosInFbo = {static_cast<float>(anchorLogical.x - canvasLogical.x),
+                          static_cast<float>(anchorLogical.y - canvasLogical.y)};
+        const auto x0 =
+            static_cast<std::int32_t>(std::floor(static_cast<double>(canvasLogical.x - outputLogical.x) * effScale));
+        const auto y0 =
+            static_cast<std::int32_t>(std::floor(static_cast<double>(canvasLogical.y - outputLogical.y) * effScale));
+        const auto x1 = static_cast<std::int32_t>(
+            std::ceil(static_cast<double>(canvasLogical.right64() - outputLogical.x) * effScale));
+        const auto y1 = static_cast<std::int32_t>(
+            std::ceil(static_cast<double>(canvasLogical.bottom64() - outputLogical.y) * effScale));
+        return RectI::fromEdges(x0, y0, x1, y1);
+    }
+};
+static_assert(std::is_trivially_copyable_v<CustomShaderDrawData>);
 
 /// 4x4 bicubic Bezier control points in output framebuffer pixels (stored in FrameArena).
 struct WobblyMeshPixels
@@ -102,6 +240,7 @@ struct QuadDrawItem
     std::array<float, 2> shadowOffsetPx{0.0f, 0.0f};
     BlurParams blur{};
     std::int32_t wobblyMeshIndex = -1; ///< Index into OutputFramePlan::wobblyMeshes when op == WobblySurface
+    std::int32_t customShaderIndex = -1; ///< Index into OutputFramePlan::customShaderDraws for custom shader ops
     std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
     QuadFormatFlags formatFlags = QuadFormatFlags::None;
     std::uint32_t drmFormat = 0;
@@ -239,6 +378,8 @@ struct OutputFramePlan
     std::pmr::vector<QuadDrawItem> staticBackdropDraws;
     /// Per-frame wobbly Bezier meshes referenced by QuadDrawItem::wobblyMeshIndex.
     std::pmr::vector<WobblyMeshPixels> wobblyMeshes;
+    /// Per-frame custom shader draw payloads referenced by QuadDrawItem::customShaderIndex.
+    std::pmr::vector<CustomShaderDrawData> customShaderDraws;
     /// Back-to-front scene draws (including software cursor if visible).
     std::pmr::vector<QuadDrawItem> draws;
     /// Debug overlays drawn on top (damage=highlight / highlight-transparent).
@@ -247,6 +388,7 @@ struct OutputFramePlan
     explicit OutputFramePlan(std::pmr::memory_resource* mr)
         : staticBackdropDraws(mr)
         , wobblyMeshes(mr)
+        , customShaderDraws(mr)
         , draws(mr)
         , debugOverlays(mr)
     {

@@ -130,11 +130,46 @@ enum class TransformAnimationKind : std::uint8_t {
     Unminimize = 3,
 };
 
+/// Event category forwarded to MotionHooks for curve and spring resolution.
+enum class MotionEventKind : std::uint8_t {
+    WindowOpen = 0,
+    WindowClose = 1,
+    WindowMinimize = 2,
+    WindowUnminimize = 3,
+    WindowLayoutSwitch = 4,
+    WorkspaceSwitch = 5,
+    WorkspaceOverview = 6,
+};
+
+/// Plain function-pointer motion runtime hooks (no QObject in core).
+/// Connects Compositor effect legs to PhosphorAnimation::Core curves, springs,
+/// ProfileTree inheritance, and per-output page-flip OutputClocks.
+struct MotionHooks
+{
+    void* userData = nullptr;
+    /// Advance an output clock to @p nowNs with nominal @p refreshHz.
+    void (*onTickOutputClock)(void* userData, OutputId outputId, std::uint64_t nowNs, double refreshHz) = nullptr;
+    /// Start a motion track from 0.0 to 1.0 on @p outputId for @p eventKind with fallback @p durationMs.
+    /// Returns a non-zero track ID on success, or 0 to fall back to core cubic timing.
+    std::uint64_t (*onStartTrack)(void* userData, OutputId outputId, MotionEventKind eventKind,
+                                  std::uint32_t durationMs) = nullptr;
+    /// Retarget an in-flight track to @p newTarget using velocity preservation when stateful.
+    bool (*onRetargetTrack)(void* userData, std::uint64_t trackId, double newTarget) = nullptr;
+    /// Evaluate @p trackId at its output clock's current timestamp. Writes @p outProgress and @p outActive.
+    /// Returns true if the track exists and was evaluated.
+    bool (*onStepTrack)(void* userData, std::uint64_t trackId, float* outProgress, bool* outActive) = nullptr;
+    /// Release a finished or canceled track.
+    void (*onDestroyTrack)(void* userData, std::uint64_t trackId) = nullptr;
+    /// Notify the motion runtime that @p outputId was removed so bound tracks rebind safely.
+    void (*onOutputRemoved)(void* userData, OutputId outputId) = nullptr;
+};
+
 /// 2D view transformer (z = 1) for open, close, minimize, and unminimize animations.
 struct Transform2DState
 {
     ViewId view;
     RectI iconRect; ///< Logical taskbar icon target for minimize/unminimize (empty if unset)
+    std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     float fromScaleX = 1.0f;
     float fromScaleY = 1.0f;
     float toScaleX = 1.0f;
@@ -162,6 +197,9 @@ struct Transform2DState
     /// Advance animation to @p nowNs. Returns true while still running.
     bool step(std::uint64_t nowNs) noexcept;
 
+    /// Apply externally evaluated curve/spring progress from MotionHooks.
+    bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
+
     /// Shader-contract iTime (1->0 on reversed close/minimize legs, 0->1 on forward legs).
     [[nodiscard]] constexpr float shaderTime() const noexcept
     {
@@ -186,6 +224,7 @@ struct GhostHot
     RectI canvasRect; ///< Logical padded composite canvas bounds (includes SSD/shadow/decorations)
     RectI iconRect; ///< Logical target icon rect for minimize legs (iIconRect)
     std::uint64_t snapshotTextureId = 0; ///< External GPU texture ID owned by Renderer
+    std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::int32_t bufferTransform = 0; ///< Client wl_output_transform (0 when isCompositeTexture is true)
     QuadFormatFlags formatFlags = QuadFormatFlags::None;
 
@@ -216,6 +255,9 @@ struct GhostHot
 
     /// Advance ghost animation to @p nowNs. Returns true while still running.
     bool step(std::uint64_t nowNs) noexcept;
+
+    /// Apply externally evaluated curve/spring progress from MotionHooks.
+    bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
 
     /// Shader-contract iTime (1->0 on reversed close/minimize legs).
     [[nodiscard]] constexpr float shaderTime() const noexcept
@@ -270,6 +312,7 @@ struct LayoutCrossfadeState
     RectI fromRect;
     RectI toRect;
     std::uint64_t snapshotTextureId = 0; ///< Optional offscreen snapshot captured by Renderer
+    std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;
     float progress = 0.0f;
@@ -277,6 +320,9 @@ struct LayoutCrossfadeState
 
     /// Advance transition to @p nowNs. Returns true while still running.
     bool step(std::uint64_t nowNs) noexcept;
+
+    /// Apply externally evaluated curve/spring progress from MotionHooks.
+    bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
 
     [[nodiscard]] RectI interpolatedRect() const noexcept;
 };
@@ -350,6 +396,7 @@ struct WorkspaceStreamState
     WorkspaceId fromWorkspace;
     WorkspaceId toWorkspace;
     std::int32_t slideDirection = 1; ///< +1 sliding left-to-right, -1 right-to-left
+    std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;
     float progress = 0.0f;
@@ -357,6 +404,9 @@ struct WorkspaceStreamState
 
     /// Advance switch slide progress to @p nowNs. Returns true while sliding.
     bool step(std::uint64_t nowNs) noexcept;
+
+    /// Apply externally evaluated curve/spring progress from MotionHooks.
+    bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
 
     /// Compute overview grid tiles and zoom scale for @p workspaces inside @p outputBounds.
     static void computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
