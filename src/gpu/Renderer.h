@@ -51,6 +51,7 @@ struct RendererStats
     std::uint64_t yuvDraws = 0;
     std::uint64_t overlayPlaneFrames = 0;
     std::uint64_t secondaryGpuBlitFrames = 0;
+    std::uint64_t framesDeferredGpuBusy = 0;
 };
 
 /**

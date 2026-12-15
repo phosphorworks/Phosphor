@@ -2966,6 +2966,17 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     }
     if (anyCaptureReadback && endRes == QRhi::FrameOpSuccess) {
         rhi->finish();
+        m_device->markGpuCompletedUpTo(m_frameSerial);
+    } else if (endRes == QRhi::FrameOpSuccess) {
+        if (!m_device->submitFrameDoneFence(m_frameSerial)) {
+            if (m_device->consumeDeviceLost()) {
+                m_pendingDeviceLost = true;
+                ++m_stats.deviceLostCount;
+            } else {
+                rhi->finish();
+                m_device->markGpuCompletedUpTo(m_frameSerial);
+            }
+        }
     }
 
     for (auto& srb : m_transientOffscreenSrbs) {
@@ -3015,8 +3026,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     // render pass submit so clients receive their render-done fence and wl_buffer.release.
     m_dmabufPool.flushPendingReleases(compositor);
 
-    m_device->deferredDestroy().collect(m_frameSerial);
-    m_dmabufPool.collectDeferred(m_frameSerial);
+    const std::uint64_t completedSerial = m_device->pollCompletedFrameSerial();
+    m_device->deferredDestroy().collectCompleted(completedSerial);
+    m_dmabufPool.collectCompleted(completedSerial);
     m_rtPool.endFrame(m_frameSerial);
     return presented;
 }
@@ -3026,6 +3038,17 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     if (!m_initialized || !m_device || !m_device->rhi()) {
         return 0;
     }
+
+    // Poll GPU render-done fences non-blockingly and retire completed resources.
+    const std::uint64_t preCompletedSerial = m_device->pollCompletedFrameSerial();
+    if (m_device->consumeDeviceLost()) {
+        m_pendingDeviceLost = false;
+        ++m_stats.deviceLostCount;
+        (void)recoverFromDeviceLoss(compositor);
+        return 0;
+    }
+    m_device->deferredDestroy().collectCompleted(preCompletedSerial);
+    m_dmabufPool.collectCompleted(preCompletedSerial);
 
     // 1. Apply ready Wayland commits.
     compositor.applyCommits();
@@ -3094,6 +3117,13 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         return ctx && ctx->blitter && ctx->blitter->isPrimarySlotBusy(ctx->outputId, bufferKey);
     };
 
+    // Check once before per-output composition slot acquisition so a busy GPU
+    // defers cleanly without acquiring swapchain slots, staging overlays, or
+    // submitting foreign-acquire barriers. Direct scanout still runs because it
+    // does not enter QRhi::beginOffscreenFrame().
+    const bool gpuBusy = !forceRenderAll && !m_device->canStartNextFrame();
+    bool deferredAnyOutputForGpuBusy = false;
+
     compositor.outputs().forEach([&](OutputId outId, const OutputHot& oh, const OutputCold&) {
         if (!oh.enabled || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
             return;
@@ -3118,17 +3148,30 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             const bool hasDirectDamage = !ring || ring->hasCurrentDamage() || forceRerender;
             if (hasDirectDamage && scanoutPlan.status == DirectScanoutStatus::Candidate && scanoutPlan.isDmabuf
                 && scanoutPlan.transformMatchesOutput) {
-                if (compositor.trySubmitDirectScanout(outId, scanoutPlan, presentNs)) {
-                    m_lastPresentedWasDirectScanout.insert(outId);
-                    m_lastPresentedUsedOverlay.erase(outId);
-                    m_lastOverlayRectPx.erase(outId);
-                    ++m_stats.directScanoutFrames;
-                    ++m_stats.outputsPresented;
-                    ++directScanoutOutputs;
-                    directScanoutFlipped.push_back(outId);
-                    return;
+                int scanoutSyncFd = -1;
+                if (m_dmabufPool.releaseForDirectScanout(scanoutPlan.buffer, scanoutSyncFd)) {
+                    if (compositor.trySubmitDirectScanout(outId, scanoutPlan, presentNs, scanoutSyncFd)) {
+                        m_lastPresentedWasDirectScanout.insert(outId);
+                        m_lastPresentedUsedOverlay.erase(outId);
+                        m_lastOverlayRectPx.erase(outId);
+                        ++m_stats.directScanoutFrames;
+                        ++m_stats.outputsPresented;
+                        ++directScanoutOutputs;
+                        directScanoutFlipped.push_back(outId);
+                        return;
+                    }
+                } else if (scanoutSyncFd >= 0) {
+                    ::close(scanoutSyncFd);
                 }
             }
+        }
+
+        if (gpuBusy) {
+            const bool hasPendingDamage = !ring || ring->hasCurrentDamage() || forceRerender;
+            if (hasPendingDamage) {
+                deferredAnyOutputForGpuBusy = true;
+            }
+            return;
         }
 
         const QSize outSize(oh.pixelWidth, oh.pixelHeight);
@@ -3268,6 +3311,11 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             }
             DmabufSwapchain::Slot* slot =
                 useSecondaryBlit ? dsc->acquireNext(isPrimaryBusyFn, &secCtx) : dsc->acquireNext(isBusyFn, &cbCtx);
+            if (dsc->consumeDeviceLost()) {
+                m_pendingDeviceLost = true;
+                ++m_stats.deviceLostCount;
+                return;
+            }
             if (!slot) {
                 return;
             }
@@ -3354,6 +3402,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 backend->waitForDmabufRelease(outId, slot->bufferKey);
             }
             if (!dsc->prepareSlotForRender(*m_device, *slot)) {
+                if (dsc->consumeDeviceLost()) {
+                    m_pendingDeviceLost = true;
+                    ++m_stats.deviceLostCount;
+                }
                 compositor.clearStagedOverlayPlane(outId);
                 m_lastPresentedUsedOverlay.erase(outId);
                 plan.outputPasses.pop_back();
@@ -3425,6 +3477,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         m_acquiredTargetsScratch.push_back(AcquiredTarget{scPtr.get(), slot, nullptr, nullptr});
     });
 
+    if (deferredAnyOutputForGpuBusy) {
+        ++m_stats.framesDeferredGpuBusy;
+    }
+
     std::uint32_t renderedOutputs = 0;
     m_presentedPassIndicesScratch.clear();
     if (!plan.outputPasses.empty()) {
@@ -3457,6 +3513,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     int syncFd = -1;
                     const bool exported =
                         target.dmabufSwapchain->exportSlotAfterRender(*m_device, *target.dmabufSlot, syncFd);
+                    if (!exported && target.dmabufSwapchain->consumeDeviceLost()) {
+                        m_pendingDeviceLost = true;
+                        ++m_stats.deviceLostCount;
+                    }
                     bool presentOk = false;
                     if (exported) {
                         const bool allowAsync = compositor.shouldAllowAsyncFlip(outPlan.output);
@@ -3543,8 +3603,13 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         if (m_dmabufPool.hasPendingReleases()) {
             m_dmabufPool.flushPendingReleases(compositor);
         }
-        m_device->deferredDestroy().collect(m_frameSerial);
-        m_dmabufPool.collectDeferred(m_frameSerial);
+        const std::uint64_t idleCompletedSerial = m_device->pollCompletedFrameSerial();
+        if (m_device->consumeDeviceLost()) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        m_device->deferredDestroy().collectCompleted(idleCompletedSerial);
+        m_dmabufPool.collectCompleted(idleCompletedSerial);
     }
 
     if (m_pendingDeviceLost) {
@@ -4217,6 +4282,7 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
         return false;
     }
     rhi->finish();
+    m_device->markGpuCompletedUpTo(m_frameSerial);
     if (!rbCompleted || rbResult.pixelSize.width() != width || rbResult.pixelSize.height() != height) {
         return false;
     }
@@ -4364,6 +4430,7 @@ bool Renderer::renderDmabufTextureToRgba(ClientDmabufPool::ImportedEntry& entry,
         return false;
     }
     rhi->finish();
+    m_device->markGpuCompletedUpTo(m_frameSerial);
     if (!rbCompleted || rbResult.pixelSize.width() != width || rbResult.pixelSize.height() != height) {
         return false;
     }

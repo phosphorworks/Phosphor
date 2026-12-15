@@ -380,6 +380,31 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware, dev_t req
         vkGetDevQueue(m_vkDevice, m_graphicsQueueFamily, 0, &m_graphicsQueue);
     }
 
+    m_vkCreateFence = reinterpret_cast<PFN_vkCreateFence>(m_vkGetDeviceProcAddr(m_vkDevice, "vkCreateFence"));
+    m_vkDestroyFence = reinterpret_cast<PFN_vkDestroyFence>(m_vkGetDeviceProcAddr(m_vkDevice, "vkDestroyFence"));
+    m_vkGetFenceStatus = reinterpret_cast<PFN_vkGetFenceStatus>(m_vkGetDeviceProcAddr(m_vkDevice, "vkGetFenceStatus"));
+    m_vkResetFences = reinterpret_cast<PFN_vkResetFences>(m_vkGetDeviceProcAddr(m_vkDevice, "vkResetFences"));
+    m_vkQueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(m_vkGetDeviceProcAddr(m_vkDevice, "vkQueueSubmit"));
+    if (!m_vkCreateFence || !m_vkDestroyFence || !m_vkGetFenceStatus || !m_vkResetFences || !m_vkQueueSubmit) {
+        m_lastError = QStringLiteral("Required Vulkan fence/queue functions missing on VkDevice");
+        shutdown();
+        return false;
+    }
+    VkFenceCreateInfo fenceCi{};
+    fenceCi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    for (RenderDoneFenceSlot& slot : m_frameDoneFences) {
+        const VkResult fenceRes = m_vkCreateFence(m_vkDevice, &fenceCi, nullptr, &slot.fence);
+        if (fenceRes != VK_SUCCESS || slot.fence == VK_NULL_HANDLE) {
+            m_lastError = QStringLiteral("vkCreateFence failed (VkResult=%1)").arg(static_cast<int>(fenceRes));
+            shutdown();
+            return false;
+        }
+        slot.frameSerial = 0;
+        slot.inFlight = false;
+    }
+    m_completedGpuFrameSerial = 0;
+    m_deviceLost = false;
+
     // Wrap Phosphor's own VkDevice into QRhi::Vulkan via QRhiVulkanNativeHandles.
     QRhiVulkanInitParams rhiParams;
     rhiParams.inst = m_vkInstance.get();
@@ -470,6 +495,7 @@ void GpuDevice::shutdown()
         if (m_vkDeviceWaitIdle) {
             m_vkDeviceWaitIdle(m_vkDevice);
         }
+        destroyFrameDoneFences();
         if (m_vkDestroyDevice) {
             m_vkDestroyDevice(m_vkDevice, nullptr);
         }
@@ -485,6 +511,13 @@ void GpuDevice::shutdown()
     m_vkGetDeviceProcAddr = nullptr;
     m_vkDestroyDevice = nullptr;
     m_vkDeviceWaitIdle = nullptr;
+    m_vkCreateFence = nullptr;
+    m_vkDestroyFence = nullptr;
+    m_vkGetFenceStatus = nullptr;
+    m_vkResetFences = nullptr;
+    m_vkQueueSubmit = nullptr;
+    m_completedGpuFrameSerial = 0;
+    m_deviceLost = false;
     m_graphicsQueue = VK_NULL_HANDLE;
     m_physicalDevice = VK_NULL_HANDLE;
     m_graphicsQueueFamily = 0;
@@ -507,6 +540,112 @@ PFN_vkVoidFunction GpuDevice::getInstanceProcAddr(const char* name) const noexce
         return nullptr;
     }
     return m_vkInstance->getInstanceProcAddr(name);
+}
+
+void GpuDevice::destroyFrameDoneFences() noexcept
+{
+    for (RenderDoneFenceSlot& slot : m_frameDoneFences) {
+        if (slot.fence != VK_NULL_HANDLE && m_vkDestroyFence && m_vkDevice != VK_NULL_HANDLE) {
+            m_vkDestroyFence(m_vkDevice, slot.fence, nullptr);
+        }
+        slot.fence = VK_NULL_HANDLE;
+        slot.frameSerial = 0;
+        slot.inFlight = false;
+    }
+}
+
+std::uint64_t GpuDevice::pollCompletedFrameSerial() noexcept
+{
+    if (!m_isVulkan || m_vkDevice == VK_NULL_HANDLE || !m_vkGetFenceStatus || !m_vkResetFences) {
+        return m_completedGpuFrameSerial;
+    }
+    for (RenderDoneFenceSlot& slot : m_frameDoneFences) {
+        if (!slot.inFlight || slot.fence == VK_NULL_HANDLE) {
+            continue;
+        }
+        const VkResult status = m_vkGetFenceStatus(m_vkDevice, slot.fence);
+        if (status == VK_SUCCESS) {
+            if (slot.frameSerial > m_completedGpuFrameSerial) {
+                m_completedGpuFrameSerial = slot.frameSerial;
+            }
+            (void)m_vkResetFences(m_vkDevice, 1, &slot.fence);
+            slot.inFlight = false;
+            slot.frameSerial = 0;
+        } else if (status == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            slot.inFlight = false;
+            slot.frameSerial = 0;
+        }
+    }
+    return m_completedGpuFrameSerial;
+}
+
+std::uint64_t GpuDevice::inFlightFrameCount() const noexcept
+{
+    std::uint64_t count = 0;
+    for (const RenderDoneFenceSlot& slot : m_frameDoneFences) {
+        if (slot.inFlight) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool GpuDevice::canStartNextFrame(std::uint64_t maxFramesInFlight) noexcept
+{
+    if (!m_isVulkan || m_vkDevice == VK_NULL_HANDLE || m_graphicsQueue == VK_NULL_HANDLE) {
+        return true;
+    }
+    (void)pollCompletedFrameSerial();
+    if (m_deviceLost) {
+        return true;
+    }
+    return inFlightFrameCount() < maxFramesInFlight;
+}
+
+bool GpuDevice::submitFrameDoneFence(std::uint64_t frameSerial) noexcept
+{
+    if (frameSerial == 0) {
+        return false;
+    }
+    if (!m_isVulkan || m_vkDevice == VK_NULL_HANDLE || m_graphicsQueue == VK_NULL_HANDLE || !m_vkQueueSubmit) {
+        if (frameSerial > m_completedGpuFrameSerial) {
+            m_completedGpuFrameSerial = frameSerial;
+        }
+        return true;
+    }
+    (void)pollCompletedFrameSerial();
+    if (m_deviceLost) {
+        return false;
+    }
+    RenderDoneFenceSlot* chosen = nullptr;
+    for (RenderDoneFenceSlot& slot : m_frameDoneFences) {
+        if (!slot.inFlight && slot.fence != VK_NULL_HANDLE) {
+            chosen = &slot;
+            break;
+        }
+    }
+    if (!chosen) {
+        return false;
+    }
+    const VkResult subRes = m_vkQueueSubmit(m_graphicsQueue, 0, nullptr, chosen->fence);
+    if (subRes != VK_SUCCESS) {
+        if (subRes == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+        }
+        return false;
+    }
+    chosen->frameSerial = frameSerial;
+    chosen->inFlight = true;
+    return true;
+}
+
+void GpuDevice::markGpuCompletedUpTo(std::uint64_t frameSerial) noexcept
+{
+    (void)pollCompletedFrameSerial();
+    if (frameSerial > m_completedGpuFrameSerial) {
+        m_completedGpuFrameSerial = frameSerial;
+    }
 }
 
 } // namespace Phosphor

@@ -254,6 +254,9 @@ void ClientDmabufPool::shutdown()
     m_releaseBatchScratch.clear();
     m_toAcquireScratch.clear();
     m_acquireBarriersScratch.clear();
+#ifdef VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME
+    m_acquireUnmodifiedScratch.clear();
+#endif
     m_toReleaseScratch.clear();
     m_releaseBarriersScratch.clear();
 
@@ -1086,13 +1089,36 @@ bool ClientDmabufPool::acquireBuffersForFrame(const std::vector<BufferId>& buffe
     const std::uint32_t gfxFamily = m_device->graphicsQueueFamily();
 
     m_acquireBarriersScratch.clear();
+#ifdef VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME
+    m_acquireUnmodifiedScratch.clear();
+    const bool hasAcquireUnmodified = m_device->capabilities().hasAcquireUnmodified;
+    if (hasAcquireUnmodified) {
+        m_acquireUnmodifiedScratch.reserve(m_toAcquireScratch.size() * 3);
+    }
+#else
+    const bool hasAcquireUnmodified = false;
+#endif
+    std::uint64_t unmodifiedEntries = 0;
     for (ImportedEntry* const e : m_toAcquireScratch) {
+        const bool chainUnmodified = hasAcquireUnmodified && e->unmodifiedOnNextAcquire;
+        if (chainUnmodified) {
+            ++unmodifiedEntries;
+        }
         for (std::uint32_t p = 0; p < e->imageCount && p < 3; ++p) {
             if (e->images[p] == VK_NULL_HANDLE) {
                 continue;
             }
             VkImageMemoryBarrier b{};
             b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+#ifdef VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME
+            if (chainUnmodified) {
+                VkExternalMemoryAcquireUnmodifiedEXT ext{};
+                ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXT;
+                ext.acquireUnmodifiedMemory = VK_TRUE;
+                m_acquireUnmodifiedScratch.push_back(ext);
+                b.pNext = &m_acquireUnmodifiedScratch.back();
+            }
+#endif
             b.srcAccessMask = 0;
             b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             // Never use UNDEFINED as oldLayout on external dma-bufs (workspace#32: driver may discard contents).
@@ -1126,6 +1152,7 @@ bool ClientDmabufPool::acquireBuffersForFrame(const std::vector<BufferId>& buffe
 
     for (ImportedEntry* const e : m_toAcquireScratch) {
         e->acquired = true;
+        e->unmodifiedOnNextAcquire = false;
         if (e->texture) {
             e->texture->setNativeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
@@ -1137,6 +1164,125 @@ bool ClientDmabufPool::acquireBuffersForFrame(const std::vector<BufferId>& buffe
         }
     }
     m_stats.acquireBarriersSubmitted += m_toAcquireScratch.size();
+    m_stats.acquireUnmodifiedBarriersSubmitted += unmodifiedEntries;
+    return true;
+}
+
+bool ClientDmabufPool::releaseForDirectScanout(BufferId bufferId, int& outSyncFd)
+{
+    outSyncFd = -1;
+    ImportedEntry* const e = entry(bufferId);
+    if (!e || !e->acquired || e->image == VK_NULL_HANDLE) {
+        return true;
+    }
+    if (!m_initialized || !m_device) {
+        return false;
+    }
+    CmdSlot* const slot = acquireCmdSlot();
+    if (!slot) {
+        return false;
+    }
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (m_vk.beginCmdBuf(slot->cmdBuf, &beginInfo) != VK_SUCCESS) {
+        return false;
+    }
+
+    const std::uint32_t foreignFamily =
+        m_device->capabilities().hasQueueFamilyForeign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
+    const std::uint32_t gfxFamily = m_device->graphicsQueueFamily();
+
+    m_releaseBarriersScratch.clear();
+    for (std::uint32_t p = 0; p < e->imageCount && p < 3; ++p) {
+        if (e->images[p] == VK_NULL_HANDLE) {
+            continue;
+        }
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.dstAccessMask = 0;
+        b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = gfxFamily;
+        b.dstQueueFamilyIndex = foreignFamily;
+        b.image = e->images[p];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        m_releaseBarriersScratch.push_back(b);
+    }
+
+    m_vk.cmdPipelineBarrier(slot->cmdBuf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(m_releaseBarriersScratch.size()),
+                            m_releaseBarriersScratch.data());
+    if (m_vk.endCmdBuf(slot->cmdBuf) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &slot->cmdBuf;
+    const bool signalSem = m_canExportSyncFd && m_exportSemaphore != VK_NULL_HANDLE;
+    if (signalSem) {
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &m_exportSemaphore;
+    }
+    if (m_vk.queueSubmit(m_device->graphicsQueue(), 1, &submit, slot->fence) != VK_SUCCESS) {
+        return false;
+    }
+    slot->submitSerial = ++m_submitSerial;
+    slot->inFlight = true;
+
+    bool gpuSynchronized = false;
+    bool retireExportSemaphore = false;
+    if (signalSem) {
+        VkSemaphoreGetFdInfoKHR getFdInfo{};
+        getFdInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+        getFdInfo.semaphore = m_exportSemaphore;
+        getFdInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        int syncFd = -1;
+        if (m_vk.getSemaphoreFd(m_vkDevice, &getFdInfo, &syncFd) == VK_SUCCESS) {
+            outSyncFd = syncFd;
+            gpuSynchronized = true;
+        } else {
+            retireExportSemaphore = true;
+        }
+    }
+    if (!gpuSynchronized) {
+        if (m_vk.waitForFences && m_vk.waitForFences(m_vkDevice, 1, &slot->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+            if (m_vk.resetFences && m_vk.resetFences(m_vkDevice, 1, &slot->fence) == VK_SUCCESS) {
+                slot->inFlight = false;
+            }
+            gpuSynchronized = true;
+        }
+        if (retireExportSemaphore && gpuSynchronized) {
+            // Destroy only after slot->fence confirms the signal submit is no longer in flight.
+            if (m_vk.destroySemaphore && m_exportSemaphore != VK_NULL_HANDLE) {
+                m_vk.destroySemaphore(m_vkDevice, m_exportSemaphore, nullptr);
+            }
+            m_exportSemaphore = VK_NULL_HANDLE;
+            m_canExportSyncFd = false;
+        }
+    }
+    if (!gpuSynchronized) {
+        return false;
+    }
+
+    e->acquired = false;
+    // KMS only reads this buffer; a subsequent re-acquire with no client release
+    // sees unmodified memory (workspace#32 section 2).
+    e->unmodifiedOnNextAcquire = true;
+    if (e->texture) {
+        e->texture->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
+    }
+    if (e->yuvPlane1Tex) {
+        e->yuvPlane1Tex->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
+    }
+    if (e->yuvPlane2Tex) {
+        e->yuvPlane2Tex->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
+    }
+    ++m_stats.directScanoutReleasesSubmitted;
     return true;
 }
 
@@ -1270,6 +1416,7 @@ void ClientDmabufPool::flushPendingReleases(Compositor& compositor)
                     if (gpuSynchronized) {
                         for (ImportedEntry* const e : m_toReleaseScratch) {
                             e->acquired = false;
+                            e->unmodifiedOnNextAcquire = false;
                             if (e->texture) {
                                 e->texture->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
                             }
@@ -1292,6 +1439,10 @@ void ClientDmabufPool::flushPendingReleases(Compositor& compositor)
     }
 
     for (std::size_t i = 0; i < m_releaseBatchScratch.size(); ++i) {
+        if (ImportedEntry* const e = entry(m_releaseBatchScratch[i].bufferId)) {
+            // Once released back to the client, the client may overwrite the buffer.
+            e->unmodifiedOnNextAcquire = false;
+        }
         int fdForEntry = -1;
         if (batchSyncFd >= 0) {
             if (i + 1 == m_releaseBatchScratch.size()) {
@@ -1328,6 +1479,32 @@ void ClientDmabufPool::collectDeferred(std::uint64_t currentFrameSerial, std::ui
             }
         }
         if (!barrierInFlight && currentFrameSerial >= m_retired[i].retireFrameSerial + framesInFlight) {
+            freeVulkanEntry(m_retired[i].images, m_retired[i].imageCount, m_retired[i].memories,
+                            m_retired[i].memoryCount);
+        } else {
+            if (write != i) {
+                m_retired[write] = m_retired[i];
+            }
+            ++write;
+        }
+    }
+    m_retired.resize(write);
+}
+
+void ClientDmabufPool::collectCompleted(std::uint64_t completedGpuFrameSerial)
+{
+    pollCmdSlots();
+
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < m_retired.size(); ++i) {
+        bool barrierInFlight = false;
+        for (const CmdSlot& slot : m_cmdSlots) {
+            if (slot.inFlight && slot.submitSerial <= m_retired[i].retireSubmitSerial) {
+                barrierInFlight = true;
+                break;
+            }
+        }
+        if (!barrierInFlight && m_retired[i].retireFrameSerial <= completedGpuFrameSerial) {
             freeVulkanEntry(m_retired[i].images, m_retired[i].imageCount, m_retired[i].memories,
                             m_retired[i].memoryCount);
         } else {

@@ -9,6 +9,7 @@
 
 #include <rhi/qrhi.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -42,6 +43,24 @@ public:
         std::size_t write = 0;
         for (std::size_t i = 0; i < m_entries.size(); ++i) {
             if (currentFrameSerial >= m_entries[i].retireFrameSerial + framesInFlight) {
+                m_entries[i].resource.reset();
+            } else {
+                if (write != i) {
+                    m_entries[write] = std::move(m_entries[i]);
+                }
+                ++write;
+            }
+        }
+        m_entries.resize(write);
+    }
+
+    /// Release all entries retired on or before @p completedGpuFrameSerial,
+    /// where completion is verified by a signaled GPU render-done fence.
+    void collectCompleted(std::uint64_t completedGpuFrameSerial)
+    {
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < m_entries.size(); ++i) {
+            if (m_entries[i].retireFrameSerial <= completedGpuFrameSerial) {
                 m_entries[i].resource.reset();
             } else {
                 if (write != i) {
@@ -198,6 +217,42 @@ public:
         return m_deferredDestroy;
     }
 
+    /// Poll signaled render-done fences non-blockingly and return the highest
+    /// frame serial proven complete on the graphics queue.
+    std::uint64_t pollCompletedFrameSerial() noexcept;
+
+    /// Return the highest frame serial currently known complete on the GPU.
+    [[nodiscard]] std::uint64_t completedGpuFrameSerial() const noexcept
+    {
+        return m_completedGpuFrameSerial;
+    }
+
+    /// Return true if fewer than @p maxFramesInFlight GPU frames are still executing
+    /// so starting QRhi::beginOffscreenFrame() will not stall on the main thread.
+    [[nodiscard]] bool canStartNextFrame(std::uint64_t maxFramesInFlight = 2) noexcept;
+
+    /// Submit a zero-command render-done fence on the graphics queue for @p frameSerial
+    /// right after QRhi::endOffscreenFrame(). Non-blocking.
+    bool submitFrameDoneFence(std::uint64_t frameSerial) noexcept;
+
+    /// Record that an explicit GPU wait (such as rhi->finish() during capture readback)
+    /// completed all work up through @p frameSerial.
+    void markGpuCompletedUpTo(std::uint64_t frameSerial) noexcept;
+
+    [[nodiscard]] std::uint64_t inFlightFrameCount() const noexcept;
+
+    [[nodiscard]] bool isDeviceLost() const noexcept
+    {
+        return m_deviceLost;
+    }
+
+    [[nodiscard]] bool consumeDeviceLost() noexcept
+    {
+        const bool lost = m_deviceLost;
+        m_deviceLost = false;
+        return lost;
+    }
+
     [[nodiscard]] std::uint64_t validationErrorCount() const noexcept
     {
         return m_validationErrors.load(std::memory_order_acquire);
@@ -219,6 +274,15 @@ private:
                                                         const VkDebugUtilsMessengerCallbackDataEXT* callbackData,
                                                         void* userData);
 
+    struct RenderDoneFenceSlot
+    {
+        VkFence fence = VK_NULL_HANDLE;
+        std::uint64_t frameSerial = 0;
+        bool inFlight = false;
+    };
+
+    void destroyFrameDoneFences() noexcept;
+
     // Declared in strict teardown order (reverse of destruction):
     // QVulkanInstance outlives VkDevice, which outlives QRhi, which outlives
     // DeferredDestroyQueue. shutdown() also tears them down explicitly in order.
@@ -232,6 +296,15 @@ private:
     PFN_vkGetDeviceProcAddr m_vkGetDeviceProcAddr = nullptr;
     PFN_vkDestroyDevice m_vkDestroyDevice = nullptr;
     PFN_vkDeviceWaitIdle m_vkDeviceWaitIdle = nullptr;
+    PFN_vkCreateFence m_vkCreateFence = nullptr;
+    PFN_vkDestroyFence m_vkDestroyFence = nullptr;
+    PFN_vkGetFenceStatus m_vkGetFenceStatus = nullptr;
+    PFN_vkResetFences m_vkResetFences = nullptr;
+    PFN_vkQueueSubmit m_vkQueueSubmit = nullptr;
+
+    std::array<RenderDoneFenceSlot, 4> m_frameDoneFences{};
+    std::uint64_t m_completedGpuFrameSerial = 0;
+    bool m_deviceLost = false;
 
     std::unique_ptr<QRhi> m_rhi;
     DeferredDestroyQueue m_deferredDestroy;

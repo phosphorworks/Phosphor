@@ -106,6 +106,8 @@ struct KmsOutput
     bool cursorCommitPending = false;
     std::int32_t cursorX = 0;
     std::int32_t cursorY = 0;
+    std::int32_t cursorHotspotX = 0;
+    std::int32_t cursorHotspotY = 0;
     std::uint32_t cursorFbId = 0;
     std::uint64_t lastCursorContentSerial = 0;
 
@@ -462,6 +464,7 @@ private:
     [[nodiscard]] std::uint32_t findCompatibleOverlayPlane(const KmsOutput& out, std::uint32_t drmFormat,
                                                            std::uint64_t modifier) const noexcept;
     void applyCurrentPrimaryRectToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept;
+    void applyCurrentCursorToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept;
 
     std::unordered_set<std::uint32_t> m_inheritedModeBlobs;
     std::unordered_map<FbCacheKey, KmsFbRecord, FbCacheKeyHash> m_fbCache;

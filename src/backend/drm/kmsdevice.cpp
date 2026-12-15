@@ -539,15 +539,7 @@ bool KmsDevice::testOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& bu
         st.hasGammaUpdate = true;
         st.gammaLut = out->pendingGammaOnResume;
     }
-    st.updateCursor = true;
-    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
-        st.cursorEnabled = true;
-        st.cursorFbId = out->cursorFbId;
-        st.cursorX = out->cursorX;
-        st.cursorY = out->cursorY;
-        st.cursorW = m_cursorWidth;
-        st.cursorH = m_cursorHeight;
-    }
+    applyCurrentCursorToStaged(*out, st);
     st.updateOverlay = true;
     st.overlayPlaneId = planeId;
     st.overlayEnabled = true;
@@ -925,9 +917,23 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
                     addProp(cursorPlane->planeId, cursorPlane->props.crtcY, static_cast<std::uint64_t>(st.cursorY));
                     addProp(cursorPlane->planeId, cursorPlane->props.crtcW, st.cursorW);
                     addProp(cursorPlane->planeId, cursorPlane->props.crtcH, st.cursorH);
+                    if (cursorPlane->props.hotspotX != 0) {
+                        addProp(cursorPlane->planeId, cursorPlane->props.hotspotX,
+                                static_cast<std::uint64_t>(st.cursorHotspotX));
+                    }
+                    if (cursorPlane->props.hotspotY != 0) {
+                        addProp(cursorPlane->planeId, cursorPlane->props.hotspotY,
+                                static_cast<std::uint64_t>(st.cursorHotspotY));
+                    }
                 } else {
                     addProp(cursorPlane->planeId, cursorPlane->props.fbId, 0);
                     addProp(cursorPlane->planeId, cursorPlane->props.crtcId, 0);
+                    if (cursorPlane->props.hotspotX != 0) {
+                        addProp(cursorPlane->planeId, cursorPlane->props.hotspotX, 0);
+                    }
+                    if (cursorPlane->props.hotspotY != 0) {
+                        addProp(cursorPlane->planeId, cursorPlane->props.hotspotY, 0);
+                    }
                 }
             }
         }
@@ -1091,6 +1097,8 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             out->hwCursorVisible = false;
             out->cursorCommitPending = false;
             out->cursorFbId = 0;
+            out->cursorHotspotX = 0;
+            out->cursorHotspotY = 0;
             out->overlayActive = false;
             out->activeOverlayPlaneId = 0;
             out->activeOverlayFbId = 0;
@@ -1622,15 +1630,7 @@ bool KmsDevice::presentDmabufFrame(OutputId outputId, const DmabufExportInfo& bu
         st.disableOverlayPlaneIds = out->overlayPlaneIds;
     }
 
-    st.updateCursor = true;
-    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
-        st.cursorEnabled = true;
-        st.cursorFbId = out->cursorFbId;
-        st.cursorX = out->cursorX;
-        st.cursorY = out->cursorY;
-        st.cursorW = m_cursorWidth;
-        st.cursorH = m_cursorHeight;
-    }
+    applyCurrentCursorToStaged(*out, st);
     st.damageClips = std::move(damageClips);
 
     const bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData);
@@ -1684,6 +1684,25 @@ void KmsDevice::applyCurrentPrimaryRectToStaged(const KmsOutput& out, KmsStagedO
     st.primarySrcY16 = out.currentSrcY16;
     st.primarySrcW16 = out.currentSrcW16;
     st.primarySrcH16 = out.currentSrcH16;
+}
+
+void KmsDevice::applyCurrentCursorToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept
+{
+    st.updateCursor = true;
+    if (out.hwCursorActive && out.hwCursorVisible && out.cursorFbId != 0) {
+        st.cursorEnabled = true;
+        st.cursorFbId = out.cursorFbId;
+        st.cursorX = out.cursorX;
+        st.cursorY = out.cursorY;
+        st.cursorW = m_cursorWidth;
+        st.cursorH = m_cursorHeight;
+        st.cursorHotspotX = out.cursorHotspotX;
+        st.cursorHotspotY = out.cursorHotspotY;
+    } else {
+        st.cursorEnabled = false;
+        st.cursorHotspotX = 0;
+        st.cursorHotspotY = 0;
+    }
 }
 
 bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& buffer)
@@ -1801,15 +1820,7 @@ bool KmsDevice::testDirectScanout(OutputId outputId, const DirectScanoutBuffer& 
         st.hasGammaUpdate = true;
         st.gammaLut = out->pendingGammaOnResume;
     }
-    st.updateCursor = true;
-    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
-        st.cursorEnabled = true;
-        st.cursorFbId = out->cursorFbId;
-        st.cursorX = out->cursorX;
-        st.cursorY = out->cursorY;
-        st.cursorW = m_cursorWidth;
-        st.cursorH = m_cursorHeight;
-    }
+    applyCurrentCursorToStaged(*out, st);
 
     ++m_scanoutTestOnlyCalls;
     const bool accepted = testOrCommitStaged({st}, /*commit=*/false, /*nonblockingPageFlip=*/false, nullptr);
@@ -1959,15 +1970,7 @@ bool KmsDevice::presentDirectScanout(OutputId outputId, const DirectScanoutBuffe
         st.hasGammaUpdate = true;
         st.gammaLut = out->pendingGammaOnResume;
     }
-    st.updateCursor = true;
-    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
-        st.cursorEnabled = true;
-        st.cursorFbId = out->cursorFbId;
-        st.cursorX = out->cursorX;
-        st.cursorY = out->cursorY;
-        st.cursorW = m_cursorWidth;
-        st.cursorH = m_cursorHeight;
-    }
+    applyCurrentCursorToStaged(*out, st);
     st.damageClips = std::move(damageClips);
 
     const bool cursorActive = (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0);
@@ -2113,15 +2116,7 @@ bool KmsDevice::presentShmFrame(OutputId outputId, const std::uint8_t* rgbaPremu
         st.gammaLut = out->pendingGammaOnResume;
     }
 
-    st.updateCursor = true;
-    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
-        st.cursorEnabled = true;
-        st.cursorFbId = out->cursorFbId;
-        st.cursorX = out->cursorX;
-        st.cursorY = out->cursorY;
-        st.cursorW = m_cursorWidth;
-        st.cursorH = m_cursorHeight;
-    }
+    applyCurrentCursorToStaged(*out, st);
 
     if (const KmsPlaneInfo* const primary = findPlane(out->primaryPlaneId);
         primary && primary->props.fbDamageClips != 0 && !damagePx.isEmpty()) {
@@ -2178,6 +2173,8 @@ void KmsDevice::disableHardwareCursorPlane(KmsOutput& out)
     out.hwCursorActive = false;
     out.hwCursorVisible = false;
     out.cursorFbId = 0;
+    out.cursorHotspotX = 0;
+    out.cursorHotspotY = 0;
     out.lastCursorContentSerial = 0;
     if (wasActive) {
         out.cursorCommitPending = true;
@@ -2242,11 +2239,16 @@ bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogic
     const bool onThisOutput = cursorRect.intersects(outputLogicalBounds);
     const std::int32_t relX = cursorRect.x - outputLogicalBounds.x;
     const std::int32_t relY = cursorRect.y - outputLogicalBounds.y;
+    const std::int32_t maxHotX = std::max<std::int32_t>(0, static_cast<std::int32_t>(m_cursorWidth) - 1);
+    const std::int32_t maxHotY = std::max<std::int32_t>(0, static_cast<std::int32_t>(m_cursorHeight) - 1);
+    const std::int32_t hotX = std::clamp<std::int32_t>(cursor.hotspotX, 0, maxHotX);
+    const std::int32_t hotY = std::clamp<std::int32_t>(cursor.hotspotY, 0, maxHotY);
 
     // Skip redundant validation when cursor state is unchanged and already committed.
     if (out->hwCursorActive && !out->cursorCommitPending && out->hwCursorVisible == onThisOutput
         && (!onThisOutput
-            || (out->cursorX == relX && out->cursorY == relY && out->lastCursorContentSerial == contentSerial
+            || (out->cursorX == relX && out->cursorY == relY && out->cursorHotspotX == hotX
+                && out->cursorHotspotY == hotY && out->lastCursorContentSerial == contentSerial
                 && out->cursorFbId != 0))) {
         return true;
     }
@@ -2292,8 +2294,12 @@ bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogic
         st.cursorY = relY;
         st.cursorW = m_cursorWidth;
         st.cursorH = m_cursorHeight;
+        st.cursorHotspotX = hotX;
+        st.cursorHotspotY = hotY;
     } else {
         st.cursorEnabled = false;
+        st.cursorHotspotX = 0;
+        st.cursorHotspotY = 0;
     }
 
     // Validate cursor plane with DRM_MODE_ATOMIC_TEST_ONLY. Fall back to software cursor on rejection.
@@ -2305,12 +2311,15 @@ bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogic
     }
 
     const bool stateChanged = !out->hwCursorActive || out->hwCursorVisible != onThisOutput
-        || out->cursorFbId != (st.cursorEnabled ? st.cursorFbId : 0) || out->cursorX != relX || out->cursorY != relY;
+        || out->cursorFbId != (st.cursorEnabled ? st.cursorFbId : 0) || out->cursorX != relX || out->cursorY != relY
+        || (onThisOutput && (out->cursorHotspotX != hotX || out->cursorHotspotY != hotY));
     out->hwCursorActive = true;
     out->hwCursorVisible = onThisOutput;
     out->cursorFbId = st.cursorEnabled ? st.cursorFbId : 0;
     out->cursorX = relX;
     out->cursorY = relY;
+    out->cursorHotspotX = onThisOutput ? hotX : 0;
+    out->cursorHotspotY = onThisOutput ? hotY : 0;
     if (onThisOutput) {
         out->lastCursorContentSerial = contentSerial;
     }
@@ -2340,17 +2349,7 @@ void KmsDevice::flushPendingCursor(OutputId outputId, void* flipUserData)
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
     applyCurrentPrimaryRectToStaged(*out, st);
-    st.updateCursor = true;
-    if (out->hwCursorActive && out->hwCursorVisible && out->cursorFbId != 0) {
-        st.cursorEnabled = true;
-        st.cursorFbId = out->cursorFbId;
-        st.cursorX = out->cursorX;
-        st.cursorY = out->cursorY;
-        st.cursorW = m_cursorWidth;
-        st.cursorH = m_cursorHeight;
-    } else {
-        st.cursorEnabled = false;
-    }
+    applyCurrentCursorToStaged(*out, st);
 
     if (testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/true, flipUserData)) {
         out->cursorCommitPending = false;

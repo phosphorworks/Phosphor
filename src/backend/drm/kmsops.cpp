@@ -32,6 +32,11 @@ public:
         if (drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
             return false;
         }
+#ifdef DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT
+        // Request hotspot support for paravirtualized drivers (virtio-gpu, vmwgfx).
+        // Physical drivers return EOPNOTSUPP, which is expected and non-fatal.
+        (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1);
+#endif
 
         std::uint64_t val = 0;
         outCursorW = (drmGetCap(drmFd, DRM_CAP_CURSOR_WIDTH, &val) == 0 && val > 0 && val <= 4096)
@@ -311,6 +316,10 @@ public:
                                     info.hasColorEncodingBt2020 = true;
                                 }
                             }
+                        } else if (std::strcmp(prop->name, "HOTSPOT_X") == 0) {
+                            info.props.hotspotX = prop->prop_id;
+                        } else if (std::strcmp(prop->name, "HOTSPOT_Y") == 0) {
+                            info.props.hotspotY = prop->prop_id;
                         } else if (std::strcmp(prop->name, "COLOR_RANGE") == 0) {
                             info.props.colorRange = prop->prop_id;
                             for (int e = 0; e < prop->count_enums; ++e) {

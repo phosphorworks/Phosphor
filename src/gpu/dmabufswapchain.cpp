@@ -112,6 +112,7 @@ bool DmabufSwapchain::loadProcs(GpuDevice& device)
     m_vk.cmdPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(devProc("vkCmdPipelineBarrier"));
     m_vk.createFence = reinterpret_cast<PFN_vkCreateFence>(devProc("vkCreateFence"));
     m_vk.destroyFence = reinterpret_cast<PFN_vkDestroyFence>(devProc("vkDestroyFence"));
+    m_vk.getFenceStatus = reinterpret_cast<PFN_vkGetFenceStatus>(devProc("vkGetFenceStatus"));
     m_vk.waitForFences = reinterpret_cast<PFN_vkWaitForFences>(devProc("vkWaitForFences"));
     m_vk.resetFences = reinterpret_cast<PFN_vkResetFences>(devProc("vkResetFences"));
     m_vk.createSemaphore = reinterpret_cast<PFN_vkCreateSemaphore>(devProc("vkCreateSemaphore"));
@@ -124,8 +125,8 @@ bool DmabufSwapchain::loadProcs(GpuDevice& device)
         && m_vk.destroyImage && m_vk.getImageMemReqs && m_vk.allocateMemory && m_vk.freeMemory && m_vk.bindImageMemory
         && m_vk.getImageSubresourceLayout && m_vk.getImageDrmModProps && m_vk.getMemoryFd && m_vk.createCmdPool
         && m_vk.destroyCmdPool && m_vk.allocCmdBufs && m_vk.beginCmdBuf && m_vk.endCmdBuf && m_vk.resetCmdBuf
-        && m_vk.cmdPipelineBarrier && m_vk.createFence && m_vk.destroyFence && m_vk.waitForFences && m_vk.resetFences
-        && m_vk.createSemaphore && m_vk.destroySemaphore && m_vk.queueSubmit && m_vk.queueWaitIdle;
+        && m_vk.cmdPipelineBarrier && m_vk.createFence && m_vk.destroyFence && m_vk.getFenceStatus && m_vk.waitForFences
+        && m_vk.resetFences && m_vk.createSemaphore && m_vk.destroySemaphore && m_vk.queueSubmit && m_vk.queueWaitIdle;
 }
 
 bool DmabufSwapchain::ensureSize(GpuDevice& device, const QSize& size,
@@ -647,8 +648,131 @@ void DmabufSwapchain::reset(RetireFn onRetire, void* retireUserData)
     m_prefer10Bit = false;
     m_forBlitDestination = false;
     m_supportsBlitDst = false;
+    m_acquireUnmodifiedBarriers = 0;
+    m_deviceLost = false;
     m_device = nullptr;
     m_vkDevice = VK_NULL_HANDLE;
+}
+
+bool DmabufSwapchain::isSlotReadyReadOnly(const Slot& slot) const noexcept
+{
+    if (m_vkDevice == VK_NULL_HANDLE || !m_vk.getFenceStatus) {
+        return false;
+    }
+    if (slot.acquireFenceSubmitted) {
+        const VkResult st = m_vk.getFenceStatus(m_vkDevice, slot.acquireFence);
+        if (st == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            return false;
+        }
+        if (st != VK_SUCCESS) {
+            return false;
+        }
+    }
+    if (slot.exportFenceSubmitted) {
+        const VkResult st = m_vk.getFenceStatus(m_vkDevice, slot.exportFence);
+        if (st == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            return false;
+        }
+        if (st != VK_SUCCESS) {
+            return false;
+        }
+    }
+    if (slot.exportedToForeign && slot.ownedFd >= 0) {
+        const int readSyncFd = exportDmabufSyncFile(slot.ownedFd, /*forWrite=*/true);
+        if (readSyncFd >= 0) {
+            const bool ready = waitSyncFile(readSyncFd, /*timeoutMs=*/0);
+            ::close(readSyncFd);
+            if (!ready) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool DmabufSwapchain::isSlotReadyForRender(Slot& slot) noexcept
+{
+    if (m_vkDevice == VK_NULL_HANDLE || !m_vk.getFenceStatus || !m_vk.resetFences) {
+        return false;
+    }
+    if (slot.acquireFenceSubmitted) {
+        const VkResult st = m_vk.getFenceStatus(m_vkDevice, slot.acquireFence);
+        if (st == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            return false;
+        }
+        if (st != VK_SUCCESS) {
+            return false;
+        }
+        if (m_vk.resetFences(m_vkDevice, 1, &slot.acquireFence) != VK_SUCCESS) {
+            return false;
+        }
+        slot.acquireFenceSubmitted = false;
+    }
+    if (slot.exportFenceSubmitted) {
+        const VkResult st = m_vk.getFenceStatus(m_vkDevice, slot.exportFence);
+        if (st == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            return false;
+        }
+        if (st != VK_SUCCESS) {
+            return false;
+        }
+        if (m_vk.resetFences(m_vkDevice, 1, &slot.exportFence) != VK_SUCCESS) {
+            return false;
+        }
+        slot.exportFenceSubmitted = false;
+    }
+    if (slot.exportedToForeign && slot.ownedFd >= 0) {
+        const int readSyncFd = exportDmabufSyncFile(slot.ownedFd, /*forWrite=*/true);
+        if (readSyncFd >= 0) {
+            const bool ready = waitSyncFile(readSyncFd, /*timeoutMs=*/0);
+            ::close(readSyncFd);
+            if (!ready) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool DmabufSwapchain::waitForSlotReadyBlocking(Slot& slot) noexcept
+{
+    if (m_vkDevice == VK_NULL_HANDLE || !m_vk.waitForFences || !m_vk.resetFences) {
+        return false;
+    }
+    if (slot.exportedToForeign && slot.ownedFd >= 0) {
+        const int readSyncFd = exportDmabufSyncFile(slot.ownedFd, /*forWrite=*/true);
+        if (readSyncFd >= 0) {
+            (void)waitSyncFile(readSyncFd, 1000);
+            ::close(readSyncFd);
+        }
+    }
+    if (slot.acquireFenceSubmitted) {
+        const VkResult wr = m_vk.waitForFences(m_vkDevice, 1, &slot.acquireFence, VK_TRUE, UINT64_MAX);
+        if (wr == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            return false;
+        }
+        if (wr != VK_SUCCESS || m_vk.resetFences(m_vkDevice, 1, &slot.acquireFence) != VK_SUCCESS) {
+            return false;
+        }
+        slot.acquireFenceSubmitted = false;
+    }
+    if (slot.exportFenceSubmitted) {
+        const VkResult wr = m_vk.waitForFences(m_vkDevice, 1, &slot.exportFence, VK_TRUE, UINT64_MAX);
+        if (wr == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            return false;
+        }
+        if (wr != VK_SUCCESS || m_vk.resetFences(m_vkDevice, 1, &slot.exportFence) != VK_SUCCESS) {
+            return false;
+        }
+        slot.exportFenceSubmitted = false;
+    }
+    return true;
 }
 
 bool DmabufSwapchain::hasFreeSlot(BusyFn isBusy, void* busyUserData) const noexcept
@@ -659,7 +783,7 @@ bool DmabufSwapchain::hasFreeSlot(BusyFn isBusy, void* busyUserData) const noexc
     for (std::size_t attempt = 0; attempt < BufferCount; ++attempt) {
         const std::size_t idx = (m_nextAcquire + attempt) % BufferCount;
         const Slot& slot = m_slots[idx];
-        if (!isBusy || !isBusy(busyUserData, slot.bufferKey)) {
+        if ((!isBusy || !isBusy(busyUserData, slot.bufferKey)) && isSlotReadyReadOnly(slot)) {
             return true;
         }
     }
@@ -674,7 +798,7 @@ DmabufSwapchain::Slot* DmabufSwapchain::acquireNext(BusyFn isBusy, void* busyUse
     for (std::size_t attempt = 0; attempt < BufferCount; ++attempt) {
         const std::size_t idx = (m_nextAcquire + attempt) % BufferCount;
         Slot& slot = m_slots[idx];
-        if (!isBusy || !isBusy(busyUserData, slot.bufferKey)) {
+        if ((!isBusy || !isBusy(busyUserData, slot.bufferKey)) && isSlotReadyForRender(slot)) {
             m_nextAcquire = (idx + 1) % BufferCount;
             return &slot;
         }
@@ -688,22 +812,10 @@ bool DmabufSwapchain::prepareSlotForRender(GpuDevice& device, Slot& slot)
         return false;
     }
 
-    // Wait for all host implicit read/write fences before Vulkan writes to this
-    // dma-buf again (workspace#32 section 10).
-    if (slot.exportedToForeign && slot.ownedFd >= 0) {
-        const int readSyncFd = exportDmabufSyncFile(slot.ownedFd, /*forWrite=*/true);
-        if (readSyncFd >= 0) {
-            (void)waitSyncFile(readSyncFd, 1000);
-            ::close(readSyncFd);
-        }
-    }
-
-    if (slot.acquireFenceSubmitted) {
-        if (m_vk.waitForFences(m_vkDevice, 1, &slot.acquireFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS
-            || m_vk.resetFences(m_vkDevice, 1, &slot.acquireFence) != VK_SUCCESS) {
-            return false;
-        }
-        slot.acquireFenceSubmitted = false;
+    // Non-blocking readiness check: verify host read fences and previous barrier
+    // fences have already signaled so the main thread never stalls on the GPU.
+    if (!isSlotReadyForRender(slot)) {
+        return false;
     }
 
     if (!slot.exportedToForeign) {
@@ -723,8 +835,19 @@ bool DmabufSwapchain::prepareSlotForRender(GpuDevice& device, Slot& slot)
             return false;
         }
 
+#ifdef VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME
+        VkExternalMemoryAcquireUnmodifiedEXT acquireUnmodified{};
+        acquireUnmodified.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXT;
+        acquireUnmodified.acquireUnmodifiedMemory = VK_TRUE;
+#endif
+
         VkImageMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+#ifdef VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME
+        if (device.capabilities().hasAcquireUnmodified && !m_forBlitDestination) {
+            barrier.pNext = &acquireUnmodified;
+        }
+#endif
         barrier.srcAccessMask = 0;
         barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
             | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -746,10 +869,19 @@ bool DmabufSwapchain::prepareSlotForRender(GpuDevice& device, Slot& slot)
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &slot.acquireCmdBuf;
-        if (m_vk.queueSubmit(device.graphicsQueue(), 1, &submit, slot.acquireFence) != VK_SUCCESS) {
+        const VkResult subRes = m_vk.queueSubmit(device.graphicsQueue(), 1, &submit, slot.acquireFence);
+        if (subRes != VK_SUCCESS) {
+            if (subRes == VK_ERROR_DEVICE_LOST) {
+                m_deviceLost = true;
+            }
             return false;
         }
         slot.acquireFenceSubmitted = true;
+#ifdef VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME
+        if (device.capabilities().hasAcquireUnmodified && !m_forBlitDestination) {
+            ++m_acquireUnmodifiedBarriers;
+        }
+#endif
     }
 
     slot.texture->setNativeLayout(static_cast<int>(VK_IMAGE_LAYOUT_GENERAL));
@@ -765,8 +897,12 @@ bool DmabufSwapchain::exportSlotAfterRender(GpuDevice& device, Slot& slot, int& 
     }
 
     if (slot.exportFenceSubmitted) {
-        if (m_vk.waitForFences(m_vkDevice, 1, &slot.exportFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS
-            || m_vk.resetFences(m_vkDevice, 1, &slot.exportFence) != VK_SUCCESS) {
+        const VkResult st = m_vk.getFenceStatus(m_vkDevice, slot.exportFence);
+        if (st == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+            return false;
+        }
+        if (st != VK_SUCCESS || m_vk.resetFences(m_vkDevice, 1, &slot.exportFence) != VK_SUCCESS) {
             return false;
         }
         slot.exportFenceSubmitted = false;
@@ -816,7 +952,11 @@ bool DmabufSwapchain::exportSlotAfterRender(GpuDevice& device, Slot& slot, int& 
         submit.pSignalSemaphores = &slot.exportSemaphore;
     }
 
-    if (m_vk.queueSubmit(device.graphicsQueue(), 1, &submit, slot.exportFence) != VK_SUCCESS) {
+    const VkResult subRes = m_vk.queueSubmit(device.graphicsQueue(), 1, &submit, slot.exportFence);
+    if (subRes != VK_SUCCESS) {
+        if (subRes == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+        }
         return false;
     }
     slot.exportFenceSubmitted = true;
@@ -837,12 +977,15 @@ bool DmabufSwapchain::exportSlotAfterRender(GpuDevice& device, Slot& slot, int& 
 
     // Fallback when sync_file semaphore export is unavailable or failed: wait for
     // completion on the GPU before handing the dma-buf to the host.
-    const bool fenceOk = (m_vk.waitForFences(m_vkDevice, 1, &slot.exportFence, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
-        && (m_vk.resetFences(m_vkDevice, 1, &slot.exportFence) == VK_SUCCESS);
+    const VkResult waitRes = m_vk.waitForFences(m_vkDevice, 1, &slot.exportFence, VK_TRUE, UINT64_MAX);
+    if (waitRes == VK_ERROR_DEVICE_LOST) {
+        m_deviceLost = true;
+    }
+    const bool fenceOk = (waitRes == VK_SUCCESS) && (m_vk.resetFences(m_vkDevice, 1, &slot.exportFence) == VK_SUCCESS);
     if (fenceOk) {
         slot.exportFenceSubmitted = false;
     }
-    if (exportSyncFile && slot.exportSemaphore != VK_NULL_HANDLE) {
+    if (exportSyncFile && fenceOk && slot.exportSemaphore != VK_NULL_HANDLE) {
         // SYNC_FD transference only resets the binary semaphore on success.
         // Destroy the signaled semaphore so subsequent frames stay on the fence-wait fallback.
         if (m_vk.destroySemaphore) {
@@ -893,6 +1036,9 @@ bool DmabufSwapchain::readbackLastPresented(GpuDevice& device, QImage& outImage)
     }
 
     const bool wasForeign = slot.exportedToForeign;
+    if (!waitForSlotReadyBlocking(slot)) {
+        return false;
+    }
     if (wasForeign && !prepareSlotForRender(device, slot)) {
         return false;
     }
