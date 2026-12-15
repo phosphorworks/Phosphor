@@ -2672,16 +2672,24 @@ private Q_SLOTS:
         opts.enableInProcessOverlays = false;
         PlacementController placement(&comp, opts);
         QVERIFY(placement.start());
-        QVERIFY(placement.runtime() != nullptr);
-        QVERIFY(placement.runtime()->layoutService() != nullptr);
-        QVERIFY(placement.runtime()->tilingService() != nullptr);
-        QVERIFY(placement.runtime()->windowTracker() != nullptr);
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        QVERIFY(rt->layoutService() != nullptr);
+        QVERIFY(rt->tilingService() != nullptr);
+        QVERIFY(rt->windowTracker() != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-cross-host-split"), new DeterministicSplitAlgorithm(algoReg));
 
-        placement.runtime()->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-1"),
-                                                                   QStringLiteral("autotile:bsp"));
-        placement.runtime()->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-2"),
-                                                                   QStringLiteral("autotile:bsp"));
+        rt->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-1"),
+                                                  QStringLiteral("autotile:p6-cross-host-split"));
+        rt->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-2"),
+                                                  QStringLiteral("autotile:p6-cross-host-split"));
         QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-2")));
 
         TestClient client;
         QVERIFY(client.connect(comp.display().socketName(), comp));
