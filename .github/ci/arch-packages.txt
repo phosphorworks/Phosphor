@@ -31,11 +31,14 @@ xkeyboard-config
 libxcb
 xcb-util-wm
 xorg-xwayland
-# Vulkan headers, software lavapipe driver, and validation layers for GPU tests.
+# Vulkan headers, software lavapipe driver, vkcube, and validation layers for GPU tests.
 vulkan-headers
 vulkan-icd-loader
 vulkan-swrast
+vulkan-tools
 vulkan-validation-layers
 mesa
+# Wayland protocol inspection tool for test_wayland_protocols.
+wayland-utils
 # Font family for QML overlay tests.
 ttf-dejavu

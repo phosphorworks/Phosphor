@@ -103,6 +103,7 @@ void WlDataDeviceGlobal::clearBindings()
     m_externalClipboard.reset();
     m_externalPrimary.reset();
     m_externalDrag.reset();
+    m_hostClipboard.reset();
     m_focusedClient = nullptr;
     m_toplevelDrags.clear();
     m_offers.clear();
@@ -152,6 +153,7 @@ void WlDataDeviceGlobal::sendSourceCancelled(DataSourceBinding& src)
 #endif
         break;
     case SourceKind::External:
+    case SourceKind::HostBackend:
     case SourceKind::None:
         break;
     }
@@ -160,6 +162,18 @@ void WlDataDeviceGlobal::sendSourceCancelled(DataSourceBinding& src)
 void WlDataDeviceGlobal::sendSourceSend(DataSourceBinding& src, const char* mimeType, std::int32_t fd)
 {
     if (fd < 0) {
+        return;
+    }
+    if (src.kind == SourceKind::HostBackend) {
+        if (!mimeType) {
+            ::close(fd);
+            return;
+        }
+        if (m_hostClipboardHooks.onReceiveHostClipboard) {
+            m_hostClipboardHooks.onReceiveHostClipboard(m_hostClipboardHooks.userData, mimeType, fd);
+            return;
+        }
+        ::close(fd);
         return;
     }
     if (src.kind == SourceKind::External) {
@@ -199,6 +213,7 @@ void WlDataDeviceGlobal::sendSourceSend(DataSourceBinding& src, const char* mime
 #endif
         break;
     case SourceKind::External:
+    case SourceKind::HostBackend:
     case SourceKind::None:
         break;
     }
@@ -232,7 +247,7 @@ void WlDataDeviceGlobal::invalidateClientSelectionOffers(wl_client* client)
     }
 }
 
-void WlDataDeviceGlobal::setClipboardSource(DataSourceBinding* src, bool notifyBridge)
+void WlDataDeviceGlobal::setClipboardSource(DataSourceBinding* src, bool notifyBridge, bool notifyHost)
 {
     if (m_clipboardSource == src) {
         return;
@@ -253,6 +268,14 @@ void WlDataDeviceGlobal::setClipboardSource(DataSourceBinding* src, bool notifyB
             const std::span<const std::string> mimes =
                 src ? std::span<const std::string>(src->mimeTypes) : std::span<const std::string>{};
             m_bridgeHooks.onWaylandClipboardChanged(m_bridgeHooks.userData, mimes);
+        }
+    }
+    if (notifyHost && m_hostClipboardHooks.onNestedClipboardChanged) {
+        const bool isHost = (src && src->kind == SourceKind::HostBackend);
+        if (!isHost) {
+            const std::span<const std::string> mimes =
+                src ? std::span<const std::string>(src->mimeTypes) : std::span<const std::string>{};
+            m_hostClipboardHooks.onNestedClipboardChanged(m_hostClipboardHooks.userData, mimes);
         }
     }
 }
@@ -332,7 +355,54 @@ bool WlDataDeviceGlobal::requestWaylandSelectionData(bool isPrimary, std::string
         return false;
     }
     DataSourceBinding* const src = isPrimary ? m_primarySource : m_clipboardSource;
-    if (!src || src->kind == SourceKind::External || !src->resource || src->cancelled) {
+    if (!src || src->kind == SourceKind::External || (!src->resource && src->kind != SourceKind::HostBackend)
+        || src->cancelled) {
+        ::close(writeFd);
+        return false;
+    }
+    const std::string mimeStr(mimeType);
+    sendSourceSend(*src, mimeStr.c_str(), writeFd);
+    return true;
+}
+
+void WlDataDeviceGlobal::setHostClipboardSelection(std::vector<std::string> mimeTypes)
+{
+    auto hostSrc = std::make_unique<DataSourceBinding>();
+    hostSrc->owner = this;
+    hostSrc->kind = SourceKind::HostBackend;
+    hostSrc->mimeTypes = std::move(mimeTypes);
+    DataSourceBinding* const raw = hostSrc.get();
+    if (m_clipboardSource == m_hostClipboard.get()) {
+        invalidateOffersForSource(m_clipboardSource, /*includeDnd=*/false);
+        m_clipboardSource = nullptr;
+    }
+    m_hostClipboard = std::move(hostSrc);
+    setClipboardSource(raw, /*notifyBridge=*/true, /*notifyHost=*/false);
+}
+
+void WlDataDeviceGlobal::clearHostClipboardSelection()
+{
+    if (m_clipboardSource && m_clipboardSource == m_hostClipboard.get()) {
+        setClipboardSource(nullptr, /*notifyBridge=*/true, /*notifyHost=*/false);
+    }
+    m_hostClipboard.reset();
+}
+
+bool WlDataDeviceGlobal::requestNestedClipboardData(std::string_view mimeType, int writeFd)
+{
+    if (writeFd < 0) {
+        return false;
+    }
+    if (!m_compositor || m_compositor->isSessionLocked()) {
+        ::close(writeFd);
+        return false;
+    }
+    DataSourceBinding* const src = m_clipboardSource;
+    if (!src || src->kind == SourceKind::HostBackend || src->cancelled) {
+        ::close(writeFd);
+        return false;
+    }
+    if (src->kind != SourceKind::External && !src->resource) {
         ::close(writeFd);
         return false;
     }

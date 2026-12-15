@@ -6,12 +6,15 @@
 
 #include "cursor-shape-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include <xf86drm.h>
 #endif
+#include "pointer-constraints-unstable-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -232,6 +235,49 @@ struct WaylandBackendListeners
         .key = &WaylandBackend::onKeyboardKey,
         .modifiers = &WaylandBackend::onKeyboardModifiers,
         .repeat_info = &WaylandBackend::onKeyboardRepeatInfo,
+    };
+
+    static constexpr zwp_keyboard_shortcuts_inhibitor_v1_listener kShortcutsInhibitorListener = {
+        .active = &WaylandBackend::onShortcutsInhibitorActive,
+        .inactive = &WaylandBackend::onShortcutsInhibitorInactive,
+    };
+
+    static constexpr zwp_relative_pointer_v1_listener kRelativePointerListener = {
+        .relative_motion = &WaylandBackend::onRelativePointerMotion,
+    };
+
+    static constexpr zwp_locked_pointer_v1_listener kLockedPointerListener = {
+        .locked = &WaylandBackend::onLockedPointerLocked,
+        .unlocked = &WaylandBackend::onLockedPointerUnlocked,
+    };
+
+    static constexpr zwp_confined_pointer_v1_listener kConfinedPointerListener = {
+        .confined = &WaylandBackend::onConfinedPointerConfined,
+        .unconfined = &WaylandBackend::onConfinedPointerUnconfined,
+    };
+
+    static constexpr wl_data_offer_listener kDataOfferListener = {
+        .offer = &WaylandBackend::onDataOfferOffer,
+        .source_actions = &WaylandBackend::onDataOfferSourceActions,
+        .action = &WaylandBackend::onDataOfferAction,
+    };
+
+    static constexpr wl_data_device_listener kDataDeviceListener = {
+        .data_offer = &WaylandBackend::onDataDeviceDataOffer,
+        .enter = &WaylandBackend::onDataDeviceEnter,
+        .leave = &WaylandBackend::onDataDeviceLeave,
+        .motion = &WaylandBackend::onDataDeviceMotion,
+        .drop = &WaylandBackend::onDataDeviceDrop,
+        .selection = &WaylandBackend::onDataDeviceSelection,
+    };
+
+    static constexpr wl_data_source_listener kDataSourceListener = {
+        .target = &WaylandBackend::onDataSourceTarget,
+        .send = &WaylandBackend::onDataSourceSend,
+        .cancelled = &WaylandBackend::onDataSourceCancelled,
+        .dnd_drop_performed = &WaylandBackend::onDataSourceDndDropPerformed,
+        .dnd_finished = &WaylandBackend::onDataSourceDndFinished,
+        .action = &WaylandBackend::onDataSourceAction,
     };
 };
 
@@ -485,6 +531,14 @@ void WaylandBackend::destroyHostSeat()
 {
     releaseHostPressedKeys();
     releaseHostPressedButtons();
+    for (auto& win : m_windows) {
+        if (win) {
+            destroyHostShortcutsInhibitor(*win);
+        }
+    }
+    destroyHostPointerConstraint();
+    destroyHostRelativePointer();
+    destroyHostDataDevice();
     if (m_hostCursorShapeDevice) {
         wp_cursor_shape_device_v1_destroy(m_hostCursorShapeDevice);
         m_hostCursorShapeDevice = nullptr;
@@ -517,6 +571,9 @@ void WaylandBackend::destroyHostSeat()
     m_pointerWindow = nullptr;
     m_keyboardWindow = nullptr;
     m_pointerEnterSerial = 0;
+    m_lastInputSerial = 0;
+    m_pendingNestedClipboardMimes.clear();
+    m_hasPendingNestedClipboard = false;
     const bool hadSoftwareCursor = m_softwareCursorActive;
     m_softwareCursorActive = false;
     resetHostCursorCache();
@@ -537,6 +594,239 @@ void WaylandBackend::attachHostCursorShapeDevice()
     }
 }
 
+void WaylandBackend::attachHostShortcutsInhibitor(HostOutputWindow& win)
+{
+    if (win.shortcutsInhibitor || !m_shortcutsInhibitMgr || !m_hostSeat || !win.surface) {
+        return;
+    }
+    win.shortcutsInhibitor =
+        zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(m_shortcutsInhibitMgr, win.surface, m_hostSeat);
+    if (win.shortcutsInhibitor) {
+        zwp_keyboard_shortcuts_inhibitor_v1_add_listener(win.shortcutsInhibitor,
+                                                         &WaylandBackendListeners::kShortcutsInhibitorListener, &win);
+    }
+}
+
+void WaylandBackend::destroyHostShortcutsInhibitor(HostOutputWindow& win)
+{
+    if (win.shortcutsInhibitor) {
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(win.shortcutsInhibitor);
+        win.shortcutsInhibitor = nullptr;
+    }
+    win.shortcutsInhibited = false;
+}
+
+void WaylandBackend::attachHostRelativePointer()
+{
+    if (m_hostRelativePointer || !m_relativePointerMgr || !m_hostPointer) {
+        return;
+    }
+    m_hostRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer(m_relativePointerMgr, m_hostPointer);
+    if (m_hostRelativePointer) {
+        zwp_relative_pointer_v1_add_listener(m_hostRelativePointer, &WaylandBackendListeners::kRelativePointerListener,
+                                             this);
+    }
+}
+
+void WaylandBackend::destroyHostRelativePointer()
+{
+    if (m_hostRelativePointer) {
+        zwp_relative_pointer_v1_destroy(m_hostRelativePointer);
+        m_hostRelativePointer = nullptr;
+    }
+    m_pendingRelDx = 0.0;
+    m_pendingRelDy = 0.0;
+    m_pendingRelUnaccelX = 0.0;
+    m_pendingRelUnaccelY = 0.0;
+    m_pendingRelTimeUsec = 0;
+    m_hasPendingRelUnaccel = false;
+    m_hadPointerMotionInFrame = false;
+}
+
+void WaylandBackend::destroyHostPointerConstraint()
+{
+    if (m_hostLockedPointer) {
+        zwp_locked_pointer_v1_destroy(m_hostLockedPointer);
+        m_hostLockedPointer = nullptr;
+    }
+    if (m_hostConfinedPointer) {
+        zwp_confined_pointer_v1_destroy(m_hostConfinedPointer);
+        m_hostConfinedPointer = nullptr;
+    }
+    m_hostConstraintWindow = nullptr;
+    m_hostPointerLocked = false;
+    m_hostPointerConfined = false;
+}
+
+void WaylandBackend::syncHostPointerConstraint()
+{
+    if (!m_hostDisplay || !m_pointerConstraintsMgr || !m_hostPointer || !m_pointerWindow || !m_pointerWindow->surface
+        || m_desiredHostConstraint == HostPointerConstraint::None) {
+        const bool hadAny = (m_hostLockedPointer != nullptr || m_hostConfinedPointer != nullptr);
+        destroyHostPointerConstraint();
+        if (hadAny && m_hostDisplay) {
+            (void)flushHostDisplay(m_hostDisplay);
+        }
+        return;
+    }
+
+    const bool wantLock = (m_desiredHostConstraint == HostPointerConstraint::Locked);
+    if (m_hostConstraintWindow == m_pointerWindow
+        && ((wantLock && m_hostLockedPointer != nullptr) || (!wantLock && m_hostConfinedPointer != nullptr))) {
+        return;
+    }
+
+    destroyHostPointerConstraint();
+    if (wantLock) {
+        m_hostLockedPointer =
+            zwp_pointer_constraints_v1_lock_pointer(m_pointerConstraintsMgr, m_pointerWindow->surface, m_hostPointer,
+                                                    nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        if (m_hostLockedPointer) {
+            m_hostConstraintWindow = m_pointerWindow;
+            zwp_locked_pointer_v1_add_listener(m_hostLockedPointer, &WaylandBackendListeners::kLockedPointerListener,
+                                               this);
+        }
+    } else {
+        m_hostConfinedPointer =
+            zwp_pointer_constraints_v1_confine_pointer(m_pointerConstraintsMgr, m_pointerWindow->surface, m_hostPointer,
+                                                       nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        if (m_hostConfinedPointer) {
+            m_hostConstraintWindow = m_pointerWindow;
+            zwp_confined_pointer_v1_add_listener(m_hostConfinedPointer,
+                                                 &WaylandBackendListeners::kConfinedPointerListener, this);
+        }
+    }
+    (void)flushHostDisplay(m_hostDisplay);
+}
+
+void WaylandBackend::destroyHostDataOffer(HostDataOffer* offer)
+{
+    if (!offer) {
+        return;
+    }
+    if (m_hostSelectionOffer == offer) {
+        m_hostSelectionOffer = nullptr;
+    }
+    if (offer->offer) {
+        wl_data_offer_destroy(offer->offer);
+        offer->offer = nullptr;
+    }
+    m_hostDataOffers.erase(std::remove_if(m_hostDataOffers.begin(), m_hostDataOffers.end(),
+                                          [offer](const std::unique_ptr<HostDataOffer>& entry) {
+                                              return entry.get() == offer;
+                                          }),
+                           m_hostDataOffers.end());
+}
+
+void WaylandBackend::destroyHostDataSource()
+{
+    if (m_hostDataSource) {
+        wl_data_source_destroy(m_hostDataSource);
+        m_hostDataSource = nullptr;
+    }
+}
+
+void WaylandBackend::attachHostDataDevice()
+{
+    if (m_hostDataDevice || !m_hostDataDeviceMgr || !m_hostSeat) {
+        return;
+    }
+    m_hostDataDevice = wl_data_device_manager_get_data_device(m_hostDataDeviceMgr, m_hostSeat);
+    if (m_hostDataDevice) {
+        wl_data_device_add_listener(m_hostDataDevice, &WaylandBackendListeners::kDataDeviceListener, this);
+    }
+}
+
+void WaylandBackend::destroyHostDataDevice()
+{
+    destroyHostDataSource();
+    m_hostSelectionOffer = nullptr;
+    for (auto& entry : m_hostDataOffers) {
+        if (entry && entry->offer) {
+            wl_data_offer_destroy(entry->offer);
+            entry->offer = nullptr;
+        }
+    }
+    m_hostDataOffers.clear();
+    if (m_hostDataDevice) {
+        if (wl_data_device_get_version(m_hostDataDevice) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION) {
+            wl_data_device_release(m_hostDataDevice);
+        } else {
+            wl_data_device_destroy(m_hostDataDevice);
+        }
+        m_hostDataDevice = nullptr;
+    }
+    if (!m_stopping && m_compositor) {
+        m_compositor->dataDevice().clearHostClipboardSelection();
+    }
+}
+
+void WaylandBackend::publishNestedClipboardToHost(std::span<const std::string> mimeTypes)
+{
+    if (m_stopping || !m_hostDisplay || !m_hostDataDeviceMgr || !m_hostDataDevice) {
+        return;
+    }
+    if (mimeTypes.empty()) {
+        m_hasPendingNestedClipboard = false;
+        m_pendingNestedClipboardMimes.clear();
+        destroyHostDataSource();
+        if (m_keyboardWindow && m_lastInputSerial != 0) {
+            wl_data_device_set_selection(m_hostDataDevice, nullptr, m_lastInputSerial);
+            (void)flushHostDisplay(m_hostDisplay);
+        }
+        return;
+    }
+    if (!m_keyboardWindow || m_lastInputSerial == 0) {
+        m_pendingNestedClipboardMimes.assign(mimeTypes.begin(), mimeTypes.end());
+        m_hasPendingNestedClipboard = true;
+        return;
+    }
+    m_hasPendingNestedClipboard = false;
+    m_pendingNestedClipboardMimes.clear();
+
+    destroyHostDataSource();
+
+    m_hostDataSource = wl_data_device_manager_create_data_source(m_hostDataDeviceMgr);
+    if (!m_hostDataSource) {
+        return;
+    }
+    wl_data_source_add_listener(m_hostDataSource, &WaylandBackendListeners::kDataSourceListener, this);
+    for (const std::string& mime : mimeTypes) {
+        if (!mime.empty()) {
+            wl_data_source_offer(m_hostDataSource, mime.c_str());
+        }
+    }
+    wl_data_device_set_selection(m_hostDataDevice, m_hostDataSource, m_lastInputSerial);
+    (void)flushHostDisplay(m_hostDisplay);
+}
+
+void WaylandBackend::receiveHostClipboardToFd(std::string_view mimeType, int writeFd)
+{
+    ScopedFd fdGuard(writeFd);
+    if (fdGuard.fd < 0 || !m_hostDisplay || !m_hostSelectionOffer || !m_hostSelectionOffer->offer || mimeType.empty()) {
+        return;
+    }
+    const std::string mimeStr(mimeType);
+    wl_data_offer_receive(m_hostSelectionOffer->offer, mimeStr.c_str(), fdGuard.fd);
+    (void)flushHostDisplay(m_hostDisplay);
+}
+
+void WaylandBackend::onNestedClipboardChangedHook(void* userData, std::span<const std::string> mimeTypes)
+{
+    if (auto* self = static_cast<WaylandBackend*>(userData)) {
+        self->publishNestedClipboardToHost(mimeTypes);
+    }
+}
+
+void WaylandBackend::onReceiveHostClipboardHook(void* userData, std::string_view mimeType, int writeFd)
+{
+    if (auto* self = static_cast<WaylandBackend*>(userData)) {
+        self->receiveHostClipboardToFd(mimeType, writeFd);
+    } else if (writeFd >= 0) {
+        ::close(writeFd);
+    }
+}
+
 void WaylandBackend::disconnectHost()
 {
     for (auto& win : m_windows) {
@@ -547,6 +837,26 @@ void WaylandBackend::disconnectHost()
     m_windows.clear();
 
     destroyHostSeat();
+    if (m_hostDataDeviceMgr) {
+        wl_data_device_manager_destroy(m_hostDataDeviceMgr);
+        m_hostDataDeviceMgr = nullptr;
+    }
+    m_hostDataDeviceMgrName = 0;
+    if (m_relativePointerMgr) {
+        zwp_relative_pointer_manager_v1_destroy(m_relativePointerMgr);
+        m_relativePointerMgr = nullptr;
+    }
+    m_relativePointerMgrName = 0;
+    if (m_pointerConstraintsMgr) {
+        zwp_pointer_constraints_v1_destroy(m_pointerConstraintsMgr);
+        m_pointerConstraintsMgr = nullptr;
+    }
+    m_pointerConstraintsMgrName = 0;
+    if (m_shortcutsInhibitMgr) {
+        zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(m_shortcutsInhibitMgr);
+        m_shortcutsInhibitMgr = nullptr;
+    }
+    m_shortcutsInhibitMgrName = 0;
     if (m_hostCursorShapeMgr) {
         wp_cursor_shape_manager_v1_destroy(m_hostCursorShapeMgr);
         m_hostCursorShapeMgr = nullptr;
@@ -624,6 +934,7 @@ bool WaylandBackend::start(Compositor& compositor)
     m_framesPresented = 0;
     m_dmabufFramesPresented = 0;
     m_shmFramesPresented = 0;
+    m_desiredHostConstraint = HostPointerConstraint::None;
 
     const char* displayArg = m_hostDisplayName.empty() ? nullptr : m_hostDisplayName.c_str();
     m_hostDisplay = wl_display_connect(displayArg);
@@ -631,6 +942,12 @@ bool WaylandBackend::start(Compositor& compositor)
         m_compositor = nullptr;
         return false;
     }
+
+    HostClipboardHooks clipboardHooks{};
+    clipboardHooks.userData = this;
+    clipboardHooks.onNestedClipboardChanged = &WaylandBackend::onNestedClipboardChangedHook;
+    clipboardHooks.onReceiveHostClipboard = &WaylandBackend::onReceiveHostClipboardHook;
+    compositor.dataDevice().setHostClipboardHooks(clipboardHooks);
 
     m_registry = wl_display_get_registry(m_hostDisplay);
     if (!m_registry) {
@@ -696,6 +1013,9 @@ bool WaylandBackend::start(Compositor& compositor)
 void WaylandBackend::stop(Compositor& compositor)
 {
     m_stopping = true;
+    compositor.dataDevice().setHostClipboardHooks(HostClipboardHooks{});
+    compositor.dataDevice().clearHostClipboardSelection();
+    m_desiredHostConstraint = HostPointerConstraint::None;
 
     std::vector<OutputId> outputIds;
     outputIds.reserve(m_windows.size());
@@ -1216,6 +1536,57 @@ void WaylandBackend::setHostCursorShape(std::uint32_t shape)
     (void)flushHostDisplay(m_hostDisplay);
 }
 
+void WaylandBackend::setHostPointerConstraint(HostPointerConstraint constraint)
+{
+    m_desiredHostConstraint = constraint;
+    syncHostPointerConstraint();
+}
+
+bool WaylandBackend::hasHostShortcutsInhibitor() const noexcept
+{
+    for (const auto& win : m_windows) {
+        if (win && win->shortcutsInhibitor) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WaylandBackend::hasActiveHostShortcutsInhibitor() const noexcept
+{
+    for (const auto& win : m_windows) {
+        if (win && win->shortcutsInhibitor && win->shortcutsInhibited) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WaylandBackend::hasHostRelativePointer() const noexcept
+{
+    return m_hostRelativePointer != nullptr;
+}
+
+bool WaylandBackend::hasHostPointerConstraint() const noexcept
+{
+    return m_hostLockedPointer != nullptr || m_hostConfinedPointer != nullptr;
+}
+
+bool WaylandBackend::isHostPointerLocked() const noexcept
+{
+    return m_hostPointerLocked;
+}
+
+bool WaylandBackend::isHostPointerConfined() const noexcept
+{
+    return m_hostPointerConfined;
+}
+
+bool WaylandBackend::hasHostDataDevice() const noexcept
+{
+    return m_hostDataDevice != nullptr;
+}
+
 bool WaylandBackend::usesHardwareCursor(OutputId /*outputId*/) const noexcept
 {
     // The host Wayland compositor displays shape cursors when wp_cursor_shape_manager_v1
@@ -1377,6 +1748,7 @@ bool WaylandBackend::createHostWindow(const OutputSpec& spec, bool explicitScale
     }
     win->outputId = outputId;
 
+    attachHostShortcutsInhibitor(*win);
     wl_surface_commit(win->surface);
     m_windows.push_back(std::move(win));
     return true;
@@ -1461,10 +1833,20 @@ bool WaylandBackend::ensureSlotSize(ShmSlot& slot, std::int32_t width, std::int3
 
 void WaylandBackend::destroyHostWindow(HostOutputWindow& win)
 {
+    if (m_hostConstraintWindow == &win) {
+        destroyHostPointerConstraint();
+    }
     if (m_pointerWindow == &win) {
         releaseHostPressedButtons();
         m_pointerWindow = nullptr;
         m_pointerEnterSerial = 0;
+        m_pendingRelDx = 0.0;
+        m_pendingRelDy = 0.0;
+        m_pendingRelUnaccelX = 0.0;
+        m_pendingRelUnaccelY = 0.0;
+        m_pendingRelTimeUsec = 0;
+        m_hasPendingRelUnaccel = false;
+        m_hadPointerMotionInFrame = false;
         resetHostCursorCache();
         if (m_softwareCursorActive && m_compositor) {
             m_compositor->damageAllOutputs();
@@ -1474,6 +1856,7 @@ void WaylandBackend::destroyHostWindow(HostOutputWindow& win)
         releaseHostPressedKeys();
         m_keyboardWindow = nullptr;
     }
+    destroyHostShortcutsInhibitor(win);
 
     for (auto& rec : win.activeFeedbacks) {
         if (rec && rec->feedback) {
@@ -1624,12 +2007,45 @@ void WaylandBackend::onRegistryGlobal(void* data, wl_registry* registry, std::ui
         self->m_hostSeatName = name;
         if (self->m_hostSeat) {
             wl_seat_add_listener(self->m_hostSeat, &WaylandBackendListeners::kSeatListener, self);
+            self->attachHostDataDevice();
+            for (auto& win : self->m_windows) {
+                if (win) {
+                    self->attachHostShortcutsInhibitor(*win);
+                }
+            }
         }
     } else if (std::strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0 && !self->m_hostCursorShapeMgr) {
         self->m_hostCursorShapeMgr = static_cast<wp_cursor_shape_manager_v1*>(
             wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, std::min(version, 1u)));
         self->m_hostCursorShapeMgrName = name;
         self->attachHostCursorShapeDevice();
+    } else if (std::strcmp(interface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0
+               && !self->m_shortcutsInhibitMgr) {
+        self->m_shortcutsInhibitMgr = static_cast<zwp_keyboard_shortcuts_inhibit_manager_v1*>(wl_registry_bind(
+            registry, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, std::min(version, 1u)));
+        self->m_shortcutsInhibitMgrName = name;
+        for (auto& win : self->m_windows) {
+            if (win) {
+                self->attachHostShortcutsInhibitor(*win);
+            }
+        }
+    } else if (std::strcmp(interface, zwp_pointer_constraints_v1_interface.name) == 0
+               && !self->m_pointerConstraintsMgr) {
+        self->m_pointerConstraintsMgr = static_cast<zwp_pointer_constraints_v1*>(
+            wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, std::min(version, 1u)));
+        self->m_pointerConstraintsMgrName = name;
+        self->syncHostPointerConstraint();
+    } else if (std::strcmp(interface, zwp_relative_pointer_manager_v1_interface.name) == 0
+               && !self->m_relativePointerMgr) {
+        self->m_relativePointerMgr = static_cast<zwp_relative_pointer_manager_v1*>(
+            wl_registry_bind(registry, name, &zwp_relative_pointer_manager_v1_interface, std::min(version, 1u)));
+        self->m_relativePointerMgrName = name;
+        self->attachHostRelativePointer();
+    } else if (std::strcmp(interface, wl_data_device_manager_interface.name) == 0 && !self->m_hostDataDeviceMgr) {
+        self->m_hostDataDeviceMgr = static_cast<wl_data_device_manager*>(
+            wl_registry_bind(registry, name, &wl_data_device_manager_interface, std::min(version, 3u)));
+        self->m_hostDataDeviceMgrName = name;
+        self->attachHostDataDevice();
     }
 }
 
@@ -1694,6 +2110,30 @@ void WaylandBackend::onRegistryRemove(void* data, wl_registry* /*registry*/, std
         if (self->m_compositor) {
             self->onCursorChanged(self->m_compositor->effectiveCursorState());
         }
+    } else if (self->m_shortcutsInhibitMgr && name == self->m_shortcutsInhibitMgrName) {
+        for (auto& win : self->m_windows) {
+            if (win) {
+                self->destroyHostShortcutsInhibitor(*win);
+            }
+        }
+        zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(self->m_shortcutsInhibitMgr);
+        self->m_shortcutsInhibitMgr = nullptr;
+        self->m_shortcutsInhibitMgrName = 0;
+    } else if (self->m_pointerConstraintsMgr && name == self->m_pointerConstraintsMgrName) {
+        self->destroyHostPointerConstraint();
+        zwp_pointer_constraints_v1_destroy(self->m_pointerConstraintsMgr);
+        self->m_pointerConstraintsMgr = nullptr;
+        self->m_pointerConstraintsMgrName = 0;
+    } else if (self->m_relativePointerMgr && name == self->m_relativePointerMgrName) {
+        self->destroyHostRelativePointer();
+        zwp_relative_pointer_manager_v1_destroy(self->m_relativePointerMgr);
+        self->m_relativePointerMgr = nullptr;
+        self->m_relativePointerMgrName = 0;
+    } else if (self->m_hostDataDeviceMgr && name == self->m_hostDataDeviceMgrName) {
+        self->destroyHostDataDevice();
+        wl_data_device_manager_destroy(self->m_hostDataDeviceMgr);
+        self->m_hostDataDeviceMgr = nullptr;
+        self->m_hostDataDeviceMgrName = 0;
     }
 }
 
@@ -1997,9 +2437,13 @@ void WaylandBackend::onSeatCapabilities(void* data, wl_seat* seat, std::uint32_t
         if (self->m_hostPointer) {
             wl_pointer_add_listener(self->m_hostPointer, &WaylandBackendListeners::pointerListener(), self);
             self->attachHostCursorShapeDevice();
+            self->attachHostRelativePointer();
+            self->syncHostPointerConstraint();
         }
     } else if (!hasPointer && self->m_hostPointer) {
         self->releaseHostPressedButtons();
+        self->destroyHostPointerConstraint();
+        self->destroyHostRelativePointer();
         if (self->m_hostCursorShapeDevice) {
             wp_cursor_shape_device_v1_destroy(self->m_hostCursorShapeDevice);
             self->m_hostCursorShapeDevice = nullptr;
@@ -2051,6 +2495,7 @@ void WaylandBackend::onPointerEnter(void* data, wl_pointer* /*ptr*/, std::uint32
     if (!self->m_pointerWindow || !self->m_compositor) {
         return;
     }
+    self->syncHostPointerConstraint();
     double ox = 0.0;
     double oy = 0.0;
     if (const OutputHot* oh = self->m_compositor->outputs().hot(self->m_pointerWindow->outputId)) {
@@ -2073,8 +2518,16 @@ void WaylandBackend::onPointerLeave(void* data, wl_pointer* /*ptr*/, std::uint32
         return;
     }
     if (self->m_pointerWindow && self->m_pointerWindow->surface == surface) {
+        self->destroyHostPointerConstraint();
         self->m_pointerWindow = nullptr;
         self->m_pointerEnterSerial = 0;
+        self->m_pendingRelDx = 0.0;
+        self->m_pendingRelDy = 0.0;
+        self->m_pendingRelUnaccelX = 0.0;
+        self->m_pendingRelUnaccelY = 0.0;
+        self->m_pendingRelTimeUsec = 0;
+        self->m_hasPendingRelUnaccel = false;
+        self->m_hadPointerMotionInFrame = false;
         self->resetHostCursorCache();
         if (self->m_softwareCursorActive && self->m_compositor) {
             self->m_compositor->damageAllOutputs();
@@ -2088,25 +2541,55 @@ void WaylandBackend::onPointerMotion(void* data, wl_pointer* ptr, std::uint32_t 
     if (!self || !self->m_pointerWindow || !self->m_compositor) {
         return;
     }
+    if (self->m_hostRelativePointer && (self->m_hostPointerLocked || self->m_compositor->seat().isPointerLocked())) {
+        self->m_pendingRelDx = 0.0;
+        self->m_pendingRelDy = 0.0;
+        self->m_pendingRelUnaccelX = 0.0;
+        self->m_pendingRelUnaccelY = 0.0;
+        self->m_pendingRelTimeUsec = 0;
+        self->m_hasPendingRelUnaccel = false;
+        return;
+    }
     double ox = 0.0;
     double oy = 0.0;
     if (const OutputHot* oh = self->m_compositor->outputs().hot(self->m_pointerWindow->outputId)) {
         ox = static_cast<double>(oh->logicalGeometry.x);
         oy = static_cast<double>(oh->logicalGeometry.y);
     }
-    self->m_compositor->injectPointerMotionAbsolute(time, ox + wl_fixed_to_double(sx), oy + wl_fixed_to_double(sy));
+    double dxUnaccel = 0.0;
+    double dyUnaccel = 0.0;
+    if (self->m_hasPendingRelUnaccel) {
+        dxUnaccel = self->m_pendingRelUnaccelX;
+        dyUnaccel = self->m_pendingRelUnaccelY;
+        self->m_pendingRelDx = 0.0;
+        self->m_pendingRelDy = 0.0;
+        self->m_pendingRelUnaccelX = 0.0;
+        self->m_pendingRelUnaccelY = 0.0;
+        self->m_pendingRelTimeUsec = 0;
+        self->m_hasPendingRelUnaccel = false;
+    }
+    self->m_hadPointerMotionInFrame = true;
+    self->m_compositor->injectPointerMotionAbsolute(time, ox + wl_fixed_to_double(sx), oy + wl_fixed_to_double(sy),
+                                                    dxUnaccel, dyUnaccel);
     if (ptr && wl_pointer_get_version(ptr) < WL_POINTER_FRAME_SINCE_VERSION) {
         self->m_compositor->injectPointerFrame();
         self->m_compositor->display().flushClients();
     }
 }
 
-void WaylandBackend::onPointerButton(void* data, wl_pointer* ptr, std::uint32_t /*serial*/, std::uint32_t time,
+void WaylandBackend::onPointerButton(void* data, wl_pointer* ptr, std::uint32_t serial, std::uint32_t time,
                                      std::uint32_t button, std::uint32_t state)
 {
     auto* self = static_cast<WaylandBackend*>(data);
     if (!self || !self->m_compositor) {
         return;
+    }
+    if (self->m_keyboardWindow) {
+        self->m_lastInputSerial = serial;
+        if (self->m_hasPendingNestedClipboard) {
+            auto mimes = std::move(self->m_pendingNestedClipboardMimes);
+            self->publishNestedClipboardToHost(mimes);
+        }
     }
     const bool pressed = (state == WL_POINTER_BUTTON_STATE_PRESSED);
     auto it = std::find(self->m_hostPressedButtons.begin(), self->m_hostPressedButtons.end(), button);
@@ -2145,6 +2628,18 @@ void WaylandBackend::onPointerFrame(void* data, wl_pointer* /*ptr*/)
     if (!self || !self->m_compositor) {
         return;
     }
+    if (self->m_hasPendingRelUnaccel && !self->m_hadPointerMotionInFrame) {
+        self->m_compositor->seat().sendRelativeMotion(self->m_pendingRelTimeUsec, self->m_pendingRelDx,
+                                                      self->m_pendingRelDy, self->m_pendingRelUnaccelX,
+                                                      self->m_pendingRelUnaccelY);
+    }
+    self->m_pendingRelDx = 0.0;
+    self->m_pendingRelDy = 0.0;
+    self->m_pendingRelUnaccelX = 0.0;
+    self->m_pendingRelUnaccelY = 0.0;
+    self->m_pendingRelTimeUsec = 0;
+    self->m_hasPendingRelUnaccel = false;
+    self->m_hadPointerMotionInFrame = false;
     self->m_compositor->injectPointerFrame();
     self->m_compositor->display().flushClients();
 }
@@ -2224,7 +2719,7 @@ void WaylandBackend::onKeyboardKeymap(void* data, wl_keyboard* /*kb*/, std::uint
     }
 }
 
-void WaylandBackend::onKeyboardEnter(void* data, wl_keyboard* /*kb*/, std::uint32_t /*serial*/, wl_surface* surface,
+void WaylandBackend::onKeyboardEnter(void* data, wl_keyboard* /*kb*/, std::uint32_t serial, wl_surface* surface,
                                      wl_array* /*keys*/)
 {
     auto* self = static_cast<WaylandBackend*>(data);
@@ -2232,6 +2727,13 @@ void WaylandBackend::onKeyboardEnter(void* data, wl_keyboard* /*kb*/, std::uint3
         return;
     }
     self->m_keyboardWindow = self->findWindowBySurface(surface);
+    if (self->m_keyboardWindow) {
+        self->m_lastInputSerial = serial;
+        if (self->m_hasPendingNestedClipboard) {
+            auto mimes = std::move(self->m_pendingNestedClipboardMimes);
+            self->publishNestedClipboardToHost(mimes);
+        }
+    }
 }
 
 void WaylandBackend::onKeyboardLeave(void* data, wl_keyboard* /*kb*/, std::uint32_t /*serial*/, wl_surface* surface)
@@ -2246,12 +2748,19 @@ void WaylandBackend::onKeyboardLeave(void* data, wl_keyboard* /*kb*/, std::uint3
     }
 }
 
-void WaylandBackend::onKeyboardKey(void* data, wl_keyboard* /*kb*/, std::uint32_t /*serial*/, std::uint32_t time,
+void WaylandBackend::onKeyboardKey(void* data, wl_keyboard* /*kb*/, std::uint32_t serial, std::uint32_t time,
                                    std::uint32_t key, std::uint32_t state)
 {
     auto* self = static_cast<WaylandBackend*>(data);
     if (!self || !self->m_compositor) {
         return;
+    }
+    if (self->m_keyboardWindow) {
+        self->m_lastInputSerial = serial;
+        if (self->m_hasPendingNestedClipboard) {
+            auto mimes = std::move(self->m_pendingNestedClipboardMimes);
+            self->publishNestedClipboardToHost(mimes);
+        }
     }
     const bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
     auto it = std::find(self->m_hostPressedKeys.begin(), self->m_hostPressedKeys.end(), key);
@@ -2290,6 +2799,241 @@ void WaylandBackend::onKeyboardRepeatInfo(void* data, wl_keyboard* /*kb*/, std::
     }
     self->m_compositor->setKeyboardRepeat(rate, delay);
     self->m_compositor->display().flushClients();
+}
+
+void WaylandBackend::onShortcutsInhibitorActive(void* data, zwp_keyboard_shortcuts_inhibitor_v1* /*inhibitor*/)
+{
+    if (auto* win = static_cast<HostOutputWindow*>(data)) {
+        win->shortcutsInhibited = true;
+    }
+}
+
+void WaylandBackend::onShortcutsInhibitorInactive(void* data, zwp_keyboard_shortcuts_inhibitor_v1* /*inhibitor*/)
+{
+    if (auto* win = static_cast<HostOutputWindow*>(data)) {
+        win->shortcutsInhibited = false;
+    }
+}
+
+void WaylandBackend::onRelativePointerMotion(void* data, zwp_relative_pointer_v1* /*relPtr*/, std::uint32_t utimeHi,
+                                             std::uint32_t utimeLo, std::int32_t dx, std::int32_t dy,
+                                             std::int32_t dxUnaccel, std::int32_t dyUnaccel)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor || !self->m_pointerWindow) {
+        return;
+    }
+    const double dxd = wl_fixed_to_double(dx);
+    const double dyd = wl_fixed_to_double(dy);
+    const double dxu = wl_fixed_to_double(dxUnaccel);
+    const double dyu = wl_fixed_to_double(dyUnaccel);
+    const std::uint64_t utime = (static_cast<std::uint64_t>(utimeHi) << 32u) | static_cast<std::uint64_t>(utimeLo);
+    if (self->m_hostPointerLocked || self->m_compositor->seat().isPointerLocked()) {
+        const std::uint32_t timeMs = static_cast<std::uint32_t>((utime / 1000ULL) & 0xFFFFFFFFULL);
+        self->m_compositor->injectPointerMotionRelative(timeMs, dxd, dyd, dxu, dyu);
+        self->m_compositor->injectPointerFrame();
+        self->m_compositor->display().flushClients();
+        return;
+    }
+    self->m_pendingRelDx += dxd;
+    self->m_pendingRelDy += dyd;
+    self->m_pendingRelUnaccelX += dxu;
+    self->m_pendingRelUnaccelY += dyu;
+    self->m_pendingRelTimeUsec = utime;
+    self->m_hasPendingRelUnaccel = true;
+}
+
+void WaylandBackend::onLockedPointerLocked(void* data, zwp_locked_pointer_v1* /*locked*/)
+{
+    if (auto* self = static_cast<WaylandBackend*>(data)) {
+        self->m_hostPointerLocked = true;
+    }
+}
+
+void WaylandBackend::onLockedPointerUnlocked(void* data, zwp_locked_pointer_v1* /*locked*/)
+{
+    if (auto* self = static_cast<WaylandBackend*>(data)) {
+        self->m_hostPointerLocked = false;
+    }
+}
+
+void WaylandBackend::onConfinedPointerConfined(void* data, zwp_confined_pointer_v1* /*confined*/)
+{
+    if (auto* self = static_cast<WaylandBackend*>(data)) {
+        self->m_hostPointerConfined = true;
+    }
+}
+
+void WaylandBackend::onConfinedPointerUnconfined(void* data, zwp_confined_pointer_v1* /*confined*/)
+{
+    if (auto* self = static_cast<WaylandBackend*>(data)) {
+        self->m_hostPointerConfined = false;
+    }
+}
+
+void WaylandBackend::onDataOfferOffer(void* data, wl_data_offer* /*offer*/, const char* mimeType)
+{
+    auto* entry = static_cast<HostDataOffer*>(data);
+    if (!entry || !mimeType || mimeType[0] == '\0') {
+        return;
+    }
+    constexpr std::size_t kMaxHostMimeTypes = 256;
+    if (entry->mimeTypes.size() >= kMaxHostMimeTypes) {
+        return;
+    }
+    const std::string mime(mimeType);
+    if (std::find(entry->mimeTypes.begin(), entry->mimeTypes.end(), mime) == entry->mimeTypes.end()) {
+        entry->mimeTypes.push_back(mime);
+    }
+}
+
+void WaylandBackend::onDataOfferSourceActions(void* /*data*/, wl_data_offer* /*offer*/, std::uint32_t /*sourceActions*/)
+{
+}
+
+void WaylandBackend::onDataOfferAction(void* /*data*/, wl_data_offer* /*offer*/, std::uint32_t /*dndAction*/)
+{
+}
+
+void WaylandBackend::onDataDeviceDataOffer(void* data, wl_data_device* /*dev*/, wl_data_offer* offer)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !offer) {
+        return;
+    }
+    auto entry = std::make_unique<HostDataOffer>();
+    entry->backend = self;
+    entry->offer = offer;
+    HostDataOffer* const raw = entry.get();
+    self->m_hostDataOffers.push_back(std::move(entry));
+    wl_data_offer_add_listener(offer, &WaylandBackendListeners::kDataOfferListener, raw);
+}
+
+void WaylandBackend::onDataDeviceEnter(void* data, wl_data_device* /*dev*/, std::uint32_t /*serial*/,
+                                       wl_surface* /*surface*/, std::int32_t /*x*/, std::int32_t /*y*/,
+                                       wl_data_offer* offer)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !offer) {
+        return;
+    }
+    for (const auto& entry : self->m_hostDataOffers) {
+        if (entry && entry->offer == offer) {
+            self->destroyHostDataOffer(entry.get());
+            return;
+        }
+    }
+    wl_data_offer_destroy(offer);
+}
+
+void WaylandBackend::onDataDeviceLeave(void* /*data*/, wl_data_device* /*dev*/)
+{
+}
+
+void WaylandBackend::onDataDeviceMotion(void* /*data*/, wl_data_device* /*dev*/, std::uint32_t /*time*/,
+                                        std::int32_t /*x*/, std::int32_t /*y*/)
+{
+}
+
+void WaylandBackend::onDataDeviceDrop(void* /*data*/, wl_data_device* /*dev*/)
+{
+}
+
+void WaylandBackend::onDataDeviceSelection(void* data, wl_data_device* /*dev*/, wl_data_offer* offer)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self) {
+        return;
+    }
+    HostDataOffer* matched = nullptr;
+    if (offer) {
+        for (const auto& entry : self->m_hostDataOffers) {
+            if (entry && entry->offer == offer) {
+                matched = entry.get();
+                break;
+            }
+        }
+    }
+
+    if (self->m_hostSelectionOffer && self->m_hostSelectionOffer != matched) {
+        self->destroyHostDataOffer(self->m_hostSelectionOffer);
+    }
+
+    // While we own the host clipboard via m_hostDataSource, the host echoes our own source
+    // back in wl_data_device.selection. Drop the echoed offer so nested selection stays intact.
+    if (self->m_hostDataSource) {
+        if (matched) {
+            self->destroyHostDataOffer(matched);
+        } else if (offer) {
+            wl_data_offer_destroy(offer);
+        }
+        return;
+    }
+
+    if (!offer || !matched) {
+        if (offer) {
+            wl_data_offer_destroy(offer);
+        }
+        if (!self->m_stopping && self->m_compositor) {
+            self->m_compositor->dataDevice().clearHostClipboardSelection();
+            self->m_compositor->display().flushClients();
+        }
+        return;
+    }
+
+    matched->isSelection = true;
+    self->m_hostSelectionOffer = matched;
+    self->m_hasPendingNestedClipboard = false;
+    self->m_pendingNestedClipboardMimes.clear();
+    if (!self->m_stopping && self->m_compositor) {
+        self->m_compositor->dataDevice().setHostClipboardSelection(matched->mimeTypes);
+        self->m_compositor->display().flushClients();
+    }
+}
+
+void WaylandBackend::onDataSourceTarget(void* /*data*/, wl_data_source* /*source*/, const char* /*mimeType*/)
+{
+}
+
+void WaylandBackend::onDataSourceSend(void* data, wl_data_source* /*source*/, const char* mimeType, std::int32_t fd)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self || !self->m_compositor || !mimeType || mimeType[0] == '\0') {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        return;
+    }
+    (void)self->m_compositor->dataDevice().requestNestedClipboardData(mimeType, fd);
+    self->m_compositor->display().flushClients();
+}
+
+void WaylandBackend::onDataSourceCancelled(void* data, wl_data_source* source)
+{
+    auto* self = static_cast<WaylandBackend*>(data);
+    if (!self) {
+        if (source) {
+            wl_data_source_destroy(source);
+        }
+        return;
+    }
+    if (source && source == self->m_hostDataSource) {
+        self->destroyHostDataSource();
+    } else if (source) {
+        wl_data_source_destroy(source);
+    }
+}
+
+void WaylandBackend::onDataSourceDndDropPerformed(void* /*data*/, wl_data_source* /*source*/)
+{
+}
+
+void WaylandBackend::onDataSourceDndFinished(void* /*data*/, wl_data_source* /*source*/)
+{
+}
+
+void WaylandBackend::onDataSourceAction(void* /*data*/, wl_data_source* /*source*/, std::uint32_t /*dndAction*/)
+{
 }
 
 } // namespace Phosphor

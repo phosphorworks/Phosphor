@@ -31,6 +31,13 @@ enum class VrrMode : std::uint8_t {
     On = 2,
 };
 
+/// Pointer constraint state mirrored onto a nested parent Wayland seat.
+enum class HostPointerConstraint : std::uint8_t {
+    None = 0,
+    Locked = 1,
+    Confined = 2,
+};
+
 [[nodiscard]] constexpr const char* vrrModeName(VrrMode mode) noexcept
 {
     switch (mode) {
@@ -355,6 +362,12 @@ public:
     /// Optional hook to mirror the active wp_cursor_shape_v1 shape onto a
     /// nested host compositor seat.
     virtual void setHostCursorShape(std::uint32_t /*shape*/)
+    {
+    }
+
+    /// Optional hook to mirror active nested pointer lock/confine state onto a
+    /// nested host compositor seat via zwp_pointer_constraints_v1.
+    virtual void setHostPointerConstraint(HostPointerConstraint /*constraint*/)
     {
     }
 

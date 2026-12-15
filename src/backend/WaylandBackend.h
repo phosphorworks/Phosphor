@@ -14,6 +14,10 @@ struct wl_array;
 struct wl_buffer;
 struct wl_callback;
 struct wl_compositor;
+struct wl_data_device;
+struct wl_data_device_manager;
+struct wl_data_offer;
+struct wl_data_source;
 struct wl_display;
 struct wl_keyboard;
 struct wl_output;
@@ -38,6 +42,13 @@ struct wp_viewporter;
 struct wp_viewport;
 struct zwp_linux_dmabuf_v1;
 struct zwp_linux_dmabuf_feedback_v1;
+struct zwp_keyboard_shortcuts_inhibit_manager_v1;
+struct zwp_keyboard_shortcuts_inhibitor_v1;
+struct zwp_pointer_constraints_v1;
+struct zwp_locked_pointer_v1;
+struct zwp_confined_pointer_v1;
+struct zwp_relative_pointer_manager_v1;
+struct zwp_relative_pointer_v1;
 #ifdef PHOSPHOR_HAVE_LINUX_DRM_SYNCOBJ
 struct wp_linux_drm_syncobj_manager_v1;
 struct wp_linux_drm_syncobj_surface_v1;
@@ -97,8 +108,17 @@ public:
     void setQuitCallback(void (*fn)(void*), void* userData) override;
     void setFrameReadyCallback(void (*fn)(void*, OutputId), void* userData) override;
     void setHostCursorShape(std::uint32_t shape) override;
+    void setHostPointerConstraint(HostPointerConstraint constraint) override;
     void onCursorChanged(const PointerCursorState& cursor) override;
     [[nodiscard]] bool usesHardwareCursor(OutputId outputId) const noexcept override;
+
+    [[nodiscard]] bool hasHostShortcutsInhibitor() const noexcept;
+    [[nodiscard]] bool hasActiveHostShortcutsInhibitor() const noexcept;
+    [[nodiscard]] bool hasHostRelativePointer() const noexcept;
+    [[nodiscard]] bool hasHostPointerConstraint() const noexcept;
+    [[nodiscard]] bool isHostPointerLocked() const noexcept;
+    [[nodiscard]] bool isHostPointerConfined() const noexcept;
+    [[nodiscard]] bool hasHostDataDevice() const noexcept;
 
     [[nodiscard]] std::size_t hostWindowCount() const noexcept
     {
@@ -167,6 +187,14 @@ private:
         struct wp_presentation_feedback* feedback = nullptr;
     };
 
+    struct HostDataOffer
+    {
+        WaylandBackend* backend = nullptr;
+        wl_data_offer* offer = nullptr;
+        std::vector<std::string> mimeTypes;
+        bool isSelection = false;
+    };
+
     struct HostOutputWindow
     {
         WaylandBackend* backend = nullptr;
@@ -181,6 +209,8 @@ private:
         zxdg_toplevel_decoration_v1* decoration = nullptr;
         wp_fractional_scale_v1* fractionalScale = nullptr;
         wp_viewport* viewport = nullptr;
+        zwp_keyboard_shortcuts_inhibitor_v1* shortcutsInhibitor = nullptr;
+        bool shortcutsInhibited = false;
         wl_callback* frameCallback = nullptr;
         DmabufFeedbackState surfaceFeedback;
 
@@ -213,6 +243,18 @@ private:
     [[nodiscard]] HostOutputWindow* findWindowBySurface(wl_surface* surface) noexcept;
     void destroyHostSeat();
     void attachHostCursorShapeDevice();
+    void attachHostShortcutsInhibitor(HostOutputWindow& win);
+    void destroyHostShortcutsInhibitor(HostOutputWindow& win);
+    void attachHostRelativePointer();
+    void destroyHostRelativePointer();
+    void syncHostPointerConstraint();
+    void destroyHostPointerConstraint();
+    void attachHostDataDevice();
+    void destroyHostDataDevice();
+    void destroyHostDataOffer(HostDataOffer* offer);
+    void destroyHostDataSource();
+    void publishNestedClipboardToHost(std::span<const std::string> mimeTypes);
+    void receiveHostClipboardToFd(std::string_view mimeType, int writeFd);
     void resetHostCursorCache() noexcept;
     void releaseHostPressedKeys();
     void releaseHostPressedButtons();
@@ -290,6 +332,33 @@ private:
     static void onKeyboardModifiers(void* data, wl_keyboard* kb, std::uint32_t serial, std::uint32_t depressed,
                                     std::uint32_t latched, std::uint32_t locked, std::uint32_t group);
     static void onKeyboardRepeatInfo(void* data, wl_keyboard* kb, std::int32_t rate, std::int32_t delay);
+    static void onShortcutsInhibitorActive(void* data, zwp_keyboard_shortcuts_inhibitor_v1* inhibitor);
+    static void onShortcutsInhibitorInactive(void* data, zwp_keyboard_shortcuts_inhibitor_v1* inhibitor);
+    static void onRelativePointerMotion(void* data, zwp_relative_pointer_v1* relPtr, std::uint32_t utimeHi,
+                                        std::uint32_t utimeLo, std::int32_t dx, std::int32_t dy, std::int32_t dxUnaccel,
+                                        std::int32_t dyUnaccel);
+    static void onLockedPointerLocked(void* data, zwp_locked_pointer_v1* locked);
+    static void onLockedPointerUnlocked(void* data, zwp_locked_pointer_v1* locked);
+    static void onConfinedPointerConfined(void* data, zwp_confined_pointer_v1* confined);
+    static void onConfinedPointerUnconfined(void* data, zwp_confined_pointer_v1* confined);
+    static void onDataOfferOffer(void* data, wl_data_offer* offer, const char* mimeType);
+    static void onDataOfferSourceActions(void* data, wl_data_offer* offer, std::uint32_t sourceActions);
+    static void onDataOfferAction(void* data, wl_data_offer* offer, std::uint32_t dndAction);
+    static void onDataDeviceDataOffer(void* data, wl_data_device* dev, wl_data_offer* offer);
+    static void onDataDeviceEnter(void* data, wl_data_device* dev, std::uint32_t serial, wl_surface* surface,
+                                  std::int32_t x, std::int32_t y, wl_data_offer* offer);
+    static void onDataDeviceLeave(void* data, wl_data_device* dev);
+    static void onDataDeviceMotion(void* data, wl_data_device* dev, std::uint32_t time, std::int32_t x, std::int32_t y);
+    static void onDataDeviceDrop(void* data, wl_data_device* dev);
+    static void onDataDeviceSelection(void* data, wl_data_device* dev, wl_data_offer* offer);
+    static void onDataSourceTarget(void* data, wl_data_source* source, const char* mimeType);
+    static void onDataSourceSend(void* data, wl_data_source* source, const char* mimeType, std::int32_t fd);
+    static void onDataSourceCancelled(void* data, wl_data_source* source);
+    static void onDataSourceDndDropPerformed(void* data, wl_data_source* source);
+    static void onDataSourceDndFinished(void* data, wl_data_source* source);
+    static void onDataSourceAction(void* data, wl_data_source* source, std::uint32_t dndAction);
+    static void onNestedClipboardChangedHook(void* userData, std::span<const std::string> mimeTypes);
+    static void onReceiveHostClipboardHook(void* userData, std::string_view mimeType, int writeFd);
 
     std::vector<OutputSpec> m_initialSpecs;
     std::string m_hostDisplayName;
@@ -313,6 +382,31 @@ private:
     wl_keyboard* m_hostKeyboard = nullptr;
     wp_cursor_shape_manager_v1* m_hostCursorShapeMgr = nullptr;
     wp_cursor_shape_device_v1* m_hostCursorShapeDevice = nullptr;
+    zwp_keyboard_shortcuts_inhibit_manager_v1* m_shortcutsInhibitMgr = nullptr;
+    zwp_pointer_constraints_v1* m_pointerConstraintsMgr = nullptr;
+    zwp_locked_pointer_v1* m_hostLockedPointer = nullptr;
+    zwp_confined_pointer_v1* m_hostConfinedPointer = nullptr;
+    HostOutputWindow* m_hostConstraintWindow = nullptr;
+    HostPointerConstraint m_desiredHostConstraint = HostPointerConstraint::None;
+    bool m_hostPointerLocked = false;
+    bool m_hostPointerConfined = false;
+    zwp_relative_pointer_manager_v1* m_relativePointerMgr = nullptr;
+    zwp_relative_pointer_v1* m_hostRelativePointer = nullptr;
+    double m_pendingRelDx = 0.0;
+    double m_pendingRelDy = 0.0;
+    double m_pendingRelUnaccelX = 0.0;
+    double m_pendingRelUnaccelY = 0.0;
+    std::uint64_t m_pendingRelTimeUsec = 0;
+    bool m_hasPendingRelUnaccel = false;
+    bool m_hadPointerMotionInFrame = false;
+    wl_data_device_manager* m_hostDataDeviceMgr = nullptr;
+    wl_data_device* m_hostDataDevice = nullptr;
+    wl_data_source* m_hostDataSource = nullptr;
+    std::vector<std::unique_ptr<HostDataOffer>> m_hostDataOffers;
+    HostDataOffer* m_hostSelectionOffer = nullptr;
+    std::vector<std::string> m_pendingNestedClipboardMimes;
+    bool m_hasPendingNestedClipboard = false;
+    std::uint32_t m_lastInputSerial = 0;
     HostOutputWindow* m_pointerWindow = nullptr;
     HostOutputWindow* m_keyboardWindow = nullptr;
     std::uint32_t m_pointerEnterSerial = 0;
@@ -335,6 +429,10 @@ private:
     std::uint32_t m_linuxDmabufName = 0;
     std::uint32_t m_hostSeatName = 0;
     std::uint32_t m_hostCursorShapeMgrName = 0;
+    std::uint32_t m_shortcutsInhibitMgrName = 0;
+    std::uint32_t m_pointerConstraintsMgrName = 0;
+    std::uint32_t m_relativePointerMgrName = 0;
+    std::uint32_t m_hostDataDeviceMgrName = 0;
 
     std::vector<std::unique_ptr<HostOutputWindow>> m_windows;
 

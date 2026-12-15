@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -507,32 +508,72 @@ void TestPhase2Core::steadyStateZeroAllocations200Windows()
 
 void TestPhase2Core::benchmark200And1000Windows3Outputs()
 {
-    auto runBench = [](int windowCount) -> double {
+    struct BenchBreakdown
+    {
+        double applyCommitsUs = 0.0;
+        double advanceEffectsUs = 0.0;
+        double visibilityUs = 0.0;
+        double buildPlanUs = 0.0;
+        double commitOutputUs = 0.0;
+        double finishFrameUs = 0.0;
+        double totalUs = 0.0;
+        bool ok = false;
+    };
+
+    auto runBench = [](int windowCount) -> BenchBreakdown {
+        BenchBreakdown out;
         Compositor comp;
         std::vector<OutputSpec> specs;
         specs.push_back(OutputSpec{"OUT-0", 1920, 1080, 60000, 0, 0, 1.0});
         specs.push_back(OutputSpec{"OUT-1", 1920, 1080, 60000, 1920, 0, 1.0});
         specs.push_back(OutputSpec{"OUT-2", 1920, 1080, 60000, 3840, 0, 1.0});
         if (!comp.init(std::make_unique<HeadlessBackend>(std::move(specs)))) {
-            return -1.0;
+            return out;
         }
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = true;
+        fx.blurEnabled = true;
+        fx.blurRadiusPx = 12;
+        fx.blurStrength = 1.0f;
+        comp.setEffectsConfig(fx);
+
         std::vector<OutputId> outputIds;
         comp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold&) {
             outputIds.push_back(id);
         });
 
+        BlurParams blurCfg;
+        blurCfg.strength = 1.0f;
+        blurCfg.radiusPx = 12;
+
+        // Build a nested window hierarchy with blur and shadow transformers on every 10th window.
         for (int i = 0; i < windowCount; ++i) {
-            const NodeId n = comp.scene().createNode(NodeKind::Rect, comp.scene().root());
+            const NodeId container = comp.scene().createNode(NodeKind::ViewRoot, comp.windowsLayerRoot());
             const int outIdx = i % 3;
             const int x = outIdx * 1920 + ((i * 53) % 1600);
             const int y = (i * 37) % 800;
-            comp.scene().setGeometry(n, RectI{x, y, 280, 220});
-            comp.scene().setOpaque(n, (i % 4) != 0);
+            comp.scene().setGeometry(container, RectI{x, y, 280, 220});
+
+            if ((i % 10) == 0) {
+                const NodeId blur = comp.scene().createNode(NodeKind::Blur, container);
+                comp.scene().setGeometry(blur, RectI{0, 0, 280, 220});
+                comp.scene().setBlurParams(blur, blurCfg);
+
+                const NodeId shadow = comp.scene().createNode(NodeKind::Rect, container);
+                comp.scene().setGeometry(shadow, RectI{-12, -12, 304, 244});
+                comp.scene().setOpaque(shadow, false);
+                comp.scene().setShadowSoftness(shadow, 12.0f);
+            }
+
+            const NodeId body = comp.scene().createNode(NodeKind::Rect, container);
+            comp.scene().setGeometry(body, RectI{0, 0, 280, 220});
+            comp.scene().setOpaque(body, (i % 4) != 0 && (i % 10) != 0);
         }
 
         // Warm up all 3 swapchain keys so timing measures steady-state partial frames.
         for (std::uint64_t w = 1; w <= 3; ++w) {
             comp.applyCommits();
+            (void)comp.advanceEffects(w * 16'000'000ULL);
             comp.runVisibilityAndDamage();
             for (OutputId outId : outputIds) {
                 OutputFramePlan plan(comp.frameArena().resource());
@@ -543,34 +584,132 @@ void TestPhase2Core::benchmark200And1000Windows3Outputs()
         }
 
         constexpr int kIterations = 50;
-        QElapsedTimer timer;
-        timer.start();
+        qint64 applyNs = 0;
+        qint64 effectsNs = 0;
+        qint64 visNs = 0;
+        qint64 planNs = 0;
+        qint64 commitNs = 0;
+        qint64 finishNs = 0;
+
+        QElapsedTimer stageTimer;
+        QElapsedTimer totalTimer;
+        totalTimer.start();
         for (int f = 0; f < kIterations; ++f) {
             const std::uint64_t bufKey = static_cast<std::uint64_t>((f % 3) + 1);
+            const std::uint64_t nowNs = static_cast<std::uint64_t>(f + 4) * 16'000'000ULL;
             comp.damageGlobalRect(RectI{100 + f, 100, 128, 128});
             comp.damageGlobalRect(RectI{2020 + f, 100, 128, 128});
             comp.damageGlobalRect(RectI{3940 + f, 100, 128, 128});
 
+            stageTimer.restart();
             comp.applyCommits();
+            applyNs += stageTimer.nsecsElapsed();
+
+            stageTimer.restart();
+            (void)comp.advanceEffects(nowNs);
+            effectsNs += stageTimer.nsecsElapsed();
+
+            stageTimer.restart();
             comp.runVisibilityAndDamage();
+            visNs += stageTimer.nsecsElapsed();
+
             for (OutputId outId : outputIds) {
+                stageTimer.restart();
                 OutputFramePlan plan(comp.frameArena().resource());
                 comp.buildOutputPlan(outId, bufKey, plan);
-                comp.commitOutputFrame(outId, bufKey, static_cast<std::uint64_t>(f + 4) * 16'000'000ULL);
+                planNs += stageTimer.nsecsElapsed();
+
+                stageTimer.restart();
+                comp.commitOutputFrame(outId, bufKey, nowNs);
+                commitNs += stageTimer.nsecsElapsed();
             }
+
+            stageTimer.restart();
             comp.finishFrame(static_cast<std::uint32_t>((f + 4) * 16));
+            finishNs += stageTimer.nsecsElapsed();
         }
-        const qint64 elapsedNs = timer.nsecsElapsed();
+        const qint64 totalNs = totalTimer.nsecsElapsed();
         comp.shutdown();
-        return static_cast<double>(elapsedNs) / (static_cast<double>(kIterations) * 1000.0);
+
+        const double denom = static_cast<double>(kIterations) * 1000.0;
+        out.applyCommitsUs = static_cast<double>(applyNs) / denom;
+        out.advanceEffectsUs = static_cast<double>(effectsNs) / denom;
+        out.visibilityUs = static_cast<double>(visNs) / denom;
+        out.buildPlanUs = static_cast<double>(planNs) / denom;
+        out.commitOutputUs = static_cast<double>(commitNs) / denom;
+        out.finishFrameUs = static_cast<double>(finishNs) / denom;
+        out.totalUs = static_cast<double>(totalNs) / denom;
+        out.ok = true;
+        return out;
     };
 
-    const double us200 = runBench(200);
-    const double us1000 = runBench(1000);
-    qInfo("Phase 2 DOD frame planning benchmark (3 outputs): 200 windows = %.1f us/frame, 1000 windows = %.1f us/frame",
-          us200, us1000);
-    QVERIFY(us200 > 0.0);
-    QVERIFY(us1000 > 0.0);
+    const BenchBreakdown b200 = runBench(200);
+    const BenchBreakdown b1000 = runBench(1000);
+    QVERIFY(b200.ok);
+    QVERIFY(b1000.ok);
+    QVERIFY(b200.totalUs > 0.0);
+    QVERIFY(b1000.totalUs > 0.0);
+
+    qInfo(
+        "Phase 2 DOD benchmark (3 outputs, nested transformers) 200w: total=%.1f us/f "
+        "[commits=%.1f effects=%.1f vis=%.1f plan=%.1f commitOut=%.1f finish=%.1f]",
+        b200.totalUs, b200.applyCommitsUs, b200.advanceEffectsUs, b200.visibilityUs, b200.buildPlanUs,
+        b200.commitOutputUs, b200.finishFrameUs);
+    qInfo(
+        "Phase 2 DOD benchmark (3 outputs, nested transformers) 1000w: total=%.1f us/f "
+        "[commits=%.1f effects=%.1f vis=%.1f plan=%.1f commitOut=%.1f finish=%.1f]",
+        b1000.totalUs, b1000.applyCommitsUs, b1000.advanceEffectsUs, b1000.visibilityUs, b1000.buildPlanUs,
+        b1000.commitOutputUs, b1000.finishFrameUs);
+
+    // Optional strict regression gate against recorded baselines (default 10 percent threshold).
+    double maxRegressionPct = 10.0;
+    if (const QByteArray pctEnv = qgetenv("PHOSPHOR_BENCH_MAX_REGRESSION_PCT"); !pctEnv.isEmpty()) {
+        bool parsed = false;
+        const double v = pctEnv.toDouble(&parsed);
+        QVERIFY2(parsed && std::isfinite(v) && v >= 0.0,
+                 qPrintable(QStringLiteral("Invalid PHOSPHOR_BENCH_MAX_REGRESSION_PCT value")));
+        maxRegressionPct = v;
+    }
+    const double regFactor = 1.0 + (maxRegressionPct / 100.0);
+
+    auto checkBaseline = [&](const char* envName, const char* label, double measuredUs) -> QString {
+        const QByteArray raw = qgetenv(envName);
+        if (raw.isEmpty()) {
+            return {};
+        }
+        bool parsed = false;
+        const double baselineUs = raw.toDouble(&parsed);
+        if (!parsed || !std::isfinite(baselineUs) || baselineUs <= 0.0) {
+            return QStringLiteral("Invalid %1 value").arg(QLatin1String(envName));
+        }
+        const double limitUs = baselineUs * regFactor;
+        if (measuredUs > limitUs) {
+            return QStringLiteral("%1 regressed beyond %2% gate: %3 us/f > %4 us/f (baseline %5 us/f)")
+                .arg(QLatin1String(label))
+                .arg(maxRegressionPct, 0, 'f', 1)
+                .arg(measuredUs, 0, 'f', 1)
+                .arg(limitUs, 0, 'f', 1)
+                .arg(baselineUs, 0, 'f', 1);
+        }
+        return {};
+    };
+    const QString err200 = checkBaseline("PHOSPHOR_BENCH_BASELINE_200_US", "200-window benchmark", b200.totalUs);
+    QVERIFY2(err200.isEmpty(), qPrintable(err200));
+    const QString err1000 = checkBaseline("PHOSPHOR_BENCH_BASELINE_1000_US", "1000-window benchmark", b1000.totalUs);
+    QVERIFY2(err1000.isEmpty(), qPrintable(err1000));
+
+    // Always guard against algorithmic blowups even on shared CI runners.
+#ifdef NDEBUG
+    constexpr double kCeiling200Us = 10'000.0;
+    constexpr double kCeiling1000Us = 40'000.0;
+#else
+    constexpr double kCeiling200Us = 25'000.0;
+    constexpr double kCeiling1000Us = 100'000.0;
+#endif
+    QVERIFY2(b200.totalUs < kCeiling200Us,
+             qPrintable(QStringLiteral("200-window frame planning exceeded ceiling: %1 us/f").arg(b200.totalUs)));
+    QVERIFY2(b1000.totalUs < kCeiling1000Us,
+             qPrintable(QStringLiteral("1000-window frame planning exceeded ceiling: %1 us/f").arg(b1000.totalUs)));
 }
 
 QTEST_MAIN(TestPhase2Core)

@@ -277,6 +277,7 @@ void Compositor::shutdown()
     m_fallbackSdrColorDesc = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
     m_accessibility = AccessibilityState{};
     m_wlDataDevice.setBridgeHooks(DataBridgeHooks{});
+    m_wlDataDevice.setHostClipboardHooks(HostClipboardHooks{});
     setXwaylandClient(nullptr);
     m_xwaylandShell.destroy();
     m_wpTearingControl.destroy();
@@ -4944,6 +4945,13 @@ void Compositor::notifyCursorChanged(bool ensureVisible) noexcept
     m_extImageCopyCapture.onCursorUpdated();
     if (m_backend) {
         m_backend->onCursorChanged(cs);
+    }
+}
+
+void Compositor::notifyHostPointerConstraint(HostPointerConstraint constraint)
+{
+    if (m_backend) {
+        m_backend->setHostPointerConstraint(constraint);
     }
 }
 

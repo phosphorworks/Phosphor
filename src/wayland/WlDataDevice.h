@@ -19,6 +19,15 @@ namespace Phosphor {
 
 class Compositor;
 
+/// Plain function-pointer bridge hooks connecting WlDataDeviceGlobal to a
+/// nested host Wayland backend clipboard (orthogonal to XWayland's DataBridgeHooks).
+struct HostClipboardHooks
+{
+    void* userData = nullptr;
+    void (*onNestedClipboardChanged)(void* userData, std::span<const std::string> mimeTypes) = nullptr;
+    void (*onReceiveHostClipboard)(void* userData, std::string_view mimeType, int fd) = nullptr;
+};
+
 /// Plain function-pointer bridge hooks connecting WlDataDeviceGlobal to XWayland
 /// clipboard, primary selection, and XDND without pulling libxcb into phosphor_core.
 struct DataBridgeHooks
@@ -117,6 +126,17 @@ public:
     void dropExternalDrag();
     void cancelExternalDrag();
 
+    // ── Nested host clipboard bridge API (used by WaylandBackend) ────────
+    void setHostClipboardHooks(const HostClipboardHooks& hooks) noexcept
+    {
+        m_hostClipboardHooks = hooks;
+    }
+    void setHostClipboardSelection(std::vector<std::string> mimeTypes);
+    void clearHostClipboardSelection();
+    /// Request data from the active nested clipboard source (Wayland or XWayland) for the host.
+    /// Always takes ownership of @p writeFd (closes it on return or failure).
+    bool requestNestedClipboardData(std::string_view mimeType, int writeFd);
+
     static constexpr std::uint32_t DataDeviceManagerVersion = 3;
     static constexpr std::uint32_t PrimarySelectionVersion = 1;
     static constexpr std::uint32_t ExtDataControlVersion = 1;
@@ -131,6 +151,7 @@ private:
         ExtDataControl = 3,
         WlrDataControl = 4,
         External = 5,
+        HostBackend = 6,
     };
 
     struct DataSourceBinding
@@ -201,7 +222,7 @@ private:
     };
 
     // Selection helpers
-    void setClipboardSource(DataSourceBinding* src, bool notifyBridge = true);
+    void setClipboardSource(DataSourceBinding* src, bool notifyBridge = true, bool notifyHost = true);
     void setPrimarySource(DataSourceBinding* src, bool notifyBridge = true);
     void invalidateOffersForSource(DataSourceBinding* src, bool includeDnd = false);
     void invalidateClientSelectionOffers(wl_client* client);
@@ -299,12 +320,14 @@ private:
     wl_client* m_focusedClient = nullptr;
     wl_client* m_xwaylandClient = nullptr;
     DataBridgeHooks m_bridgeHooks{};
+    HostClipboardHooks m_hostClipboardHooks{};
     DataSourceBinding* m_clipboardSource = nullptr;
     DataSourceBinding* m_primarySource = nullptr;
     DataSourceBinding* m_droppedWaylandDragSource = nullptr;
     std::unique_ptr<DataSourceBinding> m_externalClipboard;
     std::unique_ptr<DataSourceBinding> m_externalPrimary;
     std::unique_ptr<DataSourceBinding> m_externalDrag;
+    std::unique_ptr<DataSourceBinding> m_hostClipboard;
     ActiveDragState m_drag;
 
     std::unordered_map<wl_resource*, std::unique_ptr<DataSourceBinding>> m_sources;

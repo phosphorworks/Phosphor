@@ -750,6 +750,9 @@ void WlSeatGlobal::deactivateConstraint(ConstraintBinding& c, bool sendEvent, bo
     c.active = false;
     if (m_activeConstraint == &c) {
         m_activeConstraint = nullptr;
+        if (m_compositor) {
+            m_compositor->notifyHostPointerConstraint(HostPointerConstraint::None);
+        }
     }
     if (c.oneshot) {
         c.defunct = true;
@@ -803,6 +806,8 @@ void WlSeatGlobal::activateConstraintForFocus(SurfaceId pointerFocus)
             } else {
                 zwp_confined_pointer_v1_send_confined(res);
             }
+            m_compositor->notifyHostPointerConstraint(binding->isLock ? HostPointerConstraint::Locked
+                                                                      : HostPointerConstraint::Confined);
             break;
         }
     }
@@ -827,6 +832,8 @@ void WlSeatGlobal::onPointerMoved(double globalX, double globalY)
             } else {
                 zwp_confined_pointer_v1_send_confined(res);
             }
+            m_compositor->notifyHostPointerConstraint(binding->isLock ? HostPointerConstraint::Locked
+                                                                      : HostPointerConstraint::Confined);
             break;
         }
     }
