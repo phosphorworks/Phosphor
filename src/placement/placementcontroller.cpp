@@ -1038,8 +1038,15 @@ void PlacementController::connectRuntimeSignals()
                              }
                          });
 
-        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowDesktopMoveRequested, this,
-                         [this](const QString& windowId, int desktop) {
+        // Every desktop move of the engine. The connection is direct, so the
+        // number is read in the numbering the engine decided in, before any
+        // workspace can be removed. The desktop id names the engine's desktop
+        // and is not a workspace id of this compositor. This compositor takes
+        // only the desktop leg: a move with no desktop leg (desktop below 1)
+        // is ignored, and the output leg of a move with both is dropped.
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowWorkspaceMoveRequested, this,
+                         [this](const QString& windowId, const QString& /*desktopId*/, int desktop,
+                                const QString& /*targetScreenId*/) {
                              if (!m_compositor || desktop <= 0) {
                                  return;
                              }
