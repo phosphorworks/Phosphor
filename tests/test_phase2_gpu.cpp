@@ -1069,9 +1069,17 @@ void TestPhase2Gpu::partialRedrawIdenticalToFullRedraw()
     comp.scene().setColor(overlay, {0.25f, 0.0f, 0.25f, 0.5f});
     comp.scene().setOpaque(overlay, false);
 
+    const auto waitForGpuReady = [&]() {
+        if (QRhi* const rhi = m_device.rhi()) {
+            rhi->finish();
+        }
+        (void)m_device.pollCompletedFrameSerial();
+    };
+
     for (int i = 0; i < 3; ++i) {
         renderer.renderFrame(comp, static_cast<std::uint32_t>((i + 1) * 16), /*forceRenderAll=*/true);
     }
+    waitForGpuReady();
 
     step.store(2, std::memory_order_release);
     while (running.load(std::memory_order_acquire) && doneStep.load(std::memory_order_acquire) < 2) {
@@ -1082,6 +1090,7 @@ void TestPhase2Gpu::partialRedrawIdenticalToFullRedraw()
     // Add an extra overlapping damage rect on top of the translucent overlay to verify pairwise-disjoint scissor.
     comp.damageGlobalRect(RectI{45, 35, 30, 30});
     QCOMPARE(renderer.renderFrame(comp, 64, /*forceRenderAll=*/false), std::uint32_t{1});
+    waitForGpuReady();
 
     step.store(3, std::memory_order_release);
     while (running.load(std::memory_order_acquire) && doneStep.load(std::memory_order_acquire) < 3) {
@@ -1090,12 +1099,14 @@ void TestPhase2Gpu::partialRedrawIdenticalToFullRedraw()
     QVERIFY(doneStep.load(std::memory_order_acquire) >= 3);
     comp.display().dispatchPending(0);
     QCOMPARE(renderer.renderFrame(comp, 80, /*forceRenderAll=*/false), std::uint32_t{1});
+    waitForGpuReady();
 
     QImage partialImg;
     QVERIFY(renderer.captureOutput(comp, outId, partialImg));
 
     comp.setDebugRenderMode(DebugRenderMode::DamageRerender);
     QCOMPARE(renderer.renderFrame(comp, 96, /*forceRenderAll=*/false), std::uint32_t{1});
+    waitForGpuReady();
 
     QImage fullImg;
     QVERIFY(renderer.captureOutput(comp, outId, fullImg));
@@ -1107,6 +1118,7 @@ void TestPhase2Gpu::partialRedrawIdenticalToFullRedraw()
     comp.setDebugRenderMode(DebugRenderMode::None);
     comp.damageAllOutputs();
     (void)renderer.renderFrame(comp, 112, /*forceRenderAll=*/false);
+    waitForGpuReady();
     const std::uint64_t skippedBefore = renderer.stats().outputsSkippedNoDamage;
     QCOMPARE(renderer.renderFrame(comp, 128, /*forceRenderAll=*/false), std::uint32_t{0});
     QCOMPARE(renderer.stats().outputsSkippedNoDamage, skippedBefore + 1);
