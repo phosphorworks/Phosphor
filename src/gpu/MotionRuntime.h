@@ -160,6 +160,18 @@ public:
     void runStaggered(int count, PhosphorAnimation::SequenceMode mode, int staggerIntervalMs,
                       const std::function<void(int)>& applyFn, const std::function<void()>& onComplete = nullptr);
 
+    /// Scrolling strip view animator (one velocity-preserving spring and StripMotionSampler per output).
+    static constexpr double kMaxStripDeltaPx = 100000.0;
+    bool applyStripBatchDelta(OutputId outputId, double deltaPx, bool verticalAxis,
+                              const RectI& workAreaLogical = RectI{});
+    void applyStripImmediateDelta(OutputId outputId, double deltaPx, bool verticalAxis,
+                                  const RectI& workAreaLogical = RectI{});
+    [[nodiscard]] double stripOffsetForOutput(OutputId outputId) const noexcept;
+    [[nodiscard]] bool hasActiveStripAnimations() const noexcept;
+    void forgetStripOutput(OutputId outputId);
+    /// Step all active strip springs and settle fades, pushing updated StripScrollState into @p compositor.
+    bool advanceStripAnimations(Compositor& compositor, std::uint64_t nowNs);
+
     /// Map a Qt-free core MotionEventKind to its ProfilePaths dot-path.
     [[nodiscard]] static QString eventPathForKind(MotionEventKind kind);
 
@@ -220,10 +232,27 @@ private:
     PhosphorShaders::ShaderPresetStore m_presetStore;
     bool m_reducedMotion = false;
 
+    struct StripEntry
+    {
+        OutputId output;
+        double committedView = 0.0;
+        PhosphorAnimation::AnimatedValue<double> animatedView;
+        StripMotionSampler sampler;
+        RectI workAreaLogical;
+        float legSeed = 0.0f;
+        std::int32_t frameCounter = 0;
+        bool verticalAxis = false;
+        bool liveLeg = false;
+        bool fading = false;
+        bool pushedToCompositor = false;
+    };
+
     std::unique_ptr<OutputClock> m_fallbackClock;
     std::unordered_map<OutputId, std::unique_ptr<OutputClock>> m_outputClocks;
     std::uint64_t m_nextTrackId = 1;
     std::unordered_map<std::uint64_t, Track> m_tracks;
+    std::unordered_map<OutputId, StripEntry> m_stripEntries;
+    std::uint64_t m_stripSeedCounter = 1;
 };
 
 } // namespace Phosphor

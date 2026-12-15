@@ -274,12 +274,18 @@ void Compositor::shutdown()
     for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
         destroyMotionTrack(cf.motionTrackId);
     }
+    cancelAllTabSwitches();
     for (const GhostId gid : m_ghosts.ids()) {
         if (GhostHot* const gh = m_ghosts.hot(gid)) {
             destroyMotionTrack(gh->motionTrackId);
         }
     }
+    destroyMotionTrack(m_desktopPeek.motionTrackId);
     destroyMotionTrack(m_workspaceStream.motionTrackId);
+    m_heldMoves.clear();
+    m_tabSwitches.clear();
+    m_stripScrollStates.clear();
+    m_desktopPeek = DesktopPeekState{};
     m_motionHooks = MotionHooks{};
     m_xwaylandHooks = XwaylandHooks{};
     m_imageCaptureHooks = ImageCaptureHooks{};
@@ -1251,6 +1257,7 @@ bool Compositor::removeOutput(OutputId id)
     } else if (closedAnyLayer) {
         updateLayerKeyboardFocus();
     }
+    clearOutputStripScrollState(id);
     if (m_motionHooks.onOutputRemoved) {
         m_motionHooks.onOutputRemoved(m_motionHooks.userData, id);
     }
@@ -4789,6 +4796,9 @@ void Compositor::focusView(ViewId viewId)
         m_wlSeat.setKeyboardFocus(nextVh->surface);
     }
     m_foreignToplevel.onViewUpdated(viewId);
+    if (m_focusAnimationEnabled && m_effectsConfig.animationsEnabled && !m_shuttingDown) {
+        startViewFocusAnimation(viewId);
+    }
     if (m_placementObserver.onViewFocusChanged) {
         m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
     }
@@ -5748,16 +5758,22 @@ bool Compositor::activateWorkspace(WorkspaceId id)
         && !m_workspaceStream.overviewActive) {
         const std::uint32_t prevPos = workspacePosition(prevWs);
         const std::uint32_t nextPos = workspacePosition(id);
+        const std::int32_t cellDelta = static_cast<std::int32_t>(nextPos) - static_cast<std::int32_t>(prevPos);
+        const std::int32_t dir = (cellDelta >= 0) ? 1 : -1;
         destroyMotionTrack(m_workspaceStream.motionTrackId);
         m_workspaceStream.mode = WorkspaceStreamMode::SwitchSlide;
         m_workspaceStream.fromWorkspace = prevWs;
         m_workspaceStream.toWorkspace = id;
-        m_workspaceStream.slideDirection = (nextPos >= prevPos) ? 1 : -1;
+        m_workspaceStream.slideDirection = dir;
+        m_workspaceStream.switchDelta = {static_cast<float>(cellDelta != 0 ? cellDelta : dir), 0.0f,
+                                         static_cast<float>(dir), 0.0f};
         m_workspaceStream.startTimeNs = currentMonotonicNs();
         m_workspaceStream.durationNs = static_cast<std::uint64_t>(m_effectsConfig.workspaceSwitchMs) * 1'000'000ULL;
         m_workspaceStream.motionTrackId =
             startMotionTrack(OutputId{}, MotionEventKind::WorkspaceSwitch, m_effectsConfig.workspaceSwitchMs);
         m_workspaceStream.progress = 0.0f;
+        m_workspaceStream.legSeed = nextLegSeed();
+        m_workspaceStream.frameCounter = 0;
     }
 
     for (const ViewId vid : m_views.ids()) {
@@ -6082,6 +6098,12 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     const RectI oldGeom = vh->geometry;
     const bool sizeChanged = (vh->geometry.width != geometry.width || vh->geometry.height != geometry.height);
 
+    if (skipAnimation && oldGeom != geometry) {
+        cancelLayoutCrossfade(viewId);
+    } else if (!interactive && !skipAnimation && !oldGeom.isEmpty() && oldGeom != geometry) {
+        startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry);
+    }
+
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
     if (vh->tabGroup.isValid()) {
@@ -6090,11 +6112,6 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
         }
     }
     m_scene.setGeometry(vh->viewRootNode, geometry);
-    if (skipAnimation && oldGeom != geometry) {
-        cancelLayoutCrossfade(viewId);
-    } else if (!interactive && !skipAnimation && !oldGeom.isEmpty() && oldGeom != geometry) {
-        startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry);
-    }
     if (!oldGeom.isEmpty()) {
         damageGlobalRect(oldGeom);
     }
@@ -6380,6 +6397,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
                 hot.motionTrackId =
                     startMotionTrack(vh->output, MotionEventKind::WindowMinimize, m_effectsConfig.windowAnimMs);
+                hot.legSeed = nextLegSeed();
                 hot.kind = GhostKind::Minimize;
                 hot.isReversed = true;
                 hot.isCompositeTexture = cap.isComposite;
@@ -6429,6 +6447,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.startTimeNs = currentMonotonicNs();
         tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
         tr.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowMinimize, m_effectsConfig.windowAnimMs);
+        tr.legSeed = nextLegSeed();
         tr.kind = TransformAnimationKind::Minimize;
         tr.isReversed = true;
         tr.active = true;
@@ -6461,6 +6480,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
         tr.motionTrackId =
             startMotionTrack(vh->output, MotionEventKind::WindowUnminimize, m_effectsConfig.windowAnimMs);
+        tr.legSeed = nextLegSeed();
         tr.kind = TransformAnimationKind::Unminimize;
         tr.isReversed = false;
         tr.active = true;
@@ -7671,6 +7691,7 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     vh->resizeEdges = 0;
     cancelLayoutCrossfade(viewId);
     beginWobblyGrabIfEnabled(viewId, m_input.pointerX(), m_input.pointerY());
+    beginHeldMove(viewId, m_input.pointerX(), m_input.pointerY());
 
     m_interactiveGrab = InteractiveGrabState{};
     m_interactiveGrab.kind = InteractiveGrabKind::Move;
@@ -7869,7 +7890,11 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 }
             }
             m_scene.setPosition(vh->viewRootNode, moved.x, moved.y);
-            updateWobblyTargetIfActive(m_interactiveGrab.view, moved);
+            if (activeHeldMoveForView(m_interactiveGrab.view)) {
+                updateHeldMove(m_interactiveGrab.view, moved, globalX, globalY);
+            } else {
+                updateWobblyTargetIfActive(m_interactiveGrab.view, moved);
+            }
             if (!oldGeom.isEmpty()) {
                 damageGlobalRect(oldGeom);
             }
@@ -7935,7 +7960,11 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     m_interactiveGrab = InteractiveGrabState{};
 
     const bool isResize = (grab.kind == InteractiveGrabKind::Resize);
-    endWobblyGrabIfActive(grab.view);
+    if (!isResize && activeHeldMoveForView(grab.view)) {
+        endHeldMove(grab.view);
+    } else {
+        endWobblyGrabIfActive(grab.view);
+    }
     if (ViewHot* const vh = m_views.hot(grab.view)) {
         vh->interactiveMoving = false;
         vh->interactiveResizing = false;

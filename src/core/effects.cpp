@@ -70,6 +70,7 @@ bool Transform2DState::applyProgress(float evaluatedProgress, bool stillActive) 
     }
     const float t = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
     progress = t;
+    ++frameCounter;
     curScaleX = lerpF(fromScaleX, toScaleX, t);
     curScaleY = lerpF(fromScaleY, toScaleY, t);
     curOffsetX = lerpF(fromOffsetX, toOffsetX, t);
@@ -109,6 +110,7 @@ bool GhostHot::applyProgress(float evaluatedProgress, bool stillActive) noexcept
     }
     const float t = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
     progress = t;
+    ++frameCounter;
     curScaleX = lerpF(fromScaleX, toScaleX, t);
     curScaleY = lerpF(fromScaleY, toScaleY, t);
     curOffsetX = lerpF(fromOffsetX, toOffsetX, t);
@@ -159,6 +161,7 @@ bool LayoutCrossfadeState::applyProgress(float evaluatedProgress, bool stillActi
         return false;
     }
     progress = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+    ++frameCounter;
     return true;
 }
 
@@ -419,6 +422,7 @@ bool WorkspaceStreamState::applyProgress(float evaluatedProgress, bool stillActi
         return false;
     }
     progress = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+    ++frameCounter;
     return true;
 }
 
@@ -513,6 +517,271 @@ void WorkspaceStreamState::computeSwitchSlideLayout(const RectI& outputBounds,
         toTile.active = true;
         outTiles.push_back(toTile);
     }
+}
+
+void HeldMoveState::beginGrab(ViewId viewId, const RectI& geom, double pointerX, double pointerY, std::uint64_t nowNs,
+                              float seed) noexcept
+{
+    const bool regrab = active && view == viewId;
+    view = viewId;
+    if (!regrab) {
+        originGeometry = geom;
+        moveVelocityX = 0.0f;
+        moveVelocityY = 0.0f;
+        moveVelocity2X = 0.0f;
+        moveVelocity2Y = 0.0f;
+        moveOffsetX = 0.0f;
+        moveOffsetY = 0.0f;
+        moveTrail.fill({0.0f, 0.0f});
+        moveMesh.fill({0.0f, 0.0f});
+        progress = 0.0f;
+        frameCounter = 0;
+        legSeed = seed;
+    }
+    currentGeometry = geom;
+    const float w = static_cast<float>(std::max<std::int32_t>(1, geom.width));
+    const float h = static_cast<float>(std::max<std::int32_t>(1, geom.height));
+    pointerLocalX = static_cast<float>(pointerX - static_cast<double>(geom.x));
+    pointerLocalY = static_cast<float>(pointerY - static_cast<double>(geom.y));
+    pointerNormX = std::clamp(pointerLocalX / w, 0.0f, 1.0f);
+    pointerNormY = std::clamp(pointerLocalY / h, 0.0f, 1.0f);
+    lastStepNs = nowNs;
+    lastMoveNs = nowNs;
+    lastTrailSampleNs = nowNs;
+    held = true;
+    active = true;
+}
+
+void HeldMoveState::updateMove(const RectI& newGeom, double pointerX, double pointerY, std::uint64_t nowNs) noexcept
+{
+    const float dx = static_cast<float>(newGeom.x - currentGeometry.x);
+    const float dy = static_cast<float>(newGeom.y - currentGeometry.y);
+    currentGeometry = newGeom;
+    moveOffsetX = static_cast<float>(newGeom.x - originGeometry.x);
+    moveOffsetY = static_cast<float>(newGeom.y - originGeometry.y);
+
+    const float w = static_cast<float>(std::max<std::int32_t>(1, newGeom.width));
+    const float h = static_cast<float>(std::max<std::int32_t>(1, newGeom.height));
+    pointerLocalX = static_cast<float>(pointerX - static_cast<double>(newGeom.x));
+    pointerLocalY = static_cast<float>(pointerY - static_cast<double>(newGeom.y));
+    pointerNormX = std::clamp(pointerLocalX / w, 0.0f, 1.0f);
+    pointerNormY = std::clamp(pointerLocalY / h, 0.0f, 1.0f);
+
+    // Shift existing relative trail samples by the inverse displacement so slot k remains relative to now.
+    if (std::abs(dx) > 1e-4f || std::abs(dy) > 1e-4f) {
+        for (auto& pt : moveTrail) {
+            pt[0] -= dx;
+            pt[1] -= dy;
+        }
+        moveTrail[0] = {0.0f, 0.0f};
+    }
+
+    if (lastMoveNs > 0 && nowNs > lastMoveNs) {
+        const double dtSec = std::clamp(static_cast<double>(nowNs - lastMoveNs) / 1'000'000'000.0, 1e-4, 0.1);
+        const float instVx = static_cast<float>(static_cast<double>(dx) / dtSec);
+        const float instVy = static_cast<float>(static_cast<double>(dy) / dtSec);
+        const float alpha1 = static_cast<float>(1.0 - std::exp(-dtSec / 0.045));
+        const float alpha2 = static_cast<float>(1.0 - std::exp(-dtSec / 0.110));
+        moveVelocityX += alpha1 * (instVx - moveVelocityX);
+        moveVelocityY += alpha1 * (instVy - moveVelocityY);
+        moveVelocity2X += alpha2 * (instVx - moveVelocity2X);
+        moveVelocity2Y += alpha2 * (instVy - moveVelocity2Y);
+    }
+    if (nowNs >= lastMoveNs) {
+        lastMoveNs = nowNs;
+    }
+    active = true;
+}
+
+void HeldMoveState::endGrab(std::uint64_t nowNs) noexcept
+{
+    held = false;
+    lastStepNs = nowNs;
+}
+
+void HeldMoveState::syncMeshDeflections(const WobblyMesh& mesh) noexcept
+{
+    for (std::size_t i = 0; i < WobblyMesh::VertexCount; ++i) {
+        moveMesh[i] = {mesh.posX[i] - mesh.restX[i], mesh.posY[i] - mesh.restY[i]};
+    }
+}
+
+bool HeldMoveState::step(std::uint64_t nowNs, bool meshStillActive) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    ++frameCounter;
+    if (lastStepNs == 0 || nowNs <= lastStepNs) {
+        lastStepNs = nowNs;
+        return active;
+    }
+    const std::uint64_t dtNs = std::min<std::uint64_t>(nowNs - lastStepNs, 100'000'000ULL);
+    const double dtSec = static_cast<double>(dtNs) / 1'000'000'000.0;
+    lastStepNs = nowNs;
+
+    // Sample trail ring every 15 ms (slot 0 = current origin 0,0).
+    if (lastTrailSampleNs == 0) {
+        lastTrailSampleNs = nowNs;
+    } else if (nowNs >= lastTrailSampleNs + kTrailSampleIntervalNs) {
+        const std::uint64_t rawSteps = (nowNs - lastTrailSampleNs) / kTrailSampleIntervalNs;
+        if (rawSteps >= 16) {
+            moveTrail.fill({0.0f, 0.0f});
+            lastTrailSampleNs = nowNs;
+        } else {
+            for (std::uint64_t s = 0; s < rawSteps; ++s) {
+                for (std::size_t i = 15; i > 0; --i) {
+                    moveTrail[i] = moveTrail[i - 1];
+                }
+                moveTrail[0] = {0.0f, 0.0f};
+            }
+            lastTrailSampleNs += rawSteps * kTrailSampleIntervalNs;
+        }
+    }
+
+    // Exponentially decay velocities toward zero when stationary or released.
+    const float decay1 = static_cast<float>(std::exp(-dtSec / 0.060));
+    const float decay2 = static_cast<float>(std::exp(-dtSec / 0.140));
+    moveVelocityX *= decay1;
+    moveVelocityY *= decay1;
+    moveVelocity2X *= decay2;
+    moveVelocity2Y *= decay2;
+    if (std::abs(moveVelocityX) < 0.5f) {
+        moveVelocityX = 0.0f;
+    }
+    if (std::abs(moveVelocityY) < 0.5f) {
+        moveVelocityY = 0.0f;
+    }
+    if (std::abs(moveVelocity2X) < 0.5f) {
+        moveVelocity2X = 0.0f;
+    }
+    if (std::abs(moveVelocity2Y) < 0.5f) {
+        moveVelocity2Y = 0.0f;
+    }
+
+    const double rampDurSec = std::max(0.01, static_cast<double>(rampDurationNs) / 1'000'000'000.0);
+    const float deltaP = static_cast<float>(dtSec / rampDurSec);
+    if (held) {
+        progress = std::min(1.0f, progress + deltaP);
+        return true;
+    }
+    progress = std::max(0.0f, progress - deltaP);
+    if (progress <= 0.001f && !meshStillActive && moveVelocityX == 0.0f && moveVelocityY == 0.0f
+        && moveVelocity2X == 0.0f && moveVelocity2Y == 0.0f) {
+        progress = 0.0f;
+        active = false;
+        return false;
+    }
+    return true;
+}
+
+bool DesktopPeekState::applyProgress(float evaluatedProgress, bool stillActive) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (!stillActive) {
+        progress = hiding ? 1.0f : 0.0f;
+        showingBareDesktop = hiding;
+        active = false;
+        return false;
+    }
+    const float t = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+    // Hiding sweeps toward 1. Showing sweeps toward 0 over the same unswapped endpoints.
+    const float target = hiding ? 1.0f : 0.0f;
+    progress = startProgress + (target - startProgress) * t;
+    ++frameCounter;
+    return true;
+}
+
+bool DesktopPeekState::step(std::uint64_t nowNs) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
+        return applyProgress(1.0f, false);
+    }
+    const float rawT = (nowNs > startTimeNs)
+        ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
+        : 0.0f;
+    return applyProgress(easeOutCubic(rawT), true);
+}
+
+bool TabSwitchState::applyProgress(float evaluatedProgress, bool stillActive) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (!stillActive) {
+        progress = 1.0f;
+        active = false;
+        return false;
+    }
+    progress = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+    ++frameCounter;
+    return true;
+}
+
+bool TabSwitchState::step(std::uint64_t nowNs) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
+        return applyProgress(1.0f, false);
+    }
+    const float rawT = (nowNs > startTimeNs)
+        ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
+        : 0.0f;
+    return applyProgress(easeOutCubic(rawT), true);
+}
+
+double StripMotionSampler::sampleLive(double offsetPx, std::int64_t nowMs) noexcept
+{
+    if (lastPaintTimeMs >= 0) {
+        const std::int64_t rawDt = nowMs - lastPaintTimeMs;
+        if (rawDt > 0 && rawDt <= kMaxVelocityDtMs) {
+            const double dtMs = static_cast<double>(rawDt);
+            const double rawVelocity = (offsetPx - lastOffsetPx) / (dtMs / 1000.0);
+            const double alpha = 1.0 - std::exp(-dtMs / kVelocitySmoothingTauMs);
+            smoothedVelocity += alpha * (rawVelocity - smoothedVelocity);
+            timeAccumMs += rawDt;
+        }
+    }
+    lastOffsetPx = offsetPx;
+    lastPaintTimeMs = nowMs;
+    settleFadeStartMs = -1;
+    return smoothedVelocity;
+}
+
+bool StripMotionSampler::holdsAfterSettle(std::int64_t nowMs) const noexcept
+{
+    if (settleFadeStartMs >= 0) {
+        return (nowMs - settleFadeStartMs) < kSettleFadeMaxMs;
+    }
+    return lastPaintTimeMs >= 0 && (nowMs - lastPaintTimeMs) < kSettleStartWindowMs
+        && std::abs(smoothedVelocity) > kSettleVelocityEps;
+}
+
+double StripMotionSampler::sampleSettleFade(std::int64_t nowMs) noexcept
+{
+    if (settleFadeStartMs < 0) {
+        settleFadeStartMs = nowMs;
+        settleVelocity = smoothedVelocity;
+    }
+    const std::int64_t elapsed = nowMs - settleFadeStartMs;
+    if (elapsed >= kSettleFadeMaxMs) {
+        smoothedVelocity = 0.0;
+        return 0.0;
+    }
+    if (lastPaintTimeMs >= 0) {
+        timeAccumMs += std::clamp<std::int64_t>(nowMs - lastPaintTimeMs, 0, kMaxVelocityDtMs);
+    }
+    lastPaintTimeMs = nowMs;
+    const double faded = settleVelocity * std::exp(-static_cast<double>(elapsed) / kSettleFadeTauMs);
+    smoothedVelocity = faded;
+    return faded;
 }
 
 } // namespace Phosphor

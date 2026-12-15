@@ -119,13 +119,15 @@ struct CustomShaderDrawData
     std::int32_t frame = 0; ///< iFrame
     float legSeed = 0.0f; ///< iLegSeed
     float windowOpacity = 1.0f; ///< iWindowOpacity
+    float oldWindowOpacity = 1.0f; ///< iOldWindowOpacity
     float surfaceOpacity = 1.0f; ///< BaseUniforms surfaceOpacity
     float surfaceScale = 1.0f; ///< BaseUniforms surfaceScale
     bool surfaceFocused = false; ///< BaseUniforms surfaceFocused
 
-    std::array<float, 2> resolution{0.0f, 0.0f}; ///< Logical iResolution
-    std::array<float, 2> mouse{-1.0f, -1.0f}; ///< Logical iMouse (-1,-1 when off-surface)
-    std::array<float, 4> surfaceScreenPos{0.0f, 0.0f, 0.0f, 0.0f}; ///< iSurfaceScreenPos (x, y, screenW, screenH)
+    std::array<float, 2> resolution{0.0f, 0.0f}; ///< Logical (or device for desktop/strip) iResolution
+    std::array<float, 4> mouse{-1.0f, -1.0f, -1.0f, -1.0f}; ///< iMouse (.xy local px, .zw normalized [0,1])
+    std::array<float, 4> surfaceScreenPos{0.0f, 0.0f, 0.0f,
+                                          0.0f}; ///< iSurfaceScreenPos (global x, y, screenW, screenH)
     std::array<float, 2> anchorSize{0.0f, 0.0f}; ///< iAnchorSize (logical card size)
     std::array<float, 2> anchorPosInFbo{0.0f, 0.0f}; ///< iAnchorPosInFbo (logical card top-left in FBO)
     std::array<float, 4> anchorRectInTexture{0.0f, 0.0f, 1.0f, 1.0f}; ///< iAnchorRectInTexture UV rect
@@ -134,14 +136,28 @@ struct CustomShaderDrawData
     std::array<float, 4> iconRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iIconRect
     std::array<float, 4> fromRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iFromRect
     std::array<float, 4> toRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iToRect
-    std::array<float, 2> switchDelta{0.0f, 0.0f}; ///< iSwitchDelta
+    std::array<float, 4> switchDelta{0.0f, 0.0f, 0.0f, 0.0f}; ///< iSwitchDelta (.xy cell delta, .zw unit dir)
+    std::array<std::array<float, 2>, 16> moveTrail{}; ///< iMoveTrail[16] (15 ms spaced history)
+    std::array<std::array<float, 2>, 16> moveMesh{}; ///< iMoveMesh[16] (4x4 lattice deflections, logical px)
+    std::array<float, 4> stripMotion{0.0f, 0.0f, 0.0f, 0.0f}; ///< iStripMotion (off, vel, off/ext, vel/ext)
+    std::array<float, 4> stripRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iStripRect (output-local device px)
+    std::array<float, 2> stripAxis{1.0f, 0.0f}; ///< iStripAxis ((1,0) horiz, (0,1) vert)
+    /// Affine clip-space transform (sx, sy, tx, ty) encoded into qt_Matrix.
+    /// Uses identity (1, 1, 0, 0) for standard draws. Maps window local [-1, 1] into output clip space for
+    /// geometryGrid.
+    std::array<float, 4> windowClipTransform{1.0f, 1.0f, 0.0f, 0.0f};
     std::array<std::array<float, 4>, 8> customParams{};
     std::array<std::array<float, 4>, 16> customColors{};
 
     /// External Renderer texture ID for slot 0 (binding 11, uTexture0) when surface is invalid.
     std::uint64_t sourceTextureId = 0;
+    /// Optional FramePlan offscreen target ID for slot 0 (binding 11, uTexture0).
+    std::uint32_t sourceOffscreenTargetId = 0;
     /// External Renderer texture IDs or UserTextureCache handles for slots 0..3 (bindings 11..14).
     std::array<std::uint64_t, 4> userTextureHandles{0, 0, 0, 0};
+    /// Optional FramePlan offscreen target IDs for slots 0..3 (bindings 11..14). Overrides userTextureHandles when
+    /// non-zero.
+    std::array<std::uint32_t, 4> userTextureOffscreenTargets{0, 0, 0, 0};
     /// True when userTextureHandles[i] refers to UserTextureCache rather than Renderer external texture IDs.
     std::array<bool, 4> userTextureIsCached{false, false, false, false};
     /// External Renderer texture ID for binding 15 (uBackdrop / uWallpaper).
@@ -159,13 +175,15 @@ struct CustomShaderDrawData
         const float outH = static_cast<float>(std::max<std::int32_t>(1, outputLogical.height));
         const float cardW = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.width));
         const float cardH = static_cast<float>(std::max<std::int32_t>(1, anchorLogical.height));
+        const float canvasW = static_cast<float>(std::max<std::int32_t>(1, canvasLogical.width));
+        const float canvasH = static_cast<float>(std::max<std::int32_t>(1, canvasLogical.height));
         const float relX = static_cast<float>(anchorLogical.x - outputLogical.x);
         const float relY = static_cast<float>(anchorLogical.y - outputLogical.y);
 
         // Compute normalized anchor sub-rect inside the captured canvas texture.
         if (!canvasLogical.isEmpty() && canvasLogical != anchorLogical) {
-            const float invCw = 1.0f / static_cast<float>(std::max<std::int32_t>(1, canvasLogical.width));
-            const float invCh = 1.0f / static_cast<float>(std::max<std::int32_t>(1, canvasLogical.height));
+            const float invCw = 1.0f / canvasW;
+            const float invCh = 1.0f / canvasH;
             anchorRectInTexture = {
                 static_cast<float>(anchorLogical.x - canvasLogical.x) * invCw,
                 static_cast<float>(anchorLogical.y - canvasLogical.y) * invCh,
@@ -177,21 +195,37 @@ struct CustomShaderDrawData
         }
         layerRectInTexture = anchorRectInTexture;
         anchorSize = {cardW, cardH};
+        // Global logical window origin + output logical size (window-morph, genie, flow contract).
+        surfaceScreenPos = {static_cast<float>(anchorLogical.x), static_cast<float>(anchorLogical.y), outW, outH};
 
         if (fboExtent == CustomShaderFboExtent::Surface) {
+            if (gridSubdivisions > 1) {
+                // Keep the tessellated grid over canvasLogical and map it into output clip space.
+                // Displaced vertices then travel across the full output without clipping.
+                const float canvasRelX = static_cast<float>(canvasLogical.x - outputLogical.x);
+                const float canvasRelY = static_cast<float>(canvasLogical.y - outputLogical.y);
+                resolution = {canvasW, canvasH};
+                anchorPosInFbo = {static_cast<float>(anchorLogical.x - canvasLogical.x),
+                                  static_cast<float>(anchorLogical.y - canvasLogical.y)};
+                windowClipTransform = {
+                    canvasW / outW,
+                    canvasH / outH,
+                    (2.0f * canvasRelX + canvasW) / outW - 1.0f,
+                    (2.0f * canvasRelY + canvasH) / outH - 1.0f,
+                };
+                return RectI{0, 0, outputPixelW, outputPixelH};
+            }
             resolution = {outW, outH};
-            surfaceScreenPos = {0.0f, 0.0f, outW, outH};
             anchorPosInFbo = {relX, relY};
+            windowClipTransform = {1.0f, 1.0f, 0.0f, 0.0f};
             return RectI{0, 0, outputPixelW, outputPixelH};
         }
 
         const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
-        resolution = {static_cast<float>(std::max<std::int32_t>(1, canvasLogical.width)),
-                      static_cast<float>(std::max<std::int32_t>(1, canvasLogical.height))};
-        surfaceScreenPos = {static_cast<float>(canvasLogical.x - outputLogical.x),
-                            static_cast<float>(canvasLogical.y - outputLogical.y), outW, outH};
+        resolution = {canvasW, canvasH};
         anchorPosInFbo = {static_cast<float>(anchorLogical.x - canvasLogical.x),
                           static_cast<float>(anchorLogical.y - canvasLogical.y)};
+        windowClipTransform = {1.0f, 1.0f, 0.0f, 0.0f};
         const auto x0 =
             static_cast<std::int32_t>(std::floor(static_cast<double>(canvasLogical.x - outputLogical.x) * effScale));
         const auto y0 =
@@ -373,6 +407,9 @@ struct OutputFramePlan
     std::uint64_t staticBlurCacheRevision = 0;
     DirectScanoutPlan directScanout;
     OverlayPlanePlan overlayPlane;
+    /// Explicit offscreen target IDs for fullscreen transition passes (desktop switch, peek, strip scroll).
+    std::uint32_t transitionFromTargetId = 0;
+    std::uint32_t transitionToTargetId = 0;
 
     /// BACKGROUND + BOTTOM draws emitted when rebuildStaticBlurCache is true.
     std::pmr::vector<QuadDrawItem> staticBackdropDraws;

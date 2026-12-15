@@ -2092,9 +2092,10 @@ void Renderer::fillQuadParams(const QuadDrawItem& item, std::int32_t rtWidth, st
     outParams.cornerRadiiPx[3] = static_cast<float>(item.cornerRadiiPx[3]);
 
     QuadFormatFlags effectiveFlags = item.formatFlags;
-    // Per Wayland wl_surface.set_opaque_region, opaque surfaces may hold arbitrary
-    // alpha bytes; force alpha = 1.0 when BLEND_MODE_NONE writes directly to RGBA8.
-    if (item.opaque && item.op != DrawOpKind::SolidRect) {
+    // Per Wayland wl_surface.set_opaque_region, opaque surfaces may hold arbitrary alpha bytes.
+    // Force alpha to 1.0 on direct RGBA8 writes unless ZeroAlpha requests a zero-alpha backdrop base.
+    if (item.opaque && item.op != DrawOpKind::SolidRect
+        && !hasQuadFormatFlag(effectiveFlags, QuadFormatFlags::ZeroAlpha)) {
         effectiveFlags = effectiveFlags | QuadFormatFlags::IgnoreAlpha;
     }
     outParams.flags[0] = item.bufferTransform;
@@ -3257,10 +3258,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
 
         if (!out.customShaderDraws.empty()) {
+            struct LookupCtx
+            {
+                Renderer* renderer = nullptr;
+                const std::unordered_map<std::uint32_t, PooledRenderTarget*>* offscreenTargets = nullptr;
+            } lookupCtx{this, &offscreenTargets};
             const CustomTextureLookup texLookup{
-                this,
+                &lookupCtx,
                 [](void* ud, SurfaceId surfId, BufferId bufId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
-                    auto* self = static_cast<Renderer*>(ud);
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    Renderer* const self = ctx ? ctx->renderer : nullptr;
                     if (!self || !outTex || !outSampler) {
                         return false;
                     }
@@ -3283,7 +3290,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     return false;
                 },
                 [](void* ud, std::uint64_t extId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
-                    auto* self = static_cast<Renderer*>(ud);
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    Renderer* const self = ctx ? ctx->renderer : nullptr;
                     if (!self || !outTex || !outSampler) {
                         return false;
                     }
@@ -3291,6 +3299,19 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                         eit != self->m_externalTextures.end() && eit->second.texture) {
                         *outTex = eit->second.texture;
                         *outSampler = self->m_sampler.get();
+                        return true;
+                    }
+                    return false;
+                },
+                [](void* ud, std::uint32_t targetId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    if (!ctx || !ctx->renderer || !ctx->offscreenTargets || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (const auto oit = ctx->offscreenTargets->find(targetId);
+                        oit != ctx->offscreenTargets->end() && oit->second && oit->second->texture) {
+                        *outTex = oit->second->texture.get();
+                        *outSampler = ctx->renderer->m_sampler.get();
                         return true;
                     }
                     return false;
@@ -3896,13 +3917,20 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             }
 
             const std::size_t prevOutCount = plan.outputPasses.size();
-            if (compositor.isWorkspaceStreamActive()) {
+            if (compositor.isWorkspaceStreamActive() || compositor.isDesktopPeekActive()
+                || compositor.activeStripScrollForOutput(outId) != nullptr) {
                 compositor.clearStagedOverlayPlane(outId);
                 m_lastPresentedUsedOverlay.erase(outId);
                 if (m_lastOverlayRectPx.erase(outId) > 0) {
                     compositor.invalidateOutputBuffers(outId);
                 }
-                compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
+                if (compositor.isWorkspaceStreamActive()) {
+                    compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
+                } else if (compositor.isDesktopPeekActive()) {
+                    compositor.buildDesktopPeekPlan(outId, compositor.frameArena(), plan);
+                } else {
+                    compositor.buildStripScrollPlan(outId, compositor.frameArena(), plan);
+                }
                 if (plan.outputPasses.size() == prevOutCount) {
                     return;
                 }
@@ -3920,7 +3948,32 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 OutputFramePlan& outPlan = plan.outputPasses.back();
                 compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
                 if (m_planAugmentCb) {
+                    const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
+                        if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
+                            return false;
+                        }
+                        const RectI& r = p.renderDamagePx[0];
+                        return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
+                    };
+                    const bool wasFullDamage = isFullDamage(outPlan);
                     m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    if (!wasFullDamage && isFullDamage(outPlan)) {
+                        // A surface-extent shader expanded partial damage to full output.
+                        // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
+                        if (const OutputHot* const oh = compositor.outputs().hot(outId)) {
+                            compositor.damageGlobalRect(oh->logicalGeometry);
+                        }
+                        outPlan.draws.clear();
+                        outPlan.debugOverlays.clear();
+                        outPlan.staticBackdropDraws.clear();
+                        outPlan.wobblyMeshes.clear();
+                        outPlan.customShaderDraws.clear();
+                        outPlan.renderDamagePx.clear();
+                        outPlan.fbDamageClipsPx.clear();
+                        outPlan.clearDamagePx.clear();
+                        compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+                        m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    }
                     if (!outPlan.customShaderDraws.empty()) {
                         outPlan.directScanoutEligible = false;
                         outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
@@ -4050,8 +4103,15 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         }
 
         const std::size_t prevOutCount = plan.outputPasses.size();
-        if (compositor.isWorkspaceStreamActive()) {
-            compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
+        if (compositor.isWorkspaceStreamActive() || compositor.isDesktopPeekActive()
+            || compositor.activeStripScrollForOutput(outId) != nullptr) {
+            if (compositor.isWorkspaceStreamActive()) {
+                compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
+            } else if (compositor.isDesktopPeekActive()) {
+                compositor.buildDesktopPeekPlan(outId, compositor.frameArena(), plan);
+            } else {
+                compositor.buildStripScrollPlan(outId, compositor.frameArena(), plan);
+            }
             if (plan.outputPasses.size() == prevOutCount) {
                 return;
             }
@@ -4069,7 +4129,32 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             OutputFramePlan& outPlan = plan.outputPasses.back();
             compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
             if (m_planAugmentCb) {
+                const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
+                    if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
+                        return false;
+                    }
+                    const RectI& r = p.renderDamagePx[0];
+                    return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
+                };
+                const bool wasFullDamage = isFullDamage(outPlan);
                 m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                if (!wasFullDamage && isFullDamage(outPlan)) {
+                    // A surface-extent shader expanded partial damage to full output.
+                    // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
+                    if (const OutputHot* const oh = compositor.outputs().hot(outId)) {
+                        compositor.damageGlobalRect(oh->logicalGeometry);
+                    }
+                    outPlan.draws.clear();
+                    outPlan.debugOverlays.clear();
+                    outPlan.staticBackdropDraws.clear();
+                    outPlan.wobblyMeshes.clear();
+                    outPlan.customShaderDraws.clear();
+                    outPlan.renderDamagePx.clear();
+                    outPlan.fbDamageClipsPx.clear();
+                    outPlan.clearDamagePx.clear();
+                    compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                }
                 if (!outPlan.customShaderDraws.empty()) {
                     outPlan.directScanoutEligible = false;
                     outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
@@ -4551,8 +4636,15 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
     QRhi* const rhi = m_device->rhi();
     FrameArena captureArena;
     FramePlan capturePlan(captureArena.resource());
-    if (compositor.isWorkspaceStreamActive()) {
-        compositor.buildWorkspaceStreamPlan(outputId, captureArena, capturePlan);
+    if (compositor.isWorkspaceStreamActive() || compositor.isDesktopPeekActive()
+        || compositor.activeStripScrollForOutput(outputId) != nullptr) {
+        if (compositor.isWorkspaceStreamActive()) {
+            compositor.buildWorkspaceStreamPlan(outputId, captureArena, capturePlan);
+        } else if (compositor.isDesktopPeekActive()) {
+            compositor.buildDesktopPeekPlan(outputId, captureArena, capturePlan);
+        } else {
+            compositor.buildStripScrollPlan(outputId, captureArena, capturePlan);
+        }
         if (!capturePlan.outputPasses.empty() && m_planAugmentCb) {
             OutputFramePlan& outPlan = capturePlan.outputPasses.back();
             m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);

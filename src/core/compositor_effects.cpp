@@ -171,7 +171,7 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         || m_effectsConfig.blurSaturation != clamped.blurSaturation;
     m_effectsConfig = clamped;
 
-    if (!m_effectsConfig.wobblyEnabled) {
+    if (!m_effectsConfig.wobblyEnabled && !m_heldMoveAnimationEnabled) {
         for (const WobblyMesh& mesh : m_wobblyMeshes) {
             damageGlobalRect(mesh.boundingBox());
         }
@@ -193,6 +193,15 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         }
         destroyAllGhosts();
         cancelAllLayoutCrossfades();
+        cancelAllTabSwitches();
+        m_heldMoves.clear();
+        m_stripScrollStates.clear();
+        destroyMotionTrack(m_desktopPeek.motionTrackId);
+        if (m_desktopPeek.active) {
+            m_desktopPeek.active = false;
+            m_desktopPeek.showingBareDesktop = m_desktopPeek.hiding;
+            m_desktopPeek.progress = m_desktopPeek.hiding ? 1.0f : 0.0f;
+        }
         if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
             destroyMotionTrack(m_workspaceStream.motionTrackId);
             m_workspaceStream.mode =
@@ -216,8 +225,22 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
 
 bool Compositor::hasActiveEffects() const noexcept
 {
+    for (const StripScrollState& ss : m_stripScrollStates) {
+        if (ss.active) {
+            return true;
+        }
+    }
     return !m_transform2Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty() || !m_wobblyMeshes.empty()
+        || !m_heldMoves.empty() || !m_tabSwitches.empty() || m_desktopPeek.active
         || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide;
+}
+
+float Compositor::nextLegSeed() noexcept
+{
+    // Weyl sequence (golden ratio conjugate) yields well-distributed seeds in [0, 1).
+    const std::uint64_t n = m_legSeedCounter++;
+    const double frac = std::fmod(static_cast<double>(n) * 0.6180339887498949, 1.0);
+    return static_cast<float>(frac);
 }
 
 const GhostHot* Compositor::activeGhost(GhostId id) const noexcept
@@ -395,6 +418,7 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     hot.startTimeNs = currentMonotonicNs();
     hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
     hot.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowClose, m_effectsConfig.windowAnimMs);
+    hot.legSeed = nextLegSeed();
     hot.kind = GhostKind::Close;
     hot.isReversed = true;
     hot.isCompositeTexture = cap.isComposite;
@@ -487,6 +511,7 @@ void Compositor::releaseAllGhostsAndSnapshots()
 {
     destroyAllGhosts();
     cancelAllLayoutCrossfades();
+    cancelAllTabSwitches();
 }
 
 void Compositor::syncGhostVisibility()
@@ -716,7 +741,62 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         }
     }
 
-    // 4. Workspace switch slide stream.
+    // 3b. Held interactive move states (window.movement.move: wobble / phosphor-vortex).
+    for (auto it = m_heldMoves.begin(); it != m_heldMoves.end();) {
+        if (!m_views.alive(it->view)) {
+            it = m_heldMoves.erase(it);
+            continue;
+        }
+        const WobblyMesh* const mesh = activeWobblyForView(it->view);
+        if (mesh) {
+            it->syncMeshDeflections(*mesh);
+        }
+        const bool running = it->step(nowNs, mesh != nullptr);
+        if (const ViewHot* const vh = m_views.hot(it->view)) {
+            const OutputId oid =
+                vh->output.isValid() ? vh->output : (m_outputs.empty() ? OutputId{} : m_outputs.ids().front());
+            if (const OutputHot* const oh = m_outputs.hot(oid)) {
+                damageGlobalRect(oh->logicalGeometry);
+            } else {
+                damageGlobalRect(vh->geometry);
+            }
+        }
+        if (!running) {
+            it = m_heldMoves.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 3c. Scrolling tab-switch transitions (scrolling.tabSwitch).
+    for (auto it = m_tabSwitches.begin(); it != m_tabSwitches.end();) {
+        const ViewHot* const vh = m_views.hot(it->incomingView);
+        if (!vh || !vh->mapped) {
+            destroyMotionTrack(it->motionTrackId);
+            if (it->oldSnapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
+                m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->oldSnapshotTextureId);
+            }
+            it = m_tabSwitches.erase(it);
+            continue;
+        }
+        float evalProgress = 0.0f;
+        bool evalActive = false;
+        const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
+            ? it->applyProgress(evalProgress, evalActive)
+            : it->step(nowNs);
+        damageGlobalRect(vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds));
+        if (!running) {
+            destroyMotionTrack(it->motionTrackId);
+            if (it->oldSnapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
+                m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->oldSnapshotTextureId);
+            }
+            it = m_tabSwitches.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 4. Workspace switch slide stream & desktop peek transition.
     if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
         float evalProgress = 0.0f;
         bool evalActive = false;
@@ -725,6 +805,17 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             : m_workspaceStream.step(nowNs);
         if (!running) {
             destroyMotionTrack(m_workspaceStream.motionTrackId);
+        }
+        damageAllOutputs();
+    }
+    if (m_desktopPeek.active) {
+        float evalProgress = 0.0f;
+        bool evalActive = false;
+        const bool running = stepMotionTrack(m_desktopPeek.motionTrackId, evalProgress, evalActive)
+            ? m_desktopPeek.applyProgress(evalProgress, evalActive)
+            : m_desktopPeek.step(nowNs);
+        if (!running) {
+            destroyMotionTrack(m_desktopPeek.motionTrackId);
         }
         damageAllOutputs();
     }
@@ -762,6 +853,7 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
     tr.curScaleX = tr.fromScaleX;
     tr.curScaleY = tr.fromScaleY;
     tr.curOpacity = tr.fromOpacity;
+    tr.legSeed = nextLegSeed();
     tr.startTimeNs = currentMonotonicNs();
     tr.durationNs = static_cast<std::uint64_t>(durationMs) * 1'000'000ULL;
     tr.active = true;
@@ -772,12 +864,64 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
     }
 }
 
+void Compositor::startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs)
+{
+    const std::uint32_t effDuration = durationMs > 0 ? durationMs : m_effectsConfig.windowAnimMs;
+    if (!m_effectsConfig.animationsEnabled || effDuration == 0 || !m_views.alive(viewId)) {
+        return;
+    }
+    // Never interrupt an active open or minimize appearance leg with a focus reveal.
+    for (const Transform2DState& s : m_transform2Ds) {
+        if (s.view == viewId && s.active && s.kind != TransformAnimationKind::Focus) {
+            return;
+        }
+    }
+    for (Transform2DState& s : m_transform2Ds) {
+        if (s.view == viewId && s.kind == TransformAnimationKind::Focus) {
+            destroyMotionTrack(s.motionTrackId);
+        }
+    }
+    m_transform2Ds.erase(std::remove_if(m_transform2Ds.begin(), m_transform2Ds.end(),
+                                        [viewId](const Transform2DState& s) {
+                                            return s.view == viewId && s.kind == TransformAnimationKind::Focus;
+                                        }),
+                         m_transform2Ds.end());
+
+    const ViewHot* const vh = m_views.hot(viewId);
+    Transform2DState tr;
+    tr.view = viewId;
+    tr.kind = TransformAnimationKind::Focus;
+    tr.motionTrackId = startMotionTrack(vh ? vh->output : OutputId{}, MotionEventKind::WindowFocus, effDuration);
+    tr.fromScaleX = 1.0f;
+    tr.fromScaleY = 1.0f;
+    tr.toScaleX = 1.0f;
+    tr.toScaleY = 1.0f;
+    tr.fromOpacity = 1.0f;
+    tr.toOpacity = 1.0f;
+    tr.curScaleX = 1.0f;
+    tr.curScaleY = 1.0f;
+    tr.curOpacity = 1.0f;
+    tr.legSeed = nextLegSeed();
+    tr.startTimeNs = currentMonotonicNs();
+    tr.durationNs = static_cast<std::uint64_t>(effDuration) * 1'000'000ULL;
+    tr.active = true;
+    m_transform2Ds.push_back(tr);
+    if (vh) {
+        damageGlobalRect(vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds));
+    }
+}
+
 void Compositor::startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom)
+{
+    startGeometryMorph(viewId, oldGeom, newGeom, LayoutCrossfadeKind::LayoutSwitch);
+}
+
+void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const RectI& newGeom, LayoutCrossfadeKind kind)
 {
     if (!m_effectsConfig.animationsEnabled || m_effectsConfig.layoutTransitionMs == 0) {
         return;
     }
-    // Never run a stretched snapshot crossfade during an interactive drag (workspace#6 item 12).
+    // Never run a geometry morph during an interactive drag or edge-drag resize (workspace#6 item 12).
     if (m_interactiveGrab.kind != InteractiveGrabKind::None && m_interactiveGrab.view == viewId) {
         return;
     }
@@ -785,15 +929,17 @@ void Compositor::startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldG
         return;
     }
     ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || !vh->mapped || vh->shaded || !vh->viewRootNode.isValid()) {
+    if (!vh || !vh->mapped || vh->shaded || !vh->viewRootNode.isValid() || vh->interactiveResizing
+        || vh->interactiveMoving) {
         return;
     }
 
     cancelLayoutCrossfade(viewId);
 
     std::uint64_t snapTexId = 0;
-    if (m_snapshotHooks.onCaptureViewSnapshot) {
-        snapTexId = m_snapshotHooks.onCaptureViewSnapshot(m_snapshotHooks.userData, viewId);
+    SnapshotCaptureResult cap;
+    if (captureViewComposite(viewId, SnapshotCaptureFlags::Immediate, cap)) {
+        snapTexId = cap.textureId;
     }
     // Skip crossfade when no GPU snapshot is available (for example single-pixel or non-copyable
     // dma-buf surfaces) so the view never blinks invisible while fading in from opacity 0.
@@ -811,13 +957,22 @@ void Compositor::startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldG
     m_scene.setOpacity(vh->snapshotNode, 1.0f);
     m_scene.setEnabled(vh->snapshotNode, true);
 
+    MotionEventKind motionKind = MotionEventKind::WindowLayoutSwitch;
+    if (kind == LayoutCrossfadeKind::PlaceIn) {
+        motionKind = MotionEventKind::WindowPlaceIn;
+    } else if (kind == LayoutCrossfadeKind::PlaceOut) {
+        motionKind = MotionEventKind::WindowPlaceOut;
+    }
+
     LayoutCrossfadeState cf;
     cf.view = viewId;
+    cf.kind = kind;
     cf.fromRect = oldGeom;
     cf.toRect = newGeom;
     cf.snapshotTextureId = snapTexId;
-    cf.motionTrackId =
-        startMotionTrack(vh->output, MotionEventKind::WindowLayoutSwitch, m_effectsConfig.layoutTransitionMs);
+    cf.oldWindowOpacity = 1.0f;
+    cf.legSeed = nextLegSeed();
+    cf.motionTrackId = startMotionTrack(vh->output, motionKind, m_effectsConfig.layoutTransitionMs);
     cf.startTimeNs = currentMonotonicNs();
     cf.durationNs = static_cast<std::uint64_t>(m_effectsConfig.layoutTransitionMs) * 1'000'000ULL;
     cf.progress = 0.0f;
@@ -936,19 +1091,276 @@ const LayoutCrossfadeState* Compositor::activeLayoutCrossfadeForView(ViewId view
     return nullptr;
 }
 
+const HeldMoveState* Compositor::activeHeldMoveForView(ViewId viewId) const noexcept
+{
+    for (const HeldMoveState& hm : m_heldMoves) {
+        if (hm.view == viewId && hm.active) {
+            return &hm;
+        }
+    }
+    return nullptr;
+}
+
+const TabSwitchState* Compositor::activeTabSwitchForView(ViewId viewId) const noexcept
+{
+    for (const TabSwitchState& ts : m_tabSwitches) {
+        if (ts.incomingView == viewId && ts.active) {
+            return &ts;
+        }
+    }
+    return nullptr;
+}
+
+void Compositor::setHeldMoveAnimationEnabled(bool enabled) noexcept
+{
+    if (m_heldMoveAnimationEnabled == enabled) {
+        return;
+    }
+    m_heldMoveAnimationEnabled = enabled;
+    if (!m_heldMoveAnimationEnabled) {
+        m_heldMoves.clear();
+        if (!m_effectsConfig.wobblyEnabled) {
+            for (const WobblyMesh& mesh : m_wobblyMeshes) {
+                damageGlobalRect(mesh.boundingBox());
+            }
+            m_wobblyMeshes.clear();
+        }
+    }
+}
+
+void Compositor::beginHeldMove(ViewId viewId, double pointerX, double pointerY)
+{
+    if (!m_heldMoveAnimationEnabled) {
+        return;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->shaded || vh->geometry.isEmpty()) {
+        return;
+    }
+    const std::uint64_t nowNs = currentMonotonicNs();
+    // Ensure a 4x4 WobblyMesh runs alongside HeldMoveState so iMoveMesh[16] stays populated,
+    // including across mid-release regrabs.
+    bool foundMesh = false;
+    for (WobblyMesh& mesh : m_wobblyMeshes) {
+        if (mesh.view == viewId) {
+            mesh.stiffness = m_effectsConfig.wobblyStiffness;
+            mesh.drag = m_effectsConfig.wobblyDrag;
+            mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
+            foundMesh = true;
+            break;
+        }
+    }
+    if (!foundMesh) {
+        WobblyMesh mesh;
+        mesh.init(viewId, vh->geometry, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
+        mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
+        m_wobblyMeshes.push_back(mesh);
+    }
+    for (HeldMoveState& hm : m_heldMoves) {
+        if (hm.view == viewId) {
+            hm.beginGrab(viewId, vh->geometry, pointerX, pointerY, nowNs, nextLegSeed());
+            damageAllOutputs();
+            return;
+        }
+    }
+    HeldMoveState hm;
+    hm.beginGrab(viewId, vh->geometry, pointerX, pointerY, nowNs, nextLegSeed());
+    m_heldMoves.push_back(hm);
+    damageAllOutputs();
+}
+
+void Compositor::updateHeldMove(ViewId viewId, const RectI& newGeom, double pointerX, double pointerY)
+{
+    const std::uint64_t nowNs = currentMonotonicNs();
+    updateWobblyTargetIfActive(viewId, newGeom);
+    for (HeldMoveState& hm : m_heldMoves) {
+        if (hm.view == viewId) {
+            hm.updateMove(newGeom, pointerX, pointerY, nowNs);
+            if (const WobblyMesh* const mesh = activeWobblyForView(viewId)) {
+                hm.syncMeshDeflections(*mesh);
+            }
+            return;
+        }
+    }
+}
+
+void Compositor::endHeldMove(ViewId viewId)
+{
+    const std::uint64_t nowNs = currentMonotonicNs();
+    endWobblyGrabIfActive(viewId);
+    for (HeldMoveState& hm : m_heldMoves) {
+        if (hm.view == viewId) {
+            hm.endGrab(nowNs);
+            return;
+        }
+    }
+}
+
+void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool reversed, std::uint32_t durationMs)
+{
+    const std::uint32_t effDuration = durationMs > 0 ? durationMs : m_effectsConfig.windowAnimMs;
+    if (!m_effectsConfig.animationsEnabled || effDuration == 0 || !m_views.alive(incomingView)
+        || outgoingView == incomingView) {
+        return;
+    }
+    const ViewHot* const inVh = m_views.hot(incomingView);
+    if (!inVh) {
+        return;
+    }
+    cancelTabSwitch(incomingView);
+
+    SnapshotCaptureResult cap;
+    if (outgoingView.isValid() && m_views.alive(outgoingView)) {
+        (void)captureViewComposite(outgoingView, SnapshotCaptureFlags::Immediate, cap);
+    }
+    if (cap.textureId == 0) {
+        return;
+    }
+
+    TabSwitchState ts;
+    ts.incomingView = incomingView;
+    ts.outgoingView = outgoingView;
+    ts.output = inVh->output;
+    ts.frameRect = cap.frameRect.isEmpty() ? inVh->geometry : cap.frameRect;
+    ts.canvasRect = cap.canvasRect.isEmpty() ? ts.frameRect : cap.canvasRect;
+    ts.oldSnapshotTextureId = cap.textureId;
+    ts.oldWindowOpacity = 1.0f;
+    ts.legSeed = nextLegSeed();
+    ts.reversed = reversed;
+    ts.motionTrackId = startMotionTrack(inVh->output, MotionEventKind::ScrollingTabSwitch, effDuration);
+    ts.startTimeNs = currentMonotonicNs();
+    ts.durationNs = static_cast<std::uint64_t>(effDuration) * 1'000'000ULL;
+    ts.progress = 0.0f;
+    ts.active = true;
+    m_tabSwitches.push_back(ts);
+    damageGlobalRect(ts.canvasRect);
+}
+
+void Compositor::cancelTabSwitch(ViewId viewId)
+{
+    for (auto it = m_tabSwitches.begin(); it != m_tabSwitches.end();) {
+        if (it->incomingView == viewId || it->outgoingView == viewId) {
+            destroyMotionTrack(it->motionTrackId);
+            if (it->oldSnapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
+                m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->oldSnapshotTextureId);
+            }
+            it = m_tabSwitches.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Compositor::cancelAllTabSwitches()
+{
+    while (!m_tabSwitches.empty()) {
+        cancelTabSwitch(m_tabSwitches.back().incomingView);
+    }
+}
+
+void Compositor::setDesktopPeek(bool peek)
+{
+    if (m_sessionLocked) {
+        return;
+    }
+    if (m_desktopPeek.active && m_desktopPeek.hiding == peek) {
+        return;
+    }
+    if (!m_desktopPeek.active && m_desktopPeek.showingBareDesktop == peek) {
+        return;
+    }
+    if (!m_effectsConfig.animationsEnabled || m_effectsConfig.workspaceSwitchMs == 0) {
+        destroyMotionTrack(m_desktopPeek.motionTrackId);
+        m_desktopPeek.hiding = peek;
+        m_desktopPeek.showingBareDesktop = peek;
+        m_desktopPeek.progress = peek ? 1.0f : 0.0f;
+        m_desktopPeek.active = false;
+        damageAllOutputs();
+        return;
+    }
+    const bool reversingInFlight = m_desktopPeek.active;
+    const float currentProgress = std::clamp(m_desktopPeek.progress, 0.0f, 1.0f);
+    destroyMotionTrack(m_desktopPeek.motionTrackId);
+    m_desktopPeek.hiding = peek;
+    m_desktopPeek.active = true;
+    const float remainingFrac = reversingInFlight ? (peek ? (1.0f - currentProgress) : currentProgress) : 1.0f;
+    const std::uint32_t legDurMs =
+        std::max<std::uint32_t>(1u,
+                                static_cast<std::uint32_t>(std::lround(
+                                    static_cast<double>(m_effectsConfig.workspaceSwitchMs) * remainingFrac)));
+    m_desktopPeek.startTimeNs = currentMonotonicNs();
+    m_desktopPeek.durationNs = static_cast<std::uint64_t>(legDurMs) * 1'000'000ULL;
+    m_desktopPeek.motionTrackId = startMotionTrack(OutputId{}, MotionEventKind::DesktopPeek, legDurMs);
+    m_desktopPeek.legSeed = nextLegSeed();
+    m_desktopPeek.frameCounter = 0;
+    m_desktopPeek.startProgress = reversingInFlight ? currentProgress : (peek ? 0.0f : 1.0f);
+    m_desktopPeek.progress = m_desktopPeek.startProgress;
+    damageAllOutputs();
+}
+
+void Compositor::setOutputStripScrollState(OutputId outputId, const StripScrollState& state)
+{
+    if (!outputId.isValid()) {
+        return;
+    }
+    for (StripScrollState& s : m_stripScrollStates) {
+        if (s.output == outputId) {
+            s = state;
+            s.output = outputId;
+            if (const OutputHot* const oh = m_outputs.hot(outputId)) {
+                damageGlobalRect(oh->logicalGeometry);
+            }
+            return;
+        }
+    }
+    StripScrollState copy = state;
+    copy.output = outputId;
+    m_stripScrollStates.push_back(copy);
+    if (const OutputHot* const oh = m_outputs.hot(outputId)) {
+        damageGlobalRect(oh->logicalGeometry);
+    }
+}
+
+void Compositor::clearOutputStripScrollState(OutputId outputId)
+{
+    const std::size_t prev = m_stripScrollStates.size();
+    m_stripScrollStates.erase(std::remove_if(m_stripScrollStates.begin(), m_stripScrollStates.end(),
+                                             [outputId](const StripScrollState& s) {
+                                                 return s.output == outputId;
+                                             }),
+                              m_stripScrollStates.end());
+    if (m_stripScrollStates.size() != prev) {
+        if (const OutputHot* const oh = m_outputs.hot(outputId)) {
+            damageGlobalRect(oh->logicalGeometry);
+        }
+    }
+}
+
+const StripScrollState* Compositor::activeStripScrollForOutput(OutputId outputId) const noexcept
+{
+    for (const StripScrollState& s : m_stripScrollStates) {
+        if (s.output == outputId && s.active) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
 bool Compositor::viewHasNonOpaqueEffect(ViewId viewId) const noexcept
 {
     if (!viewId.isValid()) {
         return false;
     }
-    if (activeWobblyForView(viewId) != nullptr) {
+    if (activeWobblyForView(viewId) != nullptr || activeHeldMoveForView(viewId) != nullptr
+        || activeTabSwitchForView(viewId) != nullptr) {
         return true;
     }
     if (activeLayoutCrossfadeForView(viewId) != nullptr) {
         return true;
     }
     if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
-        if (tr->curOpacity < 0.999f || std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f
+        if (tr->kind == TransformAnimationKind::Focus || tr->curOpacity < 0.999f
+            || std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f
             || std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f) {
             return true;
         }
@@ -960,6 +1372,12 @@ void Compositor::clearViewEffects(ViewId viewId)
 {
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
+    cancelTabSwitch(viewId);
+    m_heldMoves.erase(std::remove_if(m_heldMoves.begin(), m_heldMoves.end(),
+                                     [viewId](const HeldMoveState& hm) {
+                                         return hm.view == viewId;
+                                     }),
+                      m_heldMoves.end());
     for (Transform2DState& tr : m_transform2Ds) {
         if (tr.view == viewId) {
             destroyMotionTrack(tr.motionTrackId);
@@ -1206,14 +1624,20 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
         return true;
     }
 
-    if (const ViewHot* const prevVh = m_views.hot(gh->activeView); prevVh && !prevVh->geometry.isEmpty()) {
+    const ViewId prevActive = gh->activeView;
+    const auto prevIt = std::find(gc->views.begin(), gc->views.end(), prevActive);
+    const auto nextIt = std::find(gc->views.begin(), gc->views.end(), viewId);
+    const bool reversedTab = (prevIt != gc->views.end() && nextIt != gc->views.end() && nextIt < prevIt);
+    if (const ViewHot* const prevVh = m_views.hot(prevActive); prevVh && !prevVh->geometry.isEmpty()) {
         gh->geometry = prevVh->geometry;
     }
+    startTabSwitch(prevActive, viewId, reversedTab);
     gh->activeView = viewId;
 
     if (const ViewHot* const nextVh = m_views.hot(viewId);
         nextVh && !gh->geometry.isEmpty() && nextVh->geometry != gh->geometry) {
-        (void)setViewGeometry(viewId, gh->geometry, /*interactive=*/false, /*forceConfigure=*/true);
+        (void)setViewGeometry(viewId, gh->geometry, /*interactive=*/false, /*forceConfigure=*/true,
+                              /*skipAnimation=*/true);
     }
     for (const ViewId member : gc->views) {
         syncViewVisibility(member);
@@ -1591,13 +2015,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     outPass.pixelHeight = oh->pixelHeight;
     outPass.scale = oh->fractionalScale;
     outPass.transform = oh->transform;
-    if (oh->powerOn) {
-        outPass.accessibilityZoom = m_accessibility.zoomFactor;
-        outPass.accessibilityCenterX = m_accessibility.centerX;
-        outPass.accessibilityCenterY = m_accessibility.centerY;
-        outPass.accessibilityInvertColors = m_accessibility.invertColors;
-        outPass.accessibilityGrayscale = m_accessibility.grayscale;
-    }
+    populatePlanAccessibilityFields(*oh, outPass);
     outPass.backgroundColor = {0.03f, 0.04f, 0.07f, 1.0f};
     const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
     outPass.renderDamagePx.add(fullPx);
@@ -1606,6 +2024,10 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     outPass.needsBackgroundClear = true;
 
     const bool isOverview = (m_workspaceStream.mode == WorkspaceStreamMode::Overview);
+    if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide && tiles.size() >= 2) {
+        outPass.transitionFromTargetId = tiles[0].offscreenTargetId;
+        outPass.transitionToTargetId = tiles[1].offscreenTargetId;
+    }
     for (const WorkspaceStreamTile& tile : tiles) {
         // Compute unclamped pixel coordinates so SwitchSlide tiles slide smoothly off-screen
         // under hardware scissor clipping instead of squishing against output edges.
@@ -1648,62 +2070,422 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         outPass.draws.push_back(tileItem);
     }
 
-    // Emit software cursor on top of workspace streams when not using a hardware cursor plane.
+    appendSoftwareCursorDraw(outputId, *oh, outPass);
+
+    outPlan.outputPasses.push_back(std::move(outPass));
+}
+
+void Compositor::populatePlanAccessibilityFields(const OutputHot& oh, OutputFramePlan& outPass) const noexcept
+{
+    if (oh.powerOn) {
+        outPass.accessibilityZoom = m_accessibility.zoomFactor;
+        outPass.accessibilityCenterX = m_accessibility.centerX;
+        outPass.accessibilityCenterY = m_accessibility.centerY;
+        outPass.accessibilityInvertColors = m_accessibility.invertColors;
+        outPass.accessibilityGrayscale = m_accessibility.grayscale;
+    }
+}
+
+void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh,
+                                          OutputFramePlan& outPass) const noexcept
+{
     const bool hwCursor = !m_accessibility.hasPostPass() && m_backend && m_backend->usesHardwareCursor(outputId);
-    if (!hwCursor && m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
-        const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
-                                  m_cursor.width, m_cursor.height};
-        if (cursorLogical.intersects(oh->logicalGeometry)) {
-            const double csx = static_cast<double>(cursorLogical.x - oh->logicalGeometry.x) * oh->fractionalScale;
-            const double csy = static_cast<double>(cursorLogical.y - oh->logicalGeometry.y) * oh->fractionalScale;
-            const double cex =
-                static_cast<double>(cursorLogical.right64() - oh->logicalGeometry.x) * oh->fractionalScale;
-            const double cey =
-                static_cast<double>(cursorLogical.bottom64() - oh->logicalGeometry.y) * oh->fractionalScale;
-            const RectI cursorPx = RectI::fromEdges(
-                static_cast<std::int64_t>(std::lround(csx)), static_cast<std::int64_t>(std::lround(csy)),
-                static_cast<std::int64_t>(std::lround(cex)), static_cast<std::int64_t>(std::lround(cey)));
-            if (!cursorPx.isEmpty()) {
-                QuadDrawItem cursorItem;
-                cursorItem.dstPixels = cursorPx;
-                cursorItem.opacity = 1.0f;
-                cursorItem.opaque = false;
-                if (m_cursor.surface.isValid()) {
-                    if (const SurfaceHot* const csh = m_surfaces.hot(m_cursor.surface); csh && csh->committed.mapped) {
-                        if (csh->committed.isSinglePixel) {
-                            cursorItem.op = DrawOpKind::SolidRect;
-                            cursorItem.colorRgba = csh->committed.singlePixelRgba;
-                            cursorItem.opacity = csh->committed.alphaMultiplier;
-                        } else {
-                            cursorItem.op = DrawOpKind::TexturedSurface;
-                            cursorItem.surface = m_cursor.surface;
-                            cursorItem.buffer = csh->committed.buffer;
-                            cursorItem.bufferTransform = csh->committed.bufferTransform;
-                            cursorItem.opacity = csh->committed.alphaMultiplier;
-                            if (csh->committed.isShm) {
-                                cursorItem.formatFlags = shmFormatFlags(csh->committed.shmFormat);
-                            } else if (csh->committed.isDmabuf) {
-                                if (isDrmFormatOpaque(csh->committed.drmFormat)) {
-                                    cursorItem.formatFlags = QuadFormatFlags::IgnoreAlpha;
-                                }
-                                if ((csh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
-                                    cursorItem.formatFlags = cursorItem.formatFlags | QuadFormatFlags::YInvert;
-                                }
-                            }
-                        }
-                    } else {
-                        cursorItem.op = DrawOpKind::SolidRect;
-                        cursorItem.colorRgba = m_cursor.fallbackColor;
+    if (hwCursor || !m_cursor.visible || m_cursor.width <= 0 || m_cursor.height <= 0) {
+        return;
+    }
+    const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
+                              m_cursor.width, m_cursor.height};
+    if (!cursorLogical.intersects(oh.logicalGeometry)) {
+        return;
+    }
+    const double csx = static_cast<double>(cursorLogical.x - oh.logicalGeometry.x) * oh.fractionalScale;
+    const double csy = static_cast<double>(cursorLogical.y - oh.logicalGeometry.y) * oh.fractionalScale;
+    const double cex = static_cast<double>(cursorLogical.right64() - oh.logicalGeometry.x) * oh.fractionalScale;
+    const double cey = static_cast<double>(cursorLogical.bottom64() - oh.logicalGeometry.y) * oh.fractionalScale;
+    const RectI cursorPx =
+        RectI::fromEdges(static_cast<std::int64_t>(std::lround(csx)), static_cast<std::int64_t>(std::lround(csy)),
+                         static_cast<std::int64_t>(std::lround(cex)), static_cast<std::int64_t>(std::lround(cey)));
+    if (cursorPx.isEmpty()) {
+        return;
+    }
+    QuadDrawItem cursorItem;
+    cursorItem.dstPixels = cursorPx;
+    cursorItem.opacity = 1.0f;
+    cursorItem.opaque = false;
+    if (m_cursor.surface.isValid()) {
+        if (const SurfaceHot* const csh = m_surfaces.hot(m_cursor.surface); csh && csh->committed.mapped) {
+            if (csh->committed.isSinglePixel) {
+                cursorItem.op = DrawOpKind::SolidRect;
+                cursorItem.colorRgba = csh->committed.singlePixelRgba;
+                cursorItem.opacity = csh->committed.alphaMultiplier;
+            } else {
+                cursorItem.op = DrawOpKind::TexturedSurface;
+                cursorItem.surface = m_cursor.surface;
+                cursorItem.buffer = csh->committed.buffer;
+                cursorItem.bufferTransform = csh->committed.bufferTransform;
+                cursorItem.opacity = csh->committed.alphaMultiplier;
+                if (csh->committed.isShm) {
+                    cursorItem.formatFlags = shmFormatFlags(csh->committed.shmFormat);
+                } else if (csh->committed.isDmabuf) {
+                    if (isDrmFormatOpaque(csh->committed.drmFormat)) {
+                        cursorItem.formatFlags = QuadFormatFlags::IgnoreAlpha;
                     }
-                } else {
-                    cursorItem.op = DrawOpKind::SolidRect;
-                    cursorItem.colorRgba = m_cursor.fallbackColor;
+                    if ((csh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+                        cursorItem.formatFlags = cursorItem.formatFlags | QuadFormatFlags::YInvert;
+                    }
                 }
-                outPass.draws.push_back(cursorItem);
             }
+        } else {
+            cursorItem.op = DrawOpKind::SolidRect;
+            cursorItem.colorRgba = m_cursor.fallbackColor;
         }
+    } else {
+        cursorItem.op = DrawOpKind::SolidRect;
+        cursorItem.colorRgba = m_cursor.fallbackColor;
+    }
+    outPass.draws.push_back(cursorItem);
+}
+
+void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept
+{
+    if (m_sessionLocked) {
+        return;
+    }
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+        return;
     }
 
+    auto bgEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    auto bottomEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    if (m_layerBackground.isValid()) {
+        m_scene.flatten(m_layerBackground, oh->logicalGeometry, bgEntries);
+    }
+    if (m_layerBottom.isValid()) {
+        m_scene.flatten(m_layerBottom, oh->logicalGeometry, bottomEntries);
+    }
+
+    const float winOpacity = std::clamp(1.0f - m_desktopPeek.progress, 0.0f, 1.0f);
+    const bool needWindowsPass = m_desktopPeek.active || winOpacity > 0.001f;
+
+    std::uint32_t windowsTargetId = 0;
+    if (needWindowsPass) {
+        // Target 1 (uFromDesktop): full windows scene on active workspace.
+        windowsTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
+        OffscreenPassPlan windowsPass(arena.resource());
+        windowsPass.targetId = windowsTargetId;
+        windowsPass.pixelWidth = oh->pixelWidth;
+        windowsPass.pixelHeight = oh->pixelHeight;
+        windowsPass.clearColor = m_backgroundColor;
+        for (const DrawListEntry& e : bgEntries) {
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  windowsPass.draws);
+        }
+        for (const DrawListEntry& e : bottomEntries) {
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  windowsPass.draws);
+        }
+        auto childEntries = arena.makeVector<DrawListEntry>(32);
+        for (const ViewId vid : m_stackingOrder) {
+            const ViewHot* const vh = m_views.hot(vid);
+            if (!vh || !vh->mapped || vh->minimized || !vh->viewRootNode.isValid()) {
+                continue;
+            }
+            if (!vh->sticky && m_activeWorkspace.isValid() && vh->workspace != m_activeWorkspace) {
+                continue;
+            }
+            if (vh->tabGroup.isValid()) {
+                if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup); tgh && tgh->activeView != vid) {
+                    continue;
+                }
+            }
+            const NodeHot* const rootHot = m_scene.hot(vh->viewRootNode);
+            if (!rootHot) {
+                continue;
+            }
+            const std::int32_t vx = rootHot->localGeometry.x;
+            const std::int32_t vy = rootHot->localGeometry.y;
+            const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
+            NodeId child = rootHot->firstChild;
+            while (child.isValid()) {
+                const NodeHot* const ch = m_scene.hot(child);
+                if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
+                    m_scene.flatten(child, localClip, childEntries);
+                    for (DrawListEntry& de : childEntries) {
+                        de.globalGeometry = de.globalGeometry.translated(vx, vy);
+                        if (!de.cutoutGlobalGeometry.isEmpty()) {
+                            de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
+                        }
+                        de.opacity *= rootHot->opacity;
+                        appendDrawEntryScaled(*this, de, oh->logicalGeometry, oh->fractionalScale,
+                                              m_effectsConfig.analyticShadows, windowsPass.draws);
+                    }
+                }
+                child = ch ? ch->nextSibling : NodeId{};
+            }
+        }
+        outPlan.offscreenPasses.push_back(std::move(windowsPass));
+    }
+
+    // Target 2 (uToDesktop): bare desktop (BACKGROUND + BOTTOM layers only).
+    const std::uint32_t bareTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
+    OffscreenPassPlan barePass(arena.resource());
+    barePass.targetId = bareTargetId;
+    barePass.pixelWidth = oh->pixelWidth;
+    barePass.pixelHeight = oh->pixelHeight;
+    barePass.clearColor = m_backgroundColor;
+    for (const DrawListEntry& e : bgEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              barePass.draws);
+    }
+    for (const DrawListEntry& e : bottomEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              barePass.draws);
+    }
+    outPlan.offscreenPasses.push_back(std::move(barePass));
+
+    OutputFramePlan outPass(arena.resource());
+    outPass.output = outputId;
+    outPass.pixelWidth = oh->pixelWidth;
+    outPass.pixelHeight = oh->pixelHeight;
+    outPass.scale = oh->fractionalScale;
+    outPass.transform = oh->transform;
+    populatePlanAccessibilityFields(*oh, outPass);
+    outPass.backgroundColor = m_backgroundColor;
+    const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
+    outPass.renderDamagePx.add(fullPx);
+    outPass.fbDamageClipsPx.add(fullPx);
+    outPass.clearDamagePx.add(fullPx);
+    outPass.needsBackgroundClear = true;
+    if (needWindowsPass) {
+        outPass.transitionFromTargetId = windowsTargetId;
+        outPass.transitionToTargetId = bareTargetId;
+    }
+
+    // Emit bareTargetId first, windowsTargetId second so fallback crossfade matches desktop.peek progress.
+    QuadDrawItem bareItem;
+    bareItem.op = DrawOpKind::OffscreenTexture;
+    bareItem.offscreenTargetId = bareTargetId;
+    bareItem.dstPixels = fullPx;
+    bareItem.opacity = 1.0f;
+    bareItem.opaque = true;
+    outPass.draws.push_back(bareItem);
+
+    if (needWindowsPass) {
+        QuadDrawItem winItem;
+        winItem.op = DrawOpKind::OffscreenTexture;
+        winItem.offscreenTargetId = windowsTargetId;
+        winItem.dstPixels = fullPx;
+        winItem.opacity = winOpacity;
+        winItem.opaque = false;
+        outPass.draws.push_back(winItem);
+    }
+
+    // Keep TOP and OVERLAY layer-shell surfaces (panels, docks, OSDs) visible above peek.
+    auto topEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    auto ovEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    if (m_layerTop.isValid()) {
+        m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
+    }
+    if (m_layerOverlay.isValid()) {
+        m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
+    }
+    for (const DrawListEntry& e : topEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              outPass.draws);
+    }
+    for (const DrawListEntry& e : ovEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              outPass.draws);
+    }
+
+    appendSoftwareCursorDraw(outputId, *oh, outPass);
+    outPlan.outputPasses.push_back(std::move(outPass));
+}
+
+void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept
+{
+    if (m_sessionLocked) {
+        return;
+    }
+    const StripScrollState* const ss = activeStripScrollForOutput(outputId);
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!ss || !oh || !oh->enabled || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
+        return;
+    }
+
+    const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
+
+    // Pass 1 (uBelow): undisplaced BACKGROUND + BOTTOM layers.
+    auto bgEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    auto bottomEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    if (m_layerBackground.isValid()) {
+        m_scene.flatten(m_layerBackground, oh->logicalGeometry, bgEntries);
+    }
+    if (m_layerBottom.isValid()) {
+        m_scene.flatten(m_layerBottom, oh->logicalGeometry, bottomEntries);
+    }
+    const std::uint32_t belowTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
+    OffscreenPassPlan belowPass(arena.resource());
+    belowPass.targetId = belowTargetId;
+    belowPass.pixelWidth = oh->pixelWidth;
+    belowPass.pixelHeight = oh->pixelHeight;
+    belowPass.clearColor = m_backgroundColor;
+    for (const DrawListEntry& e : bgEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              belowPass.draws);
+    }
+    for (const DrawListEntry& e : bottomEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              belowPass.draws);
+    }
+    outPlan.offscreenPasses.push_back(std::move(belowPass));
+
+    // Pass 2 (uStrip): uBelow RGB with zeroed alpha, then shifted strip columns composited over it.
+    // This matches strip_transition.glsl so getStripColor() recovers exact column RGB and alpha,
+    // including translucent columns and strip-chromatic fringe compensation over uBelow.
+    const std::uint32_t stripTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
+    OffscreenPassPlan stripPass(arena.resource());
+    stripPass.targetId = stripTargetId;
+    stripPass.pixelWidth = oh->pixelWidth;
+    stripPass.pixelHeight = oh->pixelHeight;
+    stripPass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    QuadDrawItem belowBase;
+    belowBase.op = DrawOpKind::OffscreenTexture;
+    belowBase.offscreenTargetId = belowTargetId;
+    belowBase.dstPixels = fullPx;
+    belowBase.opacity = 1.0f;
+    belowBase.opaque = true;
+    belowBase.formatFlags = QuadFormatFlags::ZeroAlpha;
+    stripPass.draws.push_back(belowBase);
+
+    const auto shiftX = ss->verticalAxis ? 0 : static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx));
+    const auto shiftY = ss->verticalAxis ? static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx)) : 0;
+
+    auto childEntries = arena.makeVector<DrawListEntry>(32);
+    for (const ViewId vid : m_stackingOrder) {
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !vh->mapped || vh->minimized || vh->floating || !vh->viewRootNode.isValid()) {
+            continue;
+        }
+        if (!vh->sticky && m_activeWorkspace.isValid() && vh->workspace != m_activeWorkspace) {
+            continue;
+        }
+        if (vh->tabGroup.isValid()) {
+            if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup); tgh && tgh->activeView != vid) {
+                continue;
+            }
+        }
+        const NodeHot* const rootHot = m_scene.hot(vh->viewRootNode);
+        if (!rootHot) {
+            continue;
+        }
+        const std::int32_t vx = rootHot->localGeometry.x + shiftX;
+        const std::int32_t vy = rootHot->localGeometry.y + shiftY;
+        const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
+        NodeId child = rootHot->firstChild;
+        while (child.isValid()) {
+            const NodeHot* const ch = m_scene.hot(child);
+            if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
+                m_scene.flatten(child, localClip, childEntries);
+                for (DrawListEntry& de : childEntries) {
+                    de.globalGeometry = de.globalGeometry.translated(vx, vy);
+                    if (!de.cutoutGlobalGeometry.isEmpty()) {
+                        de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
+                    }
+                    de.opacity *= rootHot->opacity;
+                    appendDrawEntryScaled(*this, de, oh->logicalGeometry, oh->fractionalScale,
+                                          m_effectsConfig.analyticShadows, stripPass.draws);
+                }
+            }
+            child = ch ? ch->nextSibling : NodeId{};
+        }
+    }
+    outPlan.offscreenPasses.push_back(std::move(stripPass));
+
+    OutputFramePlan outPass(arena.resource());
+    outPass.output = outputId;
+    outPass.pixelWidth = oh->pixelWidth;
+    outPass.pixelHeight = oh->pixelHeight;
+    outPass.scale = oh->fractionalScale;
+    outPass.transform = oh->transform;
+    populatePlanAccessibilityFields(*oh, outPass);
+    outPass.backgroundColor = m_backgroundColor;
+    outPass.renderDamagePx.add(fullPx);
+    outPass.fbDamageClipsPx.add(fullPx);
+    outPass.clearDamagePx.add(fullPx);
+    outPass.needsBackgroundClear = true;
+    outPass.transitionFromTargetId = stripTargetId;
+    outPass.transitionToTargetId = belowTargetId;
+
+    // 1. Blit stripTargetId as the opaque fallback because its RGB already composites columns over below.
+    // AnimationPackController replaces this draw with FullscreenTransitionPass when a strip pack is ready.
+    QuadDrawItem stripItem;
+    stripItem.op = DrawOpKind::OffscreenTexture;
+    stripItem.offscreenTargetId = stripTargetId;
+    stripItem.dstPixels = fullPx;
+    stripItem.opacity = 1.0f;
+    stripItem.opaque = true;
+    outPass.draws.push_back(stripItem);
+
+    // 2. Sharp floating windows, TOP, OVERLAY, and software cursor on top.
+    for (const ViewId vid : m_stackingOrder) {
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !vh->mapped || vh->minimized || !vh->floating || !vh->viewRootNode.isValid()) {
+            continue;
+        }
+        if (!vh->sticky && m_activeWorkspace.isValid() && vh->workspace != m_activeWorkspace) {
+            continue;
+        }
+        if (vh->tabGroup.isValid()) {
+            if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup); tgh && tgh->activeView != vid) {
+                continue;
+            }
+        }
+        const NodeHot* const rootHot = m_scene.hot(vh->viewRootNode);
+        if (!rootHot) {
+            continue;
+        }
+        const std::int32_t vx = rootHot->localGeometry.x;
+        const std::int32_t vy = rootHot->localGeometry.y;
+        const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
+        NodeId child = rootHot->firstChild;
+        while (child.isValid()) {
+            const NodeHot* const ch = m_scene.hot(child);
+            if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
+                m_scene.flatten(child, localClip, childEntries);
+                for (DrawListEntry& de : childEntries) {
+                    de.globalGeometry = de.globalGeometry.translated(vx, vy);
+                    if (!de.cutoutGlobalGeometry.isEmpty()) {
+                        de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
+                    }
+                    de.opacity *= rootHot->opacity;
+                    appendDrawEntryScaled(*this, de, oh->logicalGeometry, oh->fractionalScale,
+                                          m_effectsConfig.analyticShadows, outPass.draws);
+                }
+            }
+            child = ch ? ch->nextSibling : NodeId{};
+        }
+    }
+    auto topEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    auto ovEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    if (m_layerTop.isValid()) {
+        m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
+    }
+    if (m_layerOverlay.isValid()) {
+        m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
+    }
+    for (const DrawListEntry& e : topEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              outPass.draws);
+    }
+    for (const DrawListEntry& e : ovEntries) {
+        appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                              outPass.draws);
+    }
+
+    appendSoftwareCursorDraw(outputId, *oh, outPass);
     outPlan.outputPasses.push_back(std::move(outPass));
 }
 

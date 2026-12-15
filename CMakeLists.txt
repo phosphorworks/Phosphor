@@ -497,6 +497,8 @@ add_library(phosphor_gpu STATIC
     src/gpu/clientdmabufpool.cpp
     src/gpu/MotionRuntime.h
     src/gpu/motionruntime.cpp
+    src/gpu/AnimationPackController.h
+    src/gpu/animationpackcontroller.cpp
     src/gpu/RenderTargetPool.h
     src/gpu/rendertargetpool.cpp
     src/gpu/HeadlessSwapchain.h

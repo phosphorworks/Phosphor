@@ -666,10 +666,13 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data, f
     PhosphorShaders::BaseUniforms base{};
     std::memset(&base, 0, sizeof(base));
 
-    // Column-major identity on Vulkan (!isYUpInNDC), Y-flip on Y-up-in-NDC backends (matching ShaderPass).
-    base.qt_Matrix[0] = 1.0f;
-    base.qt_Matrix[5] = (m_device && m_device->rhi() && m_device->rhi()->isYUpInNDC()) ? -1.0f : 1.0f;
+    const float ySign = (m_device && m_device->rhi() && m_device->rhi()->isYUpInNDC()) ? -1.0f : 1.0f;
+    // Column-major affine clip transform: identity on standard draws, window-to-output clip remap for geometryGrid.
+    base.qt_Matrix[0] = data.windowClipTransform[0];
+    base.qt_Matrix[5] = ySign * data.windowClipTransform[1];
     base.qt_Matrix[10] = 1.0f;
+    base.qt_Matrix[12] = data.windowClipTransform[2];
+    base.qt_Matrix[13] = ySign * data.windowClipTransform[3];
     base.qt_Matrix[15] = 1.0f;
     base.qt_Opacity = data.surfaceOpacity * itemOpacity;
 
@@ -680,8 +683,8 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data, f
     base.iFrame = data.frame;
     base.iMouse[0] = data.mouse[0];
     base.iMouse[1] = data.mouse[1];
-    base.iMouse[2] = 0.0f;
-    base.iMouse[3] = 0.0f;
+    base.iMouse[2] = data.mouse[2];
+    base.iMouse[3] = data.mouse[3];
     std::memcpy(base.iDate, dateVec.data(), sizeof(base.iDate));
 
     base.iAudioSpectrumSize = data.needsAudio ? audioBars : 0;
@@ -711,11 +714,27 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data, f
                                           data.anchorRectInTexture[2], data.anchorRectInTexture[3]));
     ext.setILayerRectInTexture(QVector4D(data.layerRectInTexture[0], data.layerRectInTexture[1],
                                          data.layerRectInTexture[2], data.layerRectInTexture[3]));
-    ext.setISwitchDelta(QVector4D(data.switchDelta[0], data.switchDelta[1], 0.0f, 0.0f));
+    ext.setISwitchDelta(QVector4D(data.switchDelta[0], data.switchDelta[1], data.switchDelta[2], data.switchDelta[3]));
+    ext.setIStripMotion(QVector4D(data.stripMotion[0], data.stripMotion[1], data.stripMotion[2], data.stripMotion[3]));
+    ext.setIStripRect(QVector4D(data.stripRect[0], data.stripRect[1], data.stripRect[2], data.stripRect[3]));
+    ext.setIStripAxis(QVector2D(data.stripAxis[0], data.stripAxis[1]));
     ext.setIFromRect(QVector4D(data.fromRect[0], data.fromRect[1], data.fromRect[2], data.fromRect[3]));
     ext.setIToRect(QVector4D(data.toRect[0], data.toRect[1], data.toRect[2], data.toRect[3]));
+    ext.setIOldWindowOpacity(data.oldWindowOpacity);
     ext.setIHasOldWindow(data.hasOldWindow);
     ext.setIIconRect(QVector4D(data.iconRect[0], data.iconRect[1], data.iconRect[2], data.iconRect[3]));
+    QVector<QVector2D> trailVec;
+    trailVec.reserve(16);
+    QVector<QVector2D> meshVec;
+    meshVec.reserve(16);
+    for (int i = 0; i < 16; ++i) {
+        const auto& tp = data.moveTrail[static_cast<std::size_t>(i)];
+        const auto& mp = data.moveMesh[static_cast<std::size_t>(i)];
+        trailVec.append(QVector2D(tp[0], tp[1]));
+        meshVec.append(QVector2D(mp[0], mp[1]));
+    }
+    ext.setIMoveTrail(trailVec);
+    ext.setIMoveMesh(meshVec);
     ext.setIWindowOpacity(data.windowOpacity);
     ext.setIHasSurfaceLayer(data.hasSurfaceLayer);
     ext.setIOutputLinearColor(data.outputLinearColor || effectiveHdr);
@@ -736,11 +755,15 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
     outBackdropTex = nullptr;
     outBackdropSampler = nullptr;
 
-    // Slot 0 (uTexture0 / binding 11): live surface texture first, else external sourceTextureId, else
-    // userTextureHandles[0].
+    // Slot 0 (uTexture0 / binding 11): live surface texture, else offscreen target, else external sourceTextureId,
+    // else userTextureHandles[0].
     if (item.surface.isValid() && texLookup.resolveSurface) {
         (void)texLookup.resolveSurface(texLookup.userData, item.surface, item.buffer, &outUserTex[0],
                                        &outUserSamplers[0]);
+    }
+    if (!outUserTex[0] && data.sourceOffscreenTargetId != 0 && texLookup.resolveOffscreen) {
+        (void)texLookup.resolveOffscreen(texLookup.userData, data.sourceOffscreenTargetId, &outUserTex[0],
+                                         &outUserSamplers[0]);
     }
     if (!outUserTex[0] && data.sourceTextureId != 0 && texLookup.resolveExternal) {
         (void)texLookup.resolveExternal(texLookup.userData, data.sourceTextureId, &outUserTex[0], &outUserSamplers[0]);
@@ -750,6 +773,14 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
         if (outUserTex[i]) {
             outTexSizes[static_cast<std::size_t>(i)] = outUserTex[i]->pixelSize();
             continue;
+        }
+        const std::uint32_t offTargetId = data.userTextureOffscreenTargets[static_cast<std::size_t>(i)];
+        if (offTargetId != 0 && texLookup.resolveOffscreen) {
+            if (texLookup.resolveOffscreen(texLookup.userData, offTargetId, &outUserTex[i], &outUserSamplers[i])
+                && outUserTex[i]) {
+                outTexSizes[static_cast<std::size_t>(i)] = outUserTex[i]->pixelSize();
+                continue;
+            }
         }
         const std::uint64_t handle = data.userTextureHandles[static_cast<std::size_t>(i)];
         if (handle == 0) {
@@ -1010,13 +1041,32 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
                 slot.extension->setILayerRectInTexture(QVector4D(data.layerRectInTexture[0], data.layerRectInTexture[1],
                                                                  data.layerRectInTexture[2],
                                                                  data.layerRectInTexture[3]));
-                slot.extension->setISwitchDelta(QVector4D(data.switchDelta[0], data.switchDelta[1], 0.0f, 0.0f));
+                slot.extension->setISwitchDelta(
+                    QVector4D(data.switchDelta[0], data.switchDelta[1], data.switchDelta[2], data.switchDelta[3]));
+                slot.extension->setIStripMotion(
+                    QVector4D(data.stripMotion[0], data.stripMotion[1], data.stripMotion[2], data.stripMotion[3]));
+                slot.extension->setIStripRect(
+                    QVector4D(data.stripRect[0], data.stripRect[1], data.stripRect[2], data.stripRect[3]));
+                slot.extension->setIStripAxis(QVector2D(data.stripAxis[0], data.stripAxis[1]));
                 slot.extension->setIFromRect(
                     QVector4D(data.fromRect[0], data.fromRect[1], data.fromRect[2], data.fromRect[3]));
                 slot.extension->setIToRect(QVector4D(data.toRect[0], data.toRect[1], data.toRect[2], data.toRect[3]));
+                slot.extension->setIOldWindowOpacity(data.oldWindowOpacity);
                 slot.extension->setIHasOldWindow(data.hasOldWindow);
                 slot.extension->setIIconRect(
                     QVector4D(data.iconRect[0], data.iconRect[1], data.iconRect[2], data.iconRect[3]));
+                QVector<QVector2D> trailVec;
+                trailVec.reserve(16);
+                QVector<QVector2D> meshVec;
+                meshVec.reserve(16);
+                for (int i = 0; i < 16; ++i) {
+                    const auto& tp = data.moveTrail[static_cast<std::size_t>(i)];
+                    const auto& mp = data.moveMesh[static_cast<std::size_t>(i)];
+                    trailVec.append(QVector2D(tp[0], tp[1]));
+                    meshVec.append(QVector2D(mp[0], mp[1]));
+                }
+                slot.extension->setIMoveTrail(trailVec);
+                slot.extension->setIMoveMesh(meshVec);
                 slot.extension->setIWindowOpacity(data.windowOpacity);
                 slot.extension->setIHasSurfaceLayer(data.hasSurfaceLayer);
                 slot.extension->setIOutputLinearColor(data.outputLinearColor || effectiveHdr);
