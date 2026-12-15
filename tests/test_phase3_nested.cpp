@@ -10,7 +10,10 @@
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include "cursor-shape-v1-client-protocol.h"
+#include "pointer-constraints-unstable-v1-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <wayland-client.h>
 
@@ -390,6 +393,7 @@ private Q_SLOTS:
     void nestedPhosphorInsideHostPhosphorEndToEnd();
     void nestedHarnessScriptsCaptureAndDump();
     void nestedWaylandCursorShapeAndHardwareCursor();
+    void nestedShortcutsInhibitPointerConstraintsRelativeAndClipboard();
 
 private:
     std::unique_ptr<ScopedRuntimeDir> m_runtimeDir;
@@ -1222,6 +1226,624 @@ void TestPhase3Nested::nestedWaylandCursorShapeAndHardwareCursor()
     hostComp.injectPointerButton(602, BTN_LEFT, false);
     hostComp.injectPointerFrame();
     pumpAll();
+}
+
+void TestPhase3Nested::nestedShortcutsInhibitPointerConstraintsRelativeAndClipboard()
+{
+    Compositor hostComp;
+    const auto hostGuard = qScopeGuard([&]() {
+        hostComp.shutdown();
+    });
+    std::vector<OutputSpec> hostSpecs{OutputSpec{"HOST-1", 640, 480, 60000, 0, 0, 1.0}};
+    QVERIFY(hostComp.init(std::make_unique<HeadlessBackend>(std::move(hostSpecs))));
+
+    Compositor nestedComp;
+    const auto nestedGuard = qScopeGuard([&]() {
+        nestedComp.shutdown();
+    });
+
+    const std::string hostSocket = hostComp.display().socketName();
+    std::atomic<bool> initDone{false};
+    std::thread hostPump([&]() {
+        while (!initDone.load(std::memory_order_acquire)) {
+            hostComp.display().dispatchPending(2);
+            hostComp.applyCommits();
+            hostComp.display().flushClients();
+        }
+    });
+    const auto pumpJoinGuard = qScopeGuard([&]() {
+        initDone.store(true, std::memory_order_release);
+        if (hostPump.joinable()) {
+            hostPump.join();
+        }
+    });
+    std::vector<OutputSpec> nestedSpecs{OutputSpec{"WL-1", 640, 480, 60000, 0, 0, 1.0}};
+    auto backendOwned = std::make_unique<WaylandBackend>(std::move(nestedSpecs), hostSocket, /*forceShmPresent=*/true);
+    WaylandBackend* const waylandBackend = backendOwned.get();
+    const bool nestedOk = nestedComp.init(std::move(backendOwned));
+    initDone.store(true, std::memory_order_release);
+    hostPump.join();
+    QVERIFY(nestedOk);
+
+    struct ProtoClient
+    {
+        wl_display* display = nullptr;
+        wl_registry* registry = nullptr;
+        wl_compositor* compositor = nullptr;
+        wl_shm* shm = nullptr;
+        xdg_wm_base* wmBase = nullptr;
+        wl_seat* seat = nullptr;
+        wl_pointer* pointer = nullptr;
+        wl_keyboard* keyboard = nullptr;
+        zwp_pointer_constraints_v1* constraintsMgr = nullptr;
+        zwp_relative_pointer_manager_v1* relPtrMgr = nullptr;
+        zwp_relative_pointer_v1* relPtr = nullptr;
+        zwp_locked_pointer_v1* lockedPtr = nullptr;
+        zwp_confined_pointer_v1* confinedPtr = nullptr;
+        wl_data_device_manager* dataMgr = nullptr;
+        wl_data_device* dataDev = nullptr;
+        wl_data_source* dataSource = nullptr;
+        wl_data_offer* pendingOffer = nullptr;
+        wl_data_offer* selectionOffer = nullptr;
+        std::vector<std::string> pendingMimes;
+        std::vector<std::string> selectionMimes;
+        std::string payloadToSend;
+
+        wl_surface* surface = nullptr;
+        xdg_surface* xdgSurface = nullptr;
+        xdg_toplevel* toplevel = nullptr;
+        wl_shm_pool* pool = nullptr;
+        wl_buffer* buffer = nullptr;
+
+        bool configured = false;
+        bool pointerEntered = false;
+        bool locked = false;
+        bool confined = false;
+        std::uint32_t lastSerial = 0;
+        int relMotionCount = 0;
+        double lastRelDx = 0.0;
+        double lastRelDy = 0.0;
+        double lastRelDxUnaccel = 0.0;
+        double lastRelDyUnaccel = 0.0;
+
+        void dispatchNonBlocking()
+        {
+            if (!display) {
+                return;
+            }
+            wl_display_flush(display);
+            while (wl_display_prepare_read(display) != 0) {
+                if (wl_display_dispatch_pending(display) < 0) {
+                    return;
+                }
+            }
+            struct pollfd pfd{};
+            pfd.fd = wl_display_get_fd(display);
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0) {
+                if (wl_display_read_events(display) < 0) {
+                    return;
+                }
+            } else {
+                wl_display_cancel_read(display);
+            }
+            (void)wl_display_dispatch_pending(display);
+            wl_display_flush(display);
+        }
+
+        void destroy()
+        {
+            if (selectionOffer) {
+                wl_data_offer_destroy(selectionOffer);
+                selectionOffer = nullptr;
+            }
+            if (pendingOffer) {
+                wl_data_offer_destroy(pendingOffer);
+                pendingOffer = nullptr;
+            }
+            if (dataSource) {
+                wl_data_source_destroy(dataSource);
+                dataSource = nullptr;
+            }
+            if (dataDev) {
+                wl_data_device_destroy(dataDev);
+                dataDev = nullptr;
+            }
+            if (lockedPtr) {
+                zwp_locked_pointer_v1_destroy(lockedPtr);
+                lockedPtr = nullptr;
+            }
+            if (confinedPtr) {
+                zwp_confined_pointer_v1_destroy(confinedPtr);
+                confinedPtr = nullptr;
+            }
+            if (relPtr) {
+                zwp_relative_pointer_v1_destroy(relPtr);
+                relPtr = nullptr;
+            }
+            if (buffer) {
+                wl_buffer_destroy(buffer);
+                buffer = nullptr;
+            }
+            if (pool) {
+                wl_shm_pool_destroy(pool);
+                pool = nullptr;
+            }
+            if (toplevel) {
+                xdg_toplevel_destroy(toplevel);
+                toplevel = nullptr;
+            }
+            if (xdgSurface) {
+                xdg_surface_destroy(xdgSurface);
+                xdgSurface = nullptr;
+            }
+            if (surface) {
+                wl_surface_destroy(surface);
+                surface = nullptr;
+            }
+            if (keyboard) {
+                wl_keyboard_destroy(keyboard);
+                keyboard = nullptr;
+            }
+            if (pointer) {
+                wl_pointer_destroy(pointer);
+                pointer = nullptr;
+            }
+            if (seat) {
+                wl_seat_destroy(seat);
+                seat = nullptr;
+            }
+            if (dataMgr) {
+                wl_data_device_manager_destroy(dataMgr);
+                dataMgr = nullptr;
+            }
+            if (relPtrMgr) {
+                zwp_relative_pointer_manager_v1_destroy(relPtrMgr);
+                relPtrMgr = nullptr;
+            }
+            if (constraintsMgr) {
+                zwp_pointer_constraints_v1_destroy(constraintsMgr);
+                constraintsMgr = nullptr;
+            }
+            if (wmBase) {
+                xdg_wm_base_destroy(wmBase);
+                wmBase = nullptr;
+            }
+            if (shm) {
+                wl_shm_destroy(shm);
+                shm = nullptr;
+            }
+            if (compositor) {
+                wl_compositor_destroy(compositor);
+                compositor = nullptr;
+            }
+            if (registry) {
+                wl_registry_destroy(registry);
+                registry = nullptr;
+            }
+            if (display) {
+                wl_display_disconnect(display);
+                display = nullptr;
+            }
+        }
+    };
+
+    ProtoClient nestedClient;
+    ProtoClient hostClient;
+    const auto clientsGuard = qScopeGuard([&]() {
+        nestedClient.destroy();
+        hostClient.destroy();
+    });
+
+    auto pumpAll = [&]() {
+        for (int i = 0; i < 8; ++i) {
+            hostClient.dispatchNonBlocking();
+            nestedClient.dispatchNonBlocking();
+            hostComp.display().dispatchPending(0);
+            hostComp.applyCommits();
+            hostComp.display().flushClients();
+            if (nestedComp.backend()) {
+                (void)nestedComp.backend()->dispatchEvents();
+            }
+            nestedComp.display().dispatchPending(0);
+            nestedComp.applyCommits();
+            nestedComp.display().flushClients();
+        }
+    };
+
+    auto connectClient = [&](ProtoClient& cl, const std::string& socketName) -> bool {
+        cl.display = wl_display_connect(socketName.c_str());
+        if (!cl.display) {
+            return false;
+        }
+        static constexpr zwp_relative_pointer_v1_listener kRelListener = {
+            .relative_motion =
+                [](void* d, zwp_relative_pointer_v1*, std::uint32_t, std::uint32_t, std::int32_t dx, std::int32_t dy,
+                   std::int32_t dxu, std::int32_t dyu) {
+                    auto* c = static_cast<ProtoClient*>(d);
+                    c->relMotionCount++;
+                    c->lastRelDx = wl_fixed_to_double(dx);
+                    c->lastRelDy = wl_fixed_to_double(dy);
+                    c->lastRelDxUnaccel = wl_fixed_to_double(dxu);
+                    c->lastRelDyUnaccel = wl_fixed_to_double(dyu);
+                },
+        };
+        static const wl_pointer_listener kPtrListener = []() {
+            wl_pointer_listener l{};
+            l.enter = [](void* d, wl_pointer*, std::uint32_t serial, wl_surface*, wl_fixed_t, wl_fixed_t) {
+                auto* c = static_cast<ProtoClient*>(d);
+                c->pointerEntered = true;
+                c->lastSerial = serial;
+            };
+            l.leave = [](void* d, wl_pointer*, std::uint32_t, wl_surface*) {
+                static_cast<ProtoClient*>(d)->pointerEntered = false;
+            };
+            l.motion = [](void*, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t) { };
+            l.button = [](void* d, wl_pointer*, std::uint32_t serial, std::uint32_t, std::uint32_t, std::uint32_t) {
+                static_cast<ProtoClient*>(d)->lastSerial = serial;
+            };
+            l.axis = [](void*, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t) { };
+            l.frame = [](void*, wl_pointer*) { };
+            l.axis_source = [](void*, wl_pointer*, std::uint32_t) { };
+            l.axis_stop = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+            l.axis_discrete = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+            l.axis_value120 = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+            l.axis_relative_direction = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+            return l;
+        }();
+        static constexpr wl_keyboard_listener kKbListener = {
+            .keymap =
+                [](void*, wl_keyboard*, std::uint32_t, std::int32_t fd, std::uint32_t) {
+                    if (fd >= 0) {
+                        ::close(fd);
+                    }
+                },
+            .enter =
+                [](void* d, wl_keyboard*, std::uint32_t serial, wl_surface*, wl_array*) {
+                    static_cast<ProtoClient*>(d)->lastSerial = serial;
+                },
+            .leave = [](void*, wl_keyboard*, std::uint32_t, wl_surface*) { },
+            .key =
+                [](void* d, wl_keyboard*, std::uint32_t serial, std::uint32_t, std::uint32_t, std::uint32_t) {
+                    static_cast<ProtoClient*>(d)->lastSerial = serial;
+                },
+            .modifiers = [](void*, wl_keyboard*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                            std::uint32_t) { },
+            .repeat_info = [](void*, wl_keyboard*, std::int32_t, std::int32_t) { },
+        };
+        static constexpr wl_seat_listener kSeatListener = {
+            .capabilities =
+                [](void* d, wl_seat* s, std::uint32_t caps) {
+                    auto* c = static_cast<ProtoClient*>(d);
+                    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !c->pointer) {
+                        c->pointer = wl_seat_get_pointer(s);
+                        wl_pointer_add_listener(c->pointer, &kPtrListener, c);
+                        if (c->relPtrMgr && !c->relPtr) {
+                            c->relPtr = zwp_relative_pointer_manager_v1_get_relative_pointer(c->relPtrMgr, c->pointer);
+                            zwp_relative_pointer_v1_add_listener(c->relPtr, &kRelListener, c);
+                        }
+                    }
+                    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !c->keyboard) {
+                        c->keyboard = wl_seat_get_keyboard(s);
+                        wl_keyboard_add_listener(c->keyboard, &kKbListener, c);
+                    }
+                },
+            .name = [](void*, wl_seat*, const char*) { },
+        };
+        static constexpr wl_data_offer_listener kOfferListener = {
+            .offer =
+                [](void* d, wl_data_offer*, const char* mime) {
+                    auto* c = static_cast<ProtoClient*>(d);
+                    if (mime) {
+                        c->pendingMimes.emplace_back(mime);
+                    }
+                },
+            .source_actions = [](void*, wl_data_offer*, std::uint32_t) { },
+            .action = [](void*, wl_data_offer*, std::uint32_t) { },
+        };
+        static constexpr wl_data_device_listener kDataDevListener = {
+            .data_offer =
+                [](void* d, wl_data_device*, wl_data_offer* offer) {
+                    auto* c = static_cast<ProtoClient*>(d);
+                    if (c->pendingOffer) {
+                        wl_data_offer_destroy(c->pendingOffer);
+                    }
+                    c->pendingOffer = offer;
+                    c->pendingMimes.clear();
+                    wl_data_offer_add_listener(offer, &kOfferListener, c);
+                },
+            .enter = [](void*, wl_data_device*, std::uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer*) { },
+            .leave = [](void*, wl_data_device*) { },
+            .motion = [](void*, wl_data_device*, std::uint32_t, wl_fixed_t, wl_fixed_t) { },
+            .drop = [](void*, wl_data_device*) { },
+            .selection =
+                [](void* d, wl_data_device*, wl_data_offer* offer) {
+                    auto* c = static_cast<ProtoClient*>(d);
+                    if (c->selectionOffer && c->selectionOffer != offer) {
+                        wl_data_offer_destroy(c->selectionOffer);
+                    }
+                    c->selectionOffer = offer;
+                    if (offer && offer == c->pendingOffer) {
+                        c->selectionMimes = c->pendingMimes;
+                        c->pendingOffer = nullptr;
+                        c->pendingMimes.clear();
+                    } else if (!offer) {
+                        c->selectionMimes.clear();
+                    }
+                },
+        };
+        static constexpr xdg_wm_base_listener kWmListener = {
+            .ping =
+                [](void*, xdg_wm_base* b, std::uint32_t serial) {
+                    xdg_wm_base_pong(b, serial);
+                },
+        };
+        static constexpr wl_registry_listener kRegListener = {
+            .global =
+                [](void* d, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver) {
+                    auto* c = static_cast<ProtoClient*>(d);
+                    if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                        c->compositor = static_cast<wl_compositor*>(
+                            wl_registry_bind(reg, name, &wl_compositor_interface, std::min(ver, 4u)));
+                    } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                        c->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1u));
+                    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                        c->wmBase = static_cast<xdg_wm_base*>(
+                            wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(ver, 2u)));
+                        xdg_wm_base_add_listener(c->wmBase, &kWmListener, c);
+                    } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+                        c->seat =
+                            static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 5u)));
+                        wl_seat_add_listener(c->seat, &kSeatListener, c);
+                    } else if (std::strcmp(iface, zwp_pointer_constraints_v1_interface.name) == 0) {
+                        c->constraintsMgr = static_cast<zwp_pointer_constraints_v1*>(
+                            wl_registry_bind(reg, name, &zwp_pointer_constraints_v1_interface, 1u));
+                    } else if (std::strcmp(iface, zwp_relative_pointer_manager_v1_interface.name) == 0) {
+                        c->relPtrMgr = static_cast<zwp_relative_pointer_manager_v1*>(
+                            wl_registry_bind(reg, name, &zwp_relative_pointer_manager_v1_interface, 1u));
+                    } else if (std::strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+                        c->dataMgr = static_cast<wl_data_device_manager*>(
+                            wl_registry_bind(reg, name, &wl_data_device_manager_interface, std::min(ver, 3u)));
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+
+        cl.registry = wl_display_get_registry(cl.display);
+        wl_registry_add_listener(cl.registry, &kRegListener, &cl);
+        pumpAll();
+        if (!cl.compositor || !cl.shm || !cl.wmBase || !cl.seat || !cl.dataMgr) {
+            return false;
+        }
+        cl.dataDev = wl_data_device_manager_get_data_device(cl.dataMgr, cl.seat);
+        wl_data_device_add_listener(cl.dataDev, &kDataDevListener, &cl);
+        if (cl.relPtrMgr && cl.pointer && !cl.relPtr) {
+            cl.relPtr = zwp_relative_pointer_manager_v1_get_relative_pointer(cl.relPtrMgr, cl.pointer);
+            zwp_relative_pointer_v1_add_listener(cl.relPtr, &kRelListener, &cl);
+        }
+
+        cl.surface = wl_compositor_create_surface(cl.compositor);
+        cl.xdgSurface = xdg_wm_base_get_xdg_surface(cl.wmBase, cl.surface);
+        static constexpr xdg_surface_listener kXsListener = {
+            .configure =
+                [](void* d, xdg_surface* xs, std::uint32_t serial) {
+                    xdg_surface_ack_configure(xs, serial);
+                    static_cast<ProtoClient*>(d)->configured = true;
+                },
+        };
+        xdg_surface_add_listener(cl.xdgSurface, &kXsListener, &cl);
+        cl.toplevel = xdg_surface_get_toplevel(cl.xdgSurface);
+        wl_surface_commit(cl.surface);
+        pumpAll();
+
+        const int fd = createShmFile(200u * 150u * 4u);
+        if (fd < 0) {
+            return false;
+        }
+        cl.pool = wl_shm_create_pool(cl.shm, fd, 200 * 150 * 4);
+        ::close(fd);
+        cl.buffer = wl_shm_pool_create_buffer(cl.pool, 0, 200, 150, 200 * 4, WL_SHM_FORMAT_XRGB8888);
+        wl_surface_attach(cl.surface, cl.buffer, 0, 0);
+        wl_surface_damage_buffer(cl.surface, 0, 0, 200, 150);
+        wl_surface_commit(cl.surface);
+        pumpAll();
+        return cl.configured;
+    };
+
+    pumpAll();
+    QVERIFY(!nestedComp.outputs().ids().empty());
+    const OutputId nestedOut = nestedComp.outputs().ids().front();
+
+    QVERIFY(!hostComp.stackingOrder().empty());
+    const ViewId hostNestedView = hostComp.stackingOrder().front();
+    QVERIFY(hostComp.setViewGeometry(hostNestedView, RectI{0, 0, 640, 480}));
+    const std::vector<std::uint8_t> blackFrame(640u * 480u * 4u, 0u);
+    QVERIFY(nestedComp.backend()->presentShmFrame(nestedOut, blackFrame.data(), 640, 480, 640 * 4, {}));
+    pumpAll();
+
+    // 1. Shortcuts inhibit, relative pointer, and data device bound on host.
+    hostComp.focusView(hostNestedView);
+    pumpAll();
+    QVERIFY(waylandBackend->hasHostShortcutsInhibitor());
+    QVERIFY(waylandBackend->hasActiveHostShortcutsInhibitor());
+    QVERIFY(waylandBackend->hasHostRelativePointer());
+    QVERIFY(waylandBackend->hasHostDataDevice());
+
+    // 2. Connect nested client, lock pointer, and verify host pointer lock + relative motion forwarding.
+    QVERIFY(connectClient(nestedClient, nestedComp.display().socketName()));
+    QVERIFY(!nestedComp.stackingOrder().empty());
+    const ViewId nestedView = nestedComp.stackingOrder().front();
+    QVERIFY(nestedComp.setViewGeometry(nestedView, RectI{100, 100, 200, 150}));
+    nestedComp.focusView(nestedView);
+    pumpAll();
+
+    hostComp.injectPointerMotionAbsolute(10, 150.0, 150.0);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QVERIFY(nestedClient.pointerEntered);
+    QVERIFY(nestedClient.constraintsMgr != nullptr);
+    QVERIFY(nestedClient.relPtr != nullptr);
+
+    static constexpr zwp_locked_pointer_v1_listener kLockListener = {
+        .locked =
+            [](void* d, zwp_locked_pointer_v1*) {
+                static_cast<ProtoClient*>(d)->locked = true;
+            },
+        .unlocked =
+            [](void* d, zwp_locked_pointer_v1*) {
+                static_cast<ProtoClient*>(d)->locked = false;
+            },
+    };
+    nestedClient.lockedPtr =
+        zwp_pointer_constraints_v1_lock_pointer(nestedClient.constraintsMgr, nestedClient.surface, nestedClient.pointer,
+                                                nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+    zwp_locked_pointer_v1_add_listener(nestedClient.lockedPtr, &kLockListener, &nestedClient);
+    pumpAll();
+    QVERIFY(nestedClient.locked);
+    QVERIFY(waylandBackend->hasHostPointerConstraint());
+    QVERIFY(waylandBackend->isHostPointerLocked());
+
+    const int beforeRelCount = nestedClient.relMotionCount;
+    hostComp.injectPointerMotionRelative(20, 17.5, -9.25, 18.0, -9.5);
+    hostComp.injectPointerFrame();
+    pumpAll();
+    QVERIFY(nestedClient.relMotionCount > beforeRelCount);
+    QCOMPARE(nestedClient.lastRelDx, 17.5);
+    QCOMPARE(nestedClient.lastRelDy, -9.25);
+    QCOMPARE(nestedClient.lastRelDxUnaccel, 18.0);
+    QCOMPARE(nestedClient.lastRelDyUnaccel, -9.5);
+
+    zwp_locked_pointer_v1_destroy(nestedClient.lockedPtr);
+    nestedClient.lockedPtr = nullptr;
+    pumpAll();
+    QVERIFY(!waylandBackend->hasHostPointerConstraint());
+    QVERIFY(!waylandBackend->isHostPointerLocked());
+
+    // Confine pointer mirrors onto host zwp_pointer_constraints_v1 and cleans up on destroy.
+    static constexpr zwp_confined_pointer_v1_listener kConfineListener = {
+        .confined =
+            [](void* d, zwp_confined_pointer_v1*) {
+                static_cast<ProtoClient*>(d)->confined = true;
+            },
+        .unconfined =
+            [](void* d, zwp_confined_pointer_v1*) {
+                static_cast<ProtoClient*>(d)->confined = false;
+            },
+    };
+    nestedClient.confinedPtr = zwp_pointer_constraints_v1_confine_pointer(
+        nestedClient.constraintsMgr, nestedClient.surface, nestedClient.pointer, nullptr,
+        ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+    zwp_confined_pointer_v1_add_listener(nestedClient.confinedPtr, &kConfineListener, &nestedClient);
+    pumpAll();
+    QVERIFY(nestedClient.confined);
+    QVERIFY(waylandBackend->hasHostPointerConstraint());
+    QVERIFY(waylandBackend->isHostPointerConfined());
+
+    zwp_confined_pointer_v1_destroy(nestedClient.confinedPtr);
+    nestedClient.confinedPtr = nullptr;
+    pumpAll();
+    QVERIFY(!waylandBackend->hasHostPointerConstraint());
+    QVERIFY(!waylandBackend->isHostPointerConfined());
+
+    // 3. Bidirectional host <-> nested clipboard via wl_data_device.
+    QVERIFY(connectClient(hostClient, hostSocket));
+    QVERIFY(hostComp.stackingOrder().size() >= 2);
+    const ViewId hostPeerView = hostComp.stackingOrder().back();
+    QVERIFY(hostPeerView != hostNestedView);
+    QVERIFY(hostComp.setViewGeometry(hostPeerView, RectI{420, 20, 200, 150}));
+    hostComp.focusView(hostPeerView);
+    pumpAll();
+
+    static constexpr wl_data_source_listener kSrcListener = {
+        .target = [](void*, wl_data_source*, const char*) { },
+        .send =
+            [](void* d, wl_data_source*, const char*, std::int32_t fd) {
+                auto* c = static_cast<ProtoClient*>(d);
+                if (fd >= 0) {
+                    const ssize_t written = ::write(fd, c->payloadToSend.data(), c->payloadToSend.size());
+                    (void)written;
+                    ::close(fd);
+                }
+            },
+        .cancelled =
+            [](void* d, wl_data_source* s) {
+                auto* c = static_cast<ProtoClient*>(d);
+                if (c->dataSource == s) {
+                    c->dataSource = nullptr;
+                }
+                wl_data_source_destroy(s);
+            },
+        .dnd_drop_performed = [](void*, wl_data_source*) { },
+        .dnd_finished = [](void*, wl_data_source*) { },
+        .action = [](void*, wl_data_source*, std::uint32_t) { },
+    };
+
+    auto readOfferText = [&](ProtoClient& receiver, const char* mime) -> std::string {
+        if (!receiver.selectionOffer) {
+            return {};
+        }
+        int fds[2]{-1, -1};
+        if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+            return {};
+        }
+        wl_data_offer_receive(receiver.selectionOffer, mime, fds[1]);
+        ::close(fds[1]);
+        pumpAll();
+        std::string out;
+        char buf[128];
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const ssize_t n = ::read(fds[0], buf, sizeof(buf));
+            if (n > 0) {
+                out.append(buf, static_cast<std::size_t>(n));
+            } else if (n == 0) {
+                break;
+            }
+            pumpAll();
+        }
+        ::close(fds[0]);
+        return out;
+    };
+
+    // Host -> Nested clipboard copy/paste.
+    hostClient.payloadToSend = "hello-from-host";
+    hostClient.dataSource = wl_data_device_manager_create_data_source(hostClient.dataMgr);
+    wl_data_source_add_listener(hostClient.dataSource, &kSrcListener, &hostClient);
+    wl_data_source_offer(hostClient.dataSource, "text/plain");
+    wl_data_device_set_selection(hostClient.dataDev, hostClient.dataSource, hostClient.lastSerial);
+    pumpAll();
+
+    hostComp.focusView(hostNestedView);
+    nestedComp.focusView(nestedView);
+    pumpAll();
+    QVERIFY(nestedClient.selectionOffer != nullptr);
+    QVERIFY(std::find(nestedClient.selectionMimes.begin(), nestedClient.selectionMimes.end(), "text/plain")
+            != nestedClient.selectionMimes.end());
+    QCOMPARE(readOfferText(nestedClient, "text/plain"), std::string("hello-from-host"));
+
+    // Returning focus to hostPeerView (sending selection(nullptr) to nested backend) must not clear host clipboard.
+    hostComp.focusView(hostPeerView);
+    pumpAll();
+    QVERIFY(hostClient.dataSource != nullptr);
+    QVERIFY(hostClient.selectionOffer != nullptr);
+    QCOMPARE(readOfferText(hostClient, "text/plain"), std::string("hello-from-host"));
+
+    // Nested -> Host clipboard copy/paste.
+    hostComp.focusView(hostNestedView);
+    nestedComp.focusView(nestedView);
+    pumpAll();
+    nestedClient.payloadToSend = "hello-from-nested";
+    nestedClient.dataSource = wl_data_device_manager_create_data_source(nestedClient.dataMgr);
+    wl_data_source_add_listener(nestedClient.dataSource, &kSrcListener, &nestedClient);
+    wl_data_source_offer(nestedClient.dataSource, "text/plain");
+    wl_data_device_set_selection(nestedClient.dataDev, nestedClient.dataSource, nestedClient.lastSerial);
+    pumpAll();
+
+    hostComp.focusView(hostPeerView);
+    pumpAll();
+    QVERIFY(hostClient.selectionOffer != nullptr);
+    QVERIFY(std::find(hostClient.selectionMimes.begin(), hostClient.selectionMimes.end(), "text/plain")
+            != hostClient.selectionMimes.end());
+    QCOMPARE(readOfferText(hostClient, "text/plain"), std::string("hello-from-nested"));
 }
 
 int main(int argc, char** argv)

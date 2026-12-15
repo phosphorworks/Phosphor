@@ -1182,6 +1182,8 @@ public:
                                    std::uint32_t mode);
 
     void syncSoftwareCursorPosition() noexcept;
+    /// Forward nested pointer lock/confine transitions to the active backend.
+    void notifyHostPointerConstraint(HostPointerConstraint constraint);
     [[nodiscard]] PointerCursorState effectiveCursorState() const noexcept;
     void setCompositorCursorShape(std::uint32_t shape) noexcept;
     void notifyCursorChanged(bool ensureVisible = false) noexcept;

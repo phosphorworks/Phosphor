@@ -404,6 +404,9 @@ phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/presentati
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "stable/viewporter/viewporter.xml" "viewporter" OFF)
 phosphor_add_wayland_client_protocol(phosphor_wayland_backend "${PHOSPHOR_LINUX_DMABUF_REL_XML}" "linux-dmabuf-v1" OFF)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml" "keyboard-shortcuts-inhibit-unstable-v1" OFF)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/pointer-constraints/pointer-constraints-unstable-v1.xml" "pointer-constraints-unstable-v1" OFF)
+phosphor_add_wayland_client_protocol(phosphor_wayland_backend "unstable/relative-pointer/relative-pointer-unstable-v1.xml" "relative-pointer-unstable-v1" OFF)
 
 if(EXISTS "${PHOSPHOR_LINUX_DRM_SYNCOBJ_XML}")
     phosphor_add_wayland_client_protocol(phosphor_wayland_backend "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" "linux-drm-syncobj-v1" OFF)
