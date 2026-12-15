@@ -11,6 +11,8 @@
 #include <PhosphorAnimation/AnimationUniformExtension.h>
 #include <PhosphorRendering/ShaderPass.h>
 #include <PhosphorShaders/BaseUniforms.h>
+#include <PhosphorSurface/SurfaceShaderUniforms.h>
+#include <PhosphorSurface/SurfaceUniformProfile.h>
 
 #include <QImage>
 #include <QVector>
@@ -39,6 +41,7 @@ struct CustomTextureLookup
                             QRhiSampler** outSampler) = nullptr;
     bool (*resolveOffscreen)(void* userData, std::uint32_t targetId, QRhiTexture** outTex,
                              QRhiSampler** outSampler) = nullptr;
+    bool (*resolveStaticBackdrop)(void* userData, QRhiTexture** outTex, QRhiSampler** outSampler) = nullptr;
 };
 
 /// Pipeline cache key for single-pass custom shaders.
@@ -123,6 +126,11 @@ public:
                            QRhiRenderPassDescriptor* rpDesc, bool effectiveHdr, const CustomTextureLookup& texLookup,
                            std::uint64_t frameSerial);
 
+    /// Prepare all custom shader draws in an offscreen pass @p plan outside an active render pass.
+    bool prepareOffscreenDraws(const OffscreenPassPlan& plan, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
+                               QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
+                               std::uint64_t frameSerial);
+
     /// Emit one prepared custom shader draw (corresponding to @p drawIndex in @p plan.draws) inside an active pass.
     bool emitCustomDraw(std::size_t drawIndex, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
                         QRhiRenderPassDescriptor* rpDesc, std::int32_t targetPixelW, std::int32_t targetPixelH,
@@ -193,6 +201,7 @@ private:
     {
         std::unique_ptr<PhosphorRendering::ShaderPass> pass;
         std::shared_ptr<PhosphorAnimation::AnimationUniformExtension> extension;
+        CustomShaderUniformProfile uniformProfile = CustomShaderUniformProfile::Animation;
         std::array<QRhiTexture*, 4> boundUserTex{nullptr, nullptr, nullptr, nullptr};
         QRhiTexture* boundBackdropTex = nullptr;
         std::uint64_t programId = 0;
@@ -219,9 +228,13 @@ private:
                              QRhiTexture* backdropTex, QRhiSampler* backdropSampler, std::uint64_t frameSerial);
     bool uploadAudioSpectrumIfDirty(QRhi* rhi, QRhiResourceUpdateBatch* batch, std::uint64_t frameSerial);
     void drainRetiredMultipass(std::uint64_t completedGpuSerial);
-    void fillSinglePassUbo(const CustomShaderDrawData& data, float itemOpacity, bool effectiveHdr,
+    void fillSinglePassUbo(const CustomShaderDrawData& data, float itemOpacity, bool effectiveHdr, bool backdropBound,
                            const std::array<float, 4>& dateVec, const std::array<QSize, 4>& texSizes, int audioBars,
                            char* dstBytes) const;
+    bool prepareDrawList(std::span<const QuadDrawItem> draws, std::span<const CustomShaderDrawData> customDraws,
+                         std::uint32_t outputKeyRaw, double planScale, bool effectiveHdr, QRhiCommandBuffer* cb,
+                         QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
+                         std::uint64_t frameSerial);
     void resolveSlotTextures(const QuadDrawItem& item, const CustomShaderDrawData& data,
                              const CustomTextureLookup& texLookup, std::uint64_t frameSerial,
                              QRhiTexture* outUserTex[4], QRhiSampler* outUserSamplers[4],

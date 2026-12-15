@@ -81,6 +81,11 @@ void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e,
         item.opaque = (e.shadowSoftness <= 0.0f && e.cutoutGlobalGeometry.isEmpty() && e.opacity >= 0.999f
                        && e.colorRgba[3] >= 0.999f);
         outDraws.push_back(item);
+    } else if (e.kind == NodeKind::Overlay && e.externalTextureId != 0) {
+        item.op = DrawOpKind::ExternalTexture;
+        item.externalTextureId = e.externalTextureId;
+        item.opaque = false;
+        outDraws.push_back(item);
     } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
         const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
         if (!sh || !sh->committed.mapped) {
@@ -227,6 +232,11 @@ bool Compositor::hasActiveEffects() const noexcept
 {
     for (const StripScrollState& ss : m_stripScrollStates) {
         if (ss.active) {
+            return true;
+        }
+    }
+    for (const ViewId vid : m_views.ids()) {
+        if (const ViewHot* const vh = m_views.hot(vid); vh && vh->focusFadeActive) {
             return true;
         }
     }
@@ -820,6 +830,32 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         damageAllOutputs();
     }
 
+    // 5. Continuous 160 ms focus tint fade on mapped views (WindowFrame.qml Tint behavior).
+    const std::uint64_t fadeDurNs =
+        static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, m_decorationStyle.focusFadeMs)) * 1'000'000ULL;
+    for (const ViewId vid : m_views.ids()) {
+        ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !vh->focusFadeActive) {
+            continue;
+        }
+        const float prevFade = vh->focusFade;
+        if (!m_effectsConfig.animationsEnabled || m_decorationStyle.focusFadeMs == 0
+            || (nowNs >= vh->focusFadeStartNs && (nowNs - vh->focusFadeStartNs) >= fadeDurNs)) {
+            vh->focusFade = vh->focusFadeTarget;
+            vh->focusFadeActive = false;
+        } else {
+            const float rawT = (nowNs > vh->focusFadeStartNs)
+                ? static_cast<float>(static_cast<double>(nowNs - vh->focusFadeStartNs) / static_cast<double>(fadeDurNs))
+                : 0.0f;
+            const float eased = 1.0f - (1.0f - rawT) * (1.0f - rawT);
+            vh->focusFade = vh->focusFadeStart + (vh->focusFadeTarget - vh->focusFadeStart) * eased;
+        }
+        if (std::abs(vh->focusFade - prevFade) > 1e-4f || !vh->focusFadeActive) {
+            ++vh->titlebarCacheRevision;
+            syncViewDecorations(vid);
+        }
+    }
+
     return hasActiveEffects();
 }
 
@@ -1370,6 +1406,14 @@ bool Compositor::viewHasNonOpaqueEffect(ViewId viewId) const noexcept
 
 void Compositor::clearViewEffects(ViewId viewId)
 {
+    if (m_hoveredSsdView == viewId) {
+        m_hoveredSsdView = ViewId{};
+        m_hoveredSsdButton = SsdButton::None;
+    }
+    if (m_pressedSsdView == viewId) {
+        m_pressedSsdView = ViewId{};
+        m_pressedSsdButton = SsdButton::None;
+    }
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
     cancelTabSwitch(viewId);
@@ -1528,6 +1572,7 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     }
     gc->views.push_back(viewId);
     gh->tabCount = static_cast<std::uint32_t>(gc->views.size());
+    ++gh->indicatorCacheRevision;
 
     // Keep the newly added tab inactive unless group had no active view.
     if (!gh->activeView.isValid()) {
@@ -1586,6 +1631,7 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         if (activeChanged) {
             gh->activeView = gc->views.front();
         }
+        ++gh->indicatorCacheRevision;
         const ViewId newActive = gh->activeView;
         const std::vector<ViewId> members = gc->views;
         if (activeChanged && newActive.isValid()) {
@@ -1633,6 +1679,7 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     }
     startTabSwitch(prevActive, viewId, reversedTab);
     gh->activeView = viewId;
+    ++gh->indicatorCacheRevision;
 
     if (const ViewHot* const nextVh = m_views.hot(viewId);
         nextVh && !gh->geometry.isEmpty() && nextVh->geometry != gh->geometry) {
@@ -1888,6 +1935,190 @@ void Compositor::buildStaticBackdropDraws(OutputId outputId, FrameArena& arena,
     for (const DrawListEntry& e : bottomLayerEntries) {
         appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                               outDraws);
+    }
+}
+
+bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect,
+                                           std::vector<RectI>& outSegmentRects) const
+{
+    outBarRect = RectI{};
+    outSegmentRects.clear();
+    if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
+        return false;
+    }
+    const TabGroupHot* const gh = m_tabGroups.hot(groupId);
+    const TabGroupCold* const gc = m_tabGroups.cold(groupId);
+    if (!gh || !gc || gc->views.size() < 2) {
+        return false;
+    }
+    const ViewHot* const activeVh = m_views.hot(gh->activeView);
+    if (!activeVh || !activeVh->mapped || activeVh->minimized || !isViewVisibleOnActiveWorkspace(gh->activeView)
+        || isViewFullscreen(gh->activeView)) {
+        return false;
+    }
+    const RectI col = activeVh->geometry;
+    if (col.width <= 0 || col.height <= 0) {
+        return false;
+    }
+    const bool vertical = (m_tabIndicatorConfig.edge == TabIndicatorEdge::Left);
+    const std::int32_t thickness = (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar)
+        ? m_tabIndicatorConfig.barThicknessPx
+        : m_tabIndicatorConfig.chipThicknessPx;
+    const std::int32_t spacing = m_tabIndicatorConfig.spacingPx;
+    const std::int32_t count = static_cast<std::int32_t>(gc->views.size());
+    const std::int32_t fullEdge = vertical ? col.height : col.width;
+    const std::int32_t extent = std::max<std::int32_t>(
+        count + (count - 1) * spacing,
+        static_cast<std::int32_t>(
+            std::lround(static_cast<double>(fullEdge) * static_cast<double>(m_tabIndicatorConfig.fraction))));
+    const std::int32_t clampedExtent = std::min(fullEdge, extent);
+    const std::int32_t totalGap = (count - 1) * spacing;
+    const double alongF =
+        static_cast<double>(std::max<std::int32_t>(count, clampedExtent - totalGap)) / static_cast<double>(count);
+
+    // Place bar/chips centered along the column edge matching TabIndicator.qml.
+    const std::int32_t barX = vertical ? col.x : (col.x + (col.width - clampedExtent) / 2);
+    const std::int32_t barY = vertical ? (col.y + (col.height - clampedExtent) / 2) : col.y;
+    outBarRect = RectI{barX, barY, vertical ? thickness : clampedExtent, vertical ? clampedExtent : thickness};
+
+    outSegmentRects.reserve(gc->views.size());
+    for (std::int32_t i = 0; i < count; ++i) {
+        const std::int32_t segStart =
+            static_cast<std::int32_t>(std::lround(static_cast<double>(i) * (alongF + static_cast<double>(spacing))));
+        const std::int32_t segEnd = static_cast<std::int32_t>(
+            std::lround(static_cast<double>(i + 1) * alongF + static_cast<double>(i) * static_cast<double>(spacing)));
+        const std::int32_t segLen = std::max<std::int32_t>(1, segEnd - segStart);
+        if (vertical) {
+            outSegmentRects.push_back(RectI{barX, barY + segStart, thickness, segLen});
+        } else {
+            outSegmentRects.push_back(RectI{barX + segStart, barY, segLen, thickness});
+        }
+    }
+    return true;
+}
+
+bool Compositor::hitTestTabIndicator(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView) const
+{
+    outGroup = TabGroupId{};
+    outView = ViewId{};
+    if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
+        return false;
+    }
+    const std::int32_t px = static_cast<std::int32_t>(std::floor(globalX));
+    const std::int32_t py = static_cast<std::int32_t>(std::floor(globalY));
+    std::vector<RectI> segments;
+    for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+        const ViewHot* const vh = m_views.hot(*it);
+        if (!vh || !vh->tabGroup.isValid()) {
+            continue;
+        }
+        const TabGroupHot* const gh = m_tabGroups.hot(vh->tabGroup);
+        const TabGroupCold* const gc = m_tabGroups.cold(vh->tabGroup);
+        if (!gh || !gc || gh->activeView != *it) {
+            continue;
+        }
+        RectI barRect;
+        if (!computeTabIndicatorLayout(vh->tabGroup, barRect, segments)) {
+            continue;
+        }
+        if (!barRect.contains(px, py)) {
+            continue;
+        }
+        for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
+            if (segments[s].contains(px, py)) {
+                outGroup = vh->tabGroup;
+                outView = gc->views[s];
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX,
+                                         std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws) const
+{
+    (void)outputId;
+    if (m_sessionLocked || !m_tabIndicatorConfig.enabled || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
+        return;
+    }
+    const double effScale = (std::isfinite(oh.fractionalScale) && oh.fractionalScale > 0.01) ? oh.fractionalScale : 1.0;
+    std::vector<RectI> segments;
+    for (const TabGroupId gid : m_tabGroups.ids()) {
+        const TabGroupHot* const gh = m_tabGroups.hot(gid);
+        const TabGroupCold* const gc = m_tabGroups.cold(gid);
+        if (!gh || !gc || gc->views.size() < 2) {
+            continue;
+        }
+        RectI barRect;
+        if (!computeTabIndicatorLayout(gid, barRect, segments)) {
+            continue;
+        }
+        const RectI shiftedBar = barRect.translated(shiftX, shiftY);
+        if (!shiftedBar.intersects(oh.logicalGeometry)) {
+            continue;
+        }
+
+        if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0) {
+            const RectI dstPx = logicalToOutputPixels(shiftedBar, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
+                                                      effScale, /*expandForFractionalFilter=*/false);
+            if (!dstPx.isEmpty()) {
+                QuadDrawItem item;
+                item.op = DrawOpKind::ExternalTexture;
+                item.externalTextureId = gh->indicatorTextureId;
+                item.dstPixels = dstPx;
+                item.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+                item.opacity = 1.0f;
+                item.opaque = false;
+                outDraws.push_back(item);
+            }
+            continue;
+        }
+
+        const std::uint16_t rawRad = (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar)
+            ? static_cast<std::uint16_t>(std::max<std::int32_t>(1, m_tabIndicatorConfig.barThicknessPx / 2))
+            : m_tabIndicatorConfig.chipRadiusPx;
+        const auto scaledRad =
+            static_cast<std::uint16_t>(std::clamp<long>(std::lround(static_cast<double>(rawRad) * effScale), 0, 65535));
+        const std::array<std::uint16_t, 4> segRadii{scaledRad, scaledRad, scaledRad, scaledRad};
+
+        for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
+            const ViewId tabVid = gc->views[s];
+            const ViewHot* const tvh = m_views.hot(tabVid);
+            const bool isCurrent = (tabVid == gh->activeView);
+            const bool isUrgent = (tvh && tvh->urgent);
+            const RectI segLogical = segments[s].translated(shiftX, shiftY);
+            const RectI segPx = logicalToOutputPixels(segLogical, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
+                                                      effScale, /*expandForFractionalFilter=*/false);
+            if (segPx.isEmpty()) {
+                continue;
+            }
+            QuadDrawItem item;
+            item.op = DrawOpKind::SolidRect;
+            item.dstPixels = segPx;
+            item.cornerRadiiPx = segRadii;
+            item.opacity = 1.0f;
+            auto premulRgba = [](const std::array<float, 4>& c,
+                                 float scaleAlpha = 1.0f) noexcept -> std::array<float, 4> {
+                const float a = std::clamp(c[3] * scaleAlpha, 0.0f, 1.0f);
+                return {c[0] * a, c[1] * a, c[2] * a, a};
+            };
+            if (isUrgent) {
+                item.colorRgba = premulRgba(m_decorationStyle.dangerColor);
+                item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+            } else if (isCurrent) {
+                item.colorRgba = premulRgba(m_decorationStyle.accentColor);
+                item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+            } else if (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar) {
+                // Theme.tint(Theme.text, 0.35) premultiplied.
+                item.colorRgba = premulRgba(m_decorationStyle.textColor, 0.35f);
+                item.opaque = false;
+            } else {
+                item.colorRgba = premulRgba(m_decorationStyle.shellSurfaceColor);
+                item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+            }
+            outDraws.push_back(item);
+        }
     }
 }
 
@@ -2402,6 +2633,8 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             child = ch ? ch->nextSibling : NodeId{};
         }
     }
+    // Emit scrolling tab indicators inside stripPass so they ride along with strip offsets.
+    appendTabIndicatorDraws(outputId, *oh, shiftX, shiftY, stripPass.draws);
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 
     OutputFramePlan outPass(arena.resource());

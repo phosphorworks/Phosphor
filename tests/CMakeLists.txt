@@ -767,6 +767,42 @@ set_property(TEST test_phase12_animation_packs APPEND PROPERTY ENVIRONMENT_MODIF
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_phase12_surface_decorations
+    test_phase12_surface_decorations.cpp
+)
+add_dependencies(test_phase12_surface_decorations phosphor_wayland_backend)
+target_compile_definitions(test_phase12_surface_decorations
+    PRIVATE
+        "PHOSPHOR_SURFACE_PACKS_DIR=\"${PHOSPHOR_SURFACE_PACKS_DIR}\""
+)
+target_link_libraries(test_phase12_surface_decorations
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase12_surface_decorations PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase12_surface_decorations COMMAND test_phase12_surface_decorations)
+phosphor_configure_test_properties(test_phase12_surface_decorations)
+set_tests_properties(test_phase12_surface_decorations PROPERTIES TIMEOUT 180)
+set_property(TEST test_phase12_surface_decorations APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_surface_decorations/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_phase12_surface_decorations APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 set(TEST_PHASE13A_EXTRA_HEADERS
     "${TEST_SESSION_LOCK_CLIENT_HDR}"
     "${TEST_SECURITY_CONTEXT_CLIENT_HDR}"

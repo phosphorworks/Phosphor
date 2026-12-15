@@ -1,0 +1,1909 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <gpu/SurfaceDecorationController.h>
+
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+
+#include <PhosphorSurface/DecorationSurfaceRegistry.h>
+#include <PhosphorSurface/SurfaceChainCompose.h>
+#include <PhosphorSurface/SurfaceWindowStateResolve.h>
+
+#include <QColor>
+#include <QDir>
+#include <QFileInfo>
+#include <QObject>
+
+#include <drm_fourcc.h>
+#include <wayland-server-protocol.h>
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+
+namespace Phosphor {
+
+namespace {
+
+void ensurePhosphorDecorationSurfacesRegistered()
+{
+    static std::once_flag once;
+    std::call_once(once, []() {
+        using PhosphorSurfaceShaders::DecorationSurface;
+        PhosphorSurfaceShaders::registerDecorationSurfaces({
+            DecorationSurface{QStringLiteral("window.tiled"), false, false},
+            DecorationSurface{QStringLiteral("window.snapped"), false, false},
+            DecorationSurface{QStringLiteral("window.floating"), false, false},
+            DecorationSurface{QStringLiteral("window.maximized"), false, false},
+            DecorationSurface{QStringLiteral("window.fullscreen"), false, false},
+            DecorationSurface{QStringLiteral("shell.panel"), true, false},
+            DecorationSurface{QStringLiteral("shell.overlay"), true, false},
+        });
+    });
+}
+
+[[nodiscard]] QString fallbackSurfaceVertexSource()
+{
+    return QStringLiteral(
+        "#version 450\n"
+        "#include <surface_uniforms.glsl>\n"
+        "layout(location = 0) in vec2 position;\n"
+        "layout(location = 1) in vec2 texCoord;\n"
+        "layout(location = 0) out vec2 vTexCoord;\n"
+        "void main() {\n"
+        "    vTexCoord = texCoord;\n"
+        "    gl_Position = qt_Matrix * vec4(position, 0.0, 1.0);\n"
+        "}\n");
+}
+
+[[nodiscard]] std::uint64_t mixSurfaceHash64(std::uint64_t a, std::uint64_t b) noexcept
+{
+    std::uint64_t h = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6u) + (a >> 2u));
+    h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27u)) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 31u);
+}
+
+[[nodiscard]] RectI surfaceOutputLogicalBounds(const Compositor& compositor, OutputId outputId,
+                                               const OutputFramePlan& plan) noexcept
+{
+    if (const OutputHot* const oh = compositor.outputs().hot(outputId); oh && !oh->logicalGeometry.isEmpty()) {
+        return oh->logicalGeometry;
+    }
+    const double effScale = (std::isfinite(plan.scale) && plan.scale > 0.01) ? plan.scale : 1.0;
+    return RectI{0, 0, std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(plan.pixelWidth / effScale))),
+                 std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(plan.pixelHeight / effScale)))};
+}
+
+[[nodiscard]] RectI surfaceLogicalRectToOutputPx(const RectI& logicalRect, const RectI& outputLogical,
+                                                 double scale) noexcept
+{
+    const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+    const auto x0 =
+        static_cast<std::int32_t>(std::floor(static_cast<double>(logicalRect.x - outputLogical.x) * effScale));
+    const auto y0 =
+        static_cast<std::int32_t>(std::floor(static_cast<double>(logicalRect.y - outputLogical.y) * effScale));
+    const auto x1 =
+        static_cast<std::int32_t>(std::ceil(static_cast<double>(logicalRect.right64() - outputLogical.x) * effScale));
+    const auto y1 =
+        static_cast<std::int32_t>(std::ceil(static_cast<double>(logicalRect.bottom64() - outputLogical.y) * effScale));
+    return RectI::fromEdges(x0, y0, x1, y1);
+}
+
+[[nodiscard]] bool surfaceIsFullOutputDamage(const OutputFramePlan& plan) noexcept
+{
+    if (plan.renderDamagePx.size() != 1 || plan.pixelWidth <= 0 || plan.pixelHeight <= 0) {
+        return false;
+    }
+    const RectI& r = plan.renderDamagePx[0];
+    return r.x <= 0 && r.y <= 0 && r.width >= plan.pixelWidth && r.height >= plan.pixelHeight;
+}
+
+[[nodiscard]] bool surfaceDamageRegionCoversRect(const OutputDamageRing::DamageList& damage, const RectI& rect) noexcept
+{
+    for (const RectI& r : damage) {
+        if (r.x <= rect.x && r.y <= rect.y && r.right64() >= rect.right64() && r.bottom64() >= rect.bottom64()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool surfaceIsViewDrivenByAnimation(const Compositor& compositor, ViewId viewId) noexcept
+{
+    return compositor.activeHeldMoveForView(viewId) != nullptr || compositor.activeTabSwitchForView(viewId) != nullptr
+        || compositor.activeLayoutCrossfadeForView(viewId) != nullptr
+        || compositor.activeTransform2DForView(viewId) != nullptr;
+}
+
+[[nodiscard]] std::uint32_t surfaceNextOffscreenTargetId(const FramePlan& framePlan) noexcept
+{
+    std::uint32_t maxId = 999u;
+    for (const OffscreenPassPlan& pass : framePlan.offscreenPasses) {
+        maxId = std::max(maxId, pass.targetId);
+    }
+    return maxId + 1u;
+}
+
+[[nodiscard]] bool isPopupOrOverrideRedirectSurface(const Compositor& compositor, SurfaceId sid) noexcept
+{
+    if (!sid.isValid()) {
+        return false;
+    }
+    const SurfaceHot* const sh = compositor.surfaces().hot(sid);
+    return sh
+        && (sh->role == SurfaceRole::XdgPopup || sh->role == SurfaceRole::InputPopup
+            || (sh->role == SurfaceRole::XwaylandSurface && sh->xwaylandOverrideRedirect));
+}
+
+[[nodiscard]] bool isPopupContainerNode(const Compositor& compositor, NodeId nodeId) noexcept
+{
+    const NodeHot* const nh = compositor.scene().hot(nodeId);
+    if (!nh) {
+        return false;
+    }
+    if (nh->kind == NodeKind::Surface) {
+        return isPopupOrOverrideRedirectSurface(compositor, nh->surface);
+    }
+    if (nh->kind == NodeKind::Layer) {
+        for (NodeId child = nh->firstChild; child.isValid();) {
+            const NodeHot* const cnh = compositor.scene().hot(child);
+            if (!cnh) {
+                break;
+            }
+            if (cnh->kind == NodeKind::Surface && isPopupOrOverrideRedirectSurface(compositor, cnh->surface)) {
+                return true;
+            }
+            child = cnh->nextSibling;
+        }
+    }
+    return false;
+}
+
+void hashSurfaceSubtreeFingerprint(const Compositor& compositor, NodeId nodeId, std::int32_t relX, std::int32_t relY,
+                                   float accumOpacity, std::uint64_t& hash, int depth = 0) noexcept
+{
+    if (!nodeId.isValid() || depth > 32) {
+        return;
+    }
+    const NodeHot* const nh = compositor.scene().hot(nodeId);
+    if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled) || isPopupContainerNode(compositor, nodeId)) {
+        return;
+    }
+    const std::int32_t nextX = (depth == 0) ? 0 : (relX + nh->localGeometry.x);
+    const std::int32_t nextY = (depth == 0) ? 0 : (relY + nh->localGeometry.y);
+    const float nextOpacity = (depth == 0) ? 1.0f : (accumOpacity * std::clamp(nh->opacity, 0.0f, 1.0f));
+    if (nh->kind == NodeKind::Surface && nh->surface.isValid()) {
+        if (const SurfaceHot* const csh = compositor.surfaces().hot(nh->surface)) {
+            hash = mixSurfaceHash64(hash, static_cast<std::uint64_t>(nh->surface.raw));
+            hash = mixSurfaceHash64(hash, csh->committed.contentSerial);
+            hash = mixSurfaceHash64(hash, csh->committed.mapped ? 1ULL : 0ULL);
+            hash = mixSurfaceHash64(hash,
+                                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(nextX)) << 32u)
+                                        | static_cast<std::uint32_t>(nextY));
+            hash = mixSurfaceHash64(
+                hash,
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(nh->localGeometry.width)) << 32u)
+                    | static_cast<std::uint32_t>(nh->localGeometry.height));
+            hash = mixSurfaceHash64(hash, static_cast<std::uint64_t>(std::lround(nextOpacity * 1000.0f)));
+        }
+    }
+    for (NodeId child = nh->firstChild; child.isValid();) {
+        const NodeHot* const cnh = compositor.scene().hot(child);
+        if (!cnh) {
+            break;
+        }
+        hashSurfaceSubtreeFingerprint(compositor, child, nextX, nextY, nextOpacity, hash, depth + 1);
+        child = cnh->nextSibling;
+    }
+}
+
+void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& vh, NodeId nodeId,
+                                   std::int32_t parentOriginX, std::int32_t parentOriginY, float parentOpacity,
+                                   const RectI& canvasLogical, double scale, std::pmr::vector<QuadDrawItem>& outDraws)
+{
+    if (!nodeId.isValid()) {
+        return;
+    }
+    const NodeHot* const nh = compositor.scene().hot(nodeId);
+    if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled) || isPopupContainerNode(compositor, nodeId)) {
+        return;
+    }
+    const float accumOpacity = parentOpacity * std::clamp(nh->opacity, 0.0f, 1.0f);
+    if (accumOpacity <= 0.001f) {
+        return;
+    }
+    if (nodeId == vh.ssdBorderNode || nodeId == vh.ssdShadowNode) {
+        return;
+    }
+
+    const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+    const RectI globalGeom{parentOriginX + nh->localGeometry.x, parentOriginY + nh->localGeometry.y,
+                           nh->localGeometry.width, nh->localGeometry.height};
+    const RectI dstPx = surfaceLogicalRectToOutputPx(globalGeom, canvasLogical, effScale);
+    if (!dstPx.isEmpty()) {
+        std::array<std::uint16_t, 4> scaledRadii{0, 0, 0, 0};
+        for (std::size_t c = 0; c < 4; ++c) {
+            scaledRadii[c] = static_cast<std::uint16_t>(
+                std::clamp<long>(std::lround(static_cast<double>(nh->cornerRadii[c]) * effScale), 0, 65535));
+        }
+
+        if (nh->kind == NodeKind::Surface && nh->surface.isValid()) {
+            if (const SurfaceHot* const sh = compositor.surfaces().hot(nh->surface); sh && sh->committed.mapped) {
+                QuadDrawItem item;
+                item.node = nodeId;
+                item.dstPixels = dstPx;
+                item.cornerRadiiPx = scaledRadii;
+                item.opacity = accumOpacity * sh->committed.alphaMultiplier;
+                item.hasColorDescription = sh->committed.hasColorDescription;
+                item.colorDescription = sh->committed.colorDescription;
+                item.renderIntent = sh->committed.renderIntent;
+                item.colorRepresentation = sh->committed.colorRepresentation;
+                if (sh->committed.isSinglePixel) {
+                    item.op = DrawOpKind::SolidRect;
+                    // CommittedSurfaceHot::singlePixelRgba is already normalized premultiplied [0, 1].
+                    item.colorRgba = sh->committed.singlePixelRgba;
+                    item.opaque = (sh->committed.singlePixelRgba[3] >= 0.999f && item.opacity >= 0.999f
+                                   && scaledRadii == std::array<std::uint16_t, 4>{0, 0, 0, 0});
+                } else {
+                    item.op = DrawOpKind::TexturedSurface;
+                    item.surface = nh->surface;
+                    item.buffer = sh->committed.buffer;
+                    item.bufferTransform = sh->committed.bufferTransform;
+                    if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
+                        && sh->committed.bufferHeight > 0) {
+                        const double bScale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+                        double baseW = static_cast<double>(sh->committed.bufferWidth) / bScale;
+                        double baseH = static_cast<double>(sh->committed.bufferHeight) / bScale;
+                        if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
+                            || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+                            || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+                            || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+                            std::swap(baseW, baseH);
+                        }
+                        if (baseW > 0.0 && baseH > 0.0) {
+                            item.srcUv = {
+                                static_cast<float>(sh->committed.viewportSrcX / baseW),
+                                static_cast<float>(sh->committed.viewportSrcY / baseH),
+                                static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW) / baseW),
+                                static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH) / baseH),
+                            };
+                        }
+                    }
+                    if (sh->committed.isShm) {
+                        const std::uint32_t fmt = sh->committed.shmFormat;
+                        if (fmt == WL_SHM_FORMAT_XRGB8888 || fmt == WL_SHM_FORMAT_XBGR8888) {
+                            item.formatFlags = QuadFormatFlags::IgnoreAlpha;
+                            item.opaque =
+                                (item.opacity >= 0.999f && scaledRadii == std::array<std::uint16_t, 4>{0, 0, 0, 0});
+                        }
+                    } else if (sh->committed.isDmabuf) {
+                        item.drmFormat = sh->committed.drmFormat;
+                        if (isDrmFormatOpaque(sh->committed.drmFormat)) {
+                            item.formatFlags = item.formatFlags | QuadFormatFlags::IgnoreAlpha;
+                            item.opaque =
+                                (item.opacity >= 0.999f && scaledRadii == std::array<std::uint16_t, 4>{0, 0, 0, 0});
+                        }
+                        if (sh->committed.drmFormat == DRM_FORMAT_XRGB2101010
+                            || sh->committed.drmFormat == DRM_FORMAT_ARGB2101010) {
+                            item.formatFlags = item.formatFlags | QuadFormatFlags::SwizzleRB;
+                        }
+                        if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+                            item.formatFlags = item.formatFlags | QuadFormatFlags::YInvert;
+                        }
+                    }
+                }
+                outDraws.push_back(item);
+            }
+        } else if (nh->kind == NodeKind::Overlay && nh->externalTextureId != 0) {
+            QuadDrawItem item;
+            item.op = DrawOpKind::ExternalTexture;
+            item.node = nodeId;
+            item.externalTextureId = nh->externalTextureId;
+            item.dstPixels = dstPx;
+            item.cornerRadiiPx = scaledRadii;
+            item.opacity = accumOpacity;
+            item.opaque = false;
+            outDraws.push_back(item);
+        } else if (nh->kind == NodeKind::Rect) {
+            QuadDrawItem item;
+            item.op = DrawOpKind::SolidRect;
+            item.node = nodeId;
+            item.dstPixels = dstPx;
+            item.cornerRadiiPx = scaledRadii;
+            item.colorRgba = nh->colorRgba;
+            item.opacity = accumOpacity;
+            item.opaque = (nh->colorRgba[3] >= 0.999f && accumOpacity >= 0.999f
+                           && scaledRadii == std::array<std::uint16_t, 4>{0, 0, 0, 0});
+            outDraws.push_back(item);
+        }
+    }
+
+    for (NodeId child = nh->firstChild; child.isValid();) {
+        const NodeHot* const cnh = compositor.scene().hot(child);
+        if (!cnh) {
+            break;
+        }
+        appendViewSubtreeCaptureDraws(compositor, vh, child, globalGeom.x, globalGeom.y, accumOpacity, canvasLogical,
+                                      effScale, outDraws);
+        child = cnh->nextSibling;
+    }
+}
+
+} // namespace
+
+SurfaceDecorationController::SurfaceDecorationController()
+{
+    ensurePhosphorDecorationSurfacesRegistered();
+
+    // Seed theme colors from the WindowFrame design-language palette.
+    m_themeColors.accent = QColor(0x22, 0xD3, 0xEE, 0xFF);
+    m_themeColors.inactive = QColor(0x94, 0xA3, 0xB8, 0xFF);
+    m_themeColors.background = QColor(0x07, 0x0F, 0x22, 0xFF);
+    m_themeColors.foreground = QColor(0xE6, 0xED, 0xFF, 0xFF);
+
+    m_effectsChangedConn =
+        QObject::connect(&m_registry, &PhosphorSurfaceShaders::SurfaceShaderRegistry::effectsChanged, [this]() {
+            onRegistryEffectsChanged();
+        });
+    m_presetsChangedConn = QObject::connect(&m_presetRegistry, &PhosphorShaders::ShaderPresetRegistry::presetsChanged,
+                                            [this](PhosphorShaders::ShaderFamily family, const QString&) {
+                                                if (family == PhosphorShaders::ShaderFamily::Surface) {
+                                                    onPresetsChanged();
+                                                }
+                                            });
+}
+
+SurfaceDecorationController::~SurfaceDecorationController()
+{
+    QObject::disconnect(m_effectsChangedConn);
+    QObject::disconnect(m_presetsChangedConn);
+    detach();
+}
+
+void SurfaceDecorationController::attach(Compositor& compositor, Renderer& renderer)
+{
+    detach();
+    m_compositor = &compositor;
+    m_renderer = &renderer;
+    m_lastActivityNs = compositor.currentMonotonicNs();
+    m_lastPointerX = compositor.input().pointerX();
+    m_lastPointerY = compositor.input().pointerY();
+    m_lastActiveView = compositor.activeView();
+
+    m_renderer->setSurfacePreFrameCallback(&SurfaceDecorationController::handlePreFrame, this);
+    m_renderer->setSurfaceAugmentCallback(&SurfaceDecorationController::handleSurfaceAugment, this);
+    m_renderer->setSurfaceCompositeCaptureCallback(&SurfaceDecorationController::handleSurfaceCapture, this);
+    m_renderer->setSurfaceDeviceResetCallbacks(&SurfaceDecorationController::handleBeforeDeviceReset,
+                                               &SurfaceDecorationController::handleAfterDeviceReset, this);
+}
+
+void SurfaceDecorationController::detach()
+{
+    const bool canDefer = m_renderer && m_renderer->isInitialized() && m_renderer->device() != nullptr;
+    releaseAllChainCaches(canDefer);
+    m_chromeCache.releaseGpuResources(m_compositor, m_renderer, canDefer);
+    if (m_renderer) {
+        m_renderer->setSurfacePreFrameCallback(nullptr, nullptr);
+        m_renderer->setSurfaceAugmentCallback(nullptr, nullptr);
+        m_renderer->setSurfaceCompositeCaptureCallback(nullptr, nullptr);
+        m_renderer->setSurfaceDeviceResetCallbacks(nullptr, nullptr, nullptr);
+    }
+    m_compositor = nullptr;
+    m_renderer = nullptr;
+    m_packProgramIds.clear();
+    m_cachedTextureHandles.clear();
+    m_lastPaddedCanvasByView.clear();
+    m_viewClocks.clear();
+    m_lastSeenContentSerials.clear();
+}
+
+void SurfaceDecorationController::addPackSearchPath(const QString& path, PhosphorFsLoader::LiveReload liveReload)
+{
+    m_registry.addSearchPath(path, liveReload);
+    PhosphorShaders::seedPackPresets(m_presetRegistry, PhosphorShaders::ShaderFamily::Surface,
+                                     m_registry.availableEffects());
+}
+
+void SurfaceDecorationController::addPackSearchPaths(const QStringList& paths, PhosphorFsLoader::LiveReload liveReload)
+{
+    m_registry.addSearchPaths(paths, liveReload);
+    PhosphorShaders::seedPackPresets(m_presetRegistry, PhosphorShaders::ShaderFamily::Surface,
+                                     m_registry.availableEffects());
+}
+
+QStringList SurfaceDecorationController::availablePackIds() const
+{
+    return m_registry.effectIds();
+}
+
+void SurfaceDecorationController::setDecorationTree(const PhosphorSurfaceShaders::DecorationProfileTree& tree)
+{
+    if (m_decorationTree == tree) {
+        return;
+    }
+    m_decorationTree = tree;
+    ++m_configRevision;
+    invalidateChainCaches();
+    if (m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void SurfaceDecorationController::setThemeColors(const PhosphorSurfaceShaders::SurfaceThemeColors& colors)
+{
+    m_themeColors = colors;
+    ++m_configRevision;
+    invalidateChainCaches();
+    if (m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void SurfaceDecorationController::setPerformancePolicy(const PerformancePolicy& policy)
+{
+    PerformancePolicy clamped = policy;
+    clamped.blurScaleMultiplier = std::clamp(
+        policy.blurScaleMultiplier, static_cast<double>(PhosphorSurfaceShaders::SurfaceShaderEffect::kMinBufferScale),
+        static_cast<double>(PhosphorSurfaceShaders::SurfaceShaderEffect::kMaxBufferScale));
+    if (m_policy == clamped) {
+        return;
+    }
+    m_policy = clamped;
+    ++m_configRevision;
+    invalidateChainCaches();
+    if (m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void SurfaceDecorationController::notifyActivity(std::uint64_t nowNs) noexcept
+{
+    if (nowNs > m_lastActivityNs) {
+        m_lastActivityNs = nowNs;
+    }
+}
+
+void SurfaceDecorationController::invalidateChainCaches()
+{
+    for (auto& [key, entry] : m_chainCaches) {
+        entry.valid = false;
+    }
+}
+
+void SurfaceDecorationController::onRegistryEffectsChanged()
+{
+    PhosphorShaders::seedPackPresets(m_presetRegistry, PhosphorShaders::ShaderFamily::Surface,
+                                     m_registry.availableEffects());
+    m_packProgramIds.clear();
+    m_cachedTextureHandles.clear();
+    ++m_configRevision;
+    invalidateChainCaches();
+    if (m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void SurfaceDecorationController::onPresetsChanged()
+{
+    ++m_configRevision;
+    invalidateChainCaches();
+    if (m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void SurfaceDecorationController::applyTranslatedParams(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
+                                                        const QVariantMap& friendlyParams,
+                                                        CustomShaderDrawData& outData)
+{
+    const QVariantMap translated =
+        PhosphorSurfaceShaders::SurfaceShaderRegistry::translateSurfaceParams(effect, friendlyParams);
+    if (translated.isEmpty()) {
+        return;
+    }
+
+    static constexpr std::array<QLatin1StringView, 4> kSwizzles{
+        QLatin1StringView("x"),
+        QLatin1StringView("y"),
+        QLatin1StringView("z"),
+        QLatin1StringView("w"),
+    };
+    for (int vecIdx = 0; vecIdx < 8; ++vecIdx) {
+        for (int comp = 0; comp < 4; ++comp) {
+            const QString key = QStringLiteral("customParams%1_%2").arg(vecIdx + 1).arg(kSwizzles[comp]);
+            const auto it = translated.constFind(key);
+            if (it != translated.constEnd()) {
+                bool ok = false;
+                const float v = it.value().toFloat(&ok);
+                if (ok && std::isfinite(v)) {
+                    outData.customParams[static_cast<std::size_t>(vecIdx)][static_cast<std::size_t>(comp)] = v;
+                }
+            }
+        }
+    }
+    for (int colorIdx = 0; colorIdx < 16; ++colorIdx) {
+        const QString key = QStringLiteral("customColor%1").arg(colorIdx + 1);
+        const auto it = translated.constFind(key);
+        if (it != translated.constEnd()) {
+            const QColor c = it.value().value<QColor>();
+            if (c.isValid()) {
+                outData.customColors[static_cast<std::size_t>(colorIdx)] = {
+                    static_cast<float>(c.redF()),
+                    static_cast<float>(c.greenF()),
+                    static_cast<float>(c.blueF()),
+                    static_cast<float>(c.alphaF()),
+                };
+            }
+        }
+    }
+}
+
+ShaderProgramSpec
+SurfaceDecorationController::buildProgramSpec(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) const
+{
+    ShaderProgramSpec spec;
+    spec.packId = QStringLiteral("surface:") + effect.id;
+
+    QStringList includes;
+    auto addIncludeDir = [&includes](const QString& dirPath) {
+        const QFileInfo fi(dirPath);
+        if (!fi.exists() || !fi.isDir()) {
+            return;
+        }
+        const QString canon = fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+        if (!canon.isEmpty() && !includes.contains(canon)) {
+            includes.append(canon);
+        }
+    };
+
+    if (!effect.sourceDir.isEmpty()) {
+        addIncludeDir(effect.sourceDir);
+        addIncludeDir(QDir(effect.sourceDir).filePath(QStringLiteral("../shared")));
+    }
+    for (const QString& searchDir : m_registry.searchPaths()) {
+        addIncludeDir(QDir(searchDir).filePath(QStringLiteral("shared")));
+    }
+    spec.includePaths = includes;
+
+    const QDir effectDir(effect.sourceDir);
+    if (!effect.vertexShaderPath.isEmpty()) {
+        spec.vertexShaderPath = QFileInfo(effect.vertexShaderPath).isAbsolute()
+            ? effect.vertexShaderPath
+            : effectDir.filePath(effect.vertexShaderPath);
+    } else {
+        QString sharedVert;
+        for (const QString& dir : includes) {
+            const QString candidate = QDir(dir).filePath(QStringLiteral("surface.vert"));
+            if (QFileInfo::exists(candidate)) {
+                sharedVert = candidate;
+                break;
+            }
+        }
+        if (!sharedVert.isEmpty()) {
+            spec.vertexShaderPath = sharedVert;
+        } else {
+            spec.vertexSource = fallbackSurfaceVertexSource();
+        }
+    }
+
+    spec.fragmentShaderPath = QFileInfo(effect.fragmentShaderPath).isAbsolute()
+        ? effect.fragmentShaderPath
+        : effectDir.filePath(effect.fragmentShaderPath);
+    spec.paramPreamble = PhosphorSurfaceShaders::SurfaceShaderRegistry::paramPreamble(effect);
+    spec.entryPrologue = PhosphorSurfaceShaders::SurfaceShaderRegistry::surfaceEntryPrologue();
+    spec.entryCandidates = PhosphorSurfaceShaders::SurfaceShaderRegistry::surfaceEntryCandidates();
+
+    if (effect.isMultipass && !effect.bufferShaderPaths.isEmpty()) {
+        const int cap = std::min<int>(static_cast<int>(effect.bufferShaderPaths.size()),
+                                      PhosphorSurfaceShaders::SurfaceShaderEffect::kMaxBufferPasses);
+        for (int i = 0; i < cap; ++i) {
+            const QString& rawPath = effect.bufferShaderPaths[i];
+            if (PhosphorSurfaceShaders::SurfaceShaderRegistry::isBuiltinBufferShader(rawPath)) {
+                const QString resolved = PhosphorSurfaceShaders::SurfaceShaderRegistry::resolveBuiltinBufferShader(
+                    rawPath, effect.sourceDir);
+                if (!resolved.isEmpty()) {
+                    spec.bufferShaderPaths.append(resolved);
+                }
+            } else if (QFileInfo(rawPath).isAbsolute()) {
+                spec.bufferShaderPaths.append(rawPath);
+            } else {
+                spec.bufferShaderPaths.append(effectDir.filePath(rawPath));
+            }
+        }
+    }
+    return spec;
+}
+
+std::uint64_t SurfaceDecorationController::requestBakePack(const QString& packId)
+{
+    if (!m_renderer || packId.isEmpty() || !m_registry.hasEffect(packId)) {
+        return 0;
+    }
+    if (const auto it = m_packProgramIds.constFind(packId); it != m_packProgramIds.constEnd() && it.value() != 0) {
+        return it.value();
+    }
+    const PhosphorSurfaceShaders::SurfaceShaderEffect effect = m_registry.effect(packId);
+    if (!effect.isValid()) {
+        return 0;
+    }
+    const ShaderProgramSpec spec = buildProgramSpec(effect);
+    const std::uint64_t progId = m_renderer->shaderBaker().requestCompile(spec);
+    if (progId != 0) {
+        m_packProgramIds.insert(packId, progId);
+    }
+    return progId;
+}
+
+int SurfaceDecorationController::requestBakeAllPacks()
+{
+    int count = 0;
+    for (const QString& id : m_registry.effectIds()) {
+        if (requestBakePack(id) != 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+QString SurfaceDecorationController::surfacePathForView(const Compositor& compositor, ViewId viewId) const
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh) {
+        return QStringLiteral("window.tiled");
+    }
+    if (compositor.isViewFullscreen(viewId) && m_decorationTree.hasOverride(QStringLiteral("window.fullscreen"))) {
+        return QStringLiteral("window.fullscreen");
+    }
+    if (compositor.isViewMaximized(viewId) && m_decorationTree.hasOverride(QStringLiteral("window.maximized"))) {
+        return QStringLiteral("window.maximized");
+    }
+    if (vh->floating) {
+        return QStringLiteral("window.floating");
+    }
+    if (m_decorationTree.hasOverride(QStringLiteral("window.snapped"))
+        && !m_decorationTree.hasOverride(QStringLiteral("window.tiled"))) {
+        return QStringLiteral("window.snapped");
+    }
+    return QStringLiteral("window.tiled");
+}
+
+RectI SurfaceDecorationController::viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || vh->geometry.isEmpty()) {
+        return RectI{};
+    }
+    const DecorationStyle& style = compositor.decorationStyle();
+    const std::int32_t tbH = style.resolvedTitleBarHeight();
+    const bool hasSsdTitlebar =
+        style.enabled && vh->serverDecorations && !vh->noBorder && !compositor.isViewFullscreen(viewId) && tbH > 0;
+    const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
+    if (!hasSsdTitlebar) {
+        return RectI{vh->geometry.x, vh->geometry.y, vh->geometry.width, bodyH};
+    }
+    return RectI{vh->geometry.x, vh->geometry.y - tbH, vh->geometry.width, bodyH + tbH};
+}
+
+std::uint64_t SurfaceDecorationController::computeViewContentFingerprint(const Compositor& compositor,
+                                                                         ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->surface.isValid()) {
+        return 0;
+    }
+    std::uint64_t h = 0x517cc1b727220a95ULL;
+    if (const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface)) {
+        h = mixSurfaceHash64(h, sh->committed.contentSerial);
+        if (sh->containerNode.isValid()) {
+            hashSurfaceSubtreeFingerprint(compositor, sh->containerNode, 0, 0, 1.0f, h);
+        }
+    }
+    return h;
+}
+
+bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain)
+{
+    outChain = ResolvedChain{};
+    if (!m_renderer) {
+        return false;
+    }
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->mapped || vh->geometry.isEmpty()) {
+        return false;
+    }
+
+    const QString path = surfacePathForView(compositor, viewId);
+    const PhosphorSurfaceShaders::DecorationProfile rawProfile = m_decorationTree.resolve(path);
+    const PhosphorSurfaceShaders::DecorationProfile flatProfile = PhosphorSurfaceShaders::withPresetsResolved(
+        rawProfile, m_presetRegistry, PhosphorShaders::ShaderFamily::Surface);
+
+    const QStringList enabledIds = flatProfile.enabledChain();
+    if (enabledIds.isEmpty()) {
+        return false;
+    }
+    const QVariantMap allPackParams = flatProfile.effectiveParameters();
+    const bool isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
+
+    // Filter out uninstalled packs and hideWhenMaximized packs first, per SurfaceWindowStateResolve contract.
+    QStringList survivingIds;
+    std::vector<PhosphorSurfaceShaders::SurfaceShaderEffect> survivingEffects;
+    std::vector<QVariantMap> survivingParams;
+    survivingIds.reserve(enabledIds.size());
+    survivingEffects.reserve(static_cast<std::size_t>(enabledIds.size()));
+    survivingParams.reserve(static_cast<std::size_t>(enabledIds.size()));
+
+    for (const QString& packId : enabledIds) {
+        if (!m_registry.hasEffect(packId)) {
+            continue;
+        }
+        const PhosphorSurfaceShaders::SurfaceShaderEffect eff = m_registry.effect(packId);
+        if (!eff.isValid()) {
+            continue;
+        }
+        QVariantMap friendly = allPackParams.value(packId).toMap();
+        if (!PhosphorSurfaceShaders::resolveWindowStateParams(eff, friendly, isMaximized, /*squareCorners=*/false)) {
+            continue;
+        }
+        survivingIds.append(packId);
+        survivingEffects.push_back(eff);
+        survivingParams.push_back(std::move(friendly));
+    }
+    if (survivingEffects.empty()) {
+        return false;
+    }
+
+    // Recompute chain-wide silhouette votes on surviving packs.
+    QVariantMap survivingParamMap;
+    for (std::size_t i = 0; i < survivingEffects.size(); ++i) {
+        survivingParamMap.insert(survivingEffects[i].id, survivingParams[i]);
+    }
+    const QVariant roundBottomVar =
+        PhosphorSurfaceShaders::chainRoundBottomCorners(m_registry, survivingIds, survivingParamMap);
+    const QVariant squareMaxVar =
+        PhosphorSurfaceShaders::chainSquareWhenMaximized(m_registry, survivingIds, survivingParamMap);
+    const bool squareCorners = isMaximized && squareMaxVar.isValid() && squareMaxVar.toBool();
+    const QString roundBottomKey = PhosphorSurfaceShaders::roundBottomCornersParamId();
+
+    double maxPaddingLogical = 0.0;
+    std::uint64_t progHash = 0x9e3779b97f4a7c15ULL;
+
+    for (std::size_t i = 0; i < survivingEffects.size(); ++i) {
+        const PhosphorSurfaceShaders::SurfaceShaderEffect& eff = survivingEffects[i];
+        QVariantMap friendly = survivingParams[i];
+        if (roundBottomVar.isValid()) {
+            friendly.insert(roundBottomKey, roundBottomVar);
+        }
+        if (squareCorners) {
+            (void)PhosphorSurfaceShaders::resolveWindowStateParams(eff, friendly, isMaximized, /*squareCorners=*/true);
+        }
+        PhosphorSurfaceShaders::resolveThemeParamColors(eff, friendly, m_themeColors);
+
+        const std::uint64_t progId = requestBakePack(eff.id);
+        if (progId == 0) {
+            continue;
+        }
+        const std::optional<BakedShaderProgram> baked = m_renderer->shaderBaker().lookup(progId);
+        if (!baked || baked->state != ShaderBakeState::Ready) {
+            continue;
+        }
+
+        const double pad = PhosphorSurfaceShaders::paddingRequest(eff, friendly);
+        if (std::isfinite(pad) && pad > maxPaddingLogical) {
+            maxPaddingLogical = pad;
+        }
+
+        ResolvedStage stage;
+        stage.effect = eff;
+        stage.friendlyParams = std::move(friendly);
+        stage.programId = progId;
+        stage.programGeneration = baked->generation;
+        stage.isStaticCacheable =
+            !eff.animated && !eff.audio && !eff.bufferFeedback && !(eff.needsBackdrop && vh->floating);
+
+        outChain.anyAnimated = outChain.anyAnimated || eff.animated;
+        outChain.anyNeedsBackdrop = outChain.anyNeedsBackdrop || eff.needsBackdrop;
+        outChain.anyAudio = outChain.anyAudio || eff.audio;
+        progHash = mixSurfaceHash64(progHash, progId);
+        progHash = mixSurfaceHash64(progHash, baked->generation);
+        outChain.stages.push_back(std::move(stage));
+    }
+
+    if (outChain.stages.empty()) {
+        return false;
+    }
+
+    outChain.paddingLogical =
+        std::clamp<std::int32_t>(static_cast<std::int32_t>(std::ceil(std::max(0.0, maxPaddingLogical))), 0,
+                                 PhosphorSurfaceShaders::kMaxDecorationOuterPaddingPx);
+    outChain.programsHash = progHash;
+
+    int prefix = 0;
+    for (const ResolvedStage& st : outChain.stages) {
+        if (!st.isStaticCacheable) {
+            break;
+        }
+        ++prefix;
+    }
+    outChain.leadingStaticCount = prefix;
+    return true;
+}
+
+SurfaceDecorationController::ChainCacheKey
+SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, ViewId viewId, const ResolvedChain& chain,
+                                                const RectI& canvasPx, const RectI& framePx, double effScale,
+                                                std::uint64_t staticBackdropRev) const noexcept
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    const int leadingStatic = chain.leadingStaticCount;
+    const bool isActive = (compositor.activeView() == viewId);
+    const float focusVal = vh ? std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f)
+                              : (isActive ? 1.0f : 0.0f);
+
+    bool prefixUsesBackdrop = false;
+    for (int s = 0; s < leadingStatic && s < static_cast<int>(chain.stages.size()); ++s) {
+        if (chain.stages[static_cast<std::size_t>(s)].effect.needsBackdrop) {
+            prefixUsesBackdrop = true;
+            break;
+        }
+    }
+
+    ChainCacheKey key;
+    key.canvasPxW = canvasPx.width;
+    key.canvasPxH = canvasPx.height;
+    key.canvasPosX = prefixUsesBackdrop ? canvasPx.x : 0;
+    key.canvasPosY = prefixUsesBackdrop ? canvasPx.y : 0;
+    key.frameOffsetX = framePx.x - canvasPx.x;
+    key.frameOffsetY = framePx.y - canvasPx.y;
+    key.framePxW = framePx.width;
+    key.framePxH = framePx.height;
+    key.scaleMilli = static_cast<std::int32_t>(std::lround(effScale * 1000.0));
+    key.contentSerial = computeViewContentFingerprint(compositor, viewId);
+    key.titlebarRevision = vh ? vh->titlebarCacheRevision : 0;
+    key.iconRevision = vh ? vh->iconRevision : 0;
+    key.titlebarTextureId = vh ? vh->titlebarTextureId : 0;
+    key.configRevision = m_configRevision;
+    key.staticBackdropRevision = prefixUsesBackdrop ? staticBackdropRev : 0;
+    key.programsHash = chain.programsHash;
+    key.focusFadeByte = static_cast<std::uint8_t>(std::lround(focusVal * 255.0f));
+    key.isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
+    key.prefixCount = leadingStatic;
+    return key;
+}
+
+void SurfaceDecorationController::bindPackUserTextures(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
+                                                       CustomShaderDrawData& outData)
+{
+    if (!m_renderer || effect.textures.isEmpty()) {
+        return;
+    }
+    const QDir effectDir(effect.sourceDir);
+    const int limit = std::min<int>(static_cast<int>(effect.textures.size()), 3);
+    for (int i = 0; i < limit; ++i) {
+        const auto& slot = effect.textures[i];
+        if (slot.path.isEmpty()) {
+            continue;
+        }
+        const QString absPath = effectDir.filePath(slot.path);
+        const QString wrapMode = slot.wrap.isEmpty() ? QStringLiteral("clamp") : slot.wrap;
+        const QString cacheKey = absPath + QLatin1Char('|') + wrapMode;
+        std::uint64_t handle = m_cachedTextureHandles.value(cacheKey, 0);
+        if (handle == 0) {
+            handle = m_renderer->userTextureCache().acquireFromFile(absPath, wrapMode);
+            if (handle != 0) {
+                m_cachedTextureHandles.insert(cacheKey, handle);
+            }
+        }
+        if (handle != 0) {
+            // Slot 0 is uTexture0 (the captured surface); pack metadata textures bind to uTexture1..3 (slots 1..3).
+            const std::size_t dstSlot = static_cast<std::size_t>(i + 1);
+            outData.userTextureHandles[dstSlot] = handle;
+            outData.userTextureIsCached[dstSlot] = true;
+        }
+    }
+}
+
+void SurfaceDecorationController::populateStageCustomDraw(const Compositor& compositor, ViewId viewId,
+                                                          const ResolvedStage& stage, std::size_t stageIndex,
+                                                          const RectI& canvasPx, const RectI& framePx,
+                                                          const OutputFramePlan& outputPlan, double timeSec,
+                                                          float timeDeltaSec, std::int32_t frameNum,
+                                                          CustomShaderDrawData& outData)
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    const double effScale = (std::isfinite(outputPlan.scale) && outputPlan.scale > 0.01) ? outputPlan.scale : 1.0;
+    const bool isActive = (compositor.activeView() == viewId);
+    const float focusVal = vh ? std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f)
+                              : (isActive ? 1.0f : 0.0f);
+
+    outData.uniformProfile = CustomShaderUniformProfile::Surface;
+    outData.programId = stage.programId;
+    outData.programGeneration = stage.programGeneration;
+    outData.instanceKey =
+        mixSurfaceHash64(mixSurfaceHash64(mixSurfaceHash64(static_cast<std::uint64_t>(viewId.raw),
+                                                           static_cast<std::uint64_t>(outputPlan.output.raw)),
+                                          stage.programId),
+                         static_cast<std::uint64_t>(stageIndex) + 1ULL);
+    outData.gridSubdivisions = 1;
+    outData.fboExtent = CustomShaderFboExtent::Anchor;
+    outData.resolution = {static_cast<float>(std::max<std::int32_t>(1, canvasPx.width)),
+                          static_cast<float>(std::max<std::int32_t>(1, canvasPx.height))};
+    outData.surfaceScale = static_cast<float>(effScale);
+    outData.surfaceFrameTopLeft = {static_cast<float>(framePx.x - canvasPx.x),
+                                   static_cast<float>(framePx.y - canvasPx.y)};
+    outData.surfaceFrameSize = {static_cast<float>(std::max<std::int32_t>(1, framePx.width)),
+                                static_cast<float>(std::max<std::int32_t>(1, framePx.height))};
+    outData.surfaceOpacity = 1.0f;
+    outData.surfaceFocused = isActive;
+    outData.surfaceFocusedAmount = focusVal;
+    outData.time = static_cast<float>(timeSec);
+    outData.timeDelta = timeDeltaSec;
+    outData.frame = frameNum;
+    outData.needsAudio = stage.effect.audio;
+    outData.needsBackdrop = stage.effect.needsBackdrop;
+
+    // Populate cursor position in canvas-local device pixels (or off-surface sentinel (-1, -1)).
+    const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
+    const double ptrOutPxX = (compositor.input().pointerX() - static_cast<double>(outLogical.x)) * effScale;
+    const double ptrOutPxY = (compositor.input().pointerY() - static_cast<double>(outLogical.y)) * effScale;
+    const double localX = ptrOutPxX - static_cast<double>(canvasPx.x);
+    const double localY = ptrOutPxY - static_cast<double>(canvasPx.y);
+    if (localX >= 0.0 && localY >= 0.0 && localX <= static_cast<double>(canvasPx.width)
+        && localY <= static_cast<double>(canvasPx.height)) {
+        outData.mouse = {
+            static_cast<float>(localX),
+            static_cast<float>(localY),
+            static_cast<float>(localX / static_cast<double>(std::max<std::int32_t>(1, canvasPx.width))),
+            static_cast<float>(localY / static_cast<double>(std::max<std::int32_t>(1, canvasPx.height))),
+        };
+    } else {
+        outData.mouse = {-1.0f, -1.0f, -1.0f, -1.0f};
+    }
+
+    if (stage.effect.isMultipass && !stage.effect.bufferShaderPaths.isEmpty()) {
+        const int count = std::min<int>(static_cast<int>(stage.effect.bufferShaderPaths.size()),
+                                        PhosphorSurfaceShaders::SurfaceShaderEffect::kMaxBufferPasses);
+        outData.bufferCount = static_cast<std::uint8_t>(count);
+        outData.bufferFeedback = stage.effect.bufferFeedback;
+        outData.halfFloatBuffers = stage.effect.halfFloatBuffers;
+        const double minS = static_cast<double>(PhosphorSurfaceShaders::SurfaceShaderEffect::kMinBufferScale);
+        const double maxS = static_cast<double>(PhosphorSurfaceShaders::SurfaceShaderEffect::kMaxBufferScale);
+        outData.bufferScale = static_cast<float>(
+            std::clamp(static_cast<double>(stage.effect.bufferScale) * m_policy.blurScaleMultiplier, minS, maxS));
+        if (!stage.effect.bufferScales.isEmpty()) {
+            const int scCount = std::min<int>(static_cast<int>(stage.effect.bufferScales.size()), 8);
+            outData.bufferScaleCount = static_cast<std::uint8_t>(scCount);
+            for (int s = 0; s < scCount; ++s) {
+                outData.bufferScales[static_cast<std::size_t>(s)] = static_cast<float>(std::clamp(
+                    static_cast<double>(stage.effect.bufferScales[s]) * m_policy.blurScaleMultiplier, minS, maxS));
+            }
+        }
+    }
+
+    applyTranslatedParams(stage.effect, stage.friendlyParams, outData);
+    bindPackUserTextures(stage.effect, outData);
+}
+
+bool SurfaceDecorationController::ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize)
+{
+    if (!m_renderer || !m_renderer->isInitialized() || !m_renderer->device() || !m_renderer->device()->rhi()) {
+        return false;
+    }
+    if (pixelSize.width() <= 0 || pixelSize.height() <= 0) {
+        return false;
+    }
+    if (entry.texture && entry.externalId != 0 && entry.texture->pixelSize() == pixelSize) {
+        return true;
+    }
+    releaseChainCacheEntry(entry, /*deferDestroy=*/true);
+
+    QRhi* const rhi = m_renderer->device()->rhi();
+    entry.texture.reset(rhi->newTexture(QRhiTexture::RGBA8, pixelSize, 1, QRhiTexture::UsedAsTransferSource));
+    if (!entry.texture || !entry.texture->create()) {
+        entry.texture.reset();
+        return false;
+    }
+    entry.externalId = m_renderer->registerExternalTexture(entry.texture.get(), rhi->isYUpInFramebuffer());
+    if (entry.externalId == 0) {
+        entry.texture.reset();
+        return false;
+    }
+    entry.expectedCopySerialAfter = 0;
+    entry.valid = false;
+    return true;
+}
+
+void SurfaceDecorationController::releaseChainCacheEntry(CachedChainEntry& entry, bool deferDestroy)
+{
+    if (m_renderer && entry.externalId != 0) {
+        m_renderer->unregisterExternalTexture(entry.externalId);
+    }
+    entry.externalId = 0;
+    if (entry.texture) {
+        if (deferDestroy && m_renderer && m_renderer->device()) {
+            m_renderer->device()->deferredDestroy().enqueue(std::move(entry.texture), m_renderer->frameSerial());
+        } else {
+            entry.texture.reset();
+        }
+    }
+    entry.expectedCopySerialAfter = 0;
+    entry.valid = false;
+}
+
+void SurfaceDecorationController::releaseAllChainCaches(bool deferDestroy)
+{
+    for (auto& [key, entry] : m_chainCaches) {
+        releaseChainCacheEntry(entry, deferDestroy);
+    }
+    m_chainCaches.clear();
+}
+
+void SurfaceDecorationController::tickViewClock(ViewId viewId, std::uint64_t nowNs, bool shouldPause,
+                                                double& outTimeSec, float& outDeltaSec, std::int32_t& outFrameNum)
+{
+    ViewAnimClock& clock = m_viewClocks[viewId];
+    if (!clock.initialized) {
+        clock.initialized = true;
+        clock.accumSec = 0.0;
+        clock.lastTickNs = nowNs;
+        clock.frameCount = 0;
+        clock.paused = shouldPause;
+        outTimeSec = 0.0;
+        outDeltaSec = 0.0f;
+        outFrameNum = 0;
+        return;
+    }
+
+    clock.paused = shouldPause;
+    if (shouldPause) {
+        clock.lastTickNs = nowNs;
+        outTimeSec = clock.accumSec;
+        outDeltaSec = 0.0f;
+        outFrameNum = clock.frameCount;
+        return;
+    }
+
+    double dt = 0.0;
+    if (nowNs > clock.lastTickNs) {
+        dt = std::clamp(static_cast<double>(nowNs - clock.lastTickNs) * 1.0e-9, 0.0, 0.25);
+    }
+    clock.lastTickNs = nowNs;
+    clock.accumSec += dt;
+    ++clock.frameCount;
+    outTimeSec = clock.accumSec;
+    outDeltaSec = static_cast<float>(dt);
+    outFrameNum = clock.frameCount;
+}
+
+std::size_t SurfaceDecorationController::pausedTimeViewCount() const noexcept
+{
+    std::size_t count = 0;
+    for (const auto& [vid, clock] : m_viewClocks) {
+        if (clock.initialized && clock.paused) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool SurfaceDecorationController::isViewTimePaused(ViewId viewId) const noexcept
+{
+    const auto it = m_viewClocks.find(viewId);
+    return it != m_viewClocks.end() && it->second.initialized && it->second.paused;
+}
+
+double SurfaceDecorationController::viewTimeSeconds(ViewId viewId) const noexcept
+{
+    const auto it = m_viewClocks.find(viewId);
+    return (it != m_viewClocks.end() && it->second.initialized) ? it->second.accumSec : 0.0;
+}
+
+void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
+{
+    if (!m_compositor || !m_renderer) {
+        return;
+    }
+    const std::uint64_t nowNs = m_compositor->currentMonotonicNs();
+    if (m_lastActivityNs == 0) {
+        m_lastActivityNs = nowNs;
+    }
+
+    // Track pointer motion, focus changes, and client commits as user activity BEFORE evaluating idle pause.
+    if (std::abs(m_compositor->input().pointerX() - m_lastPointerX) > 1.0e-3
+        || std::abs(m_compositor->input().pointerY() - m_lastPointerY) > 1.0e-3) {
+        m_lastPointerX = m_compositor->input().pointerX();
+        m_lastPointerY = m_compositor->input().pointerY();
+        notifyActivity(nowNs);
+    }
+    if (m_compositor->activeView() != m_lastActiveView) {
+        m_lastActiveView = m_compositor->activeView();
+        notifyActivity(nowNs);
+    }
+    for (const ViewId vid : m_compositor->views().ids()) {
+        const ViewHot* const vh = m_compositor->views().hot(vid);
+        if (!vh || !vh->mapped) {
+            continue;
+        }
+        const std::uint64_t fp = computeViewContentFingerprint(*m_compositor, vid);
+        auto [sit, inserted] = m_lastSeenContentSerials.emplace(vid, fp);
+        if (!inserted && sit->second != fp) {
+            sit->second = fp;
+            notifyActivity(nowNs);
+        }
+    }
+
+    // Prune chain caches and animation clocks for destroyed/unmapped views or removed outputs,
+    // damaging any previously padded outer halo area so unmapped windows leave no stale glow/shadow.
+    std::vector<ChainCacheMapKey> staleCacheKeys;
+    for (const auto& [mapKey, entry] : m_chainCaches) {
+        const ViewHot* const vh = m_compositor->views().hot(mapKey.viewId);
+        const OutputHot* const oh = m_compositor->outputs().hot(mapKey.outputId);
+        if (!vh || !vh->mapped || !oh || !oh->enabled) {
+            staleCacheKeys.push_back(mapKey);
+        }
+    }
+    for (const ChainCacheMapKey& mapKey : staleCacheKeys) {
+        if (auto it = m_chainCaches.find(mapKey); it != m_chainCaches.end()) {
+            releaseChainCacheEntry(it->second, /*deferDestroy=*/true);
+            m_chainCaches.erase(it);
+        }
+    }
+    for (auto it = m_lastPaddedCanvasByView.begin(); it != m_lastPaddedCanvasByView.end();) {
+        const ViewHot* const vh = m_compositor->views().hot(it->first);
+        if (!vh || !vh->mapped) {
+            if (!it->second.isEmpty()) {
+                m_compositor->damageGlobalRect(it->second);
+            }
+            it = m_lastPaddedCanvasByView.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_viewClocks.begin(); it != m_viewClocks.end();) {
+        if (!m_compositor->views().alive(it->first)) {
+            it = m_viewClocks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_lastSeenContentSerials.begin(); it != m_lastSeenContentSerials.end();) {
+        if (!m_compositor->views().alive(it->first)) {
+            it = m_lastSeenContentSerials.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 1. Synchronize cached SSD titlebar & chips-mode tab indicator textures before visibility/damage planning.
+    m_chromeCache.sync(*m_compositor, *m_renderer);
+
+    // 2. Schedule damage for active, unpaused animated surface packs (evaluated AFTER content-serial wake check).
+    const bool idlePaused = m_policy.pauseWhenIdle && m_policy.idleTimeoutMs > 0 && nowNs > m_lastActivityNs
+        && (nowNs - m_lastActivityNs) >= (m_policy.idleTimeoutMs * 1'000'000ULL);
+
+    for (const ViewId vid : m_compositor->views().ids()) {
+        const ViewHot* const vh = m_compositor->views().hot(vid);
+        if (!vh || !vh->mapped) {
+            continue;
+        }
+        ResolvedChain chain;
+        if (!resolveViewChain(*m_compositor, vid, chain) || !chain.anyAnimated) {
+            continue;
+        }
+        const SurfaceHot* const sh = vh->surface.isValid() ? m_compositor->surfaces().hot(vh->surface) : nullptr;
+        const bool surfaceVisible = (!sh || sh->committed.visible);
+        const bool isOccludedOrHidden = m_policy.pauseWhenOccluded
+            && (vh->minimized || vh->shaded || !m_compositor->isViewVisibleOnActiveWorkspace(vid) || !surfaceVisible);
+        const bool pauseNow = idlePaused || isOccludedOrHidden;
+        if (pauseNow) {
+            double t = 0.0;
+            float dt = 0.0f;
+            std::int32_t f = 0;
+            tickViewClock(vid, nowNs, /*shouldPause=*/true, t, dt, f);
+            continue;
+        }
+        const RectI frameLogical = viewFrameLogical(*m_compositor, vid);
+        if (!frameLogical.isEmpty()) {
+            const std::int32_t pad = chain.paddingLogical;
+            const RectI padded{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
+                               frameLogical.height + 2 * pad};
+            m_compositor->damageGlobalRect(padded);
+        }
+    }
+}
+
+void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor, FramePlan& framePlan,
+                                                   OutputFramePlan& outputPlan)
+{
+    if (!m_renderer || !m_renderer->isInitialized() || outputPlan.draws.empty()) {
+        return;
+    }
+
+    // Build fast NodeId -> ViewId lookup for all view root nodes.
+    std::unordered_map<NodeId, ViewId> rootNodeToView;
+    const auto viewIds = compositor.views().ids();
+    rootNodeToView.reserve(viewIds.size());
+    for (const ViewId vid : viewIds) {
+        if (const ViewHot* const vh = compositor.views().hot(vid); vh && vh->mapped && vh->viewRootNode.isValid()) {
+            rootNodeToView.emplace(vh->viewRootNode, vid);
+        }
+    }
+    if (rootNodeToView.empty()) {
+        return;
+    }
+
+    auto ownerViewForNode = [&](NodeId nid) -> ViewId {
+        NodeId cur = nid;
+        for (int depth = 0; depth < 32 && cur.isValid(); ++depth) {
+            if (isPopupContainerNode(compositor, cur)) {
+                return ViewId{};
+            }
+            if (const auto it = rootNodeToView.find(cur); it != rootNodeToView.end()) {
+                return it->second;
+            }
+            const NodeHot* const nh = compositor.scene().hot(cur);
+            if (!nh) {
+                break;
+            }
+            cur = nh->parent;
+        }
+        return ViewId{};
+    };
+
+    // Group output draws by owning view (preserving exact back-to-front draw indices).
+    struct ViewDrawGroup
+    {
+        ViewId viewId;
+        std::size_t firstDrawIdx = 0;
+        std::size_t lastDrawIdx = 0;
+        std::vector<std::size_t> drawIndices;
+        ResolvedChain chain;
+        RectI frameLogical;
+        RectI canvasLogical;
+        RectI framePx;
+        RectI canvasPx;
+    };
+
+    std::unordered_map<ViewId, std::size_t> viewToGroupIdx;
+    std::vector<ViewDrawGroup> groups;
+    const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
+    const double effScale = (std::isfinite(outputPlan.scale) && outputPlan.scale > 0.01) ? outputPlan.scale : 1.0;
+
+    for (std::size_t i = 0; i < outputPlan.draws.size(); ++i) {
+        const QuadDrawItem& item = outputPlan.draws[i];
+        if (!item.node.isValid() || isCustomShaderDrawOp(item.op)
+            || isPopupOrOverrideRedirectSurface(compositor, item.surface)) {
+            continue;
+        }
+        const ViewId vid = ownerViewForNode(item.node);
+        if (!vid.isValid()) {
+            continue;
+        }
+        if (auto it = viewToGroupIdx.find(vid); it != viewToGroupIdx.end()) {
+            ViewDrawGroup& grp = groups[it->second];
+            grp.lastDrawIdx = i;
+            grp.drawIndices.push_back(i);
+            continue;
+        }
+        if (surfaceIsViewDrivenByAnimation(compositor, vid)) {
+            continue;
+        }
+        ResolvedChain chain;
+        if (!resolveViewChain(compositor, vid, chain)) {
+            continue;
+        }
+        const RectI frameLogical = viewFrameLogical(compositor, vid);
+        if (frameLogical.isEmpty()) {
+            continue;
+        }
+        const std::int32_t pad = chain.paddingLogical;
+        const RectI canvasLogical{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
+                                  frameLogical.height + 2 * pad};
+        const RectI framePx = surfaceLogicalRectToOutputPx(frameLogical, outLogical, effScale);
+        const RectI canvasPx = surfaceLogicalRectToOutputPx(canvasLogical, outLogical, effScale);
+        if (canvasPx.width <= 0 || canvasPx.height <= 0 || framePx.width <= 0 || framePx.height <= 0) {
+            continue;
+        }
+
+        if (pad > 0) {
+            m_lastPaddedCanvasByView[vid] = canvasLogical;
+        } else {
+            m_lastPaddedCanvasByView.erase(vid);
+        }
+
+        ViewDrawGroup grp;
+        grp.viewId = vid;
+        grp.firstDrawIdx = i;
+        grp.lastDrawIdx = i;
+        grp.drawIndices.push_back(i);
+        grp.chain = std::move(chain);
+        grp.frameLogical = frameLogical;
+        grp.canvasLogical = canvasLogical;
+        grp.framePx = framePx;
+        grp.canvasPx = canvasPx;
+        viewToGroupIdx.emplace(vid, groups.size());
+        groups.push_back(std::move(grp));
+    }
+
+    if (groups.empty()) {
+        return;
+    }
+
+    // Any decorated view disqualifies raw direct scanout and KMS overlay plane promotion,
+    // including all-static chains whose output draws are OffscreenTexture/ExternalTexture.
+    outputPlan.directScanoutEligible = false;
+    outputPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+    outputPlan.overlayPlane.eligible = false;
+
+    // Check whether any decorated view needs full-output damage expansion (outer padding outside
+    // partial damage or floating live backdrop needing undamaged underlying windows).
+    const bool fullDamageAlready = surfaceIsFullOutputDamage(outputPlan);
+    if (!fullDamageAlready) {
+        bool needFullRebuild = false;
+        for (const ViewDrawGroup& grp : groups) {
+            const ViewHot* const vh = compositor.views().hot(grp.viewId);
+            if (!vh) {
+                continue;
+            }
+            if (vh->floating && grp.chain.anyNeedsBackdrop) {
+                needFullRebuild = true;
+                break;
+            }
+            if (grp.chain.paddingLogical > 0) {
+                const RectI clampedCanvas =
+                    grp.canvasPx.intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
+                if (!clampedCanvas.isEmpty()
+                    && !surfaceDamageRegionCoversRect(outputPlan.renderDamagePx, clampedCanvas)) {
+                    needFullRebuild = true;
+                    break;
+                }
+            }
+        }
+        if (needFullRebuild) {
+            outputPlan.renderDamagePx.clear();
+            outputPlan.renderDamagePx.add(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
+            return;
+        }
+    }
+
+    // Build lookup for draw index -> group index so we can replace each view's draws in exact Z-order.
+    std::vector<std::int32_t> drawToGroup(outputPlan.draws.size(), -1);
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        for (const std::size_t idx : groups[g].drawIndices) {
+            drawToGroup[idx] = static_cast<std::int32_t>(g);
+        }
+    }
+
+    std::uint32_t nextTargetId = surfaceNextOffscreenTargetId(framePlan);
+    const std::uint64_t nowNs = compositor.currentMonotonicNs();
+    const bool idlePaused = m_policy.pauseWhenIdle && m_policy.idleTimeoutMs > 0 && nowNs > m_lastActivityNs
+        && (nowNs - m_lastActivityNs) >= (m_policy.idleTimeoutMs * 1'000'000ULL);
+    const std::uint64_t liveStaticBackdropRev = compositor.staticBackdropRevision();
+    const float outW = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelWidth));
+    const float outH = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelHeight));
+
+    std::pmr::vector<QuadDrawItem> rebuiltDraws(outputPlan.draws.get_allocator());
+    rebuiltDraws.reserve(outputPlan.draws.size() + groups.size());
+    std::vector<bool> groupEmitted(groups.size(), false);
+
+    for (std::size_t drawIdx = 0; drawIdx < outputPlan.draws.size(); ++drawIdx) {
+        const std::int32_t gIdx = drawToGroup[drawIdx];
+        if (gIdx < 0) {
+            rebuiltDraws.push_back(outputPlan.draws[drawIdx]);
+            continue;
+        }
+        const std::size_t gi = static_cast<std::size_t>(gIdx);
+        if (groupEmitted[gi]) {
+            // Suppress remaining raw draws for this view (replaced by SurfaceChain output).
+            continue;
+        }
+        groupEmitted[gi] = true;
+
+        const ViewDrawGroup& grp = groups[gi];
+        const ViewHot* const vh = compositor.views().hot(grp.viewId);
+        if (!vh) {
+            continue;
+        }
+
+        const int stageCount = static_cast<int>(grp.chain.stages.size());
+        const int leadingStatic = grp.chain.leadingStaticCount;
+        const ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, grp.chain, grp.canvasPx, grp.framePx,
+                                                          effScale, liveStaticBackdropRev);
+
+        const ChainCacheMapKey mapKey{grp.viewId, outputPlan.output};
+        auto& cacheEntry = m_chainCaches[mapKey];
+        const std::uint64_t completedCopySerial =
+            (cacheEntry.externalId != 0) ? m_renderer->externalTextureCopySerial(cacheEntry.externalId) : 0;
+        const bool cacheHit = (leadingStatic > 0) && cacheEntry.valid && cacheEntry.externalId != 0
+            && cacheEntry.texture != nullptr && cacheEntry.key == cacheKey
+            && completedCopySerial > cacheEntry.expectedCopySerialAfter;
+
+        // Tick per-view animation clock for animated stages.
+        double timeSec = 0.0;
+        float timeDeltaSec = 0.0f;
+        std::int32_t frameNum = 0;
+        if (grp.chain.anyAnimated) {
+            const SurfaceHot* const sh = vh->surface.isValid() ? compositor.surfaces().hot(vh->surface) : nullptr;
+            const bool surfaceVisible = (!sh || sh->committed.visible);
+            const bool pauseView =
+                idlePaused || (m_policy.pauseWhenOccluded && (vh->minimized || vh->shaded || !surfaceVisible));
+            tickViewClock(grp.viewId, nowNs, pauseView, timeSec, timeDeltaSec, frameNum);
+        }
+
+        // Fast path 1: All-static composite cache hit -> single ExternalTexture quad, zero shader stages!
+        if (cacheHit && leadingStatic == stageCount) {
+            QuadDrawItem cachedQuad;
+            cachedQuad.op = DrawOpKind::ExternalTexture;
+            cachedQuad.externalTextureId = cacheEntry.externalId;
+            cachedQuad.dstPixels = grp.canvasPx;
+            cachedQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+            cachedQuad.opacity = 1.0f;
+            cachedQuad.opaque = false;
+            rebuiltDraws.push_back(cachedQuad);
+            ++m_staticCompositeCacheHits;
+            ++m_augmentedChainCount;
+            continue;
+        }
+
+        // Determine starting stage: either skip cached static prefix or capture the COMPLETE view subtree.
+        int startStage = 0;
+        std::uint32_t prevStageTargetId = 0;
+        std::uint64_t prevStageExternalId = 0;
+
+        if (cacheHit && leadingStatic > 0 && leadingStatic < stageCount) {
+            startStage = leadingStatic;
+            prevStageExternalId = cacheEntry.externalId;
+            ++m_staticPrefixCacheHits;
+        } else {
+            // Emit base capture OffscreenPassPlan from the complete view subtree (NOT damage-culled draws)
+            // so partial damage never leaves undamaged titlebars or subsurfaces transparent in m_chainCaches.
+            const std::uint32_t baseTargetId = nextTargetId++;
+            framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
+            OffscreenPassPlan& basePass = framePlan.offscreenPasses.back();
+            basePass.output = outputPlan.output;
+            basePass.targetId = baseTargetId;
+            basePass.pixelWidth = grp.canvasPx.width;
+            basePass.pixelHeight = grp.canvasPx.height;
+            basePass.scale = effScale;
+            basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+            appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, grp.canvasLogical, effScale,
+                                          basePass.draws);
+            prevStageTargetId = baseTargetId;
+        }
+
+        // Check whether any remaining stage needs a backdrop.
+        bool remainingNeedsBackdrop = false;
+        for (int s = startStage; s < stageCount; ++s) {
+            if (grp.chain.stages[static_cast<std::size_t>(s)].effect.needsBackdrop) {
+                remainingNeedsBackdrop = true;
+                break;
+            }
+        }
+
+        std::uint32_t liveBackdropTargetId = 0;
+        if (remainingNeedsBackdrop) {
+            if (vh->floating) {
+                // Floating window live backdrop: capture all draws stacked below this view over canvasPx.
+                liveBackdropTargetId = nextTargetId++;
+                framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
+                OffscreenPassPlan& bgPass = framePlan.offscreenPasses.back();
+                bgPass.output = outputPlan.output;
+                bgPass.targetId = liveBackdropTargetId;
+                bgPass.pixelWidth = grp.canvasPx.width;
+                bgPass.pixelHeight = grp.canvasPx.height;
+                bgPass.scale = effScale;
+                bgPass.clearColor = {outputPlan.backgroundColor[0], outputPlan.backgroundColor[1],
+                                     outputPlan.backgroundColor[2], 1.0f};
+
+                for (const QuadDrawItem& belowItem : rebuiltDraws) {
+                    if (!belowItem.dstPixels.intersects(grp.canvasPx)) {
+                        continue;
+                    }
+                    QuadDrawItem copy = belowItem;
+                    copy.dstPixels.x -= grp.canvasPx.x;
+                    copy.dstPixels.y -= grp.canvasPx.y;
+                    if (!copy.cutoutPixels.isEmpty()) {
+                        copy.cutoutPixels.x -= grp.canvasPx.x;
+                        copy.cutoutPixels.y -= grp.canvasPx.y;
+                    }
+                    if (isCustomShaderDrawOp(copy.op) && copy.customShaderIndex >= 0
+                        && static_cast<std::size_t>(copy.customShaderIndex) < outputPlan.customShaderDraws.size()) {
+                        CustomShaderDrawData cdCopy =
+                            outputPlan.customShaderDraws[static_cast<std::size_t>(copy.customShaderIndex)];
+                        cdCopy.instanceKey = mixSurfaceHash64(cdCopy.instanceKey, 0xba5ec0de12345678ULL);
+                        copy.customShaderIndex = static_cast<std::int32_t>(bgPass.customShaderDraws.size());
+                        bgPass.customShaderDraws.push_back(cdCopy);
+                    }
+                    bgPass.draws.push_back(copy);
+                }
+            } else {
+                // Tiled window fast static backdrop: request Stage 3a static backdrop cache (BACKGROUND + BOTTOM).
+                outputPlan.hasStaticBlur = true;
+                outputPlan.staticBlurCacheRevision = liveStaticBackdropRev;
+            }
+        }
+
+        // Prepare GPU cache texture if this miss should populate the static prefix or all-static composite cache.
+        std::uint64_t cacheCopyExtId = 0;
+        const bool willCachePrefix = (leadingStatic > 0) && !cacheHit;
+        if (willCachePrefix && ensureChainCacheTexture(cacheEntry, QSize(grp.canvasPx.width, grp.canvasPx.height))) {
+            cacheCopyExtId = cacheEntry.externalId;
+        }
+
+        // Emit stages [startStage .. stageCount - 1].
+        for (int s = startStage; s < stageCount; ++s) {
+            const ResolvedStage& stage = grp.chain.stages[static_cast<std::size_t>(s)];
+            const bool isFinalStage = (s + 1 == stageCount);
+            const bool isCacheCopyStage = willCachePrefix && (s + 1 == leadingStatic) && (cacheCopyExtId != 0);
+            const bool renderIntoOffscreen = !isFinalStage || isCacheCopyStage;
+
+            CustomShaderDrawData cd;
+            populateStageCustomDraw(compositor, grp.viewId, stage, static_cast<std::size_t>(s), grp.canvasPx,
+                                    grp.framePx, outputPlan, timeSec, timeDeltaSec, frameNum, cd);
+            cd.blendMode =
+                renderIntoOffscreen ? CustomShaderBlendMode::OpaqueReplace : CustomShaderBlendMode::PremultipliedAlpha;
+
+            if (prevStageTargetId != 0) {
+                cd.sourceOffscreenTargetId = prevStageTargetId;
+                cd.sourceTextureId = 0;
+            } else {
+                cd.sourceOffscreenTargetId = 0;
+                cd.sourceTextureId = prevStageExternalId;
+            }
+
+            if (stage.effect.needsBackdrop) {
+                cd.hasBackdrop = true;
+                if (vh->floating && liveBackdropTargetId != 0) {
+                    cd.backdropOffscreenTargetId = liveBackdropTargetId;
+                    cd.useStaticBackdrop = false;
+                    cd.backdropRect = {0.0f, 0.0f, 1.0f, 1.0f};
+                } else {
+                    cd.backdropOffscreenTargetId = 0;
+                    cd.useStaticBackdrop = true;
+                    cd.backdropRect = {
+                        static_cast<float>(grp.canvasPx.x) / outW,
+                        static_cast<float>(grp.canvasPx.y) / outH,
+                        static_cast<float>(grp.canvasPx.width) / outW,
+                        static_cast<float>(grp.canvasPx.height) / outH,
+                    };
+                }
+            }
+
+            if (renderIntoOffscreen) {
+                const std::uint32_t stageTargetId = nextTargetId++;
+                framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
+                OffscreenPassPlan& stagePass = framePlan.offscreenPasses.back();
+                stagePass.output = outputPlan.output;
+                stagePass.targetId = stageTargetId;
+                stagePass.pixelWidth = grp.canvasPx.width;
+                stagePass.pixelHeight = grp.canvasPx.height;
+                stagePass.scale = effScale;
+                stagePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (isCacheCopyStage) {
+                    stagePass.copyToExternalTextureId = cacheCopyExtId;
+                    cacheEntry.key = cacheKey;
+                    cacheEntry.expectedCopySerialAfter = m_renderer->externalTextureCopySerial(cacheCopyExtId);
+                    cacheEntry.valid = true;
+                }
+
+                QuadDrawItem stageQuad;
+                stageQuad.op = DrawOpKind::SurfaceChainComposite;
+                stageQuad.dstPixels = RectI{0, 0, grp.canvasPx.width, grp.canvasPx.height};
+                stageQuad.opacity = 1.0f;
+                stageQuad.opaque = false;
+                stageQuad.customShaderIndex = static_cast<std::int32_t>(stagePass.customShaderDraws.size());
+                stagePass.customShaderDraws.push_back(cd);
+                stagePass.draws.push_back(stageQuad);
+
+                prevStageTargetId = stageTargetId;
+                prevStageExternalId = 0;
+
+                if (isFinalStage) {
+                    QuadDrawItem presentQuad;
+                    presentQuad.op = DrawOpKind::OffscreenTexture;
+                    presentQuad.offscreenTargetId = stageTargetId;
+                    presentQuad.dstPixels = grp.canvasPx;
+                    presentQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+                    presentQuad.opacity = 1.0f;
+                    presentQuad.opaque = false;
+                    rebuiltDraws.push_back(presentQuad);
+                }
+            } else {
+                QuadDrawItem finalQuad;
+                finalQuad.op = DrawOpKind::SurfaceChainComposite;
+                finalQuad.dstPixels = grp.canvasPx;
+                finalQuad.opacity = 1.0f;
+                finalQuad.opaque = false;
+                finalQuad.customShaderIndex = static_cast<std::int32_t>(outputPlan.customShaderDraws.size());
+                outputPlan.customShaderDraws.push_back(cd);
+                rebuiltDraws.push_back(finalQuad);
+            }
+        }
+
+        ++m_augmentedChainCount;
+    }
+
+    outputPlan.draws = std::move(rebuiltDraws);
+}
+
+bool SurfaceDecorationController::captureDecoratedComposite(Compositor& compositor, ViewId viewId,
+                                                            SnapshotCaptureFlags flags,
+                                                            SnapshotCaptureResult& outResult)
+{
+    if (m_inCapture || !m_renderer || !m_renderer->isInitialized() || !m_renderer->device()
+        || !m_renderer->device()->rhi()) {
+        return false;
+    }
+    QRhi* const rhi = m_renderer->device()->rhi();
+    if (rhi->isRecordingFrame()) {
+        return false;
+    }
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->viewRootNode.isValid() || vh->geometry.isEmpty()) {
+        return false;
+    }
+
+    ResolvedChain chain;
+    if (!resolveViewChain(compositor, viewId, chain) || chain.stages.empty()) {
+        return false;
+    }
+
+    double scale = 1.0;
+    OutputId outputId = vh->output;
+    if (outputId.isValid()) {
+        if (const OutputHot* const oh = compositor.outputs().hot(outputId);
+            oh && std::isfinite(oh->fractionalScale) && oh->fractionalScale > 0.01) {
+            scale = oh->fractionalScale;
+        }
+    } else {
+        for (const OutputId oid : compositor.outputs().ids()) {
+            if (const OutputHot* const oh = compositor.outputs().hot(oid);
+                oh && oh->enabled && oh->logicalGeometry.intersects(vh->geometry)) {
+                outputId = oid;
+                if (std::isfinite(oh->fractionalScale) && oh->fractionalScale > 0.01) {
+                    scale = oh->fractionalScale;
+                }
+                break;
+            }
+        }
+    }
+
+    const RectI frameLogical = viewFrameLogical(compositor, viewId);
+    if (frameLogical.isEmpty()) {
+        return false;
+    }
+    const std::int32_t pad = chain.paddingLogical;
+    const RectI canvasLogical{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
+                              frameLogical.height + 2 * pad};
+
+    OutputFramePlan syntheticOutPlan(std::pmr::get_default_resource());
+    syntheticOutPlan.output = outputId;
+    syntheticOutPlan.scale = scale;
+    if (const OutputHot* const oh = outputId.isValid() ? compositor.outputs().hot(outputId) : nullptr) {
+        syntheticOutPlan.pixelWidth = oh->pixelWidth;
+        syntheticOutPlan.pixelHeight = oh->pixelHeight;
+    } else {
+        syntheticOutPlan.pixelWidth =
+            std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(canvasLogical.width * scale)));
+        syntheticOutPlan.pixelHeight =
+            std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(canvasLogical.height * scale)));
+    }
+    const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputId, syntheticOutPlan);
+    const RectI outCanvasPx = surfaceLogicalRectToOutputPx(canvasLogical, outLogical, scale);
+    const RectI outFramePx = surfaceLogicalRectToOutputPx(frameLogical, outLogical, scale);
+    const std::int32_t pxW = std::max<std::int32_t>(1, outCanvasPx.width);
+    const std::int32_t pxH = std::max<std::int32_t>(1, outCanvasPx.height);
+    const RectI localCanvasPx{0, 0, pxW, pxH};
+
+    const bool immediate = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate);
+    const bool yInv = rhi->isYUpInFramebuffer();
+
+    // Fast path: copy the live all-static cached composite directly if its full ChainCacheKey matches and
+    // its GPU copy has already completed.
+    if (outputId.isValid() && chain.leadingStaticCount == static_cast<int>(chain.stages.size())) {
+        const ChainCacheKey expectedKey = buildChainCacheKey(compositor, viewId, chain, outCanvasPx, outFramePx, scale,
+                                                             compositor.staticBackdropRevision());
+        const ChainCacheMapKey mapKey{viewId, outputId};
+        if (const auto cit = m_chainCaches.find(mapKey); cit != m_chainCaches.end() && cit->second.valid
+            && cit->second.externalId != 0 && cit->second.texture && cit->second.key == expectedKey
+            && m_renderer->externalTextureCopySerial(cit->second.externalId) > cit->second.expectedCopySerialAfter
+            && cit->second.texture->pixelSize() == QSize(pxW, pxH)) {
+            auto snapTex = std::unique_ptr<QRhiTexture>(
+                rhi->newTexture(QRhiTexture::RGBA8, QSize(pxW, pxH), 1, QRhiTexture::UsedAsTransferSource));
+            if (snapTex && snapTex->create()) {
+                QRhiCommandBuffer* cb = nullptr;
+                const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+                if (beginRes == QRhi::FrameOpSuccess && cb) {
+                    QRhiResourceUpdateBatch* const batch = rhi->nextResourceUpdateBatch();
+                    if (batch) {
+                        batch->copyTexture(snapTex.get(), cit->second.texture.get());
+                        cb->resourceUpdate(batch);
+                        const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+                        if (endRes == QRhi::FrameOpSuccess) {
+                            if (immediate) {
+                                rhi->finish();
+                            }
+                            const std::uint64_t extId = m_renderer->adoptOwnedSnapshotTexture(std::move(snapTex), yInv);
+                            if (extId != 0) {
+                                outResult.textureId = extId;
+                                outResult.canvasRect = canvasLogical;
+                                outResult.frameRect = frameLogical;
+                                outResult.bufferTransform = 0;
+                                outResult.formatFlags = QuadFormatFlags::None;
+                                outResult.isComposite = true;
+                                return true;
+                            }
+                        } else if (endRes == QRhi::FrameOpDeviceLost) {
+                            m_renderer->markDeviceLost();
+                        }
+                    } else {
+                        (void)rhi->endOffscreenFrame();
+                    }
+                } else if (beginRes == QRhi::FrameOpDeviceLost) {
+                    m_renderer->markDeviceLost();
+                }
+            }
+        }
+    }
+
+    // Offscreen capture path: execute the full decoration chain into a fresh owned snapshot texture.
+    m_inCapture = true;
+    auto resetGuard = [&]() {
+        m_inCapture = false;
+    };
+
+    auto snapTex = std::unique_ptr<QRhiTexture>(
+        rhi->newTexture(QRhiTexture::RGBA8, QSize(pxW, pxH), 1, QRhiTexture::UsedAsTransferSource));
+    if (!snapTex || !snapTex->create()) {
+        resetGuard();
+        return false;
+    }
+    const std::uint64_t tempExtId = m_renderer->registerExternalTexture(snapTex.get(), yInv);
+    if (tempExtId == 0) {
+        resetGuard();
+        return false;
+    }
+
+    FramePlan capPlan(std::pmr::get_default_resource());
+    std::uint32_t nextTargetId = 2000u;
+
+    // 1. Base surface + SSD chrome pass (excluding flat SSD border/shadow).
+    const std::uint32_t baseTargetId = nextTargetId++;
+    capPlan.offscreenPasses.emplace_back(capPlan.offscreenPasses.get_allocator().resource());
+    OffscreenPassPlan& basePass = capPlan.offscreenPasses.back();
+    basePass.output = outputId;
+    basePass.targetId = baseTargetId;
+    basePass.pixelWidth = pxW;
+    basePass.pixelHeight = pxH;
+    basePass.scale = scale;
+    basePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+    appendViewSubtreeCaptureDraws(compositor, *vh, vh->viewRootNode, 0, 0, 1.0f, canvasLogical, scale, basePass.draws);
+
+    const double timeSec = viewTimeSeconds(viewId);
+    std::uint32_t prevTargetId = baseTargetId;
+    const std::size_t stageCount = chain.stages.size();
+    for (std::size_t s = 0; s < stageCount; ++s) {
+        const ResolvedStage& stage = chain.stages[s];
+        const std::uint32_t stageTargetId = nextTargetId++;
+        capPlan.offscreenPasses.emplace_back(capPlan.offscreenPasses.get_allocator().resource());
+        OffscreenPassPlan& stagePass = capPlan.offscreenPasses.back();
+        stagePass.output = outputId;
+        stagePass.targetId = stageTargetId;
+        stagePass.pixelWidth = pxW;
+        stagePass.pixelHeight = pxH;
+        stagePass.scale = scale;
+        stagePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (s + 1 == stageCount) {
+            stagePass.copyToExternalTextureId = tempExtId;
+        }
+
+        CustomShaderDrawData cd;
+        populateStageCustomDraw(compositor, viewId, stage, s, outCanvasPx, outFramePx, syntheticOutPlan, timeSec, 0.0f,
+                                0, cd);
+        cd.blendMode = CustomShaderBlendMode::OpaqueReplace;
+        cd.sourceOffscreenTargetId = prevTargetId;
+        if (stage.effect.needsBackdrop && outputId.isValid() && m_renderer->hasStaticBackdropTexture(outputId)) {
+            const float outW = static_cast<float>(std::max<std::int32_t>(1, syntheticOutPlan.pixelWidth));
+            const float outH = static_cast<float>(std::max<std::int32_t>(1, syntheticOutPlan.pixelHeight));
+            cd.hasBackdrop = true;
+            cd.useStaticBackdrop = true;
+            cd.backdropRect = {
+                static_cast<float>(outCanvasPx.x) / outW,
+                static_cast<float>(outCanvasPx.y) / outH,
+                static_cast<float>(outCanvasPx.width) / outW,
+                static_cast<float>(outCanvasPx.height) / outH,
+            };
+        }
+
+        QuadDrawItem q;
+        q.op = DrawOpKind::SurfaceChainComposite;
+        q.dstPixels = localCanvasPx;
+        q.opacity = 1.0f;
+        q.opaque = false;
+        q.customShaderIndex = static_cast<std::int32_t>(stagePass.customShaderDraws.size());
+        stagePass.customShaderDraws.push_back(cd);
+        stagePass.draws.push_back(q);
+        prevTargetId = stageTargetId;
+    }
+
+    const bool execOk = m_renderer->executeFramePlan(compositor, capPlan, compositor.currentMonotonicNs());
+    const bool copiedOk = execOk && (m_renderer->externalTextureCopySerial(tempExtId) > 0);
+    if (copiedOk && immediate) {
+        rhi->finish();
+    }
+    m_renderer->unregisterExternalTexture(tempExtId);
+    resetGuard();
+
+    if (!copiedOk) {
+        return false;
+    }
+    const std::uint64_t ownedExtId = m_renderer->adoptOwnedSnapshotTexture(std::move(snapTex), yInv);
+    if (ownedExtId == 0) {
+        return false;
+    }
+    outResult.textureId = ownedExtId;
+    outResult.canvasRect = canvasLogical;
+    outResult.frameRect = frameLogical;
+    outResult.bufferTransform = 0;
+    outResult.formatFlags = QuadFormatFlags::None;
+    outResult.isComposite = true;
+    return true;
+}
+
+void SurfaceDecorationController::onBeforeDeviceReset()
+{
+    releaseAllChainCaches(/*deferDestroy=*/false);
+    m_chromeCache.releaseGpuResources(m_compositor, m_renderer, /*deferDestroy=*/false);
+    m_packProgramIds.clear();
+    m_cachedTextureHandles.clear();
+}
+
+void SurfaceDecorationController::onAfterDeviceReset(bool recovered)
+{
+    if (recovered && m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void SurfaceDecorationController::handlePreFrame(void* userData, std::uint32_t timestampMs)
+{
+    if (auto* self = static_cast<SurfaceDecorationController*>(userData)) {
+        self->preFrameSync(timestampMs);
+    }
+}
+
+void SurfaceDecorationController::handleSurfaceAugment(void* userData, const Compositor& compositor,
+                                                       FramePlan& framePlan, OutputFramePlan& outputPlan)
+{
+    if (auto* self = static_cast<SurfaceDecorationController*>(userData)) {
+        self->augmentFramePlan(compositor, framePlan, outputPlan);
+    }
+}
+
+bool SurfaceDecorationController::handleSurfaceCapture(void* userData, Compositor& compositor, ViewId viewId,
+                                                       SnapshotCaptureFlags flags, SnapshotCaptureResult* outResult)
+{
+    auto* self = static_cast<SurfaceDecorationController*>(userData);
+    if (!self || !outResult) {
+        return false;
+    }
+    return self->captureDecoratedComposite(compositor, viewId, flags, *outResult);
+}
+
+void SurfaceDecorationController::handleBeforeDeviceReset(void* userData)
+{
+    if (auto* self = static_cast<SurfaceDecorationController*>(userData)) {
+        self->onBeforeDeviceReset();
+    }
+}
+
+void SurfaceDecorationController::handleAfterDeviceReset(void* userData, bool recovered)
+{
+    if (auto* self = static_cast<SurfaceDecorationController*>(userData)) {
+        self->onAfterDeviceReset(recovered);
+    }
+}
+
+} // namespace Phosphor

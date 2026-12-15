@@ -462,6 +462,7 @@ struct ViewHot
     NodeId ssdShadowNode;
     NodeId ssdBorderNode;
     NodeId ssdTitleBarNode;
+    NodeId ssdTitleBarTexNode;
     NodeId ssdBtnCloseNode;
     NodeId ssdBtnMaxNode;
     NodeId ssdBtnMinNode;
@@ -478,6 +479,17 @@ struct ViewHot
     RectI iconGeometry; ///< Optional panel/taskbar icon rect for minimize/unminimize animations (iIconRect)
     ViewSizeHints sizeHints{};
     std::uint64_t lastTitleBarClickMs = 0;
+    std::uint64_t titlebarTextureId = 0; ///< Cached external texture ID for rasterized design-language title bar
+    std::uint64_t titlebarCacheRevision = 1; ///< Bumped on title, icon, focus-fade, hover, or press changes
+    std::uint64_t iconRevision = 0; ///< Bumped when xdg_toplevel_icon_v1 updates
+    float focusFade = 0.0f; ///< Continuous focus factor 0..1 ramped over DecorationStyle::focusFadeMs
+    float focusFadeStart = 0.0f;
+    float focusFadeTarget = 0.0f;
+    std::uint64_t focusFadeStartNs = 0;
+    bool focusFadeActive = false;
+    SsdButton hoveredSsdButton = SsdButton::None;
+    SsdButton pressedSsdButton = SsdButton::None;
+    bool ssdButtonsVisible = false;
     bool mapped = false;
     bool serverDecorations = false;
     bool shaded = false;
@@ -512,6 +524,8 @@ struct TabGroupHot
     WorkspaceId workspace;
     RectI geometry;
     std::uint32_t tabCount = 0;
+    std::uint64_t indicatorTextureId = 0; ///< Cached external texture ID for chips-mode tab indicator
+    std::uint64_t indicatorCacheRevision = 1; ///< Bumped on tab order, active tab, urgent state, or title changes
 };
 
 struct TabGroupCold
@@ -1273,6 +1287,30 @@ public:
     {
         return m_decorationStyle;
     }
+
+    /// Bind or clear the GPU-rasterized design-language title bar texture for @p viewId.
+    void setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId);
+
+    /// Configure compositor-native scrolling tab indicators (bar or chips on left or top edge).
+    void setTabIndicatorConfig(const TabIndicatorConfig& config);
+    [[nodiscard]] const TabIndicatorConfig& tabIndicatorConfig() const noexcept
+    {
+        return m_tabIndicatorConfig;
+    }
+
+    /// Bind or clear the GPU-rasterized chips-mode tab indicator texture for @p groupId.
+    void setTabGroupIndicatorTexture(TabGroupId groupId, std::uint64_t externalTextureId);
+
+    /// Compute the indicator outer rect and per-tab segment rects in global logical coordinates.
+    [[nodiscard]] bool computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect,
+                                                 std::vector<RectI>& outSegmentRects) const;
+
+    /// Hit-test compositor-native tab indicators at (@p globalX, @p globalY).
+    [[nodiscard]] bool hitTestTabIndicator(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView) const;
+
+    /// Emit compositor-native tab indicator draws for @p outputId, shifted by (@p shiftX, @p shiftY).
+    void appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
+                                 std::pmr::vector<QuadDrawItem>& outDraws) const;
     void setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
     [[nodiscard]] ExclusiveInsets viewDecorationInsets(ViewId viewId) const noexcept;
@@ -2045,6 +2083,11 @@ private:
     double m_xwaylandScale = 1.0;
     DecorationMode m_decorationMode = DecorationMode::ServerSide;
     DecorationStyle m_decorationStyle{};
+    TabIndicatorConfig m_tabIndicatorConfig{};
+    ViewId m_hoveredSsdView;
+    SsdButton m_hoveredSsdButton = SsdButton::None;
+    ViewId m_pressedSsdView;
+    SsdButton m_pressedSsdButton = SsdButton::None;
     EffectsConfig m_effectsConfig{};
     SlotMap<GhostId, GhostHot, GhostCold> m_ghosts;
     std::vector<Transform2DState> m_transform2Ds;

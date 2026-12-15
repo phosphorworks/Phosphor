@@ -609,18 +609,19 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     deadline.restart();
     bool sawGreenOnHost = false;
     QImage hostImg;
+    // Sample at (60, 80) to stay well inside the 120x100 green inner client below the 42 px SSD titlebar.
     while (deadline.elapsed() < 5000 && !sawGreenOnHost) {
         pumpHost(20);
         if (hostRenderer.captureOutput(hostComp, hostOutId, hostImg) && hostImg.width() == 320
             && hostImg.height() == 240) {
-            const uchar* px = hostImg.constScanLine(40) + 40 * 4;
+            const uchar* px = hostImg.constScanLine(80) + 60 * 4;
             if (px[0] <= 3 && px[1] >= 252 && px[2] <= 3 && px[3] == 255) {
                 sawGreenOnHost = true;
             }
         }
     }
     QVERIFY2(sawGreenOnHost, "Host compositor did not receive green client pixels presented by nested Phosphor");
-    verifyPixelNear(hostImg, 40, 40, 0, 255, 0, 255);
+    verifyPixelNear(hostImg, 60, 80, 0, 255, 0, 255);
     // Outside nested 200x160 window on host 320x240 output: host black background.
     verifyPixelNear(hostImg, 280, 200, 0, 0, 0, 255);
 

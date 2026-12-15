@@ -1,0 +1,619 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <gpu/SsdChromeCache.h>
+
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+
+#include <QColor>
+#include <QFontDatabase>
+#include <QFontMetricsF>
+#include <QIcon>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPen>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace Phosphor {
+
+namespace {
+
+[[nodiscard]] QColor colorFromRgba(const std::array<float, 4>& c) noexcept
+{
+    return QColor::fromRgbF(std::clamp(c[0], 0.0f, 1.0f), std::clamp(c[1], 0.0f, 1.0f), std::clamp(c[2], 0.0f, 1.0f),
+                            std::clamp(c[3], 0.0f, 1.0f));
+}
+
+[[nodiscard]] QColor lerpColor(const std::array<float, 4>& a, const std::array<float, 4>& b, float t) noexcept
+{
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    return QColor::fromRgbF(
+        std::clamp(a[0] + (b[0] - a[0]) * u, 0.0f, 1.0f), std::clamp(a[1] + (b[1] - a[1]) * u, 0.0f, 1.0f),
+        std::clamp(a[2] + (b[2] - a[2]) * u, 0.0f, 1.0f), std::clamp(a[3] + (b[3] - a[3]) * u, 0.0f, 1.0f));
+}
+
+[[nodiscard]] double outputScaleForView(const Compositor& compositor, const ViewHot& vh) noexcept
+{
+    if (vh.output.isValid()) {
+        if (const OutputHot* const oh = compositor.outputs().hot(vh.output);
+            oh && std::isfinite(oh->fractionalScale) && oh->fractionalScale > 0.01) {
+            return oh->fractionalScale;
+        }
+    }
+    for (const OutputId oid : compositor.outputs().ids()) {
+        if (const OutputHot* const oh = compositor.outputs().hot(oid); oh && oh->enabled
+            && oh->logicalGeometry.intersects(vh.geometry) && std::isfinite(oh->fractionalScale)
+            && oh->fractionalScale > 0.01) {
+            return oh->fractionalScale;
+        }
+    }
+    return 1.0;
+}
+
+void drawWindowButtonGlyph(QPainter& p, SsdButton btn, const QRectF& rect, const QColor& glyphColor,
+                           const QColor& hoverFill, bool hovered, bool pressed)
+{
+    p.save();
+    const QPointF center = rect.center();
+    if (pressed) {
+        p.translate(center);
+        p.scale(SsdChromeCache::kPressScale, SsdChromeCache::kPressScale);
+        p.translate(-center);
+    }
+    if (hovered || pressed) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(hoverFill);
+        p.drawRoundedRect(rect, 10.0, 10.0);
+    }
+
+    // 1.7 stroke on the 24-unit icon grid scaled to 16 px icon box inside the 28 px target.
+    QPen pen(glyphColor, 1.7 * (16.0 / 24.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+
+    if (btn == SsdButton::Minimize) {
+        p.drawLine(QPointF(center.x() - 4.5, center.y()), QPointF(center.x() + 4.5, center.y()));
+    } else if (btn == SsdButton::Maximize) {
+        p.drawRoundedRect(QRectF(center.x() - 4.5, center.y() - 4.5, 9.0, 9.0), 1.5, 1.5);
+    } else if (btn == SsdButton::Close) {
+        p.drawLine(QPointF(center.x() - 4.2, center.y() - 4.2), QPointF(center.x() + 4.2, center.y() + 4.2));
+        p.drawLine(QPointF(center.x() + 4.2, center.y() - 4.2), QPointF(center.x() - 4.2, center.y() + 4.2));
+    }
+    p.restore();
+}
+
+} // namespace
+
+SsdChromeCache::SsdChromeCache() = default;
+
+SsdChromeCache::~SsdChromeCache() = default;
+
+QFont SsdChromeCache::resolveUiFont(int pixelSize, QFont::Weight weight)
+{
+    static const QString kResolvedFamily = []() -> QString {
+        const QStringList families = QFontDatabase::families();
+        for (const QString& candidate :
+             {QStringLiteral("Manrope"), QStringLiteral("Inter"), QStringLiteral("Noto Sans")}) {
+            if (families.contains(candidate, Qt::CaseInsensitive)) {
+                return candidate;
+            }
+        }
+        return QString();
+    }();
+
+    QFont font;
+    if (!kResolvedFamily.isEmpty()) {
+        font.setFamily(kResolvedFamily);
+    }
+    font.setPixelSize(pixelSize);
+    font.setWeight(weight);
+    return font;
+}
+
+QImage SsdChromeCache::decodeToplevelIcon(const Compositor& compositor, ViewId viewId, double scale)
+{
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->toplevel.isValid()) {
+        return {};
+    }
+    const XdgToplevelCold* const tlc = compositor.xdgToplevels().cold(vh->toplevel);
+    if (!tlc) {
+        return {};
+    }
+    const ToplevelIconData& icon = tlc->icon;
+    const std::int32_t targetPx = std::max<std::int32_t>(16, static_cast<std::int32_t>(std::lround(16.0 * scale)));
+
+    if (!icon.buffers.empty()) {
+        const ToplevelIconBufferEntry* best = nullptr;
+        std::int32_t bestScore = std::numeric_limits<std::int32_t>::max();
+        for (const ToplevelIconBufferEntry& buf : icon.buffers) {
+            const std::int32_t rowStride = buf.stride > 0 ? buf.stride : (buf.width * 4);
+            if (buf.width <= 0 || buf.height <= 0 || rowStride < buf.width * 4
+                || buf.pixels.size() < static_cast<std::size_t>(rowStride) * static_cast<std::size_t>(buf.height)) {
+                continue;
+            }
+            const std::int32_t edge = std::max(buf.width, buf.height);
+            const std::int32_t diff = edge - targetPx;
+            const std::int32_t score = (diff >= 0) ? diff : (10000 - diff);
+            if (score < bestScore) {
+                bestScore = score;
+                best = &buf;
+            }
+        }
+        if (best) {
+            const std::int32_t rowStride = best->stride > 0 ? best->stride : (best->width * 4);
+            QImage::Format fmt = QImage::Format_ARGB32_Premultiplied;
+            if (best->shmFormat == 1u /* WL_SHM_FORMAT_XRGB8888 */) {
+                fmt = QImage::Format_RGB32;
+            } else if (best->shmFormat == 0x34324258u /* WL_SHM_FORMAT_XBGR8888 */) {
+                fmt = QImage::Format_RGBX8888;
+            } else if (best->shmFormat == 0x34324241u /* WL_SHM_FORMAT_ABGR8888 */) {
+                fmt = QImage::Format_RGBA8888_Premultiplied;
+            }
+            QImage raw(best->pixels.data(), best->width, best->height, rowStride, fmt);
+            return raw.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        }
+    }
+
+    if (!icon.name.empty()) {
+        const QIcon themed = QIcon::fromTheme(QString::fromStdString(icon.name));
+        if (!themed.isNull()) {
+            return themed.pixmap(targetPx, targetPx).toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        }
+    }
+    return {};
+}
+
+QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t logicalHeight, double scale,
+                                         const QString& title, const QImage& iconImage, float focusFade,
+                                         SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
+                                         const DecorationStyle& style)
+{
+    const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+    const int pxW = std::max(1, static_cast<int>(std::lround(static_cast<double>(logicalWidth) * effScale)));
+    const int pxH = std::max(1, static_cast<int>(std::lround(static_cast<double>(logicalHeight) * effScale)));
+
+    QImage img(pxW, pxH, QImage::Format_RGBA8888_Premultiplied);
+    img.fill(Qt::transparent);
+
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.scale(static_cast<qreal>(pxW) / static_cast<qreal>(std::max(1, logicalWidth)),
+            static_cast<qreal>(pxH) / static_cast<qreal>(std::max(1, logicalHeight)));
+
+    // Surface background fill.
+    const QColor bg = lerpColor(style.inactiveTitleColor, style.activeTitleColor, focusFade);
+    p.fillRect(QRectF(0.0, 0.0, static_cast<qreal>(logicalWidth), static_cast<qreal>(logicalHeight)), bg);
+
+    const QColor textCol = lerpColor(style.mutedTextColor, style.textColor, focusFade);
+    const QColor hoverFill = colorFromRgba(style.hoverFillColor);
+
+    // Leading 16 px toplevel icon (Metrics.padCard = 16, Metrics.iconSmall = 16, Metrics.iconGap = 10).
+    qreal titleLeft = 16.0;
+    if (!iconImage.isNull()) {
+        const qreal iconSize = 16.0;
+        const qreal iconX = 16.0;
+        const qreal iconY = (static_cast<qreal>(logicalHeight) - iconSize) * 0.5;
+        p.drawImage(QRectF(iconX, iconY, iconSize, iconSize), iconImage);
+        titleLeft = iconX + iconSize + 10.0;
+    }
+
+    // Trailing 3 monochrome 28 px buttons matching WindowFrame.qml (rightMargin = 8, spacing = 2).
+    qreal titleRight = static_cast<qreal>(logicalWidth) - 8.0;
+    if (showButtons) {
+        const qreal btnSize = static_cast<qreal>(std::clamp<std::int32_t>(logicalHeight - 10, 12, 28));
+        const qreal btnGap = 2.0;
+        const qreal rightMargin = 8.0;
+        const qreal btnY = (static_cast<qreal>(logicalHeight) - btnSize) * 0.5;
+        const qreal closeX = static_cast<qreal>(logicalWidth) - rightMargin - btnSize;
+        const qreal maxX = closeX - btnGap - btnSize;
+        const qreal minX = maxX - btnGap - btnSize;
+        titleRight = minX - 8.0;
+
+        drawWindowButtonGlyph(p, SsdButton::Minimize, QRectF(minX, btnY, btnSize, btnSize), textCol, hoverFill,
+                              hoveredButton == SsdButton::Minimize, pressedButton == SsdButton::Minimize);
+        drawWindowButtonGlyph(p, SsdButton::Maximize, QRectF(maxX, btnY, btnSize, btnSize), textCol, hoverFill,
+                              hoveredButton == SsdButton::Maximize, pressedButton == SsdButton::Maximize);
+        drawWindowButtonGlyph(p, SsdButton::Close, QRectF(closeX, btnY, btnSize, btnSize), textCol, hoverFill,
+                              hoveredButton == SsdButton::Close, pressedButton == SsdButton::Close);
+    }
+
+    // 12 px DemiBold elided title (Metrics.textLabel = 12, Metrics.weightStrong = Font.DemiBold).
+    const qreal availW = titleRight - titleLeft;
+    if (!title.isEmpty() && availW > 8.0) {
+        const QFont uiFont = resolveUiFont(12, QFont::DemiBold);
+        p.setFont(uiFont);
+        p.setPen(textCol);
+        const QFontMetricsF fm(uiFont);
+        const QString elided = fm.elidedText(title, Qt::ElideRight, availW);
+        p.drawText(QRectF(titleLeft, 0.0, availW, static_cast<qreal>(logicalHeight)),
+                   Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided);
+    }
+
+    p.end();
+    return img;
+}
+
+QImage SsdChromeCache::rasterizeTabChips(const RectI& barRectLogical, const std::vector<RectI>& segmentRectsLogical,
+                                         const std::vector<QString>& titles, int currentIndex,
+                                         const std::vector<bool>& urgentFlags, double scale,
+                                         const TabIndicatorConfig& config, const DecorationStyle& style)
+{
+    const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+    const int pxW = std::max(1, static_cast<int>(std::lround(static_cast<double>(barRectLogical.width) * effScale)));
+    const int pxH = std::max(1, static_cast<int>(std::lround(static_cast<double>(barRectLogical.height) * effScale)));
+
+    QImage img(pxW, pxH, QImage::Format_RGBA8888_Premultiplied);
+    img.fill(Qt::transparent);
+
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+    p.scale(static_cast<qreal>(pxW) / static_cast<qreal>(std::max(1, barRectLogical.width)),
+            static_cast<qreal>(pxH) / static_cast<qreal>(std::max(1, barRectLogical.height)));
+
+    const bool vertical = (config.edge == TabIndicatorEdge::Left);
+    const qreal radius = static_cast<qreal>(config.chipRadiusPx);
+    const QFont chipFont = resolveUiFont(12, QFont::DemiBold);
+    const QFontMetricsF fm(chipFont);
+
+    const QColor accentCol = colorFromRgba(style.accentColor);
+    const QColor dangerCol = colorFromRgba(style.dangerColor);
+    const QColor shellCol = colorFromRgba(style.shellSurfaceColor);
+    const QColor lineCol = colorFromRgba(style.inactiveBorderColor);
+    const QColor inkCol = colorFromRgba(style.inkColor);
+    const QColor mutedCol = colorFromRgba(style.mutedTextColor);
+
+    const std::size_t count = std::min(segmentRectsLogical.size(), titles.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        const RectI& seg = segmentRectsLogical[i];
+        const QRectF localRect(static_cast<qreal>(seg.x - barRectLogical.x),
+                               static_cast<qreal>(seg.y - barRectLogical.y), static_cast<qreal>(seg.width),
+                               static_cast<qreal>(seg.height));
+        const bool isCurrent = (static_cast<int>(i) == currentIndex);
+        const bool isUrgent = (i < urgentFlags.size() && urgentFlags[i]);
+
+        const QColor fill = isUrgent ? dangerCol : (isCurrent ? accentCol : shellCol);
+        p.setBrush(fill);
+        if (!isCurrent && !isUrgent) {
+            p.setPen(QPen(lineCol, 1.0));
+            p.drawRoundedRect(localRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        } else {
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(localRect, radius, radius);
+        }
+
+        const qreal textExtent = (vertical ? localRect.height() : localRect.width()) - 16.0;
+        if (textExtent > 6.0 && !titles[i].isEmpty()) {
+            p.save();
+            p.setFont(chipFont);
+            p.setPen((isCurrent || isUrgent) ? inkCol : mutedCol);
+            const QString elided = fm.elidedText(titles[i], Qt::ElideRight, textExtent);
+            p.translate(localRect.center());
+            if (vertical) {
+                p.rotate(-90.0);
+            }
+            const qreal thickness = vertical ? localRect.width() : localRect.height();
+            p.drawText(QRectF(-textExtent * 0.5, -thickness * 0.5, textExtent, thickness),
+                       Qt::AlignCenter | Qt::TextSingleLine, elided);
+            p.restore();
+        }
+    }
+
+    p.end();
+    return img;
+}
+
+bool SsdChromeCache::prepareEntryTexture(Renderer& renderer, CachedTextureEntry& entry, const QImage& image,
+                                         std::vector<PendingUpload>& outUploads)
+{
+    if (!renderer.isInitialized() || !renderer.device() || !renderer.device()->rhi() || image.isNull()) {
+        return false;
+    }
+    QRhi* const rhi = renderer.device()->rhi();
+    const QSize imgSize = image.size();
+    const bool needCreate = (!entry.texture || entry.texture->pixelSize() != imgSize);
+    if (needCreate) {
+        if (entry.externalId != 0) {
+            renderer.unregisterExternalTexture(entry.externalId);
+            entry.externalId = 0;
+        }
+        if (entry.texture) {
+            renderer.device()->deferredDestroy().enqueue(std::move(entry.texture), renderer.frameSerial());
+        }
+        entry.texture.reset(rhi->newTexture(QRhiTexture::RGBA8, imgSize, 1, QRhiTexture::UsedAsTransferSource));
+        if (!entry.texture || !entry.texture->create()) {
+            entry.texture.reset();
+            return false;
+        }
+        entry.externalId = renderer.registerExternalTexture(entry.texture.get(), /*yInverted=*/false);
+        if (entry.externalId == 0) {
+            entry.texture.reset();
+            return false;
+        }
+    }
+
+    QImage rgba = (image.format() == QImage::Format_RGBA8888_Premultiplied)
+        ? image
+        : image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    outUploads.push_back(PendingUpload{entry.texture.get(), std::move(rgba)});
+    return true;
+}
+
+void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
+{
+    if (!renderer.isInitialized() || !renderer.device() || !renderer.device()->rhi()) {
+        return;
+    }
+    QRhi* const rhi = renderer.device()->rhi();
+    if (rhi->isRecordingFrame()) {
+        return;
+    }
+
+    std::vector<PendingUpload> pendingUploads;
+    std::vector<std::pair<ViewId, TitlebarKey>> updatedTitlebars;
+    std::vector<std::pair<TabGroupId, TabChipKey>> updatedTabChips;
+
+    const DecorationStyle& style = compositor.decorationStyle();
+    const std::int32_t tbH = style.resolvedTitleBarHeight();
+
+    // 1. Synchronize cached SSD title bars for all mapped SSD views.
+    std::vector<ViewId> staleViews;
+    for (const auto& [vid, entry] : m_titlebars) {
+        const ViewHot* const vh = compositor.views().hot(vid);
+        const bool keep = vh && style.enabled && vh->serverDecorations && vh->mapped && !vh->noBorder
+            && !compositor.isViewFullscreen(vid) && tbH > 0 && vh->geometry.width > 0;
+        if (!keep) {
+            staleViews.push_back(vid);
+        }
+    }
+    for (const ViewId vid : staleViews) {
+        auto it = m_titlebars.find(vid);
+        if (it == m_titlebars.end()) {
+            continue;
+        }
+        compositor.setViewTitlebarTexture(vid, 0);
+        if (it->second.externalId != 0) {
+            renderer.unregisterExternalTexture(it->second.externalId);
+        }
+        if (it->second.texture) {
+            renderer.device()->deferredDestroy().enqueue(std::move(it->second.texture), renderer.frameSerial());
+        }
+        m_titlebars.erase(it);
+    }
+
+    if (style.enabled && tbH > 0) {
+        for (const ViewId vid : compositor.views().ids()) {
+            const ViewHot* const vh = compositor.views().hot(vid);
+            if (!vh || !vh->serverDecorations || !vh->mapped || vh->noBorder || compositor.isViewFullscreen(vid)
+                || vh->geometry.width <= 0) {
+                continue;
+            }
+            const double scale = outputScaleForView(compositor, *vh);
+            const std::int32_t pxW =
+                std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(vh->geometry.width * scale)));
+            const std::int32_t pxH = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(tbH * scale)));
+            const bool isActive = (compositor.activeView() == vid);
+            const float focusVal =
+                std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f);
+
+            TitlebarKey key;
+            key.pixelWidth = pxW;
+            key.pixelHeight = pxH;
+            key.scaleMilli = static_cast<std::int32_t>(std::lround(scale * 1000.0));
+            key.titlebarRevision = vh->titlebarCacheRevision;
+            key.iconRevision = vh->iconRevision;
+            key.themeRevision = style.themeRevision;
+            key.focusFadeByte = static_cast<std::uint8_t>(std::lround(focusVal * 255.0f));
+            key.hovered = vh->hoveredSsdButton;
+            key.pressed = vh->pressedSsdButton;
+            key.showButtons = vh->ssdButtonsVisible;
+
+            CachedTextureEntry& entry = m_titlebars[vid];
+            if (entry.externalId != 0 && entry.texture && entry.titleKey == key) {
+                if (vh->titlebarTextureId != entry.externalId) {
+                    compositor.setViewTitlebarTexture(vid, entry.externalId);
+                }
+                continue;
+            }
+
+            QString title;
+            if (const ViewCold* const vc = compositor.views().cold(vid)) {
+                title = QString::fromStdString(vc->title.empty() ? vc->appId : vc->title);
+            }
+            const QImage iconImg = decodeToplevelIcon(compositor, vid, scale);
+            const QImage rendered =
+                rasterizeTitlebar(vh->geometry.width, tbH, scale, title, iconImg, focusVal, vh->hoveredSsdButton,
+                                  vh->pressedSsdButton, vh->ssdButtonsVisible, style);
+            if (prepareEntryTexture(renderer, entry, rendered, pendingUploads)) {
+                updatedTitlebars.emplace_back(vid, key);
+            }
+        }
+    }
+
+    // 2. Synchronize cached chips-mode scroll tab indicator textures.
+    const TabIndicatorConfig& tabCfg = compositor.tabIndicatorConfig();
+    const bool wantChips = tabCfg.enabled && tabCfg.style == TabIndicatorStyle::Chips;
+    std::vector<TabGroupId> staleGroups;
+    for (const auto& [gid, entry] : m_tabChips) {
+        if (!wantChips || !compositor.tabGroups().alive(gid)) {
+            staleGroups.push_back(gid);
+        }
+    }
+    for (const TabGroupId gid : staleGroups) {
+        auto it = m_tabChips.find(gid);
+        if (it == m_tabChips.end()) {
+            continue;
+        }
+        if (compositor.tabGroups().alive(gid)) {
+            compositor.setTabGroupIndicatorTexture(gid, 0);
+        }
+        if (it->second.externalId != 0) {
+            renderer.unregisterExternalTexture(it->second.externalId);
+        }
+        if (it->second.texture) {
+            renderer.device()->deferredDestroy().enqueue(std::move(it->second.texture), renderer.frameSerial());
+        }
+        m_tabChips.erase(it);
+    }
+
+    if (wantChips) {
+        std::vector<RectI> segments;
+        for (const TabGroupId gid : compositor.tabGroups().ids()) {
+            const TabGroupHot* const gh = compositor.tabGroups().hot(gid);
+            const TabGroupCold* const gc = compositor.tabGroups().cold(gid);
+            if (!gh || !gc || gc->views.size() < 2) {
+                continue;
+            }
+            RectI barRect;
+            if (!compositor.computeTabIndicatorLayout(gid, barRect, segments)) {
+                continue;
+            }
+            const ViewHot* const activeVh = compositor.views().hot(gh->activeView);
+            const double scale = activeVh ? outputScaleForView(compositor, *activeVh) : 1.0;
+            const std::int32_t pxW =
+                std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(barRect.width * scale)));
+            const std::int32_t pxH =
+                std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(barRect.height * scale)));
+
+            TabChipKey key;
+            key.pixelWidth = pxW;
+            key.pixelHeight = pxH;
+            key.scaleMilli = static_cast<std::int32_t>(std::lround(scale * 1000.0));
+            key.indicatorRevision = gh->indicatorCacheRevision;
+            key.themeRevision = style.themeRevision;
+            key.style = tabCfg.style;
+            key.edge = tabCfg.edge;
+
+            CachedTextureEntry& entry = m_tabChips[gid];
+            if (entry.externalId != 0 && entry.texture && entry.tabKey == key) {
+                if (gh->indicatorTextureId != entry.externalId) {
+                    compositor.setTabGroupIndicatorTexture(gid, entry.externalId);
+                }
+                continue;
+            }
+
+            std::vector<QString> titles;
+            std::vector<bool> urgentFlags;
+            titles.reserve(gc->views.size());
+            urgentFlags.reserve(gc->views.size());
+            int currentIdx = 0;
+            for (std::size_t i = 0; i < gc->views.size(); ++i) {
+                const ViewId tabVid = gc->views[i];
+                if (tabVid == gh->activeView) {
+                    currentIdx = static_cast<int>(i);
+                }
+                const ViewHot* const tvh = compositor.views().hot(tabVid);
+                urgentFlags.push_back(tvh && tvh->urgent);
+                QString label;
+                if (const ViewCold* const tvc = compositor.views().cold(tabVid)) {
+                    label = QString::fromStdString(tvc->title.empty() ? tvc->appId : tvc->title);
+                }
+                titles.push_back(label);
+            }
+
+            const QImage rendered =
+                rasterizeTabChips(barRect, segments, titles, currentIdx, urgentFlags, scale, tabCfg, style);
+            if (prepareEntryTexture(renderer, entry, rendered, pendingUploads)) {
+                updatedTabChips.emplace_back(gid, key);
+            }
+        }
+    }
+
+    if (pendingUploads.empty()) {
+        return;
+    }
+
+    // Batch all dirty titlebar and tab-chip uploads into a single QRhi offscreen submission.
+    QRhiCommandBuffer* cb = nullptr;
+    const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+    if (beginRes != QRhi::FrameOpSuccess || !cb) {
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            renderer.markDeviceLost();
+        }
+        return;
+    }
+    QRhiResourceUpdateBatch* const batch = rhi->nextResourceUpdateBatch();
+    if (!batch) {
+        (void)rhi->endOffscreenFrame();
+        return;
+    }
+    for (const PendingUpload& up : pendingUploads) {
+        if (up.texture && !up.rgbaImage.isNull()) {
+            batch->uploadTexture(up.texture, up.rgbaImage);
+        }
+    }
+    cb->resourceUpdate(batch);
+    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+    if (endRes != QRhi::FrameOpSuccess) {
+        if (endRes == QRhi::FrameOpDeviceLost) {
+            renderer.markDeviceLost();
+        }
+        return;
+    }
+
+    for (const auto& [vid, key] : updatedTitlebars) {
+        if (auto it = m_titlebars.find(vid); it != m_titlebars.end() && it->second.externalId != 0) {
+            it->second.titleKey = key;
+            ++m_titlebarRasterizeCount;
+            compositor.setViewTitlebarTexture(vid, it->second.externalId);
+        }
+    }
+    for (const auto& [gid, key] : updatedTabChips) {
+        if (auto it = m_tabChips.find(gid); it != m_tabChips.end() && it->second.externalId != 0) {
+            it->second.tabKey = key;
+            ++m_tabChipRasterizeCount;
+            compositor.setTabGroupIndicatorTexture(gid, it->second.externalId);
+        }
+    }
+}
+
+void SsdChromeCache::releaseGpuResources(Compositor* compositor, Renderer* renderer, bool deferDestroy)
+{
+    const bool canDefer = deferDestroy && renderer && renderer->isInitialized() && renderer->device() != nullptr;
+    for (auto& [vid, entry] : m_titlebars) {
+        if (compositor && compositor->views().alive(vid)) {
+            compositor->setViewTitlebarTexture(vid, 0);
+        }
+        if (renderer && entry.externalId != 0) {
+            renderer->unregisterExternalTexture(entry.externalId);
+        }
+        entry.externalId = 0;
+        if (entry.texture) {
+            if (canDefer) {
+                renderer->device()->deferredDestroy().enqueue(std::move(entry.texture), renderer->frameSerial());
+            } else {
+                entry.texture.reset();
+            }
+        }
+    }
+    m_titlebars.clear();
+
+    for (auto& [gid, entry] : m_tabChips) {
+        if (compositor && compositor->tabGroups().alive(gid)) {
+            compositor->setTabGroupIndicatorTexture(gid, 0);
+        }
+        if (renderer && entry.externalId != 0) {
+            renderer->unregisterExternalTexture(entry.externalId);
+        }
+        entry.externalId = 0;
+        if (entry.texture) {
+            if (canDefer) {
+                renderer->device()->deferredDestroy().enqueue(std::move(entry.texture), renderer->frameSerial());
+            } else {
+                entry.texture.reset();
+            }
+        }
+    }
+    m_tabChips.clear();
+}
+
+} // namespace Phosphor

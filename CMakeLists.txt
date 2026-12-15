@@ -499,6 +499,10 @@ add_library(phosphor_gpu STATIC
     src/gpu/motionruntime.cpp
     src/gpu/AnimationPackController.h
     src/gpu/animationpackcontroller.cpp
+    src/gpu/SsdChromeCache.h
+    src/gpu/ssdchromecache.cpp
+    src/gpu/SurfaceDecorationController.h
+    src/gpu/surfacedecorationcontroller.cpp
     src/gpu/RenderTargetPool.h
     src/gpu/rendertargetpool.cpp
     src/gpu/HeadlessSwapchain.h
@@ -543,6 +547,7 @@ target_link_libraries(phosphor_gpu
         PhosphorPaths::PhosphorPaths
         PhosphorRendering::Core
         PhosphorShaders::PhosphorShaders
+        PhosphorSurface::PhosphorSurface
         Qt6::Concurrent
         Qt6::Core
         Qt6::Gui

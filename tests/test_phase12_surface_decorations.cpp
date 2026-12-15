@@ -1,0 +1,1001 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <core/Compositor.h>
+#include <core/DecorationStyle.h>
+#include <core/Effects.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/Renderer.h>
+#include <gpu/SurfaceDecorationController.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+
+#include <PhosphorSurface/DecorationProfile.h>
+#include <PhosphorSurface/DecorationProfileTree.h>
+
+#include <QColor>
+#include <QGuiApplication>
+#include <QImage>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <QtPlugin>
+#include <QtTest>
+
+#include <wayland-client.h>
+
+#include "xdg-shell-client-protocol.h"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+using namespace Phosphor;
+
+namespace {
+
+struct ScopedTestEnv
+{
+    QTemporaryDir dir;
+    QByteArray prevRuntime;
+    bool hadRuntime = false;
+
+    ScopedTestEnv()
+    {
+        hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+        if (hadRuntime) {
+            prevRuntime = qgetenv("XDG_RUNTIME_DIR");
+        }
+        if (dir.isValid()) {
+            qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8());
+        }
+    }
+
+    ~ScopedTestEnv()
+    {
+        if (hadRuntime) {
+            qputenv("XDG_RUNTIME_DIR", prevRuntime);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+    }
+};
+
+OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h)
+{
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = w;
+    spec.height = h;
+    spec.refreshMilliHz = 60000;
+    spec.scale = 1.0;
+    return spec;
+}
+
+int createShmFile(std::size_t bytes)
+{
+    char tmpl[] = "/tmp/phosphor-p12-surf-XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    if (fd < 0) {
+        return -1;
+    }
+    ::unlink(tmpl);
+    if (::ftruncate(fd, static_cast<off_t>(bytes)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+struct ShmClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+
+    static void onGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
+    {
+        auto* self = static_cast<ShmClient*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            self->compositor = static_cast<wl_compositor*>(
+                wl_registry_bind(reg, name, &wl_compositor_interface, std::min<std::uint32_t>(ver, 4)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            self->wmBase = static_cast<xdg_wm_base*>(
+                wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(ver, 2)));
+        }
+    }
+
+    static void onGlobalRemove(void*, wl_registry*, std::uint32_t)
+    {
+    }
+
+    static void onPing(void*, xdg_wm_base* base, std::uint32_t serial)
+    {
+        xdg_wm_base_pong(base, serial);
+    }
+
+    bool connectTo(Compositor& comp)
+    {
+        display = wl_display_connect(comp.display().socketName().c_str());
+        if (!display) {
+            return false;
+        }
+        static constexpr wl_registry_listener regListener{&ShmClient::onGlobal, &ShmClient::onGlobalRemove};
+        registry = wl_display_get_registry(display);
+        wl_registry_add_listener(registry, &regListener, this);
+        pump(comp);
+        if (wmBase) {
+            static constexpr xdg_wm_base_listener wmListener{&ShmClient::onPing};
+            xdg_wm_base_add_listener(wmBase, &wmListener, this);
+        }
+        return compositor && shm && wmBase;
+    }
+
+    void pump(Compositor& comp, int rounds = 12)
+    {
+        if (!display) {
+            return;
+        }
+        wl_display_flush(display);
+        for (int i = 0; i < rounds; ++i) {
+            comp.display().dispatchPending(0);
+            comp.applyCommits();
+            wl_display_flush(display);
+            if (wl_display_prepare_read(display) == 0) {
+                pollfd pfd{wl_display_get_fd(display), POLLIN, 0};
+                if (::poll(&pfd, 1, 2) > 0) {
+                    wl_display_read_events(display);
+                } else {
+                    wl_display_cancel_read(display);
+                }
+            }
+            wl_display_dispatch_pending(display);
+        }
+        comp.display().dispatchPending(0);
+        comp.applyCommits();
+    }
+
+    struct Window
+    {
+        wl_surface* surface = nullptr;
+        xdg_surface* xdgSurface = nullptr;
+        xdg_toplevel* toplevel = nullptr;
+        wl_shm_pool* pool = nullptr;
+        wl_buffer* buffer = nullptr;
+        void* shmMem = nullptr;
+        std::size_t shmBytes = 0;
+        std::uint32_t lastConfigureSerial = 0;
+        int closeCount = 0;
+
+        static void onXdgConfigure(void* data, xdg_surface* xs, std::uint32_t serial)
+        {
+            auto* w = static_cast<Window*>(data);
+            w->lastConfigureSerial = serial;
+            xdg_surface_ack_configure(xs, serial);
+        }
+        static void onToplevelConfigure(void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*)
+        {
+        }
+        static void onToplevelClose(void* data, xdg_toplevel*)
+        {
+            auto* w = static_cast<Window*>(data);
+            ++w->closeCount;
+        }
+    };
+
+    bool createWindow(Compositor& comp, Window& out, std::int32_t w, std::int32_t h, std::uint32_t argbPixel,
+                      const char* title = "Test Window")
+    {
+        out.surface = wl_compositor_create_surface(compositor);
+        out.xdgSurface = xdg_wm_base_get_xdg_surface(wmBase, out.surface);
+        static constexpr xdg_surface_listener xsl{&Window::onXdgConfigure};
+        xdg_surface_add_listener(out.xdgSurface, &xsl, &out);
+        out.toplevel = xdg_surface_get_toplevel(out.xdgSurface);
+        static constexpr xdg_toplevel_listener xtl{&Window::onToplevelConfigure, &Window::onToplevelClose, nullptr,
+                                                   nullptr};
+        xdg_toplevel_add_listener(out.toplevel, &xtl, &out);
+        if (title) {
+            xdg_toplevel_set_title(out.toplevel, title);
+        }
+        wl_surface_commit(out.surface);
+        pump(comp);
+
+        const std::int32_t stride = w * 4;
+        out.shmBytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
+        const int fd = createShmFile(out.shmBytes);
+        if (fd < 0) {
+            return false;
+        }
+        out.shmMem = ::mmap(nullptr, out.shmBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (out.shmMem == MAP_FAILED) {
+            out.shmMem = nullptr;
+            ::close(fd);
+            return false;
+        }
+        auto* px = static_cast<std::uint32_t*>(out.shmMem);
+        for (std::int32_t i = 0; i < w * h; ++i) {
+            px[i] = argbPixel;
+        }
+        out.pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(out.shmBytes));
+        ::close(fd);
+        out.buffer = wl_shm_pool_create_buffer(out.pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        wl_surface_attach(out.surface, out.buffer, 0, 0);
+        wl_surface_damage_buffer(out.surface, 0, 0, w, h);
+        wl_surface_commit(out.surface);
+        pump(comp);
+        return true;
+    }
+
+    void destroyWindow(Window& w)
+    {
+        if (w.buffer) {
+            wl_buffer_destroy(w.buffer);
+            w.buffer = nullptr;
+        }
+        if (w.pool) {
+            wl_shm_pool_destroy(w.pool);
+            w.pool = nullptr;
+        }
+        if (w.shmMem) {
+            ::munmap(w.shmMem, w.shmBytes);
+            w.shmMem = nullptr;
+        }
+        if (w.toplevel) {
+            xdg_toplevel_destroy(w.toplevel);
+            w.toplevel = nullptr;
+        }
+        if (w.xdgSurface) {
+            xdg_surface_destroy(w.xdgSurface);
+            w.xdgSurface = nullptr;
+        }
+        if (w.surface) {
+            wl_surface_destroy(w.surface);
+            w.surface = nullptr;
+        }
+    }
+
+    void disconnect()
+    {
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+            wmBase = nullptr;
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+            shm = nullptr;
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+            compositor = nullptr;
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+            registry = nullptr;
+        }
+        if (display) {
+            wl_display_disconnect(display);
+            display = nullptr;
+        }
+    }
+};
+
+struct TestRig
+{
+    ScopedTestEnv env;
+    Compositor comp;
+    GpuDevice gpu;
+    Renderer renderer;
+    SurfaceDecorationController surfaceCtrl;
+    OutputId outId;
+    bool initialized = false;
+
+    bool init(std::int32_t w = 640, std::int32_t h = 480, bool enableValidation = false)
+    {
+        if (!comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(w, h)}))) {
+            return false;
+        }
+        if (!gpu.initVulkan(enableValidation, /*preferSoftware=*/true)) {
+            return false;
+        }
+        if (!renderer.init(&gpu)) {
+            return false;
+        }
+        renderer.attachCompositor(comp);
+        for (const OutputId oid : comp.outputs().ids()) {
+            if (const OutputHot* const oh = comp.outputs().hot(oid)) {
+                outId = oid;
+                renderer.onOutputAdded(oid, oh->pixelWidth, oh->pixelHeight);
+                break;
+            }
+        }
+        surfaceCtrl.attach(comp, renderer);
+        surfaceCtrl.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR));
+        initialized = outId.isValid();
+        return initialized;
+    }
+
+    ~TestRig()
+    {
+        surfaceCtrl.detach();
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        gpu.shutdown();
+        comp.shutdown();
+    }
+
+    bool waitForPackBaked(const QString& packId, int timeoutMs = 15000)
+    {
+        const std::uint64_t progId = surfaceCtrl.requestBakePack(packId);
+        if (progId == 0) {
+            return false;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto prog = renderer.shaderBaker().lookup(progId);
+            if (prog && prog->state == ShaderBakeState::Ready) {
+                return true;
+            }
+            if (prog && prog->state == ShaderBakeState::Failed) {
+                qWarning("Surface pack '%s' failed to bake: %s", qUtf8Printable(packId), qUtf8Printable(prog->error));
+                return false;
+            }
+            QTest::qSleep(10);
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+class Phase12SurfaceDecorationsTest : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void bakeAllBundledSurfacePacksOffMainThread();
+    void designLanguageSsdTitlebarChromeAndInteractions();
+    void singlePackAndPaddedOuterCanvasAndFrozenCloseGhost();
+    void dualKawaseBackdropBlurTiledStaticAndFloatingLive();
+    void multiPackChainAndLeadingStaticPrefixCacheAndPausedTime();
+    void scrollTabIndicatorsBarAndChipsModesAndClickHitTest();
+};
+
+void Phase12SurfaceDecorationsTest::bakeAllBundledSurfacePacksOffMainThread()
+{
+    TestRig rig;
+    QVERIFY(rig.init(320, 240));
+
+    const QStringList packIds = rig.surfaceCtrl.availablePackIds();
+    QVERIFY2(packIds.size() >= 25,
+             qPrintable(QStringLiteral("Expected >= 25 bundled surface packs, found %1").arg(packIds.size())));
+
+    // Verify the 7-pass Dual Kawase packs declare multipass with 7 resolved buffer shaders.
+    const QStringList kawasePacks{
+        QStringLiteral("blur"),           QStringLiteral("frosted-glass"), QStringLiteral("glass"),
+        QStringLiteral("phosphor-glass"), QStringLiteral("rain-glass"),    QStringLiteral("rippled-glass"),
+    };
+    for (const QString& kp : kawasePacks) {
+        QVERIFY2(rig.surfaceCtrl.registry().hasEffect(kp), qPrintable(QStringLiteral("Missing pack %1").arg(kp)));
+        const auto eff = rig.surfaceCtrl.registry().effect(kp);
+        QVERIFY(eff.isMultipass);
+        QVERIFY(eff.needsBackdrop);
+        QCOMPARE(eff.bufferShaderPaths.size(), 7);
+    }
+
+    const int queued = rig.surfaceCtrl.requestBakeAllPacks();
+    QCOMPARE(queued, packIds.size());
+
+    QStringList failures;
+    for (const QString& id : packIds) {
+        if (!rig.waitForPackBaked(id, 30000)) {
+            failures.append(id);
+        }
+    }
+    QVERIFY2(failures.isEmpty(),
+             qPrintable(QStringLiteral("Failed to bake surface packs: %1").arg(failures.join(QStringLiteral(", ")))));
+    QCOMPARE(rig.renderer.shaderBaker().mainThreadBakeCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractions()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+
+    // Verify WindowFrame.qml design-language defaults on DecorationStyle.
+    DecorationStyle style = rig.comp.decorationStyle();
+    QCOMPARE(style.titleBarHeight, 42);
+    QCOMPARE(style.resolvedTitleBarHeight(), 42);
+    QCOMPARE(style.borderWidth, 2);
+    QCOMPARE(style.inactiveBorderWidth, 1);
+    QCOMPARE(style.cornerRadii[0], std::uint16_t{14});
+    QCOMPARE(style.focusFadeMs, std::uint32_t{160});
+    QVERIFY(!style.shadowEnabled);
+
+    style.compact = true;
+    QCOMPARE(style.resolvedTitleBarHeight(), 38);
+    style.compact = false;
+    style.enabled = true;
+    rig.comp.setDecorationStyle(style);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 300, 180, 0xFF102030u,
+                                "Phosphor Surface Chrome Verification Title That Elides Cleanly"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(vid, RectI{120, 100, 300, 180});
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.focusView(vid);
+
+    // Attach a 16x16 solid bright magenta xdg_toplevel_icon_v1 buffer.
+    QImage iconImg(16, 16, QImage::Format_ARGB32_Premultiplied);
+    iconImg.fill(QColor(0xFF, 0x20, 0xE0, 0xFF));
+    ToplevelIconBufferEntry iconBuf;
+    iconBuf.width = 16;
+    iconBuf.height = 16;
+    iconBuf.stride = 16 * 4;
+    iconBuf.shmFormat = WL_SHM_FORMAT_ARGB8888;
+    iconBuf.scale = 1;
+    iconBuf.pixels.resize(16u * 16u * 4u);
+    for (int y = 0; y < 16; ++y) {
+        std::memcpy(iconBuf.pixels.data() + static_cast<std::size_t>(y) * 64u, iconImg.constScanLine(y), 64u);
+    }
+    ToplevelIconData iconData;
+    iconData.name = "phosphor-test-icon";
+    iconData.buffers.push_back(std::move(iconBuf));
+    const ViewHot* const initialVh = rig.comp.views().hot(vid);
+    QVERIFY(initialVh != nullptr && initialVh->toplevel.isValid());
+    rig.comp.setToplevelIcon(initialVh->toplevel, std::move(iconData));
+
+    // Frame 1: rasterizes SSD titlebar once.
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 16, /*forceRenderAll=*/true) >= 1u);
+    QCOMPARE(rig.surfaceCtrl.chromeCache().titlebarRasterizeCount(), std::uint64_t{1});
+
+    QImage frame1;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, frame1));
+    QCOMPARE(frame1.size(), QSize(640, 480));
+
+    // Verify magenta icon pixels appear inside the 42 px title bar (y in [58, 100), x around 120 + 14..30).
+    int magentaIconPixels = 0;
+    for (int y = 58; y < 100; ++y) {
+        for (int x = 128; x < 156; ++x) {
+            const QColor c = frame1.pixelColor(x, y);
+            if (c.red() > 200 && c.blue() > 180 && c.green() < 80) {
+                ++magentaIconPixels;
+            }
+        }
+    }
+    QVERIFY2(magentaIconPixels >= 100,
+             qPrintable(QStringLiteral("Expected magenta icon pixels, got %1").arg(magentaIconPixels)));
+
+    // Verify bright elided title text pixels appear to the right of the icon.
+    int titleTextPixels = 0;
+    for (int y = 62; y < 96; ++y) {
+        for (int x = 158; x < 310; ++x) {
+            const QColor c = frame1.pixelColor(x, y);
+            if (c.red() > 100 && c.green() > 120 && c.blue() > 140) {
+                ++titleTextPixels;
+            }
+        }
+    }
+    QVERIFY2(titleTextPixels >= 20,
+             qPrintable(QStringLiteral("Expected title text pixels, got %1").arg(titleTextPixels)));
+
+    // Idle frame: ZERO re-rasterizations when state is unchanged!
+    (void)rig.renderer.renderFrame(rig.comp, 32, /*forceRenderAll=*/true);
+    QCOMPARE(rig.surfaceCtrl.chromeCache().titlebarRasterizeCount(), std::uint64_t{1});
+
+    // Verify 160 ms focus fade launch on focus loss when animations are enabled.
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = true;
+    rig.comp.setEffectsConfig(fx);
+    rig.comp.focusView(ViewId{});
+    const ViewHot* vh = rig.comp.views().hot(vid);
+    QVERIFY(vh != nullptr);
+    QVERIFY(vh->focusFadeActive);
+    QCOMPARE(vh->focusFadeTarget, 0.0f);
+    // Mid-fade (~80 ms): focusFade is strictly between 0 and 1.
+    const std::uint64_t midNs = vh->focusFadeStartNs + 80'000'000ULL;
+    (void)rig.comp.advanceEffects(midNs);
+    QVERIFY(vh->focusFade > 0.1f && vh->focusFade < 0.9f);
+    // Complete fade (>160 ms): settles at 0.0.
+    (void)rig.comp.advanceEffects(vh->focusFadeStartNs + 200'000'000ULL);
+    QVERIFY(!vh->focusFadeActive);
+    QVERIFY(std::abs(vh->focusFade) < 1e-4f);
+
+    // Refocus, settle focus fade, render baseline frame, then verify hover-triggered re-rasterization (+1 exact).
+    fx.animationsEnabled = false;
+    rig.comp.setEffectsConfig(fx);
+    rig.comp.focusView(vid);
+    QVERIFY(!vh->focusFadeActive);
+    (void)rig.renderer.renderFrame(rig.comp, 45, /*forceRenderAll=*/true);
+    const std::uint64_t beforeHover = rig.surfaceCtrl.chromeCache().titlebarRasterizeCount();
+
+    const NodeHot* const rootNode = rig.comp.scene().hot(vh->viewRootNode);
+    const NodeHot* const closeNode = rig.comp.scene().hot(vh->ssdBtnCloseNode);
+    QVERIFY(rootNode != nullptr && closeNode != nullptr);
+    const double closeCx = static_cast<double>(rootNode->localGeometry.x + closeNode->localGeometry.x)
+        + closeNode->localGeometry.width * 0.5;
+    const double closeCy = static_cast<double>(rootNode->localGeometry.y + closeNode->localGeometry.y)
+        + closeNode->localGeometry.height * 0.5;
+
+    // Hover over Close button -> sets hoveredSsdButton and re-rasterizes with hover pill.
+    rig.comp.injectPointerMotionAbsolute(50, closeCx, closeCy);
+    QCOMPARE(vh->hoveredSsdButton, SsdButton::Close);
+    (void)rig.renderer.renderFrame(rig.comp, 50, /*forceRenderAll=*/true);
+    QCOMPARE(rig.surfaceCtrl.chromeCache().titlebarRasterizeCount(), beforeHover + 1);
+
+    // Press Close -> sets pressedSsdButton, does NOT send close yet; drag off and release -> cancels!
+    rig.comp.injectPointerButton(60, 0x110 /* BTN_LEFT */, true);
+    QCOMPARE(vh->pressedSsdButton, SsdButton::Close);
+    client.pump(rig.comp);
+    QCOMPARE(win.closeCount, 0);
+
+    rig.comp.injectPointerMotionAbsolute(65, closeCx - 60.0, closeCy);
+    rig.comp.injectPointerButton(70, 0x110 /* BTN_LEFT */, false);
+    QCOMPARE(vh->pressedSsdButton, SsdButton::None);
+    client.pump(rig.comp);
+    QCOMPARE(win.closeCount, 0);
+
+    // Press and release inside Close -> triggers close request!
+    rig.comp.injectPointerMotionAbsolute(80, closeCx, closeCy);
+    rig.comp.injectPointerButton(85, 0x110 /* BTN_LEFT */, true);
+    rig.comp.injectPointerButton(90, 0x110 /* BTN_LEFT */, false);
+    client.pump(rig.comp);
+    QCOMPARE(win.closeCount, 1);
+}
+
+void Phase12SurfaceDecorationsTest::singlePackAndPaddedOuterCanvasAndFrozenCloseGhost()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("border")));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("glow")));
+
+    // Configure ["border", "glow"] on window.tiled with 24 px bright cyan outer glow.
+    PhosphorSurfaceShaders::DecorationProfile prof;
+    prof.chain = QStringList{QStringLiteral("border"), QStringLiteral("glow")};
+    QVariantMap glowParams;
+    glowParams.insert(QStringLiteral("glowSize"), 24);
+    glowParams.insert(QStringLiteral("glowStrength"), 1.8);
+    glowParams.insert(QStringLiteral("glowColor"), QStringLiteral("#ff00ffff"));
+    QVariantMap borderParams;
+    borderParams.insert(QStringLiteral("borderWidth"), 4);
+    borderParams.insert(QStringLiteral("activeColor"), QStringLiteral("#ff00ffff"));
+    QVariantMap allParams;
+    allParams.insert(QStringLiteral("border"), borderParams);
+    allParams.insert(QStringLiteral("glow"), glowParams);
+    prof.parameters = allParams;
+
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window.tiled"), prof);
+    rig.surfaceCtrl.setDecorationTree(tree);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 160, 0xFF0A1020u, "Glow Window"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 160});
+    rig.comp.setViewServerDecorations(vid, false);
+    rig.comp.focusView(vid);
+
+    // Frame 1: renders base + border + glow offscreen and populates all-static composite cache.
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 16, /*forceRenderAll=*/true) >= 1u);
+    QVERIFY(rig.surfaceCtrl.augmentedChainCount() >= std::uint64_t{1});
+
+    QImage img;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, img));
+
+    // Verify outer glow halo renders OUTSIDE vh->geometry (x in [182, 198), y around 240) above background!
+    const QColor bgRef = img.pixelColor(20, 20);
+    int haloCyanPixels = 0;
+    for (int x = 182; x < 199; ++x) {
+        const QColor c = img.pixelColor(x, 240);
+        if ((c.green() - bgRef.green() > 15) || (c.blue() - bgRef.blue() > 15)) {
+            ++haloCyanPixels;
+        }
+    }
+    QVERIFY2(haloCyanPixels >= 4,
+             qPrintable(QStringLiteral("Expected outer glow halo pixels, got %1").arg(haloCyanPixels)));
+
+    // Frame 2: hits all-static composite cache (zero surface shader re-runs).
+    const std::uint64_t hitsBefore = rig.surfaceCtrl.staticCompositeCacheHits();
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 32, /*forceRenderAll=*/true) >= 1u);
+    QVERIFY(rig.surfaceCtrl.staticCompositeCacheHits() > hitsBefore);
+
+    // Enable animations and close the view: verify close ghost carries frozen padded decorated snapshot!
+    EffectsConfig fx = rig.comp.effectsConfig();
+    fx.animationsEnabled = true;
+    rig.comp.setEffectsConfig(fx);
+
+    const GhostId ghostId = rig.comp.spawnCloseGhostIfEligible(vid);
+    QVERIFY(ghostId.isValid());
+    const GhostHot* const ghost = rig.comp.ghosts().hot(ghostId);
+    QVERIFY(ghost != nullptr);
+    QVERIFY(ghost->snapshotTextureId != 0);
+    // Padded canvas must be 24 px larger on each side than frameRect (width + 48, height + 48).
+    QVERIFY2(ghost->canvasRect.width >= ghost->frameRect.width + 48,
+             qPrintable(QStringLiteral("Ghost canvas width=%1 frame width=%2")
+                            .arg(ghost->canvasRect.width)
+                            .arg(ghost->frameRect.width)));
+    QVERIFY2(ghost->canvasRect.height >= ghost->frameRect.height + 48,
+             qPrintable(QStringLiteral("Ghost canvas height=%1 frame height=%2")
+                            .arg(ghost->canvasRect.height)
+                            .arg(ghost->frameRect.height)));
+}
+
+void Phase12SurfaceDecorationsTest::dualKawaseBackdropBlurTiledStaticAndFloatingLive()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("blur")));
+
+    // Configure 7-pass Dual Kawase blur pack on both tiled and floating windows.
+    PhosphorSurfaceShaders::DecorationProfile blurProf;
+    blurProf.chain = QStringList{QStringLiteral("blur")};
+    QVariantMap blurParams;
+    blurParams.insert(QStringLiteral("blurRadius"), 32);
+    blurParams.insert(QStringLiteral("contentOpacity"), 0.25);
+    blurParams.insert(QStringLiteral("tintStrength"), 0.0);
+    blurParams.insert(QStringLiteral("cornerRadius"), 0);
+    QVariantMap allParams;
+    allParams.insert(QStringLiteral("blur"), blurParams);
+    blurProf.parameters = allParams;
+
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window"), blurProf);
+    rig.surfaceCtrl.setDecorationTree(tree);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+
+    // 1. Tiled static backdrop: place a bright red background solid node on BACKGROUND layer behind a dark tiled
+    // window.
+    const NodeId bgLayer = rig.comp.layerRoot(0);
+    const NodeId redBgNode = rig.comp.scene().createNode(NodeKind::Rect, bgLayer, "test-red-bg");
+    QVERIFY(redBgNode.isValid());
+    rig.comp.scene().setGeometry(redBgNode, RectI{0, 0, 640, 480});
+    rig.comp.scene().setColor(redBgNode, {0.95f, 0.05f, 0.05f, 1.0f});
+    rig.comp.scene().setOpaque(redBgNode, true);
+    rig.comp.scene().setEnabled(redBgNode, true);
+    rig.comp.markStaticBackdropDirty();
+
+    ShmClient::Window tiledWin;
+    QVERIFY(client.createWindow(rig.comp, tiledWin, 220, 160, 0xFF080808u, "Tiled Blur"));
+    auto tiledGuard = qScopeGuard([&]() {
+        client.destroyWindow(tiledWin);
+    });
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId tiledVid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(tiledVid, RectI{60, 120, 220, 160});
+    rig.comp.setViewFloating(tiledVid, false);
+    rig.comp.setViewServerDecorations(tiledVid, false);
+
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 16, /*forceRenderAll=*/true) >= 1u);
+    QVERIFY(rig.renderer.hasStaticBackdropTexture(rig.outId));
+
+    QImage imgTiled;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, imgTiled));
+    const QColor tiledCenter = imgTiled.pixelColor(170, 200);
+    QVERIFY2(
+        tiledCenter.red() > 110 && tiledCenter.red() > tiledCenter.green() + 60,
+        qPrintable(QStringLiteral("Expected red blurred static backdrop through tiled window, got rgba(%1,%2,%3,%4)")
+                       .arg(tiledCenter.red())
+                       .arg(tiledCenter.green())
+                       .arg(tiledCenter.blue())
+                       .arg(tiledCenter.alpha())));
+
+    // Regression: wallpaper change must invalidate both the static backdrop cache and the static SurfaceChain cache.
+    rig.comp.scene().setColor(redBgNode, {0.05f, 0.10f, 0.95f, 1.0f});
+    rig.comp.markStaticBackdropDirty();
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 24, /*forceRenderAll=*/true) >= 1u);
+    QImage imgTiledBlue;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, imgTiledBlue));
+    const QColor tiledCenterBlue = imgTiledBlue.pixelColor(170, 200);
+    QVERIFY2(
+        tiledCenterBlue.blue() > 110 && tiledCenterBlue.blue() > tiledCenterBlue.red() + 60,
+        qPrintable(QStringLiteral("Expected blue blurred static backdrop after wallpaper update, got rgba(%1,%2,%3,%4)")
+                       .arg(tiledCenterBlue.red())
+                       .arg(tiledCenterBlue.green())
+                       .arg(tiledCenterBlue.blue())
+                       .arg(tiledCenterBlue.alpha())));
+
+    // 2. Floating live backdrop: map a bright green undecorated tiled window underneath and overlap a floating blurred
+    // window! Switch window.tiled to no chain so the green window renders solid green, while window.floating keeps
+    // blur.
+    PhosphorSurfaceShaders::DecorationProfile emptyProf;
+    emptyProf.chain = QStringList{};
+    tree.setOverride(QStringLiteral("window.tiled"), emptyProf);
+    tree.setOverride(QStringLiteral("window.floating"), blurProf);
+    rig.surfaceCtrl.setDecorationTree(tree);
+
+    ShmClient::Window greenUnder;
+    QVERIFY(client.createWindow(rig.comp, greenUnder, 260, 220, 0xFF00E820u, "Green Under"));
+    auto greenGuard = qScopeGuard([&]() {
+        client.destroyWindow(greenUnder);
+    });
+    ViewId greenVid;
+    for (const ViewId id : rig.comp.views().ids()) {
+        if (id != tiledVid) {
+            greenVid = id;
+            break;
+        }
+    }
+    QVERIFY(greenVid.isValid());
+    rig.comp.setViewGeometry(greenVid, RectI{300, 100, 260, 220});
+    rig.comp.setViewFloating(greenVid, false);
+    rig.comp.setViewServerDecorations(greenVid, false);
+
+    ShmClient::Window floatWin;
+    QVERIFY(client.createWindow(rig.comp, floatWin, 180, 140, 0xFF080808u, "Floating Blur"));
+    auto floatGuard = qScopeGuard([&]() {
+        client.destroyWindow(floatWin);
+    });
+    ViewId floatVid;
+    for (const ViewId id : rig.comp.views().ids()) {
+        if (id != tiledVid && id != greenVid) {
+            floatVid = id;
+            break;
+        }
+    }
+    QVERIFY(floatVid.isValid());
+    rig.comp.setViewGeometry(floatVid, RectI{340, 140, 180, 140});
+    rig.comp.setViewFloating(floatVid, true);
+    rig.comp.setViewServerDecorations(floatVid, false);
+    rig.comp.focusView(floatVid);
+
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 32, /*forceRenderAll=*/true) >= 1u);
+    QImage imgFloat;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, imgFloat));
+    const QColor floatCenter = imgFloat.pixelColor(430, 210);
+    QVERIFY2(
+        floatCenter.green() > 110 && floatCenter.green() > floatCenter.red() + 50,
+        qPrintable(QStringLiteral("Expected green live backdrop blurred through floating window, got rgba(%1,%2,%3,%4)")
+                       .arg(floatCenter.red())
+                       .arg(floatCenter.green())
+                       .arg(floatCenter.blue())
+                       .arg(floatCenter.alpha())));
+}
+
+void Phase12SurfaceDecorationsTest::multiPackChainAndLeadingStaticPrefixCacheAndPausedTime()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("blur")));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("border-phosphor")));
+    QVERIFY(rig.waitForPackBaked(QStringLiteral("glow")));
+
+    // 3-pack chain: [blur (static), border-phosphor (animated), glow (static, outer pad)].
+    // Leading static prefix = 1 (blur), remaining stages = [border-phosphor, glow].
+    PhosphorSurfaceShaders::DecorationProfile chainProf;
+    chainProf.chain = QStringList{QStringLiteral("blur"), QStringLiteral("border-phosphor"), QStringLiteral("glow")};
+    QVariantMap glowParams;
+    glowParams.insert(QStringLiteral("glowSize"), 20);
+    glowParams.insert(QStringLiteral("glowStrength"), 1.5);
+    glowParams.insert(QStringLiteral("glowColor"), QStringLiteral("#ff00ff88"));
+    QVariantMap allParams;
+    allParams.insert(QStringLiteral("glow"), glowParams);
+    chainProf.parameters = allParams;
+
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window.tiled"), chainProf);
+    rig.surfaceCtrl.setDecorationTree(tree);
+
+    SurfaceDecorationController::PerformancePolicy policy = rig.surfaceCtrl.performancePolicy();
+    policy.pauseWhenOccluded = true;
+    policy.pauseWhenIdle = true;
+    policy.idleTimeoutMs = 200;
+    rig.surfaceCtrl.setPerformancePolicy(policy);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 160, 0xFF101828u, "Multi-Pack Chain"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(vid, RectI{180, 140, 220, 160});
+    rig.comp.setViewServerDecorations(vid, false);
+    rig.comp.focusView(vid);
+
+    // Frame 1: renders full 3-pack chain and populates leading static prefix cache (stage 0: blur).
+    rig.surfaceCtrl.notifyActivity(rig.comp.currentMonotonicNs());
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 16, /*forceRenderAll=*/true) >= 1u);
+    QVERIFY(rig.surfaceCtrl.augmentedChainCount() >= std::uint64_t{1});
+
+    // Frame 2 (shortly after): hits leading static prefix cache while animated border-phosphor ticks iTime!
+    QTest::qSleep(20);
+    rig.surfaceCtrl.notifyActivity(rig.comp.currentMonotonicNs());
+    const std::uint64_t prefixHitsBefore = rig.surfaceCtrl.staticPrefixCacheHits();
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 36, /*forceRenderAll=*/true) >= 1u);
+    QVERIFY(rig.surfaceCtrl.staticPrefixCacheHits() > prefixHitsBefore);
+    const double tActive = rig.surfaceCtrl.viewTimeSeconds(vid);
+    QVERIFY(tActive > 0.0);
+    QVERIFY(!rig.surfaceCtrl.isViewTimePaused(vid));
+
+    // Pause-when-idle: wait > 220 ms without activity -> iTime pauses cleanly.
+    QTest::qSleep(230);
+    (void)rig.renderer.renderFrame(rig.comp, 270, /*forceRenderAll=*/false);
+    QVERIFY(rig.surfaceCtrl.isViewTimePaused(vid));
+    const double tPaused1 = rig.surfaceCtrl.viewTimeSeconds(vid);
+    QTest::qSleep(30);
+    (void)rig.renderer.renderFrame(rig.comp, 300, /*forceRenderAll=*/false);
+    QCOMPARE(rig.surfaceCtrl.viewTimeSeconds(vid), tPaused1);
+
+    // Resume activity -> iTime resumes without a jump across the 260 ms pause.
+    rig.surfaceCtrl.notifyActivity(rig.comp.currentMonotonicNs());
+    (void)rig.renderer.renderFrame(rig.comp, 316, /*forceRenderAll=*/true);
+    QVERIFY(!rig.surfaceCtrl.isViewTimePaused(vid));
+    const double tResumed = rig.surfaceCtrl.viewTimeSeconds(vid);
+    QVERIFY2(tResumed >= tPaused1 && (tResumed - tPaused1) < 0.15,
+             qPrintable(QStringLiteral("Expected smooth resume without pause jump: tPaused=%1 tResumed=%2")
+                            .arg(tPaused1)
+                            .arg(tResumed)));
+
+    // Pause-when-occluded: switch to a second workspace so the view is off-workspace -> iTime pauses!
+    const WorkspaceId ws2 = rig.comp.createWorkspace("ws2");
+    QVERIFY(ws2.isValid());
+    QVERIFY(rig.comp.activateWorkspace(ws2));
+    rig.surfaceCtrl.notifyActivity(rig.comp.currentMonotonicNs());
+    (void)rig.renderer.renderFrame(rig.comp, 332, /*forceRenderAll=*/true);
+    QVERIFY(rig.surfaceCtrl.isViewTimePaused(vid));
+}
+
+void Phase12SurfaceDecorationsTest::scrollTabIndicatorsBarAndChipsModesAndClickHitTest()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+
+    ShmClient::Window w1, w2, w3;
+    QVERIFY(client.createWindow(rig.comp, w1, 240, 180, 0xFF102030u, "Alpha"));
+    QVERIFY(client.createWindow(rig.comp, w2, 240, 180, 0xFF203040u, "Beta"));
+    QVERIFY(client.createWindow(rig.comp, w3, 240, 180, 0xFF301020u, "Gamma"));
+    auto cleanupWins = qScopeGuard([&]() {
+        client.destroyWindow(w3);
+        client.destroyWindow(w2);
+        client.destroyWindow(w1);
+    });
+
+    const auto ids = rig.comp.views().ids();
+    QCOMPARE(ids.size(), std::size_t{3});
+    const ViewId v1 = ids[0];
+    const ViewId v2 = ids[1];
+    const ViewId v3 = ids[2];
+
+    const RectI colRect{140, 100, 240, 180};
+    for (const ViewId vid : {v1, v2, v3}) {
+        rig.comp.setViewGeometry(vid, colRect);
+        rig.comp.setViewServerDecorations(vid, false);
+    }
+    const TabGroupId gid = rig.comp.createTabGroup(v1);
+    QVERIFY(gid.isValid());
+    QVERIFY(rig.comp.addViewToTabGroup(gid, v2));
+    QVERIFY(rig.comp.addViewToTabGroup(gid, v3));
+    QVERIFY(rig.comp.activateTabInGroup(gid, v1));
+    if (ViewHot* const vh3 = rig.comp.views().hot(v3)) {
+        vh3->urgent = true;
+    }
+    rig.comp.notifyViewMetadataChanged(v3);
+
+    // 1. Bar mode (4 px, Left edge): verify layout, accent active segment, danger urgent segment.
+    TabIndicatorConfig barCfg;
+    barCfg.enabled = true;
+    barCfg.style = TabIndicatorStyle::Bar;
+    barCfg.edge = TabIndicatorEdge::Left;
+    barCfg.barThicknessPx = 4;
+    rig.comp.setTabIndicatorConfig(barCfg);
+
+    RectI barRect;
+    std::vector<RectI> segments;
+    QVERIFY(rig.comp.computeTabIndicatorLayout(gid, barRect, segments));
+    QCOMPARE(barRect.width, 4);
+    QCOMPARE(segments.size(), std::size_t{3});
+
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 16, /*forceRenderAll=*/true) >= 1u);
+    QImage barImg;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, barImg));
+    // Active segment 0 should have strong blue accent (#3B82F6).
+    const QColor seg0Col = barImg.pixelColor(segments[0].x + 2, segments[0].y + segments[0].height / 2);
+    QVERIFY2(seg0Col.blue() > 200 && seg0Col.red() < 100,
+             qPrintable(QStringLiteral("Expected accent blue in bar seg 0, got rgba(%1,%2,%3,%4)")
+                            .arg(seg0Col.red())
+                            .arg(seg0Col.green())
+                            .arg(seg0Col.blue())
+                            .arg(seg0Col.alpha())));
+    // Urgent segment 2 should have strong red danger (#F43F5E).
+    const QColor seg2Col = barImg.pixelColor(segments[2].x + 2, segments[2].y + segments[2].height / 2);
+    QVERIFY2(seg2Col.red() > 200 && seg2Col.green() < 100,
+             qPrintable(QStringLiteral("Expected danger red in bar seg 2, got rgba(%1,%2,%3,%4)")
+                            .arg(seg2Col.red())
+                            .arg(seg2Col.green())
+                            .arg(seg2Col.blue())
+                            .arg(seg2Col.alpha())));
+
+    // 2. Chips mode (28 px, Top edge): verify SsdChromeCache rasterization & idle caching.
+    TabIndicatorConfig chipsCfg;
+    chipsCfg.enabled = true;
+    chipsCfg.style = TabIndicatorStyle::Chips;
+    chipsCfg.edge = TabIndicatorEdge::Top;
+    chipsCfg.chipThicknessPx = 28;
+    rig.comp.setTabIndicatorConfig(chipsCfg);
+
+    QVERIFY(rig.comp.computeTabIndicatorLayout(gid, barRect, segments));
+    QCOMPARE(barRect.height, 28);
+    QCOMPARE(segments.size(), std::size_t{3});
+
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 32, /*forceRenderAll=*/true) >= 1u);
+    QCOMPARE(rig.surfaceCtrl.chromeCache().tabChipRasterizeCount(), std::uint64_t{1});
+
+    // Idle frame: ZERO re-rasterizations!
+    (void)rig.renderer.renderFrame(rig.comp, 48, /*forceRenderAll=*/true);
+    QCOMPARE(rig.surfaceCtrl.chromeCache().tabChipRasterizeCount(), std::uint64_t{1});
+
+    // 3. Click hit-testing: clicking segment 1 ("Beta") switches the tab group's active view to v2!
+    const double clickX = static_cast<double>(segments[1].x) + segments[1].width * 0.5;
+    const double clickY = static_cast<double>(segments[1].y) + segments[1].height * 0.5;
+    rig.comp.injectPointerMotionAbsolute(60, clickX, clickY);
+    rig.comp.injectPointerButton(64, 0x110 /* BTN_LEFT */, true);
+    rig.comp.injectPointerButton(68, 0x110 /* BTN_LEFT */, false);
+
+    const TabGroupHot* const gh = rig.comp.tabGroups().hot(gid);
+    QVERIFY(gh != nullptr);
+    QCOMPARE(gh->activeView, v2);
+}
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    Phase12SurfaceDecorationsTest tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase12_surface_decorations.moc"

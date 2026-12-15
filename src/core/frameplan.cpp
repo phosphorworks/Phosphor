@@ -515,7 +515,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.hasStaticBlur = false;
     outPlan.rebuildStaticBlurCache = false;
     outPlan.maxStaticBlurRadiusPx = 0;
-    outPlan.staticBlurCacheRevision = 0;
+    outPlan.staticBlurCacheRevision = compositor.staticBackdropRevision();
     outPlan.staticBackdropDraws.clear();
     outPlan.wobblyMeshes.clear();
     outPlan.directScanoutEligible = false;
@@ -1011,6 +1011,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             outPlan.debugOverlays.push_back(tint);
         }
     }
+
+    // Compositor-native scrolling tab indicators (bar or chips) above window layers, below software cursor.
+    compositor.appendTabIndicatorDraws(outputId, *oh, 0, 0, outPlan.draws);
 
     // Software cursor drawn on top of all scene layers when intersecting this output
     // (omitted when the backend is actively displaying the hardware cursor plane).
