@@ -1102,6 +1102,9 @@ bool Compositor::removeOutput(OutputId id)
     if (m_observer.onOutputRemoved) {
         m_observer.onOutputRemoved(m_observer.userData, id);
     }
+    if (m_placementObserver.onOutputAboutToBeRemoved) {
+        m_placementObserver.onOutputAboutToBeRemoved(m_placementObserver.userData, id);
+    }
     const std::uint32_t bitIndex = h->bitIndex;
     const NodeId sceneNode = h->sceneNode;
     const std::uint64_t bit = bitIndex < 64 ? (std::uint64_t{1} << bitIndex) : 0;
@@ -5985,7 +5988,8 @@ ViewSizeHints Compositor::effectiveViewSizeHints(ViewId viewId) const noexcept
     return hints;
 }
 
-bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure)
+bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
+                                 bool skipAnimation)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || geometry.width <= 0 || geometry.height <= 0) {
@@ -6002,7 +6006,9 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
         }
     }
     m_scene.setGeometry(vh->viewRootNode, geometry);
-    if (!interactive && !oldGeom.isEmpty() && oldGeom != geometry) {
+    if (skipAnimation && oldGeom != geometry) {
+        cancelLayoutCrossfade(viewId);
+    } else if (!interactive && !skipAnimation && !oldGeom.isEmpty() && oldGeom != geometry) {
         startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry);
     }
     if (!oldGeom.isEmpty()) {

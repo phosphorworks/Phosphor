@@ -7,7 +7,11 @@
 #include <placement/PhosphorHost.h>
 
 #include <PhosphorAnimation/QtQuickClockManager.h>
+#include <PhosphorCompositor/DecorationManager.h>
 #include <PhosphorCompositor/PlacementDragTracker.h>
+#include <PhosphorCompositor/PlacementScreenChangeHandler.h>
+#include <PhosphorCompositor/PlacementSnapAssistHandler.h>
+#include <PhosphorCompositor/PlacementSnapHandler.h>
 #include <PhosphorEngine/InteractiveResize.h>
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
@@ -64,7 +68,9 @@ struct PlacementControllerOptions
  * (workspace#39) into Compositor::beginLayoutTransaction() so every affected
  * window updates atomically in one frame.
  */
-class PlacementController final : public QObject, public PhosphorCompositor::IPlacementDragObserver
+class PlacementController final : public QObject,
+                                  public PhosphorCompositor::IPlacementDragObserver,
+                                  public PhosphorCompositor::IPlacementScreenChangeObserver
 {
     Q_OBJECT
 
@@ -109,6 +115,26 @@ public:
         return m_dragTracker.get();
     }
 
+    [[nodiscard]] PhosphorCompositor::DecorationManager* decorationManager() const noexcept
+    {
+        return m_decorationManager.get();
+    }
+
+    [[nodiscard]] PhosphorCompositor::PlacementSnapAssistHandler* snapAssistHandler() const noexcept
+    {
+        return m_snapAssistHandler.get();
+    }
+
+    [[nodiscard]] PhosphorCompositor::PlacementSnapHandler* snapHandler() const noexcept
+    {
+        return m_snapHandler.get();
+    }
+
+    [[nodiscard]] PhosphorCompositor::PlacementScreenChangeHandler* screenChangeHandler() const noexcept
+    {
+        return m_screenChangeHandler.get();
+    }
+
     [[nodiscard]] InProcessOverlayManager* overlayManager() const noexcept
     {
         return m_overlayManager.get();
@@ -134,6 +160,13 @@ public:
     void onDragMoved(const QString& stableId, const QPointF& cursorPos) override;
     void onDragStopped(PhosphorCompositor::WindowId window, const QString& stableId, bool cancelled) override;
 
+    // ── IPlacementScreenChangeObserver ───────────────────────────────────
+    void onReplayCrossing(PhosphorCompositor::WindowId window, const QString& oldScreenId,
+                          const QString& newScreenId) override;
+    void onSettleVerdicts(const PhosphorProtocol::OutputSettleVerdictList& verdicts,
+                          const QHash<QString, QString>& sources) override;
+    void onScreenChangeFinished() override;
+
 Q_SIGNALS:
     void viewOpened(Phosphor::ViewId id);
     void viewClosed(Phosphor::ViewId id);
@@ -150,6 +183,7 @@ Q_SIGNALS:
 private:
     static void cbOutputAdded(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
     static void cbOutputUpdated(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
+    static void cbOutputAboutToBeRemoved(void* userData, OutputId id);
     static void cbOutputRemoved(void* userData, OutputId id);
     static void cbOutputWorkAreaChanged(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold);
     static void cbViewMapped(void* userData, ViewId id);
@@ -172,6 +206,7 @@ private:
 
     void handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold);
+    void handleOutputAboutToBeRemoved(OutputId id);
     void handleOutputRemoved(OutputId id);
     void handleOutputWorkAreaChanged(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleViewMapped(ViewId id);
@@ -209,8 +244,13 @@ private:
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;
+    std::unique_ptr<PhosphorCompositor::DecorationManager> m_decorationManager;
     std::unique_ptr<PhosphorCompositor::PlacementDragTracker> m_dragTracker;
+    std::unique_ptr<PhosphorCompositor::PlacementSnapAssistHandler> m_snapAssistHandler;
+    std::unique_ptr<PhosphorCompositor::PlacementSnapHandler> m_snapHandler;
+    std::unique_ptr<PhosphorCompositor::PlacementScreenChangeHandler> m_screenChangeHandler;
     std::unique_ptr<PhosphorPlacementDBus::PlacementDBusHost> m_dbusHost;
+    QSet<QString> m_managedScreens;
     bool m_dbusRegistered = false;
     bool m_running = false;
 

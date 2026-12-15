@@ -14,8 +14,10 @@
 #include <PhosphorEngineRuntime/DragResolver.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
+#include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIdentity/WindowId.h>
 #include <PhosphorLayer/ILayerShellTransport.h>
 #include <PhosphorPaths/SuiteDirectories.h>
@@ -37,6 +39,7 @@
 #include <QDBusConnection>
 #include <QGuiApplication>
 #include <QMetaObject>
+#include <QPointer>
 #include <QRect>
 #include <QScreen>
 #include <QString>
@@ -648,9 +651,72 @@ bool PlacementController::start()
     }
     m_runtime->start();
 
+    m_host.setCanonicalIdResolver([this](ViewId vid) {
+        return canonicalIdForView(vid);
+    });
     m_transport = std::make_unique<PhosphorEngineRuntime::EnginePlacementTransport>(m_runtime.get(), this);
+    m_decorationManager = std::make_unique<PhosphorCompositor::DecorationManager>(m_host, this);
     m_dragTracker = std::make_unique<PhosphorCompositor::PlacementDragTracker>(&m_host, this);
     m_host.addObserver(m_dragTracker.get());
+
+    const auto transportReady = [this]() -> bool {
+        return m_running && m_transport && !m_transport->isDetached();
+    };
+    const auto isManagedScreen = [this](const QString& screenId) -> bool {
+        if (screenId.isEmpty()) {
+            return false;
+        }
+        if (m_managedScreens.contains(screenId)) {
+            return true;
+        }
+        for (const QString& managed : std::as_const(m_managedScreens)) {
+            if (PhosphorIdentity::VirtualScreenId::samePhysical(managed, screenId)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    m_snapAssistHandler = std::make_unique<PhosphorCompositor::PlacementSnapAssistHandler>(&m_host, m_transport.get());
+    m_snapAssistHandler->setReadyCheck(transportReady);
+    m_snapAssistHandler->setHandleResolver([](const PhosphorCompositor::WindowSnapshot& snap) {
+        return QString::number(snap.id.value);
+    });
+    if (auto* settings = m_runtime->settings()) {
+        m_snapAssistHandler->setEnabled(settings->snapAssistEnabled());
+    }
+
+    m_snapHandler = std::make_unique<PhosphorCompositor::PlacementSnapHandler>(&m_host, m_transport.get());
+    m_snapHandler->setReadyCheck(transportReady);
+    m_snapHandler->setManagedScreenPredicate(isManagedScreen);
+    m_snapHandler->setSnappedWindowPredicate([this](const QString& canonicalId) {
+        if (!m_runtime || !m_runtime->windowTracker() || canonicalId.isEmpty()) {
+            return false;
+        }
+        return !m_runtime->windowTracker()->getZoneForWindow(canonicalId).isEmpty();
+    });
+    m_snapHandler->setTiledOwnedPredicate([this, isManagedScreen](const QString& canonicalId) {
+        if (!m_compositor || canonicalId.isEmpty()) {
+            return false;
+        }
+        const ViewId vid = resolveViewByWindowId(canonicalId);
+        if (!vid.isValid()) {
+            return false;
+        }
+        const ViewHot* const vh = m_compositor->views().hot(vid);
+        return vh && !vh->floating && isManagedScreen(screenIdForView(vid));
+    });
+
+    m_screenChangeHandler =
+        std::make_unique<PhosphorCompositor::PlacementScreenChangeHandler>(&m_host, m_transport.get(), this);
+    m_screenChangeHandler->setReadyCheck(transportReady);
+    m_screenChangeHandler->setManagedScreenPredicate(isManagedScreen);
+    m_host.addObserver(m_screenChangeHandler.get());
+
+    if (auto* ts = m_runtime->tilingService()) {
+        const QStringList screens = ts->managedScreens();
+        m_managedScreens = QSet<QString>(screens.cbegin(), screens.cend());
+    }
 
     // Register this in-process compositor bridge over EnginePlacementTransport (zero D-Bus hop).
     m_transport->sendOneWay(
@@ -681,6 +747,7 @@ bool PlacementController::start()
         .userData = this,
         .onOutputAdded = &PlacementController::cbOutputAdded,
         .onOutputUpdated = &PlacementController::cbOutputUpdated,
+        .onOutputAboutToBeRemoved = &PlacementController::cbOutputAboutToBeRemoved,
         .onOutputRemoved = &PlacementController::cbOutputRemoved,
         .onOutputWorkAreaChanged = &PlacementController::cbOutputWorkAreaChanged,
         .onViewMapped = &PlacementController::cbViewMapped,
@@ -729,11 +796,27 @@ void PlacementController::stop()
     if (m_compositor) {
         m_compositor->setPlacementObserver(PlacementObserver{});
     }
+    if (m_screenChangeHandler) {
+        m_host.removeObserver(m_screenChangeHandler.get());
+        m_screenChangeHandler->stop();
+        m_screenChangeHandler.reset();
+    }
+    m_snapAssistHandler.reset();
+    if (m_snapHandler) {
+        m_snapHandler->clear();
+        m_snapHandler.reset();
+    }
+    if (m_decorationManager) {
+        m_decorationManager->restoreAll();
+        m_decorationManager.reset();
+    }
+    m_managedScreens.clear();
     if (m_dragTracker) {
         m_host.removeObserver(m_dragTracker.get());
         m_dragTracker->reset();
         m_dragTracker.reset();
     }
+    m_host.setCanonicalIdResolver({});
     if (m_dbusHost) {
         if (m_dbusRegistered) {
             QDBusConnection bus = QDBusConnection::sessionBus();
@@ -815,6 +898,12 @@ void PlacementController::connectRuntimeSignals()
                                  (void)m_compositor->setViewFloating(vid, isFloating);
                              }
                          });
+
+        QObject::connect(
+            tiling, &PhosphorEngineRuntime::TilingService::managedScreensChanged, this,
+            [this](const QStringList& screenIds, bool /*isDesktopSwitch*/, const QVariantMap& /*screenDesktops*/) {
+                m_managedScreens = QSet<QString>(screenIds.cbegin(), screenIds.cend());
+            });
     }
 
     if (auto* wt = m_runtime->windowTracker()) {
@@ -904,6 +993,31 @@ void PlacementController::connectRuntimeSignals()
                              const ViewId vid = resolveViewByWindowId(windowId);
                              if (m_compositor && vid.isValid()) {
                                  (void)m_compositor->setViewFloating(vid, isFloating);
+                             }
+                         });
+
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::parkDropped, this,
+                         [this](const QString& windowId, const QString& outputUuid) {
+                             if (m_screenChangeHandler) {
+                                 m_screenChangeHandler->noteParkDropped(windowId, outputUuid);
+                             }
+                         });
+    }
+
+    if (auto* settings = m_runtime->settings()) {
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::snapAssistEnabledChanged, this, [this]() {
+            if (m_snapAssistHandler && m_runtime && m_runtime->settings()) {
+                m_snapAssistHandler->setEnabled(m_runtime->settings()->snapAssistEnabled());
+            }
+        });
+    }
+
+    if (auto* drag = m_runtime->dragResolver()) {
+        QObject::connect(drag, &PhosphorEngineRuntime::DragResolver::snapAssistReady, this,
+                         [this](const QString& windowId, const QString& releaseScreenId,
+                                const PhosphorProtocol::EmptyZoneList& emptyZones) {
+                             if (m_snapAssistHandler) {
+                                 m_snapAssistHandler->asyncShow(windowId, releaseScreenId, emptyZones);
                              }
                          });
     }
@@ -1096,6 +1210,9 @@ void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, con
     if (dragId.isEmpty()) {
         dragId = stableId;
     }
+    if (m_snapHandler && window.isValid()) {
+        m_snapHandler->storePreSnapGeometry(window, frameGeometry);
+    }
     const QString startScreenId = vid.isValid() ? screenIdForView(vid) : QString();
     const int mouseButtons =
         (m_compositor && !m_compositor->input().pressedButtons().empty()) ? static_cast<int>(Qt::LeftButton) : 0;
@@ -1220,6 +1337,64 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
         });
 }
 
+// ── IPlacementScreenChangeObserver ───────────────────────────────────────────
+
+void PlacementController::onReplayCrossing(PhosphorCompositor::WindowId window, const QString& oldScreenId,
+                                           const QString& newScreenId)
+{
+    if (m_screenChangeHandler) {
+        m_screenChangeHandler->reportCrossing(window, oldScreenId, newScreenId);
+    }
+}
+
+void PlacementController::onSettleVerdicts(const PhosphorProtocol::OutputSettleVerdictList& verdicts,
+                                           const QHash<QString, QString>& /*sources*/)
+{
+    if (!m_compositor || !m_running) {
+        return;
+    }
+    const QPointer<PlacementController> self(this);
+    for (const auto& verdict : verdicts) {
+        if (!self || !m_running || !m_compositor) {
+            return;
+        }
+        if (!verdict.validationError().isEmpty()) {
+            continue;
+        }
+        const ViewId vid = resolveViewByWindowId(verdict.windowId);
+        if (!vid.isValid()) {
+            continue;
+        }
+        if (verdict.verdict == PhosphorProtocol::OutputSettleVerdict::EvacueeFloat) {
+            (void)m_compositor->setViewFloating(vid, true);
+            if (!self || !m_running || !m_compositor) {
+                return;
+            }
+        }
+    }
+}
+
+void PlacementController::onScreenChangeFinished()
+{
+    if (m_snapHandler && m_compositor) {
+        // Re-check any desktop-arrival parks whose views are now visible.
+        const auto& ids = m_compositor->views().ids();
+        for (const ViewId vid : ids) {
+            if (!m_compositor->isViewVisibleOnActiveWorkspace(vid)) {
+                continue;
+            }
+            const ViewCold* const vc = m_compositor->views().cold(vid);
+            if (!vc) {
+                continue;
+            }
+            const QString canonicalId = canonicalIdForView(*vc);
+            if (m_snapHandler->desktopArrivalParks().contains(canonicalId)) {
+                m_snapHandler->desktopArrivalParks().cancel(canonicalId);
+            }
+        }
+    }
+}
+
 // ── Static PlacementObserver trampolines ─────────────────────────────────────
 
 void PlacementController::cbOutputAdded(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold)
@@ -1230,6 +1405,11 @@ void PlacementController::cbOutputAdded(void* userData, OutputId id, const Outpu
 void PlacementController::cbOutputUpdated(void* userData, OutputId id, const OutputHot& hot, const OutputCold& cold)
 {
     static_cast<PlacementController*>(userData)->handleOutputUpdated(id, hot, cold);
+}
+
+void PlacementController::cbOutputAboutToBeRemoved(void* userData, OutputId id)
+{
+    static_cast<PlacementController*>(userData)->handleOutputAboutToBeRemoved(id);
 }
 
 void PlacementController::cbOutputRemoved(void* userData, OutputId id)
@@ -1385,6 +1565,20 @@ void PlacementController::handleOutputWorkAreaChanged(OutputId id, const OutputH
     Q_EMIT outputChanged(id);
 }
 
+void PlacementController::handleOutputAboutToBeRemoved(OutputId id)
+{
+    if (!m_screenChangeHandler || !m_compositor) {
+        return;
+    }
+    QString screenName;
+    if (const OutputCold* const oc = m_compositor->outputs().cold(id)) {
+        screenName = utf8ToQString(oc->name);
+    }
+    if (!screenName.isEmpty()) {
+        m_screenChangeHandler->captureEvacuees(PhosphorHost::toOutputId(id), screenName);
+    }
+}
+
 void PlacementController::handleOutputRemoved(OutputId id)
 {
     if (m_screenSource) {
@@ -1463,6 +1657,12 @@ void PlacementController::handleViewUnmapped(ViewId id)
     if (m_compositor && m_runtime) {
         if (const ViewCold* const vc = m_compositor->views().cold(id)) {
             const QString canonicalId = canonicalIdForView(*vc);
+            if (m_decorationManager) {
+                m_decorationManager->forgetWindow(canonicalId);
+            }
+            if (m_snapHandler) {
+                m_snapHandler->onWindowClosed(canonicalId);
+            }
             if (auto* ts = m_runtime->tilingService()) {
                 ts->windowClosed(canonicalId);
             }
