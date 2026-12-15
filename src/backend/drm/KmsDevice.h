@@ -305,6 +305,14 @@ public:
                                        std::int32_t height, std::int32_t strideBytes,
                                        const OutputDamageRing::DamageList& damagePx, void* flipUserData = nullptr);
 
+    /// Whether a DRM writeback connector is compatible with @p outputId's CRTC.
+    [[nodiscard]] bool hasWritebackConnector(OutputId outputId) const noexcept;
+
+    /// Capture one scanned-out XRGB8888 frame from @p outputId via a DRM writeback connector.
+    /// Call only when no asynchronous page flip is in flight on @p outputId.
+    [[nodiscard]] bool captureWritebackFrame(OutputId outputId, std::vector<std::uint8_t>& outXrgb,
+                                             std::int32_t& outWidth, std::int32_t& outHeight, int timeoutMs = 2000);
+
     /// Attempt to display @p cursor on the CRTC cursor plane with TEST_ONLY.
     /// Stages any change in cursorCommitPending without issuing a blocking commit.
     /// Returns true if hardware cursor is active for @p outputId, or false to fall back to software cursor.
@@ -383,6 +391,7 @@ private:
     void releaseRetiredFramebuffers();
     void destroyCompositorBlob(std::uint32_t blobId);
     void disableHardwareCursorPlane(KmsOutput& out);
+    [[nodiscard]] const KmsConnectorInfo* findWritebackConnector(const KmsOutput& out) const noexcept;
     [[nodiscard]] const KmsFbRecord* findFramebufferById(OutputId outputId, std::uint32_t fbId) const noexcept;
     [[nodiscard]] bool ensureCursorBuffers(KmsOutput& out);
     [[nodiscard]] bool ensureShmFallbackBuffers(KmsOutput& out, std::uint32_t width, std::uint32_t height);

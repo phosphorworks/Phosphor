@@ -19,6 +19,7 @@
 
 #include <drm_fourcc.h>
 #include <drm_mode.h>
+#include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -27,6 +28,7 @@
 #include <wayland-client.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -260,6 +262,9 @@ struct MockKmsState
     bool failCommit = false;
     int failBlobAfterCount = -1;
     int blobsCreatedCount = 0;
+    std::unordered_map<std::uint32_t, std::uint8_t*> dumbBuffersByFb;
+    std::unordered_map<std::uint32_t, std::size_t> dumbBufferSizesByFb;
+    std::uint32_t activePrimaryFbId = 0;
 };
 
 class MockKmsOps final : public IKmsOps
@@ -333,6 +338,45 @@ public:
         if (!isTest && m_state->failCommit) {
             return -EIO;
         }
+        if (!isTest) {
+            std::uint32_t wbFbId = 0;
+            std::uint64_t wbFencePtr = 0;
+            for (const AtomicPropUpdate& u : updates) {
+                for (const KmsPlaneInfo& p : m_state->planes) {
+                    if (p.type == KmsPlaneType::Primary && u.objectId == p.planeId && u.propId == p.props.fbId
+                        && u.value != 0) {
+                        m_state->activePrimaryFbId = static_cast<std::uint32_t>(u.value);
+                    }
+                }
+                for (const KmsConnectorInfo& c : m_state->connectors) {
+                    if (c.isWriteback && u.objectId == c.connectorId) {
+                        if (u.propId == c.props.writebackFbId) {
+                            wbFbId = static_cast<std::uint32_t>(u.value);
+                        } else if (u.propId == c.props.writebackOutFencePtr) {
+                            wbFencePtr = u.value;
+                        }
+                    }
+                }
+            }
+            if (wbFbId != 0) {
+                const auto dstIt = m_state->dumbBuffersByFb.find(wbFbId);
+                const auto dstSzIt = m_state->dumbBufferSizesByFb.find(wbFbId);
+                const auto srcIt = m_state->dumbBuffersByFb.find(m_state->activePrimaryFbId);
+                const auto srcSzIt = m_state->dumbBufferSizesByFb.find(m_state->activePrimaryFbId);
+                if (dstIt != m_state->dumbBuffersByFb.end() && dstSzIt != m_state->dumbBufferSizesByFb.end()
+                    && srcIt != m_state->dumbBuffersByFb.end() && srcSzIt != m_state->dumbBufferSizesByFb.end()) {
+                    const std::size_t copyBytes = std::min(dstSzIt->second, srcSzIt->second);
+                    std::memcpy(dstIt->second, srcIt->second, copyBytes);
+                }
+                if (wbFencePtr != 0) {
+                    const int fenceFd = ::eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+                    if (fenceFd >= 0) {
+                        auto* const fdOut = reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(wbFencePtr));
+                        *fdOut = fenceFd;
+                    }
+                }
+            }
+        }
         return 0;
     }
 
@@ -380,12 +424,16 @@ public:
         auto* storage = new std::uint8_t[outBuffer.size]();
         outBuffer.mapped = storage;
         m_state->liveFbs.insert(outBuffer.fbId);
+        m_state->dumbBuffersByFb[outBuffer.fbId] = storage;
+        m_state->dumbBufferSizesByFb[outBuffer.fbId] = static_cast<std::size_t>(outBuffer.size);
         return true;
     }
 
     void destroyDumbBuffer(int /*drmFd*/, KmsDumbBuffer& buffer) override
     {
         m_state->liveFbs.erase(buffer.fbId);
+        m_state->dumbBuffersByFb.erase(buffer.fbId);
+        m_state->dumbBufferSizesByFb.erase(buffer.fbId);
         delete[] buffer.mapped;
         buffer = KmsDumbBuffer{};
     }
@@ -523,6 +571,8 @@ private Q_SLOTS:
     void testPageFlipPresentationAndDamageClips();
     void testVtSwitchKeyReleaseAndLinkStatusBadHotplug();
     void testSessionHotkeys();
+    void testWritebackConnectorExcludedAndCapturesScanout();
+    void testLiveVkmsAtomicScanoutAndWriteback();
 };
 
 void Phase8DrmTest::testBipartiteCrtcMatching()
@@ -1764,6 +1814,181 @@ void Phase8DrmTest::testSessionHotkeys()
     QVERIFY(!tracker.ctrlHeld());
     QVERIFY(!tracker.altHeld());
     QCOMPARE(tracker.onKey(KEY_BACKSPACE, true).kind, SessionHotkeyKind::None);
+}
+
+void Phase8DrmTest::testWritebackConnectorExcludedAndCapturesScanout()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+
+    auto kmsState = std::make_shared<MockKmsState>();
+    KmsConnectorInfo dispConn = makeConnector(10, DRM_MODE_CONNECTOR_VIRTUAL, 1, true, 1u << 0);
+    dispConn.modes = {kmsModeFromRaw(makeRawMode(64, 48, 60000, 80, 60, true))};
+
+    KmsConnectorInfo wbConn;
+    wbConn.connectorId = 19;
+    wbConn.connectorType = DRM_MODE_CONNECTOR_WRITEBACK;
+    wbConn.connectorTypeId = 1;
+    wbConn.name = "Writeback-1";
+    wbConn.connected = true;
+    wbConn.isWriteback = true;
+    wbConn.possibleCrtcsMask = 1u << 0;
+    wbConn.props.crtcId = 1901;
+    wbConn.props.writebackFbId = 1902;
+    wbConn.props.writebackOutFencePtr = 1903;
+
+    kmsState->connectors = {dispConn, wbConn};
+    kmsState->crtcs = {makeCrtc(20, 0)};
+    kmsState->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary)};
+
+    KmsDevice kms(std::make_unique<MockKmsOps>(kmsState));
+    QVERIFY(kms.init(100));
+    auto kmsGuard = qScopeGuard([&]() {
+        kms.shutdown();
+    });
+
+    // Writeback connector must not appear as a display output.
+    QCOMPARE(kms.outputs().size(), std::size_t{1});
+    const OutputId oid = OutputId::pack(1, 1);
+    kms.bindOutputId(10, oid);
+    QVERIFY(kms.hasWritebackConnector(oid));
+
+    // Present a solid RGBA frame (R=0x22, G=0x77, B=0xCC, A=0xFF) onto the primary plane.
+    constexpr std::int32_t kW = 64;
+    constexpr std::int32_t kH = 48;
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(kW * kH * 4), 0u);
+    for (std::size_t i = 0; i < rgba.size(); i += 4) {
+        rgba[i + 0] = 0x22;
+        rgba[i + 1] = 0x77;
+        rgba[i + 2] = 0xCC;
+        rgba[i + 3] = 0xFF;
+    }
+    QVERIFY(kms.presentShmFrame(oid, rgba.data(), kW, kH, kW * 4, {}));
+
+    // Complete the page flip before capturing writeback.
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 16'000'000ULL, 1, false, false, false});
+    std::vector<KmsPageFlipEvent> flips;
+    QVERIFY(kms.drainPageFlips(flips));
+    QCOMPARE(flips.size(), std::size_t{1});
+
+    kmsState->atomicCalls.clear();
+    const std::size_t liveFbsBefore = kmsState->liveFbs.size();
+    std::vector<std::uint8_t> captured;
+    std::int32_t capW = 0;
+    std::int32_t capH = 0;
+    QVERIFY(kms.captureWritebackFrame(oid, captured, capW, capH));
+    QCOMPARE(kmsState->liveFbs.size(), liveFbsBefore);
+    QCOMPARE(capW, kW);
+    QCOMPARE(capH, kH);
+    QCOMPARE(captured.size(), static_cast<std::size_t>(kW * kH * 4));
+
+    // DRM_FORMAT_XRGB8888 little-endian layout: [B, G, R, X].
+    QCOMPARE(captured[0], std::uint8_t{0xCC});
+    QCOMPARE(captured[1], std::uint8_t{0x77});
+    QCOMPARE(captured[2], std::uint8_t{0x22});
+
+    // Verify capture attached writeback (FB != 0, OUT_FENCE_PTR != 0) and then detached (CRTC_ID = 0, FB = 0).
+    QVERIFY(kmsState->atomicCalls.size() >= 2);
+    bool sawAttach = false;
+    bool sawDetach = false;
+    for (const RecordedAtomicCall& call : kmsState->atomicCalls) {
+        bool hasCrtc = false;
+        bool hasFb = false;
+        bool hasFence = false;
+        bool detachCrtc = false;
+        bool detachFb = false;
+        for (const AtomicPropUpdate& u : call.updates) {
+            if (u.objectId != 19) {
+                continue;
+            }
+            if (u.propId == 1901 && u.value == 20) {
+                hasCrtc = true;
+            } else if (u.propId == 1901 && u.value == 0) {
+                detachCrtc = true;
+            } else if (u.propId == 1902 && u.value != 0) {
+                hasFb = true;
+            } else if (u.propId == 1902 && u.value == 0) {
+                detachFb = true;
+            } else if (u.propId == 1903 && u.value != 0) {
+                hasFence = true;
+            }
+        }
+        if (hasCrtc && hasFb && hasFence) {
+            sawAttach = true;
+        } else if (sawAttach && detachCrtc && detachFb) {
+            sawDetach = true;
+        }
+    }
+    QVERIFY(sawAttach);
+    QVERIFY(sawDetach);
+}
+
+void Phase8DrmTest::testLiveVkmsAtomicScanoutAndWriteback()
+{
+    const QByteArray devPath = qgetenv("PHOSPHOR_VKMS_DEVICE");
+    if (devPath.isEmpty()) {
+        QSKIP("PHOSPHOR_VKMS_DEVICE is not set (run via scripts/vkms/run-vkms-writeback.sh)");
+    }
+
+    const int drmFd = ::open(devPath.constData(), O_RDWR | O_CLOEXEC);
+    QVERIFY2(drmFd >= 0,
+             qPrintable(QStringLiteral("Failed to open PHOSPHOR_VKMS_DEVICE (%1): %2")
+                            .arg(QString::fromLocal8Bit(devPath), QString::fromLocal8Bit(std::strerror(errno)))));
+    auto fdGuard = qScopeGuard([&]() {
+        ::close(drmFd);
+    });
+
+    KmsDevice kms(createRealKmsOps());
+    QVERIFY2(kms.init(drmFd), "KmsDevice initialization failed on PHOSPHOR_VKMS_DEVICE (DRM master required)");
+    auto kmsGuard = qScopeGuard([&]() {
+        kms.shutdown();
+    });
+
+    QVERIFY(!kms.outputs().empty());
+    const KmsOutput& firstOut = kms.outputs().front();
+    const OutputId oid = OutputId::pack(1, 1);
+    kms.bindOutputId(firstOut.connectorId, oid);
+    QVERIFY2(kms.hasWritebackConnector(oid),
+             "vkms device has no compatible DRM writeback connector (load vkms with enable_writeback=1)");
+
+    const std::int32_t w = firstOut.currentMode.width;
+    const std::int32_t h = firstOut.currentMode.height;
+    QVERIFY(w > 0 && h > 0);
+
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 0u);
+    for (std::size_t i = 0; i < rgba.size(); i += 4) {
+        rgba[i + 0] = 0x30;
+        rgba[i + 1] = 0x90;
+        rgba[i + 2] = 0xD0;
+        rgba[i + 3] = 0xFF;
+    }
+    QVERIFY(kms.presentShmFrame(oid, rgba.data(), w, h, w * 4, {}));
+
+    // Wait for kernel vkms page flip completion before requesting writeback capture.
+    std::vector<KmsPageFlipEvent> flips;
+    for (int attempt = 0; attempt < 100 && flips.empty(); ++attempt) {
+        struct pollfd pfd{};
+        pfd.fd = drmFd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, 20) > 0) {
+            QVERIFY(kms.drainPageFlips(flips));
+        }
+    }
+    QVERIFY(!flips.empty());
+
+    std::vector<std::uint8_t> captured;
+    std::int32_t capW = 0;
+    std::int32_t capH = 0;
+    QVERIFY(kms.captureWritebackFrame(oid, captured, capW, capH, 4000));
+    QCOMPARE(capW, w);
+    QCOMPARE(capH, h);
+    QCOMPARE(captured.size(), static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+
+    const std::size_t center =
+        (static_cast<std::size_t>(h / 2) * static_cast<std::size_t>(w) + static_cast<std::size_t>(w / 2)) * 4u;
+    QCOMPARE(captured[center + 0], std::uint8_t{0xD0});
+    QCOMPARE(captured[center + 1], std::uint8_t{0x90});
+    QCOMPARE(captured[center + 2], std::uint8_t{0x30});
 }
 
 QTEST_GUILESS_MAIN(Phase8DrmTest)
