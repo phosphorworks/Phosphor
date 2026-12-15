@@ -134,6 +134,7 @@ void MotionRuntime::removeOutputClock(OutputId outputId)
             track.output = OutputId{};
         }
     }
+    m_stripEntries.erase(outputId);
     m_outputClocks.erase(outputId);
 }
 
@@ -145,15 +146,25 @@ QString MotionRuntime::eventPathForKind(MotionEventKind kind)
     case MotionEventKind::WindowClose:
         return PhosphorAnimation::ProfilePaths::WindowClose;
     case MotionEventKind::WindowMinimize:
-        return PhosphorAnimation::ProfilePaths::WindowMinimize;
     case MotionEventKind::WindowUnminimize:
-        return PhosphorAnimation::ProfilePaths::WindowOpen;
+        return PhosphorAnimation::ProfilePaths::WindowMinimize;
+    case MotionEventKind::WindowFocus:
+        return PhosphorAnimation::ProfilePaths::WindowFocus;
     case MotionEventKind::WindowLayoutSwitch:
         return PhosphorAnimation::ProfilePaths::WindowLayoutSwitch;
+    case MotionEventKind::WindowPlaceIn:
+        return PhosphorAnimation::ProfilePaths::WindowPlaceIn;
+    case MotionEventKind::WindowPlaceOut:
+        return PhosphorAnimation::ProfilePaths::WindowPlaceOut;
     case MotionEventKind::WorkspaceSwitch:
         return PhosphorAnimation::ProfilePaths::DesktopSwitch;
     case MotionEventKind::WorkspaceOverview:
+    case MotionEventKind::DesktopPeek:
         return PhosphorAnimation::ProfilePaths::DesktopPeek;
+    case MotionEventKind::ScrollingView:
+        return PhosphorAnimation::ProfilePaths::ScrollingView;
+    case MotionEventKind::ScrollingTabSwitch:
+        return PhosphorAnimation::ProfilePaths::ScrollingTabSwitch;
     }
     return PhosphorAnimation::ProfilePaths::Global;
 }
@@ -259,6 +270,182 @@ bool MotionRuntime::stepTrack(std::uint64_t trackId, float& outProgress, bool& o
 void MotionRuntime::destroyTrack(std::uint64_t trackId)
 {
     m_tracks.erase(trackId);
+}
+
+bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool verticalAxis,
+                                         const RectI& workAreaLogical)
+{
+    if (!outputId.isValid() || !std::isfinite(deltaPx) || std::abs(deltaPx) < 1e-3) {
+        return false;
+    }
+    const double clampedDelta = std::clamp(deltaPx, -kMaxStripDeltaPx, kMaxStripDeltaPx);
+    StripEntry& entry = m_stripEntries[outputId];
+    entry.output = outputId;
+    if (!workAreaLogical.isEmpty()) {
+        entry.workAreaLogical = workAreaLogical;
+    }
+
+    // An axis mismatch cancels any in-flight leg cleanly rather than retargeting across axes.
+    if (entry.liveLeg && entry.verticalAxis != verticalAxis) {
+        entry.animatedView.cancel();
+        entry.liveLeg = false;
+        entry.fading = false;
+        entry.sampler.reset();
+    }
+    entry.verticalAxis = verticalAxis;
+
+    const double prevCommitted = entry.committedView;
+    entry.committedView += clampedDelta;
+    OutputClock& clock = ensureOutputClock(outputId);
+
+    if (entry.liveLeg && entry.animatedView.isAnimating()) {
+        // Compensate the committed step jump so velocity smoothing sees only spring motion.
+        entry.sampler.compensateBatchJump(clampedDelta);
+        if (entry.animatedView.retarget(entry.committedView, PhosphorAnimation::RetargetPolicy::PreserveVelocity)) {
+            entry.fading = false;
+            clock.requestFrame();
+            return true;
+        }
+    }
+
+    // Fresh scrolling leg.
+    entry.sampler.reset();
+    entry.legSeed = static_cast<float>(std::fmod(static_cast<double>(m_stripSeedCounter++) * 0.6180339887498949, 1.0));
+    entry.frameCounter = 0;
+
+    PhosphorAnimation::MotionSpec<double> spec;
+    spec.clock = &clock;
+    spec.profile = resolveProfile(PhosphorAnimation::ProfilePaths::ScrollingView, 220);
+    if (!spec.profile.curve) {
+        spec.profile.curve = std::make_shared<PhosphorAnimation::Spring>(18.0, 0.85);
+    }
+    if (!entry.animatedView.start(prevCommitted, entry.committedView, std::move(spec))) {
+        entry.liveLeg = false;
+        return false;
+    }
+    (void)entry.animatedView.advance();
+    entry.liveLeg = entry.animatedView.isAnimating();
+    entry.fading = false;
+    clock.requestFrame();
+    return entry.liveLeg;
+}
+
+void MotionRuntime::applyStripImmediateDelta(OutputId outputId, double deltaPx, bool verticalAxis,
+                                             const RectI& workAreaLogical)
+{
+    if (!outputId.isValid() || !std::isfinite(deltaPx)) {
+        return;
+    }
+    const double clampedDelta = std::clamp(deltaPx, -kMaxStripDeltaPx, kMaxStripDeltaPx);
+    StripEntry& entry = m_stripEntries[outputId];
+    entry.output = outputId;
+    entry.verticalAxis = verticalAxis;
+    if (!workAreaLogical.isEmpty()) {
+        entry.workAreaLogical = workAreaLogical;
+    }
+    entry.committedView += clampedDelta;
+    if (entry.liveLeg || entry.fading) {
+        entry.animatedView.cancel();
+        entry.liveLeg = false;
+        entry.fading = false;
+        entry.sampler.reset();
+    }
+}
+
+double MotionRuntime::stripOffsetForOutput(OutputId outputId) const noexcept
+{
+    const auto it = m_stripEntries.find(outputId);
+    if (it == m_stripEntries.end() || !it->second.liveLeg) {
+        return 0.0;
+    }
+    return it->second.committedView - it->second.animatedView.value();
+}
+
+bool MotionRuntime::hasActiveStripAnimations() const noexcept
+{
+    for (const auto& [oid, entry] : m_stripEntries) {
+        if (entry.liveLeg || entry.fading) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MotionRuntime::forgetStripOutput(OutputId outputId)
+{
+    m_stripEntries.erase(outputId);
+}
+
+bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t nowNs)
+{
+    const std::int64_t nowMs = static_cast<std::int64_t>(nowNs / 1'000'000ULL);
+    bool anyActive = false;
+
+    for (auto& [oid, entry] : m_stripEntries) {
+        if (!entry.liveLeg && !entry.fading && !entry.pushedToCompositor) {
+            continue;
+        }
+        if (entry.liveLeg || entry.fading) {
+            if (const OutputHot* const oh = compositor.outputs().hot(oid)) {
+                const double hz = oh->refreshMilliHz > 0 ? (static_cast<double>(oh->refreshMilliHz) / 1000.0) : 60.0;
+                tickOutputClock(oid, nowNs, hz);
+            }
+        }
+
+        if (entry.liveLeg) {
+            entry.animatedView.advance();
+            if (entry.animatedView.isAnimating()) {
+                const double offsetPx = entry.committedView - entry.animatedView.value();
+                const double velPx = entry.sampler.sampleLive(offsetPx, nowMs);
+                StripScrollState ss;
+                ss.output = oid;
+                ss.workAreaLogical = entry.workAreaLogical;
+                ss.offsetLogicalPx = offsetPx;
+                ss.velocityLogicalPxPerSec = velPx;
+                ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
+                ss.legSeed = entry.legSeed;
+                ss.frameCounter = entry.frameCounter++;
+                ss.verticalAxis = entry.verticalAxis;
+                ss.active = true;
+                compositor.setOutputStripScrollState(oid, ss);
+                entry.pushedToCompositor = true;
+                anyActive = true;
+                continue;
+            }
+            entry.liveLeg = false;
+            entry.fading = entry.sampler.holdsAfterSettle(nowMs);
+        }
+
+        if (entry.fading) {
+            if (entry.sampler.holdsAfterSettle(nowMs)) {
+                const double velPx = entry.sampler.sampleSettleFade(nowMs);
+                if (std::abs(velPx) > 1e-3) {
+                    StripScrollState ss;
+                    ss.output = oid;
+                    ss.workAreaLogical = entry.workAreaLogical;
+                    ss.offsetLogicalPx = 0.0;
+                    ss.velocityLogicalPxPerSec = velPx;
+                    ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
+                    ss.legSeed = entry.legSeed;
+                    ss.frameCounter = entry.frameCounter++;
+                    ss.verticalAxis = entry.verticalAxis;
+                    ss.active = true;
+                    compositor.setOutputStripScrollState(oid, ss);
+                    entry.pushedToCompositor = true;
+                    anyActive = true;
+                    continue;
+                }
+            }
+            entry.fading = false;
+        }
+
+        if (entry.pushedToCompositor) {
+            compositor.clearOutputStripScrollState(oid);
+            entry.pushedToCompositor = false;
+        }
+    }
+
+    return anyActive;
 }
 
 void MotionRuntime::handleTickOutputClock(void* ud, OutputId outputId, std::uint64_t nowNs, double refreshHz)

@@ -49,6 +49,8 @@ void main()
     c = ((flags.y & 2) != 0) ? c.bgra : c;
     // Bit 0: ignore alpha for X* or opaque surfaces (non-arithmetic select avoids NaN/Inf in XBGR16F).
     c.a = ((flags.y & 1) != 0) ? 1.0 : c.a;
+    // Bit 3: zero alpha while preserving RGB (strip backdrop base before column composite).
+    c.a = ((flags.y & 8) != 0) ? 0.0 : c.a;
 
     fragColor = c * mask;
 }

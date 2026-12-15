@@ -1348,7 +1348,48 @@ public:
     [[nodiscard]] const WobblyMesh* activeWobblyForView(ViewId viewId) const noexcept;
     [[nodiscard]] const Transform2DState* activeTransform2DForView(ViewId viewId) const noexcept;
     [[nodiscard]] const LayoutCrossfadeState* activeLayoutCrossfadeForView(ViewId viewId) const noexcept;
+    [[nodiscard]] const HeldMoveState* activeHeldMoveForView(ViewId viewId) const noexcept;
+    [[nodiscard]] const TabSwitchState* activeTabSwitchForView(ViewId viewId) const noexcept;
+    [[nodiscard]] const std::vector<Transform2DState>& activeTransform2Ds() const noexcept
+    {
+        return m_transform2Ds;
+    }
+    [[nodiscard]] const std::vector<LayoutCrossfadeState>& activeLayoutCrossfades() const noexcept
+    {
+        return m_layoutCrossfades;
+    }
+    [[nodiscard]] const std::vector<HeldMoveState>& activeHeldMoves() const noexcept
+    {
+        return m_heldMoves;
+    }
+    [[nodiscard]] const std::vector<TabSwitchState>& activeTabSwitches() const noexcept
+    {
+        return m_tabSwitches;
+    }
     [[nodiscard]] bool viewHasNonOpaqueEffect(ViewId viewId) const noexcept;
+
+    /// Show-desktop peek animation (desktop.peek: FROM = windows, TO = bare desktop).
+    void setDesktopPeek(bool peek);
+    [[nodiscard]] bool isDesktopPeekActive() const noexcept
+    {
+        return !m_sessionLocked && (m_desktopPeek.active || m_desktopPeek.showingBareDesktop);
+    }
+    [[nodiscard]] const DesktopPeekState& desktopPeekState() const noexcept
+    {
+        return m_desktopPeek;
+    }
+
+    /// Per-output scrolling strip visual state (scrolling.view).
+    void setOutputStripScrollState(OutputId outputId, const StripScrollState& state);
+    void clearOutputStripScrollState(OutputId outputId);
+    [[nodiscard]] const StripScrollState* activeStripScrollForOutput(OutputId outputId) const noexcept;
+
+    /// Enable optional shader-backed appearance focus / held-move tracking when packs are assigned.
+    void setFocusAnimationEnabled(bool enabled) noexcept
+    {
+        m_focusAnimationEnabled = enabled;
+    }
+    void setHeldMoveAnimationEnabled(bool enabled) noexcept;
 
     /// Static BACKGROUND+BOTTOM backdrop revision for per-output optimized_blur_buffer caching.
     void markStaticBackdropDirty() noexcept;
@@ -1364,9 +1405,27 @@ public:
     /// Build a multi-pass FramePlan for an active workspace stream (overview grid or switch slide).
     void buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept;
 
-    /// Start a 2D open/fade/scale transformer on @p viewId.
+    /// Build a multi-pass FramePlan for an active desktop.peek transition or bare-desktop hold.
+    void buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept;
+
+    /// Build a multi-pass FramePlan for an active scrolling.view strip transition on @p outputId.
+    void buildStripScrollPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept;
+
+    /// Start a 2D open/fade/scale or focus transformer on @p viewId.
     void startViewTransform2D(ViewId viewId, float fromScaleX, float fromScaleY, float fromOpacity,
                               std::uint32_t durationMs);
+    void startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs = 0);
+    /// Start a geometry morph transition with explicit kind (LayoutSwitch / PlaceIn / PlaceOut).
+    void startGeometryMorph(ViewId viewId, const RectI& oldGeom, const RectI& newGeom,
+                            LayoutCrossfadeKind kind = LayoutCrossfadeKind::LayoutSwitch);
+    /// Start a held interactive move animation state (wobble / phosphor-vortex).
+    void beginHeldMove(ViewId viewId, double pointerX, double pointerY);
+    void updateHeldMove(ViewId viewId, const RectI& newGeom, double pointerX, double pointerY);
+    void endHeldMove(ViewId viewId);
+    /// Start a scrolling tab switch transition capturing @p outgoingView into uOldWindow.
+    void startTabSwitch(ViewId outgoingView, ViewId incomingView, bool reversed = false, std::uint32_t durationMs = 0);
+    void cancelTabSwitch(ViewId viewId);
+    void cancelAllTabSwitches();
     /// Cancel any active layout crossfade on @p viewId (called on drag start or teardown).
     void cancelLayoutCrossfade(ViewId viewId);
     /// Capture a view composite snapshot using the installed SnapshotHooks.
@@ -1965,6 +2024,8 @@ private:
     void destroyMotionTrack(std::uint64_t& trackId) noexcept;
     bool stepMotionTrack(std::uint64_t trackId, float& outProgress, bool& outActive) noexcept;
     void tickMotionClocks(std::uint64_t nowNs) noexcept;
+    void populatePlanAccessibilityFields(const OutputHot& oh, OutputFramePlan& outPass) const noexcept;
+    void appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh, OutputFramePlan& outPass) const noexcept;
 
     SnapshotHooks m_snapshotHooks{};
     MotionHooks m_motionHooks{};
@@ -1989,7 +2050,15 @@ private:
     std::vector<Transform2DState> m_transform2Ds;
     std::vector<LayoutCrossfadeState> m_layoutCrossfades;
     std::vector<WobblyMesh> m_wobblyMeshes;
+    std::vector<HeldMoveState> m_heldMoves;
+    std::vector<TabSwitchState> m_tabSwitches;
+    std::vector<StripScrollState> m_stripScrollStates;
+    DesktopPeekState m_desktopPeek{};
     WorkspaceStreamState m_workspaceStream{};
+    std::uint64_t m_legSeedCounter = 1;
+    bool m_focusAnimationEnabled = false;
+    bool m_heldMoveAnimationEnabled = false;
+    [[nodiscard]] float nextLegSeed() noexcept;
     std::uint64_t m_staticBackdropRevision = 1;
     std::array<std::uint32_t, 8> m_ssdConsumedButtons{};
     std::uint8_t m_ssdConsumedButtonCount = 0;

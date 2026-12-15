@@ -1,0 +1,1132 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <core/Compositor.h>
+#include <core/Effects.h>
+#include <gpu/AnimationPackController.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/MotionRuntime.h>
+#include <gpu/Renderer.h>
+#include <qpa/PhosphorPlatformIntegration.h>
+
+#include <PhosphorAnimation/ProfilePaths.h>
+#include <PhosphorAnimation/ShaderProfile.h>
+
+#include <QGuiApplication>
+#include <QImage>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <QtPlugin>
+#include <QtTest>
+
+#include <wayland-client.h>
+
+#include "xdg-shell-client-protocol.h"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+using namespace Phosphor;
+
+namespace {
+
+struct ScopedTestEnv
+{
+    QTemporaryDir dir;
+    QByteArray prevRuntime;
+    bool hadRuntime = false;
+
+    ScopedTestEnv()
+    {
+        hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+        if (hadRuntime) {
+            prevRuntime = qgetenv("XDG_RUNTIME_DIR");
+        }
+        if (dir.isValid()) {
+            qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8());
+        }
+    }
+
+    ~ScopedTestEnv()
+    {
+        if (hadRuntime) {
+            qputenv("XDG_RUNTIME_DIR", prevRuntime);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+    }
+};
+
+OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h)
+{
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = w;
+    spec.height = h;
+    spec.refreshMilliHz = 60000;
+    spec.scale = 1.0;
+    return spec;
+}
+
+int createShmFile(std::size_t bytes)
+{
+    char tmpl[] = "/tmp/phosphor-p12-anim-XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    if (fd < 0) {
+        return -1;
+    }
+    ::unlink(tmpl);
+    if (::ftruncate(fd, static_cast<off_t>(bytes)) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+struct ShmClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+
+    static void onGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
+    {
+        auto* self = static_cast<ShmClient*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            self->compositor = static_cast<wl_compositor*>(
+                wl_registry_bind(reg, name, &wl_compositor_interface, std::min<std::uint32_t>(ver, 4)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            self->wmBase = static_cast<xdg_wm_base*>(
+                wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(ver, 2)));
+        }
+    }
+
+    static void onGlobalRemove(void*, wl_registry*, std::uint32_t)
+    {
+    }
+
+    static void onPing(void*, xdg_wm_base* base, std::uint32_t serial)
+    {
+        xdg_wm_base_pong(base, serial);
+    }
+
+    bool connectTo(Compositor& comp)
+    {
+        display = wl_display_connect(comp.display().socketName().c_str());
+        if (!display) {
+            return false;
+        }
+        static constexpr wl_registry_listener regListener{&ShmClient::onGlobal, &ShmClient::onGlobalRemove};
+        registry = wl_display_get_registry(display);
+        wl_registry_add_listener(registry, &regListener, this);
+        pump(comp);
+        if (wmBase) {
+            static constexpr xdg_wm_base_listener wmListener{&ShmClient::onPing};
+            xdg_wm_base_add_listener(wmBase, &wmListener, this);
+        }
+        return compositor && shm && wmBase;
+    }
+
+    void pump(Compositor& comp)
+    {
+        if (!display) {
+            return;
+        }
+        wl_display_flush(display);
+        for (int i = 0; i < 12; ++i) {
+            comp.display().dispatchPending(0);
+            comp.applyCommits();
+            wl_display_flush(display);
+            if (wl_display_prepare_read(display) == 0) {
+                pollfd pfd{wl_display_get_fd(display), POLLIN, 0};
+                if (::poll(&pfd, 1, 2) > 0) {
+                    wl_display_read_events(display);
+                } else {
+                    wl_display_cancel_read(display);
+                }
+            }
+            wl_display_dispatch_pending(display);
+        }
+        comp.display().dispatchPending(0);
+        comp.applyCommits();
+    }
+
+    void disconnect()
+    {
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+            wmBase = nullptr;
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+            shm = nullptr;
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+            compositor = nullptr;
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+            registry = nullptr;
+        }
+        if (display) {
+            wl_display_disconnect(display);
+            display = nullptr;
+        }
+    }
+};
+
+struct ShmWindow
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurface = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    wl_shm_pool* pool = nullptr;
+    wl_buffer* buffer = nullptr;
+    void* mapped = nullptr;
+    std::size_t mappedBytes = 0;
+    std::uint32_t lastSerial = 0;
+
+    static void onXdgConfigure(void* data, xdg_surface* xs, std::uint32_t serial)
+    {
+        auto* self = static_cast<ShmWindow*>(data);
+        self->lastSerial = serial;
+        xdg_surface_ack_configure(xs, serial);
+    }
+
+    static void onToplevelConfigure(void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*)
+    {
+    }
+    static void onToplevelClose(void*, xdg_toplevel*)
+    {
+    }
+
+    bool createAndMap(ShmClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t argb)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        xdgSurface = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
+        toplevel = xdg_surface_get_toplevel(xdgSurface);
+        static constexpr xdg_surface_listener xsListener{&ShmWindow::onXdgConfigure};
+        static constexpr xdg_toplevel_listener tlListener{&ShmWindow::onToplevelConfigure, &ShmWindow::onToplevelClose,
+                                                          nullptr, nullptr};
+        xdg_surface_add_listener(xdgSurface, &xsListener, this);
+        xdg_toplevel_add_listener(toplevel, &tlListener, this);
+        wl_surface_commit(surface);
+        client.pump(comp);
+
+        const std::size_t stride = static_cast<std::size_t>(w) * 4u;
+        mappedBytes = stride * static_cast<std::size_t>(h);
+        const int fd = createShmFile(mappedBytes);
+        if (fd < 0) {
+            return false;
+        }
+        mapped = ::mmap(nullptr, mappedBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            mapped = nullptr;
+            ::close(fd);
+            return false;
+        }
+        auto* px = static_cast<std::uint32_t*>(mapped);
+        const std::size_t count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        for (std::size_t i = 0; i < count; ++i) {
+            px[i] = argb;
+        }
+        pool = wl_shm_create_pool(client.shm, fd, static_cast<std::int32_t>(mappedBytes));
+        ::close(fd);
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, static_cast<std::int32_t>(stride), WL_SHM_FORMAT_ARGB8888);
+        wl_surface_attach(surface, buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        client.pump(comp);
+        return true;
+    }
+
+    void destroy()
+    {
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurface) {
+            xdg_surface_destroy(xdgSurface);
+            xdgSurface = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (mapped) {
+            ::munmap(mapped, mappedBytes);
+            mapped = nullptr;
+            mappedBytes = 0;
+        }
+    }
+};
+
+void assignPack(MotionRuntime& motion, const QString& eventPath, const QString& packId)
+{
+    PhosphorAnimationShaders::ShaderProfile sp;
+    sp.effectId = packId;
+    motion.shaderProfileTree().setOverride(eventPath, sp);
+}
+
+void clearPack(MotionRuntime& motion, const QString& eventPath)
+{
+    motion.shaderProfileTree().clearOverride(eventPath);
+}
+
+void advanceSim(Compositor& comp, std::uint64_t& simNs, std::uint64_t deltaMs)
+{
+    simNs += deltaMs * 1'000'000ULL;
+    comp.setClockOverrideNs(simNs);
+    (void)comp.advanceEffects(simNs);
+}
+
+} // namespace
+
+class Phase12AnimationPacksTest : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void allNinetyFourBundledAnimationPacksBakeOffMainThread()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-bake94"));
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        MotionRuntime motion;
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+        auto cleanup = qScopeGuard([&]() {
+            controller.detach();
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        const QStringList ids = controller.availablePackIds();
+        QVERIFY2(ids.size() >= 94,
+                 qPrintable(QStringLiteral("Expected >= 94 animation packs, found %1").arg(ids.size())));
+
+        // Verify class compatibility (positive and negative) across all pack families.
+        QVERIFY(AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("dissolve")),
+                                                              QLatin1StringView("appearance")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("dissolve")),
+                                                              QLatin1StringView("geometry")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("dissolve")),
+                                                               QLatin1StringView("desktop")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("dissolve")),
+                                                               QLatin1StringView("move")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("dissolve")),
+                                                               QLatin1StringView("strip")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("dissolve")),
+                                                               QLatin1StringView("tab")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("genie")),
+                                                              QLatin1StringView("appearance")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(
+            controller.registry().effect(QStringLiteral("phosphor-siphon")), QLatin1StringView("appearance")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(
+            controller.registry().effect(QStringLiteral("window-morph")), QLatin1StringView("geometry")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("flow")),
+                                                              QLatin1StringView("geometry")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("wobble")),
+                                                              QLatin1StringView("move")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("wobble")),
+                                                               QLatin1StringView("appearance")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(
+            controller.registry().effect(QStringLiteral("phosphor-vortex")), QLatin1StringView("move")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(
+            controller.registry().effect(QStringLiteral("desktop-wipe")), QLatin1StringView("desktop")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(
+            controller.registry().effect(QStringLiteral("desktop-wipe")), QLatin1StringView("appearance")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(
+            controller.registry().effect(QStringLiteral("strip-motion-blur")), QLatin1StringView("strip")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(
+            controller.registry().effect(QStringLiteral("strip-motion-blur")), QLatin1StringView("appearance")));
+        QVERIFY(AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("tab-wipe")),
+                                                              QLatin1StringView("tab")));
+        QVERIFY(!AnimationPackController::effectAppliesToClass(controller.registry().effect(QStringLiteral("tab-wipe")),
+                                                               QLatin1StringView("desktop")));
+
+        // Bake ALL 94 packs off the main thread on the Vulkan/QRhi UBO branch (no PHOSPHOR_KWIN).
+        const int queued = controller.requestBakeAllPacks();
+        QCOMPARE(queued, ids.size());
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(60000)));
+        QCOMPARE(renderer.shaderBaker().mainThreadBakeCount(), std::uint64_t{0});
+
+        QStringList failedPacks;
+        for (const QString& id : ids) {
+            const std::uint64_t progId = controller.requestBakePack(id);
+            const auto prog = renderer.shaderBaker().lookup(progId);
+            if (!prog.has_value() || prog->state != ShaderBakeState::Ready || !prog->vertexShader.isValid()
+                || !prog->fragmentShader.isValid()) {
+                failedPacks.append(id + QStringLiteral(": ")
+                                   + (prog.has_value() ? prog->error : QStringLiteral("missing")));
+            }
+        }
+        QVERIFY2(failedPacks.isEmpty(),
+                 qPrintable(QStringLiteral("Failed to bake %1 packs:\n%2")
+                                .arg(failedPacks.size())
+                                .arg(failedPacks.join(QLatin1Char('\n')))));
+    }
+
+    void appearancePacksUniversalGenieSiphonAndFocus()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-appear"));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, 320, 240);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, 120, 80, 0xFFFF9010u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{40, 30, 120, 80}, false, true, true));
+
+        // Prebake universal (dissolve, broken-glass) + genie + phosphor-siphon.
+        for (const QString& id : {QStringLiteral("dissolve"), QStringLiteral("broken-glass"), QStringLiteral("genie"),
+                                  QStringLiteral("phosphor-siphon")}) {
+            QVERIFY(controller.requestBakePack(id) != 0);
+        }
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        QCOMPARE(renderer.shaderBaker().mainThreadBakeCount(), std::uint64_t{0});
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 200;
+        comp.setEffectsConfig(cfg);
+
+        // Verify "none" disables focus tracking cleanly via syncCompositorFlags().
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowFocus, QStringLiteral("none"));
+        controller.syncCompositorFlags();
+        comp.focusView(ViewId{});
+        comp.focusView(vid);
+        QVERIFY(comp.activeTransform2DForView(vid) == nullptr);
+
+        // 1. Focus reveal leg wired from ShaderProfileTree -> Compositor::focusView().
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowFocus, QStringLiteral("dissolve"));
+        controller.syncCompositorFlags();
+        comp.focusView(ViewId{});
+        comp.focusView(vid);
+        const Transform2DState* focusTr = comp.activeTransform2DForView(vid);
+        QVERIFY(focusTr != nullptr);
+        QCOMPARE(focusTr->kind, TransformAnimationKind::Focus);
+        advanceSim(comp, simNs, 100);
+        const std::uint64_t drawsBeforeFocus = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeFocus);
+        QImage focusImg;
+        QVERIFY(renderer.captureOutput(comp, outId, focusImg));
+        const QColor focusPx = focusImg.pixelColor(100, 70);
+        QVERIFY2(focusPx.red() > 80,
+                 qPrintable(QStringLiteral("Expected orange focus reveal pixel, got r=%1").arg(focusPx.red())));
+        advanceSim(comp, simNs, 400);
+
+        // 2. Minimize with genie (40x40 geometryGrid + iIconRect + unclipped funnel on partial-damage frames).
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowMinimize, QStringLiteral("genie"));
+        QVERIFY(comp.setViewIconGeometry(vid, RectI{220, 224, 48, 16}));
+        QVERIFY(comp.setViewMinimized(vid, true));
+        advanceSim(comp, simNs, 90);
+        const std::uint64_t drawsBeforeGenie = controller.augmentedDrawCount();
+        // Use forceRenderAll=false to verify surface-extent damage expansion prevents scissor clipping.
+        QCOMPARE(renderer.renderFrame(comp, 32, false), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeGenie);
+        QImage genieImg;
+        QVERIFY(renderer.captureOutput(comp, outId, genieImg));
+        // Verify deformed orange pixels appear outside the original window rect [40..160, 30..110] toward iIconRect.
+        int genieOutsideOriginal = 0;
+        for (int y = 114; y < genieImg.height(); y += 3) {
+            for (int x = 40; x < genieImg.width(); x += 3) {
+                const QColor c = genieImg.pixelColor(x, y);
+                if (c.red() > 140 && c.green() > 60 && c.blue() < 80) {
+                    ++genieOutsideOriginal;
+                }
+            }
+        }
+        QVERIFY2(genieOutsideOriginal >= 10,
+                 qPrintable(QStringLiteral("Expected unclipped genie funnel pixels below window, got %1")
+                                .arg(genieOutsideOriginal)));
+        advanceSim(comp, simNs, 400);
+
+        // 3. Unminimize must map to WindowMinimize (genie) and emit CustomShaderQuad even on frame 0 (opacity 0).
+        QVERIFY(comp.setViewMinimized(vid, false));
+        const Transform2DState* unminTr = comp.activeTransform2DForView(vid);
+        QVERIFY(unminTr != nullptr);
+        QCOMPARE(unminTr->kind, TransformAnimationKind::Unminimize);
+        QVERIFY(unminTr->legSeed > 0.0f);
+        const std::uint64_t drawsBeforeUnminF0 = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 40, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeUnminF0);
+        advanceSim(comp, simNs, 400);
+        QCOMPARE(renderer.renderFrame(comp, 48, true), std::uint32_t{1});
+
+        // 4. Minimize with phosphor-siphon, then close ghost with broken-glass (uTexture1 shards).
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowMinimize, QStringLiteral("phosphor-siphon"));
+        QVERIFY(comp.setViewMinimized(vid, true));
+        advanceSim(comp, simNs, 80);
+        const std::uint64_t drawsBeforeSiphon = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 64, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeSiphon);
+        advanceSim(comp, simNs, 400);
+        QVERIFY(comp.setViewMinimized(vid, false));
+        advanceSim(comp, simNs, 400);
+        QCOMPARE(renderer.renderFrame(comp, 80, true), std::uint32_t{1});
+
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowClose, QStringLiteral("broken-glass"));
+        const GhostId ghost = comp.spawnCloseGhostIfEligible(vid);
+        QVERIFY(ghost.isValid());
+        const GhostHot* gh = comp.activeGhost(ghost);
+        QVERIFY(gh != nullptr && gh->legSeed > 0.0f);
+        advanceSim(comp, simNs, 60);
+        const std::uint64_t drawsBeforeGlass = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 96, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeGlass);
+        QVERIFY(renderer.userTextureCache().entryCount() >= 1u);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void geometryMorphPacksAndNoMorphDuringInteractiveResize()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-morph"));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, 320, 240);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        ShmWindow siblingWin;
+        auto cleanup = qScopeGuard([&]() {
+            siblingWin.destroy();
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, 100, 80, 0xFF20D840u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 80, 100, 80}, false, true, true));
+
+        // Add an undamaged blue sibling window on the bottom-left corner to verify partial-damage
+        // surface-extent rebuilds preserve other windows on the output instead of clearing them away.
+        QVERIFY(siblingWin.createAndMap(client, comp, 60, 40, 0xFF1040F0u));
+        ViewId siblingVid;
+        for (const ViewId id : comp.views().ids()) {
+            if (id != vid) {
+                siblingVid = id;
+                break;
+            }
+        }
+        QVERIFY(siblingVid.isValid());
+        QVERIFY(comp.setViewGeometry(siblingVid, RectI{10, 185, 60, 40}, false, true, true));
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+
+        for (const QString& id : {QStringLiteral("window-morph"), QStringLiteral("flow")}) {
+            QVERIFY(controller.requestBakePack(id) != 0);
+        }
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 240;
+        comp.setEffectsConfig(cfg);
+
+        // 1. Default window-morph (no explicit override needed -> resolves to window-morph).
+        clearPack(motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch);
+        QVERIFY(comp.setViewGeometry(vid, RectI{180, 80, 100, 80}, false, true, false));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        // Frame 0 (progress == 0.0f) on partial damage must emit CustomShaderQuad and preserve siblingWin.
+        const std::uint64_t drawsBeforeMorphF0 = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 24, false), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeMorphF0);
+        QImage morphF0Img;
+        QVERIFY(renderer.captureOutput(comp, outId, morphF0Img));
+        const QColor siblingF0Px = morphF0Img.pixelColor(40, 205);
+        QVERIFY2(
+            siblingF0Px.blue() > 180,
+            qPrintable(
+                QStringLiteral("Expected undamaged blue sibling window on frame 0, got b=%1").arg(siblingF0Px.blue())));
+
+        advanceSim(comp, simNs, 90);
+        const std::uint64_t drawsBeforeMorphMid = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 32, false), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeMorphMid);
+        QImage morphImg;
+        QVERIFY(renderer.captureOutput(comp, outId, morphImg));
+        // Scan strictly inside the midpoint gap x in [125, 175) outside both oldRect [20, 120) and newRect [180, 280).
+        int greenGap = 0;
+        for (int y = 90; y < 150; y += 4) {
+            for (int x = 125; x < 175; x += 4) {
+                const QColor c = morphImg.pixelColor(x, y);
+                if (c.green() > 160 && c.red() < 80) {
+                    ++greenGap;
+                }
+            }
+        }
+        QVERIFY2(
+            greenGap >= 15,
+            qPrintable(QStringLiteral("Expected green window-morph pixels in midpoint gap, got %1").arg(greenGap)));
+        const QColor siblingMidPx = morphImg.pixelColor(40, 205);
+        QVERIFY2(siblingMidPx.blue() > 180,
+                 qPrintable(QStringLiteral("Expected undamaged blue sibling window during morph, got b=%1")
+                                .arg(siblingMidPx.blue())));
+        advanceSim(comp, simNs, 400);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+        // Teardown frame on partial damage must also keep the undamaged sibling window intact.
+        QCOMPARE(renderer.renderFrame(comp, 40, false), std::uint32_t{1});
+        QImage teardownImg;
+        QVERIFY(renderer.captureOutput(comp, outId, teardownImg));
+        const QColor siblingTeardownPx = teardownImg.pixelColor(40, 205);
+        QVERIFY2(siblingTeardownPx.blue() > 180,
+                 qPrintable(QStringLiteral("Expected undamaged blue sibling window on teardown, got b=%1")
+                                .arg(siblingTeardownPx.blue())));
+
+        // 2. Explicit flow pack on WindowPlaceIn (40x40 geometryGrid + uOldWindow snapshot).
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowPlaceIn, QStringLiteral("flow"));
+        QVERIFY(comp.setViewGeometry(vid, RectI{30, 40, 100, 80}, false, true, true));
+        comp.startGeometryMorph(vid, RectI{180, 80, 100, 80}, RectI{30, 40, 100, 80}, LayoutCrossfadeKind::PlaceIn);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        advanceSim(comp, simNs, 100);
+        const std::uint64_t drawsBeforeFlow = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 48, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeFlow);
+        advanceSim(comp, simNs, 400);
+
+        // 3. Interactive edge-drag resize must NEVER trigger a geometry morph.
+        QVERIFY(comp.beginInteractiveResize(vid, 2 /*right edge*/));
+        comp.startGeometryMorph(vid, RectI{30, 40, 100, 80}, RectI{30, 40, 160, 80}, LayoutCrossfadeKind::LayoutSwitch);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
+        comp.endInteractiveGrab(false);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void heldMovePacksWobbleAndPhosphorVortexWithRegrab()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-move"));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, 320, 240);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, 100, 80, 0xFF30A8FFu));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{60, 60, 100, 80}, false, true, true));
+
+        for (const QString& id : {QStringLiteral("wobble"), QStringLiteral("phosphor-vortex")}) {
+            QVERIFY(controller.requestBakePack(id) != 0);
+        }
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+
+        // Verify "none" disables held-move tracking via syncCompositorFlags().
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowMove, QStringLiteral("none"));
+        controller.syncCompositorFlags();
+        comp.beginHeldMove(vid, 110.0, 100.0);
+        QVERIFY(comp.activeHeldMoveForView(vid) == nullptr);
+
+        // 1. Wobble held drag (40x40 grid + iMoveMesh[16]).
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowMove, QStringLiteral("wobble"));
+        controller.syncCompositorFlags();
+        comp.beginHeldMove(vid, 110.0, 100.0);
+        simNs += 4'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        comp.updateHeldMove(vid, RectI{90, 70, 100, 80}, 140.0, 110.0);
+        simNs += 4'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        comp.updateHeldMove(vid, RectI{120, 80, 100, 80}, 170.0, 120.0);
+        advanceSim(comp, simNs, 32);
+        QVERIFY(comp.activeHeldMoveForView(vid) != nullptr);
+        QVERIFY(comp.activeWobblyForView(vid) != nullptr && comp.activeWobblyForView(vid)->grabbed);
+        const std::uint64_t drawsBeforeWobble = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeWobble);
+
+        // 2. Phosphor-vortex: grab ramp 0->1, release ramp 1->0, smooth mid-release regrab, clean settle.
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowMove, QStringLiteral("phosphor-vortex"));
+        for (int i = 1; i <= 15; ++i) {
+            advanceSim(comp, simNs, 16);
+        }
+        const HeldMoveState* hmHeld = comp.activeHeldMoveForView(vid);
+        QVERIFY(hmHeld != nullptr);
+        QVERIFY(hmHeld->progress > 0.9f);
+        const std::uint64_t drawsBeforeVortex = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 32, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeVortex);
+
+        // Release halfway, then regrab -> progress resumes smoothly and WobblyMesh re-grabs cleanly.
+        comp.endHeldMove(vid);
+        QVERIFY(comp.activeWobblyForView(vid) != nullptr && !comp.activeWobblyForView(vid)->grabbed);
+        for (int i = 1; i <= 5; ++i) {
+            advanceSim(comp, simNs, 16);
+        }
+        const HeldMoveState* hmMidRelease = comp.activeHeldMoveForView(vid);
+        QVERIFY(hmMidRelease != nullptr);
+        const float midVal = hmMidRelease->progress;
+        QVERIFY(midVal > 0.1f && midVal < 0.95f);
+
+        comp.beginHeldMove(vid, 170.0, 120.0);
+        const HeldMoveState* hmRegrab = comp.activeHeldMoveForView(vid);
+        QVERIFY(hmRegrab != nullptr);
+        QVERIFY(hmRegrab->progress >= midVal - 0.01f);
+        QVERIFY(comp.activeWobblyForView(vid) != nullptr && comp.activeWobblyForView(vid)->grabbed);
+
+        // Final release must settle both WobblyMesh and HeldMoveState to completion.
+        comp.endHeldMove(vid);
+        for (int i = 0; i < 120 && comp.activeHeldMoveForView(vid) != nullptr; ++i) {
+            advanceSim(comp, simNs, 16);
+        }
+        QVERIFY(comp.activeHeldMoveForView(vid) == nullptr);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void desktopSwitchAndPeekTransitions()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(240, 160)}),
+                          "phosphor-p12-desktop"));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        const WorkspaceId ws1 = comp.activeWorkspace();
+        const WorkspaceId ws2 = comp.createWorkspace("ws2");
+        QVERIFY(ws1.isValid() && ws2.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, 240, 160);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow winRed;
+        ShmWindow winBlue;
+        auto cleanup = qScopeGuard([&]() {
+            winRed.destroy();
+            winBlue.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(winRed.createAndMap(client, comp, 240, 160, 0xFFE82020u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vRed = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vRed, RectI{0, 0, 240, 160}, false, true, true));
+
+        QVERIFY(comp.activateWorkspace(ws2));
+        QVERIFY(winBlue.createAndMap(client, comp, 240, 160, 0xFF2040F0u));
+        ViewId vBlue;
+        for (const ViewId id : comp.views().ids()) {
+            if (id != vRed) {
+                vBlue = id;
+                break;
+            }
+        }
+        QVERIFY(vBlue.isValid());
+        QVERIFY(comp.setViewGeometry(vBlue, RectI{0, 0, 240, 160}, false, true, true));
+        QVERIFY(comp.activateWorkspace(ws1));
+
+        for (const QString& id : {QStringLiteral("desktop-wipe"), QStringLiteral("desktop-fade")}) {
+            QVERIFY(controller.requestBakePack(id) != 0);
+        }
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.workspaceSwitchMs = 240;
+        comp.setEffectsConfig(cfg);
+
+        // 1. desktop.switch (desktop-wipe): uFromDesktop (red WS1) -> uToDesktop (blue WS2), including frame 0.
+        assignPack(motion, PhosphorAnimation::ProfilePaths::DesktopSwitch, QStringLiteral("desktop-wipe"));
+        QVERIFY(comp.activateWorkspace(ws2));
+        QVERIFY(comp.isWorkspaceStreamActive());
+        const std::uint64_t drawsBeforeSwitchF0 = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 8, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeSwitchF0);
+
+        advanceSim(comp, simNs, 90);
+        const std::uint64_t drawsBeforeSwitchMid = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeSwitchMid);
+        QImage switchImg;
+        QVERIFY(renderer.captureOutput(comp, outId, switchImg));
+        const QColor sideA = switchImg.pixelColor(20, 80);
+        const QColor sideB = switchImg.pixelColor(220, 80);
+        QVERIFY2((sideA.red() > 150 && sideB.blue() > 150) || (sideA.blue() > 150 && sideB.red() > 150),
+                 qPrintable(QStringLiteral("Expected red/blue desktop-wipe split, got A=(%1,%2,%3) B=(%4,%5,%6)")
+                                .arg(sideA.red())
+                                .arg(sideA.green())
+                                .arg(sideA.blue())
+                                .arg(sideB.red())
+                                .arg(sideB.green())
+                                .arg(sideB.blue())));
+        advanceSim(comp, simNs, 400);
+        QVERIFY(!comp.isWorkspaceStreamActive());
+
+        // 2. desktop.peek (desktop-fade): hide 0->1, mid-flight reversal preserves progress, then hold and restore.
+        assignPack(motion, PhosphorAnimation::ProfilePaths::DesktopPeek, QStringLiteral("desktop-fade"));
+        comp.setDesktopPeek(true);
+        QVERIFY(comp.isDesktopPeekActive());
+        advanceSim(comp, simNs, 80);
+        const float midPeekProgress = comp.desktopPeekState().progress;
+        QVERIFY(midPeekProgress > 0.1f && midPeekProgress < 0.95f);
+        const std::uint64_t drawsBeforePeek = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 32, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforePeek);
+
+        // Mid-flight reversal must preserve current progress without popping to 1.0.
+        comp.setDesktopPeek(false);
+        QVERIFY(std::abs(comp.desktopPeekState().progress - midPeekProgress) < 0.02f);
+        comp.setDesktopPeek(true);
+        QVERIFY(std::abs(comp.desktopPeekState().progress - midPeekProgress) < 0.02f);
+
+        advanceSim(comp, simNs, 400);
+        QVERIFY(comp.desktopPeekState().showingBareDesktop);
+        QCOMPARE(renderer.renderFrame(comp, 48, true), std::uint32_t{1});
+        QImage bareImg;
+        QVERIFY(renderer.captureOutput(comp, outId, bareImg));
+        const QColor barePx = bareImg.pixelColor(120, 80);
+        QVERIFY2(
+            barePx.blue() < 80,
+            qPrintable(QStringLiteral("Expected bare dark desktop during peek hold, got b=%1").arg(barePx.blue())));
+
+        // Show windows again (1->0 over unswapped endpoints).
+        comp.setDesktopPeek(false);
+        advanceSim(comp, simNs, 400);
+        QVERIFY(!comp.isDesktopPeekActive());
+        QCOMPARE(renderer.renderFrame(comp, 64, true), std::uint32_t{1});
+        QImage restoredImg;
+        QVERIFY(renderer.captureOutput(comp, outId, restoredImg));
+        QVERIFY(restoredImg.pixelColor(120, 80).blue() > 170);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void scrollingStripSamplerAnimatorAndTabSwitchPacks()
+    {
+        // 1. StripMotionSampler pure math: smoothing, batch-jump compensation, gap refusal, settle fade.
+        StripMotionSampler sampler;
+        QCOMPARE(sampler.sampleLive(100.0, 1000), 0.0);
+        const double v1 = sampler.sampleLive(140.0, 1020);
+        QVERIFY(v1 > 100.0);
+        // Batch jump compensation keeps velocity continuous instead of spiking.
+        sampler.compensateBatchJump(500.0);
+        const double v2 = sampler.sampleLive(660.0, 1040);
+        QVERIFY(v2 > 0.0 && v2 < 4000.0);
+        // Gap > 100 ms refuses velocity update and time leap.
+        const std::int64_t accumBeforeGap = sampler.timeAccumMs;
+        const double vGap = sampler.sampleLive(1200.0, 1300);
+        QCOMPARE(sampler.timeAccumMs, accumBeforeGap);
+        QCOMPARE(vGap, v2);
+        QVERIFY(sampler.holdsAfterSettle(1350));
+        const double fadeStart = sampler.sampleSettleFade(1350);
+        QCOMPARE(fadeStart, vGap);
+        const double fadeMid = sampler.sampleSettleFade(1395);
+        QVERIFY(fadeMid > 0.0 && fadeMid < vGap);
+        QCOMPARE(sampler.sampleSettleFade(1600), 0.0);
+
+        // 2. GPU scrolling.view (strip-motion-blur) + scrolling.tabSwitch (tab-wipe).
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(240, 160)}),
+                          "phosphor-p12-strip-tab"));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, 240, 160);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow winA;
+        ShmWindow winB;
+        auto cleanup = qScopeGuard([&]() {
+            winA.destroy();
+            winB.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(winA.createAndMap(client, comp, 180, 120, 0xFFE82020u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vA = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vA, RectI{30, 20, 180, 120}, false, true, true));
+
+        QVERIFY(winB.createAndMap(client, comp, 180, 120, 0xFF10E0E8u));
+        ViewId vB;
+        for (const ViewId id : comp.views().ids()) {
+            if (id != vA) {
+                vB = id;
+                break;
+            }
+        }
+        QVERIFY(vB.isValid());
+        QVERIFY(comp.setViewGeometry(vB, RectI{30, 20, 180, 120}, false, true, true));
+
+        for (const QString& id :
+             {QStringLiteral("strip-motion-blur"), QStringLiteral("strip-chromatic"), QStringLiteral("tab-wipe")}) {
+            QVERIFY(controller.requestBakePack(id) != 0);
+        }
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+
+        // Set a bright green background so uBelow preservation under strip-chromatic is verifiable.
+        comp.setBackgroundColor({0.05f, 0.70f, 0.15f, 1.0f});
+
+        // 2a. Scrolling strip view pass via MotionRuntime::applyStripBatchDelta (strip-motion-blur + strip-chromatic).
+        assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingView, QStringLiteral("strip-motion-blur"));
+        simNs = 2'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        motion.tickOutputClock(outId, simNs, 60.0);
+        QVERIFY(motion.applyStripBatchDelta(outId, 120.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160}));
+        QVERIFY(motion.hasActiveStripAnimations());
+        // Mid-flight retarget with PreserveVelocity.
+        QVERIFY(motion.applyStripBatchDelta(outId, 60.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160}));
+        simNs += 32'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        QVERIFY(motion.advanceStripAnimations(comp, simNs));
+        QVERIFY(comp.activeStripScrollForOutput(outId) != nullptr);
+        const std::uint64_t drawsBeforeStripBlur = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeStripBlur);
+
+        // Verify strip-chromatic preserves uBelow green wallpaper in gaps instead of blacking it out.
+        assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingView, QStringLiteral("strip-chromatic"));
+        const std::uint64_t drawsBeforeStripChroma = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 24, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeStripChroma);
+        QImage stripImg;
+        QVERIFY(renderer.captureOutput(comp, outId, stripImg));
+        const QColor gapBelowPx = stripImg.pixelColor(4, 4);
+        QVERIFY2(gapBelowPx.green() > 140,
+                 qPrintable(
+                     QStringLiteral("Expected green uBelow backdrop in strip gap, got g=%1").arg(gapBelowPx.green())));
+
+        // applyStripImmediateDelta must cancel active strip animation and clear compositor state on next advance.
+        motion.applyStripImmediateDelta(outId, 10.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160});
+        QVERIFY(!motion.hasActiveStripAnimations());
+        simNs += 16'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        QVERIFY(!motion.advanceStripAnimations(comp, simNs));
+        QVERIFY(comp.activeStripScrollForOutput(outId) == nullptr);
+
+        // 2b. Scrolling tabSwitch (tab-wipe): red outgoing tab -> cyan arriving tab.
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 200;
+        comp.setEffectsConfig(cfg);
+        assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-wipe"));
+
+        const TabGroupId gid = comp.createTabGroup(vA);
+        QVERIFY(gid.isValid());
+        QVERIFY(comp.addViewToTabGroup(gid, vB));
+        QCOMPARE(renderer.renderFrame(comp, 32, true), std::uint32_t{1});
+
+        simNs += 100'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        QVERIFY(comp.activateTabInGroup(gid, vB));
+        QVERIFY(comp.activeTabSwitchForView(vB) != nullptr);
+        advanceSim(comp, simNs, 45);
+        const std::uint64_t drawsBeforeTab = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 48, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBeforeTab);
+        QImage tabImg;
+        QVERIFY(renderer.captureOutput(comp, outId, tabImg));
+        const QColor leftTab = tabImg.pixelColor(45, 80);
+        const QColor rightTab = tabImg.pixelColor(195, 80);
+        QVERIFY2((leftTab.red() > 140 && rightTab.blue() > 140) || (leftTab.blue() > 140 && rightTab.red() > 140),
+                 qPrintable(QStringLiteral("Expected red/cyan tab-wipe split, got L=(%1,%2,%3) R=(%4,%5,%6)")
+                                .arg(leftTab.red())
+                                .arg(leftTab.green())
+                                .arg(leftTab.blue())
+                                .arg(rightTab.red())
+                                .arg(rightTab.green())
+                                .arg(rightTab.blue())));
+
+        // releaseAllGhostsAndSnapshots() must cancel active tab switches and release their snapshots.
+        comp.releaseAllGhostsAndSnapshots();
+        QVERIFY(comp.activeTabSwitchForView(vB) == nullptr);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+};
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    Phase12AnimationPacksTest test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+#include "test_phase12_animation_packs.moc"

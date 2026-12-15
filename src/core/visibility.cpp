@@ -191,7 +191,10 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
             }
         }
         const RectI clippedGeom = entryGeom.intersected(outputBounds);
-        if (clippedGeom.isEmpty() || entry.opacity <= 0.0f) {
+        const bool keepZeroOpacityForShader = (entry.kind == NodeKind::Surface && entry.view.isValid()
+                                               && (compositor.activeTransform2DForView(entry.view) != nullptr
+                                                   || compositor.activeLayoutCrossfadeForView(entry.view) != nullptr));
+        if (clippedGeom.isEmpty() || (entry.opacity <= 0.0f && !keepZeroOpacityForShader)) {
             continue;
         }
 

@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Effects.h>
+#include <core/FramePlan.h>
+#include <core/Handle.h>
+#include <gpu/AsyncShaderBaker.h>
+
+#include <PhosphorAnimation/AnimationShaderEffect.h>
+#include <PhosphorAnimation/AnimationShaderRegistry.h>
+
+#include <QHash>
+#include <QMetaObject>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QVariantMap>
+
+#include <cstdint>
+
+namespace Phosphor {
+
+class Compositor;
+class MotionRuntime;
+class Renderer;
+
+/**
+ * @brief Wires all 94 phosphor-shader-packs animation packs into Compositor and Renderer.
+ *
+ * Discovers packs through AnimationShaderRegistry and bakes them asynchronously on Renderer::shaderBaker().
+ * Caches pack textures in Renderer::userTextureCache() and augments OutputFramePlan draws for active animations.
+ */
+class AnimationPackController
+{
+public:
+    AnimationPackController();
+    ~AnimationPackController();
+
+    AnimationPackController(const AnimationPackController&) = delete;
+    AnimationPackController& operator=(const AnimationPackController&) = delete;
+    AnimationPackController(AnimationPackController&&) = delete;
+    AnimationPackController& operator=(AnimationPackController&&) = delete;
+
+    /// Attach to @p compositor, @p renderer, and @p motion, installing the plan-augment callback.
+    void attach(Compositor& compositor, Renderer& renderer, MotionRuntime& motion);
+    void detach();
+
+    /// Register animation pack search directories (e.g. bundled phosphor-shader-packs/packs/animation).
+    void addPackSearchPath(const QString& path,
+                           PhosphorFsLoader::LiveReload liveReload = PhosphorFsLoader::LiveReload::Off);
+    void addPackSearchPaths(const QStringList& paths,
+                            PhosphorFsLoader::LiveReload liveReload = PhosphorFsLoader::LiveReload::Off);
+
+    [[nodiscard]] PhosphorAnimationShaders::AnimationShaderRegistry& registry() noexcept
+    {
+        return m_registry;
+    }
+    [[nodiscard]] const PhosphorAnimationShaders::AnimationShaderRegistry& registry() const noexcept
+    {
+        return m_registry;
+    }
+    [[nodiscard]] QStringList availablePackIds() const;
+
+    /// Queue asynchronous baking of @p packId on Renderer::shaderBaker(). Returns the program ID (or 0).
+    [[nodiscard]] std::uint64_t requestBakePack(const QString& packId);
+    /// Queue asynchronous baking of all discovered animation packs. Returns the number queued.
+    [[nodiscard]] int requestBakeAllPacks();
+
+    /// Update Compositor's focus and held-move tracking flags from MotionRuntime's ShaderProfileTree.
+    void syncCompositorFlags();
+
+    /// Augment @p plan with custom shader draws for any active animations whose packs are ready.
+    void augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan);
+
+    /// Total custom shader draws emitted across augmented frame plans (for diagnostics and tests).
+    [[nodiscard]] std::uint64_t augmentedDrawCount() const noexcept
+    {
+        return m_augmentedDrawCount;
+    }
+
+    /// Translate friendly parameter overrides into CustomShaderDrawData customParams/customColors slots.
+    static void applyTranslatedParams(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
+                                      const QVariantMap& friendlyParams, CustomShaderDrawData& outData);
+
+    /// True if @p effect's appliesTo metadata allows it on @p eventClass
+    /// ("appearance", "geometry", "move", "desktop", "strip", "tab").
+    [[nodiscard]] static bool effectAppliesToClass(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
+                                                   QLatin1StringView eventClass);
+
+private:
+    struct ResolvedPack
+    {
+        PhosphorAnimationShaders::AnimationShaderEffect effect;
+        QVariantMap friendlyParams;
+        std::uint64_t programId = 0;
+        std::uint64_t programGeneration = 0;
+    };
+
+    [[nodiscard]] ShaderProgramSpec
+    buildProgramSpec(const PhosphorAnimationShaders::AnimationShaderEffect& effect) const;
+    [[nodiscard]] bool resolveReadyPack(const QString& eventPath, QLatin1StringView eventClass,
+                                        const QString& defaultPackId, ResolvedPack& outPack);
+    void bindPackUserTextures(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
+                              CustomShaderDrawData& outData, int maxSlots = 3);
+    void onRegistryEffectsChanged();
+
+    void augmentDesktopSwitchPass(const Compositor& compositor, OutputFramePlan& plan);
+    void augmentDesktopPeekPass(const Compositor& compositor, OutputFramePlan& plan);
+    void augmentStripScrollPass(const Compositor& compositor, OutputFramePlan& plan);
+    void augmentWindowAndGhostDraws(const Compositor& compositor, OutputFramePlan& plan);
+
+    static void handlePlanAugment(void* userData, const Compositor& compositor, OutputFramePlan& plan);
+
+    PhosphorAnimationShaders::AnimationShaderRegistry m_registry;
+    QMetaObject::Connection m_effectsChangedConn;
+    Compositor* m_compositor = nullptr;
+    Renderer* m_renderer = nullptr;
+    MotionRuntime* m_motion = nullptr;
+    QHash<QString, std::uint64_t> m_packProgramIds;
+    QHash<QString, std::uint64_t> m_cachedTextureHandles;
+    QSet<std::uint32_t> m_outputsWithSurfaceExtentDraw;
+    std::uint64_t m_augmentedDrawCount = 0;
+};
+
+} // namespace Phosphor

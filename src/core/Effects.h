@@ -23,6 +23,7 @@ enum class QuadFormatFlags : std::uint8_t {
     IgnoreAlpha = 1u << 0, ///< Force alpha = 1.0 (XRGB8888 / XBGR8888 / XRGB2101010)
     SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB2101010 / XRGB2101010)
     YInvert = 1u << 2, ///< Flip buffer V coordinate (ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT)
+    ZeroAlpha = 1u << 3, ///< Force alpha = 0.0 (strip backdrop base before column composite)
 };
 
 [[nodiscard]] constexpr QuadFormatFlags operator|(QuadFormatFlags a, QuadFormatFlags b) noexcept
@@ -128,6 +129,14 @@ enum class TransformAnimationKind : std::uint8_t {
     Close = 1,
     Minimize = 2,
     Unminimize = 3,
+    Focus = 4,
+};
+
+/// Category for geometry morph transitions.
+enum class LayoutCrossfadeKind : std::uint8_t {
+    LayoutSwitch = 0,
+    PlaceIn = 1,
+    PlaceOut = 2,
 };
 
 /// Event category forwarded to MotionHooks for curve and spring resolution.
@@ -139,6 +148,12 @@ enum class MotionEventKind : std::uint8_t {
     WindowLayoutSwitch = 4,
     WorkspaceSwitch = 5,
     WorkspaceOverview = 6,
+    WindowFocus = 7,
+    WindowPlaceIn = 8,
+    WindowPlaceOut = 9,
+    DesktopPeek = 10,
+    ScrollingView = 11,
+    ScrollingTabSwitch = 12,
 };
 
 /// Plain function-pointer motion runtime hooks (no QObject in core).
@@ -189,6 +204,8 @@ struct Transform2DState
     float curOffsetY = 0.0f;
     float curOpacity = 1.0f;
     float progress = 0.0f; ///< Eased leg progress in [0, 1]
+    float legSeed = 0.0f; ///< Per-leg random seed in [0, 1)
+    std::int32_t frameCounter = 0; ///< Per-leg painted frame counter
     std::int32_t zOrder = kTransformerZOrder2D;
     TransformAnimationKind kind = TransformAnimationKind::Open;
     bool isReversed = false;
@@ -247,6 +264,8 @@ struct GhostHot
     float curOffsetY = 0.0f;
     float curOpacity = 1.0f;
     float progress = 0.0f; ///< Eased leg progress in [0, 1]
+    float legSeed = 0.0f; ///< Per-leg random seed in [0, 1)
+    std::int32_t frameCounter = 0; ///< Per-leg painted frame counter
     GhostKind kind = GhostKind::Close;
     bool isReversed = true;
     bool isCompositeTexture = false; ///< True when snapshotTextureId is an upright pre-composited RGBA texture
@@ -304,8 +323,8 @@ struct SnapshotCaptureResult
     bool isComposite = false; ///< True when rendered into an upright pre-composited RGBA texture
 };
 
-/// Animated layout change transition: stretched snapshot crossfade from oldRect -> newRect.
-/// Never active during an interactive drag (workspace#6 item 12).
+/// Animated layout change transition: geometry morph from oldRect -> newRect.
+/// Never active during an interactive edge-drag resize (workspace#6 item 12).
 struct LayoutCrossfadeState
 {
     ViewId view;
@@ -316,6 +335,10 @@ struct LayoutCrossfadeState
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;
     float progress = 0.0f;
+    float oldWindowOpacity = 1.0f;
+    float legSeed = 0.0f;
+    std::int32_t frameCounter = 0;
+    LayoutCrossfadeKind kind = LayoutCrossfadeKind::LayoutSwitch;
     bool active = false;
 
     /// Advance transition to @p nowNs. Returns true while still running.
@@ -372,6 +395,137 @@ struct WobblyMesh
     void evaluateBicubic(float u, float v, float& outX, float& outY) const noexcept;
 };
 
+/// Held interactive drag state for window.movement.move packs (wobble, phosphor-vortex).
+/// Plays grab ramp 0->1, pins at 1 while held, ramps 1->0 after release, and supports smooth mid-release regrab.
+struct HeldMoveState
+{
+    static constexpr std::uint64_t kTrailSampleIntervalNs = 15'000'000ULL;
+    static constexpr std::uint64_t kDefaultRampDurationNs = 180'000'000ULL;
+
+    ViewId view;
+    RectI originGeometry;
+    RectI currentGeometry;
+    std::uint64_t lastStepNs = 0;
+    std::uint64_t lastMoveNs = 0;
+    std::uint64_t lastTrailSampleNs = 0;
+    std::uint64_t rampDurationNs = kDefaultRampDurationNs;
+    float pointerLocalX = -1.0f;
+    float pointerLocalY = -1.0f;
+    float pointerNormX = 0.5f;
+    float pointerNormY = 0.5f;
+    float moveVelocityX = 0.0f;
+    float moveVelocityY = 0.0f;
+    float moveVelocity2X = 0.0f;
+    float moveVelocity2Y = 0.0f;
+    float moveOffsetX = 0.0f;
+    float moveOffsetY = 0.0f;
+    std::array<std::array<float, 2>, 16> moveTrail{};
+    std::array<std::array<float, 2>, 16> moveMesh{};
+    float progress = 0.0f; ///< 0->1 at grab, pinned 1 while held, 1->0 after release
+    float legSeed = 0.0f;
+    std::int32_t frameCounter = 0;
+    bool held = false;
+    bool active = false;
+
+    void beginGrab(ViewId viewId, const RectI& geom, double pointerX, double pointerY, std::uint64_t nowNs,
+                   float seed) noexcept;
+    void updateMove(const RectI& newGeom, double pointerX, double pointerY, std::uint64_t nowNs) noexcept;
+    void endGrab(std::uint64_t nowNs) noexcept;
+    void syncMeshDeflections(const WobblyMesh& mesh) noexcept;
+    bool step(std::uint64_t nowNs, bool meshStillActive) noexcept;
+};
+
+/// Show-desktop peek state (desktop.peek): FROM = windows scene, TO = bare desktop.
+/// Hiding runs iTime 0->1. Showing runs iTime 1->0 over the same unswapped endpoints.
+struct DesktopPeekState
+{
+    std::uint64_t motionTrackId = 0;
+    std::uint64_t startTimeNs = 0;
+    std::uint64_t durationNs = 0;
+    float startProgress = 0.0f; ///< Progress value at the start of the active leg
+    float progress = 0.0f; ///< 0 = windows visible, 1 = bare desktop visible
+    float legSeed = 0.0f;
+    std::int32_t frameCounter = 0;
+    bool hiding = false;
+    bool showingBareDesktop = false;
+    bool active = false;
+
+    bool step(std::uint64_t nowNs) noexcept;
+    bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
+};
+
+/// Tab-switch transition state (scrolling.tabSwitch): outgoing tab snapshot + live arriving tab.
+struct TabSwitchState
+{
+    ViewId incomingView;
+    ViewId outgoingView;
+    OutputId output;
+    RectI frameRect;
+    RectI canvasRect;
+    std::uint64_t oldSnapshotTextureId = 0;
+    std::uint64_t motionTrackId = 0;
+    std::uint64_t startTimeNs = 0;
+    std::uint64_t durationNs = 0;
+    float oldWindowOpacity = 1.0f;
+    float progress = 0.0f;
+    float legSeed = 0.0f;
+    std::int32_t frameCounter = 0;
+    bool reversed = false;
+    bool active = false;
+
+    bool step(std::uint64_t nowNs) noexcept;
+    bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
+};
+
+/// Pure motion sampler for scrolling.view strip shader passes.
+/// Smooths view velocity, compensates batch jumps, refuses gap spikes, and runs exponential settle fades.
+struct StripMotionSampler
+{
+    static constexpr double kVelocitySmoothingTauMs = 30.0;
+    static constexpr std::int64_t kMaxVelocityDtMs = 100;
+    static constexpr double kSettleFadeTauMs = 45.0;
+    static constexpr std::int64_t kSettleFadeMaxMs = 200;
+    static constexpr std::int64_t kSettleStartWindowMs = 250;
+    static constexpr double kSettleVelocityEps = 1.0;
+
+    std::int64_t timeAccumMs = 0;
+    std::int64_t lastPaintTimeMs = -1;
+    double lastOffsetPx = 0.0;
+    double smoothedVelocity = 0.0;
+    std::int64_t settleFadeStartMs = -1;
+    double settleVelocity = 0.0;
+
+    void reset() noexcept
+    {
+        *this = StripMotionSampler{};
+    }
+
+    void compensateBatchJump(double deltaPx) noexcept
+    {
+        if (lastPaintTimeMs >= 0) {
+            lastOffsetPx += deltaPx;
+        }
+    }
+
+    double sampleLive(double offsetPx, std::int64_t nowMs) noexcept;
+    [[nodiscard]] bool holdsAfterSettle(std::int64_t nowMs) const noexcept;
+    double sampleSettleFade(std::int64_t nowMs) noexcept;
+};
+
+/// Per-output scrolling strip visual state consumed by Renderer and AnimationPackController.
+struct StripScrollState
+{
+    OutputId output;
+    RectI workAreaLogical; ///< Strip work area in global logical pixels (empty = full output)
+    double offsetLogicalPx = 0.0;
+    double velocityLogicalPxPerSec = 0.0;
+    float timeSeconds = 0.0f;
+    float legSeed = 0.0f;
+    std::int32_t frameCounter = 0;
+    bool verticalAxis = false; ///< false = horizontal (1,0), true = vertical (0,1)
+    bool active = false;
+};
+
 /// Active workspace stream mode (workspace#6 item 12 & #32 Section 3).
 enum class WorkspaceStreamMode : std::uint8_t {
     None = 0,
@@ -396,10 +550,13 @@ struct WorkspaceStreamState
     WorkspaceId fromWorkspace;
     WorkspaceId toWorkspace;
     std::int32_t slideDirection = 1; ///< +1 sliding left-to-right, -1 right-to-left
+    std::array<float, 4> switchDelta{1.0f, 0.0f, 1.0f, 0.0f}; ///< iSwitchDelta (.xy cell delta, .zw unit dir)
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;
     float progress = 0.0f;
+    float legSeed = 0.0f;
+    std::int32_t frameCounter = 0;
     bool overviewActive = false;
 
     /// Advance switch slide progress to @p nowNs. Returns true while sliding.

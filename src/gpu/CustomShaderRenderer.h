@@ -37,6 +37,8 @@ struct CustomTextureLookup
                            QRhiSampler** outSampler) = nullptr;
     bool (*resolveExternal)(void* userData, std::uint64_t externalId, QRhiTexture** outTex,
                             QRhiSampler** outSampler) = nullptr;
+    bool (*resolveOffscreen)(void* userData, std::uint32_t targetId, QRhiTexture** outTex,
+                             QRhiSampler** outSampler) = nullptr;
 };
 
 /// Pipeline cache key for single-pass custom shaders.
