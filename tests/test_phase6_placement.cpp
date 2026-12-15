@@ -2715,6 +2715,10 @@ private Q_SLOTS:
         QVERIFY(!canon.isEmpty());
         QVERIFY(canon.startsWith(QStringLiteral("org.test.gtk|")));
         QVERIFY(!comp.views().hot(vid)->floating);
+        QVERIFY(placement.tilingHandler() != nullptr);
+        QVERIFY(placement.tilingHandler()->isManagedScreen(QStringLiteral("OUT-1")));
+        QVERIFY(placement.tilingHandler()->isManagedScreen(QStringLiteral("OUT-2")));
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(canon), QStringLiteral("OUT-1"));
         QVERIFY(placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-1")).contains(canon));
 
         // Cross-output move between two managed autotile outputs releases OUT-1 and adopts onto OUT-2.
@@ -2724,10 +2728,11 @@ private Q_SLOTS:
             comp.applyCommits();
             QCoreApplication::processEvents();
         }
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(canon), QStringLiteral("OUT-2"));
         QVERIFY(!placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-1")).contains(canon));
         QVERIFY(placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-2")).contains(canon));
 
-        // Post-map set_modal floats the window in both Compositor and WindowTracker.
+        // Post-map set_modal floats the window in Compositor, WindowTracker, and PlacementTilingHandler.
         xdg_dialog_v1_set_modal(dlg);
         for (int i = 0; i < 4; ++i) {
             client.pump(comp);
@@ -2737,6 +2742,26 @@ private Q_SLOTS:
         QVERIFY(comp.views().hot(vid) != nullptr);
         QVERIFY(comp.views().hot(vid)->floating);
         QVERIFY(placement.runtime()->windowTracker()->isWindowFloating(canon));
+        QVERIFY(!placement.tilingHandler()->isWindowTiled(canon));
+
+        // Moving a modal/floating dialog across managed outputs keeps it floating and preserves auto-float.
+        const OutputId out1 = comp.outputByName("OUT-1");
+        QVERIFY(out1.isValid());
+        QVERIFY(comp.moveViewToOutput(vid, out1));
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(comp.views().hot(vid)->floating);
+        QVERIFY(!placement.tilingHandler()->isWindowTiled(canon));
+        QVERIFY(comp.moveViewToOutput(vid, out2));
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(comp.views().hot(vid)->floating);
 
         // Calling unset_modal clears dialog auto-floating in both Compositor and WindowTracker despite the echo-back.
         xdg_dialog_v1_unset_modal(dlg);
@@ -2747,7 +2772,33 @@ private Q_SLOTS:
         }
         QVERIFY(!comp.views().hot(vid)->floating);
         QVERIFY(!placement.runtime()->windowTracker()->isWindowFloating(canon));
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(canon), QStringLiteral("OUT-2"));
         QVERIFY(placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-2")).contains(canon));
+
+        // updatedWindowGeometriesReady must ignore views on managed tiling screens or on another screen.
+        const RectI tiledFrameBefore = comp.viewFrameGeometry(vid);
+        PhosphorProtocol::WindowGeometryEntry staleReapply;
+        staleReapply.windowId = canon;
+        staleReapply.screenId = QStringLiteral("OUT-1");
+        staleReapply.x = 40;
+        staleReapply.y = 40;
+        staleReapply.width = 300;
+        staleReapply.height = 200;
+        Q_EMIT placement.runtime()->windowTracker()->updatedWindowGeometriesReady({staleReapply});
+        QCoreApplication::processEvents();
+        QCOMPARE(comp.viewFrameGeometry(vid), tiledFrameBefore);
+
+        // Emitting windowsUntiledOnScreen clears PlacementTilingHandler membership on that screen.
+        Q_EMIT placement.runtime()->tilingService()->windowsUntiledOnScreen(QStringLiteral("OUT-2"), {canon});
+        QCoreApplication::processEvents();
+        QVERIFY(!placement.tilingHandler()->isWindowTiled(canon));
+
+        // Re-tile and then switch OUT-2 off autotile: managedScreensChanged clears tiled membership.
+        placement.tilingHandler()->markWindowTiled(QStringLiteral("OUT-2"), canon);
+        QVERIFY(placement.tilingHandler()->isWindowTiled(canon));
+        Q_EMIT placement.runtime()->tilingService()->managedScreensChanged({QStringLiteral("OUT-1")}, false, {});
+        QCoreApplication::processEvents();
+        QVERIFY(!placement.tilingHandler()->isWindowTiled(canon));
 
         xdg_dialog_v1_destroy(dlg);
         win.destroy();
@@ -2756,6 +2807,7 @@ private Q_SLOTS:
             comp.applyCommits();
             QCoreApplication::processEvents();
         }
+        QVERIFY(!placement.tilingHandler()->isWindowTiled(canon));
     }
 };
 

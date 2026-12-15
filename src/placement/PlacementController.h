@@ -12,6 +12,7 @@
 #include <PhosphorCompositor/PlacementScreenChangeHandler.h>
 #include <PhosphorCompositor/PlacementSnapAssistHandler.h>
 #include <PhosphorCompositor/PlacementSnapHandler.h>
+#include <PhosphorCompositor/PlacementTilingHandler.h>
 #include <PhosphorEngine/InteractiveResize.h>
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
@@ -135,6 +136,11 @@ public:
         return m_screenChangeHandler.get();
     }
 
+    [[nodiscard]] PhosphorCompositor::PlacementTilingHandler* tilingHandler() const noexcept
+    {
+        return m_tilingHandler.get();
+    }
+
     [[nodiscard]] InProcessOverlayManager* overlayManager() const noexcept
     {
         return m_overlayManager.get();
@@ -236,6 +242,7 @@ private:
     [[nodiscard]] bool isManagedScreen(const QString& screenId) const;
     [[nodiscard]] QSize effectiveMinSizeForView(ViewId id) const;
     void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
+    void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, bool reapplyOnly = false);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
     void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
     void syncLiveViewScreens();
@@ -256,8 +263,8 @@ private:
     std::unique_ptr<PhosphorCompositor::PlacementSnapAssistHandler> m_snapAssistHandler;
     std::unique_ptr<PhosphorCompositor::PlacementSnapHandler> m_snapHandler;
     std::unique_ptr<PhosphorCompositor::PlacementScreenChangeHandler> m_screenChangeHandler;
+    std::unique_ptr<PhosphorCompositor::PlacementTilingHandler> m_tilingHandler;
     std::unique_ptr<PhosphorPlacementDBus::PlacementDBusHost> m_dbusHost;
-    QSet<QString> m_managedScreens;
     bool m_dbusRegistered = false;
     bool m_running = false;
 
@@ -271,7 +278,6 @@ private:
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
     QSet<std::uint64_t> m_floatingViews;
     QSet<std::uint64_t> m_fullscreenViews;
-    QSet<std::uint64_t> m_fullscreenHoldViews;
     bool m_applyingEngineFloat = false;
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;
