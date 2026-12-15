@@ -706,6 +706,7 @@ private Q_SLOTS:
     void commitTimingDelaysUntilMonotonicDeadline();
     void presentationFeedbackPresentedAndDiscarded();
     void alphaModifierBlendsSurfaceAndResetsOnDestroy();
+    void directScanoutReleaseReacquireAndSwapchainReadback();
     void vkcubeWaylandClientRendersOnHeadlessVulkan();
 };
 
@@ -1491,6 +1492,96 @@ void TestPhase5DmabufSync::alphaModifierBlendsSurfaceAndResetsOnDestroy()
     QCOMPARE(qBlue(fullPx), 255);
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 #endif
+}
+
+void TestPhase5DmabufSync::directScanoutReleaseReacquireAndSwapchainReadback()
+{
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP("Vulkan device unavailable for Phase 5 dma-buf test");
+    }
+    const auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+    if (!gpu.canImportDmabuf() || !gpu.canExportDmabuf()) {
+        QSKIP("Vulkan device lacks dma-buf import/export support");
+    }
+
+    // 1. Verify DmabufSwapchain non-blocking acquire/export + immediate readbackLastPresented().
+    DmabufSwapchain swapchain;
+    const std::vector<DrmFormatModifier> preferred{
+        DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR},
+        DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR},
+    };
+    QVERIFY(swapchain.ensureSize(gpu, QSize(32, 32), preferred));
+    const auto scGuard = qScopeGuard([&]() {
+        swapchain.reset();
+    });
+
+    DmabufSwapchain::Slot* slot = swapchain.acquireNext();
+    QVERIFY(slot != nullptr);
+    QVERIFY(swapchain.prepareSlotForRender(gpu, *slot));
+    int exportSyncFd = -1;
+    QVERIFY(swapchain.exportSlotAfterRender(gpu, *slot, exportSyncFd));
+    if (exportSyncFd >= 0) {
+        ::close(exportSyncFd);
+    }
+    swapchain.markPresented(slot->index);
+
+    // Immediate readback after exportSlotAfterRender must wait internally and succeed.
+    QImage readback;
+    QVERIFY(swapchain.readbackLastPresented(gpu, readback));
+    QCOMPARE(readback.size(), QSize(32, 32));
+
+    // 2. Verify ClientDmabufPool::releaseForDirectScanout -> unmodified re-acquire -> collectCompleted.
+    ClientDmabufPool pool;
+    QVERIFY(pool.init(&gpu));
+    const auto poolGuard = qScopeGuard([&]() {
+        pool.shutdown();
+    });
+
+    ClientDmabufDesc desc{};
+    desc.width = slot->exportInfo.width;
+    desc.height = slot->exportInfo.height;
+    desc.drmFormat = slot->exportInfo.drmFormat;
+    desc.modifier = slot->exportInfo.modifier;
+    desc.planeCount = slot->exportInfo.planeCount;
+    for (std::uint32_t i = 0; i < desc.planeCount && i < 4; ++i) {
+        desc.planes[i] = slot->exportInfo.planes[i];
+    }
+
+    const BufferId bid = BufferId::pack(1, 1);
+    QVERIFY(pool.importBuffer(bid, desc));
+    const std::vector<BufferId> toAcquire{bid};
+    QVERIFY(pool.acquireBuffersForFrame(toAcquire));
+    QVERIFY(pool.entry(bid) != nullptr);
+    QVERIFY(pool.entry(bid)->acquired);
+    QVERIFY(!pool.entry(bid)->unmodifiedOnNextAcquire);
+
+    int scanoutSyncFd = -1;
+    QVERIFY(pool.releaseForDirectScanout(bid, scanoutSyncFd));
+    if (scanoutSyncFd >= 0) {
+        ::close(scanoutSyncFd);
+    }
+    QVERIFY(!pool.entry(bid)->acquired);
+    QVERIFY(pool.entry(bid)->unmodifiedOnNextAcquire);
+    QCOMPARE(pool.stats().directScanoutReleasesSubmitted, std::uint64_t{1});
+
+    QVERIFY(pool.acquireBuffersForFrame(toAcquire));
+    QVERIFY(pool.entry(bid)->acquired);
+    QVERIFY(!pool.entry(bid)->unmodifiedOnNextAcquire);
+    if (gpu.capabilities().hasAcquireUnmodified) {
+        QCOMPARE(pool.stats().acquireUnmodifiedBarriersSubmitted, std::uint64_t{1});
+    } else {
+        QCOMPARE(pool.stats().acquireUnmodifiedBarriersSubmitted, std::uint64_t{0});
+    }
+
+    pool.destroyBuffer(bid, 5);
+    QVERIFY(gpu.submitFrameDoneFence(5));
+    gpu.rhi()->finish();
+    pool.collectCompleted(gpu.pollCompletedFrameSerial());
+    QCOMPARE(pool.importedBufferCount(), std::size_t{0});
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 }
 
 void TestPhase5DmabufSync::vkcubeWaylandClientRendersOnHeadlessVulkan()

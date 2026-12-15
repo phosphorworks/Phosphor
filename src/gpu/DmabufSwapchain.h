@@ -160,6 +160,18 @@ public:
     /// (Format_RGBA8888_Premultiplied, top-left origin).
     [[nodiscard]] bool readbackLastPresented(GpuDevice& device, QImage& outImage);
 
+    [[nodiscard]] std::uint64_t acquireUnmodifiedBarriersSubmitted() const noexcept
+    {
+        return m_acquireUnmodifiedBarriers;
+    }
+
+    [[nodiscard]] bool consumeDeviceLost() noexcept
+    {
+        const bool lost = m_deviceLost;
+        m_deviceLost = false;
+        return lost;
+    }
+
 private:
     struct VkProcs
     {
@@ -185,6 +197,7 @@ private:
         PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
         PFN_vkCreateFence createFence = nullptr;
         PFN_vkDestroyFence destroyFence = nullptr;
+        PFN_vkGetFenceStatus getFenceStatus = nullptr;
         PFN_vkWaitForFences waitForFences = nullptr;
         PFN_vkResetFences resetFences = nullptr;
         PFN_vkCreateSemaphore createSemaphore = nullptr;
@@ -200,6 +213,9 @@ private:
                                     const std::vector<std::uint64_t>& candidateModifiers,
                                     const std::vector<VkDrmFormatModifierPropertiesEXT>& modProps);
     void destroySlot(Slot& slot);
+    [[nodiscard]] bool isSlotReadyForRender(Slot& slot) noexcept;
+    [[nodiscard]] bool isSlotReadyReadOnly(const Slot& slot) const noexcept;
+    [[nodiscard]] bool waitForSlotReadyBlocking(Slot& slot) noexcept;
 
     GpuDevice* m_device = nullptr;
     VkDevice m_vkDevice = VK_NULL_HANDLE;
@@ -217,6 +233,8 @@ private:
     bool m_prefer10Bit = false;
     bool m_forBlitDestination = false;
     bool m_supportsBlitDst = false;
+    std::uint64_t m_acquireUnmodifiedBarriers = 0;
+    mutable bool m_deviceLost = false;
     static inline std::atomic<std::uint64_t> s_nextBufferKey{1};
 };
 

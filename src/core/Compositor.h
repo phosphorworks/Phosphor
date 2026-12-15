@@ -874,10 +874,11 @@ public:
     /// dmabuf_feedback scanout tranches and preferred_buffer_transform.
     [[nodiscard]] DirectScanoutPlan evaluateOutputDirectScanout(OutputId outputId);
     /// Attempt zero-copy primary-plane direct scanout for @p plan on @p outputId.
+    /// Takes ownership of @p acquireSyncFd (closing it even on failure) when >= 0.
     /// On success, pins the client buffer until replaced by a later page flip and
     /// marks all composed swapchain buffers on @p outputId as needing full redraw.
     [[nodiscard]] bool trySubmitDirectScanout(OutputId outputId, const DirectScanoutPlan& plan,
-                                              std::uint64_t presentTimeNs);
+                                              std::uint64_t presentTimeNs, int acquireSyncFd = -1);
     /// Release active and pending direct-scanout buffer pins on @p outputId.
     void releaseOutputDirectScanoutPins(OutputId outputId);
     /// Release direct-scanout pins across all outputs (for example on VT switch away).

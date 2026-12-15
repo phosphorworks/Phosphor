@@ -8724,10 +8724,18 @@ void Compositor::releaseAllDirectScanoutPins()
     }
 }
 
-bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPlan& plan, std::uint64_t presentTimeNs)
+bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPlan& plan, std::uint64_t presentTimeNs,
+                                        int acquireSyncFd)
 {
+    auto closeAcquireFence = [&]() {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+            acquireSyncFd = -1;
+        }
+    };
     if (!m_backend || !m_backend->supportsDirectScanout(outputId) || plan.status != DirectScanoutStatus::Candidate
         || !plan.isDmabuf || !plan.transformMatchesOutput || !plan.buffer.isValid()) {
+        closeAcquireFence();
         return false;
     }
     const OutputHot* const oh = m_outputs.hot(outputId);
@@ -8735,6 +8743,7 @@ bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPl
     const BufferCold* const bc = m_buffers.cold(plan.buffer);
     if (!oh || !oh->enabled || !oh->powerOn || oh->bitIndex >= 64 || !bh || !bc || !bh->isDmabuf
         || bc->dmabuf.planeCount == 0) {
+        closeAcquireFence();
         return false;
     }
 
@@ -8768,6 +8777,7 @@ bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPl
     const std::uint64_t clampedH16 = std::min(rawSrcH16, maxSrcH16 - clampedY16);
     if (clampedW16 == 0 || clampedH16 == 0 || clampedX16 > UINT32_MAX || clampedY16 > UINT32_MAX
         || clampedW16 > UINT32_MAX || clampedH16 > UINT32_MAX) {
+        closeAcquireFence();
         return false;
     }
     dsBuf.srcX16 = static_cast<std::uint32_t>(clampedX16);
@@ -8801,7 +8811,9 @@ bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPl
     bh->kmsImportedForScanout = true;
     syncOutputsAdaptiveSync();
     const bool allowAsync = shouldAllowAsyncFlip(outputId, plan.surface);
-    if (!m_backend->presentDirectScanout(outputId, dsBuf, /*acquireSyncFd=*/-1, damagePx, allowAsync)) {
+    const int syncFdToPass = acquireSyncFd;
+    acquireSyncFd = -1;
+    if (!m_backend->presentDirectScanout(outputId, dsBuf, syncFdToPass, damagePx, allowAsync)) {
         return false;
     }
 

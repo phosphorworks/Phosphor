@@ -222,6 +222,10 @@ KmsPlaneInfo makePlane(std::uint32_t id, std::uint32_t possibleCrtcsMask, KmsPla
     p.props.srcH = 3011;
     p.props.inFenceFd = 3012;
     p.props.fbDamageClips = 3013;
+    if (type == KmsPlaneType::Cursor) {
+        p.props.hotspotX = 3014;
+        p.props.hotspotY = 3015;
+    }
     return p;
 }
 
@@ -861,6 +865,8 @@ void Phase8DrmTest::testHardwareCursorTestOnlyFallbackAndShmRelease()
     cursor.visible = true;
     cursor.logicalX = 100;
     cursor.logicalY = 120;
+    cursor.hotspotX = 4;
+    cursor.hotspotY = 7;
     cursor.width = 16;
     cursor.height = 16;
     comp.setSoftwareCursor(cursor);
@@ -870,12 +876,38 @@ void Phase8DrmTest::testHardwareCursorTestOnlyFallbackAndShmRelease()
     QVERIFY(comp.backend()->usesHardwareCursor(oid));
     QVERIFY(kmsOut->adaptiveSync);
     QVERIFY(kmsOut->cursorCommitPending);
+    QCOMPARE(kmsOut->cursorHotspotX, 4);
+    QCOMPARE(kmsOut->cursorHotspotY, 7);
+
+    // Verify HOTSPOT_X (3014) and HOTSPOT_Y (3015) were programmed in the cursor TEST_ONLY request.
+    auto findPropInLastCall = [&](std::uint32_t objId, std::uint32_t propId, std::uint64_t& outVal) -> bool {
+        if (kmsState->atomicCalls.empty()) {
+            return false;
+        }
+        for (const AtomicPropUpdate& u : kmsState->atomicCalls.back().updates) {
+            if (u.objectId == objId && u.propId == propId) {
+                outVal = u.value;
+                return true;
+            }
+        }
+        return false;
+    };
+    std::uint64_t propHotX = 0;
+    std::uint64_t propHotY = 0;
+    QVERIFY(findPropInLastCall(40, 3014, propHotX));
+    QVERIFY(findPropInLastCall(40, 3015, propHotY));
+    QCOMPARE(propHotX, 4ULL);
+    QCOMPARE(propHotY, 7ULL);
 
     // Flushing standalone cursor commit on an active scanout FB clears cursorCommitPending cleanly.
     kmsOut->currentFbId = 500;
     comp.backend()->flushHardwareCursor(oid);
     QVERIFY(!kmsOut->cursorCommitPending);
     QVERIFY(drm->hasPendingPageFlip(oid));
+    QVERIFY(findPropInLastCall(40, 3014, propHotX));
+    QVERIFY(findPropInLastCall(40, 3015, propHotY));
+    QCOMPARE(propHotX, 4ULL);
+    QCOMPARE(propHotY, 7ULL);
     kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 500'000'000ULL, 1});
     QVERIFY(drm->dispatchPageFlips());
     QVERIFY(!drm->hasPendingPageFlip(oid));
@@ -889,6 +921,25 @@ void Phase8DrmTest::testHardwareCursorTestOnlyFallbackAndShmRelease()
     const std::size_t callsBeforeNoOp = kmsState->atomicCalls.size();
     comp.syncBackendHardwareCursor();
     QCOMPARE(kmsState->atomicCalls.size(), callsBeforeNoOp);
+
+    // 2b. Changing hotspot alone triggers a new cursor plane update with updated HOTSPOT_X/Y.
+    cursor.logicalX = 105;
+    cursor.logicalY = 123;
+    cursor.hotspotX = 9;
+    cursor.hotspotY = 10;
+    comp.setSoftwareCursor(cursor);
+    comp.syncBackendHardwareCursor();
+    QVERIFY(kmsState->atomicCalls.size() > callsBeforeNoOp);
+    QVERIFY(kmsOut->cursorCommitPending);
+    QCOMPARE(kmsOut->cursorHotspotX, 9);
+    QCOMPARE(kmsOut->cursorHotspotY, 10);
+    QVERIFY(findPropInLastCall(40, 3014, propHotX));
+    QVERIFY(findPropInLastCall(40, 3015, propHotY));
+    QCOMPARE(propHotX, 9ULL);
+    QCOMPARE(propHotY, 10ULL);
+    comp.backend()->flushHardwareCursor(oid);
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 510'000'000ULL, 2});
+    QVERIFY(drm->dispatchPageFlips());
 
     // 3. Client SHM cursor surface releases its wl_buffer once hardware cursor copies pixels.
     wl_display* const cDisp = wl_display_connect(comp.display().socketName().c_str());

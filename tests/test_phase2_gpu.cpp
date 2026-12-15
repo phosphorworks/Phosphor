@@ -436,6 +436,7 @@ private Q_SLOTS:
     void partialRedrawIdenticalToFullRedraw();
     void softwareCursorDebugModesAndClearCulling();
     void offscreenPassFrameGraphAndPoolClear();
+    void fenceGatedDeferredDestroyAndFrameCompletion();
     void ipcTestModeAndPhosphorctl();
 
 private:
@@ -1282,6 +1283,47 @@ void TestPhase2Gpu::offscreenPassFrameGraphAndPoolClear()
     QCOMPARE(m_device.validationErrorCount(), std::uint64_t{0});
     comp.shutdown();
     renderer.shutdown();
+}
+
+void TestPhase2Gpu::fenceGatedDeferredDestroyAndFrameCompletion()
+{
+    m_device.resetValidationErrorCount();
+    QRhi* const rhi = m_device.rhi();
+    QVERIFY(rhi != nullptr);
+
+    // Verify DeferredDestroyQueue::collectCompleted frees only resources retired
+    // on or before the GPU-completed frame serial.
+    DeferredDestroyQueue queue;
+    std::unique_ptr<QRhiBuffer> b1(rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer, 16));
+    std::unique_ptr<QRhiBuffer> b2(rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer, 16));
+    QVERIFY(b1->create());
+    QVERIFY(b2->create());
+    queue.enqueue(std::move(b1), 10);
+    queue.enqueue(std::move(b2), 12);
+    QCOMPARE(queue.pendingCount(), std::size_t{2});
+    queue.collectCompleted(9);
+    QCOMPARE(queue.pendingCount(), std::size_t{2});
+    queue.collectCompleted(10);
+    QCOMPARE(queue.pendingCount(), std::size_t{1});
+    queue.collectCompleted(11);
+    QCOMPARE(queue.pendingCount(), std::size_t{1});
+    queue.collectCompleted(12);
+    QCOMPARE(queue.pendingCount(), std::size_t{0});
+
+    // Verify GpuDevice render-done fence submission advances completedGpuFrameSerial
+    // without blocking and keeps validation error count at zero.
+    const std::uint64_t baseSerial = m_device.completedGpuFrameSerial() + 1;
+    QVERIFY(m_device.canStartNextFrame());
+    QVERIFY(m_device.submitFrameDoneFence(baseSerial));
+    QVERIFY(m_device.submitFrameDoneFence(baseSerial + 1));
+
+    // Wait briefly via rhi->finish() in test, then verify non-blocking poll retires both fences.
+    rhi->finish();
+    const std::uint64_t completed = m_device.pollCompletedFrameSerial();
+    QVERIFY(completed >= baseSerial + 1);
+    QCOMPARE(m_device.inFlightFrameCount(), std::uint64_t{0});
+    QVERIFY(m_device.canStartNextFrame());
+    QCOMPARE(m_device.validationErrorCount(), std::uint64_t{0});
 }
 
 void TestPhase2Gpu::ipcTestModeAndPhosphorctl()

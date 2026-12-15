@@ -11,6 +11,7 @@
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QImage>
 #include <QScopeGuard>
@@ -987,10 +988,24 @@ private Q_SLOTS:
         verifyPixelNear(primImg, 80, 60, 230, 51, 26); // primary red rect
 
         // Render several consecutive frames to exercise all 3 swapchain slots + zero per-frame re-imports.
+        // With non-blocking DmabufSwapchain fence polling, drive each frame until both outputs present
+        // so an in-flight GPU slot defers and completes on the retry rather than stalling the main thread.
         for (int f = 0; f < 5; ++f) {
+            const std::uint64_t targetPrim = primRec->presentedCount + 1;
+            const std::uint64_t targetSec = secRec->presentedCount + 1;
+            const std::uint32_t ts = static_cast<std::uint32_t>(32 + f * 16);
             comp.damageAllOutputs();
-            QCOMPARE(renderer.renderFrame(comp, static_cast<std::uint32_t>(32 + f * 16), /*forceRenderAll=*/true),
-                     std::uint32_t{2});
+            QElapsedTimer deadline;
+            deadline.start();
+            while ((primRec->presentedCount < targetPrim || secRec->presentedCount < targetSec)
+                   && deadline.elapsed() < 2000) {
+                (void)renderer.renderFrame(comp, ts, /*forceRenderAll=*/false);
+                if (primRec->presentedCount < targetPrim || secRec->presentedCount < targetSec) {
+                    QTest::qWait(1);
+                }
+            }
+            QCOMPARE(primRec->presentedCount, targetPrim);
+            QCOMPARE(secRec->presentedCount, targetSec);
         }
         QCOMPARE(renderer.stats().secondaryGpuBlitFrames, std::uint64_t{6});
         QCOMPARE(secRec->presentedCount, std::uint64_t{6});

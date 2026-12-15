@@ -60,6 +60,7 @@ public:
         bool isYuv = false;
         bool acquired = false;
         bool sampledEver = false;
+        bool unmodifiedOnNextAcquire = false;
     };
 
     struct Stats
@@ -67,7 +68,9 @@ public:
         std::uint64_t importedCount = 0;
         std::uint64_t importFailures = 0;
         std::uint64_t acquireBarriersSubmitted = 0;
+        std::uint64_t acquireUnmodifiedBarriersSubmitted = 0;
         std::uint64_t releaseBarriersSubmitted = 0;
+        std::uint64_t directScanoutReleasesSubmitted = 0;
         std::uint64_t cpuImmediateReleases = 0;
     };
 
@@ -117,8 +120,18 @@ public:
     /// SYNC_FD render-done fence, and notify @p compositor.
     void flushPendingReleases(Compositor& compositor);
 
+    /// Release queue ownership of an acquired client dma-buf to the foreign queue
+    /// before KMS direct scanout without returning it to the client. Marks the
+    /// entry so a subsequent re-acquire without a new client write chains
+    /// VkExternalMemoryAcquireUnmodifiedEXT when supported.
+    [[nodiscard]] bool releaseForDirectScanout(BufferId bufferId, int& outSyncFd);
+
     /// Free deferred Vulkan resources whose retireFrameSerial + framesInFlight <= currentFrameSerial.
     void collectDeferred(std::uint64_t currentFrameSerial, std::uint64_t framesInFlight = 2);
+
+    /// Free deferred Vulkan resources retired on or before @p completedGpuFrameSerial
+    /// once both render-done and barrier fences have signaled.
+    void collectCompleted(std::uint64_t completedGpuFrameSerial);
 
     [[nodiscard]] const Stats& stats() const noexcept
     {
@@ -217,6 +230,9 @@ private:
     std::vector<PendingRelease> m_releaseBatchScratch;
     std::vector<ImportedEntry*> m_toAcquireScratch;
     std::vector<VkImageMemoryBarrier> m_acquireBarriersScratch;
+#ifdef VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME
+    std::vector<VkExternalMemoryAcquireUnmodifiedEXT> m_acquireUnmodifiedScratch;
+#endif
     std::vector<ImportedEntry*> m_toReleaseScratch;
     std::vector<VkImageMemoryBarrier> m_releaseBarriersScratch;
     std::vector<RetiredVulkanEntry> m_retired;

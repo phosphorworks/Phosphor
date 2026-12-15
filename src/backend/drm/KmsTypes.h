@@ -104,6 +104,8 @@ struct PlanePropIds
     std::uint32_t colorEncoding = 0;
     std::uint32_t colorRange = 0;
     std::uint32_t zpos = 0;
+    std::uint32_t hotspotX = 0;
+    std::uint32_t hotspotY = 0;
 };
 
 /// Snapshot of a KMS connector discovered from the kernel.
@@ -223,6 +225,8 @@ struct KmsStagedOutputState
     std::int32_t cursorY = 0;
     std::uint32_t cursorW = 0;
     std::uint32_t cursorH = 0;
+    std::int32_t cursorHotspotX = 0;
+    std::int32_t cursorHotspotY = 0;
 
     bool fullModesetRequired = false;
     bool clearLinkStatus = false;
