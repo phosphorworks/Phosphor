@@ -221,10 +221,10 @@ bool CustomShaderRenderer::beginFrame(const FramePlan& plan, std::uint64_t frame
         }
     }
 
-    // Count total single-pass custom draws across all outputs and pin every cached user texture before uploads.
+    // Count total single-pass custom draws across all offscreen and output passes and pin cached textures.
     std::size_t totalSinglePassDraws = 0;
-    for (const OutputFramePlan& out : plan.outputPasses) {
-        for (const CustomShaderDrawData& cd : out.customShaderDraws) {
+    auto countPassDraws = [&](std::span<const QuadDrawItem> draws, std::span<const CustomShaderDrawData> customDraws) {
+        for (const CustomShaderDrawData& cd : customDraws) {
             for (int i = 0; i < 4; ++i) {
                 if (cd.userTextureIsCached[static_cast<std::size_t>(i)]
                     && cd.userTextureHandles[static_cast<std::size_t>(i)] != 0) {
@@ -232,16 +232,21 @@ bool CustomShaderRenderer::beginFrame(const FramePlan& plan, std::uint64_t frame
                 }
             }
         }
-        for (const QuadDrawItem& item : out.draws) {
+        for (const QuadDrawItem& item : draws) {
             if (isCustomShaderDrawOp(item.op) && item.customShaderIndex >= 0
-                && static_cast<std::size_t>(item.customShaderIndex) < out.customShaderDraws.size()) {
-                const CustomShaderDrawData& cd =
-                    out.customShaderDraws[static_cast<std::size_t>(item.customShaderIndex)];
+                && static_cast<std::size_t>(item.customShaderIndex) < customDraws.size()) {
+                const CustomShaderDrawData& cd = customDraws[static_cast<std::size_t>(item.customShaderIndex)];
                 if (cd.bufferCount == 0 && !cd.bufferFeedback) {
                     ++totalSinglePassDraws;
                 }
             }
         }
+    };
+    for (const OffscreenPassPlan& off : plan.offscreenPasses) {
+        countPassDraws(off.draws, off.customShaderDraws);
+    }
+    for (const OutputFramePlan& out : plan.outputPasses) {
+        countPassDraws(out.draws, out.customShaderDraws);
     }
 
     if (totalSinglePassDraws > 0 && !ensureUboCapacity(totalSinglePassDraws, frameSerial)) {
@@ -660,13 +665,62 @@ bool CustomShaderRenderer::uploadAudioSpectrumIfDirty(QRhi* rhi, QRhiResourceUpd
 }
 
 void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data, float itemOpacity, bool effectiveHdr,
-                                             const std::array<float, 4>& dateVec, const std::array<QSize, 4>& texSizes,
-                                             int audioBars, char* dstBytes) const
+                                             bool backdropBound, const std::array<float, 4>& dateVec,
+                                             const std::array<QSize, 4>& texSizes, int audioBars, char* dstBytes) const
 {
+    const float ySign = (m_device && m_device->rhi() && m_device->rhi()->isYUpInNDC()) ? -1.0f : 1.0f;
+
+    if (data.uniformProfile == CustomShaderUniformProfile::Surface) {
+        PhosphorSurfaceShaders::SurfaceUniforms surf{};
+        std::memset(&surf, 0, sizeof(surf));
+
+        surf.qt_Matrix[0] = data.windowClipTransform[0];
+        surf.qt_Matrix[5] = ySign * data.windowClipTransform[1];
+        surf.qt_Matrix[10] = 1.0f;
+        surf.qt_Matrix[12] = data.windowClipTransform[2];
+        surf.qt_Matrix[13] = ySign * data.windowClipTransform[3];
+        surf.qt_Matrix[15] = 1.0f;
+        surf.qt_Opacity = data.surfaceOpacity * itemOpacity;
+
+        surf.uSurfaceScale = data.surfaceScale > 0.01f ? data.surfaceScale : 1.0f;
+        surf.uSurfaceFocused = (data.surfaceFocusedAmount >= 0.0f) ? std::clamp(data.surfaceFocusedAmount, 0.0f, 1.0f)
+                                                                   : (data.surfaceFocused ? 1.0f : 0.0f);
+        surf.iTime = data.time;
+        surf.uSurfaceSize[0] = std::max(1.0f, data.resolution[0]);
+        surf.uSurfaceSize[1] = std::max(1.0f, data.resolution[1]);
+        surf.uSurfaceFrameTopLeft[0] = data.surfaceFrameTopLeft[0];
+        surf.uSurfaceFrameTopLeft[1] = data.surfaceFrameTopLeft[1];
+        surf.uSurfaceFrameSize[0] = data.surfaceFrameSize[0] >= 1.0f ? data.surfaceFrameSize[0] : surf.uSurfaceSize[0];
+        surf.uSurfaceFrameSize[1] = data.surfaceFrameSize[1] >= 1.0f ? data.surfaceFrameSize[1] : surf.uSurfaceSize[1];
+        surf.uHasBackdrop = (data.hasBackdrop && backdropBound) ? 1.0f : 0.0f;
+        surf.uSurfacePad0 = 0.0f;
+
+        for (int i = 0; i < 8; ++i) {
+            std::memcpy(surf.customParams[i], data.customParams[static_cast<std::size_t>(i)].data(), 4 * sizeof(float));
+        }
+        for (int i = 0; i < 16; ++i) {
+            std::memcpy(surf.customColors[i], data.customColors[static_cast<std::size_t>(i)].data(), 4 * sizeof(float));
+        }
+        surf.iAudioSpectrumSize = data.needsAudio ? audioBars : 0;
+        surf.iMouse[0] = data.mouse[0];
+        surf.iMouse[1] = data.mouse[1];
+        surf.iMouse[2] = data.mouse[2];
+        surf.iMouse[3] = data.mouse[3];
+        for (int i = 0; i < 4; ++i) {
+            surf.iTextureResolution[i][0] =
+                static_cast<float>(std::max(0, texSizes[static_cast<std::size_t>(i)].width()));
+            surf.iTextureResolution[i][1] =
+                static_cast<float>(std::max(0, texSizes[static_cast<std::size_t>(i)].height()));
+        }
+        std::memcpy(surf.uBackdropRect, data.backdropRect.data(), sizeof(surf.uBackdropRect));
+
+        std::memcpy(dstBytes, &surf, sizeof(surf));
+        return;
+    }
+
     PhosphorShaders::BaseUniforms base{};
     std::memset(&base, 0, sizeof(base));
 
-    const float ySign = (m_device && m_device->rhi() && m_device->rhi()->isYUpInNDC()) ? -1.0f : 1.0f;
     // Column-major affine clip transform: identity on standard draws, window-to-output clip remap for geometryGrid.
     base.qt_Matrix[0] = data.windowClipTransform[0];
     base.qt_Matrix[5] = ySign * data.windowClipTransform[1];
@@ -799,9 +853,18 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
         }
     }
 
-    if (data.needsBackdrop && data.backdropTextureId != 0 && texLookup.resolveExternal) {
-        (void)texLookup.resolveExternal(texLookup.userData, data.backdropTextureId, &outBackdropTex,
-                                        &outBackdropSampler);
+    if (data.needsBackdrop) {
+        if (data.backdropOffscreenTargetId != 0 && texLookup.resolveOffscreen) {
+            (void)texLookup.resolveOffscreen(texLookup.userData, data.backdropOffscreenTargetId, &outBackdropTex,
+                                             &outBackdropSampler);
+        }
+        if (!outBackdropTex && data.useStaticBackdrop && texLookup.resolveStaticBackdrop) {
+            (void)texLookup.resolveStaticBackdrop(texLookup.userData, &outBackdropTex, &outBackdropSampler);
+        }
+        if (!outBackdropTex && data.backdropTextureId != 0 && texLookup.resolveExternal) {
+            (void)texLookup.resolveExternal(texLookup.userData, data.backdropTextureId, &outBackdropTex,
+                                            &outBackdropSampler);
+        }
     }
 }
 
@@ -809,16 +872,35 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
                                              QRhiRenderPassDescriptor* rpDesc, bool effectiveHdr,
                                              const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
+    return prepareDrawList(plan.draws, plan.customShaderDraws, plan.output.raw, plan.scale, effectiveHdr, cb, rt,
+                           rpDesc, texLookup, frameSerial);
+}
+
+bool CustomShaderRenderer::prepareOffscreenDraws(const OffscreenPassPlan& plan, QRhiCommandBuffer* cb,
+                                                 QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc,
+                                                 const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
+{
+    return prepareDrawList(plan.draws, plan.customShaderDraws, plan.targetId | (1u << 30u), plan.scale,
+                           /*effectiveHdr=*/false, cb, rt, rpDesc, texLookup, frameSerial);
+}
+
+bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
+                                           std::span<const CustomShaderDrawData> customDraws,
+                                           std::uint32_t outputKeyRaw, double planScale, bool effectiveHdr,
+                                           QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
+                                           QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
+                                           std::uint64_t frameSerial)
+{
     m_preparedDraws.clear();
-    m_drawIndexToPrepared.assign(plan.draws.size(), -1);
+    m_drawIndexToPrepared.assign(draws.size(), -1);
     m_lastFrameSerial = frameSerial;
 
-    if (!m_device || !m_device->rhi() || !cb || !rt || !rpDesc || plan.customShaderDraws.empty()) {
+    if (!m_device || !m_device->rhi() || !cb || !rt || !rpDesc || customDraws.empty()) {
         return false;
     }
 
-    // Pin all cached user textures for this output before uploadDirty() triggers any LRU eviction.
-    for (const CustomShaderDrawData& cd : plan.customShaderDraws) {
+    // Pin all cached user textures for this pass before uploadDirty() triggers any LRU eviction.
+    for (const CustomShaderDrawData& cd : customDraws) {
         for (int i = 0; i < 4; ++i) {
             if (cd.userTextureIsCached[static_cast<std::size_t>(i)]
                 && cd.userTextureHandles[static_cast<std::size_t>(i)] != 0) {
@@ -865,16 +947,15 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
     const std::uint32_t startUboSlot = m_frameUboCursor;
     bool anyReady = false;
 
-    for (std::size_t drawIdx = 0; drawIdx < plan.draws.size(); ++drawIdx) {
-        const QuadDrawItem& item = plan.draws[drawIdx];
+    for (std::size_t drawIdx = 0; drawIdx < draws.size(); ++drawIdx) {
+        const QuadDrawItem& item = draws[drawIdx];
         if (!isCustomShaderDrawOp(item.op)) {
             continue;
         }
-        if (item.customShaderIndex < 0
-            || static_cast<std::size_t>(item.customShaderIndex) >= plan.customShaderDraws.size()) {
+        if (item.customShaderIndex < 0 || static_cast<std::size_t>(item.customShaderIndex) >= customDraws.size()) {
             continue;
         }
-        const CustomShaderDrawData& data = plan.customShaderDraws[static_cast<std::size_t>(item.customShaderIndex)];
+        const CustomShaderDrawData& data = customDraws[static_cast<std::size_t>(item.customShaderIndex)];
         const std::optional<BakedShaderProgram> progOpt = m_baker.lookup(data.programId);
         if (!progOpt || progOpt->state != ShaderBakeState::Ready) {
             continue;
@@ -922,7 +1003,8 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
             }
             const std::uint32_t uboSlot = m_frameUboCursor++;
             char* const uboDst = m_uboStaging.data() + static_cast<std::size_t>(uboSlot) * m_uboStride;
-            fillSinglePassUbo(data, item.opacity, effectiveHdr, dateVec, texSizes, audioBars, uboDst);
+            fillSinglePassUbo(data, item.opacity, effectiveHdr, backdropTex != nullptr, dateVec, texSizes, audioBars,
+                              uboDst);
 
             PreparedCustomDraw prep;
             prep.drawIndex = drawIdx;
@@ -954,16 +1036,29 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
                 return h ^ (h >> 31u);
             };
             const std::uint64_t baseInstKey =
-                data.instanceKey != 0 ? data.instanceKey : (mixKey64(prog.programId, plan.output.raw) | (1ULL << 63u));
+                data.instanceKey != 0 ? data.instanceKey : (mixKey64(prog.programId, outputKeyRaw) | (1ULL << 63u));
             const std::uint32_t occurrence = m_frameMultipassKeyCounts[baseInstKey]++;
             const std::uint64_t instKey = occurrence == 0
                 ? baseInstKey
                 : (mixKey64(baseInstKey, static_cast<std::uint64_t>(occurrence)) | (1ULL << 63u));
             MultipassSlot& slot = m_multipassSlots[instKey];
-            if (!slot.pass) {
-                slot.pass = std::make_unique<PhosphorRendering::ShaderPass>();
-                slot.extension = std::make_shared<PhosphorAnimation::AnimationUniformExtension>();
-                slot.pass->setUniformExtension(slot.extension);
+            if (!slot.pass || slot.uniformProfile != data.uniformProfile) {
+                if (slot.pass) {
+                    m_retiredMultipass.push_back(RetiredMultipass{std::move(slot.pass), frameSerial});
+                    slot.extension.reset();
+                    slot.programId = 0;
+                    slot.programGeneration = 0;
+                }
+                slot.uniformProfile = data.uniformProfile;
+                if (data.uniformProfile == CustomShaderUniformProfile::Surface) {
+                    slot.pass = std::make_unique<PhosphorRendering::ShaderPass>(
+                        std::make_unique<PhosphorSurfaceShaders::SurfaceUniformProfile>());
+                    slot.extension.reset();
+                } else {
+                    slot.pass = std::make_unique<PhosphorRendering::ShaderPass>();
+                    slot.extension = std::make_shared<PhosphorAnimation::AnimationUniformExtension>();
+                    slot.pass->setUniformExtension(slot.extension);
+                }
             }
             if (slot.programId != prog.programId || slot.programGeneration != prog.generation) {
                 if (!slot.pass->setBakedShaders(prog.vertexShader, prog.fragmentShader)) {
@@ -983,19 +1078,37 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
                                   : PhosphorRendering::ShaderPass::BlendMode::PremultipliedAlpha);
             pass.setGridSubdivisions(static_cast<int>(clampGridSubdivisions(data.gridSubdivisions)));
             pass.setBufferFeedback(data.bufferFeedback);
-            pass.setBufferScale(data.bufferScale > 0.05f ? static_cast<qreal>(data.bufferScale) : 1.0);
+            pass.setBufferScale(data.bufferScale > 0.0f ? static_cast<qreal>(data.bufferScale) : 1.0);
+            if (data.bufferScaleCount > 0) {
+                QList<qreal> scales;
+                const int n = std::min<int>(8, static_cast<int>(data.bufferScaleCount));
+                scales.reserve(n);
+                for (int s = 0; s < n; ++s) {
+                    scales.append(static_cast<qreal>(data.bufferScales[static_cast<std::size_t>(s)]));
+                }
+                pass.setBufferScales(scales);
+            } else {
+                pass.setBufferScales(QList<qreal>{});
+            }
             pass.setHalfFloatBuffers(data.halfFloatBuffers);
             pass.setTime(static_cast<double>(data.time));
             pass.setTimeDelta(data.timeDelta);
             pass.setFrame(data.frame);
-            pass.setResolution(std::max(1.0f, data.resolution[0]), std::max(1.0f, data.resolution[1]));
+            const float resW = std::max(1.0f, data.resolution[0]);
+            const float resH = std::max(1.0f, data.resolution[1]);
+            pass.setResolution(resW, resH);
             pass.setMousePosition(QPointF(data.mouse[0], data.mouse[1]));
             pass.setIsReversed(data.isReversed);
             pass.setLegSeed(data.legSeed);
             pass.setSurfaceOpacity(data.surfaceOpacity);
-            pass.setSurfaceScale(data.surfaceScale > 0.01f ? data.surfaceScale : static_cast<float>(plan.scale));
-            pass.setSurfaceFocused(data.surfaceFocused);
-            pass.setSurfaceSize(std::max(1.0f, data.resolution[0]), std::max(1.0f, data.resolution[1]));
+            pass.setSurfaceScale(data.surfaceScale > 0.01f ? data.surfaceScale : static_cast<float>(planScale));
+            const bool focusedBool =
+                (data.surfaceFocusedAmount >= 0.0f) ? (data.surfaceFocusedAmount >= 0.5f) : data.surfaceFocused;
+            pass.setSurfaceFocused(focusedBool);
+            pass.setSurfaceSize(resW, resH);
+            pass.setSurfaceFrameTopLeft(data.surfaceFrameTopLeft[0], data.surfaceFrameTopLeft[1]);
+            pass.setSurfaceFrameSize(data.surfaceFrameSize[0] >= 1.0f ? data.surfaceFrameSize[0] : resW,
+                                     data.surfaceFrameSize[1] >= 1.0f ? data.surfaceFrameSize[1] : resH);
             pass.setBackdropRect(data.backdropRect[0], data.backdropRect[1], data.backdropRect[2],
                                  data.backdropRect[3]);
             for (int i = 0; i < 8; ++i) {

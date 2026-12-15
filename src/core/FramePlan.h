@@ -90,6 +90,12 @@ enum class CustomShaderFboExtent : std::uint8_t {
     Surface = 1, ///< Span the full output with anchor geometry in extension uniforms
 };
 
+/// UBO layout profile for custom shader draws.
+enum class CustomShaderUniformProfile : std::uint8_t {
+    Animation = 0, ///< BaseUniforms (672) + AnimationUniformExtension (704)
+    Surface = 1, ///< SurfaceUniforms (672) for packs/surface/* shaders
+};
+
 /// Pure-POD per-draw payload for custom shader ops, stored in FrameArena.
 struct CustomShaderDrawData
 {
@@ -102,12 +108,17 @@ struct CustomShaderDrawData
     std::uint16_t gridSubdivisions = 1; ///< Tessellated NxN mesh subdivisions (1..255)
     CustomShaderBlendMode blendMode = CustomShaderBlendMode::PremultipliedAlpha;
     CustomShaderFboExtent fboExtent = CustomShaderFboExtent::Anchor;
+    CustomShaderUniformProfile uniformProfile = CustomShaderUniformProfile::Animation;
     std::uint8_t bufferCount = 0; ///< Multipass buffer stage count (0 = single-pass)
+    std::uint8_t bufferScaleCount = 0; ///< Number of valid per-pass scales in bufferScales
     bool bufferFeedback = false; ///< True for single-pass ping-pong feedback
     bool halfFloatBuffers = true; ///< True for RGBA16F multipass targets
-    float bufferScale = 1.0f; ///< Resolution multiplier for multipass targets
+    float bufferScale = 1.0f; ///< Default resolution multiplier for multipass targets
+    std::array<float, 8> bufferScales{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 
     bool needsBackdrop = false; ///< Bind backdrop texture at binding 15
+    bool hasBackdrop = false; ///< SurfaceUniforms uHasBackdrop gate (1.0 when backdrop is live)
+    bool useStaticBackdrop = false; ///< Bind output static backdrop texture when true
     bool needsAudio = false; ///< Bind audio spectrum texture at binding 10
     bool isReversed = false; ///< iIsReversed (1 on reverse legs)
     bool hasOldWindow = false; ///< iHasOldWindow (1 when uOldWindow is bound)
@@ -120,11 +131,14 @@ struct CustomShaderDrawData
     float legSeed = 0.0f; ///< iLegSeed
     float windowOpacity = 1.0f; ///< iWindowOpacity
     float oldWindowOpacity = 1.0f; ///< iOldWindowOpacity
-    float surfaceOpacity = 1.0f; ///< BaseUniforms surfaceOpacity
-    float surfaceScale = 1.0f; ///< BaseUniforms surfaceScale
+    float surfaceOpacity = 1.0f; ///< BaseUniforms surfaceOpacity / SurfaceUniforms qt_Opacity
+    float surfaceScale = 1.0f; ///< BaseUniforms / SurfaceUniforms uSurfaceScale
+    float surfaceFocusedAmount = -1.0f; ///< Continuous focus factor 0..1 when >= 0 (overrides surfaceFocused)
     bool surfaceFocused = false; ///< BaseUniforms surfaceFocused
 
-    std::array<float, 2> resolution{0.0f, 0.0f}; ///< Logical (or device for desktop/strip) iResolution
+    std::array<float, 2> resolution{0.0f, 0.0f}; ///< Logical (or device for surface/desktop/strip) resolution
+    std::array<float, 2> surfaceFrameTopLeft{0.0f, 0.0f}; ///< SurfaceUniforms uSurfaceFrameTopLeft (device px)
+    std::array<float, 2> surfaceFrameSize{0.0f, 0.0f}; ///< SurfaceUniforms uSurfaceFrameSize (device px)
     std::array<float, 4> mouse{-1.0f, -1.0f, -1.0f, -1.0f}; ///< iMouse (.xy local px, .zw normalized [0,1])
     std::array<float, 4> surfaceScreenPos{0.0f, 0.0f, 0.0f,
                                           0.0f}; ///< iSurfaceScreenPos (global x, y, screenW, screenH)
@@ -162,6 +176,8 @@ struct CustomShaderDrawData
     std::array<bool, 4> userTextureIsCached{false, false, false, false};
     /// External Renderer texture ID for binding 15 (uBackdrop / uWallpaper).
     std::uint64_t backdropTextureId = 0;
+    /// Optional FramePlan offscreen target ID for binding 15 (uBackdrop).
+    std::uint32_t backdropOffscreenTargetId = 0;
 
     /// Populate surface-extent or anchor-extent geometry uniforms for @p anchorLogical
     /// on an output with logical bounds @p outputLogical and pixel size (@p outputPixelW, @p outputPixelH).
@@ -286,18 +302,23 @@ struct QuadDrawItem
     bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
 };
 
-/// Offscreen pass entry in the minimal frame graph (runs before output passes;
-/// ready for Phase 7 overlays and Phase 12 transformer captures).
+/// Offscreen pass entry in the frame graph (runs before output passes).
 struct OffscreenPassPlan
 {
+    OutputId output;
     std::uint32_t targetId = 0;
     std::int32_t pixelWidth = 0;
     std::int32_t pixelHeight = 0;
+    double scale = 1.0;
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
+    /// Optional external Renderer texture ID to receive a GPU copy of this pass's color output.
+    std::uint64_t copyToExternalTextureId = 0;
+    std::pmr::vector<CustomShaderDrawData> customShaderDraws;
     std::pmr::vector<QuadDrawItem> draws;
 
     explicit OffscreenPassPlan(std::pmr::memory_resource* mr)
-        : draws(mr)
+        : customShaderDraws(mr)
+        , draws(mr)
     {
     }
 };

@@ -286,6 +286,10 @@ void Compositor::shutdown()
     m_tabSwitches.clear();
     m_stripScrollStates.clear();
     m_desktopPeek = DesktopPeekState{};
+    m_hoveredSsdView = ViewId{};
+    m_hoveredSsdButton = SsdButton::None;
+    m_pressedSsdView = ViewId{};
+    m_pressedSsdButton = SsdButton::None;
     m_motionHooks = MotionHooks{};
     m_xwaylandHooks = XwaylandHooks{};
     m_imageCaptureHooks = ImageCaptureHooks{};
@@ -2723,7 +2727,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         const OutputHot* const oh = m_outputs.hot(vh->output);
                         const RectI area =
                             oh ? (!oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry) : RectI{};
-                        const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+                        const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
                         if (!area.isEmpty() && area.width >= 640 && area.height >= 480
                             && area.width >= vh->geometry.width + 64 && area.height >= vh->geometry.height + tbH + 48) {
                             const std::uint64_t seq = (m_nextStableViewId > 1) ? (m_nextStableViewId - 2) : 0;
@@ -4745,12 +4749,23 @@ void Compositor::focusView(ViewId viewId)
 
     m_input.setActiveView(ViewId{});
 
-    if (const ViewHot* prevVh = m_views.hot(prevView)) {
+    if (ViewHot* prevVh = m_views.hot(prevView)) {
         if (prevVh->toplevel.isValid()) {
             sendToplevelActivation(prevVh->toplevel, false);
         } else if (prevVh->isXwayland && m_xwaylandHooks.onViewActivated) {
             m_xwaylandHooks.onViewActivated(m_xwaylandHooks.userData, prevView, false);
         }
+        if (m_effectsConfig.animationsEnabled && m_decorationStyle.focusFadeMs > 0) {
+            prevVh->focusFadeStart = prevVh->focusFade;
+            prevVh->focusFadeTarget = 0.0f;
+            prevVh->focusFadeStartNs = currentMonotonicNs();
+            prevVh->focusFadeActive = (prevVh->focusFade > 0.001f);
+        } else {
+            prevVh->focusFade = 0.0f;
+            prevVh->focusFadeTarget = 0.0f;
+            prevVh->focusFadeActive = false;
+        }
+        ++prevVh->titlebarCacheRevision;
         syncViewDecorations(prevView);
         m_foreignToplevel.onViewUpdated(prevView);
     }
@@ -4784,8 +4799,25 @@ void Compositor::focusView(ViewId viewId)
         return;
     }
 
+    const bool wasUrgent = nextVh->urgent;
     nextVh->urgent = false;
+    if (wasUrgent && nextVh->tabGroup.isValid()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(nextVh->tabGroup)) {
+            ++tgh->indicatorCacheRevision;
+        }
+    }
     m_input.setActiveView(viewId);
+    if (m_effectsConfig.animationsEnabled && m_decorationStyle.focusFadeMs > 0) {
+        nextVh->focusFadeStart = nextVh->focusFade;
+        nextVh->focusFadeTarget = 1.0f;
+        nextVh->focusFadeStartNs = currentMonotonicNs();
+        nextVh->focusFadeActive = (nextVh->focusFade < 0.999f);
+    } else {
+        nextVh->focusFade = 1.0f;
+        nextVh->focusFadeTarget = 1.0f;
+        nextVh->focusFadeActive = false;
+    }
+    ++nextVh->titlebarCacheRevision;
     if (nextVh->toplevel.isValid()) {
         sendToplevelActivation(nextVh->toplevel, true);
     } else if (nextVh->isXwayland && m_xwaylandHooks.onViewActivated) {
@@ -5121,6 +5153,8 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
     ViewId focusTargetView = hitView;
     DecorationHitPart activeDecPart = DecorationHitPart::None;
 
+    ViewId hoveredSsdView;
+    SsdButton hoveredSsdBtn = SsdButton::None;
     if (!m_sessionLocked) {
         ViewId decView;
         const DecorationHitPart decPart = hitTestDecoration(globalX, globalY, decView);
@@ -5131,6 +5165,38 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
             localY = 0.0;
             focusTargetView = decView;
             activeDecPart = decPart;
+            if (decPart == DecorationHitPart::ButtonClose) {
+                hoveredSsdView = decView;
+                hoveredSsdBtn = SsdButton::Close;
+            } else if (decPart == DecorationHitPart::ButtonMaximize) {
+                hoveredSsdView = decView;
+                hoveredSsdBtn = SsdButton::Maximize;
+            } else if (decPart == DecorationHitPart::ButtonMinimize) {
+                hoveredSsdView = decView;
+                hoveredSsdBtn = SsdButton::Minimize;
+            }
+        }
+    }
+    if (hoveredSsdView != m_hoveredSsdView || hoveredSsdBtn != m_hoveredSsdButton) {
+        if (m_hoveredSsdView.isValid()) {
+            if (ViewHot* const oldVh = m_views.hot(m_hoveredSsdView)) {
+                oldVh->hoveredSsdButton = SsdButton::None;
+                ++oldVh->titlebarCacheRevision;
+                if (!oldVh->ssdBounds.isEmpty()) {
+                    damageGlobalRect(oldVh->ssdBounds);
+                }
+            }
+        }
+        m_hoveredSsdView = hoveredSsdView;
+        m_hoveredSsdButton = hoveredSsdBtn;
+        if (m_hoveredSsdView.isValid()) {
+            if (ViewHot* const newVh = m_views.hot(m_hoveredSsdView)) {
+                newVh->hoveredSsdButton = m_hoveredSsdButton;
+                ++newVh->titlebarCacheRevision;
+                if (!newVh->ssdBounds.isEmpty()) {
+                    damageGlobalRect(newVh->ssdBounds);
+                }
+            }
         }
     }
 
@@ -5301,6 +5367,36 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             if (m_ssdConsumedButtons[i] == button) {
                 m_ssdConsumedButtons[i] = m_ssdConsumedButtons[m_ssdConsumedButtonCount - 1];
                 --m_ssdConsumedButtonCount;
+                if (button == 272 /* BTN_LEFT */ && m_pressedSsdView.isValid()
+                    && m_pressedSsdButton != SsdButton::None) {
+                    const ViewId pressedView = m_pressedSsdView;
+                    const SsdButton pressedBtn = m_pressedSsdButton;
+                    m_pressedSsdView = ViewId{};
+                    m_pressedSsdButton = SsdButton::None;
+                    if (ViewHot* const pvh = m_views.hot(pressedView)) {
+                        pvh->pressedSsdButton = SsdButton::None;
+                        ++pvh->titlebarCacheRevision;
+                        if (!pvh->ssdBounds.isEmpty()) {
+                            damageGlobalRect(pvh->ssdBounds);
+                        }
+                    }
+                    if (!m_sessionLocked) {
+                        ViewId relView;
+                        const DecorationHitPart relPart =
+                            hitTestDecoration(m_input.pointerX(), m_input.pointerY(), relView);
+                        if (relView == pressedView) {
+                            if (pressedBtn == SsdButton::Close && relPart == DecorationHitPart::ButtonClose) {
+                                closeView(pressedView);
+                            } else if (pressedBtn == SsdButton::Maximize
+                                       && relPart == DecorationHitPart::ButtonMaximize) {
+                                (void)setViewMaximized(pressedView, !isViewMaximized(pressedView));
+                            } else if (pressedBtn == SsdButton::Minimize
+                                       && relPart == DecorationHitPart::ButtonMinimize) {
+                                (void)setViewMinimized(pressedView, true);
+                            }
+                        }
+                    }
+                }
                 updatePointerAfterGrabOrUnlock(timeMs);
                 return;
             }
@@ -5344,6 +5440,24 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         ViewId hitView;
         const SurfaceId hitSurf = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitView);
         if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && button == 272 /* BTN_LEFT */) {
+            TabGroupId hitTabGroup;
+            ViewId hitTabView;
+            if (hitTestTabIndicator(m_input.pointerX(), m_input.pointerY(), hitTabGroup, hitTabView)) {
+                const TabGroupHot* const hitGh = m_tabGroups.hot(hitTabGroup);
+                const ViewId tabOwnerView = hitGh ? hitGh->activeView : ViewId{};
+                const SurfaceHot* const hitSh = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
+                const bool isOwnClientBody = (hitView == tabOwnerView) && hitSh && hitSh->role != SurfaceRole::XdgPopup
+                    && hitSh->role != SurfaceRole::InputPopup
+                    && !(hitSh->role == SurfaceRole::XwaylandSurface && hitSh->xwaylandOverrideRedirect);
+                if (tabOwnerView.isValid()
+                    && (isOwnClientBody || !isSurfaceAboveViewDecoration(hitSurf, hitView, tabOwnerView))) {
+                    (void)activateTabInGroup(hitTabGroup, hitTabView);
+                    if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                        m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                    }
+                    return;
+                }
+            }
             ViewId decView;
             const DecorationHitPart part = hitTestDecoration(m_input.pointerX(), m_input.pointerY(), decView);
             if (part != DecorationHitPart::None && decView.isValid()
@@ -5353,12 +5467,20 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 }
                 focusView(decView);
                 bool startedGrab = false;
-                if (part == DecorationHitPart::ButtonClose) {
-                    closeView(decView);
-                } else if (part == DecorationHitPart::ButtonMaximize) {
-                    (void)setViewMaximized(decView, !isViewMaximized(decView));
-                } else if (part == DecorationHitPart::ButtonMinimize) {
-                    (void)setViewMinimized(decView, true);
+                if (part == DecorationHitPart::ButtonClose || part == DecorationHitPart::ButtonMaximize
+                    || part == DecorationHitPart::ButtonMinimize) {
+                    const SsdButton btn = (part == DecorationHitPart::ButtonClose)
+                        ? SsdButton::Close
+                        : (part == DecorationHitPart::ButtonMaximize ? SsdButton::Maximize : SsdButton::Minimize);
+                    m_pressedSsdView = decView;
+                    m_pressedSsdButton = btn;
+                    if (ViewHot* const dvh = m_views.hot(decView)) {
+                        dvh->pressedSsdButton = btn;
+                        ++dvh->titlebarCacheRevision;
+                        if (!dvh->ssdBounds.isEmpty()) {
+                            damageGlobalRect(dvh->ssdBounds);
+                        }
+                    }
                 } else if (part == DecorationHitPart::TitleBar) {
                     ViewHot* const dvh = m_views.hot(decView);
                     const bool isDoubleClick = dvh && dvh->lastTitleBarClickMs != 0
@@ -6208,7 +6330,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
             target = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
         }
         if (m_decorationStyle.enabled && vh->serverDecorations && !vh->noBorder) {
-            const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+            const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
             if (tbH > 0 && target.height > tbH) {
                 target.y += tbH;
                 target.height -= tbH;
@@ -6641,18 +6763,24 @@ void Compositor::setDecorationMode(DecorationMode mode)
 void Compositor::setDecorationStyle(const DecorationStyle& style)
 {
     const bool enabledChanged = (m_decorationStyle.enabled != style.enabled);
-    const std::int32_t prevTbH = m_decorationStyle.titleBarHeight;
+    const std::int32_t prevTbH = m_decorationStyle.resolvedTitleBarHeight();
     const std::int32_t prevBw = m_decorationStyle.borderWidth;
+    const std::uint64_t nextThemeRev = m_decorationStyle.themeRevision + 1;
     m_decorationStyle = style;
     m_decorationStyle.titleBarHeight = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
     m_decorationStyle.borderWidth = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+    m_decorationStyle.inactiveBorderWidth = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 32);
     m_decorationStyle.shadowRadius = std::clamp<std::int32_t>(m_decorationStyle.shadowRadius, 0, 128);
-    const bool insetsMayHaveChanged =
-        enabledChanged || (prevTbH != m_decorationStyle.titleBarHeight) || (prevBw != m_decorationStyle.borderWidth);
+    m_decorationStyle.themeRevision = nextThemeRev;
+    const bool insetsMayHaveChanged = enabledChanged || (prevTbH != m_decorationStyle.resolvedTitleBarHeight())
+        || (prevBw != m_decorationStyle.borderWidth);
     if (enabledChanged) {
         m_xdgDecoration.reconfigureAll();
     }
     for (const ViewId vid : m_views.ids()) {
+        if (ViewHot* const vh = m_views.hot(vid)) {
+            ++vh->titlebarCacheRevision;
+        }
         syncViewDecorations(vid);
         if (insetsMayHaveChanged && m_placementObserver.onViewGeometryChanged) {
             if (const ViewHot* const vh = m_views.hot(vid); vh && vh->mapped && vh->serverDecorations) {
@@ -6660,6 +6788,46 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
             }
         }
     }
+    for (const TabGroupId gid : m_tabGroups.ids()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(gid)) {
+            ++tgh->indicatorCacheRevision;
+        }
+    }
+    damageAllOutputs();
+}
+
+void Compositor::setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->titlebarTextureId == externalTextureId) {
+        return;
+    }
+    vh->titlebarTextureId = externalTextureId;
+    syncViewDecorations(viewId);
+}
+
+void Compositor::setTabIndicatorConfig(const TabIndicatorConfig& config)
+{
+    m_tabIndicatorConfig = config;
+    m_tabIndicatorConfig.fraction = std::clamp(m_tabIndicatorConfig.fraction, 0.1f, 1.0f);
+    m_tabIndicatorConfig.spacingPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.spacingPx, 0, 32);
+    m_tabIndicatorConfig.barThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.barThicknessPx, 2, 16);
+    m_tabIndicatorConfig.chipThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.chipThicknessPx, 16, 64);
+    for (const TabGroupId gid : m_tabGroups.ids()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(gid)) {
+            ++tgh->indicatorCacheRevision;
+        }
+    }
+    damageAllOutputs();
+}
+
+void Compositor::setTabGroupIndicatorTexture(TabGroupId groupId, std::uint64_t externalTextureId)
+{
+    TabGroupHot* const tgh = m_tabGroups.hot(groupId);
+    if (!tgh || tgh->indicatorTextureId == externalTextureId) {
+        return;
+    }
+    tgh->indicatorTextureId = externalTextureId;
     damageAllOutputs();
 }
 
@@ -6687,7 +6855,7 @@ ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
         return {};
     }
     const bool maximized = isViewMaximized(viewId);
-    const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+    const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
     const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
     return ExclusiveInsets{
         .top = tbH + bw,
@@ -6762,9 +6930,11 @@ void Compositor::syncViewDecorations(ViewId viewId)
         disableNode(vh->ssdShadowNode);
         disableNode(vh->ssdBorderNode);
         disableNode(vh->ssdTitleBarNode);
+        disableNode(vh->ssdTitleBarTexNode);
         disableNode(vh->ssdBtnCloseNode);
         disableNode(vh->ssdBtnMaxNode);
         disableNode(vh->ssdBtnMinNode);
+        vh->ssdButtonsVisible = false;
         if (vh->surface.isValid()) {
             if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
                 m_scene.setCornerRadii(sh->contentNode, {0, 0, 0, 0});
@@ -6782,11 +6952,13 @@ void Compositor::syncViewDecorations(ViewId viewId)
 
     const std::int32_t w = vh->geometry.width;
     const std::int32_t h = vh->geometry.height;
-    const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
-    const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+    const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
+    const bool isActive = (m_input.activeView() == viewId);
+    const std::int32_t activeBw = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+    const std::int32_t inactiveBw = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 32);
+    const std::int32_t bw = maximized ? 0 : (isActive ? activeBw : inactiveBw);
     const std::array<std::uint16_t, 4> radii =
         maximized ? std::array<std::uint16_t, 4>{0, 0, 0, 0} : m_decorationStyle.cornerRadii;
-    const bool isActive = (m_input.activeView() == viewId);
 
     // Lazily create SSD scene nodes inside viewRootNode:
     // Order: shadow -> border -> titlebar -> buttons -> client surface containerNode
@@ -6802,6 +6974,11 @@ void Compositor::syncViewDecorations(ViewId viewId)
     if (!vh->ssdTitleBarNode.isValid()) {
         vh->ssdTitleBarNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-titlebar");
         m_scene.setView(vh->ssdTitleBarNode, viewId);
+    }
+    if (!vh->ssdTitleBarTexNode.isValid()) {
+        vh->ssdTitleBarTexNode = m_scene.createNode(NodeKind::Overlay, vh->viewRootNode, "ssd-titlebar-tex");
+        m_scene.setView(vh->ssdTitleBarTexNode, viewId);
+        m_scene.setEnabled(vh->ssdTitleBarTexNode, false);
     }
     if (!vh->ssdBtnMinNode.isValid()) {
         vh->ssdBtnMinNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-min");
@@ -6872,54 +7049,74 @@ void Compositor::syncViewDecorations(ViewId viewId)
         m_scene.setEnabled(vh->ssdShadowNode, false);
     }
 
-    // 2. Title bar and right-aligned window control buttons (close, maximize, minimize).
+    auto premulRgba = [](const std::array<float, 4>& c) noexcept -> std::array<float, 4> {
+        const float a = std::clamp(c[3], 0.0f, 1.0f);
+        return {c[0] * a, c[1] * a, c[2] * a, a};
+    };
+
+    // 2. Title bar and right-aligned window control buttons (WindowFrame.qml: 28 px buttons, 2 px gap, 8 px margin).
     if (tbH > 0) {
         const RectI tbLocal{0, -tbH, w, tbH};
-        const auto& tbColor = isActive ? m_decorationStyle.activeTitleColor : m_decorationStyle.inactiveTitleColor;
+        const std::array<std::uint16_t, 4> tbRadii =
+            vh->shaded ? radii : std::array<std::uint16_t, 4>{radii[0], radii[1], 0, 0};
+        const bool hasCachedChrome = (vh->titlebarTextureId != 0);
+
+        const auto tbColor =
+            premulRgba(isActive ? m_decorationStyle.activeTitleColor : m_decorationStyle.inactiveTitleColor);
         m_scene.setGeometry(vh->ssdTitleBarNode, tbLocal);
         m_scene.setColor(vh->ssdTitleBarNode, tbColor);
         m_scene.setOpaque(vh->ssdTitleBarNode, tbColor[3] >= 0.999f);
-        m_scene.setCornerRadii(vh->ssdTitleBarNode,
-                               vh->shaded ? radii : std::array<std::uint16_t, 4>{radii[0], radii[1], 0, 0});
+        m_scene.setCornerRadii(vh->ssdTitleBarNode, tbRadii);
         m_scene.setCutout(vh->ssdTitleBarNode, RectI{}, {0, 0, 0, 0});
         m_scene.setShadowSoftness(vh->ssdTitleBarNode, 0.0f);
-        m_scene.setEnabled(vh->ssdTitleBarNode, true);
+        m_scene.setEnabled(vh->ssdTitleBarNode, !hasCachedChrome);
 
-        const std::int32_t btnSize = std::clamp<std::int32_t>(tbH - 12, 8, 16);
-        const std::int32_t btnGap = 8;
+        m_scene.setGeometry(vh->ssdTitleBarTexNode, tbLocal);
+        m_scene.setExternalTextureId(vh->ssdTitleBarTexNode, vh->titlebarTextureId);
+        m_scene.setCornerRadii(vh->ssdTitleBarTexNode, tbRadii);
+        m_scene.setOpaque(vh->ssdTitleBarTexNode, false);
+        m_scene.setOpacity(vh->ssdTitleBarTexNode, 1.0f);
+        m_scene.setEnabled(vh->ssdTitleBarTexNode, hasCachedChrome);
+
+        const std::int32_t btnSize = std::clamp<std::int32_t>(tbH - 10, 12, 28);
+        const std::int32_t btnGap = 2;
+        const std::int32_t rightMargin = 8;
         const std::int32_t btnY = -tbH + (tbH - btnSize) / 2;
-        const std::uint16_t btnRad = static_cast<std::uint16_t>(btnSize / 2);
+        const std::uint16_t btnRad = 10;
         const std::array<std::uint16_t, 4> btnRadii{btnRad, btnRad, btnRad, btnRad};
-        const bool showButtons = (w >= (btnSize + btnGap) * 3 + btnGap);
+        const bool showButtons = (w >= btnSize * 3 + btnGap * 2 + rightMargin * 2);
+        vh->ssdButtonsVisible = showButtons;
         if (showButtons) {
-            const std::int32_t closeX = w - btnGap - btnSize;
+            const std::int32_t closeX = w - rightMargin - btnSize;
             const std::int32_t maxX = closeX - btnGap - btnSize;
             const std::int32_t minX = maxX - btnGap - btnSize;
 
             m_scene.setGeometry(vh->ssdBtnCloseNode, RectI{closeX, btnY, btnSize, btnSize});
-            m_scene.setColor(vh->ssdBtnCloseNode, m_decorationStyle.closeButtonColor);
+            m_scene.setColor(vh->ssdBtnCloseNode, premulRgba(m_decorationStyle.closeButtonColor));
             m_scene.setCornerRadii(vh->ssdBtnCloseNode, btnRadii);
             m_scene.setOpaque(vh->ssdBtnCloseNode, false);
-            m_scene.setEnabled(vh->ssdBtnCloseNode, true);
+            m_scene.setEnabled(vh->ssdBtnCloseNode, !hasCachedChrome);
 
             m_scene.setGeometry(vh->ssdBtnMaxNode, RectI{maxX, btnY, btnSize, btnSize});
-            m_scene.setColor(vh->ssdBtnMaxNode, m_decorationStyle.maximizeButtonColor);
+            m_scene.setColor(vh->ssdBtnMaxNode, premulRgba(m_decorationStyle.maximizeButtonColor));
             m_scene.setCornerRadii(vh->ssdBtnMaxNode, btnRadii);
             m_scene.setOpaque(vh->ssdBtnMaxNode, false);
-            m_scene.setEnabled(vh->ssdBtnMaxNode, true);
+            m_scene.setEnabled(vh->ssdBtnMaxNode, !hasCachedChrome);
 
             m_scene.setGeometry(vh->ssdBtnMinNode, RectI{minX, btnY, btnSize, btnSize});
-            m_scene.setColor(vh->ssdBtnMinNode, m_decorationStyle.minimizeButtonColor);
+            m_scene.setColor(vh->ssdBtnMinNode, premulRgba(m_decorationStyle.minimizeButtonColor));
             m_scene.setCornerRadii(vh->ssdBtnMinNode, btnRadii);
             m_scene.setOpaque(vh->ssdBtnMinNode, false);
-            m_scene.setEnabled(vh->ssdBtnMinNode, true);
+            m_scene.setEnabled(vh->ssdBtnMinNode, !hasCachedChrome);
         } else {
             m_scene.setEnabled(vh->ssdBtnCloseNode, false);
             m_scene.setEnabled(vh->ssdBtnMaxNode, false);
             m_scene.setEnabled(vh->ssdBtnMinNode, false);
         }
     } else {
+        vh->ssdButtonsVisible = false;
         m_scene.setEnabled(vh->ssdTitleBarNode, false);
+        m_scene.setEnabled(vh->ssdTitleBarTexNode, false);
         m_scene.setEnabled(vh->ssdBtnCloseNode, false);
         m_scene.setEnabled(vh->ssdBtnMaxNode, false);
         m_scene.setEnabled(vh->ssdBtnMinNode, false);
@@ -6927,7 +7124,15 @@ void Compositor::syncViewDecorations(ViewId viewId)
 
     // 3. Outer border ring with inner rounded-rect cutout matching frameLocal.
     if (bw > 0) {
-        const auto& bColor = isActive ? m_decorationStyle.activeBorderColor : m_decorationStyle.inactiveBorderColor;
+        const float focusT = std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f);
+        const auto aCol = premulRgba(m_decorationStyle.activeBorderColor);
+        const auto iCol = premulRgba(m_decorationStyle.inactiveBorderColor);
+        const std::array<float, 4> bColor{
+            iCol[0] + (aCol[0] - iCol[0]) * focusT,
+            iCol[1] + (aCol[1] - iCol[1]) * focusT,
+            iCol[2] + (aCol[2] - iCol[2]) * focusT,
+            iCol[3] + (aCol[3] - iCol[3]) * focusT,
+        };
         const std::array<std::uint16_t, 4> outerRadii{
             static_cast<std::uint16_t>(radii[0] > 0 ? radii[0] + bw : 0),
             static_cast<std::uint16_t>(radii[1] > 0 ? radii[1] + bw : 0),
@@ -6974,7 +7179,7 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
             continue;
         }
         const bool maximized = isViewMaximized(vid);
-        const std::int32_t tbH = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
+        const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
         const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
         const std::int32_t resizeGrab = maximized ? 0 : std::max<std::int32_t>(bw, 6);
 
@@ -6987,30 +7192,18 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
         }
 
         // Check titlebar buttons first (top-most interactive targets).
-        if (tbH > 0) {
-            if (vh->ssdBtnCloseNode.isValid()) {
-                if (const NodeHot* const nh = m_scene.hot(vh->ssdBtnCloseNode); nh
-                    && hasNodeFlag(nh->flags, NodeFlags::Enabled)
-                    && m_scene.globalGeometry(vh->ssdBtnCloseNode).contains(px, py)) {
-                    outView = vid;
-                    return DecorationHitPart::ButtonClose;
-                }
+        if (tbH > 0 && vh->ssdButtonsVisible) {
+            if (vh->ssdBtnCloseNode.isValid() && m_scene.globalGeometry(vh->ssdBtnCloseNode).contains(px, py)) {
+                outView = vid;
+                return DecorationHitPart::ButtonClose;
             }
-            if (vh->ssdBtnMaxNode.isValid()) {
-                if (const NodeHot* const nh = m_scene.hot(vh->ssdBtnMaxNode); nh
-                    && hasNodeFlag(nh->flags, NodeFlags::Enabled)
-                    && m_scene.globalGeometry(vh->ssdBtnMaxNode).contains(px, py)) {
-                    outView = vid;
-                    return DecorationHitPart::ButtonMaximize;
-                }
+            if (vh->ssdBtnMaxNode.isValid() && m_scene.globalGeometry(vh->ssdBtnMaxNode).contains(px, py)) {
+                outView = vid;
+                return DecorationHitPart::ButtonMaximize;
             }
-            if (vh->ssdBtnMinNode.isValid()) {
-                if (const NodeHot* const nh = m_scene.hot(vh->ssdBtnMinNode); nh
-                    && hasNodeFlag(nh->flags, NodeFlags::Enabled)
-                    && m_scene.globalGeometry(vh->ssdBtnMinNode).contains(px, py)) {
-                    outView = vid;
-                    return DecorationHitPart::ButtonMinimize;
-                }
+            if (vh->ssdBtnMinNode.isValid() && m_scene.globalGeometry(vh->ssdBtnMinNode).contains(px, py)) {
+                outView = vid;
+                return DecorationHitPart::ButtonMinimize;
             }
         }
 
@@ -7491,7 +7684,16 @@ void Compositor::onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial)
 
 void Compositor::notifyViewMetadataChanged(ViewId viewId)
 {
-    if (m_views.alive(viewId)) {
+    if (ViewHot* const vh = m_views.hot(viewId)) {
+        ++vh->titlebarCacheRevision;
+        if (vh->tabGroup.isValid()) {
+            if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+                ++tgh->indicatorCacheRevision;
+            }
+        }
+        if (!vh->ssdBounds.isEmpty()) {
+            damageGlobalRect(vh->ssdBounds);
+        }
         m_foreignToplevel.onViewUpdated(viewId);
         if (m_placementObserver.onViewMetadataChanged) {
             m_placementObserver.onViewMetadataChanged(m_placementObserver.userData, viewId);
@@ -8007,6 +8209,12 @@ void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, Surface
         focusView(viewId);
     } else if (!vh->urgent) {
         vh->urgent = true;
+        if (vh->tabGroup.isValid()) {
+            if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+                ++tgh->indicatorCacheRevision;
+            }
+            damageAllOutputs();
+        }
         if (m_placementObserver.onViewStateChanged) {
             m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
         }
@@ -8123,6 +8331,9 @@ void Compositor::setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon
         return;
     }
     tlc->icon = std::move(icon);
+    if (ViewHot* const vh = m_views.hot(tl->view)) {
+        ++vh->iconRevision;
+    }
     notifyViewMetadataChanged(tl->view);
 }
 

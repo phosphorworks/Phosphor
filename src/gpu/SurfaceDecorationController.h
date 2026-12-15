@@ -1,0 +1,307 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/FramePlan.h>
+#include <core/Handle.h>
+#include <gpu/AsyncShaderBaker.h>
+#include <gpu/SsdChromeCache.h>
+
+#include <PhosphorShaders/ShaderPresetRegistry.h>
+#include <PhosphorSurface/DecorationProfile.h>
+#include <PhosphorSurface/DecorationProfileTree.h>
+#include <PhosphorSurface/SurfaceShaderEffect.h>
+#include <PhosphorSurface/SurfaceShaderRegistry.h>
+#include <PhosphorSurface/SurfaceThemeResolve.h>
+
+#include <QHash>
+#include <QMetaObject>
+#include <QString>
+#include <QStringList>
+#include <QVariantMap>
+
+// QRhi: Qt ships the rhi/ headers only in its private include directory, and no public API covers them.
+#include <rhi/qrhi.h>
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace Phosphor {
+
+class Compositor;
+class Renderer;
+
+/**
+ * @brief Wires all 25 phosphor-shader-packs surface shaders and cached SSD chrome into Compositor and Renderer.
+ *
+ * Discovers packs through SurfaceShaderRegistry, resolves per-surface chains through DecorationProfileTree and
+ * ShaderPresetRegistry, bakes packs off the main thread on Renderer::shaderBaker(), executes single-pass and
+ * multipass (including 7-pass Dual Kawase backdrop blur) SurfaceChains via FramePlan offscreen passes, caches
+ * all-static composites and leading static prefixes on the GPU, pauses animated iTime when occluded or idle,
+ * and supplies frozen decorated padded composites for close ghosts and animations.
+ */
+class SurfaceDecorationController
+{
+public:
+    struct PerformancePolicy
+    {
+        bool pauseWhenOccluded = true;
+        bool pauseWhenIdle = true;
+        std::uint64_t idleTimeoutMs = 5000;
+        double blurScaleMultiplier = 1.0;
+
+        [[nodiscard]] bool operator==(const PerformancePolicy&) const noexcept = default;
+    };
+
+    SurfaceDecorationController();
+    ~SurfaceDecorationController();
+
+    SurfaceDecorationController(const SurfaceDecorationController&) = delete;
+    SurfaceDecorationController& operator=(const SurfaceDecorationController&) = delete;
+    SurfaceDecorationController(SurfaceDecorationController&&) = delete;
+    SurfaceDecorationController& operator=(SurfaceDecorationController&&) = delete;
+
+    /// Attach to @p compositor and @p renderer, installing pre-frame, augment, capture, and device-reset hooks.
+    void attach(Compositor& compositor, Renderer& renderer);
+    void detach();
+
+    /// Register surface pack search directories (e.g. bundled phosphor-shader-packs/packs/surface).
+    void addPackSearchPath(const QString& path,
+                           PhosphorFsLoader::LiveReload liveReload = PhosphorFsLoader::LiveReload::Off);
+    void addPackSearchPaths(const QStringList& paths,
+                            PhosphorFsLoader::LiveReload liveReload = PhosphorFsLoader::LiveReload::Off);
+
+    [[nodiscard]] PhosphorSurfaceShaders::SurfaceShaderRegistry& registry() noexcept
+    {
+        return m_registry;
+    }
+    [[nodiscard]] const PhosphorSurfaceShaders::SurfaceShaderRegistry& registry() const noexcept
+    {
+        return m_registry;
+    }
+    [[nodiscard]] PhosphorShaders::ShaderPresetRegistry& presetRegistry() noexcept
+    {
+        return m_presetRegistry;
+    }
+    [[nodiscard]] const PhosphorShaders::ShaderPresetRegistry& presetRegistry() const noexcept
+    {
+        return m_presetRegistry;
+    }
+    [[nodiscard]] QStringList availablePackIds() const;
+
+    [[nodiscard]] const PhosphorSurfaceShaders::DecorationProfileTree& decorationTree() const noexcept
+    {
+        return m_decorationTree;
+    }
+    void setDecorationTree(const PhosphorSurfaceShaders::DecorationProfileTree& tree);
+
+    [[nodiscard]] const PhosphorSurfaceShaders::SurfaceThemeColors& themeColors() const noexcept
+    {
+        return m_themeColors;
+    }
+    void setThemeColors(const PhosphorSurfaceShaders::SurfaceThemeColors& colors);
+
+    [[nodiscard]] const PerformancePolicy& performancePolicy() const noexcept
+    {
+        return m_policy;
+    }
+    void setPerformancePolicy(const PerformancePolicy& policy);
+
+    [[nodiscard]] SsdChromeCache& chromeCache() noexcept
+    {
+        return m_chromeCache;
+    }
+    [[nodiscard]] const SsdChromeCache& chromeCache() const noexcept
+    {
+        return m_chromeCache;
+    }
+
+    /// Queue asynchronous baking of @p packId on Renderer::shaderBaker(). Returns the program ID (or 0).
+    [[nodiscard]] std::uint64_t requestBakePack(const QString& packId);
+    /// Queue asynchronous baking of all discovered surface packs. Returns the number queued.
+    [[nodiscard]] int requestBakeAllPacks();
+
+    /// Record user or surface activity at @p nowNs to reset the pause-when-idle timer.
+    void notifyActivity(std::uint64_t nowNs) noexcept;
+
+    /// Invalidate all GPU-cached static composites and static prefixes.
+    void invalidateChainCaches();
+
+    /// Augment @p framePlan and @p outputPlan with surface decoration chains for all eligible views.
+    void augmentFramePlan(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan);
+
+    /// Capture a frozen decorated padded composite of @p viewId into an owned snapshot texture.
+    [[nodiscard]] bool captureDecoratedComposite(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
+                                                 SnapshotCaptureResult& outResult);
+
+    /// Translate friendly parameter overrides into CustomShaderDrawData customParams/customColors slots.
+    static void applyTranslatedParams(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
+                                      const QVariantMap& friendlyParams, CustomShaderDrawData& outData);
+
+    /// Diagnostic counters for tests and telemetry.
+    [[nodiscard]] std::uint64_t augmentedChainCount() const noexcept
+    {
+        return m_augmentedChainCount;
+    }
+    [[nodiscard]] std::uint64_t staticCompositeCacheHits() const noexcept
+    {
+        return m_staticCompositeCacheHits;
+    }
+    [[nodiscard]] std::uint64_t staticPrefixCacheHits() const noexcept
+    {
+        return m_staticPrefixCacheHits;
+    }
+    [[nodiscard]] std::size_t pausedTimeViewCount() const noexcept;
+    [[nodiscard]] bool isViewTimePaused(ViewId viewId) const noexcept;
+    [[nodiscard]] double viewTimeSeconds(ViewId viewId) const noexcept;
+
+private:
+    struct ResolvedStage
+    {
+        PhosphorSurfaceShaders::SurfaceShaderEffect effect;
+        QVariantMap friendlyParams;
+        std::uint64_t programId = 0;
+        std::uint64_t programGeneration = 0;
+        bool isStaticCacheable = false;
+    };
+
+    struct ResolvedChain
+    {
+        std::vector<ResolvedStage> stages;
+        std::int32_t paddingLogical = 0;
+        int leadingStaticCount = 0;
+        bool anyAnimated = false;
+        bool anyNeedsBackdrop = false;
+        bool anyAudio = false;
+        std::uint64_t programsHash = 0;
+    };
+
+    struct ChainCacheKey
+    {
+        std::int32_t canvasPxW = 0;
+        std::int32_t canvasPxH = 0;
+        std::int32_t canvasPosX = 0;
+        std::int32_t canvasPosY = 0;
+        std::int32_t frameOffsetX = 0;
+        std::int32_t frameOffsetY = 0;
+        std::int32_t framePxW = 0;
+        std::int32_t framePxH = 0;
+        std::int32_t scaleMilli = 1000;
+        std::uint64_t contentSerial = 0;
+        std::uint64_t titlebarRevision = 0;
+        std::uint64_t iconRevision = 0;
+        std::uint64_t titlebarTextureId = 0;
+        std::uint64_t configRevision = 0;
+        std::uint64_t staticBackdropRevision = 0;
+        std::uint64_t programsHash = 0;
+        std::uint8_t focusFadeByte = 0;
+        bool isMaximized = false;
+        int prefixCount = 0;
+
+        [[nodiscard]] bool operator==(const ChainCacheKey&) const noexcept = default;
+    };
+
+    struct ChainCacheMapKey
+    {
+        ViewId viewId;
+        OutputId outputId;
+
+        [[nodiscard]] bool operator==(const ChainCacheMapKey&) const noexcept = default;
+    };
+
+    struct ChainCacheMapKeyHash
+    {
+        [[nodiscard]] std::size_t operator()(const ChainCacheMapKey& k) const noexcept
+        {
+            const std::uint64_t a = static_cast<std::uint64_t>(k.viewId.raw);
+            const std::uint64_t b = static_cast<std::uint64_t>(k.outputId.raw);
+            return static_cast<std::size_t>((a * 0x9e3779b97f4a7c15ULL) ^ (b + 0xbf58476d1ce4e5b9ULL));
+        }
+    };
+
+    struct CachedChainEntry
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        std::uint64_t externalId = 0;
+        ChainCacheKey key{};
+        std::uint64_t expectedCopySerialAfter = 0;
+        bool valid = false;
+    };
+
+    struct ViewAnimClock
+    {
+        double accumSec = 0.0;
+        std::uint64_t lastTickNs = 0;
+        std::int32_t frameCount = 0;
+        bool paused = false;
+        bool initialized = false;
+    };
+
+    [[nodiscard]] ShaderProgramSpec buildProgramSpec(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) const;
+    [[nodiscard]] QString surfacePathForView(const Compositor& compositor, ViewId viewId) const;
+    [[nodiscard]] bool resolveViewChain(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain);
+    [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept;
+    [[nodiscard]] std::uint64_t computeViewContentFingerprint(const Compositor& compositor,
+                                                              ViewId viewId) const noexcept;
+    void bindPackUserTextures(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect, CustomShaderDrawData& outData);
+    void populateStageCustomDraw(const Compositor& compositor, ViewId viewId, const ResolvedStage& stage,
+                                 std::size_t stageIndex, const RectI& canvasPx, const RectI& framePx,
+                                 const OutputFramePlan& outputPlan, double timeSec, float timeDeltaSec,
+                                 std::int32_t frameNum, CustomShaderDrawData& outData);
+    [[nodiscard]] ChainCacheKey buildChainCacheKey(const Compositor& compositor, ViewId viewId,
+                                                   const ResolvedChain& chain, const RectI& canvasPx,
+                                                   const RectI& framePx, double effScale,
+                                                   std::uint64_t staticBackdropRev) const noexcept;
+    [[nodiscard]] bool ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize);
+    void releaseChainCacheEntry(CachedChainEntry& entry, bool deferDestroy);
+    void releaseAllChainCaches(bool deferDestroy);
+    void onRegistryEffectsChanged();
+    void onPresetsChanged();
+    void preFrameSync(std::uint32_t timestampMs);
+    void onBeforeDeviceReset();
+    void onAfterDeviceReset(bool recovered);
+    void tickViewClock(ViewId viewId, std::uint64_t nowNs, bool shouldPause, double& outTimeSec, float& outDeltaSec,
+                       std::int32_t& outFrameNum);
+
+    static void handlePreFrame(void* userData, std::uint32_t timestampMs);
+    static void handleSurfaceAugment(void* userData, const Compositor& compositor, FramePlan& framePlan,
+                                     OutputFramePlan& outputPlan);
+    static bool handleSurfaceCapture(void* userData, Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
+                                     SnapshotCaptureResult* outResult);
+    static void handleBeforeDeviceReset(void* userData);
+    static void handleAfterDeviceReset(void* userData, bool recovered);
+
+    PhosphorSurfaceShaders::SurfaceShaderRegistry m_registry;
+    PhosphorShaders::ShaderPresetRegistry m_presetRegistry;
+    PhosphorSurfaceShaders::DecorationProfileTree m_decorationTree;
+    PhosphorSurfaceShaders::SurfaceThemeColors m_themeColors;
+    PerformancePolicy m_policy{};
+    SsdChromeCache m_chromeCache;
+
+    QMetaObject::Connection m_effectsChangedConn;
+    QMetaObject::Connection m_presetsChangedConn;
+    Compositor* m_compositor = nullptr;
+    Renderer* m_renderer = nullptr;
+
+    QHash<QString, std::uint64_t> m_packProgramIds;
+    QHash<QString, std::uint64_t> m_cachedTextureHandles;
+    std::unordered_map<ChainCacheMapKey, CachedChainEntry, ChainCacheMapKeyHash> m_chainCaches;
+    std::unordered_map<ViewId, RectI> m_lastPaddedCanvasByView;
+    std::unordered_map<ViewId, ViewAnimClock> m_viewClocks;
+    std::unordered_map<ViewId, std::uint64_t> m_lastSeenContentSerials;
+
+    double m_lastPointerX = 0.0;
+    double m_lastPointerY = 0.0;
+    ViewId m_lastActiveView{};
+    std::uint64_t m_lastActivityNs = 0;
+    std::uint64_t m_configRevision = 1;
+    std::uint64_t m_augmentedChainCount = 0;
+    std::uint64_t m_staticCompositeCacheHits = 0;
+    std::uint64_t m_staticPrefixCacheHits = 0;
+    bool m_inCapture = false;
+};
+
+} // namespace Phosphor

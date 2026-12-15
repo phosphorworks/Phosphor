@@ -107,6 +107,11 @@ public:
         return m_initialized;
     }
 
+    [[nodiscard]] GpuDevice* device() const noexcept
+    {
+        return m_device;
+    }
+
     /// Notify renderer of compositor entity lifecycle changes.
     void onOutputAdded(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight);
     void onOutputUpdated(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight);
@@ -163,15 +168,83 @@ public:
     [[nodiscard]] bool captureOutput(Compositor& compositor, OutputId outputId, QImage& outImage);
 
     using PlanAugmentCallback = void (*)(void* userData, const Compositor& compositor, OutputFramePlan& plan);
+    using FramePlanAugmentCallback = void (*)(void* userData, const Compositor& compositor, FramePlan& framePlan,
+                                              OutputFramePlan& outputPlan);
+    using SurfaceCompositeCaptureCallback = bool (*)(void* userData, Compositor& compositor, ViewId viewId,
+                                                     SnapshotCaptureFlags flags, SnapshotCaptureResult* outResult);
 
     /// Register an optional callback invoked after an output frame plan is built so
-    /// animation legs, surface decoration chains, and pointer trail passes can append
-    /// custom shader draw items before GPU execution.
+    /// animation legs and pointer trail passes can append custom shader draw items before GPU execution.
     void setPlanAugmentCallback(PlanAugmentCallback cb, void* userData) noexcept
     {
         m_planAugmentCb = cb;
         m_planAugmentUserData = userData;
     }
+
+    /// Register an optional surface decoration callback invoked before m_planAugmentCb
+    /// with access to both FramePlan (to emit offscreen chain passes) and OutputFramePlan.
+    void setSurfaceAugmentCallback(FramePlanAugmentCallback cb, void* userData) noexcept
+    {
+        m_surfaceAugmentCb = cb;
+        m_surfaceAugmentUserData = userData;
+    }
+
+    /// Register an optional callback invoked by captureViewCompositeToTexture() when
+    /// IncludeDecorations is set so close ghosts and animations receive decorated surface composites.
+    void setSurfaceCompositeCaptureCallback(SurfaceCompositeCaptureCallback cb, void* userData) noexcept
+    {
+        m_surfaceCaptureCb = cb;
+        m_surfaceCaptureUserData = userData;
+    }
+
+    /// Register an optional pre-frame callback for SurfaceDecorationController (syncs SsdChromeCache
+    /// without conflicting with setPreFrameCallback used by in-process QML overlays).
+    void setSurfacePreFrameCallback(PreFrameCallback cb, void* userData) noexcept
+    {
+        m_surfacePreFrameCb = cb;
+        m_surfacePreFrameUserData = userData;
+    }
+
+    /// Register optional device-reset callbacks for SurfaceDecorationController (releases GPU caches
+    /// cleanly on device loss without conflicting with setDeviceResetCallbacks).
+    void setSurfaceDeviceResetCallbacks(BeforeDeviceResetCallback beforeCb, AfterDeviceResetCallback afterCb,
+                                        void* userData) noexcept
+    {
+        m_surfaceBeforeDeviceResetCb = beforeCb;
+        m_surfaceAfterDeviceResetCb = afterCb;
+        m_surfaceDeviceResetUserData = userData;
+    }
+
+    /// Current monotonic frame serial (useful for deferred GPU resource retirement).
+    [[nodiscard]] std::uint64_t frameSerial() const noexcept
+    {
+        return m_frameSerial;
+    }
+
+    /// Monotonic frame serial at which @p externalId last received a completed offscreen GPU copy (0 if none).
+    [[nodiscard]] std::uint64_t externalTextureCopySerial(std::uint64_t externalId) const noexcept
+    {
+        const auto it = m_externalTextureCopySerial.find(externalId);
+        return (it != m_externalTextureCopySerial.end()) ? it->second : 0;
+    }
+
+    /// Surface a FrameOpDeviceLost observed by a GPU cache subsystem outside submitFramePlan().
+    void markDeviceLost() noexcept
+    {
+        m_pendingDeviceLost = true;
+        ++m_stats.deviceLostCount;
+    }
+
+    /// Ensure the per-output static backdrop texture (BACKGROUND + BOTTOM) is cached for @p outputId.
+    [[nodiscard]] bool hasStaticBackdropTexture(OutputId outputId) const noexcept
+    {
+        const auto it = m_staticBlurCaches.find(outputId);
+        return it != m_staticBlurCaches.end() && it->second.valid && it->second.noBlurTex != nullptr;
+    }
+
+    /// Register a host-owned snapshot texture into Renderer's owned snapshot pool so Compositor
+    /// snapshot release hooks destroy it cleanly when a ghost or crossfade completes.
+    [[nodiscard]] std::uint64_t adoptOwnedSnapshotTexture(std::unique_ptr<QRhiTexture> texture, bool yInverted = false);
 
     [[nodiscard]] CustomShaderRenderer& customShaders() noexcept
     {
@@ -206,11 +279,6 @@ public:
     void resetStats() noexcept
     {
         m_stats = RendererStats{};
-    }
-
-    [[nodiscard]] std::uint64_t frameSerial() const noexcept
-    {
-        return m_frameSerial;
     }
 
     [[nodiscard]] std::size_t surfaceTextureCount() const noexcept
@@ -492,7 +560,8 @@ private:
     [[nodiscard]] std::uint32_t submitFramePlan(Compositor& compositor, const FramePlan& plan,
                                                 const std::vector<AcquiredTarget>& preAcquiredTargets,
                                                 std::uint64_t presentTimeNs,
-                                                std::vector<std::size_t>* presentedPassIndices = nullptr);
+                                                std::vector<std::size_t>* presentedPassIndices = nullptr,
+                                                bool* outSubmitted = nullptr);
 
     GpuDevice* m_device = nullptr;
     RenderTargetPool m_rtPool;
@@ -509,6 +578,8 @@ private:
     std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
     std::unordered_map<OutputId, StaticBlurCacheEntry> m_staticBlurCaches;
     std::unordered_map<std::uint64_t, ExternalTextureEntry> m_externalTextures;
+    std::unordered_map<std::uint64_t, std::uint64_t> m_externalTextureCopySerial;
+    std::vector<std::uint64_t> m_frameCopiedExternalIds;
     std::unordered_map<std::uint64_t, std::unique_ptr<QRhiTexture>> m_ownedSnapshots;
     std::vector<PendingSnapshotCopy> m_pendingSnapshotCopies;
     Compositor* m_attachedCompositor = nullptr;
@@ -520,6 +591,15 @@ private:
     void* m_deviceResetUserData = nullptr;
     PlanAugmentCallback m_planAugmentCb = nullptr;
     void* m_planAugmentUserData = nullptr;
+    FramePlanAugmentCallback m_surfaceAugmentCb = nullptr;
+    void* m_surfaceAugmentUserData = nullptr;
+    SurfaceCompositeCaptureCallback m_surfaceCaptureCb = nullptr;
+    void* m_surfaceCaptureUserData = nullptr;
+    PreFrameCallback m_surfacePreFrameCb = nullptr;
+    void* m_surfacePreFrameUserData = nullptr;
+    BeforeDeviceResetCallback m_surfaceBeforeDeviceResetCb = nullptr;
+    AfterDeviceResetCallback m_surfaceAfterDeviceResetCb = nullptr;
+    void* m_surfaceDeviceResetUserData = nullptr;
     CustomShaderRenderer m_customShaders;
     bool m_pendingDeviceLost = false;
     std::vector<BufferId> m_frameDmabufScratch;

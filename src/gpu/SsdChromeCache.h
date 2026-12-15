@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/DecorationStyle.h>
+#include <core/Handle.h>
+
+#include <QFont>
+#include <QImage>
+#include <QString>
+
+// QRhi: Qt ships the rhi/ headers only in its private include directory, and no public API covers them.
+#include <rhi/qrhi.h>
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace Phosphor {
+
+class Compositor;
+class Renderer;
+
+/**
+ * @brief Rasterizes and caches design-language SSD title bars and chips-mode tab indicators.
+ *
+ * Implements the WindowFrame.qml and TabIndicator.qml specifications using Qt6::Gui QPainter only.
+ * Re-rasterizes a surface texture only when its state, icon, title, size, scale, or theme changes.
+ */
+class SsdChromeCache
+{
+public:
+    static constexpr double kPressScale = 0.94;
+
+    SsdChromeCache();
+    ~SsdChromeCache();
+
+    SsdChromeCache(const SsdChromeCache&) = delete;
+    SsdChromeCache& operator=(const SsdChromeCache&) = delete;
+    SsdChromeCache(SsdChromeCache&&) = delete;
+    SsdChromeCache& operator=(SsdChromeCache&&) = delete;
+
+    /// Synchronize cached title bar and chips-mode tab indicator textures for all visible entries.
+    void sync(Compositor& compositor, Renderer& renderer);
+
+    /// Release all GPU textures (call before GPU device reset, detach, or renderer shutdown).
+    /// When @p deferDestroy is true and the renderer device is active, textures retire via DeferredDestroyQueue.
+    void releaseGpuResources(Compositor* compositor, Renderer* renderer, bool deferDestroy = false);
+
+    /// Render one design-language SSD title bar into an ARGB32 premultiplied QImage.
+    [[nodiscard]] static QImage rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t logicalHeight, double scale,
+                                                  const QString& title, const QImage& iconImage, float focusFade,
+                                                  SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
+                                                  const DecorationStyle& style);
+
+    /// Render a chips-mode tab indicator strip into an ARGB32 premultiplied QImage.
+    [[nodiscard]] static QImage rasterizeTabChips(const RectI& barRectLogical,
+                                                  const std::vector<RectI>& segmentRectsLogical,
+                                                  const std::vector<QString>& titles, int currentIndex,
+                                                  const std::vector<bool>& urgentFlags, double scale,
+                                                  const TabIndicatorConfig& config, const DecorationStyle& style);
+
+    [[nodiscard]] std::uint64_t titlebarRasterizeCount() const noexcept
+    {
+        return m_titlebarRasterizeCount;
+    }
+    [[nodiscard]] std::uint64_t tabChipRasterizeCount() const noexcept
+    {
+        return m_tabChipRasterizeCount;
+    }
+    [[nodiscard]] std::size_t cachedTitlebarCount() const noexcept
+    {
+        return m_titlebars.size();
+    }
+    [[nodiscard]] std::size_t cachedTabChipCount() const noexcept
+    {
+        return m_tabChips.size();
+    }
+
+private:
+    struct TitlebarKey
+    {
+        std::int32_t pixelWidth = 0;
+        std::int32_t pixelHeight = 0;
+        std::int32_t scaleMilli = 1000;
+        std::uint64_t titlebarRevision = 0;
+        std::uint64_t iconRevision = 0;
+        std::uint64_t themeRevision = 0;
+        std::uint8_t focusFadeByte = 0;
+        SsdButton hovered = SsdButton::None;
+        SsdButton pressed = SsdButton::None;
+        bool showButtons = false;
+
+        [[nodiscard]] bool operator==(const TitlebarKey&) const noexcept = default;
+    };
+
+    struct TabChipKey
+    {
+        std::int32_t pixelWidth = 0;
+        std::int32_t pixelHeight = 0;
+        std::int32_t scaleMilli = 1000;
+        std::uint64_t indicatorRevision = 0;
+        std::uint64_t themeRevision = 0;
+        TabIndicatorStyle style = TabIndicatorStyle::Bar;
+        TabIndicatorEdge edge = TabIndicatorEdge::Left;
+
+        [[nodiscard]] bool operator==(const TabChipKey&) const noexcept = default;
+    };
+
+    struct CachedTextureEntry
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        std::uint64_t externalId = 0;
+        TitlebarKey titleKey{};
+        TabChipKey tabKey{};
+    };
+
+    struct PendingUpload
+    {
+        QRhiTexture* texture = nullptr;
+        QImage rgbaImage;
+    };
+
+    [[nodiscard]] static QFont resolveUiFont(int pixelSize, QFont::Weight weight);
+    [[nodiscard]] static QImage decodeToplevelIcon(const Compositor& compositor, ViewId viewId, double scale);
+    bool prepareEntryTexture(Renderer& renderer, CachedTextureEntry& entry, const QImage& image,
+                             std::vector<PendingUpload>& outUploads);
+
+    std::unordered_map<ViewId, CachedTextureEntry> m_titlebars;
+    std::unordered_map<TabGroupId, CachedTextureEntry> m_tabChips;
+    std::uint64_t m_titlebarRasterizeCount = 0;
+    std::uint64_t m_tabChipRasterizeCount = 0;
+};
+
+} // namespace Phosphor

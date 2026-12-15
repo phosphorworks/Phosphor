@@ -539,6 +539,10 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
 
     const bool immediate = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate);
     const bool includeDecorations = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::IncludeDecorations);
+    if (includeDecorations && m_surfaceCaptureCb
+        && m_surfaceCaptureCb(m_surfaceCaptureUserData, compositor, viewId, flags, &outResult)) {
+        return true;
+    }
     const bool hasDecorations = includeDecorations && !vh->ssdBounds.isEmpty();
     const RectI frameRect = vh->geometry;
     const RectI canvasRect = hasDecorations ? vh->geometry.united(vh->ssdBounds) : vh->geometry;
@@ -756,6 +760,11 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
             item.opaque = (e.shadowSoftness <= 0.0f && e.cutoutGlobalGeometry.isEmpty() && e.opacity >= 0.999f
                            && e.colorRgba[3] >= 0.999f);
             items.push_back(item);
+        } else if (e.kind == NodeKind::Overlay && e.externalTextureId != 0) {
+            item.op = DrawOpKind::ExternalTexture;
+            item.externalTextureId = e.externalTextureId;
+            item.opaque = false;
+            items.push_back(item);
         } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
             const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
             if (!sh || !sh->committed.mapped) {
@@ -930,6 +939,12 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
                 }
                 pd.surfaceTex = &sit->second;
             }
+        } else if (item.op == DrawOpKind::ExternalTexture) {
+            auto eit = m_externalTextures.find(item.externalTextureId);
+            if (eit == m_externalTextures.end() || !ensureExternalSrb(eit->second)) {
+                continue;
+            }
+            pd.externalTex = &eit->second;
         }
         const bool wantColor = !pd.useYuvShader && item.op == DrawOpKind::TexturedSurface
             && ((item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
@@ -943,6 +958,9 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
             std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams, sizeof(cParams));
         } else {
             QuadDrawItem uboItem = item;
+            if (pd.externalTex && pd.externalTex->yInverted) {
+                uboItem.formatFlags = uboItem.formatFlags | QuadFormatFlags::YInvert;
+            }
             if (uboItem.op == DrawOpKind::SolidRect
                 && (uboItem.hasColorDescription
                     || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
@@ -1004,6 +1022,20 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     return true;
 }
 
+std::uint64_t Renderer::adoptOwnedSnapshotTexture(std::unique_ptr<QRhiTexture> texture, bool yInverted)
+{
+    if (!m_initialized || !texture) {
+        return 0;
+    }
+    QRhiTexture* const raw = texture.get();
+    const std::uint64_t extId = registerExternalTexture(raw, yInverted);
+    if (extId == 0) {
+        return 0;
+    }
+    m_ownedSnapshots.emplace(extId, std::move(texture));
+    return extId;
+}
+
 bool Renderer::handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc)
 {
     auto* self = static_cast<Renderer*>(userData);
@@ -1046,6 +1078,8 @@ void Renderer::shutdown()
     m_staticBlurCaches.clear();
     m_outputGammaLuts.clear();
     m_externalTextures.clear();
+    m_externalTextureCopySerial.clear();
+    m_frameCopiedExternalIds.clear();
     m_ownedSnapshots.clear();
     m_surfaceTextures.clear();
     m_secondaryGpuBlitter.shutdown();
@@ -1088,6 +1122,15 @@ void Renderer::shutdown()
     m_deviceResetUserData = nullptr;
     m_planAugmentCb = nullptr;
     m_planAugmentUserData = nullptr;
+    m_surfaceAugmentCb = nullptr;
+    m_surfaceAugmentUserData = nullptr;
+    m_surfaceCaptureCb = nullptr;
+    m_surfaceCaptureUserData = nullptr;
+    m_surfacePreFrameCb = nullptr;
+    m_surfacePreFrameUserData = nullptr;
+    m_surfaceBeforeDeviceResetCb = nullptr;
+    m_surfaceAfterDeviceResetCb = nullptr;
+    m_surfaceDeviceResetUserData = nullptr;
     m_pendingDeviceLost = false;
     m_staticUploaded = false;
     m_initialized = false;
@@ -1244,12 +1287,14 @@ void Renderer::updateExternalTexture(std::uint64_t id, QRhiTexture* texture, boo
         }
         it->second.texture = texture;
         it->second.srbUboGeneration = 0;
+        m_externalTextureCopySerial.erase(id);
     }
     it->second.yInverted = yInverted;
 }
 
 void Renderer::unregisterExternalTexture(std::uint64_t id)
 {
+    m_externalTextureCopySerial.erase(id);
     auto it = m_externalTextures.find(id);
     if (it == m_externalTextures.end()) {
         return;
@@ -2359,18 +2404,29 @@ void Renderer::emitDraw(QRhiCommandBuffer* cb, QRhiRenderPassDescriptor* rpDesc,
 
 bool Renderer::executeFramePlan(Compositor& compositor, const FramePlan& plan, std::uint64_t presentTimeNs)
 {
-    return submitFramePlan(compositor, plan, {}, presentTimeNs) > 0 || plan.outputPasses.empty();
+    bool submitted = false;
+    const std::uint32_t presented = submitFramePlan(compositor, plan, {}, presentTimeNs, nullptr, &submitted);
+    return plan.outputPasses.empty() ? submitted : (presented > 0);
 }
 
 std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan& plan,
                                         const std::vector<AcquiredTarget>& preAcquiredTargets,
-                                        std::uint64_t presentTimeNs, std::vector<std::size_t>* presentedPassIndices)
+                                        std::uint64_t presentTimeNs, std::vector<std::size_t>* presentedPassIndices,
+                                        bool* outSubmitted)
 {
+    if (outSubmitted) {
+        *outSubmitted = false;
+    }
     if (!m_initialized || !m_device || !m_device->rhi()) {
         return 0;
     }
 
     QRhi* rhi = m_device->rhi();
+    if (rhi->isRecordingFrame()) {
+        return 0;
+    }
+    m_frameCopiedExternalIds.clear();
+    bool allOffscreenCopiesOk = true;
     ++m_frameSerial;
 
     std::size_t totalUboSlots = 0;
@@ -2529,9 +2585,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         offSdrPlan.hdrEnabled = false;
         offSdrPlan.sdrBrightnessNits = kDefaultSdrBrightnessNits;
         offSdrPlan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
-        for (const auto& item : off.draws) {
+        for (std::size_t drawIdx = 0; drawIdx < off.draws.size(); ++drawIdx) {
+            const auto& item = off.draws[drawIdx];
             PreparedDraw pd;
             pd.item = &item;
+            pd.planDrawIndex = drawIdx;
+            if (isCustomShaderDrawOp(item.op)) {
+                pd.isCustomShader = true;
+                list.push_back(pd);
+                continue;
+            }
             const bool solidMaskOrShadow =
                 item.op == DrawOpKind::SolidRect && (!item.cutoutPixels.isEmpty() || item.shadowSoftnessPx > 0.0f);
             pd.blendEnabled =
@@ -2874,7 +2937,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         // Check whether this output's cached static-background blur buffer needs a rebuild.
         const std::uint16_t targetStaticRadius = std::max(maxStaticBlurRadius, out.maxStaticBlurRadiusPx);
         const QRhiTexture::Format staticCacheFmt = po.effectiveHdr ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
-        if (out.hasStaticBlur && maxStaticBlurRadius > 0 && targetStaticRadius > 0) {
+        if (out.hasStaticBlur && (targetStaticRadius > 0 || out.rebuildStaticBlurCache)) {
             StaticBlurCacheEntry& cache = m_staticBlurCaches[out.output];
             const QSize outSz(out.pixelWidth, out.pixelHeight);
             const bool stale = !cache.valid || cache.pixelSize != outSz || cache.format != staticCacheFmt
@@ -3099,26 +3162,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         return raw;
     };
 
-    // Stage 3: Execute offscreen passes first.
-    for (std::size_t p = 0; p < plan.offscreenPasses.size(); ++p) {
-        const auto& off = plan.offscreenPasses[p];
-        auto it = offscreenTargets.find(off.targetId);
-        if (it == offscreenTargets.end() || !it->second || !it->second->renderTarget) {
-            continue;
-        }
-        PooledRenderTarget* rt = it->second;
-        const QColor clearCol =
-            QColor::fromRgbF(off.clearColor[0], off.clearColor[1], off.clearColor[2], off.clearColor[3]);
-        cb->beginPass(rt->renderTarget.get(), clearCol, {1.0f, 0});
-        const RectI fullScissor{0, 0, off.pixelWidth, off.pixelHeight};
-        for (const auto& pd : offscreenPrepared[p]) {
-            QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
-            emitDraw(cb, rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight, pd, overrideSrb, fullScissor);
-        }
-        cb->endPass();
-    }
-
-    // Stage 3b: Rebuild stale per-output static-background blur caches (BACKGROUND + BOTTOM only).
+    // Stage 3a: Rebuild stale per-output static-background caches (BACKGROUND + BOTTOM) before
+    // offscreen surface-chain passes so tiled/panel surface packs can bind noBlurTex immediately.
     for (auto& po : preparedOutputs) {
         if (!po.rebuildStaticCache) {
             continue;
@@ -3153,14 +3198,155 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             cb->endPass();
         }
 
-        if (encodeKawaseChain(cb, cache.noBlurTex.get(), cache.blurRt.get(), cache.blurRpDesc.get(), outSz,
-                              po.staticKawasePassCount, po.staticKawaseFirstSlot)) {
+        if (po.staticBlurRadiusPx > 0 && po.staticKawasePassCount > 0) {
+            if (encodeKawaseChain(cb, cache.noBlurTex.get(), cache.blurRt.get(), cache.blurRpDesc.get(), outSz,
+                                  po.staticKawasePassCount, po.staticKawaseFirstSlot)) {
+                cache.cachedRevision = out.staticBlurCacheRevision;
+                cache.cachedRadiusPx = po.staticBlurRadiusPx;
+                cache.valid = true;
+                ++m_stats.staticBlurCacheRebuilds;
+            } else {
+                cache.valid = false;
+            }
+        } else {
             cache.cachedRevision = out.staticBlurCacheRevision;
-            cache.cachedRadiusPx = po.staticBlurRadiusPx;
+            cache.cachedRadiusPx = 0;
             cache.valid = true;
             ++m_stats.staticBlurCacheRebuilds;
-        } else {
-            cache.valid = false;
+        }
+    }
+
+    auto makeCustomLookup = [&](OutputId outForBackdrop) {
+        struct LookupCtx
+        {
+            Renderer* renderer = nullptr;
+            const std::unordered_map<std::uint32_t, PooledRenderTarget*>* offscreenTargets = nullptr;
+            OutputId outputId;
+        };
+        return std::pair<LookupCtx, CustomTextureLookup>{
+            LookupCtx{this, &offscreenTargets, outForBackdrop},
+            CustomTextureLookup{
+                nullptr,
+                [](void* ud, SurfaceId surfId, BufferId bufId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    Renderer* const self = ctx ? ctx->renderer : nullptr;
+                    if (!self || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (bufId.isValid()) {
+                        if (ClientDmabufPool::ImportedEntry* dm = self->m_dmabufPool.entry(bufId);
+                            dm && dm->acquired && dm->texture) {
+                            *outTex = dm->texture.get();
+                            *outSampler = self->m_sampler.get();
+                            return true;
+                        }
+                    }
+                    if (surfId.isValid()) {
+                        if (const auto sit = self->m_surfaceTextures.find(surfId);
+                            sit != self->m_surfaceTextures.end() && sit->second.texture) {
+                            *outTex = sit->second.texture.get();
+                            *outSampler = self->m_sampler.get();
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                [](void* ud, std::uint64_t extId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    Renderer* const self = ctx ? ctx->renderer : nullptr;
+                    if (!self || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (const auto eit = self->m_externalTextures.find(extId);
+                        eit != self->m_externalTextures.end() && eit->second.texture) {
+                        *outTex = eit->second.texture;
+                        *outSampler = self->m_sampler.get();
+                        return true;
+                    }
+                    return false;
+                },
+                [](void* ud, std::uint32_t targetId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    if (!ctx || !ctx->renderer || !ctx->offscreenTargets || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (const auto oit = ctx->offscreenTargets->find(targetId);
+                        oit != ctx->offscreenTargets->end() && oit->second && oit->second->texture) {
+                        *outTex = oit->second->texture.get();
+                        *outSampler = ctx->renderer->m_sampler.get();
+                        return true;
+                    }
+                    return false;
+                },
+                [](void* ud, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    if (!ctx || !ctx->renderer || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (ctx->outputId.isValid()) {
+                        if (const auto cit = ctx->renderer->m_staticBlurCaches.find(ctx->outputId);
+                            cit != ctx->renderer->m_staticBlurCaches.end() && cit->second.valid
+                            && cit->second.noBlurTex) {
+                            *outTex = cit->second.noBlurTex.get();
+                            *outSampler = ctx->renderer->m_sampler.get();
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+            }};
+    };
+
+    // Stage 3b: Execute offscreen passes (including custom shader stages for multi-pack SurfaceChains).
+    for (std::size_t p = 0; p < plan.offscreenPasses.size(); ++p) {
+        const auto& off = plan.offscreenPasses[p];
+        auto it = offscreenTargets.find(off.targetId);
+        if (it == offscreenTargets.end() || !it->second || !it->second->renderTarget) {
+            if (off.copyToExternalTextureId != 0) {
+                allOffscreenCopiesOk = false;
+            }
+            continue;
+        }
+        PooledRenderTarget* rt = it->second;
+        if (!off.customShaderDraws.empty()) {
+            auto [offLookupCtx, offTexLookup] = makeCustomLookup(off.output);
+            offTexLookup.userData = &offLookupCtx;
+            (void)m_customShaders.prepareOffscreenDraws(off, cb, rt->renderTarget.get(), rt->renderPassDesc.get(),
+                                                        offTexLookup, m_frameSerial);
+        }
+        const QColor clearCol =
+            QColor::fromRgbF(off.clearColor[0], off.clearColor[1], off.clearColor[2], off.clearColor[3]);
+        cb->beginPass(rt->renderTarget.get(), clearCol, {1.0f, 0});
+        const RectI fullScissor{0, 0, off.pixelWidth, off.pixelHeight};
+        for (const auto& pd : offscreenPrepared[p]) {
+            if (pd.isCustomShader) {
+                (void)m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, rt->renderTarget.get(),
+                                                     rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight,
+                                                     fullScissor);
+                continue;
+            }
+            QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
+            emitDraw(cb, rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight, pd, overrideSrb, fullScissor);
+        }
+        cb->endPass();
+
+        if (off.copyToExternalTextureId != 0) {
+            bool copiedThisPass = false;
+            if (rt->texture) {
+                if (const auto eit = m_externalTextures.find(off.copyToExternalTextureId);
+                    eit != m_externalTextures.end() && eit->second.texture
+                    && eit->second.texture->pixelSize() == rt->texture->pixelSize()) {
+                    if (QRhiResourceUpdateBatch* copyBatch = rhi->nextResourceUpdateBatch()) {
+                        copyBatch->copyTexture(eit->second.texture, rt->texture.get());
+                        cb->resourceUpdate(copyBatch);
+                        m_frameCopiedExternalIds.push_back(off.copyToExternalTextureId);
+                        copiedThisPass = true;
+                    }
+                }
+            }
+            if (!copiedThisPass) {
+                allOffscreenCopiesOk = false;
+            }
         }
     }
 
@@ -3258,65 +3444,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
 
         if (!out.customShaderDraws.empty()) {
-            struct LookupCtx
-            {
-                Renderer* renderer = nullptr;
-                const std::unordered_map<std::uint32_t, PooledRenderTarget*>* offscreenTargets = nullptr;
-            } lookupCtx{this, &offscreenTargets};
-            const CustomTextureLookup texLookup{
-                &lookupCtx,
-                [](void* ud, SurfaceId surfId, BufferId bufId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
-                    auto* ctx = static_cast<LookupCtx*>(ud);
-                    Renderer* const self = ctx ? ctx->renderer : nullptr;
-                    if (!self || !outTex || !outSampler) {
-                        return false;
-                    }
-                    if (bufId.isValid()) {
-                        if (ClientDmabufPool::ImportedEntry* dm = self->m_dmabufPool.entry(bufId);
-                            dm && dm->acquired && dm->texture) {
-                            *outTex = dm->texture.get();
-                            *outSampler = self->m_sampler.get();
-                            return true;
-                        }
-                    }
-                    if (surfId.isValid()) {
-                        if (const auto sit = self->m_surfaceTextures.find(surfId);
-                            sit != self->m_surfaceTextures.end() && sit->second.texture) {
-                            *outTex = sit->second.texture.get();
-                            *outSampler = self->m_sampler.get();
-                            return true;
-                        }
-                    }
-                    return false;
-                },
-                [](void* ud, std::uint64_t extId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
-                    auto* ctx = static_cast<LookupCtx*>(ud);
-                    Renderer* const self = ctx ? ctx->renderer : nullptr;
-                    if (!self || !outTex || !outSampler) {
-                        return false;
-                    }
-                    if (const auto eit = self->m_externalTextures.find(extId);
-                        eit != self->m_externalTextures.end() && eit->second.texture) {
-                        *outTex = eit->second.texture;
-                        *outSampler = self->m_sampler.get();
-                        return true;
-                    }
-                    return false;
-                },
-                [](void* ud, std::uint32_t targetId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
-                    auto* ctx = static_cast<LookupCtx*>(ud);
-                    if (!ctx || !ctx->renderer || !ctx->offscreenTargets || !outTex || !outSampler) {
-                        return false;
-                    }
-                    if (const auto oit = ctx->offscreenTargets->find(targetId);
-                        oit != ctx->offscreenTargets->end() && oit->second && oit->second->texture) {
-                        *outTex = oit->second->texture.get();
-                        *outSampler = ctx->renderer->m_sampler.get();
-                        return true;
-                    }
-                    return false;
-                },
-            };
+            auto [lookupCtx, texLookup] = makeCustomLookup(out.output);
+            texLookup.userData = &lookupCtx;
             (void)m_customShaders.prepareFrameDraws(out, cb, sceneRt, sceneRpDesc, po.effectiveHdr, texLookup,
                                                     m_frameSerial);
         }
@@ -3604,6 +3733,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             ++presented;
         }
         ++m_stats.framesRendered;
+        for (const std::uint64_t copiedExtId : m_frameCopiedExternalIds) {
+            m_externalTextureCopySerial[copiedExtId] = m_frameSerial;
+        }
+        if (outSubmitted) {
+            *outSubmitted = allOffscreenCopiesOk;
+        }
     } else {
         if (endRes == QRhi::FrameOpDeviceLost) {
             m_pendingDeviceLost = true;
@@ -3656,6 +3791,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     }
     const std::uint64_t presentNs = compositor.currentMonotonicNs();
     (void)compositor.advanceEffects(presentNs);
+    if (m_surfacePreFrameCb) {
+        m_surfacePreFrameCb(m_surfacePreFrameUserData, timestampMs);
+    }
 
     // 2. Visibility + per-surface primary output + damage propagation + VRR sync.
     compositor.runVisibilityAndDamage();
@@ -3946,8 +4084,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             } else {
                 plan.outputPasses.emplace_back(compositor.frameArena().resource());
                 OutputFramePlan& outPlan = plan.outputPasses.back();
+                const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
                 compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                if (m_planAugmentCb) {
+                if (m_surfaceAugmentCb || m_planAugmentCb) {
                     const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
                         if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
                             return false;
@@ -3956,12 +4095,20 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
                     };
                     const bool wasFullDamage = isFullDamage(outPlan);
-                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    if (m_surfaceAugmentCb) {
+                        m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
+                    }
+                    if (m_planAugmentCb) {
+                        m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    }
                     if (!wasFullDamage && isFullDamage(outPlan)) {
                         // A surface-extent shader expanded partial damage to full output.
                         // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
                         if (const OutputHot* const oh = compositor.outputs().hot(outId)) {
                             compositor.damageGlobalRect(oh->logicalGeometry);
+                        }
+                        while (plan.offscreenPasses.size() > offscreenCountBefore) {
+                            plan.offscreenPasses.pop_back();
                         }
                         outPlan.draws.clear();
                         outPlan.debugOverlays.clear();
@@ -3972,7 +4119,12 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.fbDamageClipsPx.clear();
                         outPlan.clearDamagePx.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                        m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                        if (m_surfaceAugmentCb) {
+                            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
+                        }
+                        if (m_planAugmentCb) {
+                            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                        }
                     }
                     if (!outPlan.customShaderDraws.empty()) {
                         outPlan.directScanoutEligible = false;
@@ -3993,12 +4145,21 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         // Overlay moved or resized: invalidate tracked swapchain buffers and rebuild so
                         // pixels behind the previous overlay rectangle are redrawn cleanly.
                         compositor.invalidateOutputBuffers(outId);
+                        while (plan.offscreenPasses.size() > offscreenCountBefore) {
+                            plan.offscreenPasses.pop_back();
+                        }
                         outPlan.draws.clear();
                         outPlan.debugOverlays.clear();
                         outPlan.staticBackdropDraws.clear();
                         outPlan.wobblyMeshes.clear();
                         outPlan.customShaderDraws.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+                        if (m_surfaceAugmentCb) {
+                            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
+                        }
+                        if (m_planAugmentCb) {
+                            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                        }
                     }
                     const SurfaceId ovSurf = outPlan.overlayPlane.surface;
                     outPlan.draws.erase(std::remove_if(outPlan.draws.begin(), outPlan.draws.end(),
@@ -4015,12 +4176,18 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         // Exiting overlay promotion: invalidate swapchain buffers and rebuild so the
                         // previously erased overlay rectangle is fully redrawn into the primary swapchain.
                         compositor.invalidateOutputBuffers(outId);
+                        while (plan.offscreenPasses.size() > offscreenCountBefore) {
+                            plan.offscreenPasses.pop_back();
+                        }
                         outPlan.draws.clear();
                         outPlan.debugOverlays.clear();
                         outPlan.staticBackdropDraws.clear();
                         outPlan.wobblyMeshes.clear();
                         outPlan.customShaderDraws.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+                        if (m_surfaceAugmentCb) {
+                            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
+                        }
                         if (m_planAugmentCb) {
                             m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
                             if (!outPlan.customShaderDraws.empty()) {
@@ -4031,13 +4198,14 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         }
                     }
                 }
-                if (outPlan.hasStaticBlur && outPlan.maxStaticBlurRadiusPx > 0) {
+                if (outPlan.hasStaticBlur) {
                     const auto cit = m_staticBlurCaches.find(outId);
                     const QRhiTexture::Format wantFmt = outPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
                     const bool stale = (cit == m_staticBlurCaches.end() || !cit->second.valid
                                         || cit->second.pixelSize != outSize || cit->second.format != wantFmt
                                         || cit->second.cachedRevision != outPlan.staticBlurCacheRevision
-                                        || cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx);
+                                        || (outPlan.maxStaticBlurRadiusPx > 0
+                                            && cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx));
                     if (stale) {
                         compositor.buildStaticBackdropDraws(outId, compositor.frameArena(),
                                                             outPlan.staticBackdropDraws);
@@ -4127,8 +4295,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         } else {
             plan.outputPasses.emplace_back(compositor.frameArena().resource());
             OutputFramePlan& outPlan = plan.outputPasses.back();
+            const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
             compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-            if (m_planAugmentCb) {
+            if (m_surfaceAugmentCb || m_planAugmentCb) {
                 const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
                     if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
                         return false;
@@ -4137,12 +4306,20 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
                 };
                 const bool wasFullDamage = isFullDamage(outPlan);
-                m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                if (m_surfaceAugmentCb) {
+                    m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
+                }
+                if (m_planAugmentCb) {
+                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                }
                 if (!wasFullDamage && isFullDamage(outPlan)) {
                     // A surface-extent shader expanded partial damage to full output.
                     // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
                     if (const OutputHot* const oh = compositor.outputs().hot(outId)) {
                         compositor.damageGlobalRect(oh->logicalGeometry);
+                    }
+                    while (plan.offscreenPasses.size() > offscreenCountBefore) {
+                        plan.offscreenPasses.pop_back();
                     }
                     outPlan.draws.clear();
                     outPlan.debugOverlays.clear();
@@ -4153,7 +4330,12 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     outPlan.fbDamageClipsPx.clear();
                     outPlan.clearDamagePx.clear();
                     compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    if (m_surfaceAugmentCb) {
+                        m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
+                    }
+                    if (m_planAugmentCb) {
+                        m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    }
                 }
                 if (!outPlan.customShaderDraws.empty()) {
                     outPlan.directScanoutEligible = false;
@@ -4165,13 +4347,14 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 plan.outputPasses.pop_back();
                 return;
             }
-            if (outPlan.hasStaticBlur && outPlan.maxStaticBlurRadiusPx > 0) {
+            if (outPlan.hasStaticBlur) {
                 const auto cit = m_staticBlurCaches.find(outId);
                 const QRhiTexture::Format wantFmt = outPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
                 const bool stale =
                     (cit == m_staticBlurCaches.end() || !cit->second.valid || cit->second.pixelSize != outSize
                      || cit->second.format != wantFmt || cit->second.cachedRevision != outPlan.staticBlurCacheRevision
-                     || cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx);
+                     || (outPlan.maxStaticBlurRadiusPx > 0
+                         && cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx));
                 if (stale) {
                     compositor.buildStaticBackdropDraws(outId, compositor.frameArena(), outPlan.staticBackdropDraws);
                     outPlan.rebuildStaticBlurCache = true;
@@ -4344,12 +4527,24 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     void* const savedResetUd = m_deviceResetUserData;
     const PlanAugmentCallback savedPlanAugmentCb = m_planAugmentCb;
     void* const savedPlanAugmentUd = m_planAugmentUserData;
+    const FramePlanAugmentCallback savedSurfaceAugmentCb = m_surfaceAugmentCb;
+    void* const savedSurfaceAugmentUd = m_surfaceAugmentUserData;
+    const SurfaceCompositeCaptureCallback savedSurfaceCaptureCb = m_surfaceCaptureCb;
+    void* const savedSurfaceCaptureUd = m_surfaceCaptureUserData;
+    const PreFrameCallback savedSurfacePreFrameCb = m_surfacePreFrameCb;
+    void* const savedSurfacePreFrameUd = m_surfacePreFrameUserData;
+    const BeforeDeviceResetCallback savedSurfaceBeforeCb = m_surfaceBeforeDeviceResetCb;
+    const AfterDeviceResetCallback savedSurfaceAfterCb = m_surfaceAfterDeviceResetCb;
+    void* const savedSurfaceResetUd = m_surfaceDeviceResetUserData;
     const std::uint64_t savedNextExtId = m_nextExternalTextureId;
 
     qCWarning(lcPhosphorRenderer) << "Starting GPU device-loss recovery";
 
-    // Notify host subsystems (such as in-process QQuickRenderControl overlays) to
-    // release all QRhi and Vulkan resources before destroying QRhi and VkDevice.
+    // Notify host subsystems (such as in-process QQuickRenderControl overlays and surface chrome caches)
+    // to release all QRhi and Vulkan resources before destroying QRhi and VkDevice.
+    if (savedSurfaceBeforeCb) {
+        savedSurfaceBeforeCb(savedSurfaceResetUd);
+    }
     if (savedBeforeCb) {
         savedBeforeCb(savedResetUd);
     }
@@ -4421,6 +4616,15 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     m_deviceResetUserData = savedResetUd;
     m_planAugmentCb = savedPlanAugmentCb;
     m_planAugmentUserData = savedPlanAugmentUd;
+    m_surfaceAugmentCb = savedSurfaceAugmentCb;
+    m_surfaceAugmentUserData = savedSurfaceAugmentUd;
+    m_surfaceCaptureCb = savedSurfaceCaptureCb;
+    m_surfaceCaptureUserData = savedSurfaceCaptureUd;
+    m_surfacePreFrameCb = savedSurfacePreFrameCb;
+    m_surfacePreFrameUserData = savedSurfacePreFrameUd;
+    m_surfaceBeforeDeviceResetCb = savedSurfaceBeforeCb;
+    m_surfaceAfterDeviceResetCb = savedSurfaceAfterCb;
+    m_surfaceDeviceResetUserData = savedSurfaceResetUd;
 
     if (ok) {
         attachCompositor(compositor);
@@ -4452,6 +4656,9 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
 
     if (savedAfterCb) {
         savedAfterCb(savedResetUd, ok);
+    }
+    if (savedSurfaceAfterCb) {
+        savedSurfaceAfterCb(savedSurfaceResetUd, ok);
     }
     return ok;
 }
@@ -4663,6 +4870,9 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
         OutputFramePlan& outPlan = capturePlan.outputPasses.back();
         buildOutputFramePlan(compositor, outputId, fullDmg, cursorState, DebugRenderMode::None,
                              compositor.backgroundColor(), captureArena, outPlan);
+        if (m_surfaceAugmentCb) {
+            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, capturePlan, outPlan);
+        }
         if (m_planAugmentCb) {
             m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
             if (!outPlan.customShaderDraws.empty()) {
@@ -4676,7 +4886,7 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
             const QSize outSize(width, height);
             const bool stale = cit == m_staticBlurCaches.end() || !cit->second.valid || cit->second.pixelSize != outSize
                 || cit->second.cachedRevision != outPlan.staticBlurCacheRevision
-                || cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx;
+                || (outPlan.maxStaticBlurRadiusPx > 0 && cit->second.cachedRadiusPx != outPlan.maxStaticBlurRadiusPx);
             if (stale) {
                 compositor.buildStaticBackdropDraws(outputId, captureArena, outPlan.staticBackdropDraws);
                 outPlan.rebuildStaticBlurCache = true;
