@@ -426,10 +426,7 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                     }
                     parentId = pb->id;
                 }
-                if (XdgToplevelHot* tl = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    tl->parent = parentId;
-                    tl->foreignParent = {};
-                }
+                tb->compositor->setToplevelParent(tb->id, parentId);
             },
         .set_title =
             [](wl_client* /*c*/, wl_resource* r, const char* title) {

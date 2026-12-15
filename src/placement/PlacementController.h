@@ -232,6 +232,13 @@ private:
     void publishViewMetadata(ViewId id);
     [[nodiscard]] QString canonicalIdForView(const ViewCold& vc) const;
     [[nodiscard]] QString screenIdForView(ViewId id) const;
+    [[nodiscard]] QString screenIdAtRect(const RectI& rect) const;
+    [[nodiscard]] bool isManagedScreen(const QString& screenId) const;
+    [[nodiscard]] QSize effectiveMinSizeForView(ViewId id) const;
+    void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
+    void applyEngineFloatingState(ViewId vid, bool isFloating);
+    void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
+    void syncLiveViewScreens();
     [[nodiscard]] static PhosphorEngine::ResizeEdges toResizeEdges(std::uint32_t xdgEdges) noexcept;
 
     Compositor* m_compositor = nullptr;
@@ -260,8 +267,12 @@ private:
     QVector<PhosphorEngine::WindowFrameProposal> m_pendingInteractiveResizeFrames;
     QHash<QString, QRect> m_lastProposedResizeFrames;
     QSet<std::uint64_t> m_liveViews;
+    QHash<std::uint64_t, QString> m_viewLastScreen;
+    QHash<std::uint64_t, QString> m_pendingEngineScreen;
+    QSet<std::uint64_t> m_floatingViews;
     QSet<std::uint64_t> m_fullscreenViews;
     QSet<std::uint64_t> m_fullscreenHoldViews;
+    bool m_applyingEngineFloat = false;
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;
     std::uint64_t m_interactiveResizeTxCount = 0;

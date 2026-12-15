@@ -306,6 +306,7 @@ struct XdgToplevelHot
     bool lastConfiguredResizing = false;
     bool isDialog = false;
     bool isModal = false;
+    bool autoFloatedByDialog = false;
 };
 
 struct XdgToplevelCold
@@ -1406,8 +1407,10 @@ public:
 
     // Phase 6 Wayland protocol callbacks into core.
     void handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId sourceSurface, std::string_view appId);
+    void setToplevelParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel);
     void setToplevelDialog(XdgToplevelId toplevelId, bool isDialog);
     void setToplevelModal(XdgToplevelId toplevelId, bool isModal);
+    [[nodiscard]] bool isEffectiveDialog(XdgToplevelId toplevelId) const noexcept;
     void setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon);
     void setForeignParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel);
     void clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId expectedParent);
@@ -1758,6 +1761,7 @@ private:
     void flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput = {});
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
+    bool syncToplevelDialogFloating(XdgToplevelId toplevelId);
     void setViewContentClipped(ViewHot& vh, bool clipped);
     void dispatchInteractiveResizeGeometry(const RectI& geometry);
     [[nodiscard]] bool isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept;
