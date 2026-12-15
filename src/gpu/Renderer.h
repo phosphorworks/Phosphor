@@ -412,6 +412,10 @@ private:
                           std::int32_t rtHeight, WobblyParamsStd140& outParams) const noexcept;
     static std::uint64_t handleCaptureViewSnapshot(void* userData, ViewId viewId);
     static void handleReleaseSnapshot(void* userData, std::uint64_t textureId);
+    static bool handleCaptureViewComposite(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
+                                           SnapshotCaptureResult* outResult);
+    [[nodiscard]] bool captureViewCompositeToTexture(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
+                                                     SnapshotCaptureResult& outResult);
     static bool handleCaptureOutputRgba(void* userData, OutputId outputId, bool paintCursors, std::uint8_t* dstRgba,
                                         std::int32_t width, std::int32_t height, std::int32_t dstStride);
     static bool handleCaptureViewRgba(void* userData, ViewId viewId, std::uint8_t* dstRgba, std::int32_t width,
@@ -517,6 +521,7 @@ private:
     std::vector<std::byte> m_uboStaging;
 
     std::vector<PipelineEntry> m_pipelines;
+    std::unique_ptr<QRhiRenderPassDescriptor> m_compositeCompatRpDesc;
     std::vector<std::unique_ptr<QRhiShaderResourceBindings>> m_transientOffscreenSrbs;
 
     RendererStats m_stats{};

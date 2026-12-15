@@ -701,7 +701,34 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         // off-screen surfaces map their UVs cleanly and scissor clips them.
         RectI geomLogical = e.globalGeometry;
         RectI cutoutLogical = e.cutoutGlobalGeometry;
-        if (e.view.isValid()) {
+        if (e.ghost.isValid()) {
+            if (const GhostHot* const gh = compositor.activeGhost(e.ghost)) {
+                const bool hasScale =
+                    (std::abs(gh->curScaleX - 1.0f) > 1e-3f || std::abs(gh->curScaleY - 1.0f) > 1e-3f);
+                const bool hasOffset = (std::abs(gh->curOffsetX) > 1e-3f || std::abs(gh->curOffsetY) > 1e-3f);
+                if (hasScale || hasOffset) {
+                    const RectI pivot = gh->frameRect.isEmpty() ? e.globalGeometry : gh->frameRect;
+                    const double cx = static_cast<double>(pivot.x) + static_cast<double>(pivot.width) * 0.5;
+                    const double cy = static_cast<double>(pivot.y) + static_cast<double>(pivot.height) * 0.5;
+                    const auto xformRect = [&](const RectI& r) noexcept -> RectI {
+                        if (r.isEmpty()) {
+                            return r;
+                        }
+                        const double nx0 = cx + (static_cast<double>(r.x) - cx) * gh->curScaleX + gh->curOffsetX;
+                        const double ny0 = cy + (static_cast<double>(r.y) - cy) * gh->curScaleY + gh->curOffsetY;
+                        const double nx1 =
+                            cx + (static_cast<double>(r.right64()) - cx) * gh->curScaleX + gh->curOffsetX;
+                        const double ny1 =
+                            cy + (static_cast<double>(r.bottom64()) - cy) * gh->curScaleY + gh->curOffsetY;
+                        return RectI::fromEdges(
+                            static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
+                            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
+                    };
+                    geomLogical = xformRect(geomLogical);
+                    cutoutLogical = xformRect(cutoutLogical);
+                }
+            }
+        } else if (e.view.isValid()) {
             if (const Transform2DState* const tr = compositor.activeTransform2DForView(e.view)) {
                 const bool hasScale =
                     (std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f);
@@ -880,7 +907,12 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         } else if ((e.kind == NodeKind::Overlay || e.kind == NodeKind::Snapshot) && e.externalTextureId != 0) {
             item.op = DrawOpKind::ExternalTexture;
             item.externalTextureId = e.externalTextureId;
-            if (e.kind == NodeKind::Snapshot && e.view.isValid()) {
+            if (e.kind == NodeKind::Snapshot && e.ghost.isValid()) {
+                if (const GhostHot* const gh = compositor.ghosts().hot(e.ghost); gh && !gh->isCompositeTexture) {
+                    item.bufferTransform = gh->bufferTransform;
+                    item.formatFlags = gh->formatFlags;
+                }
+            } else if (e.kind == NodeKind::Snapshot && e.view.isValid()) {
                 if (const ViewHot* const vh = compositor.views().hot(e.view); vh && vh->surface.isValid()) {
                     if (const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface)) {
                         item.bufferTransform = sh->committed.bufferTransform;

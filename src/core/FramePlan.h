@@ -58,24 +58,6 @@ struct SoftwareCursorState
     bool visible = false;
 };
 
-/// Pixel format hints for the textured quad shader.
-enum class QuadFormatFlags : std::uint8_t {
-    None = 0,
-    IgnoreAlpha = 1u << 0, ///< Force alpha = 1.0 (XRGB8888 / XBGR8888 / XRGB2101010)
-    SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB2101010 / XRGB2101010)
-    YInvert = 1u << 2, ///< Flip buffer V coordinate (ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT)
-};
-
-[[nodiscard]] constexpr QuadFormatFlags operator|(QuadFormatFlags a, QuadFormatFlags b) noexcept
-{
-    return static_cast<QuadFormatFlags>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
-}
-
-[[nodiscard]] constexpr bool hasQuadFormatFlag(QuadFormatFlags flags, QuadFormatFlags bit) noexcept
-{
-    return (static_cast<std::uint8_t>(flags) & static_cast<std::uint8_t>(bit)) != 0;
-}
-
 enum class DrawOpKind : std::uint8_t {
     TexturedSurface = 0,
     SolidRect = 1,

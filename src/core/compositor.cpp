@@ -391,6 +391,7 @@ void Compositor::shutdown()
     m_presentedFeedbacksScratch.clear();
     m_stackingOrder.clear();
     m_bufferResourceMap.clear();
+    destroyAllGhosts();
     for (const LayoutCrossfadeState& cf : m_layoutCrossfades) {
         if (cf.snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
             m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, cf.snapshotTextureId);
@@ -1190,6 +1191,7 @@ bool Compositor::removeOutput(OutputId id)
         }
     }
 
+    destroyGhostsForOutput(id);
     m_outputManager.unpublishOutput(id);
     m_wlrOutputPower.onOutputRemoved(id);
     m_wlrGammaControl.onOutputRemoved(id);
@@ -1281,6 +1283,22 @@ void Compositor::destroySurface(SurfaceId id)
     const BufferId committedBuffer = h->committed.buffer;
     if (h->committed.mapped) {
         damageGlobalRect(m_scene.globalGeometry(h->contentNode));
+    }
+    // Capture any close ghost BEFORE onSurfaceDestroyed erases GPU textures,
+    // detaches XWayland views, or orphans child subsurfaces.
+    if (ownXdgSurface.isValid()) {
+        if (const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(ownXdgSurface)) {
+            if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
+                if (const ViewHot* const vh = m_views.hot(tl->view); vh && vh->mapped) {
+                    (void)spawnCloseGhostIfEligible(tl->view);
+                }
+            }
+        }
+    } else if (h->xwaylandView.isValid()) {
+        const ViewId xwView = h->xwaylandView;
+        if (const ViewHot* const vh = m_views.hot(xwView); vh && vh->mapped) {
+            setXwaylandViewMapped(xwView, false);
+        }
     }
     if (m_observer.onSurfaceDestroyed) {
         m_observer.onSurfaceDestroyed(m_observer.userData, id);
@@ -2018,6 +2036,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     const std::int32_t oldBufH = sh->committed.bufferHeight;
 
     const bool isNullBufferUnmap = snapshot.bufferAttached && !snapshot.buffer.isValid();
+    if (isNullBufferUnmap && xdg && xdg->toplevel.isValid()) {
+        if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
+            (void)spawnCloseGhostIfEligible(tl->view);
+        }
+    }
     if (snapshot.bufferAttached) {
         const BufferId oldBuffer = sh->committed.buffer;
         const bool hadHold = sh->committed.bufferHeld;
@@ -3758,6 +3781,9 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     const ViewId viewId = tl->view;
     const bool wasActive = (m_input.activeView() == viewId);
     bool wasMapped = false;
+    if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->mapped) {
+        (void)spawnCloseGhostIfEligible(viewId);
+    }
     if (ViewHot* const vh = m_views.hot(viewId)) {
         wasMapped = vh->mapped;
         vh->mapped = false;
@@ -4557,6 +4583,11 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     const ViewId effectiveView = nh->view.isValid() ? nh->view : currentView;
     if (excludeView.isValid() && effectiveView == excludeView) {
         return {};
+    }
+    if (effectiveView.isValid()) {
+        if (const ViewHot* const vh = m_views.hot(effectiveView); vh && vh->minimized) {
+            return {};
+        }
     }
 
     // Walk children top-to-bottom (lastChild -> prevSibling).
@@ -5709,6 +5740,7 @@ bool Compositor::activateWorkspace(WorkspaceId id)
     for (const ViewId vid : m_views.ids()) {
         syncViewVisibility(vid);
     }
+    syncGhostVisibility();
     damageAllOutputs();
 
     if (!isViewVisibleOnActiveWorkspace(m_input.activeView())) {
@@ -5791,7 +5823,18 @@ void Compositor::syncViewVisibility(ViewId viewId)
     if (!vh) {
         return;
     }
-    const bool visible = isViewVisibleOnActiveWorkspace(viewId);
+    bool minimizeRetained = false;
+    if (vh->mapped && hasActiveMinimizeTransform(viewId)) {
+        bool tabActive = true;
+        if (vh->tabGroup.isValid()) {
+            if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup); tgh && tgh->activeView != viewId) {
+                tabActive = false;
+            }
+        }
+        const bool wsActive = vh->sticky || !m_activeWorkspace.isValid() || vh->workspace == m_activeWorkspace;
+        minimizeRetained = tabActive && wsActive;
+    }
+    const bool visible = isViewVisibleOnActiveWorkspace(viewId) || minimizeRetained;
     m_scene.setEnabled(vh->viewRootNode, visible);
     if (vh->surface.isValid()) {
         if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
@@ -6212,6 +6255,22 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     return true;
 }
 
+bool Compositor::setViewIconGeometry(ViewId viewId, const RectI& iconRect)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    vh->iconGeometry = iconRect;
+    return true;
+}
+
+RectI Compositor::viewIconGeometry(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh ? vh->iconGeometry : RectI{};
+}
+
 bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
 {
     ViewHot* const vh = m_views.hot(viewId);
@@ -6221,8 +6280,161 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     if (vh->minimized == minimized) {
         return true;
     }
+
+    // Cancel any in-flight minimize/unminimize ghost, layout crossfade, or 2D transform on this view.
+    cancelGhostsForView(viewId);
+    cancelLayoutCrossfade(viewId);
+    m_transform2Ds.erase(std::remove_if(m_transform2Ds.begin(), m_transform2Ds.end(),
+                                        [viewId](const Transform2DState& s) {
+                                            return s.view == viewId;
+                                        }),
+                         m_transform2Ds.end());
+    if (vh->viewRootNode.isValid()) {
+        m_scene.setOpacity(vh->viewRootNode, 1.0f);
+    }
+
+    const bool animate = m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0 && !m_shuttingDown
+        && vh->mapped && !vh->geometry.isEmpty();
+    const bool wasVisibleOnWs = isViewVisibleOnActiveWorkspace(viewId);
+    const RectI iconRect = resolveMinimizeIconRect(viewId);
+
+    float offsetToIconX = 0.0f;
+    float offsetToIconY = 0.0f;
+    if (!iconRect.isEmpty() && !vh->geometry.isEmpty()) {
+        const float frameCx = static_cast<float>(vh->geometry.x) + static_cast<float>(vh->geometry.width) * 0.5f;
+        const float frameCy = static_cast<float>(vh->geometry.y) + static_cast<float>(vh->geometry.height) * 0.5f;
+        const float iconCx = static_cast<float>(iconRect.x) + static_cast<float>(iconRect.width) * 0.5f;
+        const float iconCy = static_cast<float>(iconRect.y) + static_cast<float>(iconRect.height) * 0.5f;
+        offsetToIconX = iconCx - frameCx;
+        offsetToIconY = iconCy - frameCy;
+    }
+
+    bool spawnedMinimizeGhost = false;
+    if (minimized && animate && wasVisibleOnWs && vh->viewRootNode.isValid()) {
+        SnapshotCaptureResult cap;
+        if (captureViewComposite(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations,
+                                 cap)) {
+            if (cap.canvasRect.isEmpty()) {
+                cap.canvasRect = vh->geometry;
+            }
+            if (cap.frameRect.isEmpty()) {
+                cap.frameRect = vh->geometry;
+            }
+            const NodeId ghostNode = m_scene.createNode(NodeKind::Snapshot, m_layerWindows, "minimize-ghost");
+            if (ghostNode.isValid()) {
+                m_scene.placeBefore(ghostNode, vh->viewRootNode);
+                GhostHot hot;
+                hot.sceneNode = ghostNode;
+                hot.output = vh->output;
+                hot.workspace = vh->workspace;
+                hot.sourceView = viewId;
+                hot.frameRect = cap.frameRect;
+                hot.canvasRect = cap.canvasRect;
+                hot.iconRect = iconRect;
+                hot.snapshotTextureId = cap.textureId;
+                hot.bufferTransform = cap.bufferTransform;
+                hot.formatFlags = cap.formatFlags;
+                hot.fromScaleX = 1.0f;
+                hot.fromScaleY = 1.0f;
+                hot.toScaleX = 0.25f;
+                hot.toScaleY = 0.25f;
+                hot.fromOffsetX = 0.0f;
+                hot.fromOffsetY = 0.0f;
+                hot.toOffsetX = offsetToIconX;
+                hot.toOffsetY = offsetToIconY;
+                hot.fromOpacity = 1.0f;
+                hot.toOpacity = 0.0f;
+                hot.curScaleX = 1.0f;
+                hot.curScaleY = 1.0f;
+                hot.curOpacity = 1.0f;
+                hot.progress = 0.0f;
+                hot.startTimeNs = currentMonotonicNs();
+                hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+                hot.kind = GhostKind::Minimize;
+                hot.isReversed = true;
+                hot.isCompositeTexture = cap.isComposite;
+                hot.sticky = vh->sticky;
+                hot.active = true;
+
+                GhostCold cold;
+                if (const ViewCold* const vc = m_views.cold(viewId)) {
+                    cold.debugLabel = vc->title.empty() ? vc->appId : vc->title;
+                }
+                const GhostId gid = m_ghosts.emplace(std::move(hot), std::move(cold));
+                m_scene.setView(ghostNode, ViewId{}); // Non-interactive
+                m_scene.setGhost(ghostNode, gid);
+                m_scene.setExternalTextureId(ghostNode, cap.textureId);
+                m_scene.setGeometry(ghostNode, cap.canvasRect);
+                m_scene.setOpacity(ghostNode, 1.0f);
+                m_scene.setEnabled(ghostNode, true);
+                spawnedMinimizeGhost = true;
+            } else if (m_snapshotHooks.onReleaseSnapshot) {
+                m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, cap.textureId);
+            }
+        }
+    }
+
     vh->minimized = minimized;
+
+    if (minimized && animate && wasVisibleOnWs && !spawnedMinimizeGhost && vh->viewRootNode.isValid()) {
+        // When no GPU snapshot hook is installed, keep the live view visible
+        // and non-interactive via hitTestNodeReverse until the minimize transform finishes.
+        Transform2DState tr;
+        tr.view = viewId;
+        tr.iconRect = iconRect;
+        tr.fromScaleX = 1.0f;
+        tr.fromScaleY = 1.0f;
+        tr.toScaleX = 0.25f;
+        tr.toScaleY = 0.25f;
+        tr.fromOffsetX = 0.0f;
+        tr.fromOffsetY = 0.0f;
+        tr.toOffsetX = offsetToIconX;
+        tr.toOffsetY = offsetToIconY;
+        tr.fromOpacity = 1.0f;
+        tr.toOpacity = 0.0f;
+        tr.curScaleX = 1.0f;
+        tr.curScaleY = 1.0f;
+        tr.curOpacity = 1.0f;
+        tr.progress = 0.0f;
+        tr.startTimeNs = currentMonotonicNs();
+        tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+        tr.kind = TransformAnimationKind::Minimize;
+        tr.isReversed = true;
+        tr.active = true;
+        m_transform2Ds.push_back(tr);
+    }
+
     syncViewVisibility(viewId);
+
+    if (!minimized && animate && isViewVisibleOnActiveWorkspace(viewId) && vh->viewRootNode.isValid()) {
+        Transform2DState tr;
+        tr.view = viewId;
+        tr.iconRect = iconRect;
+        tr.fromScaleX = 0.25f;
+        tr.fromScaleY = 0.25f;
+        tr.toScaleX = 1.0f;
+        tr.toScaleY = 1.0f;
+        tr.fromOffsetX = offsetToIconX;
+        tr.fromOffsetY = offsetToIconY;
+        tr.toOffsetX = 0.0f;
+        tr.toOffsetY = 0.0f;
+        tr.fromOpacity = 0.0f;
+        tr.toOpacity = 1.0f;
+        tr.curScaleX = tr.fromScaleX;
+        tr.curScaleY = tr.fromScaleY;
+        tr.curOffsetX = tr.fromOffsetX;
+        tr.curOffsetY = tr.fromOffsetY;
+        tr.curOpacity = tr.fromOpacity;
+        tr.progress = 0.0f;
+        tr.startTimeNs = currentMonotonicNs();
+        tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+        tr.kind = TransformAnimationKind::Unminimize;
+        tr.isReversed = false;
+        tr.active = true;
+        m_transform2Ds.push_back(tr);
+        m_scene.setOpacity(vh->viewRootNode, tr.curOpacity);
+    }
+
     damageAllOutputs();
     if (minimized && m_input.activeView() == viewId) {
         focusTopmostMappedView();
@@ -6481,7 +6693,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
     // Keep SSD child nodes enabled for mapped non-minimized views even on inactive workspaces
     // so zoom-scaled workspace streams (overview and switch slides) render full window chrome;
     // vh->viewRootNode still hides the entire view subtree on normal active-workspace frames.
-    const bool renderable = vh->mapped && !vh->minimized;
+    const bool renderable = vh->mapped && (!vh->minimized || hasActiveMinimizeTransform(viewId));
     const bool fullscreen = isViewFullscreen(viewId);
     const bool maximized = isViewMaximized(viewId);
     const bool showSsd = m_decorationStyle.enabled && vh->serverDecorations && renderable && !vh->noBorder
@@ -7029,6 +7241,9 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
         return;
     }
     const bool wasMapped = vh->mapped;
+    if (!mapped && wasMapped) {
+        (void)spawnCloseGhostIfEligible(viewId);
+    }
     bool surfaceShowChanged = false;
     vh->mapped = mapped;
     if (vh->surface.isValid()) {

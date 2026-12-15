@@ -472,6 +472,9 @@ private Q_SLOTS:
     void extBackgroundEffectProtocolAndXrgbBlur();
     void sessionLockCancelsOverviewAndHidesWorkspaces();
     void tabGroupReassignMultiOutputFractionalAndClamp();
+    void closeGhostLifecycleAndDecoratedCapture();
+    void minimizeUnminimizeAndIconRect();
+    void ghostCleanupOnOutputRemoveDisableAndDeviceLoss();
 };
 
 void Phase12EffectsTest::analyticShadowGaussianAndCutout()
@@ -1563,6 +1566,519 @@ void Phase12EffectsTest::tabGroupReassignMultiOutputFractionalAndClamp()
 
     w2.destroy();
     w1.destroy();
+    client.disconnect();
+}
+
+void Phase12EffectsTest::closeGhostLifecycleAndDecoratedCapture()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                      "phosphor-p12-close-ghost"));
+    QCOMPARE(comp.outputs().size(), std::size_t{1});
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    comp.setObserver(CompositorObserver{
+        &renderer,
+        nullptr,
+        nullptr,
+        nullptr,
+        [](void* ud, SurfaceId sid) {
+            static_cast<Renderer*>(ud)->onSurfaceDestroyed(sid);
+        },
+    });
+    auto cleanup = qScopeGuard([&]() {
+        comp.setObserver(CompositorObserver{});
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 320, 240);
+
+    EffectsConfig cfg = comp.effectsConfig();
+    cfg.animationsEnabled = true;
+    cfg.windowAnimMs = 200;
+    comp.setEffectsConfig(cfg);
+
+    DecorationStyle decStyle = comp.decorationStyle();
+    decStyle.enabled = true;
+    decStyle.titleBarHeight = 24;
+    decStyle.activeTitleColor = {0.10f, 0.85f, 0.95f, 1.0f};
+    decStyle.inactiveTitleColor = {0.10f, 0.85f, 0.95f, 1.0f};
+    comp.setDecorationStyle(decStyle);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+
+    // 1. Decorated Wayland toplevel destroy spawns a composite close ghost (SSD + client pixels).
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 120, 80, 0xFFEE2222u));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId vid = comp.views().ids().front();
+    comp.setViewServerDecorations(vid, true);
+    QVERIFY(comp.setViewGeometry(vid, RectI{80, 60, 120, 80}, /*interactive=*/false, /*forceConfigure=*/false,
+                                 /*skipAnimation=*/true));
+    // Settle open animation first so frame starts at full opacity.
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+
+    const ViewHot* vhBefore = comp.views().hot(vid);
+    QVERIFY(vhBefore && !vhBefore->ssdBounds.isEmpty());
+    const RectI expectedCanvas = vhBefore->geometry.united(vhBefore->ssdBounds);
+
+    win.destroy();
+    pumpWayland(client.display, comp, 8);
+    QCOMPARE(comp.views().size(), std::size_t{0});
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+
+    const GhostId gid = comp.ghosts().ids().front();
+    const GhostHot* gh = comp.ghosts().hot(gid);
+    QVERIFY(gh != nullptr);
+    const NodeId ghostNode = gh->sceneNode;
+    QVERIFY(comp.scene().isAlive(ghostNode));
+    QCOMPARE(gh->kind, GhostKind::Close);
+    QVERIFY(gh->isReversed);
+    QVERIFY(gh->isCompositeTexture);
+    QVERIFY(gh->snapshotTextureId != 0);
+    QCOMPARE(gh->canvasRect, expectedCanvas);
+    QVERIFY(gh->shaderTime() > 0.9f);
+
+    // Ghost must be completely non-interactive under pointer hit-testing.
+    double hitLx = 0.0;
+    double hitLy = 0.0;
+    ViewId hitView;
+    const SurfaceId hitSurf = comp.surfaceAt(140.0, 100.0, hitLx, hitLy, &hitView);
+    QVERIFY(!hitSurf.isValid());
+    QVERIFY(!hitView.isValid());
+
+    // Advance partway into the close leg and verify detached ghost pixels render cleanly even with 0 views.
+    QVERIFY(comp.advanceEffects(gh->startTimeNs + 60'000'000ULL));
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    gh = comp.ghosts().hot(gid);
+    QVERIFY(gh && gh->shaderTime() > 0.05f && gh->shaderTime() < 0.95f);
+
+    QImage midImg;
+    QVERIFY(renderer.captureOutput(comp, outId, midImg));
+    const QColor centerPx = midImg.pixelColor(140, 100);
+    QVERIFY2(centerPx.red() > centerPx.blue() + 30,
+             qPrintable(QStringLiteral("Expected close ghost red pixels at center, got r=%1 g=%2 b=%3")
+                            .arg(centerPx.red())
+                            .arg(centerPx.green())
+                            .arg(centerPx.blue())));
+    // Sample the left half of the titlebar (clear of the right-aligned window control buttons).
+    const QColor titlePx = midImg.pixelColor(100, 48);
+    QVERIFY2(titlePx.blue() > titlePx.red() + 20 && titlePx.green() > titlePx.red() + 20,
+             qPrintable(QStringLiteral("Expected close ghost cyan SSD titlebar pixels at (100,48), got r=%1 g=%2 b=%3")
+                            .arg(titlePx.red())
+                            .arg(titlePx.green())
+                            .arg(titlePx.blue())));
+
+    // Advance past the duration so the ghost settles and releases its scene node and snapshot texture.
+    QVERIFY(!comp.advanceEffects(gh->startTimeNs + 300'000'000ULL));
+    QCOMPARE(comp.ghostCount(), std::size_t{0});
+    QVERIFY(!comp.scene().isAlive(ghostNode));
+
+    // 1b. Destroying wl_surface BEFORE xdg_toplevel with onSurfaceDestroyed wired still captures client pixels.
+    // Use a separate TestClient because xdg_shell disconnects a client that destroys wl_surface before xdg_surface.
+    {
+        TestClient surfFirstClient;
+        QVERIFY(surfFirstClient.connect(comp.display().socketName(), comp));
+        TestToplevel winSurfFirst;
+        QVERIFY(winSurfFirst.map(surfFirstClient, comp, 100, 80, 0xFFEE5511u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId sfVid = comp.views().ids().front();
+        comp.setViewServerDecorations(sfVid, false);
+        QVERIFY(comp.setViewGeometry(sfVid, RectI{50, 50, 100, 80}, false, false, true));
+        (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+        QCOMPARE(renderer.renderFrame(comp, 24, true), std::uint32_t{1});
+
+        // Destroy wl_surface before xdg_toplevel (triggers destroySurface while onSurfaceDestroyed is active).
+        wl_surface_destroy(winSurfFirst.surface);
+        winSurfFirst.surface = nullptr;
+        pumpWayland(surfFirstClient.display, comp, 6);
+        QCOMPARE(comp.ghostCount(), std::size_t{1});
+        QImage sfImg;
+        QVERIFY(renderer.captureOutput(comp, outId, sfImg));
+        const QColor sfPx = sfImg.pixelColor(100, 90);
+        QVERIFY2(sfPx.red() > sfPx.blue() + 30,
+                 qPrintable(QStringLiteral("Expected surface-first destroy ghost orange pixels, got r=%1 g=%2 b=%3")
+                                .arg(sfPx.red())
+                                .arg(sfPx.green())
+                                .arg(sfPx.blue())));
+        winSurfFirst.destroy();
+        surfFirstClient.disconnect();
+        pumpWayland(client.display, comp, 4);
+        QCOMPARE(comp.ghostCount(), std::size_t{1});
+        comp.destroyAllGhosts();
+        QCOMPARE(comp.ghostCount(), std::size_t{0});
+    }
+
+    // 2. Undecorated null-buffer unmap takes the fast copy path, renders green ghost pixels, and never double-spawns.
+    TestToplevel winNull;
+    QVERIFY(winNull.map(client, comp, 100, 80, 0xFF22DD44u));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId nullVid = comp.views().ids().front();
+    comp.setViewServerDecorations(nullVid, false);
+    QVERIFY(comp.setViewGeometry(nullVid, RectI{40, 40, 100, 80}, false, false, true));
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 32, true), std::uint32_t{1});
+    wl_surface_attach(winNull.surface, nullptr, 0, 0);
+    wl_surface_commit(winNull.surface);
+    pumpWayland(client.display, comp, 6);
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    const GhostId nullGid = comp.ghosts().ids().front();
+    const GhostHot* nullGh = comp.ghosts().hot(nullGid);
+    QVERIFY(nullGh != nullptr);
+    QVERIFY(!nullGh->isCompositeTexture);
+    QImage nullMidImg;
+    QVERIFY(renderer.captureOutput(comp, outId, nullMidImg));
+    const QColor greenPx = nullMidImg.pixelColor(90, 80);
+    QVERIFY2(greenPx.green() > greenPx.red() + 30,
+             qPrintable(QStringLiteral("Expected undecorated close ghost green pixels, got r=%1 g=%2 b=%3")
+                            .arg(greenPx.red())
+                            .arg(greenPx.green())
+                            .arg(greenPx.blue())));
+    winNull.destroy();
+    pumpWayland(client.display, comp, 6);
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    comp.destroyAllGhosts();
+    QCOMPARE(comp.ghostCount(), std::size_t{0});
+
+    // 3. XWayland view unmap spawns a close ghost (with mock snapshot hook verified for detach + release).
+    struct MockSnapState
+    {
+        std::uint64_t nextId = 1000;
+        int captures = 0;
+        int releases = 0;
+    } mockSnap;
+    renderer.detachCompositor(comp);
+    comp.setSnapshotHooks(SnapshotHooks{
+        &mockSnap,
+        nullptr,
+        [](void* ud, std::uint64_t) {
+            ++static_cast<MockSnapState*>(ud)->releases;
+        },
+        [](void* ud, ViewId, SnapshotCaptureFlags flags, SnapshotCaptureResult* out) -> bool {
+            auto* st = static_cast<MockSnapState*>(ud);
+            if (!out || !hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate)) {
+                return false;
+            }
+            ++st->captures;
+            out->textureId = st->nextId++;
+            out->frameRect = RectI{20, 20, 100, 80};
+            out->canvasRect = RectI{20, 20, 100, 80};
+            out->isComposite = true;
+            return true;
+        },
+    });
+    const ViewId xwView =
+        comp.createXwaylandView(SurfaceId{}, RectI{20, 20, 100, 80}, "XWaylandTest", "org.example.xw", ViewSizeHints{});
+    QVERIFY(xwView.isValid());
+    comp.setXwaylandViewMapped(xwView, true);
+    comp.setXwaylandViewMapped(xwView, false);
+    QCOMPARE(mockSnap.captures, 1);
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    comp.destroyXwaylandView(xwView);
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    comp.destroyAllGhosts();
+    QCOMPARE(mockSnap.releases, 1);
+    comp.setSnapshotHooks(SnapshotHooks{});
+    renderer.attachCompositor(comp);
+
+    client.disconnect();
+}
+
+void Phase12EffectsTest::minimizeUnminimizeAndIconRect()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                      "phosphor-p12-minimize"));
+    QCOMPARE(comp.outputs().size(), std::size_t{1});
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 320, 240);
+
+    EffectsConfig cfg = comp.effectsConfig();
+    cfg.animationsEnabled = true;
+    cfg.windowAnimMs = 200;
+    comp.setEffectsConfig(cfg);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 120, 90, 0xFF3366EEu));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{60, 40, 120, 90}, /*interactive=*/false, /*forceConfigure=*/false,
+                                 /*skipAnimation=*/true));
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+
+    // Fallback icon rect sits at the output bottom edge when iconGeometry is unset.
+    const RectI fallbackIcon = comp.resolveMinimizeIconRect(vid);
+    QVERIFY(!fallbackIcon.isEmpty());
+    QCOMPARE(fallbackIcon.y + fallbackIcon.height, 240);
+
+    // Explicit panel icon rect overrides fallback.
+    const RectI customIcon{16, 224, 36, 12};
+    QVERIFY(comp.setViewIconGeometry(vid, customIcon));
+    QCOMPARE(comp.viewIconGeometry(vid), customIcon);
+    QCOMPARE(comp.resolveMinimizeIconRect(vid), customIcon);
+
+    // 1. Minimize spawns snapshot-backed GhostKind::Minimize with iIconRect populated.
+    QVERIFY(comp.setViewMinimized(vid, true));
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    const GhostId gid = comp.ghosts().ids().front();
+    const GhostHot* gh = comp.ghosts().hot(gid);
+    QVERIFY(gh != nullptr);
+    QCOMPARE(gh->kind, GhostKind::Minimize);
+    QCOMPARE(gh->sourceView, vid);
+    QCOMPARE(gh->iconRect, customIcon);
+    QVERIFY(gh->isReversed);
+    QVERIFY(gh->snapshotTextureId != 0);
+
+    // Minimized view & ghost are non-interactive.
+    double hitLx = 0.0;
+    double hitLy = 0.0;
+    QVERIFY(!comp.surfaceAt(110.0, 80.0, hitLx, hitLy).isValid());
+
+    // Advance partway into minimize and verify transformedBounds() moves toward customIcon.
+    const RectI startBounds = gh->transformedBounds();
+    QVERIFY(comp.advanceEffects(gh->startTimeNs + 80'000'000ULL));
+    gh = comp.ghosts().hot(gid);
+    QVERIFY(gh != nullptr);
+    const RectI midBounds = gh->transformedBounds();
+    QVERIFY(midBounds.y > startBounds.y);
+    QVERIFY(midBounds.width < startBounds.width);
+
+    // 2. Unminimizing mid-leg cancels the minimize ghost and starts a forward unminimize transform.
+    QVERIFY(comp.setViewMinimized(vid, false));
+    QCOMPARE(comp.ghostCount(), std::size_t{0});
+    const Transform2DState* unminTr = comp.activeTransform2DForView(vid);
+    QVERIFY(unminTr != nullptr);
+    QCOMPARE(unminTr->kind, TransformAnimationKind::Unminimize);
+    QCOMPARE(unminTr->iconRect, customIcon);
+    QVERIFY(!unminTr->isReversed);
+    QVERIFY(!comp.advanceEffects(unminTr->startTimeNs + 300'000'000ULL));
+    QVERIFY(comp.activeTransform2DForView(vid) == nullptr);
+
+    // 2b. A full minimize leg settles cleanly and releases its ghost.
+    QVERIFY(comp.setViewMinimized(vid, true));
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    const GhostHot* fullMinGh = comp.ghosts().hot(comp.ghosts().ids().front());
+    QVERIFY(fullMinGh != nullptr);
+    QVERIFY(!comp.advanceEffects(fullMinGh->startTimeNs + 300'000'000ULL));
+    QCOMPARE(comp.ghostCount(), std::size_t{0});
+    QVERIFY(comp.setViewMinimized(vid, false));
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+
+    // 3. Minimizing again and destroying mid-leg cancels the minimize ghost cleanly without double-spawning.
+    QVERIFY(comp.setViewMinimized(vid, true));
+    QCOMPARE(comp.ghostCount(), std::size_t{1});
+    win.destroy();
+    pumpWayland(client.display, comp, 8);
+    QCOMPARE(comp.ghostCount(), std::size_t{0});
+
+    // 4. Without SnapshotHooks, the paint-retained minimize fallback stays non-interactive during the leg and hides on
+    // settle.
+    renderer.detachCompositor(comp);
+    TestToplevel winFallback;
+    QVERIFY(winFallback.map(client, comp, 100, 80, 0xFFCC8822u));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId fbVid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(fbVid, RectI{40, 40, 100, 80}, false, false, true));
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+
+    QVERIFY(comp.setViewMinimized(fbVid, true));
+    QCOMPARE(comp.ghostCount(), std::size_t{0});
+    QVERIFY(comp.hasActiveMinimizeTransform(fbVid));
+    const ViewHot* fbVh = comp.views().hot(fbVid);
+    QVERIFY(fbVh && comp.scene().hot(fbVh->viewRootNode));
+    QVERIFY(hasNodeFlag(comp.scene().hot(fbVh->viewRootNode)->flags, NodeFlags::Enabled));
+    QVERIFY(!comp.surfaceAt(80.0, 80.0, hitLx, hitLy).isValid());
+
+    const Transform2DState* minTr = comp.activeTransform2DForView(fbVid);
+    QVERIFY(minTr != nullptr);
+    QCOMPARE(minTr->kind, TransformAnimationKind::Minimize);
+    QVERIFY(minTr->isReversed);
+    (void)comp.advanceEffects(minTr->startTimeNs + 300'000'000ULL);
+    QVERIFY(!comp.hasActiveMinimizeTransform(fbVid));
+    QVERIFY(!hasNodeFlag(comp.scene().hot(fbVh->viewRootNode)->flags, NodeFlags::Enabled));
+
+    winFallback.destroy();
+    pumpWayland(client.display, comp, 6);
+    renderer.attachCompositor(comp);
+    client.disconnect();
+}
+
+void Phase12EffectsTest::ghostCleanupOnOutputRemoveDisableAndDeviceLoss()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    OutputSpec s1 = makeOutputSpec(320, 240);
+    s1.name = "HEADLESS-1";
+    OutputSpec s2 = makeOutputSpec(320, 240);
+    s2.name = "HEADLESS-2";
+    s2.x = 320;
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{s1, s2}), "phosphor-p12-ghost-clean"));
+    QCOMPARE(comp.outputs().size(), std::size_t{2});
+    const OutputId out1 = comp.outputs().ids()[0];
+    const OutputId out2 = comp.outputs().ids()[1];
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(out1, 320, 240);
+    renderer.onOutputAdded(out2, 320, 240);
+
+    EffectsConfig cfg = comp.effectsConfig();
+    cfg.animationsEnabled = true;
+    cfg.windowAnimMs = 250;
+    comp.setEffectsConfig(cfg);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+
+    // 1. Disabling animations destroys active ghosts immediately.
+    {
+        TestToplevel w;
+        QVERIFY(w.map(client, comp, 100, 80, 0xFFAA33CCu));
+        (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{2});
+        w.destroy();
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.ghostCount(), std::size_t{1});
+
+        cfg.animationsEnabled = false;
+        comp.setEffectsConfig(cfg);
+        QCOMPARE(comp.ghostCount(), std::size_t{0});
+        cfg.animationsEnabled = true;
+        comp.setEffectsConfig(cfg);
+    }
+
+    // 2. Output removal cleans up only ghosts on the removed output and preserves ghosts on other outputs.
+    {
+        TestToplevel w1, w2;
+        QVERIFY(w1.map(client, comp, 100, 80, 0xFF4488DDu));
+        QVERIFY(w2.map(client, comp, 100, 80, 0xFF33BBAAu));
+        QCOMPARE(comp.views().size(), std::size_t{2});
+        const ViewId v1 = comp.views().ids()[0];
+        const ViewId v2 = comp.views().ids()[1];
+        QVERIFY(comp.moveViewToOutput(v1, out1));
+        QVERIFY(comp.setViewGeometry(v1, RectI{20, 20, 100, 80}, false, false, true));
+        QVERIFY(comp.moveViewToOutput(v2, out2));
+        QVERIFY(comp.setViewGeometry(v2, RectI{340, 20, 100, 80}, false, false, true));
+        (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+        QCOMPARE(renderer.renderFrame(comp, 32, true), std::uint32_t{2});
+        w1.destroy();
+        w2.destroy();
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(comp.ghostCount(), std::size_t{2});
+
+        renderer.onOutputRemoved(out2);
+        QVERIFY(comp.removeOutput(out2));
+        QCOMPARE(comp.ghostCount(), std::size_t{1});
+        const GhostHot* surviving = comp.ghosts().hot(comp.ghosts().ids().front());
+        QVERIFY(surviving && surviving->output == out1);
+        comp.destroyAllGhosts();
+        QCOMPARE(comp.ghostCount(), std::size_t{0});
+    }
+
+    // 2b. Workspace switch hides non-sticky ghosts on inactive workspaces and keeps sticky ghosts enabled.
+    {
+        const WorkspaceId ws1 = comp.activeWorkspace();
+        const WorkspaceId ws2 = comp.createWorkspace("Workspace 2");
+        QVERIFY(ws1.isValid() && ws2.isValid());
+        TestToplevel wNormal, wSticky;
+        QVERIFY(wNormal.map(client, comp, 80, 60, 0xFFAA4444u));
+        QVERIFY(wSticky.map(client, comp, 80, 60, 0xFF44AA44u));
+        QCOMPARE(comp.views().size(), std::size_t{2});
+        const ViewId vSticky = comp.views().ids()[1];
+        QVERIFY(comp.setViewSticky(vSticky, true));
+        (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+        QCOMPARE(renderer.renderFrame(comp, 40, true), std::uint32_t{1});
+        wNormal.destroy();
+        wSticky.destroy();
+        pumpWayland(client.display, comp, 8);
+        QCOMPARE(comp.ghostCount(), std::size_t{2});
+
+        QVERIFY(comp.activateWorkspace(ws2));
+        int enabledGhosts = 0;
+        int disabledGhosts = 0;
+        for (const GhostId gid : comp.ghosts().ids()) {
+            const GhostHot* gh = comp.ghosts().hot(gid);
+            QVERIFY(gh != nullptr);
+            const NodeHot* nh = comp.scene().hot(gh->sceneNode);
+            QVERIFY(nh != nullptr);
+            if (gh->sticky) {
+                QVERIFY(hasNodeFlag(nh->flags, NodeFlags::Enabled));
+                ++enabledGhosts;
+            } else {
+                QVERIFY(!hasNodeFlag(nh->flags, NodeFlags::Enabled));
+                ++disabledGhosts;
+            }
+        }
+        QCOMPARE(enabledGhosts, 1);
+        QCOMPARE(disabledGhosts, 1);
+        QVERIFY(comp.activateWorkspace(ws1));
+        comp.destroyAllGhosts();
+    }
+
+    // 3. GPU device-loss recovery releases all active ghosts and snapshots cleanly.
+    {
+        TestToplevel w;
+        QVERIFY(w.map(client, comp, 100, 80, 0xFFDDAA22u));
+        (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+        QCOMPARE(renderer.renderFrame(comp, 48, true), std::uint32_t{1});
+        w.destroy();
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.ghostCount(), std::size_t{1});
+
+        QVERIFY(renderer.recoverFromDeviceLoss(comp));
+        QCOMPARE(comp.ghostCount(), std::size_t{0});
+        QCOMPARE(renderer.renderFrame(comp, 64, true), std::uint32_t{1});
+    }
+
     client.disconnect();
 }
 

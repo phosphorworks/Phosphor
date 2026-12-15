@@ -385,6 +385,19 @@ bool Scene::setView(NodeId id, ViewId view)
     return true;
 }
 
+bool Scene::setGhost(NodeId id, GhostId ghost)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (h->ghost != ghost) {
+        h->ghost = ghost;
+        m_dirty = true;
+    }
+    return true;
+}
+
 bool Scene::setOutput(NodeId id, OutputId output)
 {
     NodeHot* const h = m_nodes.hot(id);
@@ -593,6 +606,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
                 entry.node = frame.node;
                 entry.surface = h->surface;
                 entry.view = h->view;
+                entry.ghost = h->ghost;
                 entry.externalTextureId = h->externalTextureId;
                 entry.globalGeometry = clippedGeom;
                 if (!h->cutoutLocalGeometry.isEmpty()) {

@@ -183,7 +183,14 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
                 m_scene.setOpacity(vh->viewRootNode, 1.0f);
             }
         }
+        const std::vector<Transform2DState> prevTransforms = m_transform2Ds;
         m_transform2Ds.clear();
+        for (const Transform2DState& tr : prevTransforms) {
+            if (tr.kind == TransformAnimationKind::Minimize && m_views.alive(tr.view)) {
+                syncViewVisibility(tr.view);
+            }
+        }
+        destroyAllGhosts();
         cancelAllLayoutCrossfades();
         if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
             m_workspaceStream.mode =
@@ -207,33 +214,363 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
 
 bool Compositor::hasActiveEffects() const noexcept
 {
-    return !m_transform2Ds.empty() || !m_layoutCrossfades.empty() || !m_wobblyMeshes.empty()
+    return !m_transform2Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty() || !m_wobblyMeshes.empty()
         || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide;
+}
+
+const GhostHot* Compositor::activeGhost(GhostId id) const noexcept
+{
+    const GhostHot* const gh = m_ghosts.hot(id);
+    return (gh && gh->active) ? gh : nullptr;
+}
+
+bool Compositor::hasActiveMinimizeTransform(ViewId viewId) const noexcept
+{
+    for (const Transform2DState& tr : m_transform2Ds) {
+        if (tr.view == viewId && tr.active && tr.kind == TransformAnimationKind::Minimize) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Compositor::captureViewComposite(ViewId viewId, SnapshotCaptureFlags flags, SnapshotCaptureResult& outResult) const
+{
+    outResult = SnapshotCaptureResult{};
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->geometry.isEmpty()) {
+        return false;
+    }
+    if (m_snapshotHooks.onCaptureViewComposite) {
+        return m_snapshotHooks.onCaptureViewComposite(m_snapshotHooks.userData, viewId, flags, &outResult)
+            && outResult.textureId != 0;
+    }
+    if (m_snapshotHooks.onCaptureViewSnapshot) {
+        const std::uint64_t texId = m_snapshotHooks.onCaptureViewSnapshot(m_snapshotHooks.userData, viewId);
+        if (texId == 0) {
+            return false;
+        }
+        outResult.textureId = texId;
+        outResult.frameRect = vh->geometry;
+        outResult.canvasRect = vh->geometry;
+        outResult.isComposite = false;
+        if (vh->surface.isValid()) {
+            if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
+                outResult.bufferTransform = sh->committed.bufferTransform;
+                if (sh->committed.isShm) {
+                    outResult.formatFlags = shmFormatFlags(sh->committed.shmFormat);
+                } else if (sh->committed.isDmabuf) {
+                    if (sh->committed.drmFormat == DRM_FORMAT_ARGB2101010
+                        || sh->committed.drmFormat == DRM_FORMAT_XRGB2101010) {
+                        outResult.formatFlags = outResult.formatFlags | QuadFormatFlags::SwizzleRB;
+                    }
+                    if (isDrmFormatOpaque(sh->committed.drmFormat)) {
+                        outResult.formatFlags = outResult.formatFlags | QuadFormatFlags::IgnoreAlpha;
+                    }
+                    if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+                        outResult.formatFlags = outResult.formatFlags | QuadFormatFlags::YInvert;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+RectI Compositor::resolveMinimizeIconRect(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    if (!vh->iconGeometry.isEmpty()) {
+        return vh->iconGeometry;
+    }
+    // Fallback to the bottom edge of the view's output, centered under the view.
+    OutputId oid = vh->output;
+    if (!oid.isValid() && !m_outputs.empty()) {
+        oid = m_outputs.ids().front();
+    }
+    RectI outGeom;
+    if (const OutputHot* const oh = m_outputs.hot(oid)) {
+        outGeom = oh->logicalGeometry;
+    }
+    if (outGeom.isEmpty()) {
+        const RectI frame = vh->geometry;
+        if (frame.isEmpty()) {
+            return {};
+        }
+        constexpr std::int32_t kFallbackW = 48;
+        constexpr std::int32_t kFallbackH = 6;
+        return RectI{frame.x + (frame.width - kFallbackW) / 2, frame.y + frame.height - kFallbackH, kFallbackW,
+                     kFallbackH};
+    }
+    constexpr std::int32_t kFallbackW = 48;
+    constexpr std::int32_t kFallbackH = 6;
+    const std::int32_t w = std::min(kFallbackW, std::max<std::int32_t>(1, outGeom.width));
+    const std::int32_t h = std::min(kFallbackH, std::max<std::int32_t>(1, outGeom.height));
+    const std::int32_t viewCenterX =
+        vh->geometry.isEmpty() ? (outGeom.x + outGeom.width / 2) : (vh->geometry.x + vh->geometry.width / 2);
+    const std::int32_t minX = outGeom.x;
+    const std::int32_t maxX = outGeom.x + std::max<std::int32_t>(0, outGeom.width - w);
+    const std::int32_t clampedX = std::clamp(viewCenterX - w / 2, minX, maxX);
+    return RectI{clampedX, outGeom.y + outGeom.height - h, w, h};
+}
+
+GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
+{
+    if (!m_effectsConfig.animationsEnabled || m_effectsConfig.windowAnimMs == 0 || m_shuttingDown) {
+        return {};
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped || vh->minimized || vh->geometry.isEmpty() || !vh->viewRootNode.isValid()
+        || !isViewVisibleOnActiveWorkspace(viewId)) {
+        return {};
+    }
+    cancelLayoutCrossfade(viewId);
+    float initialOpacity = 1.0f;
+    if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
+        initialOpacity = std::clamp(tr->curOpacity, 0.0f, 1.0f);
+        if (initialOpacity < 0.01f) {
+            return {};
+        }
+    }
+    float savedRootOpacity = 1.0f;
+    if (const NodeHot* const rnh = m_scene.hot(vh->viewRootNode)) {
+        savedRootOpacity = rnh->opacity;
+    }
+    const bool temporarilyResetOpacity = (savedRootOpacity < 0.999f);
+    if (temporarilyResetOpacity) {
+        m_scene.setOpacity(vh->viewRootNode, 1.0f);
+    }
+    SnapshotCaptureResult cap;
+    const bool captured =
+        captureViewComposite(viewId, SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::IncludeDecorations, cap);
+    if (temporarilyResetOpacity) {
+        m_scene.setOpacity(vh->viewRootNode, savedRootOpacity);
+    }
+    if (!captured) {
+        return {};
+    }
+    if (cap.canvasRect.isEmpty()) {
+        cap.canvasRect = vh->geometry;
+    }
+    if (cap.frameRect.isEmpty()) {
+        cap.frameRect = vh->geometry;
+    }
+
+    const NodeId ghostNode = m_scene.createNode(NodeKind::Snapshot, m_layerWindows, "close-ghost");
+    if (!ghostNode.isValid()) {
+        if (m_snapshotHooks.onReleaseSnapshot) {
+            m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, cap.textureId);
+        }
+        return {};
+    }
+    // Preserve exact stacking slot by placing right beside the closing view before viewRootNode is disabled/destroyed.
+    m_scene.placeBefore(ghostNode, vh->viewRootNode);
+
+    GhostHot hot;
+    hot.sceneNode = ghostNode;
+    hot.output = vh->output;
+    hot.workspace = vh->workspace;
+    hot.sourceView = {}; // Detached from ViewId lifetime on close
+    hot.frameRect = cap.frameRect;
+    hot.canvasRect = cap.canvasRect;
+    hot.snapshotTextureId = cap.textureId;
+    hot.bufferTransform = cap.bufferTransform;
+    hot.formatFlags = cap.formatFlags;
+    hot.fromScaleX = 1.0f;
+    hot.fromScaleY = 1.0f;
+    hot.toScaleX = 0.94f;
+    hot.toScaleY = 0.94f;
+    hot.fromOpacity = initialOpacity;
+    hot.toOpacity = 0.0f;
+    hot.curScaleX = 1.0f;
+    hot.curScaleY = 1.0f;
+    hot.curOpacity = initialOpacity;
+    hot.progress = 0.0f;
+    hot.startTimeNs = currentMonotonicNs();
+    hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+    hot.kind = GhostKind::Close;
+    hot.isReversed = true;
+    hot.isCompositeTexture = cap.isComposite;
+    hot.sticky = vh->sticky;
+    hot.active = true;
+
+    GhostCold cold;
+    if (const ViewCold* const vc = m_views.cold(viewId)) {
+        cold.debugLabel = vc->title.empty() ? vc->appId : vc->title;
+    }
+
+    const GhostId gid = m_ghosts.emplace(std::move(hot), std::move(cold));
+    m_scene.setView(ghostNode, ViewId{}); // Non-interactive
+    m_scene.setGhost(ghostNode, gid);
+    m_scene.setExternalTextureId(ghostNode, cap.textureId);
+    m_scene.setGeometry(ghostNode, cap.canvasRect);
+    m_scene.setOpacity(ghostNode, initialOpacity);
+    m_scene.setEnabled(ghostNode, true);
+    damageGlobalRect(cap.canvasRect);
+    return gid;
+}
+
+void Compositor::destroyGhost(GhostId ghostId)
+{
+    const GhostHot* const gh = m_ghosts.hot(ghostId);
+    if (!gh) {
+        return;
+    }
+    const RectI bounds = gh->transformedBounds();
+    const NodeId sceneNode = gh->sceneNode;
+    const std::uint64_t texId = gh->snapshotTextureId;
+    m_ghosts.erase(ghostId);
+    if (sceneNode.isValid()) {
+        m_scene.setEnabled(sceneNode, false);
+        m_scene.setExternalTextureId(sceneNode, 0);
+        m_scene.setGhost(sceneNode, GhostId{});
+        m_scene.destroyNode(sceneNode);
+    }
+    if (texId != 0 && m_snapshotHooks.onReleaseSnapshot) {
+        m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, texId);
+    }
+    if (!bounds.isEmpty()) {
+        damageGlobalRect(bounds);
+    }
+}
+
+void Compositor::cancelGhostsForView(ViewId viewId)
+{
+    if (!viewId.isValid()) {
+        return;
+    }
+    std::vector<GhostId> toRemove;
+    for (const GhostId gid : m_ghosts.ids()) {
+        if (const GhostHot* const gh = m_ghosts.hot(gid); gh && gh->sourceView == viewId) {
+            toRemove.push_back(gid);
+        }
+    }
+    for (const GhostId gid : toRemove) {
+        destroyGhost(gid);
+    }
+}
+
+void Compositor::destroyGhostsForOutput(OutputId outputId)
+{
+    if (!outputId.isValid()) {
+        return;
+    }
+    std::vector<GhostId> toRemove;
+    for (const GhostId gid : m_ghosts.ids()) {
+        if (const GhostHot* const gh = m_ghosts.hot(gid); gh && gh->output == outputId) {
+            toRemove.push_back(gid);
+        }
+    }
+    for (const GhostId gid : toRemove) {
+        destroyGhost(gid);
+    }
+}
+
+void Compositor::destroyAllGhosts()
+{
+    const std::vector<GhostId> all(m_ghosts.ids().begin(), m_ghosts.ids().end());
+    for (const GhostId gid : all) {
+        destroyGhost(gid);
+    }
+}
+
+void Compositor::releaseAllGhostsAndSnapshots()
+{
+    destroyAllGhosts();
+    cancelAllLayoutCrossfades();
+}
+
+void Compositor::syncGhostVisibility()
+{
+    for (const GhostId gid : m_ghosts.ids()) {
+        const GhostHot* const gh = m_ghosts.hot(gid);
+        if (!gh || !gh->sceneNode.isValid()) {
+            continue;
+        }
+        const bool visible = gh->active
+            && (gh->sticky || !m_activeWorkspace.isValid() || !gh->workspace.isValid()
+                || gh->workspace == m_activeWorkspace);
+        m_scene.setEnabled(gh->sceneNode, visible);
+    }
 }
 
 bool Compositor::advanceEffects(std::uint64_t nowNs)
 {
-    // 1. 2D view transformers (open / fade / scale, z = 1).
+    // 1. 2D view transformers (open / minimize / unminimize, z = 1).
+    auto transformViewBounds = [](const RectI& base, const RectI& pivot, const Transform2DState& tr) noexcept -> RectI {
+        if (base.isEmpty()) {
+            return base;
+        }
+        const RectI p = pivot.isEmpty() ? base : pivot;
+        const double cx = static_cast<double>(p.x) + static_cast<double>(p.width) * 0.5;
+        const double cy = static_cast<double>(p.y) + static_cast<double>(p.height) * 0.5;
+        const double nx0 = cx + (static_cast<double>(base.x) - cx) * tr.curScaleX + tr.curOffsetX;
+        const double ny0 = cy + (static_cast<double>(base.y) - cy) * tr.curScaleY + tr.curOffsetY;
+        const double nx1 = cx + (static_cast<double>(base.right64()) - cx) * tr.curScaleX + tr.curOffsetX;
+        const double ny1 = cy + (static_cast<double>(base.bottom64()) - cy) * tr.curScaleY + tr.curOffsetY;
+        return RectI::fromEdges(
+            static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
+            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
+    };
     for (auto it = m_transform2Ds.begin(); it != m_transform2Ds.end();) {
         const ViewHot* const vh = m_views.hot(it->view);
         if (!vh || !vh->viewRootNode.isValid()) {
             it = m_transform2Ds.erase(it);
             continue;
         }
+        const RectI baseBounds = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+        const RectI prevBounds = transformViewBounds(baseBounds, vh->geometry, *it);
         const bool running = it->step(nowNs);
+        const RectI curBounds = transformViewBounds(baseBounds, vh->geometry, *it);
         m_scene.setOpacity(vh->viewRootNode, it->curOpacity);
-        if (!vh->geometry.isEmpty()) {
-            damageGlobalRect(vh->geometry);
+        if (!prevBounds.isEmpty()) {
+            damageGlobalRect(prevBounds);
         }
-        if (!vh->ssdBounds.isEmpty()) {
-            damageGlobalRect(vh->ssdBounds);
+        if (!curBounds.isEmpty()) {
+            damageGlobalRect(curBounds);
         }
         if (!running) {
+            const ViewId finishedView = it->view;
+            const TransformAnimationKind finishedKind = it->kind;
             m_scene.setOpacity(vh->viewRootNode, 1.0f);
             it = m_transform2Ds.erase(it);
+            if (finishedKind == TransformAnimationKind::Minimize) {
+                syncViewVisibility(finishedView);
+            }
         } else {
             ++it;
         }
+    }
+
+    // 1b. Detached snapshot ghosts (close / minimize legs decoupled from ViewId lifetime).
+    std::vector<GhostId> finishedGhosts;
+    for (const GhostId gid : m_ghosts.ids()) {
+        GhostHot* const gh = m_ghosts.hot(gid);
+        if (!gh) {
+            continue;
+        }
+        const RectI prevBounds = gh->transformedBounds();
+        const bool running = gh->step(nowNs);
+        const RectI curBounds = gh->transformedBounds();
+        if (gh->sceneNode.isValid()) {
+            m_scene.setOpacity(gh->sceneNode, gh->curOpacity);
+        }
+        if (!prevBounds.isEmpty()) {
+            damageGlobalRect(prevBounds);
+        }
+        if (!curBounds.isEmpty()) {
+            damageGlobalRect(curBounds);
+        }
+        if (!running) {
+            finishedGhosts.push_back(gid);
+        }
+    }
+    for (const GhostId gid : finishedGhosts) {
+        destroyGhost(gid);
     }
 
     // 2. Animated layout crossfades (stretched snapshot + fade, never during drag).
@@ -519,8 +856,8 @@ bool Compositor::viewHasNonOpaqueEffect(ViewId viewId) const noexcept
         return true;
     }
     if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
-        if (tr->curOpacity < 0.999f || std::abs(tr->curScaleX - 1.0f) > 1e-3f
-            || std::abs(tr->curScaleY - 1.0f) > 1e-3f) {
+        if (tr->curOpacity < 0.999f || std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f
+            || std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f) {
             return true;
         }
     }
@@ -529,6 +866,7 @@ bool Compositor::viewHasNonOpaqueEffect(ViewId viewId) const noexcept
 
 void Compositor::clearViewEffects(ViewId viewId)
 {
+    cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
     const std::size_t prevTr = m_transform2Ds.size();
     m_transform2Ds.erase(std::remove_if(m_transform2Ds.begin(), m_transform2Ds.end(),

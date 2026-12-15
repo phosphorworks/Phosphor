@@ -475,6 +475,7 @@ struct ViewHot
     RectI preMaximizedGeometry;
     RectI preFullscreenGeometry;
     RectI ssdBounds;
+    RectI iconGeometry; ///< Optional panel/taskbar icon rect for minimize/unminimize animations (iIconRect)
     ViewSizeHints sizeHints{};
     std::uint64_t lastTitleBarClickMs = 0;
     bool mapped = false;
@@ -534,6 +535,9 @@ struct SnapshotHooks
     std::uint64_t (*onCaptureViewSnapshot)(void* userData, ViewId viewId) = nullptr;
     /// Release a previously captured snapshot external texture ID.
     void (*onReleaseSnapshot)(void* userData, std::uint64_t snapshotId) = nullptr;
+    /// Capture a full decorated or plain view snapshot (sync or deferred per @p flags).
+    bool (*onCaptureViewComposite)(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
+                                   SnapshotCaptureResult* outResult) = nullptr;
 };
 
 /// Plain function-pointer observer for Qt/GPU boundaries (no QObject in core).
@@ -1242,6 +1246,9 @@ public:
     bool setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure = false);
     bool setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure = false, OutputId targetOutput = {});
     bool setViewMinimized(ViewId viewId, bool minimized);
+    bool setViewIconGeometry(ViewId viewId, const RectI& iconRect);
+    [[nodiscard]] RectI viewIconGeometry(ViewId viewId) const noexcept;
+    [[nodiscard]] RectI resolveMinimizeIconRect(ViewId viewId) const noexcept;
     bool setViewSticky(ViewId viewId, bool sticky);
     bool setViewKeepAbove(ViewId viewId, bool keepAbove);
     bool setViewKeepBelow(ViewId viewId, bool keepBelow);
@@ -1283,8 +1290,21 @@ public:
 
     /// Cancel all active layout crossfades and release their GPU snapshots (called before device reset).
     void cancelAllLayoutCrossfades();
+    /// Release all active detached ghost snapshots and layout crossfades (called before GPU device reset).
+    void releaseAllGhostsAndSnapshots();
 
-    /// Advance active 2D transformers, layout crossfades, wobbly meshes, and workspace streams.
+    /// Detached ghost snapshot table (close/minimize animations decoupled from ViewId lifetime).
+    [[nodiscard]] const SlotMap<GhostId, GhostHot, GhostCold>& ghosts() const noexcept
+    {
+        return m_ghosts;
+    }
+    [[nodiscard]] std::size_t ghostCount() const noexcept
+    {
+        return m_ghosts.size();
+    }
+    [[nodiscard]] const GhostHot* activeGhost(GhostId id) const noexcept;
+
+    /// Advance active 2D transformers, ghosts, layout crossfades, wobbly meshes, and workspace streams.
     /// Returns true if any effect is still animating.
     bool advanceEffects(std::uint64_t nowNs);
     [[nodiscard]] bool hasActiveEffects() const noexcept;
@@ -1344,6 +1364,23 @@ public:
                               std::uint32_t durationMs);
     /// Cancel any active layout crossfade on @p viewId (called on drag start or teardown).
     void cancelLayoutCrossfade(ViewId viewId);
+    /// Capture a view composite snapshot using the installed SnapshotHooks.
+    [[nodiscard]] bool captureViewComposite(ViewId viewId, SnapshotCaptureFlags flags,
+                                            SnapshotCaptureResult& outResult) const;
+    /// Spawn a detached close ghost if animations are enabled and @p viewId is visible.
+    GhostId spawnCloseGhostIfEligible(ViewId viewId);
+    /// Cancel any active minimize/unminimize ghosts referencing @p viewId.
+    void cancelGhostsForView(ViewId viewId);
+    /// Destroy one detached ghost and release its GPU snapshot.
+    void destroyGhost(GhostId ghostId);
+    /// Destroy all detached ghosts bound to @p outputId.
+    void destroyGhostsForOutput(OutputId outputId);
+    /// Destroy all detached ghosts and release their GPU snapshots.
+    void destroyAllGhosts();
+    /// Sync ghost scene-node visibility against the active workspace.
+    void syncGhostVisibility();
+    /// True if @p viewId currently has a paint-retained minimize Transform2D animation running.
+    [[nodiscard]] bool hasActiveMinimizeTransform(ViewId viewId) const noexcept;
     /// Sync optional ext-background-effect-v1 blur node for @p surfaceId.
     void syncSurfaceBackgroundBlur(SurfaceId surfaceId);
     /// Clean up all active effects/transformers referencing @p viewId.
@@ -1937,6 +1974,7 @@ private:
     DecorationMode m_decorationMode = DecorationMode::ServerSide;
     DecorationStyle m_decorationStyle{};
     EffectsConfig m_effectsConfig{};
+    SlotMap<GhostId, GhostHot, GhostCold> m_ghosts;
     std::vector<Transform2DState> m_transform2Ds;
     std::vector<LayoutCrossfadeState> m_layoutCrossfades;
     std::vector<WobblyMesh> m_wobblyMeshes;
