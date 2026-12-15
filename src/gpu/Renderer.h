@@ -6,6 +6,7 @@
 #include <core/FramePlan.h>
 #include <core/Handle.h>
 #include <gpu/ClientDmabufPool.h>
+#include <gpu/CustomShaderRenderer.h>
 #include <gpu/DmabufSwapchain.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/HeadlessSwapchain.h>
@@ -160,6 +161,42 @@ public:
     /// Capture the last presented framebuffer of @p outputId into @p outImage.
     /// If the output has not been rendered yet, forces one frame first.
     [[nodiscard]] bool captureOutput(Compositor& compositor, OutputId outputId, QImage& outImage);
+
+    using PlanAugmentCallback = void (*)(void* userData, const Compositor& compositor, OutputFramePlan& plan);
+
+    /// Register an optional callback invoked after an output frame plan is built so
+    /// animation legs, surface decoration chains, and pointer trail passes can append
+    /// custom shader draw items before GPU execution.
+    void setPlanAugmentCallback(PlanAugmentCallback cb, void* userData) noexcept
+    {
+        m_planAugmentCb = cb;
+        m_planAugmentUserData = userData;
+    }
+
+    [[nodiscard]] CustomShaderRenderer& customShaders() noexcept
+    {
+        return m_customShaders;
+    }
+
+    [[nodiscard]] const CustomShaderRenderer& customShaders() const noexcept
+    {
+        return m_customShaders;
+    }
+
+    [[nodiscard]] AsyncShaderBaker& shaderBaker() noexcept
+    {
+        return m_customShaders.baker();
+    }
+
+    [[nodiscard]] UserTextureCache& userTextureCache() noexcept
+    {
+        return m_customShaders.userTextures();
+    }
+
+    void setAudioSpectrum(std::span<const float> spectrum)
+    {
+        m_customShaders.setAudioSpectrum(spectrum);
+    }
 
     [[nodiscard]] const RendererStats& stats() const noexcept
     {
@@ -327,9 +364,11 @@ private:
         std::uint32_t uboSlot = 0;
         std::uint32_t liveKawaseFirstSlot = 0;
         std::uint32_t liveKawasePassCount = 0;
+        std::size_t planDrawIndex = 0;
         bool blendEnabled = false;
         bool useColorShader = false;
         bool useYuvShader = false;
+        bool isCustomShader = false;
     };
 
     struct AcquiredTarget
@@ -479,6 +518,9 @@ private:
     BeforeDeviceResetCallback m_beforeDeviceResetCb = nullptr;
     AfterDeviceResetCallback m_afterDeviceResetCb = nullptr;
     void* m_deviceResetUserData = nullptr;
+    PlanAugmentCallback m_planAugmentCb = nullptr;
+    void* m_planAugmentUserData = nullptr;
+    CustomShaderRenderer m_customShaders;
     bool m_pendingDeviceLost = false;
     std::vector<BufferId> m_frameDmabufScratch;
     std::vector<AcquiredTarget> m_acquiredTargetsScratch;

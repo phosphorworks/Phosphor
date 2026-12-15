@@ -253,9 +253,12 @@ void Compositor::shutdown()
     clearOverlayPointerFocus();
     m_overlayInputHooks = OverlayInputHooks{};
 
-    if (m_observer.onOutputRemoved || m_placementObserver.onOutputRemoved) {
+    if (m_motionHooks.onOutputRemoved || m_observer.onOutputRemoved || m_placementObserver.onOutputRemoved) {
         const std::vector<OutputId> remainingOutputs = m_outputs.ids();
         for (const OutputId oid : remainingOutputs) {
+            if (m_motionHooks.onOutputRemoved) {
+                m_motionHooks.onOutputRemoved(m_motionHooks.userData, oid);
+            }
             if (m_placementObserver.onOutputRemoved) {
                 m_placementObserver.onOutputRemoved(m_placementObserver.userData, oid);
             }
@@ -265,6 +268,19 @@ void Compositor::shutdown()
         }
     }
 
+    for (Transform2DState& tr : m_transform2Ds) {
+        destroyMotionTrack(tr.motionTrackId);
+    }
+    for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
+        destroyMotionTrack(cf.motionTrackId);
+    }
+    for (const GhostId gid : m_ghosts.ids()) {
+        if (GhostHot* const gh = m_ghosts.hot(gid)) {
+            destroyMotionTrack(gh->motionTrackId);
+        }
+    }
+    destroyMotionTrack(m_workspaceStream.motionTrackId);
+    m_motionHooks = MotionHooks{};
     m_xwaylandHooks = XwaylandHooks{};
     m_imageCaptureHooks = ImageCaptureHooks{};
     m_displayPolicyObserver = DisplayPolicyObserver{};
@@ -1234,6 +1250,9 @@ bool Compositor::removeOutput(OutputId id)
         focusLockSurface();
     } else if (closedAnyLayer) {
         updateLayerKeyboardFocus();
+    }
+    if (m_motionHooks.onOutputRemoved) {
+        m_motionHooks.onOutputRemoved(m_motionHooks.userData, id);
     }
     if (m_placementObserver.onOutputRemoved) {
         m_placementObserver.onOutputRemoved(m_placementObserver.userData, id);
@@ -5672,6 +5691,7 @@ bool Compositor::removeWorkspace(WorkspaceId id)
     }
     if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide
         && (m_workspaceStream.fromWorkspace == id || m_workspaceStream.toWorkspace == id)) {
+        destroyMotionTrack(m_workspaceStream.motionTrackId);
         m_workspaceStream.mode =
             m_workspaceStream.overviewActive ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
         m_workspaceStream.fromWorkspace = {};
@@ -5728,12 +5748,15 @@ bool Compositor::activateWorkspace(WorkspaceId id)
         && !m_workspaceStream.overviewActive) {
         const std::uint32_t prevPos = workspacePosition(prevWs);
         const std::uint32_t nextPos = workspacePosition(id);
+        destroyMotionTrack(m_workspaceStream.motionTrackId);
         m_workspaceStream.mode = WorkspaceStreamMode::SwitchSlide;
         m_workspaceStream.fromWorkspace = prevWs;
         m_workspaceStream.toWorkspace = id;
         m_workspaceStream.slideDirection = (nextPos >= prevPos) ? 1 : -1;
         m_workspaceStream.startTimeNs = currentMonotonicNs();
         m_workspaceStream.durationNs = static_cast<std::uint64_t>(m_effectsConfig.workspaceSwitchMs) * 1'000'000ULL;
+        m_workspaceStream.motionTrackId =
+            startMotionTrack(OutputId{}, MotionEventKind::WorkspaceSwitch, m_effectsConfig.workspaceSwitchMs);
         m_workspaceStream.progress = 0.0f;
     }
 
@@ -6284,6 +6307,11 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     // Cancel any in-flight minimize/unminimize ghost, layout crossfade, or 2D transform on this view.
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
+    for (Transform2DState& s : m_transform2Ds) {
+        if (s.view == viewId) {
+            destroyMotionTrack(s.motionTrackId);
+        }
+    }
     m_transform2Ds.erase(std::remove_if(m_transform2Ds.begin(), m_transform2Ds.end(),
                                         [viewId](const Transform2DState& s) {
                                             return s.view == viewId;
@@ -6350,6 +6378,8 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 hot.progress = 0.0f;
                 hot.startTimeNs = currentMonotonicNs();
                 hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+                hot.motionTrackId =
+                    startMotionTrack(vh->output, MotionEventKind::WindowMinimize, m_effectsConfig.windowAnimMs);
                 hot.kind = GhostKind::Minimize;
                 hot.isReversed = true;
                 hot.isCompositeTexture = cap.isComposite;
@@ -6398,6 +6428,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.progress = 0.0f;
         tr.startTimeNs = currentMonotonicNs();
         tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+        tr.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowMinimize, m_effectsConfig.windowAnimMs);
         tr.kind = TransformAnimationKind::Minimize;
         tr.isReversed = true;
         tr.active = true;
@@ -6428,6 +6459,8 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.progress = 0.0f;
         tr.startTimeNs = currentMonotonicNs();
         tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+        tr.motionTrackId =
+            startMotionTrack(vh->output, MotionEventKind::WindowUnminimize, m_effectsConfig.windowAnimMs);
         tr.kind = TransformAnimationKind::Unminimize;
         tr.isReversed = false;
         tr.active = true;
@@ -8494,6 +8527,7 @@ void Compositor::setSessionLocked(bool locked)
 
     if (locked) {
         const bool wasOverview = m_workspaceStream.overviewActive;
+        destroyMotionTrack(m_workspaceStream.motionTrackId);
         m_workspaceStream.mode = WorkspaceStreamMode::None;
         m_workspaceStream.overviewActive = false;
         m_workspaceStream.fromWorkspace = {};

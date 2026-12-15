@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <core/Effects.h>
+#include <core/Handle.h>
+
+#include <PhosphorAnimation/AnimatedValue.h>
+#include <PhosphorAnimation/CurveLoader.h>
+#include <PhosphorAnimation/CurveRegistry.h>
+#include <PhosphorAnimation/IMotionClock.h>
+#include <PhosphorAnimation/ProfilePaths.h>
+#include <PhosphorAnimation/ProfileTree.h>
+#include <PhosphorAnimation/RetargetPolicy.h>
+#include <PhosphorAnimation/ShaderProfileTree.h>
+#include <PhosphorAnimation/Spring.h>
+#include <PhosphorAnimation/StaggerTimer.h>
+#include <PhosphorShaders/ShaderPresetStore.h>
+
+#include <QObject>
+#include <QString>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+
+namespace Phosphor {
+
+class Compositor;
+
+/**
+ * @brief Per-output page-flip motion clock implementing PhosphorAnimation::IMotionClock.
+ *
+ * Advances monotonically from each output's page-flip or frame tick timestamp and
+ * reports its nominal refresh rate in Hz so mixed-refresh outputs stay smooth.
+ */
+class OutputClock final : public PhosphorAnimation::IMotionClock
+{
+public:
+    using FrameRequestCallback = std::function<void(OutputId)>;
+
+    explicit OutputClock(OutputId outputId, qreal refreshHz = 60.0, FrameRequestCallback onRequestFrame = nullptr);
+    ~OutputClock() override = default;
+
+    /// Advance the clock timestamp to @p nowNs (clamped monotonically) and update nominal @p refreshHz.
+    void tick(std::uint64_t nowNs, qreal refreshHz) noexcept;
+
+    [[nodiscard]] std::chrono::nanoseconds now() const override
+    {
+        return m_now;
+    }
+
+    [[nodiscard]] qreal refreshRate() const override
+    {
+        return m_refreshHz;
+    }
+
+    void requestFrame() override;
+
+    [[nodiscard]] const void* epochIdentity() const override
+    {
+        return PhosphorAnimation::IMotionClock::steadyClockEpoch();
+    }
+
+    [[nodiscard]] OutputId outputId() const noexcept
+    {
+        return m_outputId;
+    }
+
+    [[nodiscard]] bool frameRequested() const noexcept
+    {
+        return m_frameRequested;
+    }
+
+    void clearFrameRequested() noexcept
+    {
+        m_frameRequested = false;
+    }
+
+private:
+    OutputId m_outputId;
+    std::chrono::nanoseconds m_now{0};
+    qreal m_refreshHz = 60.0;
+    bool m_frameRequested = false;
+    FrameRequestCallback m_onRequestFrame;
+};
+
+/**
+ * @brief Compositor motion runtime bridging PhosphorAnimation::Core and Compositor::MotionHooks.
+ *
+ * Owns per-output OutputClocks, CurveRegistry, CurveLoader, ProfileTree, ShaderProfileTree,
+ * ShaderPresetStore, and active AnimatedValue<double> tracks with velocity-preserving retargeting.
+ */
+class MotionRuntime
+{
+public:
+    using FrameRequestCallback = OutputClock::FrameRequestCallback;
+
+    MotionRuntime();
+    ~MotionRuntime();
+
+    MotionRuntime(const MotionRuntime&) = delete;
+    MotionRuntime& operator=(const MotionRuntime&) = delete;
+    MotionRuntime(MotionRuntime&&) = delete;
+    MotionRuntime& operator=(MotionRuntime&&) = delete;
+
+    /// Set callback invoked when an OutputClock requests a repaint frame.
+    void setFrameRequestCallback(FrameRequestCallback callback);
+
+    /// Install MotionHooks on @p compositor so effect legs run on PhosphorAnimation::Core.
+    void attachCompositor(Compositor& compositor);
+    void detachCompositor(Compositor& compositor);
+
+    /// Per-output clock lifecycle.
+    OutputClock& ensureOutputClock(OutputId outputId, qreal refreshHz = 60.0);
+    [[nodiscard]] OutputClock* outputClock(OutputId outputId) noexcept;
+    [[nodiscard]] const OutputClock* outputClock(OutputId outputId) const noexcept;
+    void tickOutputClock(OutputId outputId, std::uint64_t nowNs, qreal refreshHz);
+    void removeOutputClock(OutputId outputId);
+
+    /// Motion tracks (0.0 -> 1.0 by default, retargetable with PreserveVelocity).
+    [[nodiscard]] std::uint64_t startTrack(OutputId outputId, const QString& eventPath,
+                                           std::uint32_t fallbackDurationMs, double fromValue = 0.0,
+                                           double toValue = 1.0);
+    [[nodiscard]] std::uint64_t startTrack(OutputId outputId, MotionEventKind eventKind,
+                                           std::uint32_t fallbackDurationMs);
+    bool retargetTrack(std::uint64_t trackId, double newTarget,
+                       PhosphorAnimation::RetargetPolicy policy = PhosphorAnimation::RetargetPolicy::PreserveVelocity);
+    bool rebindTrackOutput(std::uint64_t trackId, OutputId newOutputId);
+    bool stepTrack(std::uint64_t trackId, float& outProgress, bool& outActive);
+    void destroyTrack(std::uint64_t trackId);
+    [[nodiscard]] std::size_t activeTrackCount() const noexcept
+    {
+        return m_tracks.size();
+    }
+
+    /// Resolve a motion or shader profile for @p eventPath.
+    [[nodiscard]] PhosphorAnimation::Profile resolveProfile(const QString& eventPath,
+                                                            std::uint32_t fallbackDurationMs = 180) const;
+    [[nodiscard]] PhosphorAnimationShaders::ShaderProfile resolveShaderProfile(const QString& eventPath) const;
+
+    /// Load JSON motion curves from @p directory into the owned CurveRegistry.
+    int loadCurvesFromDirectory(const QString& directory,
+                                PhosphorAnimation::LiveReload liveReload = PhosphorAnimation::LiveReload::Off);
+
+    /// Reduced-motion clamp: clamps springs to omega >= 60 and zeta >= 1.0.
+    void setReducedMotion(bool reduced) noexcept
+    {
+        m_reducedMotion = reduced;
+    }
+    [[nodiscard]] bool reducedMotion() const noexcept
+    {
+        return m_reducedMotion;
+    }
+
+    /// Run a staggered or immediate cascade using PhosphorAnimation::applyStaggeredOrImmediate.
+    void runStaggered(int count, PhosphorAnimation::SequenceMode mode, int staggerIntervalMs,
+                      const std::function<void(int)>& applyFn, const std::function<void()>& onComplete = nullptr);
+
+    /// Map a Qt-free core MotionEventKind to its ProfilePaths dot-path.
+    [[nodiscard]] static QString eventPathForKind(MotionEventKind kind);
+
+    [[nodiscard]] PhosphorAnimation::CurveRegistry& curveRegistry() noexcept
+    {
+        return m_curveRegistry;
+    }
+    [[nodiscard]] const PhosphorAnimation::CurveRegistry& curveRegistry() const noexcept
+    {
+        return m_curveRegistry;
+    }
+    [[nodiscard]] PhosphorAnimation::ProfileTree& profileTree() noexcept
+    {
+        return m_profileTree;
+    }
+    [[nodiscard]] const PhosphorAnimation::ProfileTree& profileTree() const noexcept
+    {
+        return m_profileTree;
+    }
+    [[nodiscard]] PhosphorAnimationShaders::ShaderProfileTree& shaderProfileTree() noexcept
+    {
+        return m_shaderProfileTree;
+    }
+    [[nodiscard]] const PhosphorAnimationShaders::ShaderProfileTree& shaderProfileTree() const noexcept
+    {
+        return m_shaderProfileTree;
+    }
+    [[nodiscard]] PhosphorShaders::ShaderPresetStore& presetStore() noexcept
+    {
+        return m_presetStore;
+    }
+    [[nodiscard]] const PhosphorShaders::ShaderPresetStore& presetStore() const noexcept
+    {
+        return m_presetStore;
+    }
+
+private:
+    struct Track
+    {
+        OutputId output;
+        QString eventPath;
+        PhosphorAnimation::AnimatedValue<double> value;
+    };
+
+    static void handleTickOutputClock(void* ud, OutputId outputId, std::uint64_t nowNs, double refreshHz);
+    static std::uint64_t handleStartTrack(void* ud, OutputId outputId, MotionEventKind kind, std::uint32_t durationMs);
+    static bool handleRetargetTrack(void* ud, std::uint64_t trackId, double newTarget);
+    static bool handleStepTrack(void* ud, std::uint64_t trackId, float* outProgress, bool* outActive);
+    static void handleDestroyTrack(void* ud, std::uint64_t trackId);
+    static void handleOutputRemoved(void* ud, OutputId outputId);
+
+    QObject m_staggerContext;
+    FrameRequestCallback m_onFrameRequest;
+    PhosphorAnimation::CurveRegistry m_curveRegistry;
+    PhosphorAnimation::CurveLoader m_curveLoader;
+    PhosphorAnimation::ProfileTree m_profileTree;
+    PhosphorAnimationShaders::ShaderProfileTree m_shaderProfileTree;
+    PhosphorShaders::ShaderPresetStore m_presetStore;
+    bool m_reducedMotion = false;
+
+    std::unique_ptr<OutputClock> m_fallbackClock;
+    std::unordered_map<OutputId, std::unique_ptr<OutputClock>> m_outputClocks;
+    std::uint64_t m_nextTrackId = 1;
+    std::unordered_map<std::uint64_t, Track> m_tracks;
+};
+
+} // namespace Phosphor

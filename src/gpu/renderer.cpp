@@ -404,6 +404,11 @@ bool Renderer::init(GpuDevice* device)
         (void)m_dmabufPool.init(m_device);
     }
 
+    if (!m_customShaders.init(m_device)) {
+        shutdown();
+        return false;
+    }
+
     m_staticUploaded = false;
     m_initialized = true;
     return true;
@@ -1008,6 +1013,9 @@ bool Renderer::handleImportDmabuf(void* userData, BufferId bufferId, const Clien
 void Renderer::handleDestroyDmabuf(void* userData, BufferId bufferId)
 {
     if (auto* self = static_cast<Renderer*>(userData)) {
+        if (ClientDmabufPool::ImportedEntry* dm = self->m_dmabufPool.entry(bufferId); dm && dm->texture) {
+            self->m_customShaders.invalidateExternalTexture(dm->texture.get());
+        }
         self->m_dmabufPool.destroyBuffer(bufferId, self->m_frameSerial);
     }
 }
@@ -1030,6 +1038,7 @@ void Renderer::shutdown()
     }
 
     m_dmabufPool.shutdown();
+    m_customShaders.onBeforeDeviceReset();
     m_transientOffscreenSrbs.clear();
     m_pipelines.clear();
     m_compositeCompatRpDesc.reset();
@@ -1077,6 +1086,8 @@ void Renderer::shutdown()
     m_beforeDeviceResetCb = nullptr;
     m_afterDeviceResetCb = nullptr;
     m_deviceResetUserData = nullptr;
+    m_planAugmentCb = nullptr;
+    m_planAugmentUserData = nullptr;
     m_pendingDeviceLost = false;
     m_staticUploaded = false;
     m_initialized = false;
@@ -1193,6 +1204,9 @@ void Renderer::onSurfaceDestroyed(SurfaceId id)
     if (it == m_surfaceTextures.end()) {
         return;
     }
+    if (it->second.texture) {
+        m_customShaders.invalidateExternalTexture(it->second.texture.get());
+    }
     if (m_device) {
         m_device->deferredDestroy().enqueue(std::move(it->second.srb), m_frameSerial);
         m_device->deferredDestroy().enqueue(std::move(it->second.texture), m_frameSerial);
@@ -1220,6 +1234,9 @@ void Renderer::updateExternalTexture(std::uint64_t id, QRhiTexture* texture, boo
         return;
     }
     if (it->second.texture != texture) {
+        if (it->second.texture) {
+            m_customShaders.invalidateExternalTexture(it->second.texture);
+        }
         if (m_device && it->second.srb) {
             m_device->deferredDestroy().enqueue(std::move(it->second.srb), m_frameSerial);
         } else {
@@ -1236,6 +1253,9 @@ void Renderer::unregisterExternalTexture(std::uint64_t id)
     auto it = m_externalTextures.find(id);
     if (it == m_externalTextures.end()) {
         return;
+    }
+    if (it->second.texture) {
+        m_customShaders.invalidateExternalTexture(it->second.texture);
     }
     if (m_device && it->second.srb) {
         m_device->deferredDestroy().enqueue(std::move(it->second.srb), m_frameSerial);
@@ -1471,6 +1491,7 @@ Renderer::GammaLutEntry* Renderer::uploadOutputGammaLut(Compositor& compositor, 
             m_device->deferredDestroy().enqueue(std::move(entry.srb), m_frameSerial);
         }
         if (entry.texture) {
+            m_customShaders.invalidateExternalTexture(entry.texture.get());
             m_device->deferredDestroy().enqueue(std::move(entry.texture), m_frameSerial);
         }
         entry.srbSceneTargetId = 0;
@@ -1970,6 +1991,7 @@ Renderer::SurfaceTextureEntry* Renderer::uploadSurfaceShm(Compositor& compositor
             m_device->deferredDestroy().enqueue(std::move(entry.srb), m_frameSerial);
         }
         if (entry.texture) {
+            m_customShaders.invalidateExternalTexture(entry.texture.get());
             m_device->deferredDestroy().enqueue(std::move(entry.texture), m_frameSerial);
         }
         entry.texture = std::move(newTex);
@@ -2388,7 +2410,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         for (const auto& out : plan.outputPasses) {
             for (const auto& item : out.draws) {
                 if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
-                     || item.op == DrawOpKind::BlurBackdrop)
+                     || item.op == DrawOpKind::BlurBackdrop || isCustomShaderDrawOp(item.op))
                     && item.buffer.isValid() && m_dmabufPool.entry(item.buffer)) {
                     m_frameDmabufScratch.push_back(item.buffer);
                 }
@@ -2406,6 +2428,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
         }
     }
+
+    (void)m_customShaders.beginFrame(plan, m_frameSerial);
 
     QRhiCommandBuffer* cb = nullptr;
     const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
@@ -2465,7 +2489,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
         for (const auto& item : out.draws) {
             if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
-                 || item.op == DrawOpKind::BlurBackdrop)
+                 || item.op == DrawOpKind::BlurBackdrop || isCustomShaderDrawOp(item.op))
                 && item.surface.isValid() && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
                 (void)uploadSurfaceShm(compositor, item.surface, cb);
             }
@@ -2707,9 +2731,16 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
         std::uint16_t maxStaticBlurRadius = 0;
         po.draws.reserve(out.draws.size());
-        for (const auto& item : out.draws) {
+        for (std::size_t drawIdx = 0; drawIdx < out.draws.size(); ++drawIdx) {
+            const QuadDrawItem& item = out.draws[drawIdx];
             PreparedDraw pd;
             pd.item = &item;
+            pd.planDrawIndex = drawIdx;
+            if (isCustomShaderDrawOp(item.op)) {
+                pd.isCustomShader = true;
+                po.draws.push_back(pd);
+                continue;
+            }
             const bool solidMaskOrShadow =
                 item.op == DrawOpKind::SolidRect && (!item.cutoutPixels.isEmpty() || item.shadowSoftnessPx > 0.0f);
             pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx)
@@ -3225,6 +3256,50 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
         }
 
+        if (!out.customShaderDraws.empty()) {
+            const CustomTextureLookup texLookup{
+                this,
+                [](void* ud, SurfaceId surfId, BufferId bufId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* self = static_cast<Renderer*>(ud);
+                    if (!self || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (bufId.isValid()) {
+                        if (ClientDmabufPool::ImportedEntry* dm = self->m_dmabufPool.entry(bufId);
+                            dm && dm->acquired && dm->texture) {
+                            *outTex = dm->texture.get();
+                            *outSampler = self->m_sampler.get();
+                            return true;
+                        }
+                    }
+                    if (surfId.isValid()) {
+                        if (const auto sit = self->m_surfaceTextures.find(surfId);
+                            sit != self->m_surfaceTextures.end() && sit->second.texture) {
+                            *outTex = sit->second.texture.get();
+                            *outSampler = self->m_sampler.get();
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                [](void* ud, std::uint64_t extId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* self = static_cast<Renderer*>(ud);
+                    if (!self || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (const auto eit = self->m_externalTextures.find(extId);
+                        eit != self->m_externalTextures.end() && eit->second.texture) {
+                        *outTex = eit->second.texture;
+                        *outSampler = self->m_sampler.get();
+                        return true;
+                    }
+                    return false;
+                },
+            };
+            (void)m_customShaders.prepareFrameDraws(out, cb, sceneRt, sceneRpDesc, po.effectiveHdr, texLookup,
+                                                    m_frameSerial);
+        }
+
         cb->beginPass(sceneRt, passClear, {1.0f, 0});
 
         if (po.hasClear) {
@@ -3246,6 +3321,15 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         // out.renderDamagePx is pairwise disjoint (FixedRectList invariant), so
         // iterating every rect clips accurately without double-blending overlaps.
         for (const auto& pd : po.draws) {
+            if (pd.isCustomShader) {
+                for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
+                    if (m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, sceneRt, sceneRpDesc, out.pixelWidth,
+                                                       out.pixelHeight, out.renderDamagePx[r])) {
+                        ++m_stats.drawsSubmitted;
+                    }
+                }
+                continue;
+            }
             if (pd.item->op == DrawOpKind::BlurBackdrop) {
                 if (pd.item->blur.optimizedStaticBackdrop) {
                     const auto cit = m_staticBlurCaches.find(out.output);
@@ -3822,10 +3906,27 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 if (plan.outputPasses.size() == prevOutCount) {
                     return;
                 }
+                if (m_planAugmentCb) {
+                    OutputFramePlan& outPlan = plan.outputPasses.back();
+                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    if (!outPlan.customShaderDraws.empty()) {
+                        outPlan.directScanoutEligible = false;
+                        outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+                        outPlan.overlayPlane.eligible = false;
+                    }
+                }
             } else {
                 plan.outputPasses.emplace_back(compositor.frameArena().resource());
                 OutputFramePlan& outPlan = plan.outputPasses.back();
                 compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+                if (m_planAugmentCb) {
+                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    if (!outPlan.customShaderDraws.empty()) {
+                        outPlan.directScanoutEligible = false;
+                        outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+                        outPlan.overlayPlane.eligible = false;
+                    }
+                }
                 if (outPlan.renderDamagePx.isEmpty()) {
                     plan.outputPasses.pop_back();
                     return;
@@ -3843,6 +3944,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.debugOverlays.clear();
                         outPlan.staticBackdropDraws.clear();
                         outPlan.wobblyMeshes.clear();
+                        outPlan.customShaderDraws.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
                     }
                     const SurfaceId ovSurf = outPlan.overlayPlane.surface;
@@ -3864,7 +3966,16 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.debugOverlays.clear();
                         outPlan.staticBackdropDraws.clear();
                         outPlan.wobblyMeshes.clear();
+                        outPlan.customShaderDraws.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+                        if (m_planAugmentCb) {
+                            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                            if (!outPlan.customShaderDraws.empty()) {
+                                outPlan.directScanoutEligible = false;
+                                outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+                                outPlan.overlayPlane.eligible = false;
+                            }
+                        }
                     }
                 }
                 if (outPlan.hasStaticBlur && outPlan.maxStaticBlurRadiusPx > 0) {
@@ -3944,10 +4055,27 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             if (plan.outputPasses.size() == prevOutCount) {
                 return;
             }
+            if (m_planAugmentCb) {
+                OutputFramePlan& outPlan = plan.outputPasses.back();
+                m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                if (!outPlan.customShaderDraws.empty()) {
+                    outPlan.directScanoutEligible = false;
+                    outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+                    outPlan.overlayPlane.eligible = false;
+                }
+            }
         } else {
             plan.outputPasses.emplace_back(compositor.frameArena().resource());
             OutputFramePlan& outPlan = plan.outputPasses.back();
             compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
+            if (m_planAugmentCb) {
+                m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                if (!outPlan.customShaderDraws.empty()) {
+                    outPlan.directScanoutEligible = false;
+                    outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+                    outPlan.overlayPlane.eligible = false;
+                }
+            }
             if (outPlan.renderDamagePx.isEmpty()) {
                 plan.outputPasses.pop_back();
                 return;
@@ -4129,6 +4257,8 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     const BeforeDeviceResetCallback savedBeforeCb = m_beforeDeviceResetCb;
     const AfterDeviceResetCallback savedAfterCb = m_afterDeviceResetCb;
     void* const savedResetUd = m_deviceResetUserData;
+    const PlanAugmentCallback savedPlanAugmentCb = m_planAugmentCb;
+    void* const savedPlanAugmentUd = m_planAugmentUserData;
     const std::uint64_t savedNextExtId = m_nextExternalTextureId;
 
     qCWarning(lcPhosphorRenderer) << "Starting GPU device-loss recovery";
@@ -4204,6 +4334,8 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     m_beforeDeviceResetCb = savedBeforeCb;
     m_afterDeviceResetCb = savedAfterCb;
     m_deviceResetUserData = savedResetUd;
+    m_planAugmentCb = savedPlanAugmentCb;
+    m_planAugmentUserData = savedPlanAugmentUd;
 
     if (ok) {
         attachCompositor(compositor);
@@ -4421,6 +4553,15 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
     FramePlan capturePlan(captureArena.resource());
     if (compositor.isWorkspaceStreamActive()) {
         compositor.buildWorkspaceStreamPlan(outputId, captureArena, capturePlan);
+        if (!capturePlan.outputPasses.empty() && m_planAugmentCb) {
+            OutputFramePlan& outPlan = capturePlan.outputPasses.back();
+            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+            if (!outPlan.customShaderDraws.empty()) {
+                outPlan.directScanoutEligible = false;
+                outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+                outPlan.overlayPlane.eligible = false;
+            }
+        }
     }
     if (capturePlan.outputPasses.empty()) {
         OutputDamageRing::DamageList fullDmg;
@@ -4430,6 +4571,14 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
         OutputFramePlan& outPlan = capturePlan.outputPasses.back();
         buildOutputFramePlan(compositor, outputId, fullDmg, cursorState, DebugRenderMode::None,
                              compositor.backgroundColor(), captureArena, outPlan);
+        if (m_planAugmentCb) {
+            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+            if (!outPlan.customShaderDraws.empty()) {
+                outPlan.directScanoutEligible = false;
+                outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+                outPlan.overlayPlane.eligible = false;
+            }
+        }
         if (outPlan.hasStaticBlur) {
             const auto cit = m_staticBlurCaches.find(outputId);
             const QSize outSize(width, height);

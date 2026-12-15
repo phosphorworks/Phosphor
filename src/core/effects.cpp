@@ -53,12 +53,12 @@ void fillRestPositions(const RectI& geom, std::array<float, WobblyMesh::VertexCo
 
 } // namespace
 
-bool Transform2DState::step(std::uint64_t nowNs) noexcept
+bool Transform2DState::applyProgress(float evaluatedProgress, bool stillActive) noexcept
 {
     if (!active) {
         return false;
     }
-    if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
+    if (!stillActive) {
         curScaleX = toScaleX;
         curScaleY = toScaleY;
         curOffsetX = toOffsetX;
@@ -68,16 +68,52 @@ bool Transform2DState::step(std::uint64_t nowNs) noexcept
         active = false;
         return false;
     }
-    const float rawT = (nowNs > startTimeNs)
-        ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
-        : 0.0f;
-    const float t = easeOutCubic(rawT);
+    const float t = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
     progress = t;
     curScaleX = lerpF(fromScaleX, toScaleX, t);
     curScaleY = lerpF(fromScaleY, toScaleY, t);
     curOffsetX = lerpF(fromOffsetX, toOffsetX, t);
     curOffsetY = lerpF(fromOffsetY, toOffsetY, t);
-    curOpacity = lerpF(fromOpacity, toOpacity, t);
+    curOpacity = std::clamp(lerpF(fromOpacity, toOpacity, t), 0.0f, 1.0f);
+    return true;
+}
+
+bool Transform2DState::step(std::uint64_t nowNs) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
+        return applyProgress(1.0f, false);
+    }
+    const float rawT = (nowNs > startTimeNs)
+        ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
+        : 0.0f;
+    return applyProgress(easeOutCubic(rawT), true);
+}
+
+bool GhostHot::applyProgress(float evaluatedProgress, bool stillActive) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (!stillActive) {
+        curScaleX = toScaleX;
+        curScaleY = toScaleY;
+        curOffsetX = toOffsetX;
+        curOffsetY = toOffsetY;
+        curOpacity = toOpacity;
+        progress = 1.0f;
+        active = false;
+        return false;
+    }
+    const float t = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+    progress = t;
+    curScaleX = lerpF(fromScaleX, toScaleX, t);
+    curScaleY = lerpF(fromScaleY, toScaleY, t);
+    curOffsetX = lerpF(fromOffsetX, toOffsetX, t);
+    curOffsetY = lerpF(fromOffsetY, toOffsetY, t);
+    curOpacity = std::clamp(lerpF(fromOpacity, toOpacity, t), 0.0f, 1.0f);
     return true;
 }
 
@@ -87,26 +123,12 @@ bool GhostHot::step(std::uint64_t nowNs) noexcept
         return false;
     }
     if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
-        curScaleX = toScaleX;
-        curScaleY = toScaleY;
-        curOffsetX = toOffsetX;
-        curOffsetY = toOffsetY;
-        curOpacity = toOpacity;
-        progress = 1.0f;
-        active = false;
-        return false;
+        return applyProgress(1.0f, false);
     }
     const float rawT = (nowNs > startTimeNs)
         ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
         : 0.0f;
-    const float t = easeOutCubic(rawT);
-    progress = t;
-    curScaleX = lerpF(fromScaleX, toScaleX, t);
-    curScaleY = lerpF(fromScaleY, toScaleY, t);
-    curOffsetX = lerpF(fromOffsetX, toOffsetX, t);
-    curOffsetY = lerpF(fromOffsetY, toOffsetY, t);
-    curOpacity = lerpF(fromOpacity, toOpacity, t);
-    return true;
+    return applyProgress(easeOutCubic(rawT), true);
 }
 
 RectI GhostHot::transformedBounds() const noexcept
@@ -126,21 +148,32 @@ RectI GhostHot::transformedBounds() const noexcept
                             static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
 }
 
+bool LayoutCrossfadeState::applyProgress(float evaluatedProgress, bool stillActive) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (!stillActive) {
+        progress = 1.0f;
+        active = false;
+        return false;
+    }
+    progress = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+    return true;
+}
+
 bool LayoutCrossfadeState::step(std::uint64_t nowNs) noexcept
 {
     if (!active) {
         return false;
     }
     if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
-        progress = 1.0f;
-        active = false;
-        return false;
+        return applyProgress(1.0f, false);
     }
     const float rawT = (nowNs > startTimeNs)
         ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
         : 0.0f;
-    progress = easeOutCubic(rawT);
-    return true;
+    return applyProgress(easeOutCubic(rawT), true);
 }
 
 RectI LayoutCrossfadeState::interpolatedRect() const noexcept
@@ -375,21 +408,32 @@ void WobblyMesh::evaluateBicubic(float u, float v, float& outX, float& outY) con
     outY = y;
 }
 
+bool WorkspaceStreamState::applyProgress(float evaluatedProgress, bool stillActive) noexcept
+{
+    if (mode != WorkspaceStreamMode::SwitchSlide) {
+        return false;
+    }
+    if (!stillActive) {
+        progress = 1.0f;
+        mode = overviewActive ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
+        return false;
+    }
+    progress = std::isfinite(evaluatedProgress) ? evaluatedProgress : 0.0f;
+    return true;
+}
+
 bool WorkspaceStreamState::step(std::uint64_t nowNs) noexcept
 {
     if (mode != WorkspaceStreamMode::SwitchSlide) {
         return false;
     }
     if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
-        progress = 1.0f;
-        mode = overviewActive ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
-        return false;
+        return applyProgress(1.0f, false);
     }
     const float rawT = (nowNs > startTimeNs)
         ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
         : 0.0f;
-    progress = easeOutCubic(rawT);
-    return true;
+    return applyProgress(easeOutCubic(rawT), true);
 }
 
 void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,

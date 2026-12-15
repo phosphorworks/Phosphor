@@ -700,6 +700,11 @@ public:
         m_snapshotHooks = hooks;
     }
 
+    void setMotionHooks(const MotionHooks& hooks) noexcept
+    {
+        m_motionHooks = hooks;
+    }
+
     void setDisplayPolicyObserver(const DisplayPolicyObserver& observer) noexcept
     {
         m_displayPolicyObserver = observer;
@@ -1956,7 +1961,13 @@ private:
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};
     EffectsObserver m_effectsObserver{};
+    std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs) noexcept;
+    void destroyMotionTrack(std::uint64_t& trackId) noexcept;
+    bool stepMotionTrack(std::uint64_t trackId, float& outProgress, bool& outActive) noexcept;
+    void tickMotionClocks(std::uint64_t nowNs) noexcept;
+
     SnapshotHooks m_snapshotHooks{};
+    MotionHooks m_motionHooks{};
     PlacementObserver m_placementObserver{};
     OverlayInputHooks m_overlayInputHooks{};
     struct XwaylandClientDestroyNode

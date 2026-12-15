@@ -76,6 +76,8 @@ add_compile_definitions(
 )
 
 include(cmake/PhosphorCompositorDependencies.cmake)
+phosphor_compositor_fetch_dependency(phosphor-shader-packs)
+include("${phosphor-shader-packs_SOURCE_DIR}/cmake/PhosphorShaderPacks.cmake")
 phosphor_compositor_add_phosphor_libs()
 phosphor_compositor_add_phosphor_engine_libs()
 phosphor_compositor_add_phosphor_components()
@@ -483,12 +485,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
-# QRhi + Vulkan device, render target pool, headless/dmabuf swapchains, and minimal renderer.
+# QRhi + Vulkan device, render target pool, headless/dmabuf swapchains, custom shader baker/renderer, and motion runtime.
 add_library(phosphor_gpu STATIC
+    src/gpu/AsyncShaderBaker.h
+    src/gpu/asyncshaderbaker.cpp
+    src/gpu/CustomShaderRenderer.h
+    src/gpu/customshaderrenderer.cpp
     src/gpu/GpuDevice.h
     src/gpu/gpudevice.cpp
     src/gpu/ClientDmabufPool.h
     src/gpu/clientdmabufpool.cpp
+    src/gpu/MotionRuntime.h
+    src/gpu/motionruntime.cpp
     src/gpu/RenderTargetPool.h
     src/gpu/rendertargetpool.cpp
     src/gpu/HeadlessSwapchain.h
@@ -497,6 +505,8 @@ add_library(phosphor_gpu STATIC
     src/gpu/dmabufswapchain.cpp
     src/gpu/SecondaryGpuBlitter.h
     src/gpu/secondarygpublitter.cpp
+    src/gpu/UserTextureCache.h
+    src/gpu/usertexturecache.cpp
     src/gpu/Renderer.h
     src/gpu/renderer.cpp
 )
@@ -525,9 +535,17 @@ qt6_add_shaders(phosphor_gpu "phosphor_gpu_shaders"
 target_link_libraries(phosphor_gpu
     PUBLIC
         phosphor_core
+        PhosphorAnimation::Core
+        PhosphorAnimation::Shaders
+        PhosphorFsLoader::PhosphorFsLoader
+        PhosphorPaths::PhosphorPaths
+        PhosphorRendering::Core
+        PhosphorShaders::PhosphorShaders
+        Qt6::Concurrent
         Qt6::Core
         Qt6::Gui
         Qt6::GuiPrivate
+        Qt6::ShaderToolsPrivate
         Vulkan::Headers
         PkgConfig::LIBDRM
 )
@@ -792,6 +810,13 @@ if(PHOSPHOR_COMPOSITOR_EMBEDDED_DEPS)
     phosphor_install_embedded(FOR phosphor phosphorctl)
 endif()
 install(TARGETS phosphor phosphorctl RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+option(PHOSPHOR_INSTALL_SHADER_PACKS
+    "Install the shader packs and curves (off when the distribution packages phosphor-shader-packs on its own)"
+    ON
+)
+if(PHOSPHOR_INSTALL_SHADER_PACKS)
+    phosphor_install_shader_packs()
+endif()
 install(DIRECTORY data/placement-hosts/
     DESTINATION "${CMAKE_INSTALL_DATADIR}/phosphor-works/placement-hosts"
     FILES_MATCHING PATTERN "*.json")

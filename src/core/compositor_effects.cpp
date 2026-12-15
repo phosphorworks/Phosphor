@@ -178,7 +178,8 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         m_wobblyMeshes.clear();
     }
     if (!m_effectsConfig.animationsEnabled) {
-        for (const Transform2DState& tr : m_transform2Ds) {
+        for (Transform2DState& tr : m_transform2Ds) {
+            destroyMotionTrack(tr.motionTrackId);
             if (const ViewHot* const vh = m_views.hot(tr.view)) {
                 m_scene.setOpacity(vh->viewRootNode, 1.0f);
             }
@@ -193,6 +194,7 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         destroyAllGhosts();
         cancelAllLayoutCrossfades();
         if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
+            destroyMotionTrack(m_workspaceStream.motionTrackId);
             m_workspaceStream.mode =
                 m_workspaceStream.overviewActive ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
             m_workspaceStream.progress = 1.0f;
@@ -392,6 +394,7 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     hot.progress = 0.0f;
     hot.startTimeNs = currentMonotonicNs();
     hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
+    hot.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowClose, m_effectsConfig.windowAnimMs);
     hot.kind = GhostKind::Close;
     hot.isReversed = true;
     hot.isCompositeTexture = cap.isComposite;
@@ -423,7 +426,9 @@ void Compositor::destroyGhost(GhostId ghostId)
     const RectI bounds = gh->transformedBounds();
     const NodeId sceneNode = gh->sceneNode;
     const std::uint64_t texId = gh->snapshotTextureId;
+    std::uint64_t trackId = gh->motionTrackId;
     m_ghosts.erase(ghostId);
+    destroyMotionTrack(trackId);
     if (sceneNode.isValid()) {
         m_scene.setEnabled(sceneNode, false);
         m_scene.setExternalTextureId(sceneNode, 0);
@@ -498,8 +503,62 @@ void Compositor::syncGhostVisibility()
     }
 }
 
+std::uint64_t Compositor::startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs) noexcept
+{
+    if (!m_motionHooks.onStartTrack) {
+        return 0;
+    }
+    OutputId oid = outputId;
+    if (!oid.isValid() && !m_outputs.empty()) {
+        oid = m_outputs.ids().front();
+    }
+    if (m_motionHooks.onTickOutputClock && oid.isValid()) {
+        double refreshHz = 60.0;
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->refreshMilliHz > 0) {
+            refreshHz = static_cast<double>(oh->refreshMilliHz) / 1000.0;
+        }
+        m_motionHooks.onTickOutputClock(m_motionHooks.userData, oid, currentMonotonicNs(), refreshHz);
+    }
+    return m_motionHooks.onStartTrack(m_motionHooks.userData, oid, kind, durationMs);
+}
+
+void Compositor::destroyMotionTrack(std::uint64_t& trackId) noexcept
+{
+    if (trackId != 0 && m_motionHooks.onDestroyTrack) {
+        m_motionHooks.onDestroyTrack(m_motionHooks.userData, trackId);
+    }
+    trackId = 0;
+}
+
+bool Compositor::stepMotionTrack(std::uint64_t trackId, float& outProgress, bool& outActive) noexcept
+{
+    if (trackId == 0 || !m_motionHooks.onStepTrack) {
+        return false;
+    }
+    return m_motionHooks.onStepTrack(m_motionHooks.userData, trackId, &outProgress, &outActive);
+}
+
+void Compositor::tickMotionClocks(std::uint64_t nowNs) noexcept
+{
+    if (!m_motionHooks.onTickOutputClock) {
+        return;
+    }
+    if (m_outputs.empty()) {
+        m_motionHooks.onTickOutputClock(m_motionHooks.userData, OutputId{}, nowNs, 60.0);
+        return;
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        const double refreshHz =
+            (oh && oh->refreshMilliHz > 0) ? (static_cast<double>(oh->refreshMilliHz) / 1000.0) : 60.0;
+        m_motionHooks.onTickOutputClock(m_motionHooks.userData, oid, nowNs, refreshHz);
+    }
+}
+
 bool Compositor::advanceEffects(std::uint64_t nowNs)
 {
+    tickMotionClocks(nowNs);
+
     // 1. 2D view transformers (open / minimize / unminimize, z = 1).
     auto transformViewBounds = [](const RectI& base, const RectI& pivot, const Transform2DState& tr) noexcept -> RectI {
         if (base.isEmpty()) {
@@ -519,12 +578,17 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
     for (auto it = m_transform2Ds.begin(); it != m_transform2Ds.end();) {
         const ViewHot* const vh = m_views.hot(it->view);
         if (!vh || !vh->viewRootNode.isValid()) {
+            destroyMotionTrack(it->motionTrackId);
             it = m_transform2Ds.erase(it);
             continue;
         }
         const RectI baseBounds = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
         const RectI prevBounds = transformViewBounds(baseBounds, vh->geometry, *it);
-        const bool running = it->step(nowNs);
+        float evalProgress = 0.0f;
+        bool evalActive = false;
+        const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
+            ? it->applyProgress(evalProgress, evalActive)
+            : it->step(nowNs);
         const RectI curBounds = transformViewBounds(baseBounds, vh->geometry, *it);
         m_scene.setOpacity(vh->viewRootNode, it->curOpacity);
         if (!prevBounds.isEmpty()) {
@@ -536,6 +600,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         if (!running) {
             const ViewId finishedView = it->view;
             const TransformAnimationKind finishedKind = it->kind;
+            destroyMotionTrack(it->motionTrackId);
             m_scene.setOpacity(vh->viewRootNode, 1.0f);
             it = m_transform2Ds.erase(it);
             if (finishedKind == TransformAnimationKind::Minimize) {
@@ -554,7 +619,11 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             continue;
         }
         const RectI prevBounds = gh->transformedBounds();
-        const bool running = gh->step(nowNs);
+        float evalProgress = 0.0f;
+        bool evalActive = false;
+        const bool running = stepMotionTrack(gh->motionTrackId, evalProgress, evalActive)
+            ? gh->applyProgress(evalProgress, evalActive)
+            : gh->step(nowNs);
         const RectI curBounds = gh->transformedBounds();
         if (gh->sceneNode.isValid()) {
             m_scene.setOpacity(gh->sceneNode, gh->curOpacity);
@@ -577,6 +646,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
     for (auto it = m_layoutCrossfades.begin(); it != m_layoutCrossfades.end();) {
         ViewHot* const vh = m_views.hot(it->view);
         if (!vh || !vh->viewRootNode.isValid()) {
+            destroyMotionTrack(it->motionTrackId);
             if (it->snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
             }
@@ -584,7 +654,11 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             continue;
         }
         const RectI prevRect = it->interpolatedRect();
-        const bool running = it->step(nowNs);
+        float evalProgress = 0.0f;
+        bool evalActive = false;
+        const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
+            ? it->applyProgress(evalProgress, evalActive)
+            : it->step(nowNs);
         const RectI curRect = it->interpolatedRect();
         damageGlobalRect(prevRect);
         damageGlobalRect(curRect);
@@ -619,6 +693,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             if (it->snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
             }
+            destroyMotionTrack(it->motionTrackId);
             it = m_layoutCrossfades.erase(it);
         }
     }
@@ -643,7 +718,14 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
 
     // 4. Workspace switch slide stream.
     if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
-        (void)m_workspaceStream.step(nowNs);
+        float evalProgress = 0.0f;
+        bool evalActive = false;
+        const bool running = stepMotionTrack(m_workspaceStream.motionTrackId, evalProgress, evalActive)
+            ? m_workspaceStream.applyProgress(evalProgress, evalActive)
+            : m_workspaceStream.step(nowNs);
+        if (!running) {
+            destroyMotionTrack(m_workspaceStream.motionTrackId);
+        }
         damageAllOutputs();
     }
 
@@ -656,14 +738,21 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
     if (!m_effectsConfig.animationsEnabled || durationMs == 0 || !m_views.alive(viewId)) {
         return;
     }
+    for (Transform2DState& s : m_transform2Ds) {
+        if (s.view == viewId) {
+            destroyMotionTrack(s.motionTrackId);
+        }
+    }
     m_transform2Ds.erase(std::remove_if(m_transform2Ds.begin(), m_transform2Ds.end(),
                                         [viewId](const Transform2DState& s) {
                                             return s.view == viewId;
                                         }),
                          m_transform2Ds.end());
 
+    const ViewHot* const vh = m_views.hot(viewId);
     Transform2DState tr;
     tr.view = viewId;
+    tr.motionTrackId = startMotionTrack(vh ? vh->output : OutputId{}, MotionEventKind::WindowOpen, durationMs);
     tr.fromScaleX = fromScaleX;
     tr.fromScaleY = fromScaleY;
     tr.toScaleX = 1.0f;
@@ -678,7 +767,7 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
     tr.active = true;
     m_transform2Ds.push_back(tr);
 
-    if (const ViewHot* const vh = m_views.hot(viewId)) {
+    if (vh) {
         m_scene.setOpacity(vh->viewRootNode, tr.curOpacity);
     }
 }
@@ -727,6 +816,8 @@ void Compositor::startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldG
     cf.fromRect = oldGeom;
     cf.toRect = newGeom;
     cf.snapshotTextureId = snapTexId;
+    cf.motionTrackId =
+        startMotionTrack(vh->output, MotionEventKind::WindowLayoutSwitch, m_effectsConfig.layoutTransitionMs);
     cf.startTimeNs = currentMonotonicNs();
     cf.durationNs = static_cast<std::uint64_t>(m_effectsConfig.layoutTransitionMs) * 1'000'000ULL;
     cf.progress = 0.0f;
@@ -738,6 +829,7 @@ void Compositor::cancelLayoutCrossfade(ViewId viewId)
 {
     for (auto it = m_layoutCrossfades.begin(); it != m_layoutCrossfades.end();) {
         if (it->view == viewId) {
+            destroyMotionTrack(it->motionTrackId);
             if (it->snapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
                 m_snapshotHooks.onReleaseSnapshot(m_snapshotHooks.userData, it->snapshotTextureId);
             }
@@ -868,6 +960,11 @@ void Compositor::clearViewEffects(ViewId viewId)
 {
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
+    for (Transform2DState& tr : m_transform2Ds) {
+        if (tr.view == viewId) {
+            destroyMotionTrack(tr.motionTrackId);
+        }
+    }
     const std::size_t prevTr = m_transform2Ds.size();
     m_transform2Ds.erase(std::remove_if(m_transform2Ds.begin(), m_transform2Ds.end(),
                                         [viewId](const Transform2DState& tr) {
@@ -1155,6 +1252,7 @@ void Compositor::setWorkspaceOverview(bool active)
     if (active && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
+    destroyMotionTrack(m_workspaceStream.motionTrackId);
     m_workspaceStream.overviewActive = active;
     m_workspaceStream.mode = active ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
     m_workspaceStream.progress = 1.0f;

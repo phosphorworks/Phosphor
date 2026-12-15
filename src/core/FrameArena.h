@@ -19,12 +19,13 @@ namespace Phosphor {
 class FrameArena
 {
 public:
-    /// Default 1 MiB per-frame slab (handles >1000 nodes across multiple outputs without spilling).
-    static constexpr std::size_t DefaultSlabBytes = 1024 * 1024;
+    /// Default 2 MiB per-frame slab (handles >1000 nodes and custom shader payloads across outputs without spilling).
+    static constexpr std::size_t DefaultSlabBytes = 2 * 1024 * 1024;
 
-    explicit FrameArena(std::size_t slabBytes = DefaultSlabBytes)
+    explicit FrameArena(std::size_t slabBytes = DefaultSlabBytes,
+                        std::pmr::memory_resource* upstream = std::pmr::new_delete_resource())
         : m_slab(slabBytes)
-        , m_resource(m_slab.data(), m_slab.size(), std::pmr::new_delete_resource())
+        , m_resource(m_slab.data(), m_slab.size(), upstream ? upstream : std::pmr::new_delete_resource())
     {
     }
 
