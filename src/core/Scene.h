@@ -64,6 +64,7 @@ struct NodeHot
 
     SurfaceId surface;
     ViewId view;
+    GhostId ghost;
     OutputId output;
     std::uint64_t externalTextureId = 0;
 
@@ -93,6 +94,7 @@ struct DrawListEntry
     NodeId node;
     SurfaceId surface;
     ViewId view;
+    GhostId ghost;
     std::uint64_t externalTextureId = 0;
     RectI globalGeometry;
     RectI cutoutGlobalGeometry;
@@ -141,6 +143,7 @@ public:
     bool setEnabled(NodeId id, bool enabled);
     bool setSurface(NodeId id, SurfaceId surface);
     bool setView(NodeId id, ViewId view);
+    bool setGhost(NodeId id, GhostId ghost);
     bool setOutput(NodeId id, OutputId output);
     bool setExternalTextureId(NodeId id, std::uint64_t textureId);
     bool setOpacity(NodeId id, float opacity);

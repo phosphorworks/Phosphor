@@ -12,9 +12,28 @@
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Phosphor {
+
+/// Pixel format hints for the textured quad shader.
+enum class QuadFormatFlags : std::uint8_t {
+    None = 0,
+    IgnoreAlpha = 1u << 0, ///< Force alpha = 1.0 (XRGB8888 / XBGR8888 / XRGB2101010)
+    SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB2101010 / XRGB2101010)
+    YInvert = 1u << 2, ///< Flip buffer V coordinate (ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT)
+};
+
+[[nodiscard]] constexpr QuadFormatFlags operator|(QuadFormatFlags a, QuadFormatFlags b) noexcept
+{
+    return static_cast<QuadFormatFlags>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr bool hasQuadFormatFlag(QuadFormatFlags flags, QuadFormatFlags bit) noexcept
+{
+    return (static_cast<std::uint8_t>(flags) & static_cast<std::uint8_t>(bit)) != 0;
+}
 
 /// Standard transformer z-orders (workspace#32 Section 3).
 inline constexpr std::int32_t kTransformerZOrder2D = 1;
@@ -103,10 +122,19 @@ struct BlurParams
     }
 };
 
-/// 2D view transformer (z = 1) for open, close, minimize, and shade animations.
+/// Lifecycle category for 2D appearance animations.
+enum class TransformAnimationKind : std::uint8_t {
+    Open = 0,
+    Close = 1,
+    Minimize = 2,
+    Unminimize = 3,
+};
+
+/// 2D view transformer (z = 1) for open, close, minimize, and unminimize animations.
 struct Transform2DState
 {
     ViewId view;
+    RectI iconRect; ///< Logical taskbar icon target for minimize/unminimize (empty if unset)
     float fromScaleX = 1.0f;
     float fromScaleY = 1.0f;
     float toScaleX = 1.0f;
@@ -125,11 +153,113 @@ struct Transform2DState
     float curOffsetX = 0.0f;
     float curOffsetY = 0.0f;
     float curOpacity = 1.0f;
+    float progress = 0.0f; ///< Eased leg progress in [0, 1]
     std::int32_t zOrder = kTransformerZOrder2D;
+    TransformAnimationKind kind = TransformAnimationKind::Open;
+    bool isReversed = false;
     bool active = false;
 
     /// Advance animation to @p nowNs. Returns true while still running.
     bool step(std::uint64_t nowNs) noexcept;
+
+    /// Shader-contract iTime (1->0 on reversed close/minimize legs, 0->1 on forward legs).
+    [[nodiscard]] constexpr float shaderTime() const noexcept
+    {
+        return isReversed ? (1.0f - progress) : progress;
+    }
+};
+
+/// Kind of detached snapshot ghost in Compositor's SlotMap<GhostId>.
+enum class GhostKind : std::uint8_t {
+    Close = 0,
+    Minimize = 1,
+};
+
+/// Hot per-ghost snapshot state decoupled from ViewId and wl_surface lifetime.
+struct GhostHot
+{
+    NodeId sceneNode; ///< Non-interactive NodeKind::Snapshot in m_layerWindows
+    OutputId output;
+    WorkspaceId workspace;
+    ViewId sourceView; ///< Originating ViewId for minimize cancellation. Never dereference after destroy.
+    RectI frameRect; ///< Logical window frame bounds at capture time
+    RectI canvasRect; ///< Logical padded composite canvas bounds (includes SSD/shadow/decorations)
+    RectI iconRect; ///< Logical target icon rect for minimize legs (iIconRect)
+    std::uint64_t snapshotTextureId = 0; ///< External GPU texture ID owned by Renderer
+    std::int32_t bufferTransform = 0; ///< Client wl_output_transform (0 when isCompositeTexture is true)
+    QuadFormatFlags formatFlags = QuadFormatFlags::None;
+
+    float fromScaleX = 1.0f;
+    float fromScaleY = 1.0f;
+    float toScaleX = 1.0f;
+    float toScaleY = 1.0f;
+    float fromOffsetX = 0.0f;
+    float fromOffsetY = 0.0f;
+    float toOffsetX = 0.0f;
+    float toOffsetY = 0.0f;
+    float fromOpacity = 1.0f;
+    float toOpacity = 0.0f;
+    std::uint64_t startTimeNs = 0;
+    std::uint64_t durationNs = 0;
+
+    float curScaleX = 1.0f;
+    float curScaleY = 1.0f;
+    float curOffsetX = 0.0f;
+    float curOffsetY = 0.0f;
+    float curOpacity = 1.0f;
+    float progress = 0.0f; ///< Eased leg progress in [0, 1]
+    GhostKind kind = GhostKind::Close;
+    bool isReversed = true;
+    bool isCompositeTexture = false; ///< True when snapshotTextureId is an upright pre-composited RGBA texture
+    bool sticky = false;
+    bool active = false;
+
+    /// Advance ghost animation to @p nowNs. Returns true while still running.
+    bool step(std::uint64_t nowNs) noexcept;
+
+    /// Shader-contract iTime (1->0 on reversed close/minimize legs).
+    [[nodiscard]] constexpr float shaderTime() const noexcept
+    {
+        return isReversed ? (1.0f - progress) : progress;
+    }
+
+    /// Current transformed logical bounds around frameRect center.
+    [[nodiscard]] RectI transformedBounds() const noexcept;
+};
+
+struct GhostCold
+{
+    std::string debugLabel;
+};
+
+/// Capture options for SnapshotHooks::onCaptureViewComposite.
+enum class SnapshotCaptureFlags : std::uint8_t {
+    None = 0,
+    /// Execute the GPU copy or offscreen render synchronously before returning (required on close/unmap/destroy).
+    Immediate = 1u << 0,
+    /// Composite SSD titlebar, borders, shadow, and child subsurfaces alongside the client surface.
+    IncludeDecorations = 1u << 1,
+};
+
+[[nodiscard]] constexpr SnapshotCaptureFlags operator|(SnapshotCaptureFlags a, SnapshotCaptureFlags b) noexcept
+{
+    return static_cast<SnapshotCaptureFlags>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr bool hasSnapshotCaptureFlag(SnapshotCaptureFlags flags, SnapshotCaptureFlags bit) noexcept
+{
+    return (static_cast<std::uint8_t>(flags) & static_cast<std::uint8_t>(bit)) != 0;
+}
+
+/// Metadata returned by SnapshotHooks::onCaptureViewComposite (pure Qt-free POD).
+struct SnapshotCaptureResult
+{
+    std::uint64_t textureId = 0; ///< External GPU texture ID owned by Renderer (0 on failure)
+    RectI canvasRect; ///< Logical global bounds of the captured texture
+    RectI frameRect; ///< Logical global window frame bounds inside canvasRect
+    std::int32_t bufferTransform = 0; ///< Client wl_output_transform (0 when isComposite is true)
+    QuadFormatFlags formatFlags = QuadFormatFlags::None;
+    bool isComposite = false; ///< True when rendered into an upright pre-composited RGBA texture
 };
 
 /// Animated layout change transition: stretched snapshot crossfade from oldRect -> newRect.

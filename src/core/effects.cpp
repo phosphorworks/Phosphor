@@ -64,6 +64,7 @@ bool Transform2DState::step(std::uint64_t nowNs) noexcept
         curOffsetX = toOffsetX;
         curOffsetY = toOffsetY;
         curOpacity = toOpacity;
+        progress = 1.0f;
         active = false;
         return false;
     }
@@ -71,12 +72,58 @@ bool Transform2DState::step(std::uint64_t nowNs) noexcept
         ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
         : 0.0f;
     const float t = easeOutCubic(rawT);
+    progress = t;
     curScaleX = lerpF(fromScaleX, toScaleX, t);
     curScaleY = lerpF(fromScaleY, toScaleY, t);
     curOffsetX = lerpF(fromOffsetX, toOffsetX, t);
     curOffsetY = lerpF(fromOffsetY, toOffsetY, t);
     curOpacity = lerpF(fromOpacity, toOpacity, t);
     return true;
+}
+
+bool GhostHot::step(std::uint64_t nowNs) noexcept
+{
+    if (!active) {
+        return false;
+    }
+    if (durationNs == 0 || (nowNs >= startTimeNs && (nowNs - startTimeNs) >= durationNs)) {
+        curScaleX = toScaleX;
+        curScaleY = toScaleY;
+        curOffsetX = toOffsetX;
+        curOffsetY = toOffsetY;
+        curOpacity = toOpacity;
+        progress = 1.0f;
+        active = false;
+        return false;
+    }
+    const float rawT = (nowNs > startTimeNs)
+        ? static_cast<float>(static_cast<double>(nowNs - startTimeNs) / static_cast<double>(durationNs))
+        : 0.0f;
+    const float t = easeOutCubic(rawT);
+    progress = t;
+    curScaleX = lerpF(fromScaleX, toScaleX, t);
+    curScaleY = lerpF(fromScaleY, toScaleY, t);
+    curOffsetX = lerpF(fromOffsetX, toOffsetX, t);
+    curOffsetY = lerpF(fromOffsetY, toOffsetY, t);
+    curOpacity = lerpF(fromOpacity, toOpacity, t);
+    return true;
+}
+
+RectI GhostHot::transformedBounds() const noexcept
+{
+    const RectI base = canvasRect.isEmpty() ? frameRect : canvasRect;
+    if (base.isEmpty()) {
+        return base;
+    }
+    const RectI pivot = frameRect.isEmpty() ? base : frameRect;
+    const double cx = static_cast<double>(pivot.x) + static_cast<double>(pivot.width) * 0.5;
+    const double cy = static_cast<double>(pivot.y) + static_cast<double>(pivot.height) * 0.5;
+    const double nx0 = cx + (static_cast<double>(base.x) - cx) * curScaleX + curOffsetX;
+    const double ny0 = cy + (static_cast<double>(base.y) - cy) * curScaleY + curOffsetY;
+    const double nx1 = cx + (static_cast<double>(base.right64()) - cx) * curScaleX + curOffsetX;
+    const double ny1 = cy + (static_cast<double>(base.bottom64()) - cy) * curScaleY + curOffsetY;
+    return RectI::fromEdges(static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
+                            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
 }
 
 bool LayoutCrossfadeState::step(std::uint64_t nowNs) noexcept

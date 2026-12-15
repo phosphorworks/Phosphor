@@ -419,6 +419,7 @@ void Renderer::attachCompositor(Compositor& compositor)
         this,
         &Renderer::handleCaptureViewSnapshot,
         &Renderer::handleReleaseSnapshot,
+        &Renderer::handleCaptureViewComposite,
     };
     compositor.setSnapshotHooks(snapHooks);
 
@@ -509,6 +510,495 @@ void Renderer::handleReleaseSnapshot(void* userData, std::uint64_t textureId)
     }
 }
 
+bool Renderer::handleCaptureViewComposite(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
+                                          SnapshotCaptureResult* outResult)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    if (!self || !outResult || !self->m_attachedCompositor) {
+        return false;
+    }
+    return self->captureViewCompositeToTexture(*self->m_attachedCompositor, viewId, flags, *outResult);
+}
+
+bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
+                                             SnapshotCaptureResult& outResult)
+{
+    outResult = SnapshotCaptureResult{};
+    if (!m_initialized || !m_device || !m_device->rhi()) {
+        return false;
+    }
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->viewRootNode.isValid() || vh->geometry.isEmpty()) {
+        return false;
+    }
+
+    const bool immediate = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Immediate);
+    const bool includeDecorations = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::IncludeDecorations);
+    const bool hasDecorations = includeDecorations && !vh->ssdBounds.isEmpty();
+    const RectI frameRect = vh->geometry;
+    const RectI canvasRect = hasDecorations ? vh->geometry.united(vh->ssdBounds) : vh->geometry;
+    if (canvasRect.isEmpty()) {
+        return false;
+    }
+
+    const SurfaceHot* const rootSh = vh->surface.isValid() ? compositor.surfaces().hot(vh->surface) : nullptr;
+    bool hasSubsurfaces = false;
+    if (rootSh && rootSh->containerNode.isValid()) {
+        if (const NodeHot* const ch = compositor.scene().hot(rootSh->containerNode)) {
+            int enabledChildren = 0;
+            for (NodeId child = ch->firstChild; child.isValid();) {
+                const NodeHot* const cnh = compositor.scene().hot(child);
+                if (!cnh) {
+                    break;
+                }
+                if (hasNodeFlag(cnh->flags, NodeFlags::Enabled)) {
+                    ++enabledChildren;
+                }
+                child = cnh->nextSibling;
+            }
+            hasSubsurfaces = (enabledChildren > 1);
+        }
+    }
+
+    QRhi* const rhi = m_device->rhi();
+    const auto computeClientFormatFlags = [](const SurfaceHot& sh) noexcept -> QuadFormatFlags {
+        QuadFormatFlags ff = QuadFormatFlags::None;
+        if (sh.committed.isShm) {
+            if (sh.committed.shmFormat == WL_SHM_FORMAT_XRGB8888 || sh.committed.shmFormat == WL_SHM_FORMAT_XBGR8888) {
+                ff = ff | QuadFormatFlags::IgnoreAlpha;
+            }
+        } else if (sh.committed.isDmabuf) {
+            if (isDrmFormatOpaque(sh.committed.drmFormat)) {
+                ff = ff | QuadFormatFlags::IgnoreAlpha;
+            }
+            if (sh.committed.drmFormat == DRM_FORMAT_XRGB2101010 || sh.committed.drmFormat == DRM_FORMAT_ARGB2101010) {
+                ff = ff | QuadFormatFlags::SwizzleRB;
+            }
+            if ((sh.committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+                ff = ff | QuadFormatFlags::YInvert;
+            }
+        }
+        return ff;
+    };
+
+    // Fast zero-render-pass GPU copy when the view is plain, undecorated, single-surface,
+    // and its committed texture is already live and transfer-copyable.
+    const bool plainEligible = !hasDecorations && !hasSubsurfaces && !vh->croppedLateClient && !vh->shaded && rootSh
+        && rootSh->committed.mapped && !rootSh->committed.isSinglePixel && !rootSh->committed.shmUploadNeeded
+        && !rootSh->committed.hasViewportSource && rootSh->committed.alphaMultiplier >= 0.999f
+        && !(rootSh->committed.hasColorDescription && !rootSh->committed.colorDescription.isDefaultSrgb())
+        && rootSh->committed.colorRepresentation.alphaMode == AlphaMode::PremultipliedElectrical;
+    QRhiTexture* const plainSrcTex = plainEligible ? surfaceTextureForView(compositor, viewId) : nullptr;
+    if (plainSrcTex && plainSrcTex->flags().testFlag(QRhiTexture::UsedAsTransferSource)
+        && plainSrcTex->pixelSize().width() > 0 && plainSrcTex->pixelSize().height() > 0) {
+        if (immediate && rhi->isRecordingFrame()) {
+            return false;
+        }
+        auto copyTex = std::unique_ptr<QRhiTexture>(
+            rhi->newTexture(plainSrcTex->format(), plainSrcTex->pixelSize(), 1, QRhiTexture::UsedAsTransferSource));
+        if (copyTex && copyTex->create()) {
+            QRhiTexture* const dstRaw = copyTex.get();
+            bool copied = false;
+            if (immediate) {
+                QRhiCommandBuffer* cb = nullptr;
+                const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+                if (beginRes == QRhi::FrameOpSuccess && cb) {
+                    QRhiResourceUpdateBatch* batch = rhi->nextResourceUpdateBatch();
+                    batch->copyTexture(dstRaw, plainSrcTex);
+                    cb->resourceUpdate(batch);
+                    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+                    if (endRes == QRhi::FrameOpSuccess) {
+                        rhi->finish();
+                        m_device->markGpuCompletedUpTo(m_frameSerial);
+                        copied = true;
+                    } else if (endRes == QRhi::FrameOpDeviceLost) {
+                        m_pendingDeviceLost = true;
+                        ++m_stats.deviceLostCount;
+                    }
+                } else if (beginRes == QRhi::FrameOpDeviceLost) {
+                    m_pendingDeviceLost = true;
+                    ++m_stats.deviceLostCount;
+                }
+            } else {
+                copied = true;
+            }
+            if (copied) {
+                const std::uint64_t extId = registerExternalTexture(dstRaw, /*yInverted=*/false);
+                if (extId != 0) {
+                    m_ownedSnapshots.emplace(extId, std::move(copyTex));
+                    if (!immediate) {
+                        m_pendingSnapshotCopies.push_back(PendingSnapshotCopy{extId, vh->surface, plainSrcTex, dstRaw});
+                    }
+                    outResult.textureId = extId;
+                    outResult.canvasRect = frameRect;
+                    outResult.frameRect = frameRect;
+                    outResult.bufferTransform = rootSh->committed.bufferTransform;
+                    outResult.formatFlags = computeClientFormatFlags(*rootSh);
+                    outResult.isComposite = false;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Full decorated composite offscreen render pass (client surface + SSD + subsurfaces).
+    if (rhi->isRecordingFrame()) {
+        return false;
+    }
+
+    double effScale = 1.0;
+    if (const OutputHot* const oh = compositor.outputs().hot(vh->output); oh && oh->fractionalScale > 0.01) {
+        effScale = oh->fractionalScale;
+    }
+    const std::int32_t maxTex = std::max<std::int32_t>(1, rhi->resourceLimit(QRhi::TextureSizeMax));
+    const std::int32_t pixW = std::clamp<std::int32_t>(
+        static_cast<std::int32_t>(std::lround(static_cast<double>(canvasRect.width) * effScale)), 1, maxTex);
+    const std::int32_t pixH = std::clamp<std::int32_t>(
+        static_cast<std::int32_t>(std::lround(static_cast<double>(canvasRect.height) * effScale)), 1, maxTex);
+
+    FrameArena captureArena;
+    auto entries = captureArena.makeVector<DrawListEntry>(32);
+    const NodeId flattenRoot = includeDecorations
+        ? vh->viewRootNode
+        : (rootSh && rootSh->containerNode.isValid() ? rootSh->containerNode : vh->viewRootNode);
+
+    // Compute the offset from flattenRoot's parent to global logical space before flattening.
+    // viewRootNode sits under m_layerWindows at (0, 0), while containerNode sits under viewRootNode.
+    std::int32_t rootParentOffsetX = 0;
+    std::int32_t rootParentOffsetY = 0;
+    if (flattenRoot != vh->viewRootNode) {
+        const RectI rootGlobal = compositor.scene().globalGeometry(flattenRoot);
+        const NodeHot* const fnh = compositor.scene().hot(flattenRoot);
+        if (fnh) {
+            rootParentOffsetX = rootGlobal.x - fnh->localGeometry.x;
+            rootParentOffsetY = rootGlobal.y - fnh->localGeometry.y;
+        }
+    }
+    compositor.scene().flatten(flattenRoot, canvasRect.translated(-rootParentOffsetX, -rootParentOffsetY), entries);
+
+    const bool analyticShadows = compositor.effectsConfig().analyticShadows;
+    std::vector<QuadDrawItem> items;
+    items.reserve(entries.size());
+    for (const DrawListEntry& e : entries) {
+        if (e.kind == NodeKind::Snapshot || e.kind == NodeKind::Blur) {
+            continue;
+        }
+        const RectI globalGeom = e.globalGeometry.translated(rootParentOffsetX, rootParentOffsetY);
+        const RectI clipped = globalGeom.intersected(canvasRect);
+        if (clipped.isEmpty()) {
+            continue;
+        }
+        std::array<float, 4> uv = e.srcUv;
+        if (clipped != globalGeom && globalGeom.width > 0 && globalGeom.height > 0) {
+            const float invW = 1.0f / static_cast<float>(globalGeom.width);
+            const float invH = 1.0f / static_cast<float>(globalGeom.height);
+            const float t0x = static_cast<float>(clipped.x - globalGeom.x) * invW;
+            const float t0y = static_cast<float>(clipped.y - globalGeom.y) * invH;
+            const float t1x = static_cast<float>(clipped.right64() - globalGeom.x) * invW;
+            const float t1y = static_cast<float>(clipped.bottom64() - globalGeom.y) * invH;
+            const float du = uv[2] - uv[0];
+            const float dv = uv[3] - uv[1];
+            uv = {uv[0] + t0x * du, uv[1] + t0y * dv, uv[0] + t1x * du, uv[1] + t1y * dv};
+        }
+
+        const double sx = static_cast<double>(clipped.x - canvasRect.x) * effScale;
+        const double sy = static_cast<double>(clipped.y - canvasRect.y) * effScale;
+        const double ex = static_cast<double>(clipped.right64() - canvasRect.x) * effScale;
+        const double ey = static_cast<double>(clipped.bottom64() - canvasRect.y) * effScale;
+        const RectI dstPx =
+            RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
+                             static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
+        if (dstPx.isEmpty()) {
+            continue;
+        }
+
+        QuadDrawItem item;
+        item.node = e.node;
+        item.dstPixels = dstPx;
+        item.srcUv = uv;
+        item.opacity = e.opacity;
+        item.analyticShadow = analyticShadows;
+        for (std::size_t c = 0; c < 4; ++c) {
+            item.cornerRadiiPx[c] = static_cast<std::uint16_t>(
+                std::clamp<long>(std::lround(static_cast<double>(e.cornerRadii[c]) * effScale), 0, 65535));
+        }
+        if (!e.cutoutGlobalGeometry.isEmpty()) {
+            const RectI cutoutGlobal = e.cutoutGlobalGeometry.translated(rootParentOffsetX, rootParentOffsetY);
+            const double csx = static_cast<double>(cutoutGlobal.x - canvasRect.x) * effScale;
+            const double csy = static_cast<double>(cutoutGlobal.y - canvasRect.y) * effScale;
+            const double cex = static_cast<double>(cutoutGlobal.right64() - canvasRect.x) * effScale;
+            const double cey = static_cast<double>(cutoutGlobal.bottom64() - canvasRect.y) * effScale;
+            const RectI cutoutPx = RectI::fromEdges(
+                static_cast<std::int64_t>(std::lround(csx)), static_cast<std::int64_t>(std::lround(csy)),
+                static_cast<std::int64_t>(std::lround(cex)), static_cast<std::int64_t>(std::lround(cey)));
+            if (!cutoutPx.isEmpty()) {
+                item.cutoutPixels = cutoutPx;
+                for (std::size_t c = 0; c < 4; ++c) {
+                    item.cutoutCornerRadiiPx[c] = static_cast<std::uint16_t>(std::clamp<long>(
+                        std::lround(static_cast<double>(e.cutoutCornerRadii[c]) * effScale), 0, 65535));
+                }
+            }
+        }
+        if (e.shadowSoftness > 0.0f) {
+            item.shadowSoftnessPx = static_cast<float>(static_cast<double>(e.shadowSoftness) * effScale);
+            item.shadowOffsetPx[0] = static_cast<float>(static_cast<double>(e.shadowOffset[0]) * effScale);
+            item.shadowOffsetPx[1] = static_cast<float>(static_cast<double>(e.shadowOffset[1]) * effScale);
+        }
+
+        if (e.kind == NodeKind::Rect) {
+            item.op = DrawOpKind::SolidRect;
+            item.colorRgba = e.colorRgba;
+            item.opaque = (e.shadowSoftness <= 0.0f && e.cutoutGlobalGeometry.isEmpty() && e.opacity >= 0.999f
+                           && e.colorRgba[3] >= 0.999f);
+            items.push_back(item);
+        } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
+            const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
+            if (!sh || !sh->committed.mapped) {
+                continue;
+            }
+            if (sh->committed.isSinglePixel) {
+                item.op = DrawOpKind::SolidRect;
+                item.colorRgba = sh->committed.singlePixelRgba;
+                item.opacity *= sh->committed.alphaMultiplier;
+                item.opaque = (item.opacity >= 0.999f && sh->committed.singlePixelRgba[3] >= 0.999f);
+                item.hasColorDescription = sh->committed.hasColorDescription;
+                item.colorDescription = sh->committed.colorDescription;
+                item.renderIntent = sh->committed.renderIntent;
+                item.colorRepresentation = sh->committed.colorRepresentation;
+                items.push_back(item);
+            } else {
+                item.op = DrawOpKind::TexturedSurface;
+                item.surface = e.surface;
+                item.buffer = sh->committed.buffer;
+                item.bufferTransform = sh->committed.bufferTransform;
+                item.opacity *= sh->committed.alphaMultiplier;
+                item.opaque = hasNodeFlag(e.flags, NodeFlags::Opaque) && item.opacity >= 0.999f;
+                if (sh->committed.hasViewportSource && sh->committed.bufferWidth > 0
+                    && sh->committed.bufferHeight > 0) {
+                    const double bScale = static_cast<double>(std::max<std::int32_t>(1, sh->committed.bufferScale));
+                    double baseW = static_cast<double>(sh->committed.bufferWidth) / bScale;
+                    double baseH = static_cast<double>(sh->committed.bufferHeight) / bScale;
+                    if (sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+                        || sh->committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+                        std::swap(baseW, baseH);
+                    }
+                    if (baseW > 0.0 && baseH > 0.0) {
+                        const float vu0 = static_cast<float>(sh->committed.viewportSrcX / baseW);
+                        const float vv0 = static_cast<float>(sh->committed.viewportSrcY / baseH);
+                        const float vu1 =
+                            static_cast<float>((sh->committed.viewportSrcX + sh->committed.viewportSrcW) / baseW);
+                        const float vv1 =
+                            static_cast<float>((sh->committed.viewportSrcY + sh->committed.viewportSrcH) / baseH);
+                        const float vw = vu1 - vu0;
+                        const float vhh = vv1 - vv0;
+                        item.srcUv = {
+                            vu0 + uv[0] * vw,
+                            vv0 + uv[1] * vhh,
+                            vu0 + uv[2] * vw,
+                            vv0 + uv[3] * vhh,
+                        };
+                    }
+                }
+                item.formatFlags = computeClientFormatFlags(*sh);
+                item.drmFormat = sh->committed.drmFormat;
+                item.hasColorDescription = sh->committed.hasColorDescription;
+                item.colorDescription = sh->committed.colorDescription;
+                item.renderIntent = sh->committed.renderIntent;
+                item.colorRepresentation = sh->committed.colorRepresentation;
+                items.push_back(item);
+            }
+        }
+    }
+
+    if (items.empty()) {
+        return false;
+    }
+
+    auto ownedTex = std::unique_ptr<QRhiTexture>(rhi->newTexture(
+        QRhiTexture::RGBA8, QSize(pixW, pixH), 1, QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
+    if (!ownedTex || !ownedTex->create()) {
+        return false;
+    }
+    auto rt = std::unique_ptr<QRhiTextureRenderTarget>(rhi->newTextureRenderTarget({ownedTex.get()}));
+    if (!rt) {
+        return false;
+    }
+    if (!m_compositeCompatRpDesc) {
+        m_compositeCompatRpDesc.reset(rt->newCompatibleRenderPassDescriptor());
+        if (!m_compositeCompatRpDesc) {
+            return false;
+        }
+    }
+    rt->setRenderPassDescriptor(m_compositeCompatRpDesc.get());
+    if (!rt->create()) {
+        return false;
+    }
+
+    ++m_frameSerial;
+    if (!ensureUboCapacity(std::max<std::size_t>(1, items.size()))) {
+        return false;
+    }
+
+    if (m_dmabufPool.isInitialized()) {
+        m_frameDmabufScratch.clear();
+        for (const auto& item : items) {
+            if (item.op == DrawOpKind::TexturedSurface && item.buffer.isValid() && m_dmabufPool.entry(item.buffer)) {
+                m_frameDmabufScratch.push_back(item.buffer);
+            }
+        }
+        if (!m_frameDmabufScratch.empty()) {
+            (void)m_dmabufPool.acquireBuffersForFrame(m_frameDmabufScratch);
+        }
+    }
+
+    QRhiCommandBuffer* cb = nullptr;
+    const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+    if (beginRes != QRhi::FrameOpSuccess || !cb) {
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+
+    if (!m_staticUploaded) {
+        QRhiResourceUpdateBatch* initBatch = rhi->nextResourceUpdateBatch();
+        initBatch->uploadStaticBuffer(m_quadVbo.get(), kUnitQuadVertices);
+        const std::vector<float> wobblyVerts = buildWobblyGridVertices();
+        initBatch->uploadStaticBuffer(m_wobblyVbo.get(), wobblyVerts.data());
+        constexpr std::uint8_t kWhitePixel[4] = {255, 255, 255, 255};
+        QRhiTextureSubresourceUploadDescription whiteSub(kWhitePixel, sizeof(kWhitePixel));
+        whiteSub.setSourceSize(QSize(1, 1));
+        initBatch->uploadTexture(m_whiteFallbackTex.get(),
+                                 QRhiTextureUploadDescription({QRhiTextureUploadEntry(0, 0, whiteSub)}));
+        cb->resourceUpdate(initBatch);
+        m_staticUploaded = true;
+    }
+
+    for (const auto& item : items) {
+        if (item.op == DrawOpKind::TexturedSurface && item.surface.isValid()
+            && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
+            (void)uploadSurfaceShm(compositor, item.surface, cb);
+        }
+    }
+
+    OutputFramePlan capSdrPlan(std::pmr::get_default_resource());
+    capSdrPlan.pixelWidth = pixW;
+    capSdrPlan.pixelHeight = pixH;
+    capSdrPlan.hdrEnabled = false;
+    capSdrPlan.sdrBrightnessNits = kDefaultSdrBrightnessNits;
+    capSdrPlan.colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
+
+    std::uint32_t nextUboSlot = 0;
+    std::vector<PreparedDraw> prepared;
+    prepared.reserve(items.size());
+    for (const auto& item : items) {
+        PreparedDraw pd;
+        pd.item = &item;
+        pd.blendEnabled = !item.opaque || item.opacity < 0.999f || hasRoundedCorners(item.cornerRadiiPx)
+            || item.shadowSoftnessPx > 0.0f || !item.cutoutPixels.isEmpty();
+        if (item.op == DrawOpKind::TexturedSurface) {
+            if (ClientDmabufPool::ImportedEntry* dmabuf =
+                    item.buffer.isValid() ? m_dmabufPool.entry(item.buffer) : nullptr) {
+                if (!dmabuf->acquired) {
+                    continue;
+                }
+                if (dmabuf->isYuv) {
+                    if (!ensureDmabufYuvSrb(*dmabuf)) {
+                        continue;
+                    }
+                    pd.useYuvShader = true;
+                } else if (!ensureDmabufSrb(*dmabuf)) {
+                    continue;
+                }
+                pd.dmabufTex = dmabuf;
+            } else {
+                const BufferHot* const bh = item.buffer.isValid() ? compositor.buffers().hot(item.buffer) : nullptr;
+                if (bh && bh->isDmabuf) {
+                    continue;
+                }
+                auto sit = m_surfaceTextures.find(item.surface);
+                if (sit == m_surfaceTextures.end() || !ensureSurfaceSrb(sit->second)) {
+                    continue;
+                }
+                pd.surfaceTex = &sit->second;
+            }
+        }
+        const bool wantColor = !pd.useYuvShader && item.op == DrawOpKind::TexturedSurface
+            && ((item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
+                || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
+        const std::uint32_t slot = nextUboSlot++;
+        if (pd.useYuvShader || wantColor) {
+            pd.useColorShader = wantColor;
+            ColorParamsStd140 cParams{};
+            fillColorParams(item, capSdrPlan, pixW, pixH, pd.useYuvShader, cParams,
+                            pd.dmabufTex ? pd.dmabufTex->width : 0, pd.dmabufTex ? pd.dmabufTex->height : 0);
+            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &cParams, sizeof(cParams));
+        } else {
+            QuadDrawItem uboItem = item;
+            if (uboItem.op == DrawOpKind::SolidRect
+                && (uboItem.hasColorDescription
+                    || uboItem.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical)) {
+                uboItem.colorRgba = convertSolidColorForOutput(uboItem, capSdrPlan, /*effectiveHdr=*/false);
+            }
+            QuadParamsStd140 qParams{};
+            fillQuadParams(uboItem, pixW, pixH, qParams);
+            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(slot) * m_uboStride, &qParams, sizeof(qParams));
+        }
+        pd.uboSlot = slot;
+        prepared.push_back(pd);
+    }
+
+    if (prepared.empty()) {
+        if (rhi->endOffscreenFrame() == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+
+    if (nextUboSlot > 0) {
+        QRhiResourceUpdateBatch* uboBatch = rhi->nextResourceUpdateBatch();
+        uboBatch->updateDynamicBuffer(m_ubo.get(), 0, static_cast<quint32>(nextUboSlot * m_uboStride),
+                                      m_uboStaging.data());
+        cb->resourceUpdate(uboBatch);
+    }
+
+    const RectI fullScissor{0, 0, pixW, pixH};
+    cb->beginPass(rt.get(), QColor(0, 0, 0, 0), {1.0f, 0});
+    for (const auto& pd : prepared) {
+        emitDraw(cb, m_compositeCompatRpDesc.get(), pixW, pixH, pd, nullptr, fullScissor);
+    }
+    cb->endPass();
+
+    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+    if (endRes != QRhi::FrameOpSuccess) {
+        if (endRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        return false;
+    }
+    rhi->finish();
+    m_device->markGpuCompletedUpTo(m_frameSerial);
+
+    QRhiTexture* const dstRaw = ownedTex.get();
+    const std::uint64_t extId = registerExternalTexture(dstRaw, /*yInverted=*/rhi->isYUpInFramebuffer());
+    if (extId == 0) {
+        return false;
+    }
+    m_ownedSnapshots.emplace(extId, std::move(ownedTex));
+    outResult.textureId = extId;
+    outResult.canvasRect = canvasRect;
+    outResult.frameRect = frameRect;
+    outResult.bufferTransform = 0;
+    outResult.formatFlags = QuadFormatFlags::None;
+    outResult.isComposite = true;
+    return true;
+}
+
 bool Renderer::handleImportDmabuf(void* userData, BufferId bufferId, const ClientDmabufDesc& desc)
 {
     auto* self = static_cast<Renderer*>(userData);
@@ -542,6 +1032,7 @@ void Renderer::shutdown()
     m_dmabufPool.shutdown();
     m_transientOffscreenSrbs.clear();
     m_pipelines.clear();
+    m_compositeCompatRpDesc.reset();
     m_pendingSnapshotCopies.clear();
     m_staticBlurCaches.clear();
     m_outputGammaLuts.clear();
@@ -3647,6 +4138,7 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     if (savedBeforeCb) {
         savedBeforeCb(savedResetUd);
     }
+    compositor.releaseAllGhostsAndSnapshots();
 
     // Retire backend-side dma-buf FBs/wl_buffers for all output swapchains before tearing down QRhi.
     if (IBackend* const backend = compositor.backend()) {
@@ -3701,7 +4193,6 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
         m_secondaryGpuOutputs.clear();
     }
 
-    compositor.cancelAllLayoutCrossfades();
     detachCompositor(compositor);
     shutdown();
 

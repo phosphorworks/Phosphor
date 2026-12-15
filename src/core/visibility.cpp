@@ -147,6 +147,39 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
     for (std::size_t idx = drawList.size(); idx-- > 0;) {
         const DrawListEntry& entry = drawList[idx];
         RectI entryGeom = entry.globalGeometry;
+        if (entry.ghost.isValid()) {
+            if (const GhostHot* const gh = compositor.activeGhost(entry.ghost)) {
+                const RectI gb = gh->transformedBounds();
+                if (!gb.isEmpty()) {
+                    entryGeom = gb;
+                }
+            }
+        } else if (entry.view.isValid()) {
+            if (const Transform2DState* const tr = compositor.activeTransform2DForView(entry.view)) {
+                const bool hasScale =
+                    (std::abs(tr->curScaleX - 1.0f) > 1e-3f || std::abs(tr->curScaleY - 1.0f) > 1e-3f);
+                const bool hasOffset = (std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f);
+                if (hasScale || hasOffset) {
+                    if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && !vh->geometry.isEmpty()) {
+                        const double cx =
+                            static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
+                        const double cy =
+                            static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
+                        const double nx0 =
+                            cx + (static_cast<double>(entryGeom.x) - cx) * tr->curScaleX + tr->curOffsetX;
+                        const double ny0 =
+                            cy + (static_cast<double>(entryGeom.y) - cy) * tr->curScaleY + tr->curOffsetY;
+                        const double nx1 =
+                            cx + (static_cast<double>(entryGeom.right64()) - cx) * tr->curScaleX + tr->curOffsetX;
+                        const double ny1 =
+                            cy + (static_cast<double>(entryGeom.bottom64()) - cy) * tr->curScaleY + tr->curOffsetY;
+                        entryGeom = RectI::fromEdges(
+                            static_cast<std::int64_t>(std::lround(nx0)), static_cast<std::int64_t>(std::lround(ny0)),
+                            static_cast<std::int64_t>(std::lround(nx1)), static_cast<std::int64_t>(std::lround(ny1)));
+                    }
+                }
+            }
+        }
         if (entry.kind == NodeKind::Surface && entry.view.isValid() && entry.surface.isValid()) {
             if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && vh->surface == entry.surface) {
                 if (const WobblyMesh* const wm = compositor.activeWobblyForView(entry.view)) {

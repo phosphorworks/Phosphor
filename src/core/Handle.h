@@ -113,6 +113,9 @@ struct SessionLockSurfaceTag
 struct TabGroupTag
 {
 };
+struct GhostTag
+{
+};
 
 using ClientId = Handle<ClientTag>;
 using SurfaceId = Handle<SurfaceTag>;
@@ -135,6 +138,7 @@ using WorkspaceId = Handle<WorkspaceTag>;
 using LayerSurfaceId = Handle<LayerSurfaceTag>;
 using SessionLockSurfaceId = Handle<SessionLockSurfaceTag>;
 using TabGroupId = Handle<TabGroupTag>;
+using GhostId = Handle<GhostTag>;
 
 } // namespace Phosphor
 
