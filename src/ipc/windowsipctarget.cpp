@@ -212,7 +212,7 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         {QStringLiteral("fullscreen"), m_compositor->isViewFullscreen(id)},
         {QStringLiteral("minimized"), vh->minimized},
         {QStringLiteral("sticky"), vh->sticky},
-        {QStringLiteral("dialog"), tl ? tl->isDialog : false},
+        {QStringLiteral("dialog"), m_compositor->isEffectiveDialog(vh->toplevel)},
         {QStringLiteral("modal"), tl ? tl->isModal : false},
         {QStringLiteral("urgent"), vh->urgent},
     };

@@ -10,6 +10,7 @@
 #include <placement/PhosphorHost.h>
 #include <placement/PlacementController.h>
 
+#include <PhosphorEngineRuntime/LayoutService.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
@@ -45,6 +46,7 @@
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
+#include <functional>
 #include <linux/input-event-codes.h>
 #include <memory>
 #include <poll.h>
@@ -372,7 +374,7 @@ struct TestToplevel
     int configureCount = 0;
 
     bool create(TestClient& client, Compositor& comp, const char* appId, const char* title, std::int32_t w,
-                std::int32_t h)
+                std::int32_t h, const std::function<void(xdg_toplevel*)>& beforeInitialCommit = {})
     {
         surface = wl_compositor_create_surface(client.compositor);
         xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
@@ -382,6 +384,9 @@ struct TestToplevel
         }
         xdg_toplevel_set_app_id(toplevel, appId);
         xdg_toplevel_set_title(toplevel, title);
+        if (beforeInitialCommit) {
+            beforeInitialCommit(toplevel);
+        }
 
         static const xdg_surface_listener kXdgSurfListener = {
             .configure =
@@ -633,6 +638,7 @@ private Q_SLOTS:
         QVERIFY(clientA.connect(comp.display().socketName(), comp));
         QVERIFY(clientB.connect(comp.display().socketName(), comp));
         QVERIFY(clientA.wmDialog != nullptr);
+        QVERIFY(clientB.wmDialog != nullptr);
         QVERIFY(clientA.iconManager != nullptr);
         QVERIFY(clientA.iconSizesDone);
         QVERIFY(!clientA.advertisedIconSizes.empty());
@@ -651,9 +657,24 @@ private Q_SLOTS:
         QVERIFY(comp.views().hot(childView) != nullptr);
         const XdgToplevelId parentTl = comp.views().hot(parentView)->toplevel;
         const XdgToplevelId childTl = comp.views().hot(childView)->toplevel;
+        QVERIFY(comp.xdgToplevels().hot(parentTl) != nullptr);
+        QVERIFY(comp.xdgToplevels().hot(childTl) != nullptr);
 
-        // 1. xdg_dialog_v1 + modal state reflected in core and PhosphorHost snapshot.
+        // 1. xdg_dialog_v1 has no effect on an unparented non-modal toplevel (toolkits like GTK4 attach it to every
+        // normal window). Calling set_modal floats the view and marks it Dialog|Modal. Calling unset_modal clears
+        // floating.
         xdg_dialog_v1* dlg = xdg_wm_dialog_v1_get_xdg_dialog(clientB.wmDialog, childWin.toplevel);
+        clientB.pump(comp);
+
+        QVERIFY(comp.xdgToplevels().hot(childTl)->isDialog);
+        QVERIFY(!comp.xdgToplevels().hot(childTl)->isModal);
+        QVERIFY(!comp.views().hot(childView)->floating);
+
+        PhosphorHost host(&comp);
+        auto preModalSnap = host.windowSnapshot(PhosphorHost::toWindowId(childView));
+        QVERIFY(preModalSnap.has_value());
+        QVERIFY(!PhosphorCompositor::hasRole(preModalSnap->role, PhosphorCompositor::WindowRoleFlags::Dialog));
+
         xdg_dialog_v1_set_modal(dlg);
         clientB.pump(comp);
 
@@ -661,7 +682,6 @@ private Q_SLOTS:
         QVERIFY(comp.xdgToplevels().hot(childTl)->isModal);
         QVERIFY(comp.views().hot(childView)->floating);
 
-        PhosphorHost host(&comp);
         auto snap = host.windowSnapshot(PhosphorHost::toWindowId(childView));
         QVERIFY(snap.has_value());
         QVERIFY(PhosphorCompositor::hasRole(snap->role, PhosphorCompositor::WindowRoleFlags::Dialog));
@@ -670,10 +690,70 @@ private Q_SLOTS:
         xdg_dialog_v1_unset_modal(dlg);
         clientB.pump(comp);
         QVERIFY(!comp.xdgToplevels().hot(childTl)->isModal);
+        QVERIFY(!comp.views().hot(childView)->floating);
+        auto postUnmodalSnap = host.windowSnapshot(PhosphorHost::toWindowId(childView));
+        QVERIFY(postUnmodalSnap.has_value());
+        QVERIFY(!PhosphorCompositor::hasRole(postUnmodalSnap->role, PhosphorCompositor::WindowRoleFlags::Dialog));
+        QVERIFY(!PhosphorCompositor::hasRole(postUnmodalSnap->role, PhosphorCompositor::WindowRoleFlags::Modal));
 
         xdg_dialog_v1_destroy(dlg);
         clientB.pump(comp);
         QVERIFY(!comp.xdgToplevels().hot(childTl)->isDialog);
+
+        // 1b. Native xdg_toplevel.set_parent promotes a non-modal xdg_dialog_v1 in either order and un-floats on clear.
+        TestToplevel nativeChild;
+        QVERIFY(nativeChild.create(clientA, comp, "app.nativeChild", "NativeChild", 300, 200));
+        const ViewId nativeChildView = comp.stackingOrder().back();
+        QVERIFY(comp.views().hot(nativeChildView) != nullptr);
+        const XdgToplevelId nativeChildTl = comp.views().hot(nativeChildView)->toplevel;
+        QVERIFY(comp.xdgToplevels().hot(nativeChildTl) != nullptr);
+
+        // Order A: get_xdg_dialog first, then set_parent.
+        xdg_dialog_v1* nativeDlgA = xdg_wm_dialog_v1_get_xdg_dialog(clientA.wmDialog, nativeChild.toplevel);
+        clientA.pump(comp);
+        QVERIFY(!comp.views().hot(nativeChildView)->floating);
+
+        xdg_toplevel_set_parent(nativeChild.toplevel, parentWin.toplevel);
+        clientA.pump(comp);
+        QVERIFY(comp.views().hot(nativeChildView)->floating);
+        auto nativeSnapA = host.windowSnapshot(PhosphorHost::toWindowId(nativeChildView));
+        QVERIFY(nativeSnapA.has_value());
+        QVERIFY(PhosphorCompositor::hasRole(nativeSnapA->role, PhosphorCompositor::WindowRoleFlags::Dialog));
+        QVERIFY(PhosphorCompositor::hasRole(nativeSnapA->role, PhosphorCompositor::WindowRoleFlags::Transient));
+        QVERIFY(!PhosphorCompositor::hasRole(nativeSnapA->role, PhosphorCompositor::WindowRoleFlags::Modal));
+
+        xdg_toplevel_set_parent(nativeChild.toplevel, nullptr);
+        clientA.pump(comp);
+        QVERIFY(!comp.views().hot(nativeChildView)->floating);
+        auto nativeClearedA = host.windowSnapshot(PhosphorHost::toWindowId(nativeChildView));
+        QVERIFY(nativeClearedA.has_value());
+        QVERIFY(!PhosphorCompositor::hasRole(nativeClearedA->role, PhosphorCompositor::WindowRoleFlags::Dialog));
+        QVERIFY(!PhosphorCompositor::hasRole(nativeClearedA->role, PhosphorCompositor::WindowRoleFlags::Transient));
+        xdg_dialog_v1_destroy(nativeDlgA);
+        clientA.pump(comp);
+
+        // Order B: set_parent first, then get_xdg_dialog, then destroy xdg_dialog_v1.
+        xdg_toplevel_set_parent(nativeChild.toplevel, parentWin.toplevel);
+        clientA.pump(comp);
+        QVERIFY(!comp.views().hot(nativeChildView)->floating);
+
+        xdg_dialog_v1* nativeDlgB = xdg_wm_dialog_v1_get_xdg_dialog(clientA.wmDialog, nativeChild.toplevel);
+        clientA.pump(comp);
+        QVERIFY(comp.views().hot(nativeChildView)->floating);
+        auto nativeSnapB = host.windowSnapshot(PhosphorHost::toWindowId(nativeChildView));
+        QVERIFY(nativeSnapB.has_value());
+        QVERIFY(PhosphorCompositor::hasRole(nativeSnapB->role, PhosphorCompositor::WindowRoleFlags::Dialog));
+        QVERIFY(PhosphorCompositor::hasRole(nativeSnapB->role, PhosphorCompositor::WindowRoleFlags::Transient));
+
+        xdg_dialog_v1_destroy(nativeDlgB);
+        clientA.pump(comp);
+        QVERIFY(!comp.views().hot(nativeChildView)->floating);
+        auto nativeClearedB = host.windowSnapshot(PhosphorHost::toWindowId(nativeChildView));
+        QVERIFY(nativeClearedB.has_value());
+        QVERIFY(!PhosphorCompositor::hasRole(nativeClearedB->role, PhosphorCompositor::WindowRoleFlags::Dialog));
+        xdg_toplevel_set_parent(nativeChild.toplevel, nullptr);
+        nativeChild.destroy();
+        clientA.pump(comp);
 
         // 2. xdg_toplevel_icon_v1 name + square SHM buffer (double-buffered until wl_surface.commit).
         TestShmBuffer iconBuf;
@@ -722,22 +802,34 @@ private Q_SLOTS:
                 },
         };
         zxdg_imported_v2_add_listener(imp, &kImpListener, &importedDestroyed);
+        xdg_dialog_v1* foreignDlg = xdg_wm_dialog_v1_get_xdg_dialog(clientB.wmDialog, childWin.toplevel);
+        clientB.pump(comp);
+        QVERIFY(!comp.views().hot(childView)->floating);
+
         zxdg_imported_v2_set_parent_of(imp, childWin.surface);
         clientB.pump(comp);
 
         QCOMPARE(comp.xdgToplevels().hot(childTl)->foreignParent, parentTl);
+        QVERIFY(comp.views().hot(childView)->floating);
         auto childSnap = host.windowSnapshot(PhosphorHost::toWindowId(childView));
         QVERIFY(childSnap.has_value());
+        QVERIFY(PhosphorCompositor::hasRole(childSnap->role, PhosphorCompositor::WindowRoleFlags::Dialog));
         QVERIFY(PhosphorCompositor::hasRole(childSnap->role, PhosphorCompositor::WindowRoleFlags::Transient));
+        QVERIFY(!PhosphorCompositor::hasRole(childSnap->role, PhosphorCompositor::WindowRoleFlags::Modal));
         QVERIFY(!importedDestroyed);
 
-        // Destroying exporter revokes foreign parent and notifies importer.
+        // Destroying exporter revokes foreign parent, notifies importer, and un-floats the dialog.
         zxdg_exported_v2_destroy(exp);
         clientA.pump(comp);
         clientB.pump(comp);
         QVERIFY(importedDestroyed);
         QVERIFY(!comp.xdgToplevels().hot(childTl)->foreignParent.isValid());
+        QVERIFY(!comp.views().hot(childView)->floating);
+        auto postRevokeSnap = host.windowSnapshot(PhosphorHost::toWindowId(childView));
+        QVERIFY(postRevokeSnap.has_value());
+        QVERIFY(!PhosphorCompositor::hasRole(postRevokeSnap->role, PhosphorCompositor::WindowRoleFlags::Dialog));
 
+        xdg_dialog_v1_destroy(foreignDlg);
         zxdg_imported_v2_destroy(imp);
         childWin.destroy();
         parentWin.destroy();
@@ -2559,6 +2651,103 @@ private Q_SLOTS:
         QVERIFY(!placement.decorationManager()->isOwned(canon1));
         QVERIFY(!placement.decorationManager()->isBorderless(canon1));
         QVERIFY(!placement.snapHandler()->isMinimizeFloated(canon1));
+    }
+
+    void testCrossHostDialogTilingAndOutputMove()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{
+            OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .x = 0, .y = 0, .hasExplicitPosition = true},
+            OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 1280, .y = 0, .hasExplicitPosition = true},
+        })));
+        QCOMPARE(comp.outputs().size(), std::size_t{2});
+        const OutputId out2 = comp.outputByName("OUT-2");
+        QVERIFY(out2.isValid());
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        QVERIFY(placement.runtime() != nullptr);
+        QVERIFY(placement.runtime()->layoutService() != nullptr);
+        QVERIFY(placement.runtime()->tilingService() != nullptr);
+        QVERIFY(placement.runtime()->windowTracker() != nullptr);
+
+        placement.runtime()->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-1"),
+                                                                   QStringLiteral("autotile:bsp"));
+        placement.runtime()->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-2"),
+                                                                   QStringLiteral("autotile:bsp"));
+        QCoreApplication::processEvents();
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.wmDialog != nullptr);
+
+        // Map a window with an unparented non-modal xdg_dialog_v1 attached before the initial commit (GTK4 pattern).
+        TestToplevel win;
+        xdg_dialog_v1* dlg = nullptr;
+        QVERIFY(win.create(client, comp, "org.test.gtk", "GtkWin", 400, 300, [&](xdg_toplevel* tl) {
+            dlg = xdg_wm_dialog_v1_get_xdg_dialog(client.wmDialog, tl);
+        }));
+        QVERIFY(dlg != nullptr);
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+
+        QCOMPARE(comp.stackingOrder().size(), std::size_t{1});
+        const ViewId vid = comp.stackingOrder().at(0);
+        QVERIFY(comp.views().hot(vid) != nullptr);
+        const QString canon = placement.canonicalIdForView(vid);
+        QVERIFY(!canon.isEmpty());
+        QVERIFY(canon.startsWith(QStringLiteral("org.test.gtk|")));
+        QVERIFY(!comp.views().hot(vid)->floating);
+        QVERIFY(placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-1")).contains(canon));
+
+        // Cross-output move between two managed autotile outputs releases OUT-1 and adopts onto OUT-2.
+        QVERIFY(comp.moveViewToOutput(vid, out2));
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(!placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-1")).contains(canon));
+        QVERIFY(placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-2")).contains(canon));
+
+        // Post-map set_modal floats the window in both Compositor and WindowTracker.
+        xdg_dialog_v1_set_modal(dlg);
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(comp.views().hot(vid) != nullptr);
+        QVERIFY(comp.views().hot(vid)->floating);
+        QVERIFY(placement.runtime()->windowTracker()->isWindowFloating(canon));
+
+        // Calling unset_modal clears dialog auto-floating in both Compositor and WindowTracker despite the echo-back.
+        xdg_dialog_v1_unset_modal(dlg);
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(!comp.views().hot(vid)->floating);
+        QVERIFY(!placement.runtime()->windowTracker()->isWindowFloating(canon));
+        QVERIFY(placement.runtime()->tilingService()->currentTilesJson(QStringLiteral("OUT-2")).contains(canon));
+
+        xdg_dialog_v1_destroy(dlg);
+        win.destroy();
+        for (int i = 0; i < 4; ++i) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
     }
 };
 

@@ -3,6 +3,8 @@
 
 #include <placement/PhosphorHost.h>
 
+#include <PhosphorScreens/ScreenIdentity.h>
+
 #include <PhosphorIdentity/WindowId.h>
 
 #include "xdg-shell-server-protocol.h"
@@ -239,7 +241,7 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     snap.caption = toQString(vc->title);
 
     if (const OutputCold* const oc = m_compositor->outputs().cold(vh->output)) {
-        snap.screenId = toQString(oc->name);
+        snap.screenId = PhosphorScreens::ScreenIdentity::idForName(toQString(oc->name));
     }
 
     if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(vh->workspace)) {
@@ -298,13 +300,15 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     }
 
     if (const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel)) {
-        if (tl->isDialog) {
+        const bool hasParent =
+            m_compositor->xdgToplevels().alive(tl->parent) || m_compositor->xdgToplevels().alive(tl->foreignParent);
+        if (m_compositor->isEffectiveDialog(vh->toplevel)) {
             role = WindowRoleFlags::Dialog;
         }
         if (tl->isModal) {
             role |= WindowRoleFlags::Modal;
         }
-        if (m_compositor->xdgToplevels().alive(tl->parent) || m_compositor->xdgToplevels().alive(tl->foreignParent)) {
+        if (hasParent) {
             role |= WindowRoleFlags::Transient;
         }
     }
@@ -336,7 +340,7 @@ std::optional<OutputSnapshot> PhosphorHost::outputSnapshot(PhosphorCompositor::O
     snap.pixelSize = QSize(oh->pixelWidth, oh->pixelHeight);
     snap.refreshRateMilliHz = oh->refreshMilliHz;
     snap.name = toQString(oc->name);
-    snap.screenId = snap.name;
+    snap.screenId = PhosphorScreens::ScreenIdentity::idForName(snap.name);
     return snap;
 }
 

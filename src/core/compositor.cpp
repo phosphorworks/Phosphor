@@ -3771,6 +3771,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     m_xdgDecoration.onToplevelDestroyed(id);
     m_xdgDialog.onToplevelDestroyed(id);
     m_xdgForeign.onToplevelDestroyed(id);
+    std::vector<ViewId> affectedChildren;
     for (const XdgToplevelId otherId : m_xdgToplevels.ids()) {
         if (otherId == id) {
             continue;
@@ -3786,7 +3787,16 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
                 parentCleared = true;
             }
             if (parentCleared && other->view.isValid()) {
-                m_foreignToplevel.onViewUpdated(other->view);
+                (void)syncToplevelDialogFloating(otherId);
+                affectedChildren.push_back(other->view);
+            }
+        }
+    }
+    for (const ViewId childView : affectedChildren) {
+        if (m_views.alive(childView)) {
+            m_foreignToplevel.onViewUpdated(childView);
+            if (m_placementObserver.onViewStateChanged) {
+                m_placementObserver.onViewStateChanged(m_placementObserver.userData, childView);
             }
         }
     }
@@ -6067,6 +6077,9 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
         return true;
     }
     vh->floating = floating;
+    if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+        tl->autoFloatedByDialog = false;
+    }
     if (vh->surface.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
     }
@@ -7718,6 +7731,76 @@ void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, Surface
     }
 }
 
+bool Compositor::isEffectiveDialog(XdgToplevelId toplevelId) const noexcept
+{
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl) {
+        return false;
+    }
+    if (tl->isModal) {
+        return true;
+    }
+    if (!tl->isDialog) {
+        return false;
+    }
+    return m_xdgToplevels.alive(tl->parent) || m_xdgToplevels.alive(tl->foreignParent);
+}
+
+bool Compositor::syncToplevelDialogFloating(XdgToplevelId toplevelId)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl) {
+        return false;
+    }
+    ViewHot* const vh = m_views.hot(tl->view);
+    if (!vh) {
+        return false;
+    }
+    const bool effective = isEffectiveDialog(toplevelId);
+    if (effective) {
+        if (!vh->floating) {
+            vh->floating = true;
+            tl->autoFloatedByDialog = true;
+            if (vh->surface.isValid()) {
+                syncSurfaceBackgroundBlur(vh->surface);
+            }
+            return true;
+        }
+        return false;
+    }
+    if (tl->autoFloatedByDialog) {
+        tl->autoFloatedByDialog = false;
+        if (vh->floating) {
+            vh->floating = false;
+            if (vh->surface.isValid()) {
+                syncSurfaceBackgroundBlur(vh->surface);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void Compositor::setToplevelParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(childToplevel);
+    if (!tl) {
+        return;
+    }
+    if (tl->parent == parentToplevel && !tl->foreignParent.isValid()) {
+        return;
+    }
+    tl->parent = parentToplevel;
+    tl->foreignParent = {};
+    (void)syncToplevelDialogFloating(childToplevel);
+    if (tl->view.isValid()) {
+        m_foreignToplevel.onViewUpdated(tl->view);
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+    }
+}
+
 void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
 {
     XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
@@ -7726,14 +7809,8 @@ void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
     }
     bool changed = (tl->isDialog != isDialog);
     tl->isDialog = isDialog;
-    if (isDialog) {
-        if (ViewHot* const vh = m_views.hot(tl->view); vh && !vh->floating) {
-            vh->floating = true;
-            if (vh->surface.isValid()) {
-                syncSurfaceBackgroundBlur(vh->surface);
-            }
-            changed = true;
-        }
+    if (syncToplevelDialogFloating(toplevelId)) {
+        changed = true;
     }
     if (changed && m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
@@ -7747,6 +7824,7 @@ void Compositor::setToplevelModal(XdgToplevelId toplevelId, bool isModal)
         return;
     }
     tl->isModal = isModal;
+    (void)syncToplevelDialogFloating(toplevelId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
     }
@@ -7774,6 +7852,7 @@ void Compositor::setForeignParent(XdgToplevelId childToplevel, XdgToplevelId par
     }
     tl->parent = {};
     tl->foreignParent = parentToplevel;
+    (void)syncToplevelDialogFloating(childToplevel);
     if (tl->view.isValid()) {
         m_foreignToplevel.onViewUpdated(tl->view);
     }
@@ -7789,6 +7868,7 @@ void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId e
         return;
     }
     tl->foreignParent = {};
+    (void)syncToplevelDialogFloating(childToplevel);
     if (tl->view.isValid()) {
         m_foreignToplevel.onViewUpdated(tl->view);
     }
