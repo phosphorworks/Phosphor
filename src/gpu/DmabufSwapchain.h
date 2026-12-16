@@ -33,6 +33,11 @@ namespace Phosphor {
  *   - Pre-render host read-fence wait (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) +
  *     foreign-queue acquire barrier so Vulkan writes never race host reads.
  *   - Optional CPU readback (readbackLastPresented) for test.capture.
+ *
+ * Allocation uses Vulkan VK_EXT_image_drm_format_modifier directly, with a
+ * DRM_FORMAT_MOD_LINEAR fallback when a host advertises only implicit modifiers.
+ * Phosphor omits a libgbm gbm_bo_create_with_modifiers2() path because every
+ * supported Vulkan driver exports dma-buf modifiers directly without libgbm.
  */
 class DmabufSwapchain
 {
