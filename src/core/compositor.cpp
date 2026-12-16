@@ -2768,7 +2768,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     }
                     if (const ViewHot* const postMapVh = m_views.hot(tl->view); postMapVh && postMapVh->mapped
                         && m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0) {
-                        startViewTransform2D(tl->view, 0.94f, 0.94f, 0.0f, m_effectsConfig.windowAnimMs);
+                        // Plain opacity fade fallback (used under reduced motion or without an animation pack).
+                        // AnimationPackController upgrades WindowOpen to the default "fade" animation pack.
+                        startViewTransform2D(tl->view, 1.0f, 1.0f, 0.0f, m_effectsConfig.windowAnimMs);
                     }
                     if (m_scriptingObserver.onViewMapped && !m_shuttingDown) {
                         m_scriptingObserver.onViewMapped(m_scriptingObserver.userData, tl->view);
@@ -7314,8 +7316,6 @@ void Compositor::syncViewDecorations(ViewId viewId)
     };
 
     if (!showSsd) {
-        disableNode(vh->ssdShadowNode);
-        disableNode(vh->ssdBorderNode);
         disableNode(vh->ssdTitleBarNode);
         disableNode(vh->ssdTitleBarTexNode);
         disableNode(vh->ssdBtnCloseNode);
@@ -7341,23 +7341,15 @@ void Compositor::syncViewDecorations(ViewId viewId)
     const std::int32_t h = vh->geometry.height;
     const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
     const bool isActive = (m_input.activeView() == viewId);
-    const std::int32_t activeBw = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
-    const std::int32_t inactiveBw = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 32);
+    const std::int32_t activeBw = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 20);
+    const std::int32_t inactiveBw = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 20);
     const std::int32_t bw = maximized ? 0 : (isActive ? activeBw : inactiveBw);
     const std::array<std::uint16_t, 4> radii =
         maximized ? std::array<std::uint16_t, 4>{0, 0, 0, 0} : m_decorationStyle.cornerRadii;
 
-    // Lazily create SSD scene nodes inside viewRootNode:
-    // Order: shadow -> border -> titlebar -> buttons -> client surface containerNode
-    // so client content and its child xdg_popups always render above SSD chrome.
-    if (!vh->ssdShadowNode.isValid()) {
-        vh->ssdShadowNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-shadow");
-        m_scene.setView(vh->ssdShadowNode, viewId);
-    }
-    if (!vh->ssdBorderNode.isValid()) {
-        vh->ssdBorderNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-border");
-        m_scene.setView(vh->ssdBorderNode, viewId);
-    }
+    // Lazily create SSD titlebar and button scene nodes inside viewRootNode.
+    // Border and shadow rendering run through Tier 1 surface shader packs in SurfaceDecorationController.
+    // Order: titlebar -> buttons -> client surface containerNode so xdg_popups render above SSD chrome.
     if (!vh->ssdTitleBarNode.isValid()) {
         vh->ssdTitleBarNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-titlebar");
         m_scene.setView(vh->ssdTitleBarNode, viewId);
@@ -7399,11 +7391,10 @@ void Compositor::syncViewDecorations(ViewId viewId)
     // Frame bounds in viewRootNode-local coordinates: [0, -tbH, w, bodyH + tbH].
     // When shaded, bodyH collapses to 0 so only the title bar and border remain visible.
     const std::int32_t bodyH = vh->shaded ? 0 : h;
-    const RectI frameLocal{0, -tbH, w, bodyH + tbH};
     const RectI outerFrameLocal{-bw, -tbH - bw, w + 2 * bw, bodyH + tbH + 2 * bw};
     RectI totalLocal = outerFrameLocal;
 
-    // 1. Cutout-clipped shadow behind the frame (disabled when maximized or shadowRadius == 0).
+    // Include optional shadow bounds in ssdBounds for damage tracking while the Tier 1 shadow pack renders it.
     const bool showShadow = m_decorationStyle.shadowEnabled && !maximized && m_decorationStyle.shadowRadius > 0
         && m_decorationStyle.shadowColor[3] > 0.001f;
     if (showShadow) {
@@ -7412,28 +7403,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
         const std::int32_t sy = outerFrameLocal.y - sr + m_decorationStyle.shadowOffsetY;
         const std::int32_t sw = outerFrameLocal.width + 2 * sr;
         const std::int32_t shPx = outerFrameLocal.height + 2 * sr;
-        const RectI shadowLocal{sx, sy, sw, shPx};
-        // Cutout is relative to shadowLocal's top-left so shadow never tints translucent window interior.
-        const RectI shadowCutoutLocal{outerFrameLocal.x - sx, outerFrameLocal.y - sy, outerFrameLocal.width,
-                                      outerFrameLocal.height};
-        const std::array<std::uint16_t, 4> outerRadii{
-            static_cast<std::uint16_t>(radii[0] > 0 ? radii[0] + bw : 0),
-            static_cast<std::uint16_t>(radii[1] > 0 ? radii[1] + bw : 0),
-            static_cast<std::uint16_t>(radii[2] > 0 ? radii[2] + bw : 0),
-            static_cast<std::uint16_t>(radii[3] > 0 ? radii[3] + bw : 0),
-        };
-        m_scene.setGeometry(vh->ssdShadowNode, shadowLocal);
-        m_scene.setColor(vh->ssdShadowNode, m_decorationStyle.shadowColor);
-        m_scene.setOpaque(vh->ssdShadowNode, false);
-        m_scene.setCornerRadii(vh->ssdShadowNode, outerRadii);
-        m_scene.setCutout(vh->ssdShadowNode, shadowCutoutLocal, outerRadii);
-        m_scene.setShadowParams(vh->ssdShadowNode, static_cast<float>(sr),
-                                static_cast<float>(m_decorationStyle.shadowOffsetX),
-                                static_cast<float>(m_decorationStyle.shadowOffsetY));
-        m_scene.setEnabled(vh->ssdShadowNode, true);
-        totalLocal = totalLocal.united(shadowLocal);
-    } else {
-        m_scene.setEnabled(vh->ssdShadowNode, false);
+        totalLocal = totalLocal.united(RectI{sx, sy, sw, shPx});
     }
 
     auto premulRgba = [](const std::array<float, 4>& c) noexcept -> std::array<float, 4> {
@@ -7441,7 +7411,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
         return {c[0] * a, c[1] * a, c[2] * a, a};
     };
 
-    // 2. Title bar and right-aligned window control buttons (WindowFrame.qml: 28 px buttons, 2 px gap, 8 px margin).
+    // Title bar and right-aligned window control buttons (WindowFrame.qml: 28 px buttons, 2 px gap, 8 px margin).
     if (tbH > 0) {
         const RectI tbLocal{0, -tbH, w, tbH};
         const std::array<std::uint16_t, 4> tbRadii =
@@ -7507,34 +7477,6 @@ void Compositor::syncViewDecorations(ViewId viewId)
         m_scene.setEnabled(vh->ssdBtnCloseNode, false);
         m_scene.setEnabled(vh->ssdBtnMaxNode, false);
         m_scene.setEnabled(vh->ssdBtnMinNode, false);
-    }
-
-    // 3. Outer border ring with inner rounded-rect cutout matching frameLocal.
-    if (bw > 0) {
-        const float focusT = std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f);
-        const auto aCol = premulRgba(m_decorationStyle.activeBorderColor);
-        const auto iCol = premulRgba(m_decorationStyle.inactiveBorderColor);
-        const std::array<float, 4> bColor{
-            iCol[0] + (aCol[0] - iCol[0]) * focusT,
-            iCol[1] + (aCol[1] - iCol[1]) * focusT,
-            iCol[2] + (aCol[2] - iCol[2]) * focusT,
-            iCol[3] + (aCol[3] - iCol[3]) * focusT,
-        };
-        const std::array<std::uint16_t, 4> outerRadii{
-            static_cast<std::uint16_t>(radii[0] > 0 ? radii[0] + bw : 0),
-            static_cast<std::uint16_t>(radii[1] > 0 ? radii[1] + bw : 0),
-            static_cast<std::uint16_t>(radii[2] > 0 ? radii[2] + bw : 0),
-            static_cast<std::uint16_t>(radii[3] > 0 ? radii[3] + bw : 0),
-        };
-        m_scene.setGeometry(vh->ssdBorderNode, outerFrameLocal);
-        m_scene.setColor(vh->ssdBorderNode, bColor);
-        m_scene.setOpaque(vh->ssdBorderNode, false);
-        m_scene.setCornerRadii(vh->ssdBorderNode, outerRadii);
-        m_scene.setCutout(vh->ssdBorderNode, RectI{bw, bw, frameLocal.width, frameLocal.height}, radii);
-        m_scene.setShadowSoftness(vh->ssdBorderNode, 0.0f);
-        m_scene.setEnabled(vh->ssdBorderNode, true);
-    } else {
-        m_scene.setEnabled(vh->ssdBorderNode, false);
     }
 
     const RectI newSsdBounds = totalLocal.translated(vh->geometry.x, vh->geometry.y);

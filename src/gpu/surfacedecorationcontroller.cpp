@@ -13,6 +13,7 @@
 
 #include <QColor>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QObject>
 
@@ -215,9 +216,6 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     if (accumOpacity <= 0.001f) {
         return;
     }
-    if (nodeId == vh.ssdBorderNode || nodeId == vh.ssdShadowNode) {
-        return;
-    }
 
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
     const RectI globalGeom{parentOriginX + nh->localGeometry.x, parentOriginY + nh->localGeometry.y,
@@ -332,6 +330,25 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     }
 }
 
+[[nodiscard]] bool hasEngagedChainInTree(const PhosphorSurfaceShaders::DecorationProfileTree& tree, const QString& path)
+{
+    if (tree.baseline().chain.has_value()) {
+        return true;
+    }
+    QString cur = path;
+    while (!cur.isEmpty()) {
+        if (tree.hasOverride(cur) && tree.directOverride(cur).chain.has_value()) {
+            return true;
+        }
+        const qsizetype dot = cur.lastIndexOf(QLatin1Char('.'));
+        if (dot <= 0) {
+            break;
+        }
+        cur.truncate(dot);
+    }
+    return false;
+}
+
 } // namespace
 
 SurfaceDecorationController::SurfaceDecorationController()
@@ -374,10 +391,17 @@ void SurfaceDecorationController::attach(Compositor& compositor, Renderer& rende
     m_lastActiveView = compositor.activeView();
 
     m_renderer->setSurfacePreFrameCallback(&SurfaceDecorationController::handlePreFrame, this);
-    m_renderer->setSurfaceAugmentCallback(&SurfaceDecorationController::handleSurfaceAugment, this);
+    m_passStageId = m_renderer->addPassStage(PassStageKind::SurfaceDecoration,
+                                             &SurfaceDecorationController::handleSurfaceAugment, this);
     m_renderer->setSurfaceCompositeCaptureCallback(&SurfaceDecorationController::handleSurfaceCapture, this);
     m_renderer->setSurfaceDeviceResetCallbacks(&SurfaceDecorationController::handleBeforeDeviceReset,
                                                &SurfaceDecorationController::handleAfterDeviceReset, this);
+    if (m_registry.hasEffect(QStringLiteral("border"))) {
+        (void)requestBakePack(QStringLiteral("border"));
+    }
+    if (m_registry.hasEffect(QStringLiteral("shadow"))) {
+        (void)requestBakePack(QStringLiteral("shadow"));
+    }
 }
 
 void SurfaceDecorationController::detach()
@@ -387,18 +411,23 @@ void SurfaceDecorationController::detach()
     m_chromeCache.releaseGpuResources(m_compositor, m_renderer, canDefer);
     if (m_renderer) {
         m_renderer->setSurfacePreFrameCallback(nullptr, nullptr);
-        m_renderer->setSurfaceAugmentCallback(nullptr, nullptr);
+        if (m_passStageId != 0) {
+            (void)m_renderer->removePassStage(m_passStageId);
+        }
         m_renderer->setSurfaceCompositeCaptureCallback(nullptr, nullptr);
         m_renderer->setSurfaceDeviceResetCallbacks(nullptr, nullptr, nullptr);
     }
+    m_passStageId = 0;
     m_compositor = nullptr;
     m_renderer = nullptr;
     m_packProgramIds.clear();
+    m_sharedBackdropProgramIds.clear();
     m_cachedTextureHandles.clear();
     m_lastPaddedCanvasByView.clear();
     m_viewClocks.clear();
     m_lastSeenContentSerials.clear();
     m_viewRuleOverrides.clear();
+    m_lastViewLiftTier.clear();
 }
 
 void SurfaceDecorationController::setViewRuleOverrides(ViewId viewId, ViewRuleOverrides overrides)
@@ -511,9 +540,18 @@ void SurfaceDecorationController::onRegistryEffectsChanged()
     PhosphorShaders::seedPackPresets(m_presetRegistry, PhosphorShaders::ShaderFamily::Surface,
                                      m_registry.availableEffects());
     m_packProgramIds.clear();
+    m_sharedBackdropProgramIds.clear();
     m_cachedTextureHandles.clear();
     ++m_configRevision;
     invalidateChainCaches();
+    if (m_renderer) {
+        if (m_registry.hasEffect(QStringLiteral("border"))) {
+            (void)requestBakePack(QStringLiteral("border"));
+        }
+        if (m_registry.hasEffect(QStringLiteral("shadow"))) {
+            (void)requestBakePack(QStringLiteral("shadow"));
+        }
+    }
     if (m_compositor) {
         m_compositor->damageAllOutputs();
     }
@@ -650,6 +688,130 @@ SurfaceDecorationController::buildProgramSpec(const PhosphorSurfaceShaders::Surf
     return spec;
 }
 
+bool SurfaceDecorationController::isSharedKawaseBackdropPack(
+    const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) noexcept
+{
+    if (!effect.isValid() || !effect.needsBackdrop || !effect.isMultipass || effect.bufferFeedback
+        || effect.bufferShaderPaths.isEmpty()) {
+        return false;
+    }
+    for (const QString& rawPath : effect.bufferShaderPaths) {
+        const bool isBuiltinKawase = rawPath.startsWith(QLatin1StringView("builtin:kawase-"))
+            || QFileInfo(rawPath).fileName().startsWith(QLatin1StringView("kawase_"));
+        if (!isBuiltinKawase) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SurfaceDecorationController::isMainPassLiftablePackId(const QString& packId) noexcept
+{
+    return packId == QLatin1StringView("border") || packId == QLatin1StringView("border-rgb")
+        || packId == QLatin1StringView("shadow") || packId == QLatin1StringView("glow")
+        || packId == QLatin1StringView("opacity-tint");
+}
+
+ShaderLiftTier SurfaceDecorationController::lastLiftTierForView(ViewId viewId) const noexcept
+{
+    if (const auto it = m_lastViewLiftTier.find(viewId); it != m_lastViewLiftTier.end()) {
+        return it->second;
+    }
+    return ShaderLiftTier::ZeroCopy;
+}
+
+ShaderProgramSpec SurfaceDecorationController::buildSharedBackdropProgramSpec(
+    const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) const
+{
+    ShaderProgramSpec spec = buildProgramSpec(effect);
+    spec.packId = QStringLiteral("surface-shared-backdrop:") + effect.id;
+    spec.bufferShaderPaths.clear();
+    spec.bufferSources.clear();
+    if (spec.fragmentShaderPath.isEmpty()) {
+        return ShaderProgramSpec{};
+    }
+    QFile f(spec.fragmentShaderPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return ShaderProgramSpec{};
+    }
+    const QString src = QString::fromUtf8(f.readAll());
+    if (!AsyncShaderBaker::canRemapSharedBlurredBackdrop(src)) {
+        return ShaderProgramSpec{};
+    }
+    spec.remapSharedBlurredBackdrop = true;
+    return spec;
+}
+
+bool SurfaceDecorationController::canLiftDirectSurface(const Compositor& compositor, ViewId viewId) const noexcept
+{
+    if (!compositor.canUseZeroCopyTransformerFastPath(viewId)) {
+        return false;
+    }
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh || !vh->surface.isValid() || vh->croppedLateClient) {
+        return false;
+    }
+    const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface);
+    if (!sh || !sh->committed.mapped || sh->committed.isSinglePixel || !sh->committed.buffer.isValid()) {
+        return false;
+    }
+    if (sh->committed.bufferTransform != WL_OUTPUT_TRANSFORM_NORMAL || sh->committed.hasViewportSource) {
+        return false;
+    }
+    if (sh->committed.alphaMultiplier < 0.999f || sh->committed.hasColorDescription) {
+        return false;
+    }
+    if (sh->committed.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical) {
+        return false;
+    }
+    const NodeHot* const cnh = compositor.scene().hot(sh->contentNode);
+    if (!cnh || cnh->localGeometry.x != 0 || cnh->localGeometry.y != 0) {
+        return false;
+    }
+    if (sh->committed.isShm) {
+        const std::uint32_t fmt = sh->committed.shmFormat;
+        return fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_ABGR8888;
+    }
+    if (sh->committed.isDmabuf) {
+        if (isDrmFormatOpaque(sh->committed.drmFormat)) {
+            return false;
+        }
+        if (sh->committed.drmFormat == DRM_FORMAT_XRGB2101010 || sh->committed.drmFormat == DRM_FORMAT_ARGB2101010) {
+            return false;
+        }
+        if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+std::uint64_t SurfaceDecorationController::requestBakeSharedBackdropPack(const QString& packId)
+{
+    if (!m_renderer || packId.isEmpty() || !m_registry.hasEffect(packId)) {
+        return 0;
+    }
+    if (const auto it = m_sharedBackdropProgramIds.constFind(packId); it != m_sharedBackdropProgramIds.constEnd()) {
+        return it.value();
+    }
+    const PhosphorSurfaceShaders::SurfaceShaderEffect effect = m_registry.effect(packId);
+    if (!isSharedKawaseBackdropPack(effect)) {
+        m_sharedBackdropProgramIds.insert(packId, 0);
+        return 0;
+    }
+    const ShaderProgramSpec spec = buildSharedBackdropProgramSpec(effect);
+    if (spec.fragmentShaderPath.isEmpty() || !spec.remapSharedBlurredBackdrop) {
+        m_sharedBackdropProgramIds.insert(packId, 0);
+        return 0;
+    }
+    const std::uint64_t progId = m_renderer->shaderBaker().requestCompile(spec);
+    if (progId != 0) {
+        m_sharedBackdropProgramIds.insert(packId, progId);
+    }
+    return progId;
+}
+
 std::uint64_t SurfaceDecorationController::requestBakePack(const QString& packId)
 {
     if (!m_renderer || packId.isEmpty() || !m_registry.hasEffect(packId)) {
@@ -666,6 +828,9 @@ std::uint64_t SurfaceDecorationController::requestBakePack(const QString& packId
     const std::uint64_t progId = m_renderer->shaderBaker().requestCompile(spec);
     if (progId != 0) {
         m_packProgramIds.insert(packId, progId);
+    }
+    if (isSharedKawaseBackdropPack(effect)) {
+        (void)requestBakeSharedBackdropPack(packId);
     }
     return progId;
 }
@@ -946,10 +1111,76 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
         }
     }
 
+    const bool isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
+
+    // Synthesize Tier 1 border and shadow packs from DecorationStyle when no profile or rule sets a chain.
+    std::int32_t pendingBuiltinSsdBorderWidth = 0;
+    if (enabledIds.isEmpty() && (!ruleOv || !ruleOv->hasChainOverride)
+        && !hasEngagedChainInTree(m_decorationTree, path)) {
+        const DecorationStyle& style = compositor.decorationStyle();
+        const bool showSsd =
+            style.enabled && vh->serverDecorations && !vh->noBorder && !compositor.isViewFullscreen(viewId);
+        if (showSsd && !isMaximized) {
+            const bool isActive = (compositor.activeView() == viewId);
+            const std::int32_t activeBw = std::clamp<std::int32_t>(style.borderWidth, 0, 20);
+            const std::int32_t inactiveBw = std::clamp<std::int32_t>(style.inactiveBorderWidth, 0, 20);
+            const std::int32_t effBw = isActive ? activeBw : inactiveBw;
+            const auto rgbaToHexArgb = [](const std::array<float, 4>& c) -> QString {
+                return QColor::fromRgbF(std::clamp(c[0], 0.0f, 1.0f), std::clamp(c[1], 0.0f, 1.0f),
+                                        std::clamp(c[2], 0.0f, 1.0f), std::clamp(c[3], 0.0f, 1.0f))
+                    .name(QColor::HexArgb);
+            };
+            const bool roundBottom = (style.cornerRadii[2] > 0 || style.cornerRadii[3] > 0);
+            const int cornerRad = std::clamp<int>(static_cast<int>(style.cornerRadii[0]), 0, 64);
+
+            const QString borderId = QStringLiteral("border");
+            const bool borderAllowed = (!ruleOv || !ruleOv->borderVisible.has_value() || *ruleOv->borderVisible);
+            const bool willAddBorder = borderAllowed && effBw > 0 && m_registry.hasEffect(borderId);
+
+            // Append border before shadow so sequential Tier 2 and snapshot passes keep outer drop shadows intact.
+            if (willAddBorder) {
+                QVariantMap bp;
+                bp.insert(QStringLiteral("borderWidth"), effBw);
+                bp.insert(QStringLiteral("cornerRadius"), cornerRad);
+                bp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
+                bp.insert(QStringLiteral("edgeSoftness"), 0.7);
+                bp.insert(QStringLiteral("activeColor"), rgbaToHexArgb(style.activeBorderColor));
+                bp.insert(QStringLiteral("inactiveColor"), rgbaToHexArgb(style.inactiveBorderColor));
+                bp.insert(QStringLiteral("useThemeNeutral"), false);
+                bp.insert(QStringLiteral("useSystemAccent"), false);
+                bp.insert(QStringLiteral("useWindowAccent"), false);
+                enabledIds.append(borderId);
+                allPackParams.insert(borderId, bp);
+                pendingBuiltinSsdBorderWidth = effBw;
+            }
+
+            const QString shadowId = QStringLiteral("shadow");
+            if (style.shadowEnabled && style.shadowRadius > 0 && style.shadowColor[3] > 0.001f
+                && m_registry.hasEffect(shadowId)) {
+                const int shadowCornerRad =
+                    willAddBorder ? std::clamp<int>(cornerRad > 0 ? cornerRad + effBw : 0, 0, 64) : cornerRad;
+                QVariantMap sp;
+                sp.insert(QStringLiteral("shadowSize"), std::clamp<int>(style.shadowRadius, 4, 128));
+                sp.insert(QStringLiteral("shadowStrength"), 1.0);
+                sp.insert(QStringLiteral("shadowColor"), rgbaToHexArgb(style.shadowColor));
+                sp.insert(QStringLiteral("offsetX"), std::clamp<int>(style.shadowOffsetX, -12, 12));
+                sp.insert(QStringLiteral("offsetY"), std::clamp<int>(style.shadowOffsetY, -12, 12));
+                sp.insert(QStringLiteral("cornerRadius"), shadowCornerRad);
+                sp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
+                sp.insert(QStringLiteral("useThemeTint"), false);
+                enabledIds.append(shadowId);
+                allPackParams.insert(shadowId, sp);
+            }
+
+            if (!enabledIds.isEmpty()) {
+                outChain.fromBuiltinSsd = true;
+            }
+        }
+    }
+
     if (enabledIds.isEmpty()) {
         return false;
     }
-    const bool isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
 
     // Filter out uninstalled packs and hideWhenMaximized packs first, per SurfaceWindowStateResolve contract.
     QStringList survivingIds;
@@ -1014,6 +1245,10 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
             continue;
         }
 
+        if (outChain.fromBuiltinSsd && eff.id == QLatin1StringView("border") && pendingBuiltinSsdBorderWidth > 0) {
+            outChain.builtinSsdBorderWidth = pendingBuiltinSsdBorderWidth;
+        }
+
         const double pad = PhosphorSurfaceShaders::paddingRequest(eff, friendly);
         if (std::isfinite(pad) && pad > maxPaddingLogical) {
             maxPaddingLogical = pad;
@@ -1024,6 +1259,38 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
         stage.friendlyParams = std::move(friendly);
         stage.programId = progId;
         stage.programGeneration = baked->generation;
+        if (!vh->floating && isSharedKawaseBackdropPack(eff)) {
+            const std::uint64_t sharedProgId = requestBakeSharedBackdropPack(eff.id);
+            if (sharedProgId != 0) {
+                if (const std::optional<BakedShaderProgram> sharedBaked =
+                        m_renderer->shaderBaker().lookup(sharedProgId);
+                    sharedBaked && sharedBaked->state == ShaderBakeState::Ready) {
+                    stage.sharedBackdropProgramId = sharedProgId;
+                    stage.sharedBackdropProgramGeneration = sharedBaked->generation;
+                    stage.useSharedBlurredBackdrop = true;
+                    double blurRadiusLogical = 24.0;
+                    for (const auto& param : eff.parameters) {
+                        if (param.id == QLatin1StringView("blurRadius")) {
+                            bool defOk = false;
+                            const double defVal = param.defaultValue.toDouble(&defOk);
+                            if (defOk && std::isfinite(defVal)) {
+                                blurRadiusLogical = defVal;
+                            }
+                            break;
+                        }
+                    }
+                    if (const auto pit = stage.friendlyParams.constFind(QStringLiteral("blurRadius"));
+                        pit != stage.friendlyParams.constEnd()) {
+                        bool radiusOk = false;
+                        const double rawRadius = pit.value().toDouble(&radiusOk);
+                        if (radiusOk && std::isfinite(rawRadius)) {
+                            blurRadiusLogical = rawRadius;
+                        }
+                    }
+                    stage.requestedBlurRadiusLogical = std::clamp(blurRadiusLogical, 2.0, 64.0);
+                }
+            }
+        }
         stage.isStaticCacheable =
             !eff.animated && !eff.audio && !eff.bufferFeedback && !(eff.needsBackdrop && vh->floating);
 
@@ -1032,6 +1299,10 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
         outChain.anyAudio = outChain.anyAudio || eff.audio;
         progHash = mixSurfaceHash64(progHash, progId);
         progHash = mixSurfaceHash64(progHash, baked->generation);
+        if (stage.useSharedBlurredBackdrop) {
+            progHash = mixSurfaceHash64(progHash, stage.sharedBackdropProgramId);
+            progHash = mixSurfaceHash64(progHash, stage.sharedBackdropProgramGeneration);
+        }
         outChain.stages.push_back(std::move(stage));
     }
 
@@ -1257,12 +1528,35 @@ void SurfaceDecorationController::releaseChainCacheEntry(CachedChainEntry& entry
     entry.valid = false;
 }
 
+void SurfaceDecorationController::releaseChainCacheForViewOutput(ViewId viewId, OutputId outputId, bool deferDestroy)
+{
+    const ChainCacheMapKey key{viewId, outputId};
+    if (auto it = m_chainCaches.find(key); it != m_chainCaches.end()) {
+        releaseChainCacheEntry(it->second, deferDestroy);
+        m_chainCaches.erase(it);
+    }
+}
+
 void SurfaceDecorationController::releaseAllChainCaches(bool deferDestroy)
 {
     for (auto& [key, entry] : m_chainCaches) {
         releaseChainCacheEntry(entry, deferDestroy);
     }
     m_chainCaches.clear();
+}
+
+RectI SurfaceDecorationController::expandBuiltInSsdFrame(const RectI& baseFrameLogical,
+                                                         const ResolvedChain& chain) noexcept
+{
+    if (baseFrameLogical.isEmpty()) {
+        return baseFrameLogical;
+    }
+    const std::int32_t ssdBw = chain.fromBuiltinSsd ? std::max<std::int32_t>(0, chain.builtinSsdBorderWidth) : 0;
+    if (ssdBw == 0) {
+        return baseFrameLogical;
+    }
+    return RectI{baseFrameLogical.x - ssdBw, baseFrameLogical.y - ssdBw, baseFrameLogical.width + 2 * ssdBw,
+                 baseFrameLogical.height + 2 * ssdBw};
 }
 
 void SurfaceDecorationController::tickViewClock(ViewId viewId, std::uint64_t nowNs, bool shouldPause,
@@ -1400,6 +1694,13 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
             ++it;
         }
     }
+    for (auto it = m_lastViewLiftTier.begin(); it != m_lastViewLiftTier.end();) {
+        if (!m_compositor->views().alive(it->first)) {
+            it = m_lastViewLiftTier.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     // 1. Synchronize cached SSD titlebar & chips-mode tab indicator textures before visibility/damage planning.
     m_chromeCache.sync(*m_compositor, *m_renderer);
@@ -1431,7 +1732,7 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
             tickViewClock(vid, nowNs, /*shouldPause=*/true, t, dt, f);
             continue;
         }
-        const RectI frameLogical = viewFrameLogical(*m_compositor, vid);
+        const RectI frameLogical = expandBuiltInSsdFrame(viewFrameLogical(*m_compositor, vid), chain);
         if (!frameLogical.isEmpty()) {
             const std::int32_t pad = chain.paddingLogical;
             const RectI padded{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
@@ -1495,6 +1796,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
     std::unordered_map<ViewId, std::size_t> viewToGroupIdx;
     std::vector<ViewDrawGroup> groups;
+    std::vector<ViewId> tier0Views;
     const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
     const double effScale = (std::isfinite(outputPlan.scale) && outputPlan.scale > 0.01) ? outputPlan.scale : 1.0;
 
@@ -1519,12 +1821,17 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
         ResolvedChain chain;
         if (!resolveViewChain(compositor, vid, chain)) {
+            if (std::find(tier0Views.begin(), tier0Views.end(), vid) == tier0Views.end()) {
+                tier0Views.push_back(vid);
+            }
             continue;
         }
-        const RectI frameLogical = viewFrameLogical(compositor, vid);
-        if (frameLogical.isEmpty()) {
+        const RectI baseFrameLogical = viewFrameLogical(compositor, vid);
+        if (baseFrameLogical.isEmpty()) {
             continue;
         }
+        const std::int32_t ssdBw = chain.fromBuiltinSsd ? std::max<std::int32_t>(0, chain.builtinSsdBorderWidth) : 0;
+        const RectI frameLogical = expandBuiltInSsdFrame(baseFrameLogical, chain);
         const std::int32_t pad = chain.paddingLogical;
         const RectI canvasLogical{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
                                   frameLogical.height + 2 * pad};
@@ -1534,7 +1841,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
 
-        if (pad > 0) {
+        if (pad > 0 || ssdBw > 0) {
             m_lastPaddedCanvasByView[vid] = canvasLogical;
         } else {
             m_lastPaddedCanvasByView.erase(vid);
@@ -1555,6 +1862,11 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     }
 
     if (groups.empty()) {
+        for (const ViewId vid : tier0Views) {
+            releaseChainCacheForViewOutput(vid, outputPlan.output, /*deferDestroy=*/true);
+            m_lastViewLiftTier[vid] = ShaderLiftTier::ZeroCopy;
+            ++m_tier0ViewCount;
+        }
         return;
     }
 
@@ -1578,7 +1890,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 needFullRebuild = true;
                 break;
             }
-            if (grp.chain.paddingLogical > 0) {
+            if (grp.chain.paddingLogical > 0 || grp.chain.builtinSsdBorderWidth > 0) {
                 const RectI clampedCanvas =
                     grp.canvasPx.intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
                 if (!clampedCanvas.isEmpty()
@@ -1593,6 +1905,12 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             outputPlan.renderDamagePx.add(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
             return;
         }
+    }
+
+    for (const ViewId vid : tier0Views) {
+        releaseChainCacheForViewOutput(vid, outputPlan.output, /*deferDestroy=*/true);
+        m_lastViewLiftTier[vid] = ShaderLiftTier::ZeroCopy;
+        ++m_tier0ViewCount;
     }
 
     // Build lookup for draw index -> group index so we can replace each view's draws in exact Z-order.
@@ -1611,8 +1929,29 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     const float outW = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelWidth));
     const float outH = static_cast<float>(std::max<std::int32_t>(1, outputPlan.pixelHeight));
 
+    const auto isOpaqueBorderStage = [](const ResolvedStage& st) -> bool {
+        if (st.effect.id != QLatin1StringView("border")) {
+            return false;
+        }
+        const auto colorAlpha = [&](const QString& key) -> double {
+            const QVariant v = st.friendlyParams.value(key);
+            if (!v.isValid()) {
+                return 1.0;
+            }
+            const QColor c = v.canConvert<QColor>() ? v.value<QColor>() : QColor(v.toString());
+            return c.isValid() ? c.alphaF() : 1.0;
+        };
+        return colorAlpha(QStringLiteral("activeColor")) >= 0.995
+            && colorAlpha(QStringLiteral("inactiveColor")) >= 0.995;
+    };
+
+    const auto isUnderlayHaloStage = [](const ResolvedStage& st) -> bool {
+        return (st.effect.id == QLatin1StringView("shadow") || st.effect.id == QLatin1StringView("glow"))
+            && !st.effect.isMultipass && !st.effect.bufferFeedback && !st.effect.needsBackdrop;
+    };
+
     std::pmr::vector<QuadDrawItem> rebuiltDraws(outputPlan.draws.get_allocator());
-    rebuiltDraws.reserve(outputPlan.draws.size() + groups.size());
+    rebuiltDraws.reserve(outputPlan.draws.size() + groups.size() * 2u);
     std::vector<bool> groupEmitted(groups.size(), false);
 
     for (std::size_t drawIdx = 0; drawIdx < outputPlan.draws.size(); ++drawIdx) {
@@ -1623,7 +1962,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
         const std::size_t gi = static_cast<std::size_t>(gIdx);
         if (groupEmitted[gi]) {
-            // Suppress remaining raw draws for this view (replaced by SurfaceChain output).
+            // Suppress remaining raw draws for this view (replaced by lifted or SurfaceChain output).
             continue;
         }
         groupEmitted[gi] = true;
@@ -1635,17 +1974,6 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
 
         const int stageCount = static_cast<int>(grp.chain.stages.size());
-        const int leadingStatic = grp.chain.leadingStaticCount;
-        const ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, grp.chain, grp.canvasPx, grp.framePx,
-                                                          effScale, liveStaticBackdropRev);
-
-        const ChainCacheMapKey mapKey{grp.viewId, outputPlan.output};
-        auto& cacheEntry = m_chainCaches[mapKey];
-        const std::uint64_t completedCopySerial =
-            (cacheEntry.externalId != 0) ? m_renderer->externalTextureCopySerial(cacheEntry.externalId) : 0;
-        const bool cacheHit = (leadingStatic > 0) && cacheEntry.valid && cacheEntry.externalId != 0
-            && cacheEntry.texture != nullptr && cacheEntry.key == cacheKey
-            && completedCopySerial > cacheEntry.expectedCopySerialAfter;
 
         // Tick per-view animation clock for animated stages.
         double timeSec = 0.0;
@@ -1660,6 +1988,239 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 || (m_policy.pauseWhenOccluded && (vh->minimized || vh->shaded || !surfaceVisible));
             tickViewClock(grp.viewId, nowNs, pauseView, timeSec, timeDeltaSec, frameNum);
         }
+
+        // Compute effective view opacity including all ancestor scene nodes.
+        float viewOpacity = 1.0f;
+        for (NodeId cur = vh->viewRootNode; cur.isValid();) {
+            const NodeHot* const nh = compositor.scene().hot(cur);
+            if (!nh) {
+                break;
+            }
+            viewOpacity *= std::clamp(nh->opacity, 0.0f, 1.0f);
+            cur = nh->parent;
+        }
+
+        // Lift a single non-distorting stage or tiled shared Dual-Kawase glass directly onto the main pass.
+        if (stageCount == 1 && !grp.chain.fromBuiltinSsd && grp.chain.paddingLogical == 0 && grp.drawIndices.size() == 1
+            && canLiftDirectSurface(compositor, grp.viewId)) {
+            const QuadDrawItem& rawItem = outputPlan.draws[grp.drawIndices[0]];
+            const bool identityUv = std::abs(rawItem.srcUv[0]) <= 1e-4f && std::abs(rawItem.srcUv[1]) <= 1e-4f
+                && std::abs(rawItem.srcUv[2] - 1.0f) <= 1e-4f && std::abs(rawItem.srcUv[3] - 1.0f) <= 1e-4f;
+            if (rawItem.op == DrawOpKind::TexturedSurface && rawItem.dstPixels == grp.canvasPx && identityUv) {
+                const ResolvedStage& stage = grp.chain.stages[0];
+                const bool directNonDistort = (stage.effect.id == QLatin1StringView("border")
+                                               || stage.effect.id == QLatin1StringView("border-rgb")
+                                               || stage.effect.id == QLatin1StringView("opacity-tint"))
+                    && !stage.effect.isMultipass && !stage.effect.bufferFeedback && !stage.effect.needsBackdrop;
+                const bool directSharedGlass =
+                    !vh->floating && stage.effect.needsBackdrop && stage.useSharedBlurredBackdrop;
+                if (directNonDistort || directSharedGlass) {
+                    const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface);
+                    CustomShaderDrawData cd;
+                    populateStageCustomDraw(compositor, grp.viewId, stage, 0u, grp.canvasPx, grp.framePx, outputPlan,
+                                            timeSec, timeDeltaSec, frameNum, cd);
+                    cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
+                    cd.sourceOffscreenTargetId = 0;
+                    cd.sourceTextureId = 0;
+                    if (directSharedGlass) {
+                        cd.programId = stage.sharedBackdropProgramId;
+                        cd.programGeneration = stage.sharedBackdropProgramGeneration;
+                        cd.bufferCount = 0;
+                        cd.bufferScaleCount = 0;
+                        cd.hasBackdrop = true;
+                        cd.useStaticBackdrop = true;
+                        cd.useSharedBlurredBackdrop = true;
+                        cd.backdropOffscreenTargetId = 0;
+                        cd.backdropRect = {
+                            static_cast<float>(grp.canvasPx.x) / outW,
+                            static_cast<float>(grp.canvasPx.y) / outH,
+                            static_cast<float>(grp.canvasPx.width) / outW,
+                            static_cast<float>(grp.canvasPx.height) / outH,
+                        };
+                        outputPlan.hasStaticBlur = true;
+                        outputPlan.staticBlurCacheRevision = liveStaticBackdropRev;
+                        const auto blurRadiusPx = static_cast<std::uint16_t>(
+                            std::clamp<long>(std::lround(stage.requestedBlurRadiusLogical * effScale), 2l, 64l));
+                        outputPlan.maxStaticBlurRadiusPx = std::max(outputPlan.maxStaticBlurRadiusPx, blurRadiusPx);
+                        ++m_tier1SharedBackdropViewCount;
+                    }
+
+                    QuadDrawItem finalQuad;
+                    finalQuad.op = DrawOpKind::SurfaceChainComposite;
+                    finalQuad.node = sh->contentNode;
+                    finalQuad.surface = vh->surface;
+                    finalQuad.buffer = sh->committed.buffer;
+                    finalQuad.dstPixels = grp.canvasPx;
+                    finalQuad.opacity = std::clamp(rawItem.opacity, 0.0f, 1.0f);
+                    finalQuad.opaque = false;
+                    finalQuad.customShaderIndex = static_cast<std::int32_t>(outputPlan.customShaderDraws.size());
+                    outputPlan.customShaderDraws.push_back(cd);
+                    rebuiltDraws.push_back(finalQuad);
+
+                    releaseChainCacheForViewOutput(grp.viewId, outputPlan.output, /*deferDestroy=*/true);
+                    m_lastViewLiftTier[grp.viewId] = ShaderLiftTier::MainPass;
+                    ++m_tier1MainPassViewCount;
+                    ++m_augmentedChainCount;
+                    continue;
+                }
+            }
+        }
+
+        // Lift built-in SSD borders and shadows, single-stage halos, opaque borders, or pure opacity onto the main
+        // pass.
+        bool canLiftMainPassLayers = false;
+        bool emitNonSsdBorderOverlay = true;
+        if (grp.chain.fromBuiltinSsd) {
+            canLiftMainPassLayers = (viewOpacity >= 0.999f);
+            for (const ResolvedStage& st : grp.chain.stages) {
+                if (!isUnderlayHaloStage(st) && st.effect.id != QLatin1StringView("border")) {
+                    canLiftMainPassLayers = false;
+                    break;
+                }
+            }
+        } else if (stageCount == 1) {
+            const ResolvedStage& st = grp.chain.stages[0];
+            if (isUnderlayHaloStage(st)) {
+                canLiftMainPassLayers = (viewOpacity >= 0.999f);
+            } else if (isOpaqueBorderStage(st)) {
+                const double bwLogical =
+                    std::clamp(st.friendlyParams.value(QStringLiteral("borderWidth"), 2.0).toDouble(), 0.0, 20.0);
+                const double crLogical =
+                    std::clamp(st.friendlyParams.value(QStringLiteral("cornerRadius"), 8.0).toDouble(), 0.0, 64.0);
+                if (bwLogical <= 0.001) {
+                    canLiftMainPassLayers = true;
+                    emitNonSsdBorderOverlay = false;
+                } else if (viewOpacity >= 0.999f
+                           && (crLogical <= 0.001
+                               || (grp.drawIndices.size() == 1
+                                   && outputPlan.draws[grp.drawIndices[0]].dstPixels == grp.framePx))) {
+                    canLiftMainPassLayers = true;
+                }
+            } else if (st.effect.id == QLatin1StringView("opacity-tint") && !st.effect.isMultipass
+                       && !st.effect.bufferFeedback) {
+                const double tintStrength = st.friendlyParams.value(QStringLiteral("tintStrength"), 0.0).toDouble();
+                const double extraOp =
+                    std::clamp(st.friendlyParams.value(QStringLiteral("opacity"), 1.0).toDouble(), 0.0, 1.0);
+                if (tintStrength <= 0.001 && (grp.drawIndices.size() == 1 || extraOp >= 0.999)) {
+                    canLiftMainPassLayers = true;
+                }
+            }
+        }
+
+        if (canLiftMainPassLayers) {
+            // 1. Emit underlay halo passes (shadow, glow) behind the view's native main-pass draws.
+            for (int s = 0; s < stageCount; ++s) {
+                const ResolvedStage& stage = grp.chain.stages[static_cast<std::size_t>(s)];
+                if (!isUnderlayHaloStage(stage)) {
+                    continue;
+                }
+                CustomShaderDrawData cd;
+                populateStageCustomDraw(compositor, grp.viewId, stage, static_cast<std::size_t>(s), grp.canvasPx,
+                                        grp.framePx, outputPlan, timeSec, timeDeltaSec, frameNum, cd);
+                cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
+                cd.sourceOffscreenTargetId = 0;
+                cd.sourceTextureId = 0;
+
+                QuadDrawItem haloQuad;
+                haloQuad.op = DrawOpKind::SurfaceChainComposite;
+                haloQuad.dstPixels = grp.canvasPx;
+                haloQuad.opacity = viewOpacity;
+                haloQuad.opaque = false;
+                haloQuad.customShaderIndex = static_cast<std::int32_t>(outputPlan.customShaderDraws.size());
+                outputPlan.customShaderDraws.push_back(cd);
+                rebuiltDraws.push_back(haloQuad);
+            }
+
+            // 2. Emit the view's native main-pass draws (with optional pure-opacity or border cornerRadii).
+            float extraOpacity = 1.0f;
+            bool applyMinOuterCornerRadii = false;
+            std::array<std::uint16_t, 4> minOuterRadiiPx{0, 0, 0, 0};
+            if (!grp.chain.fromBuiltinSsd && stageCount == 1) {
+                const ResolvedStage& stage = grp.chain.stages[0];
+                if (stage.effect.id == QLatin1StringView("opacity-tint")) {
+                    extraOpacity = static_cast<float>(
+                        std::clamp(stage.friendlyParams.value(QStringLiteral("opacity"), 1.0).toDouble(), 0.0, 1.0));
+                } else if (stage.effect.id == QLatin1StringView("border") && emitNonSsdBorderOverlay) {
+                    const double bwLogical = std::clamp(
+                        stage.friendlyParams.value(QStringLiteral("borderWidth"), 2.0).toDouble(), 0.0, 20.0);
+                    const double radLogical = std::clamp(
+                        stage.friendlyParams.value(QStringLiteral("cornerRadius"), 8.0).toDouble(), 0.0, 64.0);
+                    if (radLogical > 0.001 && bwLogical > 0.001) {
+                        const bool roundBottom =
+                            stage.friendlyParams.value(QStringLiteral("roundBottomCorners"), true).toBool();
+                        const auto outerTopPx = static_cast<std::uint16_t>(
+                            std::clamp<long>(std::lround((radLogical + bwLogical) * effScale), 0, 65535));
+                        const auto outerBotPx = roundBottom ? outerTopPx : std::uint16_t{0};
+                        minOuterRadiiPx = {outerTopPx, outerTopPx, outerBotPx, outerBotPx};
+                        applyMinOuterCornerRadii = (outerTopPx > 0);
+                    }
+                }
+            }
+            for (const std::size_t rawIdx : grp.drawIndices) {
+                QuadDrawItem rawCopy = outputPlan.draws[rawIdx];
+                if (extraOpacity < 0.999f) {
+                    rawCopy.opacity *= extraOpacity;
+                    rawCopy.opaque = false;
+                }
+                if (applyMinOuterCornerRadii) {
+                    for (std::size_t c = 0; c < 4; ++c) {
+                        if (rawCopy.cornerRadiiPx[c] < minOuterRadiiPx[c]) {
+                            rawCopy.cornerRadiiPx[c] = minOuterRadiiPx[c];
+                        }
+                    }
+                    rawCopy.opaque = false;
+                }
+                rebuiltDraws.push_back(rawCopy);
+            }
+
+            // 3. Emit main-pass border overlay pass on top of the frame.
+            for (int s = 0; s < stageCount; ++s) {
+                const ResolvedStage& stage = grp.chain.stages[static_cast<std::size_t>(s)];
+                if (stage.effect.id != QLatin1StringView("border")) {
+                    continue;
+                }
+                if (!grp.chain.fromBuiltinSsd && !emitNonSsdBorderOverlay) {
+                    continue;
+                }
+                CustomShaderDrawData cd;
+                populateStageCustomDraw(compositor, grp.viewId, stage, static_cast<std::size_t>(s), grp.framePx,
+                                        grp.framePx, outputPlan, timeSec, timeDeltaSec, frameNum, cd);
+                cd.blendMode = CustomShaderBlendMode::PremultipliedAlpha;
+                cd.sourceOffscreenTargetId = 0;
+                cd.sourceTextureId = 0;
+
+                QuadDrawItem borderQuad;
+                borderQuad.op = DrawOpKind::SurfaceChainComposite;
+                borderQuad.dstPixels = grp.framePx;
+                borderQuad.opacity = viewOpacity;
+                borderQuad.opaque = false;
+                borderQuad.customShaderIndex = static_cast<std::int32_t>(outputPlan.customShaderDraws.size());
+                outputPlan.customShaderDraws.push_back(cd);
+                rebuiltDraws.push_back(borderQuad);
+            }
+
+            releaseChainCacheForViewOutput(grp.viewId, outputPlan.output, /*deferDestroy=*/true);
+            m_lastViewLiftTier[grp.viewId] = ShaderLiftTier::MainPass;
+            ++m_tier1MainPassViewCount;
+            ++m_augmentedChainCount;
+            continue;
+        }
+
+        // Run multi-pack chains, floating live-backdrop glass, and custom packs through the Tier 2 offscreen chain.
+        m_lastViewLiftTier[grp.viewId] = ShaderLiftTier::OffscreenChain;
+        ++m_tier2OffscreenViewCount;
+
+        const int leadingStatic = grp.chain.leadingStaticCount;
+        const ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, grp.chain, grp.canvasPx, grp.framePx,
+                                                          effScale, liveStaticBackdropRev);
+
+        const ChainCacheMapKey mapKey{grp.viewId, outputPlan.output};
+        auto& cacheEntry = m_chainCaches[mapKey];
+        const std::uint64_t completedCopySerial =
+            (cacheEntry.externalId != 0) ? m_renderer->externalTextureCopySerial(cacheEntry.externalId) : 0;
+        const bool cacheHit = (leadingStatic > 0) && cacheEntry.valid && cacheEntry.externalId != 0
+            && cacheEntry.texture != nullptr && cacheEntry.key == cacheKey
+            && completedCopySerial > cacheEntry.expectedCopySerialAfter;
 
         // Fast path 1: All-static composite cache hit -> single ExternalTexture quad, zero shader stages!
         if (cacheHit && leadingStatic == stageCount) {
@@ -1692,6 +2253,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
             OffscreenPassPlan& basePass = framePlan.offscreenPasses.back();
             basePass.output = outputPlan.output;
+            basePass.cacheNode = vh->viewRootNode;
+            basePass.stageKind = PassStageKind::SurfaceDecoration;
             basePass.targetId = baseTargetId;
             basePass.pixelWidth = grp.canvasPx.width;
             basePass.pixelHeight = grp.canvasPx.height;
@@ -1704,10 +2267,14 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
         // Check whether any remaining stage needs a backdrop.
         bool remainingNeedsBackdrop = false;
+        double maxSharedBlurRadiusLogical = 0.0;
         for (int s = startStage; s < stageCount; ++s) {
-            if (grp.chain.stages[static_cast<std::size_t>(s)].effect.needsBackdrop) {
+            const ResolvedStage& st = grp.chain.stages[static_cast<std::size_t>(s)];
+            if (st.effect.needsBackdrop) {
                 remainingNeedsBackdrop = true;
-                break;
+                if (st.useSharedBlurredBackdrop) {
+                    maxSharedBlurRadiusLogical = std::max(maxSharedBlurRadiusLogical, st.requestedBlurRadiusLogical);
+                }
             }
         }
 
@@ -1719,6 +2286,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
                 OffscreenPassPlan& bgPass = framePlan.offscreenPasses.back();
                 bgPass.output = outputPlan.output;
+                bgPass.stageKind = PassStageKind::SurfaceDecoration;
                 bgPass.targetId = liveBackdropTargetId;
                 bgPass.pixelWidth = grp.canvasPx.width;
                 bgPass.pixelHeight = grp.canvasPx.height;
@@ -1751,6 +2319,11 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 // Tiled window fast static backdrop: request Stage 3a static backdrop cache (BACKGROUND + BOTTOM).
                 outputPlan.hasStaticBlur = true;
                 outputPlan.staticBlurCacheRevision = liveStaticBackdropRev;
+                if (maxSharedBlurRadiusLogical > 0.0) {
+                    const auto blurRadiusPx = static_cast<std::uint16_t>(
+                        std::clamp<long>(std::lround(maxSharedBlurRadiusLogical * effScale), 2l, 64l));
+                    outputPlan.maxStaticBlurRadiusPx = std::max(outputPlan.maxStaticBlurRadiusPx, blurRadiusPx);
+                }
             }
         }
 
@@ -1797,6 +2370,14 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                         static_cast<float>(grp.canvasPx.width) / outW,
                         static_cast<float>(grp.canvasPx.height) / outH,
                     };
+                    if (stage.useSharedBlurredBackdrop) {
+                        cd.programId = stage.sharedBackdropProgramId;
+                        cd.programGeneration = stage.sharedBackdropProgramGeneration;
+                        cd.bufferCount = 0;
+                        cd.bufferScaleCount = 0;
+                        cd.useSharedBlurredBackdrop = true;
+                        ++m_tier1SharedBackdropViewCount;
+                    }
                 }
             }
 
@@ -1805,11 +2386,18 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 framePlan.offscreenPasses.emplace_back(framePlan.offscreenPasses.get_allocator().resource());
                 OffscreenPassPlan& stagePass = framePlan.offscreenPasses.back();
                 stagePass.output = outputPlan.output;
+                stagePass.stageKind = PassStageKind::SurfaceDecoration;
                 stagePass.targetId = stageTargetId;
                 stagePass.pixelWidth = grp.canvasPx.width;
                 stagePass.pixelHeight = grp.canvasPx.height;
                 stagePass.scale = effScale;
                 stagePass.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (prevStageTargetId != 0) {
+                    (void)stagePass.addDependency(prevStageTargetId);
+                }
+                if (cd.backdropOffscreenTargetId != 0) {
+                    (void)stagePass.addDependency(cd.backdropOffscreenTargetId);
+                }
                 if (isCacheCopyStage) {
                     stagePass.copyToExternalTextureId = cacheCopyExtId;
                     cacheEntry.key = cacheKey;
@@ -1899,7 +2487,7 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
         }
     }
 
-    const RectI frameLogical = viewFrameLogical(compositor, viewId);
+    const RectI frameLogical = expandBuiltInSsdFrame(viewFrameLogical(compositor, viewId), chain);
     if (frameLogical.isEmpty()) {
         return false;
     }
@@ -1998,7 +2586,7 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     FramePlan capPlan(std::pmr::get_default_resource());
     std::uint32_t nextTargetId = 2000u;
 
-    // 1. Base surface + SSD chrome pass (excluding flat SSD border/shadow).
+    // 1. Base surface + SSD titlebar chrome pass.
     const std::uint32_t baseTargetId = nextTargetId++;
     capPlan.offscreenPasses.emplace_back(capPlan.offscreenPasses.get_allocator().resource());
     OffscreenPassPlan& basePass = capPlan.offscreenPasses.back();
@@ -2086,6 +2674,7 @@ void SurfaceDecorationController::onBeforeDeviceReset()
     releaseAllChainCaches(/*deferDestroy=*/false);
     m_chromeCache.releaseGpuResources(m_compositor, m_renderer, /*deferDestroy=*/false);
     m_packProgramIds.clear();
+    m_sharedBackdropProgramIds.clear();
     m_cachedTextureHandles.clear();
 }
 

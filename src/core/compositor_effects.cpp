@@ -419,10 +419,12 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     const std::uint32_t closeDurMs = m_accessibility.reducedMotion
         ? std::min<std::uint32_t>(m_effectsConfig.windowAnimMs, kReducedMotionFadeMs)
         : m_effectsConfig.windowAnimMs;
+    // Plain opacity fade fallback (used under reduced motion or without an animation pack).
+    // AnimationPackController upgrades WindowClose ghosts to the default "fade" animation pack.
     hot.fromScaleX = 1.0f;
     hot.fromScaleY = 1.0f;
-    hot.toScaleX = m_accessibility.reducedMotion ? 1.0f : 0.94f;
-    hot.toScaleY = m_accessibility.reducedMotion ? 1.0f : 0.94f;
+    hot.toScaleX = 1.0f;
+    hot.toScaleY = 1.0f;
     hot.fromOpacity = initialOpacity;
     hot.toOpacity = 0.0f;
     hot.curScaleX = 1.0f;

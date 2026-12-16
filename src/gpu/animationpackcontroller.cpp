@@ -163,6 +163,9 @@ void AnimationPackController::onRegistryEffectsChanged()
     m_cachedTextureHandles.clear();
     seedAnimationPresets();
     syncCompositorFlags();
+    if (m_renderer && m_registry.hasEffect(defaultOpenClosePackId())) {
+        (void)requestBakePack(defaultOpenClosePackId());
+    }
 }
 
 void AnimationPackController::attach(Compositor& compositor, Renderer& renderer, MotionRuntime& motion)
@@ -171,16 +174,21 @@ void AnimationPackController::attach(Compositor& compositor, Renderer& renderer,
     m_compositor = &compositor;
     m_renderer = &renderer;
     m_motion = &motion;
-    m_renderer->setPlanAugmentCallback(&AnimationPackController::handlePlanAugment, this);
+    m_passStageId =
+        m_renderer->addPassStage(PassStageKind::Animation, &AnimationPackController::handleFramePlanStage, this);
     seedAnimationPresets();
     syncCompositorFlags();
+    if (m_registry.hasEffect(defaultOpenClosePackId())) {
+        (void)requestBakePack(defaultOpenClosePackId());
+    }
 }
 
 void AnimationPackController::detach()
 {
-    if (m_renderer) {
-        m_renderer->setPlanAugmentCallback(nullptr, nullptr);
+    if (m_renderer && m_passStageId != 0) {
+        (void)m_renderer->removePassStage(m_passStageId);
     }
+    m_passStageId = 0;
     if (m_compositor) {
         m_compositor->setFocusAnimationEnabled(false);
         m_compositor->setHeldMoveAnimationEnabled(false);
@@ -193,6 +201,29 @@ void AnimationPackController::detach()
     m_outputsWithSurfaceExtentDraw.clear();
     m_viewRuleOverrides.clear();
     m_closingRuleOverrides.clear();
+}
+
+ShaderLiftTier AnimationPackController::classifyAnimationLiftTier(
+    const PhosphorAnimationShaders::AnimationShaderEffect& effect) noexcept
+{
+    if (!effect.isValid()) {
+        return ShaderLiftTier::ZeroCopy;
+    }
+    if (effect.isMultipass || effect.bufferFeedback || !effect.bufferShaderPaths.isEmpty()
+        || effect.geometryGridSubdivisions > 1
+        || effect.fboExtentKind == PhosphorAnimationShaders::AnimationShaderEffect::FboExtentKind::Surface) {
+        return ShaderLiftTier::OffscreenChain;
+    }
+    static constexpr std::array<QLatin1StringView, 5> kSimpleAnchorPacks = {
+        QLatin1StringView("fade"),      QLatin1StringView("fadecolor"), QLatin1StringView("slide"),
+        QLatin1StringView("slidefade"), QLatin1StringView("popin"),
+    };
+    for (const QLatin1StringView simpleId : kSimpleAnchorPacks) {
+        if (effect.id == simpleId) {
+            return ShaderLiftTier::MainPass;
+        }
+    }
+    return ShaderLiftTier::OffscreenChain;
 }
 
 void AnimationPackController::setViewRuleOverrides(ViewId viewId, ViewRuleOverrides overrides)
@@ -840,8 +871,9 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             }
             const QString evPath = (gh->kind == GhostKind::Minimize) ? PhosphorAnimation::ProfilePaths::WindowMinimize
                                                                      : PhosphorAnimation::ProfilePaths::WindowClose;
+            const QString defaultPack = (gh->kind == GhostKind::Close) ? defaultOpenClosePackId() : QString{};
             ResolvedPack pack;
-            if (!resolveReadyPack(evPath, QLatin1StringView("appearance"), QString{}, pack, gh->sourceView,
+            if (!resolveReadyPack(evPath, QLatin1StringView("appearance"), defaultPack, pack, gh->sourceView,
                                   /*isGhost=*/true)) {
                 continue;
             }
@@ -1056,8 +1088,10 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
 
         // 2d. Live appearance legs (open, unminimize, paint-retained minimize, focus).
         if (const Transform2DState* const tr = compositor.activeTransform2DForView(vid)) {
+            const QString defaultPack =
+                (tr->kind == TransformAnimationKind::Open) ? defaultOpenClosePackId() : QString{};
             ResolvedPack pack;
-            if (resolveReadyPack(appearanceEventPath(tr->kind), QLatin1StringView("appearance"), QString{}, pack,
+            if (resolveReadyPack(appearanceEventPath(tr->kind), QLatin1StringView("appearance"), defaultPack, pack,
                                  vid)) {
                 CustomShaderDrawData cd;
                 cd.programId = pack.programId;
@@ -1185,7 +1219,8 @@ void AnimationPackController::augmentOutputPlan(const Compositor& compositor, Ou
     augmentWindowAndGhostDraws(compositor, plan);
 }
 
-void AnimationPackController::handlePlanAugment(void* userData, const Compositor& compositor, OutputFramePlan& plan)
+void AnimationPackController::handleFramePlanStage(void* userData, const Compositor& compositor, FramePlan&,
+                                                   OutputFramePlan& plan)
 {
     if (auto* self = static_cast<AnimationPackController*>(userData)) {
         self->augmentOutputPlan(compositor, plan);

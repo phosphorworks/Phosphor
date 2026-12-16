@@ -113,6 +113,16 @@ public:
     [[nodiscard]] static bool effectAppliesToClass(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
                                                    QLatin1StringView eventClass);
 
+    /// Classify an animation pack into its three-tier execution tier (workspace#116).
+    [[nodiscard]] static ShaderLiftTier
+    classifyAnimationLiftTier(const PhosphorAnimationShaders::AnimationShaderEffect& effect) noexcept;
+
+    /// Default animation pack ID used for WindowOpen and WindowClose when not overridden or under reduced motion.
+    [[nodiscard]] static QString defaultOpenClosePackId()
+    {
+        return QStringLiteral("fade");
+    }
+
 private:
     struct ResolvedPack
     {
@@ -138,13 +148,15 @@ private:
     void augmentStripScrollPass(const Compositor& compositor, OutputFramePlan& plan);
     void augmentWindowAndGhostDraws(const Compositor& compositor, OutputFramePlan& plan);
 
-    static void handlePlanAugment(void* userData, const Compositor& compositor, OutputFramePlan& plan);
+    static void handleFramePlanStage(void* userData, const Compositor& compositor, FramePlan& framePlan,
+                                     OutputFramePlan& plan);
 
     PhosphorAnimationShaders::AnimationShaderRegistry m_registry;
     QMetaObject::Connection m_effectsChangedConn;
     Compositor* m_compositor = nullptr;
     Renderer* m_renderer = nullptr;
     MotionRuntime* m_motion = nullptr;
+    std::uint64_t m_passStageId = 0;
     QHash<QString, std::uint64_t> m_packProgramIds;
     QHash<QString, std::uint64_t> m_cachedTextureHandles;
     QSet<std::uint32_t> m_outputsWithSurfaceExtentDraw;

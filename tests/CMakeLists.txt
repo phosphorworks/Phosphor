@@ -1204,3 +1204,40 @@ set_property(TEST test_phase14_render_graph APPEND PROPERTY ENVIRONMENT_MODIFICA
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_phase14_shader_lifting
+    test_phase14_shader_lifting.cpp
+)
+add_dependencies(test_phase14_shader_lifting phosphor_wayland_backend)
+target_compile_definitions(test_phase14_shader_lifting
+    PRIVATE
+        "PHOSPHOR_SURFACE_PACKS_DIR=\"${PHOSPHOR_SURFACE_PACKS_DIR}\""
+        "PHOSPHOR_ANIMATION_PACKS_DIR=\"${PHOSPHOR_ANIMATION_PACKS_DIR}\""
+)
+target_link_libraries(test_phase14_shader_lifting
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_shader_lifting PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_shader_lifting COMMAND test_phase14_shader_lifting)
+phosphor_configure_test_properties(test_phase14_shader_lifting)
+set_tests_properties(test_phase14_shader_lifting PROPERTIES TIMEOUT 180)
+set_property(TEST test_phase14_shader_lifting APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_shader_lifting/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_phase14_shader_lifting APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

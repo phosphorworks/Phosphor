@@ -78,6 +78,14 @@ enum class DrawOpKind : std::uint8_t {
         || op == DrawOpKind::FullscreenTransitionPass || op == DrawOpKind::PointerTrailPass;
 }
 
+/// Execution tier for a view's active shader packs (workspace#116).
+enum class ShaderLiftTier : std::uint8_t {
+    ZeroCopy = 0, ///< Tier 0: no active shader pack. Preserves direct scanout, KMS overlay, and main-pass cornerRadii.
+    MainPass =
+        1, ///< Tier 1: main-pass lifted packs or shared Dual-Kawase glass with zero per-window offscreen capture.
+    OffscreenChain = 2, ///< Tier 2: multi-pack offscreen chain or UV-warping/distorting shader passes.
+};
+
 /// Color blending mode for custom shader pipelines.
 enum class CustomShaderBlendMode : std::uint8_t {
     PremultipliedAlpha = 0,
@@ -135,6 +143,8 @@ struct CustomShaderDrawData
     bool needsBackdrop = false; ///< Bind backdrop texture at binding 15
     bool hasBackdrop = false; ///< SurfaceUniforms uHasBackdrop gate (1.0 when backdrop is live)
     bool useStaticBackdrop = false; ///< Bind output static backdrop texture when true
+    bool useSharedBlurredBackdrop =
+        false; ///< Bind output shared Dual-Kawase blur texture to iChannel6 (Tier 1 glass lift)
     bool needsAudio = false; ///< Bind audio spectrum texture at binding 10
     bool isReversed = false; ///< iIsReversed (1 on reverse legs)
     bool hasOldWindow = false; ///< iHasOldWindow (1 when uOldWindow is bound)

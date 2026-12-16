@@ -1816,6 +1816,12 @@ QRhiGraphicsPipeline* Renderer::pipelineFor(QRhiRenderPassDescriptor* rpDesc, Pi
 
 void Renderer::releaseStaticBlurCache(StaticBlurCacheEntry& cache)
 {
+    if (cache.noBlurTex) {
+        m_customShaders.invalidateExternalTexture(cache.noBlurTex.get());
+    }
+    if (cache.blurTex) {
+        m_customShaders.invalidateExternalTexture(cache.blurTex.get());
+    }
     if (m_device) {
         if (cache.noBlurRt) {
             m_device->deferredDestroy().enqueue(std::move(cache.noBlurRt), m_frameSerial);
@@ -3388,6 +3394,22 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     }
                     return false;
                 },
+                [](void* ud, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    if (!ctx || !ctx->renderer || !outTex || !outSampler) {
+                        return false;
+                    }
+                    if (ctx->outputId.isValid()) {
+                        if (const auto cit = ctx->renderer->m_staticBlurCaches.find(ctx->outputId);
+                            cit != ctx->renderer->m_staticBlurCaches.end() && cit->second.valid && cit->second.blurTex
+                            && cit->second.cachedRadiusPx > 0) {
+                            *outTex = cit->second.blurTex.get();
+                            *outSampler = ctx->renderer->m_sampler.get();
+                            return true;
+                        }
+                    }
+                    return false;
+                },
             }};
     };
 
@@ -4179,9 +4201,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     }
                     const std::vector<RegisteredPassStage> stages = m_passStages;
                     for (const RegisteredPassStage& stage : stages) {
-                        if (stage.callback) {
-                            stage.callback(stage.userData, compositor, plan, outPlan);
+                        if (!stage.callback || stage.kind == PassStageKind::SurfaceDecoration) {
+                            continue;
                         }
+                        stage.callback(stage.userData, compositor, plan, outPlan);
                     }
                     if (m_pointerAugmentCb) {
                         m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
@@ -4390,9 +4413,10 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 }
                 const std::vector<RegisteredPassStage> stages = m_passStages;
                 for (const RegisteredPassStage& stage : stages) {
-                    if (stage.callback) {
-                        stage.callback(stage.userData, compositor, plan, outPlan);
+                    if (!stage.callback || stage.kind == PassStageKind::SurfaceDecoration) {
+                        continue;
                     }
+                    stage.callback(stage.userData, compositor, plan, outPlan);
                 }
                 if (m_pointerAugmentCb) {
                     m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
@@ -5023,16 +5047,27 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
         } else {
             compositor.buildStripScrollPlan(outputId, captureArena, capturePlan);
         }
-        if (!capturePlan.outputPasses.empty() && (m_planAugmentCb || (paintCursors && m_pointerAugmentCb))) {
+        if (!capturePlan.outputPasses.empty()
+            && (m_planAugmentCb || (paintCursors && m_pointerAugmentCb) || !m_passStages.empty())) {
             OutputFramePlan& outPlan = capturePlan.outputPasses.back();
             outPlan.isOffscreenCapture = true;
             if (m_planAugmentCb) {
                 m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
             }
+            const std::vector<RegisteredPassStage> stages = m_passStages;
+            for (const RegisteredPassStage& stage : stages) {
+                if (!stage.callback || stage.kind == PassStageKind::SurfaceDecoration) {
+                    continue;
+                }
+                if (!paintCursors && stage.kind == PassStageKind::Pointer) {
+                    continue;
+                }
+                stage.callback(stage.userData, compositor, capturePlan, outPlan);
+            }
             if (paintCursors && m_pointerAugmentCb) {
                 m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
             }
-            if (!outPlan.customShaderDraws.empty()) {
+            if (!outPlan.customShaderDraws.empty() || !capturePlan.offscreenPasses.empty()) {
                 outPlan.directScanoutEligible = false;
                 outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
                 outPlan.overlayPlane.eligible = false;
@@ -5054,10 +5089,20 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
         if (m_planAugmentCb) {
             m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
         }
+        const std::vector<RegisteredPassStage> stages = m_passStages;
+        for (const RegisteredPassStage& stage : stages) {
+            if (!stage.callback) {
+                continue;
+            }
+            if (!paintCursors && stage.kind == PassStageKind::Pointer) {
+                continue;
+            }
+            stage.callback(stage.userData, compositor, capturePlan, outPlan);
+        }
         if (paintCursors && m_pointerAugmentCb) {
             m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
         }
-        if (!outPlan.customShaderDraws.empty()) {
+        if (!outPlan.customShaderDraws.empty() || !capturePlan.offscreenPasses.empty()) {
             outPlan.directScanoutEligible = false;
             outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
             outPlan.overlayPlane.eligible = false;

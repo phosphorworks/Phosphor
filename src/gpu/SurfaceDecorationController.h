@@ -160,8 +160,16 @@ public:
 
     /// Queue asynchronous baking of @p packId on Renderer::shaderBaker(). Returns the program ID (or 0).
     [[nodiscard]] std::uint64_t requestBakePack(const QString& packId);
+    /// Queue asynchronous baking of the Tier 1 shared-Dual-Kawase single-pass variant of @p packId.
+    [[nodiscard]] std::uint64_t requestBakeSharedBackdropPack(const QString& packId);
     /// Queue asynchronous baking of all discovered surface packs. Returns the number queued.
     [[nodiscard]] int requestBakeAllPacks();
+
+    /// True if @p effect is a glass/blur pack whose buffer passes are all builtin Dual-Kawase passes.
+    [[nodiscard]] static bool
+    isSharedKawaseBackdropPack(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) noexcept;
+    /// True if @p packId is a non-distorting single-stage pack eligible for Tier 1 main-pass lifting.
+    [[nodiscard]] static bool isMainPassLiftablePackId(const QString& packId) noexcept;
 
     /// Record user or surface activity at @p nowNs to reset the pause-when-idle timer.
     void notifyActivity(std::uint64_t nowNs) noexcept;
@@ -193,6 +201,23 @@ public:
     {
         return m_staticPrefixCacheHits;
     }
+    [[nodiscard]] std::uint64_t tier0ViewCount() const noexcept
+    {
+        return m_tier0ViewCount;
+    }
+    [[nodiscard]] std::uint64_t tier1MainPassViewCount() const noexcept
+    {
+        return m_tier1MainPassViewCount;
+    }
+    [[nodiscard]] std::uint64_t tier1SharedBackdropViewCount() const noexcept
+    {
+        return m_tier1SharedBackdropViewCount;
+    }
+    [[nodiscard]] std::uint64_t tier2OffscreenViewCount() const noexcept
+    {
+        return m_tier2OffscreenViewCount;
+    }
+    [[nodiscard]] ShaderLiftTier lastLiftTierForView(ViewId viewId) const noexcept;
     [[nodiscard]] std::size_t pausedTimeViewCount() const noexcept;
     [[nodiscard]] bool isViewTimePaused(ViewId viewId) const noexcept;
     [[nodiscard]] double viewTimeSeconds(ViewId viewId) const noexcept;
@@ -204,6 +229,10 @@ private:
         QVariantMap friendlyParams;
         std::uint64_t programId = 0;
         std::uint64_t programGeneration = 0;
+        std::uint64_t sharedBackdropProgramId = 0;
+        std::uint64_t sharedBackdropProgramGeneration = 0;
+        double requestedBlurRadiusLogical = 0.0;
+        bool useSharedBlurredBackdrop = false;
         bool isStaticCacheable = false;
     };
 
@@ -211,7 +240,9 @@ private:
     {
         std::vector<ResolvedStage> stages;
         std::int32_t paddingLogical = 0;
+        std::int32_t builtinSsdBorderWidth = 0;
         int leadingStaticCount = 0;
+        bool fromBuiltinSsd = false;
         bool anyAnimated = false;
         bool anyNeedsBackdrop = false;
         bool anyAudio = false;
@@ -281,6 +312,9 @@ private:
     };
 
     [[nodiscard]] ShaderProgramSpec buildProgramSpec(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) const;
+    [[nodiscard]] ShaderProgramSpec
+    buildSharedBackdropProgramSpec(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) const;
+    [[nodiscard]] bool canLiftDirectSurface(const Compositor& compositor, ViewId viewId) const noexcept;
     [[nodiscard]] bool resolveViewChain(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain);
     [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept;
     [[nodiscard]] std::uint64_t computeViewContentFingerprint(const Compositor& compositor,
@@ -296,7 +330,10 @@ private:
                                                    std::uint64_t staticBackdropRev) const noexcept;
     [[nodiscard]] bool ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize);
     void releaseChainCacheEntry(CachedChainEntry& entry, bool deferDestroy);
+    void releaseChainCacheForViewOutput(ViewId viewId, OutputId outputId, bool deferDestroy);
     void releaseAllChainCaches(bool deferDestroy);
+    [[nodiscard]] static RectI expandBuiltInSsdFrame(const RectI& baseFrameLogical,
+                                                     const ResolvedChain& chain) noexcept;
     void onRegistryEffectsChanged();
     void onPresetsChanged();
     void preFrameSync(std::uint32_t timestampMs);
@@ -324,14 +361,17 @@ private:
     QMetaObject::Connection m_presetsChangedConn;
     Compositor* m_compositor = nullptr;
     Renderer* m_renderer = nullptr;
+    std::uint64_t m_passStageId = 0;
 
     QHash<QString, std::uint64_t> m_packProgramIds;
+    QHash<QString, std::uint64_t> m_sharedBackdropProgramIds;
     QHash<QString, std::uint64_t> m_cachedTextureHandles;
     std::unordered_map<ChainCacheMapKey, CachedChainEntry, ChainCacheMapKeyHash> m_chainCaches;
     std::unordered_map<ViewId, RectI> m_lastPaddedCanvasByView;
     std::unordered_map<ViewId, ViewAnimClock> m_viewClocks;
     std::unordered_map<ViewId, std::uint64_t> m_lastSeenContentSerials;
     std::unordered_map<ViewId, ViewRuleOverrides> m_viewRuleOverrides;
+    std::unordered_map<ViewId, ShaderLiftTier> m_lastViewLiftTier;
 
     double m_lastPointerX = 0.0;
     double m_lastPointerY = 0.0;
@@ -341,6 +381,10 @@ private:
     std::uint64_t m_augmentedChainCount = 0;
     std::uint64_t m_staticCompositeCacheHits = 0;
     std::uint64_t m_staticPrefixCacheHits = 0;
+    std::uint64_t m_tier0ViewCount = 0;
+    std::uint64_t m_tier1MainPassViewCount = 0;
+    std::uint64_t m_tier1SharedBackdropViewCount = 0;
+    std::uint64_t m_tier2OffscreenViewCount = 0;
     bool m_inCapture = false;
 };
 

@@ -261,7 +261,7 @@ void CustomShaderRenderer::invalidateExternalTexture(QRhiTexture* texture)
         return;
     }
     for (SrbSlot& slot : m_srbPool) {
-        bool hit = (slot.backdropTex == texture || slot.audioTex == texture);
+        bool hit = (slot.backdropTex == texture || slot.sharedBlurTex == texture || slot.audioTex == texture);
         for (QRhiTexture* t : slot.userTex) {
             if (t == texture) {
                 hit = true;
@@ -282,6 +282,8 @@ void CustomShaderRenderer::invalidateExternalTexture(QRhiTexture* texture)
         slot.userSamplers.fill(nullptr);
         slot.backdropTex = nullptr;
         slot.backdropSampler = nullptr;
+        slot.sharedBlurTex = nullptr;
+        slot.sharedBlurSampler = nullptr;
     }
 
     for (auto& [key, slot] : m_multipassSlots) {
@@ -540,7 +542,8 @@ QRhiGraphicsPipeline* CustomShaderRenderer::ensurePipeline(const CustomPipelineK
 
 bool CustomShaderRenderer::ensureSinglePassSrb(std::size_t slotIndex, QRhiTexture* const userTex[4],
                                                QRhiSampler* const userSamplers[4], QRhiTexture* backdropTex,
-                                               QRhiSampler* backdropSampler, std::uint64_t frameSerial)
+                                               QRhiSampler* backdropSampler, QRhiTexture* sharedBlurTex,
+                                               QRhiSampler* sharedBlurSampler, std::uint64_t frameSerial)
 {
     if (!m_device || !m_device->rhi() || !m_ubo || !m_dummyTexture || !m_dummySampler || !m_audioTexture
         || !m_audioSampler) {
@@ -554,6 +557,9 @@ bool CustomShaderRenderer::ensureSinglePassSrb(std::size_t slotIndex, QRhiTextur
     QRhiTexture* const effectiveBackdrop = backdropTex ? backdropTex : m_dummyTexture.get();
     QRhiSampler* const effectiveBackdropSampler =
         (backdropTex && backdropSampler) ? backdropSampler : m_dummySampler.get();
+    QRhiTexture* const effectiveSharedBlur = sharedBlurTex ? sharedBlurTex : m_dummyTexture.get();
+    QRhiSampler* const effectiveSharedBlurSampler =
+        (sharedBlurTex && sharedBlurSampler) ? sharedBlurSampler : m_dummySampler.get();
 
     std::array<QRhiTexture*, 4> effectiveTex{};
     std::array<QRhiSampler*, 4> effectiveSamplers{};
@@ -565,7 +571,8 @@ bool CustomShaderRenderer::ensureSinglePassSrb(std::size_t slotIndex, QRhiTextur
 
     if (slot.srb && slot.ubo == m_ubo.get() && slot.audioTex == m_audioTexture.get() && slot.userTex == effectiveTex
         && slot.userSamplers == effectiveSamplers && slot.backdropTex == effectiveBackdrop
-        && slot.backdropSampler == effectiveBackdropSampler) {
+        && slot.backdropSampler == effectiveBackdropSampler && slot.sharedBlurTex == effectiveSharedBlur
+        && slot.sharedBlurSampler == effectiveSharedBlurSampler) {
         return true;
     }
 
@@ -578,9 +585,10 @@ bool CustomShaderRenderer::ensureSinglePassSrb(std::size_t slotIndex, QRhiTextur
     bindings.append(QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
                                                                               static_cast<quint32>(kCombinedUboBytes)));
     for (int ch = 0; ch < PhosphorShaders::kMaxBufferPasses; ++ch) {
-        bindings.append(QRhiShaderResourceBinding::sampledTexture(PhosphorShaders::Bindings::kChannelBase + ch,
-                                                                  QRhiShaderResourceBinding::FragmentStage,
-                                                                  m_dummyTexture.get(), m_dummySampler.get()));
+        QRhiTexture* const chTex = (ch == 6) ? effectiveSharedBlur : m_dummyTexture.get();
+        QRhiSampler* const chSampler = (ch == 6) ? effectiveSharedBlurSampler : m_dummySampler.get();
+        bindings.append(QRhiShaderResourceBinding::sampledTexture(
+            PhosphorShaders::Bindings::kChannelBase + ch, QRhiShaderResourceBinding::FragmentStage, chTex, chSampler));
     }
     bindings.append(QRhiShaderResourceBinding::sampledTexture(PhosphorShaders::Bindings::kAudioSpectrum,
                                                               QRhiShaderResourceBinding::FragmentStage,
@@ -611,6 +619,8 @@ bool CustomShaderRenderer::ensureSinglePassSrb(std::size_t slotIndex, QRhiTextur
     slot.userSamplers = effectiveSamplers;
     slot.backdropTex = effectiveBackdrop;
     slot.backdropSampler = effectiveBackdropSampler;
+    slot.sharedBlurTex = effectiveSharedBlur;
+    slot.sharedBlurSampler = effectiveSharedBlurSampler;
     return true;
 }
 
@@ -826,7 +836,8 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
                                                const CustomTextureLookup& texLookup, std::uint64_t frameSerial,
                                                QRhiTexture* outUserTex[4], QRhiSampler* outUserSamplers[4],
                                                std::array<QSize, 4>& outTexSizes, QRhiTexture*& outBackdropTex,
-                                               QRhiSampler*& outBackdropSampler)
+                                               QRhiSampler*& outBackdropSampler, QRhiTexture*& outSharedBlurTex,
+                                               QRhiSampler*& outSharedBlurSampler)
 {
     for (int i = 0; i < 4; ++i) {
         outUserTex[i] = nullptr;
@@ -835,6 +846,8 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
     }
     outBackdropTex = nullptr;
     outBackdropSampler = nullptr;
+    outSharedBlurTex = nullptr;
+    outSharedBlurSampler = nullptr;
 
     // Slot 0 (uTexture0 / binding 11): live surface texture, else offscreen target, else external sourceTextureId,
     // else userTextureHandles[0].
@@ -881,6 +894,9 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
     }
 
     if (data.needsBackdrop) {
+        if (data.useSharedBlurredBackdrop && texLookup.resolveSharedBlurredBackdrop) {
+            (void)texLookup.resolveSharedBlurredBackdrop(texLookup.userData, &outSharedBlurTex, &outSharedBlurSampler);
+        }
         if (data.backdropOffscreenTargetId != 0 && texLookup.resolveOffscreen) {
             (void)texLookup.resolveOffscreen(texLookup.userData, data.backdropOffscreenTargetId, &outBackdropTex,
                                              &outBackdropSampler);
@@ -995,8 +1011,10 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
         std::array<QSize, 4> texSizes{};
         QRhiTexture* backdropTex = nullptr;
         QRhiSampler* backdropSampler = nullptr;
+        QRhiTexture* sharedBlurTex = nullptr;
+        QRhiSampler* sharedBlurSampler = nullptr;
         resolveSlotTextures(item, data, texLookup, frameSerial, userTex, userSamplers, texSizes, backdropTex,
-                            backdropSampler);
+                            backdropSampler, sharedBlurTex, sharedBlurSampler);
 
         const bool isMultipass = (data.bufferCount > 0 || data.bufferFeedback || !prog.bufferShaders.isEmpty());
         if (!isMultipass) {
@@ -1026,13 +1044,16 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                 continue;
             }
             const std::size_t srbSlot = m_frameSrbCursor++;
-            if (!ensureSinglePassSrb(srbSlot, userTex, userSamplers, backdropTex, backdropSampler, frameSerial)) {
+            if (!ensureSinglePassSrb(srbSlot, userTex, userSamplers, backdropTex, backdropSampler, sharedBlurTex,
+                                     sharedBlurSampler, frameSerial)) {
                 continue;
             }
             const std::uint32_t uboSlot = m_frameUboCursor++;
             char* const uboDst = m_uboStaging.data() + static_cast<std::size_t>(uboSlot) * m_uboStride;
-            fillSinglePassUbo(data, pointerTrails, item.opacity, effectiveHdr, backdropTex != nullptr,
-                              userTex[0] != nullptr, dateVec, texSizes, audioBars, uboDst);
+            const bool backdropBound =
+                data.useSharedBlurredBackdrop ? (sharedBlurTex != nullptr) : (backdropTex != nullptr);
+            fillSinglePassUbo(data, pointerTrails, item.opacity, effectiveHdr, backdropBound, userTex[0] != nullptr,
+                              dateVec, texSizes, audioBars, uboDst);
 
             PreparedCustomDraw prep;
             prep.drawIndex = drawIdx;

@@ -54,6 +54,8 @@ struct ShaderProgramSpec
     QList<PhosphorShaders::PreambleParam> preambleParams; ///< Optional params built when paramPreamble is empty
     QString entryPrologue; ///< Optional entry-point harness prologue
     QList<PhosphorShaders::EntryCandidate> entryCandidates; ///< Optional entry-point candidates
+    bool remapSharedBlurredBackdrop =
+        false; ///< Remap surfaceBlurTexel() to shared output Dual-Kawase texture iChannel6
 };
 
 /// Snapshot of a compiled shader program returned by AsyncShaderBaker::lookup().
@@ -94,6 +96,9 @@ public:
     /// Enable or disable filesystem watching on watched shader files and included headers.
     void setHotReloadEnabled(bool enabled);
     [[nodiscard]] bool hotReloadEnabled() const noexcept;
+
+    /// Return true when @p glslSource can remap surfaceBlurTexel() to the shared blurred backdrop texture.
+    [[nodiscard]] static bool canRemapSharedBlurredBackdrop(const QString& glslSource);
 
     /// Queue @p spec for asynchronous compilation on the worker thread and return its stable program ID.
     /// Deduplicates identical specs and never invokes QShaderBaker on the calling thread.
