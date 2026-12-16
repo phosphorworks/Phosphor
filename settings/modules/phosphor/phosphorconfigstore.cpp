@@ -1,0 +1,190 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "phosphorconfigstore.h"
+
+#include "phosphoripcbridge.h"
+#include "phosphormodulelogging.h"
+
+#include <PhosphorConfig/JsonBackend.h>
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QStandardPaths>
+#include <QTimer>
+
+namespace Phosphor::ControlModule {
+
+PhosphorConfigStore::PhosphorConfigStore(PhosphorConfig::JsonBackend* sharedBackend, PhosphorIpcBridge* ipc,
+                                         QObject* parent)
+    : QObject(parent)
+    , m_backend(sharedBackend)
+    , m_ipc(ipc)
+{
+}
+
+PhosphorConfigStore::PhosphorConfigStore(QString configPath, PhosphorIpcBridge* ipc, QObject* parent)
+    : QObject(parent)
+    , m_ownedBackend(std::make_unique<PhosphorConfig::JsonBackend>(configPath.isEmpty() ? defaultConfigPath()
+                                                                                        : std::move(configPath)))
+    , m_backend(m_ownedBackend.get())
+    , m_ipc(ipc)
+{
+}
+
+PhosphorConfigStore::~PhosphorConfigStore() = default;
+
+QString PhosphorConfigStore::defaultConfigPath()
+{
+    const QString configBase = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+    return QDir(configBase).filePath(QStringLiteral("phosphor/config.json"));
+}
+
+QString PhosphorConfigStore::configPath() const
+{
+    return m_backend ? m_backend->filePath() : QString();
+}
+
+bool PhosphorConfigStore::readRoot(QJsonObject& outRoot, QString& errorOut) const
+{
+    errorOut.clear();
+    if (!m_backend) {
+        errorOut = QCoreApplication::translate("phosphor", "Configuration backend is unavailable.");
+        return false;
+    }
+    const QString reloadErr = m_backend->reload();
+    if (!reloadErr.isEmpty() || m_backend->loadFailed()) {
+        errorOut = reloadErr.isEmpty()
+            ? QCoreApplication::translate("phosphor", "Could not read Phosphor configuration file.")
+            : QCoreApplication::translate("phosphor", "Could not read Phosphor configuration file: %1").arg(reloadErr);
+        return false;
+    }
+    outRoot = m_backend->jsonRootSnapshot();
+    return true;
+}
+
+bool PhosphorConfigStore::readSectionObject(const QString& section, QJsonObject& outObj, QString& errorOut) const
+{
+    QJsonObject root;
+    if (!readRoot(root, errorOut)) {
+        return false;
+    }
+    outObj = root.value(section).toObject();
+    return true;
+}
+
+bool PhosphorConfigStore::readSectionArray(const QString& section, QJsonArray& outArr, QString& errorOut) const
+{
+    QJsonObject root;
+    if (!readRoot(root, errorOut)) {
+        return false;
+    }
+    outArr = root.value(section).toArray();
+    return true;
+}
+
+bool PhosphorConfigStore::writeSectionObject(const QString& section, const QJsonObject& obj, QString& errorOut)
+{
+    QJsonObject root;
+    if (!readRoot(root, errorOut)) {
+        return false;
+    }
+    root.insert(section, obj);
+    m_backend->replaceRoot(root);
+    if (!m_backend->commit()) {
+        errorOut = QCoreApplication::translate("phosphor", "Could not save Phosphor configuration file.");
+        return false;
+    }
+    Q_EMIT fileWritten(section);
+    return true;
+}
+
+bool PhosphorConfigStore::writeSectionArray(const QString& section, const QJsonArray& arr, QString& errorOut)
+{
+    QJsonObject root;
+    if (!readRoot(root, errorOut)) {
+        return false;
+    }
+    root.insert(section, arr);
+    m_backend->replaceRoot(root);
+    if (!m_backend->commit()) {
+        errorOut = QCoreApplication::translate("phosphor", "Could not save Phosphor configuration file.");
+        return false;
+    }
+    Q_EMIT fileWritten(section);
+    return true;
+}
+
+void PhosphorConfigStore::scheduleReload(bool bindsOnly)
+{
+    if (!m_ipc || !m_ipc->isConnected()) {
+        return;
+    }
+    if (bindsOnly) {
+        if (m_bindsReloadPending || m_configReloadPending) {
+            return;
+        }
+        m_bindsReloadPending = true;
+        QTimer::singleShot(0, this, [this] {
+            if (!m_bindsReloadPending) {
+                return;
+            }
+            m_bindsReloadPending = false;
+            if (m_configReloadPending || !m_ipc || !m_ipc->isConnected()) {
+                return;
+            }
+            const QPointer<PhosphorConfigStore> guard(this);
+            m_ipc->call(QStringLiteral("binds"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply& r) {
+                if (guard && r.isError()) {
+                    qCWarning(lcPhosphorControlModule) << "binds.reload failed:" << r.errorCode << r.errorMessage;
+                }
+            });
+        });
+        return;
+    }
+
+    // A full config.reload supersedes any pending binds.reload.
+    m_bindsReloadPending = false;
+    if (m_configReloadPending) {
+        return;
+    }
+    m_configReloadPending = true;
+    QTimer::singleShot(0, this, [this] {
+        if (!m_configReloadPending) {
+            return;
+        }
+        m_configReloadPending = false;
+        if (!m_ipc || !m_ipc->isConnected()) {
+            return;
+        }
+        const QPointer<PhosphorConfigStore> guard(this);
+        m_ipc->call(QStringLiteral("config"), QStringLiteral("reload"), {}, [guard](const PhosphorIpc::IpcReply& r) {
+            if (guard && r.isError()) {
+                qCWarning(lcPhosphorControlModule) << "config.reload failed:" << r.errorCode << r.errorMessage;
+            }
+        });
+    });
+}
+
+bool PhosphorConfigStore::hasPendingReload() const noexcept
+{
+    return m_configReloadPending || m_bindsReloadPending;
+}
+
+void PhosphorConfigStore::flushPendingReloadsBlocking()
+{
+    const bool needConfig = m_configReloadPending;
+    const bool needBinds = m_bindsReloadPending && !needConfig;
+    m_configReloadPending = false;
+    m_bindsReloadPending = false;
+    if (!m_ipc || !m_ipc->isConnected()) {
+        return;
+    }
+    if (needConfig) {
+        (void)m_ipc->callBlocking(QStringLiteral("config"), QStringLiteral("reload"));
+    } else if (needBinds) {
+        (void)m_ipc->callBlocking(QStringLiteral("binds"), QStringLiteral("reload"));
+    }
+}
+
+} // namespace Phosphor::ControlModule

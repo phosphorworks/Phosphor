@@ -1,0 +1,62 @@
+{
+    "Id": "phosphor",
+    "ApiVersion": 1,
+    "Name": "Phosphor",
+    "Icon": "preferences-desktop-display",
+    "Pages": [
+        {
+            "Id": "outputs",
+            "Name": "Outputs",
+            "Icon": "video-display",
+            "Keywords": ["output", "monitor", "display", "resolution", "scale", "vrr", "tearing", "hdr"],
+            "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness"]
+        },
+        {
+            "Id": "input",
+            "Name": "Input",
+            "Icon": "input-keyboard",
+            "Keywords": ["input", "focus", "keyboard", "xkb", "layout", "repeat"],
+            "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "xkbLayout", "repeatRate", "repeatDelayMs"]
+        },
+        {
+            "Id": "binds",
+            "Name": "Key bindings",
+            "Icon": "preferences-desktop-keyboard-shortcuts",
+            "Keywords": ["bind", "shortcut", "key", "command", "hotkey"],
+            "Anchors": ["bindsList"]
+        },
+        {
+            "Id": "decorations",
+            "Name": "Decorations",
+            "Icon": "preferences-desktop-theme",
+            "Keywords": ["decoration", "titlebar", "border", "corner", "shadow", "ssd", "csd"],
+            "Anchors": ["decorationMode", "ssdEnabled", "titleBarHeight", "borderWidth", "cornerRadius", "shadowEnabled"]
+        },
+        {
+            "Id": "effects",
+            "Name": "Compositor effects",
+            "Icon": "preferences-desktop-effects",
+            "Keywords": ["effect", "animation", "blur", "shadow", "wobbly", "shader", "pack"],
+            "Anchors": ["animationsEnabled", "blurEnabled", "blurRadiusPx", "analyticShadows", "wobblyEnabled"]
+        },
+        {
+            "Id": "about",
+            "Name": "About",
+            "Icon": "help-about",
+            "Keywords": ["about", "version", "license", "credits"]
+        }
+    ],
+    "Search": [
+        {"Page": "outputs", "Anchor": "vrrMode", "Title": "Variable refresh rate", "Keywords": ["vrr", "freesync", "adaptive sync", "refresh"]},
+        {"Page": "outputs", "Anchor": "allowTearing", "Title": "Allow tearing", "Keywords": ["tearing", "vsync", "async flip", "latency"]},
+        {"Page": "outputs", "Anchor": "hdr", "Title": "HDR output", "Keywords": ["hdr", "pq", "brightness", "color"]},
+        {"Page": "input", "Anchor": "focusPolicy", "Title": "Window focus policy", "Keywords": ["focus", "click", "follow mouse", "sloppy"]},
+        {"Page": "input", "Anchor": "xkbLayout", "Title": "Keyboard layout", "Keywords": ["xkb", "keymap", "keyboard", "layout", "variant"]},
+        {"Page": "binds", "Anchor": "bindsList", "Title": "User command bindings", "Keywords": ["bind", "shortcut", "command", "key"]},
+        {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
+        {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},
+        {"Page": "effects", "Anchor": "animationsEnabled", "Title": "Compositor animations", "Keywords": ["animation", "motion", "transition", "duration"]},
+        {"Page": "effects", "Anchor": "blurEnabled", "Title": "Backdrop blur", "Keywords": ["blur", "kawase", "glass", "frost"]},
+        {"Page": "effects", "Anchor": "wobblyEnabled", "Title": "Wobbly windows", "Keywords": ["wobbly", "spring", "physics", "drag"]}
+    ]
+}

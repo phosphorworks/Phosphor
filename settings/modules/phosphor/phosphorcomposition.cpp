@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "phosphorcomposition.h"
+
+#include "aboutpagecontroller.h"
+#include "bindspagecontroller.h"
+#include "decorationspagecontroller.h"
+#include "effectspagecontroller.h"
+#include "inputpagecontroller.h"
+#include "outputspagecontroller.h"
+#include "phosphorconfigstore.h"
+#include "phosphoripcbridge.h"
+#include "phosphormodulelogging.h"
+
+#include <PhosphorConfig/JsonBackend.h>
+#include <PhosphorControl/ApplicationController.h>
+#include <PhosphorControl/ModuleContext.h>
+#include <PhosphorControl/Notice.h>
+#include <PhosphorControl/PageRegistry.h>
+
+#include <QCoreApplication>
+#include <QUrl>
+
+#include <memory>
+
+namespace Phosphor::ControlModule {
+
+Q_LOGGING_CATEGORY(lcPhosphorControlModule, "phosphor.control.module")
+
+namespace {
+
+QUrl qmlSource(const char* file)
+{
+    return QUrl(QStringLiteral("qrc:/qt/qml/org/phosphor/compositor/controlmodule/qml/") + QLatin1String(file));
+}
+
+} // namespace
+
+QString PhosphorComposition::outputsPageId()
+{
+    return QStringLiteral("outputs");
+}
+
+QString PhosphorComposition::inputPageId()
+{
+    return QStringLiteral("input");
+}
+
+QString PhosphorComposition::bindsPageId()
+{
+    return QStringLiteral("binds");
+}
+
+QString PhosphorComposition::decorationsPageId()
+{
+    return QStringLiteral("decorations");
+}
+
+QString PhosphorComposition::effectsPageId()
+{
+    return QStringLiteral("effects");
+}
+
+QString PhosphorComposition::aboutPageId()
+{
+    return QStringLiteral("about");
+}
+
+PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context, QObject* parent)
+    : QObject(parent)
+    , m_app(context.application())
+    , m_aboutScopedId(context.pageId(aboutPageId()))
+{
+    // Open Phosphor's config.json through ModuleContext::configBackend so
+    // ModuleHost / ModuleTestHost can redirect it to a staging file in tests.
+    PhosphorConfig::IBackend* backend =
+        context.configBackend(PhosphorConfigStore::defaultConfigPath(), [](const QString& path) {
+            return std::make_unique<PhosphorConfig::JsonBackend>(path);
+        });
+    auto* json = dynamic_cast<PhosphorConfig::JsonBackend*>(backend);
+    if (json == nullptr) {
+        qCWarning(lcPhosphorControlModule)
+            << "Host provided no JsonBackend for Phosphor config, skipping module registration";
+        return;
+    }
+
+    m_ipc = new PhosphorIpcBridge(QString(), this);
+    m_store = new PhosphorConfigStore(json, m_ipc, this);
+    m_connectionNotice = new PhosphorControl::Notice(this);
+
+    m_outputs = new OutputsPageController(context.pageId(outputsPageId()), m_store, m_ipc, this);
+    m_input = new InputPageController(context.pageId(inputPageId()), m_store, this);
+    m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
+    m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
+    m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
+    m_about = new AboutPageController(m_aboutScopedId, this);
+
+    connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, &PhosphorComposition::refreshConnectionNotice);
+    m_ipc->start();
+    refreshConnectionNotice();
+
+    context.registerPage(outputsPageId(), m_outputs, qmlSource("OutputsPage.qml"));
+    context.registerPage(inputPageId(), m_input, qmlSource("InputPage.qml"));
+    context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
+    context.registerPage(decorationsPageId(), m_decorations, qmlSource("DecorationsPage.qml"));
+    context.registerPage(effectsPageId(), m_effects, qmlSource("EffectsPage.qml"));
+    context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));
+    context.registerNotice(m_connectionNotice);
+}
+
+PhosphorComposition::~PhosphorComposition()
+{
+    if (m_store && m_store->hasPendingReload()) {
+        m_store->flushPendingReloadsBlocking();
+    }
+    if (m_ipc) {
+        m_ipc->disconnect(this);
+    }
+}
+
+bool PhosphorComposition::isBound() const
+{
+    return m_app && m_about != nullptr && m_app->registry()->controller(m_aboutScopedId) == m_about;
+}
+
+void PhosphorComposition::detachFrom(QObject* application)
+{
+    QObject::disconnect(this, nullptr, application, nullptr);
+    const QList<QObject*> children = findChildren<QObject*>();
+    for (QObject* child : children) {
+        QObject::disconnect(child, nullptr, application, nullptr);
+    }
+}
+
+void PhosphorComposition::refreshConnectionNotice()
+{
+    if (!m_connectionNotice) {
+        return;
+    }
+    if (m_ipc && m_ipc->isConnected()) {
+        m_connectionNotice->setText(QString());
+        m_connectionNotice->setDetail(QString());
+        return;
+    }
+    m_connectionNotice->setText(QCoreApplication::translate("phosphor", "Phosphor is not running."));
+    m_connectionNotice->setDetail(QCoreApplication::translate("phosphor", "Saved settings apply when it starts."));
+}
+
+} // namespace Phosphor::ControlModule
