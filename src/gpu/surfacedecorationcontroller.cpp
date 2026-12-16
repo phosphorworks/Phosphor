@@ -4,6 +4,7 @@
 #include <gpu/SurfaceDecorationController.h>
 
 #include <core/Compositor.h>
+#include <core/Trace.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 
@@ -1621,6 +1622,7 @@ double SurfaceDecorationController::viewTimeSeconds(ViewId viewId) const noexcep
 
 void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
 {
+    PHOSPHOR_ZONE_SCOPED_N("SurfaceDecorationController::preFrameSync");
     if (!m_compositor || !m_renderer) {
         return;
     }
@@ -1752,6 +1754,7 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
 void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor, FramePlan& framePlan,
                                                    OutputFramePlan& outputPlan)
 {
+    PHOSPHOR_ZONE_SCOPED_N("SurfaceDecorationController::augmentFramePlan");
     if (!m_renderer || !m_renderer->isInitialized() || outputPlan.draws.empty()) {
         return;
     }

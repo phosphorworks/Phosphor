@@ -5,6 +5,7 @@
 
 #include <core/AccessibilityState.h>
 #include <core/Compositor.h>
+#include <core/Trace.h>
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -130,6 +131,7 @@ const OutputClock* MotionRuntime::outputClock(OutputId outputId) const noexcept
 
 void MotionRuntime::tickOutputClock(OutputId outputId, std::uint64_t nowNs, qreal refreshHz)
 {
+    PHOSPHOR_ZONE_SCOPED_N("MotionRuntime::tickOutputClock");
     OutputClock& clock = ensureOutputClock(outputId, refreshHz);
     clock.tick(nowNs, refreshHz);
     if (outputId.isValid()) {
@@ -382,6 +384,7 @@ bool MotionRuntime::rebindTrackOutput(std::uint64_t trackId, OutputId newOutputI
 
 bool MotionRuntime::stepTrack(std::uint64_t trackId, float& outProgress, bool& outActive)
 {
+    PHOSPHOR_ZONE_SCOPED_N("MotionRuntime::stepTrack");
     const auto it = m_tracks.find(trackId);
     if (it == m_tracks.end()) {
         return false;
@@ -505,6 +508,7 @@ void MotionRuntime::forgetStripOutput(OutputId outputId)
 
 bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t nowNs)
 {
+    PHOSPHOR_ZONE_SCOPED_N("MotionRuntime::advanceStripAnimations");
     const std::int64_t nowMs = static_cast<std::int64_t>(nowNs / 1'000'000ULL);
     bool anyActive = false;
 

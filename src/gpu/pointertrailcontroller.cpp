@@ -4,6 +4,7 @@
 #include <gpu/PointerTrailController.h>
 
 #include <core/Compositor.h>
+#include <core/Trace.h>
 #include <gpu/Renderer.h>
 
 #include <PhosphorPointer/PointerShaderContract.h>
@@ -918,6 +919,7 @@ void PointerTrailController::onOutputRemoved(OutputId outputId)
 
 void PointerTrailController::onPreFrame(std::uint32_t timestampMs)
 {
+    PHOSPHOR_ZONE_SCOPED_N("PointerTrailController::onPreFrame");
     if (!m_compositor || !m_renderer) {
         return;
     }
@@ -1002,6 +1004,7 @@ void PointerTrailController::onPreFrame(std::uint32_t timestampMs)
 
 void PointerTrailController::augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan)
 {
+    PHOSPHOR_ZONE_SCOPED_N("PointerTrailController::augmentOutputPlan");
     if (!m_renderer || !m_policy.enabled || !compositor.softwareCursor().visible || !plan.output.isValid()
         || plan.pixelWidth <= 0 || plan.pixelHeight <= 0) {
         return;

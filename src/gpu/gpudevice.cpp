@@ -542,6 +542,14 @@ PFN_vkVoidFunction GpuDevice::getInstanceProcAddr(const char* name) const noexce
     return m_vkInstance->getInstanceProcAddr(name);
 }
 
+PFN_vkGetInstanceProcAddr GpuDevice::vkGetInstanceProcAddrFn() const noexcept
+{
+    if (!m_vkInstance) {
+        return nullptr;
+    }
+    return reinterpret_cast<PFN_vkGetInstanceProcAddr>(m_vkInstance->getInstanceProcAddr("vkGetInstanceProcAddr"));
+}
+
 void GpuDevice::destroyFrameDoneFences() noexcept
 {
     for (RenderDoneFenceSlot& slot : m_frameDoneFences) {

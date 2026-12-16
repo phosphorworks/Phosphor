@@ -4,6 +4,7 @@
 #include <core/Compositor.h>
 #include <core/DecorationStyle.h>
 #include <core/FramePlan.h>
+#include <core/Trace.h>
 #include <core/Visibility.h>
 
 #include <wayland-server-protocol.h>
@@ -133,6 +134,7 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
                                      bool gammaLutActive, DebugRenderMode debugMode,
                                      const std::array<float, 4>& backgroundColor) noexcept
 {
+    PHOSPHOR_ZONE_SCOPED_N("FramePlan::queryDirectScanout");
     DirectScanoutPlan plan;
     const OutputHot* const oh = compositor.outputs().hot(outputId);
     if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
@@ -505,6 +507,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                           DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
                           OutputFramePlan& outPlan) noexcept
 {
+    PHOSPHOR_ZONE_SCOPED_N("FramePlan::buildOutputFramePlan");
     outPlan.output = outputId;
     outPlan.draws.clear();
     outPlan.debugOverlays.clear();
@@ -1193,6 +1196,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
 bool resolveFramePlanPassOrder(const FramePlan& plan, FrameArena& arena,
                                std::pmr::vector<std::size_t>& outOrder) noexcept
 {
+    PHOSPHOR_ZONE_SCOPED_N("FramePlan::resolvePassOrder");
     outOrder.clear();
     const std::size_t n = plan.offscreenPasses.size();
     if (n == 0) {

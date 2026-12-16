@@ -9,6 +9,7 @@
 #include <gpu/CustomShaderRenderer.h>
 #include <gpu/DmabufSwapchain.h>
 #include <gpu/GpuDevice.h>
+#include <gpu/GpuTrace.h>
 #include <gpu/HeadlessSwapchain.h>
 #include <gpu/RenderTargetPool.h>
 #include <gpu/SecondaryGpuBlitter.h>
@@ -105,6 +106,16 @@ public:
     [[nodiscard]] bool isInitialized() const noexcept
     {
         return m_initialized;
+    }
+
+    [[nodiscard]] bool isGpuTraceActive() const noexcept
+    {
+        return m_gpuTrace.isActive();
+    }
+
+    [[nodiscard]] std::uint64_t gpuTraceEmittedZoneCount() const noexcept
+    {
+        return m_gpuTrace.emittedZoneCount();
     }
 
     [[nodiscard]] GpuDevice* device() const noexcept
@@ -676,6 +687,7 @@ private:
     std::uint64_t m_nextPassStageId = 1;
     void runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan) const;
     CustomShaderRenderer m_customShaders;
+    GpuTraceContext m_gpuTrace;
     bool m_pendingDeviceLost = false;
     std::vector<BufferId> m_frameDmabufScratch;
     std::vector<AcquiredTarget> m_acquiredTargetsScratch;

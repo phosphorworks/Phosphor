@@ -75,12 +75,19 @@ add_compile_definitions(
     QT_NO_KEYWORDS
 )
 
+option(PHOSPHOR_TRACY "Enable opt-in Tracy CPU and Vulkan GPU frame profiling" OFF)
+option(PHOSPHOR_TRACY_ON_DEMAND "Buffer Tracy profiling events only while a profiler client is connected" ON)
+option(PHOSPHOR_BUILD_BENCHMARKS "Build standalone headless Phosphor frame benchmark targets" OFF)
+
 include(cmake/PhosphorCompositorDependencies.cmake)
 phosphor_compositor_fetch_dependency(phosphor-shader-packs)
 include("${phosphor-shader-packs_SOURCE_DIR}/cmake/PhosphorShaderPacks.cmake")
 phosphor_compositor_add_phosphor_libs()
 phosphor_compositor_add_phosphor_engine_libs()
 phosphor_compositor_add_phosphor_components()
+if(PHOSPHOR_TRACY)
+    phosphor_compositor_add_tracy()
+endif()
 
 set(PHOSPHOR_GENERATED_PROTOCOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-protocols")
 file(MAKE_DIRECTORY "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}")
@@ -146,6 +153,7 @@ add_library(phosphor_core STATIC
     src/core/ColorState.h
     src/core/colorstate.cpp
     src/core/FrameArena.h
+    src/core/Trace.h
     src/core/DamageRing.h
     src/core/DecorationStyle.h
     src/core/Effects.h
@@ -385,6 +393,10 @@ target_link_libraries(phosphor_core
         PkgConfig::XKBCOMMON
         PkgConfig::LIBDRM
 )
+if(PHOSPHOR_TRACY)
+    target_link_libraries(phosphor_core PUBLIC Tracy::TracyClient)
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_TRACY_ENABLED=1)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(phosphor_core PRIVATE
@@ -493,6 +505,8 @@ add_library(phosphor_gpu STATIC
     src/gpu/customshaderrenderer.cpp
     src/gpu/GpuDevice.h
     src/gpu/gpudevice.cpp
+    src/gpu/GpuTrace.h
+    src/gpu/gputrace.cpp
     src/gpu/ClientDmabufPool.h
     src/gpu/clientdmabufpool.cpp
     src/gpu/MotionRuntime.h
@@ -880,6 +894,30 @@ if(_phosphor_proto_files)
     file(WRITE "${_phosphor_proto_license_file}" "${_phosphor_proto_license_text}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_phosphor_proto_files})
     install(FILES "${_phosphor_proto_license_file}" DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/phosphor")
+endif()
+
+if(PHOSPHOR_TRACY AND DEFINED PHOSPHOR_TRACY_SOURCE_DIR AND EXISTS "${PHOSPHOR_TRACY_SOURCE_DIR}/LICENSE")
+    install(FILES "${PHOSPHOR_TRACY_SOURCE_DIR}/LICENSE"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/phosphor"
+            RENAME "LICENSE.Tracy")
+endif()
+
+if(BUILD_TESTING OR PHOSPHOR_BUILD_BENCHMARKS)
+    add_executable(phosphor_bench_frame
+        tests/bench_frame_plan.cpp
+    )
+    target_link_libraries(phosphor_bench_frame
+        PRIVATE
+            phosphor_core
+            phosphor_qpa
+            phosphor_gpu
+            Qt6::Gui
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(phosphor_bench_frame PRIVATE
+            -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+        )
+    endif()
 endif()
 
 if(BUILD_TESTING)

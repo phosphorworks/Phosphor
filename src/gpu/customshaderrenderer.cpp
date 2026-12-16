@@ -3,6 +3,8 @@
 
 #include <gpu/CustomShaderRenderer.h>
 
+#include <core/Trace.h>
+
 #include <PhosphorShaders/ShaderBindings.h>
 
 #include <QColor>
@@ -915,6 +917,7 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
                                              QRhiRenderPassDescriptor* rpDesc, bool effectiveHdr,
                                              const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
+    PHOSPHOR_ZONE_SCOPED_N("CustomShaderRenderer::prepareFrameDraws");
     return prepareDrawList(plan.draws, plan.customShaderDraws, plan.pointerTrailDraws, plan.output.raw, plan.scale,
                            effectiveHdr, cb, rt, rpDesc, texLookup, frameSerial);
 }
@@ -923,6 +926,7 @@ bool CustomShaderRenderer::prepareOffscreenDraws(const OffscreenPassPlan& plan, 
                                                  QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc,
                                                  const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
+    PHOSPHOR_ZONE_SCOPED_N("CustomShaderRenderer::prepareOffscreenDraws");
     return prepareDrawList(plan.draws, plan.customShaderDraws, {}, plan.targetId | (1u << 30u), plan.scale,
                            /*effectiveHdr=*/false, cb, rt, rpDesc, texLookup, frameSerial);
 }
@@ -1330,6 +1334,7 @@ bool CustomShaderRenderer::emitCustomDraw(std::size_t drawIndex, QRhiCommandBuff
                                           QRhiRenderPassDescriptor* rpDesc, std::int32_t targetPixelW,
                                           std::int32_t targetPixelH, const RectI& scissorPx)
 {
+    PHOSPHOR_ZONE_SCOPED_N("CustomShaderRenderer::emitCustomDraw");
     if (!m_device || !m_device->rhi() || !cb || !rt || !rpDesc || drawIndex >= m_drawIndexToPrepared.size()) {
         return false;
     }

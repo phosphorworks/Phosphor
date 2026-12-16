@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/Compositor.h>
+#include <core/Trace.h>
 
 #include <wayland-server-protocol.h>
 
@@ -701,6 +702,7 @@ void Compositor::tickMotionClocks(std::uint64_t nowNs) noexcept
 
 bool Compositor::advanceEffects(std::uint64_t nowNs)
 {
+    PHOSPHOR_ZONE_SCOPED_N("Compositor::advanceEffects");
     tickMotionClocks(nowNs);
 
     // 1. 2D view transformers (open / minimize / unminimize, z = 1).

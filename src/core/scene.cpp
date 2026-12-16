@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/Scene.h>
+#include <core/Trace.h>
 
 #include <algorithm>
 #include <utility>
@@ -562,14 +563,16 @@ bool Scene::setBlurParams(NodeId id, const BlurParams& params)
 
 void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vector<DrawListEntry>& out) const
 {
+    PHOSPHOR_ZONE_SCOPED_N("Scene::flatten");
     out.clear();
     if (!m_nodes.alive(subtreeRoot)) {
         return;
     }
 
     // Use the caller's pmr memory resource so steady-state flatten performs zero heap allocations.
+    // Pre-size up to node count (capped at 2048) to avoid monotonic arena growth waste on wide layers.
     std::pmr::vector<FlattenFrame> stack(out.get_allocator().resource());
-    stack.reserve(64);
+    stack.reserve(std::clamp<std::size_t>(m_nodes.size(), 64, 2048));
     stack.push_back(FlattenFrame{subtreeRoot, 0, 0, 1.0f, false, RectI{}});
 
     while (!stack.empty()) {
@@ -644,6 +647,7 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
             child = ch ? ch->prevSibling : NodeId{};
         }
     }
+    PHOSPHOR_ZONE_VALUE(out.size());
 }
 
 } // namespace Phosphor

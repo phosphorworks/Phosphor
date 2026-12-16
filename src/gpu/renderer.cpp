@@ -422,6 +422,8 @@ bool Renderer::init(GpuDevice* device)
         return false;
     }
 
+    (void)m_gpuTrace.init(*m_device);
+
     m_staticUploaded = false;
     m_initialized = true;
     return true;
@@ -628,6 +630,8 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
                     QRhiResourceUpdateBatch* batch = rhi->nextResourceUpdateBatch();
                     batch->copyTexture(dstRaw, plainSrcTex);
                     cb->resourceUpdate(batch);
+                    m_gpuTrace.collect(cb);
+
                     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
                     if (endRes == QRhi::FrameOpSuccess) {
                         rhi->finish();
@@ -1009,6 +1013,8 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     }
     cb->endPass();
 
+    m_gpuTrace.collect(cb);
+
     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
     if (endRes != QRhi::FrameOpSuccess) {
         if (endRes == QRhi::FrameOpDeviceLost) {
@@ -1082,6 +1088,7 @@ void Renderer::shutdown()
         m_device->deferredDestroy().flushAll();
     }
 
+    m_gpuTrace.shutdown(m_device);
     m_dmabufPool.shutdown();
     m_customShaders.onBeforeDeviceReset();
     m_transientOffscreenSrbs.clear();
@@ -2594,6 +2601,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                                         std::uint64_t presentTimeNs, std::vector<std::size_t>* presentedPassIndices,
                                         bool* outSubmitted)
 {
+    PHOSPHOR_ZONE_SCOPED_N("Renderer::submitFramePlan");
     if (outSubmitted) {
         *outSubmitted = false;
     }
@@ -3552,6 +3560,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                                            std::max(0.0f, m[1] * lr + m[5] * lg + m[9] * lb),
                                            std::max(0.0f, m[2] * lr + m[6] * lg + m[10] * lb), 1.0f);
             }
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::StaticBackdrop");
             cb->beginPass(cache.noBlurRt.get(), bgClear, {1.0f, 0});
             const RectI fullScissor{0, 0, out.pixelWidth, out.pixelHeight};
             for (const auto& spd : po.staticBackdropPrepared) {
@@ -3561,6 +3570,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
 
         if (po.staticBlurRadiusPx > 0 && po.staticKawasePassCount > 0) {
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::StaticBackdropKawase");
             if (encodeKawaseChain(cb, cache.noBlurTex.get(), cache.blurRt.get(), cache.blurRpDesc.get(), outSz,
                                   po.staticKawasePassCount, po.staticKawaseFirstSlot)) {
                 cache.cachedRevision = out.staticBlurCacheRevision;
@@ -3694,19 +3704,22 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
         const QColor clearCol =
             QColor::fromRgbF(off.clearColor[0], off.clearColor[1], off.clearColor[2], off.clearColor[3]);
-        cb->beginPass(rt->renderTarget.get(), clearCol, {1.0f, 0});
-        const RectI fullScissor{0, 0, off.pixelWidth, off.pixelHeight};
-        for (const auto& pd : offscreenPrepared[p]) {
-            if (pd.isCustomShader) {
-                (void)m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, rt->renderTarget.get(),
-                                                     rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight,
-                                                     fullScissor);
-                continue;
+        {
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::OffscreenPass");
+            cb->beginPass(rt->renderTarget.get(), clearCol, {1.0f, 0});
+            const RectI fullScissor{0, 0, off.pixelWidth, off.pixelHeight};
+            for (const auto& pd : offscreenPrepared[p]) {
+                if (pd.isCustomShader) {
+                    (void)m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, rt->renderTarget.get(),
+                                                         rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight,
+                                                         fullScissor);
+                    continue;
+                }
+                QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
+                emitDraw(cb, rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight, pd, overrideSrb, fullScissor);
             }
-            QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
-            emitDraw(cb, rt->renderPassDesc.get(), off.pixelWidth, off.pixelHeight, pd, overrideSrb, fullScissor);
+            cb->endPass();
         }
-        cb->endPass();
 
         if (off.copyToExternalTextureId != 0) {
             bool copiedThisPass = false;
@@ -3858,143 +3871,153 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
         QRhiTextureRenderTarget* activeSceneRt = sceneRt;
         QRhiRenderPassDescriptor* activeSceneRpDesc = sceneRpDesc;
-        cb->beginPass(activeSceneRt, passClear, {1.0f, 0});
+        {
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::MainPass");
+            cb->beginPass(activeSceneRt, passClear, {1.0f, 0});
 
-        if (po.hasClear) {
-            PreparedDraw clearDraw;
-            clearDraw.item = &po.clearItem;
-            clearDraw.uboSlot = po.clearUboSlot;
-            clearDraw.blendEnabled = false;
-            for (std::size_t r = 0; r < out.clearDamagePx.size(); ++r) {
-                if (!useIntermediateScene || out.hasLiveBlur) {
-                    emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, clearDraw, nullptr,
-                             out.clearDamagePx[r]);
+            if (po.hasClear) {
+                PreparedDraw clearDraw;
+                clearDraw.item = &po.clearItem;
+                clearDraw.uboSlot = po.clearUboSlot;
+                clearDraw.blendEnabled = false;
+                for (std::size_t r = 0; r < out.clearDamagePx.size(); ++r) {
+                    if (!useIntermediateScene || out.hasLiveBlur) {
+                        emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, clearDraw, nullptr,
+                                 out.clearDamagePx[r]);
+                    }
+                    ++m_stats.backgroundClearsSubmitted;
                 }
-                ++m_stats.backgroundClearsSubmitted;
+            } else {
+                ++m_stats.backgroundClearsCulled;
             }
-        } else {
-            ++m_stats.backgroundClearsCulled;
-        }
 
-        // out.renderDamagePx is pairwise disjoint (FixedRectList invariant), so
-        // iterating every rect clips accurately without double-blending overlaps.
-        for (const auto& pd : po.draws) {
-            if (pd.isCustomShader) {
-                for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
-                    if (m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, activeSceneRt, activeSceneRpDesc,
-                                                       out.pixelWidth, out.pixelHeight, out.renderDamagePx[r])) {
-                        ++m_stats.drawsSubmitted;
-                    }
-                }
-                continue;
-            }
-            if (pd.item->op == DrawOpKind::BlurBackdrop) {
-                if (pd.item->blur.optimizedStaticBackdrop) {
-                    const auto cit = m_staticBlurCaches.find(out.output);
-                    if (cit == m_staticBlurCaches.end() || !cit->second.valid || !cit->second.blurTex
-                        || !cit->second.noBlurTex) {
-                        continue;
-                    }
-                    QRhiShaderResourceBindings* const blurSrb =
-                        makeBlurCompositeSrb(cit->second.blurTex.get(), cit->second.noBlurTex.get(), pd.blurMaskTex);
-                    if (!blurSrb) {
-                        continue;
-                    }
+            // out.renderDamagePx is pairwise disjoint (FixedRectList invariant), so
+            // iterating every rect clips accurately without double-blending overlaps.
+            for (const auto& pd : po.draws) {
+                if (pd.isCustomShader) {
                     for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
-                        const RectI clippedDmg = out.renderDamagePx[r].intersected(pd.item->dstPixels);
-                        if (!clippedDmg.isEmpty()) {
-                            emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb, clippedDmg);
+                        if (m_customShaders.emitCustomDraw(pd.planDrawIndex, cb, activeSceneRt, activeSceneRpDesc,
+                                                           out.pixelWidth, out.pixelHeight, out.renderDamagePx[r])) {
+                            ++m_stats.drawsSubmitted;
                         }
                     }
-                    ++m_stats.staticBlurFastDraws;
-                } else {
-                    // Live backdrop blur: close current pass, copy sceneTex, run Dual-Kawase, resume pass,
-                    // and composite strictly inside fbDamageClipsPx.
-                    if (!sceneTex) {
-                        continue;
-                    }
-                    const QSize outSz(out.pixelWidth, out.pixelHeight);
-                    PooledRenderTarget* const liveNoBlur =
-                        m_rtPool.acquire(rhi, outSz, sceneTex->format(), m_frameSerial);
-                    PooledRenderTarget* const liveBlur =
-                        m_rtPool.acquire(rhi, outSz, sceneTex->format(), m_frameSerial);
-                    if (!liveNoBlur || !liveBlur) {
-                        continue;
-                    }
-                    cb->endPass();
-                    QRhiResourceUpdateBatch* copyBatch = rhi->nextResourceUpdateBatch();
-                    copyBatch->copyTexture(liveNoBlur->texture.get(), sceneTex);
-                    cb->resourceUpdate(copyBatch);
-
-                    const bool kawaseOk = encodeKawaseChain(cb, liveNoBlur->texture.get(), liveBlur->renderTarget.get(),
-                                                            liveBlur->renderPassDesc.get(), outSz,
-                                                            pd.liveKawasePassCount, pd.liveKawaseFirstSlot);
-
-                    activeSceneRt = sceneResumeRt;
-                    activeSceneRpDesc = sceneResumeRpDesc;
-                    cb->beginPass(activeSceneRt, QColor(0, 0, 0, 0), {1.0f, 0});
-                    QRhiShaderResourceBindings* const blurSrb = kawaseOk
-                        ? makeBlurCompositeSrb(liveBlur->texture.get(), liveNoBlur->texture.get(), pd.blurMaskTex)
-                        : nullptr;
-                    if (blurSrb) {
-                        const auto& clips = !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
-                        for (std::size_t r = 0; r < clips.size(); ++r) {
-                            const RectI clippedDmg = clips[r].intersected(pd.item->dstPixels);
+                    continue;
+                }
+                if (pd.item->op == DrawOpKind::BlurBackdrop) {
+                    if (pd.item->blur.optimizedStaticBackdrop) {
+                        const auto cit = m_staticBlurCaches.find(out.output);
+                        if (cit == m_staticBlurCaches.end() || !cit->second.valid || !cit->second.blurTex
+                            || !cit->second.noBlurTex) {
+                            continue;
+                        }
+                        QRhiShaderResourceBindings* const blurSrb = makeBlurCompositeSrb(
+                            cit->second.blurTex.get(), cit->second.noBlurTex.get(), pd.blurMaskTex);
+                        if (!blurSrb) {
+                            continue;
+                        }
+                        for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
+                            const RectI clippedDmg = out.renderDamagePx[r].intersected(pd.item->dstPixels);
                             if (!clippedDmg.isEmpty()) {
                                 emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
                                          clippedDmg);
                             }
                         }
-                        ++m_stats.liveBlurDraws;
-                    }
-                }
-                continue;
-            }
+                        ++m_stats.staticBlurFastDraws;
+                    } else {
+                        // Live backdrop blur: close current pass, copy sceneTex, run Dual-Kawase, resume pass,
+                        // and composite strictly inside fbDamageClipsPx.
+                        if (!sceneTex) {
+                            continue;
+                        }
+                        const QSize outSz(out.pixelWidth, out.pixelHeight);
+                        PooledRenderTarget* const liveNoBlur =
+                            m_rtPool.acquire(rhi, outSz, sceneTex->format(), m_frameSerial);
+                        PooledRenderTarget* const liveBlur =
+                            m_rtPool.acquire(rhi, outSz, sceneTex->format(), m_frameSerial);
+                        if (!liveNoBlur || !liveBlur) {
+                            continue;
+                        }
+                        cb->endPass();
+                        bool kawaseOk = false;
+                        {
+                            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::LiveBackdropBlur");
+                            QRhiResourceUpdateBatch* copyBatch = rhi->nextResourceUpdateBatch();
+                            copyBatch->copyTexture(liveNoBlur->texture.get(), sceneTex);
+                            cb->resourceUpdate(copyBatch);
 
-            QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
-            if (pd.item->op == DrawOpKind::WobblySurface && !pd.useYuvShader && !pd.useColorShader) {
-                QRhiTexture* const wTex = pd.dmabufTex ? pd.dmabufTex->texture.get()
-                                                       : (pd.surfaceTex ? pd.surfaceTex->texture.get() : nullptr);
-                overrideSrb = makeWobblySrb(wTex);
-                if (!overrideSrb) {
+                            kawaseOk = encodeKawaseChain(cb, liveNoBlur->texture.get(), liveBlur->renderTarget.get(),
+                                                         liveBlur->renderPassDesc.get(), outSz, pd.liveKawasePassCount,
+                                                         pd.liveKawaseFirstSlot);
+                        }
+
+                        activeSceneRt = sceneResumeRt;
+                        activeSceneRpDesc = sceneResumeRpDesc;
+                        cb->beginPass(activeSceneRt, QColor(0, 0, 0, 0), {1.0f, 0});
+                        QRhiShaderResourceBindings* const blurSrb = kawaseOk
+                            ? makeBlurCompositeSrb(liveBlur->texture.get(), liveNoBlur->texture.get(), pd.blurMaskTex)
+                            : nullptr;
+                        if (blurSrb) {
+                            const auto& clips =
+                                !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
+                            for (std::size_t r = 0; r < clips.size(); ++r) {
+                                const RectI clippedDmg = clips[r].intersected(pd.item->dstPixels);
+                                if (!clippedDmg.isEmpty()) {
+                                    emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
+                                             clippedDmg);
+                                }
+                            }
+                            ++m_stats.liveBlurDraws;
+                        }
+                    }
                     continue;
                 }
-            }
-            const RectI innerCutout = (pd.item->op == DrawOpKind::SolidRect && !pd.item->cutoutPixels.isEmpty())
-                ? inscribedCutoutInterior(pd.item->cutoutPixels, pd.item->cutoutCornerRadiiPx)
-                : RectI{};
-            const bool isQuad3DDraw = (pd.item->op == DrawOpKind::Quad3D && !pd.useYuvShader && !pd.useColorShader);
-            for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
-                const RectI& dmg = out.renderDamagePx[r];
-                // Quad3D dstPixels holds the untransformed quad. Scissor against full damage so tilted corners render.
-                const RectI clippedDmg = isQuad3DDraw ? dmg : dmg.intersected(pd.item->dstPixels);
-                if (clippedDmg.isEmpty()) {
-                    continue;
-                }
-                if (!innerCutout.isEmpty() && clippedDmg.intersects(innerCutout)) {
-                    OutputDamageRing::DamageList exteriorClips;
-                    exteriorClips.add(clippedDmg);
-                    exteriorClips.subtract(innerCutout);
-                    for (std::size_t c = 0; c < exteriorClips.size(); ++c) {
-                        emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb,
-                                 exteriorClips[c]);
+
+                QRhiShaderResourceBindings* overrideSrb = pd.offscreenSrc ? srbForOffscreen(pd.offscreenSrc) : nullptr;
+                if (pd.item->op == DrawOpKind::WobblySurface && !pd.useYuvShader && !pd.useColorShader) {
+                    QRhiTexture* const wTex = pd.dmabufTex ? pd.dmabufTex->texture.get()
+                                                           : (pd.surfaceTex ? pd.surfaceTex->texture.get() : nullptr);
+                    overrideSrb = makeWobblySrb(wTex);
+                    if (!overrideSrb) {
+                        continue;
                     }
-                } else {
-                    emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, clippedDmg);
+                }
+                const RectI innerCutout = (pd.item->op == DrawOpKind::SolidRect && !pd.item->cutoutPixels.isEmpty())
+                    ? inscribedCutoutInterior(pd.item->cutoutPixels, pd.item->cutoutCornerRadiiPx)
+                    : RectI{};
+                const bool isQuad3DDraw = (pd.item->op == DrawOpKind::Quad3D && !pd.useYuvShader && !pd.useColorShader);
+                for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
+                    const RectI& dmg = out.renderDamagePx[r];
+                    // Quad3D dstPixels holds the untransformed quad. Scissor against full damage so tilted corners
+                    // render.
+                    const RectI clippedDmg = isQuad3DDraw ? dmg : dmg.intersected(pd.item->dstPixels);
+                    if (clippedDmg.isEmpty()) {
+                        continue;
+                    }
+                    if (!innerCutout.isEmpty() && clippedDmg.intersects(innerCutout)) {
+                        OutputDamageRing::DamageList exteriorClips;
+                        exteriorClips.add(clippedDmg);
+                        exteriorClips.subtract(innerCutout);
+                        for (std::size_t c = 0; c < exteriorClips.size(); ++c) {
+                            emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb,
+                                     exteriorClips[c]);
+                        }
+                    } else {
+                        emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, overrideSrb, clippedDmg);
+                    }
                 }
             }
-        }
 
-        for (const auto& pd : po.debugOverlays) {
-            for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
-                const RectI& dmg = out.renderDamagePx[r];
-                if (dmg.intersects(pd.item->dstPixels)) {
-                    emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, nullptr, dmg);
+            for (const auto& pd : po.debugOverlays) {
+                for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
+                    const RectI& dmg = out.renderDamagePx[r];
+                    if (dmg.intersects(pd.item->dstPixels)) {
+                        emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, nullptr, dmg);
+                    }
                 }
             }
-        }
 
-        cb->endPass();
+            cb->endPass();
+        }
 
         // Restore saved blurPaddingPx rects so pixels outside fbDamageClipsPx remain untouched.
         if (paddingSaveRt && paddingSaveRt->texture && sceneTex && !out.blurPaddingPx.isEmpty()) {
@@ -4018,6 +4041,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
 
         if (useHdrEncodePass) {
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::HdrEncodePass");
             cb->beginPass(finalRt, QColor(0, 0, 0, 0), {1.0f, 0});
             cb->setGraphicsPipeline(hdrPipe);
             cb->setViewport(
@@ -4048,6 +4072,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         } else if (useGammaPass) {
             // finalRt preserves undamaged swapchain pixels (PreserveColorContents), so
             // scissor the 1:1 gamma LUT blit to fbDamageClipsPx (or full output when zoomed/filtered).
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::GammaPass");
             cb->beginPass(finalRt, QColor(0, 0, 0, 0), {1.0f, 0});
             cb->setGraphicsPipeline(gPipe);
             cb->setViewport(
@@ -4074,6 +4099,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
             cb->endPass();
         } else if (useZoomPass) {
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::ZoomPass");
             cb->beginPass(finalRt, QColor(0, 0, 0, 0), {1.0f, 0});
             cb->setGraphicsPipeline(po.zoomPipe);
             cb->setViewport(
@@ -4087,6 +4113,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             ++m_stats.drawsSubmitted;
             cb->endPass();
         } else if (useDepthBlitPass) {
+            PHOSPHOR_GPU_ZONE(m_gpuTrace, cb, "Gpu::DepthBlitPass");
             cb->beginPass(finalRt, QColor(0, 0, 0, 0), {1.0f, 0});
             cb->setGraphicsPipeline(po.depthBlitPipe);
             cb->setViewport(
@@ -4114,6 +4141,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             cb->resourceUpdate(rbBatch);
         }
     }
+
+    m_gpuTrace.collect(cb);
 
     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
 
@@ -4201,6 +4230,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
 
 std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timestampMs, bool forceRenderAll)
 {
+    PHOSPHOR_ZONE_SCOPED_N("Renderer::renderFrame");
     if (!m_initialized || !m_device || !m_device->rhi()) {
         return 0;
     }
@@ -5022,6 +5052,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
     // 4. Send frame callbacks for visible surfaces, flush Wayland clients, reset FrameArena.
     compositor.finishFrame(timestampMs);
+    PHOSPHOR_FRAME_MARK;
     return renderedOutputs + directScanoutOutputs;
 }
 
@@ -5281,6 +5312,8 @@ bool Renderer::readbackTextureToRgba(QRhiTexture* texture, std::uint8_t* dstRgba
     QRhiResourceUpdateBatch* batch = rhi->nextResourceUpdateBatch();
     batch->readBackTexture(QRhiReadbackDescription(texture), &result);
     cb->resourceUpdate(batch);
+    m_gpuTrace.collect(cb);
+
     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
     if (endRes == QRhi::FrameOpDeviceLost) {
         m_pendingDeviceLost = true;
@@ -5804,6 +5837,8 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
     rbBatch->readBackTexture(QRhiReadbackDescription(targetRt->texture.get()), &rbResult);
     cb->resourceUpdate(rbBatch);
 
+    m_gpuTrace.collect(cb);
+
     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
     if (endRes != QRhi::FrameOpSuccess) {
         if (endRes == QRhi::FrameOpDeviceLost) {
@@ -5958,6 +5993,8 @@ bool Renderer::renderDmabufTextureToRgba(ClientDmabufPool::ImportedEntry& entry,
     QRhiResourceUpdateBatch* rbBatch = rhi->nextResourceUpdateBatch();
     rbBatch->readBackTexture(QRhiReadbackDescription(targetRt->texture.get()), &rbResult);
     cb->resourceUpdate(rbBatch);
+
+    m_gpuTrace.collect(cb);
 
     const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
     if (endRes != QRhi::FrameOpSuccess) {
