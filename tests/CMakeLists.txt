@@ -1115,3 +1115,65 @@ set_property(TEST test_phase13e_multigpu APPEND PROPERTY ENVIRONMENT_MODIFICATIO
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_phase14_control_module_testhost
+    test_phase14_control_module_testhost.cpp
+)
+add_dependencies(test_phase14_control_module_testhost phosphor_control_module)
+target_link_libraries(test_phase14_control_module_testhost
+    PRIVATE
+        PhosphorControl::PhosphorControlTest
+        Qt6::Test
+)
+target_compile_definitions(test_phase14_control_module_testhost
+    PRIVATE
+        PHOSPHOR_CONTROL_MODULE_PATH="$<TARGET_FILE:phosphor_control_module>"
+        PHOSPHOR_CONTROL_MODULE_STAGING_DIR="${CMAKE_BINARY_DIR}/test-env/test_phase14_control_module_testhost/staging"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_control_module_testhost PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_control_module_testhost COMMAND test_phase14_control_module_testhost)
+phosphor_configure_test_properties(test_phase14_control_module_testhost)
+set_property(TEST test_phase14_control_module_testhost APPEND PROPERTY ENVIRONMENT
+    "PHOSPHOR_CONTROL_SOCKET="
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_control_module_testhost/config"
+)
+set_property(TEST test_phase14_control_module_testhost APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORM=set:offscreen"
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
+add_executable(test_phase14_control_module
+    test_phase14_control_module.cpp
+)
+target_link_libraries(test_phase14_control_module
+    PRIVATE
+        phosphor_control_module_core
+        phosphor_core
+        phosphor_session
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_control_module PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_control_module COMMAND test_phase14_control_module)
+phosphor_configure_test_properties(test_phase14_control_module)
+set_property(TEST test_phase14_control_module APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_control_module/config"
+)
+set_property(TEST test_phase14_control_module APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORM=set:offscreen"
+    "PHOSPHOR_CONTROL_SOCKET=unset:"
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
