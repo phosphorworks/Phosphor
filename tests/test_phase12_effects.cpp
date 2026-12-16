@@ -532,6 +532,27 @@ void Phase12EffectsTest::analyticShadowGaussianAndCutout()
     QVERIFY(!comp.views().ids().empty());
     const ViewId vid = comp.views().ids().front();
     QVERIFY(comp.setViewGeometry(vid, RectI{120, 90, 140, 100}, /*interactive=*/false));
+    const ViewHot* const vh = comp.views().hot(vid);
+    QVERIFY(vh != nullptr && vh->viewRootNode.isValid());
+    // Attach an analytic Gaussian shadow node with a cutout to verify Scene and Renderer shadow math directly.
+    // Server-side decoration shadows now run through the Tier 1 shadow shader pack.
+    const RectI frameLocal{0, -style.titleBarHeight, 140, 100 + style.titleBarHeight};
+    const std::int32_t sr = style.shadowRadius;
+    const RectI shadowLocal{frameLocal.x - sr + style.shadowOffsetX, frameLocal.y - sr + style.shadowOffsetY,
+                            frameLocal.width + 2 * sr, frameLocal.height + 2 * sr};
+    const RectI shadowCutoutLocal{frameLocal.x - shadowLocal.x, frameLocal.y - shadowLocal.y, frameLocal.width,
+                                  frameLocal.height};
+    const NodeId shadowNode = comp.scene().createNode(NodeKind::Rect, vh->viewRootNode, "test-analytic-shadow");
+    QVERIFY(shadowNode.isValid());
+    comp.scene().setView(shadowNode, vid);
+    comp.scene().setGeometry(shadowNode, shadowLocal);
+    comp.scene().setColor(shadowNode, style.shadowColor);
+    comp.scene().setOpaque(shadowNode, false);
+    comp.scene().setCornerRadii(shadowNode, style.cornerRadii);
+    comp.scene().setCutout(shadowNode, shadowCutoutLocal, style.cornerRadii);
+    comp.scene().setShadowParams(shadowNode, static_cast<float>(sr), static_cast<float>(style.shadowOffsetX),
+                                 static_cast<float>(style.shadowOffsetY));
+    comp.scene().setEnabled(shadowNode, true);
     comp.damageAllOutputs();
 
     QImage img;

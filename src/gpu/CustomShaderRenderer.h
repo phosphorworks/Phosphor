@@ -44,6 +44,8 @@ struct CustomTextureLookup
     bool (*resolveOffscreen)(void* userData, std::uint32_t targetId, QRhiTexture** outTex,
                              QRhiSampler** outSampler) = nullptr;
     bool (*resolveStaticBackdrop)(void* userData, QRhiTexture** outTex, QRhiSampler** outSampler) = nullptr;
+    /// Resolve the output's shared Dual-Kawase blurred backdrop texture for Tier 1 lifted glass packs.
+    bool (*resolveSharedBlurredBackdrop)(void* userData, QRhiTexture** outTex, QRhiSampler** outSampler) = nullptr;
 };
 
 /// Pipeline cache key for single-pass custom shaders.
@@ -197,6 +199,8 @@ private:
         std::array<QRhiSampler*, 4> userSamplers{nullptr, nullptr, nullptr, nullptr};
         QRhiTexture* backdropTex = nullptr;
         QRhiSampler* backdropSampler = nullptr;
+        QRhiTexture* sharedBlurTex = nullptr;
+        QRhiSampler* sharedBlurSampler = nullptr;
     };
 
     struct MultipassSlot
@@ -230,7 +234,8 @@ private:
     QRhiGraphicsPipeline* ensurePipeline(const CustomPipelineKey& key, QRhiRenderPassDescriptor* rpDesc,
                                          const BakedShaderProgram& prog, std::uint64_t frameSerial);
     bool ensureSinglePassSrb(std::size_t slotIndex, QRhiTexture* const userTex[4], QRhiSampler* const userSamplers[4],
-                             QRhiTexture* backdropTex, QRhiSampler* backdropSampler, std::uint64_t frameSerial);
+                             QRhiTexture* backdropTex, QRhiSampler* backdropSampler, QRhiTexture* sharedBlurTex,
+                             QRhiSampler* sharedBlurSampler, std::uint64_t frameSerial);
     bool uploadAudioSpectrumIfDirty(QRhi* rhi, QRhiResourceUpdateBatch* batch, std::uint64_t frameSerial);
     void drainRetiredMultipass(std::uint64_t completedGpuSerial);
     void fillSinglePassUbo(const CustomShaderDrawData& data, std::span<const PointerTrailDrawData> pointerTrails,
@@ -246,7 +251,8 @@ private:
                              const CustomTextureLookup& texLookup, std::uint64_t frameSerial,
                              QRhiTexture* outUserTex[4], QRhiSampler* outUserSamplers[4],
                              std::array<QSize, 4>& outTexSizes, QRhiTexture*& outBackdropTex,
-                             QRhiSampler*& outBackdropSampler);
+                             QRhiSampler*& outBackdropSampler, QRhiTexture*& outSharedBlurTex,
+                             QRhiSampler*& outSharedBlurSampler);
 
     GpuDevice* m_device = nullptr;
     AsyncShaderBaker m_baker;

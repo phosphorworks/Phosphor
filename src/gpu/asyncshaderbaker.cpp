@@ -40,11 +40,130 @@ namespace {
     return true;
 }
 
+[[nodiscard]] bool isGlslIdentChar(QChar ch) noexcept
+{
+    return ch.isLetterOrNumber() || ch == QLatin1Char('_');
+}
+
+[[nodiscard]] QString stripGlslCommentsPreserveOffsets(const QString& src)
+{
+    QString out = src;
+    const qsizetype n = out.size();
+    bool inLineComment = false;
+    bool inBlockComment = false;
+    for (qsizetype i = 0; i < n; ++i) {
+        const QChar c = out[i];
+        const QChar next = (i + 1 < n) ? out[i + 1] : QChar{};
+        if (inLineComment) {
+            if (c == QLatin1Char('\n')) {
+                inLineComment = false;
+            } else {
+                out[i] = QLatin1Char(' ');
+            }
+            continue;
+        }
+        if (inBlockComment) {
+            if (c == QLatin1Char('*') && next == QLatin1Char('/')) {
+                out[i] = QLatin1Char(' ');
+                out[i + 1] = QLatin1Char(' ');
+                inBlockComment = false;
+                ++i;
+            } else if (c != QLatin1Char('\n')) {
+                out[i] = QLatin1Char(' ');
+            }
+            continue;
+        }
+        if (c == QLatin1Char('/') && next == QLatin1Char('/')) {
+            out[i] = QLatin1Char(' ');
+            out[i + 1] = QLatin1Char(' ');
+            inLineComment = true;
+            ++i;
+        } else if (c == QLatin1Char('/') && next == QLatin1Char('*')) {
+            out[i] = QLatin1Char(' ');
+            out[i + 1] = QLatin1Char(' ');
+            inBlockComment = true;
+            ++i;
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] bool findSharedBackdropRemapOffset(const QString& src, qsizetype& outInsertOffset)
+{
+    outInsertOffset = -1;
+    const QString stripped = stripGlslCommentsPreserveOffsets(src);
+    const qsizetype n = stripped.size();
+
+    // 1. Find an uncommented #include <surface_multipass.glsl> preprocessor directive.
+    qsizetype lineStart = 0;
+    while (lineStart < n) {
+        qsizetype lineEnd = stripped.indexOf(QLatin1Char('\n'), lineStart);
+        const qsizetype nextLineStart = (lineEnd >= 0) ? (lineEnd + 1) : n;
+        if (lineEnd < 0) {
+            lineEnd = n;
+        }
+        const QStringView line = QStringView(stripped).mid(lineStart, lineEnd - lineStart).trimmed();
+        if (line.startsWith(QLatin1Char('#'))) {
+            const QStringView afterHash = line.mid(1).trimmed();
+            if (afterHash.startsWith(QLatin1StringView("include"))) {
+                const QStringView afterInclude = afterHash.mid(7);
+                if (!afterInclude.isEmpty() && afterInclude[0].isSpace()) {
+                    const QStringView target = afterInclude.trimmed();
+                    if (target == QLatin1StringView("<surface_multipass.glsl>")) {
+                        outInsertOffset = nextLineStart;
+                        break;
+                    }
+                }
+            }
+        }
+        lineStart = nextLineStart;
+    }
+    if (outInsertOffset < 0) {
+        return false;
+    }
+
+    // 2. Require a call to surfaceBlurTexel(...) outside comments.
+    bool hasSurfaceBlurCall = false;
+    qsizetype pos = 0;
+    const QString blurToken = QStringLiteral("surfaceBlurTexel");
+    while ((pos = stripped.indexOf(blurToken, pos)) >= 0) {
+        const bool prevOk = (pos == 0) || !isGlslIdentChar(stripped[pos - 1]);
+        qsizetype after = pos + blurToken.size();
+        const bool nextOk = (after >= n) || !isGlslIdentChar(stripped[after]);
+        if (prevOk && nextOk) {
+            while (after < n && stripped[after].isSpace()) {
+                ++after;
+            }
+            if (after < n && stripped[after] == QLatin1Char('(')) {
+                hasSurfaceBlurCall = true;
+                break;
+            }
+        }
+        pos += blurToken.size();
+    }
+    if (!hasSurfaceBlurCall) {
+        return false;
+    }
+
+    // 3. Reject bare iChannel* identifiers outside comments so third-party multipass packs stay on Tier 2.
+    pos = 0;
+    const QString channelPrefix = QStringLiteral("iChannel");
+    while ((pos = stripped.indexOf(channelPrefix, pos)) >= 0) {
+        const bool prevOk = (pos == 0) || !isGlslIdentChar(stripped[pos - 1]);
+        if (prevOk) {
+            return false;
+        }
+        pos += channelPrefix.size();
+    }
+    return true;
+}
+
 [[nodiscard]] bool bakeOneStage(const QString& path, const QString& inlineSource, const QString& fallbackDir,
                                 const QStringList& includePaths, const QString& paramPreamble,
                                 const QString& entryPrologue,
-                                const QList<PhosphorShaders::EntryCandidate>& entryCandidates, QShader::Stage stage,
-                                QShader& outShader, QStringList& outWatchedPaths, QString& outError)
+                                const QList<PhosphorShaders::EntryCandidate>& entryCandidates,
+                                bool remapSharedBlurredBackdrop, QShader::Stage stage, QShader& outShader,
+                                QStringList& outWatchedPaths, QString& outError)
 {
     QString rawSource;
     QString currentDir = fallbackDir;
@@ -64,6 +183,19 @@ namespace {
     if (rawSource.trimmed().isEmpty()) {
         outError = QStringLiteral("Shader source is empty");
         return false;
+    }
+
+    if (stage == QShader::FragmentStage && remapSharedBlurredBackdrop) {
+        qsizetype insertOffset = -1;
+        if (!findSharedBackdropRemapOffset(rawSource, insertOffset)) {
+            outError = QStringLiteral("Shader is not eligible for shared blurred backdrop remapping");
+            return false;
+        }
+        const QString overrideMacro = QStringLiteral(
+            "#undef surfaceBlurTexel\n"
+            "#define surfaceBlurTexel(uv) "
+            "texture(iChannel6, uBackdropRect.xy + clamp((uv), vec2(0.0), vec2(1.0)) * uBackdropRect.zw)\n");
+        rawSource.insert(insertOffset, overrideMacro);
     }
 
     // Apply entry-point harness before include expansion so prologue includes resolve normally.
@@ -209,6 +341,7 @@ QString AsyncShaderBaker::computeSpecKey(const ShaderProgramSpec& spec)
         : spec.paramPreamble;
     feed(QStringLiteral("preamble"), effectivePreamble);
     feed(QStringLiteral("prologue"), spec.entryPrologue);
+    feed(QStringLiteral("sharedblur"), spec.remapSharedBlurredBackdrop ? QStringLiteral("1") : QStringLiteral("0"));
     for (const auto& c : spec.entryCandidates) {
         feed(QStringLiteral("cand"), c.functionName);
         feed(QStringLiteral("cmain"), c.generatedMain);
@@ -217,6 +350,12 @@ QString AsyncShaderBaker::computeSpecKey(const ShaderProgramSpec& spec)
         }
     }
     return QString::fromLatin1(hash.result().toHex());
+}
+
+bool AsyncShaderBaker::canRemapSharedBlurredBackdrop(const QString& glslSource)
+{
+    qsizetype insertOffset = -1;
+    return findSharedBackdropRemapOffset(glslSource, insertOffset);
 }
 
 std::uint64_t AsyncShaderBaker::requestCompile(const ShaderProgramSpec& spec)
@@ -415,15 +554,15 @@ AsyncShaderBaker::BakeOutcome AsyncShaderBaker::executeBakeOnWorker(const Shader
 
     QString err;
     if (!bakeOneStage(spec.vertexShaderPath, spec.vertexSource, spec.currentFileDir, spec.includePaths,
-                      effectivePreamble, QString{}, {}, QShader::VertexStage, outcome.vertexShader,
-                      outcome.watchedPaths, err)) {
+                      effectivePreamble, QString{}, {}, /*remapSharedBlurredBackdrop=*/false, QShader::VertexStage,
+                      outcome.vertexShader, outcome.watchedPaths, err)) {
         outcome.error = QStringLiteral("Vertex stage error: ") + err;
         return outcome;
     }
 
     if (!bakeOneStage(spec.fragmentShaderPath, spec.fragmentSource, spec.currentFileDir, spec.includePaths,
-                      effectivePreamble, spec.entryPrologue, spec.entryCandidates, QShader::FragmentStage,
-                      outcome.fragmentShader, outcome.watchedPaths, err)) {
+                      effectivePreamble, spec.entryPrologue, spec.entryCandidates, spec.remapSharedBlurredBackdrop,
+                      QShader::FragmentStage, outcome.fragmentShader, outcome.watchedPaths, err)) {
         outcome.error = QStringLiteral("Fragment stage error: ") + err;
         return outcome;
     }
@@ -444,7 +583,8 @@ AsyncShaderBaker::BakeOutcome AsyncShaderBaker::executeBakeOnWorker(const Shader
         const QString bSrc = i < bufSrcCount ? spec.bufferSources[i] : QString{};
         QShader bufShader;
         if (!bakeOneStage(bPath, bSrc, spec.currentFileDir, spec.includePaths, effectivePreamble, QString{}, {},
-                          QShader::FragmentStage, bufShader, outcome.watchedPaths, err)) {
+                          /*remapSharedBlurredBackdrop=*/false, QShader::FragmentStage, bufShader, outcome.watchedPaths,
+                          err)) {
             outcome.error = QStringLiteral("Buffer stage %1 error: %2").arg(i).arg(err);
             outcome.bufferShaders.clear();
             return outcome;

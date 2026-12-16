@@ -731,19 +731,18 @@ private Q_SLOTS:
         QVERIFY(vh != nullptr);
         QVERIFY(vh->serverDecorations);
         QVERIFY(vh->ssdTitleBarNode.isValid());
-        QVERIFY(vh->ssdBorderNode.isValid());
-        QVERIFY(vh->ssdShadowNode.isValid());
         QVERIFY(isNodeEnabled(comp.scene(), vh->ssdTitleBarNode));
-        // Shadows are off by default (WindowFrame.qml spec) and enable when opted in via DecorationStyle.
-        QVERIFY(!isNodeEnabled(comp.scene(), vh->ssdShadowNode));
+        // Shadows are off by default (WindowFrame.qml spec) and expand ssdBounds when enabled via DecorationStyle.
+        const RectI boundsWithoutShadow = vh->ssdBounds;
         {
             DecorationStyle withShadow = comp.decorationStyle();
             withShadow.shadowEnabled = true;
             comp.setDecorationStyle(withShadow);
-            QVERIFY(isNodeEnabled(comp.scene(), vh->ssdShadowNode));
+            QVERIFY(comp.views().hot(vid)->ssdBounds.width > boundsWithoutShadow.width);
+            QVERIFY(comp.views().hot(vid)->ssdBounds.height > boundsWithoutShadow.height);
             withShadow.shadowEnabled = false;
             comp.setDecorationStyle(withShadow);
-            QVERIFY(!isNodeEnabled(comp.scene(), vh->ssdShadowNode));
+            QCOMPARE(comp.views().hot(vid)->ssdBounds, boundsWithoutShadow);
         }
 
         // Verify client surface containerNode sits LAST (topmost) inside viewRootNode so xdg_popups draw above SSDs.
@@ -800,13 +799,15 @@ private Q_SLOTS:
         QCOMPARE(comp.scene().hot(comp.views().hot(vid)->ssdTitleBarNode)->localGeometry.width, 450);
         comp.applyTransactionViewGeometry(vid, RectI{240, 175, 400, 300}, /*cropLateClient=*/false, 0);
 
-        // Clicking maximize toggles maximized, insets content below title bar so title bar stays on-screen,
-        // hides an enabled SSD shadow while maximized, and sends ZERO unpaired wl_pointer.button events to the client.
+        // Clicking maximize toggles maximized state and keeps the title bar on screen.
+        // Maximizing also removes shadow expansion from ssdBounds and sends zero unpaired pointer button events.
+        RectI unmaxShadowBounds;
         {
             DecorationStyle withShadow = comp.decorationStyle();
             withShadow.shadowEnabled = true;
             comp.setDecorationStyle(withShadow);
-            QVERIFY(isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdShadowNode));
+            unmaxShadowBounds = comp.views().hot(vid)->ssdBounds;
+            QVERIFY(unmaxShadowBounds.width > comp.views().hot(vid)->geometry.width + style.borderWidth * 2);
         }
         const int pressBefore = client.pointerButtonPressCount;
         const int releaseBefore = client.pointerButtonReleaseCount;
@@ -821,7 +822,7 @@ private Q_SLOTS:
         QVERIFY(comp.isViewMaximized(vid));
         QCOMPARE(comp.views().hot(vid)->geometry.y, style.titleBarHeight);
         QCOMPARE(comp.views().hot(vid)->geometry.height, 720 - style.titleBarHeight);
-        QVERIFY(!isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdShadowNode));
+        QCOMPARE(comp.views().hot(vid)->ssdBounds.width, comp.views().hot(vid)->geometry.width);
         {
             DecorationStyle noShadow = comp.decorationStyle();
             noShadow.shadowEnabled = false;

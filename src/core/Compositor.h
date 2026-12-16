@@ -459,8 +459,6 @@ struct ViewHot
     SurfaceId surface;
     XdgToplevelId toplevel;
     NodeId viewRootNode;
-    NodeId ssdShadowNode;
-    NodeId ssdBorderNode;
     NodeId ssdTitleBarNode;
     NodeId ssdTitleBarTexNode;
     NodeId ssdBtnCloseNode;
