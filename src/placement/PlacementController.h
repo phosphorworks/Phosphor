@@ -4,6 +4,10 @@
 #pragma once
 
 #include <core/Compositor.h>
+#include <gpu/AnimationPackController.h>
+#include <gpu/MotionRuntime.h>
+#include <gpu/PointerTrailController.h>
+#include <gpu/SurfaceDecorationController.h>
 #include <placement/PhosphorHost.h>
 
 #include <PhosphorAnimation/QtQuickClockManager.h>
@@ -17,12 +21,15 @@
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorPlacementDBus/PlacementDBusHost.h>
+#include <PhosphorRules/RuleEvaluator.h>
+#include <PhosphorRules/RuleSet.h>
 
 #include <QHash>
 #include <QObject>
 #include <QRect>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 #include <cstdint>
@@ -56,6 +63,21 @@ struct PlacementControllerOptions
     GpuDevice* gpuDevice = nullptr;
     Renderer* renderer = nullptr;
     bool enableInProcessOverlays = true;
+
+    /// Instantiate and attach MotionRuntime, AnimationPackController,
+    /// SurfaceDecorationController, and PointerTrailController when renderer is non-null,
+    /// and sync live Facet settings from EngineRuntime into them.
+    bool enableEffectsRuntime = true;
+
+    /// Scan QStandardPaths::GenericDataLocation for bundled and user shader packs and curves.
+    /// Set false in tests to load only the explicit extra*Paths directories without touching XDG_DATA_DIRS.
+    bool discoverSystemEffectPacks = true;
+
+    /// Optional extra shader-pack and curve directories (appended at highest priority).
+    QStringList extraAnimationPackPaths;
+    QStringList extraSurfacePackPaths;
+    QStringList extraPointerPackPaths;
+    QStringList extraCurvePaths;
 };
 
 /**
@@ -146,6 +168,37 @@ public:
         return m_overlayManager.get();
     }
 
+    [[nodiscard]] MotionRuntime* motionRuntime() const noexcept
+    {
+        return m_motionRuntime.get();
+    }
+
+    [[nodiscard]] AnimationPackController* animationPackController() const noexcept
+    {
+        return m_animationController.get();
+    }
+
+    [[nodiscard]] SurfaceDecorationController* surfaceDecorationController() const noexcept
+    {
+        return m_surfaceController.get();
+    }
+
+    [[nodiscard]] PointerTrailController* pointerTrailController() const noexcept
+    {
+        return m_pointerController.get();
+    }
+
+    [[nodiscard]] int loadedRuleCount() const noexcept
+    {
+        return m_ruleSet.count();
+    }
+
+    /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
+    void reloadWindowRules();
+
+    /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers) immediately.
+    void syncFacetSettingsToEffects();
+
     [[nodiscard]] std::uint64_t interactiveResizeTransactionsStarted() const noexcept
     {
         return m_interactiveResizeTxCount;
@@ -234,8 +287,19 @@ private:
     void handleWorkspacesUpdated();
 
     void connectRuntimeSignals();
+    void initEffectsRuntime();
+    void shutdownEffectsRuntime();
     void syncInitialOutputsAndViews();
     void publishViewMetadata(ViewId id);
+    [[nodiscard]] PhosphorRules::WindowQuery buildWindowQuery(ViewId id) const;
+    void evaluateWindowRules(ViewId id, bool isInitialOpen);
+    void reevaluateAllWindowRules();
+    void clearWindowRuleState(ViewId id);
+    [[nodiscard]] bool effectiveKeepFloatingAboveForScreen(const QString& screenId) const;
+    void syncTabIndicatorConfigFromSettings();
+    void syncDecorationPolicyFromSettings();
+    void syncShaderAndMotionTreesFromSettings();
+    void syncDecorationTreeFromSettings();
     [[nodiscard]] QString canonicalIdForView(const ViewCold& vc) const;
     [[nodiscard]] QString screenIdForView(ViewId id) const;
     [[nodiscard]] QString screenIdAtRect(const RectI& rect) const;
@@ -265,6 +329,28 @@ private:
     std::unique_ptr<PhosphorCompositor::PlacementScreenChangeHandler> m_screenChangeHandler;
     std::unique_ptr<PhosphorCompositor::PlacementTilingHandler> m_tilingHandler;
     std::unique_ptr<PhosphorPlacementDBus::PlacementDBusHost> m_dbusHost;
+    std::unique_ptr<MotionRuntime> m_motionRuntime;
+    std::unique_ptr<AnimationPackController> m_animationController;
+    std::unique_ptr<SurfaceDecorationController> m_surfaceController;
+    std::unique_ptr<PointerTrailController> m_pointerController;
+
+    // Dual RuleEvaluators (Scope::Appearance + Scope::Verdict) plus decoration-exclusion slice.
+    // RuleSets are declared BEFORE their evaluators so destruction order stays valid.
+    PhosphorRules::RuleSet m_ruleSet;
+    PhosphorRules::RuleSet m_decorationExclusionRules;
+    PhosphorRules::RuleEvaluator m_appearanceEvaluator;
+    PhosphorRules::RuleEvaluator m_verdictEvaluator;
+    PhosphorRules::RuleEvaluator m_decorationExclusionEvaluator;
+
+    struct PreRuleLayerSnapshot
+    {
+        bool keepAbove = false;
+        bool keepBelow = false;
+    };
+    QHash<std::uint64_t, PreRuleLayerSnapshot> m_preRuleLayers;
+    QHash<std::uint64_t, bool> m_preRuleNoBorder;
+    ViewId m_lastFocusedView;
+    bool m_applyingRuleState = false;
     bool m_dbusRegistered = false;
     bool m_running = false;
 

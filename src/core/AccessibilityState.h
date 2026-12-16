@@ -26,6 +26,7 @@ inline constexpr float kMinZoomStep = static_cast<float>(kMinZoomStepDouble);
 inline constexpr float kMaxZoomStep = 4.0f;
 inline constexpr float kZoomActiveEpsilon = 1.001f;
 inline constexpr float kZoomPushMargin = 0.15f;
+inline constexpr std::uint32_t kReducedMotionFadeMs = 160;
 
 // Bitmask flags passed in QuadParams.flags.z (accessibility_zoom.frag),
 // QuadParams.flags.w (gamma.frag), and ColorParams.flags.z (hdr_encode.frag).
@@ -52,6 +53,7 @@ struct AccessibilityState
     float centerY = 0.5f;
     bool invertColors = false;
     bool grayscale = false;
+    bool reducedMotion = false;
 
     [[nodiscard]] bool isZoomed() const noexcept
     {

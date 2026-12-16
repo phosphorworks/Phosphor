@@ -829,7 +829,8 @@ void PointerTrailController::onPointerMotion(std::uint32_t timeMs, double global
         state.burstStartMs = nowMs;
     }
 
-    const bool suppressed = m_policy.suppressWhileFullscreen && m_compositor->outputHasFullscreenView(oid);
+    const bool suppressed = m_compositor->isReducedMotion()
+        || (m_policy.suppressWhileFullscreen && m_compositor->outputHasFullscreenView(oid));
     if (!suppressed) {
         const double reachDevicePx = chain.maxReachLogicalPx * effectiveOutputScale(*oh);
         const QRectF dmg = state.history.damageRect(reachDevicePx, nowMs, chain.maxTrailSeconds);
@@ -888,7 +889,8 @@ void PointerTrailController::onPointerButton(std::uint32_t timeMs, std::uint32_t
         state.burstStartMs = nowMs;
     }
 
-    const bool suppressed = m_policy.suppressWhileFullscreen && m_compositor->outputHasFullscreenView(oid);
+    const bool suppressed = m_compositor->isReducedMotion()
+        || (m_policy.suppressWhileFullscreen && m_compositor->outputHasFullscreenView(oid));
     if (!suppressed) {
         const double reachDevicePx = chain.maxReachLogicalPx * effectiveOutputScale(*oh);
         const QRectF dmg = state.history.damageRect(reachDevicePx, nowMs, chain.maxTrailSeconds);
@@ -923,7 +925,8 @@ void PointerTrailController::onPreFrame(std::uint32_t timestampMs)
     const qint64 nowMs = unwrapFrameTimeMs(timestampMs);
 
     const ResolvedChain& chain = ensureResolvedChain();
-    const bool chainUsable = m_policy.enabled && !chain.stages.empty() && chain.anyReady;
+    const bool reducedMotion = m_compositor->isReducedMotion();
+    const bool chainUsable = m_policy.enabled && !reducedMotion && !chain.stages.empty() && chain.anyReady;
     const bool cursorHidden = !m_compositor->softwareCursor().visible;
 
     // Keep client SHM cursor buffers uploaded into Renderer whenever a ready needsCursor pack is configured.
@@ -1013,7 +1016,8 @@ void PointerTrailController::augmentOutputPlan(const Compositor& compositor, Out
     if (chain.stages.empty() || !chain.anyReady) {
         return;
     }
-    if (m_policy.suppressWhileFullscreen && compositor.outputHasFullscreenView(plan.output)) {
+    if (compositor.isReducedMotion()
+        || (m_policy.suppressWhileFullscreen && compositor.outputHasFullscreenView(plan.output))) {
         return;
     }
 

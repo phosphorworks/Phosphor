@@ -61,6 +61,7 @@ QVariantMap AccessibilityIpcTarget::status()
     out.insert(QStringLiteral("centerY"), static_cast<double>(st.centerY));
     out.insert(QStringLiteral("invertColors"), st.invertColors);
     out.insert(QStringLiteral("grayscale"), st.grayscale);
+    out.insert(QStringLiteral("reducedMotion"), st.reducedMotion);
     out.insert(QStringLiteral("activePostPass"), st.hasPostPass());
     out.insert(QStringLiteral("inputMethodBound"), m_compositor->textInputMethod().hasActiveInputMethod());
     out.insert(QStringLiteral("inputMethodActive"), m_compositor->textInputMethod().isInputMethodActive());
@@ -184,6 +185,16 @@ bool AccessibilityIpcTarget::setGrayscale(bool enabled)
         return false;
     }
     m_compositor->setGrayscale(enabled);
+    return true;
+}
+
+bool AccessibilityIpcTarget::setReducedMotion(bool enabled)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    m_compositor->setReducedMotion(enabled);
     return true;
 }
 

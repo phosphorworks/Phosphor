@@ -506,6 +506,11 @@ struct ViewHot
     bool interactiveMoving = false;
     bool interactiveResizing = false;
     bool croppedLateClient = false;
+    bool keepPlacement = false;
+    bool animationsExcluded = false;
+    bool decorationsExcluded = false;
+    float opacity = 1.0f; ///< Per-view rule/appearance opacity in [0.0, 1.0]
+    float scrollFactor = 1.0f; ///< Per-view pointer wheel/touchpad scroll multiplier in [0.05, 10.0]
     std::uint32_t cropExpectedSerial = 0;
     std::uint32_t resizeEdges = 0;
 };
@@ -858,6 +863,11 @@ public:
     void setZoomFollowPointer(bool follow);
     void setInvertColors(bool enabled);
     void setGrayscale(bool enabled);
+    void setReducedMotion(bool enabled);
+    [[nodiscard]] bool isReducedMotion() const noexcept
+    {
+        return m_accessibility.reducedMotion;
+    }
     void setAccessibilityState(const AccessibilityState& state);
 
     [[nodiscard]] TextInputMethodGlobal& textInputMethod() noexcept
@@ -1302,6 +1312,23 @@ public:
     bool setViewKeepAbove(ViewId viewId, bool keepAbove);
     bool setViewKeepBelow(ViewId viewId, bool keepBelow);
     bool setViewNoBorder(ViewId viewId, bool noBorder);
+    static constexpr float kMinViewScrollFactor = 0.05f;
+    static constexpr float kMaxViewScrollFactor = 10.0f;
+    bool setViewOpacity(ViewId viewId, float opacity);
+    [[nodiscard]] float viewOpacity(ViewId viewId) const noexcept;
+    bool setViewScrollFactor(ViewId viewId, float factor);
+    [[nodiscard]] float viewScrollFactor(ViewId viewId) const noexcept;
+    bool setViewKeepPlacement(ViewId viewId, bool keep);
+    [[nodiscard]] bool isViewKeepPlacement(ViewId viewId) const noexcept;
+    bool setViewAnimationsExcluded(ViewId viewId, bool excluded);
+    [[nodiscard]] bool isViewAnimationsExcluded(ViewId viewId) const noexcept;
+    bool setViewDecorationsExcluded(ViewId viewId, bool excluded);
+    [[nodiscard]] bool isViewDecorationsExcluded(ViewId viewId) const noexcept;
+    /// Structural surface shielding: returns true for non-managed surfaces (layer-shell,
+    /// lockscreen, popups, drag icons, cursor, subsurfaces, XWayland override-redirect)
+    /// that window rules must never mutate.
+    [[nodiscard]] bool isRuleShieldedSurface(SurfaceId surfaceId) const noexcept;
+    [[nodiscard]] bool isRuleShieldedView(ViewId viewId) const noexcept;
     bool moveViewToOutput(ViewId viewId, OutputId outputId);
     void closeView(ViewId viewId);
     void notifyViewMetadataChanged(ViewId viewId);
@@ -2088,7 +2115,9 @@ private:
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};
     EffectsObserver m_effectsObserver{};
-    std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs) noexcept;
+    [[nodiscard]] float activePointerScrollFactor() const noexcept;
+    std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
+                                   ViewId viewId = {}) noexcept;
     void destroyMotionTrack(std::uint64_t& trackId) noexcept;
     bool stepMotionTrack(std::uint64_t trackId, float& outProgress, bool& outActive) noexcept;
     void tickMotionClocks(std::uint64_t nowNs) noexcept;

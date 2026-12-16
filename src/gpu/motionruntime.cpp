@@ -3,7 +3,11 @@
 
 #include <gpu/MotionRuntime.h>
 
+#include <core/AccessibilityState.h>
 #include <core/Compositor.h>
+
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +63,7 @@ void MotionRuntime::setFrameRequestCallback(FrameRequestCallback callback)
 
 void MotionRuntime::attachCompositor(Compositor& compositor)
 {
+    m_compositor = &compositor;
     const MotionHooks hooks{
         this,
         &MotionRuntime::handleTickOutputClock,
@@ -74,7 +79,16 @@ void MotionRuntime::attachCompositor(Compositor& compositor)
 void MotionRuntime::detachCompositor(Compositor& compositor)
 {
     compositor.setMotionHooks(MotionHooks{});
+    if (m_compositor == &compositor) {
+        m_compositor = nullptr;
+    }
     m_tracks.clear();
+    m_viewMotionOverrides.clear();
+}
+
+bool MotionRuntime::reducedMotion() const noexcept
+{
+    return m_reducedMotion || (m_compositor && m_compositor->isReducedMotion());
 }
 
 OutputClock& MotionRuntime::ensureOutputClock(OutputId outputId, qreal refreshHz)
@@ -169,19 +183,100 @@ QString MotionRuntime::eventPathForKind(MotionEventKind kind)
     return PhosphorAnimation::ProfilePaths::Global;
 }
 
+void MotionRuntime::setViewMotionOverrides(ViewId viewId, QHash<QString, EventMotionOverride> overrides)
+{
+    if (!viewId.isValid()) {
+        return;
+    }
+    if (overrides.isEmpty()) {
+        m_viewMotionOverrides.erase(viewId);
+        return;
+    }
+    m_viewMotionOverrides[viewId] = std::move(overrides);
+}
+
+void MotionRuntime::clearViewMotionOverrides(ViewId viewId)
+{
+    m_viewMotionOverrides.erase(viewId);
+}
+
+void MotionRuntime::loadMotionProfileTreeFromVariantMap(const QVariantMap& map)
+{
+    if (map.isEmpty()) {
+        m_profileTree = PhosphorAnimation::ProfileTree{};
+        return;
+    }
+    const QJsonObject obj = QJsonObject::fromVariantMap(map);
+    m_profileTree = PhosphorAnimation::ProfileTree::fromJson(obj, m_curveRegistry);
+}
+
+void MotionRuntime::loadMotionProfileTreeFromJson(const QString& json)
+{
+    if (json.trimmed().isEmpty()) {
+        m_profileTree = PhosphorAnimation::ProfileTree{};
+        return;
+    }
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return;
+    }
+    m_profileTree = PhosphorAnimation::ProfileTree::fromJson(doc.object(), m_curveRegistry);
+}
+
 PhosphorAnimation::Profile MotionRuntime::resolveProfile(const QString& eventPath,
                                                          std::uint32_t fallbackDurationMs) const
+{
+    return resolveProfileForView(ViewId{}, eventPath, fallbackDurationMs);
+}
+
+PhosphorAnimation::Profile MotionRuntime::resolveProfileForView(ViewId viewId, const QString& eventPath,
+                                                                std::uint32_t fallbackDurationMs) const
 {
     PhosphorAnimation::Profile base = m_profileTree.baseline();
     if (!base.duration.has_value() || *base.duration <= 0.0) {
         base.duration = static_cast<qreal>(std::max<std::uint32_t>(1u, fallbackDurationMs));
     }
-    PhosphorAnimation::Profile profile = m_profileTree.overlayChainOnto(eventPath, base).withDefaults();
-    if (m_reducedMotion && profile.curve && profile.curve->typeId() == QLatin1String("spring")) {
-        if (const auto* sp = dynamic_cast<const PhosphorAnimation::Spring*>(profile.curve.get())) {
-            const qreal clampedOmega = std::max<qreal>(60.0, sp->omega);
-            const qreal clampedZeta = std::max<qreal>(1.0, sp->zeta);
-            profile.curve = std::make_shared<PhosphorAnimation::Spring>(clampedOmega, clampedZeta);
+    PhosphorAnimation::Profile profile = m_profileTree.overlayChainOnto(eventPath, base);
+
+    if (viewId.isValid()) {
+        if (const auto vit = m_viewMotionOverrides.find(viewId); vit != m_viewMotionOverrides.end()) {
+            const auto& ovMap = vit->second;
+            bool appliedDuration = false;
+            bool appliedCurve = false;
+            // Walk from eventPath up to parent categories so child timing and parent curve overrides compose.
+            for (QString p = eventPath; !p.isEmpty() && !(appliedDuration && appliedCurve);
+                 p = PhosphorAnimation::ProfilePaths::parentPath(p)) {
+                const auto oit = ovMap.constFind(p);
+                if (oit == ovMap.cend()) {
+                    continue;
+                }
+                if (!appliedDuration && oit->durationMs.has_value() && std::isfinite(*oit->durationMs)
+                    && *oit->durationMs > 0.0) {
+                    profile.duration = std::clamp(*oit->durationMs, 50.0, 2000.0);
+                    appliedDuration = true;
+                }
+                if (!appliedCurve && oit->curveSpec.has_value() && !oit->curveSpec->isEmpty()) {
+                    if (auto curve = m_curveRegistry.tryCreate(*oit->curveSpec)) {
+                        profile.curve = std::move(curve);
+                        appliedCurve = true;
+                    }
+                }
+            }
+        }
+    }
+
+    profile = profile.withDefaults();
+    if (reducedMotion()) {
+        if (profile.curve && profile.curve->typeId() == QLatin1String("spring")) {
+            if (const auto* sp = dynamic_cast<const PhosphorAnimation::Spring*>(profile.curve.get())) {
+                const qreal clampedOmega = std::max<qreal>(60.0, sp->omega);
+                const qreal clampedZeta = std::max<qreal>(1.0, sp->zeta);
+                profile.curve = std::make_shared<PhosphorAnimation::Spring>(clampedOmega, clampedZeta);
+            }
+        }
+        if (profile.duration.has_value() && *profile.duration > static_cast<qreal>(kReducedMotionFadeMs)) {
+            profile.duration = static_cast<qreal>(kReducedMotionFadeMs);
         }
     }
     return profile;
@@ -205,12 +300,12 @@ void MotionRuntime::runStaggered(int count, PhosphorAnimation::SequenceMode mode
 }
 
 std::uint64_t MotionRuntime::startTrack(OutputId outputId, const QString& eventPath, std::uint32_t fallbackDurationMs,
-                                        double fromValue, double toValue)
+                                        double fromValue, double toValue, ViewId viewId)
 {
     OutputClock& clock = ensureOutputClock(outputId);
     PhosphorAnimation::MotionSpec<double> spec;
     spec.clock = &clock;
-    spec.profile = resolveProfile(eventPath, fallbackDurationMs);
+    spec.profile = resolveProfileForView(viewId, eventPath, fallbackDurationMs);
 
     Track track;
     track.output = outputId;
@@ -227,9 +322,10 @@ std::uint64_t MotionRuntime::startTrack(OutputId outputId, const QString& eventP
     return id;
 }
 
-std::uint64_t MotionRuntime::startTrack(OutputId outputId, MotionEventKind eventKind, std::uint32_t fallbackDurationMs)
+std::uint64_t MotionRuntime::startTrack(OutputId outputId, MotionEventKind eventKind, std::uint32_t fallbackDurationMs,
+                                        ViewId viewId)
 {
-    return startTrack(outputId, eventPathForKind(eventKind), fallbackDurationMs, 0.0, 1.0);
+    return startTrack(outputId, eventPathForKind(eventKind), fallbackDurationMs, 0.0, 1.0, viewId);
 }
 
 bool MotionRuntime::retargetTrack(std::uint64_t trackId, double newTarget, PhosphorAnimation::RetargetPolicy policy)
@@ -456,10 +552,10 @@ void MotionRuntime::handleTickOutputClock(void* ud, OutputId outputId, std::uint
 }
 
 std::uint64_t MotionRuntime::handleStartTrack(void* ud, OutputId outputId, MotionEventKind kind,
-                                              std::uint32_t durationMs)
+                                              std::uint32_t durationMs, ViewId viewId)
 {
     auto* self = static_cast<MotionRuntime*>(ud);
-    return self ? self->startTrack(outputId, kind, durationMs) : 0;
+    return self ? self->startTrack(outputId, kind, durationMs, viewId) : 0;
 }
 
 bool MotionRuntime::handleRetargetTrack(void* ud, std::uint64_t trackId, double newTarget)

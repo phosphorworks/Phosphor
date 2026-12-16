@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -50,10 +51,41 @@ public:
     {
         bool pauseWhenOccluded = true;
         bool pauseWhenIdle = true;
+        bool animateFocusedOnly = false;
+        bool suppressWhileFullscreen = false;
+        bool reducedMotion = false;
         std::uint64_t idleTimeoutMs = 5000;
         double blurScaleMultiplier = 1.0;
 
         [[nodiscard]] bool operator==(const PerformancePolicy&) const noexcept = default;
+    };
+
+    /// Per-view window-rule decoration overrides (ExcludeDecorations, OverrideDecorationChain,
+    /// SetBorder*, SetOpacityTint*).
+    struct ViewRuleOverrides
+    {
+        bool excluded = false;
+        bool hasChainOverride = false;
+        QStringList chainOverride; ///< Empty when hasChainOverride=true blocks tree-resolved packs
+        QHash<QString, QString> chainPresetIds; ///< {packId: presetId}
+        QVariantMap chainParams; ///< {packId: {paramId: value}}
+        std::optional<bool> borderVisible;
+        std::optional<int> borderWidth;
+        std::optional<int> borderRadius;
+        std::optional<QString> borderColorActive; ///< Hex string or "accent"
+        std::optional<QString> borderColorInactive; ///< Hex string or "accent"
+        std::optional<bool> opacityTintVisible;
+        std::optional<double> tintStrength;
+        std::optional<QString> tintColor; ///< Hex string or "accent"
+
+        [[nodiscard]] bool isEmpty() const noexcept
+        {
+            return !excluded && !hasChainOverride && !borderVisible.has_value() && !borderWidth.has_value()
+                && !borderRadius.has_value() && !borderColorActive.has_value() && !borderColorInactive.has_value()
+                && !opacityTintVisible.has_value() && !tintStrength.has_value() && !tintColor.has_value();
+        }
+
+        [[nodiscard]] bool operator==(const ViewRuleOverrides&) const = default;
     };
 
     SurfaceDecorationController();
@@ -109,6 +141,13 @@ public:
         return m_policy;
     }
     void setPerformancePolicy(const PerformancePolicy& policy);
+
+    /// Per-view rule decoration overrides (set by PlacementController's appearance RuleEvaluator).
+    void setViewRuleOverrides(ViewId viewId, ViewRuleOverrides overrides);
+    void clearViewRuleOverrides(ViewId viewId);
+
+    /// Resolve the DecorationProfileTree path for @p viewId (for diagnostics and IPC inspection).
+    [[nodiscard]] QString surfacePathForView(const Compositor& compositor, ViewId viewId) const;
 
     [[nodiscard]] SsdChromeCache& chromeCache() noexcept
     {
@@ -198,6 +237,7 @@ private:
         std::uint64_t staticBackdropRevision = 0;
         std::uint64_t programsHash = 0;
         std::uint8_t focusFadeByte = 0;
+        std::uint8_t opacityByte = 255;
         bool isMaximized = false;
         int prefixCount = 0;
 
@@ -241,7 +281,6 @@ private:
     };
 
     [[nodiscard]] ShaderProgramSpec buildProgramSpec(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) const;
-    [[nodiscard]] QString surfacePathForView(const Compositor& compositor, ViewId viewId) const;
     [[nodiscard]] bool resolveViewChain(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain);
     [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept;
     [[nodiscard]] std::uint64_t computeViewContentFingerprint(const Compositor& compositor,
@@ -292,6 +331,7 @@ private:
     std::unordered_map<ViewId, RectI> m_lastPaddedCanvasByView;
     std::unordered_map<ViewId, ViewAnimClock> m_viewClocks;
     std::unordered_map<ViewId, std::uint64_t> m_lastSeenContentSerials;
+    std::unordered_map<ViewId, ViewRuleOverrides> m_viewRuleOverrides;
 
     double m_lastPointerX = 0.0;
     double m_lastPointerY = 0.0;

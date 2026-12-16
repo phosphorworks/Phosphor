@@ -44,6 +44,7 @@ public:
     Q_INVOKABLE bool setFollowPointer(bool follow);
     Q_INVOKABLE bool setInvertColors(bool enabled);
     Q_INVOKABLE bool setGrayscale(bool enabled);
+    Q_INVOKABLE bool setReducedMotion(bool enabled);
 
 Q_SIGNALS:
     void changed();

@@ -6,6 +6,7 @@
 #include <PhosphorIpc/IpcCallContext.h>
 
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -17,13 +18,14 @@ class IpcRouter;
 namespace Phosphor {
 
 class Compositor;
+class PlacementController;
 
 /**
  * @brief IPC target registered under "effects" (workspace#6 Phase 12).
  *
  * Exposes live controls for workspace overview, wobbly windows, backdrop blur,
- * animations, window shading, and tab groups, and broadcasts overviewChanged
- * and tabGroupsChanged events.
+ * animations, window shading, tab groups, shader-pack inspection, and per-window
+ * rule/effects status, and broadcasts overviewChanged and tabGroupsChanged events.
  */
 class EffectsIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -33,7 +35,13 @@ public:
     EffectsIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent = nullptr);
     ~EffectsIpcTarget() override;
 
+    /// Attach optional PlacementController for shader-pack, curve, and rule inspection.
+    void setPlacementController(PlacementController* placement) noexcept;
+
     Q_INVOKABLE QVariantMap status();
+    Q_INVOKABLE QVariantMap packs();
+    Q_INVOKABLE QVariantMap windowEffects(const QString& stableId);
+    Q_INVOKABLE bool reloadRules();
     Q_INVOKABLE bool setOverview(bool active);
     Q_INVOKABLE bool toggleOverview();
     Q_INVOKABLE bool setWobbly(bool enabled);
@@ -55,6 +63,7 @@ private:
 
     Compositor* m_compositor = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    QPointer<PlacementController> m_placement;
 };
 
 } // namespace Phosphor

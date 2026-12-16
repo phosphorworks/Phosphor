@@ -19,6 +19,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <unordered_map>
 
 namespace Phosphor {
 
@@ -68,6 +69,29 @@ public:
     /// Queue asynchronous baking of all discovered animation packs. Returns the number queued.
     [[nodiscard]] int requestBakeAllPacks();
 
+    /// Per-event shader rule override (OverrideAnimationShader).
+    struct ViewShaderOverride
+    {
+        QString effectId;
+        QString presetId;
+        QVariantMap params;
+        bool explicitlyCleared = false; ///< True when rule sets empty effectId ("no shader" sentinel)
+
+        [[nodiscard]] bool operator==(const ViewShaderOverride&) const = default;
+    };
+
+    /// Per-view rule overrides applied during animation pack resolution.
+    struct ViewRuleOverrides
+    {
+        bool excluded = false;
+        QHash<QString, ViewShaderOverride> eventOverrides;
+
+        [[nodiscard]] bool operator==(const ViewRuleOverrides&) const = default;
+    };
+
+    void setViewRuleOverrides(ViewId viewId, ViewRuleOverrides overrides);
+    void clearViewRuleOverrides(ViewId viewId);
+
     /// Update Compositor's focus and held-move tracking flags from MotionRuntime's ShaderProfileTree.
     void syncCompositorFlags();
 
@@ -101,7 +125,10 @@ private:
     [[nodiscard]] ShaderProgramSpec
     buildProgramSpec(const PhosphorAnimationShaders::AnimationShaderEffect& effect) const;
     [[nodiscard]] bool resolveReadyPack(const QString& eventPath, QLatin1StringView eventClass,
-                                        const QString& defaultPackId, ResolvedPack& outPack);
+                                        const QString& defaultPackId, ResolvedPack& outPack, ViewId viewId = {},
+                                        bool isGhost = false);
+    void seedAnimationPresets();
+    void pruneClosingRuleOverrides(const Compositor& compositor);
     void bindPackUserTextures(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
                               CustomShaderDrawData& outData, int maxSlots = 3);
     void onRegistryEffectsChanged();
@@ -121,6 +148,8 @@ private:
     QHash<QString, std::uint64_t> m_packProgramIds;
     QHash<QString, std::uint64_t> m_cachedTextureHandles;
     QSet<std::uint32_t> m_outputsWithSurfaceExtentDraw;
+    std::unordered_map<ViewId, ViewRuleOverrides> m_viewRuleOverrides;
+    std::unordered_map<ViewId, ViewRuleOverrides> m_closingRuleOverrides;
     std::uint64_t m_augmentedDrawCount = 0;
 };
 
