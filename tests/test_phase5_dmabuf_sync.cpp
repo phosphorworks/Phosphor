@@ -1643,26 +1643,34 @@ void TestPhase5DmabufSync::vkcubeWaylandClientRendersOnHeadlessVulkan()
     QVERIFY(vkcube.waitForStarted(5000));
 
     bool sawNonBlackFrame = false;
-    for (int step = 0; step < 300; ++step) {
-        comp.display().dispatchPending(10);
-        const std::uint32_t rendered = renderer.renderFrame(comp, static_cast<std::uint32_t>((step + 1) * 16));
-        if (rendered > 0 && renderer.dmabufPool().stats().importedCount > 0 && !sawNonBlackFrame) {
-            QImage frame;
-            if (renderer.captureOutput(comp, outId, frame) && !frame.isNull()) {
-                for (int y = 0; y < 128 && !sawNonBlackFrame; y += 8) {
-                    for (int x = 0; x < 128; x += 8) {
-                        const QRgb px = frame.pixel(x, y);
-                        if (qRed(px) > 10 || qGreen(px) > 10 || qBlue(px) > 10) {
-                            sawNonBlackFrame = true;
-                            break;
-                        }
+    const auto checkNonBlackFrame = [&]() {
+        if (sawNonBlackFrame) {
+            return;
+        }
+        QImage frame;
+        if (renderer.captureOutput(comp, outId, frame) && !frame.isNull()) {
+            for (int y = 0; y < 128 && !sawNonBlackFrame; y += 8) {
+                for (int x = 0; x < 128; x += 8) {
+                    const QRgb px = frame.pixel(x, y);
+                    if (qRed(px) > 10 || qGreen(px) > 10 || qBlue(px) > 10) {
+                        sawNonBlackFrame = true;
+                        break;
                     }
                 }
             }
         }
+    };
+    for (int step = 0; step < 300; ++step) {
+        comp.display().dispatchPending(10);
+        const std::uint32_t rendered = renderer.renderFrame(comp, static_cast<std::uint32_t>((step + 1) * 16));
+        if (rendered > 0) {
+            checkNonBlackFrame();
+        }
         if (vkcube.waitForFinished(0)) {
             comp.display().dispatchPending(0);
-            (void)renderer.renderFrame(comp, static_cast<std::uint32_t>((step + 2) * 16));
+            if (renderer.renderFrame(comp, static_cast<std::uint32_t>((step + 2) * 16)) > 0) {
+                checkNonBlackFrame();
+            }
             break;
         }
     }
@@ -1674,7 +1682,13 @@ void TestPhase5DmabufSync::vkcubeWaylandClientRendersOnHeadlessVulkan()
         }
         QFAIL(qPrintable(QStringLiteral("vkcube exited with code %1: %2").arg(vkcube.exitCode()).arg(errOut)));
     }
-    QVERIFY2(renderer.dmabufPool().stats().importedCount > 0, "vkcube did not import any dma-bufs");
+    // Mesa Wayland WSI presents via wl_shm for software Vulkan (lavapipe) because
+    // CPU devices expose no DRM render node. Hardware DRM GPUs present via dma-buf.
+    const bool expectDmabufWsi =
+        gpu.capabilities().deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && gpu.capabilities().hasPhysicalDeviceDrm;
+    if (expectDmabufWsi) {
+        QVERIFY2(renderer.dmabufPool().stats().importedCount > 0, "vkcube did not import any dma-bufs");
+    }
     QVERIFY2(sawNonBlackFrame, "vkcube rendered only black pixels");
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 }
