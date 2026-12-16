@@ -68,6 +68,14 @@ set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_URL "${PHOSPHOR_FORGE}/phospho
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_FILE "phosphor-shader-packs-61fd41d94d6ccc0fbd8c4546ff91c9f53e166378.tar.gz")
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_SHA256 "e9ab5ba0bfda17e6024d98616557b0e66f53a9d84c4bdb9012880d71296ed3ec")
 
+# Optional Tracy profiler client (BSD-3-Clause, wolfpld/tracy). Not in
+# PHOSPHOR_COMPOSITOR_DEPS because PHOSPHOR_TRACY is OFF by default and
+# packaging builds do not fetch it.
+set(PHOSPHOR_TRACY_VERSION "0.15.0")
+set(PHOSPHOR_TRACY_URL "https://github.com/wolfpld/tracy/archive/refs/tags/v0.15.0.tar.gz")
+set(PHOSPHOR_TRACY_FILE "tracy-v0.15.0.tar.gz")
+set(PHOSPHOR_TRACY_SHA256 "3d57da54aa67d7875da1e8fecd0bd5957675cef73c27dd52bffb6ab8d290a5e6")
+
 # CPM.cmake itself, matching the release pinned across the suite.
 set(PHOSPHOR_COMPOSITOR_CPM_VERSION "0.43.2")
 set(PHOSPHOR_COMPOSITOR_CPM_SHA256 "49a3bef91ceb65bb66d57255e12d1ffd22abc2f6408fa9fe4534c544a2f232aa")
@@ -297,5 +305,69 @@ macro(phosphor_compositor_add_phosphor_components)
         if(NOT TARGET PhosphorComponents::PhosphorComponentsQml)
             message(FATAL_ERROR "phosphor-components did not define PhosphorComponents::PhosphorComponentsQml")
         endif()
+    endif()
+endmacro()
+
+macro(phosphor_compositor_add_tracy)
+    if(TARGET Tracy::TracyClient)
+        # Already added by the workspace superbuild or an outer project.
+    else()
+        find_package(Tracy ${PHOSPHOR_TRACY_VERSION} CONFIG QUIET)
+        if(NOT TARGET Tracy::TracyClient)
+            set(TRACY_ENABLE ON CACHE BOOL "" FORCE)
+            set(TRACY_ON_DEMAND ${PHOSPHOR_TRACY_ON_DEMAND} CACHE BOOL "" FORCE)
+            set(TRACY_STATIC ON CACHE BOOL "" FORCE)
+            if(PHOSPHOR_DEPS_ARCHIVES)
+                set(_tracy_archive "${PHOSPHOR_DEPS_ARCHIVES}/${PHOSPHOR_TRACY_FILE}")
+                if(NOT EXISTS "${_tracy_archive}")
+                    message(FATAL_ERROR
+                        "PHOSPHOR_TRACY=ON with PHOSPHOR_DEPS_ARCHIVES=${PHOSPHOR_DEPS_ARCHIVES} requires "
+                        "${PHOSPHOR_TRACY_FILE} (SHA-256 ${PHOSPHOR_TRACY_SHA256}) or an installed TracyConfig.cmake.")
+                endif()
+                file(SHA256 "${_tracy_archive}" _tracy_have)
+                if(NOT _tracy_have STREQUAL PHOSPHOR_TRACY_SHA256)
+                    message(FATAL_ERROR
+                        "${_tracy_archive} does not match its pin:\n  expected ${PHOSPHOR_TRACY_SHA256}\n  got      ${_tracy_have}")
+                endif()
+                set(_tracy_root "${CMAKE_BINARY_DIR}/_phosphor_deps")
+                set(_tracy_dest "${_tracy_root}/tracy-${PHOSPHOR_TRACY_VERSION}")
+                _phosphor_compositor_extract("${_tracy_archive}" "${_tracy_dest}"
+                                             "${_tracy_root}/.tracy-${PHOSPHOR_TRACY_VERSION}-${PHOSPHOR_TRACY_SHA256}")
+                set(PHOSPHOR_TRACY_SOURCE_DIR "${_tracy_dest}")
+                add_subdirectory("${_tracy_dest}" "${CMAKE_BINARY_DIR}/_deps/tracy-build" EXCLUDE_FROM_ALL)
+            else()
+                CPMAddPackage(NAME tracy
+                              VERSION ${PHOSPHOR_TRACY_VERSION}
+                              URL "${PHOSPHOR_TRACY_URL}"
+                              URL_HASH SHA256=${PHOSPHOR_TRACY_SHA256}
+                              EXCLUDE_FROM_ALL YES)
+                set(PHOSPHOR_TRACY_SOURCE_DIR "${tracy_SOURCE_DIR}")
+            endif()
+        endif()
+    endif()
+    if(NOT TARGET Tracy::TracyClient)
+        message(FATAL_ERROR "PHOSPHOR_TRACY=ON did not provide target Tracy::TracyClient")
+    endif()
+    # Resolve alias and verify TRACY_ENABLE is exported so macros never silently compile to no-ops.
+    get_target_property(_tracy_real Tracy::TracyClient ALIASED_TARGET)
+    if(NOT _tracy_real)
+        set(_tracy_real Tracy::TracyClient)
+    endif()
+    get_target_property(_tracy_defs "${_tracy_real}" INTERFACE_COMPILE_DEFINITIONS)
+    set(_tracy_has_enable FALSE)
+    foreach(_tracy_def IN LISTS _tracy_defs)
+        if(_tracy_def MATCHES "(^|[^A-Za-z0-9_])TRACY_ENABLE($|=)")
+            set(_tracy_has_enable TRUE)
+        endif()
+    endforeach()
+    if(NOT _tracy_has_enable)
+        message(FATAL_ERROR
+            "PHOSPHOR_TRACY=ON resolved Tracy::TracyClient without TRACY_ENABLE in INTERFACE_COMPILE_DEFINITIONS. "
+            "Pass -DCMAKE_DISABLE_FIND_PACKAGE_Tracy=ON to build the pinned Tracy client with TRACY_ENABLE=ON.")
+    endif()
+    # Treat Tracy client headers as SYSTEM so Phosphor's -Wall -Wextra -Wpedantic stays warning-free.
+    get_target_property(_tracy_inc "${_tracy_real}" INTERFACE_INCLUDE_DIRECTORIES)
+    if(_tracy_inc)
+        set_target_properties("${_tracy_real}" PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_tracy_inc}")
     endif()
 endmacro()

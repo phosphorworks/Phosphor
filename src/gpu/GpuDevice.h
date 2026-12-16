@@ -194,6 +194,11 @@ public:
 
     [[nodiscard]] PFN_vkVoidFunction getDeviceProcAddr(const char* name) const noexcept;
     [[nodiscard]] PFN_vkVoidFunction getInstanceProcAddr(const char* name) const noexcept;
+    [[nodiscard]] PFN_vkGetInstanceProcAddr vkGetInstanceProcAddrFn() const noexcept;
+    [[nodiscard]] PFN_vkGetDeviceProcAddr vkGetDeviceProcAddrFn() const noexcept
+    {
+        return m_vkGetDeviceProcAddr;
+    }
 
     [[nodiscard]] bool canExportDmabuf() const noexcept
     {

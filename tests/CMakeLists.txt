@@ -1277,3 +1277,37 @@ set_property(TEST test_phase14_transform3d_cube APPEND PROPERTY ENVIRONMENT_MODI
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_phase14_tracy_bench
+    test_phase14_tracy_bench.cpp
+)
+add_dependencies(test_phase14_tracy_bench phosphor_bench_frame)
+target_compile_definitions(test_phase14_tracy_bench
+    PRIVATE
+        "PHOSPHOR_BENCH_FRAME_PATH=\"$<TARGET_FILE:phosphor_bench_frame>\""
+)
+target_link_libraries(test_phase14_tracy_bench
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_tracy_bench PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_tracy_bench COMMAND test_phase14_tracy_bench)
+phosphor_configure_test_properties(test_phase14_tracy_bench)
+set_tests_properties(test_phase14_tracy_bench PROPERTIES TIMEOUT 180)
+set_property(TEST test_phase14_tracy_bench APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_tracy_bench/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_phase14_tracy_bench APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

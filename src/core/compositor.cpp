@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/Compositor.h>
+#include <core/Trace.h>
 
 #include "cursor-shape-v1-server-protocol.h"
 #include "ext-session-lock-v1-server-protocol.h"
@@ -4068,6 +4069,7 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOut
 
 void Compositor::applyCommits()
 {
+    PHOSPHOR_ZONE_SCOPED_N("Compositor::applyCommits");
     const std::uint64_t nowNs = currentMonotonicNs();
     (void)m_wlCommitTiming.advanceTime(nowNs);
     (void)tryCompleteLayoutTransaction(nowNs);
@@ -4079,6 +4081,7 @@ void Compositor::applyCommits()
 
 void Compositor::runVisibilityAndDamage()
 {
+    PHOSPHOR_ZONE_SCOPED_N("Compositor::runVisibilityAndDamage");
     updateGlobalSurfaceVisibility(*this);
     advanceIdleTimers(currentMonotonicNs());
 
@@ -4112,6 +4115,7 @@ void Compositor::runVisibilityAndDamage()
 
 void Compositor::buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, OutputFramePlan& outPlan)
 {
+    PHOSPHOR_ZONE_SCOPED_N("Compositor::buildOutputPlan");
     const OutputHot* const oh = m_outputs.hot(outputId);
     if (!oh || !oh->enabled || oh->bitIndex >= 64) {
         outPlan.draws.clear();
@@ -4131,6 +4135,7 @@ void Compositor::buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, Out
 void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs,
                                    bool isDirectScanout)
 {
+    PHOSPHOR_ZONE_SCOPED_N("Compositor::commitOutputFrame");
     const OutputHot* const oh = m_outputs.hot(outputId);
     if (!oh || oh->bitIndex >= 64) {
         return;
@@ -4569,6 +4574,7 @@ bool Compositor::outputHasFullscreenView(OutputId outputId) const noexcept
 
 void Compositor::finishFrame(std::uint32_t timestampMs)
 {
+    PHOSPHOR_ZONE_SCOPED_N("Compositor::finishFrame");
     m_wlFifo.releaseOccludedBarriers();
     flushFrameCallbacks(timestampMs);
     ++m_presentedFrameSequence;

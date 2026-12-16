@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/CommitQueue.h>
+#include <core/Trace.h>
 
 #include <algorithm>
 #include <utility>
@@ -17,6 +18,7 @@ void CommitQueueManager::markSurfaceReady(SurfaceId surface)
 
 CommitId CommitQueueManager::enqueue(SurfaceId surface, SurfaceStateSnapshot&& snapshot, std::uint32_t initialLocks)
 {
+    PHOSPHOR_ZONE_SCOPED_N("CommitQueue::enqueue");
     auto& queue = m_queues[surface];
     if (queue.size() >= MaxPendingCommitsPerSurface) {
         return {};
@@ -145,6 +147,7 @@ std::size_t CommitQueueManager::drainReadyForSurface(SurfaceId surface, const Ap
 
 std::size_t CommitQueueManager::drainReady(const ApplyCallback& onApply)
 {
+    PHOSPHOR_ZONE_SCOPED_N("CommitQueue::drainReady");
     if (m_draining) {
         return 0;
     }

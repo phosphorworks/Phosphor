@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <core/Compositor.h>
+#include <core/Trace.h>
 #include <core/Visibility.h>
 
 #include <wayland-server-protocol.h>
@@ -124,6 +125,7 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                              const OutputDamageRing::DamageList& outputDamage,
                              std::pmr::vector<DrawVisibilityInfo>& outInfo, OutputVisibilityResult& outResult) noexcept
 {
+    PHOSPHOR_ZONE_SCOPED_N("Visibility::computeOutputVisibility");
     outInfo.assign(drawList.size(), DrawVisibilityInfo{});
     outResult.output = outputId;
     outResult.clearDamage = outputDamage;
@@ -262,6 +264,7 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
 
 void updateGlobalSurfaceVisibility(Compositor& compositor) noexcept
 {
+    PHOSPHOR_ZONE_SCOPED_N("Visibility::updateGlobalSurfaceVisibility");
     const auto& outputs = compositor.outputs();
     const auto& surfaces = compositor.surfaces();
     if (surfaces.empty()) {

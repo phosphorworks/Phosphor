@@ -4,6 +4,7 @@
 #include <gpu/AnimationPackController.h>
 
 #include <core/Compositor.h>
+#include <core/Trace.h>
 #include <gpu/MotionRuntime.h>
 #include <gpu/Renderer.h>
 
@@ -1197,6 +1198,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
 
 void AnimationPackController::augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan)
 {
+    PHOSPHOR_ZONE_SCOPED_N("AnimationPackController::augmentOutputPlan");
     if (!m_renderer || !m_motion) {
         return;
     }
