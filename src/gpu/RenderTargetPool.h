@@ -42,10 +42,14 @@ struct PooledRenderTarget
     QSize pixelSize;
     QRhiTexture::Format format = QRhiTexture::RGBA8;
     std::unique_ptr<QRhiTexture> texture;
+    std::unique_ptr<QRhiRenderBuffer> depthStencil;
     std::unique_ptr<QRhiRenderPassDescriptor> renderPassDesc;
     std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
+    std::unique_ptr<QRhiRenderPassDescriptor> depthResumeRenderPassDesc;
+    std::unique_ptr<QRhiTextureRenderTarget> depthResumeRenderTarget;
     bool inUse = false;
     bool preserveContents = false;
+    bool withDepth = false;
     std::uint64_t lastUsedFrame = 0;
 };
 
@@ -64,7 +68,8 @@ public:
     /// Never steals a keyed (node, output) resident target.
     [[nodiscard]] PooledRenderTarget* acquire(QRhi* rhi, const QSize& size,
                                               QRhiTexture::Format format = QRhiTexture::RGBA8,
-                                              std::uint64_t frameSerial = 0, bool preserveContents = false);
+                                              std::uint64_t frameSerial = 0, bool preserveContents = false,
+                                              bool withDepth = false);
 
     /// Acquire a pooled target keyed by @p key (node, output) for mixed-DPI multi-monitor caching.
     /// Keeps separate resident targets per output. Falls back to unkeyed acquire() when @p key is invalid.
@@ -75,13 +80,17 @@ public:
                                                    std::uint64_t frameSerial = 0, bool preserveContents = false,
                                                    DeferredDestroyQueue* deferredDestroy = nullptr,
                                                    RetireTextureCallback retireCb = nullptr,
-                                                   void* retireUserData = nullptr);
+                                                   void* retireUserData = nullptr, bool withDepth = false);
 
-    /// Return all acquired targets to the pool at frame end, trimming entries idle
-    /// for more than @p maxIdleFrames frames and retiring evicted GPU resources safely.
+    /// Return all acquired targets to the pool at frame end, trimming depth targets unused
+    /// this frame and color entries idle for more than @p maxIdleFrames frames.
     void endFrame(std::uint64_t frameSerial, std::uint64_t maxIdleFrames = 60,
                   DeferredDestroyQueue* deferredDestroy = nullptr, RetireTextureCallback retireCb = nullptr,
                   void* retireUserData = nullptr);
+
+    /// Retire all idle depth-attached pooled targets immediately (for direct scanout or idle transitions).
+    void evictUnusedDepthTargets(std::uint64_t frameSerial, DeferredDestroyQueue* deferredDestroy = nullptr,
+                                 RetireTextureCallback retireCb = nullptr, void* retireUserData = nullptr);
 
     void clear(RetireTextureCallback retireCb = nullptr, void* retireUserData = nullptr);
 
@@ -90,6 +99,7 @@ public:
         return m_targets.size();
     }
 
+    [[nodiscard]] std::size_t depthAttachmentCount() const noexcept;
     [[nodiscard]] std::size_t keyedCount() const noexcept;
     [[nodiscard]] bool hasKeyedTarget(OffscreenCacheKey key) const noexcept;
     [[nodiscard]] std::uint64_t allocationCount() const noexcept
@@ -102,8 +112,9 @@ private:
                                      DeferredDestroyQueue* deferredDestroy, RetireTextureCallback retireCb,
                                      void* retireUserData);
     bool createTargetResources(QRhi* rhi, PooledRenderTarget& entry, const QSize& size, QRhiTexture::Format format,
-                               bool preserveContents, std::uint64_t frameSerial, DeferredDestroyQueue* deferredDestroy,
-                               RetireTextureCallback retireCb, void* retireUserData);
+                               bool preserveContents, bool withDepth, std::uint64_t frameSerial,
+                               DeferredDestroyQueue* deferredDestroy, RetireTextureCallback retireCb,
+                               void* retireUserData);
 
     std::vector<std::unique_ptr<PooledRenderTarget>> m_targets;
     std::uint32_t m_nextId = 1;

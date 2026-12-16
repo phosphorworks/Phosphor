@@ -147,6 +147,9 @@ public:
                                            double toValue = 1.0, ViewId viewId = {});
     [[nodiscard]] std::uint64_t startTrack(OutputId outputId, MotionEventKind eventKind,
                                            std::uint32_t fallbackDurationMs, ViewId viewId = {});
+    [[nodiscard]] std::uint64_t startValueTrack(OutputId outputId, MotionEventKind eventKind,
+                                                std::uint32_t fallbackDurationMs, double fromValue, double toValue,
+                                                ViewId viewId = {});
     bool retargetTrack(std::uint64_t trackId, double newTarget,
                        PhosphorAnimation::RetargetPolicy policy = PhosphorAnimation::RetargetPolicy::PreserveVelocity);
     bool rebindTrackOutput(std::uint64_t trackId, OutputId newOutputId);
@@ -238,6 +241,9 @@ private:
     static void handleTickOutputClock(void* ud, OutputId outputId, std::uint64_t nowNs, double refreshHz);
     static std::uint64_t handleStartTrack(void* ud, OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
                                           ViewId viewId);
+    static std::uint64_t handleStartValueTrack(void* ud, OutputId outputId, MotionEventKind kind,
+                                               std::uint32_t durationMs, double fromValue, double toValue,
+                                               ViewId viewId);
     static bool handleRetargetTrack(void* ud, std::uint64_t trackId, double newTarget);
     static bool handleStepTrack(void* ud, std::uint64_t trackId, float* outProgress, bool* outActive);
     static void handleDestroyTrack(void* ud, std::uint64_t trackId);

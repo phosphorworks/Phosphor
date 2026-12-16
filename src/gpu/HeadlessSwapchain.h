@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <gpu/GpuDevice.h>
+
 #include <QImage>
 #include <QSize>
 
@@ -22,6 +24,9 @@ namespace Phosphor {
  * Each slot has a monotonic non-zero bufferKey so OutputDamageRing tracks
  * per-buffer damage accurately across triple-buffered partial redraws and
  * automatically triggers full repaint after any resize.
+ *
+ * Depth attachments allocate lazily only when a 3D pass requires depth testing
+ * and retire cleanly when the output returns to 2D compositing.
  */
 class HeadlessSwapchain
 {
@@ -35,6 +40,11 @@ public:
         std::unique_ptr<QRhiTexture> texture;
         std::unique_ptr<QRhiRenderPassDescriptor> renderPassDesc;
         std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
+        std::unique_ptr<QRhiRenderBuffer> depthStencil;
+        std::unique_ptr<QRhiRenderPassDescriptor> depthRenderPassDesc;
+        std::unique_ptr<QRhiTextureRenderTarget> depthRenderTarget;
+        std::unique_ptr<QRhiRenderPassDescriptor> depthResumeRenderPassDesc;
+        std::unique_ptr<QRhiTextureRenderTarget> depthResumeRenderTarget;
     };
 
     HeadlessSwapchain() = default;
@@ -45,6 +55,19 @@ public:
 
     /// Ensure the 3 swapchain slots exist with @p size. Returns false on failure.
     [[nodiscard]] bool ensureSize(QRhi* rhi, const QSize& size);
+
+    /// Lazily allocate a depth-stencil buffer and depth-attached render target for @p slot.
+    /// When @p withResume is true, also allocate a depth-preserving resume target for live-blur splits.
+    [[nodiscard]] bool ensureSlotDepth(QRhi* rhi, Slot& slot, bool withResume = false);
+
+    /// Retire depth resources for @p slot through @p deferredDestroy (or reset immediately when null).
+    void releaseSlotDepth(Slot& slot, DeferredDestroyQueue* deferredDestroy, std::uint64_t frameSerial);
+
+    /// Retire depth resources across all slots (called when returning to 2D rendering or direct scanout).
+    void releaseAllDepth(DeferredDestroyQueue* deferredDestroy, std::uint64_t frameSerial);
+
+    /// Number of swapchain slots currently holding an active depth-stencil attachment.
+    [[nodiscard]] std::size_t activeDepthAttachmentCount() const noexcept;
 
     /// Release all GPU resources held by this swapchain.
     void reset();

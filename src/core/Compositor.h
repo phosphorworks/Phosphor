@@ -1422,12 +1422,30 @@ public:
         return m_tabGroups;
     }
 
-    /// Workspace streams: overview wall and horizontal workspace switch slide.
+    /// Workspace streams: overview wall, 3D cube, 3D overview wall, and switch slide.
     void setWorkspaceOverview(bool active);
     [[nodiscard]] bool isWorkspaceOverview() const noexcept
     {
         return m_workspaceStream.overviewActive;
     }
+    void setWorkspaceCube(bool active);
+    [[nodiscard]] bool isWorkspaceCubeActive() const noexcept
+    {
+        return !m_sessionLocked && m_workspaceStream.mode == WorkspaceStreamMode::Cube;
+    }
+    void rotateWorkspaceCubeBy(float deltaYawDeg, float deltaPitchDeg = 0.0f);
+    void rotateWorkspaceCubeToWorkspace(WorkspaceId id);
+    void beginWorkspaceCubeDrag(double globalX, double globalY);
+    void updateWorkspaceCubeDrag(double globalX, double globalY);
+    void endWorkspaceCubeDrag();
+    void setWorkspaceOverview3D(bool active);
+    [[nodiscard]] bool isWorkspaceOverview3DActive() const noexcept
+    {
+        return !m_sessionLocked && m_workspaceStream.mode == WorkspaceStreamMode::Overview3D;
+    }
+    [[nodiscard]] bool hitTestWorkspaceStream3D(double globalX, double globalY, WorkspaceId& outWorkspace,
+                                                double& outLocalX, double& outLocalY) const;
+    bool handleWorkspaceStream3DClick(double globalX, double globalY);
     [[nodiscard]] bool isWorkspaceStreamActive() const noexcept
     {
         return !m_sessionLocked && m_workspaceStream.mode != WorkspaceStreamMode::None;
@@ -2146,6 +2164,10 @@ private:
     [[nodiscard]] float activePointerScrollFactor() const noexcept;
     std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
                                    ViewId viewId = {}) noexcept;
+    std::uint64_t startMotionValueTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
+                                        double fromValue, double toValue, ViewId viewId = {}) noexcept;
+    void animateCubeAnglesTo(float targetYawDeg, float targetPitchDeg) noexcept;
+    void resetWorkspaceCubeTracks() noexcept;
     void destroyMotionTrack(std::uint64_t& trackId) noexcept;
     bool stepMotionTrack(std::uint64_t trackId, float& outProgress, bool& outActive) noexcept;
     void tickMotionClocks(std::uint64_t nowNs) noexcept;

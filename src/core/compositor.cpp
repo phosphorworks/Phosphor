@@ -282,6 +282,7 @@ void Compositor::shutdown()
     }
     destroyMotionTrack(m_desktopPeek.motionTrackId);
     destroyMotionTrack(m_workspaceStream.motionTrackId);
+    resetWorkspaceCubeTracks();
     m_heldMoves.clear();
     m_tabSwitches.clear();
     m_stripScrollStates.clear();
@@ -4970,7 +4971,7 @@ void Compositor::clearOverlayPointerFocus()
 
 void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
 {
-    if (m_workspaceStream.overviewActive) {
+    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         m_pointerOverOverlay = false;
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
@@ -5252,7 +5253,7 @@ bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView,
 
 void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion)
 {
-    if (m_workspaceStream.overviewActive) {
+    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         if (m_input.pointerFocus().isValid()) {
             m_wlPointerGestures.onPointerFocusChanged(SurfaceId{}, timeMs);
             m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
@@ -5550,9 +5551,14 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             return;
         }
-        if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_workspaceStream.overviewActive) {
+        if (!m_sessionLocked && !m_wlSeat.isPointerLocked()
+            && (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive())) {
             if (button == 272 /* BTN_LEFT */) {
-                (void)handleOverviewClick(m_input.pointerX(), m_input.pointerY());
+                if (m_workspaceStream.overviewActive) {
+                    (void)handleOverviewClick(m_input.pointerX(), m_input.pointerY());
+                } else {
+                    (void)handleWorkspaceStream3DClick(m_input.pointerX(), m_input.pointerY());
+                }
             }
             if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
                 m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
@@ -5715,7 +5721,7 @@ float Compositor::activePointerScrollFactor() const noexcept
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
     notifyUserActivity();
-    if (m_workspaceStream.overviewActive) {
+    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         return;
     }
     if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
@@ -5800,7 +5806,7 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
         return;
     }
     notifyUserActivity();
-    if (m_workspaceStream.overviewActive) {
+    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         return;
     }
     if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
@@ -6068,7 +6074,8 @@ bool Compositor::activateWorkspace(WorkspaceId id)
 
     if (!m_sessionLocked && prevWs.isValid() && m_workspaces.alive(prevWs) && prevWs != id
         && m_effectsConfig.animationsEnabled && m_effectsConfig.workspaceSwitchMs > 0
-        && !m_workspaceStream.overviewActive) {
+        && !m_workspaceStream.overviewActive && m_workspaceStream.mode != WorkspaceStreamMode::Cube
+        && m_workspaceStream.mode != WorkspaceStreamMode::Overview3D) {
         const std::uint32_t prevPos = workspacePosition(prevWs);
         const std::uint32_t nextPos = workspacePosition(id);
         const std::int32_t cellDelta = static_cast<std::int32_t>(nextPos) - static_cast<std::int32_t>(prevPos);
@@ -9113,6 +9120,8 @@ void Compositor::setSessionLocked(bool locked)
     if (locked) {
         const bool wasOverview = m_workspaceStream.overviewActive;
         destroyMotionTrack(m_workspaceStream.motionTrackId);
+        resetWorkspaceCubeTracks();
+        m_workspaceStream.cubeDragging = false;
         m_workspaceStream.mode = WorkspaceStreamMode::None;
         m_workspaceStream.overviewActive = false;
         m_workspaceStream.fromWorkspace = {};

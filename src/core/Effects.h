@@ -171,6 +171,7 @@ enum class MotionEventKind : std::uint8_t {
     DesktopPeek = 10,
     ScrollingView = 11,
     ScrollingTabSwitch = 12,
+    WorkspaceCube = 13,
 };
 
 /// Plain function-pointer motion runtime hooks (no QObject in core).
@@ -185,6 +186,11 @@ struct MotionHooks
     /// with fallback @p durationMs. Returns a non-zero track ID on success, or 0 to fall back to core cubic timing.
     std::uint64_t (*onStartTrack)(void* userData, OutputId outputId, MotionEventKind eventKind,
                                   std::uint32_t durationMs, ViewId viewId) = nullptr;
+    /// Start a motion track from @p fromValue to @p toValue on @p outputId for @p eventKind
+    /// with fallback @p durationMs. Returns a non-zero track ID on success, or 0 for core fallback.
+    std::uint64_t (*onStartValueTrack)(void* userData, OutputId outputId, MotionEventKind eventKind,
+                                       std::uint32_t durationMs, double fromValue, double toValue,
+                                       ViewId viewId) = nullptr;
     /// Retarget an in-flight track to @p newTarget using velocity preservation when stateful.
     bool (*onRetargetTrack)(void* userData, std::uint64_t trackId, double newTarget) = nullptr;
     /// Evaluate @p trackId at its output clock's current timestamp. Writes @p outProgress and @p outActive.
@@ -583,11 +589,13 @@ struct StripScrollState
     bool active = false;
 };
 
-/// Active workspace stream mode (workspace#6 item 12 & #32 Section 3).
+/// Active workspace stream mode (workspace#6 item 12, #32 Section 3 & #116).
 enum class WorkspaceStreamMode : std::uint8_t {
     None = 0,
     SwitchSlide = 1,
     Overview = 2,
+    Cube = 3,
+    Overview3D = 4,
 };
 
 /// One rendered workspace tile in a workspace stream (switch slide or overview wall).
@@ -600,7 +608,18 @@ struct WorkspaceStreamTile
     bool active = false;
 };
 
-/// Compositor workspace stream state for overview wall and animated workspace switches.
+/// One 3D workspace face in a Cube or Overview3D stream (pure Qt-free POD).
+struct WorkspaceCubeFace
+{
+    WorkspaceId workspace;
+    RectI logicalBounds;
+    Transform3DState transform;
+    float faceAngleDeg = 0.0f;
+    float shadingFactor = 1.0f;
+    bool active = false;
+};
+
+/// Compositor workspace stream state for overview wall, 3D cube, 3D overview, and switch slides.
 struct WorkspaceStreamState
 {
     WorkspaceStreamMode mode = WorkspaceStreamMode::None;
@@ -616,6 +635,26 @@ struct WorkspaceStreamState
     std::int32_t frameCounter = 0;
     bool overviewActive = false;
 
+    float cubeYawDeg = 0.0f;
+    float cubePitchDeg = 0.0f;
+    float cubeZoom = 0.78f;
+    float cubeCameraDistancePx = 0.0f; ///< Values <= 0 auto-compute perspective distance from output size
+    float cubeTargetYawDeg = 0.0f;
+    float cubeTargetPitchDeg = 0.0f;
+    float cubeStartYawDeg = 0.0f;
+    float cubeStartPitchDeg = 0.0f;
+    std::uint64_t cubeYawTrackId = 0;
+    std::uint64_t cubePitchTrackId = 0;
+    std::uint64_t cubeYawStartNs = 0;
+    std::uint64_t cubeYawDurationNs = 0;
+    std::uint64_t cubePitchStartNs = 0;
+    std::uint64_t cubePitchDurationNs = 0;
+    bool cubeYawAnimating = false;
+    bool cubePitchAnimating = false;
+    bool cubeDragging = false;
+    double cubeDragLastX = 0.0;
+    double cubeDragLastY = 0.0;
+
     /// Advance switch slide progress to @p nowNs. Returns true while sliding.
     bool step(std::uint64_t nowNs) noexcept;
 
@@ -628,6 +667,18 @@ struct WorkspaceStreamState
 
     /// Compute horizontal slide tiles for an active SwitchSlide stream.
     void computeSwitchSlideLayout(const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles) const;
+
+    /// Compute regular N-sided prism or cube face transforms for @p workspaces inside @p outputBounds.
+    void computeCubeFaces(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
+                          const RectI& outputBounds, std::vector<WorkspaceCubeFace>& outFaces) const;
+
+    /// Compute curved 3D gallery wall face transforms for @p workspaces inside @p outputBounds.
+    void computeOverview3DFaces(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
+                                const RectI& outputBounds, std::vector<WorkspaceCubeFace>& outFaces) const;
+
+    /// Ray-to-plane unprojection across front-facing @p faces. Picks the nearest hit to the camera.
+    [[nodiscard]] static bool hitTestFaces(std::span<const WorkspaceCubeFace> faces, double globalX, double globalY,
+                                           WorkspaceId& outWorkspace, double& outLocalX, double& outLocalY) noexcept;
 };
 
 } // namespace Phosphor

@@ -520,6 +520,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.staticBlurCacheRevision = compositor.staticBackdropRevision();
     outPlan.staticBackdropDraws.clear();
     outPlan.wobblyMeshes.clear();
+    outPlan.quad3Ds.clear();
+    outPlan.needsDepthBuffer = false;
     outPlan.directScanoutEligible = false;
     outPlan.directScanout = DirectScanoutPlan{};
     outPlan.overlayPlane = OverlayPlanePlan{};
@@ -761,9 +763,16 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                     }
                 }
             }
+        }
+        const Transform3DState* activeTr3d = nullptr;
+        RectI tr3dPivotLogical;
+        RectI untransformedLogical = geomLogical;
+        if (!e.ghost.isValid() && e.view.isValid()) {
             if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(e.view);
                 tr3d && !tr3d->isIdentity()) {
                 if (const ViewHot* const vh = compositor.views().hot(e.view); vh && !vh->geometry.isEmpty()) {
+                    activeTr3d = tr3d;
+                    tr3dPivotLogical = vh->geometry;
                     const RectI pb = tr3d->projectedBounds(vh->geometry, geomLogical);
                     if (!pb.isEmpty()) {
                         geomLogical = pb;
@@ -788,20 +797,39 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             if (!wb.isEmpty()) {
                 geomLogical = wb;
             }
+            activeTr3d = nullptr;
         }
 
-        const double sx = static_cast<double>(geomLogical.x - outputBounds.x) * oh->fractionalScale;
-        const double sy = static_cast<double>(geomLogical.y - outputBounds.y) * oh->fractionalScale;
-        const double ex = static_cast<double>(geomLogical.right64() - outputBounds.x) * oh->fractionalScale;
-        const double ey = static_cast<double>(geomLogical.bottom64() - outputBounds.y) * oh->fractionalScale;
-        const RectI dstPx =
-            RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
-                             static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
+        const auto toOutputPx = [&](const RectI& logicalRect) noexcept -> RectI {
+            const double rx0 = static_cast<double>(logicalRect.x - outputBounds.x) * oh->fractionalScale;
+            const double ry0 = static_cast<double>(logicalRect.y - outputBounds.y) * oh->fractionalScale;
+            const double rx1 = static_cast<double>(logicalRect.right64() - outputBounds.x) * oh->fractionalScale;
+            const double ry1 = static_cast<double>(logicalRect.bottom64() - outputBounds.y) * oh->fractionalScale;
+            return RectI::fromEdges(
+                static_cast<std::int64_t>(std::lround(rx0)), static_cast<std::int64_t>(std::lround(ry0)),
+                static_cast<std::int64_t>(std::lround(rx1)), static_cast<std::int64_t>(std::lround(ry1)));
+        };
+        const RectI dstPx = toOutputPx(geomLogical);
+        const RectI quad3dBasePx = activeTr3d ? toOutputPx(untransformedLogical) : dstPx;
         // Filter against expanded framebuffer-pixel damage so fractional-scale
         // 1px clear expansion never leaves abutting surfaces unredrawn.
         if (dstPx.isEmpty() || !outPlan.renderDamagePx.intersects(dstPx)) {
             continue;
         }
+
+        const auto promoteItemToQuad3D = [&](QuadDrawItem& qItem, bool quadOpaque) noexcept {
+            if (!activeTr3d || quad3dBasePx.isEmpty()) {
+                return;
+            }
+            qItem.op = DrawOpKind::Quad3D;
+            qItem.dstPixels = quad3dBasePx;
+            qItem.opacity *= std::clamp(activeTr3d->opacity, 0.0f, 1.0f);
+            qItem.opaque = quadOpaque && qItem.opacity >= 0.999f;
+            qItem.quad3DIndex = static_cast<std::int32_t>(outPlan.quad3Ds.size());
+            outPlan.quad3Ds.push_back(
+                Quad3DData::fromTransform3D(*activeTr3d, tr3dPivotLogical, outputBounds, oh->fractionalScale));
+            outPlan.needsDepthBuffer = true;
+        };
 
         QuadDrawItem item;
         item.node = e.node;
@@ -849,6 +877,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         if (e.kind == NodeKind::Rect) {
             item.op = DrawOpKind::SolidRect;
             item.colorRgba = e.colorRgba;
+            if (activeTr3d && e.shadowSoftness <= 0.0f && cutoutLogical.isEmpty()) {
+                const bool rectOpaque = hasNodeFlag(e.flags, NodeFlags::Opaque) || item.colorRgba[3] >= 0.999f;
+                promoteItemToQuad3D(item, rectOpaque);
+            }
             outPlan.draws.push_back(item);
         } else if (e.kind == NodeKind::Blur && e.blur.isActive()) {
             item.op = DrawOpKind::BlurBackdrop;
@@ -942,6 +974,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 }
             }
             item.opaque = false;
+            if (activeTr3d) {
+                item.colorRgba = {1.0f, 1.0f, 1.0f, 1.0f};
+                promoteItemToQuad3D(item, /*quadOpaque=*/false);
+            }
             outPlan.draws.push_back(item);
         } else if (e.kind == NodeKind::Surface && e.surface.isValid()) {
             const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
@@ -955,6 +991,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 item.colorDescription = sh->committed.colorDescription;
                 item.renderIntent = sh->committed.renderIntent;
                 item.colorRepresentation = sh->committed.colorRepresentation;
+                if (activeTr3d) {
+                    promoteItemToQuad3D(item, sh->committed.singlePixelRgba[3] >= 0.999f);
+                }
                 outPlan.draws.push_back(item);
             } else {
                 if (wobblyMesh != nullptr) {
@@ -1014,6 +1053,12 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 item.colorDescription = sh->committed.colorDescription;
                 item.renderIntent = sh->committed.renderIntent;
                 item.colorRepresentation = sh->committed.colorRepresentation;
+                if (activeTr3d && wobblyMesh == nullptr) {
+                    item.colorRgba = {1.0f, 1.0f, 1.0f, 1.0f};
+                    const bool surfOpaque = hasNodeFlag(e.flags, NodeFlags::Opaque)
+                        || hasQuadFormatFlag(item.formatFlags, QuadFormatFlags::IgnoreAlpha);
+                    promoteItemToQuad3D(item, surfOpaque);
+                }
                 outPlan.draws.push_back(item);
             }
         }
@@ -1132,13 +1177,15 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         }
     }
 
-    outPlan.directScanout = queryDirectScanout(compositor, outputId, drawList, visInfo, cursorOnOutput, gammaLutActive,
-                                               debugMode, outPlan.backgroundColor);
-    outPlan.directScanoutEligible = (outPlan.directScanout.status == DirectScanoutStatus::Candidate)
-        && outPlan.directScanout.isDmabuf && outPlan.directScanout.transformMatchesOutput;
-    if (!outPlan.directScanoutEligible) {
-        outPlan.overlayPlane =
-            queryOverlayPlane(compositor, outputId, drawList, visInfo, cursorOnOutput, gammaLutActive, debugMode);
+    if (!outPlan.needsDepthBuffer) {
+        outPlan.directScanout = queryDirectScanout(compositor, outputId, drawList, visInfo, cursorOnOutput,
+                                                   gammaLutActive, debugMode, outPlan.backgroundColor);
+        outPlan.directScanoutEligible = (outPlan.directScanout.status == DirectScanoutStatus::Candidate)
+            && outPlan.directScanout.isDmabuf && outPlan.directScanout.transformMatchesOutput;
+        if (!outPlan.directScanoutEligible) {
+            outPlan.overlayPlane =
+                queryOverlayPlane(compositor, outputId, drawList, visInfo, cursorOnOutput, gammaLutActive, debugMode);
+        }
     }
     (void)totalVisibleEntries;
 }
@@ -1163,7 +1210,8 @@ bool resolveFramePlanPassOrder(const FramePlan& plan, FrameArena& arena,
                 }
             }
             for (const QuadDrawItem& item : only.draws) {
-                if (item.op == DrawOpKind::OffscreenTexture && item.offscreenTargetId == only.targetId) {
+                if ((item.op == DrawOpKind::OffscreenTexture || item.op == DrawOpKind::Quad3D)
+                    && item.offscreenTargetId == only.targetId) {
                     return false;
                 }
             }
@@ -1245,7 +1293,8 @@ bool resolveFramePlanPassOrder(const FramePlan& plan, FrameArena& arena,
             }
         }
         for (const QuadDrawItem& item : pass.draws) {
-            if (item.op == DrawOpKind::OffscreenTexture && item.offscreenTargetId != 0) {
+            if ((item.op == DrawOpKind::OffscreenTexture || item.op == DrawOpKind::Quad3D)
+                && item.offscreenTargetId != 0) {
                 if (!addDepEdge(i, item.offscreenTargetId)) {
                     return false;
                 }

@@ -525,6 +525,8 @@ qt6_add_shaders(phosphor_gpu "phosphor_gpu_shaders"
     FILES
         src/gpu/shaders/quad.vert
         src/gpu/shaders/quad.frag
+        src/gpu/shaders/quad3d.vert
+        src/gpu/shaders/quad3d.frag
         src/gpu/shaders/solid.vert
         src/gpu/shaders/solid.frag
         src/gpu/shaders/gamma.frag
