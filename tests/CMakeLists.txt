@@ -1311,3 +1311,45 @@ set_property(TEST test_phase14_tracy_bench APPEND PROPERTY ENVIRONMENT_MODIFICAT
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+set(TEST_PHASE14_WS_EXTRA_HEADERS)
+if(DEFINED TEST_EXT_WORKSPACE_CLIENT_HDR)
+    list(APPEND TEST_PHASE14_WS_EXTRA_HEADERS "${TEST_EXT_WORKSPACE_CLIENT_HDR}")
+endif()
+
+add_executable(test_phase14_workspaces
+    test_phase14_workspaces.cpp
+    ${TEST_PHASE14_WS_EXTRA_HEADERS}
+)
+target_include_directories(test_phase14_workspaces
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_phase14_workspaces
+    PRIVATE
+        phosphor_core
+        phosphor_session
+        phosphor_qpa
+        phosphor_placement
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_workspaces PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_workspaces COMMAND test_phase14_workspaces)
+phosphor_configure_test_properties(test_phase14_workspaces)
+set_property(TEST test_phase14_workspaces APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_workspaces/config"
+)
+set_property(TEST test_phase14_workspaces APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

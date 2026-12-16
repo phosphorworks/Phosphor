@@ -775,16 +775,26 @@ bool WorkspaceStreamState::step(std::uint64_t nowNs) noexcept
 }
 
 void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
-                                                 const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles)
+                                                 const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles,
+                                                 std::uint32_t gridRows, std::uint32_t gridCols)
 {
     outTiles.clear();
     if (workspaces.empty() || outputBounds.isEmpty()) {
         return;
     }
     const std::size_t count = workspaces.size();
-    const std::size_t cols =
-        std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(count)))));
-    const std::size_t rows = (count + cols - 1) / cols;
+    std::size_t cols = 1;
+    std::size_t rows = 1;
+    if (gridCols > 0) {
+        cols = std::max<std::size_t>(1, gridCols);
+        rows = std::max<std::size_t>(gridRows > 0 ? gridRows : 1, (count + cols - 1) / cols);
+    } else if (gridRows > 1) {
+        rows = gridRows;
+        cols = std::max<std::size_t>(1, (count + rows - 1) / rows);
+    } else {
+        cols = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(count)))));
+        rows = (count + cols - 1) / cols;
+    }
 
     const std::int32_t pad = std::clamp<std::int32_t>(std::min(outputBounds.width, outputBounds.height) / 30, 12, 48);
     const std::int32_t availW =
@@ -829,13 +839,19 @@ void WorkspaceStreamState::computeSwitchSlideLayout(const RectI& outputBounds,
         return;
     }
     const float t = std::clamp(progress, 0.0f, 1.0f);
-    const auto shift = static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.width) * t));
-    const std::int32_t dir = (slideDirection >= 0) ? 1 : -1;
+    std::int32_t dirX = (slideDeltaX > 0) ? 1 : ((slideDeltaX < 0) ? -1 : 0);
+    const std::int32_t dirY = (slideDeltaY > 0) ? 1 : ((slideDeltaY < 0) ? -1 : 0);
+    if (dirX == 0 && dirY == 0) {
+        dirX = (slideDirection >= 0) ? 1 : -1;
+    }
+    const auto shiftX = static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.width) * t));
+    const auto shiftY = static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.height) * t));
 
     if (fromWorkspace.isValid()) {
         WorkspaceStreamTile fromTile;
         fromTile.workspace = fromWorkspace;
-        fromTile.dstRect = RectI{outputBounds.x - dir * shift, outputBounds.y, outputBounds.width, outputBounds.height};
+        fromTile.dstRect = RectI{outputBounds.x - dirX * shiftX, outputBounds.y - dirY * shiftY, outputBounds.width,
+                                 outputBounds.height};
         fromTile.zoomScale = 1.0f;
         fromTile.offscreenTargetId = 1;
         fromTile.active = false;
@@ -844,8 +860,9 @@ void WorkspaceStreamState::computeSwitchSlideLayout(const RectI& outputBounds,
     if (toWorkspace.isValid()) {
         WorkspaceStreamTile toTile;
         toTile.workspace = toWorkspace;
-        toTile.dstRect = RectI{outputBounds.x + dir * (outputBounds.width - shift), outputBounds.y, outputBounds.width,
-                               outputBounds.height};
+        toTile.dstRect =
+            RectI{outputBounds.x + dirX * (outputBounds.width - shiftX),
+                  outputBounds.y + dirY * (outputBounds.height - shiftY), outputBounds.width, outputBounds.height};
         toTile.zoomScale = 1.0f;
         toTile.offscreenTargetId = 2;
         toTile.active = true;

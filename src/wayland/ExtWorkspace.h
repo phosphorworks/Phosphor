@@ -21,9 +21,9 @@ class Compositor;
 /**
  * @brief Implements ext_workspace_manager_v1 (v1).
  *
- * Exposes compositor workspaces and a shared output workspace group to bars
- * and shell clients, applying activate / create_workspace / remove batches on
- * ext_workspace_manager_v1.commit.
+ * Exposes compositor workspaces and per-output or shared workspace groups to
+ * bars and shell clients. Applies activate, create_workspace, assign, and
+ * remove batches on ext_workspace_manager_v1.commit.
  */
 class ExtWorkspaceGlobal
 {
@@ -52,10 +52,12 @@ private:
             Activate = 0,
             CreateWorkspace = 1,
             RemoveWorkspace = 2,
+            AssignWorkspace = 3,
         };
 
         Kind kind = Kind::Activate;
         WorkspaceId workspace;
+        OutputId output;
         std::string name;
     };
 
@@ -63,12 +65,11 @@ private:
     {
         ExtWorkspaceGlobal* owner = nullptr;
         wl_resource* resource = nullptr;
-        wl_resource* groupResource = nullptr;
-        bool groupAnnounced = false;
         bool stopped = false;
+        std::unordered_map<OutputId, wl_resource*> groupsByOutput;
+        std::unordered_set<OutputId> announcedGroups;
         std::unordered_map<WorkspaceId, wl_resource*> workspacesById;
         std::unordered_set<WorkspaceId> announcedWorkspaces;
-        std::vector<wl_resource*> enteredOutputs;
         std::vector<PendingOp> pendingOps;
     };
 
@@ -77,6 +78,10 @@ private:
         ExtWorkspaceGlobal* owner = nullptr;
         wl_resource* resource = nullptr;
         wl_resource* managerResource = nullptr;
+        OutputId output; ///< Invalid for the shared GlobalSync group
+        std::vector<wl_resource*> enteredOutputs;
+        std::vector<WorkspaceId> enteredWorkspaces;
+        bool removed = false;
     };
 
     struct WorkspaceBinding
@@ -85,6 +90,8 @@ private:
         wl_resource* resource = nullptr;
         wl_resource* managerResource = nullptr;
         WorkspaceId workspace;
+        OutputId currentGroupOutput;
+        bool inGroup = false;
         bool removed = false;
     };
 

@@ -623,9 +623,12 @@ struct WorkspaceCubeFace
 struct WorkspaceStreamState
 {
     WorkspaceStreamMode mode = WorkspaceStreamMode::None;
+    OutputId slideOutput; ///< Output running SwitchSlide in PerOutput mode (invalid = all outputs)
     WorkspaceId fromWorkspace;
     WorkspaceId toWorkspace;
     std::int32_t slideDirection = 1; ///< +1 sliding left-to-right, -1 right-to-left
+    std::int32_t slideDeltaX = 1; ///< Horizontal grid delta for SwitchSlide (-1/0/+1 or column delta)
+    std::int32_t slideDeltaY = 0; ///< Vertical grid delta for SwitchSlide (-1/0/+1 or row delta)
     std::array<float, 4> switchDelta{1.0f, 0.0f, 1.0f, 0.0f}; ///< iSwitchDelta (.xy cell delta, .zw unit dir)
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
@@ -662,10 +665,12 @@ struct WorkspaceStreamState
     bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
 
     /// Compute overview grid tiles and zoom scale for @p workspaces inside @p outputBounds.
+    /// When @p gridRows > 0 (or @p gridCols > 0), lays out tiles using those grid dimensions.
     static void computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
-                                      const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles);
+                                      const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles,
+                                      std::uint32_t gridRows = 0, std::uint32_t gridCols = 0);
 
-    /// Compute horizontal slide tiles for an active SwitchSlide stream.
+    /// Compute 1D or 2D slide tiles for an active SwitchSlide stream.
     void computeSwitchSlideLayout(const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles) const;
 
     /// Compute regular N-sided prism or cube face transforms for @p workspaces inside @p outputBounds.

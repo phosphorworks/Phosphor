@@ -4528,14 +4528,14 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
             const std::size_t prevOutCount = plan.outputPasses.size();
             const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
-            if (compositor.isWorkspaceStreamActive() || compositor.isDesktopPeekActive()
+            if (compositor.isWorkspaceStreamActiveForOutput(outId) || compositor.isDesktopPeekActive()
                 || compositor.activeStripScrollForOutput(outId) != nullptr) {
                 compositor.clearStagedOverlayPlane(outId);
                 m_lastPresentedUsedOverlay.erase(outId);
                 if (m_lastOverlayRectPx.erase(outId) > 0) {
                     compositor.invalidateOutputBuffers(outId);
                 }
-                if (compositor.isWorkspaceStreamActive()) {
+                if (compositor.isWorkspaceStreamActiveForOutput(outId)) {
                     compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
                 } else if (compositor.isDesktopPeekActive()) {
                     compositor.buildDesktopPeekPlan(outId, compositor.frameArena(), plan);
@@ -4751,9 +4751,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         }
 
         const std::size_t prevOutCount = plan.outputPasses.size();
-        if (compositor.isWorkspaceStreamActive() || compositor.isDesktopPeekActive()
+        if (compositor.isWorkspaceStreamActiveForOutput(outId) || compositor.isDesktopPeekActive()
             || compositor.activeStripScrollForOutput(outId) != nullptr) {
-            if (compositor.isWorkspaceStreamActive()) {
+            if (compositor.isWorkspaceStreamActiveForOutput(outId)) {
                 compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
             } else if (compositor.isDesktopPeekActive()) {
                 compositor.buildDesktopPeekPlan(outId, compositor.frameArena(), plan);
@@ -5411,9 +5411,9 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
     QRhi* const rhi = m_device->rhi();
     FrameArena captureArena;
     FramePlan capturePlan(captureArena.resource());
-    if (compositor.isWorkspaceStreamActive() || compositor.isDesktopPeekActive()
+    if (compositor.isWorkspaceStreamActiveForOutput(outputId) || compositor.isDesktopPeekActive()
         || compositor.activeStripScrollForOutput(outputId) != nullptr) {
-        if (compositor.isWorkspaceStreamActive()) {
+        if (compositor.isWorkspaceStreamActiveForOutput(outputId)) {
             compositor.buildWorkspaceStreamPlan(outputId, captureArena, capturePlan);
         } else if (compositor.isDesktopPeekActive()) {
             compositor.buildDesktopPeekPlan(outputId, captureArena, capturePlan);

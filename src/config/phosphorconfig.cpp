@@ -623,6 +623,51 @@ bool PhosphorConfigManager::reload()
         }
     }
 
+    // 10. Workspaces (per-output mode and 2D grid dimensions, workspace#128).
+    if (root.contains(QLatin1String("workspaces"))) {
+        const QJsonValue wsVal = root.value(QLatin1String("workspaces"));
+        if (!wsVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object workspaces section";
+        } else {
+            const QJsonObject wsObj = wsVal.toObject();
+            if (wsObj.contains(QLatin1String("mode"))) {
+                const QJsonValue v = wsObj.value(QLatin1String("mode"));
+                if (!v.isString()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-string workspaces.mode setting";
+                } else {
+                    const QString modeStr = v.toString().trimmed().toLower();
+                    if (modeStr == QLatin1String("global") || modeStr == QLatin1String("global-sync")) {
+                        next.workspaces.mode = WorkspaceSwitchMode::GlobalSync;
+                    } else if (modeStr == QLatin1String("per-output") || modeStr == QLatin1String("per_output")) {
+                        next.workspaces.mode = WorkspaceSwitchMode::PerOutput;
+                    } else {
+                        qCWarning(lcPhosphorConfig) << "Ignoring unknown workspaces.mode setting";
+                    }
+                }
+            }
+            if (wsObj.contains(QLatin1String("rows"))) {
+                const QJsonValue v = wsObj.value(QLatin1String("rows"));
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid workspaces.rows setting";
+                } else {
+                    const double clamped =
+                        std::clamp(v.toDouble(), 1.0, static_cast<double>(WorkspaceGridConfig::kMaxGridDimension));
+                    next.workspaces.rows = static_cast<std::uint32_t>(std::lround(clamped));
+                }
+            }
+            if (wsObj.contains(QLatin1String("columns"))) {
+                const QJsonValue v = wsObj.value(QLatin1String("columns"));
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid workspaces.columns setting";
+                } else {
+                    const double clamped =
+                        std::clamp(v.toDouble(), 0.0, static_cast<double>(WorkspaceGridConfig::kMaxGridDimension));
+                    next.workspaces.columns = static_cast<std::uint32_t>(std::lround(clamped));
+                }
+            }
+        }
+    }
+
     m_data = std::move(next);
     m_usingDefaults = false;
     m_hasLoadedValidConfig = true;
@@ -634,6 +679,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setDecorationMode(m_data.decorationMode);
     compositor.setDecorationStyle(m_data.decorationStyle);
     compositor.setEffectsConfig(m_data.effects);
+    compositor.setWorkspaceGridConfig(m_data.workspaces);
     compositor.setVrrMode(m_data.vrrMode);
     compositor.setAllowTearing(m_data.allowTearing);
     compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits));
@@ -760,6 +806,13 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     plug.insert(QStringLiteral("timeoutMs"), m_data.plugins.timeoutMs);
     plug.insert(QStringLiteral("memoryCapMiB"), m_data.plugins.memoryCapMiB);
 
+    QVariantMap wsMap;
+    wsMap.insert(QStringLiteral("mode"),
+                 m_data.workspaces.mode == WorkspaceSwitchMode::PerOutput ? QStringLiteral("per-output")
+                                                                          : QStringLiteral("global"));
+    wsMap.insert(QStringLiteral("rows"), static_cast<int>(m_data.workspaces.rows));
+    wsMap.insert(QStringLiteral("columns"), static_cast<int>(m_data.workspaces.columns));
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
@@ -770,6 +823,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     root.insert(QStringLiteral("effects"), fx);
     root.insert(QStringLiteral("input"), inp);
     root.insert(QStringLiteral("plugins"), plug);
+    root.insert(QStringLiteral("workspaces"), wsMap);
     root.insert(QStringLiteral("xwayland"), xw);
     root.insert(QStringLiteral("session"), sess);
     root.insert(QStringLiteral("bindCount"), static_cast<int>(m_data.binds.size() + m_cliBinds.size()));

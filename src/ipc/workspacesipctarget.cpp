@@ -104,6 +104,29 @@ ViewId WorkspacesIpcTarget::resolveView(const QString& windowId) const noexcept
     return {};
 }
 
+OutputId WorkspacesIpcTarget::resolveOutput(const QString& output) const noexcept
+{
+    if (!m_compositor || output.isEmpty()) {
+        return {};
+    }
+    const QByteArray utf8 = output.toUtf8();
+    const std::string_view sv(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    for (const OutputId oid : m_compositor->outputs().ids()) {
+        if (const OutputCold* const oc = m_compositor->outputs().cold(oid); oc && oc->name == sv) {
+            return oid;
+        }
+    }
+    bool ok = false;
+    const quint64 raw = output.toULongLong(&ok);
+    if (ok && raw != 0) {
+        const OutputId oid{raw};
+        if (m_compositor->outputs().alive(oid)) {
+            return oid;
+        }
+    }
+    return {};
+}
+
 QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
 {
     if (!m_compositor || !id.isValid()) {
@@ -116,8 +139,22 @@ QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
     }
     int windowCount = 0;
     for (const ViewId vid : m_compositor->views().ids()) {
-        if (const ViewHot* const vh = m_compositor->views().hot(vid); vh && vh->mapped && vh->workspace == id) {
+        const ViewHot* const vh = m_compositor->views().hot(vid);
+        if (!vh || !vh->mapped) {
+            continue;
+        }
+        if (m_compositor->workspaceSwitchMode() == WorkspaceSwitchMode::PerOutput && wh->output.isValid()
+            && vh->output.isValid() && vh->output != wh->output) {
+            continue;
+        }
+        if (m_compositor->isViewOnWorkspace(vid, id)) {
             ++windowCount;
+        }
+    }
+    QString outputName;
+    if (wh->output.isValid()) {
+        if (const OutputCold* const oc = m_compositor->outputs().cold(wh->output)) {
+            outputName = toQString(oc->name);
         }
     }
     return QVariantMap{
@@ -125,6 +162,9 @@ QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
         {QStringLiteral("uuid"), toQString(wc->uuid)},
         {QStringLiteral("number"), static_cast<int>(wh->number)},
         {QStringLiteral("name"), toQString(wc->name)},
+        {QStringLiteral("output"), outputName},
+        {QStringLiteral("row"), static_cast<int>(wh->row)},
+        {QStringLiteral("column"), static_cast<int>(wh->column)},
         {QStringLiteral("active"), wh->active},
         {QStringLiteral("windowCount"), windowCount},
     };
@@ -142,6 +182,53 @@ QVariantList WorkspacesIpcTarget::list()
     return result;
 }
 
+QVariantMap WorkspacesIpcTarget::grid()
+{
+    if (!m_compositor) {
+        return {};
+    }
+    const WorkspaceGridConfig cfg = m_compositor->workspaceGridConfig();
+    return QVariantMap{
+        {QStringLiteral("mode"),
+         cfg.mode == WorkspaceSwitchMode::PerOutput ? QStringLiteral("per-output") : QStringLiteral("global")},
+        {QStringLiteral("rows"), static_cast<int>(cfg.rows)},
+        {QStringLiteral("columns"), static_cast<int>(cfg.columns)},
+    };
+}
+
+bool WorkspacesIpcTarget::setMode(const QString& mode)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QString norm = mode.trimmed().toLower();
+    if (norm == QLatin1String("global") || norm == QLatin1String("global-sync")) {
+        m_compositor->setWorkspaceSwitchMode(WorkspaceSwitchMode::GlobalSync);
+        return true;
+    }
+    if (norm == QLatin1String("per-output") || norm == QLatin1String("per_output")) {
+        m_compositor->setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        return true;
+    }
+    sendErrorReply(QStringLiteral("Unknown workspace mode: %1").arg(mode));
+    return false;
+}
+
+bool WorkspacesIpcTarget::setGrid(int rows, int columns)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    if (rows < 1 || columns < 0) {
+        sendErrorReply(QStringLiteral("Grid rows must be >= 1 and columns must be >= 0"));
+        return false;
+    }
+    m_compositor->setWorkspaceGrid(static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns));
+    return true;
+}
+
 bool WorkspacesIpcTarget::activate(const QString& workspace)
 {
     const WorkspaceId wid = resolveWorkspace(workspace);
@@ -150,6 +237,45 @@ bool WorkspacesIpcTarget::activate(const QString& workspace)
         return false;
     }
     return m_compositor->activateWorkspace(wid);
+}
+
+bool WorkspacesIpcTarget::activateOnOutput(const QString& workspace, const QString& output)
+{
+    const WorkspaceId wid = resolveWorkspace(workspace);
+    const OutputId oid = resolveOutput(output);
+    if (!m_compositor || !wid.isValid() || (!output.isEmpty() && !oid.isValid())) {
+        sendErrorReply(QStringLiteral("Unknown workspace '%1' or output '%2'").arg(workspace, output));
+        return false;
+    }
+    return m_compositor->activateWorkspace(wid, oid);
+}
+
+bool WorkspacesIpcTarget::activateDirection(const QString& direction, const QString& output, bool wrap)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const OutputId oid = output.isEmpty() ? OutputId{} : resolveOutput(output);
+    if (!output.isEmpty() && !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(output));
+        return false;
+    }
+    const QString norm = direction.trimmed().toLower();
+    WorkspaceDirection dir = WorkspaceDirection::Right;
+    if (norm == QLatin1String("left")) {
+        dir = WorkspaceDirection::Left;
+    } else if (norm == QLatin1String("right")) {
+        dir = WorkspaceDirection::Right;
+    } else if (norm == QLatin1String("up")) {
+        dir = WorkspaceDirection::Up;
+    } else if (norm == QLatin1String("down")) {
+        dir = WorkspaceDirection::Down;
+    } else {
+        sendErrorReply(QStringLiteral("Unknown direction: %1").arg(direction));
+        return false;
+    }
+    return m_compositor->activateWorkspaceInDirection(dir, oid, wrap);
 }
 
 QVariantMap WorkspacesIpcTarget::create(const QString& name)
@@ -161,6 +287,23 @@ QVariantMap WorkspacesIpcTarget::create(const QString& name)
     const QByteArray utf8 = name.toUtf8();
     const WorkspaceId wid =
         m_compositor->createWorkspace(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    return describeWorkspace(wid);
+}
+
+QVariantMap WorkspacesIpcTarget::createOnOutput(const QString& name, const QString& output)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return {};
+    }
+    const OutputId oid = output.isEmpty() ? OutputId{} : resolveOutput(output);
+    if (!output.isEmpty() && !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(output));
+        return {};
+    }
+    const QByteArray utf8 = name.toUtf8();
+    const WorkspaceId wid =
+        m_compositor->createWorkspace(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), oid);
     return describeWorkspace(wid);
 }
 
@@ -187,6 +330,66 @@ bool WorkspacesIpcTarget::moveWindow(const QString& windowId, const QString& wor
         return false;
     }
     return m_compositor->moveViewToWorkspace(vid, wid);
+}
+
+bool WorkspacesIpcTarget::pinWindow(const QString& windowId, const QString& workspace)
+{
+    const ViewId vid = resolveView(windowId);
+    const WorkspaceId wid = resolveWorkspace(workspace);
+    if (!m_compositor || !vid.isValid() || !wid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window '%1' or workspace '%2'").arg(windowId, workspace));
+        return false;
+    }
+    return m_compositor->pinViewToWorkspace(vid, wid);
+}
+
+bool WorkspacesIpcTarget::unpinWindow(const QString& windowId, const QString& workspace)
+{
+    const ViewId vid = resolveView(windowId);
+    const WorkspaceId wid = resolveWorkspace(workspace);
+    if (!m_compositor || !vid.isValid() || !wid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window '%1' or workspace '%2'").arg(windowId, workspace));
+        return false;
+    }
+    if (!m_compositor->unpinViewFromWorkspace(vid, wid)) {
+        sendErrorReply(QStringLiteral("Cannot unpin window '%1' from its only workspace").arg(windowId));
+        return false;
+    }
+    return true;
+}
+
+bool WorkspacesIpcTarget::setWindowWorkspaces(const QString& windowId, const QStringList& workspaces)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    std::vector<WorkspaceId> resolved;
+    resolved.reserve(static_cast<std::size_t>(workspaces.size()));
+    for (const QString& wsStr : workspaces) {
+        const WorkspaceId wid = resolveWorkspace(wsStr);
+        if (!wid.isValid()) {
+            sendErrorReply(QStringLiteral("Unknown workspace: %1").arg(wsStr));
+            return false;
+        }
+        resolved.push_back(wid);
+    }
+    if (resolved.empty() || !m_compositor->setViewWorkspaces(vid, resolved)) {
+        sendErrorReply(QStringLiteral("Window must be assigned to at least one valid workspace"));
+        return false;
+    }
+    return true;
+}
+
+bool WorkspacesIpcTarget::setWindowSticky(const QString& windowId, bool sticky)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    return m_compositor->setViewSticky(vid, sticky);
 }
 
 } // namespace Phosphor

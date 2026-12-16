@@ -186,13 +186,20 @@ void PhosphorHost::notifyOutputRemoved(OutputId id)
 void PhosphorHost::notifyCurrentDesktopChanged(WorkspaceId activeWorkspace)
 {
     QString desktopUuid;
+    PhosphorCompositor::OutputId targetOutput{};
     if (m_compositor) {
         if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(activeWorkspace)) {
             desktopUuid = toQString(wc->uuid);
         }
+        if (m_compositor->workspaceSwitchMode() == WorkspaceSwitchMode::PerOutput) {
+            if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(activeWorkspace);
+                wh && wh->output.isValid()) {
+                targetOutput = toOutputId(wh->output);
+            }
+        }
     }
-    dispatchToObservers([&desktopUuid](IHostObserver* obs) {
-        obs->onCurrentDesktopChanged(desktopUuid, PhosphorCompositor::OutputId{});
+    dispatchToObservers([&desktopUuid, targetOutput](IHostObserver* obs) {
+        obs->onCurrentDesktopChanged(desktopUuid, targetOutput);
     });
 }
 
@@ -244,8 +251,10 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
         snap.screenId = PhosphorScreens::ScreenIdentity::idForName(toQString(oc->name));
     }
 
-    if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(vh->workspace)) {
-        snap.desktops.push_back(toQString(wc->uuid));
+    for (const WorkspaceId wid : m_compositor->viewWorkspaces(vid)) {
+        if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(wid)) {
+            snap.desktops.push_back(toQString(wc->uuid));
+        }
     }
 
     WindowRoleFlags role = WindowRoleFlags::Normal;
@@ -439,7 +448,10 @@ QString PhosphorHost::currentDesktop(PhosphorCompositor::OutputId outputId) cons
     if (outputId.isValid() && !isOutputAlive(outputId)) {
         return {};
     }
-    if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(m_compositor->activeWorkspace())) {
+    const WorkspaceId activeWs = outputId.isValid()
+        ? m_compositor->activeWorkspaceForOutput(toCompositorOutputId(outputId))
+        : m_compositor->activeWorkspace();
+    if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(activeWs)) {
         return toQString(wc->uuid);
     }
     return {};
