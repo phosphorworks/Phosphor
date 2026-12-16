@@ -503,6 +503,8 @@ add_library(phosphor_gpu STATIC
     src/gpu/ssdchromecache.cpp
     src/gpu/SurfaceDecorationController.h
     src/gpu/surfacedecorationcontroller.cpp
+    src/gpu/PointerTrailController.h
+    src/gpu/pointertrailcontroller.cpp
     src/gpu/RenderTargetPool.h
     src/gpu/rendertargetpool.cpp
     src/gpu/HeadlessSwapchain.h
@@ -545,6 +547,7 @@ target_link_libraries(phosphor_gpu
         PhosphorAnimation::Shaders
         PhosphorFsLoader::PhosphorFsLoader
         PhosphorPaths::PhosphorPaths
+        PhosphorPointer::PhosphorPointer
         PhosphorRendering::Core
         PhosphorShaders::PhosphorShaders
         PhosphorSurface::PhosphorSurface

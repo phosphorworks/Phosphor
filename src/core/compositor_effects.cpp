@@ -2320,7 +2320,8 @@ void Compositor::populatePlanAccessibilityFields(const OutputHot& oh, OutputFram
 void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh,
                                           OutputFramePlan& outPass) const noexcept
 {
-    const bool hwCursor = !m_accessibility.hasPostPass() && m_backend && m_backend->usesHardwareCursor(outputId);
+    const bool hwCursor = !m_accessibility.hasPostPass() && !isPointerForcingSoftwareCursor(outputId) && m_backend
+        && m_backend->usesHardwareCursor(outputId);
     if (hwCursor || !m_cursor.visible || m_cursor.width <= 0 || m_cursor.height <= 0) {
         return;
     }
@@ -2343,6 +2344,7 @@ void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh
     cursorItem.dstPixels = cursorPx;
     cursorItem.opacity = 1.0f;
     cursorItem.opaque = false;
+    cursorItem.isSoftwareCursor = true;
     if (m_cursor.surface.isValid()) {
         if (const SurfaceHot* const csh = m_surfaces.hot(m_cursor.surface); csh && csh->committed.mapped) {
             if (csh->committed.isSinglePixel) {

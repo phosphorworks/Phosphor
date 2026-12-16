@@ -9,6 +9,8 @@
 #include <gpu/UserTextureCache.h>
 
 #include <PhosphorAnimation/AnimationUniformExtension.h>
+#include <PhosphorPointer/PointerShaderUniforms.h>
+#include <PhosphorPointer/PointerUniformExtension.h>
 #include <PhosphorRendering/ShaderPass.h>
 #include <PhosphorShaders/BaseUniforms.h>
 #include <PhosphorSurface/SurfaceShaderUniforms.h>
@@ -201,6 +203,7 @@ private:
     {
         std::unique_ptr<PhosphorRendering::ShaderPass> pass;
         std::shared_ptr<PhosphorAnimation::AnimationUniformExtension> extension;
+        std::shared_ptr<PhosphorPointerShaders::PointerUniformExtension> pointerExtension;
         CustomShaderUniformProfile uniformProfile = CustomShaderUniformProfile::Animation;
         std::array<QRhiTexture*, 4> boundUserTex{nullptr, nullptr, nullptr, nullptr};
         QRhiTexture* boundBackdropTex = nullptr;
@@ -217,6 +220,8 @@ private:
 
     static constexpr std::size_t kCombinedUboBytes =
         sizeof(PhosphorShaders::BaseUniforms) + 704u; // BaseUniforms (672) + AnimationUniformExtension (704) = 1376
+    static_assert(sizeof(PhosphorShaders::BaseUniforms) + sizeof(PhosphorPointerShaders::PointerUniformsTail)
+                  <= kCombinedUboBytes);
     static constexpr std::uint64_t kMultipassIdleRetireFrames = 120u;
 
     bool ensureBaseGpuResources();
@@ -228,12 +233,14 @@ private:
                              QRhiTexture* backdropTex, QRhiSampler* backdropSampler, std::uint64_t frameSerial);
     bool uploadAudioSpectrumIfDirty(QRhi* rhi, QRhiResourceUpdateBatch* batch, std::uint64_t frameSerial);
     void drainRetiredMultipass(std::uint64_t completedGpuSerial);
-    void fillSinglePassUbo(const CustomShaderDrawData& data, float itemOpacity, bool effectiveHdr, bool backdropBound,
+    void fillSinglePassUbo(const CustomShaderDrawData& data, std::span<const PointerTrailDrawData> pointerTrails,
+                           float itemOpacity, bool effectiveHdr, bool backdropBound, bool userTex0Bound,
                            const std::array<float, 4>& dateVec, const std::array<QSize, 4>& texSizes, int audioBars,
                            char* dstBytes) const;
     bool prepareDrawList(std::span<const QuadDrawItem> draws, std::span<const CustomShaderDrawData> customDraws,
-                         std::uint32_t outputKeyRaw, double planScale, bool effectiveHdr, QRhiCommandBuffer* cb,
-                         QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
+                         std::span<const PointerTrailDrawData> pointerTrails, std::uint32_t outputKeyRaw,
+                         double planScale, bool effectiveHdr, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
+                         QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
                          std::uint64_t frameSerial);
     void resolveSlotTextures(const QuadDrawItem& item, const CustomShaderDrawData& data,
                              const CustomTextureLookup& texLookup, std::uint64_t frameSerial,

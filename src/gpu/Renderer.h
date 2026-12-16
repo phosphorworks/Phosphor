@@ -215,6 +215,31 @@ public:
         m_surfaceDeviceResetUserData = userData;
     }
 
+    /// Register an optional pre-frame callback for PointerTrailController (updates pointer liveness,
+    /// hardware cursor override, and damage before visibility and cursor sync).
+    void setPointerPreFrameCallback(PreFrameCallback cb, void* userData) noexcept
+    {
+        m_pointerPreFrameCb = cb;
+        m_pointerPreFrameUserData = userData;
+    }
+
+    /// Register an optional plan-augment callback for PointerTrailController (emits below/above
+    /// pointer shader passes around the cursor draw item).
+    void setPointerAugmentCallback(PlanAugmentCallback cb, void* userData) noexcept
+    {
+        m_pointerAugmentCb = cb;
+        m_pointerAugmentUserData = userData;
+    }
+
+    /// Register optional device-reset callbacks for PointerTrailController.
+    void setPointerDeviceResetCallbacks(BeforeDeviceResetCallback beforeCb, AfterDeviceResetCallback afterCb,
+                                        void* userData) noexcept
+    {
+        m_pointerBeforeDeviceResetCb = beforeCb;
+        m_pointerAfterDeviceResetCb = afterCb;
+        m_pointerDeviceResetUserData = userData;
+    }
+
     /// Current monotonic frame serial (useful for deferred GPU resource retirement).
     [[nodiscard]] std::uint64_t frameSerial() const noexcept
     {
@@ -573,6 +598,7 @@ private:
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_set<OutputId> m_lastPresentedWasDirectScanout;
     std::unordered_set<OutputId> m_lastPresentedUsedOverlay;
+    std::unordered_set<OutputId> m_lastPresentedHadPointerTrail;
     std::unordered_map<OutputId, RectI> m_lastOverlayRectPx;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
     std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
@@ -600,6 +626,13 @@ private:
     BeforeDeviceResetCallback m_surfaceBeforeDeviceResetCb = nullptr;
     AfterDeviceResetCallback m_surfaceAfterDeviceResetCb = nullptr;
     void* m_surfaceDeviceResetUserData = nullptr;
+    PreFrameCallback m_pointerPreFrameCb = nullptr;
+    void* m_pointerPreFrameUserData = nullptr;
+    PlanAugmentCallback m_pointerAugmentCb = nullptr;
+    void* m_pointerAugmentUserData = nullptr;
+    BeforeDeviceResetCallback m_pointerBeforeDeviceResetCb = nullptr;
+    AfterDeviceResetCallback m_pointerAfterDeviceResetCb = nullptr;
+    void* m_pointerDeviceResetUserData = nullptr;
     CustomShaderRenderer m_customShaders;
     bool m_pendingDeviceLost = false;
     std::vector<BufferId> m_frameDmabufScratch;

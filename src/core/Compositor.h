@@ -623,6 +623,16 @@ struct OverlayInputHooks
                   std::uint32_t mods, std::string_view utf8Text, bool pressed) = nullptr;
 };
 
+/// Plain function-pointer observer for pointer motion, button, and output-removal events (no QObject in core).
+struct PointerObserver
+{
+    void* userData = nullptr;
+    void (*onPointerMotion)(void* userData, std::uint32_t timeMs, double globalX, double globalY) = nullptr;
+    void (*onPointerButton)(void* userData, std::uint32_t timeMs, std::uint32_t button, bool pressed, double globalX,
+                            double globalY) = nullptr;
+    void (*onOutputRemoved)(void* userData, OutputId outputId) = nullptr;
+};
+
 /// Plain function-pointer bridge between Qt-free phosphor_core and phosphor_xwayland.
 struct XwaylandHooks
 {
@@ -952,6 +962,25 @@ public:
         return m_cursor;
     }
 
+    void setPointerObserver(const PointerObserver& observer) noexcept
+    {
+        m_pointerObserver = observer;
+    }
+    void setPointerForceSoftwareCursor(OutputId outputId, bool force);
+    void clearPointerForceSoftwareCursor() noexcept;
+    [[nodiscard]] bool isPointerForcingSoftwareCursor(OutputId outputId) const noexcept;
+    void setPointerTrailActive(OutputId outputId, bool active);
+    void clearPointerTrailActive() noexcept;
+    [[nodiscard]] bool hasActivePointerTrail(OutputId outputId) const noexcept;
+    void setPointerNeedsCursorSprite(bool needed) noexcept
+    {
+        m_pointerNeedsCursorSprite = needed;
+    }
+    [[nodiscard]] bool pointerNeedsCursorSprite() const noexcept
+    {
+        return m_pointerNeedsCursorSprite;
+    }
+
     void setDebugRenderMode(DebugRenderMode mode) noexcept;
     [[nodiscard]] DebugRenderMode debugRenderMode() const noexcept
     {
@@ -1257,6 +1286,7 @@ public:
 
     [[nodiscard]] bool isViewMaximized(ViewId viewId) const noexcept;
     [[nodiscard]] bool isViewFullscreen(ViewId viewId) const noexcept;
+    [[nodiscard]] bool outputHasFullscreenView(OutputId outputId) const noexcept;
     [[nodiscard]] ViewSizeHints effectiveViewSizeHints(ViewId viewId) const noexcept;
 
     bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false,
@@ -2124,6 +2154,10 @@ private:
     std::uint64_t m_hwCursorContentSerial = 0;
     bool m_hwCursorCachedFallback = false;
     bool m_hwCursorValid = false;
+    PointerObserver m_pointerObserver{};
+    std::vector<OutputId> m_pointerForceSwCursorOutputs;
+    std::vector<OutputId> m_pointerActiveTrailOutputs;
+    bool m_pointerNeedsCursorSprite = false;
     DebugRenderMode m_debugMode = DebugRenderMode::None;
     std::array<float, 4> m_backgroundColor{0.05f, 0.06f, 0.09f, 1.0f};
     std::optional<std::uint64_t> m_clockOverrideNs;

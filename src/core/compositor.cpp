@@ -454,6 +454,9 @@ void Compositor::shutdown()
     m_cursor = SoftwareCursorState{};
     m_compositorCursorShape = 0;
     m_cursorHiddenByClient = false;
+    m_pointerForceSwCursorOutputs.clear();
+    m_pointerActiveTrailOutputs.clear();
+    m_pointerNeedsCursorSprite = false;
     m_sessionLocked = false;
     m_sessionLockLatchedNotified = false;
     m_ssdConsumedButtonCount = 0;
@@ -1130,6 +1133,11 @@ bool Compositor::removeOutput(OutputId id)
     if (m_observer.onOutputRemoved) {
         m_observer.onOutputRemoved(m_observer.userData, id);
     }
+    if (m_pointerObserver.onOutputRemoved) {
+        m_pointerObserver.onOutputRemoved(m_pointerObserver.userData, id);
+    }
+    setPointerForceSoftwareCursor(id, false);
+    setPointerTrailActive(id, false);
     if (m_placementObserver.onOutputAboutToBeRemoved) {
         m_placementObserver.onOutputAboutToBeRemoved(m_placementObserver.userData, id);
     }
@@ -4443,17 +4451,17 @@ void Compositor::syncBackendHardwareCursor()
     }
 
     const bool forceSoftwareCursor = m_accessibility.hasPostPass();
-    SoftwareCursorState hwCursorState = m_cursor;
-    if (forceSoftwareCursor) {
-        hwCursorState.visible = false;
-    }
-    const std::uint8_t* const pixelPtr = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorPixels.data() : nullptr;
-    const std::int32_t pW = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorWidth : 0;
-    const std::int32_t pH = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorHeight : 0;
-    const std::int32_t pStride = (!forceSoftwareCursor && pixelsUsable) ? m_hwCursorStride : 0;
+    SoftwareCursorState hiddenCursorState = m_cursor;
+    hiddenCursorState.visible = false;
 
     bool allEnabledUseHwCursor = !forceSoftwareCursor && !m_outputs.empty();
     for (const OutputId oid : m_outputs.ids()) {
+        const bool outputForceSw = forceSoftwareCursor || isPointerForcingSoftwareCursor(oid);
+        const SoftwareCursorState& hwCursorState = outputForceSw ? hiddenCursorState : m_cursor;
+        const std::uint8_t* const pixelPtr = (!outputForceSw && pixelsUsable) ? m_hwCursorPixels.data() : nullptr;
+        const std::int32_t pW = (!outputForceSw && pixelsUsable) ? m_hwCursorWidth : 0;
+        const std::int32_t pH = (!outputForceSw && pixelsUsable) ? m_hwCursorHeight : 0;
+        const std::int32_t pStride = (!outputForceSw && pixelsUsable) ? m_hwCursorStride : 0;
         const bool hadHwCursor = m_backend->usesHardwareCursor(oid);
         const bool nowHwCursor =
             m_backend->updateHardwareCursor(oid, hwCursorState, pixelPtr, pW, pH, pStride, m_hwCursorContentSerial);
@@ -4468,13 +4476,89 @@ void Compositor::syncBackendHardwareCursor()
     }
 
     // Release the client's SHM cursor wl_buffer once hardware cursor owns the copied pixels
-    // on every active output (otherwise Renderer::uploadSurfaceShm will release it).
-    if (pixelsUsable && allEnabledUseHwCursor && m_cursor.surface.isValid()) {
+    // on every active output (unless a live pointer shader pack needs the GPU cursor texture).
+    if (pixelsUsable && allEnabledUseHwCursor && !m_pointerNeedsCursorSprite && m_cursor.surface.isValid()) {
         if (const SurfaceHot* const csh = m_surfaces.hot(m_cursor.surface);
             csh && csh->committed.isShm && csh->committed.shmUploadNeeded) {
             markSurfaceShmUploaded(m_cursor.surface);
         }
     }
+}
+
+void Compositor::setPointerForceSoftwareCursor(OutputId outputId, bool force)
+{
+    if (!outputId.isValid()) {
+        return;
+    }
+    const auto it = std::find(m_pointerForceSwCursorOutputs.begin(), m_pointerForceSwCursorOutputs.end(), outputId);
+    if (force) {
+        if (it == m_pointerForceSwCursorOutputs.end()) {
+            m_pointerForceSwCursorOutputs.push_back(outputId);
+        }
+    } else if (it != m_pointerForceSwCursorOutputs.end()) {
+        m_pointerForceSwCursorOutputs.erase(it);
+    }
+}
+
+void Compositor::clearPointerForceSoftwareCursor() noexcept
+{
+    m_pointerForceSwCursorOutputs.clear();
+}
+
+bool Compositor::isPointerForcingSoftwareCursor(OutputId outputId) const noexcept
+{
+    if (!outputId.isValid()) {
+        return false;
+    }
+    return std::find(m_pointerForceSwCursorOutputs.begin(), m_pointerForceSwCursorOutputs.end(), outputId)
+        != m_pointerForceSwCursorOutputs.end();
+}
+
+void Compositor::setPointerTrailActive(OutputId outputId, bool active)
+{
+    if (!outputId.isValid()) {
+        return;
+    }
+    const auto it = std::find(m_pointerActiveTrailOutputs.begin(), m_pointerActiveTrailOutputs.end(), outputId);
+    if (active) {
+        if (it == m_pointerActiveTrailOutputs.end()) {
+            m_pointerActiveTrailOutputs.push_back(outputId);
+        }
+    } else if (it != m_pointerActiveTrailOutputs.end()) {
+        m_pointerActiveTrailOutputs.erase(it);
+    }
+}
+
+void Compositor::clearPointerTrailActive() noexcept
+{
+    m_pointerActiveTrailOutputs.clear();
+}
+
+bool Compositor::hasActivePointerTrail(OutputId outputId) const noexcept
+{
+    if (!outputId.isValid()) {
+        return false;
+    }
+    return std::find(m_pointerActiveTrailOutputs.begin(), m_pointerActiveTrailOutputs.end(), outputId)
+        != m_pointerActiveTrailOutputs.end();
+}
+
+bool Compositor::outputHasFullscreenView(OutputId outputId) const noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn) {
+        return false;
+    }
+    for (const ViewId vid : m_stackingOrder) {
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !isViewVisibleOnActiveWorkspace(vid) || !isViewFullscreen(vid)) {
+            continue;
+        }
+        if (vh->geometry.intersects(oh->logicalGeometry)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void Compositor::finishFrame(std::uint32_t timestampMs)
@@ -5276,6 +5360,9 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     m_input.setPointerPosition(globalX, globalY);
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(globalX, globalY);
+    if (m_pointerObserver.onPointerMotion) {
+        m_pointerObserver.onPointerMotion(m_pointerObserver.userData, timeMs, globalX, globalY);
+    }
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         updateInteractiveGrabMotion(globalX, globalY);
         return;
@@ -5328,6 +5415,9 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     m_input.setPointerPosition(nextX, nextY);
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(nextX, nextY);
+    if (m_pointerObserver.onPointerMotion) {
+        m_pointerObserver.onPointerMotion(m_pointerObserver.userData, timeMs, nextX, nextY);
+    }
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         updateInteractiveGrabMotion(nextX, nextY);
         return;
@@ -5355,6 +5445,10 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         return;
     }
     notifyUserActivity();
+    if (m_pointerObserver.onPointerButton) {
+        m_pointerObserver.onPointerButton(m_pointerObserver.userData, timeMs, button, pressed, m_input.pointerX(),
+                                          m_input.pointerY());
+    }
     if (m_wlDataDevice.isDragActive()) {
         if (!pressed && m_input.pressedButtons().empty()) {
             m_wlDataDevice.onPointerButtonReleased();
@@ -9085,6 +9179,10 @@ DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
         }
         return plan;
     }
+    if (hasActivePointerTrail(outputId)) {
+        updateOutputScanoutDebounce(outputId, plan);
+        return plan;
+    }
 
     const RectI outputBounds = oh->logicalGeometry;
     const OutputCold* const oc = m_outputs.cold(outputId);
@@ -9092,7 +9190,8 @@ DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
     const bool gammaLutActive = !hwGamma && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
 
     bool cursorOnOutput = false;
-    const bool hwCursor = !m_accessibility.hasPostPass() && m_backend && m_backend->usesHardwareCursor(outputId);
+    const bool hwCursor = !m_accessibility.hasPostPass() && !isPointerForcingSoftwareCursor(outputId) && m_backend
+        && m_backend->usesHardwareCursor(outputId);
     if (!hwCursor && m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
         const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                   m_cursor.width, m_cursor.height};

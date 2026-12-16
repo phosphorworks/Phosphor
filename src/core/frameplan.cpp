@@ -139,7 +139,8 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
         return plan;
     }
     if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActive()
-        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || compositor.hasActivePointerTrail(outputId) || compositor.hasAccessibilityPostPass()
+        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -331,7 +332,8 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
         return plan;
     }
     if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActive()
-        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || compositor.hasActivePointerTrail(outputId) || compositor.hasAccessibilityPostPass()
+        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -1018,8 +1020,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     // Software cursor drawn on top of all scene layers when intersecting this output
     // (omitted when the backend is actively displaying the hardware cursor plane).
     bool cursorOnOutput = false;
-    const bool hwCursor = !compositor.hasAccessibilityPostPass() && compositor.backend()
-        && compositor.backend()->usesHardwareCursor(outputId);
+    const bool hwCursor = !compositor.hasAccessibilityPostPass() && !compositor.isPointerForcingSoftwareCursor(outputId)
+        && compositor.backend() && compositor.backend()->usesHardwareCursor(outputId);
     if (!hwCursor && cursor.visible && cursor.width > 0 && cursor.height > 0) {
         const RectI cursorLogical{cursor.logicalX - cursor.hotspotX, cursor.logicalY - cursor.hotspotY, cursor.width,
                                   cursor.height};
@@ -1037,6 +1039,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 cursorItem.dstPixels = cursorPx;
                 cursorItem.opacity = 1.0f;
                 cursorItem.opaque = false;
+                cursorItem.isSoftwareCursor = true;
                 if (cursor.surface.isValid()) {
                     if (const SurfaceHot* const csh = compositor.surfaces().hot(cursor.surface);
                         csh && csh->committed.mapped) {

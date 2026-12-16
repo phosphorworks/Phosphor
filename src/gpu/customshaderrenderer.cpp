@@ -664,9 +664,11 @@ bool CustomShaderRenderer::uploadAudioSpectrumIfDirty(QRhi* rhi, QRhiResourceUpd
     return true;
 }
 
-void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data, float itemOpacity, bool effectiveHdr,
-                                             bool backdropBound, const std::array<float, 4>& dateVec,
-                                             const std::array<QSize, 4>& texSizes, int audioBars, char* dstBytes) const
+void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data,
+                                             std::span<const PointerTrailDrawData> pointerTrails, float itemOpacity,
+                                             bool effectiveHdr, bool backdropBound, bool userTex0Bound,
+                                             const std::array<float, 4>& dateVec, const std::array<QSize, 4>& texSizes,
+                                             int audioBars, char* dstBytes) const
 {
     const float ySign = (m_device && m_device->rhi() && m_device->rhi()->isYUpInNDC()) ? -1.0f : 1.0f;
 
@@ -758,6 +760,31 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data, f
     base.iLegSeed = data.legSeed;
 
     std::memcpy(dstBytes, &base, sizeof(base));
+
+    if (data.uniformProfile == CustomShaderUniformProfile::Pointer) {
+        PhosphorPointerShaders::PointerUniformsTail tail{};
+        std::memset(&tail, 0, sizeof(tail));
+        constexpr float kNever = static_cast<float>(PhosphorPointerShaders::PointerShaderContract::kNeverSeconds);
+        tail.uPointerPress[2] = kNever;
+        tail.uPointerRelease[2] = kNever;
+        tail.uPointerState[1] = kNever;
+        tail.uPointerState[2] = 1.0f;
+        if (data.pointerTrailIndex >= 0 && static_cast<std::size_t>(data.pointerTrailIndex) < pointerTrails.size()) {
+            const PointerTrailDrawData& pt = pointerTrails[static_cast<std::size_t>(data.pointerTrailIndex)];
+            std::memcpy(tail.uPointerVelocity, pt.velocity.data(), sizeof(tail.uPointerVelocity));
+            std::memcpy(tail.uPointerPress, pt.press.data(), sizeof(tail.uPointerPress));
+            std::memcpy(tail.uPointerRelease, pt.release.data(), sizeof(tail.uPointerRelease));
+            std::memcpy(tail.uPointerState, pt.state.data(), sizeof(tail.uPointerState));
+            std::memcpy(tail.uCursorRect, pt.cursorRect.data(), sizeof(tail.uCursorRect));
+            std::memcpy(tail.uPointerFlags, pt.flags.data(), sizeof(tail.uPointerFlags));
+            tail.uPointerFlags[0] = (pt.hasSprite && userTex0Bound) ? 1.0f : 0.0f;
+            for (int i = 0; i < PhosphorPointerShaders::PointerShaderContract::kMaxTrailPoints; ++i) {
+                std::memcpy(tail.uPointerTrail[i], pt.trail[static_cast<std::size_t>(i)].data(), 4 * sizeof(float));
+            }
+        }
+        std::memcpy(dstBytes + sizeof(PhosphorShaders::BaseUniforms), &tail, sizeof(tail));
+        return;
+    }
 
     PhosphorAnimation::AnimationUniformExtension ext;
     ext.setISurfaceScreenPos(QVector4D(data.surfaceScreenPos[0], data.surfaceScreenPos[1], data.surfaceScreenPos[2],
@@ -872,20 +899,21 @@ bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCo
                                              QRhiRenderPassDescriptor* rpDesc, bool effectiveHdr,
                                              const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
-    return prepareDrawList(plan.draws, plan.customShaderDraws, plan.output.raw, plan.scale, effectiveHdr, cb, rt,
-                           rpDesc, texLookup, frameSerial);
+    return prepareDrawList(plan.draws, plan.customShaderDraws, plan.pointerTrailDraws, plan.output.raw, plan.scale,
+                           effectiveHdr, cb, rt, rpDesc, texLookup, frameSerial);
 }
 
 bool CustomShaderRenderer::prepareOffscreenDraws(const OffscreenPassPlan& plan, QRhiCommandBuffer* cb,
                                                  QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc,
                                                  const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
-    return prepareDrawList(plan.draws, plan.customShaderDraws, plan.targetId | (1u << 30u), plan.scale,
+    return prepareDrawList(plan.draws, plan.customShaderDraws, {}, plan.targetId | (1u << 30u), plan.scale,
                            /*effectiveHdr=*/false, cb, rt, rpDesc, texLookup, frameSerial);
 }
 
 bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                                            std::span<const CustomShaderDrawData> customDraws,
+                                           std::span<const PointerTrailDrawData> pointerTrails,
                                            std::uint32_t outputKeyRaw, double planScale, bool effectiveHdr,
                                            QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
                                            QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
@@ -1003,8 +1031,8 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
             }
             const std::uint32_t uboSlot = m_frameUboCursor++;
             char* const uboDst = m_uboStaging.data() + static_cast<std::size_t>(uboSlot) * m_uboStride;
-            fillSinglePassUbo(data, item.opacity, effectiveHdr, backdropTex != nullptr, dateVec, texSizes, audioBars,
-                              uboDst);
+            fillSinglePassUbo(data, pointerTrails, item.opacity, effectiveHdr, backdropTex != nullptr,
+                              userTex[0] != nullptr, dateVec, texSizes, audioBars, uboDst);
 
             PreparedCustomDraw prep;
             prep.drawIndex = drawIdx;
@@ -1046,6 +1074,7 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                 if (slot.pass) {
                     m_retiredMultipass.push_back(RetiredMultipass{std::move(slot.pass), frameSerial});
                     slot.extension.reset();
+                    slot.pointerExtension.reset();
                     slot.programId = 0;
                     slot.programGeneration = 0;
                 }
@@ -1054,9 +1083,16 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                     slot.pass = std::make_unique<PhosphorRendering::ShaderPass>(
                         std::make_unique<PhosphorSurfaceShaders::SurfaceUniformProfile>());
                     slot.extension.reset();
+                    slot.pointerExtension.reset();
+                } else if (data.uniformProfile == CustomShaderUniformProfile::Pointer) {
+                    slot.pass = std::make_unique<PhosphorRendering::ShaderPass>();
+                    slot.extension.reset();
+                    slot.pointerExtension = std::make_shared<PhosphorPointerShaders::PointerUniformExtension>();
+                    slot.pass->setUniformExtension(slot.pointerExtension);
                 } else {
                     slot.pass = std::make_unique<PhosphorRendering::ShaderPass>();
                     slot.extension = std::make_shared<PhosphorAnimation::AnimationUniformExtension>();
+                    slot.pointerExtension.reset();
                     slot.pass->setUniformExtension(slot.extension);
                 }
             }
@@ -1183,6 +1219,37 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                 slot.extension->setIWindowOpacity(data.windowOpacity);
                 slot.extension->setIHasSurfaceLayer(data.hasSurfaceLayer);
                 slot.extension->setIOutputLinearColor(data.outputLinearColor || effectiveHdr);
+            }
+
+            if (slot.pointerExtension) {
+                PhosphorPointerShaders::PointerFrameState fs;
+                if (data.pointerTrailIndex >= 0
+                    && static_cast<std::size_t>(data.pointerTrailIndex) < pointerTrails.size()) {
+                    const PointerTrailDrawData& pt = pointerTrails[static_cast<std::size_t>(data.pointerTrailIndex)];
+                    fs.velocity = QVector2D(pt.velocity[0], pt.velocity[1]);
+                    fs.filteredSpeed = static_cast<double>(pt.velocity[3]);
+                    fs.pressPos = QPointF(pt.press[0], pt.press[1]);
+                    fs.pressSecondsSince = static_cast<double>(pt.press[2]);
+                    fs.pressButton = static_cast<int>(std::lround(pt.press[3]));
+                    fs.releasePos = QPointF(pt.release[0], pt.release[1]);
+                    fs.releaseSecondsSince = static_cast<double>(pt.release[2]);
+                    fs.releaseButton = static_cast<int>(std::lround(pt.release[3]));
+                    fs.buttons = static_cast<int>(std::lround(pt.state[0]));
+                    fs.idleSeconds = static_cast<double>(pt.state[1]);
+                    fs.scale = static_cast<double>(pt.state[2] > 0.0f ? pt.state[2] : 1.0f);
+                    fs.trailCount = std::clamp(static_cast<int>(std::lround(pt.state[3])), 0,
+                                               PhosphorPointerShaders::PointerShaderContract::kMaxTrailPoints);
+                    fs.cursorRect = QRectF(pt.cursorRect[0], pt.cursorRect[1], pt.cursorRect[2], pt.cursorRect[3]);
+                    fs.hasSprite = pt.hasSprite && (userTex[0] != nullptr);
+                    fs.pressSeed = pt.flags[2];
+                    fs.releaseSeed = pt.flags[3];
+                    for (int i = 0; i < fs.trailCount; ++i) {
+                        const auto& tp = pt.trail[static_cast<std::size_t>(i)];
+                        fs.trail[static_cast<std::size_t>(i)] = QVector4D(tp[0], tp[1], tp[2], tp[3]);
+                    }
+                    slot.pointerExtension->setReachLogicalPx(static_cast<double>(pt.reachLogicalPx));
+                }
+                slot.pointerExtension->apply(fs);
             }
 
             const QRectF passRect(item.dstPixels.x, item.dstPixels.y, item.dstPixels.width, item.dstPixels.height);
