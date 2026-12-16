@@ -9,8 +9,14 @@
 
 #include <drm_fourcc.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
+
+#ifndef DMA_BUF_MAGIC
+#define DMA_BUF_MAGIC 0x444d4142UL
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -84,6 +90,20 @@ bool sameUnderlyingFile(int fdA, int fdB) noexcept
         return false;
     }
     return stA.st_dev == stB.st_dev && stA.st_ino == stB.st_ino;
+}
+
+bool isKernelDmabufFd(int fd) noexcept
+{
+    if (fd < 0) {
+        return false;
+    }
+    // Verify the file descriptor belongs to the kernel dma_buf pseudofilesystem.
+    // Software Vulkan drivers such as lavapipe can mmap plain memfds unless we reject them here.
+    struct statfs sfs{};
+    if (::fstatfs(fd, &sfs) != 0) {
+        return false;
+    }
+    return static_cast<unsigned long>(sfs.f_type) == static_cast<unsigned long>(DMA_BUF_MAGIC);
 }
 
 } // namespace
@@ -496,7 +516,7 @@ bool ClientDmabufPool::importYuvBuffer(BufferId bufferId, const ClientDmabufDesc
     };
 
     for (std::uint32_t p = 0; p < expectedPlanes; ++p) {
-        if (desc.planes[p].fd < 0 || desc.planes[p].stride == 0) {
+        if (!isKernelDmabufFd(desc.planes[p].fd) || desc.planes[p].stride == 0) {
             return cleanupFail();
         }
         const PlaneSpec& sp = specs[p];
@@ -801,7 +821,7 @@ bool ClientDmabufPool::importBuffer(BufferId bufferId, const ClientDmabufDesc& d
 
     std::array<VkSubresourceLayout, 4> planeLayouts{};
     for (std::uint32_t i = 0; i < desc.planeCount; ++i) {
-        if (desc.planes[i].fd < 0 || desc.planes[i].stride == 0) {
+        if (!isKernelDmabufFd(desc.planes[i].fd) || desc.planes[i].stride == 0) {
             ++m_stats.importFailures;
             return false;
         }
