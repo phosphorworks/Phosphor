@@ -839,6 +839,53 @@ set_property(TEST test_phase12_pointer_packs APPEND PROPERTY ENVIRONMENT_MODIFIC
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_phase12_rules_and_facet_sync
+    test_phase12_rules_and_facet_sync.cpp
+)
+add_dependencies(test_phase12_rules_and_facet_sync phosphor_wayland_backend)
+target_compile_definitions(test_phase12_rules_and_facet_sync
+    PRIVATE
+        "PHOSPHOR_ANIMATION_PACKS_DIR=\"${PHOSPHOR_ANIMATION_PACKS_DIR}\""
+        "PHOSPHOR_SURFACE_PACKS_DIR=\"${PHOSPHOR_SURFACE_PACKS_DIR}\""
+        "PHOSPHOR_POINTER_PACKS_DIR=\"${PHOSPHOR_POINTER_PACKS_DIR}\""
+        "PHOSPHOR_CURVES_DIR=\"${PHOSPHOR_CURVES_DIR}\""
+)
+target_link_libraries(test_phase12_rules_and_facet_sync
+    PRIVATE
+        phosphor_core
+        phosphor_session
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_placement
+        phosphor_ipc_targets
+        PhosphorAnimation::PhosphorAnimation
+        PhosphorEngineRules::PhosphorEngineRules
+        PhosphorEngineRuntime::PhosphorEngineRuntime
+        PhosphorIpc::PhosphorIpc
+        PhosphorRules::PhosphorRules
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase12_rules_and_facet_sync PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase12_rules_and_facet_sync COMMAND test_phase12_rules_and_facet_sync)
+phosphor_configure_test_properties(test_phase12_rules_and_facet_sync)
+set_tests_properties(test_phase12_rules_and_facet_sync PROPERTIES TIMEOUT 180)
+set_property(TEST test_phase12_rules_and_facet_sync APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_rules_and_facet_sync/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_phase12_rules_and_facet_sync APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 set(TEST_PHASE13A_EXTRA_HEADERS
     "${TEST_SESSION_LOCK_CLIENT_HDR}"
     "${TEST_SECURITY_CONTEXT_CLIENT_HDR}"

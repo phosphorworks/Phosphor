@@ -1,0 +1,1129 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <config/PhosphorConfig.h>
+#include <core/Compositor.h>
+#include <gpu/AnimationPackController.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/MotionRuntime.h>
+#include <gpu/PointerTrailController.h>
+#include <gpu/Renderer.h>
+#include <gpu/SurfaceDecorationController.h>
+#include <ipc/AccessibilityIpcTarget.h>
+#include <ipc/EffectsIpcTarget.h>
+#include <placement/PlacementController.h>
+
+#include <PhosphorAnimation/ProfilePaths.h>
+#include <PhosphorAnimation/Spring.h>
+#include <PhosphorEngineRules/ActionParams.h>
+#include <PhosphorEngineRules/ActionTypes.h>
+#include <PhosphorEngineRuntime/RuleService.h>
+#include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorRules/MatchExpression.h>
+#include <PhosphorRules/Rule.h>
+#include <PhosphorRules/RuleSet.h>
+
+#include "xdg-shell-client-protocol.h"
+
+#include <QColor>
+#include <QFile>
+#include <QGuiApplication>
+#include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QScopeGuard>
+#include <QtPlugin>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QUuid>
+
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <wayland-client.h>
+
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+namespace {
+
+using namespace Phosphor;
+
+struct ShmClientBuffer
+{
+    wl_buffer* buffer = nullptr;
+    wl_shm_pool* pool = nullptr;
+    void* data = nullptr;
+    std::size_t size = 0;
+    int fd = -1;
+
+    ~ShmClientBuffer()
+    {
+        destroy();
+    }
+
+    void destroy()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (data && data != MAP_FAILED) {
+            munmap(data, size);
+            data = nullptr;
+        }
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+
+    bool create(wl_shm* shm, int width, int height, std::uint32_t argbPixel, std::uint32_t fmt = WL_SHM_FORMAT_ARGB8888)
+    {
+        destroy();
+        if (!shm || width <= 0 || height <= 0) {
+            return false;
+        }
+        const int stride = width * 4;
+        size = static_cast<std::size_t>(stride) * static_cast<std::size_t>(height);
+        fd = memfd_create("phosphor-stage7-test", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, static_cast<off_t>(size)) < 0) {
+            destroy();
+            return false;
+        }
+        data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            data = nullptr;
+            destroy();
+            return false;
+        }
+        auto* px = static_cast<std::uint32_t*>(data);
+        const std::size_t count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        for (std::size_t i = 0; i < count; ++i) {
+            px[i] = argbPixel;
+        }
+        pool = wl_shm_create_pool(shm, fd, static_cast<int32_t>(size));
+        if (!pool) {
+            destroy();
+            return false;
+        }
+        buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, fmt);
+        if (!buffer) {
+            destroy();
+            return false;
+        }
+        return true;
+    }
+};
+
+struct Stage7WaylandClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+
+    double lastAxisValue = 0.0;
+    std::int32_t lastAxisValue120 = 0;
+    int axisEvents = 0;
+    int value120Events = 0;
+
+    static void onRegistryGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface,
+                                 std::uint32_t version)
+    {
+        auto* self = static_cast<Stage7WaylandClient*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            self->compositor = static_cast<wl_compositor*>(
+                wl_registry_bind(reg, name, &wl_compositor_interface, std::min(version, 4u)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            self->wmBase =
+                static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(version, 2u)));
+            static constexpr xdg_wm_base_listener kWmListener{
+                [](void*, xdg_wm_base* base, std::uint32_t serial) {
+                    xdg_wm_base_pong(base, serial);
+                },
+            };
+            xdg_wm_base_add_listener(self->wmBase, &kWmListener, self);
+        } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+            self->seat = static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(version, 8u)));
+            static constexpr wl_seat_listener kSeatListener{
+                [](void* d, wl_seat* s, std::uint32_t caps) {
+                    auto* cl = static_cast<Stage7WaylandClient*>(d);
+                    if ((caps & WL_SEAT_CAPABILITY_POINTER) != 0 && !cl->pointer) {
+                        cl->pointer = wl_seat_get_pointer(s);
+                        static wl_pointer_listener ptrListener{};
+                        ptrListener.enter = [](void*, wl_pointer*, std::uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t) {
+                        };
+                        ptrListener.leave = [](void*, wl_pointer*, std::uint32_t, wl_surface*) { };
+                        ptrListener.motion = [](void*, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t) { };
+                        ptrListener.button = [](void*, wl_pointer*, std::uint32_t, std::uint32_t, std::uint32_t,
+                                                std::uint32_t) { };
+                        ptrListener.axis = [](void* pd, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t val) {
+                            auto* c = static_cast<Stage7WaylandClient*>(pd);
+                            c->lastAxisValue = wl_fixed_to_double(val);
+                            ++c->axisEvents;
+                        };
+                        ptrListener.frame = [](void*, wl_pointer*) { };
+                        ptrListener.axis_source = [](void*, wl_pointer*, std::uint32_t) { };
+                        ptrListener.axis_stop = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+                        ptrListener.axis_discrete = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+                        ptrListener.axis_value120 = [](void* pd, wl_pointer*, std::uint32_t, std::int32_t v120) {
+                            auto* c = static_cast<Stage7WaylandClient*>(pd);
+                            c->lastAxisValue120 = v120;
+                            ++c->value120Events;
+                        };
+                        wl_pointer_add_listener(cl->pointer, &ptrListener, cl);
+                    }
+                },
+                [](void*, wl_seat*, const char*) { },
+            };
+            wl_seat_add_listener(self->seat, &kSeatListener, self);
+        }
+    }
+
+    bool connect(const std::string& socketName, Compositor& server)
+    {
+        display = wl_display_connect(socketName.c_str());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        static constexpr wl_registry_listener kRegListener{
+            &Stage7WaylandClient::onRegistryGlobal,
+            [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(registry, &kRegListener, this);
+        pump(server);
+        pump(server);
+        return compositor != nullptr && shm != nullptr && wmBase != nullptr;
+    }
+
+    void pump(Compositor& server, int rounds = 4)
+    {
+        if (!display) {
+            return;
+        }
+        const int fd = wl_display_get_fd(display);
+        for (int i = 0; i < rounds; ++i) {
+            wl_display_flush(display);
+            server.display().dispatchPending(0);
+            server.display().flushClients();
+            while (wl_display_prepare_read(display) != 0) {
+                (void)wl_display_dispatch_pending(display);
+            }
+            wl_display_flush(display);
+            pollfd pfd{fd, POLLIN, 0};
+            if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN) != 0) {
+                (void)wl_display_read_events(display);
+            } else {
+                wl_display_cancel_read(display);
+            }
+            (void)wl_display_dispatch_pending(display);
+        }
+        QCoreApplication::processEvents();
+    }
+
+    ~Stage7WaylandClient()
+    {
+        if (pointer) {
+            wl_pointer_destroy(pointer);
+        }
+        if (seat) {
+            wl_seat_destroy(seat);
+        }
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+        }
+        if (display) {
+            wl_display_disconnect(display);
+        }
+    }
+};
+
+struct MappedTestWindow
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurface = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    ShmClientBuffer buffer;
+    bool configured = false;
+
+    ~MappedTestWindow()
+    {
+        destroy();
+    }
+
+    void destroy()
+    {
+        buffer.destroy();
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurface) {
+            xdg_surface_destroy(xdgSurface);
+            xdgSurface = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+    }
+
+    bool map(Stage7WaylandClient& client, Compositor& server, const char* appId, const char* title, int w, int h,
+             std::uint32_t argbPixel)
+    {
+        surface = wl_compositor_create_surface(client.compositor);
+        xdgSurface = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
+        toplevel = xdg_surface_get_toplevel(xdgSurface);
+        if (!surface || !xdgSurface || !toplevel) {
+            return false;
+        }
+        static constexpr xdg_surface_listener kXdgSurfListener{
+            [](void* data, xdg_surface* xs, std::uint32_t serial) {
+                auto* self = static_cast<MappedTestWindow*>(data);
+                xdg_surface_ack_configure(xs, serial);
+                self->configured = true;
+            },
+        };
+        static constexpr xdg_toplevel_listener kToplevelListener{
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            [](void*, xdg_toplevel*) { },
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            [](void*, xdg_toplevel*, wl_array*) { },
+        };
+        xdg_surface_add_listener(xdgSurface, &kXdgSurfListener, this);
+        xdg_toplevel_add_listener(toplevel, &kToplevelListener, this);
+        if (appId) {
+            xdg_toplevel_set_app_id(toplevel, appId);
+        }
+        if (title) {
+            xdg_toplevel_set_title(toplevel, title);
+        }
+        wl_surface_commit(surface);
+        client.pump(server);
+        if (!buffer.create(client.shm, w, h, argbPixel)) {
+            return false;
+        }
+        wl_surface_attach(surface, buffer.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        client.pump(server);
+        return true;
+    }
+};
+
+[[nodiscard]] PhosphorRules::Rule makeAppRule(const QString& name, int priority, const QString& appId,
+                                              QList<PhosphorRules::RuleAction> actions)
+{
+    PhosphorRules::Rule r;
+    r.id = QUuid::createUuid();
+    r.name = name;
+    r.enabled = true;
+    r.priority = priority;
+    r.match =
+        PhosphorRules::MatchExpression::makeLeaf(PhosphorRules::Field::AppId, PhosphorRules::Operator::Equals, appId);
+    r.actions = std::move(actions);
+    return r;
+}
+
+[[nodiscard]] QString serializeRules(const QList<PhosphorRules::Rule>& rules)
+{
+    PhosphorRules::RuleSet set;
+    (void)set.setRules(rules);
+    return QString::fromUtf8(QJsonDocument(set.toJson()).toJson(QJsonDocument::Compact));
+}
+
+} // namespace
+
+class TestPhase12RulesAndFacetSync : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void init()
+    {
+        m_runtimeDir = std::make_unique<QTemporaryDir>();
+        m_configDir = std::make_unique<QTemporaryDir>();
+        m_dataDir = std::make_unique<QTemporaryDir>();
+        QVERIFY(m_runtimeDir->isValid());
+        QVERIFY(m_configDir->isValid());
+        QVERIFY(m_dataDir->isValid());
+        m_prevRuntimeDir = qgetenv("XDG_RUNTIME_DIR");
+        m_prevConfigHome = qgetenv("XDG_CONFIG_HOME");
+        m_prevConfigDirs = qgetenv("XDG_CONFIG_DIRS");
+        m_prevDataHome = qgetenv("XDG_DATA_HOME");
+        qputenv("XDG_RUNTIME_DIR", m_runtimeDir->path().toUtf8());
+        qputenv("XDG_CONFIG_HOME", m_configDir->path().toUtf8());
+        qputenv("XDG_CONFIG_DIRS", m_configDir->path().toUtf8());
+        qputenv("XDG_DATA_HOME", m_dataDir->path().toUtf8());
+    }
+
+    void cleanup()
+    {
+        auto restoreEnv = [](const char* key, const QByteArray& prev) {
+            if (prev.isEmpty()) {
+                qunsetenv(key);
+            } else {
+                qputenv(key, prev);
+            }
+        };
+        restoreEnv("XDG_RUNTIME_DIR", m_prevRuntimeDir);
+        restoreEnv("XDG_CONFIG_HOME", m_prevConfigHome);
+        restoreEnv("XDG_CONFIG_DIRS", m_prevConfigDirs);
+        restoreEnv("XDG_DATA_HOME", m_prevDataHome);
+        m_dataDir.reset();
+        m_configDir.reset();
+        m_runtimeDir.reset();
+    }
+
+    void testStructuralSurfaceShielding()
+    {
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 640;
+        spec.height = 480;
+        auto backend = std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec});
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        QVERIFY(comp.isRuleShieldedSurface(SurfaceId{}));
+        QVERIFY(comp.isRuleShieldedView(ViewId{}));
+
+        auto isRoleShielded = [&comp](SurfaceRole role, bool overrideRedirect) {
+            SurfaceHot hot;
+            hot.role = role;
+            hot.xwaylandOverrideRedirect = overrideRedirect;
+            const SurfaceId sid = comp.surfaces().emplace(std::move(hot), SurfaceCold{});
+            const bool shielded = comp.isRuleShieldedSurface(sid);
+            comp.surfaces().erase(sid);
+            return shielded;
+        };
+
+        QCOMPARE(isRoleShielded(SurfaceRole::XdgToplevel, false), false);
+        QCOMPARE(isRoleShielded(SurfaceRole::XwaylandSurface, false), false);
+        QCOMPARE(isRoleShielded(SurfaceRole::XwaylandSurface, true), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::LayerSurface, false), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::SessionLock, false), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::XdgPopup, false), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::InputPopup, false), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::DragIcon, false), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::Cursor, false), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::Subsurface, false), true);
+        QCOMPARE(isRoleShielded(SurfaceRole::None, false), true);
+    }
+
+    void testDualRuleEvaluatorAndExcludeAnimationsIsolation()
+    {
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 800;
+        spec.height = 600;
+        auto backend = std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec});
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = true;
+        fx.windowAnimMs = 300;
+        comp.setEffectsConfig(fx);
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.enableEffectsRuntime = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        QVERIFY(placement.runtime() != nullptr);
+        QVERIFY(placement.runtime()->ruleService() != nullptr);
+
+        // High-priority ExcludeAnimations rule with a lower-priority appearance and verdict rule.
+        PhosphorRules::Rule excludeAnim =
+            makeAppRule(QStringLiteral("NoAnim"), 100, QStringLiteral("verdict.test"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::ExcludeAnimations), {}}});
+
+        PhosphorRules::Rule appearanceAndVerdict =
+            makeAppRule(QStringLiteral("AppAndVerdict"), 50, QStringLiteral("verdict.test"),
+                        {
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.35}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::OpenFullscreen),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::ScrollFactor),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 2.5}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::KeepPlacement),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                        });
+
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({excludeAnim, appearanceAndVerdict})));
+        QCoreApplication::processEvents();
+        QCOMPARE(placement.loadedRuleCount(), 2);
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "verdict.test", "Verdict Window", 300, 200, 0xFFCC3333u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+
+        // Scope::Appearance honors ExcludeAnimations, skips opacity, and suppresses the window.open transform.
+        QVERIFY(comp.isViewAnimationsExcluded(vid));
+        QCOMPARE(comp.viewOpacity(vid), 1.0f);
+        QVERIFY(comp.activeTransform2DForView(vid) == nullptr);
+
+        // Scope::Verdict ignores ExcludeAnimations and applies OpenFullscreen, ScrollFactor, and KeepPlacement.
+        QVERIFY(comp.isViewFullscreen(vid));
+        QVERIFY(std::abs(comp.viewScrollFactor(vid) - 2.5f) < 1e-4f);
+        QVERIFY(comp.isViewKeepPlacement(vid));
+
+        // Higher-priority slot above a lower-priority ExcludeAnimations keeps its filled value.
+        PhosphorRules::Rule highPriorityOpacity =
+            makeAppRule(QStringLiteral("HighOpacity"), 150, QStringLiteral("verdict.test"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                   QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.6}}}});
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(
+            serializeRules({highPriorityOpacity, excludeAnim, appearanceAndVerdict})));
+        QCoreApplication::processEvents();
+        QVERIFY(comp.isViewAnimationsExcluded(vid));
+        QVERIFY(std::abs(comp.viewOpacity(vid) - 0.6f) < 1e-4f);
+
+        // Blanket Exclude terminates both Scope::Appearance and Scope::Verdict.
+        PhosphorRules::Rule blanketExclude =
+            makeAppRule(QStringLiteral("Blanket"), 200, QStringLiteral("verdict.test"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::Exclude), {}}});
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(
+            serializeRules({blanketExclude, highPriorityOpacity, excludeAnim, appearanceAndVerdict})));
+        QCoreApplication::processEvents();
+
+        QVERIFY(comp.isViewAnimationsExcluded(vid));
+        QVERIFY(comp.isViewDecorationsExcluded(vid));
+        QCOMPARE(comp.viewOpacity(vid), 1.0f);
+        QCOMPARE(comp.viewScrollFactor(vid), 1.0f);
+        QVERIFY(!comp.isViewKeepPlacement(vid));
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    void testAppearanceRulesOpacityScrollFactorHideTitleBarLayerAndRestore()
+    {
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 640;
+        spec.height = 480;
+        auto backend = std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec});
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        comp.setDecorationMode(DecorationMode::ServerSide);
+
+        GpuDevice gpu;
+        QVERIFY(gpu.initVulkan(/*enableValidation=*/false));
+        auto gpuGuard = qScopeGuard([&gpu]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId oid = comp.outputs().ids().front();
+        renderer.onOutputAdded(oid, 640, 480);
+        renderer.attachCompositor(comp);
+        auto rendererGuard = qScopeGuard([&renderer, &comp]() {
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.enableEffectsRuntime = true;
+        opts.discoverSystemEffectPacks = false;
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        opts.extraAnimationPackPaths = {QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR)};
+        opts.extraSurfacePackPaths = {QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR)};
+        opts.extraPointerPackPaths = {QStringLiteral(PHOSPHOR_POINTER_PACKS_DIR)};
+        opts.extraCurvePaths = {QStringLiteral(PHOSPHOR_CURVES_DIR)};
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        // Disable open animations so static opacity pixels render at steady state.
+        placement.runtime()->settings()->setAnimationsEnabled(false);
+        QCoreApplication::processEvents();
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "styled.app", "Styled Window", 240, 180, 0xFFFF0000u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        comp.setViewServerDecorations(vid, true);
+        QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 240, 180}));
+        client.pump(comp);
+
+        const ViewHot* vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(vh->serverDecorations);
+        QVERIFY(!vh->noBorder);
+        QVERIFY(!vh->keepAbove);
+        QVERIFY(!vh->keepBelow);
+
+        // Render full-opacity red window baseline.
+        QVERIFY(renderer.renderFrame(comp, 100, /*forceRenderAll=*/true));
+        if (gpu.rhi()) {
+            gpu.rhi()->finish();
+        }
+        QImage opaqueImg;
+        QVERIFY(renderer.captureOutput(comp, oid, opaqueImg));
+        QVERIFY(!opaqueImg.isNull());
+        const QRgb opaquePx = opaqueImg.pixel(220, 190);
+        QVERIFY(qRed(opaquePx) >= 240);
+
+        // Apply SetOpacity (0.5), ScrollFactor (3.0), SetHideTitleBar (true), SetWindowLayer ("above").
+        PhosphorRules::Rule styledRule = makeAppRule(
+            QStringLiteral("StyledRule"), 100, QStringLiteral("styled.app"),
+            {
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.5}}},
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::ScrollFactor),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 3.0}}},
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetHideTitleBar),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetWindowLayer),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value,
+                                                       QString(PhosphorEngineRules::WindowLayerToken::Above)}}},
+                PhosphorRules::RuleAction{
+                    QString(PhosphorEngineRules::ActionType::OverrideAnimationTiming),
+                    QJsonObject{{PhosphorEngineRules::ActionParam::Event, PhosphorAnimation::ProfilePaths::WindowOpen},
+                                {PhosphorEngineRules::ActionParam::DurationMs, 420.0}}},
+                PhosphorRules::RuleAction{
+                    QString(PhosphorEngineRules::ActionType::OverrideAnimationCurve),
+                    QJsonObject{{PhosphorEngineRules::ActionParam::Event, PhosphorAnimation::ProfilePaths::WindowOpen},
+                                {PhosphorEngineRules::ActionParam::Curve, QStringLiteral("spring:24,0.85")}}},
+            });
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({styledRule})));
+        QCoreApplication::processEvents();
+
+        vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(std::abs(comp.viewOpacity(vid) - 0.5f) < 1e-4f);
+        QVERIFY(std::abs(comp.viewScrollFactor(vid) - 3.0f) < 1e-4f);
+        QVERIFY(vh->noBorder);
+        QVERIFY(vh->keepAbove);
+        QVERIFY(!vh->keepBelow);
+
+        // Verify per-view timing and curve overrides reached MotionRuntime.
+        QVERIFY(placement.motionRuntime() != nullptr);
+        const auto viewProf =
+            placement.motionRuntime()->resolveProfileForView(vid, PhosphorAnimation::ProfilePaths::WindowOpen, 180);
+        QVERIFY(viewProf.duration.has_value());
+        QVERIFY(std::abs(*viewProf.duration - 420.0) < 1e-3);
+        QVERIFY(viewProf.curve != nullptr);
+        QCOMPARE(viewProf.curve->typeId(), QStringLiteral("spring"));
+        const auto* viewSpring = dynamic_cast<const PhosphorAnimation::Spring*>(viewProf.curve.get());
+        QVERIFY(viewSpring != nullptr);
+        QVERIFY(std::abs(viewSpring->omega - 24.0) < 1e-3);
+        QVERIFY(std::abs(viewSpring->zeta - 0.85) < 1e-3);
+
+        // Verify pixel output reflects 0.5 opacity blending against dark background.
+        QVERIFY(renderer.renderFrame(comp, 116, /*forceRenderAll=*/true));
+        if (gpu.rhi()) {
+            gpu.rhi()->finish();
+        }
+        QImage halfImg;
+        QVERIFY(renderer.captureOutput(comp, oid, halfImg));
+        QVERIFY(!halfImg.isNull());
+        const QRgb halfPx = halfImg.pixel(220, 190);
+        QVERIFY2(qRed(halfPx) < qRed(opaquePx) - 60 && qRed(halfPx) > 60,
+                 qPrintable(QStringLiteral("Expected ~50% blended red, got R=%1 vs opaque R=%2")
+                                .arg(qRed(halfPx))
+                                .arg(qRed(opaquePx))));
+
+        // Verify ScrollFactor (3.0) multiplies pointer wheel axis deltas delivered to the Wayland client.
+        comp.injectPointerMotionAbsolute(120, 220.0, 190.0);
+        client.pump(comp);
+        client.axisEvents = 0;
+        client.value120Events = 0;
+        comp.injectPointerAxisValue120(WL_POINTER_AXIS_VERTICAL_SCROLL, 120);
+        comp.injectPointerAxis(121, WL_POINTER_AXIS_VERTICAL_SCROLL, 10.0);
+        comp.injectPointerFrame();
+        client.pump(comp);
+        QVERIFY(client.axisEvents > 0);
+        QVERIFY(std::abs(client.lastAxisValue - 30.0) < 0.1);
+        QVERIFY(client.value120Events > 0);
+        QCOMPARE(client.lastAxisValue120, 360);
+
+        // Verify a KeepAbove == false rule that sets SetWindowLayer("above") does not oscillate on re-evaluation.
+        PhosphorRules::Rule nonOscillatingAbove;
+        nonOscillatingAbove.id = QUuid::createUuid();
+        nonOscillatingAbove.name = QStringLiteral("NoOscillate");
+        nonOscillatingAbove.enabled = true;
+        nonOscillatingAbove.priority = 100;
+        nonOscillatingAbove.match = PhosphorRules::MatchExpression::makeLeaf(PhosphorRules::Field::KeepAbove,
+                                                                             PhosphorRules::Operator::Equals, false);
+        nonOscillatingAbove.actions = {
+            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetWindowLayer),
+                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value,
+                                                   QString(PhosphorEngineRules::WindowLayerToken::Above)}}}};
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({nonOscillatingAbove})));
+        QCoreApplication::processEvents();
+        vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(vh->keepAbove);
+        // Re-evaluate via reloadWindowRules and verify keepAbove remains true.
+        placement.reloadWindowRules();
+        vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(vh->keepAbove);
+
+        // Flip SetWindowLayer to "below". Verify keepAbove clears and keepBelow engages.
+        PhosphorRules::Rule belowRule = makeAppRule(
+            QStringLiteral("BelowRule"), 100, QStringLiteral("styled.app"),
+            {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetWindowLayer),
+                                       QJsonObject{{PhosphorEngineRules::ActionParam::Value,
+                                                    QString(PhosphorEngineRules::WindowLayerToken::Below)}}}});
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({belowRule})));
+        QCoreApplication::processEvents();
+        vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(!vh->keepAbove);
+        QVERIFY(vh->keepBelow);
+        QVERIFY(!vh->noBorder);
+        QCOMPARE(comp.viewOpacity(vid), 1.0f);
+        QCOMPARE(comp.viewScrollFactor(vid), 1.0f);
+
+        // Clear all rules. The pre-rule layer restores cleanly.
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({})));
+        QCoreApplication::processEvents();
+        vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(!vh->keepAbove);
+        QVERIFY(!vh->keepBelow);
+
+        // Verify keepFloatingAbove default promotes floating view to keepAbove and restores when turned off.
+        QVERIFY(comp.setViewFloating(vid, true));
+        placement.runtime()->settings()->setSnappingKeepFloatingAbove(true);
+        QCoreApplication::processEvents();
+        vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(vh->keepAbove);
+        QVERIFY(!vh->keepBelow);
+
+        placement.runtime()->settings()->setSnappingKeepFloatingAbove(false);
+        QCoreApplication::processEvents();
+        vh = comp.views().hot(vid);
+        QVERIFY(vh != nullptr);
+        QVERIFY(!vh->keepAbove);
+        QVERIFY(!vh->keepBelow);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    void testReducedMotionClampingConfigAndIpc()
+    {
+        // 1. PhosphorConfigManager JSON load and serialization of accessibility.reducedMotion.
+        const QString cfgPath = m_configDir->filePath(QStringLiteral("reduced-motion-config.json"));
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(R"({"accessibility":{"reducedMotion":true,"zoom":1.0}})");
+        }
+        PhosphorConfigManager cfgMgr(cfgPath);
+        QVERIFY(cfgMgr.reload());
+        QVERIFY(cfgMgr.data().accessibility.reducedMotion);
+        const QVariantMap a11yMap = cfgMgr.toVariantMap().value(QStringLiteral("accessibility")).toMap();
+        QCOMPARE(a11yMap.value(QStringLiteral("reducedMotion")).toBool(), true);
+
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 640;
+        spec.height = 480;
+        auto backend = std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec});
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        cfgMgr.applyTo(comp);
+        QVERIFY(comp.isReducedMotion());
+
+        // 2. AccessibilityIpcTarget setReducedMotion and status.
+        PhosphorIpc::IpcRouter router;
+        AccessibilityIpcTarget a11yIpc(&comp, &router);
+        QCOMPARE(a11yIpc.status().value(QStringLiteral("reducedMotion")).toBool(), true);
+        QVERIFY(a11yIpc.setReducedMotion(false));
+        QCOMPARE(comp.isReducedMotion(), false);
+        QCOMPARE(a11yIpc.status().value(QStringLiteral("reducedMotion")).toBool(), false);
+        QVERIFY(a11yIpc.setReducedMotion(true));
+        QCOMPARE(comp.isReducedMotion(), true);
+
+        // 3. MotionRuntime spring clamp (omega >= 60, zeta >= 1.0) and duration cap (<= 160 ms).
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        auto motionGuard = qScopeGuard([&motion, &comp]() {
+            motion.detachCompositor(comp);
+        });
+        PhosphorAnimation::Profile softSpring;
+        softSpring.curve = std::make_shared<PhosphorAnimation::Spring>(18.0, 0.80);
+        softSpring.duration = 400.0;
+        motion.profileTree().setOverride(PhosphorAnimation::ProfilePaths::WindowOpen, softSpring);
+
+        const auto clamped = motion.resolveProfile(PhosphorAnimation::ProfilePaths::WindowOpen, 300);
+        QVERIFY(clamped.curve != nullptr);
+        const auto* sp = dynamic_cast<const PhosphorAnimation::Spring*>(clamped.curve.get());
+        QVERIFY(sp != nullptr);
+        QVERIFY(sp->omega >= 60.0);
+        QVERIFY(sp->zeta >= 1.0);
+        QVERIFY(clamped.duration.has_value());
+        QVERIFY(*clamped.duration <= static_cast<qreal>(kReducedMotionFadeMs));
+
+        // 4. Compositor preserves 160 ms opacity fades while suppressing scale displacement and wobbly/held-move loops.
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = true;
+        fx.wobblyEnabled = true;
+        fx.windowAnimMs = 400;
+        comp.setEffectsConfig(fx);
+        comp.setHeldMoveAnimationEnabled(true);
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "motion.test", "Motion Test", 200, 160, 0xFF33AA55u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+
+        comp.startViewTransform2D(vid, 0.85f, 0.85f, 0.0f, 400);
+        const Transform2DState* tr = comp.activeTransform2DForView(vid);
+        QVERIFY(tr != nullptr);
+        QCOMPARE(tr->fromScaleX, 1.0f);
+        QCOMPARE(tr->fromScaleY, 1.0f);
+        QCOMPARE(tr->fromOpacity, 0.0f);
+        QCOMPARE(tr->toOpacity, 1.0f);
+        QCOMPARE(tr->durationNs, static_cast<std::uint64_t>(kReducedMotionFadeMs) * 1'000'000ULL);
+
+        QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+        QVERIFY(comp.activeWobblyForView(vid) == nullptr);
+        QVERIFY(comp.activeHeldMoveForView(vid) == nullptr);
+        comp.endInteractiveGrab(/*cancelled=*/false);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    void testLiveFacetSettingsSyncAndEffectsIpc()
+    {
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 640;
+        spec.height = 480;
+        auto backend = std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec});
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        GpuDevice gpu;
+        QVERIFY(gpu.initVulkan(/*enableValidation=*/false));
+        auto gpuGuard = qScopeGuard([&gpu]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId oid = comp.outputs().ids().front();
+        renderer.onOutputAdded(oid, 640, 480);
+        renderer.attachCompositor(comp);
+        auto rendererGuard = qScopeGuard([&renderer, &comp]() {
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.enableEffectsRuntime = true;
+        opts.discoverSystemEffectPacks = false;
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        opts.extraAnimationPackPaths = {QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR)};
+        opts.extraSurfacePackPaths = {QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR)};
+        opts.extraPointerPackPaths = {QStringLiteral(PHOSPHOR_POINTER_PACKS_DIR)};
+        opts.extraCurvePaths = {QStringLiteral(PHOSPHOR_CURVES_DIR)};
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        QVERIFY(placement.motionRuntime() != nullptr);
+        QVERIFY(placement.animationPackController() != nullptr);
+        QVERIFY(placement.surfaceDecorationController() != nullptr);
+        QVERIFY(placement.pointerTrailController() != nullptr);
+
+        // Verify EffectsIpcTarget reports 94 animation, 25 surface, and 17 pointer packs and all 8 curves.
+        PhosphorIpc::IpcRouter router;
+        EffectsIpcTarget fxIpc(&comp, &router);
+        fxIpc.setPlacementController(&placement);
+
+        const QVariantMap st = fxIpc.status();
+        QCOMPARE(st.value(QStringLiteral("animationPackCount")).toInt(), 94);
+        QCOMPARE(st.value(QStringLiteral("surfacePackCount")).toInt(), 25);
+        QCOMPARE(st.value(QStringLiteral("pointerPackCount")).toInt(), 17);
+        QVERIFY(st.value(QStringLiteral("curveCount")).toInt() >= 8);
+        QCOMPARE(st.value(QStringLiteral("reducedMotion")).toBool(), false);
+        QCOMPARE(st.value(QStringLiteral("activePointerTrail")).toBool(), false);
+
+        const QVariantMap packLists = fxIpc.packs();
+        QCOMPARE(packLists.value(QStringLiteral("animation")).toStringList().size(), 94);
+        QCOMPARE(packLists.value(QStringLiteral("surface")).toStringList().size(), 25);
+        QCOMPARE(packLists.value(QStringLiteral("pointer")).toStringList().size(), 17);
+        QVERIFY(packLists.value(QStringLiteral("curves")).toStringList().size() >= 8);
+
+        // Mutate EngineRuntime::settings() live and verify immediate propagation with zero restart.
+        auto* settings = placement.runtime()->settings();
+        QVERIFY(settings != nullptr);
+
+        settings->setDecorationAnimateFocusedOnly(true);
+        settings->setDecorationPauseWhenIdle(false);
+        settings->setDecorationIdleTimeoutSec(12);
+        settings->setDecorationBlurScaleMultiplier(2.0);
+        settings->setDecorationSuppressWhileFullscreen(true);
+        QCoreApplication::processEvents();
+
+        const auto surfPolicy = placement.surfaceDecorationController()->performancePolicy();
+        QCOMPARE(surfPolicy.animateFocusedOnly, true);
+        QCOMPARE(surfPolicy.pauseWhenIdle, false);
+        QCOMPARE(surfPolicy.idleTimeoutMs, std::uint64_t{12000});
+        QVERIFY(std::abs(surfPolicy.blurScaleMultiplier - 2.0) < 1e-4);
+        QCOMPARE(surfPolicy.suppressWhileFullscreen, true);
+        QCOMPARE(placement.pointerTrailController()->performancePolicy().suppressWhileFullscreen, true);
+
+        // Global animationProfile() merges into MotionRuntime baseline.
+        PhosphorAnimation::Profile customGlobal;
+        customGlobal.duration = 275.0;
+        customGlobal.curve = std::make_shared<PhosphorAnimation::Spring>(22.0, 0.9);
+        settings->setAnimationProfile(customGlobal);
+        QCoreApplication::processEvents();
+        const auto resolvedGlobal =
+            placement.motionRuntime()->resolveProfile(PhosphorAnimation::ProfilePaths::WindowOpen, 180);
+        QVERIFY(resolvedGlobal.duration.has_value());
+        QVERIFY(std::abs(*resolvedGlobal.duration - 275.0) < 1e-3);
+
+        // Tab indicator live sync (0 = Chips, 2 = Top in ConfigDefaults vocabulary).
+        settings->setScrollingTabIndicatorEnabled(true);
+        settings->setScrollingTabIndicatorStyle(0);
+        settings->setScrollingTabIndicatorPosition(2);
+        settings->setScrollingTabIndicatorLengthProportion(0.75);
+        QCoreApplication::processEvents();
+
+        const TabIndicatorConfig tabCfg = comp.tabIndicatorConfig();
+        QCOMPARE(tabCfg.enabled, true);
+        QCOMPARE(tabCfg.style, TabIndicatorStyle::Chips);
+        QCOMPARE(tabCfg.edge, TabIndicatorEdge::Top);
+        QVERIFY(std::abs(tabCfg.fraction - 0.75f) < 1e-4f);
+
+        // Live animationsEnabled toggle propagates directly to Compositor (Settings defaults to true).
+        settings->setAnimationsEnabled(false);
+        QCoreApplication::processEvents();
+        QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+        settings->setAnimationsEnabled(true);
+        QCoreApplication::processEvents();
+        QCOMPARE(comp.effectsConfig().animationsEnabled, true);
+
+        // Verify EffectsIpcTarget::windowEffects() and reloadRules() on a mapped window.
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "ipc.inspect", "Inspectable", 220, 160, 0xFF2288CCu));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        const ViewCold* vc = comp.views().cold(vid);
+        QVERIFY(vc != nullptr);
+        const QString stableId = QString::fromStdString(vc->stableId);
+
+        QVERIFY(fxIpc.reloadRules());
+        const QVariantMap we = fxIpc.windowEffects(stableId);
+        QCOMPARE(we.value(QStringLiteral("opacity")).toDouble(), 1.0);
+        QCOMPARE(we.value(QStringLiteral("scrollFactor")).toDouble(), 1.0);
+        QCOMPARE(we.value(QStringLiteral("ruleShielded")).toBool(), false);
+        QVERIFY(!we.value(QStringLiteral("surfacePath")).toString().isEmpty());
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    void testDecorationChainAndExcludeDecorationsRules()
+    {
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 640;
+        spec.height = 480;
+        auto backend = std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec});
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        GpuDevice gpu;
+        QVERIFY(gpu.initVulkan(/*enableValidation=*/false));
+        auto gpuGuard = qScopeGuard([&gpu]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        QVERIFY(!comp.outputs().ids().empty());
+        const OutputId oid = comp.outputs().ids().front();
+        renderer.onOutputAdded(oid, 640, 480);
+        renderer.attachCompositor(comp);
+        auto rendererGuard = qScopeGuard([&renderer, &comp]() {
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.enableEffectsRuntime = true;
+        opts.discoverSystemEffectPacks = false;
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        opts.extraAnimationPackPaths = {QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR)};
+        opts.extraSurfacePackPaths = {QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR)};
+        opts.extraPointerPackPaths = {QStringLiteral(PHOSPHOR_POINTER_PACKS_DIR)};
+        opts.extraCurvePaths = {QStringLiteral(PHOSPHOR_CURVES_DIR)};
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        // Disable open animations so surface decoration chains run on the first frame.
+        placement.runtime()->settings()->setAnimationsEnabled(false);
+        QCoreApplication::processEvents();
+
+        auto* surf = placement.surfaceDecorationController();
+        QVERIFY(surf != nullptr);
+        const std::uint64_t borderProg = surf->requestBakePack(QStringLiteral("border"));
+        QVERIFY(borderProg != 0);
+        renderer.shaderBaker().waitForIdle();
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        MappedTestWindow win;
+        QVERIFY(win.map(client, comp, "deco.app", "Decorated Window", 240, 180, 0xFF224466u));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 240, 180}));
+        client.pump(comp);
+
+        // Apply SetBorderVisible(true) + SetBorderWidth(6) + SetBorderRadius(10) + SetBorderColorActive("accent").
+        PhosphorRules::Rule borderRule = makeAppRule(
+            QStringLiteral("BorderRule"), 100, QStringLiteral("deco.app"),
+            {
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderVisible),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderWidth),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 6.0}}},
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderRadius),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 10.0}}},
+                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderColorActive),
+                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value,
+                                                       QString(PhosphorEngineRules::BorderColorToken::Accent)}}},
+            });
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({borderRule})));
+        QCoreApplication::processEvents();
+
+        const std::uint64_t chainsBefore = surf->augmentedChainCount();
+        QVERIFY(renderer.renderFrame(comp, 100, /*forceRenderAll=*/true));
+        if (gpu.rhi()) {
+            gpu.rhi()->finish();
+        }
+        QVERIFY(surf->augmentedChainCount() > chainsBefore);
+        QVERIFY(!comp.isViewDecorationsExcluded(vid));
+
+        // ExcludeDecorations strips surface decorations while keeping SetOpacity and animations intact.
+        PhosphorRules::Rule exclDec =
+            makeAppRule(QStringLiteral("NoDeco"), 150, QStringLiteral("deco.app"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::ExcludeDecorations), {}}});
+        PhosphorRules::Rule opRule =
+            makeAppRule(QStringLiteral("OpacityKeep"), 80, QStringLiteral("deco.app"),
+                        {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                   QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.75}}}});
+        QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({exclDec, borderRule, opRule})));
+        QCoreApplication::processEvents();
+
+        QVERIFY(comp.isViewDecorationsExcluded(vid));
+        QVERIFY(!comp.isViewAnimationsExcluded(vid));
+        QVERIFY(std::abs(comp.viewOpacity(vid) - 0.75f) < 1e-4f);
+
+        const std::uint64_t chainsExcludedBefore = surf->augmentedChainCount();
+        QVERIFY(renderer.renderFrame(comp, 116, /*forceRenderAll=*/true));
+        if (gpu.rhi()) {
+            gpu.rhi()->finish();
+        }
+        QCOMPARE(surf->augmentedChainCount(), chainsExcludedBefore);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+private:
+    std::unique_ptr<QTemporaryDir> m_runtimeDir;
+    std::unique_ptr<QTemporaryDir> m_configDir;
+    std::unique_ptr<QTemporaryDir> m_dataDir;
+    QByteArray m_prevRuntimeDir;
+    QByteArray m_prevConfigHome;
+    QByteArray m_prevConfigDirs;
+    QByteArray m_prevDataHome;
+};
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", "phosphor");
+    QGuiApplication app(argc, argv);
+    TestPhase12RulesAndFacetSync tc;
+    return QTest::qExec(&tc, argc, argv);
+}
+
+#include "test_phase12_rules_and_facet_sync.moc"

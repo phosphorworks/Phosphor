@@ -57,7 +57,8 @@ Add an `"accessibility"` object to `$XDG_CONFIG_HOME/phosphor/config.json`:
     "zoomTracking": "centered",
     "followPointer": true,
     "invertColors": false,
-    "grayscale": false
+    "grayscale": false,
+    "reducedMotion": false
   }
 }
 ```
@@ -80,6 +81,7 @@ phosphorctl call accessibility.setFollowPointer --arg follow=false
 phosphorctl call accessibility.setZoomCenter --arg centerX=0.25 --arg centerY=0.25
 phosphorctl call accessibility.setInvertColors --arg enabled=true
 phosphorctl call accessibility.setGrayscale --arg enabled=true
+phosphorctl call accessibility.setReducedMotion --arg enabled=true
 ```
 
 Phosphor broadcasts an `accessibility.changed` IPC event whenever accessibility state changes.

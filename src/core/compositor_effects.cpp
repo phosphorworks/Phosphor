@@ -186,7 +186,7 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         for (Transform2DState& tr : m_transform2Ds) {
             destroyMotionTrack(tr.motionTrackId);
             if (const ViewHot* const vh = m_views.hot(tr.view)) {
-                m_scene.setOpacity(vh->viewRootNode, 1.0f);
+                m_scene.setOpacity(vh->viewRootNode, vh->opacity);
             }
         }
         const std::vector<Transform2DState> prevTransforms = m_transform2Ds;
@@ -360,13 +360,13 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     }
     const ViewHot* const vh = m_views.hot(viewId);
     if (!vh || !vh->mapped || vh->minimized || vh->geometry.isEmpty() || !vh->viewRootNode.isValid()
-        || !isViewVisibleOnActiveWorkspace(viewId)) {
+        || !isViewVisibleOnActiveWorkspace(viewId) || vh->animationsExcluded) {
         return {};
     }
     cancelLayoutCrossfade(viewId);
-    float initialOpacity = 1.0f;
+    float initialOpacity = std::clamp(vh->opacity, 0.0f, 1.0f);
     if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
-        initialOpacity = std::clamp(tr->curOpacity, 0.0f, 1.0f);
+        initialOpacity = std::clamp(tr->curOpacity * vh->opacity, 0.0f, 1.0f);
         if (initialOpacity < 0.01f) {
             return {};
         }
@@ -415,10 +415,13 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     hot.snapshotTextureId = cap.textureId;
     hot.bufferTransform = cap.bufferTransform;
     hot.formatFlags = cap.formatFlags;
+    const std::uint32_t closeDurMs = m_accessibility.reducedMotion
+        ? std::min<std::uint32_t>(m_effectsConfig.windowAnimMs, kReducedMotionFadeMs)
+        : m_effectsConfig.windowAnimMs;
     hot.fromScaleX = 1.0f;
     hot.fromScaleY = 1.0f;
-    hot.toScaleX = 0.94f;
-    hot.toScaleY = 0.94f;
+    hot.toScaleX = m_accessibility.reducedMotion ? 1.0f : 0.94f;
+    hot.toScaleY = m_accessibility.reducedMotion ? 1.0f : 0.94f;
     hot.fromOpacity = initialOpacity;
     hot.toOpacity = 0.0f;
     hot.curScaleX = 1.0f;
@@ -426,8 +429,8 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     hot.curOpacity = initialOpacity;
     hot.progress = 0.0f;
     hot.startTimeNs = currentMonotonicNs();
-    hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
-    hot.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowClose, m_effectsConfig.windowAnimMs);
+    hot.durationNs = static_cast<std::uint64_t>(closeDurMs) * 1'000'000ULL;
+    hot.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowClose, closeDurMs, viewId);
     hot.legSeed = nextLegSeed();
     hot.kind = GhostKind::Close;
     hot.isReversed = true;
@@ -538,7 +541,8 @@ void Compositor::syncGhostVisibility()
     }
 }
 
-std::uint64_t Compositor::startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs) noexcept
+std::uint64_t Compositor::startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
+                                           ViewId viewId) noexcept
 {
     if (!m_motionHooks.onStartTrack) {
         return 0;
@@ -554,7 +558,7 @@ std::uint64_t Compositor::startMotionTrack(OutputId outputId, MotionEventKind ki
         }
         m_motionHooks.onTickOutputClock(m_motionHooks.userData, oid, currentMonotonicNs(), refreshHz);
     }
-    return m_motionHooks.onStartTrack(m_motionHooks.userData, oid, kind, durationMs);
+    return m_motionHooks.onStartTrack(m_motionHooks.userData, oid, kind, durationMs, viewId);
 }
 
 void Compositor::destroyMotionTrack(std::uint64_t& trackId) noexcept
@@ -625,7 +629,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             ? it->applyProgress(evalProgress, evalActive)
             : it->step(nowNs);
         const RectI curBounds = transformViewBounds(baseBounds, vh->geometry, *it);
-        m_scene.setOpacity(vh->viewRootNode, it->curOpacity);
+        m_scene.setOpacity(vh->viewRootNode, std::clamp(it->curOpacity * vh->opacity, 0.0f, 1.0f));
         if (!prevBounds.isEmpty()) {
             damageGlobalRect(prevBounds);
         }
@@ -636,7 +640,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             const ViewId finishedView = it->view;
             const TransformAnimationKind finishedKind = it->kind;
             destroyMotionTrack(it->motionTrackId);
-            m_scene.setOpacity(vh->viewRootNode, 1.0f);
+            m_scene.setOpacity(vh->viewRootNode, vh->opacity);
             it = m_transform2Ds.erase(it);
             if (finishedKind == TransformAnimationKind::Minimize) {
                 syncViewVisibility(finishedView);
@@ -865,6 +869,10 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
     if (!m_effectsConfig.animationsEnabled || durationMs == 0 || !m_views.alive(viewId)) {
         return;
     }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->animationsExcluded) {
+        return;
+    }
     for (Transform2DState& s : m_transform2Ds) {
         if (s.view == viewId) {
             destroyMotionTrack(s.motionTrackId);
@@ -876,12 +884,13 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
                                         }),
                          m_transform2Ds.end());
 
-    const ViewHot* const vh = m_views.hot(viewId);
+    const std::uint32_t effDurMs =
+        m_accessibility.reducedMotion ? std::min<std::uint32_t>(durationMs, kReducedMotionFadeMs) : durationMs;
     Transform2DState tr;
     tr.view = viewId;
-    tr.motionTrackId = startMotionTrack(vh ? vh->output : OutputId{}, MotionEventKind::WindowOpen, durationMs);
-    tr.fromScaleX = fromScaleX;
-    tr.fromScaleY = fromScaleY;
+    tr.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowOpen, effDurMs, viewId);
+    tr.fromScaleX = m_accessibility.reducedMotion ? 1.0f : fromScaleX;
+    tr.fromScaleY = m_accessibility.reducedMotion ? 1.0f : fromScaleY;
     tr.toScaleX = 1.0f;
     tr.toScaleY = 1.0f;
     tr.fromOpacity = std::clamp(fromOpacity, 0.0f, 1.0f);
@@ -891,19 +900,22 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
     tr.curOpacity = tr.fromOpacity;
     tr.legSeed = nextLegSeed();
     tr.startTimeNs = currentMonotonicNs();
-    tr.durationNs = static_cast<std::uint64_t>(durationMs) * 1'000'000ULL;
+    tr.durationNs = static_cast<std::uint64_t>(effDurMs) * 1'000'000ULL;
     tr.active = true;
     m_transform2Ds.push_back(tr);
 
-    if (vh) {
-        m_scene.setOpacity(vh->viewRootNode, tr.curOpacity);
-    }
+    m_scene.setOpacity(vh->viewRootNode, std::clamp(tr.curOpacity * vh->opacity, 0.0f, 1.0f));
 }
 
 void Compositor::startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs)
 {
     const std::uint32_t effDuration = durationMs > 0 ? durationMs : m_effectsConfig.windowAnimMs;
-    if (!m_effectsConfig.animationsEnabled || effDuration == 0 || !m_views.alive(viewId)) {
+    if (!m_effectsConfig.animationsEnabled || effDuration == 0 || m_accessibility.reducedMotion
+        || !m_views.alive(viewId)) {
+        return;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->animationsExcluded) {
         return;
     }
     // Never interrupt an active open or minimize appearance leg with a focus reveal.
@@ -923,11 +935,10 @@ void Compositor::startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs
                                         }),
                          m_transform2Ds.end());
 
-    const ViewHot* const vh = m_views.hot(viewId);
     Transform2DState tr;
     tr.view = viewId;
     tr.kind = TransformAnimationKind::Focus;
-    tr.motionTrackId = startMotionTrack(vh ? vh->output : OutputId{}, MotionEventKind::WindowFocus, effDuration);
+    tr.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowFocus, effDuration, viewId);
     tr.fromScaleX = 1.0f;
     tr.fromScaleY = 1.0f;
     tr.toScaleX = 1.0f;
@@ -966,7 +977,7 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     }
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || !vh->mapped || vh->shaded || !vh->viewRootNode.isValid() || vh->interactiveResizing
-        || vh->interactiveMoving) {
+        || vh->interactiveMoving || vh->animationsExcluded) {
         return;
     }
 
@@ -1000,6 +1011,9 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         motionKind = MotionEventKind::WindowPlaceOut;
     }
 
+    const std::uint32_t morphDurMs = m_accessibility.reducedMotion
+        ? std::min<std::uint32_t>(m_effectsConfig.layoutTransitionMs, kReducedMotionFadeMs)
+        : m_effectsConfig.layoutTransitionMs;
     LayoutCrossfadeState cf;
     cf.view = viewId;
     cf.kind = kind;
@@ -1008,9 +1022,9 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     cf.snapshotTextureId = snapTexId;
     cf.oldWindowOpacity = 1.0f;
     cf.legSeed = nextLegSeed();
-    cf.motionTrackId = startMotionTrack(vh->output, motionKind, m_effectsConfig.layoutTransitionMs);
+    cf.motionTrackId = startMotionTrack(vh->output, motionKind, morphDurMs, viewId);
     cf.startTimeNs = currentMonotonicNs();
-    cf.durationNs = static_cast<std::uint64_t>(m_effectsConfig.layoutTransitionMs) * 1'000'000ULL;
+    cf.durationNs = static_cast<std::uint64_t>(morphDurMs) * 1'000'000ULL;
     cf.progress = 0.0f;
     cf.active = true;
     m_layoutCrossfades.push_back(cf);
@@ -1052,11 +1066,11 @@ void Compositor::cancelAllLayoutCrossfades()
 
 void Compositor::beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double pointerY)
 {
-    if (!m_effectsConfig.wobblyEnabled) {
+    if (!m_effectsConfig.wobblyEnabled || m_accessibility.reducedMotion) {
         return;
     }
     const ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || vh->shaded || vh->geometry.isEmpty()) {
+    if (!vh || vh->shaded || vh->geometry.isEmpty() || vh->animationsExcluded) {
         return;
     }
     const std::uint64_t nowNs = currentMonotonicNs();
@@ -1166,11 +1180,11 @@ void Compositor::setHeldMoveAnimationEnabled(bool enabled) noexcept
 
 void Compositor::beginHeldMove(ViewId viewId, double pointerX, double pointerY)
 {
-    if (!m_heldMoveAnimationEnabled) {
+    if (!m_heldMoveAnimationEnabled || m_accessibility.reducedMotion) {
         return;
     }
     const ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || vh->shaded || vh->geometry.isEmpty()) {
+    if (!vh || vh->shaded || vh->geometry.isEmpty() || vh->animationsExcluded) {
         return;
     }
     const std::uint64_t nowNs = currentMonotonicNs();
@@ -1240,9 +1254,11 @@ void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool r
         return;
     }
     const ViewHot* const inVh = m_views.hot(incomingView);
-    if (!inVh) {
+    if (!inVh || inVh->animationsExcluded) {
         return;
     }
+    const std::uint32_t tabDurMs =
+        m_accessibility.reducedMotion ? std::min<std::uint32_t>(effDuration, kReducedMotionFadeMs) : effDuration;
     cancelTabSwitch(incomingView);
 
     SnapshotCaptureResult cap;
@@ -1263,9 +1279,9 @@ void Compositor::startTabSwitch(ViewId outgoingView, ViewId incomingView, bool r
     ts.oldWindowOpacity = 1.0f;
     ts.legSeed = nextLegSeed();
     ts.reversed = reversed;
-    ts.motionTrackId = startMotionTrack(inVh->output, MotionEventKind::ScrollingTabSwitch, effDuration);
+    ts.motionTrackId = startMotionTrack(inVh->output, MotionEventKind::ScrollingTabSwitch, tabDurMs, incomingView);
     ts.startTimeNs = currentMonotonicNs();
-    ts.durationNs = static_cast<std::uint64_t>(effDuration) * 1'000'000ULL;
+    ts.durationNs = static_cast<std::uint64_t>(tabDurMs) * 1'000'000ULL;
     ts.progress = 0.0f;
     ts.active = true;
     m_tabSwitches.push_back(ts);
@@ -1435,7 +1451,7 @@ void Compositor::clearViewEffects(ViewId viewId)
                          m_transform2Ds.end());
     if (m_transform2Ds.size() != prevTr) {
         if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->viewRootNode.isValid()) {
-            m_scene.setOpacity(vh->viewRootNode, 1.0f);
+            m_scene.setOpacity(vh->viewRootNode, vh->opacity);
         }
     }
     m_wobblyMeshes.erase(std::remove_if(m_wobblyMeshes.begin(), m_wobblyMeshes.end(),

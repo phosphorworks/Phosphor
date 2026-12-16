@@ -18,13 +18,16 @@
 #include <PhosphorAnimation/StaggerTimer.h>
 #include <PhosphorShaders/ShaderPresetStore.h>
 
+#include <QHash>
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 namespace Phosphor {
@@ -121,12 +124,29 @@ public:
     void tickOutputClock(OutputId outputId, std::uint64_t nowNs, qreal refreshHz);
     void removeOutputClock(OutputId outputId);
 
+    /// Per-event motion rule override (OverrideAnimationTiming / OverrideAnimationCurve).
+    struct EventMotionOverride
+    {
+        std::optional<double> durationMs;
+        std::optional<QString> curveSpec;
+
+        [[nodiscard]] bool operator==(const EventMotionOverride&) const noexcept = default;
+    };
+
+    /// Per-view motion rule overrides keyed by ProfilePaths event path.
+    void setViewMotionOverrides(ViewId viewId, QHash<QString, EventMotionOverride> overrides);
+    void clearViewMotionOverrides(ViewId viewId);
+
+    /// Replace ProfileTree from a Facet/EngineRuntime motionProfileTree QVariantMap or JSON string.
+    void loadMotionProfileTreeFromVariantMap(const QVariantMap& map);
+    void loadMotionProfileTreeFromJson(const QString& json);
+
     /// Motion tracks (0.0 -> 1.0 by default, retargetable with PreserveVelocity).
     [[nodiscard]] std::uint64_t startTrack(OutputId outputId, const QString& eventPath,
                                            std::uint32_t fallbackDurationMs, double fromValue = 0.0,
-                                           double toValue = 1.0);
+                                           double toValue = 1.0, ViewId viewId = {});
     [[nodiscard]] std::uint64_t startTrack(OutputId outputId, MotionEventKind eventKind,
-                                           std::uint32_t fallbackDurationMs);
+                                           std::uint32_t fallbackDurationMs, ViewId viewId = {});
     bool retargetTrack(std::uint64_t trackId, double newTarget,
                        PhosphorAnimation::RetargetPolicy policy = PhosphorAnimation::RetargetPolicy::PreserveVelocity);
     bool rebindTrackOutput(std::uint64_t trackId, OutputId newOutputId);
@@ -137,9 +157,11 @@ public:
         return m_tracks.size();
     }
 
-    /// Resolve a motion or shader profile for @p eventPath.
+    /// Resolve a motion or shader profile for @p eventPath (optionally layering @p viewId rule overrides).
     [[nodiscard]] PhosphorAnimation::Profile resolveProfile(const QString& eventPath,
                                                             std::uint32_t fallbackDurationMs = 180) const;
+    [[nodiscard]] PhosphorAnimation::Profile resolveProfileForView(ViewId viewId, const QString& eventPath,
+                                                                   std::uint32_t fallbackDurationMs = 180) const;
     [[nodiscard]] PhosphorAnimationShaders::ShaderProfile resolveShaderProfile(const QString& eventPath) const;
 
     /// Load JSON motion curves from @p directory into the owned CurveRegistry.
@@ -151,10 +173,7 @@ public:
     {
         m_reducedMotion = reduced;
     }
-    [[nodiscard]] bool reducedMotion() const noexcept
-    {
-        return m_reducedMotion;
-    }
+    [[nodiscard]] bool reducedMotion() const noexcept;
 
     /// Run a staggered or immediate cascade using PhosphorAnimation::applyStaggeredOrImmediate.
     void runStaggered(int count, PhosphorAnimation::SequenceMode mode, int staggerIntervalMs,
@@ -217,7 +236,8 @@ private:
     };
 
     static void handleTickOutputClock(void* ud, OutputId outputId, std::uint64_t nowNs, double refreshHz);
-    static std::uint64_t handleStartTrack(void* ud, OutputId outputId, MotionEventKind kind, std::uint32_t durationMs);
+    static std::uint64_t handleStartTrack(void* ud, OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
+                                          ViewId viewId);
     static bool handleRetargetTrack(void* ud, std::uint64_t trackId, double newTarget);
     static bool handleStepTrack(void* ud, std::uint64_t trackId, float* outProgress, bool* outActive);
     static void handleDestroyTrack(void* ud, std::uint64_t trackId);
@@ -230,6 +250,7 @@ private:
     PhosphorAnimation::ProfileTree m_profileTree;
     PhosphorAnimationShaders::ShaderProfileTree m_shaderProfileTree;
     PhosphorShaders::ShaderPresetStore m_presetStore;
+    Compositor* m_compositor = nullptr;
     bool m_reducedMotion = false;
 
     struct StripEntry
@@ -251,6 +272,7 @@ private:
     std::unordered_map<OutputId, std::unique_ptr<OutputClock>> m_outputClocks;
     std::uint64_t m_nextTrackId = 1;
     std::unordered_map<std::uint64_t, Track> m_tracks;
+    std::unordered_map<ViewId, QHash<QString, EventMotionOverride>> m_viewMotionOverrides;
     std::unordered_map<OutputId, StripEntry> m_stripEntries;
     std::uint64_t m_stripSeedCounter = 1;
 };

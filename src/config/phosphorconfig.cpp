@@ -536,6 +536,14 @@ bool PhosphorConfigManager::reload()
                     next.accessibility.grayscale = v.toBool();
                 }
             }
+            if (a11yObj.contains(QLatin1String("reducedMotion"))) {
+                const QJsonValue v = a11yObj.value(QLatin1String("reducedMotion"));
+                if (!v.isBool()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean accessibility.reducedMotion setting";
+                } else {
+                    next.accessibility.reducedMotion = v.toBool();
+                }
+            }
         }
     }
 
@@ -743,6 +751,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     a11y.insert(QStringLiteral("followPointer"), m_data.accessibility.followPointer);
     a11y.insert(QStringLiteral("invertColors"), m_data.accessibility.invertColors);
     a11y.insert(QStringLiteral("grayscale"), m_data.accessibility.grayscale);
+    a11y.insert(QStringLiteral("reducedMotion"), m_data.accessibility.reducedMotion);
 
     QVariantMap plug;
     plug.insert(QStringLiteral("enabled"), m_data.plugins.enabled);

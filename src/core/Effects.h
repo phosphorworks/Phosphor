@@ -164,10 +164,10 @@ struct MotionHooks
     void* userData = nullptr;
     /// Advance an output clock to @p nowNs with nominal @p refreshHz.
     void (*onTickOutputClock)(void* userData, OutputId outputId, std::uint64_t nowNs, double refreshHz) = nullptr;
-    /// Start a motion track from 0.0 to 1.0 on @p outputId for @p eventKind with fallback @p durationMs.
-    /// Returns a non-zero track ID on success, or 0 to fall back to core cubic timing.
+    /// Start a motion track from 0.0 to 1.0 on @p outputId for @p eventKind and optional @p viewId
+    /// with fallback @p durationMs. Returns a non-zero track ID on success, or 0 to fall back to core cubic timing.
     std::uint64_t (*onStartTrack)(void* userData, OutputId outputId, MotionEventKind eventKind,
-                                  std::uint32_t durationMs) = nullptr;
+                                  std::uint32_t durationMs, ViewId viewId) = nullptr;
     /// Retarget an in-flight track to @p newTarget using velocity preservation when stateful.
     bool (*onRetargetTrack)(void* userData, std::uint64_t trackId, double newTarget) = nullptr;
     /// Evaluate @p trackId at its output clock's current timestamp. Writes @p outProgress and @p outActive.

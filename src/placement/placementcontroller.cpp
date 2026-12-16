@@ -7,14 +7,21 @@
 #include <input/PhosphorShortcutBackend.h>
 
 #include <PhosphorAnimation/PhosphorCurve.h>
+#include <PhosphorCompositor/DecorationDefaults.h>
+#include <PhosphorEngineRules/ActionParams.h>
+#include <PhosphorEngineRules/ActionSlots.h>
+#include <PhosphorEngineRules/ActionTypes.h>
+#include <PhosphorEngineRules/ExclusionRules.h>
 #include <PhosphorEngineRules/MatchFields.h>
 #include <PhosphorEngineRules/Registration.h>
 #include <PhosphorEngineRuntime/ConfigDefaults.h>
 #include <PhosphorEngineRuntime/DecorationSurfaces.h>
 #include <PhosphorEngineRuntime/DragResolver.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
+#include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/ShaderService.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
@@ -38,12 +45,17 @@
 #include "xdg-shell-server-protocol.h"
 
 #include <QDBusConnection>
+#include <QDir>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMetaObject>
 #include <QPointer>
 #include <QRect>
 #include <QScopedValueRollback>
 #include <QScreen>
+#include <QStandardPaths>
 #include <QString>
 #include <QTimer>
 
@@ -56,6 +68,37 @@
 namespace Phosphor {
 
 namespace {
+
+static_assert(static_cast<double>(Compositor::kMinViewScrollFactor)
+              == static_cast<double>(static_cast<float>(PhosphorEngineRules::MinScrollFactor)));
+static_assert(static_cast<double>(Compositor::kMaxViewScrollFactor)
+              == static_cast<double>(static_cast<float>(PhosphorEngineRules::MaxScrollFactor)));
+static_assert(PhosphorCompositor::DecorationDefaults::BlurScaleMultiplierMin == 0.25);
+static_assert(PhosphorCompositor::DecorationDefaults::BlurScaleMultiplierMax == 2.0);
+
+[[nodiscard]] QStringList discoverDataSubdirs(const QString& relativeSubdir, const QStringList& extraPaths,
+                                              bool includeSystemLocations)
+{
+    QStringList dirs;
+    if (includeSystemLocations) {
+        const QStringList dataLocations = QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation);
+        for (const QString& base : dataLocations) {
+            const QString candidate = QDir(base).filePath(relativeSubdir);
+            if (QDir(candidate).exists() && !dirs.contains(candidate)) {
+                dirs.append(candidate);
+            }
+        }
+        // WatchedDirectorySet::addSearchPaths defaults to LowestPriorityFirst:
+        // reverse so user data dirs override system dirs, then append explicit extras.
+        std::reverse(dirs.begin(), dirs.end());
+    }
+    for (const QString& extra : extraPaths) {
+        if (!extra.isEmpty() && QDir(extra).exists() && !dirs.contains(extra)) {
+            dirs.append(extra);
+        }
+    }
+    return dirs;
+}
 
 [[nodiscard]] QString utf8ToQString(std::string_view sv)
 {
@@ -597,6 +640,9 @@ PlacementController::PlacementController(Compositor* compositor, PlacementContro
     , m_compositor(compositor)
     , m_options(std::move(options))
     , m_host(compositor, this)
+    , m_appearanceEvaluator(m_ruleSet)
+    , m_verdictEvaluator(m_ruleSet)
+    , m_decorationExclusionEvaluator(m_decorationExclusionRules)
 {
 }
 
@@ -636,6 +682,13 @@ bool PlacementController::start()
         PhosphorPaths::setAppDirectoryName(m_options.appDirectoryName);
     }
     ensurePlacementHostInitialized();
+    m_appearanceEvaluator.useEvaluatorScope(
+        PhosphorEngineRules::evaluatorScope(PhosphorEngineRules::Scope::Appearance));
+    m_verdictEvaluator.useEvaluatorScope(PhosphorEngineRules::evaluatorScope(PhosphorEngineRules::Scope::Verdict));
+    m_decorationExclusionEvaluator.setTerminalActionScope({
+        QString(PhosphorEngineRules::ActionType::Exclude),
+        QString(PhosphorEngineRules::ActionType::ExcludeDecorations),
+    });
 
     auto screenSource = std::make_unique<PhosphorPhysicalScreenSource>(m_compositor);
     m_screenSource = screenSource.get();
@@ -773,7 +826,10 @@ bool PlacementController::start()
         }
     }
 
+    initEffectsRuntime();
     connectRuntimeSignals();
+    syncFacetSettingsToEffects();
+    reloadWindowRules();
 
     m_compositor->setPlacementObserver(PlacementObserver{
         .userData = this,
@@ -821,15 +877,43 @@ void PlacementController::stop()
     m_lastProposedResizeFrames.clear();
     m_inFlightResizeTxId = 0;
     m_lastResizeTxFrame = 0;
+    if (m_compositor) {
+        m_compositor->setPlacementObserver(PlacementObserver{});
+    }
+    shutdownEffectsRuntime();
+    if (m_compositor) {
+        const QScopedValueRollback<bool> guard(m_applyingRuleState, true);
+        for (const std::uint64_t raw : std::as_const(m_liveViews)) {
+            const ViewId vid{raw};
+            if (m_compositor->views().alive(vid)) {
+                (void)m_compositor->setViewOpacity(vid, 1.0f);
+                (void)m_compositor->setViewScrollFactor(vid, 1.0f);
+                (void)m_compositor->setViewKeepPlacement(vid, false);
+                (void)m_compositor->setViewAnimationsExcluded(vid, false);
+                (void)m_compositor->setViewDecorationsExcluded(vid, false);
+            }
+        }
+        for (auto it = m_preRuleLayers.cbegin(); it != m_preRuleLayers.cend(); ++it) {
+            const ViewId vid{it.key()};
+            if (m_compositor->views().alive(vid)) {
+                (void)m_compositor->setViewKeepAbove(vid, it.value().keepAbove);
+                (void)m_compositor->setViewKeepBelow(vid, it.value().keepBelow);
+            }
+        }
+    }
     m_liveViews.clear();
     m_viewLastScreen.clear();
     m_pendingEngineScreen.clear();
     m_floatingViews.clear();
     m_fullscreenViews.clear();
-
-    if (m_compositor) {
-        m_compositor->setPlacementObserver(PlacementObserver{});
-    }
+    m_preRuleLayers.clear();
+    m_preRuleNoBorder.clear();
+    m_lastFocusedView = {};
+    m_ruleSet.clear();
+    m_decorationExclusionRules.clear();
+    m_appearanceEvaluator.clearCache();
+    m_verdictEvaluator.clearCache();
+    m_decorationExclusionEvaluator.clearCache();
     if (m_tilingHandler) {
         m_tilingHandler->clear();
         m_tilingHandler.reset();
@@ -927,12 +1011,28 @@ void PlacementController::connectRuntimeSignals()
                                  recordEngineMoveTargets(targets);
                                  (void)m_compositor->beginLayoutTransaction(targets);
                              }
+                             for (const auto& fl : plan.floats) {
+                                 if (fl.windowId.isValid()) {
+                                     evaluateWindowRules(PhosphorHost::toViewId(fl.windowId), /*isInitialOpen=*/false);
+                                 }
+                             }
+                             for (const auto& tile : plan.tiles) {
+                                 if (tile.windowId.isValid()) {
+                                     evaluateWindowRules(PhosphorHost::toViewId(tile.windowId),
+                                                         /*isInitialOpen=*/false);
+                                 }
+                             }
                          });
 
         QObject::connect(tiling, &PhosphorEngineRuntime::TilingService::windowsUntiledOnScreen, this,
                          [this](const QString& screenId, const QStringList& windowIds) {
                              if (m_tilingHandler) {
                                  (void)m_tilingHandler->applyUntiledWindows(screenId, windowIds);
+                             }
+                             for (const QString& wid : windowIds) {
+                                 if (const ViewId vid = resolveViewByWindowId(wid); vid.isValid()) {
+                                     evaluateWindowRules(vid, /*isInitialOpen=*/false);
+                                 }
                              }
                          });
 
@@ -974,6 +1074,7 @@ void PlacementController::connectRuntimeSignals()
                     }
                 }
                 m_tilingHandler->setManagedScreens(screenIds);
+                reevaluateAllWindowRules();
             });
     }
 
@@ -984,6 +1085,7 @@ void PlacementController::connectRuntimeSignals()
                 if (m_tilingHandler) {
                     m_tilingHandler->setScrollingScreens(screenIds);
                 }
+                reevaluateAllWindowRules();
             });
     }
 
@@ -1085,6 +1187,99 @@ void PlacementController::connectRuntimeSignals()
                 m_snapAssistHandler->setEnabled(m_runtime->settings()->snapAssistEnabled());
             }
         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::animationsEnabledChanged, this, [this]() {
+            if (m_compositor && m_runtime && m_runtime->settings()) {
+                EffectsConfig fx = m_compositor->effectsConfig();
+                fx.animationsEnabled = m_runtime->settings()->animationsEnabled();
+                m_compositor->setEffectsConfig(fx);
+            }
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::shaderProfileTreeChanged, this, [this]() {
+            syncShaderAndMotionTreesFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::motionProfileTreeChanged, this, [this]() {
+            syncShaderAndMotionTreesFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::animationProfileChanged, this, [this]() {
+            syncShaderAndMotionTreesFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::decorationProfileTreeChanged, this, [this]() {
+            syncDecorationTreeFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::decorationAnimateFocusedOnlyChanged, this,
+                         [this]() {
+                             syncDecorationPolicyFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::decorationPauseWhenIdleChanged, this, [this]() {
+            syncDecorationPolicyFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::decorationIdleTimeoutSecChanged, this, [this]() {
+            syncDecorationPolicyFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::decorationBlurScaleMultiplierChanged, this,
+                         [this]() {
+                             syncDecorationPolicyFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::decorationSuppressWhileFullscreenChanged, this,
+                         [this]() {
+                             syncDecorationPolicyFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorEnabledChanged, this,
+                         [this]() {
+                             syncTabIndicatorConfigFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorStyleChanged, this, [this]() {
+            syncTabIndicatorConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorPositionChanged, this,
+                         [this]() {
+                             syncTabIndicatorConfigFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorLengthProportionChanged, this,
+                         [this]() {
+                             syncTabIndicatorConfigFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorGapsBetweenTabsChanged, this,
+                         [this]() {
+                             syncTabIndicatorConfigFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorWidthChanged, this, [this]() {
+            syncTabIndicatorConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorCornerRadiusChanged, this,
+                         [this]() {
+                             syncTabIndicatorConfigFromSettings();
+                         });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::snappingKeepFloatingAboveChanged, this, [this]() {
+            reevaluateAllWindowRules();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::autotileKeepFloatingAboveChanged, this, [this]() {
+            reevaluateAllWindowRules();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingKeepFloatingAboveChanged, this, [this]() {
+            reevaluateAllWindowRules();
+        });
+    }
+
+    if (auto* rules = m_runtime->ruleService()) {
+        QObject::connect(rules, &PhosphorEngineRuntime::RuleService::rulesChanged, this, [this](bool /*persisted*/) {
+            reloadWindowRules();
+        });
+    }
+
+    if (auto* shaders = m_runtime->shaderService()) {
+        QObject::connect(shaders, &PhosphorEngineRuntime::ShaderService::shadersChanged, this, [this]() {
+            syncFacetSettingsToEffects();
+        });
+    }
+
+    if (auto* wt = m_runtime->windowTracker()) {
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowZoneChanged, this,
+                         [this](const QString& windowId, const QString& /*zoneId*/) {
+                             if (const ViewId vid = resolveViewByWindowId(windowId); vid.isValid()) {
+                                 evaluateWindowRules(vid, /*isInitialOpen=*/false);
+                             }
+                         });
     }
 
     if (auto* drag = m_runtime->dragResolver()) {
@@ -1129,7 +1324,620 @@ void PlacementController::syncInitialOutputsAndViews()
                 m_fullscreenViews.insert(vid.raw);
             }
             publishViewMetadata(vid);
+            evaluateWindowRules(vid, /*isInitialOpen=*/false);
         }
+    }
+    m_lastFocusedView = m_compositor->activeView();
+}
+
+void PlacementController::initEffectsRuntime()
+{
+    if (!m_options.enableEffectsRuntime || !m_compositor || !m_options.renderer) {
+        return;
+    }
+
+    const bool includeSystem = m_options.discoverSystemEffectPacks;
+    m_motionRuntime = std::make_unique<MotionRuntime>();
+    const QStringList curveDirs = discoverDataSubdirs(PhosphorPaths::commonDataSubdir(QStringLiteral("curves")),
+                                                      m_options.extraCurvePaths, includeSystem);
+    for (const QString& dir : curveDirs) {
+        (void)m_motionRuntime->loadCurvesFromDirectory(dir, PhosphorAnimation::LiveReload::Off);
+    }
+    m_motionRuntime->attachCompositor(*m_compositor);
+
+    m_animationController = std::make_unique<AnimationPackController>();
+    const QStringList animDirs =
+        discoverDataSubdirs(PhosphorPaths::commonDataSubdir(QStringLiteral("shaders/animations")),
+                            m_options.extraAnimationPackPaths, includeSystem);
+    if (!animDirs.isEmpty()) {
+        m_animationController->addPackSearchPaths(animDirs, PhosphorFsLoader::LiveReload::Off);
+    }
+    m_animationController->attach(*m_compositor, *m_options.renderer, *m_motionRuntime);
+
+    m_surfaceController = std::make_unique<SurfaceDecorationController>();
+    const QStringList surfDirs = discoverDataSubdirs(PhosphorPaths::commonDataSubdir(QStringLiteral("shaders/surface")),
+                                                     m_options.extraSurfacePackPaths, includeSystem);
+    if (!surfDirs.isEmpty()) {
+        m_surfaceController->addPackSearchPaths(surfDirs, PhosphorFsLoader::LiveReload::Off);
+    }
+    m_surfaceController->attach(*m_compositor, *m_options.renderer);
+
+    m_pointerController = std::make_unique<PointerTrailController>();
+    const QStringList ptrDirs = discoverDataSubdirs(PhosphorPaths::commonDataSubdir(QStringLiteral("shaders/pointer")),
+                                                    m_options.extraPointerPackPaths, includeSystem);
+    if (!ptrDirs.isEmpty()) {
+        m_pointerController->addPackSearchPaths(ptrDirs, PhosphorFsLoader::LiveReload::Off);
+    }
+    m_pointerController->attach(*m_compositor, *m_options.renderer);
+}
+
+void PlacementController::shutdownEffectsRuntime()
+{
+    if (m_pointerController) {
+        m_pointerController->detach();
+        m_pointerController.reset();
+    }
+    if (m_surfaceController) {
+        m_surfaceController->detach();
+        m_surfaceController.reset();
+    }
+    if (m_animationController) {
+        m_animationController->detach();
+        m_animationController.reset();
+    }
+    if (m_motionRuntime) {
+        if (m_compositor) {
+            m_motionRuntime->detachCompositor(*m_compositor);
+        }
+        m_motionRuntime.reset();
+    }
+}
+
+void PlacementController::syncShaderAndMotionTreesFromSettings()
+{
+    if (!m_runtime || !m_runtime->settings() || !m_motionRuntime) {
+        return;
+    }
+    auto* settings = m_runtime->settings();
+    m_motionRuntime->shaderProfileTree() = settings->shaderProfileTree();
+    m_motionRuntime->loadMotionProfileTreeFromVariantMap(settings->motionProfileTree());
+    const PhosphorAnimation::Profile globalProfile = settings->animationProfile();
+    PhosphorAnimation::Profile mergedBaseline = m_motionRuntime->profileTree().baseline();
+    if (!mergedBaseline.curve && globalProfile.curve) {
+        mergedBaseline.curve = globalProfile.curve;
+    }
+    if (!mergedBaseline.duration.has_value() && globalProfile.duration.has_value()) {
+        mergedBaseline.duration = globalProfile.duration;
+    }
+    if (!mergedBaseline.minDistance.has_value() && globalProfile.minDistance.has_value()) {
+        mergedBaseline.minDistance = globalProfile.minDistance;
+    }
+    if (!mergedBaseline.sequenceMode.has_value() && globalProfile.sequenceMode.has_value()) {
+        mergedBaseline.sequenceMode = globalProfile.sequenceMode;
+    }
+    if (!mergedBaseline.staggerInterval.has_value() && globalProfile.staggerInterval.has_value()) {
+        mergedBaseline.staggerInterval = globalProfile.staggerInterval;
+    }
+    if (!mergedBaseline.presetName.has_value() && globalProfile.presetName.has_value()) {
+        mergedBaseline.presetName = globalProfile.presetName;
+    }
+    m_motionRuntime->profileTree().setBaseline(mergedBaseline);
+    if (m_animationController) {
+        m_animationController->syncCompositorFlags();
+    }
+    if (m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void PlacementController::syncDecorationTreeFromSettings()
+{
+    if (!m_runtime || !m_runtime->settings()) {
+        return;
+    }
+    const PhosphorSurfaceShaders::DecorationProfileTree tree = m_runtime->settings()->decorationProfileTree();
+    if (m_surfaceController) {
+        m_surfaceController->setDecorationTree(tree);
+    }
+    if (m_pointerController) {
+        m_pointerController->setDecorationTree(tree);
+    }
+}
+
+void PlacementController::syncDecorationPolicyFromSettings()
+{
+    if (!m_runtime || !m_runtime->settings()) {
+        return;
+    }
+    auto* settings = m_runtime->settings();
+    if (m_surfaceController) {
+        SurfaceDecorationController::PerformancePolicy policy = m_surfaceController->performancePolicy();
+        policy.animateFocusedOnly = settings->decorationAnimateFocusedOnly();
+        policy.pauseWhenIdle = settings->decorationPauseWhenIdle();
+        policy.idleTimeoutMs = static_cast<std::uint64_t>(std::max(0, settings->decorationIdleTimeoutSec())) * 1000ULL;
+        policy.blurScaleMultiplier = settings->decorationBlurScaleMultiplier();
+        policy.suppressWhileFullscreen = settings->decorationSuppressWhileFullscreen();
+        m_surfaceController->setPerformancePolicy(policy);
+    }
+    if (m_pointerController) {
+        PointerTrailController::PerformancePolicy ptrPolicy = m_pointerController->performancePolicy();
+        ptrPolicy.suppressWhileFullscreen = settings->decorationSuppressWhileFullscreen();
+        m_pointerController->setPerformancePolicy(ptrPolicy);
+    }
+}
+
+void PlacementController::syncTabIndicatorConfigFromSettings()
+{
+    if (!m_compositor || !m_runtime || !m_runtime->settings()) {
+        return;
+    }
+    using Defaults = PhosphorEngineRuntime::ConfigDefaults;
+    auto* settings = m_runtime->settings();
+    TabIndicatorConfig cfg = m_compositor->tabIndicatorConfig();
+    cfg.enabled = settings->scrollingTabIndicatorEnabled();
+    // ConfigDefaults uses 0 = Chips and 1 = Bar, which is the inverse of Phosphor::TabIndicatorStyle.
+    cfg.style = (settings->scrollingTabIndicatorStyle() == Defaults::scrollingTabIndicatorStyleChips())
+        ? TabIndicatorStyle::Chips
+        : TabIndicatorStyle::Bar;
+    const int pos = settings->scrollingTabIndicatorPosition();
+    cfg.edge =
+        (pos == Defaults::scrollingTabIndicatorPositionTop() || pos == Defaults::scrollingTabIndicatorPositionBottom())
+        ? TabIndicatorEdge::Top
+        : TabIndicatorEdge::Left;
+    cfg.fraction = static_cast<float>(std::clamp<double>(settings->scrollingTabIndicatorLengthProportion(),
+                                                         Defaults::scrollingTabIndicatorLengthProportionMin(),
+                                                         Defaults::scrollingTabIndicatorLengthProportionMax()));
+    cfg.spacingPx = std::clamp<std::int32_t>(settings->scrollingTabIndicatorGapsBetweenTabs(),
+                                             Defaults::scrollingTabIndicatorGapsBetweenTabsMin(),
+                                             Defaults::scrollingTabIndicatorGapsBetweenTabsMax());
+    const std::int32_t widthPx =
+        std::clamp<std::int32_t>(settings->scrollingTabIndicatorWidth(), Defaults::scrollingTabIndicatorWidthMin(),
+                                 Defaults::scrollingTabIndicatorWidthMax());
+    if (cfg.style == TabIndicatorStyle::Chips) {
+        cfg.chipThicknessPx = widthPx;
+    } else {
+        cfg.barThicknessPx = widthPx;
+    }
+    const int radius = settings->scrollingTabIndicatorCornerRadius();
+    cfg.chipRadiusPx = (radius < 0)
+        ? static_cast<std::uint16_t>(cfg.chipThicknessPx / 2)
+        : static_cast<std::uint16_t>(std::clamp(radius, 0, Defaults::scrollingTabIndicatorCornerRadiusMax()));
+    m_compositor->setTabIndicatorConfig(cfg);
+}
+
+void PlacementController::syncFacetSettingsToEffects()
+{
+    if (m_compositor && m_runtime && m_runtime->settings()) {
+        EffectsConfig fx = m_compositor->effectsConfig();
+        fx.animationsEnabled = m_runtime->settings()->animationsEnabled();
+        m_compositor->setEffectsConfig(fx);
+    }
+    syncShaderAndMotionTreesFromSettings();
+    syncDecorationTreeFromSettings();
+    syncDecorationPolicyFromSettings();
+    syncTabIndicatorConfigFromSettings();
+}
+
+void PlacementController::reloadWindowRules()
+{
+    if (!m_runtime || !m_runtime->ruleService()) {
+        return;
+    }
+    const QString json = m_runtime->ruleService()->getAllRules();
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        m_ruleSet.clear();
+    } else if (const auto parsed = PhosphorRules::RuleSet::fromJson(doc.object())) {
+        (void)m_ruleSet.setRules(parsed->rules());
+    } else {
+        m_ruleSet.clear();
+    }
+    const PhosphorRules::RuleSet decSlice = PhosphorEngineRules::ExclusionRules::excludeDecorationsRulesFrom(m_ruleSet);
+    (void)m_decorationExclusionRules.setRules(decSlice.rules());
+    m_appearanceEvaluator.clearCache();
+    m_verdictEvaluator.clearCache();
+    m_decorationExclusionEvaluator.clearCache();
+    reevaluateAllWindowRules();
+}
+
+PhosphorRules::WindowQuery PlacementController::buildWindowQuery(ViewId id) const
+{
+    PhosphorRules::WindowQuery q;
+    if (!m_compositor || !id.isValid()) {
+        return q;
+    }
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    if (!vh || !vc) {
+        return q;
+    }
+    const QString appId = utf8ToQString(vc->appId);
+    const QString title = utf8ToQString(vc->title);
+    q.appId = appId;
+    q.windowClass = appId;
+    q.title = title;
+    q.captionNormal = title;
+    q.isSticky = vh->sticky;
+    q.isFullscreen = m_compositor->isViewFullscreen(id);
+    q.isMinimized = vh->minimized;
+    q.isMaximized = m_compositor->isViewMaximized(id);
+    q.isFocused = (m_compositor->activeView() == id);
+    if (const auto snapIt = m_preRuleLayers.constFind(id.raw); snapIt != m_preRuleLayers.cend()) {
+        q.keepAbove = snapIt->keepAbove;
+        q.keepBelow = snapIt->keepBelow;
+    } else {
+        q.keepAbove = vh->keepAbove;
+        q.keepBelow = vh->keepBelow;
+    }
+    const bool preNoBorder = m_preRuleNoBorder.contains(id.raw) ? m_preRuleNoBorder.value(id.raw) : vh->noBorder;
+    q.hasDecoration = vh->serverDecorations && !preNoBorder;
+    const RectI frame = m_compositor->viewFrameGeometry(id);
+    q.width = frame.width;
+    q.height = frame.height;
+    q.positionX = frame.x;
+    q.positionY = frame.y;
+    const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(vh->toplevel);
+    const bool isTransient = tl != nullptr
+        && (m_compositor->xdgToplevels().alive(tl->parent) || m_compositor->xdgToplevels().alive(tl->foreignParent));
+    q.isTransient = isTransient;
+    q.isModal = tl ? tl->isModal : false;
+    q.windowType = m_compositor->isEffectiveDialog(vh->toplevel) ? PhosphorProtocol::WindowType::Dialog
+                                                                 : PhosphorProtocol::WindowType::Normal;
+
+    const QString screenId = screenIdForView(id);
+    q.screenId = screenId;
+    const std::uint32_t wsPos = m_compositor->workspacePosition(vh->workspace);
+    q.virtualDesktop = vh->sticky ? 0 : (wsPos > 0 ? static_cast<int>(wsPos) : 1);
+
+    const QString canonicalId = canonicalIdForView(*vc);
+    const bool isFloating = vh->floating;
+    const QString snappedZone = (m_runtime && m_runtime->windowTracker())
+        ? m_runtime->windowTracker()->getZoneForWindow(canonicalId)
+        : QString();
+    const bool isSnapped = !snappedZone.isEmpty();
+    const bool isTiled = !isFloating && m_tilingHandler && m_tilingHandler->isWindowTiled(canonicalId);
+
+    q.registeredValues.insert(PhosphorEngineRules::MatchField::IsFloating, isFloating);
+    q.registeredValues.insert(PhosphorEngineRules::MatchField::IsSnapped, isSnapped);
+    q.registeredValues.insert(PhosphorEngineRules::MatchField::Zone, snappedZone);
+    q.registeredValues.insert(PhosphorEngineRules::MatchField::IsTiled, isTiled);
+    QString modeToken;
+    if (!isFloating) {
+        if (m_tilingHandler && m_tilingHandler->isScrollingScreen(screenId)) {
+            modeToken = QString(PhosphorEngineRules::ModeToken::Scrolling);
+        } else if (isTiled) {
+            modeToken = QString(PhosphorEngineRules::ModeToken::Tiling);
+        } else if (isSnapped) {
+            modeToken = QString(PhosphorEngineRules::ModeToken::Snapping);
+        }
+    }
+    q.registeredValues.insert(PhosphorEngineRules::MatchField::Mode, modeToken);
+    return q;
+}
+
+bool PlacementController::effectiveKeepFloatingAboveForScreen(const QString& screenId) const
+{
+    if (!m_runtime || !m_runtime->settings()) {
+        return false;
+    }
+    auto* settings = m_runtime->settings();
+    if (m_tilingHandler && !screenId.isEmpty()) {
+        if (m_tilingHandler->isScrollingScreen(screenId)) {
+            return settings->scrollingKeepFloatingAbove();
+        }
+        if (isManagedScreen(screenId)) {
+            return settings->autotileKeepFloatingAbove();
+        }
+    }
+    return settings->snappingKeepFloatingAbove();
+}
+
+void PlacementController::evaluateWindowRules(ViewId id, bool isInitialOpen)
+{
+    if (!m_compositor || !id.isValid() || m_applyingRuleState) {
+        return;
+    }
+    // Structural surface shielding: never mutate layer-shell, lockscreen, popups,
+    // drag icons, cursors, subsurfaces, or XWayland override-redirect surfaces.
+    if (m_compositor->isRuleShieldedView(id)) {
+        return;
+    }
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    if (!vh || !vc || !vh->mapped) {
+        return;
+    }
+
+    PhosphorRules::WindowQuery query = buildWindowQuery(id);
+    const QString canonicalId = canonicalIdForView(*vc);
+    const QScopedValueRollback<bool> guard(m_applyingRuleState, true);
+
+    // 1. Verdict evaluator (Scope::Verdict). Honors Exclude only and is not canceled by ExcludeAnimations.
+    // Higher-priority rules above a terminal exclusion keep their filled slots.
+    const PhosphorRules::ResolvedActions verdictRes = m_verdictEvaluator.resolve(query);
+    if (isInitialOpen) {
+        if (const auto fsAct = verdictRes.slot(QString(PhosphorEngineRules::ActionSlot::OpenFullscreen))) {
+            const QJsonValue v = fsAct->params.value(PhosphorEngineRules::ActionParam::Value);
+            if (v.isBool()) {
+                const bool wantFs = v.toBool();
+                if (wantFs || m_compositor->isViewFullscreen(id)) {
+                    if (wantFs) {
+                        m_fullscreenViews.insert(id.raw);
+                    } else {
+                        m_fullscreenViews.remove(id.raw);
+                    }
+                    (void)m_compositor->setViewFullscreen(id, wantFs);
+                    query.isFullscreen = m_compositor->isViewFullscreen(id);
+                }
+            }
+        }
+    }
+
+    float scrollFactor = 1.0f;
+    if (const auto sfAct = verdictRes.slot(QString(PhosphorEngineRules::ActionSlot::ScrollFactor))) {
+        const QJsonValue v = sfAct->params.value(PhosphorEngineRules::ActionParam::Value);
+        if (v.isDouble() && std::isfinite(v.toDouble())) {
+            scrollFactor = static_cast<float>(
+                std::clamp(v.toDouble(), PhosphorEngineRules::MinScrollFactor, PhosphorEngineRules::MaxScrollFactor));
+        }
+    }
+    (void)m_compositor->setViewScrollFactor(id, scrollFactor);
+
+    bool keepPlacement = false;
+    if (const auto kpAct = verdictRes.slot(QString(PhosphorEngineRules::ActionSlot::KeepPlacement))) {
+        const QJsonValue v = kpAct->params.value(PhosphorEngineRules::ActionParam::Value);
+        keepPlacement = v.isBool() && v.toBool();
+    }
+    (void)m_compositor->setViewKeepPlacement(id, keepPlacement);
+
+    // 2. Decoration exclusion slice (Exclude union ExcludeDecorations).
+    const bool decExcluded = m_decorationExclusionEvaluator.resolve(query).isExcluded();
+    (void)m_compositor->setViewDecorationsExcluded(id, decExcluded);
+
+    // 3. Appearance evaluator (Scope::Appearance). Honors Exclude and ExcludeAnimations.
+    // Higher-priority rules above a terminal exclusion keep their filled slots.
+    const PhosphorRules::ResolvedActions appRes = m_appearanceEvaluator.resolve(query);
+    const bool animExcluded = appRes.isExcluded();
+    (void)m_compositor->setViewAnimationsExcluded(id, animExcluded);
+
+    // 3a. SetOpacity.
+    float opacity = 1.0f;
+    if (const auto opAct = appRes.slot(QString(PhosphorEngineRules::ActionSlot::Opacity))) {
+        const QJsonValue v = opAct->params.value(PhosphorEngineRules::ActionParam::Value);
+        if (v.isDouble() && std::isfinite(v.toDouble())) {
+            opacity = static_cast<float>(std::clamp(v.toDouble(), 0.0, 1.0));
+        }
+    }
+    (void)m_compositor->setViewOpacity(id, opacity);
+
+    // 3b. SetHideTitleBar maps to DecorationManager::setRuleOverride.
+    if (m_decorationManager && !canonicalId.isEmpty()) {
+        std::optional<bool> hideTitleBar;
+        if (const auto htbAct = appRes.slot(QString(PhosphorEngineRules::ActionSlot::HideTitleBar))) {
+            const QJsonValue v = htbAct->params.value(PhosphorEngineRules::ActionParam::Value);
+            if (v.isBool()) {
+                hideTitleBar = v.toBool();
+            }
+        }
+        if (hideTitleBar.has_value()) {
+            if (!m_preRuleNoBorder.contains(id.raw)) {
+                const ViewHot* const liveVh = m_compositor->views().hot(id);
+                m_preRuleNoBorder.insert(id.raw, liveVh ? liveVh->noBorder : false);
+            }
+            m_decorationManager->setRuleOverride(canonicalId, hideTitleBar);
+        } else if (m_preRuleNoBorder.remove(id.raw) > 0) {
+            m_decorationManager->setRuleOverride(canonicalId, std::nullopt);
+        }
+    }
+
+    // 3c. SetWindowLayer and keepFloatingAbove default with pre-rule layer snapshot and restore.
+    {
+        std::optional<QString> layerToken;
+        if (const auto layerAct = appRes.slot(QString(PhosphorEngineRules::ActionSlot::WindowLayer))) {
+            const QJsonValue v = layerAct->params.value(PhosphorEngineRules::ActionParam::Value);
+            if (v.isString()) {
+                const QString tok = v.toString().trimmed();
+                if (tok == PhosphorEngineRules::WindowLayerToken::Above
+                    || tok == PhosphorEngineRules::WindowLayerToken::Normal
+                    || tok == PhosphorEngineRules::WindowLayerToken::Below) {
+                    layerToken = tok;
+                }
+            }
+        }
+        const ViewHot* const liveVh = m_compositor->views().hot(id);
+        const bool wantKeepFloatingAbove = !layerToken.has_value() && !verdictRes.isExcluded() && liveVh
+            && liveVh->floating && !m_compositor->isViewFullscreen(id)
+            && m_compositor->isViewVisibleOnActiveWorkspace(id) && effectiveKeepFloatingAboveForScreen(query.screenId);
+        if (layerToken.has_value() || wantKeepFloatingAbove) {
+            if (!m_preRuleLayers.contains(id.raw) && liveVh) {
+                m_preRuleLayers.insert(id.raw, PreRuleLayerSnapshot{liveVh->keepAbove, liveVh->keepBelow});
+            }
+            bool targetAbove = false;
+            bool targetBelow = false;
+            if (layerToken.has_value()) {
+                if (*layerToken == PhosphorEngineRules::WindowLayerToken::Above) {
+                    targetAbove = true;
+                } else if (*layerToken == PhosphorEngineRules::WindowLayerToken::Below) {
+                    targetBelow = true;
+                }
+            } else {
+                targetAbove = true;
+            }
+            // Write BOTH flags explicitly so a layer flip can never leave a stale opposite flag.
+            (void)m_compositor->setViewKeepAbove(id, targetAbove);
+            (void)m_compositor->setViewKeepBelow(id, targetBelow);
+        } else if (const auto snapIt = m_preRuleLayers.constFind(id.raw); snapIt != m_preRuleLayers.cend()) {
+            const PreRuleLayerSnapshot snap = snapIt.value();
+            m_preRuleLayers.remove(id.raw);
+            (void)m_compositor->setViewKeepAbove(id, snap.keepAbove);
+            (void)m_compositor->setViewKeepBelow(id, snap.keepBelow);
+        }
+    }
+
+    // 3d. Animation shader, timing, and curve overrides.
+    if (m_animationController || m_motionRuntime) {
+        AnimationPackController::ViewRuleOverrides animOv;
+        animOv.excluded = animExcluded;
+        QHash<QString, MotionRuntime::EventMotionOverride> motionOv;
+
+        const QStringList slots = appRes.filledSlots();
+        for (const QString& slotId : slots) {
+            if (slotId.startsWith(PhosphorEngineRules::ActionSlot::AnimShaderPrefix)) {
+                const QString eventPath = slotId.mid(PhosphorEngineRules::ActionSlot::AnimShaderPrefix.size());
+                if (const auto act = appRes.slot(slotId); act && !eventPath.isEmpty()) {
+                    AnimationPackController::ViewShaderOverride ov;
+                    ov.effectId = act->params.value(PhosphorEngineRules::ActionParam::EffectId).toString().trimmed();
+                    ov.explicitlyCleared = ov.effectId.isEmpty() || ov.effectId == QLatin1StringView("none");
+                    ov.presetId = act->params.value(PhosphorEngineRules::ActionParam::PresetId).toString().trimmed();
+                    if (act->params.value(PhosphorEngineRules::ActionParam::Params).isObject()) {
+                        ov.params =
+                            act->params.value(PhosphorEngineRules::ActionParam::Params).toObject().toVariantMap();
+                    }
+                    animOv.eventOverrides.insert(eventPath, std::move(ov));
+                }
+            } else if (slotId.startsWith(PhosphorEngineRules::ActionSlot::AnimTimingPrefix)) {
+                const QString eventPath = slotId.mid(PhosphorEngineRules::ActionSlot::AnimTimingPrefix.size());
+                if (const auto act = appRes.slot(slotId); act && !eventPath.isEmpty()) {
+                    const QJsonValue durVal = act->params.value(PhosphorEngineRules::ActionParam::DurationMs);
+                    if (durVal.isDouble() && std::isfinite(durVal.toDouble()) && durVal.toDouble() > 0.0) {
+                        motionOv[eventPath].durationMs =
+                            std::clamp(durVal.toDouble(), PhosphorEngineRules::MinAnimationDurationMs,
+                                       PhosphorEngineRules::MaxAnimationDurationMs);
+                    }
+                }
+            } else if (slotId.startsWith(PhosphorEngineRules::ActionSlot::AnimCurvePrefix)) {
+                const QString eventPath = slotId.mid(PhosphorEngineRules::ActionSlot::AnimCurvePrefix.size());
+                if (const auto act = appRes.slot(slotId); act && !eventPath.isEmpty()) {
+                    const QString curveStr =
+                        act->params.value(PhosphorEngineRules::ActionParam::Curve).toString().trimmed();
+                    if (!curveStr.isEmpty()) {
+                        motionOv[eventPath].curveSpec = curveStr;
+                    }
+                }
+            }
+        }
+
+        if (m_animationController) {
+            m_animationController->setViewRuleOverrides(id, std::move(animOv));
+        }
+        if (m_motionRuntime) {
+            m_motionRuntime->setViewMotionOverrides(id, std::move(motionOv));
+        }
+    }
+
+    // 3e. Surface decoration chain, border, and opacity-tint overrides.
+    if (m_surfaceController) {
+        SurfaceDecorationController::ViewRuleOverrides decOv;
+        decOv.excluded = decExcluded;
+        if (!decExcluded) {
+            if (const auto chainAct = appRes.slot(QString(PhosphorEngineRules::ActionSlot::DecorationChain))) {
+                const QJsonValue chainVal = chainAct->params.value(PhosphorEngineRules::ActionParam::Chain);
+                if (chainVal.isArray()) {
+                    decOv.hasChainOverride = true;
+                    const QJsonArray arr = chainVal.toArray();
+                    for (const QJsonValue& item : arr) {
+                        const QString pid = item.toString().trimmed();
+                        if (!pid.isEmpty()) {
+                            decOv.chainOverride.append(pid);
+                        }
+                    }
+                    if (chainAct->params.value(PhosphorEngineRules::ActionParam::PresetIds).isObject()) {
+                        const QJsonObject pObj =
+                            chainAct->params.value(PhosphorEngineRules::ActionParam::PresetIds).toObject();
+                        for (auto it = pObj.constBegin(); it != pObj.constEnd(); ++it) {
+                            const QString presetId = it.value().toString().trimmed();
+                            if (!presetId.isEmpty()) {
+                                decOv.chainPresetIds.insert(it.key(), presetId);
+                            }
+                        }
+                    }
+                    if (chainAct->params.value(PhosphorEngineRules::ActionParam::Params).isObject()) {
+                        decOv.chainParams =
+                            chainAct->params.value(PhosphorEngineRules::ActionParam::Params).toObject().toVariantMap();
+                    }
+                }
+            }
+
+            if (const auto bv = appRes.slot(QString(PhosphorEngineRules::ActionSlot::BorderVisible))) {
+                if (bv->params.value(PhosphorEngineRules::ActionParam::Value).isBool()) {
+                    decOv.borderVisible = bv->params.value(PhosphorEngineRules::ActionParam::Value).toBool();
+                }
+            }
+            if (const auto bw = appRes.slot(QString(PhosphorEngineRules::ActionSlot::BorderWidth))) {
+                const QJsonValue v = bw->params.value(PhosphorEngineRules::ActionParam::Value);
+                if (v.isDouble() && std::isfinite(v.toDouble())) {
+                    decOv.borderWidth = static_cast<int>(
+                        std::lround(std::clamp(v.toDouble(), 0.0, PhosphorEngineRules::MaxBorderWidth)));
+                }
+            }
+            if (const auto br = appRes.slot(QString(PhosphorEngineRules::ActionSlot::BorderRadius))) {
+                const QJsonValue v = br->params.value(PhosphorEngineRules::ActionParam::Value);
+                if (v.isDouble() && std::isfinite(v.toDouble())) {
+                    decOv.borderRadius = static_cast<int>(
+                        std::lround(std::clamp(v.toDouble(), 0.0, PhosphorEngineRules::MaxBorderRadius)));
+                }
+            }
+            if (const auto bca = appRes.slot(QString(PhosphorEngineRules::ActionSlot::BorderColorActive))) {
+                const QString col = bca->params.value(PhosphorEngineRules::ActionParam::Value).toString().trimmed();
+                if (!col.isEmpty()) {
+                    decOv.borderColorActive = col;
+                }
+            }
+            if (const auto bci = appRes.slot(QString(PhosphorEngineRules::ActionSlot::BorderColorInactive))) {
+                const QString col = bci->params.value(PhosphorEngineRules::ActionParam::Value).toString().trimmed();
+                if (!col.isEmpty()) {
+                    decOv.borderColorInactive = col;
+                }
+            }
+            if (const auto otv = appRes.slot(QString(PhosphorEngineRules::ActionSlot::OpacityTintVisible))) {
+                if (otv->params.value(PhosphorEngineRules::ActionParam::Value).isBool()) {
+                    decOv.opacityTintVisible = otv->params.value(PhosphorEngineRules::ActionParam::Value).toBool();
+                }
+            }
+            if (const auto ts = appRes.slot(QString(PhosphorEngineRules::ActionSlot::TintStrength))) {
+                const QJsonValue v = ts->params.value(PhosphorEngineRules::ActionParam::Value);
+                if (v.isDouble() && std::isfinite(v.toDouble())) {
+                    decOv.tintStrength = std::clamp(v.toDouble(), 0.0, 1.0);
+                }
+            }
+            if (const auto tc = appRes.slot(QString(PhosphorEngineRules::ActionSlot::TintColor))) {
+                const QString col = tc->params.value(PhosphorEngineRules::ActionParam::Value).toString().trimmed();
+                if (!col.isEmpty()) {
+                    decOv.tintColor = col;
+                }
+            }
+        }
+        m_surfaceController->setViewRuleOverrides(id, std::move(decOv));
+    }
+}
+
+void PlacementController::reevaluateAllWindowRules()
+{
+    if (!m_compositor) {
+        return;
+    }
+    const QList<std::uint64_t> liveCopy = m_liveViews.values();
+    for (const std::uint64_t raw : liveCopy) {
+        evaluateWindowRules(ViewId{raw}, /*isInitialOpen=*/false);
+    }
+}
+
+void PlacementController::clearWindowRuleState(ViewId id)
+{
+    m_preRuleLayers.remove(id.raw);
+    m_preRuleNoBorder.remove(id.raw);
+    if (m_lastFocusedView == id) {
+        m_lastFocusedView = {};
+    }
+    if (m_motionRuntime) {
+        m_motionRuntime->clearViewMotionOverrides(id);
+    }
+    if (m_animationController) {
+        m_animationController->clearViewRuleOverrides(id);
+    }
+    if (m_surfaceController) {
+        m_surfaceController->clearViewRuleOverrides(id);
     }
 }
 
@@ -1870,6 +2678,7 @@ void PlacementController::handleViewMapped(ViewId id)
         m_fullscreenViews.insert(id.raw);
     }
     publishViewMetadata(id);
+    evaluateWindowRules(id, /*isInitialOpen=*/true);
     if (m_compositor && m_runtime && m_runtime->tilingService()) {
         const ViewHot* const vh = m_compositor->views().hot(id);
         const ViewCold* const vc = m_compositor->views().cold(id);
@@ -1907,6 +2716,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
     m_pendingEngineScreen.remove(id.raw);
     m_floatingViews.remove(id.raw);
     m_fullscreenViews.remove(id.raw);
+    clearWindowRuleState(id);
     if (m_activeResizeSession.has_value() && m_activeResizeView == id) {
         if (m_runtime && m_runtime->windowTracker()) {
             m_runtime->windowTracker()->cancelInteractiveResize(*m_activeResizeSession);
@@ -1984,6 +2794,9 @@ void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geom
         } else if (!m_dragTracker || m_dragTracker->draggedWindow() != PhosphorHost::toWindowId(id)) {
             handleWindowScreenCrossing(id, prevScreen, currentScreen);
         }
+        if (m_liveViews.contains(id.raw)) {
+            evaluateWindowRules(id, /*isInitialOpen=*/false);
+        }
     }
     Q_EMIT viewGeometryChanged(id);
 }
@@ -2003,6 +2816,14 @@ void PlacementController::handleViewFocusChanged(ViewId id)
             }
         }
     }
+    const ViewId prevFocused = m_lastFocusedView;
+    m_lastFocusedView = id;
+    if (prevFocused.isValid() && prevFocused != id && m_liveViews.contains(prevFocused.raw)) {
+        evaluateWindowRules(prevFocused, /*isInitialOpen=*/false);
+    }
+    if (id.isValid() && m_liveViews.contains(id.raw)) {
+        evaluateWindowRules(id, /*isInitialOpen=*/false);
+    }
     if (id.isValid()) {
         m_host.notifyWindowChanged(id, PhosphorCompositor::WindowChangeFlags::Active);
     }
@@ -2016,6 +2837,7 @@ void PlacementController::handleViewMetadataChanged(ViewId id)
     // handleViewMapped publishes the initial window metadata.
     if (m_liveViews.contains(id.raw)) {
         publishViewMetadata(id);
+        evaluateWindowRules(id, /*isInitialOpen=*/false);
     }
     m_host.notifyWindowChanged(id, PhosphorCompositor::WindowChangeFlags::Caption);
     Q_EMIT viewMetadataChanged(id);
@@ -2069,7 +2891,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
         }
         const bool isFs = m_compositor->isViewFullscreen(id);
         const bool wasFs = m_fullscreenViews.contains(id.raw);
-        if (isFs != wasFs) {
+        if (isFs != wasFs && !m_applyingRuleState) {
             if (isFs) {
                 m_fullscreenViews.insert(id.raw);
             } else {
@@ -2099,6 +2921,9 @@ void PlacementController::handleViewStateChanged(ViewId id)
                     }
                 }
             }
+        }
+        if (!m_applyingRuleState && m_liveViews.contains(id.raw)) {
+            evaluateWindowRules(id, /*isInitialOpen=*/false);
         }
     }
     m_host.notifyWindowChanged(
@@ -2349,6 +3174,7 @@ void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
         m_desktopBackend->notifyWorkspaceChanged(activeWorkspace);
     }
     m_host.notifyCurrentDesktopChanged(activeWorkspace);
+    reevaluateAllWindowRules();
     Q_EMIT workspaceChanged(activeWorkspace);
 }
 

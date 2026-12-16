@@ -643,6 +643,11 @@ int main(int argc, char* argv[])
     if (!placementController.start()) {
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
     }
+    if (parser.isSet(testModeOption) && configManager.usingDefaults()) {
+        Phosphor::EffectsConfig fx = compositor.effectsConfig();
+        fx.animationsEnabled = false;
+        compositor.setEffectsConfig(fx);
+    }
 
     Phosphor::PluginHost pluginHost(&compositor);
     pluginHost.applyConfig(configManager.data().plugins);
@@ -658,6 +663,7 @@ int main(int argc, char* argv[])
     Phosphor::BindsIpcTarget bindsIpcTarget(&compositor, &configManager, startXwayland ? &xwaylandManager : nullptr,
                                             &sessionManager, &ipcRouter);
     Phosphor::EffectsIpcTarget effectsIpcTarget(&compositor, &ipcRouter);
+    effectsIpcTarget.setPlacementController(&placementController);
     Phosphor::AccessibilityIpcTarget accessibilityIpcTarget(&compositor, &ipcRouter);
     Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
     configIpcTarget.setPluginHost(&pluginHost);

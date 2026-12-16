@@ -2757,15 +2757,16 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             syncViewDecorations(tl->view);
                         }
                     }
-                    if (m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0) {
-                        startViewTransform2D(tl->view, 0.94f, 0.94f, 0.0f, m_effectsConfig.windowAnimMs);
-                    }
                     if (!m_input.activeView().isValid()) {
                         focusView(tl->view);
                     }
                     m_foreignToplevel.onViewMapped(tl->view);
                     if (m_placementObserver.onViewMapped) {
                         m_placementObserver.onViewMapped(m_placementObserver.userData, tl->view);
+                    }
+                    if (const ViewHot* const postMapVh = m_views.hot(tl->view); postMapVh && postMapVh->mapped
+                        && m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0) {
+                        startViewTransform2D(tl->view, 0.94f, 0.94f, 0.0f, m_effectsConfig.windowAnimMs);
                     }
                     if (m_scriptingObserver.onViewMapped && !m_shuttingDown) {
                         m_scriptingObserver.onViewMapped(m_scriptingObserver.userData, tl->view);
@@ -4912,11 +4913,11 @@ void Compositor::focusView(ViewId viewId)
         m_wlSeat.setKeyboardFocus(nextVh->surface);
     }
     m_foreignToplevel.onViewUpdated(viewId);
-    if (m_focusAnimationEnabled && m_effectsConfig.animationsEnabled && !m_shuttingDown) {
-        startViewFocusAnimation(viewId);
-    }
     if (m_placementObserver.onViewFocusChanged) {
         m_placementObserver.onViewFocusChanged(m_placementObserver.userData, viewId);
+    }
+    if (m_views.alive(viewId) && m_focusAnimationEnabled && m_effectsConfig.animationsEnabled && !m_shuttingDown) {
+        startViewFocusAnimation(viewId);
     }
     if (m_scriptingObserver.onViewFocusChanged && !m_shuttingDown) {
         m_scriptingObserver.onViewFocusChanged(m_scriptingObserver.userData, viewId);
@@ -5653,6 +5654,35 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     m_wlSeat.sendPointerButton(timeMs, button, pressed);
 }
 
+float Compositor::activePointerScrollFactor() const noexcept
+{
+    const SurfaceId focus = m_input.pointerFocus();
+    if (!focus.isValid()) {
+        return 1.0f;
+    }
+    SurfaceId rootSurf = focus;
+    for (int depth = 0; depth < 64; ++depth) {
+        const SurfaceHot* const curSh = m_surfaces.hot(rootSurf);
+        if (!curSh || !curSh->subsurface.isValid()) {
+            break;
+        }
+        const SubsurfaceHot* const subH = m_subsurfaces.hot(curSh->subsurface);
+        if (!subH || !subH->parentSurface.isValid() || subH->parentSurface == rootSurf) {
+            break;
+        }
+        rootSurf = subH->parentSurface;
+    }
+    const ViewId vid = viewIdFromSurface(rootSurf);
+    if (!vid.isValid() || isRuleShieldedView(vid)) {
+        return 1.0f;
+    }
+    const ViewHot* const vh = m_views.hot(vid);
+    if (!vh || !std::isfinite(vh->scrollFactor)) {
+        return 1.0f;
+    }
+    return std::clamp(vh->scrollFactor, kMinViewScrollFactor, kMaxViewScrollFactor);
+}
+
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
     notifyUserActivity();
@@ -5668,7 +5698,8 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
         }
         m_pointerOverOverlay = false;
     }
-    m_wlSeat.sendPointerAxis(timeMs, axis, value);
+    const double scaled = value * static_cast<double>(activePointerScrollFactor());
+    m_wlSeat.sendPointerAxis(timeMs, axis, scaled);
 }
 
 void Compositor::injectPointerAxisSource(std::uint32_t source)
@@ -5693,7 +5724,21 @@ void Compositor::injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t disc
     if (m_pointerOverOverlay) {
         return;
     }
-    m_wlSeat.sendPointerAxisDiscrete(axis, discrete);
+    const float factor = activePointerScrollFactor();
+    if (std::abs(factor - 1.0f) <= 1e-4f) {
+        m_wlSeat.sendPointerAxisDiscrete(axis, discrete);
+        return;
+    }
+    if (discrete == 0) {
+        return;
+    }
+    const double raw120 = static_cast<double>(discrete) * 120.0 * static_cast<double>(factor);
+    std::int32_t scaled120 = static_cast<std::int32_t>(std::clamp<long long>(
+        std::llround(raw120), std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max()));
+    if (scaled120 == 0) {
+        scaled120 = (discrete > 0) ? 1 : -1;
+    }
+    m_wlSeat.sendPointerAxisValue120(axis, scaled120);
 }
 
 void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120)
@@ -5702,7 +5747,20 @@ void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t valu
     if (m_pointerOverOverlay) {
         return;
     }
-    m_wlSeat.sendPointerAxisValue120(axis, value120);
+    if (value120 == 0) {
+        return;
+    }
+    const float factor = activePointerScrollFactor();
+    std::int32_t scaled120 = value120;
+    if (std::abs(factor - 1.0f) > 1e-4f) {
+        const double raw120 = static_cast<double>(value120) * static_cast<double>(factor);
+        scaled120 = static_cast<std::int32_t>(std::clamp<long long>(
+            std::llround(raw120), std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max()));
+        if (scaled120 == 0) {
+            scaled120 = (value120 > 0) ? 1 : -1;
+        }
+    }
+    m_wlSeat.sendPointerAxisValue120(axis, scaled120);
 }
 
 void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t source, bool hasVert, double vertVal,
@@ -5739,15 +5797,25 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
     if (m_pointerOverOverlay) {
         return;
     }
+    const float factor = activePointerScrollFactor();
+    const auto scaleV120 = [factor](std::int32_t v120) noexcept -> std::int32_t {
+        if (v120 == 0 || std::abs(factor - 1.0f) <= 1e-4f) {
+            return v120;
+        }
+        const double raw = static_cast<double>(v120) * static_cast<double>(factor);
+        std::int32_t out = static_cast<std::int32_t>(std::clamp<long long>(
+            std::llround(raw), std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max()));
+        return out == 0 ? (v120 > 0 ? 1 : -1) : out;
+    };
     m_wlSeat.sendPointerAxisSource(source);
     if (hasVert) {
         if (vertStop) {
             m_wlSeat.sendPointerAxisStop(timeMs, WL_POINTER_AXIS_VERTICAL_SCROLL);
         } else {
             if (hasVertV120) {
-                m_wlSeat.sendPointerAxisValue120(WL_POINTER_AXIS_VERTICAL_SCROLL, vertV120);
+                m_wlSeat.sendPointerAxisValue120(WL_POINTER_AXIS_VERTICAL_SCROLL, scaleV120(vertV120));
             }
-            m_wlSeat.sendPointerAxis(timeMs, WL_POINTER_AXIS_VERTICAL_SCROLL, vertVal);
+            m_wlSeat.sendPointerAxis(timeMs, WL_POINTER_AXIS_VERTICAL_SCROLL, vertVal * static_cast<double>(factor));
         }
     }
     if (hasHoriz) {
@@ -5755,9 +5823,9 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
             m_wlSeat.sendPointerAxisStop(timeMs, WL_POINTER_AXIS_HORIZONTAL_SCROLL);
         } else {
             if (hasHorizV120) {
-                m_wlSeat.sendPointerAxisValue120(WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizV120);
+                m_wlSeat.sendPointerAxisValue120(WL_POINTER_AXIS_HORIZONTAL_SCROLL, scaleV120(horizV120));
             }
-            m_wlSeat.sendPointerAxis(timeMs, WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizVal);
+            m_wlSeat.sendPointerAxis(timeMs, WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizVal * static_cast<double>(factor));
         }
     }
     m_wlSeat.sendPointerFrame();
@@ -5983,10 +6051,12 @@ bool Compositor::activateWorkspace(WorkspaceId id)
         m_workspaceStream.slideDirection = dir;
         m_workspaceStream.switchDelta = {static_cast<float>(cellDelta != 0 ? cellDelta : dir), 0.0f,
                                          static_cast<float>(dir), 0.0f};
+        const std::uint32_t wsDurMs = m_accessibility.reducedMotion
+            ? std::min<std::uint32_t>(m_effectsConfig.workspaceSwitchMs, kReducedMotionFadeMs)
+            : m_effectsConfig.workspaceSwitchMs;
         m_workspaceStream.startTimeNs = currentMonotonicNs();
-        m_workspaceStream.durationNs = static_cast<std::uint64_t>(m_effectsConfig.workspaceSwitchMs) * 1'000'000ULL;
-        m_workspaceStream.motionTrackId =
-            startMotionTrack(OutputId{}, MotionEventKind::WorkspaceSwitch, m_effectsConfig.workspaceSwitchMs);
+        m_workspaceStream.durationNs = static_cast<std::uint64_t>(wsDurMs) * 1'000'000ULL;
+        m_workspaceStream.motionTrackId = startMotionTrack(OutputId{}, MotionEventKind::WorkspaceSwitch, wsDurMs);
         m_workspaceStream.progress = 0.0f;
         m_workspaceStream.legSeed = nextLegSeed();
         m_workspaceStream.frameCounter = 0;
@@ -6551,17 +6621,21 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                                         }),
                          m_transform2Ds.end());
     if (vh->viewRootNode.isValid()) {
-        m_scene.setOpacity(vh->viewRootNode, 1.0f);
+        m_scene.setOpacity(vh->viewRootNode, vh->opacity);
     }
 
     const bool animate = m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0 && !m_shuttingDown
-        && vh->mapped && !vh->geometry.isEmpty();
+        && vh->mapped && !vh->geometry.isEmpty() && !vh->animationsExcluded;
+    const std::uint32_t minDurMs = m_accessibility.reducedMotion
+        ? std::min<std::uint32_t>(m_effectsConfig.windowAnimMs, kReducedMotionFadeMs)
+        : m_effectsConfig.windowAnimMs;
+    const float viewBaseOpacity = std::clamp(vh->opacity, 0.0f, 1.0f);
     const bool wasVisibleOnWs = isViewVisibleOnActiveWorkspace(viewId);
     const RectI iconRect = resolveMinimizeIconRect(viewId);
 
     float offsetToIconX = 0.0f;
     float offsetToIconY = 0.0f;
-    if (!iconRect.isEmpty() && !vh->geometry.isEmpty()) {
+    if (!m_accessibility.reducedMotion && !iconRect.isEmpty() && !vh->geometry.isEmpty()) {
         const float frameCx = static_cast<float>(vh->geometry.x) + static_cast<float>(vh->geometry.width) * 0.5f;
         const float frameCy = static_cast<float>(vh->geometry.y) + static_cast<float>(vh->geometry.height) * 0.5f;
         const float iconCx = static_cast<float>(iconRect.x) + static_cast<float>(iconRect.width) * 0.5f;
@@ -6597,22 +6671,21 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 hot.formatFlags = cap.formatFlags;
                 hot.fromScaleX = 1.0f;
                 hot.fromScaleY = 1.0f;
-                hot.toScaleX = 0.25f;
-                hot.toScaleY = 0.25f;
+                hot.toScaleX = m_accessibility.reducedMotion ? 1.0f : 0.25f;
+                hot.toScaleY = m_accessibility.reducedMotion ? 1.0f : 0.25f;
                 hot.fromOffsetX = 0.0f;
                 hot.fromOffsetY = 0.0f;
                 hot.toOffsetX = offsetToIconX;
                 hot.toOffsetY = offsetToIconY;
-                hot.fromOpacity = 1.0f;
+                hot.fromOpacity = viewBaseOpacity;
                 hot.toOpacity = 0.0f;
                 hot.curScaleX = 1.0f;
                 hot.curScaleY = 1.0f;
-                hot.curOpacity = 1.0f;
+                hot.curOpacity = viewBaseOpacity;
                 hot.progress = 0.0f;
                 hot.startTimeNs = currentMonotonicNs();
-                hot.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
-                hot.motionTrackId =
-                    startMotionTrack(vh->output, MotionEventKind::WindowMinimize, m_effectsConfig.windowAnimMs);
+                hot.durationNs = static_cast<std::uint64_t>(minDurMs) * 1'000'000ULL;
+                hot.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowMinimize, minDurMs, viewId);
                 hot.legSeed = nextLegSeed();
                 hot.kind = GhostKind::Minimize;
                 hot.isReversed = true;
@@ -6629,7 +6702,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 m_scene.setGhost(ghostNode, gid);
                 m_scene.setExternalTextureId(ghostNode, cap.textureId);
                 m_scene.setGeometry(ghostNode, cap.canvasRect);
-                m_scene.setOpacity(ghostNode, 1.0f);
+                m_scene.setOpacity(ghostNode, viewBaseOpacity);
                 m_scene.setEnabled(ghostNode, true);
                 spawnedMinimizeGhost = true;
             } else if (m_snapshotHooks.onReleaseSnapshot) {
@@ -6648,8 +6721,8 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.iconRect = iconRect;
         tr.fromScaleX = 1.0f;
         tr.fromScaleY = 1.0f;
-        tr.toScaleX = 0.25f;
-        tr.toScaleY = 0.25f;
+        tr.toScaleX = m_accessibility.reducedMotion ? 1.0f : 0.25f;
+        tr.toScaleY = m_accessibility.reducedMotion ? 1.0f : 0.25f;
         tr.fromOffsetX = 0.0f;
         tr.fromOffsetY = 0.0f;
         tr.toOffsetX = offsetToIconX;
@@ -6661,8 +6734,8 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.curOpacity = 1.0f;
         tr.progress = 0.0f;
         tr.startTimeNs = currentMonotonicNs();
-        tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
-        tr.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowMinimize, m_effectsConfig.windowAnimMs);
+        tr.durationNs = static_cast<std::uint64_t>(minDurMs) * 1'000'000ULL;
+        tr.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowMinimize, minDurMs, viewId);
         tr.legSeed = nextLegSeed();
         tr.kind = TransformAnimationKind::Minimize;
         tr.isReversed = true;
@@ -6676,8 +6749,8 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         Transform2DState tr;
         tr.view = viewId;
         tr.iconRect = iconRect;
-        tr.fromScaleX = 0.25f;
-        tr.fromScaleY = 0.25f;
+        tr.fromScaleX = m_accessibility.reducedMotion ? 1.0f : 0.25f;
+        tr.fromScaleY = m_accessibility.reducedMotion ? 1.0f : 0.25f;
         tr.toScaleX = 1.0f;
         tr.toScaleY = 1.0f;
         tr.fromOffsetX = offsetToIconX;
@@ -6693,15 +6766,14 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.curOpacity = tr.fromOpacity;
         tr.progress = 0.0f;
         tr.startTimeNs = currentMonotonicNs();
-        tr.durationNs = static_cast<std::uint64_t>(m_effectsConfig.windowAnimMs) * 1'000'000ULL;
-        tr.motionTrackId =
-            startMotionTrack(vh->output, MotionEventKind::WindowUnminimize, m_effectsConfig.windowAnimMs);
+        tr.durationNs = static_cast<std::uint64_t>(minDurMs) * 1'000'000ULL;
+        tr.motionTrackId = startMotionTrack(vh->output, MotionEventKind::WindowUnminimize, minDurMs, viewId);
         tr.legSeed = nextLegSeed();
         tr.kind = TransformAnimationKind::Unminimize;
         tr.isReversed = false;
         tr.active = true;
         m_transform2Ds.push_back(tr);
-        m_scene.setOpacity(vh->viewRootNode, tr.curOpacity);
+        m_scene.setOpacity(vh->viewRootNode, tr.curOpacity * viewBaseOpacity);
     }
 
     damageAllOutputs();
@@ -6796,6 +6868,197 @@ bool Compositor::setViewNoBorder(ViewId viewId, bool noBorder)
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
     return true;
+}
+
+bool Compositor::setViewOpacity(ViewId viewId, float opacity)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    const float clamped = std::isfinite(opacity) ? std::clamp(opacity, 0.0f, 1.0f) : 1.0f;
+    if (std::abs(vh->opacity - clamped) <= 1e-4f) {
+        return true;
+    }
+    vh->opacity = clamped;
+    if (vh->viewRootNode.isValid()) {
+        float effective = clamped;
+        if (const Transform2DState* const tr = activeTransform2DForView(viewId)) {
+            effective = std::clamp(tr->curOpacity * clamped, 0.0f, 1.0f);
+        }
+        m_scene.setOpacity(vh->viewRootNode, effective);
+    }
+    const RectI dmg = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+    if (!dmg.isEmpty()) {
+        damageGlobalRect(dmg);
+    }
+    return true;
+}
+
+float Compositor::viewOpacity(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh ? vh->opacity : 1.0f;
+}
+
+bool Compositor::setViewScrollFactor(ViewId viewId, float factor)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    const float clamped = std::isfinite(factor) ? std::clamp(factor, kMinViewScrollFactor, kMaxViewScrollFactor) : 1.0f;
+    vh->scrollFactor = clamped;
+    return true;
+}
+
+float Compositor::viewScrollFactor(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh ? vh->scrollFactor : 1.0f;
+}
+
+bool Compositor::setViewKeepPlacement(ViewId viewId, bool keep)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    vh->keepPlacement = keep;
+    return true;
+}
+
+bool Compositor::isViewKeepPlacement(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh && vh->keepPlacement;
+}
+
+bool Compositor::setViewAnimationsExcluded(ViewId viewId, bool excluded)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->animationsExcluded == excluded) {
+        return true;
+    }
+    vh->animationsExcluded = excluded;
+    if (excluded) {
+        cancelLayoutCrossfade(viewId);
+        cancelTabSwitch(viewId);
+        m_heldMoves.erase(std::remove_if(m_heldMoves.begin(), m_heldMoves.end(),
+                                         [viewId](const HeldMoveState& hm) {
+                                             return hm.view == viewId;
+                                         }),
+                          m_heldMoves.end());
+        bool canceledMinimize = false;
+        for (Transform2DState& tr : m_transform2Ds) {
+            if (tr.view == viewId) {
+                if (tr.kind == TransformAnimationKind::Minimize) {
+                    canceledMinimize = true;
+                }
+                destroyMotionTrack(tr.motionTrackId);
+            }
+        }
+        const std::size_t prevTr = m_transform2Ds.size();
+        m_transform2Ds.erase(std::remove_if(m_transform2Ds.begin(), m_transform2Ds.end(),
+                                            [viewId](const Transform2DState& tr) {
+                                                return tr.view == viewId;
+                                            }),
+                             m_transform2Ds.end());
+        if (m_transform2Ds.size() != prevTr) {
+            if (vh->viewRootNode.isValid()) {
+                m_scene.setOpacity(vh->viewRootNode, vh->opacity);
+            }
+            const RectI dmg = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+            if (!dmg.isEmpty()) {
+                damageGlobalRect(dmg);
+            }
+            if (canceledMinimize) {
+                syncViewVisibility(viewId);
+            }
+        }
+        for (const WobblyMesh& m : m_wobblyMeshes) {
+            if (m.view == viewId) {
+                const RectI dmg = m.boundingBox();
+                if (!dmg.isEmpty()) {
+                    damageGlobalRect(dmg);
+                }
+            }
+        }
+        m_wobblyMeshes.erase(std::remove_if(m_wobblyMeshes.begin(), m_wobblyMeshes.end(),
+                                            [viewId](const WobblyMesh& m) {
+                                                return m.view == viewId;
+                                            }),
+                             m_wobblyMeshes.end());
+    }
+    return true;
+}
+
+bool Compositor::isViewAnimationsExcluded(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh && vh->animationsExcluded;
+}
+
+bool Compositor::setViewDecorationsExcluded(ViewId viewId, bool excluded)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->decorationsExcluded == excluded) {
+        return true;
+    }
+    vh->decorationsExcluded = excluded;
+    const RectI dmg = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+    if (!dmg.isEmpty()) {
+        damageGlobalRect(dmg);
+    }
+    return true;
+}
+
+bool Compositor::isViewDecorationsExcluded(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh && vh->decorationsExcluded;
+}
+
+bool Compositor::isRuleShieldedSurface(SurfaceId surfaceId) const noexcept
+{
+    if (!surfaceId.isValid()) {
+        return true;
+    }
+    const SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    if (!sh) {
+        return true;
+    }
+    switch (sh->role) {
+    case SurfaceRole::XdgToplevel:
+        return false;
+    case SurfaceRole::XwaylandSurface:
+        return sh->xwaylandOverrideRedirect;
+    case SurfaceRole::None:
+    case SurfaceRole::Subsurface:
+    case SurfaceRole::XdgPopup:
+    case SurfaceRole::Cursor:
+    case SurfaceRole::LayerSurface:
+    case SurfaceRole::SessionLock:
+    case SurfaceRole::DragIcon:
+    case SurfaceRole::InputPopup:
+        return true;
+    }
+    return true;
+}
+
+bool Compositor::isRuleShieldedView(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->surface.isValid()) {
+        return true;
+    }
+    return isRuleShieldedSurface(vh->surface);
 }
 
 bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
@@ -6903,10 +7166,10 @@ void Compositor::setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTex
 void Compositor::setTabIndicatorConfig(const TabIndicatorConfig& config)
 {
     m_tabIndicatorConfig = config;
-    m_tabIndicatorConfig.fraction = std::clamp(m_tabIndicatorConfig.fraction, 0.1f, 1.0f);
-    m_tabIndicatorConfig.spacingPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.spacingPx, 0, 32);
-    m_tabIndicatorConfig.barThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.barThicknessPx, 2, 16);
-    m_tabIndicatorConfig.chipThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.chipThicknessPx, 16, 64);
+    m_tabIndicatorConfig.fraction = std::clamp(m_tabIndicatorConfig.fraction, 0.05f, 1.0f);
+    m_tabIndicatorConfig.spacingPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.spacingPx, 0, 64);
+    m_tabIndicatorConfig.barThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.barThicknessPx, 1, 64);
+    m_tabIndicatorConfig.chipThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.chipThicknessPx, 1, 64);
     for (const TabGroupId gid : m_tabGroups.ids()) {
         if (TabGroupHot* const tgh = m_tabGroups.hot(gid)) {
             ++tgh->indicatorCacheRevision;
@@ -10207,7 +10470,16 @@ void Compositor::setAccessibilityState(const AccessibilityState& state)
         return;
     }
     const bool hadPostPass = m_accessibility.hasPostPass();
+    const bool wasReducedMotion = m_accessibility.reducedMotion;
     m_accessibility = sanitized;
+    if (!wasReducedMotion && m_accessibility.reducedMotion) {
+        // Disable decorative wobbly and held-move physics immediately under reduced motion.
+        for (const WobblyMesh& mesh : m_wobblyMeshes) {
+            damageGlobalRect(mesh.boundingBox());
+        }
+        m_wobblyMeshes.clear();
+        m_heldMoves.clear();
+    }
     if (m_accessibility.followPointer && m_accessibility.isZoomed()) {
         updateAccessibilityZoomForPointer(m_input.pointerX(), m_input.pointerY(), /*notify=*/false);
     }
@@ -10289,6 +10561,13 @@ void Compositor::setGrayscale(bool enabled)
 {
     AccessibilityState next = m_accessibility;
     next.grayscale = enabled;
+    setAccessibilityState(next);
+}
+
+void Compositor::setReducedMotion(bool enabled)
+{
+    AccessibilityState next = m_accessibility;
+    next.reducedMotion = enabled;
     setAccessibilityState(next);
 }
 

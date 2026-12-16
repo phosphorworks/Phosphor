@@ -9,6 +9,7 @@
 
 #include <PhosphorAnimation/ProfilePaths.h>
 #include <PhosphorShaders/ShaderPreset.h>
+#include <PhosphorShaders/ShaderPresetRegistry.h>
 
 #include <QColor>
 #include <QDir>
@@ -126,10 +127,41 @@ AnimationPackController::~AnimationPackController()
     detach();
 }
 
+void AnimationPackController::seedAnimationPresets()
+{
+    if (!m_motion) {
+        return;
+    }
+    PhosphorShaders::seedPackPresets(m_motion->presetStore().registry(), PhosphorShaders::ShaderFamily::Animation,
+                                     m_registry.availableEffects());
+}
+
+void AnimationPackController::pruneClosingRuleOverrides(const Compositor& compositor)
+{
+    if (m_closingRuleOverrides.empty()) {
+        return;
+    }
+    for (auto it = m_closingRuleOverrides.begin(); it != m_closingRuleOverrides.end();) {
+        bool referenced = false;
+        for (const GhostId gid : compositor.ghosts().ids()) {
+            if (const GhostHot* const gh = compositor.ghosts().hot(gid); gh && gh->sourceView == it->first) {
+                referenced = true;
+                break;
+            }
+        }
+        if (!referenced) {
+            it = m_closingRuleOverrides.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void AnimationPackController::onRegistryEffectsChanged()
 {
     m_packProgramIds.clear();
     m_cachedTextureHandles.clear();
+    seedAnimationPresets();
     syncCompositorFlags();
 }
 
@@ -140,6 +172,7 @@ void AnimationPackController::attach(Compositor& compositor, Renderer& renderer,
     m_renderer = &renderer;
     m_motion = &motion;
     m_renderer->setPlanAugmentCallback(&AnimationPackController::handlePlanAugment, this);
+    seedAnimationPresets();
     syncCompositorFlags();
 }
 
@@ -158,16 +191,56 @@ void AnimationPackController::detach()
     m_packProgramIds.clear();
     m_cachedTextureHandles.clear();
     m_outputsWithSurfaceExtentDraw.clear();
+    m_viewRuleOverrides.clear();
+    m_closingRuleOverrides.clear();
+}
+
+void AnimationPackController::setViewRuleOverrides(ViewId viewId, ViewRuleOverrides overrides)
+{
+    if (!viewId.isValid()) {
+        return;
+    }
+    if (!overrides.excluded && overrides.eventOverrides.isEmpty()) {
+        if (m_viewRuleOverrides.erase(viewId) > 0) {
+            syncCompositorFlags();
+        }
+        return;
+    }
+    if (const auto it = m_viewRuleOverrides.find(viewId); it != m_viewRuleOverrides.end() && it->second == overrides) {
+        return;
+    }
+    m_viewRuleOverrides[viewId] = std::move(overrides);
+    syncCompositorFlags();
+}
+
+void AnimationPackController::clearViewRuleOverrides(ViewId viewId)
+{
+    const auto it = m_viewRuleOverrides.find(viewId);
+    if (it == m_viewRuleOverrides.end()) {
+        return;
+    }
+    if (m_compositor) {
+        for (const GhostId gid : m_compositor->ghosts().ids()) {
+            if (const GhostHot* const gh = m_compositor->ghosts().hot(gid); gh && gh->sourceView == viewId) {
+                m_closingRuleOverrides[viewId] = it->second;
+                break;
+            }
+        }
+    }
+    m_viewRuleOverrides.erase(it);
+    syncCompositorFlags();
 }
 
 void AnimationPackController::addPackSearchPath(const QString& path, PhosphorFsLoader::LiveReload liveReload)
 {
     m_registry.addSearchPath(path, liveReload);
+    seedAnimationPresets();
 }
 
 void AnimationPackController::addPackSearchPaths(const QStringList& paths, PhosphorFsLoader::LiveReload liveReload)
 {
     m_registry.addSearchPaths(paths, liveReload);
+    seedAnimationPresets();
 }
 
 QStringList AnimationPackController::availablePackIds() const
@@ -314,13 +387,29 @@ void AnimationPackController::syncCompositorFlags()
     if (!m_compositor || !m_motion) {
         return;
     }
-    const auto isConfiguredPackValid = [this](const QString& eventPath, QLatin1StringView eventClass) -> bool {
-        const auto prof = m_motion->resolveShaderProfile(eventPath);
-        if (!prof.effectId.has_value() || prof.effectId->isEmpty() || *prof.effectId == QLatin1StringView("none")
-            || !m_registry.hasEffect(*prof.effectId)) {
+    const auto isPackValidForClass = [this](const QString& packId, QLatin1StringView eventClass) -> bool {
+        if (packId.isEmpty() || packId == QLatin1StringView("none") || !m_registry.hasEffect(packId)) {
             return false;
         }
-        return effectAppliesToClass(m_registry.effect(*prof.effectId), eventClass);
+        return effectAppliesToClass(m_registry.effect(packId), eventClass);
+    };
+    const auto isConfiguredPackValid = [this, &isPackValidForClass](const QString& eventPath,
+                                                                    QLatin1StringView eventClass) -> bool {
+        const auto prof = m_motion->resolveShaderProfile(eventPath);
+        if (prof.effectId.has_value() && isPackValidForClass(*prof.effectId, eventClass)) {
+            return true;
+        }
+        for (const auto& [vid, ov] : m_viewRuleOverrides) {
+            if (ov.excluded) {
+                continue;
+            }
+            const auto it = ov.eventOverrides.constFind(eventPath);
+            if (it != ov.eventOverrides.cend() && !it->explicitlyCleared
+                && isPackValidForClass(it->effectId, eventClass)) {
+                return true;
+            }
+        }
+        return false;
     };
 
     m_compositor->setFocusAnimationEnabled(
@@ -330,33 +419,97 @@ void AnimationPackController::syncCompositorFlags()
 }
 
 bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1StringView eventClass,
-                                               const QString& defaultPackId, ResolvedPack& outPack)
+                                               const QString& defaultPackId, ResolvedPack& outPack, ViewId viewId,
+                                               bool isGhost)
 {
     if (!m_renderer || !m_motion) {
         return false;
     }
-    const auto& tree = m_motion->shaderProfileTree();
-    const PhosphorAnimationShaders::ShaderProfile prof = tree.resolve(eventPath);
-    QString effectId = prof.effectId.value_or(QString{});
-    if (effectId.isEmpty() && !defaultPackId.isEmpty()) {
-        // ShaderProfile::withDefaults() sets an empty string when no override exists.
-        // Use defaultPackId unless an explicit override or baseline cleared effectId.
-        bool explicitlyCleared = false;
-        if (PhosphorAnimationShaders::shaderPathResolvesInIsolation(eventPath)) {
-            explicitlyCleared = tree.directOverride(eventPath).effectId.has_value();
+    if (m_compositor && m_compositor->isReducedMotion()) {
+        return false;
+    }
+    if (viewId.isValid() && m_compositor && m_compositor->isViewAnimationsExcluded(viewId)) {
+        return false;
+    }
+
+    QString effectId;
+    QString presetId;
+    QVariantMap paramOverrides;
+    bool overriddenByRule = false;
+
+    const ViewRuleOverrides* viewRuleOv = nullptr;
+    if (viewId.isValid() && (isGhost || !m_compositor || !m_compositor->isRuleShieldedView(viewId))) {
+        if (const auto vit = m_viewRuleOverrides.find(viewId); vit != m_viewRuleOverrides.end()) {
+            viewRuleOv = &vit->second;
+        } else if (isGhost) {
+            if (const auto cit = m_closingRuleOverrides.find(viewId); cit != m_closingRuleOverrides.end()) {
+                viewRuleOv = &cit->second;
+            }
+        }
+    }
+    if (viewRuleOv) {
+        if (viewRuleOv->excluded) {
+            return false;
+        }
+        const bool isolated = PhosphorAnimationShaders::shaderPathResolvesInIsolation(eventPath);
+        if (isolated) {
+            const auto oit = viewRuleOv->eventOverrides.constFind(eventPath);
+            if (oit != viewRuleOv->eventOverrides.cend()) {
+                if (oit->explicitlyCleared) {
+                    return false;
+                }
+                effectId = oit->effectId;
+                presetId = oit->presetId;
+                paramOverrides = oit->params;
+                overriddenByRule = true;
+            }
         } else {
             for (QString p = eventPath; !p.isEmpty(); p = PhosphorAnimation::ProfilePaths::parentPath(p)) {
-                if (tree.directOverride(p).effectId.has_value()) {
-                    explicitlyCleared = true;
+                const auto oit = viewRuleOv->eventOverrides.constFind(p);
+                if (oit != viewRuleOv->eventOverrides.cend()) {
+                    if (oit->explicitlyCleared) {
+                        return false;
+                    }
+                    effectId = oit->effectId;
+                    presetId = oit->presetId;
+                    paramOverrides = oit->params;
+                    overriddenByRule = true;
                     break;
                 }
             }
-            if (!explicitlyCleared && tree.baseline().effectId.has_value()) {
-                explicitlyCleared = true;
+        }
+    }
+
+    if (!overriddenByRule) {
+        const auto& tree = m_motion->shaderProfileTree();
+        const PhosphorAnimationShaders::ShaderProfile prof = tree.resolve(eventPath);
+        effectId = prof.effectId.value_or(QString{});
+        if (effectId.isEmpty() && !defaultPackId.isEmpty()) {
+            // ShaderProfile::withDefaults() sets an empty string when no override exists.
+            // Use defaultPackId unless an explicit override or baseline cleared effectId.
+            bool explicitlyCleared = false;
+            if (PhosphorAnimationShaders::shaderPathResolvesInIsolation(eventPath)) {
+                explicitlyCleared = tree.directOverride(eventPath).effectId.has_value();
+            } else {
+                for (QString p = eventPath; !p.isEmpty(); p = PhosphorAnimation::ProfilePaths::parentPath(p)) {
+                    if (tree.directOverride(p).effectId.has_value()) {
+                        explicitlyCleared = true;
+                        break;
+                    }
+                }
+                if (!explicitlyCleared && tree.baseline().effectId.has_value()) {
+                    explicitlyCleared = true;
+                }
+            }
+            if (!explicitlyCleared) {
+                effectId = defaultPackId;
             }
         }
-        if (!explicitlyCleared) {
-            effectId = defaultPackId;
+        if (prof.presetId.has_value()) {
+            presetId = *prof.presetId;
+        }
+        if (prof.parameters.has_value()) {
+            paramOverrides = *prof.parameters;
         }
     }
     if (effectId.isEmpty() || effectId == QLatin1StringView("none") || !m_registry.hasEffect(effectId)) {
@@ -378,18 +531,18 @@ bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1
     }
 
     QVariantMap friendlyParams;
-    if (prof.presetId.has_value() && !prof.presetId->isEmpty()) {
+    if (!presetId.isEmpty()) {
         const auto presets =
             m_motion->presetStore().registry().presetsFor(PhosphorShaders::ShaderFamily::Animation, effectId);
         for (const PhosphorShaders::ShaderPreset& preset : presets) {
-            if (preset.id == *prof.presetId) {
+            if (preset.id == presetId) {
                 friendlyParams = preset.params;
                 break;
             }
         }
     }
-    if (prof.parameters.has_value() && !prof.parameters->isEmpty()) {
-        friendlyParams = PhosphorShaders::overlayPresetDeltas(friendlyParams, *prof.parameters);
+    if (!paramOverrides.isEmpty()) {
+        friendlyParams = PhosphorShaders::overlayPresetDeltas(friendlyParams, paramOverrides);
     }
 
     outPack.effect = effect;
@@ -688,7 +841,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             const QString evPath = (gh->kind == GhostKind::Minimize) ? PhosphorAnimation::ProfilePaths::WindowMinimize
                                                                      : PhosphorAnimation::ProfilePaths::WindowClose;
             ResolvedPack pack;
-            if (!resolveReadyPack(evPath, QLatin1StringView("appearance"), QString{}, pack)) {
+            if (!resolveReadyPack(evPath, QLatin1StringView("appearance"), QString{}, pack, gh->sourceView,
+                                  /*isGhost=*/true)) {
                 continue;
             }
             CustomShaderDrawData cd;
@@ -704,7 +858,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             cd.time = gh->shaderTime();
             cd.frame = gh->frameCounter;
             cd.legSeed = gh->legSeed;
-            cd.windowOpacity = 1.0f;
+            cd.windowOpacity = std::clamp(gh->fromOpacity, 0.0f, 1.0f);
             cd.surfaceOpacity = 1.0f;
             cd.sourceTextureId = gh->snapshotTextureId;
             cd.needsAudio = pack.effect.useAudio;
@@ -754,7 +908,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         if (const HeldMoveState* const hm = compositor.activeHeldMoveForView(vid)) {
             ResolvedPack pack;
             if (resolveReadyPack(PhosphorAnimation::ProfilePaths::WindowMove, QLatin1StringView("move"), QString{},
-                                 pack)) {
+                                 pack, vid)) {
                 CustomShaderDrawData cd;
                 cd.programId = pack.programId;
                 cd.programGeneration = pack.programGeneration;
@@ -767,7 +921,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 cd.time = hm->progress;
                 cd.frame = hm->frameCounter;
                 cd.legSeed = hm->legSeed;
-                cd.windowOpacity = 1.0f;
+                cd.windowOpacity = vh->opacity;
                 cd.surfaceOpacity = 1.0f;
                 cd.surfaceFocused = (compositor.activeView() == vid);
                 cd.mouse = {hm->pointerLocalX, hm->pointerLocalY, hm->pointerNormX, hm->pointerNormY};
@@ -800,7 +954,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         if (const TabSwitchState* const ts = compositor.activeTabSwitchForView(vid)) {
             ResolvedPack pack;
             if (resolveReadyPack(PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QLatin1StringView("tab"),
-                                 QString{}, pack)) {
+                                 QString{}, pack, vid)) {
                 CustomShaderDrawData cd;
                 cd.programId = pack.programId;
                 cd.programGeneration = pack.programGeneration;
@@ -814,7 +968,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 cd.time = ts->progress;
                 cd.frame = ts->frameCounter;
                 cd.legSeed = ts->legSeed;
-                cd.windowOpacity = 1.0f;
+                cd.windowOpacity = vh->opacity;
                 cd.oldWindowOpacity = ts->oldWindowOpacity;
                 cd.hasOldWindow = (ts->oldSnapshotTextureId != 0);
                 cd.surfaceOpacity = 1.0f;
@@ -851,7 +1005,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         if (const LayoutCrossfadeState* const cf = compositor.activeLayoutCrossfadeForView(vid)) {
             ResolvedPack pack;
             if (resolveReadyPack(geometryEventPath(cf->kind), QLatin1StringView("geometry"),
-                                 QStringLiteral("window-morph"), pack)) {
+                                 QStringLiteral("window-morph"), pack, vid)) {
                 CustomShaderDrawData cd;
                 cd.programId = pack.programId;
                 cd.programGeneration = pack.programGeneration;
@@ -864,7 +1018,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 cd.time = cf->progress;
                 cd.frame = cf->frameCounter;
                 cd.legSeed = cf->legSeed;
-                cd.windowOpacity = 1.0f;
+                cd.windowOpacity = vh->opacity;
                 cd.oldWindowOpacity = cf->oldWindowOpacity;
                 cd.hasOldWindow = (cf->snapshotTextureId != 0);
                 cd.surfaceOpacity = 1.0f;
@@ -903,7 +1057,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         // 2d. Live appearance legs (open, unminimize, paint-retained minimize, focus).
         if (const Transform2DState* const tr = compositor.activeTransform2DForView(vid)) {
             ResolvedPack pack;
-            if (resolveReadyPack(appearanceEventPath(tr->kind), QLatin1StringView("appearance"), QString{}, pack)) {
+            if (resolveReadyPack(appearanceEventPath(tr->kind), QLatin1StringView("appearance"), QString{}, pack,
+                                 vid)) {
                 CustomShaderDrawData cd;
                 cd.programId = pack.programId;
                 cd.programGeneration = pack.programGeneration;
@@ -917,7 +1072,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 cd.time = tr->shaderTime();
                 cd.frame = tr->frameCounter;
                 cd.legSeed = tr->legSeed;
-                cd.windowOpacity = 1.0f;
+                cd.windowOpacity = vh->opacity;
                 cd.surfaceOpacity = 1.0f;
                 cd.surfaceFocused = (compositor.activeView() == vid);
                 cd.needsAudio = pack.effect.useAudio;
@@ -1011,6 +1166,7 @@ void AnimationPackController::augmentOutputPlan(const Compositor& compositor, Ou
     if (!m_renderer || !m_motion) {
         return;
     }
+    pruneClosingRuleOverrides(compositor);
     if (compositor.isWorkspaceStreamActive()) {
         m_outputsWithSurfaceExtentDraw.remove(plan.output.raw);
         augmentDesktopSwitchPass(compositor, plan);

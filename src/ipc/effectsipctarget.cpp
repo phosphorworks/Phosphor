@@ -4,6 +4,11 @@
 #include <ipc/EffectsIpcTarget.h>
 
 #include <core/Compositor.h>
+#include <gpu/AnimationPackController.h>
+#include <gpu/MotionRuntime.h>
+#include <gpu/PointerTrailController.h>
+#include <gpu/SurfaceDecorationController.h>
+#include <placement/PlacementController.h>
 
 #include <PhosphorIpc/IpcRouter.h>
 
@@ -32,6 +37,11 @@ EffectsIpcTarget::~EffectsIpcTarget()
     if (m_compositor) {
         m_compositor->setEffectsObserver(EffectsObserver{});
     }
+}
+
+void EffectsIpcTarget::setPlacementController(PlacementController* placement) noexcept
+{
+    m_placement = placement;
 }
 
 void EffectsIpcTarget::handleOverviewChanged(void* userData, bool active)
@@ -84,8 +94,109 @@ QVariantMap EffectsIpcTarget::status()
     out.insert(QStringLiteral("windowAnimMs"), static_cast<int>(cfg.windowAnimMs));
     out.insert(QStringLiteral("overviewActive"), m_compositor->isWorkspaceOverview());
     out.insert(QStringLiteral("activeEffects"), m_compositor->hasActiveEffects());
+    out.insert(QStringLiteral("reducedMotion"), m_compositor->isReducedMotion());
     out.insert(QStringLiteral("tabGroupCount"), static_cast<int>(m_compositor->tabGroups().size()));
+
+    bool anyPointerTrailActive = false;
+    for (const OutputId oid : m_compositor->outputs().ids()) {
+        if (m_compositor->hasActivePointerTrail(oid)) {
+            anyPointerTrailActive = true;
+            break;
+        }
+    }
+    out.insert(QStringLiteral("activePointerTrail"), anyPointerTrailActive);
+
+    if (m_placement) {
+        out.insert(QStringLiteral("ruleCount"), m_placement->loadedRuleCount());
+        if (const auto* motion = m_placement->motionRuntime()) {
+            out.insert(QStringLiteral("curveCount"), static_cast<int>(motion->curveRegistry().knownTypes().size()));
+        }
+        if (const auto* anim = m_placement->animationPackController()) {
+            out.insert(QStringLiteral("animationPackCount"), static_cast<int>(anim->availablePackIds().size()));
+        }
+        if (const auto* surf = m_placement->surfaceDecorationController()) {
+            out.insert(QStringLiteral("surfacePackCount"), static_cast<int>(surf->availablePackIds().size()));
+            out.insert(QStringLiteral("pausedSurfaceViews"), static_cast<int>(surf->pausedTimeViewCount()));
+        }
+        if (const auto* ptr = m_placement->pointerTrailController()) {
+            out.insert(QStringLiteral("pointerPackCount"), static_cast<int>(ptr->availablePackIds().size()));
+        }
+    }
     return out;
+}
+
+QVariantMap EffectsIpcTarget::packs()
+{
+    QVariantMap out;
+    if (!m_placement) {
+        out.insert(QStringLiteral("animation"), QStringList{});
+        out.insert(QStringLiteral("surface"), QStringList{});
+        out.insert(QStringLiteral("pointer"), QStringList{});
+        out.insert(QStringLiteral("curves"), QStringList{});
+        return out;
+    }
+    out.insert(QStringLiteral("animation"),
+               m_placement->animationPackController() ? m_placement->animationPackController()->availablePackIds()
+                                                      : QStringList{});
+    out.insert(QStringLiteral("surface"),
+               m_placement->surfaceDecorationController()
+                   ? m_placement->surfaceDecorationController()->availablePackIds()
+                   : QStringList{});
+    out.insert(QStringLiteral("pointer"),
+               m_placement->pointerTrailController() ? m_placement->pointerTrailController()->availablePackIds()
+                                                     : QStringList{});
+    out.insert(QStringLiteral("curves"),
+               m_placement->motionRuntime() ? m_placement->motionRuntime()->curveRegistry().knownTypes()
+                                            : QStringList{});
+    return out;
+}
+
+QVariantMap EffectsIpcTarget::windowEffects(const QString& stableId)
+{
+    QVariantMap out;
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return out;
+    }
+    ViewId vid;
+    if (m_placement) {
+        vid = m_placement->resolveViewByWindowId(stableId);
+    } else {
+        const QByteArray utf8 = stableId.toUtf8();
+        vid =
+            m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    }
+    const ViewHot* const vh = vid.isValid() ? m_compositor->views().hot(vid) : nullptr;
+    if (!vh) {
+        sendErrorReply(QStringLiteral("Unknown window id"));
+        return out;
+    }
+    out.insert(QStringLiteral("opacity"), static_cast<double>(vh->opacity));
+    out.insert(QStringLiteral("scrollFactor"), static_cast<double>(vh->scrollFactor));
+    out.insert(QStringLiteral("keepPlacement"), vh->keepPlacement);
+    out.insert(QStringLiteral("animationsExcluded"), vh->animationsExcluded);
+    out.insert(QStringLiteral("decorationsExcluded"), vh->decorationsExcluded);
+    out.insert(QStringLiteral("keepAbove"), vh->keepAbove);
+    out.insert(QStringLiteral("keepBelow"), vh->keepBelow);
+    out.insert(QStringLiteral("noBorder"), vh->noBorder);
+    out.insert(QStringLiteral("ruleShielded"), m_compositor->isRuleShieldedView(vid));
+    if (m_placement && m_placement->surfaceDecorationController()) {
+        const auto* surf = m_placement->surfaceDecorationController();
+        out.insert(QStringLiteral("surfacePath"), surf->surfacePathForView(*m_compositor, vid));
+        out.insert(QStringLiteral("viewTimePaused"), surf->isViewTimePaused(vid));
+    }
+    return out;
+}
+
+bool EffectsIpcTarget::reloadRules()
+{
+    if (!m_placement) {
+        sendErrorReply(QStringLiteral("Placement controller is unavailable"));
+        return false;
+    }
+    m_placement->reloadWindowRules();
+    m_placement->syncFacetSettingsToEffects();
+    return true;
 }
 
 bool EffectsIpcTarget::setOverview(bool active)

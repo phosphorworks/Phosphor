@@ -398,6 +398,38 @@ void SurfaceDecorationController::detach()
     m_lastPaddedCanvasByView.clear();
     m_viewClocks.clear();
     m_lastSeenContentSerials.clear();
+    m_viewRuleOverrides.clear();
+}
+
+void SurfaceDecorationController::setViewRuleOverrides(ViewId viewId, ViewRuleOverrides overrides)
+{
+    if (!viewId.isValid()) {
+        return;
+    }
+    if (overrides.isEmpty()) {
+        clearViewRuleOverrides(viewId);
+        return;
+    }
+    if (const auto it = m_viewRuleOverrides.find(viewId); it != m_viewRuleOverrides.end() && it->second == overrides) {
+        return;
+    }
+    m_viewRuleOverrides[viewId] = std::move(overrides);
+    ++m_configRevision;
+    invalidateChainCaches();
+    if (m_compositor) {
+        m_compositor->damageAllOutputs();
+    }
+}
+
+void SurfaceDecorationController::clearViewRuleOverrides(ViewId viewId)
+{
+    if (m_viewRuleOverrides.erase(viewId) > 0) {
+        ++m_configRevision;
+        invalidateChainCaches();
+        if (m_compositor) {
+            m_compositor->damageAllOutputs();
+        }
+    }
 }
 
 void SurfaceDecorationController::addPackSearchPath(const QString& path, PhosphorFsLoader::LiveReload liveReload)
@@ -444,10 +476,11 @@ void SurfaceDecorationController::setThemeColors(const PhosphorSurfaceShaders::S
 
 void SurfaceDecorationController::setPerformancePolicy(const PerformancePolicy& policy)
 {
+    static constexpr double kMinBlurScaleMultiplier = 0.25;
+    static constexpr double kMaxBlurScaleMultiplier = 2.0;
     PerformancePolicy clamped = policy;
-    clamped.blurScaleMultiplier = std::clamp(
-        policy.blurScaleMultiplier, static_cast<double>(PhosphorSurfaceShaders::SurfaceShaderEffect::kMinBufferScale),
-        static_cast<double>(PhosphorSurfaceShaders::SurfaceShaderEffect::kMaxBufferScale));
+    const double rawBlurMult = std::isfinite(policy.blurScaleMultiplier) ? policy.blurScaleMultiplier : 1.0;
+    clamped.blurScaleMultiplier = std::clamp(rawBlurMult, kMinBlurScaleMultiplier, kMaxBlurScaleMultiplier);
     if (m_policy == clamped) {
         return;
     }
@@ -714,17 +747,151 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
     if (!vh || !vh->mapped || vh->geometry.isEmpty()) {
         return false;
     }
+    if (vh->decorationsExcluded) {
+        return false;
+    }
+    if (m_policy.suppressWhileFullscreen && vh->output.isValid() && compositor.outputHasFullscreenView(vh->output)) {
+        return false;
+    }
+
+    const ViewRuleOverrides* ruleOv = nullptr;
+    if (!compositor.isRuleShieldedView(viewId)) {
+        if (const auto vit = m_viewRuleOverrides.find(viewId); vit != m_viewRuleOverrides.end()) {
+            if (vit->second.excluded) {
+                return false;
+            }
+            ruleOv = &vit->second;
+        }
+    }
 
     const QString path = surfacePathForView(compositor, viewId);
     const PhosphorSurfaceShaders::DecorationProfile rawProfile = m_decorationTree.resolve(path);
     const PhosphorSurfaceShaders::DecorationProfile flatProfile = PhosphorSurfaceShaders::withPresetsResolved(
         rawProfile, m_presetRegistry, PhosphorShaders::ShaderFamily::Surface);
 
-    const QStringList enabledIds = flatProfile.enabledChain();
+    QStringList enabledIds = flatProfile.enabledChain();
+    QVariantMap allPackParams = flatProfile.effectiveParameters();
+
+    const auto resolveRuleColorToken = [this](const QString& raw) -> QString {
+        if (raw.compare(QLatin1StringView("accent"), Qt::CaseInsensitive) == 0) {
+            return m_themeColors.accent.name(QColor::HexArgb);
+        }
+        return raw;
+    };
+
+    if (ruleOv) {
+        if (ruleOv->hasChainOverride) {
+            QStringList preservedReserved;
+            for (const QString& id : enabledIds) {
+                if (id == QLatin1StringView("border") || id == QLatin1StringView("opacity-tint")) {
+                    preservedReserved.append(id);
+                }
+            }
+            enabledIds.clear();
+            for (const QString& id : preservedReserved) {
+                if (id == QLatin1StringView("border")) {
+                    enabledIds.append(id);
+                }
+            }
+            for (const QString& rawId : ruleOv->chainOverride) {
+                const QString trimmed = rawId.trimmed();
+                // Reserved "border" pack is governed solely by SetBorderVisible.
+                if (trimmed.isEmpty() || trimmed == QLatin1StringView("border") || enabledIds.contains(trimmed)) {
+                    continue;
+                }
+                enabledIds.append(trimmed);
+            }
+            for (const QString& id : preservedReserved) {
+                if (id == QLatin1StringView("opacity-tint") && !enabledIds.contains(id)) {
+                    enabledIds.append(id);
+                }
+            }
+            for (const QString& rawPackId : ruleOv->chainOverride) {
+                const QString packId = rawPackId.trimmed();
+                if (packId.isEmpty() || packId == QLatin1StringView("border")) {
+                    continue;
+                }
+                QVariantMap merged;
+                const QString presetId = ruleOv->chainPresetIds.value(packId);
+                if (!presetId.isEmpty()) {
+                    const auto presets = m_presetRegistry.presetsFor(PhosphorShaders::ShaderFamily::Surface, packId);
+                    for (const PhosphorShaders::ShaderPreset& preset : presets) {
+                        if (preset.id == presetId) {
+                            merged = preset.params;
+                            break;
+                        }
+                    }
+                }
+                const QVariantMap delta = ruleOv->chainParams.value(packId).toMap();
+                if (!delta.isEmpty()) {
+                    merged = PhosphorShaders::overlayPresetDeltas(merged, delta);
+                }
+                if (!merged.isEmpty()) {
+                    allPackParams.insert(packId, merged);
+                }
+            }
+        }
+
+        const QString borderId = QStringLiteral("border");
+        if (ruleOv->borderVisible.has_value()) {
+            if (*ruleOv->borderVisible) {
+                if (!enabledIds.contains(borderId) && m_registry.hasEffect(borderId)) {
+                    enabledIds.prepend(borderId);
+                }
+            } else {
+                enabledIds.removeAll(borderId);
+            }
+        }
+        if (enabledIds.contains(borderId)
+            && (ruleOv->borderWidth.has_value() || ruleOv->borderRadius.has_value()
+                || ruleOv->borderColorActive.has_value() || ruleOv->borderColorInactive.has_value())) {
+            QVariantMap bp = allPackParams.value(borderId).toMap();
+            if (ruleOv->borderWidth.has_value()) {
+                bp.insert(QStringLiteral("borderWidth"), std::clamp(*ruleOv->borderWidth, 0, 20));
+            }
+            if (ruleOv->borderRadius.has_value()) {
+                bp.insert(QStringLiteral("cornerRadius"), std::clamp(*ruleOv->borderRadius, 0, 50));
+            }
+            if (ruleOv->borderColorActive.has_value()) {
+                const QString resolved = resolveRuleColorToken(*ruleOv->borderColorActive);
+                bp.insert(QStringLiteral("activeColor"), resolved);
+                if (!ruleOv->borderColorInactive.has_value()) {
+                    bp.insert(QStringLiteral("inactiveColor"), resolved);
+                }
+            }
+            if (ruleOv->borderColorInactive.has_value()) {
+                bp.insert(QStringLiteral("inactiveColor"), resolveRuleColorToken(*ruleOv->borderColorInactive));
+            }
+            allPackParams.insert(borderId, bp);
+        }
+
+        const QString tintId = QStringLiteral("opacity-tint");
+        if (ruleOv->opacityTintVisible.has_value()) {
+            if (*ruleOv->opacityTintVisible) {
+                if (!enabledIds.contains(tintId) && m_registry.hasEffect(tintId)) {
+                    enabledIds.append(tintId);
+                }
+            } else {
+                enabledIds.removeAll(tintId);
+            }
+        }
+        if (enabledIds.contains(tintId) && (ruleOv->tintStrength.has_value() || ruleOv->tintColor.has_value())) {
+            QVariantMap tp = allPackParams.value(tintId).toMap();
+            if (ruleOv->tintStrength.has_value()) {
+                const double clamped = std::clamp(*ruleOv->tintStrength, 0.0, 1.0);
+                tp.insert(QStringLiteral("tintStrength"), clamped);
+                tp.insert(QStringLiteral("strength"), clamped);
+            }
+            if (ruleOv->tintColor.has_value()) {
+                tp.insert(QStringLiteral("tintColor"), resolveRuleColorToken(*ruleOv->tintColor));
+            }
+            allPackParams.insert(tintId, tp);
+        }
+    }
+
     if (enabledIds.isEmpty()) {
         return false;
     }
-    const QVariantMap allPackParams = flatProfile.effectiveParameters();
     const bool isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
 
     // Filter out uninstalled packs and hideWhenMaximized packs first, per SurfaceWindowStateResolve contract.
@@ -868,6 +1035,7 @@ SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, Vi
     key.staticBackdropRevision = prefixUsesBackdrop ? staticBackdropRev : 0;
     key.programsHash = chain.programsHash;
     key.focusFadeByte = static_cast<std::uint8_t>(std::lround(focusVal * 255.0f));
+    key.opacityByte = static_cast<std::uint8_t>(std::lround(std::clamp(vh ? vh->opacity : 1.0f, 0.0f, 1.0f) * 255.0f));
     key.isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
     key.prefixCount = leadingStatic;
     return key;
@@ -1180,6 +1348,7 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
     m_chromeCache.sync(*m_compositor, *m_renderer);
 
     // 2. Schedule damage for active, unpaused animated surface packs (evaluated AFTER content-serial wake check).
+    const bool reducedMotionPaused = m_policy.reducedMotion || m_compositor->isReducedMotion();
     const bool idlePaused = m_policy.pauseWhenIdle && m_policy.idleTimeoutMs > 0 && nowNs > m_lastActivityNs
         && (nowNs - m_lastActivityNs) >= (m_policy.idleTimeoutMs * 1'000'000ULL);
 
@@ -1196,7 +1365,8 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         const bool surfaceVisible = (!sh || sh->committed.visible);
         const bool isOccludedOrHidden = m_policy.pauseWhenOccluded
             && (vh->minimized || vh->shaded || !m_compositor->isViewVisibleOnActiveWorkspace(vid) || !surfaceVisible);
-        const bool pauseNow = idlePaused || isOccludedOrHidden;
+        const bool unfocusedPaused = m_policy.animateFocusedOnly && m_compositor->activeView() != vid;
+        const bool pauseNow = reducedMotionPaused || idlePaused || isOccludedOrHidden || unfocusedPaused;
         if (pauseNow) {
             double t = 0.0;
             float dt = 0.0f;
@@ -1427,8 +1597,10 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         if (grp.chain.anyAnimated) {
             const SurfaceHot* const sh = vh->surface.isValid() ? compositor.surfaces().hot(vh->surface) : nullptr;
             const bool surfaceVisible = (!sh || sh->committed.visible);
-            const bool pauseView =
-                idlePaused || (m_policy.pauseWhenOccluded && (vh->minimized || vh->shaded || !surfaceVisible));
+            const bool reducedMotionPaused = m_policy.reducedMotion || compositor.isReducedMotion();
+            const bool unfocusedPaused = m_policy.animateFocusedOnly && compositor.activeView() != grp.viewId;
+            const bool pauseView = reducedMotionPaused || idlePaused || unfocusedPaused
+                || (m_policy.pauseWhenOccluded && (vh->minimized || vh->shaded || !surfaceVisible));
             tickViewClock(grp.viewId, nowNs, pauseView, timeSec, timeDeltaSec, frameNum);
         }
 
