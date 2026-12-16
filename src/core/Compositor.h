@@ -395,10 +395,37 @@ struct SessionLockSurfaceCold
     std::vector<SessionLockConfigure> pendingConfigures;
 };
 
+/// Workspace switching scope across outputs (workspace#128).
+enum class WorkspaceSwitchMode : std::uint8_t {
+    GlobalSync = 0, ///< One active workspace shared across all outputs.
+    PerOutput = 1, ///< Independent active workspace per output.
+};
+
+/// Cardinal direction for 2D workspace grid navigation (workspace#128).
+enum class WorkspaceDirection : std::uint8_t {
+    Left = 0,
+    Right = 1,
+    Up = 2,
+    Down = 3,
+};
+
+/// Workspace layout and switching configuration (workspace#128).
+struct WorkspaceGridConfig
+{
+    static constexpr std::uint32_t kMaxGridDimension = 32;
+
+    WorkspaceSwitchMode mode = WorkspaceSwitchMode::GlobalSync;
+    std::uint32_t rows = 1; ///< Grid row count (>= 1)
+    std::uint32_t columns = 0; ///< Grid column count (0 = automatic ceil(count / rows))
+};
+
 /// Hot per-workspace state in the compositor's flat workspace table.
 struct WorkspaceHot
 {
     std::uint32_t number = 0;
+    OutputId output; ///< Owning output in PerOutput mode (invalid in GlobalSync)
+    std::uint32_t row = 0;
+    std::uint32_t column = 0;
     bool active = false;
 };
 
@@ -497,6 +524,7 @@ struct ViewHot
     bool floating = false;
     bool minimized = false;
     bool sticky = false;
+    bool hasPinnedWorkspaces = false; ///< True when ViewCold::pinnedWorkspaces holds extra workspace memberships
     bool keepAbove = false;
     bool keepBelow = false;
     bool noBorder = false;
@@ -518,6 +546,7 @@ struct ViewCold
     std::string stableId;
     std::string title;
     std::string appId;
+    std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
 };
 
 /// Hot per-tab-group state (Phase 12).
@@ -1264,25 +1293,55 @@ public:
     void destroyXdgPopup(XdgPopupId id);
 
     // ── Placement, Workspaces, Transactions & Phase 6 Protocols ──────────
-    [[nodiscard]] WorkspaceId createWorkspace(std::string_view name = {});
+    void setWorkspaceGridConfig(const WorkspaceGridConfig& config);
+    void setWorkspaceSwitchMode(WorkspaceSwitchMode mode);
+    void setWorkspaceGrid(std::uint32_t rows, std::uint32_t columns = 0);
+    [[nodiscard]] WorkspaceGridConfig workspaceGridConfig() const noexcept
+    {
+        return m_workspaceGrid;
+    }
+    [[nodiscard]] WorkspaceSwitchMode workspaceSwitchMode() const noexcept
+    {
+        return m_workspaceGrid.mode;
+    }
+    [[nodiscard]] std::uint32_t workspaceGridRows() const noexcept
+    {
+        return m_workspaceGrid.rows;
+    }
+    [[nodiscard]] std::uint32_t workspaceGridColumns() const noexcept
+    {
+        return m_workspaceGrid.columns;
+    }
+    [[nodiscard]] WorkspaceId createWorkspace(std::string_view name = {}, OutputId targetOutput = {});
     bool removeWorkspace(WorkspaceId id);
-    bool activateWorkspace(WorkspaceId id);
-    bool activateWorkspaceByNumber(std::uint32_t number);
+    bool activateWorkspace(WorkspaceId id, OutputId targetOutput = {});
+    bool activateWorkspaceByNumber(std::uint32_t number, OutputId targetOutput = {});
+    bool activateWorkspaceInDirection(WorkspaceDirection direction, OutputId targetOutput = {}, bool wrap = false);
+    bool assignWorkspaceToOutput(WorkspaceId id, OutputId outputId);
     [[nodiscard]] WorkspaceId activeWorkspace() const noexcept
     {
         return m_activeWorkspace;
     }
+    [[nodiscard]] WorkspaceId activeWorkspaceForOutput(OutputId outputId) const noexcept;
     [[nodiscard]] WorkspaceId workspaceByNumber(std::uint32_t number) const noexcept;
     [[nodiscard]] WorkspaceId workspaceByUuid(std::string_view uuid) const noexcept;
+    [[nodiscard]] WorkspaceId workspaceInDirection(WorkspaceId from, WorkspaceDirection direction,
+                                                   bool wrap = false) const noexcept;
     [[nodiscard]] const std::vector<WorkspaceId>& orderedWorkspaces() const noexcept
     {
         return m_workspaceOrder;
     }
+    [[nodiscard]] std::vector<WorkspaceId> workspacesForOutput(OutputId outputId) const;
     /// 1-based position of @p id in creation/display order, or 0 if not found.
     [[nodiscard]] std::uint32_t workspacePosition(WorkspaceId id) const noexcept;
     /// Workspace at 1-based @p position in display order, or invalid if out of range.
     [[nodiscard]] WorkspaceId workspaceAtPosition(std::uint32_t position) const noexcept;
     bool moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId);
+    bool pinViewToWorkspace(ViewId viewId, WorkspaceId workspaceId);
+    bool unpinViewFromWorkspace(ViewId viewId, WorkspaceId workspaceId);
+    bool setViewWorkspaces(ViewId viewId, std::span<const WorkspaceId> workspaces);
+    [[nodiscard]] std::vector<WorkspaceId> viewWorkspaces(ViewId viewId) const;
+    [[nodiscard]] bool isViewOnWorkspace(ViewId viewId, WorkspaceId workspaceId) const noexcept;
     [[nodiscard]] bool isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept;
 
     [[nodiscard]] ViewId activeView() const noexcept
@@ -1449,6 +1508,17 @@ public:
     [[nodiscard]] bool isWorkspaceStreamActive() const noexcept
     {
         return !m_sessionLocked && m_workspaceStream.mode != WorkspaceStreamMode::None;
+    }
+    [[nodiscard]] bool isWorkspaceStreamActiveForOutput(OutputId outputId) const noexcept
+    {
+        if (!isWorkspaceStreamActive()) {
+            return false;
+        }
+        if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide && m_workspaceStream.slideOutput.isValid()
+            && outputId.isValid()) {
+            return m_workspaceStream.slideOutput == outputId;
+        }
+        return true;
     }
     [[nodiscard]] const WorkspaceStreamState& workspaceStream() const noexcept
     {
@@ -2229,6 +2299,15 @@ private:
     bool m_sessionLockLatchedNotified = false;
     bool m_pointerOverOverlay = false;
     InteractiveGrabState m_interactiveGrab{};
+    void recomputeWorkspaceCoordinates() noexcept;
+    bool ensurePerOutputWorkspaces();
+    void damageSingleOutput(OutputId outputId) noexcept;
+    void relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput);
+    bool reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId);
+    bool m_suppressWorkspaceReconcile = false;
+    [[nodiscard]] OutputId defaultWorkspaceOutput() const noexcept;
+    [[nodiscard]] std::uint32_t effectiveGridColumns(std::size_t count) const noexcept;
+    WorkspaceGridConfig m_workspaceGrid{};
     WorkspaceId m_activeWorkspace;
     std::uint32_t m_nextWorkspaceNumber = 1;
     std::uint64_t m_nextStableViewId = 1;

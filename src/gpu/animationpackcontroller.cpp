@@ -1203,7 +1203,7 @@ void AnimationPackController::augmentOutputPlan(const Compositor& compositor, Ou
         return;
     }
     pruneClosingRuleOverrides(compositor);
-    if (compositor.isWorkspaceStreamActive()) {
+    if (compositor.isWorkspaceStreamActiveForOutput(plan.output)) {
         m_outputsWithSurfaceExtentDraw.remove(plan.output.raw);
         augmentDesktopSwitchPass(compositor, plan);
         return;

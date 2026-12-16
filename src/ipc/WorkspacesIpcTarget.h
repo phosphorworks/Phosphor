@@ -9,6 +9,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -22,10 +23,11 @@ class Compositor;
 class PlacementController;
 
 /**
- * @brief IPC target registered under "workspaces" (workspace#6 Phase 6).
+ * @brief IPC target registered under "workspaces" (workspace#6 Phase 6, workspace#128).
  *
- * Exposes workspace listing, activation, creation, removal, and window moves,
- * and broadcasts workspaceChanged / workspacesUpdated events.
+ * Exposes workspace listing, per-output creation and activation, removal,
+ * 2D grid navigation, and sticky or multi-workspace pinning. Broadcasts
+ * workspaceChanged and workspacesUpdated events.
  */
 class WorkspacesIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -37,10 +39,20 @@ public:
     ~WorkspacesIpcTarget() override = default;
 
     Q_INVOKABLE QVariantList list();
+    Q_INVOKABLE QVariantMap grid();
+    Q_INVOKABLE bool setMode(const QString& mode);
+    Q_INVOKABLE bool setGrid(int rows, int columns = 0);
     Q_INVOKABLE bool activate(const QString& workspace);
+    Q_INVOKABLE bool activateOnOutput(const QString& workspace, const QString& output);
+    Q_INVOKABLE bool activateDirection(const QString& direction, const QString& output = {}, bool wrap = false);
     Q_INVOKABLE QVariantMap create(const QString& name = {});
+    Q_INVOKABLE QVariantMap createOnOutput(const QString& name, const QString& output);
     Q_INVOKABLE bool remove(const QString& workspace);
     Q_INVOKABLE bool moveWindow(const QString& windowId, const QString& workspace);
+    Q_INVOKABLE bool pinWindow(const QString& windowId, const QString& workspace);
+    Q_INVOKABLE bool unpinWindow(const QString& windowId, const QString& workspace);
+    Q_INVOKABLE bool setWindowWorkspaces(const QString& windowId, const QStringList& workspaces);
+    Q_INVOKABLE bool setWindowSticky(const QString& windowId, bool sticky);
 
 Q_SIGNALS:
     void workspaceChanged(const QVariantMap& workspace);
@@ -48,6 +60,7 @@ Q_SIGNALS:
 
 private:
     [[nodiscard]] WorkspaceId resolveWorkspace(const QString& workspace) const noexcept;
+    [[nodiscard]] OutputId resolveOutput(const QString& output) const noexcept;
     [[nodiscard]] ViewId resolveView(const QString& windowId) const noexcept;
     [[nodiscard]] QVariantMap describeWorkspace(WorkspaceId id) const;
 

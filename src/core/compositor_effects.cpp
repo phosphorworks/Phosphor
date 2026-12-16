@@ -544,9 +544,11 @@ void Compositor::syncGhostVisibility()
         if (!gh || !gh->sceneNode.isValid()) {
             continue;
         }
-        const bool visible = gh->active
-            && (gh->sticky || !m_activeWorkspace.isValid() || !gh->workspace.isValid()
-                || gh->workspace == m_activeWorkspace);
+        const WorkspaceId activeWs = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && gh->output.isValid())
+            ? activeWorkspaceForOutput(gh->output)
+            : m_activeWorkspace;
+        const bool visible =
+            gh->active && (gh->sticky || !activeWs.isValid() || !gh->workspace.isValid() || gh->workspace == activeWs);
         m_scene.setEnabled(gh->sceneNode, visible);
     }
 }
@@ -926,6 +928,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
 
     // 4. Workspace switch slide stream, 3D cube/overview springs & desktop peek transition.
     if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
+        const OutputId slideOut = m_workspaceStream.slideOutput;
         float evalProgress = 0.0f;
         bool evalActive = false;
         const bool running = stepMotionTrack(m_workspaceStream.motionTrackId, evalProgress, evalActive)
@@ -933,8 +936,13 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             : m_workspaceStream.step(nowNs);
         if (!running) {
             destroyMotionTrack(m_workspaceStream.motionTrackId);
+            m_workspaceStream.slideOutput = {};
         }
-        damageAllOutputs();
+        if (slideOut.isValid()) {
+            damageSingleOutput(slideOut);
+        } else {
+            damageAllOutputs();
+        }
     } else if (m_workspaceStream.mode == WorkspaceStreamMode::Cube
                || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
         auto stepCubeAxis = [&](float& curVal, float startVal, float targetVal, std::uint64_t& trackId,
@@ -2395,10 +2403,13 @@ void Compositor::setWorkspaceCube(bool active)
 
     if (active) {
         m_workspaceStream.mode = WorkspaceStreamMode::Cube;
-        const std::size_t n = m_workspaceOrder.size();
+        const OutputId cubeOut = defaultWorkspaceOutput();
+        const std::vector<WorkspaceId> cubeWorkspaces = workspacesForOutput(cubeOut);
+        const WorkspaceId cubeActiveWs = activeWorkspaceForOutput(cubeOut);
+        const std::size_t n = cubeWorkspaces.size();
         std::size_t activeIdx = 0;
         for (std::size_t i = 0; i < n; ++i) {
-            if (m_workspaceOrder[i] == m_activeWorkspace) {
+            if (cubeWorkspaces[i] == cubeActiveWs) {
                 activeIdx = i;
                 break;
             }
@@ -2445,13 +2456,18 @@ void Compositor::rotateWorkspaceCubeToWorkspace(WorkspaceId id)
     if (m_sessionLocked || m_workspaceStream.mode != WorkspaceStreamMode::Cube || !id.isValid()) {
         return;
     }
-    const std::size_t n = m_workspaceOrder.size();
+    const WorkspaceHot* const targetWh = m_workspaces.hot(id);
+    const std::vector<WorkspaceId> cubeWorkspaces =
+        (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && targetWh && targetWh->output.isValid())
+        ? workspacesForOutput(targetWh->output)
+        : m_workspaceOrder;
+    const std::size_t n = cubeWorkspaces.size();
     if (n == 0) {
         return;
     }
     std::size_t targetIdx = n;
     for (std::size_t i = 0; i < n; ++i) {
-        if (m_workspaceOrder[i] == id) {
+        if (cubeWorkspaces[i] == id) {
             targetIdx = i;
             break;
         }
@@ -2518,7 +2534,7 @@ void Compositor::endWorkspaceCubeDrag()
     }
     m_workspaceStream.cubeDragging = false;
     if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
-        const std::size_t n = m_workspaceOrder.size();
+        const std::size_t n = workspacesForOutput(defaultWorkspaceOutput()).size();
         if (n >= 2) {
             const float step = 360.0f / static_cast<float>(n);
             const float nearestYaw = std::round(m_workspaceStream.cubeYawDeg / step) * step;
@@ -2589,10 +2605,12 @@ bool Compositor::hitTestWorkspaceStream3D(double globalX, double globalY, Worksp
         if (!oh || !oh->enabled || !oh->logicalGeometry.contains(gx, gy)) {
             continue;
         }
+        const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(oid);
+        const WorkspaceId outActiveWs = activeWorkspaceForOutput(oid);
         if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
-            m_workspaceStream.computeCubeFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+            m_workspaceStream.computeCubeFaces(outWorkspaces, outActiveWs, oh->logicalGeometry, faces);
         } else {
-            m_workspaceStream.computeOverview3DFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+            m_workspaceStream.computeOverview3DFaces(outWorkspaces, outActiveWs, oh->logicalGeometry, faces);
         }
         return WorkspaceStreamState::hitTestFaces(faces, globalX, globalY, outWorkspace, outLocalX, outLocalY);
     }
@@ -2607,8 +2625,17 @@ bool Compositor::handleWorkspaceStream3DClick(double globalX, double globalY)
     if (!hitTestWorkspaceStream3D(globalX, globalY, hitWs, lx, ly) || !hitWs.isValid()) {
         return false;
     }
+    const auto gx = static_cast<std::int32_t>(std::floor(globalX));
+    const auto gy = static_cast<std::int32_t>(std::floor(globalY));
+    OutputId hitOutput;
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->logicalGeometry.contains(gx, gy)) {
+            hitOutput = oid;
+            break;
+        }
+    }
     // Activate before exiting 3D mode so activateWorkspace does not launch a 2D SwitchSlide on exit.
-    (void)activateWorkspace(hitWs);
+    (void)activateWorkspace(hitWs, hitOutput);
     if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
         setWorkspaceCube(false);
     } else if (m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
@@ -2632,12 +2659,15 @@ bool Compositor::handleOverviewClick(double globalX, double globalY)
                                           static_cast<std::int32_t>(std::floor(globalY)))) {
             continue;
         }
-        WorkspaceStreamState::computeOverviewLayout(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, tiles);
+        const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(oid);
+        const WorkspaceId outActiveWs = activeWorkspaceForOutput(oid);
+        WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
+                                                    m_workspaceGrid.rows, m_workspaceGrid.columns);
         for (const WorkspaceStreamTile& tile : tiles) {
             if (tile.dstRect.contains(static_cast<std::int32_t>(std::floor(globalX)),
                                       static_cast<std::int32_t>(std::floor(globalY)))) {
                 setWorkspaceOverview(false);
-                (void)activateWorkspace(tile.workspace);
+                (void)activateWorkspace(tile.workspace, oid);
                 return true;
             }
         }
@@ -3059,7 +3089,11 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             if (!vh || !vh->mapped || vh->minimized || !vh->viewRootNode.isValid()) {
                 continue;
             }
-            if (!vh->sticky && vh->workspace != wsId) {
+            if (!isViewOnWorkspace(vid, wsId)) {
+                continue;
+            }
+            if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid()
+                && vh->output != outputId) {
                 continue;
             }
             if (vh->tabGroup.isValid()) {
@@ -3096,13 +3130,16 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         return targetId;
     };
 
+    const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(outputId);
+    const WorkspaceId outActiveWs = activeWorkspaceForOutput(outputId);
+
     if (m_workspaceStream.mode == WorkspaceStreamMode::Cube
         || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
         std::vector<WorkspaceCubeFace> faces;
         if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
-            m_workspaceStream.computeCubeFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+            m_workspaceStream.computeCubeFaces(outWorkspaces, outActiveWs, oh->logicalGeometry, faces);
         } else {
-            m_workspaceStream.computeOverview3DFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+            m_workspaceStream.computeOverview3DFaces(outWorkspaces, outActiveWs, oh->logicalGeometry, faces);
         }
         if (faces.empty()) {
             return;
@@ -3199,7 +3236,8 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
 
     std::vector<WorkspaceStreamTile> tiles;
     if (m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
-        WorkspaceStreamState::computeOverviewLayout(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, tiles);
+        WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
+                                                    m_workspaceGrid.rows, m_workspaceGrid.columns);
     } else if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
         m_workspaceStream.computeSwitchSlideLayout(oh->logicalGeometry, tiles);
     }
@@ -3414,7 +3452,7 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
             if (!vh || !vh->mapped || vh->minimized || !vh->viewRootNode.isValid()) {
                 continue;
             }
-            if (!vh->sticky && m_activeWorkspace.isValid() && vh->workspace != m_activeWorkspace) {
+            if (!isViewOnWorkspace(vid, activeWorkspaceForOutput(outputId))) {
                 continue;
             }
             if (vh->tabGroup.isValid()) {
@@ -3592,7 +3630,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         if (!vh || !vh->mapped || vh->minimized || vh->floating || !vh->viewRootNode.isValid()) {
             continue;
         }
-        if (!vh->sticky && m_activeWorkspace.isValid() && vh->workspace != m_activeWorkspace) {
+        if (!isViewOnWorkspace(vid, activeWorkspaceForOutput(outputId))) {
             continue;
         }
         if (vh->tabGroup.isValid()) {
@@ -3660,7 +3698,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         if (!vh || !vh->mapped || vh->minimized || !vh->floating || !vh->viewRootNode.isValid()) {
             continue;
         }
-        if (!vh->sticky && m_activeWorkspace.isValid() && vh->workspace != m_activeWorkspace) {
+        if (!isViewOnWorkspace(vid, activeWorkspaceForOutput(outputId))) {
             continue;
         }
         if (vh->tabGroup.isValid()) {

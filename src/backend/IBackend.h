@@ -200,6 +200,7 @@ struct OutputHot
     std::uint32_t bitIndex = 0;
     std::uint64_t gammaGeneration = 0;
     NodeId sceneNode;
+    WorkspaceId activeWorkspace;
     bool enabled = true;
     bool powerOn = true;
     bool adaptiveSync = false;

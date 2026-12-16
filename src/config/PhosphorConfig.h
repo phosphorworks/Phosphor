@@ -5,6 +5,7 @@
 
 #include <backend/IBackend.h>
 #include <core/AccessibilityState.h>
+#include <core/Compositor.h>
 #include <core/DecorationStyle.h>
 #include <core/Effects.h>
 #include <core/Input.h>
@@ -85,6 +86,7 @@ struct PhosphorConfigData
     double sdrBrightnessNits = static_cast<double>(kDefaultSdrBrightnessNits);
     AccessibilityState accessibility{};
     PluginsConfig plugins{};
+    WorkspaceGridConfig workspaces{};
 };
 
 /**

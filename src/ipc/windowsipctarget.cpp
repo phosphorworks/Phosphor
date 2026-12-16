@@ -192,6 +192,13 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         workspaceUuid = toQString(wc->uuid);
     }
 
+    QVariantList workspaceNumbers;
+    for (const WorkspaceId wid : m_compositor->viewWorkspaces(id)) {
+        if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(wid)) {
+            workspaceNumbers.append(static_cast<int>(wh->number));
+        }
+    }
+
     return QVariantMap{
         {QStringLiteral("id"), QString::number(id.raw)},
         {QStringLiteral("stableId"), toQString(vc->stableId)},
@@ -201,6 +208,7 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         {QStringLiteral("output"), outputName},
         {QStringLiteral("workspace"), workspaceNumber},
         {QStringLiteral("workspaceUuid"), workspaceUuid},
+        {QStringLiteral("workspaces"), workspaceNumbers},
         {QStringLiteral("x"), vh->geometry.x},
         {QStringLiteral("y"), vh->geometry.y},
         {QStringLiteral("width"), vh->geometry.width},
@@ -243,8 +251,9 @@ bool WindowsIpcTarget::focus(const QString& windowId)
     if (!vh || !vh->mapped) {
         return false;
     }
-    if (vh->workspace.isValid() && vh->workspace != m_compositor->activeWorkspace() && !vh->sticky) {
-        (void)m_compositor->activateWorkspace(vh->workspace);
+    const WorkspaceId activeWs = m_compositor->activeWorkspaceForOutput(vh->output);
+    if (vh->workspace.isValid() && !m_compositor->isViewOnWorkspace(vid, activeWs)) {
+        (void)m_compositor->activateWorkspace(vh->workspace, vh->output);
         vh = m_compositor->views().hot(vid);
         if (!vh || !vh->mapped) {
             return false;

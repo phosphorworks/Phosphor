@@ -477,6 +477,7 @@ public:
     explicit PhosphorVirtualDesktopBackend(Compositor* compositor, QObject* parent = nullptr)
         : PhosphorWorkspaces::IVirtualDesktopBackend(parent)
         , m_compositor(compositor)
+        , m_lastRows(compositor ? static_cast<int>(compositor->workspaceGridRows()) : 1)
     {
     }
 
@@ -493,6 +494,9 @@ public:
     void subscribe() override
     {
         m_subscribed = true;
+        if (m_compositor) {
+            m_lastRows = static_cast<int>(m_compositor->workspaceGridRows());
+        }
     }
 
     void unsubscribe() override
@@ -506,7 +510,9 @@ public:
             return std::nullopt;
         }
         Snapshot snap;
-        snap.rows = 1;
+        const int curRows = static_cast<int>(m_compositor->workspaceGridRows());
+        snap.rows = curRows;
+        m_lastRows = curRows;
         int pos = 0;
         for (const WorkspaceId wid : m_compositor->orderedWorkspaces()) {
             const WorkspaceCold* const wc = m_compositor->workspaces().cold(wid);
@@ -625,11 +631,17 @@ public:
         if (!m_subscribed || !m_compositor) {
             return;
         }
+        const int curRows = static_cast<int>(m_compositor->workspaceGridRows());
+        if (curRows != m_lastRows) {
+            m_lastRows = curRows;
+            Q_EMIT rowsChanged(curRows);
+        }
         Q_EMIT countChanged(static_cast<int>(m_compositor->workspaces().size()));
     }
 
 private:
     Compositor* m_compositor = nullptr;
+    int m_lastRows = 1;
     bool m_subscribed = false;
 };
 
