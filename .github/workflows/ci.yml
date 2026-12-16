@@ -37,6 +37,9 @@ jobs:
       pin-file: cmake/PhosphorCompositorDependencies.cmake
       # Run in the suite CI images of the packaging repository.
       ci-images: true
+      # Mount /dev/udmabuf so lavapipe exposes VK_EXT_image_drm_format_modifier
+      # and dma-buf and vkcube tests execute instead of skipping.
+      udmabuf: true
       nix: true
       nix-timeout: 90
       nix-verify: |
