@@ -425,6 +425,8 @@ void Compositor::shutdown()
     }
     m_layoutCrossfades.clear();
     m_transform2Ds.clear();
+    m_transform3Ds.clear();
+    m_viewTransformers.clear();
     m_wobblyMeshes.clear();
     m_tabGroups.clear();
     m_workspaceStream = WorkspaceStreamState{};
@@ -4675,8 +4677,9 @@ void Compositor::setRaiseOnFocus(bool enabled) noexcept
 }
 
 SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY, double globalX,
-                                         double globalY, ViewId currentView, std::uint32_t depth, double& outLocalX,
-                                         double& outLocalY, ViewId* outView, ViewId excludeView) const noexcept
+                                         double globalY, double screenX, double screenY, ViewId currentView,
+                                         std::uint32_t depth, double& outLocalX, double& outLocalY, ViewId* outView,
+                                         ViewId excludeView) const noexcept
 {
     constexpr std::uint32_t MaxSceneDepth = 128;
     if (depth >= MaxSceneDepth) {
@@ -4688,19 +4691,29 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
     }
     const std::int64_t gx = originX + static_cast<std::int64_t>(nh->localGeometry.x);
     const std::int64_t gy = originY + static_cast<std::int64_t>(nh->localGeometry.y);
-    if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
-        if (globalX < static_cast<double>(gx) || globalY < static_cast<double>(gy)
-            || globalX >= static_cast<double>(gx + nh->localGeometry.width)
-            || globalY >= static_cast<double>(gy + nh->localGeometry.height)) {
-            return {};
-        }
-    }
     const ViewId effectiveView = nh->view.isValid() ? nh->view : currentView;
     if (excludeView.isValid() && effectiveView == excludeView) {
         return {};
     }
     if (effectiveView.isValid()) {
         if (const ViewHot* const vh = m_views.hot(effectiveView); vh && vh->minimized) {
+            return {};
+        }
+    }
+    double testX = globalX;
+    double testY = globalY;
+    if (nh->kind == NodeKind::ViewRoot && nh->view.isValid() && nh->view != currentView
+        && hasActiveViewTransformers(nh->view)) {
+        // Apply view-wide transforms (Transform3D, Transform2D) at the ViewRoot for non-wobbly children.
+        // Wobbly deforms only the primary surface in screen space and is inverted in full reverse z-order below.
+        if (!inverseTransformViewPoint(nh->view, globalX, globalY, testX, testY, /*includeWobbly=*/false)) {
+            return {};
+        }
+    }
+    if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
+        if (testX < static_cast<double>(gx) || testY < static_cast<double>(gy)
+            || testX >= static_cast<double>(gx + nh->localGeometry.width)
+            || testY >= static_cast<double>(gy + nh->localGeometry.height)) {
             return {};
         }
     }
@@ -4712,8 +4725,8 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
             break;
         }
         const NodeId prev = ch->prevSibling;
-        const SurfaceId hit = hitTestNodeReverse(child, gx, gy, globalX, globalY, effectiveView, depth + 1, outLocalX,
-                                                 outLocalY, outView, excludeView);
+        const SurfaceId hit = hitTestNodeReverse(child, gx, gy, testX, testY, screenX, screenY, effectiveView,
+                                                 depth + 1, outLocalX, outLocalY, outView, excludeView);
         if (hit.isValid()) {
             return hit;
         }
@@ -4724,8 +4737,22 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
         const SurfaceHot* const sh = m_surfaces.hot(nh->surface);
         const SurfaceCold* const sc = m_surfaces.cold(nh->surface);
         if (sh && sc && sh->committed.mapped && sh->role != SurfaceRole::Cursor && sh->role != SurfaceRole::DragIcon) {
-            const double lx = globalX - static_cast<double>(gx);
-            const double ly = globalY - static_cast<double>(gy);
+            double surfX = testX;
+            double surfY = testY;
+            if (effectiveView.isValid()) {
+                if (const ViewHot* const vh = m_views.hot(effectiveView); vh && vh->surface == nh->surface) {
+                    if (activeWobblyForView(effectiveView) != nullptr) {
+                        // Invert the full stack from untransformed screen coordinates in strict reverse z-order
+                        // (Wobbly -> Transform3D -> Transform2D).
+                        if (!inverseTransformViewPoint(effectiveView, screenX, screenY, surfX, surfY,
+                                                       /*includeWobbly=*/true)) {
+                            return {};
+                        }
+                    }
+                }
+            }
+            const double lx = surfX - static_cast<double>(gx);
+            const double ly = surfY - static_cast<double>(gy);
             if (lx >= 0.0 && ly >= 0.0 && lx < static_cast<double>(nh->localGeometry.width)
                 && ly < static_cast<double>(nh->localGeometry.height)) {
                 bool inInput = true;
@@ -4766,8 +4793,8 @@ SurfaceId Compositor::surfaceAt(double globalX, double globalY, double& outLocal
     if (outView) {
         *outView = ViewId{};
     }
-    return hitTestNodeReverse(m_scene.root(), 0, 0, globalX, globalY, ViewId{}, 0, outLocalX, outLocalY, outView,
-                              excludeView);
+    return hitTestNodeReverse(m_scene.root(), 0, 0, globalX, globalY, globalX, globalY, ViewId{}, 0, outLocalX,
+                              outLocalY, outView, excludeView);
 }
 
 void Compositor::focusTopmostMappedView()
@@ -6743,6 +6770,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         m_transform2Ds.push_back(tr);
     }
 
+    syncBuiltInViewTransformers(viewId);
     syncViewVisibility(viewId);
 
     if (!minimized && animate && isViewVisibleOnActiveWorkspace(viewId) && vh->viewRootNode.isValid()) {
@@ -6773,6 +6801,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
         tr.isReversed = false;
         tr.active = true;
         m_transform2Ds.push_back(tr);
+        syncBuiltInViewTransformers(viewId);
         m_scene.setOpacity(vh->viewRootNode, tr.curOpacity * viewBaseOpacity);
     }
 
@@ -6992,6 +7021,7 @@ bool Compositor::setViewAnimationsExcluded(ViewId viewId, bool excluded)
                                                 return m.view == viewId;
                                             }),
                              m_wobblyMeshes.end());
+        syncBuiltInViewTransformers(viewId);
     }
     return true;
 }
@@ -7525,8 +7555,6 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
     if (!m_decorationStyle.enabled) {
         return DecorationHitPart::None;
     }
-    const std::int32_t px = static_cast<std::int32_t>(std::floor(globalX));
-    const std::int32_t py = static_cast<std::int32_t>(std::floor(globalY));
 
     for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
         const ViewId vid = *it;
@@ -7535,6 +7563,24 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
             || !isViewVisibleOnActiveWorkspace(vid) || vh->geometry.width <= 0 || vh->geometry.height <= 0) {
             continue;
         }
+        double testX = globalX;
+        double testY = globalY;
+        if (hasActiveViewTransformers(vid)) {
+            // Wobbly only deforms the primary client surface, not SSD titlebars or borders.
+            if (!inverseTransformViewPoint(vid, globalX, globalY, testX, testY, /*includeWobbly=*/false)) {
+                continue;
+            }
+        }
+        constexpr double kMinInt32 = static_cast<double>(std::numeric_limits<std::int32_t>::min());
+        constexpr double kMaxInt32 = static_cast<double>(std::numeric_limits<std::int32_t>::max());
+        const double fx = std::floor(testX);
+        const double fy = std::floor(testY);
+        if (!std::isfinite(fx) || !std::isfinite(fy) || fx < kMinInt32 || fx > kMaxInt32 || fy < kMinInt32
+            || fy > kMaxInt32) {
+            continue;
+        }
+        const std::int32_t px = static_cast<std::int32_t>(fx);
+        const std::int32_t py = static_cast<std::int32_t>(fy);
         const bool maximized = isViewMaximized(vid);
         const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
         const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
@@ -10479,6 +10525,7 @@ void Compositor::setAccessibilityState(const AccessibilityState& state)
         }
         m_wobblyMeshes.clear();
         m_heldMoves.clear();
+        syncAllBuiltInViewTransformers();
     }
     if (m_accessibility.followPointer && m_accessibility.isZoomed()) {
         updateAccessibilityZoomForPointer(m_input.pointerX(), m_input.pointerY(), /*notify=*/false);

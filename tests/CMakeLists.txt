@@ -1177,3 +1177,30 @@ set_property(TEST test_phase14_control_module APPEND PROPERTY ENVIRONMENT_MODIFI
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_phase14_render_graph
+    test_phase14_render_graph.cpp
+)
+target_link_libraries(test_phase14_render_graph
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase14_render_graph PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase14_render_graph COMMAND test_phase14_render_graph)
+phosphor_configure_test_properties(test_phase14_render_graph)
+set_property(TEST test_phase14_render_graph APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_render_graph/config"
+)
+set_property(TEST test_phase14_render_graph APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

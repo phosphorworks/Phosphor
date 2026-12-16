@@ -2035,6 +2035,9 @@ private Q_SLOTS:
 
         // 2. Rapid unacked pointer motion during tiled interactive resize must coalesce rather than
         //    canceling the in-flight LayoutTransaction before clients can commit.
+        // Advance past the initial open Transform2D animation so viewA and viewB sit at 1.0x scale.
+        comp.setClockOverrideNs(41'000'000'000ULL);
+        comp.advanceEffects(41'000'000'000ULL);
         const int startWidthA = contentA.width;
         const int startSumWidth = contentA.width + comp.views().hot(viewB)->geometry.width;
         comp.injectPointerMotionAbsolute(100, static_cast<double>(frameA.right()), 400.0);

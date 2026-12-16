@@ -240,6 +240,16 @@ public:
         m_pointerDeviceResetUserData = userData;
     }
 
+    /// Register a composable FramePlan pass stage executed in deterministic PassStageKind order
+    /// during renderFrame(). Returns a monotonic stage ID for removePassStage().
+    [[nodiscard]] std::uint64_t addPassStage(PassStageKind kind, FramePlanAugmentCallback cb, void* userData);
+    bool removePassStage(std::uint64_t stageId);
+
+    [[nodiscard]] const RenderTargetPool& renderTargetPool() const noexcept
+    {
+        return m_rtPool;
+    }
+
     /// Current monotonic frame serial (useful for deferred GPU resource retirement).
     [[nodiscard]] std::uint64_t frameSerial() const noexcept
     {
@@ -633,6 +643,16 @@ private:
     BeforeDeviceResetCallback m_pointerBeforeDeviceResetCb = nullptr;
     AfterDeviceResetCallback m_pointerAfterDeviceResetCb = nullptr;
     void* m_pointerDeviceResetUserData = nullptr;
+    struct RegisteredPassStage
+    {
+        std::uint64_t id = 0;
+        PassStageKind kind = PassStageKind::Custom;
+        FramePlanAugmentCallback callback = nullptr;
+        void* userData = nullptr;
+    };
+    std::vector<RegisteredPassStage> m_passStages;
+    std::uint64_t m_nextPassStageId = 1;
+    void runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan) const;
     CustomShaderRenderer m_customShaders;
     bool m_pendingDeviceLost = false;
     std::vector<BufferId> m_frameDmabufScratch;

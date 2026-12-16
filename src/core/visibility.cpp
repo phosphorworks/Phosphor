@@ -179,6 +179,15 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
                     }
                 }
             }
+            if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(entry.view);
+                tr3d && !tr3d->isIdentity()) {
+                if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && !vh->geometry.isEmpty()) {
+                    const RectI pb = tr3d->projectedBounds(vh->geometry, entryGeom);
+                    if (!pb.isEmpty()) {
+                        entryGeom = pb;
+                    }
+                }
+            }
         }
         if (entry.kind == NodeKind::Surface && entry.view.isValid() && entry.surface.isValid()) {
             if (const ViewHot* const vh = compositor.views().hot(entry.view); vh && vh->surface == entry.surface) {

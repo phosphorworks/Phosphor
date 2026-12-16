@@ -761,6 +761,21 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                     }
                 }
             }
+            if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(e.view);
+                tr3d && !tr3d->isIdentity()) {
+                if (const ViewHot* const vh = compositor.views().hot(e.view); vh && !vh->geometry.isEmpty()) {
+                    const RectI pb = tr3d->projectedBounds(vh->geometry, geomLogical);
+                    if (!pb.isEmpty()) {
+                        geomLogical = pb;
+                    }
+                    if (!cutoutLogical.isEmpty()) {
+                        const RectI pcb = tr3d->projectedBounds(vh->geometry, cutoutLogical);
+                        if (!pcb.isEmpty()) {
+                            cutoutLogical = pcb;
+                        }
+                    }
+                }
+            }
         }
         const WobblyMesh* wobblyMesh = nullptr;
         if (e.kind == NodeKind::Surface && e.view.isValid() && e.surface.isValid()) {
@@ -1126,6 +1141,188 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
             queryOverlayPlane(compositor, outputId, drawList, visInfo, cursorOnOutput, gammaLutActive, debugMode);
     }
     (void)totalVisibleEntries;
+}
+
+bool resolveFramePlanPassOrder(const FramePlan& plan, FrameArena& arena,
+                               std::pmr::vector<std::size_t>& outOrder) noexcept
+{
+    outOrder.clear();
+    const std::size_t n = plan.offscreenPasses.size();
+    if (n == 0) {
+        return true;
+    }
+    if (n == 1) {
+        // Check for a self-dependency on the single pass.
+        const OffscreenPassPlan& only = plan.offscreenPasses[0];
+        if (only.targetId != 0) {
+            const std::size_t depCount =
+                std::min<std::size_t>(only.dependsOnCount, OffscreenPassPlan::kMaxExplicitDependencies);
+            for (std::size_t d = 0; d < depCount; ++d) {
+                if (only.dependsOnTargets[d] == only.targetId) {
+                    return false;
+                }
+            }
+            for (const QuadDrawItem& item : only.draws) {
+                if (item.op == DrawOpKind::OffscreenTexture && item.offscreenTargetId == only.targetId) {
+                    return false;
+                }
+            }
+            for (const CustomShaderDrawData& cs : only.customShaderDraws) {
+                if (cs.sourceOffscreenTargetId == only.targetId || cs.backdropOffscreenTargetId == only.targetId) {
+                    return false;
+                }
+                for (const std::uint32_t ut : cs.userTextureOffscreenTargets) {
+                    if (ut == only.targetId) {
+                        return false;
+                    }
+                }
+            }
+        }
+        outOrder.push_back(0);
+        return true;
+    }
+
+    // Reject duplicate non-zero producer target IDs before building edges.
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t tid = plan.offscreenPasses[i].targetId;
+        if (tid == 0) {
+            continue;
+        }
+        for (std::size_t j = i + 1; j < n; ++j) {
+            if (plan.offscreenPasses[j].targetId == tid) {
+                return false;
+            }
+        }
+    }
+
+    std::pmr::vector<std::size_t> inDegree(n, 0, arena.resource());
+    std::pmr::vector<std::uint8_t> emitted(n, 0, arena.resource());
+    struct PassEdge
+    {
+        std::size_t producer = 0;
+        std::size_t consumer = 0;
+    };
+    std::pmr::vector<PassEdge> edges(arena.resource());
+    edges.reserve(n * 2);
+
+    const auto findProducer = [&](std::uint32_t targetId) noexcept -> std::size_t {
+        if (targetId == 0) {
+            return n;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (plan.offscreenPasses[i].targetId == targetId) {
+                return i;
+            }
+        }
+        return n;
+    };
+
+    const auto addDepEdge = [&](std::size_t consumerIdx, std::uint32_t targetId) noexcept -> bool {
+        const std::size_t prodIdx = findProducer(targetId);
+        if (prodIdx >= n) {
+            return true; // External / unknown target ID is not an internal graph dependency.
+        }
+        if (prodIdx == consumerIdx) {
+            return false; // Self-cycle.
+        }
+        for (const PassEdge& e : edges) {
+            if (e.producer == prodIdx && e.consumer == consumerIdx) {
+                return true;
+            }
+        }
+        edges.push_back(PassEdge{prodIdx, consumerIdx});
+        ++inDegree[consumerIdx];
+        return true;
+    };
+
+    for (std::size_t i = 0; i < n; ++i) {
+        const OffscreenPassPlan& pass = plan.offscreenPasses[i];
+        const std::size_t depCount =
+            std::min<std::size_t>(pass.dependsOnCount, OffscreenPassPlan::kMaxExplicitDependencies);
+        for (std::size_t d = 0; d < depCount; ++d) {
+            if (!addDepEdge(i, pass.dependsOnTargets[d])) {
+                return false;
+            }
+        }
+        for (const QuadDrawItem& item : pass.draws) {
+            if (item.op == DrawOpKind::OffscreenTexture && item.offscreenTargetId != 0) {
+                if (!addDepEdge(i, item.offscreenTargetId)) {
+                    return false;
+                }
+            }
+        }
+        for (const CustomShaderDrawData& cs : pass.customShaderDraws) {
+            if (cs.sourceOffscreenTargetId != 0 && !addDepEdge(i, cs.sourceOffscreenTargetId)) {
+                return false;
+            }
+            if (cs.backdropOffscreenTargetId != 0 && !addDepEdge(i, cs.backdropOffscreenTargetId)) {
+                return false;
+            }
+            for (const std::uint32_t ut : cs.userTextureOffscreenTargets) {
+                if (ut != 0 && !addDepEdge(i, ut)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    outOrder.reserve(n);
+    for (std::size_t step = 0; step < n; ++step) {
+        std::size_t bestIdx = n;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (emitted[i] != 0 || inDegree[i] != 0) {
+                continue;
+            }
+            if (bestIdx == n) {
+                bestIdx = i;
+            } else {
+                const auto stageI = static_cast<std::uint8_t>(plan.offscreenPasses[i].stageKind);
+                const auto stageBest = static_cast<std::uint8_t>(plan.offscreenPasses[bestIdx].stageKind);
+                if (stageI < stageBest) {
+                    bestIdx = i;
+                }
+            }
+        }
+        if (bestIdx == n) {
+            // Remaining passes form a dependency cycle.
+            outOrder.clear();
+            return false;
+        }
+        emitted[bestIdx] = 1;
+        outOrder.push_back(bestIdx);
+        for (const PassEdge& e : edges) {
+            if (e.producer == bestIdx && inDegree[e.consumer] > 0) {
+                --inDegree[e.consumer];
+            }
+        }
+    }
+    return true;
+}
+
+bool resolveFramePlanPasses(FramePlan& plan, FrameArena& arena) noexcept
+{
+    const std::size_t n = plan.offscreenPasses.size();
+    std::pmr::vector<std::size_t> order(arena.resource());
+    if (!resolveFramePlanPassOrder(plan, arena, order)) {
+        return false;
+    }
+    bool alreadySorted = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (order[i] != i) {
+            alreadySorted = false;
+            break;
+        }
+    }
+    if (alreadySorted) {
+        return true;
+    }
+    std::pmr::vector<OffscreenPassPlan> reordered(plan.offscreenPasses.get_allocator());
+    reordered.reserve(n);
+    for (const std::size_t idx : order) {
+        reordered.push_back(std::move(plan.offscreenPasses[idx]));
+    }
+    plan.offscreenPasses.swap(reordered);
+    return true;
 }
 
 } // namespace Phosphor

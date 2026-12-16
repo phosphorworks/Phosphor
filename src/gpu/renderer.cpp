@@ -1086,7 +1086,13 @@ void Renderer::shutdown()
     m_secondaryGpuOutputs.clear();
     m_dmabufSwapchains.clear();
     m_swapchains.clear();
-    m_rtPool.clear();
+    m_rtPool.clear(
+        [](void* ud, QRhiTexture* tex) {
+            if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                cs->invalidateExternalTexture(tex);
+            }
+        },
+        &m_customShaders);
 
     m_solidSrb.reset();
     m_ubo.reset();
@@ -1139,10 +1145,67 @@ void Renderer::shutdown()
     m_pointerBeforeDeviceResetCb = nullptr;
     m_pointerAfterDeviceResetCb = nullptr;
     m_pointerDeviceResetUserData = nullptr;
+    m_passStages.clear();
     m_pendingDeviceLost = false;
     m_staticUploaded = false;
     m_initialized = false;
     m_device = nullptr;
+}
+
+std::uint64_t Renderer::addPassStage(PassStageKind kind, FramePlanAugmentCallback cb, void* userData)
+{
+    if (!cb) {
+        return 0;
+    }
+    const std::uint64_t id = m_nextPassStageId++;
+    m_passStages.push_back(RegisteredPassStage{
+        .id = id,
+        .kind = kind,
+        .callback = cb,
+        .userData = userData,
+    });
+    std::sort(m_passStages.begin(), m_passStages.end(),
+              [](const RegisteredPassStage& a, const RegisteredPassStage& b) noexcept {
+                  if (a.kind != b.kind) {
+                      return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
+                  }
+                  return a.id < b.id;
+              });
+    return id;
+}
+
+bool Renderer::removePassStage(std::uint64_t stageId)
+{
+    if (stageId == 0) {
+        return false;
+    }
+    const std::size_t before = m_passStages.size();
+    m_passStages.erase(std::remove_if(m_passStages.begin(), m_passStages.end(),
+                                      [stageId](const RegisteredPassStage& stage) {
+                                          return stage.id == stageId;
+                                      }),
+                       m_passStages.end());
+    return m_passStages.size() != before;
+}
+
+void Renderer::runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan,
+                                       OutputFramePlan& outputPlan) const
+{
+    if (m_surfaceAugmentCb) {
+        m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, framePlan, outputPlan);
+    }
+    if (m_planAugmentCb) {
+        m_planAugmentCb(m_planAugmentUserData, compositor, outputPlan);
+    }
+    const std::vector<RegisteredPassStage> stages = m_passStages;
+    for (const RegisteredPassStage& stage : stages) {
+        if (stage.callback) {
+            stage.callback(stage.userData, compositor, framePlan, outputPlan);
+        }
+    }
+    if (m_pointerAugmentCb) {
+        m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outputPlan);
+    }
 }
 
 void Renderer::onOutputAdded(OutputId id, std::int32_t pixelWidth, std::int32_t pixelHeight)
@@ -2562,14 +2625,36 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         }
     }
 
-    // Stage 2: Acquire pooled offscreen targets and populate aligned UBO staging.
+    // Stage 2: Resolve offscreen pass dependency graph and acquire pooled targets.
+    std::pmr::vector<std::size_t> offscreenOrder(compositor.frameArena().resource());
+    const bool offscreenDagValid = resolveFramePlanPassOrder(plan, compositor.frameArena(), offscreenOrder);
+    if (!offscreenDagValid) {
+        qCWarning(lcPhosphorRenderer) << "Detected a cycle or duplicate target ID in the FramePlan offscreen pass "
+                                         "dependency graph. Skipping offscreen passes.";
+        if (!plan.offscreenPasses.empty()) {
+            allOffscreenCopiesOk = false;
+        }
+    }
+
+    const auto retirePoolTex = [](void* ud, QRhiTexture* tex) {
+        if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+            cs->invalidateExternalTexture(tex);
+        }
+    };
+
     std::unordered_map<std::uint32_t, PooledRenderTarget*> offscreenTargets;
-    for (const auto& off : plan.offscreenPasses) {
+    for (const std::size_t p : offscreenOrder) {
+        const auto& off = plan.offscreenPasses[p];
         if (off.targetId == 0 || off.pixelWidth <= 0 || off.pixelHeight <= 0) {
             continue;
         }
-        if (PooledRenderTarget* rt =
-                m_rtPool.acquire(rhi, QSize(off.pixelWidth, off.pixelHeight), QRhiTexture::RGBA8, m_frameSerial)) {
+        const OffscreenCacheKey cacheKey{off.cacheNode, off.output};
+        PooledRenderTarget* rt = cacheKey.isValid()
+            ? m_rtPool.acquireKeyed(rhi, cacheKey, QSize(off.pixelWidth, off.pixelHeight), QRhiTexture::RGBA8,
+                                    m_frameSerial, /*preserveContents=*/false, &m_device->deferredDestroy(),
+                                    retirePoolTex, &m_customShaders)
+            : m_rtPool.acquire(rhi, QSize(off.pixelWidth, off.pixelHeight), QRhiTexture::RGBA8, m_frameSerial);
+        if (rt) {
             offscreenTargets[off.targetId] = rt;
         }
     }
@@ -3306,8 +3391,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }};
     };
 
-    // Stage 3b: Execute offscreen passes (including custom shader stages for multi-pack SurfaceChains).
-    for (std::size_t p = 0; p < plan.offscreenPasses.size(); ++p) {
+    // Stage 3b: Execute offscreen passes in resolved topological dependency order (zero nested render passes).
+    for (const std::size_t p : offscreenOrder) {
         const auto& off = plan.offscreenPasses[p];
         auto it = offscreenTargets.find(off.targetId);
         if (it == offscreenTargets.end() || !it->second || !it->second->renderTarget) {
@@ -3769,7 +3854,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
     const std::uint64_t completedSerial = m_device->pollCompletedFrameSerial();
     m_device->deferredDestroy().collectCompleted(completedSerial);
     m_dmabufPool.collectCompleted(completedSerial);
-    m_rtPool.endFrame(m_frameSerial);
+    m_rtPool.endFrame(m_frameSerial, 60, &m_device->deferredDestroy(), retirePoolTex, &m_customShaders);
     return presented;
 }
 
@@ -4068,6 +4153,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             }
 
             const std::size_t prevOutCount = plan.outputPasses.size();
+            const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
             if (compositor.isWorkspaceStreamActive() || compositor.isDesktopPeekActive()
                 || compositor.activeStripScrollForOutput(outId) != nullptr) {
                 compositor.clearStagedOverlayPlane(outId);
@@ -4085,15 +4171,22 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 if (plan.outputPasses.size() == prevOutCount) {
                     return;
                 }
-                if (m_planAugmentCb || m_pointerAugmentCb) {
+                if (m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
                     OutputFramePlan& outPlan = plan.outputPasses.back();
+                    const std::size_t streamOffscreenBefore = plan.offscreenPasses.size();
                     if (m_planAugmentCb) {
                         m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                    }
+                    const std::vector<RegisteredPassStage> stages = m_passStages;
+                    for (const RegisteredPassStage& stage : stages) {
+                        if (stage.callback) {
+                            stage.callback(stage.userData, compositor, plan, outPlan);
+                        }
                     }
                     if (m_pointerAugmentCb) {
                         m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
                     }
-                    if (!outPlan.customShaderDraws.empty()) {
+                    if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > streamOffscreenBefore) {
                         outPlan.directScanoutEligible = false;
                         outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
                         outPlan.overlayPlane.eligible = false;
@@ -4102,9 +4195,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             } else {
                 plan.outputPasses.emplace_back(compositor.frameArena().resource());
                 OutputFramePlan& outPlan = plan.outputPasses.back();
-                const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
                 compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb) {
+                if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
                     const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
                         if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
                             return false;
@@ -4113,15 +4205,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
                     };
                     const bool wasFullDamage = isFullDamage(outPlan);
-                    if (m_surfaceAugmentCb) {
-                        m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
-                    }
-                    if (m_planAugmentCb) {
-                        m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                    }
-                    if (m_pointerAugmentCb) {
-                        m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                    }
+                    runRegisteredPassStages(compositor, plan, outPlan);
                     if (!wasFullDamage && isFullDamage(outPlan)) {
                         // A surface-extent shader expanded partial damage to full output.
                         // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
@@ -4141,23 +4225,18 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.fbDamageClipsPx.clear();
                         outPlan.clearDamagePx.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                        if (m_surfaceAugmentCb) {
-                            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
-                        }
-                        if (m_planAugmentCb) {
-                            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                        }
-                        if (m_pointerAugmentCb) {
-                            m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                        }
+                        runRegisteredPassStages(compositor, plan, outPlan);
                     }
-                    if (!outPlan.customShaderDraws.empty()) {
+                    if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > offscreenCountBefore) {
                         outPlan.directScanoutEligible = false;
                         outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
                         outPlan.overlayPlane.eligible = false;
                     }
                 }
                 if (outPlan.renderDamagePx.isEmpty()) {
+                    while (plan.offscreenPasses.size() > offscreenCountBefore) {
+                        plan.offscreenPasses.pop_back();
+                    }
                     plan.outputPasses.pop_back();
                     return;
                 }
@@ -4180,15 +4259,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.customShaderDraws.clear();
                         outPlan.pointerTrailDraws.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                        if (m_surfaceAugmentCb) {
-                            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
-                        }
-                        if (m_planAugmentCb) {
-                            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                        }
-                        if (m_pointerAugmentCb) {
-                            m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                        }
+                        runRegisteredPassStages(compositor, plan, outPlan);
                     }
                     const SurfaceId ovSurf = outPlan.overlayPlane.surface;
                     outPlan.draws.erase(std::remove_if(outPlan.draws.begin(), outPlan.draws.end(),
@@ -4215,16 +4286,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         outPlan.customShaderDraws.clear();
                         outPlan.pointerTrailDraws.clear();
                         compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                        if (m_surfaceAugmentCb) {
-                            m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
-                        }
-                        if (m_planAugmentCb) {
-                            m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                        }
-                        if (m_pointerAugmentCb) {
-                            m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                        }
-                        if (!outPlan.customShaderDraws.empty()) {
+                        runRegisteredPassStages(compositor, plan, outPlan);
+                        if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > offscreenCountBefore) {
                             outPlan.directScanoutEligible = false;
                             outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
                             outPlan.overlayPlane.eligible = false;
@@ -4264,6 +4327,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 }
                 compositor.clearStagedOverlayPlane(outId);
                 m_lastPresentedUsedOverlay.erase(outId);
+                while (plan.offscreenPasses.size() > offscreenCountBefore) {
+                    plan.offscreenPasses.pop_back();
+                }
                 plan.outputPasses.pop_back();
                 return;
             }
@@ -4316,15 +4382,22 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             if (plan.outputPasses.size() == prevOutCount) {
                 return;
             }
-            if (m_planAugmentCb || m_pointerAugmentCb) {
+            if (m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
                 OutputFramePlan& outPlan = plan.outputPasses.back();
+                const std::size_t streamOffscreenBefore = plan.offscreenPasses.size();
                 if (m_planAugmentCb) {
                     m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
+                }
+                const std::vector<RegisteredPassStage> stages = m_passStages;
+                for (const RegisteredPassStage& stage : stages) {
+                    if (stage.callback) {
+                        stage.callback(stage.userData, compositor, plan, outPlan);
+                    }
                 }
                 if (m_pointerAugmentCb) {
                     m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
                 }
-                if (!outPlan.customShaderDraws.empty()) {
+                if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > streamOffscreenBefore) {
                     outPlan.directScanoutEligible = false;
                     outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
                     outPlan.overlayPlane.eligible = false;
@@ -4335,7 +4408,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             OutputFramePlan& outPlan = plan.outputPasses.back();
             const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
             compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-            if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb) {
+            if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
                 const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
                     if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
                         return false;
@@ -4344,15 +4417,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
                 };
                 const bool wasFullDamage = isFullDamage(outPlan);
-                if (m_surfaceAugmentCb) {
-                    m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
-                }
-                if (m_planAugmentCb) {
-                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                }
-                if (m_pointerAugmentCb) {
-                    m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                }
+                runRegisteredPassStages(compositor, plan, outPlan);
                 if (!wasFullDamage && isFullDamage(outPlan)) {
                     // A surface-extent shader expanded partial damage to full output.
                     // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
@@ -4372,23 +4437,18 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                     outPlan.fbDamageClipsPx.clear();
                     outPlan.clearDamagePx.clear();
                     compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
-                    if (m_surfaceAugmentCb) {
-                        m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, plan, outPlan);
-                    }
-                    if (m_planAugmentCb) {
-                        m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                    }
-                    if (m_pointerAugmentCb) {
-                        m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                    }
+                    runRegisteredPassStages(compositor, plan, outPlan);
                 }
-                if (!outPlan.customShaderDraws.empty()) {
+                if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > offscreenCountBefore) {
                     outPlan.directScanoutEligible = false;
                     outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
                     outPlan.overlayPlane.eligible = false;
                 }
             }
             if (outPlan.renderDamagePx.isEmpty()) {
+                while (plan.offscreenPasses.size() > offscreenCountBefore) {
+                    plan.offscreenPasses.pop_back();
+                }
                 plan.outputPasses.pop_back();
                 return;
             }
@@ -4630,6 +4690,8 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     const BeforeDeviceResetCallback savedPointerBeforeCb = m_pointerBeforeDeviceResetCb;
     const AfterDeviceResetCallback savedPointerAfterCb = m_pointerAfterDeviceResetCb;
     void* const savedPointerResetUd = m_pointerDeviceResetUserData;
+    const std::vector<RegisteredPassStage> savedPassStages = m_passStages;
+    const std::uint64_t savedNextPassStageId = m_nextPassStageId;
     const std::uint64_t savedNextExtId = m_nextExternalTextureId;
 
     qCWarning(lcPhosphorRenderer) << "Starting GPU device-loss recovery";
@@ -4729,6 +4791,8 @@ bool Renderer::recoverFromDeviceLoss(Compositor& compositor)
     m_pointerBeforeDeviceResetCb = savedPointerBeforeCb;
     m_pointerAfterDeviceResetCb = savedPointerAfterCb;
     m_pointerDeviceResetUserData = savedPointerResetUd;
+    m_passStages = savedPassStages;
+    m_nextPassStageId = std::max(m_nextPassStageId, savedNextPassStageId);
 
     if (ok) {
         attachCompositor(compositor);
@@ -5017,7 +5081,14 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
         return false;
     }
     auto releasePoolGuard = qScopeGuard([this]() {
-        m_rtPool.endFrame(m_frameSerial);
+        m_rtPool.endFrame(
+            m_frameSerial, 60, m_device ? &m_device->deferredDestroy() : nullptr,
+            [](void* ud, QRhiTexture* tex) {
+                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                    cs->invalidateExternalTexture(tex);
+                }
+            },
+            &m_customShaders);
     });
 
     QRhiReadbackResult rbResult;
@@ -5209,7 +5280,14 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
         return false;
     }
     auto releasePoolGuard = qScopeGuard([this]() {
-        m_rtPool.endFrame(m_frameSerial);
+        m_rtPool.endFrame(
+            m_frameSerial, 60, m_device ? &m_device->deferredDestroy() : nullptr,
+            [](void* ud, QRhiTexture* tex) {
+                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                    cs->invalidateExternalTexture(tex);
+                }
+            },
+            &m_customShaders);
     });
 
     QRhiCommandBuffer* cb = nullptr;
@@ -5397,7 +5475,14 @@ bool Renderer::renderDmabufTextureToRgba(ClientDmabufPool::ImportedEntry& entry,
         return false;
     }
     auto releasePoolGuard = qScopeGuard([this]() {
-        m_rtPool.endFrame(m_frameSerial);
+        m_rtPool.endFrame(
+            m_frameSerial, 60, m_device ? &m_device->deferredDestroy() : nullptr,
+            [](void* ud, QRhiTexture* tex) {
+                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                    cs->invalidateExternalTexture(tex);
+                }
+            },
+            &m_customShaders);
     });
 
     QRhiCommandBuffer* cb = nullptr;
