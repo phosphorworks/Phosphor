@@ -803,6 +803,42 @@ set_property(TEST test_phase12_surface_decorations APPEND PROPERTY ENVIRONMENT_M
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_phase12_pointer_packs
+    test_phase12_pointer_packs.cpp
+)
+add_dependencies(test_phase12_pointer_packs phosphor_wayland_backend)
+target_compile_definitions(test_phase12_pointer_packs
+    PRIVATE
+        "PHOSPHOR_POINTER_PACKS_DIR=\"${PHOSPHOR_POINTER_PACKS_DIR}\""
+)
+target_link_libraries(test_phase12_pointer_packs
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_phase12_pointer_packs PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_phase12_pointer_packs COMMAND test_phase12_pointer_packs)
+phosphor_configure_test_properties(test_phase12_pointer_packs)
+set_tests_properties(test_phase12_pointer_packs PROPERTIES TIMEOUT 180)
+set_property(TEST test_phase12_pointer_packs APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_pointer_packs/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_phase12_pointer_packs APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 set(TEST_PHASE13A_EXTRA_HEADERS
     "${TEST_SESSION_LOCK_CLIENT_HDR}"
     "${TEST_SECURITY_CONTEXT_CLIENT_HDR}"

@@ -94,7 +94,23 @@ enum class CustomShaderFboExtent : std::uint8_t {
 enum class CustomShaderUniformProfile : std::uint8_t {
     Animation = 0, ///< BaseUniforms (672) + AnimationUniformExtension (704)
     Surface = 1, ///< SurfaceUniforms (672) for packs/surface/* shaders
+    Pointer = 2, ///< BaseUniforms (672) + PointerUniformsTail (608) for packs/pointer/* shaders
 };
+
+/// Pure-POD pointer-tail payload for DrawOpKind::PointerTrailPass draws, stored in FrameArena.
+struct PointerTrailDrawData
+{
+    std::array<float, 4> velocity{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> press{0.0f, 0.0f, 1.0e6f, 0.0f};
+    std::array<float, 4> release{0.0f, 0.0f, 1.0e6f, 0.0f};
+    std::array<float, 4> state{0.0f, 1.0e6f, 1.0f, 0.0f};
+    std::array<float, 4> cursorRect{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> flags{0.0f, 64.0f, 0.0f, 0.0f};
+    std::array<std::array<float, 4>, 32> trail{};
+    bool hasSprite = false;
+    float reachLogicalPx = 64.0f;
+};
+static_assert(std::is_trivially_copyable_v<PointerTrailDrawData>);
 
 /// Pure-POD per-draw payload for custom shader ops, stored in FrameArena.
 struct CustomShaderDrawData
@@ -178,6 +194,8 @@ struct CustomShaderDrawData
     std::uint64_t backdropTextureId = 0;
     /// Optional FramePlan offscreen target ID for binding 15 (uBackdrop).
     std::uint32_t backdropOffscreenTargetId = 0;
+    /// Optional index into OutputFramePlan::pointerTrailDraws when uniformProfile == Pointer.
+    std::int32_t pointerTrailIndex = -1;
 
     /// Populate surface-extent or anchor-extent geometry uniforms for @p anchorLogical
     /// on an output with logical bounds @p outputLogical and pixel size (@p outputPixelW, @p outputPixelH).
@@ -300,6 +318,7 @@ struct QuadDrawItem
     ColorRepresentationState colorRepresentation{};
     bool opaque = false; ///< True -> disable GPU alpha blending (BLEND_MODE_NONE)
     bool analyticShadow = true; ///< True -> render shadow with single-pass analytical erf shader
+    bool isSoftwareCursor = false; ///< True for the compositor software cursor draw item
 };
 
 /// Offscreen pass entry in the frame graph (runs before output passes).
@@ -424,6 +443,7 @@ struct OutputFramePlan
     bool hasLiveBlur = false;
     bool hasStaticBlur = false;
     bool rebuildStaticBlurCache = false;
+    bool isOffscreenCapture = false;
     std::uint16_t maxStaticBlurRadiusPx = 0;
     std::uint64_t staticBlurCacheRevision = 0;
     DirectScanoutPlan directScanout;
@@ -438,6 +458,8 @@ struct OutputFramePlan
     std::pmr::vector<WobblyMeshPixels> wobblyMeshes;
     /// Per-frame custom shader draw payloads referenced by QuadDrawItem::customShaderIndex.
     std::pmr::vector<CustomShaderDrawData> customShaderDraws;
+    /// Per-frame pointer-tail payloads referenced by CustomShaderDrawData::pointerTrailIndex.
+    std::pmr::vector<PointerTrailDrawData> pointerTrailDraws;
     /// Back-to-front scene draws (including software cursor if visible).
     std::pmr::vector<QuadDrawItem> draws;
     /// Debug overlays drawn on top (damage=highlight / highlight-transparent).
@@ -447,6 +469,7 @@ struct OutputFramePlan
         : staticBackdropDraws(mr)
         , wobblyMeshes(mr)
         , customShaderDraws(mr)
+        , pointerTrailDraws(mr)
         , draws(mr)
         , debugOverlays(mr)
     {
