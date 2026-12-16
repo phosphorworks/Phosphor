@@ -214,6 +214,7 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
             m_workspaceStream.progress = 1.0f;
         }
     }
+    syncAllBuiltInViewTransformers();
     if (staticCacheBlurChanged) {
         markStaticBackdropDirty();
     }
@@ -240,8 +241,8 @@ bool Compositor::hasActiveEffects() const noexcept
             return true;
         }
     }
-    return !m_transform2Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty() || !m_wobblyMeshes.empty()
-        || !m_heldMoves.empty() || !m_tabSwitches.empty() || m_desktopPeek.active
+    return !m_transform2Ds.empty() || !m_transform3Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty()
+        || !m_wobblyMeshes.empty() || !m_heldMoves.empty() || !m_tabSwitches.empty() || m_desktopPeek.active
         || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide;
 }
 
@@ -617,8 +618,10 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
     for (auto it = m_transform2Ds.begin(); it != m_transform2Ds.end();) {
         const ViewHot* const vh = m_views.hot(it->view);
         if (!vh || !vh->viewRootNode.isValid()) {
+            const ViewId deadView = it->view;
             destroyMotionTrack(it->motionTrackId);
             it = m_transform2Ds.erase(it);
+            syncBuiltInViewTransformers(deadView);
             continue;
         }
         const RectI baseBounds = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
@@ -642,6 +645,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             destroyMotionTrack(it->motionTrackId);
             m_scene.setOpacity(vh->viewRootNode, vh->opacity);
             it = m_transform2Ds.erase(it);
+            syncBuiltInViewTransformers(finishedView);
             if (finishedKind == TransformAnimationKind::Minimize) {
                 syncViewVisibility(finishedView);
             }
@@ -740,7 +744,9 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
     // 3. Wobbly 4x4 spring-mass meshes (z = 500).
     for (auto it = m_wobblyMeshes.begin(); it != m_wobblyMeshes.end();) {
         if (!m_views.alive(it->view)) {
+            const ViewId deadView = it->view;
             it = m_wobblyMeshes.erase(it);
+            syncBuiltInViewTransformers(deadView);
             continue;
         }
         const RectI oldBounds = it->boundingBox();
@@ -749,7 +755,9 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         damageGlobalRect(oldBounds);
         damageGlobalRect(newBounds);
         if (!running) {
+            const ViewId finishedView = it->view;
             it = m_wobblyMeshes.erase(it);
+            syncBuiltInViewTransformers(finishedView);
         } else {
             ++it;
         }
@@ -903,6 +911,7 @@ void Compositor::startViewTransform2D(ViewId viewId, float fromScaleX, float fro
     tr.durationNs = static_cast<std::uint64_t>(effDurMs) * 1'000'000ULL;
     tr.active = true;
     m_transform2Ds.push_back(tr);
+    syncBuiltInViewTransformers(viewId);
 
     m_scene.setOpacity(vh->viewRootNode, std::clamp(tr.curOpacity * vh->opacity, 0.0f, 1.0f));
 }
@@ -953,6 +962,7 @@ void Compositor::startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs
     tr.durationNs = static_cast<std::uint64_t>(effDuration) * 1'000'000ULL;
     tr.active = true;
     m_transform2Ds.push_back(tr);
+    syncBuiltInViewTransformers(viewId);
     if (vh) {
         damageGlobalRect(vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds));
     }
@@ -1079,6 +1089,7 @@ void Compositor::beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double
             mesh.stiffness = m_effectsConfig.wobblyStiffness;
             mesh.drag = m_effectsConfig.wobblyDrag;
             mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
+            syncBuiltInViewTransformers(viewId);
             return;
         }
     }
@@ -1086,6 +1097,7 @@ void Compositor::beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double
     mesh.init(viewId, vh->geometry, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
     mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
     m_wobblyMeshes.push_back(mesh);
+    syncBuiltInViewTransformers(viewId);
 }
 
 void Compositor::updateWobblyTargetIfActive(ViewId viewId, const RectI& newGeom)
@@ -1131,6 +1143,443 @@ const Transform2DState* Compositor::activeTransform2DForView(ViewId viewId) cons
     return nullptr;
 }
 
+const Transform3DState* Compositor::activeTransform3DForView(ViewId viewId) const noexcept
+{
+    for (const Transform3DState& tr : m_transform3Ds) {
+        if (tr.view == viewId && tr.active) {
+            return &tr;
+        }
+    }
+    return nullptr;
+}
+
+void Compositor::syncBuiltInViewTransformers(ViewId viewId)
+{
+    if (!viewId.isValid()) {
+        return;
+    }
+    m_viewTransformers.erase(std::remove_if(m_viewTransformers.begin(), m_viewTransformers.end(),
+                                            [viewId](const ViewTransformerEntry& e) {
+                                                return e.view == viewId && e.kind != TransformerKind::CustomShader;
+                                            }),
+                             m_viewTransformers.end());
+
+    if (const Transform2DState* const tr2d = activeTransform2DForView(viewId)) {
+        m_viewTransformers.push_back(ViewTransformerEntry{
+            .view = viewId,
+            .id = 0,
+            .zOrder = tr2d->zOrder,
+            .kind = TransformerKind::Transform2D,
+            .customTag = 0,
+            .requiresOffscreen = false,
+        });
+    }
+    if (const Transform3DState* const tr3d = activeTransform3DForView(viewId)) {
+        m_viewTransformers.push_back(ViewTransformerEntry{
+            .view = viewId,
+            .id = 0,
+            .zOrder = tr3d->zOrder,
+            .kind = TransformerKind::Transform3D,
+            .customTag = 0,
+            .requiresOffscreen = false,
+        });
+    }
+    if (const WobblyMesh* const wm = activeWobblyForView(viewId)) {
+        m_viewTransformers.push_back(ViewTransformerEntry{
+            .view = viewId,
+            .id = 0,
+            .zOrder = wm->zOrder,
+            .kind = TransformerKind::Wobbly,
+            .customTag = 0,
+            .requiresOffscreen = false,
+        });
+    }
+    if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->blurNode.isValid()) {
+        if (const NodeHot* const nh = m_scene.hot(vh->blurNode);
+            nh && hasNodeFlag(nh->flags, NodeFlags::Enabled) && nh->blur.isActive()) {
+            m_viewTransformers.push_back(ViewTransformerEntry{
+                .view = viewId,
+                .id = 0,
+                .zOrder = kTransformerZOrderBlur,
+                .kind = TransformerKind::Blur,
+                .customTag = 0,
+                .requiresOffscreen = false,
+            });
+        }
+    }
+
+    std::sort(m_viewTransformers.begin(), m_viewTransformers.end(),
+              [](const ViewTransformerEntry& a, const ViewTransformerEntry& b) noexcept {
+                  if (a.view != b.view) {
+                      return a.view < b.view;
+                  }
+                  if (a.zOrder != b.zOrder) {
+                      return a.zOrder < b.zOrder;
+                  }
+                  if (a.id != b.id) {
+                      return a.id < b.id;
+                  }
+                  return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
+              });
+}
+
+void Compositor::syncAllBuiltInViewTransformers()
+{
+    m_viewTransformers.erase(std::remove_if(m_viewTransformers.begin(), m_viewTransformers.end(),
+                                            [](const ViewTransformerEntry& e) {
+                                                return e.kind != TransformerKind::CustomShader;
+                                            }),
+                             m_viewTransformers.end());
+
+    for (const Transform2DState& tr2d : m_transform2Ds) {
+        if (tr2d.active && tr2d.view.isValid()) {
+            m_viewTransformers.push_back(ViewTransformerEntry{
+                .view = tr2d.view,
+                .id = 0,
+                .zOrder = tr2d.zOrder,
+                .kind = TransformerKind::Transform2D,
+                .customTag = 0,
+                .requiresOffscreen = false,
+            });
+        }
+    }
+    for (const Transform3DState& tr3d : m_transform3Ds) {
+        if (tr3d.active && tr3d.view.isValid()) {
+            m_viewTransformers.push_back(ViewTransformerEntry{
+                .view = tr3d.view,
+                .id = 0,
+                .zOrder = tr3d.zOrder,
+                .kind = TransformerKind::Transform3D,
+                .customTag = 0,
+                .requiresOffscreen = false,
+            });
+        }
+    }
+    for (const WobblyMesh& wm : m_wobblyMeshes) {
+        if (wm.active && wm.view.isValid()) {
+            m_viewTransformers.push_back(ViewTransformerEntry{
+                .view = wm.view,
+                .id = 0,
+                .zOrder = wm.zOrder,
+                .kind = TransformerKind::Wobbly,
+                .customTag = 0,
+                .requiresOffscreen = false,
+            });
+        }
+    }
+    for (const ViewId vid : m_views.ids()) {
+        if (const ViewHot* const vh = m_views.hot(vid); vh && vh->blurNode.isValid()) {
+            if (const NodeHot* const nh = m_scene.hot(vh->blurNode);
+                nh && hasNodeFlag(nh->flags, NodeFlags::Enabled) && nh->blur.isActive()) {
+                m_viewTransformers.push_back(ViewTransformerEntry{
+                    .view = vid,
+                    .id = 0,
+                    .zOrder = kTransformerZOrderBlur,
+                    .kind = TransformerKind::Blur,
+                    .customTag = 0,
+                    .requiresOffscreen = false,
+                });
+            }
+        }
+    }
+
+    std::sort(m_viewTransformers.begin(), m_viewTransformers.end(),
+              [](const ViewTransformerEntry& a, const ViewTransformerEntry& b) noexcept {
+                  if (a.view != b.view) {
+                      return a.view < b.view;
+                  }
+                  if (a.zOrder != b.zOrder) {
+                      return a.zOrder < b.zOrder;
+                  }
+                  if (a.id != b.id) {
+                      return a.id < b.id;
+                  }
+                  return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
+              });
+}
+
+void Compositor::setViewTransform3D(ViewId viewId, const Transform3DState& state)
+{
+    if (!viewId.isValid() || !m_views.alive(viewId)) {
+        return;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    const RectI baseBounds = (vh && !vh->geometry.isEmpty())
+        ? (vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds))
+        : RectI{};
+    const RectI oldBounds = [&]() noexcept -> RectI {
+        if (!vh || baseBounds.isEmpty()) {
+            return {};
+        }
+        if (const Transform3DState* const prev = activeTransform3DForView(viewId)) {
+            return prev->projectedBounds(vh->geometry, baseBounds);
+        }
+        return baseBounds;
+    }();
+
+    Transform3DState copy = state;
+    copy.view = viewId;
+    if (!copy.active) {
+        clearViewTransform3D(viewId);
+        return;
+    }
+    bool updated = false;
+    for (Transform3DState& existing : m_transform3Ds) {
+        if (existing.view == viewId) {
+            existing = copy;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        m_transform3Ds.push_back(copy);
+    }
+    syncBuiltInViewTransformers(viewId);
+    if (!oldBounds.isEmpty()) {
+        damageGlobalRect(oldBounds);
+    }
+    if (vh && !baseBounds.isEmpty()) {
+        damageGlobalRect(copy.projectedBounds(vh->geometry, baseBounds));
+    }
+}
+
+void Compositor::clearViewTransform3D(ViewId viewId)
+{
+    if (!viewId.isValid()) {
+        return;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    const RectI baseBounds = (vh && !vh->geometry.isEmpty())
+        ? (vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds))
+        : RectI{};
+    for (const Transform3DState& tr : m_transform3Ds) {
+        if (tr.view == viewId && vh && !baseBounds.isEmpty()) {
+            damageGlobalRect(tr.projectedBounds(vh->geometry, baseBounds));
+        }
+    }
+    const std::size_t before = m_transform3Ds.size();
+    m_transform3Ds.erase(std::remove_if(m_transform3Ds.begin(), m_transform3Ds.end(),
+                                        [viewId](const Transform3DState& tr) {
+                                            return tr.view == viewId;
+                                        }),
+                         m_transform3Ds.end());
+    if (m_transform3Ds.size() != before) {
+        syncBuiltInViewTransformers(viewId);
+        if (!baseBounds.isEmpty()) {
+            damageGlobalRect(baseBounds);
+        }
+    }
+}
+
+std::uint64_t Compositor::addCustomViewTransformer(ViewId viewId, std::int32_t zOrder, std::uint64_t customTag,
+                                                   bool requiresOffscreen)
+{
+    if (!viewId.isValid() || !m_views.alive(viewId)) {
+        return 0;
+    }
+    const std::uint64_t id = m_nextTransformerId++;
+    m_viewTransformers.push_back(ViewTransformerEntry{
+        .view = viewId,
+        .id = id,
+        .zOrder = zOrder,
+        .kind = TransformerKind::CustomShader,
+        .customTag = customTag,
+        .requiresOffscreen = requiresOffscreen,
+    });
+    std::sort(m_viewTransformers.begin(), m_viewTransformers.end(),
+              [](const ViewTransformerEntry& a, const ViewTransformerEntry& b) noexcept {
+                  if (a.view != b.view) {
+                      return a.view < b.view;
+                  }
+                  if (a.zOrder != b.zOrder) {
+                      return a.zOrder < b.zOrder;
+                  }
+                  if (a.id != b.id) {
+                      return a.id < b.id;
+                  }
+                  return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
+              });
+    return id;
+}
+
+bool Compositor::removeCustomViewTransformer(ViewId viewId, std::uint64_t transformerId)
+{
+    if (!viewId.isValid() || transformerId == 0) {
+        return false;
+    }
+    const std::size_t before = m_viewTransformers.size();
+    m_viewTransformers.erase(std::remove_if(m_viewTransformers.begin(), m_viewTransformers.end(),
+                                            [viewId, transformerId](const ViewTransformerEntry& e) {
+                                                return e.view == viewId && e.kind == TransformerKind::CustomShader
+                                                    && e.id == transformerId;
+                                            }),
+                             m_viewTransformers.end());
+    return m_viewTransformers.size() != before;
+}
+
+void Compositor::viewTransformersFor(ViewId viewId, std::vector<ViewTransformerEntry>& out) const
+{
+    out.clear();
+    if (!viewId.isValid() || m_viewTransformers.empty()) {
+        return;
+    }
+    for (const ViewTransformerEntry& e : m_viewTransformers) {
+        if (e.view == viewId) {
+            out.push_back(e);
+        }
+    }
+}
+
+bool Compositor::hasActiveViewTransformers(ViewId viewId) const noexcept
+{
+    if (!viewId.isValid() || m_viewTransformers.empty()) {
+        return false;
+    }
+    for (const ViewTransformerEntry& e : m_viewTransformers) {
+        if (e.view == viewId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Compositor::canUseZeroCopyTransformerFastPath(ViewId viewId) const noexcept
+{
+    if (!viewId.isValid()) {
+        return false;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped || vh->shaded || !vh->surface.isValid() || !vh->viewRootNode.isValid()) {
+        return false;
+    }
+    const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
+    if (!sh || !sh->committed.mapped) {
+        return false;
+    }
+    for (const ViewTransformerEntry& e : m_viewTransformers) {
+        if (e.view == viewId && e.requiresOffscreen) {
+            return false;
+        }
+    }
+
+    // Verify the view subtree contains only the single primary surface (no subsurfaces, SSD chrome, or blur).
+    std::array<NodeId, 64> stack{};
+    std::size_t top = 0;
+    stack[top++] = vh->viewRootNode;
+    std::size_t primarySurfaceNodes = 0;
+    while (top > 0) {
+        const NodeId nid = stack[--top];
+        const NodeHot* const nh = m_scene.hot(nid);
+        if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled)) {
+            continue;
+        }
+        if (nid != vh->viewRootNode) {
+            if (nh->kind == NodeKind::Rect || nh->kind == NodeKind::Overlay || nh->kind == NodeKind::Blur
+                || nh->kind == NodeKind::Snapshot) {
+                return false;
+            }
+            if (nh->kind == NodeKind::Surface) {
+                if (nh->surface != vh->surface) {
+                    return false; // Child subsurface present.
+                }
+                ++primarySurfaceNodes;
+            }
+        }
+        for (NodeId child = nh->firstChild; child.isValid();) {
+            const NodeHot* const ch = m_scene.hot(child);
+            if (!ch) {
+                break;
+            }
+            if (top >= stack.size()) {
+                return false;
+            }
+            stack[top++] = child;
+            child = ch->nextSibling;
+        }
+    }
+    return primarySurfaceNodes == 1;
+}
+
+bool Compositor::inverseTransformViewPoint(ViewId viewId, double globalX, double globalY, double& outLocalGlobalX,
+                                           double& outLocalGlobalY, bool includeWobbly) const noexcept
+{
+    outLocalGlobalX = globalX;
+    outLocalGlobalY = globalY;
+    if (!viewId.isValid() || m_viewTransformers.empty()) {
+        return true;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->geometry.isEmpty()) {
+        return true;
+    }
+
+    double px = globalX;
+    double py = globalY;
+    // Walk this view's active transformers in reverse z-order (outermost -> innermost).
+    for (std::size_t idx = m_viewTransformers.size(); idx > 0; --idx) {
+        const ViewTransformerEntry& e = m_viewTransformers[idx - 1];
+        if (e.view != viewId) {
+            continue;
+        }
+        switch (e.kind) {
+        case TransformerKind::Wobbly: {
+            if (!includeWobbly) {
+                break;
+            }
+            if (const WobblyMesh* const wm = activeWobblyForView(viewId)) {
+                double invX = px;
+                double invY = py;
+                if (!wm->inverseEvaluate(px, py, invX, invY)) {
+                    return false;
+                }
+                px = invX;
+                py = invY;
+            }
+            break;
+        }
+        case TransformerKind::Transform3D: {
+            if (const Transform3DState* const tr3d = activeTransform3DForView(viewId); tr3d && !tr3d->isIdentity()) {
+                double invX = px;
+                double invY = py;
+                if (!tr3d->unprojectPoint(vh->geometry, px, py, invX, invY)) {
+                    return false;
+                }
+                px = invX;
+                py = invY;
+            }
+            break;
+        }
+        case TransformerKind::Transform2D: {
+            if (const Transform2DState* const tr2d = activeTransform2DForView(viewId)) {
+                const bool hasScale =
+                    (std::abs(tr2d->curScaleX - 1.0f) > 1e-4f || std::abs(tr2d->curScaleY - 1.0f) > 1e-4f);
+                const bool hasOffset = (std::abs(tr2d->curOffsetX) > 1e-4f || std::abs(tr2d->curOffsetY) > 1e-4f);
+                if (hasScale || hasOffset) {
+                    if (std::abs(tr2d->curScaleX) <= 1e-4f || std::abs(tr2d->curScaleY) <= 1e-4f) {
+                        return false;
+                    }
+                    const double cx =
+                        static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
+                    const double cy =
+                        static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
+                    px = cx + (px - static_cast<double>(tr2d->curOffsetX) - cx) / static_cast<double>(tr2d->curScaleX);
+                    py = cy + (py - static_cast<double>(tr2d->curOffsetY) - cy) / static_cast<double>(tr2d->curScaleY);
+                }
+            }
+            break;
+        }
+        case TransformerKind::Blur:
+        case TransformerKind::CustomShader:
+        default:
+            break;
+        }
+    }
+
+    outLocalGlobalX = px;
+    outLocalGlobalY = py;
+    return true;
+}
+
 const LayoutCrossfadeState* Compositor::activeLayoutCrossfadeForView(ViewId viewId) const noexcept
 {
     for (const LayoutCrossfadeState& cf : m_layoutCrossfades) {
@@ -1174,6 +1623,7 @@ void Compositor::setHeldMoveAnimationEnabled(bool enabled) noexcept
                 damageGlobalRect(mesh.boundingBox());
             }
             m_wobblyMeshes.clear();
+            syncAllBuiltInViewTransformers();
         }
     }
 }
@@ -1206,6 +1656,7 @@ void Compositor::beginHeldMove(ViewId viewId, double pointerX, double pointerY)
         mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
         m_wobblyMeshes.push_back(mesh);
     }
+    syncBuiltInViewTransformers(viewId);
     for (HeldMoveState& hm : m_heldMoves) {
         if (hm.view == viewId) {
             hm.beginGrab(viewId, vh->geometry, pointerX, pointerY, nowNs, nextLegSeed());
@@ -1407,6 +1858,9 @@ bool Compositor::viewHasNonOpaqueEffect(ViewId viewId) const noexcept
         || activeTabSwitchForView(viewId) != nullptr) {
         return true;
     }
+    if (const Transform3DState* const tr3d = activeTransform3DForView(viewId); tr3d && !tr3d->isIdentity()) {
+        return true;
+    }
     if (activeLayoutCrossfadeForView(viewId) != nullptr) {
         return true;
     }
@@ -1459,6 +1913,22 @@ void Compositor::clearViewEffects(ViewId viewId)
                                             return m.view == viewId;
                                         }),
                          m_wobblyMeshes.end());
+    m_transform3Ds.erase(std::remove_if(m_transform3Ds.begin(), m_transform3Ds.end(),
+                                        [viewId](const Transform3DState& tr) {
+                                            return tr.view == viewId;
+                                        }),
+                         m_transform3Ds.end());
+    if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->blurNode.isValid()) {
+        if (const NodeHot* const nh = m_scene.hot(vh->blurNode); nh && hasNodeFlag(nh->flags, NodeFlags::Enabled)) {
+            damageGlobalRect(m_scene.globalGeometry(vh->blurNode));
+            m_scene.setEnabled(vh->blurNode, false);
+        }
+    }
+    m_viewTransformers.erase(std::remove_if(m_viewTransformers.begin(), m_viewTransformers.end(),
+                                            [viewId](const ViewTransformerEntry& e) {
+                                                return e.view == viewId;
+                                            }),
+                             m_viewTransformers.end());
     (void)removeViewFromTabGroup(viewId);
 }
 
@@ -1485,6 +1955,7 @@ bool Compositor::setViewShaded(ViewId viewId, bool shaded)
                                                 return m.view == viewId;
                                             }),
                              m_wobblyMeshes.end());
+        syncBuiltInViewTransformers(viewId);
     }
 
     if (vh->surface.isValid()) {
@@ -1884,6 +2355,7 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
         (wantsBlur && !vh->shaded) ? computeBlurLocalRect(vh->geometry.width, vh->geometry.height) : RectI{};
     if (!wantsBlur || vh->shaded || blurLocal.isEmpty()) {
         disableBlurAndDamage(vh->blurNode);
+        syncBuiltInViewTransformers(vid);
         return;
     }
 
@@ -1916,6 +2388,7 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
     }
     m_scene.setBlurParams(vh->blurNode, bp);
     m_scene.setEnabled(vh->blurNode, true);
+    syncBuiltInViewTransformers(vid);
     const RectI curGlobal = m_scene.globalGeometry(vh->blurNode);
     if (!prevGlobal.isEmpty() && prevGlobal != curGlobal) {
         damageGlobalRect(prevGlobal);

@@ -1439,9 +1439,10 @@ public:
         return m_workspaceStream;
     }
 
-    /// Query active transformers for a view (used by FramePlan and Visibility).
+    /// Query active transformers for a view (used by FramePlan, Visibility, and hit-testing).
     [[nodiscard]] const WobblyMesh* activeWobblyForView(ViewId viewId) const noexcept;
     [[nodiscard]] const Transform2DState* activeTransform2DForView(ViewId viewId) const noexcept;
+    [[nodiscard]] const Transform3DState* activeTransform3DForView(ViewId viewId) const noexcept;
     [[nodiscard]] const LayoutCrossfadeState* activeLayoutCrossfadeForView(ViewId viewId) const noexcept;
     [[nodiscard]] const HeldMoveState* activeHeldMoveForView(ViewId viewId) const noexcept;
     [[nodiscard]] const TabSwitchState* activeTabSwitchForView(ViewId viewId) const noexcept;
@@ -1449,6 +1450,34 @@ public:
     {
         return m_transform2Ds;
     }
+    [[nodiscard]] const std::vector<Transform3DState>& activeTransform3Ds() const noexcept
+    {
+        return m_transform3Ds;
+    }
+    /// Flat ordered per-view transformer stack across all views (sorted by view, zOrder, id).
+    [[nodiscard]] std::span<const ViewTransformerEntry> allViewTransformers() const noexcept
+    {
+        return m_viewTransformers;
+    }
+    /// Collect ordered active transformers for @p viewId (ascending zOrder).
+    void viewTransformersFor(ViewId viewId, std::vector<ViewTransformerEntry>& out) const;
+    [[nodiscard]] bool hasActiveViewTransformers(ViewId viewId) const noexcept;
+    /// True when @p viewId can run a transformer directly on its single plain surface with zero offscreen capture.
+    [[nodiscard]] bool canUseZeroCopyTransformerFastPath(ViewId viewId) const noexcept;
+    /// Apply reverse z-order inverse transforms for @p viewId (Wobbly when @p includeWobbly is true,
+    /// then Transform3D and Transform2D). Returns false when the transformed point falls outside the view
+    /// or is back-face culled.
+    [[nodiscard]] bool inverseTransformViewPoint(ViewId viewId, double globalX, double globalY, double& outLocalGlobalX,
+                                                 double& outLocalGlobalY, bool includeWobbly = true) const noexcept;
+    /// Set or update a core Transform3D (z = 2) on @p viewId.
+    void setViewTransform3D(ViewId viewId, const Transform3DState& state);
+    /// Clear any active Transform3D on @p viewId.
+    void clearViewTransform3D(ViewId viewId);
+    /// Attach a custom shader transformer entry on @p viewId at @p zOrder. Returns a non-zero ID on success.
+    [[nodiscard]] std::uint64_t addCustomViewTransformer(ViewId viewId, std::int32_t zOrder, std::uint64_t customTag,
+                                                         bool requiresOffscreen = true);
+    /// Remove a custom shader transformer entry previously added via addCustomViewTransformer().
+    bool removeCustomViewTransformer(ViewId viewId, std::uint64_t transformerId);
     [[nodiscard]] const std::vector<LayoutCrossfadeState>& activeLayoutCrossfades() const noexcept
     {
         return m_layoutCrossfades;
@@ -1934,8 +1963,9 @@ private:
     static bool filterGlobal(const wl_client* client, const wl_global* global, void* data);
 
     [[nodiscard]] SurfaceId hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY,
-                                               double globalX, double globalY, ViewId currentView, std::uint32_t depth,
-                                               double& outLocalX, double& outLocalY, ViewId* outView,
+                                               double globalX, double globalY, double screenX, double screenY,
+                                               ViewId currentView, std::uint32_t depth, double& outLocalX,
+                                               double& outLocalY, ViewId* outView,
                                                ViewId excludeView = {}) const noexcept;
     void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion);
     void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs);
@@ -2150,6 +2180,11 @@ private:
     EffectsConfig m_effectsConfig{};
     SlotMap<GhostId, GhostHot, GhostCold> m_ghosts;
     std::vector<Transform2DState> m_transform2Ds;
+    std::vector<Transform3DState> m_transform3Ds;
+    std::vector<ViewTransformerEntry> m_viewTransformers;
+    std::uint64_t m_nextTransformerId = 1;
+    void syncBuiltInViewTransformers(ViewId viewId);
+    void syncAllBuiltInViewTransformers();
     std::vector<LayoutCrossfadeState> m_layoutCrossfades;
     std::vector<WobblyMesh> m_wobblyMeshes;
     std::vector<HeldMoveState> m_heldMoves;

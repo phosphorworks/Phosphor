@@ -33,6 +33,62 @@ void bernstein3(float t, std::array<float, 4>& out) noexcept
     out[3] = t2 * t;
 }
 
+void bernstein3Deriv(float t, std::array<float, 4>& out) noexcept
+{
+    const float u = 1.0f - t;
+    out[0] = -3.0f * u * u;
+    out[1] = 3.0f * u * (1.0f - 3.0f * t);
+    out[2] = 3.0f * t * (2.0f - 3.0f * t);
+    out[3] = 3.0f * t * t;
+}
+
+struct Rotation3x3
+{
+    // Columns of orthonormal rotation matrix R = Rz * Ry * Rx.
+    std::array<double, 3> c0{1.0, 0.0, 0.0};
+    std::array<double, 3> c1{0.0, 1.0, 0.0};
+    std::array<double, 3> c2{0.0, 0.0, 1.0};
+};
+
+[[nodiscard]] Rotation3x3 buildEulerRotation(float rxDeg, float ryDeg, float rzDeg) noexcept
+{
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const double rx = static_cast<double>(rxDeg) * kDegToRad;
+    const double ry = static_cast<double>(ryDeg) * kDegToRad;
+    const double rz = static_cast<double>(rzDeg) * kDegToRad;
+
+    const double cx = std::cos(rx);
+    const double sx = std::sin(rx);
+    const double cy = std::cos(ry);
+    const double sy = std::sin(ry);
+    const double cz = std::cos(rz);
+    const double sz = std::sin(rz);
+
+    // R = Rz * Ry * Rx
+    Rotation3x3 r;
+    r.c0 = {
+        cz * cy,
+        sz * cy,
+        -sy,
+    };
+    r.c1 = {
+        cz * sy * sx - sz * cx,
+        sz * sy * sx + cz * cx,
+        cy * sx,
+    };
+    r.c2 = {
+        cz * sy * cx + sz * sx,
+        sz * sy * cx - cz * sx,
+        cy * cx,
+    };
+    return r;
+}
+
+[[nodiscard]] constexpr double dot3(const std::array<double, 3>& a, const std::array<double, 3>& b) noexcept
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
 void fillRestPositions(const RectI& geom, std::array<float, WobblyMesh::VertexCount>& rx,
                        std::array<float, WobblyMesh::VertexCount>& ry) noexcept
 {
@@ -409,6 +465,284 @@ void WobblyMesh::evaluateBicubic(float u, float v, float& outX, float& outY) con
     }
     outX = x;
     outY = y;
+}
+
+bool WobblyMesh::inverseEvaluate(double globalX, double globalY, double& outLocalGlobalX,
+                                 double& outLocalGlobalY) const noexcept
+{
+    if (!active || targetGeometry.isEmpty() || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < VertexCount; ++i) {
+        if (!std::isfinite(posX[i]) || !std::isfinite(posY[i])) {
+            return false;
+        }
+    }
+    const RectI bbox = boundingBox();
+    if (bbox.isEmpty() || globalX < static_cast<double>(bbox.x) || globalY < static_cast<double>(bbox.y)
+        || globalX > static_cast<double>(bbox.right64()) || globalY > static_cast<double>(bbox.bottom64())) {
+        return false;
+    }
+
+    double u = std::clamp(
+        (globalX - static_cast<double>(bbox.x)) / static_cast<double>(std::max<std::int32_t>(1, bbox.width)), 0.0, 1.0);
+    double v = std::clamp((globalY - static_cast<double>(bbox.y))
+                              / static_cast<double>(std::max<std::int32_t>(1, bbox.height)),
+                          0.0, 1.0);
+
+    for (int iter = 0; iter < 12; ++iter) {
+        const float uf = static_cast<float>(u);
+        const float vf = static_cast<float>(v);
+        std::array<float, 4> bu{};
+        std::array<float, 4> bv{};
+        std::array<float, 4> dbu{};
+        std::array<float, 4> dbv{};
+        bernstein3(uf, bu);
+        bernstein3(vf, bv);
+        bernstein3Deriv(uf, dbu);
+        bernstein3Deriv(vf, dbv);
+
+        double x = 0.0;
+        double y = 0.0;
+        double dxdu = 0.0;
+        double dydu = 0.0;
+        double dxdv = 0.0;
+        double dydv = 0.0;
+        for (std::size_t row = 0; row < GridH; ++row) {
+            for (std::size_t col = 0; col < GridW; ++col) {
+                const std::size_t idx = row * GridW + col;
+                const double px = static_cast<double>(posX[idx]);
+                const double py = static_cast<double>(posY[idx]);
+                const double w = static_cast<double>(bv[row]) * static_cast<double>(bu[col]);
+                const double wu = static_cast<double>(bv[row]) * static_cast<double>(dbu[col]);
+                const double wv = static_cast<double>(dbv[row]) * static_cast<double>(bu[col]);
+                x += w * px;
+                y += w * py;
+                dxdu += wu * px;
+                dydu += wu * py;
+                dxdv += wv * px;
+                dydv += wv * py;
+            }
+        }
+
+        const double ex = x - globalX;
+        const double ey = y - globalY;
+        const double errSq = ex * ex + ey * ey;
+        if (!std::isfinite(errSq)) {
+            return false;
+        }
+        if (errSq < 1e-4) {
+            break;
+        }
+        const double det = dxdu * dydv - dxdv * dydu;
+        if (!std::isfinite(det) || std::abs(det) < 1e-8) {
+            break;
+        }
+        const double du = (dydv * ex - dxdv * ey) / det;
+        const double dv = (-dydu * ex + dxdu * ey) / det;
+        if (!std::isfinite(du) || !std::isfinite(dv)) {
+            return false;
+        }
+        u = std::clamp(u - du, -0.05, 1.05);
+        v = std::clamp(v - dv, -0.05, 1.05);
+    }
+
+    if (!std::isfinite(u) || !std::isfinite(v) || u < -1e-3 || u > 1.0 + 1e-3 || v < -1e-3 || v > 1.0 + 1e-3) {
+        return false;
+    }
+
+    const double uc = std::clamp(u, 0.0, 1.0);
+    const double vc = std::clamp(v, 0.0, 1.0);
+    float finalX = 0.0f;
+    float finalY = 0.0f;
+    evaluateBicubic(static_cast<float>(uc), static_cast<float>(vc), finalX, finalY);
+    const double finalEx = static_cast<double>(finalX) - globalX;
+    const double finalEy = static_cast<double>(finalY) - globalY;
+    const double finalErrSq = finalEx * finalEx + finalEy * finalEy;
+    if (!std::isfinite(finalErrSq) || !(finalErrSq <= 0.25)) {
+        return false;
+    }
+
+    outLocalGlobalX = static_cast<double>(targetGeometry.x) + uc * static_cast<double>(targetGeometry.width);
+    outLocalGlobalY = static_cast<double>(targetGeometry.y) + vc * static_cast<double>(targetGeometry.height);
+    return true;
+}
+
+bool Transform3DState::isIdentity() const noexcept
+{
+    return std::abs(translateX) <= 1e-4f && std::abs(translateY) <= 1e-4f && std::abs(translateZ) <= 1e-4f
+        && std::abs(scaleX - 1.0f) <= 1e-4f && std::abs(scaleY - 1.0f) <= 1e-4f && std::abs(rotateXDeg) <= 1e-4f
+        && std::abs(rotateYDeg) <= 1e-4f && std::abs(rotateZDeg) <= 1e-4f && opacity >= 0.999f;
+}
+
+std::array<float, 16> Transform3DState::computeModelMatrix(const RectI& viewRect) const noexcept
+{
+    const Rotation3x3 rot = buildEulerRotation(rotateXDeg, rotateYDeg, rotateZDeg);
+    const double cx = static_cast<double>(viewRect.x) + static_cast<double>(viewRect.width) * 0.5;
+    const double cy = static_cast<double>(viewRect.y) + static_cast<double>(viewRect.height) * 0.5;
+    const double sx = static_cast<double>(scaleX);
+    const double sy = static_cast<double>(scaleY);
+
+    // M = T(cx + tx, cy + ty, tz) * R * S(sx, sy, 1) * T(-cx, -cy, 0)
+    const std::array<double, 3> col0{rot.c0[0] * sx, rot.c0[1] * sx, rot.c0[2] * sx};
+    const std::array<double, 3> col1{rot.c1[0] * sy, rot.c1[1] * sy, rot.c1[2] * sy};
+    const std::array<double, 3> col2{rot.c2[0], rot.c2[1], rot.c2[2]};
+    const std::array<double, 3> col3{
+        cx + static_cast<double>(translateX) - col0[0] * cx - col1[0] * cy,
+        cy + static_cast<double>(translateY) - col0[1] * cx - col1[1] * cy,
+        static_cast<double>(translateZ) - col0[2] * cx - col1[2] * cy,
+    };
+
+    return {
+        static_cast<float>(col0[0]), static_cast<float>(col0[1]), static_cast<float>(col0[2]), 0.0f,
+        static_cast<float>(col1[0]), static_cast<float>(col1[1]), static_cast<float>(col1[2]), 0.0f,
+        static_cast<float>(col2[0]), static_cast<float>(col2[1]), static_cast<float>(col2[2]), 0.0f,
+        static_cast<float>(col3[0]), static_cast<float>(col3[1]), static_cast<float>(col3[2]), 1.0f,
+    };
+}
+
+bool Transform3DState::projectPoint(const RectI& viewRect, double localGlobalX, double localGlobalY, double& outGlobalX,
+                                    double& outGlobalY) const noexcept
+{
+    if (viewRect.isEmpty() || !std::isfinite(localGlobalX) || !std::isfinite(localGlobalY)) {
+        return false;
+    }
+    const double cx = static_cast<double>(viewRect.x) + static_cast<double>(viewRect.width) * 0.5;
+    const double cy = static_cast<double>(viewRect.y) + static_cast<double>(viewRect.height) * 0.5;
+    const double lx = (localGlobalX - cx) * static_cast<double>(scaleX);
+    const double ly = (localGlobalY - cy) * static_cast<double>(scaleY);
+    const Rotation3x3 rot = buildEulerRotation(rotateXDeg, rotateYDeg, rotateZDeg);
+
+    const double wx = cx + static_cast<double>(translateX) + rot.c0[0] * lx + rot.c1[0] * ly;
+    const double wy = cy + static_cast<double>(translateY) + rot.c0[1] * lx + rot.c1[1] * ly;
+    const double wz = static_cast<double>(translateZ) + rot.c0[2] * lx + rot.c1[2] * ly;
+
+    const double d = static_cast<double>(cameraDistancePx);
+    if (std::isfinite(d) && d > 1e-3) {
+        const double denom = d - wz;
+        if (denom <= 1e-3) {
+            return false;
+        }
+        const double persp = d / denom;
+        outGlobalX = cx + (wx - cx) * persp;
+        outGlobalY = cy + (wy - cy) * persp;
+        return std::isfinite(outGlobalX) && std::isfinite(outGlobalY);
+    }
+    outGlobalX = wx;
+    outGlobalY = wy;
+    return std::isfinite(outGlobalX) && std::isfinite(outGlobalY);
+}
+
+bool Transform3DState::unprojectPoint(const RectI& viewRect, double globalX, double globalY, double& outLocalGlobalX,
+                                      double& outLocalGlobalY) const noexcept
+{
+    if (viewRect.isEmpty() || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return false;
+    }
+    if (std::abs(scaleX) <= 1e-5f || std::abs(scaleY) <= 1e-5f) {
+        return false;
+    }
+
+    const double cx = static_cast<double>(viewRect.x) + static_cast<double>(viewRect.width) * 0.5;
+    const double cy = static_cast<double>(viewRect.y) + static_cast<double>(viewRect.height) * 0.5;
+    const Rotation3x3 rot = buildEulerRotation(rotateXDeg, rotateYDeg, rotateZDeg);
+    const std::array<double, 3> p0{cx + static_cast<double>(translateX), cy + static_cast<double>(translateY),
+                                   static_cast<double>(translateZ)};
+    const std::array<double, 3>& normal = rot.c2;
+
+    std::array<double, 3> rayOrigin{};
+    std::array<double, 3> rayDir{};
+    const double d = static_cast<double>(cameraDistancePx);
+    const bool perspective = std::isfinite(d) && d > 1e-3;
+    if (perspective) {
+        rayOrigin = {cx, cy, d};
+        rayDir = {globalX - cx, globalY - cy, -d};
+    } else {
+        rayOrigin = {globalX, globalY, 1.0};
+        rayDir = {0.0, 0.0, -1.0};
+    }
+
+    const double denom = dot3(rayDir, normal);
+    if (backfaceCull) {
+        // Front-facing plane normal points toward +Z (against the -Z viewing ray).
+        if (denom >= -1e-6) {
+            return false;
+        }
+    } else if (std::abs(denom) < 1e-6) {
+        return false;
+    }
+
+    const std::array<double, 3> diff{p0[0] - rayOrigin[0], p0[1] - rayOrigin[1], p0[2] - rayOrigin[2]};
+    const double t = dot3(diff, normal) / denom;
+    if (perspective && t <= 1e-4) {
+        return false;
+    }
+
+    const std::array<double, 3> hit{
+        rayOrigin[0] + t * rayDir[0] - p0[0],
+        rayOrigin[1] + t * rayDir[1] - p0[1],
+        rayOrigin[2] + t * rayDir[2] - p0[2],
+    };
+
+    const double ux = dot3(hit, rot.c0) / static_cast<double>(scaleX);
+    const double uy = dot3(hit, rot.c1) / static_cast<double>(scaleY);
+    if (!std::isfinite(ux) || !std::isfinite(uy)) {
+        return false;
+    }
+    outLocalGlobalX = cx + ux;
+    outLocalGlobalY = cy + uy;
+    return true;
+}
+
+RectI Transform3DState::projectedBounds(const RectI& pivotRect, const RectI& targetRect) const noexcept
+{
+    if (pivotRect.isEmpty() || targetRect.isEmpty()) {
+        return {};
+    }
+    const std::array<std::array<double, 2>, 4> corners{{
+        {static_cast<double>(targetRect.x), static_cast<double>(targetRect.y)},
+        {static_cast<double>(targetRect.right64()), static_cast<double>(targetRect.y)},
+        {static_cast<double>(targetRect.right64()), static_cast<double>(targetRect.bottom64())},
+        {static_cast<double>(targetRect.x), static_cast<double>(targetRect.bottom64())},
+    }};
+    double minX = 0.0;
+    double maxX = 0.0;
+    double minY = 0.0;
+    double maxY = 0.0;
+    bool any = false;
+    for (const auto& c : corners) {
+        double px = 0.0;
+        double py = 0.0;
+        if (!projectPoint(pivotRect, c[0], c[1], px, py)) {
+            return targetRect;
+        }
+        if (!any) {
+            minX = maxX = px;
+            minY = maxY = py;
+            any = true;
+        } else {
+            minX = std::min(minX, px);
+            maxX = std::max(maxX, px);
+            minY = std::min(minY, py);
+            maxY = std::max(maxY, py);
+        }
+    }
+    if (!any) {
+        return targetRect;
+    }
+    constexpr double kMaxSafeCoord = 1.0e9;
+    minX = std::clamp(minX, -kMaxSafeCoord, kMaxSafeCoord);
+    maxX = std::clamp(maxX, -kMaxSafeCoord, kMaxSafeCoord);
+    minY = std::clamp(minY, -kMaxSafeCoord, kMaxSafeCoord);
+    maxY = std::clamp(maxY, -kMaxSafeCoord, kMaxSafeCoord);
+    return RectI::fromEdges(
+        static_cast<std::int64_t>(std::floor(minX)) - 1, static_cast<std::int64_t>(std::floor(minY)) - 1,
+        static_cast<std::int64_t>(std::ceil(maxX)) + 1, static_cast<std::int64_t>(std::ceil(maxY)) + 1);
+}
+
+RectI Transform3DState::projectedBounds(const RectI& viewRect) const noexcept
+{
+    return projectedBounds(viewRect, viewRect);
 }
 
 bool WorkspaceStreamState::applyProgress(float evaluatedProgress, bool stillActive) noexcept

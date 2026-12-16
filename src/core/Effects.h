@@ -36,8 +36,10 @@ enum class QuadFormatFlags : std::uint8_t {
     return (static_cast<std::uint8_t>(flags) & static_cast<std::uint8_t>(bit)) != 0;
 }
 
-/// Standard transformer z-orders (workspace#32 Section 3).
+/// Standard transformer z-orders (workspace#32 Section 3 & workspace#116).
 inline constexpr std::int32_t kTransformerZOrder2D = 1;
+inline constexpr std::int32_t kTransformerZOrder3D = 2;
+inline constexpr std::int32_t kTransformerZOrderCustomShader = 200;
 inline constexpr std::int32_t kTransformerZOrderWobbly = 500;
 inline constexpr std::int32_t kTransformerZOrderBlur = 1000;
 
@@ -46,6 +48,21 @@ enum class TransformerKind : std::uint8_t {
     Transform2D = 1,
     Wobbly = 2,
     Blur = 3,
+    Transform3D = 4,
+    CustomShader = 5,
+};
+
+/// Flat ordered per-view transformer stack entry stored in Compositor's DOD core.
+struct ViewTransformerEntry
+{
+    ViewId view;
+    std::uint64_t id = 0; ///< Monotonic ID (non-zero for custom entries, 0 for built-in singletons)
+    std::int32_t zOrder = 0; ///< Ascending order: Transform2D (1), Transform3D (2), Wobbly (500), Blur (1000)
+    TransformerKind kind = TransformerKind::Transform2D;
+    std::uint64_t customTag = 0; ///< Optional shader pack/pass ID for TransformerKind::CustomShader
+    bool requiresOffscreen = false; ///< True when this stage cannot run via zero-copy direct sampling
+
+    [[nodiscard]] bool operator==(const ViewTransformerEntry&) const noexcept = default;
 };
 
 /// Global Phase 12 effects configuration (pure Qt-free POD).
@@ -224,6 +241,41 @@ struct Transform2DState
     }
 };
 
+/// 3D perspective view transformer (z = 2) with analytic ray-to-plane unprojection.
+/// Operates around @p viewRect center with camera at (cx, cy, +cameraDistancePx).
+struct Transform3DState
+{
+    ViewId view;
+    float translateX = 0.0f; ///< Logical px offset in X
+    float translateY = 0.0f; ///< Logical px offset in Y
+    float translateZ = 0.0f; ///< Logical px depth offset (+Z toward camera)
+    float scaleX = 1.0f;
+    float scaleY = 1.0f;
+    float rotateXDeg = 0.0f; ///< Pitch in degrees around X axis
+    float rotateYDeg = 0.0f; ///< Yaw in degrees around Y axis
+    float rotateZDeg = 0.0f; ///< Roll in degrees around Z axis
+    float cameraDistancePx =
+        1200.0f; ///< Perspective camera distance in logical pixels (> 0). Values <= 0 use orthographic projection.
+    float opacity = 1.0f;
+    std::int32_t zOrder = kTransformerZOrder3D;
+    bool backfaceCull = true;
+    bool active = false;
+
+    [[nodiscard]] bool isIdentity() const noexcept;
+    /// Compute column-major 4x4 model matrix around @p viewRect center.
+    [[nodiscard]] std::array<float, 16> computeModelMatrix(const RectI& viewRect) const noexcept;
+    /// Project a view-local global coordinate onto the screen plane (z = 0).
+    [[nodiscard]] bool projectPoint(const RectI& viewRect, double localGlobalX, double localGlobalY, double& outGlobalX,
+                                    double& outGlobalY) const noexcept;
+    /// Unproject a screen-plane pointer coordinate onto the 3D view plane via ray-to-plane intersection.
+    [[nodiscard]] bool unprojectPoint(const RectI& viewRect, double globalX, double globalY, double& outLocalGlobalX,
+                                      double& outLocalGlobalY) const noexcept;
+    /// Conservative projected 2D bounding box of @p targetRect pivoted around @p pivotRect center.
+    [[nodiscard]] RectI projectedBounds(const RectI& pivotRect, const RectI& targetRect) const noexcept;
+    /// Conservative projected 2D bounding box of @p viewRect for visibility and damage.
+    [[nodiscard]] RectI projectedBounds(const RectI& viewRect) const noexcept;
+};
+
 /// Kind of detached snapshot ghost in Compositor's SlotMap<GhostId>.
 enum class GhostKind : std::uint8_t {
     Close = 0,
@@ -393,6 +445,11 @@ struct WobblyMesh
 
     /// Evaluate the bicubic Bezier surface at normalized (u, v) in [0, 1]^2.
     void evaluateBicubic(float u, float v, float& outX, float& outY) const noexcept;
+
+    /// Invert the bicubic Bezier surface for hit-testing. Maps a deformed global coordinate
+    /// back into the untransformed targetGeometry global space using 2D Newton-Raphson.
+    [[nodiscard]] bool inverseEvaluate(double globalX, double globalY, double& outLocalGlobalX,
+                                       double& outLocalGlobalY) const noexcept;
 };
 
 /// Held interactive drag state for window.movement.move packs (wobble, phosphor-vortex).

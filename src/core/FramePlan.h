@@ -321,17 +321,36 @@ struct QuadDrawItem
     bool isSoftwareCursor = false; ///< True for the compositor software cursor draw item
 };
 
+/// Deterministic render-graph pass stage category (workspace#116).
+enum class PassStageKind : std::uint8_t {
+    Capture = 0,
+    SurfaceDecoration = 1,
+    Animation = 2,
+    BackdropBlur = 3,
+    Workspace3D = 4,
+    Pointer = 5,
+    Custom = 6,
+};
+
 /// Offscreen pass entry in the frame graph (runs before output passes).
 struct OffscreenPassPlan
 {
+    static constexpr std::size_t kMaxExplicitDependencies = 8;
+
     OutputId output;
+    /// Optional scene node for per-(node, output) mixed-DPI render target cache keying.
+    NodeId cacheNode;
     std::uint32_t targetId = 0;
+    PassStageKind stageKind = PassStageKind::Custom;
     std::int32_t pixelWidth = 0;
     std::int32_t pixelHeight = 0;
     double scale = 1.0;
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     /// Optional external Renderer texture ID to receive a GPU copy of this pass's color output.
     std::uint64_t copyToExternalTextureId = 0;
+    /// Explicit producer target IDs that must finish before this pass executes.
+    std::array<std::uint32_t, kMaxExplicitDependencies> dependsOnTargets{};
+    std::uint8_t dependsOnCount = 0;
     std::pmr::vector<CustomShaderDrawData> customShaderDraws;
     std::pmr::vector<QuadDrawItem> draws;
 
@@ -339,6 +358,25 @@ struct OffscreenPassPlan
         : customShaderDraws(mr)
         , draws(mr)
     {
+    }
+
+    /// Record an explicit dependency on producer target @p producerTargetId.
+    /// Deduplicates automatically. Returns false only when the inline dependency array is full.
+    bool addDependency(std::uint32_t producerTargetId) noexcept
+    {
+        if (producerTargetId == 0) {
+            return true;
+        }
+        for (std::uint8_t i = 0; i < dependsOnCount; ++i) {
+            if (dependsOnTargets[i] == producerTargetId) {
+                return true;
+            }
+        }
+        if (dependsOnCount >= kMaxExplicitDependencies) {
+            return false;
+        }
+        dependsOnTargets[dependsOnCount++] = producerTargetId;
+        return true;
     }
 };
 
@@ -519,5 +557,16 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                           const OutputDamageRing::DamageList& bufferDamageLogical, const SoftwareCursorState& cursor,
                           DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
                           OutputFramePlan& outPlan) noexcept;
+
+/// Compute a deterministic topological execution order for @p plan.offscreenPasses
+/// from explicit dependsOnTargets and implicit OffscreenTexture or CustomShaderDrawData target
+/// references. Writes pass indices into @p outOrder using @p arena with zero heap allocations.
+/// Returns false and clears @p outOrder when a dependency cycle or duplicate target ID exists.
+[[nodiscard]] bool resolveFramePlanPassOrder(const FramePlan& plan, FrameArena& arena,
+                                             std::pmr::vector<std::size_t>& outOrder) noexcept;
+
+/// Reorder @p plan.offscreenPasses in-place into deterministic topological dependency order.
+/// Returns false and leaves @p plan.offscreenPasses unchanged when a cycle or duplicate target ID exists.
+[[nodiscard]] bool resolveFramePlanPasses(FramePlan& plan, FrameArena& arena) noexcept;
 
 } // namespace Phosphor
