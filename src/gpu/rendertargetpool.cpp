@@ -12,26 +12,39 @@ void RenderTargetPool::retireEntryResources(PooledRenderTarget& entry, std::uint
     if (retireCb && entry.texture) {
         retireCb(retireUserData, entry.texture.get());
     }
+    entry.withDepth = false;
     if (deferredDestroy) {
-        // Retire renderTarget, renderPassDesc, then texture in dependency order.
+        // Retire resume and primary targets, descriptors, depthStencil, then texture in dependency order.
+        if (entry.depthResumeRenderTarget) {
+            deferredDestroy->enqueue(std::move(entry.depthResumeRenderTarget), frameSerial);
+        }
+        if (entry.depthResumeRenderPassDesc) {
+            deferredDestroy->enqueue(std::move(entry.depthResumeRenderPassDesc), frameSerial);
+        }
         if (entry.renderTarget) {
             deferredDestroy->enqueue(std::move(entry.renderTarget), frameSerial);
         }
         if (entry.renderPassDesc) {
             deferredDestroy->enqueue(std::move(entry.renderPassDesc), frameSerial);
         }
+        if (entry.depthStencil) {
+            deferredDestroy->enqueue(std::move(entry.depthStencil), frameSerial);
+        }
         if (entry.texture) {
             deferredDestroy->enqueue(std::move(entry.texture), frameSerial);
         }
         return;
     }
+    entry.depthResumeRenderTarget.reset();
+    entry.depthResumeRenderPassDesc.reset();
     entry.renderTarget.reset();
     entry.renderPassDesc.reset();
+    entry.depthStencil.reset();
     entry.texture.reset();
 }
 
 bool RenderTargetPool::createTargetResources(QRhi* rhi, PooledRenderTarget& entry, const QSize& size,
-                                             QRhiTexture::Format format, bool preserveContents,
+                                             QRhiTexture::Format format, bool preserveContents, bool withDepth,
                                              std::uint64_t frameSerial, DeferredDestroyQueue* deferredDestroy,
                                              RetireTextureCallback retireCb, void* retireUserData)
 {
@@ -41,7 +54,15 @@ bool RenderTargetPool::createTargetResources(QRhi* rhi, PooledRenderTarget& entr
         return false;
     }
 
+    std::unique_ptr<QRhiRenderBuffer> depthStencil;
     QRhiTextureRenderTargetDescription desc{QRhiColorAttachment(texture.get())};
+    if (withDepth) {
+        depthStencil.reset(rhi->newRenderBuffer(QRhiRenderBuffer::DepthStencil, size, 1));
+        if (!depthStencil || !depthStencil->create()) {
+            return false;
+        }
+        desc.setDepthStencilBuffer(depthStencil.get());
+    }
     // Pooled offscreen targets clear to each pass's clearColor on beginPass()
     // unless PreserveColorContents is enabled via preserveContents.
     auto renderTarget = std::unique_ptr<QRhiTextureRenderTarget>(rhi->newTextureRenderTarget(desc));
@@ -60,19 +81,42 @@ bool RenderTargetPool::createTargetResources(QRhi* rhi, PooledRenderTarget& entr
         return false;
     }
 
+    std::unique_ptr<QRhiTextureRenderTarget> depthResumeRenderTarget;
+    std::unique_ptr<QRhiRenderPassDescriptor> depthResumeRenderPassDesc;
+    if (withDepth && preserveContents) {
+        depthResumeRenderTarget.reset(rhi->newTextureRenderTarget(desc));
+        if (!depthResumeRenderTarget) {
+            return false;
+        }
+        depthResumeRenderTarget->setFlags(QRhiTextureRenderTarget::PreserveColorContents
+                                          | QRhiTextureRenderTarget::PreserveDepthStencilContents);
+        depthResumeRenderPassDesc.reset(depthResumeRenderTarget->newCompatibleRenderPassDescriptor());
+        if (!depthResumeRenderPassDesc) {
+            return false;
+        }
+        depthResumeRenderTarget->setRenderPassDescriptor(depthResumeRenderPassDesc.get());
+        if (!depthResumeRenderTarget->create()) {
+            return false;
+        }
+    }
+
     retireEntryResources(entry, frameSerial, deferredDestroy, retireCb, retireUserData);
     entry.pixelSize = size;
     entry.format = format;
     entry.preserveContents = preserveContents;
+    entry.withDepth = withDepth;
+    entry.depthResumeRenderTarget = std::move(depthResumeRenderTarget);
+    entry.depthResumeRenderPassDesc = std::move(depthResumeRenderPassDesc);
     entry.renderTarget = std::move(renderTarget);
     entry.renderPassDesc = std::move(renderPassDesc);
+    entry.depthStencil = std::move(depthStencil);
     entry.texture = std::move(texture);
     ++m_allocationCount;
     return true;
 }
 
 PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhiTexture::Format format,
-                                              std::uint64_t frameSerial, bool preserveContents)
+                                              std::uint64_t frameSerial, bool preserveContents, bool withDepth)
 {
     if (!rhi || size.width() <= 0 || size.height() <= 0) {
         return nullptr;
@@ -80,7 +124,7 @@ PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhi
 
     for (auto& entry : m_targets) {
         if (!entry->inUse && !entry->cacheKey.isValid() && entry->pixelSize == size && entry->format == format
-            && entry->preserveContents == preserveContents) {
+            && entry->preserveContents == preserveContents && entry->withDepth == withDepth) {
             entry->inUse = true;
             entry->lastUsedFrame = frameSerial;
             return entry.get();
@@ -89,7 +133,8 @@ PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhi
 
     auto entry = std::make_unique<PooledRenderTarget>();
     entry->id = m_nextId++;
-    if (!createTargetResources(rhi, *entry, size, format, preserveContents, frameSerial, nullptr, nullptr, nullptr)) {
+    if (!createTargetResources(rhi, *entry, size, format, preserveContents, withDepth, frameSerial, nullptr, nullptr,
+                               nullptr)) {
         return nullptr;
     }
 
@@ -103,30 +148,30 @@ PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhi
 PooledRenderTarget* RenderTargetPool::acquireKeyed(QRhi* rhi, OffscreenCacheKey key, const QSize& size,
                                                    QRhiTexture::Format format, std::uint64_t frameSerial,
                                                    bool preserveContents, DeferredDestroyQueue* deferredDestroy,
-                                                   RetireTextureCallback retireCb, void* retireUserData)
+                                                   RetireTextureCallback retireCb, void* retireUserData, bool withDepth)
 {
     if (!rhi || size.width() <= 0 || size.height() <= 0) {
         return nullptr;
     }
     if (!key.isValid()) {
-        return acquire(rhi, size, format, frameSerial, preserveContents);
+        return acquire(rhi, size, format, frameSerial, preserveContents, withDepth);
     }
 
     // Pass 1: Look for an exact unused match for this (node, output) key.
     for (auto& entry : m_targets) {
         if (!entry->inUse && entry->cacheKey == key && entry->pixelSize == size && entry->format == format
-            && entry->preserveContents == preserveContents) {
+            && entry->preserveContents == preserveContents && entry->withDepth == withDepth) {
             entry->inUse = true;
             entry->lastUsedFrame = frameSerial;
             return entry.get();
         }
     }
 
-    // Pass 2: When the same (node, output) changes size or format, reallocate in place without leaking another slot.
+    // Pass 2: When the same (node, output) changes size, format, or depth attachment, reallocate in place.
     for (auto& entry : m_targets) {
         if (!entry->inUse && entry->cacheKey == key) {
-            if (!createTargetResources(rhi, *entry, size, format, preserveContents, frameSerial, deferredDestroy,
-                                       retireCb, retireUserData)) {
+            if (!createTargetResources(rhi, *entry, size, format, preserveContents, withDepth, frameSerial,
+                                       deferredDestroy, retireCb, retireUserData)) {
                 return nullptr;
             }
             entry->inUse = true;
@@ -138,8 +183,8 @@ PooledRenderTarget* RenderTargetPool::acquireKeyed(QRhi* rhi, OffscreenCacheKey 
     auto entry = std::make_unique<PooledRenderTarget>();
     entry->id = m_nextId++;
     entry->cacheKey = key;
-    if (!createTargetResources(rhi, *entry, size, format, preserveContents, frameSerial, deferredDestroy, retireCb,
-                               retireUserData)) {
+    if (!createTargetResources(rhi, *entry, size, format, preserveContents, withDepth, frameSerial, deferredDestroy,
+                               retireCb, retireUserData)) {
         return nullptr;
     }
 
@@ -157,7 +202,27 @@ void RenderTargetPool::endFrame(std::uint64_t frameSerial, std::uint64_t maxIdle
     std::size_t write = 0;
     for (std::size_t i = 0; i < m_targets.size(); ++i) {
         m_targets[i]->inUse = false;
-        if (frameSerial > m_targets[i]->lastUsedFrame + maxIdleFrames) {
+        const bool idleDepth = m_targets[i]->withDepth && (frameSerial > m_targets[i]->lastUsedFrame);
+        const bool expiredColor = frameSerial > m_targets[i]->lastUsedFrame + maxIdleFrames;
+        if (idleDepth || expiredColor) {
+            retireEntryResources(*m_targets[i], frameSerial, deferredDestroy, retireCb, retireUserData);
+            m_targets[i].reset();
+        } else {
+            if (write != i) {
+                m_targets[write] = std::move(m_targets[i]);
+            }
+            ++write;
+        }
+    }
+    m_targets.resize(write);
+}
+
+void RenderTargetPool::evictUnusedDepthTargets(std::uint64_t frameSerial, DeferredDestroyQueue* deferredDestroy,
+                                               RetireTextureCallback retireCb, void* retireUserData)
+{
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < m_targets.size(); ++i) {
+        if (!m_targets[i]->inUse && m_targets[i]->withDepth) {
             retireEntryResources(*m_targets[i], frameSerial, deferredDestroy, retireCb, retireUserData);
             m_targets[i].reset();
         } else {
@@ -180,6 +245,17 @@ void RenderTargetPool::clear(RetireTextureCallback retireCb, void* retireUserDat
         }
     }
     m_targets.clear();
+}
+
+std::size_t RenderTargetPool::depthAttachmentCount() const noexcept
+{
+    std::size_t count = 0;
+    for (const auto& entry : m_targets) {
+        if (entry && entry->withDepth && entry->depthStencil) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 std::size_t RenderTargetPool::keyedCount() const noexcept

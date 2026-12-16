@@ -68,6 +68,7 @@ void MotionRuntime::attachCompositor(Compositor& compositor)
         this,
         &MotionRuntime::handleTickOutputClock,
         &MotionRuntime::handleStartTrack,
+        &MotionRuntime::handleStartValueTrack,
         &MotionRuntime::handleRetargetTrack,
         &MotionRuntime::handleStepTrack,
         &MotionRuntime::handleDestroyTrack,
@@ -171,6 +172,7 @@ QString MotionRuntime::eventPathForKind(MotionEventKind kind)
     case MotionEventKind::WindowPlaceOut:
         return PhosphorAnimation::ProfilePaths::WindowPlaceOut;
     case MotionEventKind::WorkspaceSwitch:
+    case MotionEventKind::WorkspaceCube:
         return PhosphorAnimation::ProfilePaths::DesktopSwitch;
     case MotionEventKind::WorkspaceOverview:
     case MotionEventKind::DesktopPeek:
@@ -326,6 +328,35 @@ std::uint64_t MotionRuntime::startTrack(OutputId outputId, MotionEventKind event
                                         ViewId viewId)
 {
     return startTrack(outputId, eventPathForKind(eventKind), fallbackDurationMs, 0.0, 1.0, viewId);
+}
+
+std::uint64_t MotionRuntime::startValueTrack(OutputId outputId, MotionEventKind eventKind,
+                                             std::uint32_t fallbackDurationMs, double fromValue, double toValue,
+                                             ViewId viewId)
+{
+    OutputClock& clock = ensureOutputClock(outputId);
+    const QString eventPath = eventPathForKind(eventKind);
+    PhosphorAnimation::MotionSpec<double> spec;
+    spec.clock = &clock;
+    spec.profile = resolveProfileForView(viewId, eventPath, fallbackDurationMs);
+    if (eventKind == MotionEventKind::WorkspaceCube && (!spec.profile.curve || !spec.profile.curve->isStateful())) {
+        // Use a velocity-preserving spring when no stateful curve overrides the cube event path.
+        const qreal omega = reducedMotion() ? 60.0 : 18.0;
+        const qreal zeta = reducedMotion() ? 1.0 : 0.90;
+        spec.profile.curve = std::make_shared<PhosphorAnimation::Spring>(omega, zeta);
+    }
+
+    Track track;
+    track.output = outputId;
+    track.eventPath = eventPath;
+    if (!track.value.start(fromValue, toValue, std::move(spec))) {
+        return 0;
+    }
+    (void)track.value.advance();
+
+    const std::uint64_t id = m_nextTrackId++;
+    m_tracks.emplace(id, std::move(track));
+    return id;
 }
 
 bool MotionRuntime::retargetTrack(std::uint64_t trackId, double newTarget, PhosphorAnimation::RetargetPolicy policy)
@@ -556,6 +587,14 @@ std::uint64_t MotionRuntime::handleStartTrack(void* ud, OutputId outputId, Motio
 {
     auto* self = static_cast<MotionRuntime*>(ud);
     return self ? self->startTrack(outputId, kind, durationMs, viewId) : 0;
+}
+
+std::uint64_t MotionRuntime::handleStartValueTrack(void* ud, OutputId outputId, MotionEventKind kind,
+                                                   std::uint32_t durationMs, double fromValue, double toValue,
+                                                   ViewId viewId)
+{
+    auto* self = static_cast<MotionRuntime*>(ud);
+    return self ? self->startValueTrack(outputId, kind, durationMs, fromValue, toValue, viewId) : 0;
 }
 
 bool MotionRuntime::handleRetargetTrack(void* ud, std::uint64_t trackId, double newTarget)

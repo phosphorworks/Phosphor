@@ -61,9 +61,129 @@ bool HeadlessSwapchain::ensureSize(QRhi* rhi, const QSize& size)
     return true;
 }
 
+bool HeadlessSwapchain::ensureSlotDepth(QRhi* rhi, Slot& slot, bool withResume)
+{
+    if (!rhi || !slot.texture || m_pixelSize.isEmpty()) {
+        return false;
+    }
+
+    if (!slot.depthStencil || !slot.depthRenderPassDesc || !slot.depthRenderTarget) {
+        auto depth =
+            std::unique_ptr<QRhiRenderBuffer>(rhi->newRenderBuffer(QRhiRenderBuffer::DepthStencil, m_pixelSize, 1));
+        if (!depth || !depth->create()) {
+            return false;
+        }
+
+        QRhiTextureRenderTargetDescription rtDesc;
+        rtDesc.setColorAttachments({QRhiColorAttachment(slot.texture.get())});
+        rtDesc.setDepthStencilBuffer(depth.get());
+        auto rt = std::unique_ptr<QRhiTextureRenderTarget>(rhi->newTextureRenderTarget(rtDesc));
+        if (!rt) {
+            return false;
+        }
+        // Preserve color for partial damage while letting beginPass() clear depth to 1.0.
+        rt->setFlags(QRhiTextureRenderTarget::PreserveColorContents);
+
+        auto rpDesc = std::unique_ptr<QRhiRenderPassDescriptor>(rt->newCompatibleRenderPassDescriptor());
+        if (!rpDesc) {
+            return false;
+        }
+        rt->setRenderPassDescriptor(rpDesc.get());
+        if (!rt->create()) {
+            return false;
+        }
+
+        slot.depthResumeRenderTarget.reset();
+        slot.depthResumeRenderPassDesc.reset();
+        slot.depthStencil = std::move(depth);
+        slot.depthRenderPassDesc = std::move(rpDesc);
+        slot.depthRenderTarget = std::move(rt);
+    }
+
+    if (withResume && (!slot.depthResumeRenderTarget || !slot.depthResumeRenderPassDesc)) {
+        QRhiTextureRenderTargetDescription resumeDesc;
+        resumeDesc.setColorAttachments({QRhiColorAttachment(slot.texture.get())});
+        resumeDesc.setDepthStencilBuffer(slot.depthStencil.get());
+        auto resumeRt = std::unique_ptr<QRhiTextureRenderTarget>(rhi->newTextureRenderTarget(resumeDesc));
+        if (!resumeRt) {
+            return false;
+        }
+        resumeRt->setFlags(QRhiTextureRenderTarget::PreserveColorContents
+                           | QRhiTextureRenderTarget::PreserveDepthStencilContents);
+
+        auto resumeRpDesc = std::unique_ptr<QRhiRenderPassDescriptor>(resumeRt->newCompatibleRenderPassDescriptor());
+        if (!resumeRpDesc) {
+            return false;
+        }
+        resumeRt->setRenderPassDescriptor(resumeRpDesc.get());
+        if (!resumeRt->create()) {
+            return false;
+        }
+
+        slot.depthResumeRenderPassDesc = std::move(resumeRpDesc);
+        slot.depthResumeRenderTarget = std::move(resumeRt);
+    }
+
+    return true;
+}
+
+void HeadlessSwapchain::releaseSlotDepth(Slot& slot, DeferredDestroyQueue* deferredDestroy, std::uint64_t frameSerial)
+{
+    if (!slot.depthResumeRenderTarget && !slot.depthResumeRenderPassDesc && !slot.depthRenderTarget
+        && !slot.depthRenderPassDesc && !slot.depthStencil) {
+        return;
+    }
+    if (deferredDestroy) {
+        if (slot.depthResumeRenderTarget) {
+            deferredDestroy->enqueue(std::move(slot.depthResumeRenderTarget), frameSerial);
+        }
+        if (slot.depthResumeRenderPassDesc) {
+            deferredDestroy->enqueue(std::move(slot.depthResumeRenderPassDesc), frameSerial);
+        }
+        if (slot.depthRenderTarget) {
+            deferredDestroy->enqueue(std::move(slot.depthRenderTarget), frameSerial);
+        }
+        if (slot.depthRenderPassDesc) {
+            deferredDestroy->enqueue(std::move(slot.depthRenderPassDesc), frameSerial);
+        }
+        if (slot.depthStencil) {
+            deferredDestroy->enqueue(std::move(slot.depthStencil), frameSerial);
+        }
+        return;
+    }
+    slot.depthResumeRenderTarget.reset();
+    slot.depthResumeRenderPassDesc.reset();
+    slot.depthRenderTarget.reset();
+    slot.depthRenderPassDesc.reset();
+    slot.depthStencil.reset();
+}
+
+void HeadlessSwapchain::releaseAllDepth(DeferredDestroyQueue* deferredDestroy, std::uint64_t frameSerial)
+{
+    for (auto& slot : m_slots) {
+        releaseSlotDepth(slot, deferredDestroy, frameSerial);
+    }
+}
+
+std::size_t HeadlessSwapchain::activeDepthAttachmentCount() const noexcept
+{
+    std::size_t count = 0;
+    for (const auto& slot : m_slots) {
+        if (slot.depthStencil) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 void HeadlessSwapchain::reset()
 {
     for (auto& slot : m_slots) {
+        slot.depthResumeRenderTarget.reset();
+        slot.depthResumeRenderPassDesc.reset();
+        slot.depthRenderTarget.reset();
+        slot.depthRenderPassDesc.reset();
+        slot.depthStencil.reset();
         slot.renderTarget.reset();
         slot.renderPassDesc.reset();
         slot.texture.reset();

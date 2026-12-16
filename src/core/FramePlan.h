@@ -70,6 +70,7 @@ enum class DrawOpKind : std::uint8_t {
     SurfaceChainComposite = 7,
     FullscreenTransitionPass = 8,
     PointerTrailPass = 9,
+    Quad3D = 10,
 };
 
 [[nodiscard]] constexpr bool isCustomShaderDrawOp(DrawOpKind op) noexcept
@@ -283,6 +284,64 @@ struct CustomShaderDrawData
 };
 static_assert(std::is_trivially_copyable_v<CustomShaderDrawData>);
 
+/// Pure-POD per-draw 3D perspective transform payload for DrawOpKind::Quad3D, stored in FrameArena.
+struct Quad3DData
+{
+    /// Column-major 4x4 model matrix in output framebuffer pixel space around pivot.
+    std::array<float, 16> modelMatrix{
+        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    /// Perspective camera center in output framebuffer pixels.
+    std::array<float, 2> cameraCenterPx{0.0f, 0.0f};
+    /// Perspective camera distance in output framebuffer pixels (<= 0 for orthographic).
+    float cameraDistancePx = 1200.0f;
+    /// Directional face shading multiplier (1.0 for normal views, < 1.0 for angled 3D faces).
+    float shadingFactor = 1.0f;
+    /// Enable GPU back-face culling when true.
+    bool backfaceCull = true;
+
+    /// Convert a logical-space Transform3DState around @p pivotLogical into output framebuffer pixel space.
+    [[nodiscard]] static Quad3DData fromTransform3D(const Transform3DState& tr, const RectI& pivotLogical,
+                                                    const RectI& outputLogical, double scale,
+                                                    float shading = 1.0f) noexcept
+    {
+        const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+        const std::array<float, 16> mLogical = tr.computeModelMatrix(pivotLogical);
+        const double ox = static_cast<double>(outputLogical.x);
+        const double oy = static_cast<double>(outputLogical.y);
+
+        Quad3DData out;
+        out.modelMatrix = mLogical;
+        out.modelMatrix[12] =
+            static_cast<float>((static_cast<double>(mLogical[0]) * ox + static_cast<double>(mLogical[4]) * oy
+                                + static_cast<double>(mLogical[12]) - ox)
+                               * effScale);
+        out.modelMatrix[13] =
+            static_cast<float>((static_cast<double>(mLogical[1]) * ox + static_cast<double>(mLogical[5]) * oy
+                                + static_cast<double>(mLogical[13]) - oy)
+                               * effScale);
+        out.modelMatrix[14] =
+            static_cast<float>((static_cast<double>(mLogical[2]) * ox + static_cast<double>(mLogical[6]) * oy
+                                + static_cast<double>(mLogical[14]))
+                               * effScale);
+        out.modelMatrix[15] = 1.0f;
+
+        const double cxLogical = static_cast<double>(pivotLogical.x) + static_cast<double>(pivotLogical.width) * 0.5;
+        const double cyLogical = static_cast<double>(pivotLogical.y) + static_cast<double>(pivotLogical.height) * 0.5;
+        out.cameraCenterPx = {
+            static_cast<float>((cxLogical - ox) * effScale),
+            static_cast<float>((cyLogical - oy) * effScale),
+        };
+        out.cameraDistancePx = (std::isfinite(tr.cameraDistancePx) && tr.cameraDistancePx > 1e-3f)
+            ? static_cast<float>(static_cast<double>(tr.cameraDistancePx) * effScale)
+            : 0.0f;
+        out.shadingFactor = std::clamp(shading, 0.0f, 1.0f);
+        out.backfaceCull = tr.backfaceCull;
+        return out;
+    }
+};
+static_assert(std::is_trivially_copyable_v<Quad3DData>);
+
 /// 4x4 bicubic Bezier control points in output framebuffer pixels (stored in FrameArena).
 struct WobblyMeshPixels
 {
@@ -319,6 +378,7 @@ struct QuadDrawItem
     BlurParams blur{};
     std::int32_t wobblyMeshIndex = -1; ///< Index into OutputFramePlan::wobblyMeshes when op == WobblySurface
     std::int32_t customShaderIndex = -1; ///< Index into OutputFramePlan::customShaderDraws for custom shader ops
+    std::int32_t quad3DIndex = -1; ///< Index into OutputFramePlan::quad3Ds when op == Quad3D
     std::int32_t bufferTransform = 0; ///< wl_output_transform 0..7
     QuadFormatFlags formatFlags = QuadFormatFlags::None;
     std::uint32_t drmFormat = 0;
@@ -338,6 +398,7 @@ enum class PassStageKind : std::uint8_t {
     Animation = 2,
     BackdropBlur = 3,
     Workspace3D = 4,
+    WorkspaceStream = Workspace3D,
     Pointer = 5,
     Custom = 6,
 };
@@ -492,6 +553,7 @@ struct OutputFramePlan
     bool hasStaticBlur = false;
     bool rebuildStaticBlurCache = false;
     bool isOffscreenCapture = false;
+    bool needsDepthBuffer = false;
     std::uint16_t maxStaticBlurRadiusPx = 0;
     std::uint64_t staticBlurCacheRevision = 0;
     DirectScanoutPlan directScanout;
@@ -508,6 +570,8 @@ struct OutputFramePlan
     std::pmr::vector<CustomShaderDrawData> customShaderDraws;
     /// Per-frame pointer-tail payloads referenced by CustomShaderDrawData::pointerTrailIndex.
     std::pmr::vector<PointerTrailDrawData> pointerTrailDraws;
+    /// Per-frame 3D quad transform payloads referenced by QuadDrawItem::quad3DIndex.
+    std::pmr::vector<Quad3DData> quad3Ds;
     /// Back-to-front scene draws (including software cursor if visible).
     std::pmr::vector<QuadDrawItem> draws;
     /// Debug overlays drawn on top (damage=highlight / highlight-transparent).
@@ -518,6 +582,7 @@ struct OutputFramePlan
         , wobblyMeshes(mr)
         , customShaderDraws(mr)
         , pointerTrailDraws(mr)
+        , quad3Ds(mr)
         , draws(mr)
         , debugOverlays(mr)
     {

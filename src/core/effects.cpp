@@ -853,6 +853,233 @@ void WorkspaceStreamState::computeSwitchSlideLayout(const RectI& outputBounds,
     }
 }
 
+namespace {
+
+void decomposePitchThenYawToZyx(double pitchRad, double yawRad, float& outRxDeg, float& outRyDeg,
+                                float& outRzDeg) noexcept
+{
+    constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+    const double cosP = std::cos(pitchRad);
+    const double sinP = std::sin(pitchRad);
+    const double cosY = std::cos(yawRad);
+    const double sinY = std::sin(yawRad);
+
+    // Match M = Rx(pitch) * Ry(yaw) with Rz(rz) * Ry(ry) * Rx(rx).
+    const double sinRy = std::clamp(cosP * sinY, -1.0, 1.0);
+    const double ry = std::asin(sinRy);
+    const double cosRy = std::cos(ry);
+    double rx = 0.0;
+    double rz = 0.0;
+    if (std::abs(cosRy) > 1e-6) {
+        rz = std::atan2(sinP * sinY, cosY);
+        rx = std::atan2(sinP, cosP * cosY);
+    }
+    outRxDeg = static_cast<float>(rx * kRadToDeg);
+    outRyDeg = static_cast<float>(ry * kRadToDeg);
+    outRzDeg = static_cast<float>(rz * kRadToDeg);
+}
+
+} // namespace
+
+void WorkspaceStreamState::computeCubeFaces(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
+                                            const RectI& outputBounds, std::vector<WorkspaceCubeFace>& outFaces) const
+{
+    outFaces.clear();
+    if (workspaces.empty() || outputBounds.isEmpty()) {
+        return;
+    }
+
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kDegToRad = kPi / 180.0;
+    const std::size_t n = workspaces.size();
+    const double w = static_cast<double>(outputBounds.width);
+    const double h = static_cast<double>(outputBounds.height);
+    const float zoom = std::clamp(std::isfinite(cubeZoom) ? cubeZoom : 0.78f, 0.20f, 1.0f);
+    const double faceW = w * static_cast<double>(zoom);
+
+    double radius = 0.0;
+    if (n >= 3) {
+        radius = (faceW * 0.5) / std::tan(kPi / static_cast<double>(n));
+    } else if (n == 2) {
+        // Small separation keeps front and back sides of a 2-workspace flip distinct in depth.
+        radius = 2.0;
+    }
+
+    const double autoDist = std::max({1200.0, 2.5 * std::max(w, h), radius * 3.0});
+    const double camDist = (std::isfinite(cubeCameraDistancePx) && cubeCameraDistancePx > 1e-3f)
+        ? static_cast<double>(cubeCameraDistancePx)
+        : autoDist;
+
+    const double yawBaseDeg = std::isfinite(cubeYawDeg) ? static_cast<double>(cubeYawDeg) : 0.0;
+    const double pitchRad =
+        std::clamp(std::isfinite(cubePitchDeg) ? static_cast<double>(cubePitchDeg) : 0.0, -45.0, 45.0) * kDegToRad;
+    const double cosP = std::cos(pitchRad);
+    const double sinP = std::sin(pitchRad);
+
+    outFaces.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float faceAngleDeg = (n >= 2) ? (static_cast<float>(i) * 360.0f / static_cast<float>(n)) : 0.0f;
+        const double relYawRad = (static_cast<double>(faceAngleDeg) - yawBaseDeg) * kDegToRad;
+        const double cosY = std::cos(relYawRad);
+        const double sinY = std::sin(relYawRad);
+
+        const double tx = radius * sinY;
+        const double ty = -radius * cosY * sinP;
+        const double tz = radius * cosY * cosP - radius;
+        const double normalZ = cosP * cosY;
+
+        float rxDeg = 0.0f;
+        float ryDeg = 0.0f;
+        float rzDeg = 0.0f;
+        decomposePitchThenYawToZyx(pitchRad, relYawRad, rxDeg, ryDeg, rzDeg);
+
+        WorkspaceCubeFace face;
+        face.workspace = workspaces[i];
+        face.logicalBounds = outputBounds;
+        face.faceAngleDeg = faceAngleDeg;
+        face.shadingFactor = 0.55f + 0.45f * std::clamp(static_cast<float>(normalZ), 0.0f, 1.0f);
+        face.active = (workspaces[i] == activeWorkspace);
+
+        face.transform.translateX = static_cast<float>(tx);
+        face.transform.translateY = static_cast<float>(ty);
+        face.transform.translateZ = static_cast<float>(tz);
+        face.transform.scaleX = zoom;
+        face.transform.scaleY = zoom;
+        face.transform.rotateXDeg = rxDeg;
+        face.transform.rotateYDeg = ryDeg;
+        face.transform.rotateZDeg = rzDeg;
+        face.transform.cameraDistancePx = static_cast<float>(camDist);
+        face.transform.opacity = 1.0f;
+        face.transform.backfaceCull = true;
+        face.transform.active = true;
+        outFaces.push_back(face);
+    }
+}
+
+void WorkspaceStreamState::computeOverview3DFaces(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
+                                                  const RectI& outputBounds,
+                                                  std::vector<WorkspaceCubeFace>& outFaces) const
+{
+    outFaces.clear();
+    if (workspaces.empty() || outputBounds.isEmpty()) {
+        return;
+    }
+
+    const std::size_t n = workspaces.size();
+    const std::size_t cols =
+        std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(n)))));
+    const std::size_t rows = (n + cols - 1) / cols;
+    const double w = static_cast<double>(outputBounds.width);
+    const double h = static_cast<double>(outputBounds.height);
+    const double autoDist = std::max(1200.0, 2.2 * std::max(w, h));
+    const double camDist = (std::isfinite(cubeCameraDistancePx) && cubeCameraDistancePx > 1e-3f)
+        ? static_cast<double>(cubeCameraDistancePx)
+        : autoDist;
+
+    const float baseScale = std::clamp(0.74f / static_cast<float>(std::max(cols, rows)), 0.16f, 0.58f);
+    const double stepX = (w / static_cast<double>(cols)) * 0.88;
+    const double stepY = (h / static_cast<double>(rows)) * 0.88;
+    const float interactiveYaw = std::clamp(std::isfinite(cubeYawDeg) ? cubeYawDeg : 0.0f, -30.0f, 30.0f);
+    const float interactivePitch = std::clamp(std::isfinite(cubePitchDeg) ? cubePitchDeg : 0.0f, -20.0f, 20.0f);
+
+    outFaces.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t row = i / cols;
+        const std::size_t col = i % cols;
+        const double colCentered = static_cast<double>(col) - 0.5 * static_cast<double>(cols - 1);
+        const double rowCentered = static_cast<double>(row) - 0.5 * static_cast<double>(rows - 1);
+        const double normCol =
+            (cols > 1) ? (2.0 * static_cast<double>(col) / static_cast<double>(cols - 1) - 1.0) : 0.0;
+        const double normRow =
+            (rows > 1) ? (2.0 * static_cast<double>(row) / static_cast<double>(rows - 1) - 1.0) : 0.0;
+
+        const bool isActive = (workspaces[i] == activeWorkspace);
+        // Curve outer columns inward toward the viewer and emphasize the active workspace in depth.
+        const float cardYawDeg = static_cast<float>(-16.0 * normCol) + interactiveYaw;
+        const float cardPitchDeg = static_cast<float>(6.0 * normRow) + interactivePitch;
+        const float cardScale = isActive ? std::min(baseScale * 1.06f, 0.65f) : baseScale;
+        const float cardTz = isActive ? 60.0f : static_cast<float>(-40.0 - 20.0 * std::abs(normCol));
+
+        WorkspaceCubeFace face;
+        face.workspace = workspaces[i];
+        face.logicalBounds = outputBounds;
+        face.faceAngleDeg = cardYawDeg;
+        face.shadingFactor = isActive ? 1.0f : 0.84f;
+        face.active = isActive;
+
+        face.transform.translateX = static_cast<float>(colCentered * stepX);
+        face.transform.translateY = static_cast<float>(rowCentered * stepY);
+        face.transform.translateZ = cardTz;
+        face.transform.scaleX = cardScale;
+        face.transform.scaleY = cardScale;
+        face.transform.rotateXDeg = cardPitchDeg;
+        face.transform.rotateYDeg = cardYawDeg;
+        face.transform.rotateZDeg = 0.0f;
+        face.transform.cameraDistancePx = static_cast<float>(camDist);
+        face.transform.opacity = 1.0f;
+        face.transform.backfaceCull = true;
+        face.transform.active = true;
+        outFaces.push_back(face);
+    }
+}
+
+bool WorkspaceStreamState::hitTestFaces(std::span<const WorkspaceCubeFace> faces, double globalX, double globalY,
+                                        WorkspaceId& outWorkspace, double& outLocalX, double& outLocalY) noexcept
+{
+    outWorkspace = WorkspaceId{};
+    outLocalX = 0.0;
+    outLocalY = 0.0;
+    if (faces.empty() || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return false;
+    }
+
+    bool found = false;
+    double bestWorldZ = -1e30;
+    WorkspaceId bestWs;
+    double bestLocalX = 0.0;
+    double bestLocalY = 0.0;
+
+    for (const WorkspaceCubeFace& face : faces) {
+        if (!face.workspace.isValid() || face.logicalBounds.isEmpty()) {
+            continue;
+        }
+        double lx = 0.0;
+        double ly = 0.0;
+        if (!face.transform.unprojectPoint(face.logicalBounds, globalX, globalY, lx, ly)) {
+            continue;
+        }
+        if (lx < static_cast<double>(face.logicalBounds.x) || ly < static_cast<double>(face.logicalBounds.y)
+            || lx >= static_cast<double>(face.logicalBounds.right64())
+            || ly >= static_cast<double>(face.logicalBounds.bottom64())) {
+            continue;
+        }
+        const std::array<float, 16> m = face.transform.computeModelMatrix(face.logicalBounds);
+        const double wz = static_cast<double>(m[2]) * lx + static_cast<double>(m[6]) * ly + static_cast<double>(m[14]);
+        if (!std::isfinite(wz)) {
+            continue;
+        }
+        const double d = static_cast<double>(face.transform.cameraDistancePx);
+        if (std::isfinite(d) && d > 1e-3 && (d - wz) <= 1e-3) {
+            continue;
+        }
+        if (!found || wz > bestWorldZ) {
+            found = true;
+            bestWorldZ = wz;
+            bestWs = face.workspace;
+            bestLocalX = lx - static_cast<double>(face.logicalBounds.x);
+            bestLocalY = ly - static_cast<double>(face.logicalBounds.y);
+        }
+    }
+
+    if (!found) {
+        return false;
+    }
+    outWorkspace = bestWs;
+    outLocalX = bestLocalX;
+    outLocalY = bestLocalY;
+    return true;
+}
+
 void HeldMoveState::beginGrab(ViewId viewId, const RectI& geom, double pointerX, double pointerY, std::uint64_t nowNs,
                               float seed) noexcept
 {

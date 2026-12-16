@@ -213,6 +213,11 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
                 m_workspaceStream.overviewActive ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
             m_workspaceStream.progress = 1.0f;
         }
+        if (m_workspaceStream.cubeYawAnimating || m_workspaceStream.cubePitchAnimating) {
+            m_workspaceStream.cubeYawDeg = m_workspaceStream.cubeTargetYawDeg;
+            m_workspaceStream.cubePitchDeg = m_workspaceStream.cubeTargetPitchDeg;
+            resetWorkspaceCubeTracks();
+        }
     }
     syncAllBuiltInViewTransformers();
     if (staticCacheBlurChanged) {
@@ -243,7 +248,8 @@ bool Compositor::hasActiveEffects() const noexcept
     }
     return !m_transform2Ds.empty() || !m_transform3Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty()
         || !m_wobblyMeshes.empty() || !m_heldMoves.empty() || !m_tabSwitches.empty() || m_desktopPeek.active
-        || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide;
+        || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide || m_workspaceStream.cubeYawAnimating
+        || m_workspaceStream.cubePitchAnimating;
 }
 
 float Compositor::nextLegSeed() noexcept
@@ -564,6 +570,102 @@ std::uint64_t Compositor::startMotionTrack(OutputId outputId, MotionEventKind ki
     return m_motionHooks.onStartTrack(m_motionHooks.userData, oid, kind, durationMs, viewId);
 }
 
+std::uint64_t Compositor::startMotionValueTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,
+                                                double fromValue, double toValue, ViewId viewId) noexcept
+{
+    if (!m_motionHooks.onStartValueTrack) {
+        return 0;
+    }
+    OutputId oid = outputId;
+    if (!oid.isValid() && !m_outputs.empty()) {
+        oid = m_outputs.ids().front();
+    }
+    if (m_motionHooks.onTickOutputClock && oid.isValid()) {
+        double refreshHz = 60.0;
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->refreshMilliHz > 0) {
+            refreshHz = static_cast<double>(oh->refreshMilliHz) / 1000.0;
+        }
+        m_motionHooks.onTickOutputClock(m_motionHooks.userData, oid, currentMonotonicNs(), refreshHz);
+    }
+    return m_motionHooks.onStartValueTrack(m_motionHooks.userData, oid, kind, durationMs, fromValue, toValue, viewId);
+}
+
+void Compositor::resetWorkspaceCubeTracks() noexcept
+{
+    destroyMotionTrack(m_workspaceStream.cubeYawTrackId);
+    destroyMotionTrack(m_workspaceStream.cubePitchTrackId);
+    m_workspaceStream.cubeYawAnimating = false;
+    m_workspaceStream.cubePitchAnimating = false;
+}
+
+void Compositor::animateCubeAnglesTo(float targetYawDeg, float targetPitchDeg) noexcept
+{
+    const float maxPitch = (m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) ? 20.0f : 45.0f;
+    const float clampedPitch = std::clamp(std::isfinite(targetPitchDeg) ? targetPitchDeg : 0.0f, -maxPitch, maxPitch);
+    const float cleanYaw = std::isfinite(targetYawDeg) ? targetYawDeg : m_workspaceStream.cubeYawDeg;
+
+    m_workspaceStream.cubeTargetYawDeg = cleanYaw;
+    m_workspaceStream.cubeTargetPitchDeg = clampedPitch;
+
+    if (!m_effectsConfig.animationsEnabled) {
+        m_workspaceStream.cubeYawDeg = cleanYaw;
+        m_workspaceStream.cubePitchDeg = clampedPitch;
+        resetWorkspaceCubeTracks();
+        damageAllOutputs();
+        return;
+    }
+
+    const std::uint32_t baseDurMs = (m_effectsConfig.workspaceSwitchMs > 0) ? m_effectsConfig.workspaceSwitchMs : 250u;
+    const std::uint32_t durMs =
+        m_accessibility.reducedMotion ? std::min<std::uint32_t>(baseDurMs, kReducedMotionFadeMs) : baseDurMs;
+    const std::uint64_t nowNs = currentMonotonicNs();
+    const std::uint64_t durNs = static_cast<std::uint64_t>(durMs) * 1'000'000ULL;
+
+    auto startOrRetargetAxis = [&](float& curVal, float& startVal, float targetVal, std::uint64_t& trackId,
+                                   std::uint64_t& startNs, std::uint64_t& axisDurNs, bool& animating) noexcept {
+        if (std::abs(targetVal - curVal) <= 1e-3f && !animating) {
+            curVal = targetVal;
+            destroyMotionTrack(trackId);
+            animating = false;
+            return;
+        }
+        if (m_motionHooks.onStartValueTrack) {
+            if (trackId != 0 && m_motionHooks.onRetargetTrack
+                && m_motionHooks.onRetargetTrack(m_motionHooks.userData, trackId, static_cast<double>(targetVal))) {
+                animating = true;
+                return;
+            }
+            destroyMotionTrack(trackId);
+            trackId = startMotionValueTrack(OutputId{}, MotionEventKind::WorkspaceCube, durMs,
+                                            static_cast<double>(curVal), static_cast<double>(targetVal));
+            if (trackId != 0) {
+                animating = true;
+                return;
+            }
+            curVal = targetVal;
+            animating = false;
+            return;
+        }
+        if (durMs == 0) {
+            curVal = targetVal;
+            animating = false;
+            return;
+        }
+        startVal = curVal;
+        startNs = nowNs;
+        axisDurNs = durNs;
+        animating = true;
+    };
+
+    startOrRetargetAxis(m_workspaceStream.cubeYawDeg, m_workspaceStream.cubeStartYawDeg, cleanYaw,
+                        m_workspaceStream.cubeYawTrackId, m_workspaceStream.cubeYawStartNs,
+                        m_workspaceStream.cubeYawDurationNs, m_workspaceStream.cubeYawAnimating);
+    startOrRetargetAxis(m_workspaceStream.cubePitchDeg, m_workspaceStream.cubeStartPitchDeg, clampedPitch,
+                        m_workspaceStream.cubePitchTrackId, m_workspaceStream.cubePitchStartNs,
+                        m_workspaceStream.cubePitchDurationNs, m_workspaceStream.cubePitchAnimating);
+    damageAllOutputs();
+}
+
 void Compositor::destroyMotionTrack(std::uint64_t& trackId) noexcept
 {
     if (trackId != 0 && m_motionHooks.onDestroyTrack) {
@@ -820,7 +922,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         }
     }
 
-    // 4. Workspace switch slide stream & desktop peek transition.
+    // 4. Workspace switch slide stream, 3D cube/overview springs & desktop peek transition.
     if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
         float evalProgress = 0.0f;
         bool evalActive = false;
@@ -831,6 +933,48 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             destroyMotionTrack(m_workspaceStream.motionTrackId);
         }
         damageAllOutputs();
+    } else if (m_workspaceStream.mode == WorkspaceStreamMode::Cube
+               || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
+        auto stepCubeAxis = [&](float& curVal, float startVal, float targetVal, std::uint64_t& trackId,
+                                std::uint64_t startNs, std::uint64_t durNs, bool& animating) noexcept -> bool {
+            if (!animating) {
+                return false;
+            }
+            float evalVal = curVal;
+            bool evalActive = false;
+            if (stepMotionTrack(trackId, evalVal, evalActive)) {
+                curVal = std::isfinite(evalVal) ? evalVal : targetVal;
+                if (!evalActive) {
+                    curVal = targetVal;
+                    animating = false;
+                    destroyMotionTrack(trackId);
+                }
+                return true;
+            }
+            if (durNs == 0 || (nowNs >= startNs && (nowNs - startNs) >= durNs)) {
+                curVal = targetVal;
+                animating = false;
+                return true;
+            }
+            const float rawT = (nowNs > startNs)
+                ? static_cast<float>(static_cast<double>(nowNs - startNs) / static_cast<double>(durNs))
+                : 0.0f;
+            const float inv = 1.0f - std::clamp(rawT, 0.0f, 1.0f);
+            const float eased = 1.0f - inv * inv * inv;
+            curVal = startVal + (targetVal - startVal) * eased;
+            return true;
+        };
+        const bool yawStepped = stepCubeAxis(m_workspaceStream.cubeYawDeg, m_workspaceStream.cubeStartYawDeg,
+                                             m_workspaceStream.cubeTargetYawDeg, m_workspaceStream.cubeYawTrackId,
+                                             m_workspaceStream.cubeYawStartNs, m_workspaceStream.cubeYawDurationNs,
+                                             m_workspaceStream.cubeYawAnimating);
+        const bool pitchStepped = stepCubeAxis(
+            m_workspaceStream.cubePitchDeg, m_workspaceStream.cubeStartPitchDeg, m_workspaceStream.cubeTargetPitchDeg,
+            m_workspaceStream.cubePitchTrackId, m_workspaceStream.cubePitchStartNs,
+            m_workspaceStream.cubePitchDurationNs, m_workspaceStream.cubePitchAnimating);
+        if (yawStepped || pitchStepped) {
+            damageAllOutputs();
+        }
     }
     if (m_desktopPeek.active) {
         float evalProgress = 0.0f;
@@ -2213,6 +2357,8 @@ void Compositor::setWorkspaceOverview(bool active)
         endInteractiveGrab(/*cancelled=*/true);
     }
     destroyMotionTrack(m_workspaceStream.motionTrackId);
+    resetWorkspaceCubeTracks();
+    m_workspaceStream.cubeDragging = false;
     m_workspaceStream.overviewActive = active;
     m_workspaceStream.mode = active ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
     m_workspaceStream.progress = 1.0f;
@@ -2225,6 +2371,248 @@ void Compositor::setWorkspaceOverview(bool active)
     if (m_effectsObserver.onOverviewChanged) {
         m_effectsObserver.onOverviewChanged(m_effectsObserver.userData, active);
     }
+}
+
+void Compositor::setWorkspaceCube(bool active)
+{
+    if (active && m_sessionLocked) {
+        return;
+    }
+    if (isWorkspaceCubeActive() == active) {
+        return;
+    }
+    if (active && m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    const bool wasOverview = m_workspaceStream.overviewActive;
+    destroyMotionTrack(m_workspaceStream.motionTrackId);
+    resetWorkspaceCubeTracks();
+    m_workspaceStream.cubeDragging = false;
+    m_workspaceStream.overviewActive = false;
+    m_workspaceStream.progress = 1.0f;
+
+    if (active) {
+        m_workspaceStream.mode = WorkspaceStreamMode::Cube;
+        const std::size_t n = m_workspaceOrder.size();
+        std::size_t activeIdx = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (m_workspaceOrder[i] == m_activeWorkspace) {
+                activeIdx = i;
+                break;
+            }
+        }
+        const float faceStep = (n >= 2) ? (360.0f / static_cast<float>(n)) : 0.0f;
+        const float initYaw = static_cast<float>(activeIdx) * faceStep;
+        m_workspaceStream.cubeYawDeg = initYaw;
+        m_workspaceStream.cubeTargetYawDeg = initYaw;
+        m_workspaceStream.cubeStartYawDeg = initYaw;
+        m_workspaceStream.cubePitchDeg = 0.0f;
+        m_workspaceStream.cubeTargetPitchDeg = 0.0f;
+        m_workspaceStream.cubeStartPitchDeg = 0.0f;
+        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+    } else {
+        m_workspaceStream.mode = WorkspaceStreamMode::None;
+        updatePointerAfterGrabOrUnlock(0);
+    }
+    damageAllOutputs();
+    if (wasOverview && m_effectsObserver.onOverviewChanged) {
+        m_effectsObserver.onOverviewChanged(m_effectsObserver.userData, false);
+    }
+}
+
+void Compositor::rotateWorkspaceCubeBy(float deltaYawDeg, float deltaPitchDeg)
+{
+    if (m_sessionLocked
+        || (m_workspaceStream.mode != WorkspaceStreamMode::Cube
+            && m_workspaceStream.mode != WorkspaceStreamMode::Overview3D)) {
+        return;
+    }
+    if (!std::isfinite(deltaYawDeg) || !std::isfinite(deltaPitchDeg)) {
+        return;
+    }
+    m_workspaceStream.cubeDragging = false;
+    const float baseYaw =
+        m_workspaceStream.cubeYawAnimating ? m_workspaceStream.cubeTargetYawDeg : m_workspaceStream.cubeYawDeg;
+    const float basePitch =
+        m_workspaceStream.cubePitchAnimating ? m_workspaceStream.cubeTargetPitchDeg : m_workspaceStream.cubePitchDeg;
+    animateCubeAnglesTo(baseYaw + deltaYawDeg, basePitch + deltaPitchDeg);
+}
+
+void Compositor::rotateWorkspaceCubeToWorkspace(WorkspaceId id)
+{
+    if (m_sessionLocked || m_workspaceStream.mode != WorkspaceStreamMode::Cube || !id.isValid()) {
+        return;
+    }
+    const std::size_t n = m_workspaceOrder.size();
+    if (n == 0) {
+        return;
+    }
+    std::size_t targetIdx = n;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (m_workspaceOrder[i] == id) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx >= n) {
+        return;
+    }
+    m_workspaceStream.cubeDragging = false;
+    const float faceAngle = (n >= 2) ? (static_cast<float>(targetIdx) * 360.0f / static_cast<float>(n)) : 0.0f;
+    const float cur = m_workspaceStream.cubeYawDeg;
+    float delta = std::fmod(faceAngle - cur, 360.0f);
+    if (delta > 180.0f) {
+        delta -= 360.0f;
+    } else if (delta < -180.0f) {
+        delta += 360.0f;
+    }
+    animateCubeAnglesTo(cur + delta, 0.0f);
+}
+
+void Compositor::beginWorkspaceCubeDrag(double globalX, double globalY)
+{
+    if (m_sessionLocked || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return;
+    }
+    if (m_workspaceStream.mode != WorkspaceStreamMode::Cube
+        && m_workspaceStream.mode != WorkspaceStreamMode::Overview3D) {
+        return;
+    }
+    resetWorkspaceCubeTracks();
+    m_workspaceStream.cubeDragging = true;
+    m_workspaceStream.cubeDragLastX = globalX;
+    m_workspaceStream.cubeDragLastY = globalY;
+}
+
+void Compositor::updateWorkspaceCubeDrag(double globalX, double globalY)
+{
+    if (!m_workspaceStream.cubeDragging || m_sessionLocked || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return;
+    }
+    if (m_workspaceStream.mode != WorkspaceStreamMode::Cube
+        && m_workspaceStream.mode != WorkspaceStreamMode::Overview3D) {
+        m_workspaceStream.cubeDragging = false;
+        return;
+    }
+    const double dx = globalX - m_workspaceStream.cubeDragLastX;
+    const double dy = globalY - m_workspaceStream.cubeDragLastY;
+    m_workspaceStream.cubeDragLastX = globalX;
+    m_workspaceStream.cubeDragLastY = globalY;
+
+    constexpr double kDragSensitivityDegPerPx = 0.35;
+    const float maxPitch = (m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) ? 20.0f : 45.0f;
+    m_workspaceStream.cubeYawDeg -= static_cast<float>(dx * kDragSensitivityDegPerPx);
+    m_workspaceStream.cubePitchDeg = std::clamp(
+        m_workspaceStream.cubePitchDeg + static_cast<float>(dy * kDragSensitivityDegPerPx * 0.5), -maxPitch, maxPitch);
+    m_workspaceStream.cubeTargetYawDeg = m_workspaceStream.cubeYawDeg;
+    m_workspaceStream.cubeTargetPitchDeg = m_workspaceStream.cubePitchDeg;
+    damageAllOutputs();
+}
+
+void Compositor::endWorkspaceCubeDrag()
+{
+    if (!m_workspaceStream.cubeDragging) {
+        return;
+    }
+    m_workspaceStream.cubeDragging = false;
+    if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
+        const std::size_t n = m_workspaceOrder.size();
+        if (n >= 2) {
+            const float step = 360.0f / static_cast<float>(n);
+            const float nearestYaw = std::round(m_workspaceStream.cubeYawDeg / step) * step;
+            animateCubeAnglesTo(nearestYaw, 0.0f);
+        } else {
+            animateCubeAnglesTo(0.0f, 0.0f);
+        }
+    } else if (m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
+        animateCubeAnglesTo(0.0f, 0.0f);
+    }
+}
+
+void Compositor::setWorkspaceOverview3D(bool active)
+{
+    if (active && m_sessionLocked) {
+        return;
+    }
+    if (isWorkspaceOverview3DActive() == active) {
+        return;
+    }
+    if (active && m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    const bool wasOverview = m_workspaceStream.overviewActive;
+    destroyMotionTrack(m_workspaceStream.motionTrackId);
+    resetWorkspaceCubeTracks();
+    m_workspaceStream.cubeDragging = false;
+    m_workspaceStream.overviewActive = false;
+    m_workspaceStream.progress = 1.0f;
+
+    if (active) {
+        m_workspaceStream.mode = WorkspaceStreamMode::Overview3D;
+        m_workspaceStream.cubeYawDeg = 0.0f;
+        m_workspaceStream.cubeTargetYawDeg = 0.0f;
+        m_workspaceStream.cubeStartYawDeg = 0.0f;
+        m_workspaceStream.cubePitchDeg = 0.0f;
+        m_workspaceStream.cubeTargetPitchDeg = 0.0f;
+        m_workspaceStream.cubeStartPitchDeg = 0.0f;
+        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+    } else {
+        m_workspaceStream.mode = WorkspaceStreamMode::None;
+        updatePointerAfterGrabOrUnlock(0);
+    }
+    damageAllOutputs();
+    if (wasOverview && m_effectsObserver.onOverviewChanged) {
+        m_effectsObserver.onOverviewChanged(m_effectsObserver.userData, false);
+    }
+}
+
+bool Compositor::hitTestWorkspaceStream3D(double globalX, double globalY, WorkspaceId& outWorkspace, double& outLocalX,
+                                          double& outLocalY) const
+{
+    outWorkspace = WorkspaceId{};
+    outLocalX = 0.0;
+    outLocalY = 0.0;
+    if (m_sessionLocked || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return false;
+    }
+    if (m_workspaceStream.mode != WorkspaceStreamMode::Cube
+        && m_workspaceStream.mode != WorkspaceStreamMode::Overview3D) {
+        return false;
+    }
+    const auto gx = static_cast<std::int32_t>(std::floor(globalX));
+    const auto gy = static_cast<std::int32_t>(std::floor(globalY));
+    std::vector<WorkspaceCubeFace> faces;
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (!oh || !oh->enabled || !oh->logicalGeometry.contains(gx, gy)) {
+            continue;
+        }
+        if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
+            m_workspaceStream.computeCubeFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+        } else {
+            m_workspaceStream.computeOverview3DFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+        }
+        return WorkspaceStreamState::hitTestFaces(faces, globalX, globalY, outWorkspace, outLocalX, outLocalY);
+    }
+    return false;
+}
+
+bool Compositor::handleWorkspaceStream3DClick(double globalX, double globalY)
+{
+    WorkspaceId hitWs;
+    double lx = 0.0;
+    double ly = 0.0;
+    if (!hitTestWorkspaceStream3D(globalX, globalY, hitWs, lx, ly) || !hitWs.isValid()) {
+        return false;
+    }
+    // Activate before exiting 3D mode so activateWorkspace does not launch a 2D SwitchSlide on exit.
+    (void)activateWorkspace(hitWs);
+    if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
+        setWorkspaceCube(false);
+    } else if (m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
+        setWorkspaceOverview3D(false);
+    }
+    return true;
 }
 
 bool Compositor::handleOverviewClick(double globalX, double globalY)
@@ -2641,6 +3029,172 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         return;
     }
 
+    auto emitWorkspaceOffscreenPass = [&](WorkspaceId wsId, std::int32_t rtW, std::int32_t rtH, double effScale,
+                                          PassStageKind stageKind, const std::pmr::vector<DrawListEntry>& bgList,
+                                          const std::pmr::vector<DrawListEntry>& bottomList,
+                                          std::pmr::vector<DrawListEntry>& childScratch) noexcept -> std::uint32_t {
+        const std::uint32_t targetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
+        OffscreenPassPlan offPass(arena.resource());
+        offPass.output = outputId;
+        offPass.targetId = targetId;
+        offPass.stageKind = stageKind;
+        offPass.pixelWidth = rtW;
+        offPass.pixelHeight = rtH;
+        offPass.scale = effScale;
+        offPass.clearColor = m_backgroundColor;
+
+        for (const DrawListEntry& e : bgList) {
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, effScale, m_effectsConfig.analyticShadows,
+                                  offPass.draws);
+        }
+        for (const DrawListEntry& e : bottomList) {
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, effScale, m_effectsConfig.analyticShadows,
+                                  offPass.draws);
+        }
+
+        for (const ViewId vid : m_stackingOrder) {
+            const ViewHot* const vh = m_views.hot(vid);
+            if (!vh || !vh->mapped || vh->minimized || !vh->viewRootNode.isValid()) {
+                continue;
+            }
+            if (!vh->sticky && vh->workspace != wsId) {
+                continue;
+            }
+            if (vh->tabGroup.isValid()) {
+                if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup); tgh && tgh->activeView != vid) {
+                    continue;
+                }
+            }
+            const NodeHot* const rootHot = m_scene.hot(vh->viewRootNode);
+            if (!rootHot) {
+                continue;
+            }
+            const std::int32_t vx = rootHot->localGeometry.x;
+            const std::int32_t vy = rootHot->localGeometry.y;
+            const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
+            NodeId child = rootHot->firstChild;
+            while (child.isValid()) {
+                const NodeHot* const ch = m_scene.hot(child);
+                if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
+                    m_scene.flatten(child, localClip, childScratch);
+                    for (DrawListEntry& de : childScratch) {
+                        de.globalGeometry = de.globalGeometry.translated(vx, vy);
+                        if (!de.cutoutGlobalGeometry.isEmpty()) {
+                            de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
+                        }
+                        de.opacity *= rootHot->opacity;
+                        appendDrawEntryScaled(*this, de, oh->logicalGeometry, effScale, m_effectsConfig.analyticShadows,
+                                              offPass.draws);
+                    }
+                }
+                child = ch ? ch->nextSibling : NodeId{};
+            }
+        }
+        outPlan.offscreenPasses.push_back(std::move(offPass));
+        return targetId;
+    };
+
+    if (m_workspaceStream.mode == WorkspaceStreamMode::Cube
+        || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
+        std::vector<WorkspaceCubeFace> faces;
+        if (m_workspaceStream.mode == WorkspaceStreamMode::Cube) {
+            m_workspaceStream.computeCubeFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+        } else {
+            m_workspaceStream.computeOverview3DFaces(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, faces);
+        }
+        if (faces.empty()) {
+            return;
+        }
+
+        auto bgEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+        auto bottomEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+        if (m_layerBackground.isValid()) {
+            m_scene.flatten(m_layerBackground, oh->logicalGeometry, bgEntries);
+        }
+        if (m_layerBottom.isValid()) {
+            m_scene.flatten(m_layerBottom, oh->logicalGeometry, bottomEntries);
+        }
+        auto childEntries = arena.makeVector<DrawListEntry>(32);
+
+        OutputFramePlan outPass(arena.resource());
+        outPass.output = outputId;
+        outPass.pixelWidth = oh->pixelWidth;
+        outPass.pixelHeight = oh->pixelHeight;
+        outPass.scale = oh->fractionalScale;
+        outPass.transform = oh->transform;
+        populatePlanAccessibilityFields(*oh, outPass);
+        outPass.backgroundColor = {0.03f, 0.04f, 0.07f, 1.0f};
+        const RectI fullPx{0, 0, oh->pixelWidth, oh->pixelHeight};
+        outPass.renderDamagePx.add(fullPx);
+        outPass.fbDamageClipsPx.add(fullPx);
+        outPass.clearDamagePx.add(fullPx);
+        outPass.needsBackgroundClear = true;
+        outPass.needsDepthBuffer = true;
+
+        const bool isOverview3D = (m_workspaceStream.mode == WorkspaceStreamMode::Overview3D);
+        if (isOverview3D) {
+            // Sort Overview3D cards back-to-front so blended rounded corners compose cleanly without clipping.
+            std::stable_sort(faces.begin(), faces.end(),
+                             [](const WorkspaceCubeFace& a, const WorkspaceCubeFace& b) noexcept {
+                                 return a.transform.translateZ < b.transform.translateZ;
+                             });
+        }
+
+        outPass.quad3Ds.reserve(faces.size());
+        outPass.draws.reserve(faces.size() + 1);
+        for (const WorkspaceCubeFace& face : faces) {
+            if (!isOverview3D && face.transform.backfaceCull) {
+                const std::array<float, 16> m = face.transform.computeModelMatrix(face.logicalBounds);
+                const double d = static_cast<double>(face.transform.cameraDistancePx);
+                const bool isBackFacing = (std::isfinite(d) && d > 1e-3)
+                    ? ((static_cast<double>(face.transform.translateX) * static_cast<double>(m[8])
+                        + static_cast<double>(face.transform.translateY) * static_cast<double>(m[9])
+                        + (static_cast<double>(face.transform.translateZ) - d) * static_cast<double>(m[10]))
+                       >= 0.0)
+                    : (static_cast<double>(m[10]) <= 0.0);
+                if (isBackFacing) {
+                    continue;
+                }
+            }
+
+            const float rtScale = isOverview3D
+                ? std::clamp(std::max(face.transform.scaleX, face.transform.scaleY) * 1.15f, 0.15f, 1.0f)
+                : 1.0f;
+            const std::int32_t passW =
+                std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(oh->pixelWidth * rtScale)));
+            const std::int32_t passH =
+                std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(oh->pixelHeight * rtScale)));
+            const double passEffScale = oh->fractionalScale * static_cast<double>(rtScale);
+            const std::uint32_t targetId =
+                emitWorkspaceOffscreenPass(face.workspace, passW, passH, passEffScale, PassStageKind::WorkspaceStream,
+                                           bgEntries, bottomEntries, childEntries);
+
+            QuadDrawItem faceItem;
+            faceItem.op = DrawOpKind::Quad3D;
+            faceItem.offscreenTargetId = targetId;
+            faceItem.dstPixels = fullPx;
+            faceItem.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+            faceItem.colorRgba = {1.0f, 1.0f, 1.0f, 1.0f};
+            faceItem.opacity = std::clamp(face.transform.opacity, 0.0f, 1.0f);
+            faceItem.opaque = (!isOverview3D && faceItem.opacity >= 0.999f);
+            if (isOverview3D) {
+                const double scaledRad =
+                    (8.0 * oh->fractionalScale) / static_cast<double>(std::max(face.transform.scaleX, 0.15f));
+                const auto cardCornerRad =
+                    static_cast<std::uint16_t>(std::clamp<long>(std::lround(scaledRad), 0, 65535));
+                faceItem.cornerRadiiPx = {cardCornerRad, cardCornerRad, cardCornerRad, cardCornerRad};
+            }
+            faceItem.quad3DIndex = static_cast<std::int32_t>(outPass.quad3Ds.size());
+            outPass.quad3Ds.push_back(Quad3DData::fromTransform3D(
+                face.transform, face.logicalBounds, oh->logicalGeometry, oh->fractionalScale, face.shadingFactor));
+            outPass.draws.push_back(faceItem);
+        }
+
+        appendSoftwareCursorDraw(outputId, *oh, outPass);
+        outPlan.outputPasses.push_back(std::move(outPass));
+        return;
+    }
+
     std::vector<WorkspaceStreamTile> tiles;
     if (m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
         WorkspaceStreamState::computeOverviewLayout(m_workspaceOrder, m_activeWorkspace, oh->logicalGeometry, tiles);
@@ -2664,70 +3218,13 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
 
     auto childEntries = arena.makeVector<DrawListEntry>(32);
     for (WorkspaceStreamTile& tile : tiles) {
-        tile.offscreenTargetId = static_cast<std::uint32_t>(outPlan.offscreenPasses.size()) + 1u;
         const std::int32_t rtW =
             std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(oh->pixelWidth * tile.zoomScale)));
         const std::int32_t rtH =
             std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(oh->pixelHeight * tile.zoomScale)));
         const double effScale = oh->fractionalScale * static_cast<double>(tile.zoomScale);
-
-        OffscreenPassPlan offPass(arena.resource());
-        offPass.targetId = tile.offscreenTargetId;
-        offPass.pixelWidth = rtW;
-        offPass.pixelHeight = rtH;
-        offPass.clearColor = m_backgroundColor;
-
-        for (const DrawListEntry& e : bgEntries) {
-            appendDrawEntryScaled(*this, e, oh->logicalGeometry, effScale, m_effectsConfig.analyticShadows,
-                                  offPass.draws);
-        }
-        for (const DrawListEntry& e : bottomEntries) {
-            appendDrawEntryScaled(*this, e, oh->logicalGeometry, effScale, m_effectsConfig.analyticShadows,
-                                  offPass.draws);
-        }
-
-        // Render mapped views belonging to tile.workspace (or sticky views) in stacking order,
-        // flattening each child of viewRootNode so child wl_subsurfaces, clips, and opacities stay intact
-        // even while inactive workspaces' viewRootNodes are disabled.
-        for (const ViewId vid : m_stackingOrder) {
-            const ViewHot* const vh = m_views.hot(vid);
-            if (!vh || !vh->mapped || vh->minimized || !vh->viewRootNode.isValid()) {
-                continue;
-            }
-            if (!vh->sticky && vh->workspace != tile.workspace) {
-                continue;
-            }
-            if (vh->tabGroup.isValid()) {
-                if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup); tgh && tgh->activeView != vid) {
-                    continue;
-                }
-            }
-            const NodeHot* const rootHot = m_scene.hot(vh->viewRootNode);
-            if (!rootHot) {
-                continue;
-            }
-            const std::int32_t vx = rootHot->localGeometry.x;
-            const std::int32_t vy = rootHot->localGeometry.y;
-            const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
-            NodeId child = rootHot->firstChild;
-            while (child.isValid()) {
-                const NodeHot* const ch = m_scene.hot(child);
-                if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
-                    m_scene.flatten(child, localClip, childEntries);
-                    for (DrawListEntry& de : childEntries) {
-                        de.globalGeometry = de.globalGeometry.translated(vx, vy);
-                        if (!de.cutoutGlobalGeometry.isEmpty()) {
-                            de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
-                        }
-                        de.opacity *= rootHot->opacity;
-                        appendDrawEntryScaled(*this, de, oh->logicalGeometry, effScale, m_effectsConfig.analyticShadows,
-                                              offPass.draws);
-                    }
-                }
-                child = ch ? ch->nextSibling : NodeId{};
-            }
-        }
-        outPlan.offscreenPasses.push_back(std::move(offPass));
+        tile.offscreenTargetId = emitWorkspaceOffscreenPass(
+            tile.workspace, rtW, rtH, effScale, PassStageKind::WorkspaceStream, bgEntries, bottomEntries, childEntries);
     }
 
     // Build final output pass compositing the workspace stream tiles.

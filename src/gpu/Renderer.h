@@ -250,6 +250,9 @@ public:
         return m_rtPool;
     }
 
+    /// Total active on-demand depth-stencil attachments across swapchains and pooled targets (0 when 2D idle).
+    [[nodiscard]] std::size_t activeDepthAttachmentCount() const noexcept;
+
     /// Current monotonic frame serial (useful for deferred GPU resource retirement).
     [[nodiscard]] std::uint64_t frameSerial() const noexcept
     {
@@ -369,6 +372,19 @@ private:
     };
     static_assert(sizeof(ColorParamsStd140) == 256);
 
+    struct alignas(16) Quad3DParamsStd140
+    {
+        float modelMatrix[16];
+        float dstRectPx[4];
+        float outputSizePx[4];
+        float cameraParams[4];
+        float srcUv[4];
+        float colorRgba[4];
+        float cornerRadiiPx[4];
+        std::int32_t flags[4];
+    };
+    static_assert(sizeof(Quad3DParamsStd140) == 176);
+
     enum class PipelineKind : std::uint8_t {
         Solid = 0,
         Textured = 1,
@@ -382,6 +398,8 @@ private:
         YuvTextured = 9,
         HdrEncode = 10,
         AccessibilityZoom = 11,
+        Quad3DCullBack = 12,
+        Quad3DNoCull = 13,
     };
 
     struct StaticBlurCacheEntry
@@ -472,6 +490,8 @@ private:
         bool useColorShader = false;
         bool useYuvShader = false;
         bool isCustomShader = false;
+        bool quad3dBackfaceCull = true;
+        bool useWhiteFallback = false;
     };
 
     struct AcquiredTarget
@@ -552,6 +572,8 @@ private:
                                  QuadParamsStd140& outParams) const noexcept;
     void fillWobblyParams(const QuadDrawItem& item, const WobblyMeshPixels& mesh, std::int32_t rtWidth,
                           std::int32_t rtHeight, WobblyParamsStd140& outParams) const noexcept;
+    void fillQuad3DParams(const QuadDrawItem& item, const Quad3DData& data, std::int32_t rtWidth, std::int32_t rtHeight,
+                          Quad3DParamsStd140& outParams) const noexcept;
     static std::uint64_t handleCaptureViewSnapshot(void* userData, ViewId viewId);
     static void handleReleaseSnapshot(void* userData, std::uint64_t textureId);
     static bool handleCaptureViewComposite(void* userData, ViewId viewId, SnapshotCaptureFlags flags,
@@ -674,6 +696,8 @@ private:
     QShader m_hdrEncodeFrag;
     QShader m_yuvQuadFrag;
     QShader m_accessibilityZoomFrag;
+    QShader m_quad3dVert;
+    QShader m_quad3dFrag;
 
     std::unique_ptr<QRhiBuffer> m_quadVbo;
     std::unique_ptr<QRhiBuffer> m_wobblyVbo;
@@ -690,6 +714,7 @@ private:
 
     std::unique_ptr<QRhiBuffer> m_ubo;
     std::unique_ptr<QRhiShaderResourceBindings> m_solidSrb;
+    std::unique_ptr<QRhiShaderResourceBindings> m_whiteFallbackSrb;
     std::uint32_t m_uboStride = 256;
     std::size_t m_uboCapacityDraws = 0;
     std::uint64_t m_uboGeneration = 0;

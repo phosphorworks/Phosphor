@@ -1735,9 +1735,16 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         const RectI frameLogical = expandBuiltInSsdFrame(viewFrameLogical(*m_compositor, vid), chain);
         if (!frameLogical.isEmpty()) {
             const std::int32_t pad = chain.paddingLogical;
-            const RectI padded{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
-                               frameLogical.height + 2 * pad};
-            m_compositor->damageGlobalRect(padded);
+            RectI damageRect{frameLogical.x - pad, frameLogical.y - pad, frameLogical.width + 2 * pad,
+                             frameLogical.height + 2 * pad};
+            if (const Transform3DState* const tr3d = m_compositor->activeTransform3DForView(vid);
+                tr3d && !tr3d->isIdentity() && !vh->geometry.isEmpty()) {
+                const RectI projected = tr3d->projectedBounds(vh->geometry, damageRect);
+                if (!projected.isEmpty()) {
+                    damageRect = projected;
+                }
+            }
+            m_compositor->damageGlobalRect(damageRect);
         }
     }
 }
@@ -1890,6 +1897,16 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 needFullRebuild = true;
                 break;
             }
+            if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
+                tr3d && !tr3d->isIdentity()) {
+                const RectI projLogical = tr3d->projectedBounds(vh->geometry, grp.canvasLogical);
+                const RectI clampedProj = surfaceLogicalRectToOutputPx(projLogical, outLogical, effScale)
+                                              .intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
+                if (!clampedProj.isEmpty() && !surfaceDamageRegionCoversRect(outputPlan.renderDamagePx, clampedProj)) {
+                    needFullRebuild = true;
+                    break;
+                }
+            }
             if (grp.chain.paddingLogical > 0 || grp.chain.builtinSsdBorderWidth > 0) {
                 const RectI clampedCanvas =
                     grp.canvasPx.intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
@@ -2000,9 +2017,12 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             cur = nh->parent;
         }
 
+        const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
+        const bool hasActive3D = (tr3d != nullptr && !tr3d->isIdentity());
+
         // Lift a single non-distorting stage or tiled shared Dual-Kawase glass directly onto the main pass.
-        if (stageCount == 1 && !grp.chain.fromBuiltinSsd && grp.chain.paddingLogical == 0 && grp.drawIndices.size() == 1
-            && canLiftDirectSurface(compositor, grp.viewId)) {
+        if (!hasActive3D && stageCount == 1 && !grp.chain.fromBuiltinSsd && grp.chain.paddingLogical == 0
+            && grp.drawIndices.size() == 1 && canLiftDirectSurface(compositor, grp.viewId)) {
             const QuadDrawItem& rawItem = outputPlan.draws[grp.drawIndices[0]];
             const bool identityUv = std::abs(rawItem.srcUv[0]) <= 1e-4f && std::abs(rawItem.srcUv[1]) <= 1e-4f
                 && std::abs(rawItem.srcUv[2] - 1.0f) <= 1e-4f && std::abs(rawItem.srcUv[3] - 1.0f) <= 1e-4f;
@@ -2070,7 +2090,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         // pass.
         bool canLiftMainPassLayers = false;
         bool emitNonSsdBorderOverlay = true;
-        if (grp.chain.fromBuiltinSsd) {
+        if (hasActive3D) {
+            canLiftMainPassLayers = false;
+        } else if (grp.chain.fromBuiltinSsd) {
             canLiftMainPassLayers = (viewOpacity >= 0.999f);
             for (const ResolvedStage& st : grp.chain.stages) {
                 if (!isUnderlayHaloStage(st) && st.effect.id != QLatin1StringView("border")) {
@@ -2222,15 +2244,20 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             && cacheEntry.texture != nullptr && cacheEntry.key == cacheKey
             && completedCopySerial > cacheEntry.expectedCopySerialAfter;
 
-        // Fast path 1: All-static composite cache hit -> single ExternalTexture quad, zero shader stages!
+        // Fast path 1: All-static composite cache hit -> single quad, zero shader stages.
         if (cacheHit && leadingStatic == stageCount) {
             QuadDrawItem cachedQuad;
-            cachedQuad.op = DrawOpKind::ExternalTexture;
+            cachedQuad.op = hasActive3D ? DrawOpKind::Quad3D : DrawOpKind::ExternalTexture;
             cachedQuad.externalTextureId = cacheEntry.externalId;
             cachedQuad.dstPixels = grp.canvasPx;
             cachedQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
-            cachedQuad.opacity = 1.0f;
+            cachedQuad.opacity = hasActive3D ? std::clamp(tr3d->opacity, 0.0f, 1.0f) : 1.0f;
             cachedQuad.opaque = false;
+            if (hasActive3D) {
+                cachedQuad.quad3DIndex = static_cast<std::int32_t>(outputPlan.quad3Ds.size());
+                outputPlan.quad3Ds.push_back(Quad3DData::fromTransform3D(*tr3d, vh->geometry, outLogical, effScale));
+                outputPlan.needsDepthBuffer = true;
+            }
             rebuiltDraws.push_back(cachedQuad);
             ++m_staticCompositeCacheHits;
             ++m_augmentedChainCount;
@@ -2295,7 +2322,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                                      outputPlan.backgroundColor[2], 1.0f};
 
                 for (const QuadDrawItem& belowItem : rebuiltDraws) {
-                    if (!belowItem.dstPixels.intersects(grp.canvasPx)) {
+                    if (belowItem.op == DrawOpKind::Quad3D || !belowItem.dstPixels.intersects(grp.canvasPx)) {
                         continue;
                     }
                     QuadDrawItem copy = belowItem;
@@ -2339,7 +2366,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             const ResolvedStage& stage = grp.chain.stages[static_cast<std::size_t>(s)];
             const bool isFinalStage = (s + 1 == stageCount);
             const bool isCacheCopyStage = willCachePrefix && (s + 1 == leadingStatic) && (cacheCopyExtId != 0);
-            const bool renderIntoOffscreen = !isFinalStage || isCacheCopyStage;
+            const bool renderIntoOffscreen = !isFinalStage || isCacheCopyStage || hasActive3D;
 
             CustomShaderDrawData cd;
             populateStageCustomDraw(compositor, grp.viewId, stage, static_cast<std::size_t>(s), grp.canvasPx,
@@ -2419,12 +2446,18 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
                 if (isFinalStage) {
                     QuadDrawItem presentQuad;
-                    presentQuad.op = DrawOpKind::OffscreenTexture;
+                    presentQuad.op = hasActive3D ? DrawOpKind::Quad3D : DrawOpKind::OffscreenTexture;
                     presentQuad.offscreenTargetId = stageTargetId;
                     presentQuad.dstPixels = grp.canvasPx;
                     presentQuad.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
-                    presentQuad.opacity = 1.0f;
+                    presentQuad.opacity = hasActive3D ? std::clamp(tr3d->opacity, 0.0f, 1.0f) : 1.0f;
                     presentQuad.opaque = false;
+                    if (hasActive3D) {
+                        presentQuad.quad3DIndex = static_cast<std::int32_t>(outputPlan.quad3Ds.size());
+                        outputPlan.quad3Ds.push_back(
+                            Quad3DData::fromTransform3D(*tr3d, vh->geometry, outLogical, effScale));
+                        outputPlan.needsDepthBuffer = true;
+                    }
                     rebuiltDraws.push_back(presentQuad);
                 }
             } else {
