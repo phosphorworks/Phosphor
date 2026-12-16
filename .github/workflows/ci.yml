@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Pull request and main CI. The jobs (Arch, Arch Clang, Lint) come from the
+# Pull request and main CI. The jobs (Arch, Arch Clang, Lint, Nix) come from the
 # shared C++ CI workflow in the workspace repository (.github/workflows/cpp-ci.yml).
 # This file passes only what differs for Phosphor.
 #
-# phosphor-libs, phosphor-engine-libs, and phosphor-components come from the
-# commits pinned in cmake/PhosphorCompositorDependencies.cmake. Nix jobs stay
-# disabled until Phosphor adds a flake.nix.
+# phosphor-libs, phosphor-engine-libs, phosphor-components, and
+# phosphor-shader-packs come from the commits pinned in
+# cmake/PhosphorCompositorDependencies.cmake. The Nix package builds
+# phosphor-libs as its own derivation, which the shared CI caches.
 
 name: CI
 
@@ -36,5 +37,15 @@ jobs:
       pin-file: cmake/PhosphorCompositorDependencies.cmake
       # Run in the suite CI images of the packaging repository.
       ci-images: true
-      nix: false
+      nix: true
+      nix-timeout: 90
+      nix-verify: |
+        test -x result/bin/phosphor || { echo "::error::the package installed no phosphor binary"; exit 1; }
+        test -x result/bin/phosphorctl || { echo "::error::the package installed no phosphorctl binary"; exit 1; }
+        test -e result/share/wayland-sessions/phosphor.desktop || { echo "::error::the package installed no wayland session desktop file"; exit 1; }
+        test -d result/share/phosphor-works/shaders/animations || { echo "::error::the package installed no animation shader packs"; exit 1; }
+        grep -a -q -E '/nix/store/[a-z0-9]{32}-phosphor-libs-[0-9a-f]{40}/lib' result/bin/.phosphor-wrapped \
+          || { echo "::error::phosphor loads no library of a phosphor-libs derivation"; exit 1; }
+        result/bin/phosphor --version
+        result/bin/phosphorctl --version
       build-timeout: 90

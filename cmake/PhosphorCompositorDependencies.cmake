@@ -204,6 +204,16 @@ function(phosphor_compositor_fetch_dependency name)
     set(${name}_SOURCE_DIR "${${name}_SOURCE_DIR}" PARENT_SCOPE)
 endfunction()
 
+option(PHOSPHOR_LIBS_INSTALLED
+    "Link an installed phosphor-libs, built from the pinned commit, instead of building the pinned tree" OFF)
+
+set(PHOSPHOR_COMPOSITOR_PHOSPHOR_PACKAGES
+    PhosphorAnimation PhosphorAudio PhosphorCompositor PhosphorConfig PhosphorControl PhosphorDBus PhosphorFsLoader
+    PhosphorGeometry PhosphorIdentity PhosphorIpc PhosphorLayer PhosphorLayoutApi PhosphorOverlay PhosphorPaths
+    PhosphorPointer PhosphorProtocol PhosphorRegistry PhosphorRendering PhosphorRules PhosphorScreens
+    PhosphorScripting PhosphorServiceIdle PhosphorShaders PhosphorShellPatterns PhosphorShortcuts PhosphorSurface
+    PhosphorSurfaceQuick PhosphorSurfaces PhosphorWayland)
+
 macro(phosphor_compositor_add_phosphor_libs)
     if(TARGET PhosphorIpc::PhosphorIpc AND TARGET PhosphorIpc::PhosphorIpcCli
        AND TARGET PhosphorShortcuts::PhosphorShortcuts AND TARGET PhosphorCompositor::PhosphorCompositor
@@ -212,7 +222,14 @@ macro(phosphor_compositor_add_phosphor_libs)
     else()
         set(PHOSPHORSHORTCUTS_USE_KGLOBALACCEL OFF)
         set(PHOSPHOR_EMBED_APP "phosphor")
-        if(PHOSPHOR_DEPS_ARCHIVES)
+        if(PHOSPHOR_LIBS_INSTALLED)
+            foreach(_phosphor_package IN LISTS PHOSPHOR_COMPOSITOR_PHOSPHOR_PACKAGES)
+                find_package(${_phosphor_package} CONFIG REQUIRED)
+            endforeach()
+            message(STATUS "Phosphor: links installed phosphor-libs in ${PhosphorPaths_DIR}")
+            phosphor_compositor_fetch_dependency(phosphor-libs)
+            set(PHOSPHOR_LIBS_CMAKE_DIR "${phosphor-libs_SOURCE_DIR}/cmake")
+        elseif(PHOSPHOR_DEPS_ARCHIVES)
             phosphor_compositor_fetch_dependency(phosphor-libs)
             set(phosphor-libs_BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/phosphor-libs-build")
             add_subdirectory("${phosphor-libs_SOURCE_DIR}" "${phosphor-libs_BINARY_DIR}")
