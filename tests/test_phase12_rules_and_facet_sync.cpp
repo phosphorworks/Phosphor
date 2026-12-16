@@ -1057,20 +1057,20 @@ private Q_SLOTS:
         QVERIFY(comp.setViewGeometry(vid, RectI{80, 80, 240, 180}));
         client.pump(comp);
 
-        // Apply SetBorderVisible(true) + SetBorderWidth(6) + SetBorderRadius(10) + SetBorderColorActive("accent").
-        PhosphorRules::Rule borderRule = makeAppRule(
-            QStringLiteral("BorderRule"), 100, QStringLiteral("deco.app"),
-            {
-                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderVisible),
-                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
-                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderWidth),
-                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 6.0}}},
-                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderRadius),
-                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 10.0}}},
-                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderColorActive),
-                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value,
-                                                       QString(PhosphorEngineRules::BorderColorToken::Accent)}}},
-            });
+        // Apply SetBorderVisible(true) + SetBorderWidth(6) + SetBorderRadius(10) + SetBorderColorActive("#ff4fd8").
+        PhosphorRules::Rule borderRule =
+            makeAppRule(QStringLiteral("BorderRule"), 100, QStringLiteral("deco.app"),
+                        {
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderVisible),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderWidth),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 6.0}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderRadius),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 10.0}}},
+                            PhosphorRules::RuleAction{
+                                QString(PhosphorEngineRules::ActionType::SetBorderColorActive),
+                                QJsonObject{{PhosphorEngineRules::ActionParam::Value, QStringLiteral("#ff4fd8")}}},
+                        });
         QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({borderRule})));
         QCoreApplication::processEvents();
 
@@ -1081,6 +1081,247 @@ private Q_SLOTS:
         }
         QVERIFY(surf->augmentedChainCount() > chainsBefore);
         QVERIFY(!comp.isViewDecorationsExcluded(vid));
+
+        // Explicit hex border color must override border/metadata.json useSystemAccent default.
+        QImage borderImg;
+        QVERIFY(renderer.captureOutput(comp, oid, borderImg));
+        QVERIFY(!borderImg.isNull());
+        // Sample the top border edge midpoint (x = 200, y = 82 inside frame [80, 80, 240, 180]).
+        const QRgb borderPx = borderImg.pixel(200, 82);
+        QVERIFY2(qRed(borderPx) >= 200 && qBlue(borderPx) >= 170 && qGreen(borderPx) <= 120,
+                 qPrintable(QStringLiteral("Expected magenta border (#ff4fd8), got RGB=(%1,%2,%3)")
+                                .arg(qRed(borderPx))
+                                .arg(qGreen(borderPx))
+                                .arg(qBlue(borderPx))));
+
+        // SetBorderColorActive("accent") and SetBorderColorInactive("accent") resolve live theme accent/inactive
+        // colors.
+        {
+            PhosphorSurfaceShaders::SurfaceThemeColors theme;
+            theme.accent = QColor(QStringLiteral("#ffe09020"));
+            theme.inactive = QColor(QStringLiteral("#ff405070"));
+            surf->setThemeColors(theme);
+
+            PhosphorRules::Rule accentRule = makeAppRule(
+                QStringLiteral("AccentBorderRule"), 105, QStringLiteral("deco.app"),
+                {
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderVisible),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderWidth),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value, 6.0}}},
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderColorActive),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value,
+                                                           QString(PhosphorEngineRules::BorderColorToken::Accent)}}},
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderColorInactive),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value,
+                                                           QString(PhosphorEngineRules::BorderColorToken::Accent)}}},
+                });
+            QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({accentRule})));
+            QCoreApplication::processEvents();
+            comp.focusView(vid);
+            QVERIFY(renderer.renderFrame(comp, 102, /*forceRenderAll=*/true));
+            if (gpu.rhi()) {
+                gpu.rhi()->finish();
+            }
+            QImage activeAccentImg;
+            QVERIFY(renderer.captureOutput(comp, oid, activeAccentImg));
+            const QRgb activeAccentPx = activeAccentImg.pixel(200, 82);
+            QVERIFY2(qRed(activeAccentPx) >= 190 && qGreen(activeAccentPx) >= 110 && qBlue(activeAccentPx) <= 80,
+                     qPrintable(QStringLiteral("Expected active theme accent (#e09020), got RGB=(%1,%2,%3)")
+                                    .arg(qRed(activeAccentPx))
+                                    .arg(qGreen(activeAccentPx))
+                                    .arg(qBlue(activeAccentPx))));
+
+            // Unfocus vid so inactiveColor takes effect and resolves m_themeColors.inactive (#405070).
+            comp.focusView(ViewId{});
+            QVERIFY(renderer.renderFrame(comp, 104, /*forceRenderAll=*/true));
+            if (gpu.rhi()) {
+                gpu.rhi()->finish();
+            }
+            QImage inactiveAccentImg;
+            QVERIFY(renderer.captureOutput(comp, oid, inactiveAccentImg));
+            const QRgb inactiveAccentPx = inactiveAccentImg.pixel(200, 82);
+            QVERIFY2(qRed(inactiveAccentPx) <= 100 && qBlue(inactiveAccentPx) >= 80 && qBlue(inactiveAccentPx) <= 150,
+                     qPrintable(QStringLiteral("Expected inactive theme color (#405070), got RGB=(%1,%2,%3)")
+                                    .arg(qRed(inactiveAccentPx))
+                                    .arg(qGreen(inactiveAccentPx))
+                                    .arg(qBlue(inactiveAccentPx))));
+
+            // Inactive-only hex override must preserve live theme active accent instead of metadata #ff3daee9.
+            PhosphorRules::Rule inactiveOnlyRule =
+                makeAppRule(QStringLiteral("InactiveHexRule"), 106, QStringLiteral("deco.app"),
+                            {
+                                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderVisible),
+                                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderWidth),
+                                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 6.0}}},
+                                PhosphorRules::RuleAction{
+                                    QString(PhosphorEngineRules::ActionType::SetBorderColorInactive),
+                                    QJsonObject{{PhosphorEngineRules::ActionParam::Value, QStringLiteral("#22dd44")}}},
+                            });
+            QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({inactiveOnlyRule})));
+            QCoreApplication::processEvents();
+            comp.focusView(vid);
+            QVERIFY(renderer.renderFrame(comp, 105, /*forceRenderAll=*/true));
+            if (gpu.rhi()) {
+                gpu.rhi()->finish();
+            }
+            QImage preservedActiveImg;
+            QVERIFY(renderer.captureOutput(comp, oid, preservedActiveImg));
+            const QRgb preservedActivePx = preservedActiveImg.pixel(200, 82);
+            QVERIFY2(qRed(preservedActivePx) >= 190 && qGreen(preservedActivePx) >= 110
+                         && qBlue(preservedActivePx) <= 80,
+                     qPrintable(QStringLiteral("Expected preserved active theme accent (#e09020), got RGB=(%1,%2,%3)")
+                                    .arg(qRed(preservedActivePx))
+                                    .arg(qGreen(preservedActivePx))
+                                    .arg(qBlue(preservedActivePx))));
+
+            comp.focusView(ViewId{});
+            QVERIFY(renderer.renderFrame(comp, 106, /*forceRenderAll=*/true));
+            if (gpu.rhi()) {
+                gpu.rhi()->finish();
+            }
+            QImage inactiveHexImg;
+            QVERIFY(renderer.captureOutput(comp, oid, inactiveHexImg));
+            const QRgb inactiveHexPx = inactiveHexImg.pixel(200, 82);
+            QVERIFY2(qGreen(inactiveHexPx) >= 180 && qRed(inactiveHexPx) <= 90,
+                     qPrintable(QStringLiteral("Expected inactive hex border (#22dd44), got RGB=(%1,%2,%3)")
+                                    .arg(qRed(inactiveHexPx))
+                                    .arg(qGreen(inactiveHexPx))
+                                    .arg(qBlue(inactiveHexPx))));
+            comp.focusView(vid);
+        }
+
+        // Custom-mode gating: SetBorderVisible(true) and SetOpacityTintVisible(true) must not inject easy-mode packs
+        // onto a custom "glow" chain, while "glow" itself still renders its outer halo.
+        const std::uint64_t glowProg = surf->requestBakePack(QStringLiteral("glow"));
+        QVERIFY(glowProg != 0);
+        const std::uint64_t tintProg = surf->requestBakePack(QStringLiteral("opacity-tint"));
+        QVERIFY(tintProg != 0);
+        renderer.shaderBaker().waitForIdle();
+        {
+            PhosphorRules::Rule borderAndTintRule = makeAppRule(
+                QStringLiteral("BorderAndTintRule"), 107, QStringLiteral("deco.app"),
+                {
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderVisible),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderWidth),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value, 6.0}}},
+                    PhosphorRules::RuleAction{
+                        QString(PhosphorEngineRules::ActionType::SetBorderColorActive),
+                        QJsonObject{{PhosphorEngineRules::ActionParam::Value, QStringLiteral("#ff4fd8")}}},
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacityTintVisible),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                    PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetTintStrength),
+                                              QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.9}}},
+                    PhosphorRules::RuleAction{
+                        QString(PhosphorEngineRules::ActionType::SetTintColor),
+                        QJsonObject{{PhosphorEngineRules::ActionParam::Value, QStringLiteral("#ff0000")}}},
+                });
+            QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({borderAndTintRule})));
+            QCoreApplication::processEvents();
+
+            PhosphorSurfaceShaders::DecorationProfile customProf;
+            customProf.chain = QStringList{QStringLiteral("glow")};
+            PhosphorSurfaceShaders::DecorationProfileTree customTree;
+            customTree.setOverride(QStringLiteral("window"), customProf);
+            surf->setDecorationTree(customTree);
+        }
+        const std::uint64_t chainsBeforeCustom = surf->augmentedChainCount();
+        QVERIFY(renderer.renderFrame(comp, 108, /*forceRenderAll=*/true));
+        if (gpu.rhi()) {
+            gpu.rhi()->finish();
+        }
+        QVERIFY(surf->augmentedChainCount() > chainsBeforeCustom);
+        QImage customImg;
+        QVERIFY(renderer.captureOutput(comp, oid, customImg));
+        QVERIFY(!customImg.isNull());
+        // Top edge pixel and center pixel must remain window content (0xFF224466), proving neither "border" nor
+        // "opacity-tint" was injected onto the custom "glow" chain.
+        const QRgb customEdgePx = customImg.pixel(200, 82);
+        QVERIFY2(qRed(customEdgePx) <= 80,
+                 qPrintable(QStringLiteral("Expected custom-mode chain without prepended border, got RGB=(%1,%2,%3)")
+                                .arg(qRed(customEdgePx))
+                                .arg(qGreen(customEdgePx))
+                                .arg(qBlue(customEdgePx))));
+        const QRgb customCenterPx = customImg.pixel(200, 170);
+        QVERIFY2(
+            qRed(customCenterPx) <= 80,
+            qPrintable(QStringLiteral("Expected custom-mode chain without appended opacity-tint, got RGB=(%1,%2,%3)")
+                           .arg(qRed(customCenterPx))
+                           .arg(qGreen(customCenterPx))
+                           .arg(qBlue(customCenterPx))));
+        // Verify "glow" actually rendered an outer halo just above the top edge (y = 76 outside [80, 80, 240, 180]).
+        const QRgb glowHaloPx = customImg.pixel(200, 76);
+        const QRgb farBgPx = customImg.pixel(10, 10);
+        const int glowDelta = std::abs(qRed(glowHaloPx) - qRed(farBgPx))
+            + std::abs(qGreen(glowHaloPx) - qGreen(farBgPx)) + std::abs(qBlue(glowHaloPx) - qBlue(farBgPx));
+        QVERIFY2(
+            glowDelta >= 15,
+            qPrintable(QStringLiteral("Expected visible outer glow halo at (200,76), halo=(%1,%2,%3) bg=(%4,%5,%6)")
+                           .arg(qRed(glowHaloPx))
+                           .arg(qGreen(glowHaloPx))
+                           .arg(qBlue(glowHaloPx))
+                           .arg(qRed(farBgPx))
+                           .arg(qGreen(farBgPx))
+                           .arg(qBlue(farBgPx))));
+        surf->setDecorationTree(PhosphorSurfaceShaders::DecorationProfileTree{});
+
+        // SetHideTitleBar(true) on an SSD window expands configured vh->geometry by titleBarHeight to reclaim the
+        // titlebar; before the client commits a taller buffer, the border must still hug the committed 180px surface
+        // without leaving an empty gap at the bottom.
+        {
+            comp.setViewServerDecorations(vid, true);
+            QVERIFY(comp.setViewGeometry(vid, RectI{80, 120, 240, 180}));
+            const std::int32_t tbH = comp.decorationStyle().resolvedTitleBarHeight();
+            QVERIFY(tbH > 0);
+            PhosphorRules::Rule hideTbRule =
+                makeAppRule(QStringLiteral("HideTitleBarBorderRule"), 109, QStringLiteral("deco.app"),
+                            {
+                                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetHideTitleBar),
+                                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderVisible),
+                                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                                PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetBorderWidth),
+                                                          QJsonObject{{PhosphorEngineRules::ActionParam::Value, 6.0}}},
+                                PhosphorRules::RuleAction{
+                                    QString(PhosphorEngineRules::ActionType::SetBorderColorActive),
+                                    QJsonObject{{PhosphorEngineRules::ActionParam::Value, QStringLiteral("#ff4fd8")}}},
+                            });
+            QVERIFY(placement.runtime()->ruleService()->setAllRules(serializeRules({hideTbRule})));
+            QCoreApplication::processEvents();
+            QVERIFY(renderer.renderFrame(comp, 110, /*forceRenderAll=*/true));
+            if (gpu.rhi()) {
+                gpu.rhi()->finish();
+            }
+            const ViewHot* const postVh = comp.views().hot(vid);
+            QVERIFY(postVh != nullptr);
+            QVERIFY(postVh->noBorder);
+            QVERIFY(postVh->geometry.height >= 180 + tbH);
+            QImage hideTbImg;
+            QVERIFY(renderer.captureOutput(comp, oid, hideTbImg));
+            QVERIFY(!hideTbImg.isNull());
+            // Bottom border must sit at postVh->geometry.y + 180 - 2 (hugging committed 180px height), NOT at expanded
+            // vh->geometry bottom.
+            const int bottomBorderY = postVh->geometry.y + 180 - 2;
+            const QRgb bottomBorderPx = hideTbImg.pixel(200, bottomBorderY);
+            QVERIFY2(
+                qRed(bottomBorderPx) >= 190 && qBlue(bottomBorderPx) >= 160 && qGreen(bottomBorderPx) <= 130,
+                qPrintable(
+                    QStringLiteral("Expected bottom border hugging committed 180px surface at y=%1, got RGB=(%2,%3,%4)")
+                        .arg(bottomBorderY)
+                        .arg(qRed(bottomBorderPx))
+                        .arg(qGreen(bottomBorderPx))
+                        .arg(qBlue(bottomBorderPx))));
+            const int belowSurfaceY = postVh->geometry.y + postVh->geometry.height - 2;
+            const QRgb belowSurfacePx = hideTbImg.pixel(200, belowSurfaceY);
+            QVERIFY2(qRed(belowSurfacePx) <= 80,
+                     qPrintable(QStringLiteral("Expected no stale border at titlebar-expanded y=%1, got RGB=(%2,%3,%4)")
+                                    .arg(belowSurfaceY)
+                                    .arg(qRed(belowSurfacePx))
+                                    .arg(qGreen(belowSurfacePx))
+                                    .arg(qBlue(belowSurfacePx))));
+        }
 
         // ExcludeDecorations strips surface decorations while keeping SetOpacity and animations intact.
         PhosphorRules::Rule exclDec =

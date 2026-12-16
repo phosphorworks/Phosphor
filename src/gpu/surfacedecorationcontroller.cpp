@@ -713,11 +713,32 @@ RectI SurfaceDecorationController::viewFrameLogical(const Compositor& compositor
     const std::int32_t tbH = style.resolvedTitleBarHeight();
     const bool hasSsdTitlebar =
         style.enabled && vh->serverDecorations && !vh->noBorder && !compositor.isViewFullscreen(viewId) && tbH > 0;
-    const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
-    if (!hasSsdTitlebar) {
-        return RectI{vh->geometry.x, vh->geometry.y, vh->geometry.width, bodyH};
+    std::int32_t bodyW = vh->geometry.width;
+    std::int32_t bodyH = vh->geometry.height;
+    if (vh->shaded) {
+        bodyH = 0;
+    } else if (vh->surface.isValid()) {
+        if (const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface); sh && sh->committed.mapped) {
+            const NodeHot* const cnh = sh->contentNode.isValid() ? compositor.scene().hot(sh->contentNode) : nullptr;
+            const std::int32_t contentW =
+                (cnh && cnh->localGeometry.width > 0) ? cnh->localGeometry.width : sh->committed.surfaceWidth;
+            const std::int32_t contentH =
+                (cnh && cnh->localGeometry.height > 0) ? cnh->localGeometry.height : sh->committed.surfaceHeight;
+            if (contentW > 0 && contentH > 0) {
+                if (vh->croppedLateClient) {
+                    bodyW = std::min(bodyW, contentW);
+                    bodyH = std::min(bodyH, contentH);
+                } else {
+                    bodyW = contentW;
+                    bodyH = contentH;
+                }
+            }
+        }
     }
-    return RectI{vh->geometry.x, vh->geometry.y - tbH, vh->geometry.width, bodyH + tbH};
+    if (!hasSsdTitlebar) {
+        return RectI{vh->geometry.x, vh->geometry.y, bodyW, bodyH};
+    }
+    return RectI{vh->geometry.x, vh->geometry.y - tbH, std::max(bodyW, vh->geometry.width), bodyH + tbH};
 }
 
 std::uint64_t SurfaceDecorationController::computeViewContentFingerprint(const Compositor& compositor,
@@ -772,43 +793,53 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
     QStringList enabledIds = flatProfile.enabledChain();
     QVariantMap allPackParams = flatProfile.effectiveParameters();
 
-    const auto resolveRuleColorToken = [this](const QString& raw) -> QString {
+    const auto resolveRuleColorToken = [](const QString& raw, const QColor& systemColor) -> QString {
         if (raw.compare(QLatin1StringView("accent"), Qt::CaseInsensitive) == 0) {
-            return m_themeColors.accent.name(QColor::HexArgb);
+            return systemColor.isValid() ? systemColor.name(QColor::HexArgb) : QString();
         }
         return raw;
     };
 
     if (ruleOv) {
+        const QString borderId = QStringLiteral("border");
+        const QString tintId = QStringLiteral("opacity-tint");
         if (ruleOv->hasChainOverride) {
+            const bool overrideHasCustomPacks =
+                std::any_of(ruleOv->chainOverride.cbegin(), ruleOv->chainOverride.cend(),
+                            [&borderId, &tintId](const QString& rawId) {
+                                const QString trimmed = rawId.trimmed();
+                                return !trimmed.isEmpty() && trimmed != borderId && trimmed != tintId;
+                            });
             QStringList preservedReserved;
-            for (const QString& id : enabledIds) {
-                if (id == QLatin1StringView("border") || id == QLatin1StringView("opacity-tint")) {
-                    preservedReserved.append(id);
+            if (!overrideHasCustomPacks) {
+                for (const QString& id : std::as_const(enabledIds)) {
+                    if (id == borderId || id == tintId) {
+                        preservedReserved.append(id);
+                    }
                 }
             }
             enabledIds.clear();
-            for (const QString& id : preservedReserved) {
-                if (id == QLatin1StringView("border")) {
+            for (const QString& id : std::as_const(preservedReserved)) {
+                if (id == borderId) {
                     enabledIds.append(id);
                 }
             }
-            for (const QString& rawId : ruleOv->chainOverride) {
+            for (const QString& rawId : std::as_const(ruleOv->chainOverride)) {
                 const QString trimmed = rawId.trimmed();
                 // Reserved "border" pack is governed solely by SetBorderVisible.
-                if (trimmed.isEmpty() || trimmed == QLatin1StringView("border") || enabledIds.contains(trimmed)) {
+                if (trimmed.isEmpty() || trimmed == borderId || enabledIds.contains(trimmed)) {
                     continue;
                 }
                 enabledIds.append(trimmed);
             }
-            for (const QString& id : preservedReserved) {
-                if (id == QLatin1StringView("opacity-tint") && !enabledIds.contains(id)) {
+            for (const QString& id : std::as_const(preservedReserved)) {
+                if (id == tintId && !enabledIds.contains(id)) {
                     enabledIds.append(id);
                 }
             }
-            for (const QString& rawPackId : ruleOv->chainOverride) {
+            for (const QString& rawPackId : std::as_const(ruleOv->chainOverride)) {
                 const QString packId = rawPackId.trimmed();
-                if (packId.isEmpty() || packId == QLatin1StringView("border")) {
+                if (packId.isEmpty() || packId == borderId) {
                     continue;
                 }
                 QVariantMap merged;
@@ -832,60 +863,86 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
             }
         }
 
-        const QString borderId = QStringLiteral("border");
-        if (ruleOv->borderVisible.has_value()) {
-            if (*ruleOv->borderVisible) {
-                if (!enabledIds.contains(borderId) && m_registry.hasEffect(borderId)) {
-                    enabledIds.prepend(borderId);
-                }
-            } else {
-                enabledIds.removeAll(borderId);
-            }
-        }
-        if (enabledIds.contains(borderId)
-            && (ruleOv->borderWidth.has_value() || ruleOv->borderRadius.has_value()
-                || ruleOv->borderColorActive.has_value() || ruleOv->borderColorInactive.has_value())) {
-            QVariantMap bp = allPackParams.value(borderId).toMap();
-            if (ruleOv->borderWidth.has_value()) {
-                bp.insert(QStringLiteral("borderWidth"), std::clamp(*ruleOv->borderWidth, 0, 20));
-            }
-            if (ruleOv->borderRadius.has_value()) {
-                bp.insert(QStringLiteral("cornerRadius"), std::clamp(*ruleOv->borderRadius, 0, 50));
-            }
-            if (ruleOv->borderColorActive.has_value()) {
-                const QString resolved = resolveRuleColorToken(*ruleOv->borderColorActive);
-                bp.insert(QStringLiteral("activeColor"), resolved);
-                if (!ruleOv->borderColorInactive.has_value()) {
-                    bp.insert(QStringLiteral("inactiveColor"), resolved);
+        const bool hasCustomPacks =
+            std::any_of(enabledIds.cbegin(), enabledIds.cend(), [&borderId, &tintId](const QString& id) {
+                return id != borderId && id != tintId;
+            });
+        // Easy-mode border and opacity-tint rule overrides run only when no custom surface pack occupies the chain.
+        if (!hasCustomPacks) {
+            if (ruleOv->borderVisible.has_value()) {
+                if (*ruleOv->borderVisible) {
+                    if (!enabledIds.contains(borderId) && m_registry.hasEffect(borderId)) {
+                        enabledIds.prepend(borderId);
+                    }
+                } else {
+                    enabledIds.removeAll(borderId);
                 }
             }
-            if (ruleOv->borderColorInactive.has_value()) {
-                bp.insert(QStringLiteral("inactiveColor"), resolveRuleColorToken(*ruleOv->borderColorInactive));
+            if (enabledIds.contains(borderId)
+                && (ruleOv->borderWidth.has_value() || ruleOv->borderRadius.has_value()
+                    || ruleOv->borderColorActive.has_value() || ruleOv->borderColorInactive.has_value())) {
+                QVariantMap bp = allPackParams.value(borderId).toMap();
+                if (ruleOv->borderWidth.has_value()) {
+                    bp.insert(QStringLiteral("borderWidth"), std::clamp(*ruleOv->borderWidth, 0, 20));
+                }
+                if (ruleOv->borderRadius.has_value()) {
+                    bp.insert(QStringLiteral("cornerRadius"), std::clamp(*ruleOv->borderRadius, 0, 50));
+                }
+                if (ruleOv->borderColorActive.has_value() || ruleOv->borderColorInactive.has_value()) {
+                    if ((!ruleOv->borderColorActive.has_value() || !ruleOv->borderColorInactive.has_value())
+                        && m_registry.hasEffect(borderId)) {
+                        // Preserve live theme colors for the un-overridden slot before clearing metadata accent flags.
+                        PhosphorSurfaceShaders::resolveThemeParamColors(m_registry.effect(borderId), bp, m_themeColors);
+                    }
+                    // Disable host theme/accent overrides so the resolved rule colors win over metadata defaults.
+                    bp.insert(QStringLiteral("useSystemAccent"), false);
+                    bp.insert(QStringLiteral("useThemeNeutral"), false);
+                    bp.insert(QStringLiteral("useWindowAccent"), false);
+                }
+                const QColor inactiveSystemColor =
+                    m_themeColors.inactive.isValid() ? m_themeColors.inactive : m_themeColors.accent;
+                if (ruleOv->borderColorActive.has_value()) {
+                    const QString resolved = resolveRuleColorToken(*ruleOv->borderColorActive, m_themeColors.accent);
+                    if (!resolved.isEmpty()) {
+                        bp.insert(QStringLiteral("activeColor"), resolved);
+                        if (!ruleOv->borderColorInactive.has_value()) {
+                            bp.insert(QStringLiteral("inactiveColor"), resolved);
+                        }
+                    }
+                }
+                if (ruleOv->borderColorInactive.has_value()) {
+                    const QString resolved = resolveRuleColorToken(*ruleOv->borderColorInactive, inactiveSystemColor);
+                    if (!resolved.isEmpty()) {
+                        bp.insert(QStringLiteral("inactiveColor"), resolved);
+                    }
+                }
+                allPackParams.insert(borderId, bp);
             }
-            allPackParams.insert(borderId, bp);
-        }
 
-        const QString tintId = QStringLiteral("opacity-tint");
-        if (ruleOv->opacityTintVisible.has_value()) {
-            if (*ruleOv->opacityTintVisible) {
-                if (!enabledIds.contains(tintId) && m_registry.hasEffect(tintId)) {
-                    enabledIds.append(tintId);
+            if (ruleOv->opacityTintVisible.has_value()) {
+                if (*ruleOv->opacityTintVisible) {
+                    if (!enabledIds.contains(tintId) && m_registry.hasEffect(tintId)) {
+                        enabledIds.append(tintId);
+                    }
+                } else {
+                    enabledIds.removeAll(tintId);
                 }
-            } else {
-                enabledIds.removeAll(tintId);
             }
-        }
-        if (enabledIds.contains(tintId) && (ruleOv->tintStrength.has_value() || ruleOv->tintColor.has_value())) {
-            QVariantMap tp = allPackParams.value(tintId).toMap();
-            if (ruleOv->tintStrength.has_value()) {
-                const double clamped = std::clamp(*ruleOv->tintStrength, 0.0, 1.0);
-                tp.insert(QStringLiteral("tintStrength"), clamped);
-                tp.insert(QStringLiteral("strength"), clamped);
+            if (enabledIds.contains(tintId) && (ruleOv->tintStrength.has_value() || ruleOv->tintColor.has_value())) {
+                QVariantMap tp = allPackParams.value(tintId).toMap();
+                if (ruleOv->tintStrength.has_value()) {
+                    const double clamped = std::clamp(*ruleOv->tintStrength, 0.0, 1.0);
+                    tp.insert(QStringLiteral("tintStrength"), clamped);
+                    tp.insert(QStringLiteral("strength"), clamped);
+                }
+                if (ruleOv->tintColor.has_value()) {
+                    const QString resolved = resolveRuleColorToken(*ruleOv->tintColor, m_themeColors.accent);
+                    if (!resolved.isEmpty()) {
+                        tp.insert(QStringLiteral("tintColor"), resolved);
+                    }
+                }
+                allPackParams.insert(tintId, tp);
             }
-            if (ruleOv->tintColor.has_value()) {
-                tp.insert(QStringLiteral("tintColor"), resolveRuleColorToken(*ruleOv->tintColor));
-            }
-            allPackParams.insert(tintId, tp);
         }
     }
 
