@@ -628,10 +628,12 @@ struct FramePlan
 
 /// Build one OutputFramePlan into @p arena from the compositor's current
 /// flattened draw list, visibility, buffer-keyed damage, cursor, and debug mode.
+/// Optional @p scratchArena holds temporary per-call drawList/visInfo arrays
+/// (defaults to @p arena when null).
 void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                           const OutputDamageRing::DamageList& bufferDamageLogical, const SoftwareCursorState& cursor,
                           DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
-                          OutputFramePlan& outPlan) noexcept;
+                          OutputFramePlan& outPlan, FrameArena* scratchArena = nullptr) noexcept;
 
 /// Compute a deterministic topological execution order for @p plan.offscreenPasses
 /// from explicit dependsOnTargets and implicit OffscreenTexture or CustomShaderDrawData target

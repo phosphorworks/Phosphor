@@ -23,7 +23,13 @@ inline thread_local bool g_countAllocations = false;
 inline thread_local std::size_t g_allocCount = 0;
 } // namespace PhosphorTest
 
-void* operator new(std::size_t size)
+#if defined(__GNUC__) || defined(__clang__)
+#define PHOSPHOR_TEST_NOINLINE [[gnu::noinline]]
+#else
+#define PHOSPHOR_TEST_NOINLINE
+#endif
+
+PHOSPHOR_TEST_NOINLINE void* operator new(std::size_t size)
 {
     if (PhosphorTest::g_countAllocations) {
         ++PhosphorTest::g_allocCount;
@@ -35,7 +41,7 @@ void* operator new(std::size_t size)
     return p;
 }
 
-void* operator new[](std::size_t size)
+PHOSPHOR_TEST_NOINLINE void* operator new[](std::size_t size)
 {
     if (PhosphorTest::g_countAllocations) {
         ++PhosphorTest::g_allocCount;
@@ -47,27 +53,27 @@ void* operator new[](std::size_t size)
     return p;
 }
 
-void operator delete(void* p) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete(void* p) noexcept
 {
     std::free(p);
 }
 
-void operator delete(void* p, std::size_t) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept
 {
     std::free(p);
 }
 
-void operator delete[](void* p) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete[](void* p) noexcept
 {
     std::free(p);
 }
 
-void operator delete[](void* p, std::size_t) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept
 {
     std::free(p);
 }
 
-void* operator new(std::size_t size, std::align_val_t al)
+PHOSPHOR_TEST_NOINLINE void* operator new(std::size_t size, std::align_val_t al)
 {
     if (PhosphorTest::g_countAllocations) {
         ++PhosphorTest::g_allocCount;
@@ -81,7 +87,7 @@ void* operator new(std::size_t size, std::align_val_t al)
     return p;
 }
 
-void* operator new[](std::size_t size, std::align_val_t al)
+PHOSPHOR_TEST_NOINLINE void* operator new[](std::size_t size, std::align_val_t al)
 {
     if (PhosphorTest::g_countAllocations) {
         ++PhosphorTest::g_allocCount;
@@ -95,23 +101,25 @@ void* operator new[](std::size_t size, std::align_val_t al)
     return p;
 }
 
-void operator delete(void* p, std::align_val_t) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete(void* p, std::align_val_t) noexcept
 {
     std::free(p);
 }
 
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete(void* p, std::size_t, std::align_val_t) noexcept
 {
     std::free(p);
 }
 
-void operator delete[](void* p, std::align_val_t) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete[](void* p, std::align_val_t) noexcept
 {
     std::free(p);
 }
 
-void operator delete[](void* p, std::size_t, std::align_val_t) noexcept
+PHOSPHOR_TEST_NOINLINE void operator delete[](void* p, std::size_t, std::align_val_t) noexcept
 {
     std::free(p);
 }
+
+#undef PHOSPHOR_TEST_NOINLINE
 #endif

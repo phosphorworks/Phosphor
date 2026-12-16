@@ -505,9 +505,10 @@ RectI logicalToOutputPixels(const RectI& logicalRect, const RectI& outputLogical
 void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                           const OutputDamageRing::DamageList& bufferDamageLogical, const SoftwareCursorState& cursor,
                           DebugRenderMode debugMode, const std::array<float, 4>& backgroundColor, FrameArena& arena,
-                          OutputFramePlan& outPlan) noexcept
+                          OutputFramePlan& outPlan, FrameArena* scratchArena) noexcept
 {
     PHOSPHOR_ZONE_SCOPED_N("FramePlan::buildOutputFramePlan");
+    FrameArena& tempArena = scratchArena ? *scratchArena : arena;
     outPlan.output = outputId;
     outPlan.draws.clear();
     outPlan.debugOverlays.clear();
@@ -590,7 +591,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         logicalDamage.add(outputBounds);
     }
 
-    auto drawList = arena.makeVector<DrawListEntry>(compositor.scene().nodeCount());
+    const std::size_t activeOutputs = std::max<std::size_t>(1, compositor.outputs().size());
+    const std::size_t drawListReserve = activeOutputs > 1
+        ? std::min(compositor.scene().nodeCount(), compositor.scene().nodeCount() / activeOutputs + 128)
+        : compositor.scene().nodeCount();
+    auto drawList = tempArena.makeVector<DrawListEntry>(drawListReserve);
     compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList);
 
     // Two-step live blur damage expansion (workspace#32 section 7):
@@ -659,7 +664,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         renderDamageLogical.add(blurPaddingLogical[i]);
     }
 
-    auto visInfo = arena.makeVector<DrawVisibilityInfo>(drawList.size());
+    auto visInfo = tempArena.makeVector<DrawVisibilityInfo>(drawList.size());
     OutputVisibilityResult visResult;
     computeOutputVisibility(compositor, outputId, drawList, renderDamageLogical, visInfo, visResult);
 
@@ -695,14 +700,42 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     const bool highlightTransparent = hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent);
     const bool damageHighlight = hasDebugMode(debugMode, DebugRenderMode::DamageHighlight);
 
+    // Pre-count visible entries intersecting damage (plus any transformed views/ghosts) so outPlan.draws
+    // reserves tightly inside FrameArena instead of over-reserving for occluded or undamaged nodes.
+    // Pad logical damage extents enough to cover pixel-space rounding and fractional-filter expansion
+    // (1 px each side in output pixels, which can exceed 1 logical unit at fractional scales below 1.0).
+    const RectI damageExtentsLogical = renderDamageLogical.extents();
+    const std::int64_t logicalPad =
+        std::max<std::int64_t>(2, static_cast<std::int64_t>(std::ceil(3.0 / std::max(0.01, oh->fractionalScale))));
+    const RectI damageExtentsPadded = damageExtentsLogical.isEmpty()
+        ? RectI{}
+        : RectI::fromEdges(static_cast<std::int64_t>(damageExtentsLogical.x) - logicalPad,
+                           static_cast<std::int64_t>(damageExtentsLogical.y) - logicalPad,
+                           damageExtentsLogical.right64() + logicalPad, damageExtentsLogical.bottom64() + logicalPad);
+    std::size_t estimatedDraws = 1;
+    for (std::size_t i = 0; i < drawList.size(); ++i) {
+        if (!visInfo[i].visible) {
+            continue;
+        }
+        const DrawListEntry& e = drawList[i];
+        if (e.ghost.isValid() || e.view.isValid() || e.globalGeometry.intersects(damageExtentsPadded)) {
+            ++estimatedDraws;
+        }
+    }
+
     std::size_t totalVisibleEntries = 0;
-    outPlan.draws.reserve(drawList.size() + 1);
+    outPlan.draws.reserve(estimatedDraws);
     for (std::size_t i = 0; i < drawList.size(); ++i) {
         if (!visInfo[i].visible) {
             continue;
         }
         ++totalVisibleEntries;
         const DrawListEntry& e = drawList[i];
+
+        // Fast reject untransformed entries strictly outside the padded logical damage extents.
+        if (!e.ghost.isValid() && !e.view.isValid() && !e.globalGeometry.intersects(damageExtentsPadded)) {
+            continue;
+        }
 
         // Convert destination rect without clamping to output bounds so partially
         // off-screen surfaces map their UVs cleanly and scissor clips them.

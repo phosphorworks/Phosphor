@@ -650,4 +650,65 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
     PHOSPHOR_ZONE_VALUE(out.size());
 }
 
+std::size_t Scene::countRenderableDraws(std::pmr::memory_resource* scratchResource) const
+{
+    PHOSPHOR_ZONE_SCOPED_N("Scene::countRenderableDraws");
+    if (!m_nodes.alive(m_root)) {
+        return 0;
+    }
+
+    struct CountFrame
+    {
+        NodeId node;
+        std::int32_t offsetX = 0;
+        std::int32_t offsetY = 0;
+        bool hasClip = false;
+        RectI clipRect;
+    };
+
+    std::pmr::vector<CountFrame> stack(scratchResource ? scratchResource : std::pmr::new_delete_resource());
+    stack.reserve(std::clamp<std::size_t>(m_nodes.size(), 64, 2048));
+    stack.push_back(CountFrame{m_root, 0, 0, false, RectI{}});
+
+    std::size_t count = 0;
+    while (!stack.empty()) {
+        const CountFrame frame = stack.back();
+        stack.pop_back();
+
+        const NodeHot* const h = m_nodes.hot(frame.node);
+        if (!h || !hasNodeFlag(h->flags, NodeFlags::Enabled)) {
+            continue;
+        }
+
+        const std::int32_t gx = frame.offsetX + h->localGeometry.x;
+        const std::int32_t gy = frame.offsetY + h->localGeometry.y;
+        const RectI globalGeom{gx, gy, h->localGeometry.width, h->localGeometry.height};
+
+        if (isRenderableKind(h->kind)) {
+            const RectI clippedGeom = frame.hasClip ? globalGeom.intersected(frame.clipRect) : globalGeom;
+            if (!clippedGeom.isEmpty()) {
+                ++count;
+            }
+        }
+
+        bool childHasClip = frame.hasClip;
+        RectI childClip = frame.clipRect;
+        if (hasNodeFlag(h->flags, NodeFlags::ClipChildren)) {
+            childClip = childHasClip ? childClip.intersected(globalGeom) : globalGeom;
+            childHasClip = true;
+            if (childClip.isEmpty()) {
+                continue;
+            }
+        }
+
+        NodeId child = h->lastChild;
+        while (child.isValid()) {
+            const NodeHot* const ch = m_nodes.hot(child);
+            stack.push_back(CountFrame{child, gx, gy, childHasClip, childClip});
+            child = ch ? ch->prevSibling : NodeId{};
+        }
+    }
+    return count;
+}
+
 } // namespace Phosphor
