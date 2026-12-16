@@ -77,6 +77,9 @@ struct BenchResult
     bool ok = false;
     bool allocCountMeasured = false;
     std::size_t steadyStateHeapAllocs = 0;
+    std::size_t frameArenaPeakBytes = 0;
+    std::size_t scratchArenaPeakBytes = 0;
+    std::size_t arenaSpills = 0;
     PassStats applyCommits;
     PassStats advanceEffects;
     PassStats visibility;
@@ -166,6 +169,9 @@ BenchResult runCpuFrameBench(int windowCount, int frameCount)
     std::vector<double> finishSamples(static_cast<std::size_t>(frameCount), 0.0);
     std::vector<double> totalSamples(static_cast<std::size_t>(frameCount), 0.0);
 
+    comp.frameArena().resetPeakStats();
+    comp.scratchArena().resetPeakStats();
+
 #if defined(PHOSPHOR_COUNT_GLOBAL_NEW)
     res.allocCountMeasured = true;
     PhosphorTest::g_allocCount = 0;
@@ -235,6 +241,9 @@ BenchResult runCpuFrameBench(int windowCount, int frameCount)
     PhosphorTest::g_countAllocations = false;
     res.steadyStateHeapAllocs = PhosphorTest::g_allocCount;
 #endif
+    res.frameArenaPeakBytes = comp.frameArena().peakBytes();
+    res.scratchArenaPeakBytes = comp.scratchArena().peakBytes();
+    res.arenaSpills = comp.frameArena().spillCount() + comp.scratchArena().spillCount();
 
     res.applyCommits = summarizeSamples(applySamples);
     res.advanceEffects = summarizeSamples(effectsSamples);
@@ -344,8 +353,10 @@ bool runHeadlessVulkanGpuFrames(int argc, char** argv, int frameCount, bool pref
 
 void printTextResult(const BenchResult& r)
 {
-    std::printf("windows=%d frames=%d heap_allocs=%zu (%s)\n", r.windowCount, r.frameCount, r.steadyStateHeapAllocs,
-                r.allocCountMeasured ? "measured" : "skipped-asan-or-tracy");
+    std::printf("windows=%d frames=%d heap_allocs=%zu (%s) arena_peak=%zu B scratch_peak=%zu B spills=%zu\n",
+                r.windowCount, r.frameCount, r.steadyStateHeapAllocs,
+                r.allocCountMeasured ? "measured" : "skipped-asan-or-tracy", r.frameArenaPeakBytes,
+                r.scratchArenaPeakBytes, r.arenaSpills);
     std::printf("  applyCommits   mean=%.2f us  p95=%.2f us  max=%.2f us\n", r.applyCommits.meanUs,
                 r.applyCommits.p95Us, r.applyCommits.maxUs);
     std::printf("  advanceEffects mean=%.2f us  p95=%.2f us  max=%.2f us\n", r.advanceEffects.meanUs,
@@ -378,12 +389,14 @@ void printJsonResults(const std::vector<BenchResult>& results)
         }
         std::printf(
             "{\"windows\":%d,\"frames\":%d,\"heapAllocs\":%zu,\"allocCountMeasured\":%s,"
+            "\"frameArenaPeakBytes\":%zu,\"scratchArenaPeakBytes\":%zu,\"arenaSpills\":%zu,"
             "\"applyCommitsUs\":%.2f,\"advanceEffectsUs\":%.2f,\"visibilityUs\":%.2f,"
             "\"framePlanUs\":%.2f,\"commitOutputUs\":%.2f,\"finishFrameUs\":%.2f,"
             "\"totalMeanUs\":%.2f,\"totalP95Us\":%.2f,\"totalMaxUs\":%.2f}",
             r.windowCount, r.frameCount, r.steadyStateHeapAllocs, r.allocCountMeasured ? "true" : "false",
-            r.applyCommits.meanUs, r.advanceEffects.meanUs, r.visibility.meanUs, r.framePlan.meanUs,
-            r.commitOutput.meanUs, r.finishFrame.meanUs, r.totalFrame.meanUs, r.totalFrame.p95Us, r.totalFrame.maxUs);
+            r.frameArenaPeakBytes, r.scratchArenaPeakBytes, r.arenaSpills, r.applyCommits.meanUs,
+            r.advanceEffects.meanUs, r.visibility.meanUs, r.framePlan.meanUs, r.commitOutput.meanUs,
+            r.finishFrame.meanUs, r.totalFrame.meanUs, r.totalFrame.p95Us, r.totalFrame.maxUs);
     }
     std::printf("]}\n");
 }
@@ -449,10 +462,17 @@ int main(int argc, char** argv)
         if (!r.ok) {
             allOk = false;
         }
-        if (verifyZeroAlloc && r.allocCountMeasured && r.steadyStateHeapAllocs != 0) {
-            std::cerr << "FAIL: expected 0 steady-state heap allocations for " << n << " windows, got "
-                      << r.steadyStateHeapAllocs << "\n";
-            allOk = false;
+        if (verifyZeroAlloc) {
+            if (r.allocCountMeasured && r.steadyStateHeapAllocs != 0) {
+                std::cerr << "FAIL: expected 0 steady-state heap allocations for " << n << " windows, got "
+                          << r.steadyStateHeapAllocs << "\n";
+                allOk = false;
+            }
+            if (r.arenaSpills != 0) {
+                std::cerr << "FAIL: expected 0 steady-state arena spills for " << n << " windows, got " << r.arenaSpills
+                          << "\n";
+                allOk = false;
+            }
         }
         results.push_back(r);
     }

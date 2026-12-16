@@ -128,6 +128,12 @@ void runZeroAllocSceneCheck(int windowCount)
         comp.finishFrame(static_cast<std::uint32_t>(w * 16));
     }
 
+    // Verify zero arena spills during warmup, then reset peak stats to measure steady state.
+    QCOMPARE(comp.frameArena().spillCount(), std::size_t{0});
+    QCOMPARE(comp.scratchArena().spillCount(), std::size_t{0});
+    comp.frameArena().resetPeakStats();
+    comp.scratchArena().resetPeakStats();
+
     // Verify dedicated FrameArena never spills to upstream across steady-state frames even at 1000 windows.
     CountingUpstreamResource countingUpstream;
     FrameArena isolatedArena(FrameArena::DefaultSlabBytes, &countingUpstream);
@@ -204,6 +210,11 @@ void runZeroAllocSceneCheck(int windowCount)
     QCOMPARE(PhosphorTest::g_allocCount, std::size_t{0});
 #endif
     QCOMPARE(countingUpstream.allocations(), std::size_t{0});
+    QCOMPARE(comp.frameArena().spillCount(), std::size_t{0});
+    QCOMPARE(comp.scratchArena().spillCount(), std::size_t{0});
+    QVERIFY(comp.frameArena().peakBytes() > 0);
+    QVERIFY(comp.frameArena().peakBytes() < 256 * 1024);
+    QVERIFY(comp.scratchArena().peakBytes() > 0);
 }
 
 } // namespace
@@ -227,6 +238,160 @@ private Q_SLOTS:
     void zeroAllocSteadyState1000Windows()
     {
         runZeroAllocSceneCheck(1000);
+    }
+
+    void fixedRectListBoundsAndFastPaths()
+    {
+        // Verify cached extents, containsRect, disjoint add, non-intersecting subtract, and intersectWith.
+        OutputDamageRing::DamageList list;
+        QVERIFY(list.extents().isEmpty());
+        QVERIFY(!list.containsRect(RectI{0, 0, 10, 10}));
+
+        list.add(RectI{10, 10, 50, 50});
+        QCOMPARE(list.extents(), (RectI{10, 10, 50, 50}));
+        QVERIFY(list.containsRect(RectI{20, 20, 10, 10}));
+        QVERIFY(!list.containsRect(RectI{5, 20, 10, 10}));
+
+        // Disjoint fast path updates extents without altering existing rects.
+        list.add(RectI{200, 100, 40, 30});
+        QCOMPARE(list.size(), std::size_t{2});
+        QCOMPARE(list.extents(), (RectI{10, 10, 230, 120}));
+        // A rect inside extents spanning the gap between disjoint rects is not contained by any single rect.
+        QVERIFY(!list.containsRect(RectI{20, 20, 200, 90}));
+        QVERIFY(!list.intersects(RectI{80, 10, 100, 100}));
+        QVERIFY(!list.subtract(RectI{80, 10, 100, 100}));
+        QCOMPARE(list.size(), std::size_t{2});
+
+        // Subtracting the second rect shrinks extents back to the first rect.
+        QVERIFY(!list.subtract(RectI{200, 100, 40, 30}));
+        QCOMPARE(list.size(), std::size_t{1});
+        QCOMPARE(list.extents(), (RectI{10, 10, 50, 50}));
+
+        // Intersecting with a superset leaves extents unchanged. Intersecting with a smaller rect shrinks extents.
+        list.intersectWith(RectI{0, 0, 500, 500});
+        QCOMPARE(list.extents(), (RectI{10, 10, 50, 50}));
+        list.intersectWith(RectI{20, 25, 20, 15});
+        QCOMPARE(list.extents(), (RectI{20, 25, 20, 15}));
+
+        // Subtracting the last rect clears extents.
+        QVERIFY(!list.subtract(RectI{20, 25, 20, 15}));
+        QVERIFY(list.isEmpty());
+        QVERIFY(list.extents().isEmpty());
+
+        // Disjoint intersectWith and clear() both reset extents to empty.
+        list.add(RectI{10, 10, 20, 20});
+        list.intersectWith(RectI{500, 500, 10, 10});
+        QVERIFY(list.isEmpty());
+        QVERIFY(list.extents().isEmpty());
+        list.add(RectI{10, 10, 20, 20});
+        list.clear();
+        QVERIFY(list.extents().isEmpty());
+
+        // CollapseToBounds disjoint overflow at capacity collapses to one united bounding rect.
+        OutputDamageRing::DamageList collapseList;
+        for (std::int32_t i = 0; i < static_cast<std::int32_t>(OutputDamageRing::DamageList::Capacity); ++i) {
+            collapseList.add(RectI{i * 20, 0, 10, 10});
+        }
+        QCOMPARE(collapseList.size(), OutputDamageRing::DamageList::Capacity);
+        collapseList.add(RectI{5000, 200, 30, 40});
+        QCOMPARE(collapseList.size(), std::size_t{1});
+        QCOMPARE(collapseList.extents(), (RectI{0, 0, 5030, 240}));
+
+        // Exact 64-bit bounds keep pairwise disjointness even when stored rects span more than INT32_MAX.
+        OutputDamageRing::DamageList wideList;
+        wideList.add(RectI{-1'500'000'000, 0, 10, 10});
+        wideList.add(RectI{1'500'000'000, 0, 10, 10});
+        QCOMPARE(wideList.size(), std::size_t{2});
+        QVERIFY(wideList.containsRect(RectI{1'500'000'000, 0, 10, 10}));
+        wideList.add(RectI{1'500'000'000, 0, 10, 10});
+        QCOMPARE(wideList.size(), std::size_t{2});
+
+        // DropExcess at capacity ignores further additions and preserves existing extents.
+        UnderApproxRectList full;
+        for (std::int32_t i = 0; i < static_cast<std::int32_t>(UnderApproxRectList::Capacity); ++i) {
+            full.add(RectI{i * 20, 0, 10, 10});
+        }
+        QCOMPARE(full.size(), UnderApproxRectList::Capacity);
+        const RectI beforeFullExt = full.extents();
+        full.add(RectI{10000, 10000, 100, 100});
+        QCOMPARE(full.size(), UnderApproxRectList::Capacity);
+        QCOMPARE(full.extents(), beforeFullExt);
+    }
+
+    void sceneCountRenderableDrawsMatchesFlatten()
+    {
+        Scene scene;
+        FrameArena arena(64 * 1024);
+
+        const NodeId clippedGroup = scene.createNode(NodeKind::ViewRoot, scene.root());
+        scene.setGeometry(clippedGroup, RectI{0, 0, 100, 100});
+        scene.setClipChildren(clippedGroup, true);
+
+        const NodeId inside = scene.createNode(NodeKind::Rect, clippedGroup);
+        scene.setGeometry(inside, RectI{10, 10, 40, 40});
+        const NodeId outside = scene.createNode(NodeKind::Rect, clippedGroup);
+        scene.setGeometry(outside, RectI{200, 200, 40, 40});
+
+        const NodeId disabledGroup = scene.createNode(NodeKind::ViewRoot, scene.root());
+        scene.setGeometry(disabledGroup, RectI{0, 0, 100, 100});
+        scene.setEnabled(disabledGroup, false);
+        const NodeId hidden = scene.createNode(NodeKind::Rect, disabledGroup);
+        scene.setGeometry(hidden, RectI{0, 0, 50, 50});
+
+        const NodeId top = scene.createNode(NodeKind::Rect, scene.root());
+        scene.setGeometry(top, RectI{50, 50, 80, 80});
+
+        auto flat = arena.makeVector<DrawListEntry>(16);
+        scene.flattenAll(flat);
+        const std::size_t counted = scene.countRenderableDraws(arena.resource());
+        QCOMPARE(counted, flat.size());
+        QCOMPARE(counted, std::size_t{2});
+    }
+
+    void frameArenaPeakAndSpillTracking()
+    {
+        CountingUpstreamResource upstream;
+        FrameArena smallArena(512, &upstream);
+        QCOMPARE(smallArena.usedBytes(), std::size_t{0});
+        QCOMPARE(smallArena.peakBytes(), std::size_t{0});
+        QCOMPARE(smallArena.spillCount(), std::size_t{0});
+
+        {
+            auto v1 = smallArena.makeVector<std::uint64_t>(16);
+            QVERIFY(smallArena.usedBytes() >= 128);
+            QCOMPARE(smallArena.peakBytes(), smallArena.usedBytes());
+            QCOMPARE(smallArena.spillCount(), std::size_t{0});
+            // Resetting peak stats while an allocation is live clamps peakBytes() to usedBytes().
+            smallArena.resetPeakStats();
+            QCOMPARE(smallArena.peakBytes(), smallArena.usedBytes());
+        }
+        smallArena.reset();
+        QCOMPARE(smallArena.usedBytes(), std::size_t{0});
+        QVERIFY(smallArena.peakBytes() >= 128);
+
+        {
+            auto big = smallArena.makeVector<std::uint64_t>(256);
+            QVERIFY(smallArena.spillCount() >= std::size_t{1});
+            QVERIFY(smallArena.peakBytes() >= 2048);
+            QVERIFY(upstream.allocations() >= std::size_t{1});
+            // Subsequent small in-slab allocation after a spill keeps usedBytes() monotonic.
+            const std::size_t usedAfterSpill = smallArena.usedBytes();
+            auto small = smallArena.makeVector<std::uint64_t>(4);
+            QVERIFY(smallArena.usedBytes() >= usedAfterSpill + 32);
+        }
+        smallArena.reset();
+        smallArena.resetPeakStats();
+        QCOMPARE(smallArena.peakBytes(), std::size_t{0});
+        QCOMPARE(smallArena.spillCount(), std::size_t{0});
+
+        // Verify post-spill recovery: slab allocations succeed without hitting upstream.
+        const std::size_t upstreamBeforeRecovery = upstream.allocations();
+        {
+            auto recovered = smallArena.makeVector<std::uint64_t>(16);
+            QCOMPARE(smallArena.spillCount(), std::size_t{0});
+            QCOMPARE(upstream.allocations(), upstreamBeforeRecovery);
+        }
+        smallArena.reset();
     }
 
     void vulkanGpuTraceLifecycleZeroValidationErrors()
@@ -335,6 +500,11 @@ private Q_SLOTS:
                 saw1000 = true;
             }
             QCOMPARE(obj.value(QLatin1String("heapAllocs")).toInteger(-1), qint64{0});
+            QCOMPARE(obj.value(QLatin1String("arenaSpills")).toInteger(-1), qint64{0});
+            QVERIFY(obj.value(QLatin1String("frameArenaPeakBytes")).toInteger(0) > 0);
+            QVERIFY(obj.value(QLatin1String("frameArenaPeakBytes")).toInteger(0) < 256 * 1024);
+            QVERIFY(obj.value(QLatin1String("scratchArenaPeakBytes")).toInteger(0) > 0);
+            QVERIFY(obj.value(QLatin1String("scratchArenaPeakBytes")).toInteger(0) < 1024 * 1024);
             QVERIFY(obj.value(QLatin1String("totalMeanUs")).toDouble() > 0.0);
         }
         QVERIFY(saw200);

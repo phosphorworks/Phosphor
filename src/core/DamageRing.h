@@ -70,15 +70,31 @@ public:
     void clear() noexcept
     {
         m_count = 0;
+        m_minX = 0;
+        m_minY = 0;
+        m_maxX = 0;
+        m_maxY = 0;
     }
 
     [[nodiscard]] RectI extents() const noexcept
     {
-        RectI bounds;
-        for (std::size_t i = 0; i < m_count; ++i) {
-            bounds = bounds.united(m_rects[i]);
+        return m_count == 0 ? RectI{} : RectI::fromEdges(m_minX, m_minY, m_maxX, m_maxY);
+    }
+
+    /// Return true if @p rect is non-empty and wholly covered by one stored rect.
+    [[nodiscard]] bool containsRect(const RectI& rect) const noexcept
+    {
+        if (rect.isEmpty() || m_count == 0 || !boundsContains(rect)) {
+            return false;
         }
-        return bounds;
+        for (std::size_t i = 0; i < m_count; ++i) {
+            const RectI& existing = m_rects[i];
+            if (existing.x <= rect.x && existing.y <= rect.y && existing.right64() >= rect.right64()
+                && existing.bottom64() >= rect.bottom64()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Add @p rect while keeping all stored rectangles pairwise disjoint.
@@ -87,25 +103,60 @@ public:
         if (rect.isEmpty()) {
             return;
         }
-        // Fast path: already completely contained by an existing rect.
-        for (std::size_t i = 0; i < m_count; ++i) {
-            const RectI& existing = m_rects[i];
-            if (existing.x <= rect.x && existing.y <= rect.y && existing.right64() >= rect.right64()
-                && existing.bottom64() >= rect.bottom64()) {
+        // DropExcess cannot append any piece once already at capacity.
+        if constexpr (Overflow == RectListOverflow::DropExcess) {
+            if (m_count >= Capacity) {
                 return;
             }
+        }
+        if (m_count == 0) {
+            m_rects[0] = rect;
+            m_count = 1;
+            setBoundsFromRect(rect);
+            return;
+        }
+        // Fast path: disjoint from every stored rectangle.
+        if (!boundsIntersects(rect)) {
+            if (m_count < Capacity) {
+                m_rects[m_count++] = rect;
+                extendBounds(rect);
+                sortAndCoalesce();
+            } else {
+                // Overflow == CollapseToBounds (DropExcess returned above).
+                extendBounds(rect);
+                const RectI collapsed = RectI::fromEdges(m_minX, m_minY, m_maxX, m_maxY);
+                m_rects[0] = collapsed;
+                m_count = collapsed.isEmpty() ? 0 : 1;
+                recomputeBounds();
+            }
+            return;
+        }
+        // Fast path: already completely contained by an existing rect.
+        if (containsRect(rect)) {
+            return;
         }
 
         // Decompose `rect` by subtracting every existing rect so the new pieces
         // are pairwise disjoint from all stored rects and from each other.
-        std::array<RectI, Capacity + 16> pending{};
+        std::array<RectI, Capacity + 16> pending;
         std::size_t pendingCount = 1;
         pending[0] = rect;
         bool splitOverflow = false;
 
         for (std::size_t i = 0; i < m_count && pendingCount > 0; ++i) {
             const RectI& cut = m_rects[i];
-            std::array<RectI, Capacity + 16> next{};
+            bool anyHit = false;
+            for (std::size_t p = 0; p < pendingCount; ++p) {
+                if (pending[p].intersects(cut)) {
+                    anyHit = true;
+                    break;
+                }
+            }
+            if (!anyHit) {
+                continue;
+            }
+
+            std::array<RectI, Capacity + 16> next;
             std::size_t nextCount = 0;
             auto pushPiece = [&](const RectI& piece) {
                 if (piece.isEmpty()) {
@@ -139,7 +190,9 @@ public:
                 }
             }
 
-            pending = next;
+            for (std::size_t k = 0; k < nextCount; ++k) {
+                pending[k] = next[k];
+            }
             pendingCount = nextCount;
         }
 
@@ -150,15 +203,18 @@ public:
         if (!splitOverflow && m_count + pendingCount <= Capacity) {
             for (std::size_t p = 0; p < pendingCount; ++p) {
                 m_rects[m_count++] = pending[p];
+                extendBounds(pending[p]);
             }
             sortAndCoalesce();
             return;
         }
 
         if constexpr (Overflow == RectListOverflow::CollapseToBounds) {
-            const RectI bounds = extents().united(rect);
-            m_rects[0] = bounds;
-            m_count = bounds.isEmpty() ? 0 : 1;
+            extendBounds(rect);
+            const RectI collapsed = RectI::fromEdges(m_minX, m_minY, m_maxX, m_maxY);
+            m_rects[0] = collapsed;
+            m_count = collapsed.isEmpty() ? 0 : 1;
+            recomputeBounds();
         } else {
             // Under-approximate: keep the largest disjoint pieces that fit in Capacity.
             std::sort(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(pendingCount),
@@ -171,6 +227,7 @@ public:
                       });
             for (std::size_t p = 0; p < pendingCount && m_count < Capacity; ++p) {
                 m_rects[m_count++] = pending[p];
+                extendBounds(pending[p]);
             }
             sortAndCoalesce();
         }
@@ -196,8 +253,12 @@ public:
 
     void intersectWith(const RectI& clip) noexcept
     {
-        if (clip.isEmpty()) {
-            m_count = 0;
+        if (clip.isEmpty() || m_count == 0 || !boundsIntersects(clip)) {
+            clear();
+            return;
+        }
+        if (static_cast<std::int64_t>(clip.x) <= m_minX && static_cast<std::int64_t>(clip.y) <= m_minY
+            && clip.right64() >= m_maxX && clip.bottom64() >= m_maxY) {
             return;
         }
         std::size_t write = 0;
@@ -209,16 +270,28 @@ public:
         }
         m_count = write;
         sortAndCoalesce();
+        recomputeBounds();
     }
 
     /// Subtract @p cut from every rect in the list. Returns true if the split
     /// exceeded Capacity and had to apply the Overflow policy.
     bool subtract(const RectI& cut) noexcept
     {
-        if (cut.isEmpty() || m_count == 0) {
+        if (cut.isEmpty() || m_count == 0 || !boundsIntersects(cut)) {
             return false;
         }
-        std::array<RectI, Capacity + 16> next{};
+        bool anyHit = false;
+        for (std::size_t i = 0; i < m_count; ++i) {
+            if (m_rects[i].intersects(cut)) {
+                anyHit = true;
+                break;
+            }
+        }
+        if (!anyHit) {
+            return false;
+        }
+
+        std::array<RectI, Capacity + 16> next;
         std::size_t nextCount = 0;
         bool overflowed = false;
         RectI overflowBounds;
@@ -267,6 +340,7 @@ public:
                     m_rects[0] = bounds;
                     m_count = 1;
                 }
+                recomputeBounds();
             } else {
                 // Under-approximate: keep the largest remaining disjoint pieces that fit.
                 std::sort(next.begin(), next.begin() + static_cast<std::ptrdiff_t>(nextCount),
@@ -283,6 +357,7 @@ public:
                 }
                 m_count = keep;
                 sortAndCoalesce();
+                recomputeBounds();
             }
             return true;
         }
@@ -292,12 +367,13 @@ public:
         }
         m_count = nextCount;
         sortAndCoalesce();
+        recomputeBounds();
         return false;
     }
 
     [[nodiscard]] bool intersects(const RectI& rect) const noexcept
     {
-        if (rect.isEmpty()) {
+        if (rect.isEmpty() || m_count == 0 || !boundsIntersects(rect)) {
             return false;
         }
         for (std::size_t i = 0; i < m_count; ++i) {
@@ -318,6 +394,52 @@ public:
     }
 
 private:
+    [[nodiscard]] bool boundsIntersects(const RectI& rect) const noexcept
+    {
+        return m_count > 0 && !rect.isEmpty() && static_cast<std::int64_t>(rect.x) < m_maxX && rect.right64() > m_minX
+            && static_cast<std::int64_t>(rect.y) < m_maxY && rect.bottom64() > m_minY;
+    }
+
+    [[nodiscard]] bool boundsContains(const RectI& rect) const noexcept
+    {
+        return m_count > 0 && !rect.isEmpty() && m_minX <= static_cast<std::int64_t>(rect.x)
+            && m_minY <= static_cast<std::int64_t>(rect.y) && m_maxX >= rect.right64() && m_maxY >= rect.bottom64();
+    }
+
+    void setBoundsFromRect(const RectI& rect) noexcept
+    {
+        m_minX = rect.x;
+        m_minY = rect.y;
+        m_maxX = rect.right64();
+        m_maxY = rect.bottom64();
+    }
+
+    void extendBounds(const RectI& rect) noexcept
+    {
+        if (rect.isEmpty()) {
+            return;
+        }
+        m_minX = std::min<std::int64_t>(m_minX, rect.x);
+        m_minY = std::min<std::int64_t>(m_minY, rect.y);
+        m_maxX = std::max<std::int64_t>(m_maxX, rect.right64());
+        m_maxY = std::max<std::int64_t>(m_maxY, rect.bottom64());
+    }
+
+    void recomputeBounds() noexcept
+    {
+        if (m_count == 0) {
+            m_minX = 0;
+            m_minY = 0;
+            m_maxX = 0;
+            m_maxY = 0;
+            return;
+        }
+        setBoundsFromRect(m_rects[0]);
+        for (std::size_t i = 1; i < m_count; ++i) {
+            extendBounds(m_rects[i]);
+        }
+    }
+
     void sortAndCoalesce() noexcept
     {
         if (m_count <= 1) {
@@ -350,6 +472,10 @@ private:
 
     std::array<RectI, Capacity> m_rects{};
     std::size_t m_count = 0;
+    std::int64_t m_minX = 0;
+    std::int64_t m_minY = 0;
+    std::int64_t m_maxX = 0;
+    std::int64_t m_maxY = 0;
 };
 
 /// Under-approximating inline rect set for occlusion and opaque regions.

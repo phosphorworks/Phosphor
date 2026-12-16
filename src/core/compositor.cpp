@@ -467,6 +467,7 @@ void Compositor::shutdown()
     m_scene.clear();
     initSceneLayers();
     m_frameArena.reset();
+    m_scratchArena.reset();
     m_usedOutputBits = 0;
     m_lastFlattenedDrawCount = 0;
     m_presentedFrameSequence = 0;
@@ -4106,10 +4107,9 @@ void Compositor::runVisibilityAndDamage()
         }
     }
 
-    // Also update lastFlattenedDrawCount via the per-frame arena.
-    auto drawList = m_frameArena.makeVector<DrawListEntry>(m_scene.nodeCount());
-    m_scene.flattenAll(drawList);
-    m_lastFlattenedDrawCount = drawList.size();
+    // Update lastFlattenedDrawCount without materializing a redundant DrawListEntry array.
+    m_lastFlattenedDrawCount = m_scene.countRenderableDraws(m_scratchArena.resource());
+    m_scratchArena.reset();
     m_scene.clearDirty();
 }
 
@@ -4128,8 +4128,9 @@ void Compositor::buildOutputPlan(OutputId outputId, std::uint64_t bufferKey, Out
     OutputDamageRing::DamageList bufferDamage;
     const bool forceFull = hasDebugMode(m_debugMode, DebugRenderMode::DamageRerender);
     m_outputDamageRings[oh->bitIndex].acquireBufferDamage(bufferKey, bufferDamage, forceFull);
-    buildOutputFramePlan(*this, outputId, bufferDamage, m_cursor, m_debugMode, m_backgroundColor, m_frameArena,
-                         outPlan);
+    buildOutputFramePlan(*this, outputId, bufferDamage, m_cursor, m_debugMode, m_backgroundColor, m_frameArena, outPlan,
+                         &m_scratchArena);
+    m_scratchArena.reset();
 }
 
 void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, std::uint64_t presentTimeNs,

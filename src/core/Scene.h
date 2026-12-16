@@ -210,6 +210,9 @@ public:
         flatten(m_root, {}, out);
     }
 
+    /// Count enabled renderable entries from the scene root without allocating DrawListEntry items.
+    [[nodiscard]] std::size_t countRenderableDraws(std::pmr::memory_resource* scratchResource) const;
+
 private:
     void unlink(NodeId id);
     void linkAsLastChild(NodeId id, NodeId parentId);

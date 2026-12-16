@@ -1856,6 +1856,11 @@ public:
         return m_frameArena;
     }
 
+    [[nodiscard]] FrameArena& scratchArena() noexcept
+    {
+        return m_scratchArena;
+    }
+
     [[nodiscard]] CommitQueueManager& commitQueues() noexcept
     {
         return m_commitQueues;
@@ -2029,6 +2034,8 @@ private:
     Display m_display;
     Scene m_scene;
     FrameArena m_frameArena;
+    /// Per-call temporary scratch arena (reset after each visibility or output-plan pass).
+    FrameArena m_scratchArena{1024 * 1024};
     CommitQueueManager m_commitQueues;
     LayoutTransactionManager m_layoutTransactions;
 

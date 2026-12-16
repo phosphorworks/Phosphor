@@ -74,9 +74,23 @@ void buildEntryOpaqueRegion(const Compositor& compositor, const DrawListEntry& e
     if (rect.isEmpty()) {
         return true;
     }
+    if (region.isEmpty()) {
+        return false;
+    }
+    // Single-rect fast path covers the common axis-aligned opaque window case.
+    if (region.containsRect(rect)) {
+        return true;
+    }
+    const RectI ext = region.extents();
+    if (ext.x > rect.x || ext.y > rect.y || ext.right64() < rect.right64() || ext.bottom64() < rect.bottom64()) {
+        return false;
+    }
     OutputDamageRing::DamageList rem;
     rem.add(rect);
     for (std::size_t i = 0; i < region.size(); ++i) {
+        if (!rem.extents().intersects(region[i])) {
+            continue;
+        }
         rem.subtract(region[i]);
         if (rem.isEmpty()) {
             return true;
@@ -209,12 +223,21 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
             continue;
         }
 
+        // Fast rejection when the occluded bounding box does not overlap or wholly covers clippedGeom.
+        if (occluded.containsRect(clippedGeom)) {
+            continue;
+        }
         visibleRegion.clear();
         visibleRegion.add(clippedGeom);
-        for (std::size_t o = 0; o < occluded.size(); ++o) {
-            visibleRegion.subtract(occluded[o]);
-            if (visibleRegion.isEmpty()) {
-                break;
+        if (!occluded.isEmpty() && occluded.extents().intersects(clippedGeom)) {
+            for (std::size_t o = 0; o < occluded.size(); ++o) {
+                if (!clippedGeom.intersects(occluded[o])) {
+                    continue;
+                }
+                visibleRegion.subtract(occluded[o]);
+                if (visibleRegion.isEmpty()) {
+                    break;
+                }
             }
         }
         if (visibleRegion.isEmpty()) {
@@ -271,8 +294,8 @@ void updateGlobalSurfaceVisibility(Compositor& compositor) noexcept
         return;
     }
 
-    // Build compact enabled-output list and O(1) surface-index table inside FrameArena
-    // so steady-state visibility is O(outputs * drawList) with zero heap allocations.
+    // Build compact enabled-output list and O(1) surface-index table inside the temporary
+    // scratch arena so steady-state visibility uses zero FrameArena bytes and zero heap allocations.
     struct ActiveOutputEntry
     {
         OutputId id;
@@ -280,172 +303,175 @@ void updateGlobalSurfaceVisibility(Compositor& compositor) noexcept
         RectI logicalGeometry;
     };
 
-    auto activeOutputs = compositor.frameArena().makeVector<ActiveOutputEntry>(outputs.size());
-    std::array<OutputId, 64> outputByBit{};
-    for (const OutputId oid : outputs.ids()) {
-        const OutputHot* const oh = outputs.hot(oid);
-        if (!oh || oh->bitIndex >= 64) {
-            continue;
-        }
-        // Always record outputByBit before skipping disabled outputs so
-        // disabling an output emits wl_surface.leave to surfaces that left it.
-        outputByBit[oh->bitIndex] = oid;
-        if (!oh->enabled) {
-            continue;
-        }
-        activeOutputs.push_back(ActiveOutputEntry{oid, oh->bitIndex, oh->logicalGeometry});
-    }
-
-    const std::size_t surfaceCount = surfaces.size();
-    const std::size_t outputCount = activeOutputs.size();
-
-    std::uint32_t maxSurfaceSlot = 0;
-    for (const SurfaceId sid : surfaces.ids()) {
-        maxSurfaceSlot = std::max(maxSurfaceSlot, sid.index());
-    }
-
-    auto slotToDense = compositor.frameArena().makeVector<std::int32_t>(static_cast<std::size_t>(maxSurfaceSlot) + 1);
-    slotToDense.assign(static_cast<std::size_t>(maxSurfaceSlot) + 1, -1);
-
-    auto surfaceIds = compositor.frameArena().makeVector<SurfaceId>(surfaceCount);
-    for (const SurfaceId sid : surfaces.ids()) {
-        const std::int32_t dense = static_cast<std::int32_t>(surfaceIds.size());
-        slotToDense[sid.index()] = dense;
-        surfaceIds.push_back(sid);
-    }
-
-    auto totalVisibleArea = compositor.frameArena().makeVector<std::int64_t>(surfaceCount);
-    totalVisibleArea.assign(surfaceCount, 0);
-
-    auto perOutputArea =
-        compositor.frameArena().makeVector<std::int64_t>(surfaceCount * std::max<std::size_t>(1, outputCount));
-    perOutputArea.assign(surfaceCount * std::max<std::size_t>(1, outputCount), 0);
-
-    auto drawList = compositor.frameArena().makeVector<DrawListEntry>(compositor.scene().nodeCount());
-    auto visInfo = compositor.frameArena().makeVector<DrawVisibilityInfo>(compositor.scene().nodeCount());
-
-    for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
-        const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
-        compositor.scene().flatten(compositor.scene().root(), outEntry.logicalGeometry, drawList);
-        OutputDamageRing::DamageList wholeDamage;
-        wholeDamage.add(outEntry.logicalGeometry);
-        OutputVisibilityResult visRes;
-        computeOutputVisibility(compositor, outEntry.id, drawList, wholeDamage, visInfo, visRes);
-
-        for (std::size_t i = 0; i < drawList.size(); ++i) {
-            if (!visInfo[i].visible || visInfo[i].visibleArea <= 0) {
+    FrameArena& scratch = compositor.scratchArena();
+    {
+        auto activeOutputs = scratch.makeVector<ActiveOutputEntry>(outputs.size());
+        std::array<OutputId, 64> outputByBit{};
+        for (const OutputId oid : outputs.ids()) {
+            const OutputHot* const oh = outputs.hot(oid);
+            if (!oh || oh->bitIndex >= 64) {
                 continue;
             }
-            const DrawListEntry& e = drawList[i];
-            if (e.kind != NodeKind::Surface || !e.surface.isValid() || e.surface.index() > maxSurfaceSlot) {
+            // Always record outputByBit before skipping disabled outputs so
+            // disabling an output emits wl_surface.leave to surfaces that left it.
+            outputByBit[oh->bitIndex] = oid;
+            if (!oh->enabled) {
                 continue;
             }
-            const std::int32_t dense = slotToDense[e.surface.index()];
-            if (dense < 0 || surfaceIds[static_cast<std::size_t>(dense)] != e.surface) {
-                continue;
-            }
-            const std::size_t d = static_cast<std::size_t>(dense);
-            perOutputArea[d * outputCount + outIdx] += visInfo[i].visibleArea;
-            totalVisibleArea[d] += visInfo[i].visibleArea;
-        }
-    }
-
-    // Apply >10% visible overlap filter and pick primaryOutput (largest overlap).
-    for (std::size_t d = 0; d < surfaceCount; ++d) {
-        const SurfaceId sid = surfaceIds[d];
-        SurfaceHot* const sh = compositor.surfaces().hot(sid);
-        const SurfaceCold* const sc = compositor.surfaces().cold(sid);
-        if (!sh) {
-            continue;
+            activeOutputs.push_back(ActiveOutputEntry{oid, oh->bitIndex, oh->logicalGeometry});
         }
 
-        const std::int64_t totalArea = totalVisibleArea[d];
-        const bool isVisible = sh->committed.mapped && totalArea > 0;
-        sh->committed.visible = isVisible;
+        const std::size_t surfaceCount = surfaces.size();
+        const std::size_t outputCount = activeOutputs.size();
 
-        std::uint64_t newMask = 0;
-        OutputId newPrimary;
-        std::int64_t bestArea = 0;
+        std::uint32_t maxSurfaceSlot = 0;
+        for (const SurfaceId sid : surfaces.ids()) {
+            maxSurfaceSlot = std::max(maxSurfaceSlot, sid.index());
+        }
 
-        if (isVisible && outputCount > 0) {
-            // Ignore outputs with <= 10% of the surface's visible area (workspace#32 sec 1 & 2).
-            for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
-                const std::int64_t area = perOutputArea[d * outputCount + outIdx];
-                if (area <= 0) {
+        auto slotToDense = scratch.makeVector<std::int32_t>(static_cast<std::size_t>(maxSurfaceSlot) + 1);
+        slotToDense.assign(static_cast<std::size_t>(maxSurfaceSlot) + 1, -1);
+
+        auto surfaceIds = scratch.makeVector<SurfaceId>(surfaceCount);
+        for (const SurfaceId sid : surfaces.ids()) {
+            const std::int32_t dense = static_cast<std::int32_t>(surfaceIds.size());
+            slotToDense[sid.index()] = dense;
+            surfaceIds.push_back(sid);
+        }
+
+        auto totalVisibleArea = scratch.makeVector<std::int64_t>(surfaceCount);
+        totalVisibleArea.assign(surfaceCount, 0);
+
+        auto perOutputArea = scratch.makeVector<std::int64_t>(surfaceCount * std::max<std::size_t>(1, outputCount));
+        perOutputArea.assign(surfaceCount * std::max<std::size_t>(1, outputCount), 0);
+
+        auto drawList = scratch.makeVector<DrawListEntry>(compositor.scene().nodeCount());
+        auto visInfo = scratch.makeVector<DrawVisibilityInfo>(compositor.scene().nodeCount());
+
+        for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
+            const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
+            compositor.scene().flatten(compositor.scene().root(), outEntry.logicalGeometry, drawList);
+            OutputDamageRing::DamageList wholeDamage;
+            wholeDamage.add(outEntry.logicalGeometry);
+            OutputVisibilityResult visRes;
+            computeOutputVisibility(compositor, outEntry.id, drawList, wholeDamage, visInfo, visRes);
+
+            for (std::size_t i = 0; i < drawList.size(); ++i) {
+                if (!visInfo[i].visible || visInfo[i].visibleArea <= 0) {
                     continue;
                 }
-                const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
-                if (area * 10 > totalArea) {
-                    newMask |= (std::uint64_t{1} << outEntry.bitIndex);
-                    if (area > bestArea) {
-                        bestArea = area;
-                        newPrimary = outEntry.id;
-                    }
+                const DrawListEntry& e = drawList[i];
+                if (e.kind != NodeKind::Surface || !e.surface.isValid() || e.surface.index() > maxSurfaceSlot) {
+                    continue;
                 }
-            }
-            // Fallback: if every output had <= 10%, pick the single largest overlap.
-            if (!newPrimary.isValid()) {
-                for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
-                    const std::int64_t area = perOutputArea[d * outputCount + outIdx];
-                    if (area > bestArea) {
-                        bestArea = area;
-                        const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
-                        newPrimary = outEntry.id;
-                        newMask = (std::uint64_t{1} << outEntry.bitIndex);
-                    }
+                const std::int32_t dense = slotToDense[e.surface.index()];
+                if (dense < 0 || surfaceIds[static_cast<std::size_t>(dense)] != e.surface) {
+                    continue;
                 }
+                const std::size_t d = static_cast<std::size_t>(dense);
+                perOutputArea[d * outputCount + outIdx] += visInfo[i].visibleArea;
+                totalVisibleArea[d] += visInfo[i].visibleArea;
             }
         }
 
-        const std::uint64_t oldMask = sh->committed.activeOutputsMask;
-        const OutputId oldPrimary = sh->committed.primaryOutput;
-        sh->committed.primaryOutput = newPrimary;
-        sh->committed.activeOutputsMask = newMask;
+        // Apply >10% visible overlap filter and pick primaryOutput (largest overlap).
+        for (std::size_t d = 0; d < surfaceCount; ++d) {
+            const SurfaceId sid = surfaceIds[d];
+            SurfaceHot* const sh = compositor.surfaces().hot(sid);
+            const SurfaceCold* const sc = compositor.surfaces().cold(sid);
+            if (!sh) {
+                continue;
+            }
 
-        if (sc && sc->resource && (newMask != oldMask || newPrimary != oldPrimary)) {
-            wl_client* const client = wl_resource_get_client(sc->resource);
-            const std::uint64_t entered = newMask & ~oldMask;
-            const std::uint64_t left = oldMask & ~newMask;
+            const std::int64_t totalArea = totalVisibleArea[d];
+            const bool isVisible = sh->committed.mapped && totalArea > 0;
+            sh->committed.visible = isVisible;
 
-            for (std::uint32_t bit = 0; bit < 64; ++bit) {
-                const std::uint64_t flag = std::uint64_t{1} << bit;
-                if ((entered & flag) != 0 && outputByBit[bit].isValid()) {
-                    for (wl_resource* outRes :
-                         compositor.outputManager().outputResourcesForClient(outputByBit[bit], client)) {
-                        wl_surface_send_enter(sc->resource, outRes);
+            std::uint64_t newMask = 0;
+            OutputId newPrimary;
+            std::int64_t bestArea = 0;
+
+            if (isVisible && outputCount > 0) {
+                // Ignore outputs with <= 10% of the surface's visible area (workspace#32 sec 1 & 2).
+                for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
+                    const std::int64_t area = perOutputArea[d * outputCount + outIdx];
+                    if (area <= 0) {
+                        continue;
+                    }
+                    const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
+                    if (area * 10 > totalArea) {
+                        newMask |= (std::uint64_t{1} << outEntry.bitIndex);
+                        if (area > bestArea) {
+                            bestArea = area;
+                            newPrimary = outEntry.id;
+                        }
                     }
                 }
-                if ((left & flag) != 0 && outputByBit[bit].isValid()) {
-                    for (wl_resource* outRes :
-                         compositor.outputManager().outputResourcesForClient(outputByBit[bit], client)) {
-                        wl_surface_send_leave(sc->resource, outRes);
+                // Fallback: if every output had <= 10%, pick the single largest overlap.
+                if (!newPrimary.isValid()) {
+                    for (std::size_t outIdx = 0; outIdx < outputCount; ++outIdx) {
+                        const std::int64_t area = perOutputArea[d * outputCount + outIdx];
+                        if (area > bestArea) {
+                            bestArea = area;
+                            const ActiveOutputEntry& outEntry = activeOutputs[outIdx];
+                            newPrimary = outEntry.id;
+                            newMask = (std::uint64_t{1} << outEntry.bitIndex);
+                        }
                     }
                 }
             }
 
-            if (newPrimary.isValid()) {
-                if (const OutputHot* const primHot = outputs.hot(newPrimary)) {
-                    const int surfVer = wl_resource_get_version(sc->resource);
-                    if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
-                        && sh->committed.lastSentPreferredScale != primHot->wlScale) {
-                        wl_surface_send_preferred_buffer_scale(sc->resource, primHot->wlScale);
-                        sh->committed.lastSentPreferredScale = primHot->wlScale;
+            const std::uint64_t oldMask = sh->committed.activeOutputsMask;
+            const OutputId oldPrimary = sh->committed.primaryOutput;
+            sh->committed.primaryOutput = newPrimary;
+            sh->committed.activeOutputsMask = newMask;
+
+            if (sc && sc->resource && (newMask != oldMask || newPrimary != oldPrimary)) {
+                wl_client* const client = wl_resource_get_client(sc->resource);
+                const std::uint64_t entered = newMask & ~oldMask;
+                const std::uint64_t left = oldMask & ~newMask;
+
+                for (std::uint32_t bit = 0; bit < 64; ++bit) {
+                    const std::uint64_t flag = std::uint64_t{1} << bit;
+                    if ((entered & flag) != 0 && outputByBit[bit].isValid()) {
+                        for (wl_resource* outRes :
+                             compositor.outputManager().outputResourcesForClient(outputByBit[bit], client)) {
+                            wl_surface_send_enter(sc->resource, outRes);
+                        }
                     }
-                    const std::int32_t prefTransform =
-                        (sh->committed.isDmabuf && compositor.isSurfaceScanoutCandidate(sid))
-                        ? primHot->transform
-                        : WL_OUTPUT_TRANSFORM_NORMAL;
-                    if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION
-                        && sh->committed.lastSentPreferredTransform != prefTransform) {
-                        wl_surface_send_preferred_buffer_transform(sc->resource,
-                                                                   static_cast<std::uint32_t>(prefTransform));
-                        sh->committed.lastSentPreferredTransform = prefTransform;
+                    if ((left & flag) != 0 && outputByBit[bit].isValid()) {
+                        for (wl_resource* outRes :
+                             compositor.outputManager().outputResourcesForClient(outputByBit[bit], client)) {
+                            wl_surface_send_leave(sc->resource, outRes);
+                        }
                     }
-                    compositor.fractionalScale().sendPreferredScale(sid, primHot->fractionalScale);
+                }
+
+                if (newPrimary.isValid()) {
+                    if (const OutputHot* const primHot = outputs.hot(newPrimary)) {
+                        const int surfVer = wl_resource_get_version(sc->resource);
+                        if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+                            && sh->committed.lastSentPreferredScale != primHot->wlScale) {
+                            wl_surface_send_preferred_buffer_scale(sc->resource, primHot->wlScale);
+                            sh->committed.lastSentPreferredScale = primHot->wlScale;
+                        }
+                        const std::int32_t prefTransform =
+                            (sh->committed.isDmabuf && compositor.isSurfaceScanoutCandidate(sid))
+                            ? primHot->transform
+                            : WL_OUTPUT_TRANSFORM_NORMAL;
+                        if (surfVer >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION
+                            && sh->committed.lastSentPreferredTransform != prefTransform) {
+                            wl_surface_send_preferred_buffer_transform(sc->resource,
+                                                                       static_cast<std::uint32_t>(prefTransform));
+                            sh->committed.lastSentPreferredTransform = prefTransform;
+                        }
+                        compositor.fractionalScale().sendPreferredScale(sid, primHot->fractionalScale);
+                    }
                 }
             }
         }
     }
+    scratch.reset();
 }
 
 } // namespace Phosphor
