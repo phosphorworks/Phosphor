@@ -147,6 +147,10 @@ private:
     static void handleViewFocusChanged(void* userData, ViewId id);
     static void handleViewMetadataChanged(void* userData, ViewId id);
     static void handleWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
+    static void handleOutputProfileChanged(void* userData, OutputId id);
+    static void handleTagChanged(void* userData, OutputId output);
+    static void handleTabGroupChanged(void* userData);
+    static void handleScratchpadChanged(void* userData, std::string_view name, bool visible);
 
     [[nodiscard]] bool reloadAllInternal();
     bool loadPluginFileInternal(const QString& filePath, const QString& explicitFallbackId, QString* error);
@@ -164,6 +168,9 @@ private:
     [[nodiscard]] QVariantMap buildViewSnapshot(ViewId id) const;
     [[nodiscard]] QVariantMap buildWorkspaceSnapshot(WorkspaceId id) const;
     [[nodiscard]] QVariantMap buildOutputSnapshot(OutputId id) const;
+    [[nodiscard]] QVariantList buildTabGroupsSnapshot() const;
+    [[nodiscard]] QVariantList buildPortalsSnapshot() const;
+    [[nodiscard]] QVariantList buildScratchpadsSnapshot() const;
 
     [[nodiscard]] std::shared_ptr<LoadedPlugin> findPlugin(const QString& pluginId) const;
     void refreshMemoryStats(LoadedPlugin& plugin) const;

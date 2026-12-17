@@ -205,6 +205,9 @@ private Q_SLOTS:
     void zeroCopyPipPortalsClickMoveResizeAndIpc();
     void interactiveOverviewDragAcrossWorkspacesTagsAndGroups();
     void perWindowAndPerTagCapturePrivacyRedaction();
+    void smartDropdownScratchpads();
+    void directionalFocusNavigation();
+    void liveSnapshotIpc();
 };
 
 void TestPhase14Workspaces::perOutputIndependentWorkspacesAndHotplugMigration()
@@ -1505,8 +1508,10 @@ void TestPhase14Workspaces::atomicNamedProjectSessionsAndMonitorProfileScaling()
     QCOMPARE(saved.value(QStringLiteral("windowCount")).toInt(), 3);
     QCOMPARE(saved.value(QStringLiteral("groupCount")).toInt(), 1);
     QCOMPARE(sessIpc.listProjectSessions(), QStringList{QStringLiteral("kernel-dev")});
+    QCOMPARE(comp.activeProjectName(), std::string_view("kernel-dev"));
 
     // Mutate state heavily AND shrink the monitor profile from 2560x1440 to 1280x720.
+    comp.setActiveProjectName({});
     comp.clearActiveTags();
     QVERIFY(comp.removeViewFromTabGroup(vB));
     QVERIFY(comp.setWorkspaceLayoutMode(ws1, WorkspaceLayoutMode::Snap));
@@ -1518,6 +1523,7 @@ void TestPhase14Workspaces::atomicNamedProjectSessionsAndMonitorProfileScaling()
     // Restore atomically onto the smaller monitor profile.
     const QVariantMap restored = sessIpc.restoreProjectSession(QStringLiteral("kernel-dev"));
     QCOMPARE(restored.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(comp.activeProjectName(), std::string_view("kernel-dev"));
     QCOMPARE(restored.value(QStringLiteral("restoredWorkspaces")).toInt(), 2);
     QCOMPARE(restored.value(QStringLiteral("matchedWindows")).toInt(), 3);
     QCOMPARE(restored.value(QStringLiteral("restoredGroups")).toInt(), 1);
@@ -2103,6 +2109,337 @@ void TestPhase14Workspaces::perWindowAndPerTagCapturePrivacyRedaction()
     QVERIFY(!comp.isViewPrivate(vSecret));
     comp.executeBindAction("toggle-private");
     QVERIFY(comp.isViewPrivate(vSecret));
+}
+
+void TestPhase14Workspaces::smartDropdownScratchpads()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{
+        OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0},
+        OutputSpec{"DP-2", 1920, 1080, 60000, 1920, 0, 1.0},
+    };
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const OutputId dp1 = comp.outputs().ids()[0];
+    const OutputId dp2 = comp.outputs().ids()[1];
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("Work", dp1);
+    const WorkspaceId ws3 = comp.createWorkspace("Temp", dp1);
+    QVERIFY(ws2.isValid() && ws3.isValid());
+
+    const ViewId vGlobal = createMappedTestView(comp, dp1, ws1, RectI{100, 100, 800, 500}, "GlobalTerm");
+    const ViewId vWs = createMappedTestView(comp, dp1, ws2, RectI{120, 120, 760, 480}, "WsTerm");
+    const ViewId vProj = createMappedTestView(comp, dp1, ws1, RectI{140, 140, 720, 460}, "ProjTerm");
+    const ViewId vWsTemp = createMappedTestView(comp, dp1, ws3, RectI{160, 160, 640, 420}, "TempTerm");
+    const ViewId vShielded =
+        comp.createXwaylandView(SurfaceId{}, RectI{50, 50, 300, 200}, "Shielded", "org.test.Shielded", ViewSizeHints{});
+    comp.setXwaylandViewMapped(vShielded, true);
+    QVERIFY(vGlobal.isValid() && vWs.isValid() && vProj.isValid() && vWsTemp.isValid() && vShielded.isValid());
+
+    PlacementControllerOptions opts;
+    opts.registerOnSessionBus = false;
+    opts.enableInProcessOverlays = false;
+    opts.enableEffectsRuntime = false;
+    opts.discoverSystemEffectPacks = false;
+    PlacementController placement(&comp, opts);
+    QVERIFY(placement.start());
+    const auto placementGuard = qScopeGuard([&]() {
+        placement.stop();
+    });
+    WindowsIpcTarget winIpc(&comp, &placement, nullptr);
+    QSignalSpy padSpy(&winIpc, &WindowsIpcTarget::scratchpadsChanged);
+
+    // Invalid names, scopes, missing project, unknown window, and rule-shielded views are rejected cleanly.
+    QVERIFY(!comp.bindScratchpad("bad/name", vGlobal));
+    QVERIFY(!comp.bindScratchpad("..", vGlobal));
+    QVERIFY(!comp.bindScratchpad("term", vGlobal, ScratchpadScope::Project, ""));
+    QVERIFY(!comp.bindScratchpad("shield", vShielded));
+    QVERIFY(!winIpc.bindScratchpad(QStringLiteral("term"), QString::number(vGlobal.raw), QStringLiteral("invalid")));
+    QVERIFY(!winIpc.bindScratchpad(QStringLiteral("term"), QStringLiteral("999999"), QStringLiteral("global")));
+    QVERIFY(!winIpc.unbindScratchpad(QStringLiteral("nonexistent")));
+    QVERIFY(!winIpc.toggleScratchpad(QStringLiteral("nonexistent")));
+    QVERIFY(!winIpc.showScratchpad(QStringLiteral("nonexistent")));
+
+    // Bind global, workspace-scoped (on ws2), and project-scoped ("alpha") all under name "term".
+    QVERIFY(winIpc.bindScratchpad(QStringLiteral("term"), QString::number(vGlobal.raw), QStringLiteral("global")));
+    QVERIFY(winIpc.bindScratchpad(QStringLiteral("term"), QString::number(vWs.raw), QStringLiteral("workspace")));
+    QVERIFY(winIpc.bindScratchpad(QStringLiteral("term"), QString::number(vProj.raw), QStringLiteral("project"),
+                                  QStringLiteral("alpha")));
+    QVERIFY(comp.bindScratchpad("temp", vWsTemp, ScratchpadScope::Workspace));
+    QCOMPARE(comp.scratchpads().size(), std::size_t{4});
+    QVERIFY(padSpy.count() >= 4);
+    QCOMPARE(comp.scratchpadNameForView(vGlobal), std::string_view("term"));
+
+    // WindowsIpcTarget::list() exposes the "scratchpad" field accurately.
+    bool sawGlobalInList = false;
+    for (const QVariant& item : winIpc.list()) {
+        const QVariantMap map = item.toMap();
+        if (map.value(QStringLiteral("title")).toString() == QStringLiteral("GlobalTerm")) {
+            QCOMPARE(map.value(QStringLiteral("scratchpad")).toString(), QStringLiteral("term"));
+            sawGlobalInList = true;
+        }
+    }
+    QVERIFY(sawGlobalInList);
+
+    // On ws1 with no active project, hide/show/toggle targets vGlobal (and show works even under an active tag filter).
+    QVERIFY(winIpc.hideScratchpad(QStringLiteral("term")));
+    QVERIFY(comp.views().hot(vGlobal)->minimized);
+    QVERIFY(comp.toggleActiveTag("unrelated-tag", dp1));
+    QVERIFY(winIpc.showScratchpad(QStringLiteral("term")));
+    QVERIFY(!comp.views().hot(vGlobal)->minimized);
+    QVERIFY(comp.views().hot(vGlobal)->floating);
+    QCOMPARE(comp.activeView(), vGlobal);
+    // Toggle hides and shows cleanly under the active tag filter.
+    QVERIFY(winIpc.toggleScratchpad(QStringLiteral("term")));
+    QVERIFY(comp.views().hot(vGlobal)->minimized);
+    QVERIFY(winIpc.toggleScratchpad(QStringLiteral("term")));
+    QVERIFY(!comp.views().hot(vGlobal)->minimized);
+    comp.clearActiveTags(dp1);
+
+    // Session lock blocks show/hide/toggle.
+    comp.setSessionLocked(true);
+    QVERIFY(!comp.hideScratchpad("term"));
+    QVERIFY(!comp.showScratchpad("term"));
+    QVERIFY(!comp.toggleScratchpad("term"));
+    QVERIFY(!comp.views().hot(vGlobal)->minimized);
+    comp.setSessionLocked(false);
+
+    // Switching to ws2 makes workspace-scoped vWs take precedence over vGlobal.
+    QVERIFY(comp.activateWorkspace(ws2, dp1));
+    QVERIFY(comp.hideScratchpad("term"));
+    QVERIFY(comp.views().hot(vWs)->minimized);
+    QVERIFY(!comp.views().hot(vGlobal)->minimized);
+    QVERIFY(comp.showScratchpad("term"));
+    QVERIFY(!comp.views().hot(vWs)->minimized);
+    QCOMPARE(comp.activeView(), vWs);
+
+    // Moving ws2 to dp2 in PerOutput mode preserves its workspace-scoped scratchpad.
+    comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+    QVERIFY(comp.assignWorkspaceToOutput(ws2, dp2));
+    QCOMPARE(comp.scratchpadNameForView(vWs), std::string_view("term"));
+    comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::GlobalSync);
+    QVERIFY(comp.activateWorkspace(ws2, dp1));
+
+    // Removing ws3 cleans up ws3's workspace-scoped scratchpad "temp".
+    QVERIFY(comp.removeWorkspace(ws3));
+    QVERIFY(comp.scratchpadNameForView(vWsTemp).empty());
+    QCOMPARE(comp.scratchpads().size(), std::size_t{3});
+
+    // Setting active project "alpha" makes project-scoped vProj take highest precedence even on ws2.
+    comp.setActiveProjectName("alpha");
+    QCOMPARE(comp.activeProjectName(), std::string_view("alpha"));
+    QVERIFY(comp.showScratchpad("term"));
+    QCOMPARE(comp.activeView(), vProj);
+    QVERIFY(comp.isViewOnWorkspace(vProj, ws2));
+
+    // Bind action `scratchpad term` toggles the active-priority scratchpad.
+    QVERIFY(isValidCompositorAction("scratchpad term"));
+    QVERIFY(!isValidCompositorAction("scratchpad ../escape"));
+    QVERIFY(!isValidCompositorAction("scratchpad two words"));
+    comp.executeBindAction("scratchpad term");
+    QVERIFY(comp.views().hot(vProj)->minimized);
+    comp.executeBindAction("scratchpad term");
+    QVERIFY(!comp.views().hot(vProj)->minimized);
+
+    // Unbinding "term" removes the highest-precedence project-scoped entry (vProj) while keeping vWs and vGlobal.
+    QVERIFY(winIpc.unbindScratchpad(QStringLiteral("term")));
+    QVERIFY(comp.scratchpadNameForView(vProj).empty());
+    QCOMPARE(comp.scratchpadNameForView(vWs), std::string_view("term"));
+    QCOMPARE(comp.scratchpads().size(), std::size_t{2});
+
+    // Destroying vWs's surface triggers Compositor::clearViewEffects automatic scratchpad cleanup.
+    const SurfaceId wsSurf = comp.views().hot(vWs)->surface;
+    QVERIFY(wsSurf.isValid());
+    comp.destroySurface(wsSurf);
+    QCOMPARE(comp.scratchpads().size(), std::size_t{1});
+
+    const QVariantList pads = winIpc.listScratchpads();
+    QCOMPARE(pads.size(), 1);
+    const QVariantMap onlyPad = pads.first().toMap();
+    QCOMPARE(onlyPad.value(QStringLiteral("name")).toString(), QStringLiteral("term"));
+    QCOMPARE(onlyPad.value(QStringLiteral("scope")).toString(), QStringLiteral("global"));
+    QCOMPARE(onlyPad.value(QStringLiteral("windowId")).toString(),
+             QString::fromStdString(comp.views().cold(vGlobal)->stableId));
+    QCOMPARE(onlyPad.value(QStringLiteral("workspace")).toInt(), 0);
+}
+
+void TestPhase14Workspaces::directionalFocusNavigation()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{
+        OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0},
+    };
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const OutputId dp1 = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+
+    // 2x2 grid of windows on ws1.
+    const ViewId vTL = createMappedTestView(comp, dp1, ws1, RectI{20, 20, 900, 500}, "TopLeft");
+    const ViewId vTR = createMappedTestView(comp, dp1, ws1, RectI{960, 20, 900, 500}, "TopRight");
+    const ViewId vBL = createMappedTestView(comp, dp1, ws1, RectI{20, 550, 900, 500}, "BottomLeft");
+    const ViewId vBR = createMappedTestView(comp, dp1, ws1, RectI{960, 550, 900, 500}, "BottomRight");
+    QVERIFY(vTL.isValid() && vTR.isValid() && vBL.isValid() && vBR.isValid());
+
+    WindowsIpcTarget winIpc(&comp, nullptr, nullptr);
+
+    comp.focusView(vTL);
+    QCOMPARE(comp.activeView(), vTL);
+
+    // Boundary left/up from TopLeft returns false (handoff trigger for Afterglow).
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("left")));
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("up")));
+    QCOMPARE(comp.activeView(), vTL);
+
+    // Move right -> TopRight, down -> BottomRight, left -> BottomLeft, up -> TopLeft.
+    QVERIFY(winIpc.focusDirection(QStringLiteral("right")));
+    QCOMPARE(comp.activeView(), vTR);
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("right")));
+
+    QVERIFY(winIpc.focusDirection(QStringLiteral("down")));
+    QCOMPARE(comp.activeView(), vBR);
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("down")));
+
+    QVERIFY(winIpc.focusDirection(QStringLiteral("left")));
+    QCOMPARE(comp.activeView(), vBL);
+
+    QVERIFY(winIpc.focusDirection(QStringLiteral("up")));
+    QCOMPARE(comp.activeView(), vTL);
+
+    // Minimized neighbors and inactive tabs in a tab group are skipped.
+    QVERIFY(comp.setViewMinimized(vTR, true));
+    QVERIFY(winIpc.focusDirection(QStringLiteral("right")));
+    QCOMPARE(comp.activeView(), vBR);
+    QVERIFY(comp.setViewMinimized(vTR, false));
+
+    const ViewId vInactiveTab = createMappedTestView(comp, dp1, ws1, RectI{960, 20, 900, 500}, "HiddenTab");
+    const TabGroupId gid = comp.createTabGroup(vTR);
+    QVERIFY(gid.isValid());
+    QVERIFY(comp.addViewToTabGroup(gid, vInactiveTab));
+    comp.focusView(vTL);
+    QVERIFY(winIpc.focusDirection(QStringLiteral("right")));
+    QCOMPARE(comp.activeView(), vTR);
+
+    // Session lock returns false and does not change focus.
+    comp.setSessionLocked(true);
+    QVERIFY(!comp.focusViewInDirection(WorkspaceDirection::Left));
+    QCOMPARE(comp.activeView(), vTR);
+    comp.setSessionLocked(false);
+
+    // Empty active view fallback raises and focuses the topmost visible candidate cleanly.
+    comp.focusView(ViewId{});
+    QVERIFY(!comp.activeView().isValid());
+    QVERIFY(comp.focusViewInDirection(WorkspaceDirection::Right));
+    QVERIFY(comp.activeView().isValid());
+    QVERIFY(!comp.views().hot(comp.activeView())->minimized);
+
+    // Unknown direction rejected.
+    QVERIFY(!winIpc.focusDirection(QStringLiteral("diagonal")));
+
+    // Bind actions work cleanly.
+    QVERIFY(isValidCompositorAction("focus-left"));
+    QVERIFY(isValidCompositorAction("focus-right"));
+    QVERIFY(isValidCompositorAction("focus-up"));
+    QVERIFY(isValidCompositorAction("focus-down"));
+    comp.focusView(vTL);
+    comp.executeBindAction("focus-right");
+    QCOMPARE(comp.activeView(), vTR);
+    comp.executeBindAction("focus-left");
+    QCOMPARE(comp.activeView(), vTL);
+}
+
+void TestPhase14Workspaces::liveSnapshotIpc()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{
+        OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0},
+    };
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const OutputId dp1 = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    QVERIFY(comp.setWorkspaceLayoutMode(ws1, WorkspaceLayoutMode::Scroll));
+
+    const ViewId v1 = createMappedTestView(comp, dp1, ws1, RectI{40, 40, 700, 500}, "Editor");
+    const ViewId v2 = createMappedTestView(comp, dp1, ws1, RectI{780, 40, 700, 500}, "Terminal");
+    QVERIFY(v1.isValid() && v2.isValid());
+    QVERIFY(comp.addViewTag(v1, "code"));
+    QVERIFY(comp.toggleActiveTag("code", dp1));
+    const TabGroupId gid = comp.createTabGroup(v1);
+    QVERIFY(gid.isValid());
+    QVERIFY(comp.addViewToTabGroup(gid, v2));
+    QVERIFY(comp.createPortalMirror(v1, RectI{1400, 800, 320, 180}) != 0);
+    QVERIFY(comp.bindScratchpad("drop", v2));
+    comp.setActiveProjectName("phosphor");
+
+    const QString id1 = QString::fromStdString(comp.views().cold(v1)->stableId);
+    const QString id2 = QString::fromStdString(comp.views().cold(v2)->stableId);
+
+    WorkspacesIpcTarget wsIpc(&comp, nullptr, nullptr);
+    const QVariantMap snap = wsIpc.liveSnapshot();
+    QCOMPARE(snap.value(QStringLiteral("activeWorkspace")).toInt(), 1);
+    QCOMPARE(snap.value(QStringLiteral("activeProject")).toString(), QStringLiteral("phosphor"));
+
+    const QVariantList workspaces = snap.value(QStringLiteral("workspaces")).toList();
+    QCOMPARE(workspaces.size(), 1);
+    QCOMPARE(workspaces.first().toMap().value(QStringLiteral("layoutMode")).toString(), QStringLiteral("scroll"));
+
+    const QVariantMap tags = snap.value(QStringLiteral("tags")).toMap();
+    QVERIFY(tags.value(QStringLiteral("tagViewActive")).toBool());
+    QCOMPARE(tags.value(QStringLiteral("activeTags")).toStringList(), QStringList{QStringLiteral("code")});
+
+    const QVariantList windows = snap.value(QStringLiteral("windows")).toList();
+    QCOMPARE(windows.size(), 2);
+    bool checkedV1 = false;
+    bool checkedV2 = false;
+    for (const QVariant& item : windows) {
+        const QVariantMap wm = item.toMap();
+        if (wm.value(QStringLiteral("stableId")).toString() == id1) {
+            QCOMPARE(wm.value(QStringLiteral("tags")).toStringList(), QStringList{QStringLiteral("code")});
+            QVERIFY(wm.value(QStringLiteral("tabGroup")).toString().startsWith(QLatin1String("group:")));
+            QCOMPARE(wm.value(QStringLiteral("tabCount")).toInt(), 2);
+            checkedV1 = true;
+        } else if (wm.value(QStringLiteral("stableId")).toString() == id2) {
+            QCOMPARE(wm.value(QStringLiteral("scratchpad")).toString(), QStringLiteral("drop"));
+            checkedV2 = true;
+        }
+    }
+    QVERIFY(checkedV1 && checkedV2);
+
+    const QVariantList tabGroups = snap.value(QStringLiteral("tabGroups")).toList();
+    QCOMPARE(tabGroups.size(), 1);
+    QCOMPARE(tabGroups.first().toMap().value(QStringLiteral("activeWindow")).toString(), id1);
+    QCOMPARE(tabGroups.first().toMap().value(QStringLiteral("windowCount")).toInt(), 2);
+
+    const QVariantList portals = snap.value(QStringLiteral("portals")).toList();
+    QCOMPARE(portals.size(), 1);
+    QCOMPARE(portals.first().toMap().value(QStringLiteral("windowId")).toString(), id1);
+    QCOMPARE(portals.first().toMap().value(QStringLiteral("width")).toInt(), 320);
+
+    const QVariantList scratchpads = snap.value(QStringLiteral("scratchpads")).toList();
+    QCOMPARE(scratchpads.size(), 1);
+    const QVariantMap spMap = scratchpads.first().toMap();
+    QCOMPARE(spMap.value(QStringLiteral("name")).toString(), QStringLiteral("drop"));
+    QCOMPARE(spMap.value(QStringLiteral("scope")).toString(), QStringLiteral("global"));
+    QCOMPARE(spMap.value(QStringLiteral("windowId")).toString(), id2);
 }
 
 int main(int argc, char** argv)

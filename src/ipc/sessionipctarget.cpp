@@ -82,6 +82,9 @@ QVariantMap SessionIpcTarget::saveProjectSession(const QString& name)
         sendErrorReply(error);
         return {};
     }
+    const QByteArray nameUtf8 = name.toUtf8();
+    m_compositor->setActiveProjectName(
+        std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())));
     Q_EMIT projectSessionSaved(summary);
     if (m_router) {
         m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("projectSessionSaved"),
@@ -101,6 +104,9 @@ QVariantMap SessionIpcTarget::restoreProjectSession(const QString& name)
         sendErrorReply(res.error);
         return {};
     }
+    const QByteArray nameUtf8 = name.toUtf8();
+    m_compositor->setActiveProjectName(
+        std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())));
     const QVariantMap map = res.toVariantMap();
     Q_EMIT projectSessionRestored(map);
     if (m_router) {

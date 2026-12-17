@@ -240,6 +240,7 @@ Q_SIGNALS:
     void workspaceLayoutModeChanged(Phosphor::WorkspaceId workspace);
     void tabGroupsChanged();
     void portalsChanged();
+    void scratchpadsChanged();
     void outputAdded(Phosphor::OutputId id);
     void outputChanged(Phosphor::OutputId id);
     void outputRemoved(Phosphor::OutputId id);
@@ -270,6 +271,7 @@ private:
                                              std::string_view scriptId);
     static void cbTabGroupsChanged(void* userData);
     static void cbPortalsChanged(void* userData);
+    static void cbScratchpadsChanged(void* userData);
     static void cbActivationRequested(void* userData, ViewId id, std::string_view appId);
     static bool cbPointerSwipeBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers);
     static bool cbPointerSwipeUpdate(void* userData, std::uint32_t timeMs, double dx, double dy);
@@ -307,6 +309,7 @@ private:
     void handleWorkspaceLayoutModeChanged(WorkspaceId workspace, WorkspaceLayoutMode mode, std::string_view scriptId);
     void handleTabGroupsChanged();
     void handlePortalsChanged();
+    void handleScratchpadsChanged();
     void applyWorkspaceLayoutMode(WorkspaceId workspace);
     bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
     bool handlePointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy);

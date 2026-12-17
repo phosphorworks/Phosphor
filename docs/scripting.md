@@ -12,7 +12,7 @@ Phosphor runs each loaded plugin in a dedicated `PhosphorScripting::LuauEngine` 
 Before Phosphor executes untrusted plugin code, the host:
 
 1. Initializes Luau's restricted standard libraries without `io`, `os.execute`, `os.getenv`, `loadfile`, or `dofile`.
-2. Loads the read-only `phosphor` helper prelude (`phosphor.apiVersion == 1`).
+2. Loads the read-only `phosphor` helper prelude (`phosphor.apiVersion == 2`).
 3. Freezes the global environment and the `phosphor` table with `LuauEngine::sandbox()`.
 
 Plugins never receive direct compositor pointers. Each hook receives immutable snapshots and returns either `nil`, one action table, or a list of action tables. `PluginHost` validates every returned field before mutating compositor state.
@@ -50,12 +50,17 @@ A plugin defines any subset of these optional module functions:
 | `onWindowClosed` | `(window, context)` | When a mapped window unmaps or destroys. |
 | `onWindowFocused` | `(window, context)` | When keyboard focus moves to a window or clears (`window` is `{}` when focus clears). |
 | `onWindowMetadataChanged` | `(window, context)` | When a window title or `appId` changes. |
+| `onWindowRuleMatch` | `(window, context)` | When a managed (non-shielded) window maps or updates metadata. |
 | `onWorkspaceChanged` | `(workspace, context)` | When the active workspace changes. |
 | `onOutputAdded` | `(output, context)` | When an output connects. |
 | `onOutputRemoved` | `(output, context)` | When an output disconnects. |
+| `onOutputProfileChanged` | `(output, context)` | When an output connects, disconnects, resizes, scales, rotates, moves, toggles, or changes primary (`output` is `{}` after removal). |
+| `onTagChanged` | `(info, context)` | When active tags change on an output or globally. |
+| `onTabGroupChanged` | `(groups, context)` | When a window tab group changes. |
+| `onScratchpadChanged` | `(info, context)` | When a scratchpad binds, unbinds, shows, or hides. |
 | `onAction` | `(actionName, args, context)` | When an IPC caller runs `plugins.invoke`. |
 
-`context.compositor` holds an immutable snapshot with `locked`, `overviewActive`, `zoomFactor`, `invertColors`, `grayscale`, `activeWorkspace`, `activeWindowId`, `workspaces`, `outputs`, and `windows`.
+`context.compositor` holds an immutable snapshot with `locked`, `overviewActive`, `zoomFactor`, `invertColors`, `grayscale`, `activeWorkspace`, `activeWindowId`, `workspaces`, `outputs`, `windows`, `activeTags`, `knownTags`, `tabGroups`, `portals`, `scratchpads`, and `activeProject`.
 
 To prevent infinite recursion, `PluginHost` suppresses re-entrant compositor hook dispatch while a hook is already executing.
 
@@ -66,6 +71,7 @@ Hooks return action tables constructed through the frozen `phosphor` global tabl
 | Helper | Arguments | Effect |
 | --- | --- | --- |
 | `phosphor.focusWindow` | `(windowId)` | Focuses the live window with `stableId == windowId`. |
+| `phosphor.focusDirection` | `(direction)` | Moves focus to the nearest visible window in `left`, `right`, `up`, or `down`. |
 | `phosphor.closeWindow` | `(windowId)` | Requests the live window to close. |
 | `phosphor.moveWindowToWorkspace` | `(windowId, workspace)` | Moves the window to a workspace number or UUID. |
 | `phosphor.setWindowGeometry` | `(windowId, x, y, width, height)` | Configures window geometry with bounded integer coordinates. |
@@ -79,6 +85,18 @@ Hooks return action tables constructed through the frozen `phosphor` global tabl
 | `phosphor.setZoom` | `(factor)` | Sets accessibility zoom factor in `[1.0, 16.0]`. |
 | `phosphor.setInvertColors` | `(enabled)` | Enables or disables accessibility color inversion. |
 | `phosphor.setGrayscale` | `(enabled)` | Enables or disables accessibility grayscale filtering. |
+| `phosphor.addWindowTag` | `(windowId, tag)` | Adds a normalized tag to the window. |
+| `phosphor.removeWindowTag` | `(windowId, tag)` | Removes a tag from the window. |
+| `phosphor.toggleActiveTag` | `(tag)` | Toggles an active tag filter on the active output or globally. |
+| `phosphor.groupWindows` | `(anchorWindowId, windowId)` | Groups a managed window into the anchor window's tab group. |
+| `phosphor.ungroupWindow` | `(windowId)` | Removes the window from its tab group. |
+| `phosphor.setWorkspaceLayoutMode` | `(workspace?, mode, scriptId?)` | Sets the layout mode for a workspace (defaults to the active workspace). |
+| `phosphor.bindScratchpad` | `(name, windowId, scope?, project?)` | Binds a managed window to a global, workspace, or project scratchpad. |
+| `phosphor.toggleScratchpad` | `(name)` | Shows or hides the highest-priority scratchpad matching `name`. |
+| `phosphor.showScratchpad` | `(name)` | Shows and focuses the scratchpad matching `name`. |
+| `phosphor.hideScratchpad` | `(name)` | Minimizes and stores geometry for the scratchpad matching `name`. |
+| `phosphor.togglePortal` | `(windowId)` | Toggles a live picture-in-picture portal mirror for the window. |
+| `phosphor.setWindowPrivate` | `(windowId, isPrivate)` | Marks or unmarks the window as private during screen capture. |
 | `phosphor.log` | `(message)` | Writes a sanitized info message under `phosphor.scripting`. |
 
 While the session is locked, `PluginHost` rejects every mutating action and allows only `phosphor.log`.

@@ -762,7 +762,9 @@ bool isValidCompositorAction(std::string_view action) noexcept
             || iequalsAscii(verb, "tab-group-create") || iequalsAscii(verb, "tab-group-next")
             || iequalsAscii(verb, "tab-group-prev") || iequalsAscii(verb, "tab-group-ungroup")
             || iequalsAscii(verb, "tag-clear") || iequalsAscii(verb, "toggle-pip")
-            || iequalsAscii(verb, "toggle-private") || iequalsAscii(verb, "quit") || iequalsAscii(verb, "submap-reset");
+            || iequalsAscii(verb, "toggle-private") || iequalsAscii(verb, "focus-left")
+            || iequalsAscii(verb, "focus-right") || iequalsAscii(verb, "focus-up") || iequalsAscii(verb, "focus-down")
+            || iequalsAscii(verb, "quit") || iequalsAscii(verb, "submap-reset");
     }
 
     auto parseWorkspaceNumber = [](std::string_view numStr) noexcept -> bool {
@@ -823,6 +825,19 @@ bool isValidCompositorAction(std::string_view action) noexcept
     }
     if (iequalsAscii(verb, "tag-view") || iequalsAscii(verb, "tag-toggle")) {
         if (arg.empty() || arg.size() > 48) {
+            return false;
+        }
+        for (const char ch : arg) {
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+                || ch == '-' || ch == '_' || ch == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (iequalsAscii(verb, "scratchpad")) {
+        if (arg.empty() || arg.size() > 64 || arg == "." || arg == "..") {
             return false;
         }
         for (const char ch : arg) {

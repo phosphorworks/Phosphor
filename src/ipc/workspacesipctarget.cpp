@@ -605,4 +605,158 @@ QString WorkspacesIpcTarget::privacyRedactionMode()
     return toQString(privacyRedactionModeName(m_compositor->privacyRedactionMode()));
 }
 
+QVariantMap WorkspacesIpcTarget::liveSnapshot()
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return {};
+    }
+
+    int activeWsNum = 0;
+    if (const WorkspaceHot* const awh = m_compositor->workspaces().hot(m_compositor->activeWorkspace())) {
+        activeWsNum = static_cast<int>(awh->number);
+    }
+
+    QVariantList windowsList;
+    for (const ViewId vid : m_compositor->stackingOrder()) {
+        const ViewHot* const vh = m_compositor->views().hot(vid);
+        const ViewCold* const vc = m_compositor->views().cold(vid);
+        if (!vh || !vc || !vh->mapped) {
+            continue;
+        }
+        int wsNum = 0;
+        if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(vh->workspace)) {
+            wsNum = static_cast<int>(wh->number);
+        }
+        QString outName;
+        if (const OutputCold* const oc = m_compositor->outputs().cold(vh->output)) {
+            outName = toQString(oc->name);
+        }
+        QStringList tags;
+        for (const std::string& t : vc->tags) {
+            tags.append(toQString(t));
+        }
+        QString tabGroupStr;
+        int tabIndex = -1;
+        int tabCount = 0;
+        if (vh->tabGroup.isValid()) {
+            if (const TabGroupCold* const tgc = m_compositor->tabGroups().cold(vh->tabGroup)) {
+                tabGroupStr = QStringLiteral("group:%1").arg(vh->tabGroup.raw);
+                tabCount = static_cast<int>(tgc->views.size());
+                for (std::size_t i = 0; i < tgc->views.size(); ++i) {
+                    if (tgc->views[i] == vid) {
+                        tabIndex = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+        }
+        windowsList.append(QVariantMap{
+            {QStringLiteral("id"), QString::number(vid.raw)},
+            {QStringLiteral("stableId"), toQString(vc->stableId)},
+            {QStringLiteral("appId"), toQString(vc->appId)},
+            {QStringLiteral("title"), toQString(vc->title)},
+            {QStringLiteral("output"), outName},
+            {QStringLiteral("workspace"), wsNum},
+            {QStringLiteral("focused"), m_compositor->activeView() == vid},
+            {QStringLiteral("floating"), vh->floating},
+            {QStringLiteral("minimized"), vh->minimized},
+            {QStringLiteral("tags"), tags},
+            {QStringLiteral("tabGroup"), tabGroupStr},
+            {QStringLiteral("tabIndex"), tabIndex},
+            {QStringLiteral("tabCount"), tabCount},
+            {QStringLiteral("private"), vh->privateInCapture},
+            {QStringLiteral("scratchpad"), toQString(m_compositor->scratchpadNameForView(vid))},
+            {QStringLiteral("x"), vh->geometry.x},
+            {QStringLiteral("y"), vh->geometry.y},
+            {QStringLiteral("width"), vh->geometry.width},
+            {QStringLiteral("height"), vh->geometry.height},
+        });
+    }
+
+    QVariantList tabGroupsList;
+    for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
+        const TabGroupHot* const gh = m_compositor->tabGroups().hot(gid);
+        const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
+        if (!gh || !gc) {
+            continue;
+        }
+        QStringList members;
+        for (const ViewId vid : gc->views) {
+            if (const ViewCold* const vc = m_compositor->views().cold(vid)) {
+                members.append(toQString(vc->stableId));
+            }
+        }
+        QString activeWin;
+        if (const ViewCold* const avc = m_compositor->views().cold(gh->activeView)) {
+            activeWin = toQString(avc->stableId);
+        }
+        int wsNum = 0;
+        if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(gh->workspace)) {
+            wsNum = static_cast<int>(wh->number);
+        }
+        tabGroupsList.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("group:%1").arg(gid.raw)},
+            {QStringLiteral("activeWindow"), activeWin},
+            {QStringLiteral("workspace"), wsNum},
+            {QStringLiteral("windowCount"), static_cast<int>(gc->views.size())},
+            {QStringLiteral("windows"), members},
+        });
+    }
+
+    QVariantList portalsList;
+    for (const PortalMirror& pm : m_compositor->portalMirrors()) {
+        QString stableId;
+        if (const ViewCold* const vc = m_compositor->views().cold(pm.sourceView)) {
+            stableId = toQString(vc->stableId);
+        }
+        portalsList.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("portal:%1").arg(pm.id)},
+            {QStringLiteral("windowId"), stableId},
+            {QStringLiteral("x"), pm.geometry.x},
+            {QStringLiteral("y"), pm.geometry.y},
+            {QStringLiteral("width"), pm.geometry.width},
+            {QStringLiteral("height"), pm.geometry.height},
+            {QStringLiteral("opacity"), static_cast<double>(pm.opacity)},
+        });
+    }
+
+    QVariantList scratchpadsList;
+    for (const ScratchpadEntry& entry : m_compositor->scratchpads()) {
+        QString stableId;
+        bool visibleNow = false;
+        if (const ViewCold* const vc = m_compositor->views().cold(entry.view)) {
+            stableId = toQString(vc->stableId);
+        }
+        if (const ViewHot* const vh = m_compositor->views().hot(entry.view)) {
+            visibleNow = vh->mapped && !vh->minimized && m_compositor->isViewVisibleOnActiveWorkspace(entry.view);
+        }
+        int wsNum = 0;
+        if (entry.boundWorkspace.isValid()) {
+            if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(entry.boundWorkspace)) {
+                wsNum = static_cast<int>(wh->number);
+            }
+        }
+        scratchpadsList.append(QVariantMap{
+            {QStringLiteral("name"), toQString(entry.name)},
+            {QStringLiteral("scope"), toQString(scratchpadScopeName(entry.scope))},
+            {QStringLiteral("project"), toQString(entry.projectName)},
+            {QStringLiteral("workspace"), wsNum},
+            {QStringLiteral("windowId"), stableId},
+            {QStringLiteral("visible"), visibleNow},
+        });
+    }
+
+    return QVariantMap{
+        {QStringLiteral("activeWorkspace"), activeWsNum},
+        {QStringLiteral("activeProject"), toQString(m_compositor->activeProjectName())},
+        {QStringLiteral("workspaces"), list()},
+        {QStringLiteral("tags"), listTags()},
+        {QStringLiteral("windows"), windowsList},
+        {QStringLiteral("tabGroups"), tabGroupsList},
+        {QStringLiteral("portals"), portalsList},
+        {QStringLiteral("scratchpads"), scratchpadsList},
+    };
+}
+
 } // namespace Phosphor

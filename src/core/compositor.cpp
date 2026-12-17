@@ -294,6 +294,8 @@ void Compositor::shutdown()
     m_privateTagMask = 0;
     m_capturingWithoutPrivateViews = false;
     m_portalMirrors.clear();
+    m_scratchpads.clear();
+    m_activeProjectName.clear();
     m_overviewDrag = OverviewDragState{};
     m_hoveredSsdView = ViewId{};
     m_hoveredSsdButton = SsdButton::None;
@@ -479,6 +481,8 @@ void Compositor::shutdown()
     m_capturingWithoutPrivateViews = false;
     m_portalMirrors.clear();
     m_nextPortalMirrorId = 1;
+    m_scratchpads.clear();
+    m_activeProjectName.clear();
     m_overviewDrag = OverviewDragState{};
     m_renderCompat = RenderCompatibilityConfig{};
     m_windowBehavior = WindowBehaviorConfig{};
@@ -647,6 +651,9 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     if (m_scriptingObserver.onOutputAdded && !m_shuttingDown) {
         m_scriptingObserver.onOutputAdded(m_scriptingObserver.userData, id);
     }
+    if (m_scriptingObserver.onOutputProfileChanged && !m_shuttingDown) {
+        m_scriptingObserver.onOutputProfileChanged(m_scriptingObserver.userData, id);
+    }
     return id;
 }
 
@@ -706,20 +713,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
         }
     }
     relocatePortalsForOutputs();
-    if (m_observer.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
-            }
-        }
-    }
-    if (m_placementObserver.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
-            }
-        }
-    }
+    notifyOutputStateChanged(id);
     return true;
 }
 
@@ -760,16 +754,7 @@ bool Compositor::setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_
         if (m_xwaylandHooks.onOutputsChanged) {
             m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
         }
-        if (m_observer.onOutputUpdated) {
-            m_observer.onOutputUpdated(m_observer.userData, id, *oh, *oc);
-        }
-        if (m_placementObserver.onOutputUpdated) {
-            if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-                if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                    m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
-                }
-            }
-        }
+        notifyOutputStateChanged(id);
     }
     return true;
 }
@@ -844,20 +829,7 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     }
     cancelOverviewDrag();
     relocatePortalsForOutputs();
-    if (m_observer.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
-            }
-        }
-    }
-    if (m_placementObserver.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
-            }
-        }
-    }
+    notifyOutputStateChanged(id);
     return true;
 }
 
@@ -901,20 +873,7 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     syncLockBackdrops();
     cancelOverviewDrag();
     relocatePortalsForOutputs();
-    if (m_observer.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
-            }
-        }
-    }
-    if (m_placementObserver.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
-            }
-        }
-    }
+    notifyOutputStateChanged(id);
     // Keep mirroring outputs aligned with their source output's desktop position.
     std::vector<OutputId> mirrorDependents;
     for (const OutputId otherId : m_outputs.ids()) {
@@ -963,20 +922,7 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     }
     m_foreignToplevel.onOutputsChanged();
     m_extWorkspace.notifyWorkspacesChanged();
-    if (m_observer.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_observer.onOutputUpdated(m_observer.userData, id, *curHot, *curCold);
-            }
-        }
-    }
-    if (m_placementObserver.onOutputUpdated) {
-        if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
-            if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
-                m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
-            }
-        }
-    }
+    notifyOutputStateChanged(id);
     return true;
 }
 
@@ -1027,6 +973,9 @@ bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
     }
     if (m_displayPolicyObserver.onDisplayPolicyChanged) {
         m_displayPolicyObserver.onDisplayPolicyChanged(m_displayPolicyObserver.userData);
+    }
+    if (m_scriptingObserver.onOutputProfileChanged && !m_shuttingDown) {
+        m_scriptingObserver.onOutputProfileChanged(m_scriptingObserver.userData, id);
     }
     return true;
 }
@@ -1462,6 +1411,9 @@ bool Compositor::removeOutput(OutputId id)
     }
     if (m_scriptingObserver.onOutputRemoved && !m_shuttingDown) {
         m_scriptingObserver.onOutputRemoved(m_scriptingObserver.userData, id, removedOutputName);
+    }
+    if (m_scriptingObserver.onOutputProfileChanged && !m_shuttingDown) {
+        m_scriptingObserver.onOutputProfileChanged(m_scriptingObserver.userData, OutputId{});
     }
     for (const OutputId survId : modifiedSurvivors) {
         notifyOutputStateChanged(survId);
@@ -5968,6 +5920,135 @@ void Compositor::focusView(ViewId viewId)
     }
 }
 
+bool Compositor::focusViewInDirection(WorkspaceDirection direction)
+{
+    if (m_sessionLocked) {
+        return false;
+    }
+
+    auto isCandidate = [this](ViewId vid) -> bool {
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !vh->mapped || vh->minimized || vh->geometry.isEmpty()) {
+            return false;
+        }
+        if (!isViewVisibleOnActiveWorkspace(vid)) {
+            return false;
+        }
+        if (vh->tabGroup.isValid()) {
+            const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup);
+            if (tgh && tgh->activeView.isValid() && tgh->activeView != vid) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto effectiveRect = [this](ViewId vid) -> RectI {
+        const RectI frame = viewFrameGeometry(vid);
+        if (!frame.isEmpty()) {
+            return frame;
+        }
+        const ViewHot* const vh = m_views.hot(vid);
+        return vh ? vh->geometry : RectI{};
+    };
+
+    const ViewId current = activeView();
+    if (!current.isValid() || !isCandidate(current)) {
+        for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+            if (isCandidate(*it)) {
+                const ViewId target = *it;
+                raiseView(target);
+                focusView(target);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const RectI curRect = effectiveRect(current);
+    const double curCx = static_cast<double>(curRect.x) + static_cast<double>(curRect.width) * 0.5;
+    const double curCy = static_cast<double>(curRect.y) + static_cast<double>(curRect.height) * 0.5;
+
+    ViewId best;
+    int bestTier = 2;
+    double bestScore = std::numeric_limits<double>::infinity();
+
+    for (const ViewId vid : m_stackingOrder) {
+        if (vid == current || !isCandidate(vid)) {
+            continue;
+        }
+        const RectI candRect = effectiveRect(vid);
+        const double candCx = static_cast<double>(candRect.x) + static_cast<double>(candRect.width) * 0.5;
+        const double candCy = static_cast<double>(candRect.y) + static_cast<double>(candRect.height) * 0.5;
+        const double dx = candCx - curCx;
+        const double dy = candCy - curCy;
+
+        double primary = 0.0;
+        double secondary = 0.0;
+        std::int32_t orthoOverlap = 0;
+        std::int32_t edgeGap = 0;
+
+        switch (direction) {
+        case WorkspaceDirection::Left:
+            if (dx >= -1.0) {
+                continue;
+            }
+            primary = -dx;
+            secondary = std::abs(dy);
+            orthoOverlap =
+                std::min(curRect.y + curRect.height, candRect.y + candRect.height) - std::max(curRect.y, candRect.y);
+            edgeGap = curRect.x - (candRect.x + candRect.width);
+            break;
+        case WorkspaceDirection::Right:
+            if (dx <= 1.0) {
+                continue;
+            }
+            primary = dx;
+            secondary = std::abs(dy);
+            orthoOverlap =
+                std::min(curRect.y + curRect.height, candRect.y + candRect.height) - std::max(curRect.y, candRect.y);
+            edgeGap = candRect.x - (curRect.x + curRect.width);
+            break;
+        case WorkspaceDirection::Up:
+            if (dy >= -1.0) {
+                continue;
+            }
+            primary = -dy;
+            secondary = std::abs(dx);
+            orthoOverlap =
+                std::min(curRect.x + curRect.width, candRect.x + candRect.width) - std::max(curRect.x, candRect.x);
+            edgeGap = curRect.y - (candRect.y + candRect.height);
+            break;
+        case WorkspaceDirection::Down:
+            if (dy <= 1.0) {
+                continue;
+            }
+            primary = dy;
+            secondary = std::abs(dx);
+            orthoOverlap =
+                std::min(curRect.x + curRect.width, candRect.x + candRect.width) - std::max(curRect.x, candRect.x);
+            edgeGap = candRect.y - (curRect.y + curRect.height);
+            break;
+        }
+
+        const int tier = (orthoOverlap > 0) ? 0 : 1;
+        const double clampedGap = static_cast<double>(std::max<std::int32_t>(0, edgeGap));
+        const double score = clampedGap * 1000.0 + primary + secondary * 2.0;
+        if (tier < bestTier || (tier == bestTier && score < bestScore)) {
+            bestTier = tier;
+            bestScore = score;
+            best = vid;
+        }
+    }
+
+    if (!best.isValid()) {
+        return false;
+    }
+    raiseView(best);
+    focusView(best);
+    return true;
+}
+
 bool Compositor::hasExclusiveOverlayKeyboard() const noexcept
 {
     return !m_sessionLocked && m_overlayInputHooks.hasExclusiveKeyboard
@@ -7627,6 +7708,16 @@ void Compositor::executeBindAction(std::string_view action)
         if (const ViewId av = activeView(); av.isValid()) {
             (void)setViewPrivate(av, !isViewPrivate(av));
         }
+    } else if (eq(verb, "focus-left")) {
+        (void)focusViewInDirection(WorkspaceDirection::Left);
+    } else if (eq(verb, "focus-right")) {
+        (void)focusViewInDirection(WorkspaceDirection::Right);
+    } else if (eq(verb, "focus-up")) {
+        (void)focusViewInDirection(WorkspaceDirection::Up);
+    } else if (eq(verb, "focus-down")) {
+        (void)focusViewInDirection(WorkspaceDirection::Down);
+    } else if (eq(verb, "scratchpad") && !arg.empty()) {
+        (void)toggleScratchpad(arg);
     } else if ((eq(verb, "workspace") || eq(verb, "move-to-workspace")) && !arg.empty()) {
         std::uint32_t num = 0;
         bool valid = arg.size() <= 2;
@@ -8137,6 +8228,15 @@ bool Compositor::removeWorkspace(WorkspaceId id)
     cancelOverviewDrag();
     m_workspaces.erase(id);
     m_workspaceOrder.erase(std::remove(m_workspaceOrder.begin(), m_workspaceOrder.end(), id), m_workspaceOrder.end());
+    std::vector<std::string> removedScratchpads;
+    for (auto it = m_scratchpads.begin(); it != m_scratchpads.end();) {
+        if (it->scope == ScratchpadScope::Workspace && it->boundWorkspace == id) {
+            removedScratchpads.push_back(it->name);
+            it = m_scratchpads.erase(it);
+        } else {
+            ++it;
+        }
+    }
     recomputeWorkspaceCoordinates();
     if (wasActiveOnOutput) {
         if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
@@ -8163,6 +8263,16 @@ bool Compositor::removeWorkspace(WorkspaceId id)
         for (const ViewId vid : relocatedViews) {
             if (m_views.alive(vid)) {
                 m_placementObserver.onViewStateChanged(m_placementObserver.userData, vid);
+            }
+        }
+    }
+    if (!removedScratchpads.empty()) {
+        if (m_placementObserver.onScratchpadsChanged) {
+            m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+        }
+        if (m_scriptingObserver.onScratchpadChanged && !m_shuttingDown) {
+            for (const std::string& spName : removedScratchpads) {
+                m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, spName, false);
             }
         }
     }
@@ -8636,7 +8746,7 @@ bool Compositor::isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept
         }
     }
     const std::uint64_t activeTags = activeTagMaskForOutput(vh->output);
-    if (activeTags != 0) {
+    if (activeTags != 0 && !isScratchpadActivelyShown(viewId)) {
         return vh->sticky || ((vh->tagMask & activeTags) != 0);
     }
     const WorkspaceId activeWs = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
@@ -8661,7 +8771,7 @@ void Compositor::syncViewVisibility(ViewId viewId)
         }
         const std::uint64_t activeTags = activeTagMaskForOutput(vh->output);
         bool wsActive = false;
-        if (activeTags != 0) {
+        if (activeTags != 0 && !isScratchpadActivelyShown(viewId)) {
             wsActive = vh->sticky || ((vh->tagMask & activeTags) != 0);
         } else {
             const WorkspaceId activeWs =
@@ -9161,6 +9271,9 @@ bool Compositor::setActiveTags(std::span<const std::string> tags, OutputId targe
         }
     }
     syncAllViewVisibilitiesAfterTagChange();
+    if (m_scriptingObserver.onTagChanged && !m_shuttingDown) {
+        m_scriptingObserver.onTagChanged(m_scriptingObserver.userData, targetOutput);
+    }
     return true;
 }
 
@@ -9194,6 +9307,9 @@ bool Compositor::toggleActiveTag(std::string_view tag, OutputId targetOutput)
         }
     }
     syncAllViewVisibilitiesAfterTagChange();
+    if (m_scriptingObserver.onTagChanged && !m_shuttingDown) {
+        m_scriptingObserver.onTagChanged(m_scriptingObserver.userData, targetOutput);
+    }
     return true;
 }
 
@@ -9220,6 +9336,9 @@ void Compositor::clearActiveTags(OutputId targetOutput)
     }
     if (changed) {
         syncAllViewVisibilitiesAfterTagChange();
+        if (m_scriptingObserver.onTagChanged && !m_shuttingDown) {
+            m_scriptingObserver.onTagChanged(m_scriptingObserver.userData, targetOutput);
+        }
     }
 }
 
@@ -13961,6 +14080,9 @@ void Compositor::notifyOutputStateChanged(OutputId id)
     if (m_placementObserver.onOutputUpdated) {
         m_placementObserver.onOutputUpdated(m_placementObserver.userData, id, *curHot, *curCold);
     }
+    if (m_scriptingObserver.onOutputProfileChanged && !m_shuttingDown) {
+        m_scriptingObserver.onOutputProfileChanged(m_scriptingObserver.userData, id);
+    }
 }
 
 bool Compositor::setOutputPrimary(OutputId id)
@@ -13984,6 +14106,9 @@ bool Compositor::setOutputPrimary(OutputId id)
     }
     if (m_displayPolicyObserver.onDisplayPolicyChanged) {
         m_displayPolicyObserver.onDisplayPolicyChanged(m_displayPolicyObserver.userData);
+    }
+    if (m_scriptingObserver.onOutputProfileChanged && !m_shuttingDown) {
+        m_scriptingObserver.onOutputProfileChanged(m_scriptingObserver.userData, id);
     }
     return true;
 }
@@ -14063,6 +14188,9 @@ bool Compositor::setOutputVrrMode(OutputId id, std::optional<VrrMode> mode)
     }
     if (m_displayPolicyObserver.onDisplayPolicyChanged) {
         m_displayPolicyObserver.onDisplayPolicyChanged(m_displayPolicyObserver.userData);
+    }
+    if (m_scriptingObserver.onOutputProfileChanged && !m_shuttingDown) {
+        m_scriptingObserver.onOutputProfileChanged(m_scriptingObserver.userData, id);
     }
     return true;
 }
