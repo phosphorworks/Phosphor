@@ -62,27 +62,17 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
     };
 
     const QStringList knownKeys{
-        QStringLiteral("decorations"),
-        QStringLiteral("windows"),
-        QStringLiteral("input"),
-        QStringLiteral("cursor"),
-        QStringLiteral("binds"),
-        QStringLiteral("switches"),
-        QStringLiteral("gestures"),
-        QStringLiteral("xwayland"),
-        QStringLiteral("session"),
-        QStringLiteral("startup"),
-        QStringLiteral("privacy"),
-        QStringLiteral("render"),
-        QStringLiteral("effects"),
-        QStringLiteral("display"),
-        QStringLiteral("outputs"),
-        QStringLiteral("displayProfiles"),
-        QStringLiteral("activeDisplayProfile"),
-        QStringLiteral("accessibility"),
-        QStringLiteral("plugins"),
-        QStringLiteral("workspaces"),
-        QStringLiteral("configWatchReload"),
+        QStringLiteral("appearance"),      QStringLiteral("decorations"),
+        QStringLiteral("windows"),         QStringLiteral("input"),
+        QStringLiteral("cursor"),          QStringLiteral("binds"),
+        QStringLiteral("switches"),        QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),        QStringLiteral("session"),
+        QStringLiteral("startup"),         QStringLiteral("privacy"),
+        QStringLiteral("render"),          QStringLiteral("effects"),
+        QStringLiteral("display"),         QStringLiteral("outputs"),
+        QStringLiteral("displayProfiles"), QStringLiteral("activeDisplayProfile"),
+        QStringLiteral("accessibility"),   QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),      QStringLiteral("configWatchReload"),
     };
     for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
         if (!knownKeys.contains(it.key())) {
@@ -92,11 +82,12 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
     }
 
     const QStringList objectSections{
-        QStringLiteral("decorations"),   QStringLiteral("windows"),  QStringLiteral("input"),
-        QStringLiteral("cursor"),        QStringLiteral("gestures"), QStringLiteral("xwayland"),
-        QStringLiteral("session"),       QStringLiteral("startup"),  QStringLiteral("privacy"),
-        QStringLiteral("render"),        QStringLiteral("effects"),  QStringLiteral("display"),
-        QStringLiteral("accessibility"), QStringLiteral("plugins"),  QStringLiteral("workspaces"),
+        QStringLiteral("appearance"), QStringLiteral("decorations"),   QStringLiteral("windows"),
+        QStringLiteral("input"),      QStringLiteral("cursor"),        QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),   QStringLiteral("session"),       QStringLiteral("startup"),
+        QStringLiteral("privacy"),    QStringLiteral("render"),        QStringLiteral("effects"),
+        QStringLiteral("display"),    QStringLiteral("accessibility"), QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),
     };
     for (const QString& key : objectSections) {
         if (root.contains(key) && !root.value(key).isObject()) {
@@ -179,6 +170,90 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
                                 QCoreApplication::translate("phosphor", "Invalid hot-corner action."));
                     }
                 }
+            }
+        }
+        if (gObj.contains(QLatin1String("screenEdges"))) {
+            const QJsonValue seVal = gObj.value(QLatin1String("screenEdges"));
+            if (!seVal.isObject()) {
+                addDiag(errors, QStringLiteral("gestures.screenEdges"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected a JSON object."));
+            } else {
+                const QJsonObject seObj = seVal.toObject();
+                for (const QLatin1String key :
+                     {QLatin1String("top"), QLatin1String("bottom"), QLatin1String("left"), QLatin1String("right"),
+                      QLatin1String("edgeTop"), QLatin1String("edgeBottom"), QLatin1String("edgeLeft"),
+                      QLatin1String("edgeRight")}) {
+                    if (seObj.contains(key)) {
+                        const QJsonValue v = seObj.value(key);
+                        if (!v.isString() || !isValidHotCornerActionStr(v.toString())) {
+                            addDiag(errors, QStringLiteral("gestures.screenEdges.") + key, QStringLiteral("error"),
+                                    QCoreApplication::translate("phosphor", "Invalid screen-edge action."));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (const QLatin1String key : {QLatin1String("edgeTop"), QLatin1String("edgeBottom"),
+                                            QLatin1String("edgeLeft"), QLatin1String("edgeRight")}) {
+                if (gObj.contains(key)) {
+                    const QJsonValue v = gObj.value(key);
+                    if (!v.isString() || !isValidHotCornerActionStr(v.toString())) {
+                        addDiag(errors, QStringLiteral("gestures.") + key, QStringLiteral("error"),
+                                QCoreApplication::translate("phosphor", "Invalid screen-edge action."));
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("appearance")).isObject()) {
+        const QJsonObject aObj = root.value(QLatin1String("appearance")).toObject();
+        for (const QLatin1String key :
+             {QLatin1String("interfaceFont"), QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
+            if (aObj.contains(key)) {
+                const QJsonValue v = aObj.value(key);
+                if (!v.isString() || v.toString().trimmed().isEmpty() || v.toString().trimmed().size() > 128) {
+                    addDiag(
+                        errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected a non-empty string up to 128 characters."));
+                }
+            }
+        }
+        for (const QLatin1String key : {QLatin1String("interfaceFontSize"), QLatin1String("fixedWidthFontSize")}) {
+            if (aObj.contains(key)) {
+                const QJsonValue v = aObj.value(key);
+                if (!v.isDouble() || !std::isfinite(v.toDouble()) || v.toDouble() < 6.0 || v.toDouble() > 36.0) {
+                    addDiag(errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
+                            QCoreApplication::translate("phosphor", "Expected a font size in [6, 36] pt."));
+                }
+            }
+        }
+        if (aObj.contains(QLatin1String("subpixelRendering"))) {
+            const QString s = aObj.value(QLatin1String("subpixelRendering")).toString().trimmed().toLower();
+            if (!aObj.value(QLatin1String("subpixelRendering")).isString()
+                || (s != QLatin1String("rgb") && s != QLatin1String("bgr") && s != QLatin1String("grayscale")
+                    && s != QLatin1String("gray") && s != QLatin1String("off") && s != QLatin1String("none"))) {
+                addDiag(errors, QStringLiteral("appearance.subpixelRendering"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected rgb, bgr, grayscale, or off."));
+            }
+        }
+        if (aObj.contains(QLatin1String("fontHinting"))) {
+            const QString s = aObj.value(QLatin1String("fontHinting")).toString().trimmed().toLower();
+            if (!aObj.value(QLatin1String("fontHinting")).isString()
+                || (s != QLatin1String("none") && s != QLatin1String("off") && s != QLatin1String("slight")
+                    && s != QLatin1String("medium") && s != QLatin1String("full"))) {
+                addDiag(errors, QStringLiteral("appearance.fontHinting"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected none, slight, medium, or full."));
+            }
+        }
+        if (aObj.contains(QLatin1String("portalColorScheme"))) {
+            const QString s = aObj.value(QLatin1String("portalColorScheme")).toString().trimmed().toLower();
+            if (!aObj.value(QLatin1String("portalColorScheme")).isString()
+                || (s != QLatin1String("follow") && s != QLatin1String("auto") && s != QLatin1String("default")
+                    && s != QLatin1String("dark") && s != QLatin1String("prefer-dark") && s != QLatin1String("light")
+                    && s != QLatin1String("prefer-light"))) {
+                addDiag(errors, QStringLiteral("appearance.portalColorScheme"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected follow, dark, or light."));
             }
         }
     }

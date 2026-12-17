@@ -92,21 +92,26 @@ constexpr qint64 kMaxSvgAssetBytes = 512 * 1024;
 QStringList defaultDecorationThemeSearchPaths()
 {
     QStringList paths;
+    auto appendUnique = [&paths](const QString& candidate) {
+        if (!candidate.isEmpty() && !paths.contains(candidate)) {
+            paths.append(candidate);
+        }
+    };
     const QString dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
     if (!dataHome.isEmpty()) {
-        paths.append(QDir(dataHome).filePath(QStringLiteral("phosphor-works/decorations")));
+        appendUnique(QDir(dataHome).filePath(QStringLiteral("phosphor-works/decorations")));
+        // Installed phosphor-packages stores (user-installed decoration theme packs).
+        appendUnique(QDir(dataHome).filePath(QStringLiteral("phosphor-works/phosphor/packages")));
+        appendUnique(QDir(dataHome).filePath(QStringLiteral("phosphor-works/packages")));
     }
     const QStringList sysDirs = QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation);
     for (const QString& base : sysDirs) {
-        const QString cand = QDir(base).filePath(QStringLiteral("phosphor-works/decorations"));
-        if (!paths.contains(cand)) {
-            paths.append(cand);
-        }
+        appendUnique(QDir(base).filePath(QStringLiteral("phosphor-works/decorations")));
+        appendUnique(QDir(base).filePath(QStringLiteral("phosphor-works/phosphor/packages")));
+        appendUnique(QDir(base).filePath(QStringLiteral("phosphor-works/packages")));
     }
-    const QString fallbackUsr = QStringLiteral("/usr/share/phosphor-works/decorations");
-    if (!paths.contains(fallbackUsr)) {
-        paths.append(fallbackUsr);
-    }
+    appendUnique(QStringLiteral("/usr/share/phosphor-works/decorations"));
+    appendUnique(QStringLiteral("/usr/share/phosphor-works/phosphor/packages"));
     return paths;
 }
 
@@ -181,8 +186,7 @@ std::optional<DecorationThemePack> loadDecorationThemePackFromDir(const QString&
         pack.titlebarInactiveSvg =
             readContainedAsset(canonRoot, obj.value(QLatin1String("titlebarInactiveSvg")).toString());
     }
-    if (obj.value(QLatin1String("nineSlice")).isObject()) {
-        const QJsonObject ns = obj.value(QLatin1String("nineSlice")).toObject();
+    auto readNineSlice = [](const QJsonObject& ns) -> NineSliceInsets {
         auto readSlice = [&ns](QLatin1String k) -> std::int32_t {
             const double d = ns.value(k).toDouble(0.0);
             if (!std::isfinite(d)) {
@@ -190,10 +194,121 @@ std::optional<DecorationThemePack> loadDecorationThemePackFromDir(const QString&
             }
             return static_cast<std::int32_t>(std::lround(std::clamp(d, 0.0, 256.0)));
         };
-        pack.titlebarNineSlice.left = readSlice(QLatin1String("left"));
-        pack.titlebarNineSlice.top = readSlice(QLatin1String("top"));
-        pack.titlebarNineSlice.right = readSlice(QLatin1String("right"));
-        pack.titlebarNineSlice.bottom = readSlice(QLatin1String("bottom"));
+        NineSliceInsets out;
+        out.left = readSlice(QLatin1String("left"));
+        out.top = readSlice(QLatin1String("top"));
+        out.right = readSlice(QLatin1String("right"));
+        out.bottom = readSlice(QLatin1String("bottom"));
+        return out;
+    };
+
+    if (obj.value(QLatin1String("nineSlice")).isObject()) {
+        pack.titlebarNineSlice = readNineSlice(obj.value(QLatin1String("nineSlice")).toObject());
+    }
+    if (obj.value(QLatin1String("frameSvg")).isString()) {
+        pack.frameActiveSvg = readContainedAsset(canonRoot, obj.value(QLatin1String("frameSvg")).toString());
+    }
+    if (obj.value(QLatin1String("frameInactiveSvg")).isString()) {
+        pack.frameInactiveSvg = readContainedAsset(canonRoot, obj.value(QLatin1String("frameInactiveSvg")).toString());
+    }
+    if (obj.value(QLatin1String("frameNineSlice")).isObject()) {
+        pack.frameNineSlice = readNineSlice(obj.value(QLatin1String("frameNineSlice")).toObject());
+    }
+    if (obj.value(QLatin1String("cornerOrnaments")).isObject()) {
+        const QJsonObject co = obj.value(QLatin1String("cornerOrnaments")).toObject();
+        if (co.value(QLatin1String("topLeft")).isString()) {
+            pack.cornerOrnaments.topLeft = readContainedAsset(canonRoot, co.value(QLatin1String("topLeft")).toString());
+        }
+        if (co.value(QLatin1String("topRight")).isString()) {
+            pack.cornerOrnaments.topRight =
+                readContainedAsset(canonRoot, co.value(QLatin1String("topRight")).toString());
+        }
+        if (co.value(QLatin1String("bottomLeft")).isString()) {
+            pack.cornerOrnaments.bottomLeft =
+                readContainedAsset(canonRoot, co.value(QLatin1String("bottomLeft")).toString());
+        }
+        if (co.value(QLatin1String("bottomRight")).isString()) {
+            pack.cornerOrnaments.bottomRight =
+                readContainedAsset(canonRoot, co.value(QLatin1String("bottomRight")).toString());
+        }
+        if (co.value(QLatin1String("size")).isDouble()) {
+            const double d = co.value(QLatin1String("size")).toDouble(16.0);
+            if (std::isfinite(d)) {
+                pack.cornerOrnaments.sizePx = static_cast<std::int32_t>(std::lround(std::clamp(d, 4.0, 128.0)));
+            }
+        }
+    }
+
+    // Parse titlebar padding and button layout / hit-test geometry from manifest.
+    const QJsonValue padVal = obj.contains(QLatin1String("titlebarPadding"))
+        ? obj.value(QLatin1String("titlebarPadding"))
+        : obj.value(QLatin1String("padding"));
+    if (padVal.isObject()) {
+        const QJsonObject po = padVal.toObject();
+        auto readPad = [&po](QLatin1String k, std::int32_t fallback, double maxVal) -> std::int32_t {
+            if (!po.value(k).isDouble()) {
+                return fallback;
+            }
+            const double d = po.value(k).toDouble(static_cast<double>(fallback));
+            if (!std::isfinite(d)) {
+                return fallback;
+            }
+            return static_cast<std::int32_t>(std::lround(std::clamp(d, 0.0, maxVal)));
+        };
+        pack.layoutMetrics.paddingLeft = readPad(QLatin1String("left"), pack.layoutMetrics.paddingLeft, 128.0);
+        pack.layoutMetrics.paddingTop = readPad(QLatin1String("top"), pack.layoutMetrics.paddingTop, 64.0);
+        pack.layoutMetrics.paddingRight = readPad(QLatin1String("right"), pack.layoutMetrics.paddingRight, 128.0);
+        pack.layoutMetrics.paddingBottom = readPad(QLatin1String("bottom"), pack.layoutMetrics.paddingBottom, 64.0);
+    }
+    if (obj.value(QLatin1String("buttonSize")).isDouble()) {
+        const double d = obj.value(QLatin1String("buttonSize")).toDouble(0.0);
+        if (std::isfinite(d) && d > 0.0) {
+            pack.layoutMetrics.buttonSize = static_cast<std::int32_t>(std::lround(std::clamp(d, 8.0, 64.0)));
+        }
+    }
+    if (obj.value(QLatin1String("buttonGap")).isDouble()) {
+        const double d = obj.value(QLatin1String("buttonGap")).toDouble(2.0);
+        if (std::isfinite(d)) {
+            pack.layoutMetrics.buttonGap = static_cast<std::int32_t>(std::lround(std::clamp(d, 0.0, 32.0)));
+        }
+    }
+    if (obj.value(QLatin1String("buttonMargin")).isDouble()) {
+        const double d = obj.value(QLatin1String("buttonMargin")).toDouble(8.0);
+        if (std::isfinite(d)) {
+            pack.layoutMetrics.buttonMargin = static_cast<std::int32_t>(std::lround(std::clamp(d, 0.0, 64.0)));
+        }
+    }
+    if (obj.value(QLatin1String("buttonRects")).isObject()) {
+        const QJsonObject rects = obj.value(QLatin1String("buttonRects")).toObject();
+        for (const QLatin1String btnKey : {QLatin1String("minimize"), QLatin1String("maximize"), QLatin1String("close"),
+                                           QLatin1String("pin"), QLatin1String("shade")}) {
+            if (!rects.value(btnKey).isObject()) {
+                continue;
+            }
+            SsdButton btn = SsdButton::None;
+            if (!parseSsdButton(std::string_view(btnKey.data(), static_cast<std::size_t>(btnKey.size())), btn)) {
+                continue;
+            }
+            const QJsonObject rObj = rects.value(btnKey).toObject();
+            const double dx = rObj.value(QLatin1String("x")).toDouble(0.0);
+            const double dy = rObj.value(QLatin1String("y")).toDouble(0.0);
+            const double dw = rObj.value(QLatin1String("width")).toDouble(0.0);
+            const double dh = rObj.value(QLatin1String("height")).toDouble(0.0);
+            if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dw) || !std::isfinite(dh) || dw <= 0.0
+                || dh <= 0.0) {
+                continue;
+            }
+            const std::size_t idx = static_cast<std::size_t>(btn);
+            if (idx > 0 && idx < pack.layoutMetrics.buttonHitRects.size()) {
+                pack.layoutMetrics.buttonHitRects[idx] = RectI{
+                    static_cast<std::int32_t>(std::lround(std::clamp(dx, -2048.0, 2048.0))),
+                    static_cast<std::int32_t>(std::lround(std::clamp(dy, -256.0, 256.0))),
+                    static_cast<std::int32_t>(std::lround(std::clamp(dw, 4.0, 128.0))),
+                    static_cast<std::int32_t>(std::lround(std::clamp(dh, 4.0, 128.0))),
+                };
+                pack.layoutMetrics.hasCustomButtonRects = true;
+            }
+        }
     }
 
     if (obj.value(QLatin1String("buttons")).isObject()) {
@@ -240,28 +355,58 @@ std::optional<DecorationThemePack> loadDecorationThemePackFromDir(const QString&
 
 std::vector<DecorationThemePack> discoverDecorationThemePacks(const QStringList& extraPaths)
 {
-    QStringList dirs = extraPaths;
-    for (const QString& def : defaultDecorationThemeSearchPaths()) {
-        if (!dirs.contains(def)) {
-            dirs.append(def);
+    QStringList dirs;
+    auto appendCleaned = [&dirs](const QString& raw) {
+        const QString cleaned = QDir::cleanPath(raw.trimmed());
+        if (!cleaned.isEmpty() && !dirs.contains(cleaned)) {
+            dirs.append(cleaned);
         }
+    };
+    for (const QString& p : extraPaths) {
+        appendCleaned(p);
+    }
+    for (const QString& def : defaultDecorationThemeSearchPaths()) {
+        appendCleaned(def);
     }
 
     std::vector<DecorationThemePack> packs;
     std::unordered_set<std::string> seenIds;
+    auto tryAddDir = [&](const QString& candidateDir, bool requireDecorationPayload) {
+        auto loaded = loadDecorationThemePackFromDir(candidateDir);
+        if (!loaded.has_value()) {
+            return;
+        }
+        if (requireDecorationPayload) {
+            const bool hasPayload = !loaded->titlebarActiveSvg.isEmpty() || !loaded->titlebarInactiveSvg.isEmpty()
+                || loaded->hasFrameChrome() || !loaded->buttons.isEmpty() || !loaded->surfaceShaderPack.isEmpty()
+                || !loaded->paletteDefaults.isEmpty() || loaded->titleBarHeight.has_value()
+                || loaded->cornerRadius.has_value();
+            if (!hasPayload) {
+                return;
+            }
+        }
+        if (seenIds.insert(loaded->id.toStdString()).second) {
+            packs.push_back(std::move(*loaded));
+        }
+    };
+
     for (const QString& dirPath : dirs) {
         const QDir d(dirPath);
         if (!d.exists()) {
             continue;
         }
+        const bool isPackagesRoot = QFileInfo(dirPath).fileName() == QLatin1String("packages");
         const QFileInfoList entries = d.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
         for (const QFileInfo& fi : entries) {
-            auto loaded = loadDecorationThemePackFromDir(fi.absoluteFilePath());
-            if (!loaded.has_value()) {
-                continue;
-            }
-            if (seenIds.insert(loaded->id.toStdString()).second) {
-                packs.push_back(std::move(*loaded));
+            tryAddDir(fi.absoluteFilePath(), /*requireDecorationPayload=*/isPackagesRoot);
+            // Installed phosphor-packages may place decoration theme packs under <pkg>/decorations/<theme>/.
+            const QDir nestedDecorations(QDir(fi.absoluteFilePath()).filePath(QStringLiteral("decorations")));
+            if (nestedDecorations.exists()) {
+                const QFileInfoList subEntries =
+                    nestedDecorations.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+                for (const QFileInfo& sub : subEntries) {
+                    tryAddDir(sub.absoluteFilePath(), /*requireDecorationPayload=*/false);
+                }
             }
         }
     }

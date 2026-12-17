@@ -478,6 +478,7 @@ private Q_SLOTS:
     void minimizeUnminimizeAndIconRect();
     void ghostCleanupOnOutputRemoveDisableAndDeviceLoss();
     void tier2dWindowBehaviorAndSvgDecorationTheme();
+    void svgThemePackFrameBordersOrnamentsLayoutAndPackages();
 };
 
 void Phase12EffectsTest::analyticShadowGaussianAndCutout()
@@ -2333,6 +2334,130 @@ void Phase12EffectsTest::tier2dWindowBehaviorAndSvgDecorationTheme()
     w2.destroy();
     w1.destroy();
     client.disconnect();
+}
+
+void Phase12EffectsTest::svgThemePackFrameBordersOrnamentsLayoutAndPackages()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    // Simulate a phosphor-packages installation directory: <root>/packages/aurora-pkg/decorations/aurora/
+    const QString packagesRoot = dir.filePath(QStringLiteral("packages"));
+    const QString packDir = packagesRoot + QStringLiteral("/aurora-pkg/decorations/aurora");
+    QVERIFY(QDir().mkpath(packDir));
+
+    auto writeFile = [](const QString& path, const QByteArray& data) -> bool {
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly)) {
+            return false;
+        }
+        return f.write(data) == data.size();
+    };
+
+    const QByteArray frameSvg =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'>"
+        "<rect x='0' y='0' width='64' height='64' fill='{{accent}}'/>"
+        "</svg>";
+    const QByteArray cornerSvg =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>"
+        "<circle cx='8' cy='8' r='8' fill='{{danger}}'/>"
+        "</svg>";
+    const QByteArray manifest = R"json({
+        "id": "aurora",
+        "name": "Aurora Frame",
+        "surfaceShaderPack": "glass",
+        "frameSvg": "frame.svg",
+        "frameNineSlice": {"left": 8, "top": 8, "right": 8, "bottom": 8},
+        "cornerOrnaments": {
+            "topLeft": "corner.svg",
+            "topRight": "corner.svg",
+            "bottomLeft": "corner.svg",
+            "bottomRight": "corner.svg",
+            "size": 16
+        },
+        "titlebarPadding": {"left": 24, "top": 4, "right": 20, "bottom": 4},
+        "buttonSize": 22,
+        "buttonGap": 4,
+        "buttonMargin": 10,
+        "buttonRects": {
+            "close": {"x": -30, "y": 6, "width": 20, "height": 20}
+        },
+        "paletteDefaults": {
+            "accent": "#22d3ee",
+            "danger": "#f43f5e"
+        }
+    })json";
+
+    QVERIFY(writeFile(packDir + QStringLiteral("/frame.svg"), frameSvg));
+    QVERIFY(writeFile(packDir + QStringLiteral("/corner.svg"), cornerSvg));
+    QVERIFY(writeFile(packDir + QStringLiteral("/manifest.json"), manifest));
+
+    // Discover nested decoration pack inside a phosphor-packages store root.
+    const auto discovered = discoverDecorationThemePacks({packagesRoot});
+    bool foundAurora = false;
+    DecorationThemePack aurora;
+    for (const DecorationThemePack& p : discovered) {
+        if (p.id == QLatin1String("aurora")) {
+            foundAurora = true;
+            aurora = p;
+            break;
+        }
+    }
+    QVERIFY(foundAurora);
+    QVERIFY(aurora.hasFrameChrome());
+    QCOMPARE(aurora.surfaceShaderPack, QStringLiteral("glass"));
+    QCOMPARE(aurora.frameNineSlice.left, 8);
+    QCOMPARE(aurora.cornerOrnaments.sizePx, 16);
+    QVERIFY(!aurora.cornerOrnaments.topLeft.isEmpty());
+    QVERIFY(!aurora.cornerOrnaments.bottomRight.isEmpty());
+    QCOMPARE(aurora.layoutMetrics.paddingLeft, 24);
+    QCOMPARE(aurora.layoutMetrics.paddingRight, 20);
+    QCOMPARE(aurora.layoutMetrics.buttonSize, 22);
+    QVERIFY(aurora.layoutMetrics.hasCustomButtonRects);
+
+    // Manifest layout metrics and negative right-anchored buttonRects apply in computeSsdButtonLayout().
+    DecorationStyle style;
+    style.themeFollowsPalette = false;
+    style.themeLayout = aurora.layoutMetrics;
+    std::int32_t titleL = 0;
+    std::int32_t titleR = 0;
+    const SsdButtonLayout layout = computeSsdButtonLayout(400, 42, style, titleL, titleR);
+    QCOMPARE(titleL, 24);
+    bool sawCustomClose = false;
+    RectI closeRect;
+    for (const SsdButtonSlot& slot : layout) {
+        if (slot.button == SsdButton::Close) {
+            sawCustomClose = true;
+            closeRect = slot.localRect;
+            QCOMPARE(slot.localRect.x, 370);
+            QCOMPARE(slot.localRect.y, 6);
+            QCOMPARE(slot.localRect.width, 20);
+            QCOMPARE(slot.localRect.height, 20);
+        }
+    }
+    QVERIFY(sawCustomClose);
+    // Auto-placed right buttons must not intersect the custom-placed Close button.
+    for (const SsdButtonSlot& slot : layout) {
+        if (slot.button != SsdButton::Close) {
+            QVERIFY(!slot.localRect.intersects(closeRect));
+        }
+    }
+
+    // Frame overlay rasterizes 9-slice frame + corner ornaments and clears both titlebar and client interior.
+    const QImage frameImg = SsdChromeCache::rasterizeFrameOverlay(/*outerW=*/220, /*outerH=*/180, /*bw=*/10, /*tbH=*/32,
+                                                                  /*scale=*/1.0, /*focusFade=*/1.0f, style, aurora);
+    QVERIFY(!frameImg.isNull());
+    QCOMPARE(frameImg.width(), 220);
+    QCOMPARE(frameImg.height(), 180);
+    // Corner ornament pixel near (8, 8) is opaque red (#f43f5e).
+    const QColor tlPx = frameImg.pixelColor(8, 8);
+    QVERIFY(tlPx.alpha() > 200);
+    QVERIFY(tlPx.red() > tlPx.blue());
+    // Outer top border ring pixel (110, 4) is opaque.
+    QVERIFY(frameImg.pixelColor(110, 4).alpha() > 200);
+    // Titlebar interior (110, 20) and client body interior (110, 110) must both be completely transparent.
+    QCOMPARE(frameImg.pixelColor(110, 20).alpha(), 0);
+    QCOMPARE(frameImg.pixelColor(110, 110).alpha(), 0);
 }
 
 int main(int argc, char** argv)

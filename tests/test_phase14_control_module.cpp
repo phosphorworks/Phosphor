@@ -3,6 +3,7 @@
 
 #include <aboutpagecontroller.h>
 #include <accessibilitypagecontroller.h>
+#include <appearancepagecontroller.h>
 #include <bindspagecontroller.h>
 #include <compatibilitypagecontroller.h>
 #include <cursorpagecontroller.h>
@@ -1365,6 +1366,228 @@ private Q_SLOTS:
             QCOMPARE(fbObj.value(QLatin1String("transform")).toString(), QStringLiteral("90"));
             QCOMPARE(fbObj.value(QLatin1String("customFb")).toInt(), 7);
         }
+    }
+
+    void testWorkspace119GapClosureControllersAndPlugins()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
+        PhosphorConfigStore store(cfgPath, nullptr);
+
+        // 1. AppearancePageController (Fonts and icons) staging, persistence, discard, reset.
+        AppearancePageController appCtrl(QStringLiteral("phosphor:appearance"), &store);
+        QVERIFY(!appCtrl.isDirty());
+        QCOMPARE(appCtrl.interfaceFont(), QStringLiteral("Inter"));
+        QCOMPARE(appCtrl.portalColorScheme(), QStringLiteral("follow"));
+
+        appCtrl.setInterfaceFont(QStringLiteral("IBM Plex Sans"));
+        appCtrl.setInterfaceFontSize(11);
+        appCtrl.setFixedWidthFont(QStringLiteral("Iosevka"));
+        appCtrl.setFixedWidthFontSize(12);
+        appCtrl.setSubpixelRendering(QStringLiteral("grayscale"));
+        appCtrl.setFontHinting(QStringLiteral("full"));
+        appCtrl.setIconTheme(QStringLiteral("Papirus-Dark"));
+        appCtrl.setPortalColorScheme(QStringLiteral("dark"));
+        QVERIFY(appCtrl.isDirty());
+        appCtrl.apply();
+        QVERIFY(!appCtrl.isDirty());
+
+        AppearancePageController appReload(QStringLiteral("phosphor:appearance"), &store);
+        QCOMPARE(appReload.interfaceFont(), QStringLiteral("IBM Plex Sans"));
+        QCOMPARE(appReload.interfaceFontSize(), 11);
+        QCOMPARE(appReload.fixedWidthFont(), QStringLiteral("Iosevka"));
+        QCOMPARE(appReload.fixedWidthFontSize(), 12);
+        QCOMPARE(appReload.subpixelRendering(), QStringLiteral("grayscale"));
+        QCOMPARE(appReload.fontHinting(), QStringLiteral("full"));
+        QCOMPARE(appReload.iconTheme(), QStringLiteral("Papirus-Dark"));
+        QCOMPARE(appReload.portalColorScheme(), QStringLiteral("dark"));
+
+        appReload.resetToDefaults();
+        QVERIFY(appReload.isDirty());
+        appReload.apply();
+        QJsonObject rootAfterReset;
+        QString err;
+        QVERIFY(store.readRoot(rootAfterReset, err));
+        QVERIFY(!rootAfterReset.contains(QLatin1String("appearance")));
+
+        // 2. GesturesPageController screen-edge triggers persistence.
+        GesturesPageController gestCtrl(QStringLiteral("phosphor:gestures"), &store);
+        gestCtrl.setEdgeTop(QStringLiteral("overview"));
+        gestCtrl.setEdgeBottom(QStringLiteral("lock"));
+        gestCtrl.setEdgeLeft(QStringLiteral("workspace-prev"));
+        gestCtrl.setEdgeRight(QStringLiteral("workspace-next"));
+        QVERIFY(gestCtrl.isDirty());
+        gestCtrl.apply();
+
+        GesturesPageController gestReload(QStringLiteral("phosphor:gestures"), &store);
+        QCOMPARE(gestReload.edgeTop(), QStringLiteral("overview"));
+        QCOMPARE(gestReload.edgeBottom(), QStringLiteral("lock"));
+        QCOMPARE(gestReload.edgeLeft(), QStringLiteral("workspace-prev"));
+        QCOMPARE(gestReload.edgeRight(), QStringLiteral("workspace-next"));
+
+        // 3. BindsPageController accepts plugin:<id>:<action> actions through addBindEx.
+        BindsPageController bindsCtrl(QStringLiteral("phosphor:binds"), &store, nullptr);
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+P")},
+            {QStringLiteral("action"), QStringLiteral("plugin:my-plug:toggle")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+O")},
+            {QStringLiteral("action"), QStringLiteral("plugin:my_plug:run_cmd extra-arg")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+I")},
+            {QStringLiteral("action"), QStringLiteral("plugin::missing")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+U")},
+            {QStringLiteral("action"), QStringLiteral("plugin:onlyone")},
+        }));
+
+        // 4. DecorationsPageController discovers nested phosphor-packages decoration packs.
+        const QString pkgRoot = dir.filePath(QStringLiteral("packages"));
+        const QString decoPack = pkgRoot + QStringLiteral("/pkg-one/decorations/nord-pack");
+        QVERIFY(QDir().mkpath(decoPack));
+        {
+            QFile mf(decoPack + QStringLiteral("/manifest.json"));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(R"json({"id":"nord-pack","name":"Nord Pack","surfaceShaderPack":"glass"})json");
+            mf.close();
+        }
+        DecorationsPageController decCtrl(QStringLiteral("phosphor:decorations"), &store);
+        QVERIFY(decCtrl.addThemeSearchPath(pkgRoot));
+        bool sawNord = false;
+        for (const QVariant& item : decCtrl.availableDecorationThemes()) {
+            if (item.toMap().value(QStringLiteral("id")).toString() == QLatin1String("nord-pack")) {
+                sawNord = true;
+                break;
+            }
+        }
+        QVERIFY(sawNord);
+
+        // 5. PluginHost discovers Luau plugins installed inside an isolated phosphor-packages store directory
+        //    (plugin.luau, init.luau using package directory fallback ID, plugins/*.luau, and rejecting symlink
+        //    escapes).
+        const QString luauPkgDir = pkgRoot + QStringLiteral("/sample-luau-pkg");
+        QVERIFY(QDir().mkpath(luauPkgDir));
+        {
+            QFile lf(luauPkgDir + QStringLiteral("/plugin.luau"));
+            QVERIFY(lf.open(QIODevice::WriteOnly));
+            lf.write(R"luau(
+return {
+    id = "pkg-hello",
+    name = "Package Hello",
+    onAction = function(action, args, ctx)
+        return {}
+    end,
+}
+)luau");
+            lf.close();
+        }
+        const QString initPkgDir = pkgRoot + QStringLiteral("/auto-id-pkg");
+        QVERIFY(QDir().mkpath(initPkgDir + QStringLiteral("/plugins")));
+        {
+            // Omits explicit id -> fallbackId must be "auto-id-pkg", not "init".
+            QFile lf(initPkgDir + QStringLiteral("/init.luau"));
+            QVERIFY(lf.open(QIODevice::WriteOnly));
+            lf.write(R"luau(
+return {
+    name = "Auto Id Package",
+    onAction = function(action, args, ctx)
+        return {}
+    end,
+}
+)luau");
+            lf.close();
+        }
+        {
+            QFile nf(initPkgDir + QStringLiteral("/plugins/nested-helper.luau"));
+            QVERIFY(nf.open(QIODevice::WriteOnly));
+            nf.write(R"luau(
+return {
+    id = "nested-helper",
+    name = "Nested Helper",
+}
+)luau");
+            nf.close();
+        }
+        // Outside file + symlink escape inside package must be ignored.
+        const QString outsideDir = dir.filePath(QStringLiteral("outside"));
+        QVERIFY(QDir().mkpath(outsideDir));
+        {
+            QFile of(outsideDir + QStringLiteral("/escape.luau"));
+            QVERIFY(of.open(QIODevice::WriteOnly));
+            of.write(R"luau(return { id = "escaped-plugin", name = "Escaped" })luau");
+            of.close();
+        }
+        const QString escapePkgDir = pkgRoot + QStringLiteral("/escape-pkg");
+        QVERIFY(QDir().mkpath(escapePkgDir));
+        QVERIFY(QFile::link(outsideDir, escapePkgDir + QStringLiteral("/plugins")));
+
+        // Isolate XDG/HOME so host user/system plugins are never loaded during unit tests.
+        const auto saveEnv = [](const char* key) -> std::pair<bool, QByteArray> {
+            return {qEnvironmentVariableIsSet(key), qgetenv(key)};
+        };
+        const auto prevRuntimeDir = saveEnv("XDG_RUNTIME_DIR");
+        const auto prevHome = saveEnv("HOME");
+        const auto prevCfg = saveEnv("XDG_CONFIG_HOME");
+        const auto prevData = saveEnv("XDG_DATA_HOME");
+        const auto prevDataDirs = saveEnv("XDG_DATA_DIRS");
+        const QString isoHome = dir.filePath(QStringLiteral("iso-home"));
+        QVERIFY(QDir().mkpath(isoHome + QStringLiteral("/.icons/cursor-only-theme")));
+        QVERIFY(QDir().mkpath(isoHome + QStringLiteral("/.icons/valid-icon-theme")));
+        {
+            QFile cf(isoHome + QStringLiteral("/.icons/cursor-only-theme/index.theme"));
+            QVERIFY(cf.open(QIODevice::WriteOnly));
+            cf.write("[Icon Theme]\nName=Cursor Only\n");
+            cf.close();
+            QFile vf(isoHome + QStringLiteral("/.icons/valid-icon-theme/index.theme"));
+            QVERIFY(vf.open(QIODevice::WriteOnly));
+            vf.write("[Icon Theme]\nName=Valid Icons\nDirectories=24x24/actions\n");
+            vf.close();
+        }
+        qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8());
+        qputenv("HOME", isoHome.toUtf8());
+        qputenv("XDG_CONFIG_HOME", dir.filePath(QStringLiteral("iso-cfg")).toUtf8());
+        qputenv("XDG_DATA_HOME", dir.filePath(QStringLiteral("iso-data")).toUtf8());
+        qputenv("XDG_DATA_DIRS", dir.filePath(QStringLiteral("iso-sys")).toUtf8());
+        const auto restoreEnv = qScopeGuard([&]() {
+            auto put = [](const char* k, const std::pair<bool, QByteArray>& v) {
+                if (v.first) {
+                    qputenv(k, v.second);
+                } else {
+                    qunsetenv(k);
+                }
+            };
+            put("XDG_RUNTIME_DIR", prevRuntimeDir);
+            put("HOME", prevHome);
+            put("XDG_CONFIG_HOME", prevCfg);
+            put("XDG_DATA_HOME", prevData);
+            put("XDG_DATA_DIRS", prevDataDirs);
+        });
+
+        // Verify cursor-only icon themes are filtered out while real icon themes are discovered.
+        AppearancePageController iconCtrl(QStringLiteral("phosphor:appearance"), &store);
+        QVERIFY(iconCtrl.availableIconThemes().contains(QStringLiteral("valid-icon-theme")));
+        QVERIFY(!iconCtrl.availableIconThemes().contains(QStringLiteral("cursor-only-theme")));
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{}};
+        specs.front().name = "HEADLESS-1";
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "p14-pkg"));
+        PluginHost host(&comp);
+        PluginsConfig pcfg;
+        pcfg.enabled = true;
+        pcfg.paths = {pkgRoot};
+        host.applyConfig(pcfg);
+        QVERIFY(host.hasPlugin(QStringLiteral("pkg-hello")));
+        QVERIFY(host.hasPlugin(QStringLiteral("auto-id-pkg")));
+        QVERIFY(host.hasPlugin(QStringLiteral("nested-helper")));
+        QVERIFY(!host.hasPlugin(QStringLiteral("escaped-plugin")));
+        const PluginInvokeResult inv = host.invokeAction(QStringLiteral("pkg-hello"), QStringLiteral("ping"));
+        QVERIFY(inv.ok);
+        comp.shutdown();
     }
 };
 

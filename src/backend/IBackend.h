@@ -213,6 +213,7 @@ struct OutputHot
     OutputId mirrorOf;
     std::optional<VrrMode> vrrOverride;
     std::optional<bool> directScanoutOverride;
+    std::optional<bool> vfrIdleOverride;
     std::int32_t bitDepth = 8;
     bool nightLightEnabled = true;
     bool adaptiveSync = false;

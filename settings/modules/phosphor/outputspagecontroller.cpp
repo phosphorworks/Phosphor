@@ -48,6 +48,7 @@ constexpr const char* kKnownOutputKeys[] = {
     "transform",
     "vrr",
     "directScanout",
+    "vfrIdle",
     "hdr",
     "sdrBrightnessNits",
     "iccProfile",
@@ -428,6 +429,11 @@ void OutputsPageController::applyOutputDirectScanout(const QString& name, const 
     sendLiveOutputCall(QStringLiteral("setOutputDirectScanout"), {name, normalizeOptionalTriState(mode)});
 }
 
+void OutputsPageController::applyOutputVfr(const QString& name, const QString& mode)
+{
+    sendLiveOutputCall(QStringLiteral("setOutputVfr"), {name, normalizeOptionalTriState(mode)});
+}
+
 void OutputsPageController::applyOutputColorManagement(const QString& name, const QString& iccProfile,
                                                        const QString& colorSpace, int bitDepth, double hdrMinLuminance,
                                                        double hdrMaxLuminance, bool nightLight)
@@ -542,6 +548,10 @@ QVariantMap OutputsPageController::snapshotLiveOutput(const QVariantMap& m)
     const QString dsOverride = normalizeOptionalTriState(m.value(QLatin1String("directScanoutOverride")).toString());
     if (dsOverride != QLatin1String("inherit")) {
         entry.insert(QStringLiteral("directScanout"), dsOverride == QLatin1String("on"));
+    }
+    const QString vfrOverride = normalizeOptionalTriState(m.value(QLatin1String("vfrOverride")).toString());
+    if (vfrOverride != QLatin1String("inherit")) {
+        entry.insert(QStringLiteral("vfrIdle"), vfrOverride == QLatin1String("on"));
     }
     if (m.value(QLatin1String("hdrCapable"), false).toBool()) {
         entry.insert(QStringLiteral("hdr"), m.value(QLatin1String("hdrEnabled"), false).toBool());
@@ -1172,6 +1182,12 @@ QVariantMap OutputsPageController::normalizeSavedOutput(const QVariantMap& raw)
         const QVariant dsVal = raw.value(QLatin1String("directScanout"));
         if (dsVal.metaType().id() == QMetaType::Bool) {
             out.insert(QStringLiteral("directScanout"), dsVal.toBool());
+        }
+    }
+    if (raw.contains(QLatin1String("vfrIdle"))) {
+        const QVariant vfrVal = raw.value(QLatin1String("vfrIdle"));
+        if (vfrVal.metaType().id() == QMetaType::Bool) {
+            out.insert(QStringLiteral("vfrIdle"), vfrVal.toBool());
         }
     }
     if (raw.contains(QLatin1String("hdr"))) {

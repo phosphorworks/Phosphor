@@ -51,6 +51,7 @@ public:
     Q_INVOKABLE bool setMirror(const QString& name, const QString& sourceName);
     Q_INVOKABLE bool setOutputVrr(const QString& name, const QString& mode);
     Q_INVOKABLE bool setOutputDirectScanout(const QString& name, const QString& mode);
+    Q_INVOKABLE bool setOutputVfr(const QString& name, const QString& mode);
     Q_INVOKABLE bool setColorManagement(const QString& name, const QString& iccProfile, const QString& colorSpace,
                                         int bitDepth, double hdrMinLuminance, double hdrMaxLuminance, bool nightLight);
     Q_INVOKABLE bool addCustomMode(const QString& name, int width, int height, int refreshMilliHz);

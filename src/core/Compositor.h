@@ -489,6 +489,7 @@ struct ViewHot
     NodeId viewRootNode;
     NodeId ssdTitleBarNode;
     NodeId ssdTitleBarTexNode;
+    NodeId ssdFrameTexNode;
     NodeId ssdDimOverlayNode;
     NodeId ssdBtnCloseNode;
     NodeId ssdBtnMaxNode;
@@ -507,6 +508,7 @@ struct ViewHot
     ViewSizeHints sizeHints{};
     std::uint64_t lastTitleBarClickMs = 0;
     std::uint64_t titlebarTextureId = 0; ///< Cached external texture ID for rasterized design-language title bar
+    std::uint64_t frameTextureId = 0; ///< Cached external texture ID for SVG 9-slice frame border + corner ornaments
     std::uint64_t titlebarCacheRevision = 1; ///< Bumped on title, icon, focus-fade, hover, or press changes
     std::uint64_t iconRevision = 0; ///< Bumped when xdg_toplevel_icon_v1 updates
     float focusFade = 0.0f; ///< Continuous focus factor 0..1 ramped over DecorationStyle::focusFadeMs
@@ -842,6 +844,8 @@ public:
     bool setOutputMirror(OutputId id, OutputId sourceOutput);
     bool setOutputVrrMode(OutputId id, std::optional<VrrMode> mode);
     bool setOutputDirectScanout(OutputId id, std::optional<bool> enabled);
+    bool setOutputVfrOverride(OutputId id, std::optional<bool> enabled);
+    [[nodiscard]] bool isIdleVfrAllowed() const noexcept;
     bool setOutputColorManagement(OutputId id, std::string_view iccProfilePath, std::string_view colorSpace,
                                   std::int32_t bitDepth, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
                                   bool nightLightEnabled);
@@ -1479,6 +1483,23 @@ public:
     {
         return m_decorationStyle;
     }
+    /// Update manifest-derived SVG theme layout metrics and optional paired surface shader pack without changing
+    /// user-configured decoration properties.
+    void setActiveDecorationThemeRuntime(const DecorationThemeLayoutMetrics& layoutMetrics,
+                                         std::string_view surfaceShaderPack);
+
+    void setAppearanceConfig(const AppearanceConfig& config);
+    [[nodiscard]] const AppearanceConfig& appearanceConfig() const noexcept
+    {
+        return m_appearanceConfig;
+    }
+
+    using PluginActionInvoker =
+        std::function<bool(std::string_view pluginId, std::string_view actionName, std::string_view args)>;
+    void setPluginActionInvoker(PluginActionInvoker invoker)
+    {
+        m_pluginActionInvoker = std::move(invoker);
+    }
 
     void setWindowBehaviorConfig(const WindowBehaviorConfig& config);
     [[nodiscard]] const WindowBehaviorConfig& windowBehaviorConfig() const noexcept
@@ -1493,6 +1514,8 @@ public:
 
     /// Bind or clear the GPU-rasterized design-language title bar texture for @p viewId.
     void setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId);
+    /// Bind or clear the GPU-rasterized SVG 9-slice frame and corner ornament texture for @p viewId.
+    void setViewFrameTexture(ViewId viewId, std::uint64_t externalTextureId);
 
     /// Configure compositor-native scrolling tab indicators (bar or chips on left or top edge).
     void setTabIndicatorConfig(const TabIndicatorConfig& config);
@@ -2463,6 +2486,10 @@ private:
         TopRight = 2,
         BottomLeft = 3,
         BottomRight = 4,
+        EdgeTop = 5,
+        EdgeBottom = 6,
+        EdgeLeft = 7,
+        EdgeRight = 8,
     };
 
     void updateHotCornersAndDndEdge(double globalX, double globalY, std::uint64_t nowNs);
@@ -2472,6 +2499,8 @@ private:
     std::vector<std::string> m_screencastBlockAppIds;
     RenderCompatibilityConfig m_renderCompat{};
     WindowBehaviorConfig m_windowBehavior{};
+    AppearanceConfig m_appearanceConfig{};
+    PluginActionInvoker m_pluginActionInvoker;
     bool m_swipeGestureActive = false;
     bool m_swipeFired = false;
     bool m_swipeConsumedByPlacement = false;

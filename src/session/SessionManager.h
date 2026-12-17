@@ -149,6 +149,8 @@ public:
 
     /// Update XCURSOR_THEME and XCURSOR_SIZE for child processes and activation environment.
     void setCursorEnvironment(const QString& theme, int size);
+    /// Re-export PHOSPHOR_* appearance variables to the activation environment when running.
+    void syncAppearanceEnvironment();
     [[nodiscard]] QString cursorTheme() const
     {
         return m_options.cursorTheme;

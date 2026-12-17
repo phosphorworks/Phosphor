@@ -264,6 +264,7 @@ private:
         std::uint64_t titlebarRevision = 0;
         std::uint64_t iconRevision = 0;
         std::uint64_t titlebarTextureId = 0;
+        std::uint64_t frameTextureId = 0;
         std::uint64_t configRevision = 0;
         std::uint64_t staticBackdropRevision = 0;
         std::uint64_t programsHash = 0;

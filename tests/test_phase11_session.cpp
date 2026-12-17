@@ -2024,6 +2024,180 @@ private Q_SLOTS:
         QVERIFY(schemaProps.contains(QStringLiteral("windows")));
         QVERIFY(schemaProps.contains(QStringLiteral("displayProfiles")));
         QVERIFY(schemaProps.contains(QStringLiteral("activeDisplayProfile")));
+        QVERIFY(schemaProps.contains(QStringLiteral("appearance")));
+
+        comp.shutdown();
+    }
+
+    void testWorkspace119GapClosureFeatures()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(R"json({
+                "appearance": {
+                    "interfaceFont": "Noto Sans",
+                    "interfaceFontSize": 11,
+                    "fixedWidthFont": "Fira Code",
+                    "fixedWidthFontSize": 12,
+                    "subpixelRendering": "BGR",
+                    "fontHinting": "Medium",
+                    "iconTheme": "Papirus-Dark",
+                    "portalColorScheme": "Dark"
+                },
+                "binds": [
+                    {
+                        "combo": "Super+Alt+P",
+                        "action": "plugin:demo-plug:toggle-panel left"
+                    }
+                ],
+                "gestures": {
+                    "hotCornerDelayMs": 0,
+                    "hotCornerBarrierPx": 8,
+                    "screenEdges": {
+                        "top": "overview",
+                        "bottom": "lock",
+                        "left": "workspace-prev",
+                        "right": "workspace-next"
+                    }
+                },
+                "render": {
+                    "vfrIdle": true
+                },
+                "outputs": [
+                    {"name": "DP-1", "vfrIdle": false, "nightLight": false},
+                    {"name": "DP-2", "vfrIdle": true, "nightLight": true}
+                ]
+            })json");
+            f.close();
+        }
+
+        PhosphorConfigManager cfg(cfgPath);
+        QVERIFY(cfg.reload());
+        const QVariantMap valRes = cfg.validateFile(cfgPath);
+        QCOMPARE(valRes.value(QStringLiteral("valid")).toBool(), true);
+        QCOMPARE(valRes.value(QStringLiteral("warnings")).toList().size(), 0);
+
+        // Verify invalid appearance / screenEdges diagnostics are caught.
+        const QVariantMap badRes = PhosphorConfigManager::validateJsonBytes(
+            R"json({"appearance":{"interfaceFontSize":99,"subpixelRendering":"invalid","fontHinting":"bogus","portalColorScheme":"neon"},"gestures":{"screenEdges":{"top":"bogus"}}})json",
+            QStringLiteral("mem"));
+        QCOMPARE(badRes.value(QStringLiteral("valid")).toBool(), false);
+        QVERIFY(badRes.value(QStringLiteral("errors")).toList().size() >= 5);
+
+        std::vector<OutputSpec> specs;
+        OutputSpec s1;
+        s1.name = "DP-1";
+        s1.width = 1920;
+        s1.height = 1080;
+        s1.x = 0;
+        s1.y = 0;
+        specs.push_back(s1);
+        OutputSpec s2;
+        s2.name = "DP-2";
+        s2.width = 1920;
+        s2.height = 1080;
+        s2.x = 1920;
+        s2.y = 0;
+        specs.push_back(s2);
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p11-ws119-gaps"));
+        SessionManager session(&comp);
+        cfg.applyTo(comp, nullptr, &session);
+
+        // 1. Appearance config applied + exported to child environment.
+        QCOMPARE(QString::fromStdString(comp.appearanceConfig().interfaceFont), QStringLiteral("Noto Sans"));
+        QCOMPARE(comp.appearanceConfig().interfaceFontSize, 11);
+        QCOMPARE(QString::fromStdString(comp.appearanceConfig().fixedWidthFont), QStringLiteral("Fira Code"));
+        QCOMPARE(comp.appearanceConfig().fixedWidthFontSize, 12);
+        QCOMPARE(comp.appearanceConfig().subpixelRendering, SubpixelRendering::Bgr);
+        QCOMPARE(comp.appearanceConfig().fontHinting, FontHinting::Medium);
+        QCOMPARE(QString::fromStdString(comp.appearanceConfig().iconTheme), QStringLiteral("Papirus-Dark"));
+        QCOMPARE(comp.appearanceConfig().portalColorScheme, PortalColorScheme::Dark);
+
+        const QProcessEnvironment env = session.childProcessEnvironment();
+        QCOMPARE(env.value(QStringLiteral("PHOSPHOR_INTERFACE_FONT")), QStringLiteral("Noto Sans"));
+        QCOMPARE(env.value(QStringLiteral("PHOSPHOR_FIXED_FONT")), QStringLiteral("Fira Code"));
+        QCOMPARE(env.value(QStringLiteral("PHOSPHOR_ICON_THEME")), QStringLiteral("Papirus-Dark"));
+        QCOMPARE(env.value(QStringLiteral("PHOSPHOR_COLOR_SCHEME")), QStringLiteral("dark"));
+
+        // 2. Per-output VFR override + OutputsIpcTarget::setOutputVfr.
+        const OutputId o1 = comp.outputByName("DP-1");
+        const OutputId o2 = comp.outputByName("DP-2");
+        QVERIFY(o1.isValid() && o2.isValid());
+        // DP-1 has vfrIdle: false -> idle VFR must be disallowed while DP-1 is enabled.
+        QVERIFY(!comp.isIdleVfrAllowed());
+        OutputsIpcTarget outIpc(&comp, nullptr, nullptr);
+        QVERIFY(outIpc.setOutputVfr(QStringLiteral("DP-1"), QStringLiteral("inherit")));
+        QVERIFY(comp.isIdleVfrAllowed());
+        QVERIFY(outIpc.setOutputVfr(QStringLiteral("DP-2"), QStringLiteral("off")));
+        QVERIFY(!comp.isIdleVfrAllowed());
+        QVERIFY(outIpc.setOutputVfr(QStringLiteral("DP-2"), QStringLiteral("on")));
+        QVERIFY(comp.isIdleVfrAllowed());
+
+        // 3. Per-output nightLight gating gamma LUT updates and generation.
+        std::vector<std::uint16_t> lutR(256, 65535);
+        std::vector<std::uint16_t> lutG(256, 40000);
+        std::vector<std::uint16_t> lutB(256, 20000);
+        QVERIFY(!comp.outputs().hot(o1)->nightLightEnabled);
+        QVERIFY(comp.setOutputGammaLut(o1, lutR, lutG, lutB));
+        // Stored for later restore even while disabled.
+        QCOMPARE(comp.outputs().cold(o1)->gammaRed.size(), std::size_t{256});
+        const std::uint64_t genBeforeEnable = comp.outputs().hot(o1)->gammaGeneration;
+        QVERIFY(comp.setOutputColorManagement(o1, "", "srgb", 8, 0.0f, 0.0f, /*nightLightEnabled=*/true));
+        QVERIFY(comp.outputs().hot(o1)->nightLightEnabled);
+        QVERIFY(comp.outputs().hot(o1)->gammaGeneration > genBeforeEnable);
+
+        // 4. Screen-edge triggers: outer top edge fires overview; shared interior edge (x=1918 on DP-1) does NOT.
+        QVERIFY(!comp.isWorkspaceOverview());
+        comp.injectPointerMotionAbsolute(100, 960.0, 2.0); // Outer top edge (not corner)
+        QVERIFY(comp.isWorkspaceOverview());
+        // Move away then test shared interior right edge of DP-1 (adjacent to DP-2 at x=1920): must not switch ws.
+        comp.setWorkspaceOverview(false);
+        comp.injectPointerMotionAbsolute(101, 500.0, 500.0);
+        const WorkspaceId wsBefore = comp.activeWorkspace();
+        comp.injectPointerMotionAbsolute(102, 1918.0, 500.0);
+        QCOMPARE(comp.activeWorkspace(), wsBefore);
+
+        // 5. plugin:<id>:<action> bind loaded through config reload -> InputManager -> executeBindAction.
+        QCOMPARE(cfg.data().binds.size(), std::size_t{1});
+        QCOMPARE(QString::fromStdString(cfg.data().binds.front().action),
+                 QStringLiteral("plugin:demo-plug:toggle-panel left"));
+        QVERIFY(isValidCompositorAction("plugin:demo-plug:toggle-panel left"));
+        QVERIFY(!isValidCompositorAction("plugin::missing"));
+        QVERIFY(!isValidCompositorAction("plugin:onlyone"));
+
+        QString invokedPlugin;
+        QString invokedAction;
+        QString invokedArg;
+        comp.setPluginActionInvoker([&](std::string_view pid, std::string_view act, std::string_view arg) -> bool {
+            invokedPlugin = QString::fromUtf8(pid.data(), static_cast<qsizetype>(pid.size()));
+            invokedAction = QString::fromUtf8(act.data(), static_cast<qsizetype>(act.size()));
+            invokedArg = QString::fromUtf8(arg.data(), static_cast<qsizetype>(arg.size()));
+            return true;
+        });
+        bool foundPluginBind = false;
+        for (const Keybind& kb : comp.input().binds()) {
+            if (kb.action == "plugin:demo-plug:toggle-panel left") {
+                foundPluginBind = true;
+                break;
+            }
+        }
+        QVERIFY(foundPluginBind);
+        // Fire through real keyboard injection (Super+Alt+P -> InputManager -> executeBindAction).
+        comp.injectKey(200, 125 /*KEY_LEFTMETA*/, true);
+        comp.injectKey(201, 56 /*KEY_LEFTALT*/, true);
+        comp.injectKey(202, 25 /*KEY_P*/, true);
+        comp.injectKey(203, 25 /*KEY_P*/, false);
+        comp.injectKey(204, 56 /*KEY_LEFTALT*/, false);
+        comp.injectKey(205, 125 /*KEY_LEFTMETA*/, false);
+        QCOMPARE(invokedPlugin, QStringLiteral("demo-plug"));
+        QCOMPARE(invokedAction, QStringLiteral("toggle-panel"));
+        QCOMPARE(invokedArg, QStringLiteral("left"));
 
         comp.shutdown();
     }

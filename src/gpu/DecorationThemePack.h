@@ -39,6 +39,21 @@ struct DecorationButtonSvgs
     QByteArray inactive;
 };
 
+/// Corner ornament SVG payloads rendered at the four outer corners of a decorated window.
+struct DecorationCornerOrnaments
+{
+    QByteArray topLeft;
+    QByteArray topRight;
+    QByteArray bottomLeft;
+    QByteArray bottomRight;
+    std::int32_t sizePx = 16; ///< Clamped to [4, 128] logical px
+
+    [[nodiscard]] bool isEmpty() const noexcept
+    {
+        return topLeft.isEmpty() && topRight.isEmpty() && bottomLeft.isEmpty() && bottomRight.isEmpty();
+    }
+};
+
 /// Loaded data-driven SVG window decoration theme pack (workspace#119).
 struct DecorationThemePack
 {
@@ -57,12 +72,28 @@ struct DecorationThemePack
     QByteArray titlebarInactiveSvg;
     NineSliceInsets titlebarNineSlice{};
 
+    /// Optional 9-slice SVG window frame border assets (active and inactive states).
+    QByteArray frameActiveSvg;
+    QByteArray frameInactiveSvg;
+    NineSliceInsets frameNineSlice{};
+
+    /// Optional corner ornament SVG assets.
+    DecorationCornerOrnaments cornerOrnaments{};
+
+    /// Manifest titlebar padding and button hit-test / layout geometry.
+    DecorationThemeLayoutMetrics layoutMetrics{};
+
     /// Keyed by SsdButton canonical name ("minimize", "maximize", "close", "pin", "shade").
     QMap<QString, DecorationButtonSvgs> buttons;
 
     /// Fallback hex colors ("accent", "surface", "text", "muted", "border", "danger", "titleBg")
     /// used when style.themeFollowsPalette is false.
     QMap<QString, QString> paletteDefaults;
+
+    [[nodiscard]] bool hasFrameChrome() const noexcept
+    {
+        return !frameActiveSvg.isEmpty() || !frameInactiveSvg.isEmpty() || !cornerOrnaments.isEmpty();
+    }
 
     [[nodiscard]] bool isValid() const noexcept
     {

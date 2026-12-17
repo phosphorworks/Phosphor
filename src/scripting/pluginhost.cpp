@@ -19,8 +19,14 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <limits>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static void ensurePhosphorScriptingResources()
 {
@@ -301,15 +307,28 @@ QString PluginHost::defaultPluginDirectory()
 QStringList PluginHost::searchPaths() const
 {
     QStringList dirs;
-    const QString defDir = defaultPluginDirectory();
-    if (!defDir.isEmpty()) {
-        dirs.append(defDir);
-    }
-    for (const QString& extra : m_config.paths) {
-        const QString cleaned = QDir::cleanPath(extra);
+    auto appendUnique = [&dirs](const QString& candidate) {
+        const QString cleaned = QDir::cleanPath(candidate);
         if (!cleaned.isEmpty() && !dirs.contains(cleaned)) {
             dirs.append(cleaned);
         }
+    };
+    const QString defDir = defaultPluginDirectory();
+    if (!defDir.isEmpty()) {
+        appendUnique(defDir);
+    }
+    for (const QString& extra : m_config.paths) {
+        appendUnique(extra);
+    }
+    // Installed phosphor-packages stores (user and system Luau plugin packages).
+    const QString dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (!dataHome.isEmpty()) {
+        appendUnique(QDir(dataHome).filePath(QStringLiteral("phosphor-works/phosphor/packages")));
+        appendUnique(QDir(dataHome).filePath(QStringLiteral("phosphor-works/packages")));
+    }
+    for (const QString& base : QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation)) {
+        appendUnique(QDir(base).filePath(QStringLiteral("phosphor-works/phosphor/packages")));
+        appendUnique(QDir(base).filePath(QStringLiteral("phosphor-works/packages")));
     }
     return dirs;
 }
@@ -374,6 +393,36 @@ bool PluginHost::reloadAllInternal()
 
     if (m_config.enabled) {
         QSet<QString> seenCanonicalPaths;
+        auto isContained = [](const QString& canonRoot, const QString& canonTarget) -> bool {
+            if (canonRoot.isEmpty() || canonTarget.isEmpty()) {
+                return false;
+            }
+            if (canonRoot == QLatin1String("/")) {
+                return canonTarget.startsWith(QLatin1Char('/'));
+            }
+            return canonTarget == canonRoot || canonTarget.startsWith(canonRoot + QLatin1Char('/'));
+        };
+        auto tryLoadFile = [&](const QFileInfo& fi, const QString& requiredRoot, const QString& explicitFallbackId) {
+            if (!fi.exists() || !fi.isFile()) {
+                return;
+            }
+            const QString canonical = fi.canonicalFilePath();
+            if (canonical.isEmpty()) {
+                return;
+            }
+            if (!requiredRoot.isEmpty() && !isContained(requiredRoot, canonical)) {
+                return;
+            }
+            if (seenCanonicalPaths.contains(canonical)) {
+                return;
+            }
+            seenCanonicalPaths.insert(canonical);
+            QString err;
+            if (!loadPluginFileInternal(canonical, explicitFallbackId, &err)) {
+                qCWarning(lcPhosphorScripting) << "Skipping plugin" << canonical << ":" << err;
+            }
+        };
+
         for (const QString& dirPath : searchPaths()) {
             QDir dir(dirPath);
             if (!dir.exists()) {
@@ -382,15 +431,34 @@ bool PluginHost::reloadAllInternal()
             const QFileInfoList entries =
                 dir.entryInfoList(QStringList{QStringLiteral("*.luau")}, QDir::Files | QDir::Readable, QDir::Name);
             for (const QFileInfo& fi : entries) {
-                const QString canonical = fi.canonicalFilePath();
-                const QString key = canonical.isEmpty() ? fi.absoluteFilePath() : canonical;
-                if (seenCanonicalPaths.contains(key)) {
+                tryLoadFile(fi, QString(), QString());
+            }
+            // Scan installed phosphor-packages subdirectories (<pkg>/plugin.luau or <pkg>/init.luau, plus
+            // <pkg>/plugins/*.luau), checking canonical containment before enumerating nested directories.
+            const QFileInfoList pkgDirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+            for (const QFileInfo& pkgFi : pkgDirs) {
+                const QString canonPkg = pkgFi.canonicalFilePath();
+                if (canonPkg.isEmpty()) {
                     continue;
                 }
-                seenCanonicalPaths.insert(key);
-                QString err;
-                if (!loadPluginFile(fi.absoluteFilePath(), &err)) {
-                    qCWarning(lcPhosphorScripting) << "Skipping plugin" << fi.absoluteFilePath() << ":" << err;
+                const QDir pkgDir(canonPkg);
+                const QString pkgFallbackId = sanitizePluginId(pkgFi.fileName());
+                const QFileInfo pluginEntry(pkgDir.filePath(QStringLiteral("plugin.luau")));
+                const QFileInfo initEntry(pkgDir.filePath(QStringLiteral("init.luau")));
+                if (pluginEntry.exists() && pluginEntry.isFile()) {
+                    tryLoadFile(pluginEntry, canonPkg, pkgFallbackId);
+                } else if (initEntry.exists() && initEntry.isFile()) {
+                    tryLoadFile(initEntry, canonPkg, pkgFallbackId);
+                }
+                const QFileInfo nestedPluginsInfo(pkgDir.filePath(QStringLiteral("plugins")));
+                const QString canonNested = nestedPluginsInfo.canonicalFilePath();
+                if (!canonNested.isEmpty() && nestedPluginsInfo.isDir() && isContained(canonPkg, canonNested)) {
+                    const QDir nestedPlugins(canonNested);
+                    const QFileInfoList nestedEntries = nestedPlugins.entryInfoList(
+                        QStringList{QStringLiteral("*.luau")}, QDir::Files | QDir::Readable, QDir::Name);
+                    for (const QFileInfo& nestedFi : nestedEntries) {
+                        tryLoadFile(nestedFi, canonPkg, QString());
+                    }
                 }
             }
         }
@@ -406,6 +474,11 @@ bool PluginHost::reloadAllInternal()
 
 bool PluginHost::loadPluginFile(const QString& filePath, QString* error)
 {
+    return loadPluginFileInternal(filePath, QString(), error);
+}
+
+bool PluginHost::loadPluginFileInternal(const QString& filePath, const QString& explicitFallbackId, QString* error)
+{
     const QFileInfo fi(filePath);
     if (!fi.exists() || !fi.isFile()) {
         if (error) {
@@ -413,17 +486,37 @@ bool PluginHost::loadPluginFile(const QString& filePath, QString* error)
         }
         return false;
     }
-    if (fi.size() > static_cast<qint64>(kMaxScriptSizeBytes)) {
+    const QString canonical = fi.canonicalFilePath();
+    const QString targetPath = canonical.isEmpty() ? fi.absoluteFilePath() : canonical;
+    const QByteArray nativePath = QFile::encodeName(targetPath);
+    const int fd = ::open(nativePath.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (error) {
+            *error = QStringLiteral("Failed to open plugin file: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        }
+        return false;
+    }
+    const auto closeFd = qScopeGuard([fd]() {
+        ::close(fd);
+    });
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (error) {
+            *error = QStringLiteral("Plugin path is not a regular file");
+        }
+        return false;
+    }
+    if (st.st_size > static_cast<off_t>(kMaxScriptSizeBytes)) {
         if (error) {
             *error = QStringLiteral("Plugin file exceeds maximum size of %1 bytes").arg(kMaxScriptSizeBytes);
         }
         return false;
     }
 
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) {
+    QFile file;
+    if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) {
         if (error) {
-            *error = QStringLiteral("Failed to open plugin file: %1").arg(file.errorString());
+            *error = QStringLiteral("Failed to open plugin descriptor: %1").arg(file.errorString());
         }
         return false;
     }
@@ -436,8 +529,9 @@ bool PluginHost::loadPluginFile(const QString& filePath, QString* error)
         return false;
     }
 
-    const QString fallbackId = sanitizePluginId(fi.completeBaseName());
-    return loadPluginSource(fallbackId, bytes, fi.absoluteFilePath(), error);
+    const QString fallbackId =
+        explicitFallbackId.isEmpty() ? sanitizePluginId(fi.completeBaseName()) : sanitizePluginId(explicitFallbackId);
+    return loadPluginSource(fallbackId, bytes, targetPath, error);
 }
 
 bool PluginHost::loadPluginSource(const QString& fallbackId, const QByteArray& source, const QString& originPath,

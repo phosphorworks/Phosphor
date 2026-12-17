@@ -95,6 +95,7 @@ struct OutputConfigEntry
     std::optional<std::int32_t> transform;
     std::optional<VrrMode> vrr;
     std::optional<bool> directScanout;
+    std::optional<bool> vfrIdle;
     std::optional<bool> hdr;
     std::optional<double> sdrBrightnessNits;
     QString iccProfile;
@@ -127,6 +128,7 @@ struct PhosphorConfigData
     DecorationMode decorationMode = DecorationMode::ServerSide;
     DecorationStyle decorationStyle{};
     WindowBehaviorConfig windowBehavior{};
+    AppearanceConfig appearance{};
     TabIndicatorConfig tabIndicator{};
     bool hasTabIndicatorConfig = false;
     QString borderPackId = QStringLiteral("border");

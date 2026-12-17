@@ -121,6 +121,7 @@ public:
     Q_INVOKABLE void applyOutputMirror(const QString& name, const QString& sourceName);
     Q_INVOKABLE void applyOutputVrr(const QString& name, const QString& mode);
     Q_INVOKABLE void applyOutputDirectScanout(const QString& name, const QString& mode);
+    Q_INVOKABLE void applyOutputVfr(const QString& name, const QString& mode);
     Q_INVOKABLE void applyOutputColorManagement(const QString& name, const QString& iccProfile,
                                                 const QString& colorSpace, int bitDepth, double hdrMinLuminance,
                                                 double hdrMaxLuminance, bool nightLight);

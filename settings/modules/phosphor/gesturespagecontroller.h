@@ -36,6 +36,10 @@ class GesturesPageController final : public PhosphorControl::PageController
     Q_PROPERTY(QString topRight READ topRight WRITE setTopRight NOTIFY stateChanged)
     Q_PROPERTY(QString bottomLeft READ bottomLeft WRITE setBottomLeft NOTIFY stateChanged)
     Q_PROPERTY(QString bottomRight READ bottomRight WRITE setBottomRight NOTIFY stateChanged)
+    Q_PROPERTY(QString edgeTop READ edgeTop WRITE setEdgeTop NOTIFY stateChanged)
+    Q_PROPERTY(QString edgeBottom READ edgeBottom WRITE setEdgeBottom NOTIFY stateChanged)
+    Q_PROPERTY(QString edgeLeft READ edgeLeft WRITE setEdgeLeft NOTIFY stateChanged)
+    Q_PROPERTY(QString edgeRight READ edgeRight WRITE setEdgeRight NOTIFY stateChanged)
     Q_PROPERTY(int hotCornerDelayMs READ hotCornerDelayMs WRITE setHotCornerDelayMs NOTIFY stateChanged)
     Q_PROPERTY(int hotCornerBarrierPx READ hotCornerBarrierPx WRITE setHotCornerBarrierPx NOTIFY stateChanged)
     Q_PROPERTY(int minSwipeDistancePx READ minSwipeDistancePx CONSTANT)
@@ -88,6 +92,18 @@ public:
 
     [[nodiscard]] QString bottomRight() const;
     void setBottomRight(const QString& value);
+
+    [[nodiscard]] QString edgeTop() const;
+    void setEdgeTop(const QString& value);
+
+    [[nodiscard]] QString edgeBottom() const;
+    void setEdgeBottom(const QString& value);
+
+    [[nodiscard]] QString edgeLeft() const;
+    void setEdgeLeft(const QString& value);
+
+    [[nodiscard]] QString edgeRight() const;
+    void setEdgeRight(const QString& value);
 
     [[nodiscard]] int hotCornerDelayMs() const noexcept;
     void setHotCornerDelayMs(int value);
@@ -155,6 +171,10 @@ private:
         QString topRight = QStringLiteral("none");
         QString bottomLeft = QStringLiteral("none");
         QString bottomRight = QStringLiteral("none");
+        QString edgeTop = QStringLiteral("none");
+        QString edgeBottom = QStringLiteral("none");
+        QString edgeLeft = QStringLiteral("none");
+        QString edgeRight = QStringLiteral("none");
         int hotCornerDelayMs = 150;
         int hotCornerBarrierPx = 8;
 

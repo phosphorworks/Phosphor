@@ -5,6 +5,7 @@
 
 #include "aboutpagecontroller.h"
 #include "accessibilitypagecontroller.h"
+#include "appearancepagecontroller.h"
 #include "bindspagecontroller.h"
 #include "compatibilitypagecontroller.h"
 #include "cursorpagecontroller.h"
@@ -75,6 +76,11 @@ QString PhosphorComposition::decorationsPageId()
     return QStringLiteral("decorations");
 }
 
+QString PhosphorComposition::appearancePageId()
+{
+    return QStringLiteral("appearance");
+}
+
 QString PhosphorComposition::effectsPageId()
 {
     return QStringLiteral("effects");
@@ -143,6 +149,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
     m_gestures = new GesturesPageController(context.pageId(gesturesPageId()), m_store, this);
     m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
+    m_appearance = new AppearancePageController(context.pageId(appearancePageId()), m_store, this);
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
     m_accessibility = new AccessibilityPageController(context.pageId(accessibilityPageId()), m_store, m_ipc, this);
     m_xwayland = new XwaylandPageController(context.pageId(xwaylandPageId()), m_store, this);
@@ -159,7 +166,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
         }
         // Refresh every sibling page controller after a full config import.
         PhosphorControl::PageController* const siblings[] = {
-            m_outputs, m_input,         m_cursor,   m_binds,   m_gestures, m_decorations,
+            m_outputs, m_input,         m_cursor,   m_binds,   m_gestures, m_decorations, m_appearance,
             m_effects, m_accessibility, m_xwayland, m_session, m_startup,  m_plugins,
         };
         for (PhosphorControl::PageController* ctrl : siblings) {
@@ -177,6 +184,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
     context.registerPage(gesturesPageId(), m_gestures, qmlSource("GesturesPage.qml"));
     context.registerPage(decorationsPageId(), m_decorations, qmlSource("DecorationsPage.qml"));
+    context.registerPage(appearancePageId(), m_appearance, qmlSource("AppearancePage.qml"));
     context.registerPage(effectsPageId(), m_effects, qmlSource("EffectsPage.qml"));
     context.registerPage(accessibilityPageId(), m_accessibility, qmlSource("AccessibilityPage.qml"));
     context.registerPage(xwaylandPageId(), m_xwayland, qmlSource("XwaylandPage.qml"));

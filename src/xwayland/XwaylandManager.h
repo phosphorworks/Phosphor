@@ -41,6 +41,7 @@ public:
     void stop();
 
     void setScaleMode(XwaylandScaleMode mode);
+    void refreshRootProperties();
     [[nodiscard]] XwaylandScaleMode scaleMode() const noexcept
     {
         return m_options.scaleMode;

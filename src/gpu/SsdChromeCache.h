@@ -57,14 +57,23 @@ public:
                                                   const QString& title, const QImage& iconImage, float focusFade,
                                                   SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
                                                   const DecorationStyle& style,
-                                                  const DecorationThemePack* themePack = nullptr);
+                                                  const DecorationThemePack* themePack = nullptr,
+                                                  const QString& preferredFontFamily = {});
+
+    /// Render an active SVG theme pack's 9-slice frame border and four corner ornaments with a transparent
+    /// client-surface interior cutout into an RGBA8888 premultiplied QImage.
+    [[nodiscard]] static QImage rasterizeFrameOverlay(std::int32_t outerWidth, std::int32_t outerHeight,
+                                                      std::int32_t borderWidth, std::int32_t titleBarHeight,
+                                                      double scale, float focusFade, const DecorationStyle& style,
+                                                      const DecorationThemePack& themePack);
 
     /// Render a chips-mode tab indicator strip into an ARGB32 premultiplied QImage.
     [[nodiscard]] static QImage rasterizeTabChips(const RectI& barRectLogical,
                                                   const std::vector<RectI>& segmentRectsLogical,
                                                   const std::vector<QString>& titles, int currentIndex,
                                                   const std::vector<bool>& urgentFlags, double scale,
-                                                  const TabIndicatorConfig& config, const DecorationStyle& style);
+                                                  const TabIndicatorConfig& config, const DecorationStyle& style,
+                                                  const QString& preferredFontFamily = {});
 
     [[nodiscard]] std::uint64_t titlebarRasterizeCount() const noexcept
     {
@@ -74,9 +83,17 @@ public:
     {
         return m_tabChipRasterizeCount;
     }
+    [[nodiscard]] std::uint64_t frameOverlayRasterizeCount() const noexcept
+    {
+        return m_frameOverlayRasterizeCount;
+    }
     [[nodiscard]] std::size_t cachedTitlebarCount() const noexcept
     {
         return m_titlebars.size();
+    }
+    [[nodiscard]] std::size_t cachedFrameOverlayCount() const noexcept
+    {
+        return m_frames.size();
     }
     [[nodiscard]] std::size_t cachedTabChipCount() const noexcept
     {
@@ -113,11 +130,25 @@ private:
         [[nodiscard]] bool operator==(const TabChipKey&) const noexcept = default;
     };
 
+    struct FrameKey
+    {
+        std::int32_t pixelWidth = 0;
+        std::int32_t pixelHeight = 0;
+        std::int32_t borderWidth = 0;
+        std::int32_t titleBarHeight = 0;
+        std::int32_t scaleMilli = 1000;
+        std::uint64_t themeRevision = 0;
+        std::uint8_t focusFadeByte = 0;
+
+        [[nodiscard]] bool operator==(const FrameKey&) const noexcept = default;
+    };
+
     struct CachedTextureEntry
     {
         std::unique_ptr<QRhiTexture> texture;
         std::uint64_t externalId = 0;
         TitlebarKey titleKey{};
+        FrameKey frameKey{};
         TabChipKey tabKey{};
     };
 
@@ -127,18 +158,20 @@ private:
         QImage rgbaImage;
     };
 
-    [[nodiscard]] static QFont resolveUiFont(int pixelSize, QFont::Weight weight);
+    [[nodiscard]] static QFont resolveUiFont(int pixelSize, QFont::Weight weight, const QString& preferredFamily = {});
     [[nodiscard]] static QImage decodeToplevelIcon(const Compositor& compositor, ViewId viewId, double scale);
     const DecorationThemePack* resolveActiveThemePack(const DecorationStyle& style);
     bool prepareEntryTexture(Renderer& renderer, CachedTextureEntry& entry, const QImage& image,
                              std::vector<PendingUpload>& outUploads);
 
     std::unordered_map<ViewId, CachedTextureEntry> m_titlebars;
+    std::unordered_map<ViewId, CachedTextureEntry> m_frames;
     std::unordered_map<TabGroupId, CachedTextureEntry> m_tabChips;
     std::string m_loadedThemeId;
     std::uint64_t m_loadedThemeRevision = 0;
     std::optional<DecorationThemePack> m_loadedThemePack;
     std::uint64_t m_titlebarRasterizeCount = 0;
+    std::uint64_t m_frameOverlayRasterizeCount = 0;
     std::uint64_t m_tabChipRasterizeCount = 0;
 };
 

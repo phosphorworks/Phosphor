@@ -676,6 +676,17 @@ int main(int argc, char* argv[])
 
     Phosphor::PluginHost pluginHost(&compositor);
     pluginHost.applyConfig(configManager.data().plugins);
+    compositor.setPluginActionInvoker(
+        [&pluginHost](std::string_view pluginId, std::string_view actionName, std::string_view arg) -> bool {
+            QVariantMap args;
+            if (!arg.empty()) {
+                args.insert(QStringLiteral("arg"), QString::fromUtf8(arg.data(), static_cast<qsizetype>(arg.size())));
+            }
+            const Phosphor::PluginInvokeResult res = pluginHost.invokeAction(
+                QString::fromUtf8(pluginId.data(), static_cast<qsizetype>(pluginId.size())),
+                QString::fromUtf8(actionName.data(), static_cast<qsizetype>(actionName.size())), args);
+            return res.ok;
+        });
 
     PhosphorIpc::IpcRouter ipcRouter;
     Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
@@ -932,8 +943,8 @@ int main(int argc, char* argv[])
                              }
                          }
                          const std::uint32_t rendered = renderer.renderFrame(compositor, monotonicNowMs());
-                         if (compositor.renderCompatibilityConfig().vfrIdle && rendered == 0
-                             && !compositor.hasActiveEffects() && !compositor.hasPendingCaptures()) {
+                         if (compositor.isIdleVfrAllowed() && rendered == 0 && !compositor.hasActiveEffects()
+                             && !compositor.hasPendingCaptures()) {
                              setFrameInterval(100);
                          } else {
                              setFrameInterval(16);
@@ -987,6 +998,7 @@ int main(int argc, char* argv[])
     ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     compositor.setBindActionHooks(Phosphor::BindActionHooks{});
+    compositor.setPluginActionInvoker({});
     pluginHost.unloadAll();
     sessionManager.stop();
     cmdRunnerCtx.sessionManager = nullptr;

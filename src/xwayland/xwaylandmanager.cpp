@@ -51,6 +51,13 @@ void XwaylandManager::setScaleMode(XwaylandScaleMode mode)
     syncOutputScale();
 }
 
+void XwaylandManager::refreshRootProperties()
+{
+    if (m_wm.isConnected()) {
+        m_wm.updateOutputsAndRootProperties();
+    }
+}
+
 void XwaylandManager::installCompositorHooks()
 {
     if (!m_compositor) {

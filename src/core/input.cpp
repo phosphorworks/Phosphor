@@ -722,6 +722,36 @@ bool isValidCompositorAction(std::string_view action) noexcept
     const std::string_view verb = (sp == std::string_view::npos) ? s : s.substr(0, sp);
     const std::string_view arg = (sp == std::string_view::npos) ? std::string_view{} : trimAscii(s.substr(sp + 1));
 
+    if (verb.size() > 7 && iequalsAscii(verb.substr(0, 7), "plugin:")) {
+        const std::string_view rest = verb.substr(7);
+        const std::size_t sep = rest.find(':');
+        if (sep == std::string_view::npos || sep == 0 || sep + 1 >= rest.size()) {
+            return false;
+        }
+        auto validPluginToken = [](std::string_view tok) noexcept -> bool {
+            if (tok.empty() || tok.size() > 64) {
+                return false;
+            }
+            for (const char ch : tok) {
+                const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+                    || ch == '-' || ch == '_' || ch == '.';
+                if (!ok) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!validPluginToken(rest.substr(0, sep)) || !validPluginToken(rest.substr(sep + 1))) {
+            return false;
+        }
+        for (const char ch : arg) {
+            if (ch < 0x20 || ch >= 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     if (arg.empty()) {
         return iequalsAscii(verb, "close") || iequalsAscii(verb, "maximize") || iequalsAscii(verb, "fullscreen")
             || iequalsAscii(verb, "minimize") || iequalsAscii(verb, "toggle-floating")

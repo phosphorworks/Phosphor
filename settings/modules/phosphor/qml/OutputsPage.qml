@@ -789,6 +789,7 @@ SettingsFlickable {
                         readonly property string outputMirrorOf: modelData.mirrorOf !== undefined ? String(modelData.mirrorOf) : ""
                         readonly property string outputVrrOverride: modelData.vrrOverride !== undefined ? String(modelData.vrrOverride) : "inherit"
                         readonly property string outputDirectScanout: modelData.directScanoutOverride !== undefined ? String(modelData.directScanoutOverride) : "inherit"
+                        readonly property string outputVfrOverride: modelData.vfrOverride !== undefined ? String(modelData.vfrOverride) : "inherit"
                         readonly property string outputIccProfile: modelData.iccProfile !== undefined ? String(modelData.iccProfile) : ""
                         readonly property string outputColorSpace: modelData.colorSpace !== undefined && String(modelData.colorSpace).length > 0 ? String(modelData.colorSpace) : "srgb"
                         readonly property int outputBitDepth: modelData.bitDepth !== undefined ? Number(modelData.bitDepth) : 8
@@ -866,6 +867,7 @@ SettingsFlickable {
                                     mirrorCombo.revertToStoredValue();
                                     vrrOverrideCombo.revertToStoredValue();
                                     directScanoutCombo.revertToStoredValue();
+                                    vfrOverrideCombo.revertToStoredValue();
                                     colorSpaceCombo.revertToStoredValue();
                                     bitDepthCombo.revertToStoredValue();
                                 }
@@ -1216,6 +1218,41 @@ SettingsFlickable {
                                 onActivated: {
                                     root.holdContentHeight();
                                     root.controller.applyOutputDirectScanout(outputName, currentValue);
+                                }
+                            }
+                        }
+
+                        SettingsRow {
+                            advancedOnly: true
+                            advancedMode: root.settingsApp.registry.showAdvanced
+                            title: PhosphorI18n.i18n("Per-output idle VFR")
+                            description: PhosphorI18n.i18n("Override idle variable frame rate pacing on %1.", outputName)
+
+                            WideComboBox {
+                                id: vfrOverrideCombo
+
+                                width: Kirigami.Units.gridUnit * 12
+                                Accessible.name: PhosphorI18n.i18n("Idle VFR override for %1", outputName)
+                                textRole: "text"
+                                valueRole: "value"
+                                model: [
+                                    {
+                                        text: PhosphorI18n.i18n("Inherit global"),
+                                        value: "inherit"
+                                    },
+                                    {
+                                        text: PhosphorI18n.i18n("On"),
+                                        value: "on"
+                                    },
+                                    {
+                                        text: PhosphorI18n.i18n("Off"),
+                                        value: "off"
+                                    }
+                                ]
+                                storedValue: outputDelegate.outputVfrOverride
+                                onActivated: {
+                                    root.holdContentHeight();
+                                    root.controller.applyOutputVfr(outputName, currentValue);
                                 }
                             }
                         }
