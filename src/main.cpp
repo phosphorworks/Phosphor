@@ -708,17 +708,6 @@ int main(int argc, char* argv[])
 
     (void)sessionManager.start();
 
-    if (parser.isSet(printSocketOption)) {
-        QTextStream out(stdout);
-        out << waylandDisplayName << "\n";
-        out.flush();
-    }
-    if (parser.isSet(printIpcSocketOption)) {
-        QTextStream out(stdout);
-        out << ipcRouter.socketPath() << "\n";
-        out.flush();
-    }
-
     // Handle SIGINT and SIGTERM through libwayland's signalfd event source on
     // the main thread (completely async-signal-safe).
     wl_event_source* sigIntSource =
@@ -783,6 +772,21 @@ int main(int argc, char* argv[])
     // Render initial background frame so captureOutput() and host windows show immediately.
     (void)renderer.renderFrame(compositor, monotonicNowMs(), /*forceRenderAll=*/true);
     compositor.display().flushClients();
+
+    // Announce bound sockets once startup rendering completes and the event loop
+    // is actively serving Wayland and IPC requests.
+    if (parser.isSet(printSocketOption) || parser.isSet(printIpcSocketOption)) {
+        QTimer::singleShot(0, &app, [&]() {
+            QTextStream out(stdout);
+            if (parser.isSet(printSocketOption)) {
+                out << waylandDisplayName << "\n";
+            }
+            if (parser.isSet(printIpcSocketOption)) {
+                out << ipcRouter.socketPath() << "\n";
+            }
+            out.flush();
+        });
+    }
 
     const int exitCode = app.exec();
     frameTimer.stop();
