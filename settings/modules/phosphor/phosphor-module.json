@@ -36,8 +36,8 @@
             "Id": "gestures",
             "Name": "Gestures",
             "Icon": "input-touchpad",
-            "Keywords": ["gesture", "swipe", "touchpad", "hot corner", "edge", "drag", "overview", "workspace"],
-            "Anchors": ["swipe3Horizontal", "swipe3Vertical", "swipe4Horizontal", "swipe4Vertical", "swipeDistancePx", "dndEdgeWorkspaceSwitch", "hotCorners"]
+            "Keywords": ["gesture", "swipe", "touchpad", "hot corner", "edge", "screen edge", "drag", "overview", "workspace"],
+            "Anchors": ["swipe3Horizontal", "swipe3Vertical", "swipe4Horizontal", "swipe4Vertical", "swipeDistancePx", "dndEdgeWorkspaceSwitch", "hotCorners", "screenEdges"]
         },
         {
             "Id": "decorations",
@@ -45,6 +45,13 @@
             "Icon": "preferences-desktop-theme",
             "Keywords": ["decoration", "titlebar", "compact", "border", "corner", "shadow", "color", "tab", "ssd", "csd", "theme", "svg", "button", "pin", "shade", "placement", "snap", "dim"],
             "Anchors": ["decorationMode", "ssdEnabled", "compactTitlebar", "titleBarHeight", "borderWidth", "cornerRadius", "decorationTheme", "titlebarButtons", "windowBehavior", "decorationColors", "shadowEnabled", "tabIndicator"]
+        },
+        {
+            "Id": "appearance",
+            "Name": "Fonts and icons",
+            "Icon": "preferences-desktop-font",
+            "Keywords": ["font", "interface", "monospace", "fixed", "subpixel", "hinting", "icon", "theme", "portal", "color scheme", "dark", "light"],
+            "Anchors": ["interfaceFont", "fixedWidthFont", "fontRendering", "iconTheme", "portalColorScheme"]
         },
         {
             "Id": "effects",
@@ -127,7 +134,11 @@
         {"Page": "binds", "Anchor": "bindsList", "Title": "Configured bindings", "Keywords": ["bind", "shortcut", "command", "action", "key", "submap"]},
         {"Page": "gestures", "Anchor": "swipe3Horizontal", "Title": "Touchpad swipe gestures", "Keywords": ["gesture", "swipe", "3-finger", "4-finger", "touchpad"]},
         {"Page": "gestures", "Anchor": "hotCorners", "Title": "Screen hot corners", "Keywords": ["hot corner", "screen edge", "overview", "corner"]},
+        {"Page": "gestures", "Anchor": "screenEdges", "Title": "Screen-edge triggers", "Keywords": ["screen edge", "top edge", "bottom edge", "left edge", "right edge", "barrier"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
+        {"Page": "appearance", "Anchor": "interfaceFont", "Title": "Interface and fixed-width fonts", "Keywords": ["font", "interface", "monospace", "fixed-width", "size"]},
+        {"Page": "appearance", "Anchor": "fontRendering", "Title": "Font rendering and hinting", "Keywords": ["subpixel", "rgb", "bgr", "grayscale", "hinting", "xft"]},
+        {"Page": "appearance", "Anchor": "iconTheme", "Title": "Icon theme and portal color scheme", "Keywords": ["icon", "theme", "portal", "color scheme", "dark", "light"]},
         {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},
         {"Page": "decorations", "Anchor": "decorationTheme", "Title": "SVG decoration theme pack", "Keywords": ["theme", "svg", "9-slice", "window decoration", "palette"]},
         {"Page": "decorations", "Anchor": "titlebarButtons", "Title": "Titlebar buttons and actions", "Keywords": ["titlebar", "button", "close", "maximize", "minimize", "pin", "shade", "double click", "middle click", "scroll"]},

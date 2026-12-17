@@ -345,8 +345,42 @@ void XwaylandWm::updateRootResourceManager()
     const double dpiScale = (m_scaleMode == XwaylandScaleMode::Unscaled) ? 1.0 : m_xwaylandScale;
     const std::int32_t dpi = static_cast<std::int32_t>(std::lround(96.0 * dpiScale));
     const std::int32_t cursorSize = static_cast<std::int32_t>(std::lround(24.0 * dpiScale));
+    const AppearanceConfig appCfg = m_compositor ? m_compositor->appearanceConfig() : AppearanceConfig{};
+    const bool antialias = (appCfg.subpixelRendering != SubpixelRendering::Off);
+    const bool hinting = (appCfg.fontHinting != FontHinting::None);
+    const char* hintStyle = "hintslight";
+    switch (appCfg.fontHinting) {
+    case FontHinting::None:
+        hintStyle = "hintnone";
+        break;
+    case FontHinting::Medium:
+        hintStyle = "hintmedium";
+        break;
+    case FontHinting::Full:
+        hintStyle = "hintfull";
+        break;
+    case FontHinting::Slight:
+    default:
+        hintStyle = "hintslight";
+        break;
+    }
+    const char* rgba = "rgb";
+    switch (appCfg.subpixelRendering) {
+    case SubpixelRendering::Bgr:
+        rgba = "bgr";
+        break;
+    case SubpixelRendering::Grayscale:
+    case SubpixelRendering::Off:
+        rgba = "none";
+        break;
+    case SubpixelRendering::Rgb:
+    default:
+        rgba = "rgb";
+        break;
+    }
     const std::string res = "Xft.dpi:\t" + std::to_string(dpi) + "\nXcursor.size:\t" + std::to_string(cursorSize)
-        + "\nXft.antialias:\t1\nXft.hinting:\t1\n";
+        + "\nXft.antialias:\t" + (antialias ? "1" : "0") + "\nXft.hinting:\t" + (hinting ? "1" : "0")
+        + "\nXft.hintstyle:\t" + hintStyle + "\nXft.rgba:\t" + rgba + "\n";
     xcb_change_property(m_conn, XCB_PROP_MODE_REPLACE, m_screen->root, m_atoms.resourceManager, XCB_ATOM_STRING, 8,
                         static_cast<std::uint32_t>(res.size()), res.data());
 }

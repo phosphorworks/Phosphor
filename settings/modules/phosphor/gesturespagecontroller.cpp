@@ -291,6 +291,70 @@ void GesturesPageController::setBottomRight(const QString& value)
     Q_EMIT stateChanged();
 }
 
+QString GesturesPageController::edgeTop() const
+{
+    return m_staged.edgeTop;
+}
+
+void GesturesPageController::setEdgeTop(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.edgeTop);
+    if (m_staged.edgeTop == norm) {
+        return;
+    }
+    m_staged.edgeTop = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::edgeBottom() const
+{
+    return m_staged.edgeBottom;
+}
+
+void GesturesPageController::setEdgeBottom(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.edgeBottom);
+    if (m_staged.edgeBottom == norm) {
+        return;
+    }
+    m_staged.edgeBottom = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::edgeLeft() const
+{
+    return m_staged.edgeLeft;
+}
+
+void GesturesPageController::setEdgeLeft(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.edgeLeft);
+    if (m_staged.edgeLeft == norm) {
+        return;
+    }
+    m_staged.edgeLeft = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::edgeRight() const
+{
+    return m_staged.edgeRight;
+}
+
+void GesturesPageController::setEdgeRight(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.edgeRight);
+    if (m_staged.edgeRight == norm) {
+        return;
+    }
+    m_staged.edgeRight = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
 int GesturesPageController::hotCornerDelayMs() const noexcept
 {
     return m_staged.hotCornerDelayMs;
@@ -404,6 +468,26 @@ void GesturesPageController::apply()
                 obj.insert(QLatin1String("hotCorners"), hc);
             }
 
+            QJsonObject se = obj.value(QLatin1String("screenEdges")).toObject();
+            auto setEdge = [&](QLatin1String key, QLatin1String flatKey, const QString& val, const QString& defVal) {
+                obj.remove(flatKey);
+                se.remove(flatKey);
+                if (val == defVal) {
+                    se.remove(key);
+                } else {
+                    se.insert(key, val);
+                }
+            };
+            setEdge(QLatin1String("top"), QLatin1String("edgeTop"), target.edgeTop, defaults.edgeTop);
+            setEdge(QLatin1String("bottom"), QLatin1String("edgeBottom"), target.edgeBottom, defaults.edgeBottom);
+            setEdge(QLatin1String("left"), QLatin1String("edgeLeft"), target.edgeLeft, defaults.edgeLeft);
+            setEdge(QLatin1String("right"), QLatin1String("edgeRight"), target.edgeRight, defaults.edgeRight);
+            if (se.isEmpty()) {
+                obj.remove(QLatin1String("screenEdges"));
+            } else {
+                obj.insert(QLatin1String("screenEdges"), se);
+            }
+
             if (obj.isEmpty()) {
                 root.remove(QLatin1String("gestures"));
             } else {
@@ -511,6 +595,20 @@ bool GesturesPageController::loadFromStore(State& outState, QString& errorOut) c
         outState.bottomRight =
             normalizeHotCornerAction(hc.value(QLatin1String("bottomRight")).toString(), outState.bottomRight);
     }
+    const bool hasScreenEdgesObj = obj.value(QLatin1String("screenEdges")).isObject();
+    const QJsonObject se = hasScreenEdgesObj ? obj.value(QLatin1String("screenEdges")).toObject() : obj;
+    auto readEdge = [&](QLatin1String nestedKey, QLatin1String flatKey, QString& dst) {
+        if (se.value(flatKey).isString()) {
+            dst = normalizeHotCornerAction(se.value(flatKey).toString(), dst);
+        }
+        if (hasScreenEdgesObj && se.value(nestedKey).isString()) {
+            dst = normalizeHotCornerAction(se.value(nestedKey).toString(), dst);
+        }
+    };
+    readEdge(QLatin1String("top"), QLatin1String("edgeTop"), outState.edgeTop);
+    readEdge(QLatin1String("bottom"), QLatin1String("edgeBottom"), outState.edgeBottom);
+    readEdge(QLatin1String("left"), QLatin1String("edgeLeft"), outState.edgeLeft);
+    readEdge(QLatin1String("right"), QLatin1String("edgeRight"), outState.edgeRight);
     return true;
 }
 

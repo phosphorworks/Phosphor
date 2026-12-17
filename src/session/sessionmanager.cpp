@@ -346,6 +346,13 @@ void SessionManager::setCursorEnvironment(const QString& theme, int size)
     }
 }
 
+void SessionManager::syncAppearanceEnvironment()
+{
+    if (m_running && m_options.exportEnvironment) {
+        exportActivationEnvironment(/*startTarget=*/false);
+    }
+}
+
 bool SessionManager::isValidUserEnvironmentName(const QString& name) noexcept
 {
     if (name.isEmpty() || name.size() > 128) {
@@ -514,6 +521,22 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
     }
     if (m_options.cursorSize > 0) {
         env.insert(QStringLiteral("XCURSOR_SIZE"), QString::number(std::clamp(m_options.cursorSize, 16, 96)));
+    }
+    if (m_compositor) {
+        const AppearanceConfig& appearance = m_compositor->appearanceConfig();
+        if (!appearance.interfaceFont.empty()) {
+            env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QString::fromStdString(appearance.interfaceFont));
+            env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE"), QString::number(appearance.interfaceFontSize));
+        }
+        if (!appearance.fixedWidthFont.empty()) {
+            env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT"), QString::fromStdString(appearance.fixedWidthFont));
+            env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE"), QString::number(appearance.fixedWidthFontSize));
+        }
+        if (!appearance.iconTheme.empty()) {
+            env.insert(QStringLiteral("PHOSPHOR_ICON_THEME"), QString::fromStdString(appearance.iconTheme));
+        }
+        env.insert(QStringLiteral("PHOSPHOR_COLOR_SCHEME"),
+                   QString::fromLatin1(portalColorSchemeName(appearance.portalColorScheme)));
     }
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
         if (isValidUserEnvironmentName(it.key())) {
@@ -1025,6 +1048,15 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
     if (m_options.cursorSize > 0) {
         vars.append(QStringLiteral("XCURSOR_SIZE"));
     }
+    for (const QLatin1String key :
+         {QLatin1String("PHOSPHOR_INTERFACE_FONT"), QLatin1String("PHOSPHOR_INTERFACE_FONT_SIZE"),
+          QLatin1String("PHOSPHOR_FIXED_FONT"), QLatin1String("PHOSPHOR_FIXED_FONT_SIZE"),
+          QLatin1String("PHOSPHOR_ICON_THEME"), QLatin1String("PHOSPHOR_COLOR_SCHEME")}) {
+        const QString k(key);
+        if (env.contains(k) && !vars.contains(k)) {
+            vars.append(k);
+        }
+    }
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
         if (isValidUserEnvironmentName(it.key()) && !vars.contains(it.key())) {
             vars.append(it.key());
@@ -1095,9 +1127,21 @@ void SessionManager::unsetActivationEnvironment()
 {
     const QProcessEnvironment env = childProcessEnvironment();
     QStringList unsetArgs{
-        QStringLiteral("systemctl"),       QStringLiteral("--user"),        QStringLiteral("unset-environment"),
-        QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("DISPLAY"),       QStringLiteral("XAUTHORITY"),
-        QStringLiteral("PHOSPHOR_SOCKET"), QStringLiteral("XCURSOR_THEME"), QStringLiteral("XCURSOR_SIZE"),
+        QStringLiteral("systemctl"),
+        QStringLiteral("--user"),
+        QStringLiteral("unset-environment"),
+        QStringLiteral("WAYLAND_DISPLAY"),
+        QStringLiteral("DISPLAY"),
+        QStringLiteral("XAUTHORITY"),
+        QStringLiteral("PHOSPHOR_SOCKET"),
+        QStringLiteral("XCURSOR_THEME"),
+        QStringLiteral("XCURSOR_SIZE"),
+        QStringLiteral("PHOSPHOR_INTERFACE_FONT"),
+        QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE"),
+        QStringLiteral("PHOSPHOR_FIXED_FONT"),
+        QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE"),
+        QStringLiteral("PHOSPHOR_ICON_THEME"),
+        QStringLiteral("PHOSPHOR_COLOR_SCHEME"),
     };
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
         if (isValidUserEnvironmentName(it.key()) && !unsetArgs.contains(it.key())) {

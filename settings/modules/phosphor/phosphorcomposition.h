@@ -17,6 +17,7 @@ namespace Phosphor::ControlModule {
 
 class AboutPageController;
 class AccessibilityPageController;
+class AppearancePageController;
 class BindsPageController;
 class CompatibilityPageController;
 class CursorPageController;
@@ -56,6 +57,7 @@ public:
     [[nodiscard]] static QString bindsPageId();
     [[nodiscard]] static QString gesturesPageId();
     [[nodiscard]] static QString decorationsPageId();
+    [[nodiscard]] static QString appearancePageId();
     [[nodiscard]] static QString effectsPageId();
     [[nodiscard]] static QString accessibilityPageId();
     [[nodiscard]] static QString xwaylandPageId();
@@ -79,6 +81,7 @@ private:
     BindsPageController* m_binds = nullptr;
     GesturesPageController* m_gestures = nullptr;
     DecorationsPageController* m_decorations = nullptr;
+    AppearancePageController* m_appearance = nullptr;
     EffectsPageController* m_effects = nullptr;
     AccessibilityPageController* m_accessibility = nullptr;
     XwaylandPageController* m_xwayland = nullptr;

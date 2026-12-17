@@ -1611,7 +1611,7 @@ Renderer::GammaLutEntry* Renderer::uploadOutputGammaLut(Compositor& compositor, 
     }
     const OutputHot* const oh = compositor.outputs().hot(outputId);
     const OutputCold* const oc = compositor.outputs().cold(outputId);
-    const bool hasValidLut = oh && oc && oh->gammaGeneration != 0 && !oc->gammaRed.empty()
+    const bool hasValidLut = oh && oc && oh->nightLightEnabled && oh->gammaGeneration != 0 && !oc->gammaRed.empty()
         && oc->gammaRed.size() == oc->gammaGreen.size() && oc->gammaRed.size() == oc->gammaBlue.size();
     if (!hasValidLut) {
         if (const auto git = m_outputGammaLuts.find(outputId); git != m_outputGammaLuts.end()) {

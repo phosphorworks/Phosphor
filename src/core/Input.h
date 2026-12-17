@@ -302,6 +302,10 @@ struct GestureConfig
     HotCornerAction topRight = HotCornerAction::None;
     HotCornerAction bottomLeft = HotCornerAction::None;
     HotCornerAction bottomRight = HotCornerAction::None;
+    HotCornerAction edgeTop = HotCornerAction::None;
+    HotCornerAction edgeBottom = HotCornerAction::None;
+    HotCornerAction edgeLeft = HotCornerAction::None;
+    HotCornerAction edgeRight = HotCornerAction::None;
     std::uint32_t hotCornerDelayMs = 150; ///< Clamped to [0, 2000]
     std::int32_t hotCornerBarrierPx = 8; ///< Clamped to [0, 64]
 

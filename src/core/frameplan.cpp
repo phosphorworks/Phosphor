@@ -575,7 +575,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
 
     const OutputCold* const oc = compositor.outputs().cold(outputId);
     const bool hwGamma = compositor.backend() && compositor.backend()->supportsHardwareGamma(outputId);
-    const bool gammaLutActive = !hwGamma && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
+    const bool gammaLutActive =
+        !hwGamma && oh->nightLightEnabled && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
 
     OutputDamageRing::DamageList logicalDamage;
     if (forceRerender) {

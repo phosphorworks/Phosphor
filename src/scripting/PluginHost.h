@@ -149,6 +149,7 @@ private:
     static void handleWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
 
     [[nodiscard]] bool reloadAllInternal();
+    bool loadPluginFileInternal(const QString& filePath, const QString& explicitFallbackId, QString* error);
     [[nodiscard]] bool hasEnabledHook(const QString& hookName) const noexcept;
     void dispatchHook(const QString& hookName, const QVariantList& args);
     PluginInvokeResult callPluginHook(const std::shared_ptr<LoadedPlugin>& plugin, const QString& hookName,

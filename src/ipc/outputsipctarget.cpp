@@ -179,6 +179,9 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
     const QString directScanoutOverrideStr = oh->directScanoutOverride.has_value()
         ? (*oh->directScanoutOverride ? QStringLiteral("on") : QStringLiteral("off"))
         : QStringLiteral("inherit");
+    const QString vfrOverrideStr = oh->vfrIdleOverride.has_value()
+        ? (*oh->vfrIdleOverride ? QStringLiteral("on") : QStringLiteral("off"))
+        : QStringLiteral("inherit");
     return QVariantMap{
         {QStringLiteral("id"), QString::number(id.raw)},
         {QStringLiteral("name"), toQString(oc->name)},
@@ -205,6 +208,7 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("vrrMode"), QString::fromLatin1(vrrModeName(m_compositor->vrrMode()))},
         {QStringLiteral("vrrOverride"), vrrOverrideStr},
         {QStringLiteral("directScanoutOverride"), directScanoutOverrideStr},
+        {QStringLiteral("vfrOverride"), vfrOverrideStr},
         {QStringLiteral("allowTearing"), m_compositor->allowTearing()},
         {QStringLiteral("asyncPageFlip"), asyncPageFlip},
         {QStringLiteral("hdrCapable"), oh->hdrCapable},
@@ -528,6 +532,43 @@ bool OutputsIpcTarget::setOutputDirectScanout(const QString& name, const QString
     if (!m_placement) {
         const OutputHot* const after = m_compositor->outputs().hot(oid);
         if (after && after->directScanoutOverride != prevDs) {
+            emitOutputChanged(oid);
+        }
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::setOutputVfr(const QString& name, const QString& mode)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is not initialized"));
+        return false;
+    }
+    const OutputId oid = resolveOutput(name);
+    if (!oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    const QString trimmed = mode.trimmed().toLower();
+    std::optional<bool> parsed;
+    if (trimmed == QLatin1String("on") || trimmed == QLatin1String("true") || trimmed == QLatin1String("enabled")) {
+        parsed = true;
+    } else if (trimmed == QLatin1String("off") || trimmed == QLatin1String("false")
+               || trimmed == QLatin1String("disabled")) {
+        parsed = false;
+    } else if (!trimmed.isEmpty() && trimmed != QLatin1String("inherit") && trimmed != QLatin1String("default")) {
+        sendErrorReply(QStringLiteral("Per-output VFR must be inherit, on, or off: %1").arg(mode));
+        return false;
+    }
+    const OutputHot* const before = m_compositor->outputs().hot(oid);
+    const std::optional<bool> prevVfr = before ? before->vfrIdleOverride : std::nullopt;
+    if (!m_compositor->setOutputVfrOverride(oid, parsed)) {
+        sendErrorReply(QStringLiteral("Failed to update per-output VFR for %1").arg(name));
+        return false;
+    }
+    if (!m_placement) {
+        const OutputHot* const after = m_compositor->outputs().hot(oid);
+        if (after && after->vfrIdleOverride != prevVfr) {
             emitOutputChanged(oid);
         }
     }

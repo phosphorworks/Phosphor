@@ -281,6 +281,225 @@ struct TabIndicatorConfig
     std::uint16_t chipRadiusPx = 6;
 };
 
+/// Subpixel font antialiasing mode for Style -> Fonts and icons (workspace#119).
+enum class SubpixelRendering : std::uint8_t {
+    Rgb = 0,
+    Bgr = 1,
+    Grayscale = 2,
+    Off = 3,
+};
+
+[[nodiscard]] constexpr const char* subpixelRenderingName(SubpixelRendering mode) noexcept
+{
+    switch (mode) {
+    case SubpixelRendering::Bgr:
+        return "bgr";
+    case SubpixelRendering::Grayscale:
+        return "grayscale";
+    case SubpixelRendering::Off:
+        return "off";
+    case SubpixelRendering::Rgb:
+    default:
+        return "rgb";
+    }
+}
+
+[[nodiscard]] inline bool parseSubpixelRendering(std::string_view raw, SubpixelRendering& outMode) noexcept
+{
+    auto trimWs = [](std::string_view s) noexcept -> std::string_view {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+            s.remove_prefix(1);
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+            s.remove_suffix(1);
+        }
+        return s;
+    };
+    auto eqI = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    raw = trimWs(raw);
+    if (eqI(raw, "rgb")) {
+        outMode = SubpixelRendering::Rgb;
+        return true;
+    }
+    if (eqI(raw, "bgr")) {
+        outMode = SubpixelRendering::Bgr;
+        return true;
+    }
+    if (eqI(raw, "grayscale") || eqI(raw, "gray")) {
+        outMode = SubpixelRendering::Grayscale;
+        return true;
+    }
+    if (eqI(raw, "off") || eqI(raw, "none")) {
+        outMode = SubpixelRendering::Off;
+        return true;
+    }
+    return false;
+}
+
+/// Font hinting strength for Style -> Fonts and icons (workspace#119).
+enum class FontHinting : std::uint8_t {
+    None = 0,
+    Slight = 1,
+    Medium = 2,
+    Full = 3,
+};
+
+[[nodiscard]] constexpr const char* fontHintingName(FontHinting mode) noexcept
+{
+    switch (mode) {
+    case FontHinting::None:
+        return "none";
+    case FontHinting::Medium:
+        return "medium";
+    case FontHinting::Full:
+        return "full";
+    case FontHinting::Slight:
+    default:
+        return "slight";
+    }
+}
+
+[[nodiscard]] inline bool parseFontHinting(std::string_view raw, FontHinting& outMode) noexcept
+{
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
+        raw.remove_suffix(1);
+    }
+    auto eqI = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (eqI(raw, "none") || eqI(raw, "off")) {
+        outMode = FontHinting::None;
+        return true;
+    }
+    if (eqI(raw, "slight")) {
+        outMode = FontHinting::Slight;
+        return true;
+    }
+    if (eqI(raw, "medium")) {
+        outMode = FontHinting::Medium;
+        return true;
+    }
+    if (eqI(raw, "full")) {
+        outMode = FontHinting::Full;
+        return true;
+    }
+    return false;
+}
+
+/// Portal color-scheme preference exposed to XDG desktop portals and child processes (workspace#119).
+enum class PortalColorScheme : std::uint8_t {
+    Follow = 0,
+    Dark = 1,
+    Light = 2,
+};
+
+[[nodiscard]] constexpr const char* portalColorSchemeName(PortalColorScheme scheme) noexcept
+{
+    switch (scheme) {
+    case PortalColorScheme::Dark:
+        return "dark";
+    case PortalColorScheme::Light:
+        return "light";
+    case PortalColorScheme::Follow:
+    default:
+        return "follow";
+    }
+}
+
+[[nodiscard]] inline bool parsePortalColorScheme(std::string_view raw, PortalColorScheme& outScheme) noexcept
+{
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
+        raw.remove_suffix(1);
+    }
+    auto eqI = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (eqI(raw, "follow") || eqI(raw, "auto") || eqI(raw, "default")) {
+        outScheme = PortalColorScheme::Follow;
+        return true;
+    }
+    if (eqI(raw, "dark") || eqI(raw, "prefer-dark")) {
+        outScheme = PortalColorScheme::Dark;
+        return true;
+    }
+    if (eqI(raw, "light") || eqI(raw, "prefer-light")) {
+        outScheme = PortalColorScheme::Light;
+        return true;
+    }
+    return false;
+}
+
+/// Fonts, font rendering, icon theme, and portal color scheme settings (workspace#119 comment 2).
+struct AppearanceConfig
+{
+    std::string interfaceFont = "Inter";
+    std::int32_t interfaceFontSize = 10; ///< Clamped to [6, 36] pt
+    std::string fixedWidthFont = "JetBrains Mono";
+    std::int32_t fixedWidthFontSize = 10; ///< Clamped to [6, 36] pt
+    SubpixelRendering subpixelRendering = SubpixelRendering::Rgb;
+    FontHinting fontHinting = FontHinting::Slight;
+    std::string iconTheme = "breeze-dark";
+    PortalColorScheme portalColorScheme = PortalColorScheme::Follow;
+
+    [[nodiscard]] bool operator==(const AppearanceConfig&) const noexcept = default;
+};
+
+/// Manifest-driven titlebar padding and button layout / hit-test geometry from an active SVG theme pack.
+struct DecorationThemeLayoutMetrics
+{
+    std::int32_t paddingLeft = 16;
+    std::int32_t paddingTop = 0;
+    std::int32_t paddingRight = 8;
+    std::int32_t paddingBottom = 0;
+    std::int32_t buttonSize = 0; ///< 0 = auto clamp(titleHeight - 10, 12, 28)
+    std::int32_t buttonGap = 2;
+    std::int32_t buttonMargin = 8;
+    bool hasCustomButtonRects = false;
+    /// Optional explicit hit-test rectangles indexed by static_cast<std::size_t>(SsdButton) (1..5).
+    /// Empty RectI falls back to automatic placement for that button.
+    std::array<RectI, 6> buttonHitRects{};
+
+    [[nodiscard]] bool operator==(const DecorationThemeLayoutMetrics&) const noexcept = default;
+};
+
 /// Visual geometry and palette for server-side decorations matching WindowFrame.qml.
 /// Qt-free POD for Phosphor's DOD core.
 struct DecorationStyle
@@ -328,6 +547,9 @@ struct DecorationStyle
     std::string decorationTheme;
     bool themeFollowsPalette = true;
     std::vector<std::string> themeSearchPaths;
+    /// Runtime metrics and optional paired surface shader pack populated from the active SVG theme pack manifest.
+    DecorationThemeLayoutMetrics themeLayout{};
+    std::string themeSurfaceShaderPack;
     std::uint64_t themeRevision = 1; ///< Monotonic token bumped whenever palette, buttons, or theme changes
 
     [[nodiscard]] constexpr std::int32_t resolvedTitleBarHeight() const noexcept
@@ -388,26 +610,61 @@ struct SsdButtonLayout
                                                             std::int32_t& outTitleRight) noexcept
 {
     SsdButtonLayout layout{};
-    outTitleLeft = 16;
-    outTitleRight = std::max(16, titleWidth - 8);
+    const DecorationThemeLayoutMetrics& m = style.themeLayout;
+    const std::int32_t padLeft = std::clamp<std::int32_t>(m.paddingLeft, 0, 128);
+    const std::int32_t padRight = std::clamp<std::int32_t>(m.paddingRight, 0, 128);
+    const std::int32_t padTop = std::clamp<std::int32_t>(m.paddingTop, 0, 64);
+    const std::int32_t padBottom = std::clamp<std::int32_t>(m.paddingBottom, 0, 64);
+    outTitleLeft = std::clamp<std::int32_t>(padLeft, 0, std::max<std::int32_t>(0, titleWidth));
+    outTitleRight = std::max<std::int32_t>(outTitleLeft, titleWidth - padRight);
     if (titleWidth <= 0 || titleHeight <= 0) {
         return layout;
     }
 
-    const std::int32_t btnSize = std::clamp<std::int32_t>(titleHeight - 10, 12, 28);
-    const std::int32_t btnGap = 2;
-    const std::int32_t edgeMargin = 8;
-    const std::int32_t btnY = (titleHeight - btnSize) / 2;
+    const std::int32_t innerHeight = std::max<std::int32_t>(8, titleHeight - padTop - padBottom);
+    const std::int32_t autoBtnSize = std::clamp<std::int32_t>(innerHeight - 10, 12, 28);
+    const std::int32_t btnSize = (m.buttonSize > 0)
+        ? std::clamp<std::int32_t>(m.buttonSize, 8, std::max<std::int32_t>(8, titleHeight))
+        : autoBtnSize;
+    const std::int32_t btnGap = std::clamp<std::int32_t>(m.buttonGap, 0, 32);
+    const std::int32_t edgeMargin = std::clamp<std::int32_t>(m.buttonMargin, 0, 64);
+    const std::int32_t btnY = std::clamp<std::int32_t>(padTop + (innerHeight - btnSize) / 2, 0,
+                                                       std::max<std::int32_t>(0, titleHeight - btnSize));
     const std::uint8_t leftCount = std::min<std::uint8_t>(style.leftButtonCount, 5u);
     const std::uint8_t rightCount = std::min<std::uint8_t>(style.rightButtonCount, 5u);
     const std::int32_t totalBtns = static_cast<std::int32_t>(leftCount) + static_cast<std::int32_t>(rightCount);
     if (totalBtns == 0) {
         return layout;
     }
+
+    auto customRectFor = [&](SsdButton btn, RectI& outRect) noexcept -> bool {
+        if (!m.hasCustomButtonRects) {
+            return false;
+        }
+        const std::size_t idx = static_cast<std::size_t>(btn);
+        if (idx == 0 || idx >= m.buttonHitRects.size()) {
+            return false;
+        }
+        const RectI& raw = m.buttonHitRects[idx];
+        if (raw.width <= 0 || raw.height <= 0) {
+            return false;
+        }
+        // Negative x coordinates anchor from the right edge of the title bar (e.g. -36 -> titleWidth - 36).
+        const std::int32_t rx = (raw.x < 0) ? (titleWidth + raw.x) : raw.x;
+        const std::int32_t ry = (raw.y < 0) ? (titleHeight + raw.y) : raw.y;
+        const std::int32_t cx = std::clamp<std::int32_t>(rx, 0, std::max<std::int32_t>(0, titleWidth - 1));
+        const std::int32_t cy = std::clamp<std::int32_t>(ry, 0, std::max<std::int32_t>(0, titleHeight - 1));
+        const std::int32_t cw = std::min<std::int32_t>(raw.width, std::max<std::int32_t>(0, titleWidth - cx));
+        const std::int32_t ch = std::min<std::int32_t>(raw.height, std::max<std::int32_t>(0, titleHeight - cy));
+        if (cw <= 0 || ch <= 0) {
+            return false;
+        }
+        outRect = RectI{cx, cy, cw, ch};
+        return true;
+    };
+
     const std::int32_t minNeededWidth = totalBtns * btnSize + std::max(0, totalBtns - 1) * btnGap + edgeMargin * 2;
-    if (titleWidth < minNeededWidth) {
-        return layout;
-    }
+    const bool allowAuto = (titleWidth >= minNeededWidth);
 
     if (leftCount > 0) {
         std::int32_t x = edgeMargin;
@@ -416,33 +673,67 @@ struct SsdButtonLayout
             if (btn == SsdButton::None || layout.count >= layout.slots.size()) {
                 continue;
             }
-            layout.slots[layout.count++] = SsdButtonSlot{btn, RectI{x, btnY, btnSize, btnSize}};
-            x += btnSize + btnGap;
-        }
-        outTitleLeft = x + 6;
-    }
-    if (rightCount > 0) {
-        // Place rightButtons left-to-right ending at (titleWidth - edgeMargin).
-        std::int32_t validRight = 0;
-        for (std::uint8_t i = 0; i < rightCount; ++i) {
-            if (style.rightButtons[i] != SsdButton::None) {
-                ++validRight;
+            RectI rect;
+            if (customRectFor(btn, rect)) {
+                layout.slots[layout.count++] = SsdButtonSlot{btn, rect};
+                x = std::max<std::int32_t>(x, rect.x + rect.width + btnGap);
+                outTitleLeft = std::max<std::int32_t>(outTitleLeft, rect.x + rect.width + 6);
+            } else if (allowAuto) {
+                // Skip past any custom-placed left button that would overlap the next auto slot.
+                for (std::uint8_t j = 0; j < leftCount; ++j) {
+                    RectI crect;
+                    if (style.leftButtons[j] != SsdButton::None && customRectFor(style.leftButtons[j], crect)) {
+                        if (x < crect.x + crect.width && x + btnSize > crect.x) {
+                            x = crect.x + crect.width + btnGap;
+                        }
+                    }
+                }
+                layout.slots[layout.count++] = SsdButtonSlot{btn, RectI{x, btnY, btnSize, btnSize}};
+                x += btnSize + btnGap;
+                outTitleLeft = std::max<std::int32_t>(outTitleLeft, x + 6);
             }
         }
-        if (validRight > 0) {
-            const std::int32_t groupWidth = validRight * btnSize + (validRight - 1) * btnGap;
-            std::int32_t x = titleWidth - edgeMargin - groupWidth;
-            outTitleRight = std::max(outTitleLeft, x - 8);
-            for (std::uint8_t i = 0; i < rightCount; ++i) {
-                const SsdButton btn = style.rightButtons[i];
-                if (btn == SsdButton::None || layout.count >= layout.slots.size()) {
-                    continue;
+    }
+    if (rightCount > 0) {
+        // Place rightButtons left-to-right ending at (titleWidth - edgeMargin), avoiding custom-placed right buttons.
+        std::int32_t autoRightCount = 0;
+        std::int32_t rightAnchor = titleWidth - edgeMargin;
+        for (std::uint8_t i = 0; i < rightCount; ++i) {
+            const SsdButton btn = style.rightButtons[i];
+            RectI crect;
+            if (btn == SsdButton::None) {
+                continue;
+            }
+            if (customRectFor(btn, crect)) {
+                rightAnchor = std::min<std::int32_t>(rightAnchor, crect.x - btnGap);
+            } else {
+                ++autoRightCount;
+            }
+        }
+        const std::int32_t groupWidth =
+            (autoRightCount > 0) ? (autoRightCount * btnSize + (autoRightCount - 1) * btnGap) : 0;
+        std::int32_t x = std::max<std::int32_t>(outTitleLeft, rightAnchor - groupWidth);
+        if (allowAuto && autoRightCount > 0) {
+            outTitleRight = std::min<std::int32_t>(outTitleRight, std::max(outTitleLeft, x - 8));
+        }
+        for (std::uint8_t i = 0; i < rightCount; ++i) {
+            const SsdButton btn = style.rightButtons[i];
+            if (btn == SsdButton::None || layout.count >= layout.slots.size()) {
+                continue;
+            }
+            RectI rect;
+            if (customRectFor(btn, rect)) {
+                layout.slots[layout.count++] = SsdButtonSlot{btn, rect};
+                if (rect.x >= outTitleLeft) {
+                    outTitleRight = std::min<std::int32_t>(outTitleRight, std::max(outTitleLeft, rect.x - 8));
                 }
+            } else if (allowAuto) {
                 layout.slots[layout.count++] = SsdButtonSlot{btn, RectI{x, btnY, btnSize, btnSize}};
                 x += btnSize + btnGap;
             }
         }
     }
+    outTitleRight = std::max<std::int32_t>(outTitleLeft, outTitleRight);
     return layout;
 }
 

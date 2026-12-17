@@ -828,8 +828,41 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
         return false;
     }
     const qsizetype sp = s.indexOf(QLatin1Char(' '));
-    const QString verb = (sp < 0 ? s : s.left(sp)).toLower();
+    const QString rawVerb = (sp < 0 ? s : s.left(sp));
+    const QString verb = rawVerb.toLower();
     const QString arg = (sp < 0 ? QString() : s.mid(sp + 1).trimmed());
+
+    if (rawVerb.size() > 7 && rawVerb.left(7).compare(QLatin1String("plugin:"), Qt::CaseInsensitive) == 0) {
+        const QString rest = rawVerb.mid(7);
+        const qsizetype sep = rest.indexOf(QLatin1Char(':'));
+        if (sep <= 0 || sep + 1 >= rest.size()) {
+            return false;
+        }
+        auto validToken = [](const QString& tok) -> bool {
+            if (tok.isEmpty() || tok.size() > 64) {
+                return false;
+            }
+            for (const QChar ch : tok) {
+                const ushort uc = ch.unicode();
+                const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9')
+                    || uc == '-' || uc == '_' || uc == '.';
+                if (!ok) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!validToken(rest.left(sep)) || !validToken(rest.mid(sep + 1))) {
+            return false;
+        }
+        for (const QChar ch : arg) {
+            const ushort uc = ch.unicode();
+            if (uc < 0x20u || uc >= 0x7Fu) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     if (arg.isEmpty()) {
         return verb == QLatin1String("close") || verb == QLatin1String("maximize")

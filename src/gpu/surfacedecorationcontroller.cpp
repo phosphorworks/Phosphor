@@ -1122,6 +1122,12 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
         const bool showSsd =
             style.enabled && vh->serverDecorations && !vh->noBorder && !compositor.isViewFullscreen(viewId);
         if (showSsd && !isMaximized) {
+            if (!style.themeSurfaceShaderPack.empty()) {
+                const QString pairedId = QString::fromStdString(style.themeSurfaceShaderPack);
+                if (m_registry.hasEffect(pairedId) && !enabledIds.contains(pairedId)) {
+                    enabledIds.append(pairedId);
+                }
+            }
             const bool isActive = (compositor.activeView() == viewId);
             const std::int32_t activeBw = std::clamp<std::int32_t>(style.borderWidth, 0, 20);
             const std::int32_t inactiveBw = std::clamp<std::int32_t>(style.inactiveBorderWidth, 0, 20);
@@ -1136,7 +1142,8 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
 
             const QString borderId = QStringLiteral("border");
             const bool borderAllowed = (!ruleOv || !ruleOv->borderVisible.has_value() || *ruleOv->borderVisible);
-            const bool willAddBorder = borderAllowed && effBw > 0 && m_registry.hasEffect(borderId);
+            const bool willAddBorder =
+                borderAllowed && effBw > 0 && m_registry.hasEffect(borderId) && !enabledIds.contains(borderId);
 
             // Append border before shadow so sequential Tier 2 and snapshot passes keep outer drop shadows intact.
             if (willAddBorder) {
@@ -1157,7 +1164,7 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
 
             const QString shadowId = QStringLiteral("shadow");
             if (style.shadowEnabled && style.shadowRadius > 0 && style.shadowColor[3] > 0.001f
-                && m_registry.hasEffect(shadowId)) {
+                && m_registry.hasEffect(shadowId) && !enabledIds.contains(shadowId)) {
                 const int shadowCornerRad =
                     willAddBorder ? std::clamp<int>(cornerRad > 0 ? cornerRad + effBw : 0, 0, 64) : cornerRad;
                 QVariantMap sp;
@@ -1360,6 +1367,7 @@ SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, Vi
     key.titlebarRevision = vh ? vh->titlebarCacheRevision : 0;
     key.iconRevision = vh ? vh->iconRevision : 0;
     key.titlebarTextureId = vh ? vh->titlebarTextureId : 0;
+    key.frameTextureId = vh ? vh->frameTextureId : 0;
     key.configRevision = m_configRevision;
     key.staticBackdropRevision = prefixUsesBackdrop ? staticBackdropRev : 0;
     key.programsHash = chain.programsHash;

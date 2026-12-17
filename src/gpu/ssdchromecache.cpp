@@ -195,7 +195,7 @@ SsdChromeCache::SsdChromeCache() = default;
 
 SsdChromeCache::~SsdChromeCache() = default;
 
-QFont SsdChromeCache::resolveUiFont(int pixelSize, QFont::Weight weight)
+QFont SsdChromeCache::resolveUiFont(int pixelSize, QFont::Weight weight, const QString& preferredFamily)
 {
     static const QString kResolvedFamily = []() -> QString {
         const QStringList families = QFontDatabase::families();
@@ -209,7 +209,10 @@ QFont SsdChromeCache::resolveUiFont(int pixelSize, QFont::Weight weight)
     }();
 
     QFont font;
-    if (!kResolvedFamily.isEmpty()) {
+    const QString trimmedPref = preferredFamily.trimmed();
+    if (!trimmedPref.isEmpty()) {
+        font.setFamily(trimmedPref);
+    } else if (!kResolvedFamily.isEmpty()) {
         font.setFamily(kResolvedFamily);
     }
     font.setPixelSize(pixelSize);
@@ -296,7 +299,8 @@ const DecorationThemePack* SsdChromeCache::resolveActiveThemePack(const Decorati
 QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t logicalHeight, double scale,
                                          const QString& title, const QImage& iconImage, float focusFade,
                                          SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
-                                         const DecorationStyle& style, const DecorationThemePack* themePack)
+                                         const DecorationStyle& style, const DecorationThemePack* themePack,
+                                         const QString& preferredFontFamily)
 {
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
     const int pxW = std::max(1, static_cast<int>(std::lround(static_cast<double>(logicalWidth) * effScale)));
@@ -332,8 +336,9 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
     const QColor textCol = lerpColor(style.mutedTextColor, style.textColor, focusFade);
     const QColor hoverFill = colorFromRgba(style.hoverFillColor);
 
-    std::int32_t titleLeftInt = 16;
-    std::int32_t titleRightInt = std::max(16, logicalWidth - 8);
+    std::int32_t titleLeftInt = std::clamp<std::int32_t>(style.themeLayout.paddingLeft, 0, std::max(0, logicalWidth));
+    std::int32_t titleRightInt = std::max<std::int32_t>(
+        titleLeftInt, logicalWidth - std::clamp<std::int32_t>(style.themeLayout.paddingRight, 0, 128));
     const SsdButtonLayout btnSlots = showButtons
         ? computeSsdButtonLayout(logicalWidth, logicalHeight, style, titleLeftInt, titleRightInt)
         : SsdButtonLayout{};
@@ -358,7 +363,7 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
     const qreal titleRight = static_cast<qreal>(titleRightInt);
     const qreal availW = titleRight - titleLeft;
     if (!title.isEmpty() && availW > 8.0) {
-        const QFont uiFont = resolveUiFont(12, QFont::DemiBold);
+        const QFont uiFont = resolveUiFont(12, QFont::DemiBold, preferredFontFamily);
         p.setFont(uiFont);
         p.setPen(textCol);
         const QFontMetricsF fm(uiFont);
@@ -371,10 +376,91 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
     return img;
 }
 
+QImage SsdChromeCache::rasterizeFrameOverlay(std::int32_t outerWidth, std::int32_t outerHeight,
+                                             std::int32_t borderWidth, std::int32_t titleBarHeight, double scale,
+                                             float focusFade, const DecorationStyle& style,
+                                             const DecorationThemePack& themePack)
+{
+    if (outerWidth <= 0 || outerHeight <= 0 || !themePack.hasFrameChrome()) {
+        return {};
+    }
+    constexpr int kMaxFrameRasterPx = 4096;
+    const double effScale = (std::isfinite(scale) && scale > 0.01) ? std::clamp(scale, 0.1, 8.0) : 1.0;
+    const int pxW =
+        std::clamp(static_cast<int>(std::lround(static_cast<double>(outerWidth) * effScale)), 1, kMaxFrameRasterPx);
+    const int pxH =
+        std::clamp(static_cast<int>(std::lround(static_cast<double>(outerHeight) * effScale)), 1, kMaxFrameRasterPx);
+
+    QImage img(pxW, pxH, QImage::Format_RGBA8888_Premultiplied);
+    if (img.isNull()) {
+        return {};
+    }
+    img.fill(Qt::transparent);
+
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.scale(static_cast<qreal>(pxW) / static_cast<qreal>(outerWidth),
+            static_cast<qreal>(pxH) / static_cast<qreal>(outerHeight));
+
+    const QRectF fullRect(0.0, 0.0, static_cast<qreal>(outerWidth), static_cast<qreal>(outerHeight));
+    const QByteArray& rawFrame = (focusFade < 0.5f && !themePack.frameInactiveSvg.isEmpty())
+        ? themePack.frameInactiveSvg
+        : themePack.frameActiveSvg;
+    if (!rawFrame.isEmpty()) {
+        const QByteArray resolved = resolveDecorationThemeSvgTokens(rawFrame, themePack, style, focusFade);
+        (void)renderNineSliceSvg(p, resolved, fullRect, themePack.frameNineSlice, effScale);
+    }
+
+    // Punch a transparent interior cutout for both titlebar and client surface so opaque frame borders never obscure
+    // the SSD titlebar (title, icon, buttons) or client content, leaving only the outer border ring + corner ornaments.
+    const std::int32_t bw = std::max<std::int32_t>(0, borderWidth);
+    (void)titleBarHeight;
+    const std::int32_t innerW = outerWidth - 2 * bw;
+    const std::int32_t innerH = outerHeight - 2 * bw;
+    if (innerW > 0 && innerH > 0) {
+        p.save();
+        p.setCompositionMode(QPainter::CompositionMode_Clear);
+        p.fillRect(QRectF(static_cast<qreal>(bw), static_cast<qreal>(bw), static_cast<qreal>(innerW),
+                          static_cast<qreal>(innerH)),
+                   Qt::transparent);
+        p.restore();
+    }
+
+    // Draw corner ornaments at the four outer corners of the frame.
+    const qreal ornSz =
+        std::min<qreal>(static_cast<qreal>(std::clamp<std::int32_t>(themePack.cornerOrnaments.sizePx, 4, 128)),
+                        std::min<qreal>(static_cast<qreal>(outerWidth) * 0.5, static_cast<qreal>(outerHeight) * 0.5));
+    auto drawOrnament = [&](const QByteArray& rawSvg, const QRectF& dst) {
+        if (rawSvg.isEmpty() || dst.isEmpty()) {
+            return;
+        }
+        const QByteArray resolved = resolveDecorationThemeSvgTokens(rawSvg, themePack, style, focusFade);
+        QSvgRenderer svg(resolved);
+        if (svg.isValid()) {
+            svg.render(&p, dst);
+        }
+    };
+    if (ornSz > 0.0) {
+        drawOrnament(themePack.cornerOrnaments.topLeft, QRectF(0.0, 0.0, ornSz, ornSz));
+        drawOrnament(themePack.cornerOrnaments.topRight,
+                     QRectF(static_cast<qreal>(outerWidth) - ornSz, 0.0, ornSz, ornSz));
+        drawOrnament(themePack.cornerOrnaments.bottomLeft,
+                     QRectF(0.0, static_cast<qreal>(outerHeight) - ornSz, ornSz, ornSz));
+        drawOrnament(
+            themePack.cornerOrnaments.bottomRight,
+            QRectF(static_cast<qreal>(outerWidth) - ornSz, static_cast<qreal>(outerHeight) - ornSz, ornSz, ornSz));
+    }
+
+    p.end();
+    return img;
+}
+
 QImage SsdChromeCache::rasterizeTabChips(const RectI& barRectLogical, const std::vector<RectI>& segmentRectsLogical,
                                          const std::vector<QString>& titles, int currentIndex,
                                          const std::vector<bool>& urgentFlags, double scale,
-                                         const TabIndicatorConfig& config, const DecorationStyle& style)
+                                         const TabIndicatorConfig& config, const DecorationStyle& style,
+                                         const QString& preferredFontFamily)
 {
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
     const int pxW = std::max(1, static_cast<int>(std::lround(static_cast<double>(barRectLogical.width) * effScale)));
@@ -391,7 +477,7 @@ QImage SsdChromeCache::rasterizeTabChips(const RectI& barRectLogical, const std:
 
     const bool vertical = (config.edge == TabIndicatorEdge::Left);
     const qreal radius = static_cast<qreal>(config.chipRadiusPx);
-    const QFont chipFont = resolveUiFont(12, QFont::DemiBold);
+    const QFont chipFont = resolveUiFont(12, QFont::DemiBold, preferredFontFamily);
     const QFontMetricsF fm(chipFont);
 
     const QColor accentCol = colorFromRgba(style.accentColor);
@@ -489,10 +575,23 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
 
     std::vector<PendingUpload> pendingUploads;
     std::vector<std::pair<ViewId, TitlebarKey>> updatedTitlebars;
+    std::vector<std::pair<ViewId, FrameKey>> updatedFrames;
     std::vector<std::pair<TabGroupId, TabChipKey>> updatedTabChips;
 
+    const DecorationStyle& initialStyle = compositor.decorationStyle();
+    const DecorationThemePack* const activeThemePack = resolveActiveThemePack(initialStyle);
+    if (activeThemePack) {
+        compositor.setActiveDecorationThemeRuntime(activeThemePack->layoutMetrics,
+                                                   activeThemePack->surfaceShaderPack.toStdString());
+    } else {
+        compositor.setActiveDecorationThemeRuntime(DecorationThemeLayoutMetrics{}, {});
+    }
     const DecorationStyle& style = compositor.decorationStyle();
-    const DecorationThemePack* const activeThemePack = resolveActiveThemePack(style);
+    const QString uiFontFamily = QString::fromStdString(compositor.appearanceConfig().interfaceFont);
+    const QString iconTheme = QString::fromStdString(compositor.appearanceConfig().iconTheme).trimmed();
+    if (!iconTheme.isEmpty() && QIcon::themeName() != iconTheme) {
+        QIcon::setThemeName(iconTheme);
+    }
     const std::int32_t tbH = style.resolvedTitleBarHeight();
 
     // 1. Synchronize cached SSD title bars for all mapped SSD views.
@@ -562,9 +661,82 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
             const QImage iconImg = decodeToplevelIcon(compositor, vid, scale);
             const QImage rendered =
                 rasterizeTitlebar(vh->geometry.width, tbH, scale, title, iconImg, focusVal, vh->hoveredSsdButton,
-                                  vh->pressedSsdButton, vh->ssdButtonsVisible, style, activeThemePack);
+                                  vh->pressedSsdButton, vh->ssdButtonsVisible, style, activeThemePack, uiFontFamily);
             if (prepareEntryTexture(renderer, entry, rendered, pendingUploads)) {
                 updatedTitlebars.emplace_back(vid, key);
+            }
+        }
+    }
+
+    // 1b. Synchronize cached 9-slice SVG frame borders and corner ornaments when provided by the active theme pack.
+    const bool wantFrames = style.enabled && activeThemePack && activeThemePack->hasFrameChrome();
+    std::vector<ViewId> staleFrames;
+    for (const auto& [vid, entry] : m_frames) {
+        const ViewHot* const vh = compositor.views().hot(vid);
+        const bool keep = wantFrames && vh && vh->serverDecorations && vh->mapped && !vh->noBorder
+            && !compositor.isViewFullscreen(vid) && !compositor.isViewMaximized(vid) && vh->geometry.width > 0;
+        if (!keep) {
+            staleFrames.push_back(vid);
+        }
+    }
+    for (const ViewId vid : staleFrames) {
+        auto it = m_frames.find(vid);
+        if (it == m_frames.end()) {
+            continue;
+        }
+        compositor.setViewFrameTexture(vid, 0);
+        if (it->second.externalId != 0) {
+            renderer.unregisterExternalTexture(it->second.externalId);
+        }
+        if (it->second.texture) {
+            renderer.device()->deferredDestroy().enqueue(std::move(it->second.texture), renderer.frameSerial());
+        }
+        m_frames.erase(it);
+    }
+
+    if (wantFrames) {
+        for (const ViewId vid : compositor.views().ids()) {
+            const ViewHot* const vh = compositor.views().hot(vid);
+            if (!vh || !vh->serverDecorations || !vh->mapped || vh->noBorder || compositor.isViewFullscreen(vid)
+                || compositor.isViewMaximized(vid) || vh->geometry.width <= 0) {
+                continue;
+            }
+            const bool isActive = (compositor.activeView() == vid);
+            const std::int32_t bw = isActive ? std::clamp<std::int32_t>(style.borderWidth, 0, 20)
+                                             : std::clamp<std::int32_t>(style.inactiveBorderWidth, 0, 20);
+            const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
+            const std::int32_t outerW = vh->geometry.width + 2 * bw;
+            const std::int32_t outerH = bodyH + tbH + 2 * bw;
+            if (outerW <= 0 || outerH <= 0) {
+                continue;
+            }
+            const double scale = outputScaleForView(compositor, *vh);
+            const std::int32_t pxW = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(outerW * scale)));
+            const std::int32_t pxH = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(outerH * scale)));
+            const float focusVal =
+                std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f);
+
+            FrameKey key;
+            key.pixelWidth = pxW;
+            key.pixelHeight = pxH;
+            key.borderWidth = bw;
+            key.titleBarHeight = tbH;
+            key.scaleMilli = static_cast<std::int32_t>(std::lround(scale * 1000.0));
+            key.themeRevision = style.themeRevision;
+            key.focusFadeByte = static_cast<std::uint8_t>(std::lround(focusVal * 255.0f));
+
+            CachedTextureEntry& entry = m_frames[vid];
+            if (entry.externalId != 0 && entry.texture && entry.frameKey == key) {
+                if (vh->frameTextureId != entry.externalId) {
+                    compositor.setViewFrameTexture(vid, entry.externalId);
+                }
+                continue;
+            }
+
+            const QImage rendered =
+                rasterizeFrameOverlay(outerW, outerH, bw, tbH, scale, focusVal, style, *activeThemePack);
+            if (prepareEntryTexture(renderer, entry, rendered, pendingUploads)) {
+                updatedFrames.emplace_back(vid, key);
             }
         }
     }
@@ -650,8 +822,8 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
                 titles.push_back(label);
             }
 
-            const QImage rendered =
-                rasterizeTabChips(barRect, segments, titles, currentIdx, urgentFlags, scale, tabCfg, style);
+            const QImage rendered = rasterizeTabChips(barRect, segments, titles, currentIdx, urgentFlags, scale, tabCfg,
+                                                      style, uiFontFamily);
             if (prepareEntryTexture(renderer, entry, rendered, pendingUploads)) {
                 updatedTabChips.emplace_back(gid, key);
             }
@@ -697,6 +869,13 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
             compositor.setViewTitlebarTexture(vid, it->second.externalId);
         }
     }
+    for (const auto& [vid, key] : updatedFrames) {
+        if (auto it = m_frames.find(vid); it != m_frames.end() && it->second.externalId != 0) {
+            it->second.frameKey = key;
+            ++m_frameOverlayRasterizeCount;
+            compositor.setViewFrameTexture(vid, it->second.externalId);
+        }
+    }
     for (const auto& [gid, key] : updatedTabChips) {
         if (auto it = m_tabChips.find(gid); it != m_tabChips.end() && it->second.externalId != 0) {
             it->second.tabKey = key;
@@ -726,6 +905,24 @@ void SsdChromeCache::releaseGpuResources(Compositor* compositor, Renderer* rende
         }
     }
     m_titlebars.clear();
+
+    for (auto& [vid, entry] : m_frames) {
+        if (compositor && compositor->views().alive(vid)) {
+            compositor->setViewFrameTexture(vid, 0);
+        }
+        if (renderer && entry.externalId != 0) {
+            renderer->unregisterExternalTexture(entry.externalId);
+        }
+        entry.externalId = 0;
+        if (entry.texture) {
+            if (canDefer) {
+                renderer->device()->deferredDestroy().enqueue(std::move(entry.texture), renderer->frameSerial());
+            } else {
+                entry.texture.reset();
+            }
+        }
+    }
+    m_frames.clear();
 
     for (auto& [gid, entry] : m_tabChips) {
         if (compositor && compositor->tabGroups().alive(gid)) {

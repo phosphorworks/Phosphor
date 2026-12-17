@@ -284,6 +284,67 @@ SettingsFlickable {
                 }
 
                 SettingsRow {
+                    title: PhosphorI18n.i18n("Top screen edge")
+                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the top screen edge.")
+                    searchAnchor: "screenEdges"
+
+                    WideComboBox {
+                        width: Kirigami.Units.gridUnit * 12
+                        Accessible.name: PhosphorI18n.i18n("Top screen edge")
+                        textRole: "text"
+                        valueRole: "value"
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeTop
+                        onActivated: root.controller.edgeTop = String(currentValue)
+                    }
+                }
+
+                SettingsRow {
+                    title: PhosphorI18n.i18n("Bottom screen edge")
+                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the bottom screen edge.")
+
+                    WideComboBox {
+                        width: Kirigami.Units.gridUnit * 12
+                        Accessible.name: PhosphorI18n.i18n("Bottom screen edge")
+                        textRole: "text"
+                        valueRole: "value"
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeBottom
+                        onActivated: root.controller.edgeBottom = String(currentValue)
+                    }
+                }
+
+                SettingsRow {
+                    title: PhosphorI18n.i18n("Left screen edge")
+                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the outer left screen edge.")
+
+                    WideComboBox {
+                        width: Kirigami.Units.gridUnit * 12
+                        Accessible.name: PhosphorI18n.i18n("Left screen edge")
+                        textRole: "text"
+                        valueRole: "value"
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeLeft
+                        onActivated: root.controller.edgeLeft = String(currentValue)
+                    }
+                }
+
+                SettingsRow {
+                    title: PhosphorI18n.i18n("Right screen edge")
+                    description: PhosphorI18n.i18n("Action triggered when the pointer rests on the outer right screen edge.")
+
+                    WideComboBox {
+                        width: Kirigami.Units.gridUnit * 12
+                        Accessible.name: PhosphorI18n.i18n("Right screen edge")
+                        textRole: "text"
+                        valueRole: "value"
+                        model: root.hotCornerActionModel
+                        storedValue: root.controller.edgeRight
+                        onActivated: root.controller.edgeRight = String(currentValue)
+                    }
+                }
+
+                SettingsRow {
                     title: PhosphorI18n.i18n("Hot-corner activation delay")
                     description: PhosphorI18n.i18n("Dwell time in milliseconds before triggering a hot corner.")
 

@@ -470,6 +470,8 @@ void Compositor::shutdown()
     m_screencastBlockAppIds.clear();
     m_renderCompat = RenderCompatibilityConfig{};
     m_windowBehavior = WindowBehaviorConfig{};
+    m_appearanceConfig = AppearanceConfig{};
+    m_pluginActionInvoker = {};
     resetGestureAndEdgeState();
     m_lastPointerActivityNs = 0;
     m_lastUserInputNs = 0;
@@ -1018,8 +1020,12 @@ bool Compositor::setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, 
         return false;
     }
     if (m_backend && m_backend->supportsHardwareGamma(id)) {
-        if (!m_backend->setOutputGammaLut(id, red, green, blue)) {
-            return false;
+        if (oh->nightLightEnabled) {
+            if (!m_backend->setOutputGammaLut(id, red, green, blue)) {
+                return false;
+            }
+        } else {
+            (void)m_backend->setOutputGammaLut(id, {}, {}, {});
         }
     }
     oc->gammaRed = std::move(red);
@@ -1029,7 +1035,7 @@ bool Compositor::setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, 
     if (oh->gammaGeneration == 0) {
         oh->gammaGeneration = 1;
     }
-    if (oh->bitIndex < 64) {
+    if (oh->nightLightEnabled && oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
         m_outputSchedulers[oh->bitIndex].markDamage();
     }
@@ -5156,7 +5162,7 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
     }
 
     const RectI& g = oh->logicalGeometry;
-    auto hasAdjacentOutputOnEdge = [&](bool leftEdge) noexcept -> bool {
+    auto hasAdjacentOutputOnVerticalEdge = [&](bool leftEdge) noexcept -> bool {
         bool adjacent = false;
         m_outputs.forEach([&](OutputId otherId, const OutputHot& ooh, const OutputCold&) {
             if (adjacent || otherId == outId || !ooh.enabled || ooh.logicalGeometry.isEmpty()) {
@@ -5168,6 +5174,23 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
                 return;
             }
             if (leftEdge ? (og.right64() == g.x) : (og.x == g.right64())) {
+                adjacent = true;
+            }
+        });
+        return adjacent;
+    };
+    auto hasAdjacentOutputOnHorizontalEdge = [&](bool topEdge) noexcept -> bool {
+        bool adjacent = false;
+        m_outputs.forEach([&](OutputId otherId, const OutputHot& ooh, const OutputCold&) {
+            if (adjacent || otherId == outId || !ooh.enabled || ooh.logicalGeometry.isEmpty()) {
+                return;
+            }
+            const RectI& og = ooh.logicalGeometry;
+            const bool xOverlap = og.x < g.right64() && og.right64() > g.x;
+            if (!xOverlap) {
+                return;
+            }
+            if (topEdge ? (og.bottom64() == g.y) : (og.y == g.bottom64())) {
                 adjacent = true;
             }
         });
@@ -5185,9 +5208,9 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
             return;
         }
         const double edgeMargin = static_cast<double>(cfg.hotCornerBarrierPx);
-        const bool onLeft = globalX <= static_cast<double>(g.x) + edgeMargin && !hasAdjacentOutputOnEdge(true);
+        const bool onLeft = globalX <= static_cast<double>(g.x) + edgeMargin && !hasAdjacentOutputOnVerticalEdge(true);
         const bool onRight =
-            globalX >= static_cast<double>(g.right64()) - 1.0 - edgeMargin && !hasAdjacentOutputOnEdge(false);
+            globalX >= static_cast<double>(g.right64()) - 1.0 - edgeMargin && !hasAdjacentOutputOnVerticalEdge(false);
         if (onLeft || onRight) {
             const WorkspaceDirection dir = onLeft ? WorkspaceDirection::Left : WorkspaceDirection::Right;
             if (!m_dndEdgeLatched
@@ -5226,6 +5249,7 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
 
     HotCornerSlot corner = HotCornerSlot::None;
     HotCornerAction action = HotCornerAction::None;
+    // Corners take precedence over outer screen edges when both match.
     if (nearLeft && nearTop) {
         corner = HotCornerSlot::TopLeft;
         action = cfg.topLeft;
@@ -5238,6 +5262,18 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
     } else if (nearRight && nearBottom) {
         corner = HotCornerSlot::BottomRight;
         action = cfg.bottomRight;
+    } else if (nearTop && !hasAdjacentOutputOnHorizontalEdge(true)) {
+        corner = HotCornerSlot::EdgeTop;
+        action = cfg.edgeTop;
+    } else if (nearBottom && !hasAdjacentOutputOnHorizontalEdge(false)) {
+        corner = HotCornerSlot::EdgeBottom;
+        action = cfg.edgeBottom;
+    } else if (nearLeft && !hasAdjacentOutputOnVerticalEdge(true)) {
+        corner = HotCornerSlot::EdgeLeft;
+        action = cfg.edgeLeft;
+    } else if (nearRight && !hasAdjacentOutputOnVerticalEdge(false)) {
+        corner = HotCornerSlot::EdgeRight;
+        action = cfg.edgeRight;
     }
 
     if (corner == HotCornerSlot::None || action == HotCornerAction::None) {
@@ -7002,6 +7038,16 @@ void Compositor::executeBindAction(std::string_view action)
         return;
     }
     if (m_sessionLocked) {
+        return;
+    }
+    if (verb.size() > 7 && eq(verb.substr(0, 7), "plugin:")) {
+        const std::string_view rest = verb.substr(7);
+        const std::size_t sep = rest.find(':');
+        if (sep != std::string_view::npos && sep > 0 && sep + 1 < rest.size() && m_pluginActionInvoker) {
+            const std::string_view pluginId = rest.substr(0, sep);
+            const std::string_view actionName = rest.substr(sep + 1);
+            (void)m_pluginActionInvoker(pluginId, actionName, arg);
+        }
         return;
     }
     if (eq(verb, "submap")) {
@@ -9254,6 +9300,47 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
     damageAllOutputs();
 }
 
+void Compositor::setActiveDecorationThemeRuntime(const DecorationThemeLayoutMetrics& layoutMetrics,
+                                                 std::string_view surfaceShaderPack)
+{
+    const bool changed = (m_decorationStyle.themeLayout != layoutMetrics)
+        || (m_decorationStyle.themeSurfaceShaderPack != surfaceShaderPack);
+    if (!changed) {
+        return;
+    }
+    m_decorationStyle.themeLayout = layoutMetrics;
+    m_decorationStyle.themeSurfaceShaderPack = std::string(surfaceShaderPack);
+    for (const ViewId vid : m_views.ids()) {
+        if (ViewHot* const vh = m_views.hot(vid)) {
+            ++vh->titlebarCacheRevision;
+        }
+        syncViewDecorations(vid);
+    }
+    damageAllOutputs();
+}
+
+void Compositor::setAppearanceConfig(const AppearanceConfig& config)
+{
+    AppearanceConfig next = config;
+    next.interfaceFontSize = std::clamp<std::int32_t>(next.interfaceFontSize, 6, 36);
+    next.fixedWidthFontSize = std::clamp<std::int32_t>(next.fixedWidthFontSize, 6, 36);
+    if (m_appearanceConfig == next) {
+        return;
+    }
+    const bool chromeChanged =
+        (m_appearanceConfig.interfaceFont != next.interfaceFont) || (m_appearanceConfig.iconTheme != next.iconTheme);
+    m_appearanceConfig = std::move(next);
+    if (chromeChanged) {
+        ++m_decorationStyle.themeRevision;
+        for (const ViewId vid : m_views.ids()) {
+            if (ViewHot* const vh = m_views.hot(vid)) {
+                ++vh->titlebarCacheRevision;
+            }
+        }
+        damageAllOutputs();
+    }
+}
+
 void Compositor::setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId)
 {
     ViewHot* const vh = m_views.hot(viewId);
@@ -9261,6 +9348,16 @@ void Compositor::setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTex
         return;
     }
     vh->titlebarTextureId = externalTextureId;
+    syncViewDecorations(viewId);
+}
+
+void Compositor::setViewFrameTexture(ViewId viewId, std::uint64_t externalTextureId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->frameTextureId == externalTextureId) {
+        return;
+    }
+    vh->frameTextureId = externalTextureId;
     syncViewDecorations(viewId);
 }
 
@@ -9387,6 +9484,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
     if (!showSsd) {
         disableNode(vh->ssdTitleBarNode);
         disableNode(vh->ssdTitleBarTexNode);
+        disableNode(vh->ssdFrameTexNode);
         disableNode(vh->ssdBtnCloseNode);
         disableNode(vh->ssdBtnMaxNode);
         disableNode(vh->ssdBtnMinNode);
@@ -9428,6 +9526,11 @@ void Compositor::syncViewDecorations(ViewId viewId)
         vh->ssdTitleBarTexNode = m_scene.createNode(NodeKind::Overlay, vh->viewRootNode, "ssd-titlebar-tex");
         m_scene.setView(vh->ssdTitleBarTexNode, viewId);
         m_scene.setEnabled(vh->ssdTitleBarTexNode, false);
+    }
+    if (!vh->ssdFrameTexNode.isValid()) {
+        vh->ssdFrameTexNode = m_scene.createNode(NodeKind::Overlay, vh->viewRootNode, "ssd-frame-tex");
+        m_scene.setView(vh->ssdFrameTexNode, viewId);
+        m_scene.setEnabled(vh->ssdFrameTexNode, false);
     }
     if (!vh->ssdBtnMinNode.isValid()) {
         vh->ssdBtnMinNode = m_scene.createNode(NodeKind::Rect, vh->viewRootNode, "ssd-btn-min");
@@ -9550,6 +9653,15 @@ void Compositor::syncViewDecorations(ViewId viewId)
     }
 
     const RectI newSsdBounds = totalLocal.translated(vh->geometry.x, vh->geometry.y);
+    if (vh->ssdFrameTexNode.isValid()) {
+        const bool showFrameTex = (vh->frameTextureId != 0) && !maximized && !outerFrameLocal.isEmpty();
+        m_scene.setGeometry(vh->ssdFrameTexNode, outerFrameLocal);
+        m_scene.setExternalTextureId(vh->ssdFrameTexNode, vh->frameTextureId);
+        m_scene.setColor(vh->ssdFrameTexNode, {1.0f, 1.0f, 1.0f, 1.0f});
+        m_scene.setOpaque(vh->ssdFrameTexNode, false);
+        m_scene.setCornerRadii(vh->ssdFrameTexNode, {0, 0, 0, 0});
+        m_scene.setEnabled(vh->ssdFrameTexNode, showFrameTex);
+    }
     vh->ssdBounds = newSsdBounds;
     syncViewInactiveDim(viewId);
     if (visible || isWorkspaceStreamActive()) {
@@ -11475,6 +11587,14 @@ void Compositor::advanceInputTimers(std::uint64_t nowNs)
                 action = gcfg.bottomLeft;
             } else if (corner == HotCornerSlot::BottomRight) {
                 action = gcfg.bottomRight;
+            } else if (corner == HotCornerSlot::EdgeTop) {
+                action = gcfg.edgeTop;
+            } else if (corner == HotCornerSlot::EdgeBottom) {
+                action = gcfg.edgeBottom;
+            } else if (corner == HotCornerSlot::EdgeLeft) {
+                action = gcfg.edgeLeft;
+            } else if (corner == HotCornerSlot::EdgeRight) {
+                action = gcfg.edgeRight;
             }
             executeHotCornerAction(action);
         }
@@ -11678,7 +11798,8 @@ DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
     const RectI outputBounds = oh->logicalGeometry;
     const OutputCold* const oc = m_outputs.cold(outputId);
     const bool hwGamma = m_backend && m_backend->supportsHardwareGamma(outputId);
-    const bool gammaLutActive = !hwGamma && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
+    const bool gammaLutActive =
+        !hwGamma && oh->nightLightEnabled && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
 
     bool cursorOnOutput = false;
     const bool hwCursor =
@@ -12695,6 +12816,37 @@ bool Compositor::setOutputDirectScanout(OutputId id, std::optional<bool> enabled
     return true;
 }
 
+bool Compositor::setOutputVfrOverride(OutputId id, std::optional<bool> enabled)
+{
+    OutputHot* const oh = m_outputs.hot(id);
+    if (!oh) {
+        return false;
+    }
+    if (oh->vfrIdleOverride == enabled) {
+        return true;
+    }
+    oh->vfrIdleOverride = enabled;
+    notifyOutputStateChanged(id);
+    return true;
+}
+
+bool Compositor::isIdleVfrAllowed() const noexcept
+{
+    const bool globalVfr = m_renderCompat.vfrIdle;
+    bool hasEnabledOutput = false;
+    bool allEnabledAllowVfr = true;
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (!oh.enabled) {
+            return;
+        }
+        hasEnabledOutput = true;
+        if (!oh.vfrIdleOverride.value_or(globalVfr)) {
+            allEnabledAllowVfr = false;
+        }
+    });
+    return hasEnabledOutput ? allEnabledAllowVfr : globalVfr;
+}
+
 bool Compositor::setOutputColorManagement(OutputId id, std::string_view iccProfilePath, std::string_view colorSpace,
                                           std::int32_t bitDepth, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
                                           bool nightLightEnabled)
@@ -12719,8 +12871,9 @@ bool Compositor::setOutputColorManagement(OutputId id, std::string_view iccProfi
 
     const bool hdrLumChanged = (std::abs(oh->hdrMinLuminanceNits - nextMinLum) >= 1e-4f)
         || (std::abs(oh->hdrMaxLuminanceNits - nextMaxLum) >= 1e-4f);
+    const bool nightLightChanged = (oh->nightLightEnabled != nightLightEnabled);
     const bool changed = (oc->iccProfilePath != nextIcc) || (oc->colorSpace != cs) || (oh->bitDepth != nextBitDepth)
-        || hdrLumChanged || (oh->nightLightEnabled != nightLightEnabled);
+        || hdrLumChanged || nightLightChanged;
     if (!changed) {
         return true;
     }
@@ -12730,6 +12883,22 @@ bool Compositor::setOutputColorManagement(OutputId id, std::string_view iccProfi
     oh->hdrMinLuminanceNits = nextMinLum;
     oh->hdrMaxLuminanceNits = nextMaxLum;
     oh->nightLightEnabled = nightLightEnabled;
+    if (nightLightChanged) {
+        if (m_backend && m_backend->supportsHardwareGamma(id)) {
+            if (nightLightEnabled && !oc->gammaRed.empty()) {
+                (void)m_backend->setOutputGammaLut(id, oc->gammaRed, oc->gammaGreen, oc->gammaBlue);
+            } else {
+                (void)m_backend->setOutputGammaLut(id, {}, {}, {});
+            }
+        }
+        ++oh->gammaGeneration;
+        if (oh->gammaGeneration == 0) {
+            oh->gammaGeneration = 1;
+        }
+        if (oh->bitIndex < 64) {
+            m_outputDamageRings[oh->bitIndex].invalidateAll();
+        }
+    }
     if (oh->hdrEnabled && hdrLumChanged) {
         oh->colorDescription =
             makeHdrPqImageDescription(oh->hdrMaxLuminanceNits, oh->hdrMaxFallNits, oh->hdrMinLuminanceNits,

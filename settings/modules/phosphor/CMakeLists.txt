@@ -33,6 +33,7 @@ qt_add_qml_module(phosphor_control_module_qml
     QML_FILES
         qml/AboutPage.qml
         qml/AccessibilityPage.qml
+        qml/AppearancePage.qml
         qml/BindsPage.qml
         qml/CompatibilityPage.qml
         qml/CursorPage.qml
@@ -61,6 +62,8 @@ add_library(phosphor_control_module_core STATIC
     aboutpagecontroller.h
     accessibilitypagecontroller.cpp
     accessibilitypagecontroller.h
+    appearancepagecontroller.cpp
+    appearancepagecontroller.h
     bindspagecontroller.cpp
     bindspagecontroller.h
     compatibilitypagecontroller.cpp

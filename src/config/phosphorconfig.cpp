@@ -1417,6 +1417,9 @@ bool PhosphorConfigManager::reload()
         if (obj.value(QLatin1String("directScanout")).isBool()) {
             entry.directScanout = obj.value(QLatin1String("directScanout")).toBool();
         }
+        if (obj.value(QLatin1String("vfrIdle")).isBool()) {
+            entry.vfrIdle = obj.value(QLatin1String("vfrIdle")).toBool();
+        }
         if (obj.value(QLatin1String("hdr")).isBool()) {
             entry.hdr = obj.value(QLatin1String("hdr")).toBool();
         }
@@ -1785,6 +1788,19 @@ bool PhosphorConfigManager::reload()
             parseCornerField(cornersObj, QLatin1String("topRight"), next.gestures.topRight);
             parseCornerField(cornersObj, QLatin1String("bottomLeft"), next.gestures.bottomLeft);
             parseCornerField(cornersObj, QLatin1String("bottomRight"), next.gestures.bottomRight);
+            const QJsonObject edgesObj = gObj.value(QLatin1String("screenEdges")).isObject()
+                ? gObj.value(QLatin1String("screenEdges")).toObject()
+                : gObj;
+            parseCornerField(edgesObj, QLatin1String("edgeTop"), next.gestures.edgeTop);
+            parseCornerField(edgesObj, QLatin1String("edgeBottom"), next.gestures.edgeBottom);
+            parseCornerField(edgesObj, QLatin1String("edgeLeft"), next.gestures.edgeLeft);
+            parseCornerField(edgesObj, QLatin1String("edgeRight"), next.gestures.edgeRight);
+            if (gObj.value(QLatin1String("screenEdges")).isObject()) {
+                parseCornerField(edgesObj, QLatin1String("top"), next.gestures.edgeTop);
+                parseCornerField(edgesObj, QLatin1String("bottom"), next.gestures.edgeBottom);
+                parseCornerField(edgesObj, QLatin1String("left"), next.gestures.edgeLeft);
+                parseCornerField(edgesObj, QLatin1String("right"), next.gestures.edgeRight);
+            }
             if (gObj.contains(QLatin1String("hotCornerDelayMs"))) {
                 std::int32_t d = 150;
                 if (parseClampedInt(gObj.value(QLatin1String("hotCornerDelayMs")), 0, 2000, d)) {
@@ -1958,6 +1974,65 @@ bool PhosphorConfigManager::reload()
                 std::int32_t ms = 160;
                 if (parseClampedInt(wObj.value(QLatin1String("inactiveDimDurationMs")), 0, 2000, ms)) {
                     next.windowBehavior.inactiveDimDurationMs = static_cast<std::uint32_t>(ms);
+                }
+            }
+        }
+    }
+
+    // 16. Appearance: fonts, font rendering, icon theme, and portal color scheme (workspace#119 comment 2).
+    if (root.contains(QLatin1String("appearance"))) {
+        const QJsonValue appVal = root.value(QLatin1String("appearance"));
+        if (!appVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object appearance section";
+        } else {
+            const QJsonObject aObj = appVal.toObject();
+            if (aObj.value(QLatin1String("interfaceFont")).isString()) {
+                const QString f = aObj.value(QLatin1String("interfaceFont")).toString().trimmed();
+                if (!f.isEmpty() && f.size() <= 128) {
+                    next.appearance.interfaceFont = f.toStdString();
+                }
+            }
+            if (aObj.contains(QLatin1String("interfaceFontSize"))) {
+                (void)parseClampedInt(aObj.value(QLatin1String("interfaceFontSize")), 6, 36,
+                                      next.appearance.interfaceFontSize);
+            }
+            if (aObj.value(QLatin1String("fixedWidthFont")).isString()) {
+                const QString f = aObj.value(QLatin1String("fixedWidthFont")).toString().trimmed();
+                if (!f.isEmpty() && f.size() <= 128) {
+                    next.appearance.fixedWidthFont = f.toStdString();
+                }
+            }
+            if (aObj.contains(QLatin1String("fixedWidthFontSize"))) {
+                (void)parseClampedInt(aObj.value(QLatin1String("fixedWidthFontSize")), 6, 36,
+                                      next.appearance.fixedWidthFontSize);
+            }
+            if (aObj.value(QLatin1String("subpixelRendering")).isString()) {
+                const QByteArray raw = aObj.value(QLatin1String("subpixelRendering")).toString().toUtf8();
+                SubpixelRendering parsed = SubpixelRendering::Rgb;
+                if (parseSubpixelRendering(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                           parsed)) {
+                    next.appearance.subpixelRendering = parsed;
+                }
+            }
+            if (aObj.value(QLatin1String("fontHinting")).isString()) {
+                const QByteArray raw = aObj.value(QLatin1String("fontHinting")).toString().toUtf8();
+                FontHinting parsed = FontHinting::Slight;
+                if (parseFontHinting(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), parsed)) {
+                    next.appearance.fontHinting = parsed;
+                }
+            }
+            if (aObj.value(QLatin1String("iconTheme")).isString()) {
+                const QString icon = aObj.value(QLatin1String("iconTheme")).toString().trimmed();
+                if (!icon.isEmpty() && icon.size() <= 128) {
+                    next.appearance.iconTheme = icon.toStdString();
+                }
+            }
+            if (aObj.value(QLatin1String("portalColorScheme")).isString()) {
+                const QByteArray raw = aObj.value(QLatin1String("portalColorScheme")).toString().toUtf8();
+                PortalColorScheme parsed = PortalColorScheme::Follow;
+                if (parsePortalColorScheme(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                           parsed)) {
+                    next.appearance.portalColorScheme = parsed;
                 }
             }
         }
@@ -2158,6 +2233,7 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     }
     (void)compositor.setOutputVrrMode(outputId, entry->vrr);
     (void)compositor.setOutputDirectScanout(outputId, entry->directScanout);
+    (void)compositor.setOutputVfrOverride(outputId, entry->vfrIdle);
     if (entry->sdrBrightnessNits.has_value()) {
         (void)compositor.setOutputSdrBrightness(outputId, static_cast<float>(*entry->sdrBrightnessNits));
     }
@@ -2184,6 +2260,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setDecorationMode(m_data.decorationMode);
     compositor.setDecorationStyle(m_data.decorationStyle);
     compositor.setWindowBehaviorConfig(m_data.windowBehavior);
+    compositor.setAppearanceConfig(m_data.appearance);
     if (m_data.hasTabIndicatorConfig) {
         compositor.setTabIndicatorConfig(m_data.tabIndicator);
     }
@@ -2307,6 +2384,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
 
     if (xwayland) {
         xwayland->setScaleMode(m_data.xwaylandScaleMode);
+        xwayland->refreshRootProperties();
     }
     if (session) {
         session->setLockCommand(m_data.lockCommand);
@@ -2314,6 +2392,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         session->setIdleLockTimeoutSec(m_data.idleLockTimeoutSec);
         session->setIdleDpmsTimeoutSec(m_data.idleDpmsTimeoutSec);
         session->setCursorEnvironment(QString::fromStdString(m_data.cursor.theme), m_data.cursor.size);
+        session->syncAppearanceEnvironment();
         session->setExtraEnvironment(m_data.startup.environment);
         session->setStartupCommands(m_data.startup.execOnce, m_data.startup.execOnReload);
         session->setXdgAutostartEnabled(m_data.startup.xdgAutostart);
@@ -2694,6 +2773,9 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         if (o.directScanout.has_value()) {
             om.insert(QStringLiteral("directScanout"), *o.directScanout);
         }
+        if (o.vfrIdle.has_value()) {
+            om.insert(QStringLiteral("vfrIdle"), *o.vfrIdle);
+        }
         if (o.hdr.has_value()) {
             om.insert(QStringLiteral("hdr"), *o.hdr);
         }
@@ -2775,6 +2857,14 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         hc.insert(QStringLiteral("bottomRight"), QString::fromLatin1(hotCornerActionName(m_data.gestures.bottomRight)));
         gest.insert(QStringLiteral("hotCorners"), hc);
     }
+    {
+        QVariantMap se;
+        se.insert(QStringLiteral("top"), QString::fromLatin1(hotCornerActionName(m_data.gestures.edgeTop)));
+        se.insert(QStringLiteral("bottom"), QString::fromLatin1(hotCornerActionName(m_data.gestures.edgeBottom)));
+        se.insert(QStringLiteral("left"), QString::fromLatin1(hotCornerActionName(m_data.gestures.edgeLeft)));
+        se.insert(QStringLiteral("right"), QString::fromLatin1(hotCornerActionName(m_data.gestures.edgeRight)));
+        gest.insert(QStringLiteral("screenEdges"), se);
+    }
     gest.insert(QStringLiteral("hotCornerDelayMs"), static_cast<int>(m_data.gestures.hotCornerDelayMs));
     gest.insert(QStringLiteral("hotCornerBarrierPx"), m_data.gestures.hotCornerBarrierPx);
 
@@ -2807,12 +2897,26 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     renMap.insert(QStringLiteral("explicitSync"), m_data.render.explicitSync);
     renMap.insert(QStringLiteral("vfrIdle"), m_data.render.vfrIdle);
 
+    QVariantMap appearanceMap;
+    appearanceMap.insert(QStringLiteral("interfaceFont"), QString::fromStdString(m_data.appearance.interfaceFont));
+    appearanceMap.insert(QStringLiteral("interfaceFontSize"), m_data.appearance.interfaceFontSize);
+    appearanceMap.insert(QStringLiteral("fixedWidthFont"), QString::fromStdString(m_data.appearance.fixedWidthFont));
+    appearanceMap.insert(QStringLiteral("fixedWidthFontSize"), m_data.appearance.fixedWidthFontSize);
+    appearanceMap.insert(QStringLiteral("subpixelRendering"),
+                         QString::fromLatin1(subpixelRenderingName(m_data.appearance.subpixelRendering)));
+    appearanceMap.insert(QStringLiteral("fontHinting"),
+                         QString::fromLatin1(fontHintingName(m_data.appearance.fontHinting)));
+    appearanceMap.insert(QStringLiteral("iconTheme"), QString::fromStdString(m_data.appearance.iconTheme));
+    appearanceMap.insert(QStringLiteral("portalColorScheme"),
+                         QString::fromLatin1(portalColorSchemeName(m_data.appearance.portalColorScheme)));
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
     root.insert(QStringLiteral("lastError"), m_lastError);
     root.insert(QStringLiteral("configWatchReload"), m_data.configWatchReload);
     root.insert(QStringLiteral("accessibility"), a11y);
+    root.insert(QStringLiteral("appearance"), appearanceMap);
     root.insert(QStringLiteral("cursor"), cur);
     root.insert(QStringLiteral("decorations"), dec);
     root.insert(QStringLiteral("display"), disp);
@@ -2862,27 +2966,17 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
 
     const QJsonObject root = doc.object();
     const QStringList knownKeys{
-        QStringLiteral("decorations"),
-        QStringLiteral("windows"),
-        QStringLiteral("input"),
-        QStringLiteral("cursor"),
-        QStringLiteral("binds"),
-        QStringLiteral("switches"),
-        QStringLiteral("gestures"),
-        QStringLiteral("xwayland"),
-        QStringLiteral("session"),
-        QStringLiteral("startup"),
-        QStringLiteral("privacy"),
-        QStringLiteral("render"),
-        QStringLiteral("effects"),
-        QStringLiteral("display"),
-        QStringLiteral("outputs"),
-        QStringLiteral("displayProfiles"),
-        QStringLiteral("activeDisplayProfile"),
-        QStringLiteral("accessibility"),
-        QStringLiteral("plugins"),
-        QStringLiteral("workspaces"),
-        QStringLiteral("configWatchReload"),
+        QStringLiteral("appearance"),      QStringLiteral("decorations"),
+        QStringLiteral("windows"),         QStringLiteral("input"),
+        QStringLiteral("cursor"),          QStringLiteral("binds"),
+        QStringLiteral("switches"),        QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),        QStringLiteral("session"),
+        QStringLiteral("startup"),         QStringLiteral("privacy"),
+        QStringLiteral("render"),          QStringLiteral("effects"),
+        QStringLiteral("display"),         QStringLiteral("outputs"),
+        QStringLiteral("displayProfiles"), QStringLiteral("activeDisplayProfile"),
+        QStringLiteral("accessibility"),   QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),      QStringLiteral("configWatchReload"),
     };
     for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
         if (!knownKeys.contains(it.key())) {
@@ -2892,11 +2986,12 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
     }
 
     const QStringList objectSections{
-        QStringLiteral("decorations"),   QStringLiteral("windows"),  QStringLiteral("input"),
-        QStringLiteral("cursor"),        QStringLiteral("gestures"), QStringLiteral("xwayland"),
-        QStringLiteral("session"),       QStringLiteral("startup"),  QStringLiteral("privacy"),
-        QStringLiteral("render"),        QStringLiteral("effects"),  QStringLiteral("display"),
-        QStringLiteral("accessibility"), QStringLiteral("plugins"),  QStringLiteral("workspaces"),
+        QStringLiteral("appearance"), QStringLiteral("decorations"),   QStringLiteral("windows"),
+        QStringLiteral("input"),      QStringLiteral("cursor"),        QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),   QStringLiteral("session"),       QStringLiteral("startup"),
+        QStringLiteral("privacy"),    QStringLiteral("render"),        QStringLiteral("effects"),
+        QStringLiteral("display"),    QStringLiteral("accessibility"), QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),
     };
     for (const QString& key : objectSections) {
         if (root.contains(key) && !root.value(key).isObject()) {
@@ -3080,6 +3175,87 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
                                 QStringLiteral("Invalid hot-corner action."));
                     }
                 }
+            }
+        }
+        if (gObj.contains(QLatin1String("screenEdges"))) {
+            const QJsonValue seVal = gObj.value(QLatin1String("screenEdges"));
+            if (!seVal.isObject()) {
+                addDiag(errors, QStringLiteral("gestures.screenEdges"), QStringLiteral("error"),
+                        QStringLiteral("Expected a JSON object."));
+            } else {
+                const QJsonObject seObj = seVal.toObject();
+                for (const QLatin1String key :
+                     {QLatin1String("top"), QLatin1String("bottom"), QLatin1String("left"), QLatin1String("right"),
+                      QLatin1String("edgeTop"), QLatin1String("edgeBottom"), QLatin1String("edgeLeft"),
+                      QLatin1String("edgeRight")}) {
+                    if (seObj.contains(key)) {
+                        HotCornerAction parsed = HotCornerAction::None;
+                        const QJsonValue v = seObj.value(key);
+                        if (!v.isString() || !parseHotCornerAction(v.toString().toStdString(), parsed)) {
+                            addDiag(errors, QStringLiteral("gestures.screenEdges.") + key, QStringLiteral("error"),
+                                    QStringLiteral("Invalid screen-edge action."));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (const QLatin1String key : {QLatin1String("edgeTop"), QLatin1String("edgeBottom"),
+                                            QLatin1String("edgeLeft"), QLatin1String("edgeRight")}) {
+                if (gObj.contains(key)) {
+                    HotCornerAction parsed = HotCornerAction::None;
+                    const QJsonValue v = gObj.value(key);
+                    if (!v.isString() || !parseHotCornerAction(v.toString().toStdString(), parsed)) {
+                        addDiag(errors, QStringLiteral("gestures.") + key, QStringLiteral("error"),
+                                QStringLiteral("Invalid screen-edge action."));
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("appearance")).isObject()) {
+        const QJsonObject aObj = root.value(QLatin1String("appearance")).toObject();
+        for (const QLatin1String key :
+             {QLatin1String("interfaceFont"), QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
+            if (aObj.contains(key)) {
+                const QJsonValue v = aObj.value(key);
+                if (!v.isString() || v.toString().trimmed().isEmpty() || v.toString().trimmed().size() > 128) {
+                    addDiag(errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
+                            QStringLiteral("Expected a non-empty string up to 128 characters."));
+                }
+            }
+        }
+        for (const QLatin1String key : {QLatin1String("interfaceFontSize"), QLatin1String("fixedWidthFontSize")}) {
+            if (aObj.contains(key)) {
+                const QJsonValue v = aObj.value(key);
+                if (!v.isDouble() || !std::isfinite(v.toDouble()) || v.toDouble() < 6.0 || v.toDouble() > 36.0) {
+                    addDiag(errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
+                            QStringLiteral("Expected a font size in [6, 36] pt."));
+                }
+            }
+        }
+        if (aObj.contains(QLatin1String("subpixelRendering"))) {
+            SubpixelRendering sr = SubpixelRendering::Rgb;
+            const QJsonValue v = aObj.value(QLatin1String("subpixelRendering"));
+            if (!v.isString() || !parseSubpixelRendering(v.toString().toStdString(), sr)) {
+                addDiag(errors, QStringLiteral("appearance.subpixelRendering"), QStringLiteral("error"),
+                        QStringLiteral("Expected rgb, bgr, grayscale, or off."));
+            }
+        }
+        if (aObj.contains(QLatin1String("fontHinting"))) {
+            FontHinting fh = FontHinting::Slight;
+            const QJsonValue v = aObj.value(QLatin1String("fontHinting"));
+            if (!v.isString() || !parseFontHinting(v.toString().toStdString(), fh)) {
+                addDiag(errors, QStringLiteral("appearance.fontHinting"), QStringLiteral("error"),
+                        QStringLiteral("Expected none, slight, medium, or full."));
+            }
+        }
+        if (aObj.contains(QLatin1String("portalColorScheme"))) {
+            PortalColorScheme pcs = PortalColorScheme::Follow;
+            const QJsonValue v = aObj.value(QLatin1String("portalColorScheme"));
+            if (!v.isString() || !parsePortalColorScheme(v.toString().toStdString(), pcs)) {
+                addDiag(errors, QStringLiteral("appearance.portalColorScheme"), QStringLiteral("error"),
+                        QStringLiteral("Expected follow, dark, or light."));
             }
         }
     }
@@ -3502,6 +3678,10 @@ QVariantMap PhosphorConfigManager::configSchema()
                  prop(QStringLiteral("array"), QStringLiteral("Named multi-monitor display layout profiles.")));
     props.insert(QStringLiteral("activeDisplayProfile"),
                  prop(QStringLiteral("string"), QStringLiteral("Active named display profile (empty uses outputs).")));
+    props.insert(QStringLiteral("appearance"),
+                 prop(QStringLiteral("object"),
+                      QStringLiteral("Interface and fixed-width fonts, subpixel rendering, hinting, icon theme, and "
+                                     "portal color scheme.")));
     props.insert(QStringLiteral("accessibility"),
                  prop(QStringLiteral("object"), QStringLiteral("Screen zoom, invert, grayscale, and reduced motion.")));
     props.insert(QStringLiteral("plugins"),
