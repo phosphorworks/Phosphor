@@ -266,6 +266,59 @@ struct InputDeviceInfo
     bool hasGesture = false;
 };
 
+/// Touchpad 3-finger / 4-finger swipe gesture action.
+enum class SwipeGestureAction : std::uint8_t {
+    None = 0,
+    WorkspaceSwitch = 1,
+    Overview = 2,
+    ScrollingPan = 3,
+};
+
+/// Screen hot-corner trigger action.
+enum class HotCornerAction : std::uint8_t {
+    None = 0,
+    Overview = 1,
+    WorkspaceNext = 2,
+    WorkspacePrev = 3,
+    Lock = 4,
+    Close = 5,
+};
+
+/// Touchpad swipe, drag-and-drop edge switching, and screen hot-corner configuration.
+struct GestureConfig
+{
+    SwipeGestureAction swipe3Horizontal = SwipeGestureAction::ScrollingPan;
+    SwipeGestureAction swipe3Vertical = SwipeGestureAction::None;
+    SwipeGestureAction swipe4Horizontal = SwipeGestureAction::WorkspaceSwitch;
+    SwipeGestureAction swipe4Vertical = SwipeGestureAction::Overview;
+    std::int32_t swipeDistancePx = 120; ///< Clamped to [40, 400]
+    bool invertHorizontal = false;
+    bool invertVertical = false;
+
+    bool dndEdgeWorkspaceSwitch = true;
+    std::uint32_t dndEdgeDelayMs = 450; ///< Clamped to [100, 2000]
+
+    HotCornerAction topLeft = HotCornerAction::None;
+    HotCornerAction topRight = HotCornerAction::None;
+    HotCornerAction bottomLeft = HotCornerAction::None;
+    HotCornerAction bottomRight = HotCornerAction::None;
+    std::uint32_t hotCornerDelayMs = 150; ///< Clamped to [0, 2000]
+    std::int32_t hotCornerBarrierPx = 8; ///< Clamped to [0, 64]
+
+    [[nodiscard]] bool operator==(const GestureConfig&) const noexcept = default;
+};
+
+/// GPU selection and rendering compatibility toggles.
+struct RenderCompatibilityConfig
+{
+    std::string primaryGpu; ///< Empty = automatic DRM device selection
+    bool directScanout = true;
+    bool explicitSync = true;
+    bool vfrIdle = false;
+
+    [[nodiscard]] bool operator==(const RenderCompatibilityConfig&) const noexcept = default;
+};
+
 /// Tablet tool capability bitmask matching zwp_tablet_tool_v2_capability.
 enum TabletToolCapabilityMask : std::uint32_t {
     TabletCapNone = 0,
@@ -542,6 +595,10 @@ struct PointerCursorState
 [[nodiscard]] const char* accelProfileName(AccelProfile value) noexcept;
 [[nodiscard]] bool parseSendEventsMode(std::string_view spec, SendEventsMode& outValue) noexcept;
 [[nodiscard]] const char* sendEventsModeName(SendEventsMode value) noexcept;
+[[nodiscard]] bool parseSwipeGestureAction(std::string_view spec, SwipeGestureAction& outValue) noexcept;
+[[nodiscard]] const char* swipeGestureActionName(SwipeGestureAction value) noexcept;
+[[nodiscard]] bool parseHotCornerAction(std::string_view spec, HotCornerAction& outValue) noexcept;
+[[nodiscard]] const char* hotCornerActionName(HotCornerAction value) noexcept;
 
 /// Combine KeyboardConfig.options with layoutToggleShortcut and composeKey without duplicates.
 [[nodiscard]] std::string buildEffectiveXkbOptions(const KeyboardConfig& config);
@@ -620,6 +677,12 @@ public:
     [[nodiscard]] const CursorConfig& cursorConfig() const noexcept
     {
         return m_cursorConfig;
+    }
+
+    void setGestureConfig(const GestureConfig& config) noexcept;
+    [[nodiscard]] const GestureConfig& gestureConfig() const noexcept
+    {
+        return m_gestureConfig;
     }
 
     [[nodiscard]] XkbKeymapState& keymap() noexcept
@@ -845,6 +908,7 @@ private:
     InputDeviceConfigs m_deviceConfigs;
     FocusConfig m_focusConfig;
     CursorConfig m_cursorConfig;
+    GestureConfig m_gestureConfig;
     XkbKeymapState m_keymap;
 
     double m_pointerX = 0.0;

@@ -140,9 +140,9 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth <= 0 || oh->pixelHeight <= 0) {
         return plan;
     }
-    if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActiveForOutput(outputId)
-        || compositor.hasActivePointerTrail(outputId) || compositor.hasAccessibilityPostPass()
-        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+    if (cursorOnOutput || gammaLutActive || !compositor.renderCompatibilityConfig().directScanout
+        || compositor.isWorkspaceStreamActiveForOutput(outputId) || compositor.hasActivePointerTrail(outputId)
+        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }

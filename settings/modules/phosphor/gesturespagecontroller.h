@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <PhosphorControl/PageController.h>
+
+#include <QPointer>
+#include <QString>
+
+namespace Phosphor::ControlModule {
+
+class PhosphorConfigStore;
+
+/**
+ * Controller for the Gestures page (`phosphor:gestures`).
+ *
+ * Manages 3-finger and 4-finger touchpad swipes, drag-and-drop edge workspace
+ * switching, and screen hot-corner settings in the `gestures` section of
+ * config.json.
+ */
+class GesturesPageController final : public PhosphorControl::PageController
+{
+    Q_OBJECT
+    Q_PROPERTY(QString swipe3Horizontal READ swipe3Horizontal WRITE setSwipe3Horizontal NOTIFY stateChanged)
+    Q_PROPERTY(QString swipe3Vertical READ swipe3Vertical WRITE setSwipe3Vertical NOTIFY stateChanged)
+    Q_PROPERTY(QString swipe4Horizontal READ swipe4Horizontal WRITE setSwipe4Horizontal NOTIFY stateChanged)
+    Q_PROPERTY(QString swipe4Vertical READ swipe4Vertical WRITE setSwipe4Vertical NOTIFY stateChanged)
+    Q_PROPERTY(int swipeDistancePx READ swipeDistancePx WRITE setSwipeDistancePx NOTIFY stateChanged)
+    Q_PROPERTY(bool invertHorizontal READ invertHorizontal WRITE setInvertHorizontal NOTIFY stateChanged)
+    Q_PROPERTY(bool invertVertical READ invertVertical WRITE setInvertVertical NOTIFY stateChanged)
+    Q_PROPERTY(
+        bool dndEdgeWorkspaceSwitch READ dndEdgeWorkspaceSwitch WRITE setDndEdgeWorkspaceSwitch NOTIFY stateChanged)
+    Q_PROPERTY(int dndEdgeDelayMs READ dndEdgeDelayMs WRITE setDndEdgeDelayMs NOTIFY stateChanged)
+    Q_PROPERTY(QString topLeft READ topLeft WRITE setTopLeft NOTIFY stateChanged)
+    Q_PROPERTY(QString topRight READ topRight WRITE setTopRight NOTIFY stateChanged)
+    Q_PROPERTY(QString bottomLeft READ bottomLeft WRITE setBottomLeft NOTIFY stateChanged)
+    Q_PROPERTY(QString bottomRight READ bottomRight WRITE setBottomRight NOTIFY stateChanged)
+    Q_PROPERTY(int hotCornerDelayMs READ hotCornerDelayMs WRITE setHotCornerDelayMs NOTIFY stateChanged)
+    Q_PROPERTY(int hotCornerBarrierPx READ hotCornerBarrierPx WRITE setHotCornerBarrierPx NOTIFY stateChanged)
+    Q_PROPERTY(int minSwipeDistancePx READ minSwipeDistancePx CONSTANT)
+    Q_PROPERTY(int maxSwipeDistancePx READ maxSwipeDistancePx CONSTANT)
+    Q_PROPERTY(int minDndEdgeDelayMs READ minDndEdgeDelayMs CONSTANT)
+    Q_PROPERTY(int maxDndEdgeDelayMs READ maxDndEdgeDelayMs CONSTANT)
+    Q_PROPERTY(int minHotCornerDelayMs READ minHotCornerDelayMs CONSTANT)
+    Q_PROPERTY(int maxHotCornerDelayMs READ maxHotCornerDelayMs CONSTANT)
+    Q_PROPERTY(int minHotCornerBarrierPx READ minHotCornerBarrierPx CONSTANT)
+    Q_PROPERTY(int maxHotCornerBarrierPx READ maxHotCornerBarrierPx CONSTANT)
+
+public:
+    GesturesPageController(const QString& id, PhosphorConfigStore* store, QObject* parent = nullptr);
+
+    [[nodiscard]] QString swipe3Horizontal() const;
+    void setSwipe3Horizontal(const QString& value);
+
+    [[nodiscard]] QString swipe3Vertical() const;
+    void setSwipe3Vertical(const QString& value);
+
+    [[nodiscard]] QString swipe4Horizontal() const;
+    void setSwipe4Horizontal(const QString& value);
+
+    [[nodiscard]] QString swipe4Vertical() const;
+    void setSwipe4Vertical(const QString& value);
+
+    [[nodiscard]] int swipeDistancePx() const noexcept;
+    void setSwipeDistancePx(int value);
+
+    [[nodiscard]] bool invertHorizontal() const noexcept;
+    void setInvertHorizontal(bool value);
+
+    [[nodiscard]] bool invertVertical() const noexcept;
+    void setInvertVertical(bool value);
+
+    [[nodiscard]] bool dndEdgeWorkspaceSwitch() const noexcept;
+    void setDndEdgeWorkspaceSwitch(bool value);
+
+    [[nodiscard]] int dndEdgeDelayMs() const noexcept;
+    void setDndEdgeDelayMs(int value);
+
+    [[nodiscard]] QString topLeft() const;
+    void setTopLeft(const QString& value);
+
+    [[nodiscard]] QString topRight() const;
+    void setTopRight(const QString& value);
+
+    [[nodiscard]] QString bottomLeft() const;
+    void setBottomLeft(const QString& value);
+
+    [[nodiscard]] QString bottomRight() const;
+    void setBottomRight(const QString& value);
+
+    [[nodiscard]] int hotCornerDelayMs() const noexcept;
+    void setHotCornerDelayMs(int value);
+
+    [[nodiscard]] int hotCornerBarrierPx() const noexcept;
+    void setHotCornerBarrierPx(int value);
+
+    [[nodiscard]] int minSwipeDistancePx() const noexcept
+    {
+        return 40;
+    }
+    [[nodiscard]] int maxSwipeDistancePx() const noexcept
+    {
+        return 400;
+    }
+    [[nodiscard]] int minDndEdgeDelayMs() const noexcept
+    {
+        return 100;
+    }
+    [[nodiscard]] int maxDndEdgeDelayMs() const noexcept
+    {
+        return 2000;
+    }
+    [[nodiscard]] int minHotCornerDelayMs() const noexcept
+    {
+        return 0;
+    }
+    [[nodiscard]] int maxHotCornerDelayMs() const noexcept
+    {
+        return 2000;
+    }
+    [[nodiscard]] int minHotCornerBarrierPx() const noexcept
+    {
+        return 0;
+    }
+    [[nodiscard]] int maxHotCornerBarrierPx() const noexcept
+    {
+        return 64;
+    }
+
+    [[nodiscard]] bool isDirty() const override;
+    [[nodiscard]] bool supportsReset() const override;
+
+public Q_SLOTS:
+    void apply() override;
+    void discard() override;
+    void resetToDefaults() override;
+
+Q_SIGNALS:
+    void stateChanged();
+
+private:
+    struct State
+    {
+        QString swipe3Horizontal = QStringLiteral("scrolling-pan");
+        QString swipe3Vertical = QStringLiteral("none");
+        QString swipe4Horizontal = QStringLiteral("workspace-switch");
+        QString swipe4Vertical = QStringLiteral("overview");
+        int swipeDistancePx = 120;
+        bool invertHorizontal = false;
+        bool invertVertical = false;
+        bool dndEdgeWorkspaceSwitch = true;
+        int dndEdgeDelayMs = 450;
+        QString topLeft = QStringLiteral("none");
+        QString topRight = QStringLiteral("none");
+        QString bottomLeft = QStringLiteral("none");
+        QString bottomRight = QStringLiteral("none");
+        int hotCornerDelayMs = 150;
+        int hotCornerBarrierPx = 8;
+
+        bool operator==(const State&) const noexcept = default;
+    };
+
+    [[nodiscard]] bool loadFromStore(State& outState, QString& errorOut) const;
+    void updateDirty();
+
+    QPointer<PhosphorConfigStore> m_store;
+    State m_saved;
+    State m_staged;
+    bool m_dirty = false;
+};
+
+} // namespace Phosphor::ControlModule

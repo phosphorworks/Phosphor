@@ -52,6 +52,9 @@ public:
     bool writeSectionObject(const QString& section, const QJsonObject& obj, QString& errorOut);
     bool writeSectionArray(const QString& section, const QJsonArray& arr, QString& errorOut);
     bool mutateRoot(const std::function<void(QJsonObject&)>& mutator, const QString& sectionLabel, QString& errorOut);
+    /// Atomically replace the entire JSON root without reading the current file first.
+    /// Used by validated config import so a valid backup can recover a corrupt config.json.
+    bool replaceRootDirect(const QJsonObject& root, const QString& sectionLabel, QString& errorOut);
 
     void scheduleReload(bool bindsOnly = false);
     [[nodiscard]] bool hasPendingReload() const noexcept;

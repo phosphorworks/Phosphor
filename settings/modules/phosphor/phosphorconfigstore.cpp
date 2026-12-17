@@ -10,6 +10,9 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimer>
 
@@ -121,6 +124,44 @@ bool PhosphorConfigStore::mutateRoot(const std::function<void(QJsonObject&)>& mu
     m_backend->replaceRoot(root);
     if (!m_backend->commit()) {
         errorOut = QCoreApplication::translate("phosphor", "Could not save Phosphor configuration file.");
+        return false;
+    }
+    Q_EMIT fileWritten(sectionLabel);
+    return true;
+}
+
+bool PhosphorConfigStore::replaceRootDirect(const QJsonObject& root, const QString& sectionLabel, QString& errorOut)
+{
+    errorOut.clear();
+    if (!m_backend) {
+        errorOut = QCoreApplication::translate("phosphor", "Configuration backend is unavailable.");
+        return false;
+    }
+    const QString targetPath = m_backend->filePath();
+    if (targetPath.isEmpty()) {
+        errorOut = QCoreApplication::translate("phosphor", "Configuration path is empty.");
+        return false;
+    }
+    const QString parentDir = QFileInfo(targetPath).absolutePath();
+    if (!parentDir.isEmpty() && !QDir().mkpath(parentDir)) {
+        errorOut = QCoreApplication::translate("phosphor", "Could not create configuration directory.");
+        return false;
+    }
+    QSaveFile out(targetPath);
+    if (!out.open(QIODevice::WriteOnly)) {
+        errorOut = out.errorString();
+        return false;
+    }
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (out.write(payload) != payload.size() || !out.commit()) {
+        errorOut = out.errorString();
+        return false;
+    }
+    const QString reloadErr = m_backend->reload();
+    if (!reloadErr.isEmpty() || m_backend->loadFailed()) {
+        errorOut = reloadErr.isEmpty()
+            ? QCoreApplication::translate("phosphor", "Could not reload imported Phosphor configuration.")
+            : reloadErr;
         return false;
     }
     Q_EMIT fileWritten(sectionLabel);

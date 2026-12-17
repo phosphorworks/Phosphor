@@ -18,22 +18,26 @@ namespace Phosphor::ControlModule {
 class AboutPageController;
 class AccessibilityPageController;
 class BindsPageController;
+class CompatibilityPageController;
 class CursorPageController;
 class DecorationsPageController;
 class EffectsPageController;
+class GesturesPageController;
 class InputPageController;
 class OutputsPageController;
 class PhosphorConfigStore;
 class PhosphorIpcBridge;
 class PluginsPageController;
 class SessionPageController;
+class StartupPageController;
 class XwaylandPageController;
 
 /**
  * Owns one loaded instance of the `phosphor` control module for a host
  * ApplicationController. Creates the IPC bridge, config store, connection
- * notice, and page controllers for Outputs, Input, Cursor, Binds, Decorations,
- * Effects, Accessibility, XWayland, Session, Plugins, and About.
+ * notice, and page controllers for Outputs, Input, Cursor, Binds, Gestures,
+ * Decorations, Effects, Accessibility, XWayland, Session, Startup and privacy,
+ * Plugins, System and compatibility, and About.
  */
 class PhosphorComposition final : public QObject
 {
@@ -50,12 +54,15 @@ public:
     [[nodiscard]] static QString inputPageId();
     [[nodiscard]] static QString cursorPageId();
     [[nodiscard]] static QString bindsPageId();
+    [[nodiscard]] static QString gesturesPageId();
     [[nodiscard]] static QString decorationsPageId();
     [[nodiscard]] static QString effectsPageId();
     [[nodiscard]] static QString accessibilityPageId();
     [[nodiscard]] static QString xwaylandPageId();
     [[nodiscard]] static QString sessionPageId();
+    [[nodiscard]] static QString startupPageId();
     [[nodiscard]] static QString pluginsPageId();
+    [[nodiscard]] static QString compatibilityPageId();
     [[nodiscard]] static QString aboutPageId();
 
 private:
@@ -70,12 +77,15 @@ private:
     InputPageController* m_input = nullptr;
     CursorPageController* m_cursor = nullptr;
     BindsPageController* m_binds = nullptr;
+    GesturesPageController* m_gestures = nullptr;
     DecorationsPageController* m_decorations = nullptr;
     EffectsPageController* m_effects = nullptr;
     AccessibilityPageController* m_accessibility = nullptr;
     XwaylandPageController* m_xwayland = nullptr;
     SessionPageController* m_session = nullptr;
+    StartupPageController* m_startup = nullptr;
     PluginsPageController* m_plugins = nullptr;
+    CompatibilityPageController* m_compatibility = nullptr;
     AboutPageController* m_about = nullptr;
 };
 

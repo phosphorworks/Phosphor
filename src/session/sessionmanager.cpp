@@ -151,7 +151,7 @@ bool SessionManager::start()
 
     checkStartupLockedHint();
 
-    if (m_options.enableAutostart) {
+    if (m_options.enableAutostart && m_xdgAutostartPreference) {
         launchAutostartEntries();
     }
 
@@ -166,6 +166,7 @@ void SessionManager::stop()
 
     if (m_running) {
         m_running = false;
+        m_execOnceRan = false;
         teardownLogind();
         teardownScreenSaverBridge();
 
@@ -345,6 +346,135 @@ void SessionManager::setCursorEnvironment(const QString& theme, int size)
     }
 }
 
+bool SessionManager::isValidUserEnvironmentName(const QString& name) noexcept
+{
+    if (name.isEmpty() || name.size() > 128) {
+        return false;
+    }
+    for (qsizetype i = 0; i < name.size(); ++i) {
+        const ushort uc = name.at(i).unicode();
+        const bool isAlpha = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') || uc == '_';
+        const bool isDigit = (uc >= '0' && uc <= '9');
+        if (i == 0 ? !isAlpha : (!isAlpha && !isDigit)) {
+            return false;
+        }
+    }
+    // Protect core session transport, compositor-managed, and loader/shell-hijack keys.
+    if (name.startsWith(QLatin1String("LD_"))) {
+        return false;
+    }
+    static constexpr QLatin1String kReservedKeys[] = {
+        QLatin1String("WAYLAND_DISPLAY"),
+        QLatin1String("PHOSPHOR_SOCKET"),
+        QLatin1String("XDG_SESSION_TYPE"),
+        QLatin1String("DISPLAY"),
+        QLatin1String("XAUTHORITY"),
+        QLatin1String("XDG_CURRENT_DESKTOP"),
+        QLatin1String("XDG_RUNTIME_DIR"),
+        QLatin1String("XDG_SESSION_ID"),
+        QLatin1String("DBUS_SESSION_BUS_ADDRESS"),
+        QLatin1String("QT_QPA_PLATFORM"),
+        QLatin1String("XCURSOR_THEME"),
+        QLatin1String("XCURSOR_SIZE"),
+        QLatin1String("GCONV_PATH"),
+        QLatin1String("HOSTALIASES"),
+        QLatin1String("BASH_ENV"),
+        QLatin1String("ENV"),
+        QLatin1String("IFS"),
+    };
+    for (const QLatin1String reserved : kReservedKeys) {
+        if (name == reserved) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void SessionManager::setExtraEnvironment(const QMap<QString, QString>& env)
+{
+    QMap<QString, QString> sanitized;
+    for (auto it = env.cbegin(); it != env.cend(); ++it) {
+        const QString key = it.key().trimmed();
+        if (isValidUserEnvironmentName(key) && !it.value().contains(QChar(u'\0'))) {
+            sanitized.insert(key, it.value());
+        }
+    }
+    if (m_extraEnvironment == sanitized) {
+        return;
+    }
+    QStringList removed;
+    for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
+        if (!sanitized.contains(it.key())) {
+            removed.append(it.key());
+        }
+    }
+    m_extraEnvironment = std::move(sanitized);
+    if (m_running && m_options.exportEnvironment) {
+        if (!removed.isEmpty()) {
+            const std::uint64_t gen = m_sessionGeneration;
+            unsetExtraActivationEnvironment(removed, [this, gen]() {
+                if (!m_running || m_sessionGeneration != gen) {
+                    return;
+                }
+                exportActivationEnvironment(/*startTarget=*/false);
+            });
+        } else {
+            exportActivationEnvironment(/*startTarget=*/false);
+        }
+    }
+}
+
+void SessionManager::setStartupCommands(const QList<QStringList>& execOnce, const QList<QStringList>& execOnReload)
+{
+    m_execOnceCommands.clear();
+    for (const QStringList& cmd : execOnce) {
+        if (!cmd.isEmpty() && !cmd.first().isEmpty()) {
+            m_execOnceCommands.append(cmd);
+        }
+    }
+    m_execOnReloadCommands.clear();
+    for (const QStringList& cmd : execOnReload) {
+        if (!cmd.isEmpty() && !cmd.first().isEmpty()) {
+            m_execOnReloadCommands.append(cmd);
+        }
+    }
+}
+
+void SessionManager::setXdgAutostartEnabled(bool enabled) noexcept
+{
+    m_xdgAutostartPreference = enabled;
+}
+
+void SessionManager::runStartupCommands()
+{
+    if (!m_running || !m_options.enableStartupCommands || isSessionLocked()) {
+        return;
+    }
+    const QProcessEnvironment env = childProcessEnvironment();
+    if (!m_execOnceRan) {
+        m_execOnceRan = true;
+        for (const QStringList& cmd : m_execOnceCommands) {
+            if (!launchDetachedProcess(cmd, env)) {
+                qCWarning(lcPhosphorSession) << "Failed to launch startup execOnce command:" << cmd;
+            }
+        }
+    }
+    runReloadCommands();
+}
+
+void SessionManager::runReloadCommands()
+{
+    if (!m_running || !m_options.enableStartupCommands || isSessionLocked()) {
+        return;
+    }
+    const QProcessEnvironment env = childProcessEnvironment();
+    for (const QStringList& cmd : m_execOnReloadCommands) {
+        if (!launchDetachedProcess(cmd, env)) {
+            qCWarning(lcPhosphorSession) << "Failed to launch startup execOnReload command:" << cmd;
+        }
+    }
+}
+
 bool SessionManager::isSessionLocked() const noexcept
 {
     return m_compositor && m_compositor->isSessionLocked();
@@ -384,6 +514,11 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
     }
     if (m_options.cursorSize > 0) {
         env.insert(QStringLiteral("XCURSOR_SIZE"), QString::number(std::clamp(m_options.cursorSize, 16, 96)));
+    }
+    for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
+        if (isValidUserEnvironmentName(it.key())) {
+            env.insert(it.key(), it.value());
+        }
     }
     return env;
 }
@@ -890,6 +1025,11 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
     if (m_options.cursorSize > 0) {
         vars.append(QStringLiteral("XCURSOR_SIZE"));
     }
+    for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
+        if (isValidUserEnvironmentName(it.key()) && !vars.contains(it.key())) {
+            vars.append(it.key());
+        }
+    }
 
     QStringList dbusArgs{QStringLiteral("--systemd")};
     dbusArgs.append(vars);
@@ -928,6 +1068,20 @@ void SessionManager::unsetX11ActivationEnvironment()
                    env);
 }
 
+void SessionManager::unsetExtraActivationEnvironment(const QStringList& keys, std::function<void()> onFinished)
+{
+    if (keys.isEmpty()) {
+        if (onFinished) {
+            onFinished();
+        }
+        return;
+    }
+    const QProcessEnvironment env = childProcessEnvironment();
+    QStringList args{QStringLiteral("--user"), QStringLiteral("unset-environment")};
+    args.append(keys);
+    runHelperAsync(QStringLiteral("systemctl"), args, env, std::move(onFinished));
+}
+
 void SessionManager::unsetCursorThemeActivationEnvironment()
 {
     const QProcessEnvironment env = childProcessEnvironment();
@@ -940,28 +1094,31 @@ void SessionManager::unsetCursorThemeActivationEnvironment()
 void SessionManager::unsetActivationEnvironment()
 {
     const QProcessEnvironment env = childProcessEnvironment();
+    QStringList unsetArgs{
+        QStringLiteral("systemctl"),       QStringLiteral("--user"),        QStringLiteral("unset-environment"),
+        QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("DISPLAY"),       QStringLiteral("XAUTHORITY"),
+        QStringLiteral("PHOSPHOR_SOCKET"), QStringLiteral("XCURSOR_THEME"), QStringLiteral("XCURSOR_SIZE"),
+    };
+    for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
+        if (isValidUserEnvironmentName(it.key()) && !unsetArgs.contains(it.key())) {
+            unsetArgs.append(it.key());
+        }
+    }
+    const QStringList stopArgs{
+        QStringLiteral("systemctl"),
+        QStringLiteral("--user"),
+        QStringLiteral("stop"),
+        QStringLiteral("--no-block"),
+        QStringLiteral("phosphor-session.target"),
+    };
     // Use detached helpers during shutdown so logout completes cleanly even as QCoreApplication exits.
     if (m_options.processLauncher) {
-        (void)m_options.processLauncher(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
-                                                    QStringLiteral("stop"), QStringLiteral("--no-block"),
-                                                    QStringLiteral("phosphor-session.target")},
-                                        env, {});
-        (void)m_options.processLauncher(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
-                                                    QStringLiteral("unset-environment"),
-                                                    QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("DISPLAY"),
-                                                    QStringLiteral("XAUTHORITY"), QStringLiteral("PHOSPHOR_SOCKET")},
-                                        env, {});
+        (void)m_options.processLauncher(stopArgs, env, {});
+        (void)m_options.processLauncher(unsetArgs, env, {});
         return;
     }
-    (void)launchDetachedProcess(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
-                                            QStringLiteral("stop"), QStringLiteral("--no-block"),
-                                            QStringLiteral("phosphor-session.target")},
-                                env);
-    (void)launchDetachedProcess(QStringList{QStringLiteral("systemctl"), QStringLiteral("--user"),
-                                            QStringLiteral("unset-environment"), QStringLiteral("WAYLAND_DISPLAY"),
-                                            QStringLiteral("DISPLAY"), QStringLiteral("XAUTHORITY"),
-                                            QStringLiteral("PHOSPHOR_SOCKET")},
-                                env);
+    (void)launchDetachedProcess(stopArgs, env);
+    (void)launchDetachedProcess(unsetArgs, env);
 }
 
 void SessionManager::launchAutostartEntries()

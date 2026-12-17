@@ -31,6 +31,9 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -43,6 +46,7 @@
 #include <memory>
 #include <pthread.h>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -486,6 +490,24 @@ int main(int argc, char* argv[])
     const QByteArray socketUtf8 = parser.value(socketOption).toUtf8();
     const std::string preferredSocket(socketUtf8.constData(), static_cast<std::size_t>(socketUtf8.size()));
 
+    // Load config.json before backend/compositor initialization so startup-only
+    // settings such as render.primaryGpu and render.explicitSync take effect immediately.
+    Phosphor::PhosphorConfigManager configManager(parser.value(configOption));
+    {
+        std::vector<Phosphor::ConfigBindEntry> cliBinds;
+        cliBinds.reserve(userBinds.size());
+        for (std::size_t i = 0; i < userBinds.size(); ++i) {
+            Phosphor::ConfigBindEntry entry;
+            entry.id = "cli-bind-" + std::to_string(i);
+            entry.mods = userBinds[i].mods;
+            entry.keysym = userBinds[i].keysym;
+            entry.command = userBinds[i].command;
+            cliBinds.push_back(std::move(entry));
+        }
+        configManager.setCliBinds(std::move(cliBinds));
+        (void)configManager.reload();
+    }
+
     Phosphor::GpuDevice gpuDevice;
     Phosphor::Renderer renderer;
 
@@ -496,6 +518,8 @@ int main(int argc, char* argv[])
         Phosphor::DrmBackendOptions drmOpts;
         if (parser.isSet(drmCardOption)) {
             drmOpts.preferredCardPath = parser.value(drmCardOption).toUtf8().toStdString();
+        } else if (!configManager.data().render.primaryGpu.empty()) {
+            drmOpts.preferredCardPath = configManager.data().render.primaryGpu;
         }
         backend = std::make_unique<Phosphor::DrmBackend>(std::move(drmOpts));
     } else {
@@ -514,6 +538,7 @@ int main(int argc, char* argv[])
     compositor.setTestMode(parser.isSet(testModeOption));
     compositor.setDebugRenderMode(initialDebugMode);
     compositor.setFocusPolicy(focusPolicy);
+    compositor.setRenderCompatibilityConfig(configManager.data().render);
 
     if (!compositor.init(std::move(backend), preferredSocket)) {
         QTextStream(stderr) << "Failed to initialize Phosphor compositor (backend=" << backendName << ")\n";
@@ -547,22 +572,6 @@ int main(int argc, char* argv[])
         });
     renderer.attachCompositor(compositor);
 
-    Phosphor::PhosphorConfigManager configManager(parser.value(configOption));
-    {
-        std::vector<Phosphor::ConfigBindEntry> cliBinds;
-        cliBinds.reserve(userBinds.size());
-        for (std::size_t i = 0; i < userBinds.size(); ++i) {
-            Phosphor::ConfigBindEntry entry;
-            entry.id = "cli-bind-" + std::to_string(i);
-            entry.mods = userBinds[i].mods;
-            entry.keysym = userBinds[i].keysym;
-            entry.command = userBinds[i].command;
-            cliBinds.push_back(std::move(entry));
-        }
-        configManager.setCliBinds(std::move(cliBinds));
-        (void)configManager.reload();
-    }
-
     const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
     const QString ipcSocketPath = resolveIpcSocketPath(waylandDisplayName);
 
@@ -577,6 +586,7 @@ int main(int argc, char* argv[])
     sessionOpts.idleDpmsTimeoutSec = configManager.data().idleDpmsTimeoutSec;
     sessionOpts.exportEnvironment = fullSession;
     sessionOpts.enableAutostart = fullSession;
+    sessionOpts.enableStartupCommands = fullSession;
     sessionOpts.connectLogind = fullSession;
     sessionOpts.enableScreenSaverBridge = fullSession;
     Phosphor::SessionManager sessionManager(&compositor, std::move(sessionOpts));
@@ -688,12 +698,90 @@ int main(int argc, char* argv[])
     Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
     configIpcTarget.setPluginHost(&pluginHost);
     bindsIpcTarget.setPluginHost(&pluginHost);
-    configIpcTarget.setOnReloadedCallback([&bindsIpcTarget]() {
-        bindsIpcTarget.emitReloaded();
-    });
-    bindsIpcTarget.setOnReloadedCallback([&configIpcTarget](bool ok) {
-        configIpcTarget.emitReloaded(ok);
-    });
+    // Watch config.json (or its parent / nearest existing ancestor directory when
+    // absent at startup) and trigger a debounced reload only when config.json's
+    // stat fingerprint actually changed since the last load/IPC reload.
+    struct ConfigFileFingerprint
+    {
+        bool exists = false;
+        dev_t dev = 0;
+        ino_t ino = 0;
+        off_t size = 0;
+        time_t mtimeSec = 0;
+        long mtimeNsec = 0;
+
+        bool operator==(const ConfigFileFingerprint&) const noexcept = default;
+    };
+    const QString watchedConfigPath = configManager.configPath();
+    const QString watchedConfigDir = QFileInfo(watchedConfigPath).absolutePath();
+    auto readConfigFingerprint = [&watchedConfigPath]() -> ConfigFileFingerprint {
+        ConfigFileFingerprint fp;
+        if (watchedConfigPath.isEmpty()) {
+            return fp;
+        }
+        const QByteArray nativePath = QFile::encodeName(watchedConfigPath);
+        struct stat st{};
+        if (::stat(nativePath.constData(), &st) == 0) {
+            fp.exists = true;
+            fp.dev = st.st_dev;
+            fp.ino = st.st_ino;
+            fp.size = st.st_size;
+            fp.mtimeSec = st.st_mtim.tv_sec;
+            fp.mtimeNsec = st.st_mtim.tv_nsec;
+        }
+        return fp;
+    };
+    ConfigFileFingerprint lastLoadedConfigFp = readConfigFingerprint();
+    QFileSystemWatcher configWatcher;
+    QString watchedAncestorDir;
+    QTimer configReloadDebounce;
+    configReloadDebounce.setSingleShot(true);
+    configReloadDebounce.setInterval(150);
+    auto ensureConfigWatchPaths = [&]() {
+        if (!watchedConfigDir.isEmpty() && QFileInfo::exists(watchedConfigDir)) {
+            if (!watchedAncestorDir.isEmpty()) {
+                (void)configWatcher.removePath(watchedAncestorDir);
+                watchedAncestorDir.clear();
+            }
+            if (!configWatcher.directories().contains(watchedConfigDir)) {
+                (void)configWatcher.addPath(watchedConfigDir);
+            }
+            if (!watchedConfigPath.isEmpty() && QFileInfo::exists(watchedConfigPath)
+                && !configWatcher.files().contains(watchedConfigPath)) {
+                (void)configWatcher.addPath(watchedConfigPath);
+            }
+            return;
+        }
+        if (watchedConfigDir.isEmpty()) {
+            return;
+        }
+        // Walk up to the nearest existing ancestor so creating the config dir later activates the watcher.
+        QDir probe(watchedConfigDir);
+        while (!probe.exists() && probe.cdUp()) { }
+        const QString ancestor = probe.exists() ? probe.absolutePath() : QString();
+        if (!ancestor.isEmpty() && ancestor != watchedAncestorDir) {
+            if (!watchedAncestorDir.isEmpty()) {
+                (void)configWatcher.removePath(watchedAncestorDir);
+            }
+            if (configWatcher.addPath(ancestor)) {
+                watchedAncestorDir = ancestor;
+            }
+        }
+    };
+    ensureConfigWatchPaths();
+
+    configIpcTarget.setOnReloadedCallback(
+        [&bindsIpcTarget, &lastLoadedConfigFp, &readConfigFingerprint, &ensureConfigWatchPaths]() {
+            lastLoadedConfigFp = readConfigFingerprint();
+            ensureConfigWatchPaths();
+            bindsIpcTarget.emitReloaded();
+        });
+    bindsIpcTarget.setOnReloadedCallback(
+        [&configIpcTarget, &lastLoadedConfigFp, &readConfigFingerprint, &ensureConfigWatchPaths](bool ok) {
+            lastLoadedConfigFp = readConfigFingerprint();
+            ensureConfigWatchPaths();
+            configIpcTarget.emitReloaded(ok);
+        });
 
     (void)ipcRouter.registerTarget(QStringLiteral("outputs"), &outputsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("windows"), &windowsIpcTarget);
@@ -744,6 +832,34 @@ int main(int argc, char* argv[])
     compositor.setBindActionHooks(bindActionHooks);
 
     (void)sessionManager.start();
+    if (fullSession) {
+        sessionManager.runStartupCommands();
+    }
+
+    QObject::connect(&configWatcher, &QFileSystemWatcher::fileChanged, &app, [&](const QString&) {
+        ensureConfigWatchPaths();
+        if (configManager.data().configWatchReload && !compositor.isSessionLocked()
+            && readConfigFingerprint() != lastLoadedConfigFp) {
+            configReloadDebounce.start();
+        }
+    });
+    QObject::connect(&configWatcher, &QFileSystemWatcher::directoryChanged, &app, [&](const QString&) {
+        ensureConfigWatchPaths();
+        if (configManager.data().configWatchReload && !compositor.isSessionLocked()
+            && readConfigFingerprint() != lastLoadedConfigFp) {
+            configReloadDebounce.start();
+        }
+    });
+    QObject::connect(&configReloadDebounce, &QTimer::timeout, &app, [&]() {
+        ensureConfigWatchPaths();
+        if (!configManager.data().configWatchReload || compositor.isSessionLocked()) {
+            return;
+        }
+        if (readConfigFingerprint() == lastLoadedConfigFp) {
+            return;
+        }
+        (void)configIpcTarget.reload();
+    });
 
     // Handle SIGINT and SIGTERM through libwayland's signalfd event source on
     // the main thread (completely async-signal-safe).
@@ -752,25 +868,38 @@ int main(int argc, char* argv[])
     wl_event_source* sigTermSource =
         wl_event_loop_add_signal(compositor.display().eventLoop(), SIGTERM, &onTerminationSignal, nullptr);
 
+    // Periodic 60 Hz frame tick executing the full render pipeline, stepping down
+    // to 10 Hz when render.vfrIdle is enabled and the scene is completely idle.
+    QTimer frameTimer;
+    frameTimer.setInterval(16);
+    auto setFrameInterval = [&frameTimer](int intervalMs) {
+        if (frameTimer.interval() != intervalMs) {
+            frameTimer.setInterval(intervalMs);
+        }
+    };
+
     // Integrate libwayland-server's wl_event_loop into Qt's main event loop.
     QSocketNotifier wlNotifier(compositor.display().eventLoopFd(), QSocketNotifier::Read);
-    QObject::connect(&wlNotifier, &QSocketNotifier::activated, &app, [&compositor]() {
+    QObject::connect(&wlNotifier, &QSocketNotifier::activated, &app, [&compositor, &setFrameInterval]() {
+        setFrameInterval(16);
         compositor.display().dispatchPending(0);
     });
 
     // Zero-delay coalesced render trigger for host frame-ready wakeups.
     QTimer hostWakeTimer;
     hostWakeTimer.setSingleShot(true);
-    QObject::connect(&hostWakeTimer, &QTimer::timeout, &app, [&compositor, &renderer, &monotonicNowMs]() {
-        compositor.display().dispatchPending(0);
-        if (Phosphor::IBackend* b = compositor.backend()) {
-            if (!b->dispatchEvents()) {
-                QCoreApplication::quit();
-                return;
-            }
-        }
-        (void)renderer.renderFrame(compositor, monotonicNowMs());
-    });
+    QObject::connect(&hostWakeTimer, &QTimer::timeout, &app,
+                     [&compositor, &renderer, &monotonicNowMs, &setFrameInterval]() {
+                         setFrameInterval(16);
+                         compositor.display().dispatchPending(0);
+                         if (Phosphor::IBackend* b = compositor.backend()) {
+                             if (!b->dispatchEvents()) {
+                                 QCoreApplication::quit();
+                                 return;
+                             }
+                         }
+                         (void)renderer.renderFrame(compositor, monotonicNowMs());
+                     });
 
     FrameWakeContext wakeCtx{&hostWakeTimer};
     std::unique_ptr<QSocketNotifier> backendNotifier;
@@ -780,30 +909,36 @@ int main(int argc, char* argv[])
         if (b->eventFd() >= 0) {
             backendNotifier = std::make_unique<QSocketNotifier>(b->eventFd(), QSocketNotifier::Read);
             QSocketNotifier* notifierPtr = backendNotifier.get();
-            QObject::connect(notifierPtr, &QSocketNotifier::activated, &app, [&compositor, notifierPtr]() {
-                if (Phosphor::IBackend* bk = compositor.backend()) {
-                    if (!bk->dispatchEvents()) {
-                        notifierPtr->setEnabled(false);
-                        QCoreApplication::quit();
-                    }
-                }
-            });
+            QObject::connect(notifierPtr, &QSocketNotifier::activated, &app,
+                             [&compositor, notifierPtr, &setFrameInterval]() {
+                                 setFrameInterval(16);
+                                 if (Phosphor::IBackend* bk = compositor.backend()) {
+                                     if (!bk->dispatchEvents()) {
+                                         notifierPtr->setEnabled(false);
+                                         QCoreApplication::quit();
+                                     }
+                                 }
+                             });
         }
     }
 
-    // Periodic 60 Hz frame tick executing the full render pipeline.
-    QTimer frameTimer;
-    frameTimer.setInterval(16);
-    QObject::connect(&frameTimer, &QTimer::timeout, &app, [&compositor, &renderer, &monotonicNowMs]() {
-        compositor.display().dispatchPending(0);
-        if (Phosphor::IBackend* b = compositor.backend()) {
-            if (!b->dispatchEvents()) {
-                QCoreApplication::quit();
-                return;
-            }
-        }
-        (void)renderer.renderFrame(compositor, monotonicNowMs());
-    });
+    QObject::connect(&frameTimer, &QTimer::timeout, &app,
+                     [&compositor, &renderer, &monotonicNowMs, &setFrameInterval]() {
+                         compositor.display().dispatchPending(0);
+                         if (Phosphor::IBackend* b = compositor.backend()) {
+                             if (!b->dispatchEvents()) {
+                                 QCoreApplication::quit();
+                                 return;
+                             }
+                         }
+                         const std::uint32_t rendered = renderer.renderFrame(compositor, monotonicNowMs());
+                         if (compositor.renderCompatibilityConfig().vfrIdle && rendered == 0
+                             && !compositor.hasActiveEffects() && !compositor.hasPendingCaptures()) {
+                             setFrameInterval(100);
+                         } else {
+                             setFrameInterval(16);
+                         }
+                     });
     frameTimer.start();
 
     // Render initial background frame so captureOutput() and host windows show immediately.
@@ -826,6 +961,9 @@ int main(int argc, char* argv[])
     }
 
     const int exitCode = app.exec();
+    configReloadDebounce.stop();
+    configIpcTarget.setOnReloadedCallback({});
+    bindsIpcTarget.setOnReloadedCallback({});
     frameTimer.stop();
     hostWakeTimer.stop();
     wlNotifier.setEnabled(false);

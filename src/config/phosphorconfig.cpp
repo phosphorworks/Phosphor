@@ -10,6 +10,7 @@
 #include <QColor>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -1542,6 +1543,196 @@ bool PhosphorConfigManager::reload()
         }
     }
 
+    // 11. Gestures and screen hot corners (Tier 2C).
+    if (root.contains(QLatin1String("gestures"))) {
+        const QJsonValue gestVal = root.value(QLatin1String("gestures"));
+        if (!gestVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object gestures section";
+        } else {
+            const QJsonObject gObj = gestVal.toObject();
+            auto parseSwipeField = [&](QLatin1String key, SwipeGestureAction& dst) {
+                if (gObj.value(key).isString()) {
+                    const QByteArray raw = gObj.value(key).toString().toUtf8();
+                    SwipeGestureAction parsed = SwipeGestureAction::None;
+                    if (parseSwipeGestureAction(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                                parsed)) {
+                        dst = parsed;
+                    } else {
+                        qCWarning(lcPhosphorConfig) << "Ignoring invalid gestures." << key;
+                    }
+                }
+            };
+            auto parseCornerField = [&](const QJsonObject& src, QLatin1String key, HotCornerAction& dst) {
+                if (src.value(key).isString()) {
+                    const QByteArray raw = src.value(key).toString().toUtf8();
+                    HotCornerAction parsed = HotCornerAction::None;
+                    if (parseHotCornerAction(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                             parsed)) {
+                        dst = parsed;
+                    } else {
+                        qCWarning(lcPhosphorConfig) << "Ignoring invalid hot-corner action for" << key;
+                    }
+                }
+            };
+            parseSwipeField(QLatin1String("swipe3Horizontal"), next.gestures.swipe3Horizontal);
+            parseSwipeField(QLatin1String("swipe3Vertical"), next.gestures.swipe3Vertical);
+            parseSwipeField(QLatin1String("swipe4Horizontal"), next.gestures.swipe4Horizontal);
+            parseSwipeField(QLatin1String("swipe4Vertical"), next.gestures.swipe4Vertical);
+            if (gObj.contains(QLatin1String("swipeDistancePx"))) {
+                (void)parseClampedInt(gObj.value(QLatin1String("swipeDistancePx")), 40, 400,
+                                      next.gestures.swipeDistancePx);
+            }
+            if (gObj.value(QLatin1String("invertHorizontal")).isBool()) {
+                next.gestures.invertHorizontal = gObj.value(QLatin1String("invertHorizontal")).toBool();
+            }
+            if (gObj.value(QLatin1String("invertVertical")).isBool()) {
+                next.gestures.invertVertical = gObj.value(QLatin1String("invertVertical")).toBool();
+            }
+            if (gObj.value(QLatin1String("dndEdgeWorkspaceSwitch")).isBool()) {
+                next.gestures.dndEdgeWorkspaceSwitch = gObj.value(QLatin1String("dndEdgeWorkspaceSwitch")).toBool();
+            }
+            if (gObj.contains(QLatin1String("dndEdgeDelayMs"))) {
+                std::int32_t d = 450;
+                if (parseClampedInt(gObj.value(QLatin1String("dndEdgeDelayMs")), 100, 2000, d)) {
+                    next.gestures.dndEdgeDelayMs = static_cast<std::uint32_t>(d);
+                }
+            }
+            const QJsonObject cornersObj = gObj.value(QLatin1String("hotCorners")).isObject()
+                ? gObj.value(QLatin1String("hotCorners")).toObject()
+                : gObj;
+            parseCornerField(cornersObj, QLatin1String("topLeft"), next.gestures.topLeft);
+            parseCornerField(cornersObj, QLatin1String("topRight"), next.gestures.topRight);
+            parseCornerField(cornersObj, QLatin1String("bottomLeft"), next.gestures.bottomLeft);
+            parseCornerField(cornersObj, QLatin1String("bottomRight"), next.gestures.bottomRight);
+            if (gObj.contains(QLatin1String("hotCornerDelayMs"))) {
+                std::int32_t d = 150;
+                if (parseClampedInt(gObj.value(QLatin1String("hotCornerDelayMs")), 0, 2000, d)) {
+                    next.gestures.hotCornerDelayMs = static_cast<std::uint32_t>(d);
+                }
+            }
+            if (gObj.contains(QLatin1String("hotCornerBarrierPx"))) {
+                (void)parseClampedInt(gObj.value(QLatin1String("hotCornerBarrierPx")), 0, 64,
+                                      next.gestures.hotCornerBarrierPx);
+            }
+        }
+    }
+
+    // 12. Startup commands and environment (Tier 2C).
+    if (root.contains(QLatin1String("startup"))) {
+        const QJsonValue stVal = root.value(QLatin1String("startup"));
+        if (!stVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object startup section";
+        } else {
+            const QJsonObject stObj = stVal.toObject();
+            auto parseCommandList = [](const QJsonValue& listVal, QList<QStringList>& outList) {
+                if (!listVal.isArray()) {
+                    return;
+                }
+                for (const QJsonValue& item : listVal.toArray()) {
+                    QStringList argv;
+                    if (item.isArray()) {
+                        for (const QJsonValue& tok : item.toArray()) {
+                            const QString s = tok.toString();
+                            if (!s.isEmpty()) {
+                                argv.append(s);
+                            }
+                        }
+                    } else if (item.isString()) {
+                        for (const QString& tok : QProcess::splitCommand(item.toString())) {
+                            if (!tok.isEmpty()) {
+                                argv.append(tok);
+                            }
+                        }
+                    }
+                    if (!argv.isEmpty()) {
+                        outList.append(std::move(argv));
+                    }
+                }
+            };
+            parseCommandList(stObj.contains(QLatin1String("execOnce")) ? stObj.value(QLatin1String("execOnce"))
+                                                                       : stObj.value(QLatin1String("exec_once")),
+                             next.startup.execOnce);
+            parseCommandList(stObj.contains(QLatin1String("execOnReload")) ? stObj.value(QLatin1String("execOnReload"))
+                                                                           : stObj.value(QLatin1String("exec")),
+                             next.startup.execOnReload);
+            if (stObj.value(QLatin1String("xdgAutostart")).isBool()) {
+                next.startup.xdgAutostart = stObj.value(QLatin1String("xdgAutostart")).toBool();
+            }
+            const QJsonValue envVal = stObj.contains(QLatin1String("environment"))
+                ? stObj.value(QLatin1String("environment"))
+                : stObj.value(QLatin1String("env"));
+            if (envVal.isObject()) {
+                const QJsonObject envObj = envVal.toObject();
+                for (auto it = envObj.constBegin(); it != envObj.constEnd(); ++it) {
+                    const QString key = it.key().trimmed();
+                    if (!SessionManager::isValidUserEnvironmentName(key)) {
+                        qCWarning(lcPhosphorConfig) << "Ignoring invalid startup.environment variable name:" << key;
+                        continue;
+                    }
+                    if (!it.value().isString()) {
+                        qCWarning(lcPhosphorConfig) << "Ignoring non-string startup.environment value for:" << key;
+                        continue;
+                    }
+                    const QString val = it.value().toString();
+                    if (val.contains(QChar(u'\0'))) {
+                        qCWarning(lcPhosphorConfig) << "Ignoring NUL-containing startup.environment value for:" << key;
+                        continue;
+                    }
+                    next.startup.environment.insert(key, val);
+                }
+            }
+        }
+    }
+
+    // 13. Screencast privacy rules (Tier 2C).
+    if (root.contains(QLatin1String("privacy"))) {
+        const QJsonValue privVal = root.value(QLatin1String("privacy"));
+        if (!privVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object privacy section";
+        } else {
+            const QJsonObject privObj = privVal.toObject();
+            const QJsonValue blkVal = privObj.contains(QLatin1String("screencastBlockAppIds"))
+                ? privObj.value(QLatin1String("screencastBlockAppIds"))
+                : privObj.value(QLatin1String("blockOutFromScreencast"));
+            if (blkVal.isArray()) {
+                for (const QJsonValue& item : blkVal.toArray()) {
+                    if (item.isString()) {
+                        const QString trimmed = item.toString().trimmed();
+                        if (!trimmed.isEmpty() && trimmed.size() <= 128
+                            && !next.privacy.screencastBlockAppIds.contains(trimmed)) {
+                            next.privacy.screencastBlockAppIds.append(trimmed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 14. GPU and rendering compatibility settings (Tier 2C).
+    if (root.contains(QLatin1String("render"))) {
+        const QJsonValue renVal = root.value(QLatin1String("render"));
+        if (!renVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object render section";
+        } else {
+            const QJsonObject rObj = renVal.toObject();
+            if (rObj.value(QLatin1String("primaryGpu")).isString()) {
+                next.render.primaryGpu = rObj.value(QLatin1String("primaryGpu")).toString().trimmed().toStdString();
+            }
+            if (rObj.value(QLatin1String("directScanout")).isBool()) {
+                next.render.directScanout = rObj.value(QLatin1String("directScanout")).toBool();
+            }
+            if (rObj.value(QLatin1String("explicitSync")).isBool()) {
+                next.render.explicitSync = rObj.value(QLatin1String("explicitSync")).toBool();
+            }
+            if (rObj.value(QLatin1String("vfrIdle")).isBool()) {
+                next.render.vfrIdle = rObj.value(QLatin1String("vfrIdle")).toBool();
+            }
+        }
+    }
+    if (root.value(QLatin1String("configWatchReload")).isBool()) {
+        next.configWatchReload = root.value(QLatin1String("configWatchReload")).toBool();
+    }
+
     m_data = std::move(next);
     m_usingDefaults = false;
     m_hasLoadedValidConfig = true;
@@ -1662,6 +1853,16 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setFocusConfig(effectiveFocus);
     compositor.setInputDeviceConfigs(m_data.inputDevices);
     compositor.setCursorConfig(m_data.cursor);
+    compositor.setGestureConfig(m_data.gestures);
+    {
+        std::vector<std::string> blocked;
+        blocked.reserve(static_cast<std::size_t>(m_data.privacy.screencastBlockAppIds.size()));
+        for (const QString& pat : m_data.privacy.screencastBlockAppIds) {
+            blocked.push_back(pat.toStdString());
+        }
+        compositor.setScreencastBlockAppIds(std::move(blocked));
+    }
+    compositor.setRenderCompatibilityConfig(m_data.render);
 
     const KeyboardConfig& currentKb = compositor.input().keyboardConfig();
     if (currentKb.rules != m_data.keyboard.rules || currentKb.model != m_data.keyboard.model
@@ -1711,6 +1912,9 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         session->setIdleLockTimeoutSec(m_data.idleLockTimeoutSec);
         session->setIdleDpmsTimeoutSec(m_data.idleDpmsTimeoutSec);
         session->setCursorEnvironment(QString::fromStdString(m_data.cursor.theme), m_data.cursor.size);
+        session->setExtraEnvironment(m_data.startup.environment);
+        session->setStartupCommands(m_data.startup.execOnce, m_data.startup.execOnReload);
+        session->setXdgAutostartEnabled(m_data.startup.xdgAutostart);
     }
 }
 
@@ -2028,23 +2232,573 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         outputsList.append(om);
     }
 
+    QVariantMap gest;
+    gest.insert(QStringLiteral("swipe3Horizontal"),
+                QString::fromLatin1(swipeGestureActionName(m_data.gestures.swipe3Horizontal)));
+    gest.insert(QStringLiteral("swipe3Vertical"),
+                QString::fromLatin1(swipeGestureActionName(m_data.gestures.swipe3Vertical)));
+    gest.insert(QStringLiteral("swipe4Horizontal"),
+                QString::fromLatin1(swipeGestureActionName(m_data.gestures.swipe4Horizontal)));
+    gest.insert(QStringLiteral("swipe4Vertical"),
+                QString::fromLatin1(swipeGestureActionName(m_data.gestures.swipe4Vertical)));
+    gest.insert(QStringLiteral("swipeDistancePx"), m_data.gestures.swipeDistancePx);
+    gest.insert(QStringLiteral("invertHorizontal"), m_data.gestures.invertHorizontal);
+    gest.insert(QStringLiteral("invertVertical"), m_data.gestures.invertVertical);
+    gest.insert(QStringLiteral("dndEdgeWorkspaceSwitch"), m_data.gestures.dndEdgeWorkspaceSwitch);
+    gest.insert(QStringLiteral("dndEdgeDelayMs"), static_cast<int>(m_data.gestures.dndEdgeDelayMs));
+    {
+        QVariantMap hc;
+        hc.insert(QStringLiteral("topLeft"), QString::fromLatin1(hotCornerActionName(m_data.gestures.topLeft)));
+        hc.insert(QStringLiteral("topRight"), QString::fromLatin1(hotCornerActionName(m_data.gestures.topRight)));
+        hc.insert(QStringLiteral("bottomLeft"), QString::fromLatin1(hotCornerActionName(m_data.gestures.bottomLeft)));
+        hc.insert(QStringLiteral("bottomRight"), QString::fromLatin1(hotCornerActionName(m_data.gestures.bottomRight)));
+        gest.insert(QStringLiteral("hotCorners"), hc);
+    }
+    gest.insert(QStringLiteral("hotCornerDelayMs"), static_cast<int>(m_data.gestures.hotCornerDelayMs));
+    gest.insert(QStringLiteral("hotCornerBarrierPx"), m_data.gestures.hotCornerBarrierPx);
+
+    QVariantMap startMap;
+    {
+        QVariantList onceList;
+        for (const QStringList& cmd : m_data.startup.execOnce) {
+            onceList.append(cmd);
+        }
+        startMap.insert(QStringLiteral("execOnce"), onceList);
+        QVariantList reloadList;
+        for (const QStringList& cmd : m_data.startup.execOnReload) {
+            reloadList.append(cmd);
+        }
+        startMap.insert(QStringLiteral("execOnReload"), reloadList);
+        startMap.insert(QStringLiteral("xdgAutostart"), m_data.startup.xdgAutostart);
+        QVariantMap envMap;
+        for (auto it = m_data.startup.environment.cbegin(); it != m_data.startup.environment.cend(); ++it) {
+            envMap.insert(it.key(), it.value());
+        }
+        startMap.insert(QStringLiteral("environment"), envMap);
+    }
+
+    QVariantMap privMap;
+    privMap.insert(QStringLiteral("screencastBlockAppIds"), m_data.privacy.screencastBlockAppIds);
+
+    QVariantMap renMap;
+    renMap.insert(QStringLiteral("primaryGpu"), QString::fromStdString(m_data.render.primaryGpu));
+    renMap.insert(QStringLiteral("directScanout"), m_data.render.directScanout);
+    renMap.insert(QStringLiteral("explicitSync"), m_data.render.explicitSync);
+    renMap.insert(QStringLiteral("vfrIdle"), m_data.render.vfrIdle);
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
     root.insert(QStringLiteral("lastError"), m_lastError);
+    root.insert(QStringLiteral("configWatchReload"), m_data.configWatchReload);
     root.insert(QStringLiteral("accessibility"), a11y);
     root.insert(QStringLiteral("cursor"), cur);
     root.insert(QStringLiteral("decorations"), dec);
     root.insert(QStringLiteral("display"), disp);
+    root.insert(QStringLiteral("gestures"), gest);
     root.insert(QStringLiteral("outputs"), outputsList);
     root.insert(QStringLiteral("effects"), fx);
     root.insert(QStringLiteral("input"), inp);
     root.insert(QStringLiteral("plugins"), plug);
+    root.insert(QStringLiteral("privacy"), privMap);
+    root.insert(QStringLiteral("render"), renMap);
+    root.insert(QStringLiteral("startup"), startMap);
     root.insert(QStringLiteral("workspaces"), wsMap);
     root.insert(QStringLiteral("xwayland"), xw);
     root.insert(QStringLiteral("session"), sess);
     root.insert(QStringLiteral("bindCount"), static_cast<int>(m_data.binds.size() + m_cliBinds.size()));
     return root;
+}
+
+QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, const QString& sourceLabel)
+{
+    QVariantList errors;
+    QVariantList warnings;
+    auto addDiag = [](QVariantList& list, const QString& path, const QString& severity, const QString& message) {
+        QVariantMap d;
+        d.insert(QStringLiteral("path"), path);
+        d.insert(QStringLiteral("severity"), severity);
+        d.insert(QStringLiteral("message"), message);
+        list.append(d);
+    };
+
+    QJsonParseError parseErr{};
+    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        addDiag(errors, QStringLiteral("$"), QStringLiteral("error"),
+                parseErr.error != QJsonParseError::NoError ? parseErr.errorString()
+                                                           : QStringLiteral("Root JSON value must be an object."));
+        QVariantMap out;
+        out.insert(QStringLiteral("valid"), false);
+        out.insert(QStringLiteral("path"), sourceLabel);
+        out.insert(QStringLiteral("errors"), errors);
+        out.insert(QStringLiteral("warnings"), warnings);
+        return out;
+    }
+
+    const QJsonObject root = doc.object();
+    const QStringList knownKeys{
+        QStringLiteral("decorations"), QStringLiteral("input"),      QStringLiteral("cursor"),
+        QStringLiteral("binds"),       QStringLiteral("switches"),   QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),    QStringLiteral("session"),    QStringLiteral("startup"),
+        QStringLiteral("privacy"),     QStringLiteral("render"),     QStringLiteral("effects"),
+        QStringLiteral("display"),     QStringLiteral("outputs"),    QStringLiteral("accessibility"),
+        QStringLiteral("plugins"),     QStringLiteral("workspaces"), QStringLiteral("configWatchReload"),
+    };
+    for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
+        if (!knownKeys.contains(it.key())) {
+            addDiag(warnings, it.key(), QStringLiteral("warning"),
+                    QStringLiteral("Unknown top-level configuration section."));
+        }
+    }
+
+    const QStringList objectSections{
+        QStringLiteral("decorations"), QStringLiteral("input"),      QStringLiteral("cursor"),
+        QStringLiteral("gestures"),    QStringLiteral("xwayland"),   QStringLiteral("session"),
+        QStringLiteral("startup"),     QStringLiteral("privacy"),    QStringLiteral("render"),
+        QStringLiteral("effects"),     QStringLiteral("display"),    QStringLiteral("accessibility"),
+        QStringLiteral("plugins"),     QStringLiteral("workspaces"),
+    };
+    for (const QString& key : objectSections) {
+        if (root.contains(key) && !root.value(key).isObject()) {
+            addDiag(errors, key, QStringLiteral("error"), QStringLiteral("Expected a JSON object."));
+        }
+    }
+    const QStringList arraySections{QStringLiteral("binds"), QStringLiteral("switches"), QStringLiteral("outputs")};
+    for (const QString& key : arraySections) {
+        if (root.contains(key) && !root.value(key).isArray()) {
+            addDiag(errors, key, QStringLiteral("error"), QStringLiteral("Expected a JSON array."));
+        }
+    }
+    if (root.contains(QLatin1String("configWatchReload")) && !root.value(QLatin1String("configWatchReload")).isBool()) {
+        addDiag(errors, QStringLiteral("configWatchReload"), QStringLiteral("error"),
+                QStringLiteral("Expected a boolean value."));
+    }
+
+    auto validateBindPayload = [&](const QJsonObject& obj, const QString& pfx) {
+        bool hasAction = false;
+        if (obj.contains(QLatin1String("action"))) {
+            const QJsonValue av = obj.value(QLatin1String("action"));
+            if (!av.isString()) {
+                addDiag(errors, pfx + QStringLiteral(".action"), QStringLiteral("error"),
+                        QStringLiteral("Expected a string action name."));
+            } else {
+                const std::string act = av.toString().trimmed().toStdString();
+                if (!act.empty()) {
+                    if (isValidCompositorAction(act)) {
+                        hasAction = true;
+                    } else {
+                        addDiag(errors, pfx + QStringLiteral(".action"), QStringLiteral("error"),
+                                QStringLiteral("Unknown or invalid compositor action."));
+                    }
+                }
+            }
+        }
+        bool hasCommand = false;
+        if (obj.contains(QLatin1String("command"))) {
+            const QJsonValue cv = obj.value(QLatin1String("command"));
+            if (cv.isString()) {
+                for (const QString& tok : QProcess::splitCommand(cv.toString())) {
+                    if (!tok.isEmpty()) {
+                        hasCommand = true;
+                        break;
+                    }
+                }
+            } else if (cv.isArray()) {
+                for (const QJsonValue& item : cv.toArray()) {
+                    if (!item.isString()) {
+                        addDiag(errors, pfx + QStringLiteral(".command"), QStringLiteral("error"),
+                                QStringLiteral("Command array elements must be strings."));
+                        break;
+                    }
+                    if (!item.toString().isEmpty()) {
+                        hasCommand = true;
+                    }
+                }
+            } else {
+                addDiag(errors, pfx + QStringLiteral(".command"), QStringLiteral("error"),
+                        QStringLiteral("Command must be a string or an array of strings."));
+            }
+        }
+        if (!hasAction && !hasCommand) {
+            addDiag(errors, pfx, QStringLiteral("error"),
+                    QStringLiteral("Bind must specify a valid compositor action or a non-empty command."));
+        }
+    };
+
+    if (root.value(QLatin1String("binds")).isArray()) {
+        const QJsonArray arr = root.value(QLatin1String("binds")).toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            const QString pfx = QStringLiteral("binds[%1]").arg(i);
+            if (!arr.at(i).isObject()) {
+                addDiag(errors, pfx, QStringLiteral("error"), QStringLiteral("Expected a bind object."));
+                continue;
+            }
+            const QJsonObject obj = arr.at(i).toObject();
+            const std::string combo = obj.value(QLatin1String("combo")).toString().trimmed().toStdString();
+            BindTriggerKind tr = BindTriggerKind::Key;
+            std::uint32_t m = 0;
+            std::uint32_t sym = 0;
+            std::uint32_t btn = 0;
+            WheelDirection wh = WheelDirection::None;
+            SwitchEventKind sw = SwitchEventKind::None;
+            if (!parseBindTrigger(combo, tr, m, sym, btn, wh, sw)) {
+                addDiag(errors, pfx + QStringLiteral(".combo"), QStringLiteral("error"),
+                        QStringLiteral("Invalid bind trigger combination."));
+            }
+            if (obj.contains(QLatin1String("submap"))) {
+                const QJsonValue smv = obj.value(QLatin1String("submap"));
+                if (!smv.isString() || !isValidSubmapName(smv.toString().trimmed().toStdString())) {
+                    addDiag(errors, pfx + QStringLiteral(".submap"), QStringLiteral("error"),
+                            QStringLiteral("Invalid submap name."));
+                }
+            }
+            validateBindPayload(obj, pfx);
+        }
+    }
+
+    if (root.value(QLatin1String("switches")).isArray()) {
+        const QJsonArray arr = root.value(QLatin1String("switches")).toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            const QString pfx = QStringLiteral("switches[%1]").arg(i);
+            if (!arr.at(i).isObject()) {
+                addDiag(errors, pfx, QStringLiteral("error"), QStringLiteral("Expected a switch object."));
+                continue;
+            }
+            const QJsonObject obj = arr.at(i).toObject();
+            SwitchEventKind sw = SwitchEventKind::None;
+            if (!parseSwitchEventKind(obj.value(QLatin1String("switch")).toString().trimmed().toStdString(), sw)) {
+                addDiag(errors, pfx + QStringLiteral(".switch"), QStringLiteral("error"),
+                        QStringLiteral("Unknown hardware switch event."));
+            }
+            validateBindPayload(obj, pfx);
+        }
+    }
+
+    if (root.value(QLatin1String("gestures")).isObject()) {
+        const QJsonObject gObj = root.value(QLatin1String("gestures")).toObject();
+        for (const QLatin1String key : {QLatin1String("swipe3Horizontal"), QLatin1String("swipe3Vertical"),
+                                        QLatin1String("swipe4Horizontal"), QLatin1String("swipe4Vertical")}) {
+            if (gObj.contains(key)) {
+                SwipeGestureAction parsed = SwipeGestureAction::None;
+                const QJsonValue v = gObj.value(key);
+                if (!v.isString() || !parseSwipeGestureAction(v.toString().toStdString(), parsed)) {
+                    addDiag(errors, QStringLiteral("gestures.") + key, QStringLiteral("error"),
+                            QStringLiteral("Invalid swipe gesture action."));
+                }
+            }
+        }
+        for (const QLatin1String key : {QLatin1String("swipeDistancePx"), QLatin1String("dndEdgeDelayMs"),
+                                        QLatin1String("hotCornerDelayMs"), QLatin1String("hotCornerBarrierPx")}) {
+            if (gObj.contains(key)) {
+                const QJsonValue v = gObj.value(key);
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    addDiag(errors, QStringLiteral("gestures.") + key, QStringLiteral("error"),
+                            QStringLiteral("Expected a finite number."));
+                }
+            }
+        }
+        for (const QLatin1String key : {QLatin1String("invertHorizontal"), QLatin1String("invertVertical"),
+                                        QLatin1String("dndEdgeWorkspaceSwitch")}) {
+            if (gObj.contains(key) && !gObj.value(key).isBool()) {
+                addDiag(errors, QStringLiteral("gestures.") + key, QStringLiteral("error"),
+                        QStringLiteral("Expected a boolean value."));
+            }
+        }
+        if (gObj.contains(QLatin1String("hotCorners"))) {
+            const QJsonValue hcVal = gObj.value(QLatin1String("hotCorners"));
+            if (!hcVal.isObject()) {
+                addDiag(errors, QStringLiteral("gestures.hotCorners"), QStringLiteral("error"),
+                        QStringLiteral("Expected a JSON object."));
+            } else {
+                const QJsonObject hcObj = hcVal.toObject();
+                for (const QLatin1String key : {QLatin1String("topLeft"), QLatin1String("topRight"),
+                                                QLatin1String("bottomLeft"), QLatin1String("bottomRight")}) {
+                    if (hcObj.contains(key)) {
+                        HotCornerAction parsed = HotCornerAction::None;
+                        const QJsonValue v = hcObj.value(key);
+                        if (!v.isString() || !parseHotCornerAction(v.toString().toStdString(), parsed)) {
+                            addDiag(errors, QStringLiteral("gestures.hotCorners.") + key, QStringLiteral("error"),
+                                    QStringLiteral("Invalid hot-corner action."));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (const QLatin1String key : {QLatin1String("topLeft"), QLatin1String("topRight"),
+                                            QLatin1String("bottomLeft"), QLatin1String("bottomRight")}) {
+                if (gObj.contains(key)) {
+                    HotCornerAction parsed = HotCornerAction::None;
+                    const QJsonValue v = gObj.value(key);
+                    if (!v.isString() || !parseHotCornerAction(v.toString().toStdString(), parsed)) {
+                        addDiag(errors, QStringLiteral("gestures.") + key, QStringLiteral("error"),
+                                QStringLiteral("Invalid hot-corner action."));
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("startup")).isObject()) {
+        const QJsonObject stObj = root.value(QLatin1String("startup")).toObject();
+        auto validateCommandList = [&](const QString& key) {
+            if (!stObj.contains(key)) {
+                return;
+            }
+            const QJsonValue v = stObj.value(key);
+            if (!v.isArray()) {
+                addDiag(errors, QStringLiteral("startup.") + key, QStringLiteral("error"),
+                        QStringLiteral("Expected an array of commands."));
+                return;
+            }
+            const QJsonArray arr = v.toArray();
+            for (int i = 0; i < arr.size(); ++i) {
+                const QString itemPath = QStringLiteral("startup.%1[%2]").arg(key).arg(i);
+                const QJsonValue item = arr.at(i);
+                if (item.isString()) {
+                    if (QProcess::splitCommand(item.toString()).isEmpty()) {
+                        addDiag(errors, itemPath, QStringLiteral("error"),
+                                QStringLiteral("Command entry must not be empty."));
+                    }
+                } else if (item.isArray()) {
+                    const QJsonArray argv = item.toArray();
+                    bool hasTok = false;
+                    for (const QJsonValue& tok : argv) {
+                        if (!tok.isString()) {
+                            addDiag(errors, itemPath, QStringLiteral("error"),
+                                    QStringLiteral("Command array elements must be strings."));
+                            hasTok = true;
+                            break;
+                        }
+                        if (!tok.toString().isEmpty()) {
+                            hasTok = true;
+                        }
+                    }
+                    if (!hasTok) {
+                        addDiag(errors, itemPath, QStringLiteral("error"),
+                                QStringLiteral("Command entry must not be empty."));
+                    }
+                } else {
+                    addDiag(errors, itemPath, QStringLiteral("error"),
+                            QStringLiteral("Command entry must be a string or an array of strings."));
+                }
+            }
+        };
+        validateCommandList(QStringLiteral("execOnce"));
+        validateCommandList(QStringLiteral("exec_once"));
+        validateCommandList(QStringLiteral("execOnReload"));
+        validateCommandList(QStringLiteral("exec"));
+        if (stObj.contains(QLatin1String("xdgAutostart")) && !stObj.value(QLatin1String("xdgAutostart")).isBool()) {
+            addDiag(errors, QStringLiteral("startup.xdgAutostart"), QStringLiteral("error"),
+                    QStringLiteral("Expected a boolean value."));
+        }
+        const QString envKey = stObj.contains(QLatin1String("environment"))
+            ? QStringLiteral("environment")
+            : (stObj.contains(QLatin1String("env")) ? QStringLiteral("env") : QString());
+        if (!envKey.isEmpty()) {
+            const QJsonValue envVal = stObj.value(envKey);
+            if (!envVal.isObject()) {
+                addDiag(errors, QStringLiteral("startup.") + envKey, QStringLiteral("error"),
+                        QStringLiteral("Expected an object of KEY -> value strings."));
+            } else {
+                const QJsonObject envObj = envVal.toObject();
+                for (auto it = envObj.constBegin(); it != envObj.constEnd(); ++it) {
+                    const QString path = QStringLiteral("startup.%1.%2").arg(envKey, it.key());
+                    if (!SessionManager::isValidUserEnvironmentName(it.key().trimmed())) {
+                        addDiag(errors, path, QStringLiteral("error"),
+                                QStringLiteral("Invalid or reserved environment variable name."));
+                    }
+                    if (!it.value().isString()) {
+                        addDiag(errors, path, QStringLiteral("error"),
+                                QStringLiteral("Environment value must be a string."));
+                    } else if (it.value().toString().contains(QChar(u'\0'))) {
+                        addDiag(errors, path, QStringLiteral("error"),
+                                QStringLiteral("Environment value must not contain NUL bytes."));
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("privacy")).isObject()) {
+        const QJsonObject privObj = root.value(QLatin1String("privacy")).toObject();
+        const QString blkKey = privObj.contains(QLatin1String("screencastBlockAppIds"))
+            ? QStringLiteral("screencastBlockAppIds")
+            : (privObj.contains(QLatin1String("blockOutFromScreencast")) ? QStringLiteral("blockOutFromScreencast")
+                                                                         : QString());
+        if (!blkKey.isEmpty()) {
+            const QJsonValue blkVal = privObj.value(blkKey);
+            if (!blkVal.isArray()) {
+                addDiag(errors, QStringLiteral("privacy.") + blkKey, QStringLiteral("error"),
+                        QStringLiteral("Expected an array of application ID strings."));
+            } else {
+                const QJsonArray arr = blkVal.toArray();
+                for (int i = 0; i < arr.size(); ++i) {
+                    const QString itemPath = QStringLiteral("privacy.%1[%2]").arg(blkKey).arg(i);
+                    const QJsonValue item = arr.at(i);
+                    if (!item.isString()) {
+                        addDiag(errors, itemPath, QStringLiteral("error"), QStringLiteral("Expected a string app ID."));
+                    } else {
+                        const QString trimmed = item.toString().trimmed();
+                        if (trimmed.isEmpty() || trimmed.size() > 128) {
+                            addDiag(errors, itemPath, QStringLiteral("error"),
+                                    QStringLiteral("Application ID must be 1 to 128 characters."));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("render")).isObject()) {
+        const QJsonObject rObj = root.value(QLatin1String("render")).toObject();
+        if (rObj.contains(QLatin1String("primaryGpu")) && !rObj.value(QLatin1String("primaryGpu")).isString()) {
+            addDiag(errors, QStringLiteral("render.primaryGpu"), QStringLiteral("error"),
+                    QStringLiteral("Expected a DRM device path string."));
+        }
+        for (const QLatin1String key :
+             {QLatin1String("directScanout"), QLatin1String("explicitSync"), QLatin1String("vfrIdle")}) {
+            if (rObj.contains(key) && !rObj.value(key).isBool()) {
+                addDiag(errors, QStringLiteral("render.") + key, QStringLiteral("error"),
+                        QStringLiteral("Expected a boolean value."));
+            }
+        }
+    }
+
+    QVariantMap out;
+    out.insert(QStringLiteral("valid"), errors.isEmpty());
+    out.insert(QStringLiteral("path"), sourceLabel);
+    out.insert(QStringLiteral("errors"), errors);
+    out.insert(QStringLiteral("warnings"), warnings);
+    return out;
+}
+
+QVariantMap PhosphorConfigManager::validateFile(const QString& path) const
+{
+    const QString target = path.trimmed().isEmpty() ? m_configPath : path.trimmed();
+    const QFileInfo fi(target);
+    if (!fi.exists()) {
+        QVariantMap out;
+        out.insert(QStringLiteral("valid"), true);
+        out.insert(QStringLiteral("path"), target);
+        out.insert(QStringLiteral("errors"), QVariantList{});
+        QVariantMap w;
+        w.insert(QStringLiteral("path"), QStringLiteral("$"));
+        w.insert(QStringLiteral("severity"), QStringLiteral("warning"));
+        w.insert(QStringLiteral("message"), QStringLiteral("Configuration file does not exist yet; defaults apply."));
+        out.insert(QStringLiteral("warnings"), QVariantList{w});
+        return out;
+    }
+    if (!fi.isFile()) {
+        QVariantMap err;
+        err.insert(QStringLiteral("path"), QStringLiteral("$"));
+        err.insert(QStringLiteral("severity"), QStringLiteral("error"));
+        err.insert(QStringLiteral("message"), QStringLiteral("Configuration path must be a regular file."));
+        QVariantMap out;
+        out.insert(QStringLiteral("valid"), false);
+        out.insert(QStringLiteral("path"), target);
+        out.insert(QStringLiteral("errors"), QVariantList{err});
+        out.insert(QStringLiteral("warnings"), QVariantList{});
+        return out;
+    }
+    QFile file(target);
+    if (!file.open(QIODevice::ReadOnly)) {
+        QVariantMap err;
+        err.insert(QStringLiteral("path"), QStringLiteral("$"));
+        err.insert(QStringLiteral("severity"), QStringLiteral("error"));
+        err.insert(QStringLiteral("message"),
+                   QStringLiteral("Unable to open configuration file: ") + file.errorString());
+        QVariantMap out;
+        out.insert(QStringLiteral("valid"), false);
+        out.insert(QStringLiteral("path"), target);
+        out.insert(QStringLiteral("errors"), QVariantList{err});
+        out.insert(QStringLiteral("warnings"), QVariantList{});
+        return out;
+    }
+    constexpr qint64 kMaxConfigBytes = 4 * 1024 * 1024;
+    const QByteArray bytes = file.read(kMaxConfigBytes + 1);
+    if (bytes.size() > kMaxConfigBytes) {
+        QVariantMap err;
+        err.insert(QStringLiteral("path"), QStringLiteral("$"));
+        err.insert(QStringLiteral("severity"), QStringLiteral("error"));
+        err.insert(QStringLiteral("message"),
+                   QStringLiteral("Configuration file exceeds maximum supported size (4 MiB)."));
+        QVariantMap out;
+        out.insert(QStringLiteral("valid"), false);
+        out.insert(QStringLiteral("path"), target);
+        out.insert(QStringLiteral("errors"), QVariantList{err});
+        out.insert(QStringLiteral("warnings"), QVariantList{});
+        return out;
+    }
+    return validateJsonBytes(bytes, target);
+}
+
+QVariantMap PhosphorConfigManager::configSchema()
+{
+    auto prop = [](const QString& type, const QString& description) {
+        QVariantMap m;
+        m.insert(QStringLiteral("type"), type);
+        m.insert(QStringLiteral("description"), description);
+        return m;
+    };
+    QVariantMap props;
+    props.insert(
+        QStringLiteral("decorations"),
+        prop(QStringLiteral("object"), QStringLiteral("Window decoration mode, borders, corners, and shadows.")));
+    props.insert(
+        QStringLiteral("input"),
+        prop(QStringLiteral("object"), QStringLiteral("Focus policy, XKB keyboard, libinput devices, and overrides.")));
+    props.insert(QStringLiteral("cursor"),
+                 prop(QStringLiteral("object"),
+                      QStringLiteral("XCursor theme, size, auto-hide, hardware policy, and shake-to-find.")));
+    props.insert(QStringLiteral("binds"),
+                 prop(QStringLiteral("array"),
+                      QStringLiteral("Key, mouse, wheel, and switch bindings with actions, flags, and submaps.")));
+    props.insert(QStringLiteral("switches"),
+                 prop(QStringLiteral("array"), QStringLiteral("Hardware lid and tablet-mode switch bindings.")));
+    props.insert(QStringLiteral("gestures"),
+                 prop(QStringLiteral("object"),
+                      QStringLiteral("3-finger and 4-finger touchpad swipes, DnD edge switching, and hot corners.")));
+    props.insert(QStringLiteral("xwayland"),
+                 prop(QStringLiteral("object"), QStringLiteral("Rootless XWayland enablement and scaling mode.")));
+    props.insert(
+        QStringLiteral("session"),
+        prop(QStringLiteral("object"), QStringLiteral("Screen lock command, lock-before-sleep, and idle timeouts.")));
+    props.insert(
+        QStringLiteral("startup"),
+        prop(QStringLiteral("object"),
+             QStringLiteral("execOnce, execOnReload, XDG autostart toggle, and session environment variables.")));
+    props.insert(QStringLiteral("privacy"),
+                 prop(QStringLiteral("object"), QStringLiteral("Screencast app-ID capture blocking rules.")));
+    props.insert(QStringLiteral("render"),
+                 prop(QStringLiteral("object"),
+                      QStringLiteral("Primary GPU selection, direct scanout, explicit sync, and idle VFR.")));
+    props.insert(
+        QStringLiteral("effects"),
+        prop(QStringLiteral("object"), QStringLiteral("Animations, backdrop blur, shadows, and wobbly windows.")));
+    props.insert(
+        QStringLiteral("display"),
+        prop(QStringLiteral("object"), QStringLiteral("Global VRR, tearing, HDR, and SDR brightness policy.")));
+    props.insert(QStringLiteral("outputs"),
+                 prop(QStringLiteral("array"),
+                      QStringLiteral("Per-output persisted modes, positions, scales, transforms, and HDR.")));
+    props.insert(QStringLiteral("accessibility"),
+                 prop(QStringLiteral("object"), QStringLiteral("Screen zoom, invert, grayscale, and reduced motion.")));
+    props.insert(QStringLiteral("plugins"),
+                 prop(QStringLiteral("object"),
+                      QStringLiteral("Luau plugin paths, disabled list, watchdog timeout, and memory cap.")));
+    props.insert(QStringLiteral("workspaces"),
+                 prop(QStringLiteral("object"), QStringLiteral("Workspace switching mode and grid dimensions.")));
+    props.insert(
+        QStringLiteral("configWatchReload"),
+        prop(QStringLiteral("boolean"), QStringLiteral("Automatically reload config.json on external edits.")));
+
+    QVariantMap schema;
+    schema.insert(QStringLiteral("$schema"), QStringLiteral("https://json-schema.org/draft/2020-12/schema"));
+    schema.insert(QStringLiteral("title"), QStringLiteral("Phosphor Compositor Configuration"));
+    schema.insert(QStringLiteral("type"), QStringLiteral("object"));
+    schema.insert(QStringLiteral("properties"), props);
+    return schema;
 }
 
 } // namespace Phosphor

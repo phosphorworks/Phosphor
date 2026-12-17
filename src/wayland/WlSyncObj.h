@@ -57,6 +57,11 @@ public:
         return m_drmFd;
     }
 
+    [[nodiscard]] bool isGlobal(const wl_global* global) const noexcept
+    {
+        return m_global != nullptr && global == m_global;
+    }
+
     [[nodiscard]] bool hasSyncObjSurface(SurfaceId surfaceId) const noexcept;
 
     /// Validate explicit sync points on wl_surface.commit.

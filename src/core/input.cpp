@@ -1538,6 +1538,92 @@ const char* sendEventsModeName(SendEventsMode value) noexcept
     return "enabled";
 }
 
+bool parseSwipeGestureAction(std::string_view spec, SwipeGestureAction& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "none") || iequalsAscii(s, "off")) {
+        outValue = SwipeGestureAction::None;
+        return true;
+    }
+    if (iequalsAscii(s, "workspace-switch") || iequalsAscii(s, "workspace_switch") || iequalsAscii(s, "workspace")) {
+        outValue = SwipeGestureAction::WorkspaceSwitch;
+        return true;
+    }
+    if (iequalsAscii(s, "overview")) {
+        outValue = SwipeGestureAction::Overview;
+        return true;
+    }
+    if (iequalsAscii(s, "scrolling-pan") || iequalsAscii(s, "scrolling_pan") || iequalsAscii(s, "pan")) {
+        outValue = SwipeGestureAction::ScrollingPan;
+        return true;
+    }
+    return false;
+}
+
+const char* swipeGestureActionName(SwipeGestureAction value) noexcept
+{
+    switch (value) {
+    case SwipeGestureAction::WorkspaceSwitch:
+        return "workspace-switch";
+    case SwipeGestureAction::Overview:
+        return "overview";
+    case SwipeGestureAction::ScrollingPan:
+        return "scrolling-pan";
+    case SwipeGestureAction::None:
+    default:
+        return "none";
+    }
+}
+
+bool parseHotCornerAction(std::string_view spec, HotCornerAction& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "none") || iequalsAscii(s, "off")) {
+        outValue = HotCornerAction::None;
+        return true;
+    }
+    if (iequalsAscii(s, "overview")) {
+        outValue = HotCornerAction::Overview;
+        return true;
+    }
+    if (iequalsAscii(s, "workspace-next") || iequalsAscii(s, "workspace_next")) {
+        outValue = HotCornerAction::WorkspaceNext;
+        return true;
+    }
+    if (iequalsAscii(s, "workspace-prev") || iequalsAscii(s, "workspace_prev")) {
+        outValue = HotCornerAction::WorkspacePrev;
+        return true;
+    }
+    if (iequalsAscii(s, "lock")) {
+        outValue = HotCornerAction::Lock;
+        return true;
+    }
+    if (iequalsAscii(s, "close")) {
+        outValue = HotCornerAction::Close;
+        return true;
+    }
+    return false;
+}
+
+const char* hotCornerActionName(HotCornerAction value) noexcept
+{
+    switch (value) {
+    case HotCornerAction::Overview:
+        return "overview";
+    case HotCornerAction::WorkspaceNext:
+        return "workspace-next";
+    case HotCornerAction::WorkspacePrev:
+        return "workspace-prev";
+    case HotCornerAction::Lock:
+        return "lock";
+    case HotCornerAction::Close:
+        return "close";
+    case HotCornerAction::None:
+    default:
+        return "none";
+    }
+}
+
 std::string buildEffectiveXkbOptions(const KeyboardConfig& config)
 {
     std::vector<std::string> tokens;
@@ -1774,6 +1860,16 @@ void InputManager::setCursorConfig(const CursorConfig& config)
     sanitized.size = std::clamp<std::int32_t>(sanitized.size, 16, 96);
     sanitized.hideAfterInactiveMs = std::min<std::uint32_t>(sanitized.hideAfterInactiveMs, 600000u);
     m_cursorConfig = std::move(sanitized);
+}
+
+void InputManager::setGestureConfig(const GestureConfig& config) noexcept
+{
+    GestureConfig sanitized = config;
+    sanitized.swipeDistancePx = std::clamp<std::int32_t>(sanitized.swipeDistancePx, 40, 400);
+    sanitized.dndEdgeDelayMs = std::clamp<std::uint32_t>(sanitized.dndEdgeDelayMs, 100u, 2000u);
+    sanitized.hotCornerDelayMs = std::min<std::uint32_t>(sanitized.hotCornerDelayMs, 2000u);
+    sanitized.hotCornerBarrierPx = std::clamp<std::int32_t>(sanitized.hotCornerBarrierPx, 0, 64);
+    m_gestureConfig = sanitized;
 }
 
 } // namespace Phosphor

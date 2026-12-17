@@ -1647,6 +1647,169 @@ private Q_SLOTS:
         QVERIFY(bindsTarget.setSubmap(QStringLiteral("reset")));
         QCOMPARE(bindsTarget.submap(), QString());
 
+        // Tier 2C: gestures, startup, privacy, render config + SessionManager env/startup + config validate/schema.
+        // Regression: nested/non-full-session SessionManager (enableAutostart=false, enableStartupCommands=false)
+        // must never launch autostart entries or startup/reload commands even after applyTo() sets xdgAutostart=true.
+        {
+            const QString autoDir = dir.filePath(QStringLiteral("nested-autostart"));
+            QVERIFY(QDir().mkpath(autoDir));
+            QVERIFY(writeTextFile(QDir(autoDir).filePath(QStringLiteral("test.desktop")),
+                                  "[Desktop Entry]\nType=Application\nName=Test\nExec=should-not-run\n"));
+            QList<QStringList> nestedLaunched;
+            SessionManagerOptions nestedOpts;
+            nestedOpts.enableAutostart = false;
+            nestedOpts.enableStartupCommands = false;
+            nestedOpts.autostartSearchDirs = {autoDir};
+            nestedOpts.processLauncher = [&nestedLaunched](const QStringList& args, const QProcessEnvironment&,
+                                                           const QString&) {
+                nestedLaunched.append(args);
+                return true;
+            };
+            SessionManager nestedMgr(&comp, std::move(nestedOpts));
+            nestedMgr.setXdgAutostartEnabled(true);
+            nestedMgr.setStartupCommands({{QStringLiteral("once-cmd")}}, {{QStringLiteral("reload-cmd")}});
+            QVERIFY(nestedMgr.start());
+            nestedMgr.runStartupCommands();
+            nestedMgr.runReloadCommands();
+            QCOMPARE(nestedLaunched.size(), 0);
+            nestedMgr.stop();
+        }
+
+        QList<QStringList> launchedStartup;
+        SessionManagerOptions startupOpts;
+        startupOpts.waylandDisplay = QStringLiteral("wayland-test-2c");
+        startupOpts.ipcSocketPath = dir.filePath(QStringLiteral("test-2c.sock"));
+        startupOpts.enableStartupCommands = true;
+        startupOpts.processLauncher = [&launchedStartup](const QStringList& args, const QProcessEnvironment&,
+                                                         const QString&) {
+            launchedStartup.append(args);
+            return true;
+        };
+        SessionManager startupMgr(&comp, std::move(startupOpts));
+        QVERIFY(startupMgr.start());
+
+        const QString cfgPath4 = dir.filePath(QStringLiteral("tier2c-gestures-startup-compat.json"));
+        QVERIFY(writeTextFile(cfgPath4,
+                              R"json({
+            "gestures": {
+                "swipe3Horizontal": "workspace-switch",
+                "swipe3Vertical": "overview",
+                "swipeDistancePx": 95,
+                "invertHorizontal": true,
+                "dndEdgeWorkspaceSwitch": false,
+                "dndEdgeDelayMs": 600,
+                "hotCorners": {
+                    "topLeft": "overview",
+                    "bottomRight": "lock"
+                },
+                "hotCornerDelayMs": 200,
+                "hotCornerBarrierPx": 12
+            },
+            "startup": {
+                "execOnce": [["my-bar", "--top"]],
+                "execOnReload": ["my-hook --reload"],
+                "xdgAutostart": false,
+                "environment": {
+                    "MY_CUSTOM_FLAG": "42",
+                    "WAYLAND_DISPLAY": "hijack-ignored",
+                    "LD_PRELOAD": "/tmp/evil.so"
+                }
+            },
+            "privacy": {
+                "screencastBlockAppIds": ["org.keepassxc.KeePassXC"]
+            },
+            "render": {
+                "primaryGpu": "/dev/dri/card1",
+                "directScanout": false,
+                "explicitSync": false,
+                "vfrIdle": true
+            },
+            "configWatchReload": false
+        })json"));
+
+        PhosphorConfigManager cfg4(cfgPath4);
+        QVERIFY(cfg4.reload());
+        cfg4.applyTo(comp, nullptr, &startupMgr);
+
+        QCOMPARE(comp.gestureConfig().swipe3Horizontal, SwipeGestureAction::WorkspaceSwitch);
+        QCOMPARE(comp.gestureConfig().swipe3Vertical, SwipeGestureAction::Overview);
+        QCOMPARE(comp.gestureConfig().swipeDistancePx, 95);
+        QCOMPARE(comp.gestureConfig().invertHorizontal, true);
+        QCOMPARE(comp.gestureConfig().dndEdgeWorkspaceSwitch, false);
+        QCOMPARE(comp.gestureConfig().topLeft, HotCornerAction::Overview);
+        QCOMPARE(comp.gestureConfig().bottomRight, HotCornerAction::Lock);
+        QCOMPARE(comp.screencastBlockAppIds().size(), std::size_t{1});
+        QCOMPARE(comp.renderCompatibilityConfig().directScanout, false);
+        QCOMPARE(comp.renderCompatibilityConfig().explicitSync, false);
+        QCOMPARE(comp.renderCompatibilityConfig().vfrIdle, true);
+        QCOMPARE(QString::fromStdString(comp.renderCompatibilityConfig().primaryGpu), QStringLiteral("/dev/dri/card1"));
+        QCOMPARE(cfg4.data().configWatchReload, false);
+
+        const QProcessEnvironment env2c = startupMgr.childProcessEnvironment();
+        QCOMPARE(env2c.value(QStringLiteral("MY_CUSTOM_FLAG")), QStringLiteral("42"));
+        QCOMPARE(env2c.value(QStringLiteral("WAYLAND_DISPLAY")), QStringLiteral("wayland-test-2c"));
+        QVERIFY(!env2c.contains(QStringLiteral("LD_PRELOAD")));
+        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("LD_PRELOAD")));
+        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("DISPLAY")));
+        QVERIFY(!SessionManager::isValidUserEnvironmentName(QStringLiteral("BASH_ENV")));
+
+        startupMgr.runStartupCommands();
+        QCOMPARE(launchedStartup.size(), 2);
+        QCOMPARE(launchedStartup.at(0), QStringList({QStringLiteral("my-bar"), QStringLiteral("--top")}));
+        QCOMPARE(launchedStartup.at(1), QStringList({QStringLiteral("my-hook"), QStringLiteral("--reload")}));
+
+        // Second runReloadCommands only re-runs execOnReload, never execOnce, and is suppressed while locked.
+        startupMgr.runReloadCommands();
+        QCOMPARE(launchedStartup.size(), 3);
+        QCOMPARE(launchedStartup.at(2), QStringList({QStringLiteral("my-hook"), QStringLiteral("--reload")}));
+
+        comp.setSessionLocked(true);
+        startupMgr.runReloadCommands();
+        QCOMPARE(launchedStartup.size(), 3);
+        comp.setSessionLocked(false);
+
+        // Structured config validation & schema via ConfigIpcTarget (parity with reload aliases & payload rules).
+        ConfigIpcTarget configTarget(&cfg4, &comp, nullptr, &startupMgr, nullptr);
+        const QVariantMap valRes = configTarget.validate(cfgPath4);
+        QCOMPARE(valRes.value(QStringLiteral("valid")).toBool(), false); // WAYLAND_DISPLAY & LD_PRELOAD are reserved
+        QVERIFY(valRes.value(QStringLiteral("errors")).toList().size() >= 2);
+
+        const QVariantMap dirVal = configTarget.validate(dir.path());
+        QCOMPARE(dirVal.value(QStringLiteral("valid")).toBool(), false);
+
+        const QVariantMap cleanVal = PhosphorConfigManager::validateJsonBytes(
+            R"json({
+                "binds": [{"combo": "Super+T", "action": "", "command": ["afterglow"]}],
+                "gestures": {"swipe3Horizontal": "overview", "topLeft": "lock"},
+                "unknownKey": 1
+            })json",
+            QStringLiteral("mem"));
+        QCOMPARE(cleanVal.value(QStringLiteral("valid")).toBool(), true);
+        QCOMPARE(cleanVal.value(QStringLiteral("warnings")).toList().size(), 1);
+
+        const QVariantMap badParityVal = PhosphorConfigManager::validateJsonBytes(
+            R"json({
+                "binds": [{"combo": "Super+T"}],
+                "gestures": {"hotCorners": "bad", "swipeDistancePx": "oops"},
+                "startup": {"env": {"LD_AUDIT": "bad"}, "xdgAutostart": "yes"},
+                "privacy": {"blockOutFromScreencast": [123]},
+                "render": {"directScanout": "nope", "primaryGpu": 42}
+            })json",
+            QStringLiteral("mem-bad"));
+        QCOMPARE(badParityVal.value(QStringLiteral("valid")).toBool(), false);
+        QVERIFY(badParityVal.value(QStringLiteral("errors")).toList().size() >= 7);
+
+        const QVariantMap schema = configTarget.schema();
+        QVERIFY(schema.value(QStringLiteral("properties")).toMap().contains(QStringLiteral("gestures")));
+        QVERIFY(schema.value(QStringLiteral("properties")).toMap().contains(QStringLiteral("startup")));
+        QVERIFY(schema.value(QStringLiteral("properties")).toMap().contains(QStringLiteral("privacy")));
+        QVERIFY(schema.value(QStringLiteral("properties")).toMap().contains(QStringLiteral("render")));
+
+        const QVariantMap diag = configTarget.diagnostics();
+        QCOMPARE(diag.value(QStringLiteral("directScanout")).toBool(), false);
+        QCOMPARE(diag.value(QStringLiteral("configWatchReload")).toBool(), false);
+
+        startupMgr.stop();
         mgr.stop();
     }
 

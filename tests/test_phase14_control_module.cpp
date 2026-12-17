@@ -4,15 +4,18 @@
 #include <aboutpagecontroller.h>
 #include <accessibilitypagecontroller.h>
 #include <bindspagecontroller.h>
+#include <compatibilitypagecontroller.h>
 #include <cursorpagecontroller.h>
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
+#include <gesturespagecontroller.h>
 #include <inputpagecontroller.h>
 #include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
 #include <pluginspagecontroller.h>
 #include <sessionpagecontroller.h>
+#include <startuppagecontroller.h>
 #include <xwaylandpagecontroller.h>
 
 #include <backend/HeadlessBackend.h>
@@ -565,6 +568,71 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().binds[2].trigger, BindTriggerKind::MouseButton);
         QCOMPARE(mgr.data().binds[3].trigger, BindTriggerKind::Switch);
 
+        // Tier 2C controllers: Gestures, Startup & Privacy, and System & Compatibility.
+        GesturesPageController gestures(QStringLiteral("phosphor:gestures"), &store);
+        QVERIFY(!gestures.isDirty());
+        gestures.setSwipe3Horizontal(QStringLiteral("workspace-switch"));
+        gestures.setSwipeDistancePx(90);
+        gestures.setTopLeft(QStringLiteral("overview"));
+        gestures.setHotCornerDelayMs(250);
+        QVERIFY(gestures.isDirty());
+        gestures.apply();
+        QVERIFY(!gestures.isDirty());
+        GesturesPageController gesturesReloaded(QStringLiteral("phosphor:gestures"), &store);
+        QCOMPARE(gesturesReloaded.swipe3Horizontal(), QStringLiteral("workspace-switch"));
+        QCOMPARE(gesturesReloaded.swipeDistancePx(), 90);
+        QCOMPARE(gesturesReloaded.topLeft(), QStringLiteral("overview"));
+        QCOMPARE(gesturesReloaded.hotCornerDelayMs(), 250);
+
+        StartupPageController startup(QStringLiteral("phosphor:startup"), &store);
+        QVERIFY(!startup.isDirty());
+        QVERIFY(startup.addExecOnce(QStringLiteral("lambent --panel")));
+        QVERIFY(startup.addExecOnReload(QStringLiteral("notify-send reloaded")));
+        startup.setXdgAutostart(false);
+        QVERIFY(!startup.setEnvVar(QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("bad")));
+        QVERIFY(!startup.setEnvVar(QStringLiteral("123BAD"), QStringLiteral("x")));
+        QVERIFY(startup.setEnvVar(QStringLiteral("MOZ_ENABLE_WAYLAND"), QStringLiteral("1")));
+        QVERIFY(startup.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC")));
+        startup.apply();
+        QVERIFY(!startup.isDirty());
+
+        StartupPageController startupReloaded(QStringLiteral("phosphor:startup"), &store);
+        QCOMPARE(startupReloaded.execOnce().size(), 1);
+        QCOMPARE(startupReloaded.execOnReload().size(), 1);
+        QCOMPARE(startupReloaded.xdgAutostart(), false);
+        QCOMPARE(startupReloaded.environment().size(), 1);
+        QCOMPARE(startupReloaded.screencastBlockAppIds(), QStringList{QStringLiteral("org.keepassxc.KeePassXC")});
+
+        CompatibilityPageController compat(QStringLiteral("phosphor:compatibility"), &store, nullptr);
+        QVERIFY(!compat.isDirty());
+        compat.setPrimaryGpu(QStringLiteral("/dev/dri/card0"));
+        compat.setDirectScanout(false);
+        compat.setExplicitSync(false);
+        compat.setVfrIdle(true);
+        compat.setConfigWatchReload(false);
+        compat.apply();
+        QVERIFY(!compat.isDirty());
+
+        const QString exportPath = dir.filePath(QStringLiteral("exported.json"));
+        QVERIFY(compat.exportConfigToFile(exportPath));
+        QVERIFY(QFile::exists(exportPath));
+
+        const QString badImportPath = dir.filePath(QStringLiteral("corrupt-import.json"));
+        {
+            QFile f(badImportPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{ not json");
+        }
+        QVERIFY(!compat.importConfigFromFile(badImportPath));
+        QVERIFY(compat.importConfigFromFile(exportPath));
+
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().gestures.topLeft, HotCornerAction::Overview);
+        QCOMPARE(mgr.data().startup.xdgAutostart, false);
+        QCOMPARE(mgr.data().privacy.screencastBlockAppIds.size(), 1);
+        QCOMPARE(mgr.data().render.directScanout, false);
+        QCOMPARE(mgr.data().configWatchReload, false);
+
         // About page controller
         AboutPageController about(QStringLiteral("phosphor:about"));
         QVERIFY(!about.isDirty());
@@ -762,6 +830,126 @@ private Q_SLOTS:
             QCOMPARE(persisted.at(0).toObject().value(QLatin1String("customVendorKey")).toString(),
                      QStringLiteral("keep"));
         }
+
+        // Regression: Tier 2C Gestures, Startup, and Compatibility controllers (discard, resetToDefaults,
+        // sparse persistence, unknown-key preservation, gpuOptionsChanged, offline structured validation,
+        // and backup import recovering a corrupt config.json).
+        {
+            QTemporaryDir t2cDir;
+            QVERIFY(t2cDir.isValid());
+            const QString t2cPath = t2cDir.filePath(QStringLiteral("config.json"));
+            PhosphorConfigStore t2cStore(t2cPath, nullptr);
+
+            // Seed unknown keys in gestures, startup, privacy, render to verify preservation.
+            {
+                QString err2;
+                QVERIFY(t2cStore.mutateRoot(
+                    [](QJsonObject& root) {
+                        root.insert(QLatin1String("gestures"), QJsonObject{{QLatin1String("customG"), 1}});
+                        root.insert(QLatin1String("startup"), QJsonObject{{QLatin1String("customS"), 2}});
+                        root.insert(QLatin1String("privacy"), QJsonObject{{QLatin1String("customP"), 3}});
+                        root.insert(QLatin1String("render"), QJsonObject{{QLatin1String("customR"), 4}});
+                    },
+                    QStringLiteral("seed"), err2));
+            }
+
+            GesturesPageController gestCtrl(QStringLiteral("phosphor:gestures"), &t2cStore);
+            QCOMPARE(gestCtrl.minSwipeDistancePx(), 40);
+            QCOMPARE(gestCtrl.maxSwipeDistancePx(), 400);
+            gestCtrl.setSwipe3Horizontal(QStringLiteral("workspace-switch"));
+            gestCtrl.setTopLeft(QStringLiteral("overview"));
+            gestCtrl.setSwipeDistancePx(200);
+            QVERIFY(gestCtrl.isDirty());
+            gestCtrl.discard();
+            QVERIFY(!gestCtrl.isDirty());
+            QCOMPARE(gestCtrl.swipe3Horizontal(), QStringLiteral("scrolling-pan"));
+            QCOMPARE(gestCtrl.topLeft(), QStringLiteral("none"));
+
+            gestCtrl.setTopLeft(QStringLiteral("lock"));
+            gestCtrl.apply();
+            QVERIFY(!gestCtrl.isDirty());
+            gestCtrl.resetToDefaults();
+            QVERIFY(gestCtrl.isDirty());
+            gestCtrl.apply();
+            QJsonObject gSec;
+            QString err2;
+            QVERIFY(t2cStore.readSectionObject(QStringLiteral("gestures"), gSec, err2));
+            QCOMPARE(gSec.value(QLatin1String("customG")).toInt(), 1);
+            QVERIFY(!gSec.contains(QLatin1String("hotCorners")));
+
+            StartupPageController stCtrl(QStringLiteral("phosphor:startup"), &t2cStore);
+            QVERIFY(!stCtrl.setEnvVar(QStringLiteral("LD_PRELOAD"), QStringLiteral("/tmp/x.so")));
+            QVERIFY(!stCtrl.setEnvVar(QStringLiteral("DISPLAY"), QStringLiteral(":0")));
+            QVERIFY(stCtrl.setEnvVar(QStringLiteral("FOO_BAR"), QStringLiteral("baz")));
+            QVERIFY(stCtrl.removeEnvVar(QStringLiteral(" FOO_BAR ")));
+            QVERIFY(stCtrl.addBlockedAppId(QStringLiteral("org.keepassxc.KeePassXC")));
+            stCtrl.apply();
+            stCtrl.resetToDefaults();
+            stCtrl.apply();
+            QJsonObject pSec;
+            QVERIFY(t2cStore.readSectionObject(QStringLiteral("privacy"), pSec, err2));
+            QCOMPARE(pSec.value(QLatin1String("customP")).toInt(), 3);
+            QVERIFY(!pSec.contains(QLatin1String("screencastBlockAppIds")));
+
+            CompatibilityPageController compatCtrl(QStringLiteral("phosphor:compatibility"), &t2cStore, nullptr);
+            QSignalSpy gpuSpy(&compatCtrl, &CompatibilityPageController::gpuOptionsChanged);
+            compatCtrl.setPrimaryGpu(QStringLiteral("/dev/dri/card99"));
+            QCOMPARE(gpuSpy.count(), 1);
+            bool foundCustomGpu = false;
+            for (const QVariant& item : compatCtrl.gpuOptions()) {
+                if (item.toMap().value(QLatin1String("value")).toString() == QStringLiteral("/dev/dri/card99")) {
+                    foundCustomGpu = true;
+                }
+            }
+            QVERIFY(foundCustomGpu);
+            compatCtrl.setDirectScanout(false);
+            compatCtrl.apply();
+            compatCtrl.resetToDefaults();
+            compatCtrl.apply();
+            QJsonObject rSec;
+            QVERIFY(t2cStore.readSectionObject(QStringLiteral("render"), rSec, err2));
+            QCOMPARE(rSec.value(QLatin1String("customR")).toInt(), 4);
+            QVERIFY(!rSec.contains(QLatin1String("directScanout")));
+
+            // Offline validation catches invalid structured sections.
+            {
+                QVERIFY(t2cStore.mutateRoot(
+                    [](QJsonObject& root) {
+                        root.insert(QLatin1String("render"),
+                                    QJsonObject{{QLatin1String("directScanout"), QStringLiteral("bad")}});
+                    },
+                    QStringLiteral("bad"), err2));
+                compatCtrl.validateConfig();
+                QCOMPARE(compatCtrl.validationValid(), false);
+                QVERIFY(!compatCtrl.validationDiagnostics().isEmpty());
+            }
+
+            // Invalid backup file is refused; valid backup file recovers a corrupt config.json!
+            const QString badBackup = t2cDir.filePath(QStringLiteral("bad-backup.json"));
+            {
+                QFile f(badBackup);
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write(R"({"render":{"directScanout":"not-a-bool"}})");
+            }
+            QVERIFY(!compatCtrl.importConfigFromFile(badBackup));
+
+            const QString goodBackup = t2cDir.filePath(QStringLiteral("good-backup.json"));
+            {
+                QFile f(goodBackup);
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write(
+                    R"({"render":{"primaryGpu":"/dev/dri/card77","vfrIdle":true},"gestures":{"swipeDistancePx":160}})");
+            }
+            // Corrupt live config.json on disk.
+            {
+                QFile f(t2cPath);
+                QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                f.write("{corrupt json");
+            }
+            QVERIFY(compatCtrl.importConfigFromFile(goodBackup));
+            QCOMPARE(compatCtrl.primaryGpu(), QStringLiteral("/dev/dri/card77"));
+            QCOMPARE(compatCtrl.vfrIdle(), true);
+        }
     }
 
     void testLiveIpcRoundTripWithHeadlessCompositor()
@@ -955,6 +1143,14 @@ private Q_SLOTS:
             QCOMPARE(inputStatus.value(QStringLiteral("cursorSize")).toInt(), 40);
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("devices"), {}).isValid());
             QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("cursorThemes"), {}).isValid());
+        }
+
+        // CompatibilityPageController live validation via config.validate IPC.
+        {
+            CompatibilityPageController liveCompat(QStringLiteral("phosphor:compatibility"), &store, &ipc);
+            liveCompat.validateConfig();
+            QTRY_VERIFY_WITH_TIMEOUT(!liveCompat.validationSummary().isEmpty(), 2000);
+            QCOMPARE(liveCompat.validationValid(), true);
         }
 
         ipc.stop();

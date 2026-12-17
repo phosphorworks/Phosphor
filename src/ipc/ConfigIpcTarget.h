@@ -26,7 +26,8 @@ class XwaylandManager;
 /**
  * @brief IPC target registered under "config" (workspace#6 Phase 11).
  *
- * Exposes config.list and config.reload, and broadcasts config.reloaded events.
+ * Exposes config.list, config.reload, config.validate, config.schema, and
+ * config.diagnostics, and broadcasts config.reloaded events.
  */
 class ConfigIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -42,6 +43,9 @@ public:
 
     Q_INVOKABLE QVariantMap list();
     Q_INVOKABLE QVariantMap reload();
+    Q_INVOKABLE QVariantMap validate(const QString& path = {});
+    Q_INVOKABLE QVariantMap schema();
+    Q_INVOKABLE QVariantMap diagnostics();
 
     void emitReloaded(bool ok);
 
