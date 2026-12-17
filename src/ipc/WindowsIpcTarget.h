@@ -55,6 +55,13 @@ public:
     Q_INVOKABLE bool addTag(const QString& windowId, const QString& tag);
     Q_INVOKABLE bool removeTag(const QString& windowId, const QString& tag);
     Q_INVOKABLE bool setTags(const QString& windowId, const QStringList& tags);
+    Q_INVOKABLE bool setPrivate(const QString& windowId, bool isPrivate);
+    Q_INVOKABLE QVariantMap createPortal(const QString& windowId, int x = -1, int y = -1, int width = 0,
+                                         int height = 0);
+    Q_INVOKABLE bool removePortal(const QString& portalOrWindowId);
+    Q_INVOKABLE bool togglePortal(const QString& windowId);
+    Q_INVOKABLE QVariantList listPortals();
+    Q_INVOKABLE bool setPortalGeometry(const QString& portalId, int x, int y, int width, int height);
 
 Q_SIGNALS:
     void windowOpened(const QVariantMap& window);
@@ -64,6 +71,7 @@ Q_SIGNALS:
     void windowMetadataChanged(const QVariantMap& window);
     void windowStateChanged(const QVariantMap& window);
     void tabGroupsChanged(const QVariantList& groups);
+    void portalsChanged(const QVariantList& portals);
 
 private:
     [[nodiscard]] ViewId resolveView(const QString& windowId) const noexcept;

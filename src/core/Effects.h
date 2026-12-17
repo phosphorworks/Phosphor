@@ -332,6 +332,7 @@ struct GhostHot
     bool isReversed = true;
     bool isCompositeTexture = false; ///< True when snapshotTextureId is an upright pre-composited RGBA texture
     bool sticky = false;
+    bool blockedFromScreencast = false; ///< True when originating view was private/blocked from screen capture
     bool active = false;
 
     /// Advance ghost animation to @p nowNs. Returns true while still running.

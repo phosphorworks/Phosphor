@@ -160,8 +160,12 @@ void computeOutputVisibility(const Compositor& compositor, OutputId outputId,
     UnderApproxRectList entryOpaque;
     bool clearOverflowed = false;
 
+    const bool omitPrivate = compositor.isCapturingWithoutPrivateViews();
     for (std::size_t idx = drawList.size(); idx-- > 0;) {
         const DrawListEntry& entry = drawList[idx];
+        if (omitPrivate && compositor.isDrawEntryBlockedFromScreencast(entry.view, entry.surface, entry.ghost)) {
+            continue;
+        }
         RectI entryGeom = entry.globalGeometry;
         if (entry.ghost.isValid()) {
             if (const GhostHot* const gh = compositor.activeGhost(entry.ghost)) {

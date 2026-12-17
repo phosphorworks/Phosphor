@@ -202,6 +202,9 @@ private Q_SLOTS:
     void universalWindowGroupsDragMergeAndTearOff();
     void multiTagViewsGlobalPerOutputAndIpc();
     void atomicNamedProjectSessionsAndMonitorProfileScaling();
+    void zeroCopyPipPortalsClickMoveResizeAndIpc();
+    void interactiveOverviewDragAcrossWorkspacesTagsAndGroups();
+    void perWindowAndPerTagCapturePrivacyRedaction();
 };
 
 void TestPhase14Workspaces::perOutputIndependentWorkspacesAndHotplugMigration()
@@ -1592,6 +1595,514 @@ void TestPhase14Workspaces::atomicNamedProjectSessionsAndMonitorProfileScaling()
     QVERIFY(sessIpc.deleteProjectSession(QStringLiteral("kernel-dev")));
     QVERIFY(!sessIpc.listProjectSessions().contains(QStringLiteral("kernel-dev")));
     QVERIFY(!sessIpc.deleteProjectSession(QStringLiteral("kernel-dev")));
+}
+
+void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    std::vector<OutputSpec> specs{
+        OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0},
+        OutputSpec{"DP-2", 1920, 1080, 60000, -1920, 0, 1.0},
+    };
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+
+    const OutputId dp1 = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("Video");
+
+    // Make v1 a genuinely direct-scanout-eligible full-output dma-buf surface on DP-1.
+    const ViewId v1 = createMappedTestView(comp, dp1, ws1, RectI{0, 0, 1920, 1080}, "Editor");
+    const ViewId v2 = createMappedTestView(comp, dp1, ws2, RectI{100, 80, 960, 540}, "LiveStream");
+    QVERIFY(v1.isValid() && v2.isValid());
+    const SurfaceId s1 = comp.views().hot(v1)->surface;
+    const SurfaceId s2 = comp.views().hot(v2)->surface;
+    if (SurfaceHot* const sh1 = comp.surfaces().hot(s1)) {
+        sh1->committed.isSinglePixel = false;
+        sh1->committed.isDmabuf = true;
+        sh1->committed.drmFormat = 0x34325258u; // DRM_FORMAT_XRGB8888
+        sh1->committed.buffer = BufferId{(std::uint64_t{1} << 32) | 101u};
+    }
+    if (SurfaceCold* const sc1 = comp.surfaces().cold(s1)) {
+        sc1->committedRegions.opaqueRegion.clear();
+        sc1->committedRegions.opaqueRegion.add(RectI{0, 0, 1920, 1080});
+    }
+    // Give v2 a real buffer-backed surface to verify DrawOpKind::TexturedSurface in the portal draw.
+    if (SurfaceHot* const sh2 = comp.surfaces().hot(s2)) {
+        sh2->committed.isSinglePixel = false;
+        sh2->committed.isShm = true;
+        sh2->committed.shmFormat = WL_SHM_FORMAT_XRGB8888;
+        sh2->committed.buffer = BufferId{(std::uint64_t{1} << 32) | 202u};
+    }
+    comp.focusView(v1);
+
+    // Before any portal exists (and with software cursor on DP-2), DP-1 must be genuinely direct-scanout eligible.
+    DecorationStyle ds = comp.decorationStyle();
+    ds.cornerRadii = {0, 0, 0, 0};
+    comp.setDecorationStyle(ds);
+    QVERIFY(comp.setViewFullscreen(v1, true));
+    comp.syncViewDecorations(v1);
+    comp.injectPointerMotionAbsolute(1, -500.0, 500.0);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+    {
+        FrameArena arena;
+        OutputFramePlan prePlan(arena.resource());
+        comp.buildOutputPlan(dp1, 1, prePlan);
+        QCOMPARE(prePlan.directScanout.status, DirectScanoutStatus::Candidate);
+    }
+
+    // Create a zero-copy live PiP portal mirroring v2 (on ws2) while viewing ws1.
+    PlacementControllerOptions pOpts;
+    pOpts.registerOnSessionBus = false;
+    pOpts.enableInProcessOverlays = false;
+    pOpts.enableEffectsRuntime = false;
+    pOpts.discoverSystemEffectPacks = false;
+    PlacementController placement(&comp, pOpts);
+    QVERIFY(placement.start());
+    const auto stopPlacement = qScopeGuard([&]() {
+        placement.stop();
+    });
+    WindowsIpcTarget winIpc(&comp, &placement, nullptr);
+    QSignalSpy portalSpy(&winIpc, &WindowsIpcTarget::portalsChanged);
+
+    // Negative IPC checks must fail cleanly without creating portals.
+    QVERIFY(winIpc.createPortal(QStringLiteral("999999"), 100, 100, 320, 180).isEmpty());
+    QVERIFY(!winIpc.removePortal(QStringLiteral("portal:999999")));
+    QVERIFY(!winIpc.removePortal(QString()));
+
+    const QVariantMap portal = winIpc.createPortal(QString::number(v2.raw), 1400, 760, 384, 216);
+    const QString portalIdStr = portal.value(QStringLiteral("id")).toString();
+    QVERIFY(portalIdStr.startsWith(QStringLiteral("portal:")));
+    QCOMPARE(portal.value(QStringLiteral("x")).toInt(), 1400);
+    QCOMPARE(portal.value(QStringLiteral("y")).toInt(), 760);
+    QCOMPARE(portal.value(QStringLiteral("width")).toInt(), 384);
+    QCOMPARE(portal.value(QStringLiteral("height")).toInt(), 216);
+    QCOMPARE(winIpc.listPortals().size(), 1);
+    QVERIFY(comp.hasVisiblePortalMirrorOnOutput(dp1));
+    QVERIFY(portalSpy.count() >= 1);
+    QVERIFY(!winIpc.setPortalGeometry(portalIdStr, 100, 100, 0, 100));
+
+    // Verify buildOutputPlan emits TexturedSurface with matching SurfaceId and BufferId,
+    // and disables direct scanout while the portal is visible.
+    {
+        FrameArena arena;
+        OutputFramePlan plan(arena.resource());
+        comp.buildOutputPlan(dp1, 1, plan);
+        QCOMPARE(plan.directScanout.status, DirectScanoutStatus::Ineligible);
+        bool sawTexturedPortalDraw = false;
+        for (const QuadDrawItem& item : plan.draws) {
+            if (item.op == DrawOpKind::TexturedSurface && item.dstPixels == RectI{1400, 760, 384, 216}
+                && item.surface == s2 && item.buffer == BufferId{(std::uint64_t{1} << 32) | 202u}) {
+                sawTexturedPortalDraw = true;
+                break;
+            }
+        }
+        QVERIFY(sawTexturedPortalDraw);
+    }
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
+
+    // Drag portal body by (+40, -30) -> moves portal cleanly.
+    comp.injectPointerMotionAbsolute(10, 1500.0, 820.0);
+    // Hovering a portal must clear underlying surface pointer focus.
+    QVERIFY(!comp.input().pointerFocus().isValid());
+    comp.injectPointerButton(11, 272, true);
+    QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::PortalMove);
+    comp.injectPointerMotionAbsolute(12, 1540.0, 790.0);
+    comp.injectPointerButton(13, 272, false);
+    QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+    QCOMPARE(comp.portalMirrors().front().geometry, (RectI{1440, 730, 384, 216}));
+
+    // Cancelling a portal move grab restores startGeometry.
+    comp.injectPointerMotionAbsolute(14, 1500.0, 800.0);
+    comp.injectPointerButton(15, 272, true);
+    comp.injectPointerMotionAbsolute(16, 1600.0, 850.0);
+    QCOMPARE(comp.portalMirrors().front().geometry, (RectI{1540, 780, 384, 216}));
+    comp.endInteractiveGrab(/*cancelled=*/true);
+    comp.injectPointerButton(17, 272, false);
+    QCOMPARE(comp.portalMirrors().front().geometry, (RectI{1440, 730, 384, 216}));
+
+    // Drag bottom-right resize handle by (+50, +30) -> resizes portal cleanly.
+    const RectI movedGeom = comp.portalMirrors().front().geometry;
+    const double handleX = static_cast<double>(movedGeom.right() - 4);
+    const double handleY = static_cast<double>(movedGeom.bottom() - 4);
+    comp.injectPointerMotionAbsolute(20, handleX, handleY);
+    comp.injectPointerButton(21, 272, true);
+    QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::PortalResize);
+    comp.injectPointerMotionAbsolute(22, handleX + 50.0, handleY + 30.0);
+    comp.injectPointerButton(23, 272, false);
+    QCOMPARE(comp.portalMirrors().front().geometry, (RectI{1440, 730, 434, 246}));
+
+    // Plain click on portal body (< 6px drag) jumps directly to v2's workspace and focuses v2.
+    QCOMPARE(comp.activeWorkspace(), ws1);
+    comp.injectPointerMotionAbsolute(30, 1500.0, 800.0);
+    comp.injectPointerButton(31, 272, true);
+    comp.injectPointerButton(32, 272, false);
+    QCOMPARE(comp.activeWorkspace(), ws2);
+    QCOMPARE(comp.activeView(), v2);
+
+    // Exercise size clamping, negative multi-output coordinates, removePortal("portal:<id>"), togglePortal, and bind.
+    QVERIFY(winIpc.setPortalGeometry(portalIdStr, -600, 120, 50, 2000));
+    QCOMPARE(comp.portalMirrors().front().geometry,
+             (RectI{-600, 120, PortalMirror::kMinWidth, PortalMirror::kMaxHeight}));
+    QVERIFY(winIpc.removePortal(portalIdStr));
+    QVERIFY(comp.portalMirrors().empty());
+
+    // After removing the portal (with cursor on DP-2 and switch slide settled), direct scanout returns to Candidate.
+    QVERIFY(comp.activateWorkspace(ws1));
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    comp.injectPointerMotionAbsolute(35, -500.0, 500.0);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+
+    // Exercise IPC togglePortal and bind action toggle-pip.
+    QVERIFY(winIpc.togglePortal(QString::number(v2.raw)));
+    QCOMPARE(comp.portalMirrors().size(), std::size_t{1});
+    QVERIFY(winIpc.togglePortal(QString::number(v2.raw)));
+    QVERIFY(comp.portalMirrors().empty());
+
+    QVERIFY(isValidCompositorAction("toggle-pip"));
+    QVERIFY(comp.activateWorkspace(ws2));
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    comp.focusView(v2);
+    comp.executeBindAction("toggle-pip");
+    QCOMPARE(comp.portalMirrors().size(), std::size_t{1});
+    comp.executeBindAction("toggle-pip");
+    QVERIFY(comp.portalMirrors().empty());
+
+    // Destroying the mirrored source view cleans up the portal and any active portal grab.
+    QVERIFY(!winIpc.createPortal(QString::number(v2.raw), 1400, 760, 384, 216).isEmpty());
+    comp.injectPointerMotionAbsolute(40, 1500.0, 820.0);
+    comp.injectPointerButton(41, 272, true);
+    QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::PortalMove);
+    comp.destroySurface(s2);
+    QVERIFY(comp.portalMirrors().empty());
+    QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+}
+
+void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+
+    const OutputId dp1 = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+
+    const ViewId v1 = createMappedTestView(comp, dp1, ws1, RectI{900, 540, 400, 300}, "Win1");
+    const ViewId v2 = createMappedTestView(comp, dp1, ws1, RectI{900, 120, 640, 360}, "Win2");
+    const ViewId v3 = createMappedTestView(comp, dp1, ws2, RectI{80, 80, 640, 480}, "Win3");
+    QVERIFY(v1.isValid() && v2.isValid() && v3.isValid());
+    QVERIFY(comp.addViewTag(v3, "code"));
+
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+
+    // Compute exact overview tile rectangles to drive pointer coordinates deterministically.
+    std::vector<WorkspaceStreamTile> tiles;
+    const OutputHot* const oh = comp.outputs().hot(dp1);
+    QVERIFY(oh != nullptr);
+    WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry, tiles, 1, 0);
+    QCOMPARE(tiles.size(), std::size_t{2});
+
+    std::vector<OverviewTagPill> pills;
+    QVERIFY(comp.computeOverviewTagPills(dp1, pills));
+    QCOMPARE(pills.size(), std::size_t{1});
+    QCOMPARE(pills[0].tag, std::string("code"));
+
+    auto windowCenterInTile = [&](const WorkspaceStreamTile& tile, ViewId vid) -> std::pair<double, double> {
+        const RectI g = comp.views().hot(vid)->geometry;
+        const double cx = static_cast<double>(tile.dstRect.x)
+            + (static_cast<double>(g.x + g.width / 2 - oh->logicalGeometry.x)) * static_cast<double>(tile.zoomScale);
+        const double cy = static_cast<double>(tile.dstRect.y)
+            + (static_cast<double>(g.y + g.height / 2 - oh->logicalGeometry.y)) * static_cast<double>(tile.zoomScale);
+        return {cx, cy};
+    };
+
+    // 1. Drag v1 from ws1 tile onto empty area of ws2 tile -> moves v1 to ws2 while keeping overview open.
+    const auto [v1X, v1Y] = windowCenterInTile(tiles[0], v1);
+    const double ws2EmptyX = static_cast<double>(tiles[1].dstRect.right() - 24);
+    const double ws2EmptyY = static_cast<double>(tiles[1].dstRect.bottom() - 24);
+    comp.injectPointerMotionAbsolute(10, v1X, v1Y);
+    comp.injectPointerButton(11, 272, true);
+    comp.injectPointerMotionAbsolute(12, ws2EmptyX, ws2EmptyY);
+    QVERIFY(comp.overviewDrag().dragging);
+    QCOMPARE(comp.overviewDrag().draggedView, v1);
+    QCOMPARE(comp.overviewDrag().hoverWorkspace, ws2);
+
+    // Verify overview frame plan explicitly emits both the tag pill rect and the 240x150 dragged thumbnail rect.
+    {
+        FrameArena arena;
+        FramePlan ovPlan(arena.resource());
+        comp.buildWorkspaceStreamPlan(dp1, arena, ovPlan);
+        QCOMPARE(ovPlan.outputPasses.size(), std::size_t{1});
+        const RectI expectedThumb{
+            static_cast<std::int32_t>(std::lround(ws2EmptyX)) - 120,
+            static_cast<std::int32_t>(std::lround(ws2EmptyY)) - 75,
+            240,
+            150,
+        };
+        bool sawTagPill = false;
+        bool sawDraggedThumb = false;
+        for (const QuadDrawItem& item : ovPlan.outputPasses[0].draws) {
+            if (item.dstPixels == pills[0].rect) {
+                sawTagPill = true;
+            }
+            if (item.dstPixels == expectedThumb) {
+                sawDraggedThumb = true;
+            }
+        }
+        QVERIFY(sawTagPill);
+        QVERIFY(sawDraggedThumb);
+    }
+
+    comp.injectPointerButton(13, 272, false);
+    QVERIFY(comp.isWorkspaceOverview());
+    QCOMPARE(comp.views().hot(v1)->workspace, ws2);
+
+    // 2. Drag v2 from ws1 tile onto the "code" tag dock pill -> adds "code" tag to v2.
+    const auto [v2X, v2Y] = windowCenterInTile(tiles[0], v2);
+    const double pillX = static_cast<double>(pills[0].rect.x + pills[0].rect.width / 2);
+    const double pillY = static_cast<double>(pills[0].rect.y + pills[0].rect.height / 2);
+    comp.injectPointerMotionAbsolute(20, v2X, v2Y);
+    comp.injectPointerButton(21, 272, true);
+    comp.injectPointerMotionAbsolute(22, pillX, pillY);
+    QCOMPARE(comp.overviewDrag().hoverTag, std::string("code"));
+    comp.injectPointerButton(23, 272, false);
+    QCOMPARE(comp.viewTags(v2), std::vector<std::string>{"code"});
+
+    // 3. Drag v2 onto v3's thumbnail in ws2 tile -> moves v2 to ws2 and merges into a tab group with v3.
+    const auto [v3X, v3Y] = windowCenterInTile(tiles[1], v3);
+    comp.injectPointerMotionAbsolute(30, v2X, v2Y);
+    comp.injectPointerButton(31, 272, true);
+    comp.injectPointerMotionAbsolute(32, v3X, v3Y);
+    QCOMPARE(comp.overviewDrag().hoverView, v3);
+    comp.injectPointerButton(33, 272, false);
+    QCOMPARE(comp.views().hot(v2)->workspace, ws2);
+    QVERIFY(comp.views().hot(v2)->tabGroup.isValid());
+    QCOMPARE(comp.views().hot(v2)->tabGroup, comp.views().hot(v3)->tabGroup);
+
+    // 4. Cancelling an active overview drag leaves overview state clean.
+    const auto [v1Ws2X, v1Ws2Y] = windowCenterInTile(tiles[1], v1);
+    comp.injectPointerMotionAbsolute(35, v1Ws2X, v1Ws2Y);
+    comp.injectPointerButton(36, 272, true);
+    comp.injectPointerMotionAbsolute(37, v1X, v1Y);
+    QVERIFY(comp.overviewDrag().dragging);
+    comp.cancelOverviewDrag();
+    QVERIFY(!comp.overviewDrag().active);
+    comp.injectPointerButton(38, 272, false);
+    QCOMPARE(comp.views().hot(v1)->workspace, ws2);
+
+    // 5. Plain click on tag pill exits overview and toggles active tag filter.
+    comp.injectPointerMotionAbsolute(40, pillX, pillY);
+    comp.injectPointerButton(41, 272, true);
+    comp.injectPointerButton(42, 272, false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeTagsForOutput(dp1), std::vector<std::string>{"code"});
+    QVERIFY(comp.toggleActiveTag("code", dp1));
+
+    // 6. Plain click on window thumbnail exits overview, activates ws2, and focuses v1.
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+    comp.injectPointerMotionAbsolute(50, v1Ws2X, v1Ws2Y);
+    comp.injectPointerButton(51, 272, true);
+    comp.injectPointerButton(52, 272, false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws2);
+    QCOMPARE(comp.activeView(), v1);
+}
+
+void TestPhase14Workspaces::perWindowAndPerTagCapturePrivacyRedaction()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"DP-1", 1280, 720, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const OutputId dp1 = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+
+    // Base blue window underneath, private red window directly on top of it.
+    const ViewId vPublic = createMappedTestView(comp, dp1, ws1, RectI{0, 0, 640, 480}, "PublicBase");
+    const ViewId vSecret = createMappedTestView(comp, dp1, ws1, RectI{0, 0, 640, 480}, "SecretTop");
+    const ViewId vTagged = createMappedTestView(comp, dp1, ws1, RectI{700, 40, 300, 200}, "TaggedSecret");
+    QVERIFY(vPublic.isValid() && vSecret.isValid() && vTagged.isValid());
+    comp.raiseView(vSecret);
+
+    // Attach a mapped wl_subsurface to vSecret to verify subsurface omission under Omit mode.
+    const SurfaceId secSurf = comp.views().hot(vSecret)->surface;
+    const SurfaceId subSurf = comp.createSurface(nullptr);
+    QVERIFY(subSurf.isValid());
+    const SubsurfaceId subId = comp.createSubsurface(subSurf, secSurf, nullptr);
+    QVERIFY(subId.isValid());
+    if (SurfaceHot* const subSh = comp.surfaces().hot(subSurf)) {
+        subSh->committed.mapped = true;
+        subSh->committed.isSinglePixel = true;
+        subSh->committed.singlePixelRgba = {0.9f, 0.1f, 0.9f, 1.0f};
+        subSh->committed.surfaceWidth = 120;
+        subSh->committed.surfaceHeight = 80;
+        subSh->committed.bufferWidth = 120;
+        subSh->committed.bufferHeight = 80;
+        comp.scene().setGeometry(subSh->containerNode, RectI{20, 20, 120, 80});
+        comp.scene().setGeometry(subSh->contentNode, RectI{0, 0, 120, 80});
+        comp.scene().setEnabled(subSh->containerNode, true);
+        comp.scene().setEnabled(subSh->contentNode, true);
+    }
+
+    WindowsIpcTarget winIpc(&comp, nullptr, nullptr);
+    WorkspacesIpcTarget wsIpc(&comp, nullptr, nullptr);
+
+    // Per-window privacy + negative IPC checks.
+    QVERIFY(!comp.hasAnyScreencastPrivacyTargets());
+    QVERIFY(!winIpc.setPrivate(QStringLiteral("999999"), true));
+    QVERIFY(!wsIpc.setTagPrivate(QStringLiteral("bad/tag"), true));
+    QVERIFY(winIpc.setPrivate(QString::number(vSecret.raw), true));
+    QVERIFY(comp.isViewPrivate(vSecret));
+    QVERIFY(comp.isViewBlockedFromScreencast(vSecret));
+    QVERIFY(comp.isDrawEntryBlockedFromScreencast(ViewId{}, subSurf));
+    QVERIFY(comp.hasAnyScreencastPrivacyTargets());
+
+    // Per-tag privacy.
+    QVERIFY(comp.addViewTag(vTagged, "vault"));
+    QVERIFY(wsIpc.setTagPrivate(QStringLiteral("vault"), true));
+    QCOMPARE(wsIpc.privateTags(), QStringList{QStringLiteral("vault")});
+    QVERIFY(comp.isViewBlockedFromScreencast(vTagged));
+    QVERIFY(!comp.isViewBlockedFromScreencast(vPublic));
+
+    // WindowsIpcTarget::list exposes both private and blockedFromCapture flags accurately.
+    const QVariantList listed = winIpc.list();
+    bool checkedSecretMeta = false;
+    bool checkedTaggedMeta = false;
+    for (const QVariant& item : listed) {
+        const QVariantMap map = item.toMap();
+        const QString title = map.value(QStringLiteral("title")).toString();
+        if (title == QStringLiteral("SecretTop")) {
+            QVERIFY(map.value(QStringLiteral("private")).toBool());
+            QVERIFY(map.value(QStringLiteral("blockedFromCapture")).toBool());
+            checkedSecretMeta = true;
+        } else if (title == QStringLiteral("TaggedSecret")) {
+            QVERIFY(!map.value(QStringLiteral("private")).toBool());
+            QVERIFY(map.value(QStringLiteral("blockedFromCapture")).toBool());
+            checkedTaggedMeta = true;
+        }
+    }
+    QVERIFY(checkedSecretMeta);
+    QVERIFY(checkedTaggedMeta);
+
+    // Redaction mode IPC validation.
+    QVERIFY(wsIpc.setPrivacyRedactionMode(QStringLiteral("omit")));
+    QCOMPARE(wsIpc.privacyRedactionMode(), QStringLiteral("omit"));
+    QVERIFY(wsIpc.setPrivacyRedactionMode(QStringLiteral("blur")));
+    QCOMPARE(wsIpc.privacyRedactionMode(), QStringLiteral("blur"));
+    QVERIFY(!wsIpc.setPrivacyRedactionMode(QStringLiteral("invalid")));
+    QCOMPARE(wsIpc.privacyRedactionMode(), QStringLiteral("blur"));
+
+    // Create a PiP portal mirroring vSecret. Omit pass must omit vSecret, its subsurface, vTagged,
+    // and the secret PiP portal while keeping vPublic visible underneath.
+    QVERIFY(comp.createPortalMirror(vSecret, RectI{800, 400, 320, 180}) != 0);
+    const SurfaceId pubSurf = comp.views().hot(vPublic)->surface;
+    const SurfaceId tagSurf = comp.views().hot(vTagged)->surface;
+
+    // Normal display pass baseline must include vSecret, its subsurface, vTagged, and the portal.
+    {
+        FrameArena arena;
+        OutputFramePlan basePlan(arena.resource());
+        comp.buildOutputPlan(dp1, 1, basePlan);
+        bool sawSecret = false;
+        bool sawSub = false;
+        bool sawTagged = false;
+        bool sawPortal = false;
+        for (const QuadDrawItem& item : basePlan.draws) {
+            if (item.surface == secSurf) {
+                sawSecret = true;
+            }
+            if (item.surface == subSurf) {
+                sawSub = true;
+            }
+            if (item.surface == tagSurf) {
+                sawTagged = true;
+            }
+            if (item.dstPixels == RectI{800, 400, 320, 180}) {
+                sawPortal = true;
+            }
+        }
+        QVERIFY(sawSecret);
+        QVERIFY(sawSub);
+        QVERIFY(sawTagged);
+        QVERIFY(sawPortal);
+    }
+
+    comp.setCapturingWithoutPrivateViews(true);
+    {
+        FrameArena arena;
+        OutputFramePlan plan(arena.resource());
+        comp.buildOutputPlan(dp1, 1, plan);
+        bool sawPublic = false;
+        bool sawSecret = false;
+        bool sawSub = false;
+        bool sawTagged = false;
+        bool sawPortal = false;
+        for (const QuadDrawItem& item : plan.draws) {
+            if (item.surface == pubSurf) {
+                sawPublic = true;
+            }
+            if (item.surface == secSurf) {
+                sawSecret = true;
+            }
+            if (item.surface == subSurf) {
+                sawSub = true;
+            }
+            if (item.surface == tagSurf) {
+                sawTagged = true;
+            }
+            if (item.dstPixels == RectI{800, 400, 320, 180}) {
+                sawPortal = true;
+            }
+        }
+        QVERIFY(sawPublic);
+        QVERIFY(!sawSecret);
+        QVERIFY(!sawSub);
+        QVERIFY(!sawTagged);
+        QVERIFY(!sawPortal);
+    }
+    comp.setCapturingWithoutPrivateViews(false);
+
+    // Clearing the private tag unblocks vTagged.
+    QVERIFY(wsIpc.setTagPrivate(QStringLiteral("vault"), false));
+    QVERIFY(wsIpc.privateTags().isEmpty());
+    QVERIFY(!comp.isViewBlockedFromScreencast(vTagged));
+
+    // Bind action toggle-private flips activeView privacy.
+    QVERIFY(isValidCompositorAction("toggle-private"));
+    comp.focusView(vSecret);
+    comp.executeBindAction("toggle-private");
+    QVERIFY(!comp.isViewPrivate(vSecret));
+    comp.executeBindAction("toggle-private");
+    QVERIFY(comp.isViewPrivate(vSecret));
 }
 
 int main(int argc, char** argv)

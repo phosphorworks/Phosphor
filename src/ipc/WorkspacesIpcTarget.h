@@ -60,6 +60,10 @@ public:
     Q_INVOKABLE bool setActiveTags(const QStringList& tags, const QString& output = {});
     Q_INVOKABLE bool toggleActiveTag(const QString& tag, const QString& output = {});
     Q_INVOKABLE bool clearActiveTags(const QString& output = {});
+    Q_INVOKABLE bool setTagPrivate(const QString& tag, bool isPrivate);
+    Q_INVOKABLE QStringList privateTags();
+    Q_INVOKABLE bool setPrivacyRedactionMode(const QString& mode);
+    Q_INVOKABLE QString privacyRedactionMode();
 
 Q_SIGNALS:
     void workspaceChanged(const QVariantMap& workspace);

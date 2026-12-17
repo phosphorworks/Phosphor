@@ -182,6 +182,7 @@ private:
     std::unordered_map<wl_resource*, std::unique_ptr<CursorSession>> m_cursorSessions;
     std::unordered_map<wl_resource*, std::unique_ptr<CaptureFrame>> m_frames;
     std::vector<std::uint8_t> m_pixelStaging;
+    std::vector<std::uint8_t> m_blurScratch;
 };
 
 } // namespace Phosphor

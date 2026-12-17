@@ -1488,6 +1488,34 @@ private Q_SLOTS:
             {QStringLiteral("combo"), QStringLiteral("Super+Alt+Minus")},
             {QStringLiteral("action"), QStringLiteral("layout-mode scroll trailing")},
         }));
+        bool hasTogglePipAction = false;
+        bool hasTogglePrivateAction = false;
+        for (const QVariant& opt : bindsCtrl.availableActions()) {
+            const QString val = opt.toMap().value(QStringLiteral("value")).toString();
+            if (val == QStringLiteral("toggle-pip")) {
+                hasTogglePipAction = true;
+            } else if (val == QStringLiteral("toggle-private")) {
+                hasTogglePrivateAction = true;
+            }
+        }
+        QVERIFY(hasTogglePipAction);
+        QVERIFY(hasTogglePrivateAction);
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+Equal")},
+            {QStringLiteral("action"), QStringLiteral("toggle-pip")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+BackSpace")},
+            {QStringLiteral("action"), QStringLiteral("toggle-private")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+Insert")},
+            {QStringLiteral("action"), QStringLiteral("toggle-pip extra")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+Delete")},
+            {QStringLiteral("action"), QStringLiteral("toggle-private extra")},
+        }));
 
         // 4. DecorationsPageController discovers nested phosphor-packages decoration packs.
         const QString pkgRoot = dir.filePath(QStringLiteral("packages"));

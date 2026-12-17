@@ -80,6 +80,14 @@ WindowsIpcTarget::WindowsIpcTarget(Compositor* compositor, PlacementController* 
                                          QJsonArray{QJsonArray::fromVariantList(groups)});
             }
         });
+        QObject::connect(m_placement, &PlacementController::portalsChanged, this, [this]() {
+            const QVariantList portals = listPortals();
+            Q_EMIT portalsChanged(portals);
+            if (m_router) {
+                m_router->broadcastEvent(QStringLiteral("windows"), QStringLiteral("portalsChanged"),
+                                         QJsonArray{QJsonArray::fromVariantList(portals)});
+            }
+        });
     }
 }
 
@@ -292,6 +300,8 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         {QStringLiteral("dialog"), m_compositor->isEffectiveDialog(vh->toplevel)},
         {QStringLiteral("modal"), tl ? tl->isModal : false},
         {QStringLiteral("urgent"), vh->urgent},
+        {QStringLiteral("private"), vh->privateInCapture},
+        {QStringLiteral("blockedFromCapture"), m_compositor->isViewBlockedFromScreencast(id)},
     };
 }
 
@@ -615,6 +625,139 @@ bool WindowsIpcTarget::setTags(const QString& windowId, const QStringList& tags)
     }
     if (!m_compositor->setViewTags(vid, stdTags)) {
         sendErrorReply(QStringLiteral("Invalid tag list or tag limit reached"));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::setPrivate(const QString& windowId, bool isPrivate)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    return m_compositor->setViewPrivate(vid, isPrivate);
+}
+
+QVariantMap WindowsIpcTarget::createPortal(const QString& windowId, int x, int y, int width, int height)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return {};
+    }
+    RectI geom;
+    if (width > 0 && height > 0) {
+        geom = RectI{x, y, width, height};
+    }
+    const std::uint64_t pid = m_compositor->createPortalMirror(vid, geom);
+    if (pid == 0) {
+        sendErrorReply(QStringLiteral("Cannot create portal mirror for window: %1").arg(windowId));
+        return {};
+    }
+    const PortalMirror* const pm = m_compositor->findPortalMirror(pid);
+    if (!pm) {
+        return {};
+    }
+    QString stableId;
+    if (const ViewCold* const vc = m_compositor->views().cold(pm->sourceView)) {
+        stableId = toQString(vc->stableId);
+    }
+    return QVariantMap{
+        {QStringLiteral("id"), QStringLiteral("portal:%1").arg(pm->id)},
+        {QStringLiteral("windowId"), stableId},
+        {QStringLiteral("x"), pm->geometry.x},
+        {QStringLiteral("y"), pm->geometry.y},
+        {QStringLiteral("width"), pm->geometry.width},
+        {QStringLiteral("height"), pm->geometry.height},
+        {QStringLiteral("opacity"), static_cast<double>(pm->opacity)},
+    };
+}
+
+bool WindowsIpcTarget::removePortal(const QString& portalOrWindowId)
+{
+    if (!m_compositor || portalOrWindowId.isEmpty()) {
+        sendErrorReply(QStringLiteral("Unknown portal or window"));
+        return false;
+    }
+    static constexpr QLatin1StringView kPortalPrefix("portal:");
+    if (portalOrWindowId.startsWith(kPortalPrefix)) {
+        bool ok = false;
+        const quint64 pid = portalOrWindowId.mid(kPortalPrefix.size()).toULongLong(&ok);
+        if (ok && pid != 0 && m_compositor->removePortalMirror(pid)) {
+            return true;
+        }
+        sendErrorReply(QStringLiteral("Unknown portal: %1").arg(portalOrWindowId));
+        return false;
+    }
+    const ViewId vid = resolveView(portalOrWindowId);
+    if (vid.isValid()) {
+        if (m_compositor->removePortalsForView(vid)) {
+            return true;
+        }
+        sendErrorReply(QStringLiteral("Window has no active portal mirror: %1").arg(portalOrWindowId));
+        return false;
+    }
+    bool ok = false;
+    const quint64 pid = portalOrWindowId.toULongLong(&ok);
+    if (ok && pid != 0 && m_compositor->removePortalMirror(pid)) {
+        return true;
+    }
+    sendErrorReply(QStringLiteral("Unknown portal or window: %1").arg(portalOrWindowId));
+    return false;
+}
+
+bool WindowsIpcTarget::togglePortal(const QString& windowId)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    if (!m_compositor->togglePortalMirror(vid)) {
+        sendErrorReply(QStringLiteral("Cannot toggle portal mirror for window: %1").arg(windowId));
+        return false;
+    }
+    return true;
+}
+
+QVariantList WindowsIpcTarget::listPortals()
+{
+    QVariantList out;
+    if (!m_compositor) {
+        return out;
+    }
+    for (const PortalMirror& pm : m_compositor->portalMirrors()) {
+        QString stableId;
+        if (const ViewCold* const vc = m_compositor->views().cold(pm.sourceView)) {
+            stableId = toQString(vc->stableId);
+        }
+        out.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("portal:%1").arg(pm.id)},
+            {QStringLiteral("windowId"), stableId},
+            {QStringLiteral("x"), pm.geometry.x},
+            {QStringLiteral("y"), pm.geometry.y},
+            {QStringLiteral("width"), pm.geometry.width},
+            {QStringLiteral("height"), pm.geometry.height},
+            {QStringLiteral("opacity"), static_cast<double>(pm.opacity)},
+        });
+    }
+    return out;
+}
+
+bool WindowsIpcTarget::setPortalGeometry(const QString& portalId, int x, int y, int width, int height)
+{
+    if (!m_compositor || portalId.isEmpty() || width <= 0 || height <= 0) {
+        sendErrorReply(QStringLiteral("Invalid portal id or geometry"));
+        return false;
+    }
+    static constexpr QLatin1StringView kPortalPrefix("portal:");
+    const QString numStr = portalId.startsWith(kPortalPrefix) ? portalId.mid(kPortalPrefix.size()) : portalId;
+    bool ok = false;
+    const quint64 pid = numStr.toULongLong(&ok);
+    if (!ok || pid == 0 || !m_compositor->setPortalMirrorGeometry(pid, RectI{x, y, width, height})) {
+        sendErrorReply(QStringLiteral("Unknown portal: %1").arg(portalId));
         return false;
     }
     return true;

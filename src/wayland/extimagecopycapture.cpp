@@ -835,130 +835,423 @@ void ExtImageCopyCaptureGlobal::fulfillPendingFrames(std::uint64_t presentTimeNs
         m_pixelStaging.assign(neededBytes, 0u);
         bool capturedOk = false;
 
+        auto blurStagingRect = [&](std::int32_t rawX0, std::int32_t rawY0, std::int32_t rawX1, std::int32_t rawY1,
+                                   std::int32_t radius, int passes) {
+            const std::int32_t x0 = std::clamp(rawX0, 0, bw);
+            const std::int32_t y0 = std::clamp(rawY0, 0, bh);
+            const std::int32_t x1 = std::clamp(rawX1, 0, bw);
+            const std::int32_t y1 = std::clamp(rawY1, 0, bh);
+            const std::int32_t rw = x1 - x0;
+            const std::int32_t rh = y1 - y0;
+            if (rw <= 0 || rh <= 0 || radius <= 0 || passes <= 0) {
+                return;
+            }
+            if (rw == 1 && rh == 1) {
+                const std::size_t off =
+                    (static_cast<std::size_t>(y0) * static_cast<std::size_t>(bw) + static_cast<std::size_t>(x0)) * 4u;
+                m_pixelStaging[off + 0u] = 0u;
+                m_pixelStaging[off + 1u] = 0u;
+                m_pixelStaging[off + 2u] = 0u;
+                return;
+            }
+            const std::int32_t effRx = (rw > 1) ? std::min(radius, rw - 1) : 0;
+            const std::int32_t effRy = (rh > 1) ? std::min(radius, rh - 1) : 0;
+            const std::size_t scratchBytes = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 4u;
+            if (m_blurScratch.size() < scratchBytes) {
+                m_blurScratch.resize(scratchBytes);
+            }
+            const std::size_t dstStride = static_cast<std::size_t>(bw) * 4u;
+            const std::size_t scrStride = static_cast<std::size_t>(rw) * 4u;
+            for (int pass = 0; pass < passes; ++pass) {
+                // O(1) sliding-window horizontal pass: m_pixelStaging -> m_blurScratch (4 premultiplied channels).
+                for (std::int32_t py = 0; py < rh; ++py) {
+                    const std::uint8_t* const srcRow = m_pixelStaging.data()
+                        + static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0) * 4u;
+                    std::uint8_t* const dstRow = m_blurScratch.data() + static_cast<std::size_t>(py) * scrStride;
+                    if (effRx == 0) {
+                        std::memcpy(dstRow, srcRow, scrStride);
+                        continue;
+                    }
+                    std::uint32_t sumR = 0;
+                    std::uint32_t sumG = 0;
+                    std::uint32_t sumB = 0;
+                    std::uint32_t sumA = 0;
+                    const std::int32_t initEnd = std::min(rw - 1, effRx);
+                    for (std::int32_t kx = 0; kx <= initEnd; ++kx) {
+                        const std::size_t off = static_cast<std::size_t>(kx) * 4u;
+                        sumR += srcRow[off + 0u];
+                        sumG += srcRow[off + 1u];
+                        sumB += srcRow[off + 2u];
+                        sumA += srcRow[off + 3u];
+                    }
+                    for (std::int32_t px = 0; px < rw; ++px) {
+                        if (px > 0) {
+                            const std::int32_t addX = px + effRx;
+                            if (addX < rw) {
+                                const std::size_t off = static_cast<std::size_t>(addX) * 4u;
+                                sumR += srcRow[off + 0u];
+                                sumG += srcRow[off + 1u];
+                                sumB += srcRow[off + 2u];
+                                sumA += srcRow[off + 3u];
+                            }
+                            const std::int32_t remX = px - effRx - 1;
+                            if (remX >= 0) {
+                                const std::size_t off = static_cast<std::size_t>(remX) * 4u;
+                                sumR -= srcRow[off + 0u];
+                                sumG -= srcRow[off + 1u];
+                                sumB -= srcRow[off + 2u];
+                                sumA -= srcRow[off + 3u];
+                            }
+                        }
+                        const std::int32_t sx0 = std::max<std::int32_t>(0, px - effRx);
+                        const std::int32_t sx1 = std::min<std::int32_t>(rw - 1, px + effRx);
+                        const std::uint32_t count = static_cast<std::uint32_t>(sx1 - sx0 + 1);
+                        const std::size_t dOff = static_cast<std::size_t>(px) * 4u;
+                        dstRow[dOff + 0u] = static_cast<std::uint8_t>(sumR / count);
+                        dstRow[dOff + 1u] = static_cast<std::uint8_t>(sumG / count);
+                        dstRow[dOff + 2u] = static_cast<std::uint8_t>(sumB / count);
+                        dstRow[dOff + 3u] = static_cast<std::uint8_t>(sumA / count);
+                    }
+                }
+                // O(1) sliding-window vertical pass: m_blurScratch -> m_pixelStaging (4 premultiplied channels).
+                if (effRy == 0) {
+                    for (std::int32_t py = 0; py < rh; ++py) {
+                        const std::uint8_t* const srcRow =
+                            m_blurScratch.data() + static_cast<std::size_t>(py) * scrStride;
+                        std::uint8_t* const dstRow = m_pixelStaging.data()
+                            + static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0) * 4u;
+                        std::memcpy(dstRow, srcRow, scrStride);
+                    }
+                    continue;
+                }
+                for (std::int32_t px = 0; px < rw; ++px) {
+                    std::uint32_t sumR = 0;
+                    std::uint32_t sumG = 0;
+                    std::uint32_t sumB = 0;
+                    std::uint32_t sumA = 0;
+                    const std::int32_t initEnd = std::min(rh - 1, effRy);
+                    for (std::int32_t ky = 0; ky <= initEnd; ++ky) {
+                        const std::size_t off =
+                            static_cast<std::size_t>(ky) * scrStride + static_cast<std::size_t>(px) * 4u;
+                        sumR += m_blurScratch[off + 0u];
+                        sumG += m_blurScratch[off + 1u];
+                        sumB += m_blurScratch[off + 2u];
+                        sumA += m_blurScratch[off + 3u];
+                    }
+                    for (std::int32_t py = 0; py < rh; ++py) {
+                        if (py > 0) {
+                            const std::int32_t addY = py + effRy;
+                            if (addY < rh) {
+                                const std::size_t off =
+                                    static_cast<std::size_t>(addY) * scrStride + static_cast<std::size_t>(px) * 4u;
+                                sumR += m_blurScratch[off + 0u];
+                                sumG += m_blurScratch[off + 1u];
+                                sumB += m_blurScratch[off + 2u];
+                                sumA += m_blurScratch[off + 3u];
+                            }
+                            const std::int32_t remY = py - effRy - 1;
+                            if (remY >= 0) {
+                                const std::size_t off =
+                                    static_cast<std::size_t>(remY) * scrStride + static_cast<std::size_t>(px) * 4u;
+                                sumR -= m_blurScratch[off + 0u];
+                                sumG -= m_blurScratch[off + 1u];
+                                sumB -= m_blurScratch[off + 2u];
+                                sumA -= m_blurScratch[off + 3u];
+                            }
+                        }
+                        const std::int32_t sy0 = std::max<std::int32_t>(0, py - effRy);
+                        const std::int32_t sy1 = std::min<std::int32_t>(rh - 1, py + effRy);
+                        const std::uint32_t count = static_cast<std::uint32_t>(sy1 - sy0 + 1);
+                        const std::size_t dOff =
+                            static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0 + px) * 4u;
+                        m_pixelStaging[dOff + 0u] = static_cast<std::uint8_t>(sumR / count);
+                        m_pixelStaging[dOff + 1u] = static_cast<std::uint8_t>(sumG / count);
+                        m_pixelStaging[dOff + 2u] = static_cast<std::uint8_t>(sumB / count);
+                        m_pixelStaging[dOff + 3u] = static_cast<std::uint8_t>(sumA / count);
+                    }
+                }
+            }
+        };
+
+        struct ScopedOmitPrivateViews
+        {
+            Compositor* comp = nullptr;
+            bool prev = false;
+            ScopedOmitPrivateViews(Compositor* c, bool enable) noexcept
+                : comp(c)
+                , prev(c ? c->isCapturingWithoutPrivateViews() : false)
+            {
+                if (comp && enable) {
+                    comp->setCapturingWithoutPrivateViews(true);
+                }
+            }
+            ~ScopedOmitPrivateViews() noexcept
+            {
+                if (comp) {
+                    comp->setCapturingWithoutPrivateViews(prev);
+                }
+            }
+        };
+
         if (session.kind == SourceKind::Output) {
             if (hooks.captureOutputRgba) {
-                capturedOk = hooks.captureOutputRgba(hooks.userData, session.output, session.paintCursors,
-                                                     m_pixelStaging.data(), bw, bh, bw * 4);
-                if (capturedOk && !m_compositor->isSessionLocked() && !m_compositor->screencastBlockAppIds().empty()) {
-                    if (const OutputHot* const oh = m_compositor->outputs().hot(session.output);
-                        oh && !oh->logicalGeometry.isEmpty()) {
-                        const bool streamActive = m_compositor->isWorkspaceStreamActiveForOutput(session.output);
-                        const bool zoomedOrAnimated =
-                            m_compositor->accessibilityState().zoomFactor > 1.0f || m_compositor->hasActiveEffects();
-                        bool anyBlockedPresent = false;
-                        for (const ViewId vid : m_compositor->views().ids()) {
-                            const ViewHot* const vh = m_compositor->views().hot(vid);
-                            if (!vh || !vh->mapped || !m_compositor->isViewBlockedFromScreencast(vid)) {
-                                continue;
-                            }
-                            if (streamActive || m_compositor->isViewVisibleOnActiveWorkspace(vid)
-                                || m_compositor->hasActiveMinimizeTransform(vid)) {
+                const bool hasPrivacyTargets =
+                    !m_compositor->isSessionLocked() && m_compositor->hasAnyScreencastPrivacyTargets();
+                const OutputHot* const oh = m_compositor->outputs().hot(session.output);
+                const bool streamActive = m_compositor->isWorkspaceStreamActiveForOutput(session.output);
+                bool anyBlockedPresent = false;
+                if (hasPrivacyTargets && oh && !oh->logicalGeometry.isEmpty()) {
+                    for (const ViewId vid : m_compositor->views().ids()) {
+                        const ViewHot* const vh = m_compositor->views().hot(vid);
+                        if (!vh || !vh->mapped || !m_compositor->isViewBlockedFromScreencast(vid)) {
+                            continue;
+                        }
+                        if (streamActive || m_compositor->isViewVisibleOnActiveWorkspace(vid)
+                            || m_compositor->hasActiveMinimizeTransform(vid)) {
+                            anyBlockedPresent = true;
+                            break;
+                        }
+                    }
+                    if (!anyBlockedPresent) {
+                        for (const PortalMirror& pm : m_compositor->portalMirrors()) {
+                            if (pm.geometry.intersects(oh->logicalGeometry)
+                                && m_compositor->isViewBlockedFromScreencast(pm.sourceView)) {
                                 anyBlockedPresent = true;
                                 break;
                             }
                         }
-                        if (anyBlockedPresent && (streamActive || zoomedOrAnimated)) {
-                            std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
-                            for (std::size_t i = 3; i < neededBytes; i += 4) {
-                                m_pixelStaging[i] = 0xFFu;
+                    }
+                    if (!anyBlockedPresent) {
+                        for (const GhostId gid : m_compositor->ghosts().ids()) {
+                            const GhostHot* const gh = m_compositor->ghosts().hot(gid);
+                            if (gh && gh->active && gh->blockedFromScreencast
+                                && (gh->output == session.output || gh->canvasRect.intersects(oh->logicalGeometry)
+                                    || gh->frameRect.intersects(oh->logicalGeometry))) {
+                                anyBlockedPresent = true;
+                                break;
                             }
-                        } else if (anyBlockedPresent) {
-                            const double scale = oh->fractionalScale > 0.0 ? oh->fractionalScale : 1.0;
-                            const bool swapped = isTransformAxesSwapped(oh->transform);
-                            const std::int32_t logicalPixelW = swapped ? bh : bw;
-                            const std::int32_t logicalPixelH = swapped ? bw : bh;
-                            auto redactLogicalRect = [&](const RectI& rect) {
-                                if (rect.isEmpty() || !rect.intersects(oh->logicalGeometry)) {
-                                    return;
-                                }
-                                const RectI clipped = rect.intersected(oh->logicalGeometry);
-                                const std::int32_t lx0 =
-                                    std::clamp(static_cast<std::int32_t>(std::floor(
-                                                   static_cast<double>(clipped.x - oh->logicalGeometry.x) * scale)),
-                                               0, logicalPixelW);
-                                const std::int32_t ly0 =
-                                    std::clamp(static_cast<std::int32_t>(std::floor(
-                                                   static_cast<double>(clipped.y - oh->logicalGeometry.y) * scale)),
-                                               0, logicalPixelH);
-                                const std::int32_t lx1 = std::clamp(
-                                    static_cast<std::int32_t>(std::ceil(
-                                        static_cast<double>(clipped.right64() - oh->logicalGeometry.x) * scale)),
-                                    0, logicalPixelW);
-                                const std::int32_t ly1 = std::clamp(
-                                    static_cast<std::int32_t>(std::ceil(
-                                        static_cast<double>(clipped.bottom64() - oh->logicalGeometry.y) * scale)),
-                                    0, logicalPixelH);
-                                const RectI phys = transformLogicalPixelsToPhysical(
-                                    RectI::fromEdges(lx0, ly0, lx1, ly1), logicalPixelW, logicalPixelH, oh->transform);
-                                const std::int32_t x0 = std::clamp(phys.x, 0, bw);
-                                const std::int32_t y0 = std::clamp(phys.y, 0, bh);
-                                const std::int32_t x1 = std::clamp(static_cast<std::int32_t>(phys.right64()), 0, bw);
-                                const std::int32_t y1 = std::clamp(static_cast<std::int32_t>(phys.bottom64()), 0, bh);
-                                for (std::int32_t py = y0; py < y1; ++py) {
-                                    std::uint8_t* const row = m_pixelStaging.data()
-                                        + static_cast<std::size_t>(py) * static_cast<std::size_t>(bw) * 4u;
-                                    for (std::int32_t px = x0; px < x1; ++px) {
-                                        row[static_cast<std::size_t>(px) * 4u + 0u] = 0u;
-                                        row[static_cast<std::size_t>(px) * 4u + 1u] = 0u;
-                                        row[static_cast<std::size_t>(px) * 4u + 2u] = 0u;
-                                        row[static_cast<std::size_t>(px) * 4u + 3u] = 0xFFu;
-                                    }
-                                }
-                            };
-                            for (const ViewId vid : m_compositor->views().ids()) {
-                                const ViewHot* const vh = m_compositor->views().hot(vid);
-                                if (!vh || !vh->mapped || !m_compositor->isViewVisibleOnActiveWorkspace(vid)
-                                    || !m_compositor->isViewBlockedFromScreencast(vid)) {
-                                    continue;
-                                }
-                                redactLogicalRect(m_compositor->viewFrameGeometry(vid));
+                        }
+                    }
+                    if (!anyBlockedPresent && m_compositor->hasBlockedTabSwitch()) {
+                        anyBlockedPresent = true;
+                    }
+                    if (!anyBlockedPresent) {
+                        std::vector<RectI> tabSegments;
+                        for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
+                            const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
+                            if (!gc || gc->views.size() < 2) {
+                                continue;
                             }
-                            for (const XdgPopupId pid : m_compositor->xdgPopups().ids()) {
-                                const XdgPopupHot* const ph = m_compositor->xdgPopups().hot(pid);
-                                if (!ph) {
+                            bool groupHasPrivate = false;
+                            for (const ViewId tabVid : gc->views) {
+                                if (m_compositor->isViewBlockedFromScreencast(tabVid)) {
+                                    groupHasPrivate = true;
+                                    break;
+                                }
+                            }
+                            if (!groupHasPrivate) {
+                                continue;
+                            }
+                            RectI barRect;
+                            if (m_compositor->computeTabIndicatorLayout(gid, barRect, tabSegments)
+                                && barRect.intersects(oh->logicalGeometry)) {
+                                anyBlockedPresent = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                const PrivacyRedactionMode redactionMode = m_compositor->privacyRedactionMode();
+                const bool useOmitPass =
+                    (anyBlockedPresent && !streamActive && redactionMode == PrivacyRedactionMode::Omit);
+                {
+                    ScopedOmitPrivateViews omitGuard(m_compositor, useOmitPass);
+                    capturedOk = hooks.captureOutputRgba(hooks.userData, session.output, session.paintCursors,
+                                                         m_pixelStaging.data(), bw, bh, bw * 4);
+                }
+
+                if (capturedOk && anyBlockedPresent && oh && !oh->logicalGeometry.isEmpty() && !useOmitPass) {
+                    const bool zoomedOrAnimated =
+                        m_compositor->accessibilityState().zoomFactor > 1.0f || m_compositor->hasActiveEffects();
+                    if (streamActive || zoomedOrAnimated) {
+                        std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
+                        for (std::size_t i = 3; i < neededBytes; i += 4) {
+                            m_pixelStaging[i] = 0xFFu;
+                        }
+                    } else {
+                        const double scale = oh->fractionalScale > 0.0 ? oh->fractionalScale : 1.0;
+                        const bool swapped = isTransformAxesSwapped(oh->transform);
+                        const std::int32_t logicalPixelW = swapped ? bh : bw;
+                        const std::int32_t logicalPixelH = swapped ? bw : bh;
+                        auto redactLogicalRect = [&](const RectI& rect) {
+                            if (rect.isEmpty() || !rect.intersects(oh->logicalGeometry)) {
+                                return;
+                            }
+                            const RectI clipped = rect.intersected(oh->logicalGeometry);
+                            const std::int32_t lx0 =
+                                std::clamp(static_cast<std::int32_t>(std::floor(
+                                               static_cast<double>(clipped.x - oh->logicalGeometry.x) * scale)),
+                                           0, logicalPixelW);
+                            const std::int32_t ly0 =
+                                std::clamp(static_cast<std::int32_t>(std::floor(
+                                               static_cast<double>(clipped.y - oh->logicalGeometry.y) * scale)),
+                                           0, logicalPixelH);
+                            const std::int32_t lx1 =
+                                std::clamp(static_cast<std::int32_t>(std::ceil(
+                                               static_cast<double>(clipped.right64() - oh->logicalGeometry.x) * scale)),
+                                           0, logicalPixelW);
+                            const std::int32_t ly1 = std::clamp(
+                                static_cast<std::int32_t>(
+                                    std::ceil(static_cast<double>(clipped.bottom64() - oh->logicalGeometry.y) * scale)),
+                                0, logicalPixelH);
+                            const RectI phys = transformLogicalPixelsToPhysical(
+                                RectI::fromEdges(lx0, ly0, lx1, ly1), logicalPixelW, logicalPixelH, oh->transform);
+                            const std::int32_t x0 = std::clamp(phys.x, 0, bw);
+                            const std::int32_t y0 = std::clamp(phys.y, 0, bh);
+                            const std::int32_t x1 = std::clamp(static_cast<std::int32_t>(phys.right64()), 0, bw);
+                            const std::int32_t y1 = std::clamp(static_cast<std::int32_t>(phys.bottom64()), 0, bh);
+                            if (redactionMode == PrivacyRedactionMode::Blur) {
+                                blurStagingRect(x0, y0, x1, y1, /*radius=*/12, /*passes=*/2);
+                                return;
+                            }
+                            for (std::int32_t py = y0; py < y1; ++py) {
+                                std::uint8_t* const row = m_pixelStaging.data()
+                                    + static_cast<std::size_t>(py) * static_cast<std::size_t>(bw) * 4u;
+                                for (std::int32_t px = x0; px < x1; ++px) {
+                                    row[static_cast<std::size_t>(px) * 4u + 0u] = 0u;
+                                    row[static_cast<std::size_t>(px) * 4u + 1u] = 0u;
+                                    row[static_cast<std::size_t>(px) * 4u + 2u] = 0u;
+                                    row[static_cast<std::size_t>(px) * 4u + 3u] = 0xFFu;
+                                }
+                            }
+                        };
+                        for (const ViewId vid : m_compositor->views().ids()) {
+                            const ViewHot* const vh = m_compositor->views().hot(vid);
+                            if (!vh || !vh->mapped || !m_compositor->isViewVisibleOnActiveWorkspace(vid)
+                                || !m_compositor->isViewBlockedFromScreencast(vid)) {
+                                continue;
+                            }
+                            redactLogicalRect(m_compositor->viewFrameGeometry(vid));
+                        }
+                        for (const PortalMirror& pm : m_compositor->portalMirrors()) {
+                            if (m_compositor->isViewBlockedFromScreencast(pm.sourceView)) {
+                                redactLogicalRect(pm.geometry);
+                            }
+                        }
+                        for (const GhostId gid : m_compositor->ghosts().ids()) {
+                            const GhostHot* const gh = m_compositor->ghosts().hot(gid);
+                            if (gh && gh->active && gh->blockedFromScreencast) {
+                                redactLogicalRect(!gh->canvasRect.isEmpty() ? gh->canvasRect : gh->frameRect);
+                            }
+                        }
+                        auto isNodeEffectivelyEnabled = [&](NodeId node) noexcept -> bool {
+                            NodeId cur = node;
+                            for (int depth = 0; depth < 128 && cur.isValid(); ++depth) {
+                                const NodeHot* const nh = m_compositor->scene().hot(cur);
+                                if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled)) {
+                                    return false;
+                                }
+                                if (cur == m_compositor->scene().root()) {
+                                    return true;
+                                }
+                                cur = nh->parent;
+                            }
+                            return false;
+                        };
+                        {
+                            std::vector<RectI> tabSegments;
+                            for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
+                                const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
+                                if (!gc || gc->views.size() < 2) {
                                     continue;
                                 }
-                                const SurfaceHot* const sh = m_compositor->surfaces().hot(ph->surface);
-                                if (!sh || !sh->committed.mapped) {
-                                    continue;
-                                }
-                                XdgSurfaceId ancXdg = ph->parentXdgSurface;
-                                bool blockedOwner = false;
-                                for (int depth = 0; depth < 8 && ancXdg.isValid(); ++depth) {
-                                    const XdgSurfaceHot* const xsh = m_compositor->xdgSurfaces().hot(ancXdg);
-                                    if (!xsh) {
+                                bool groupHasPrivate = false;
+                                for (const ViewId tabVid : gc->views) {
+                                    if (m_compositor->isViewBlockedFromScreencast(tabVid)) {
+                                        groupHasPrivate = true;
                                         break;
                                     }
-                                    if (xsh->toplevel.isValid()) {
-                                        if (const XdgToplevelHot* const tl =
-                                                m_compositor->xdgToplevels().hot(xsh->toplevel)) {
-                                            blockedOwner = m_compositor->isViewBlockedFromScreencast(tl->view);
-                                        }
-                                        break;
-                                    }
-                                    if (xsh->popup.isValid()) {
-                                        if (const XdgPopupHot* const pph = m_compositor->xdgPopups().hot(xsh->popup)) {
-                                            ancXdg = pph->parentXdgSurface;
-                                            continue;
-                                        }
+                                }
+                                if (!groupHasPrivate) {
+                                    continue;
+                                }
+                                RectI barRect;
+                                if (m_compositor->computeTabIndicatorLayout(gid, barRect, tabSegments)) {
+                                    redactLogicalRect(barRect);
+                                }
+                            }
+                        }
+                        for (const SubsurfaceId subId : m_compositor->subsurfaces().ids()) {
+                            const SubsurfaceHot* const subH = m_compositor->subsurfaces().hot(subId);
+                            if (!subH || !subH->surface.isValid()) {
+                                continue;
+                            }
+                            const SurfaceHot* const sh = m_compositor->surfaces().hot(subH->surface);
+                            if (!sh || !sh->committed.mapped || !isNodeEffectivelyEnabled(sh->contentNode)) {
+                                continue;
+                            }
+                            if (m_compositor->isDrawEntryBlockedFromScreencast(ViewId{}, subH->surface)) {
+                                redactLogicalRect(m_compositor->scene().globalGeometry(sh->contentNode));
+                            }
+                        }
+                        for (const XdgPopupId pid : m_compositor->xdgPopups().ids()) {
+                            const XdgPopupHot* const ph = m_compositor->xdgPopups().hot(pid);
+                            if (!ph) {
+                                continue;
+                            }
+                            const SurfaceHot* const sh = m_compositor->surfaces().hot(ph->surface);
+                            if (!sh || !sh->committed.mapped || !isNodeEffectivelyEnabled(sh->contentNode)) {
+                                continue;
+                            }
+                            XdgSurfaceId ancXdg = ph->parentXdgSurface;
+                            bool blockedOwner = false;
+                            for (int depth = 0; depth < 8 && ancXdg.isValid(); ++depth) {
+                                const XdgSurfaceHot* const xsh = m_compositor->xdgSurfaces().hot(ancXdg);
+                                if (!xsh) {
+                                    break;
+                                }
+                                if (xsh->toplevel.isValid()) {
+                                    if (const XdgToplevelHot* const tl =
+                                            m_compositor->xdgToplevels().hot(xsh->toplevel)) {
+                                        blockedOwner = m_compositor->isViewBlockedFromScreencast(tl->view);
                                     }
                                     break;
                                 }
-                                if (blockedOwner) {
-                                    redactLogicalRect(m_compositor->scene().globalGeometry(sh->contentNode));
+                                if (xsh->popup.isValid()) {
+                                    if (const XdgPopupHot* const pph = m_compositor->xdgPopups().hot(xsh->popup)) {
+                                        ancXdg = pph->parentXdgSurface;
+                                        continue;
+                                    }
                                 }
+                                break;
+                            }
+                            if (blockedOwner) {
+                                redactLogicalRect(m_compositor->scene().globalGeometry(sh->contentNode));
                             }
                         }
                     }
                 }
             }
         } else if (session.kind == SourceKind::Toplevel) {
-            if (m_compositor->isSessionLocked() || m_compositor->isViewBlockedFromScreencast(session.view)) {
-                // Privacy invariant: never expose user toplevel contents while locked or blocked from screencast.
+            if (m_compositor->isSessionLocked()) {
+                std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
                 for (std::size_t i = 3; i < neededBytes; i += 4) {
                     m_pixelStaging[i] = 0xFFu;
                 }
                 capturedOk = true;
+            } else if (m_compositor->isViewBlockedFromScreencast(session.view)) {
+                if (m_compositor->privacyRedactionMode() == PrivacyRedactionMode::Blur && hooks.captureViewRgba
+                    && hooks.captureViewRgba(hooks.userData, session.view, m_pixelStaging.data(), bw, bh, bw * 4)) {
+                    blurStagingRect(0, 0, bw, bh, /*radius=*/20, /*passes=*/3);
+                    capturedOk = true;
+                } else {
+                    std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
+                    for (std::size_t i = 3; i < neededBytes; i += 4) {
+                        m_pixelStaging[i] = 0xFFu;
+                    }
+                    capturedOk = true;
+                }
             } else if (hooks.captureViewRgba) {
                 capturedOk = hooks.captureViewRgba(hooks.userData, session.view, m_pixelStaging.data(), bw, bh, bw * 4);
             }

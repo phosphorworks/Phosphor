@@ -4,6 +4,7 @@
 #include <core/Compositor.h>
 #include <core/Trace.h>
 
+#include <drm_fourcc.h>
 #include <wayland-server-protocol.h>
 
 #include <algorithm>
@@ -448,6 +449,7 @@ GhostId Compositor::spawnCloseGhostIfEligible(ViewId viewId)
     hot.kind = GhostKind::Close;
     hot.isReversed = true;
     hot.isCompositeTexture = cap.isComposite;
+    hot.blockedFromScreencast = isViewBlockedFromScreencast(viewId);
     hot.sticky = vh->sticky;
     hot.active = true;
 
@@ -1769,6 +1771,9 @@ const TabSwitchState* Compositor::activeTabSwitchForView(ViewId viewId) const no
 {
     for (const TabSwitchState& ts : m_tabSwitches) {
         if (ts.incomingView == viewId && ts.active) {
+            if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(ts.outgoingView)) {
+                return nullptr;
+            }
             return &ts;
         }
     }
@@ -2056,6 +2061,10 @@ void Compositor::clearViewEffects(ViewId viewId)
             damageGlobalRect(targetBounds);
         }
     }
+    if (m_overviewDrag.active && (m_overviewDrag.draggedView == viewId || m_overviewDrag.hoverView == viewId)) {
+        cancelOverviewDrag();
+    }
+    (void)removePortalsForView(viewId);
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
     cancelTabSwitch(viewId);
@@ -2464,8 +2473,8 @@ bool Compositor::mergeViewOrGroupIntoTarget(ViewId draggedView, ViewId targetVie
     }
     const ViewHot* const dragVh = m_views.hot(draggedView);
     const ViewHot* const targetVh = m_views.hot(targetView);
-    if (!dragVh || !dragVh->mapped || !targetVh || !targetVh->mapped || isViewFullscreen(targetView)
-        || isRuleShieldedView(draggedView) || isRuleShieldedView(targetView)) {
+    if (!dragVh || !dragVh->mapped || !targetVh || !targetVh->mapped || isViewFullscreen(draggedView)
+        || isViewFullscreen(targetView) || isRuleShieldedView(draggedView) || isRuleShieldedView(targetView)) {
         return false;
     }
     if (dragVh->tabGroup.isValid() && dragVh->tabGroup == targetVh->tabGroup) {
@@ -2522,6 +2531,9 @@ void Compositor::setWorkspaceOverview(bool active)
     if (active && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
+    if (!active) {
+        cancelOverviewDrag();
+    }
     destroyMotionTrack(m_workspaceStream.motionTrackId);
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
@@ -2552,6 +2564,7 @@ void Compositor::setWorkspaceCube(bool active)
         endInteractiveGrab(/*cancelled=*/true);
     }
     const bool wasOverview = m_workspaceStream.overviewActive;
+    cancelOverviewDrag();
     destroyMotionTrack(m_workspaceStream.motionTrackId);
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
@@ -2717,6 +2730,7 @@ void Compositor::setWorkspaceOverview3D(bool active)
         endInteractiveGrab(/*cancelled=*/true);
     }
     const bool wasOverview = m_workspaceStream.overviewActive;
+    cancelOverviewDrag();
     destroyMotionTrack(m_workspaceStream.motionTrackId);
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
@@ -2805,7 +2819,7 @@ bool Compositor::handleWorkspaceStream3DClick(double globalX, double globalY)
 
 bool Compositor::handleOverviewClick(double globalX, double globalY)
 {
-    if (!m_workspaceStream.overviewActive) {
+    if (!m_workspaceStream.overviewActive || !std::isfinite(globalX) || !std::isfinite(globalY)) {
         return false;
     }
     std::vector<WorkspaceStreamTile> tiles;
@@ -3120,6 +3134,9 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
         if (!gh || !gc || gc->views.size() < 2) {
             continue;
         }
+        if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView)) {
+            continue;
+        }
         RectI barRect;
         if (!computeTabIndicatorLayout(gid, barRect, segments)) {
             continue;
@@ -3129,7 +3146,16 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
             continue;
         }
 
-        if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0) {
+        bool anyPrivateTab = false;
+        if (m_capturingWithoutPrivateViews) {
+            for (const ViewId tabVid : gc->views) {
+                if (isViewBlockedFromScreencast(tabVid)) {
+                    anyPrivateTab = true;
+                    break;
+                }
+            }
+        }
+        if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0 && !anyPrivateTab) {
             const RectI dstPx = logicalToOutputPixels(shiftedBar, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
                                                       effScale, /*expandForFractionalFilter=*/false);
             if (!dstPx.isEmpty()) {
@@ -3193,6 +3219,7 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
 
     // Highlight active drag-to-group drop target band while dragging a window over another window's titlebar/tab bar.
     if (m_interactiveGrab.kind == InteractiveGrabKind::Move && m_interactiveGrab.tabDropTarget.isValid()
+        && !(m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(m_interactiveGrab.tabDropTarget))
         && isViewVisibleOnActiveWorkspace(m_interactiveGrab.tabDropTarget)
         && !isViewFullscreen(m_interactiveGrab.tabDropTarget) && !isRuleShieldedView(m_interactiveGrab.tabDropTarget)) {
         const RectI targetFrame = viewFrameGeometry(m_interactiveGrab.tabDropTarget);
@@ -3220,6 +3247,697 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
             }
         }
     }
+}
+
+namespace {
+
+constexpr std::int32_t kPortalBorderDamagePad = 4;
+constexpr std::int32_t kPortalMinVisiblePx = 48;
+
+[[nodiscard]] RectI portalDamageRect(const RectI& geom) noexcept
+{
+    if (geom.isEmpty()) {
+        return {};
+    }
+    return RectI{geom.x - kPortalBorderDamagePad, geom.y - kPortalBorderDamagePad,
+                 geom.width + 2 * kPortalBorderDamagePad, geom.height + 2 * kPortalBorderDamagePad};
+}
+
+[[nodiscard]] RectI logicalToOutputPixelsUnclamped(const RectI& logical, const RectI& outputBounds,
+                                                   double effScale) noexcept
+{
+    const double sx = static_cast<double>(logical.x - outputBounds.x) * effScale;
+    const double sy = static_cast<double>(logical.y - outputBounds.y) * effScale;
+    const double ex = static_cast<double>(logical.right64() - outputBounds.x) * effScale;
+    const double ey = static_cast<double>(logical.bottom64() - outputBounds.y) * effScale;
+    return RectI::fromEdges(static_cast<std::int64_t>(std::lround(sx)), static_cast<std::int64_t>(std::lround(sy)),
+                            static_cast<std::int64_t>(std::lround(ex)), static_cast<std::int64_t>(std::lround(ey)));
+}
+
+bool populateSurfaceQuadDrawItem(QuadDrawItem& item, SurfaceId surfaceId, const SurfaceHot& sh) noexcept
+{
+    item.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+    if (sh.committed.isSinglePixel) {
+        item.op = DrawOpKind::SolidRect;
+        item.colorRgba = sh.committed.singlePixelRgba;
+        return true;
+    }
+    if (!sh.committed.buffer.isValid()) {
+        return false;
+    }
+    item.op = DrawOpKind::TexturedSurface;
+    item.surface = surfaceId;
+    item.buffer = sh.committed.buffer;
+    item.bufferTransform = sh.committed.bufferTransform;
+    if (sh.committed.hasViewportSource && sh.committed.bufferWidth > 0 && sh.committed.bufferHeight > 0) {
+        const double scale = static_cast<double>(std::max<std::int32_t>(1, sh.committed.bufferScale));
+        double baseW = static_cast<double>(sh.committed.bufferWidth) / scale;
+        double baseH = static_cast<double>(sh.committed.bufferHeight) / scale;
+        if (sh.committed.bufferTransform == WL_OUTPUT_TRANSFORM_90
+            || sh.committed.bufferTransform == WL_OUTPUT_TRANSFORM_270
+            || sh.committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+            || sh.committed.bufferTransform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+            std::swap(baseW, baseH);
+        }
+        if (baseW > 0.0 && baseH > 0.0) {
+            const float vu0 = static_cast<float>(sh.committed.viewportSrcX / baseW);
+            const float vv0 = static_cast<float>(sh.committed.viewportSrcY / baseH);
+            const float vu1 = static_cast<float>((sh.committed.viewportSrcX + sh.committed.viewportSrcW) / baseW);
+            const float vv1 = static_cast<float>((sh.committed.viewportSrcY + sh.committed.viewportSrcH) / baseH);
+            item.srcUv = {vu0, vv0, vu1, vv1};
+        }
+    }
+    if (sh.committed.isShm) {
+        item.formatFlags = shmFormatFlags(sh.committed.shmFormat);
+    } else if (sh.committed.isDmabuf) {
+        item.drmFormat = sh.committed.drmFormat;
+        QuadFormatFlags flags = QuadFormatFlags::None;
+        if (sh.committed.drmFormat == DRM_FORMAT_ARGB2101010 || sh.committed.drmFormat == DRM_FORMAT_XRGB2101010) {
+            flags = flags | QuadFormatFlags::SwizzleRB;
+        }
+        if (isDrmFormatOpaque(sh.committed.drmFormat)) {
+            flags = flags | QuadFormatFlags::IgnoreAlpha;
+        }
+        if ((sh.committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+            flags = flags | QuadFormatFlags::YInvert;
+        }
+        item.formatFlags = flags;
+    }
+    item.hasColorDescription = sh.committed.hasColorDescription;
+    item.colorDescription = sh.committed.colorDescription;
+    item.renderIntent = sh.committed.renderIntent;
+    item.colorRepresentation = sh.committed.colorRepresentation;
+    return true;
+}
+
+} // namespace
+
+std::uint64_t Compositor::createPortalMirror(ViewId sourceView, const RectI& geometry, OutputId output)
+{
+    const ViewHot* const vh = m_views.hot(sourceView);
+    if (!vh || !vh->mapped || isRuleShieldedView(sourceView)) {
+        return 0;
+    }
+    for (const PortalMirror& existing : m_portalMirrors) {
+        if (existing.sourceView == sourceView) {
+            if (!geometry.isEmpty()) {
+                (void)setPortalMirrorGeometry(existing.id, geometry);
+            }
+            return existing.id;
+        }
+    }
+    if (m_portalMirrors.size() >= PortalMirror::kMaxPortals) {
+        return 0;
+    }
+
+    OutputId targetOut = (output.isValid() && m_outputs.alive(output)) ? output : defaultWorkspaceOutput();
+    if (!targetOut.isValid() && !m_outputs.empty()) {
+        targetOut = m_outputs.ids().front();
+    }
+    RectI outArea{0, 0, 1920, 1080};
+    if (const OutputHot* const oh = targetOut.isValid() ? m_outputs.hot(targetOut) : nullptr) {
+        outArea = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    }
+
+    RectI finalGeom = geometry;
+    if (finalGeom.width <= 0 || finalGeom.height <= 0) {
+        const std::int32_t w =
+            std::min(PortalMirror::kDefaultWidth, std::max(PortalMirror::kMinWidth, outArea.width / 4));
+        const std::int32_t h =
+            std::min(PortalMirror::kDefaultHeight, std::max(PortalMirror::kMinHeight, outArea.height / 4));
+        constexpr std::int32_t kMargin = 20;
+        const std::int32_t stackOffset = static_cast<std::int32_t>(m_portalMirrors.size()) * 24;
+        const std::int32_t x = std::max(outArea.x, outArea.right() - w - kMargin);
+        const std::int32_t y = std::max(outArea.y, outArea.bottom() - h - kMargin - stackOffset);
+        finalGeom = RectI{x, y, w, h};
+    } else {
+        finalGeom.width = std::clamp(finalGeom.width, PortalMirror::kMinWidth, PortalMirror::kMaxWidth);
+        finalGeom.height = std::clamp(finalGeom.height, PortalMirror::kMinHeight, PortalMirror::kMaxHeight);
+    }
+
+    // Ensure at least kPortalMinVisiblePx stays on an enabled output.
+    OutputId chosenOut = targetOut;
+    bool overlapsAnyEnabled = false;
+    OutputId firstEnabled;
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+            continue;
+        }
+        if (!firstEnabled.isValid()) {
+            firstEnabled = oid;
+        }
+        const RectI inter = finalGeom.intersected(oh->logicalGeometry);
+        if (inter.width >= std::min(kPortalMinVisiblePx, finalGeom.width)
+            && inter.height >= std::min(kPortalMinVisiblePx, finalGeom.height)) {
+            overlapsAnyEnabled = true;
+            chosenOut = oid;
+            break;
+        }
+    }
+    if (!overlapsAnyEnabled && firstEnabled.isValid()) {
+        chosenOut = (targetOut.isValid() && m_outputs.hot(targetOut) && m_outputs.hot(targetOut)->enabled)
+            ? targetOut
+            : firstEnabled;
+        if (const OutputHot* const oh = m_outputs.hot(chosenOut); oh && !oh->logicalGeometry.isEmpty()) {
+            const RectI bounds = oh->logicalGeometry;
+            const std::int32_t minVisW = std::min(kPortalMinVisiblePx, finalGeom.width);
+            const std::int32_t minVisH = std::min(kPortalMinVisiblePx, finalGeom.height);
+            finalGeom.x = std::clamp(finalGeom.x, bounds.x - finalGeom.width + minVisW, bounds.right() - minVisW);
+            finalGeom.y = std::clamp(finalGeom.y, bounds.y - finalGeom.height + minVisH, bounds.bottom() - minVisH);
+        }
+    }
+
+    PortalMirror pm;
+    pm.id = m_nextPortalMirrorId++;
+    pm.sourceView = sourceView;
+    pm.output = chosenOut;
+    pm.geometry = finalGeom;
+    m_portalMirrors.push_back(pm);
+    damageGlobalRect(portalDamageRect(finalGeom));
+    if (m_placementObserver.onPortalsChanged) {
+        m_placementObserver.onPortalsChanged(m_placementObserver.userData);
+    }
+    return pm.id;
+}
+
+bool Compositor::removePortalMirror(std::uint64_t portalId)
+{
+    const auto it = std::find_if(m_portalMirrors.begin(), m_portalMirrors.end(), [portalId](const PortalMirror& pm) {
+        return pm.id == portalId;
+    });
+    if (it == m_portalMirrors.end()) {
+        return false;
+    }
+    const RectI oldGeom = it->geometry;
+    m_portalMirrors.erase(it);
+    if (!oldGeom.isEmpty()) {
+        damageGlobalRect(portalDamageRect(oldGeom));
+    }
+    if ((m_interactiveGrab.kind == InteractiveGrabKind::PortalMove
+         || m_interactiveGrab.kind == InteractiveGrabKind::PortalResize)
+        && m_interactiveGrab.portalId == portalId) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    if (m_placementObserver.onPortalsChanged) {
+        m_placementObserver.onPortalsChanged(m_placementObserver.userData);
+    }
+    return true;
+}
+
+bool Compositor::removePortalsForView(ViewId sourceView)
+{
+    if (!sourceView.isValid()) {
+        return false;
+    }
+    bool removedAny = false;
+    bool cancelActivePortalGrab = false;
+    for (auto it = m_portalMirrors.begin(); it != m_portalMirrors.end();) {
+        if (it->sourceView == sourceView) {
+            const RectI oldGeom = it->geometry;
+            const std::uint64_t removedId = it->id;
+            it = m_portalMirrors.erase(it);
+            if (!oldGeom.isEmpty()) {
+                damageGlobalRect(portalDamageRect(oldGeom));
+            }
+            if ((m_interactiveGrab.kind == InteractiveGrabKind::PortalMove
+                 || m_interactiveGrab.kind == InteractiveGrabKind::PortalResize)
+                && m_interactiveGrab.portalId == removedId) {
+                cancelActivePortalGrab = true;
+            }
+            removedAny = true;
+        } else {
+            ++it;
+        }
+    }
+    if (cancelActivePortalGrab) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    if (removedAny && m_placementObserver.onPortalsChanged) {
+        m_placementObserver.onPortalsChanged(m_placementObserver.userData);
+    }
+    return removedAny;
+}
+
+bool Compositor::togglePortalMirror(ViewId sourceView)
+{
+    for (const PortalMirror& pm : m_portalMirrors) {
+        if (pm.sourceView == sourceView) {
+            return removePortalMirror(pm.id);
+        }
+    }
+    return createPortalMirror(sourceView) != 0;
+}
+
+bool Compositor::setPortalMirrorGeometry(std::uint64_t portalId, const RectI& geometry)
+{
+    if (geometry.width <= 0 || geometry.height <= 0) {
+        return false;
+    }
+    for (PortalMirror& pm : m_portalMirrors) {
+        if (pm.id != portalId) {
+            continue;
+        }
+        const RectI oldGeom = pm.geometry;
+        RectI clamped = geometry;
+        clamped.width = std::clamp(clamped.width, PortalMirror::kMinWidth, PortalMirror::kMaxWidth);
+        clamped.height = std::clamp(clamped.height, PortalMirror::kMinHeight, PortalMirror::kMaxHeight);
+
+        OutputId bestOut;
+        std::int64_t bestArea = 0;
+        OutputId fallbackOut;
+        for (const OutputId oid : m_outputs.ids()) {
+            const OutputHot* const oh = m_outputs.hot(oid);
+            if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+                continue;
+            }
+            if (!fallbackOut.isValid() || oid == pm.output) {
+                fallbackOut = oid;
+            }
+            const RectI inter = clamped.intersected(oh->logicalGeometry);
+            const std::int64_t area = static_cast<std::int64_t>(inter.width) * static_cast<std::int64_t>(inter.height);
+            if (area > bestArea) {
+                bestArea = area;
+                bestOut = oid;
+            }
+        }
+        OutputId anchorOut = bestOut.isValid() ? bestOut : fallbackOut;
+        if (anchorOut.isValid()) {
+            if (const OutputHot* const oh = m_outputs.hot(anchorOut); oh && !oh->logicalGeometry.isEmpty()) {
+                const RectI inter = clamped.intersected(oh->logicalGeometry);
+                const std::int32_t minVisW = std::min(kPortalMinVisiblePx, clamped.width);
+                const std::int32_t minVisH = std::min(kPortalMinVisiblePx, clamped.height);
+                if (inter.width < minVisW || inter.height < minVisH) {
+                    const RectI bounds = oh->logicalGeometry;
+                    clamped.x = std::clamp(clamped.x, bounds.x - clamped.width + minVisW, bounds.right() - minVisW);
+                    clamped.y = std::clamp(clamped.y, bounds.y - clamped.height + minVisH, bounds.bottom() - minVisH);
+                }
+            }
+            pm.output = anchorOut;
+        }
+
+        if (clamped == oldGeom) {
+            return true;
+        }
+        pm.geometry = clamped;
+        if (!oldGeom.isEmpty()) {
+            damageGlobalRect(portalDamageRect(oldGeom));
+        }
+        damageGlobalRect(portalDamageRect(clamped));
+        if (m_placementObserver.onPortalsChanged) {
+            m_placementObserver.onPortalsChanged(m_placementObserver.userData);
+        }
+        return true;
+    }
+    return false;
+}
+
+void Compositor::damagePortalsForView(ViewId sourceView) noexcept
+{
+    if (!sourceView.isValid() || m_portalMirrors.empty() || m_sessionLocked) {
+        return;
+    }
+    for (const PortalMirror& pm : m_portalMirrors) {
+        if (pm.sourceView == sourceView && !pm.geometry.isEmpty()) {
+            damageGlobalRect(portalDamageRect(pm.geometry));
+        }
+    }
+}
+
+void Compositor::relocatePortalsForOutputs()
+{
+    if (m_portalMirrors.empty()) {
+        return;
+    }
+    OutputId firstEnabled;
+    for (const OutputId oid : m_outputs.ids()) {
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && !oh->logicalGeometry.isEmpty()) {
+            firstEnabled = oid;
+            break;
+        }
+    }
+    if (!firstEnabled.isValid()) {
+        return;
+    }
+    bool anyChanged = false;
+    for (PortalMirror& pm : m_portalMirrors) {
+        const RectI oldGeom = pm.geometry;
+        const OutputId oldOut = pm.output;
+        OutputId targetOut;
+        bool hasVisiblePart = false;
+        for (const OutputId oid : m_outputs.ids()) {
+            const OutputHot* const oh = m_outputs.hot(oid);
+            if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+                continue;
+            }
+            const RectI inter = pm.geometry.intersected(oh->logicalGeometry);
+            if (inter.width >= std::min(kPortalMinVisiblePx, pm.geometry.width)
+                && inter.height >= std::min(kPortalMinVisiblePx, pm.geometry.height)) {
+                targetOut = oid;
+                hasVisiblePart = true;
+                break;
+            }
+        }
+        if (!hasVisiblePart) {
+            targetOut = (pm.output.isValid() && m_outputs.hot(pm.output) && m_outputs.hot(pm.output)->enabled)
+                ? pm.output
+                : firstEnabled;
+            if (const OutputHot* const oh = m_outputs.hot(targetOut); oh && !oh->logicalGeometry.isEmpty()) {
+                const RectI bounds = oh->logicalGeometry;
+                const std::int32_t minVisW = std::min(kPortalMinVisiblePx, pm.geometry.width);
+                const std::int32_t minVisH = std::min(kPortalMinVisiblePx, pm.geometry.height);
+                pm.geometry.x =
+                    std::clamp(pm.geometry.x, bounds.x - pm.geometry.width + minVisW, bounds.right() - minVisW);
+                pm.geometry.y =
+                    std::clamp(pm.geometry.y, bounds.y - pm.geometry.height + minVisH, bounds.bottom() - minVisH);
+            }
+        }
+        pm.output = targetOut;
+        if (pm.geometry != oldGeom || pm.output != oldOut) {
+            if (!oldGeom.isEmpty()) {
+                damageGlobalRect(portalDamageRect(oldGeom));
+            }
+            if (!pm.geometry.isEmpty()) {
+                damageGlobalRect(portalDamageRect(pm.geometry));
+            }
+            anyChanged = true;
+        }
+    }
+    if (anyChanged && m_placementObserver.onPortalsChanged) {
+        m_placementObserver.onPortalsChanged(m_placementObserver.userData);
+    }
+}
+
+bool Compositor::isSurfaceMirroredByVisiblePortal(SurfaceId surfaceId, OutputId onlyOutput) const noexcept
+{
+    if (m_sessionLocked || m_portalMirrors.empty() || !surfaceId.isValid()) {
+        return false;
+    }
+    SurfaceId rootSurf = surfaceId;
+    for (int depth = 0; depth < 64; ++depth) {
+        const SurfaceHot* const curSh = m_surfaces.hot(rootSurf);
+        if (!curSh || !curSh->subsurface.isValid()) {
+            break;
+        }
+        const SubsurfaceHot* const subH = m_subsurfaces.hot(curSh->subsurface);
+        if (!subH || !subH->parentSurface.isValid() || subH->parentSurface == rootSurf) {
+            break;
+        }
+        rootSurf = subH->parentSurface;
+    }
+    const ViewId vid = viewIdFromSurface(rootSurf);
+    if (!vid.isValid()) {
+        return false;
+    }
+    for (const PortalMirror& pm : m_portalMirrors) {
+        if (pm.sourceView != vid || pm.geometry.isEmpty()) {
+            continue;
+        }
+        if (onlyOutput.isValid()) {
+            if (const OutputHot* const oh = m_outputs.hot(onlyOutput);
+                oh && oh->enabled && oh->powerOn && pm.geometry.intersects(oh->logicalGeometry)) {
+                return true;
+            }
+        } else {
+            for (const OutputId oid : m_outputs.ids()) {
+                if (const OutputHot* const oh = m_outputs.hot(oid);
+                    oh && oh->enabled && oh->powerOn && pm.geometry.intersects(oh->logicalGeometry)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+const PortalMirror* Compositor::findPortalMirror(std::uint64_t portalId) const noexcept
+{
+    for (const PortalMirror& pm : m_portalMirrors) {
+        if (pm.id == portalId) {
+            return &pm;
+        }
+    }
+    return nullptr;
+}
+
+bool Compositor::hasVisiblePortalMirrorOnOutput(OutputId outputId) const noexcept
+{
+    if (m_sessionLocked || m_portalMirrors.empty()) {
+        return false;
+    }
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled) {
+        return false;
+    }
+    for (const PortalMirror& pm : m_portalMirrors) {
+        const ViewHot* const vh = m_views.hot(pm.sourceView);
+        if (!vh || !vh->mapped || !vh->surface.isValid()) {
+            continue;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
+        if (!sh || !sh->committed.mapped) {
+            continue;
+        }
+        if (pm.geometry.intersects(oh->logicalGeometry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Compositor::hitTestPortalMirror(double globalX, double globalY, std::uint64_t& outPortalId,
+                                     bool& outResizeCorner) const noexcept
+{
+    outPortalId = 0;
+    outResizeCorner = false;
+    if (m_sessionLocked || m_portalMirrors.empty() || !std::isfinite(globalX) || !std::isfinite(globalY)
+        || isDesktopPeekActive()) {
+        return false;
+    }
+    const std::int32_t px = static_cast<std::int32_t>(std::floor(globalX));
+    const std::int32_t py = static_cast<std::int32_t>(std::floor(globalY));
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (oh && oh->enabled && oh->logicalGeometry.contains(px, py)) {
+            if (activeStripScrollForOutput(oid) != nullptr || isWorkspaceStreamActiveForOutput(oid)) {
+                return false;
+            }
+            break;
+        }
+    }
+    for (auto it = m_portalMirrors.rbegin(); it != m_portalMirrors.rend(); ++it) {
+        const PortalMirror& pm = *it;
+        const ViewHot* const vh = m_views.hot(pm.sourceView);
+        if (!vh || !vh->mapped || !vh->surface.isValid()) {
+            continue;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
+        if (!sh || !sh->committed.mapped) {
+            continue;
+        }
+        if (!pm.geometry.contains(px, py)) {
+            continue;
+        }
+        outPortalId = pm.id;
+        const std::int32_t rx0 = pm.geometry.right() - PortalMirror::kResizeHandlePx;
+        const std::int32_t ry0 = pm.geometry.bottom() - PortalMirror::kResizeHandlePx;
+        outResizeCorner = (px >= rx0 && py >= ry0);
+        return true;
+    }
+    return false;
+}
+
+void Compositor::appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
+                                         std::pmr::vector<QuadDrawItem>& outDraws) const
+{
+    (void)outputId;
+    if (m_sessionLocked || m_portalMirrors.empty() || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
+        return;
+    }
+    const double effScale = (std::isfinite(oh.fractionalScale) && oh.fractionalScale > 0.01) ? oh.fractionalScale : 1.0;
+    const auto borderRadiusPx = static_cast<std::uint16_t>(std::clamp<long>(std::lround(10.0 * effScale), 0, 65535));
+    const std::array<std::uint16_t, 4> radii{borderRadiusPx, borderRadiusPx, borderRadiusPx, borderRadiusPx};
+    const std::int32_t borderPadPx = std::max<std::int32_t>(2, static_cast<std::int32_t>(std::lround(2.0 * effScale)));
+
+    for (const PortalMirror& pm : m_portalMirrors) {
+        if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(pm.sourceView)) {
+            continue;
+        }
+        const ViewHot* const vh = m_views.hot(pm.sourceView);
+        if (!vh || !vh->mapped || !vh->surface.isValid()) {
+            continue;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
+        if (!sh || !sh->committed.mapped) {
+            continue;
+        }
+        if (!pm.geometry.intersects(oh.logicalGeometry)) {
+            continue;
+        }
+        const RectI dstPx = logicalToOutputPixelsUnclamped(pm.geometry, oh.logicalGeometry, effScale);
+        if (dstPx.isEmpty()) {
+            continue;
+        }
+
+        // Frame border behind the zero-copy live surface quad.
+        QuadDrawItem frameItem;
+        frameItem.op = DrawOpKind::SolidRect;
+        frameItem.dstPixels = RectI{dstPx.x - borderPadPx, dstPx.y - borderPadPx, dstPx.width + 2 * borderPadPx,
+                                    dstPx.height + 2 * borderPadPx};
+        frameItem.cutoutPixels = dstPx;
+        frameItem.cornerRadiiPx = radii;
+        frameItem.cutoutCornerRadiiPx = radii;
+        frameItem.colorRgba = {m_decorationStyle.accentColor[0] * 0.9f, m_decorationStyle.accentColor[1] * 0.9f,
+                               m_decorationStyle.accentColor[2] * 0.9f, 0.9f};
+        frameItem.opacity = pm.opacity;
+        frameItem.opaque = false;
+        outDraws.push_back(frameItem);
+
+        // Zero-copy live surface draw referencing the target view's SurfaceId and BufferId directly on QRhi.
+        QuadDrawItem surfItem;
+        surfItem.dstPixels = dstPx;
+        surfItem.cornerRadiiPx = radii;
+        surfItem.opacity = pm.opacity;
+        surfItem.opaque = false;
+        if (populateSurfaceQuadDrawItem(surfItem, vh->surface, *sh)) {
+            outDraws.push_back(surfItem);
+        }
+
+        // Bottom-right resize grip indicator.
+        const std::int32_t gripPx = std::max<std::int32_t>(4, static_cast<std::int32_t>(std::lround(10.0 * effScale)));
+        QuadDrawItem grip;
+        grip.op = DrawOpKind::SolidRect;
+        grip.dstPixels =
+            RectI{dstPx.right() - gripPx - borderPadPx, dstPx.bottom() - gripPx - borderPadPx, gripPx, gripPx};
+        grip.colorRgba = {0.85f, 0.90f, 1.0f, 0.75f};
+        grip.opacity = pm.opacity;
+        grip.opaque = false;
+        outDraws.push_back(grip);
+    }
+}
+
+void Compositor::cancelOverviewDrag() noexcept
+{
+    if (m_overviewDrag.active) {
+        m_overviewDrag = OverviewDragState{};
+        damageAllOutputs();
+    }
+}
+
+bool Compositor::computeOverviewTagPills(OutputId outputId, std::vector<OverviewTagPill>& outPills) const
+{
+    outPills.clear();
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+        return false;
+    }
+    const std::vector<std::string> tags = allKnownTags();
+    if (tags.empty()) {
+        return false;
+    }
+    constexpr std::int32_t kPillH = 26;
+    constexpr std::int32_t kPillGap = 10;
+    constexpr std::int32_t kTopMargin = 10;
+    constexpr std::int32_t kMinPillW = 64;
+    constexpr std::int32_t kMaxPillW = 140;
+    const std::size_t maxPills = std::min<std::size_t>(tags.size(), 12);
+
+    std::int32_t totalW = 0;
+    std::vector<std::int32_t> widths;
+    widths.reserve(maxPills);
+    for (std::size_t i = 0; i < maxPills; ++i) {
+        const std::int32_t w =
+            std::clamp<std::int32_t>(static_cast<std::int32_t>(tags[i].size()) * 9 + 24, kMinPillW, kMaxPillW);
+        widths.push_back(w);
+        totalW += w + (i > 0 ? kPillGap : 0);
+    }
+    std::int32_t x = oh->logicalGeometry.x + std::max<std::int32_t>(12, (oh->logicalGeometry.width - totalW) / 2);
+    const std::int32_t y = oh->logicalGeometry.y + kTopMargin;
+    for (std::size_t i = 0; i < maxPills; ++i) {
+        if (x + widths[i] > oh->logicalGeometry.right() - 12) {
+            break;
+        }
+        outPills.push_back(OverviewTagPill{tags[i], RectI{x, y, widths[i], kPillH}});
+        x += widths[i] + kPillGap;
+    }
+    return !outPills.empty();
+}
+
+bool Compositor::hitTestOverviewTarget(double globalX, double globalY, OutputId& outOutput, WorkspaceId& outWorkspace,
+                                       ViewId& outView, std::string& outTag, ViewId excludeView) const
+{
+    outOutput = OutputId{};
+    outWorkspace = WorkspaceId{};
+    outView = ViewId{};
+    outTag.clear();
+    if (!m_workspaceStream.overviewActive || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return false;
+    }
+    const std::int32_t px = static_cast<std::int32_t>(std::floor(globalX));
+    const std::int32_t py = static_cast<std::int32_t>(std::floor(globalY));
+
+    std::vector<OverviewTagPill> pills;
+    std::vector<WorkspaceStreamTile> tiles;
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (!oh || !oh->enabled || !oh->logicalGeometry.contains(px, py)) {
+            continue;
+        }
+        outOutput = oid;
+        if (computeOverviewTagPills(oid, pills)) {
+            for (const OverviewTagPill& pill : pills) {
+                if (pill.rect.contains(px, py)) {
+                    outTag = pill.tag;
+                    return true;
+                }
+            }
+        }
+        const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(oid);
+        const WorkspaceId outActiveWs = activeWorkspaceForOutput(oid);
+        WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
+                                                    m_workspaceGrid.rows, m_workspaceGrid.columns);
+        for (const WorkspaceStreamTile& tile : tiles) {
+            if (!tile.dstRect.contains(px, py)) {
+                continue;
+            }
+            outWorkspace = tile.workspace;
+            if (tile.zoomScale > 1e-4f) {
+                const double wsX = static_cast<double>(oh->logicalGeometry.x)
+                    + (globalX - static_cast<double>(tile.dstRect.x)) / static_cast<double>(tile.zoomScale);
+                const double wsY = static_cast<double>(oh->logicalGeometry.y)
+                    + (globalY - static_cast<double>(tile.dstRect.y)) / static_cast<double>(tile.zoomScale);
+                const std::int32_t wx = static_cast<std::int32_t>(std::floor(wsX));
+                const std::int32_t wy = static_cast<std::int32_t>(std::floor(wsY));
+                for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+                    const ViewId vid = *it;
+                    if (vid == excludeView) {
+                        continue;
+                    }
+                    const ViewHot* const vh = m_views.hot(vid);
+                    if (!vh || !vh->mapped || vh->minimized || !isViewOnWorkspace(vid, tile.workspace)) {
+                        continue;
+                    }
+                    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid()
+                        && vh->output != oid) {
+                        continue;
+                    }
+                    if (vh->tabGroup.isValid()) {
+                        if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup);
+                            tgh && tgh->activeView != vid) {
+                            continue;
+                        }
+                    }
+                    const RectI frame = viewFrameGeometry(vid);
+                    if (!frame.isEmpty() && frame.contains(wx, wy)) {
+                        outView = vid;
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept
@@ -3489,14 +4207,17 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         if (tilePx.isEmpty() || !tilePx.intersects(fullPx)) {
             continue;
         }
-        if (isOverview && tile.active) {
+        if (isOverview
+            && (tile.active || (m_overviewDrag.dragging && m_overviewDrag.hoverWorkspace == tile.workspace))) {
+            const bool isDropTarget = (m_overviewDrag.dragging && m_overviewDrag.hoverWorkspace == tile.workspace);
             const std::int32_t pad =
                 std::max<std::int32_t>(2, static_cast<std::int32_t>(std::lround(3.0 * oh->fractionalScale)));
             QuadDrawItem border;
             border.op = DrawOpKind::SolidRect;
             border.dstPixels = RectI{tilePx.x - pad, tilePx.y - pad, tilePx.width + 2 * pad, tilePx.height + 2 * pad};
             border.cutoutPixels = tilePx;
-            border.colorRgba = {0.48f, 0.64f, 0.97f, 1.0f};
+            border.colorRgba = isDropTarget ? std::array<float, 4>{0.34f, 0.84f, 0.66f, 1.0f}
+                                            : std::array<float, 4>{0.48f, 0.64f, 0.97f, 1.0f};
             const auto r = static_cast<std::uint16_t>(std::lround(10.0 * oh->fractionalScale));
             border.cornerRadiiPx = {r, r, r, r};
             border.cutoutCornerRadiiPx = {r, r, r, r};
@@ -3516,6 +4237,63 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             tileItem.cornerRadiiPx = {r, r, r, r};
         }
         outPass.draws.push_back(tileItem);
+    }
+
+    // Overview tag drop dock pills and zero-copy live dragged window thumbnail.
+    if (isOverview) {
+        std::vector<OverviewTagPill> pills;
+        if (computeOverviewTagPills(outputId, pills)) {
+            const auto pillRad =
+                static_cast<std::uint16_t>(std::clamp<long>(std::lround(12.0 * oh->fractionalScale), 0, 65535));
+            for (const OverviewTagPill& pill : pills) {
+                const RectI pillPx = logicalToOutputPixels(pill.rect, oh->logicalGeometry, oh->pixelWidth,
+                                                           oh->pixelHeight, oh->fractionalScale, false);
+                if (pillPx.isEmpty()) {
+                    continue;
+                }
+                const bool hovered = (m_overviewDrag.dragging && m_overviewDrag.hoverTag == pill.tag);
+                QuadDrawItem pillDraw;
+                pillDraw.op = DrawOpKind::SolidRect;
+                pillDraw.dstPixels = pillPx;
+                pillDraw.cornerRadiiPx = {pillRad, pillRad, pillRad, pillRad};
+                pillDraw.colorRgba = hovered ? std::array<float, 4>{0.26f, 0.78f, 0.58f, 0.95f}
+                                             : std::array<float, 4>{0.14f, 0.17f, 0.26f, 0.88f};
+                pillDraw.opacity = 1.0f;
+                pillDraw.opaque = false;
+                outPass.draws.push_back(pillDraw);
+            }
+        }
+        if (m_overviewDrag.dragging && m_overviewDrag.draggedView.isValid()) {
+            const ViewHot* const dvh = m_views.hot(m_overviewDrag.draggedView);
+            const SurfaceHot* const dsh = (dvh && dvh->surface.isValid()) ? m_surfaces.hot(dvh->surface) : nullptr;
+            if (dvh && dvh->mapped && dsh && dsh->committed.mapped) {
+                constexpr std::int32_t kThumbW = 240;
+                constexpr std::int32_t kThumbH = 150;
+                const RectI thumbLogical{
+                    static_cast<std::int32_t>(std::lround(m_overviewDrag.currentX)) - kThumbW / 2,
+                    static_cast<std::int32_t>(std::lround(m_overviewDrag.currentY)) - kThumbH / 2,
+                    kThumbW,
+                    kThumbH,
+                };
+                if (thumbLogical.intersects(oh->logicalGeometry)) {
+                    const double effScale =
+                        (std::isfinite(oh->fractionalScale) && oh->fractionalScale > 0.01) ? oh->fractionalScale : 1.0;
+                    const RectI thumbPx = logicalToOutputPixelsUnclamped(thumbLogical, oh->logicalGeometry, effScale);
+                    if (!thumbPx.isEmpty()) {
+                        const auto thumbRad =
+                            static_cast<std::uint16_t>(std::clamp<long>(std::lround(8.0 * effScale), 0, 65535));
+                        QuadDrawItem thumb;
+                        thumb.dstPixels = thumbPx;
+                        thumb.cornerRadiiPx = {thumbRad, thumbRad, thumbRad, thumbRad};
+                        thumb.opacity = 0.88f;
+                        thumb.opaque = false;
+                        if (populateSurfaceQuadDrawItem(thumb, dvh->surface, *dsh)) {
+                            outPass.draws.push_back(thumb);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     appendSoftwareCursorDraw(outputId, *oh, outPass);
@@ -3636,6 +4414,9 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
         }
         auto childEntries = arena.makeVector<DrawListEntry>(32);
         for (const ViewId vid : m_stackingOrder) {
+            if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(vid)) {
+                continue;
+            }
             const ViewHot* const vh = m_views.hot(vid);
             if (!vh || !vh->mapped || vh->minimized || !vh->viewRootNode.isValid()) {
                 continue;
@@ -3661,6 +4442,10 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
                 if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
                     m_scene.flatten(child, localClip, childEntries);
                     for (DrawListEntry& de : childEntries) {
+                        if (m_capturingWithoutPrivateViews
+                            && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
+                            continue;
+                        }
                         de.globalGeometry = de.globalGeometry.translated(vx, vy);
                         if (!de.cutoutGlobalGeometry.isEmpty()) {
                             de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
@@ -3740,10 +4525,16 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
         m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
     }
     for (const DrawListEntry& e : topEntries) {
+        if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
+            continue;
+        }
         appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                               outPass.draws);
     }
     for (const DrawListEntry& e : ovEntries) {
+        if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
+            continue;
+        }
         appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                               outPass.draws);
     }
@@ -3814,6 +4605,9 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
 
     auto childEntries = arena.makeVector<DrawListEntry>(32);
     for (const ViewId vid : m_stackingOrder) {
+        if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(vid)) {
+            continue;
+        }
         const ViewHot* const vh = m_views.hot(vid);
         if (!vh || !vh->mapped || vh->minimized || vh->floating || !vh->viewRootNode.isValid()) {
             continue;
@@ -3839,6 +4633,10 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
                 m_scene.flatten(child, localClip, childEntries);
                 for (DrawListEntry& de : childEntries) {
+                    if (m_capturingWithoutPrivateViews
+                        && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
+                        continue;
+                    }
                     de.globalGeometry = de.globalGeometry.translated(vx, vy);
                     if (!de.cutoutGlobalGeometry.isEmpty()) {
                         de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
@@ -3882,6 +4680,9 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
 
     // 2. Sharp floating windows, TOP, OVERLAY, and software cursor on top.
     for (const ViewId vid : m_stackingOrder) {
+        if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(vid)) {
+            continue;
+        }
         const ViewHot* const vh = m_views.hot(vid);
         if (!vh || !vh->mapped || vh->minimized || !vh->floating || !vh->viewRootNode.isValid()) {
             continue;
@@ -3907,6 +4708,10 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
                 m_scene.flatten(child, localClip, childEntries);
                 for (DrawListEntry& de : childEntries) {
+                    if (m_capturingWithoutPrivateViews
+                        && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
+                        continue;
+                    }
                     de.globalGeometry = de.globalGeometry.translated(vx, vy);
                     if (!de.cutoutGlobalGeometry.isEmpty()) {
                         de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
@@ -3928,10 +4733,16 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
     }
     for (const DrawListEntry& e : topEntries) {
+        if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
+            continue;
+        }
         appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                               outPass.draws);
     }
     for (const DrawListEntry& e : ovEntries) {
+        if (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost)) {
+            continue;
+        }
         appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                               outPass.draws);
     }

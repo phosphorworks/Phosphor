@@ -451,12 +451,71 @@ struct WorkspaceCold
     std::string layoutScriptId; ///< Optional Luau script or tiling algorithm identifier
 };
 
+/// Screen-capture privacy redaction mode for private windows and tags (workspace#106).
+enum class PrivacyRedactionMode : std::uint8_t {
+    Blackout = 0, ///< Replace private regions with opaque black.
+    Omit = 1, ///< Omit private views, popups, and portals from the capture pass so underlying content shows through.
+    Blur = 2, ///< Apply a heavy multi-pass box blur over private regions in captured frames.
+};
+
+[[nodiscard]] std::string_view privacyRedactionModeName(PrivacyRedactionMode mode) noexcept;
+[[nodiscard]] bool parsePrivacyRedactionMode(std::string_view name, PrivacyRedactionMode& outMode) noexcept;
+
+/// Zero-copy live picture-in-picture corner portal mirroring a source ViewId's GPU texture (workspace#106).
+struct PortalMirror
+{
+    static constexpr std::int32_t kDefaultWidth = 384;
+    static constexpr std::int32_t kDefaultHeight = 216;
+    static constexpr std::int32_t kMinWidth = 160;
+    static constexpr std::int32_t kMinHeight = 90;
+    static constexpr std::int32_t kMaxWidth = 960;
+    static constexpr std::int32_t kMaxHeight = 540;
+    static constexpr std::int32_t kResizeHandlePx = 18;
+    static constexpr std::size_t kMaxPortals = 16;
+
+    std::uint64_t id = 0;
+    ViewId sourceView;
+    OutputId output;
+    RectI geometry;
+    float opacity = 0.96f;
+    bool sticky = true;
+};
+
+/// Pill rect in the overview tag drop dock (workspace#106).
+struct OverviewTagPill
+{
+    std::string tag;
+    RectI rect;
+};
+
+/// Active interactive drag-and-drop state inside workspace overview (workspace#106).
+struct OverviewDragState
+{
+    static constexpr double kDragThresholdPx = 8.0;
+
+    bool active = false;
+    bool dragging = false;
+    ViewId draggedView;
+    WorkspaceId sourceWorkspace;
+    WorkspaceId hoverWorkspace;
+    ViewId hoverView;
+    std::string hoverTag;
+    OutputId output;
+    double startX = 0.0;
+    double startY = 0.0;
+    double currentX = 0.0;
+    double currentY = 0.0;
+    std::uint32_t triggerButton = 0;
+};
+
 /// Active pointer move/resize grab state (zero heap allocations).
 enum class InteractiveGrabKind : std::uint8_t {
     None = 0,
     Move = 1,
     Resize = 2,
     TabTearOff = 3,
+    PortalMove = 4,
+    PortalResize = 5,
 };
 
 struct InteractiveGrabState
@@ -465,6 +524,8 @@ struct InteractiveGrabState
     ViewId view;
     TabGroupId tabGroup; ///< Owning tab group during TabTearOff
     ViewId tabDropTarget; ///< Highlighted drop target view during Move
+    std::uint64_t portalId = 0; ///< Active PortalMirror id during PortalMove / PortalResize
+    bool portalDragged = false; ///< True once PortalMove exceeds click threshold
     std::uint32_t edges = 0;
     std::uint32_t triggerButton = 0;
     double startPointerX = 0.0;
@@ -557,6 +618,7 @@ struct ViewHot
     bool keepPlacement = false;
     bool animationsExcluded = false;
     bool decorationsExcluded = false;
+    bool privateInCapture = false; ///< Redact this view in screen captures (workspace#106)
     float opacity = 1.0f; ///< Per-view rule/appearance opacity in [0.0, 1.0]
     float scrollFactor = 1.0f; ///< Per-view pointer wheel/touchpad scroll multiplier in [0.05, 10.0]
     std::uint32_t xkbLayoutGroup = 0; ///< Remembered XKB layout group for per-window keyboard layout
@@ -659,6 +721,7 @@ struct PlacementObserver
     void (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                          std::string_view scriptId) = nullptr;
     void (*onTabGroupsChanged)(void* userData) = nullptr;
+    void (*onPortalsChanged)(void* userData) = nullptr;
     void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
     /// Touchpad pointer gestures (workspace#130). Returning true claims the event
     /// so Compositor does not forward it to Wayland clients.
@@ -1287,6 +1350,28 @@ public:
         return m_screencastBlockAppIds;
     }
     [[nodiscard]] bool isViewBlockedFromScreencast(ViewId viewId) const noexcept;
+    [[nodiscard]] bool hasAnyScreencastPrivacyTargets() const noexcept;
+    [[nodiscard]] bool hasBlockedTabSwitch() const noexcept;
+    [[nodiscard]] bool isDrawEntryBlockedFromScreencast(ViewId viewId, SurfaceId surfaceId,
+                                                        GhostId ghostId = {}) const noexcept;
+    bool setViewPrivate(ViewId viewId, bool isPrivate);
+    [[nodiscard]] bool isViewPrivate(ViewId viewId) const noexcept;
+    bool setTagPrivate(std::string_view tag, bool isPrivate);
+    [[nodiscard]] bool isTagPrivate(std::string_view tag) const noexcept;
+    [[nodiscard]] std::vector<std::string> privateTags() const;
+    void setPrivacyRedactionMode(PrivacyRedactionMode mode);
+    [[nodiscard]] PrivacyRedactionMode privacyRedactionMode() const noexcept
+    {
+        return m_privacyRedactionMode;
+    }
+    void setCapturingWithoutPrivateViews(bool omit) noexcept
+    {
+        m_capturingWithoutPrivateViews = omit;
+    }
+    [[nodiscard]] bool isCapturingWithoutPrivateViews() const noexcept
+    {
+        return m_capturingWithoutPrivateViews;
+    }
     void setRenderCompatibilityConfig(const RenderCompatibilityConfig& config);
     [[nodiscard]] const RenderCompatibilityConfig& renderCompatibilityConfig() const noexcept
     {
@@ -1648,6 +1733,37 @@ public:
     {
         return m_tabGroups;
     }
+
+    /// Zero-copy live PiP corner portals (workspace#106).
+    [[nodiscard]] std::uint64_t createPortalMirror(ViewId sourceView, const RectI& geometry = {}, OutputId output = {});
+    bool removePortalMirror(std::uint64_t portalId);
+    bool removePortalsForView(ViewId sourceView);
+    bool togglePortalMirror(ViewId sourceView);
+    bool setPortalMirrorGeometry(std::uint64_t portalId, const RectI& geometry);
+    [[nodiscard]] const PortalMirror* findPortalMirror(std::uint64_t portalId) const noexcept;
+    [[nodiscard]] const std::vector<PortalMirror>& portalMirrors() const noexcept
+    {
+        return m_portalMirrors;
+    }
+    [[nodiscard]] bool hasVisiblePortalMirrorOnOutput(OutputId outputId) const noexcept;
+    [[nodiscard]] bool isSurfaceMirroredByVisiblePortal(SurfaceId surfaceId, OutputId onlyOutput = {}) const noexcept;
+    void damagePortalsForView(ViewId sourceView) noexcept;
+    void relocatePortalsForOutputs();
+    [[nodiscard]] bool hitTestPortalMirror(double globalX, double globalY, std::uint64_t& outPortalId,
+                                           bool& outResizeCorner) const noexcept;
+    void appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
+                                 std::pmr::vector<QuadDrawItem>& outDraws) const;
+
+    /// Interactive overview drag-and-drop (workspace#106).
+    [[nodiscard]] bool computeOverviewTagPills(OutputId outputId, std::vector<OverviewTagPill>& outPills) const;
+    [[nodiscard]] bool hitTestOverviewTarget(double globalX, double globalY, OutputId& outOutput,
+                                             WorkspaceId& outWorkspace, ViewId& outView, std::string& outTag,
+                                             ViewId excludeView = {}) const;
+    [[nodiscard]] const OverviewDragState& overviewDrag() const noexcept
+    {
+        return m_overviewDrag;
+    }
+    void cancelOverviewDrag() noexcept;
 
     /// Workspace streams: overview wall, 3D cube, 3D overview wall, and switch slide.
     void setWorkspaceOverview(bool active);
@@ -2494,6 +2610,12 @@ private:
     std::uint64_t m_nextStableViewId = 1;
     std::vector<std::string> m_tagRegistry;
     std::uint64_t m_globalActiveTagMask = 0;
+    std::uint64_t m_privateTagMask = 0;
+    PrivacyRedactionMode m_privacyRedactionMode = PrivacyRedactionMode::Blackout;
+    bool m_capturingWithoutPrivateViews = false;
+    std::vector<PortalMirror> m_portalMirrors;
+    std::uint64_t m_nextPortalMirrorId = 1;
+    OverviewDragState m_overviewDrag{};
     [[nodiscard]] std::optional<std::uint8_t> findTagBit(std::string_view normalized) const noexcept;
     [[nodiscard]] std::optional<std::uint8_t> internTagBit(std::string_view normalized);
     void syncAllViewVisibilitiesAfterTagChange();
