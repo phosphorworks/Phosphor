@@ -447,6 +447,124 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().binds.size(), std::size_t{2});
         QCOMPARE(QString::fromStdString(mgr.data().binds[0].combo), QStringLiteral("Super+Return"));
 
+        // Extended Tier 2B BindsPageController: actions, flags, submap, switches, validation, and key recorder.
+        QVERIFY(!binds.availableActions().isEmpty());
+        QCOMPARE(binds.formatRecordedKey(Qt::Key_Return, Qt::MetaModifier), QStringLiteral("Super+Return"));
+        QCOMPARE(binds.formatRecordedKey(Qt::Key_Left, Qt::ControlModifier | Qt::AltModifier),
+                 QStringLiteral("Ctrl+Alt+Left"));
+        QCOMPARE(binds.formatRecordedKey(Qt::Key_Exclam, Qt::MetaModifier | Qt::ShiftModifier),
+                 QStringLiteral("Super+Shift+exclam"));
+        QCOMPARE(binds.formatRecordedKey(Qt::Key_AsciiTilde, Qt::MetaModifier | Qt::ShiftModifier),
+                 QStringLiteral("Super+Shift+asciitilde"));
+        QCOMPARE(binds.formatRecordedKey(Qt::Key_Shift, Qt::ShiftModifier), QString());
+
+        // Reject invalid action, submap, modifier-only trigger, and non-strict mouse/workspace numbers.
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+X")},
+            {QStringLiteral("action"), QStringLiteral("no-such-action")},
+        }));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super")},
+            {QStringLiteral("action"), QStringLiteral("close")},
+        }));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+X")},
+            {QStringLiteral("action"), QStringLiteral("workspace +1")},
+        }));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+X")},
+            {QStringLiteral("action"), QStringLiteral("workspace 001")},
+        }));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+X")},
+            {QStringLiteral("action"), QStringLiteral("close")},
+            {QStringLiteral("submap"), QStringLiteral("reset")},
+        }));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+Mouse:999")},
+            {QStringLiteral("action"), QStringLiteral("close")},
+        }));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+Mouse:+272")},
+            {QStringLiteral("action"), QStringLiteral("close")},
+        }));
+
+        // Preserve top-level "switches" section across BindsPageController::apply().
+        {
+            QJsonObject swObj;
+            swObj.insert(QLatin1String("switch"), QStringLiteral("lid-close"));
+            swObj.insert(QLatin1String("action"), QStringLiteral("lock"));
+            QVERIFY(store.writeSectionArray(QStringLiteral("switches"), QJsonArray{swObj}, err));
+        }
+
+        QVERIFY(binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+WheelUp")},
+            {QStringLiteral("action"), QStringLiteral("zoom-in")},
+            {QStringLiteral("command"), QStringLiteral("\"\"")},
+            {QStringLiteral("submap"), QStringLiteral("resize")},
+            {QStringLiteral("allowWhenLocked"), true},
+            {QStringLiteral("repeat"), true},
+            {QStringLiteral("onRelease"), false},
+            {QStringLiteral("inhibitBypass"), true},
+        }));
+        QCOMPARE(binds.binds().at(2).toMap().value(QLatin1String("command")).toString(), QString());
+        QVERIFY(binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("lid-close")},
+            {QStringLiteral("action"), QStringLiteral("lock")},
+            {QStringLiteral("allowWhenLocked"), true},
+        }));
+        binds.apply();
+
+        // Sparse persistence: false flags and empty command omitted, top-level switches preserved.
+        QJsonArray persistedBinds;
+        QJsonArray persistedSwitches;
+        QVERIFY(store.readSectionArray(QStringLiteral("binds"), persistedBinds, err));
+        QVERIFY(store.readSectionArray(QStringLiteral("switches"), persistedSwitches, err));
+        QCOMPARE(persistedSwitches.size(), 1);
+        QVERIFY(!persistedBinds.at(2).toObject().contains(QLatin1String("onRelease")));
+        QVERIFY(!persistedBinds.at(2).toObject().contains(QLatin1String("command")));
+        QVERIFY(!persistedBinds.at(3).toObject().contains(QLatin1String("submap")));
+
+        BindsPageController bindsReloaded(QStringLiteral("phosphor:binds"), &store, nullptr);
+        QCOMPARE(bindsReloaded.binds().size(), 4);
+        const QVariantMap wheelMap = bindsReloaded.binds().at(2).toMap();
+        QCOMPARE(wheelMap.value(QLatin1String("combo")).toString(), QStringLiteral("Super+WheelUp"));
+        QCOMPARE(wheelMap.value(QLatin1String("action")).toString(), QStringLiteral("zoom-in"));
+        QCOMPARE(wheelMap.value(QLatin1String("submap")).toString(), QStringLiteral("resize"));
+        QCOMPARE(wheelMap.value(QLatin1String("allowWhenLocked")).toBool(), true);
+        QCOMPARE(wheelMap.value(QLatin1String("repeat")).toBool(), true);
+        QCOMPARE(wheelMap.value(QLatin1String("onRelease")).toBool(), false);
+        QCOMPARE(wheelMap.value(QLatin1String("inhibitBypass")).toBool(), true);
+
+        QVERIFY(bindsReloaded.updateBindEx(2,
+                                           {
+                                               {QStringLiteral("combo"), QStringLiteral("Super+MouseRight")},
+                                               {QStringLiteral("action"), QStringLiteral("close")},
+                                               {QStringLiteral("submap"), QString()},
+                                               {QStringLiteral("onRelease"), true},
+                                           }));
+        bindsReloaded.apply();
+
+        // updateBind clears action when replacing with a command bind, and discard restores saved entry.
+        QVERIFY(bindsReloaded.updateBind(2, QStringLiteral("Super+MouseRight"), QStringLiteral("afterglow")));
+        QCOMPARE(bindsReloaded.binds().at(2).toMap().value(QLatin1String("action")).toString(), QString());
+        bindsReloaded.discard();
+        QCOMPARE(bindsReloaded.binds().at(2).toMap().value(QLatin1String("action")).toString(),
+                 QStringLiteral("close"));
+        QVERIFY(!bindsReloaded.isDirty());
+
+        // resetToDefaults clears staged binds without clobbering disk until apply.
+        bindsReloaded.resetToDefaults();
+        QCOMPARE(bindsReloaded.binds().size(), 0);
+        QVERIFY(bindsReloaded.isDirty());
+        bindsReloaded.discard();
+        QCOMPARE(bindsReloaded.binds().size(), 4);
+
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().binds.size(), std::size_t{5}); // 4 binds + 1 top-level switch
+        QCOMPARE(mgr.data().binds[2].trigger, BindTriggerKind::MouseButton);
+        QCOMPARE(mgr.data().binds[3].trigger, BindTriggerKind::Switch);
+
         // About page controller
         AboutPageController about(QStringLiteral("phosphor:about"));
         QVERIFY(!about.isDirty());
@@ -792,10 +910,15 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().blurRadiusPx, std::uint16_t{24}, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().animationsEnabled, false, 2000);
 
-        // Binds apply writes config and triggers binds.reload live.
+        // Binds apply writes config and triggers binds.reload live; submap IPC round-trips.
         QVERIFY(bindsCtrl.addBind(QStringLiteral("Super+T"), QStringLiteral("afterglow")));
         bindsCtrl.apply();
         QTRY_VERIFY_WITH_TIMEOUT(bindsCtrl.liveBinds().size() >= 1, 2000);
+
+        comp.input().setActiveSubmap("resize");
+        QTRY_COMPARE_WITH_TIMEOUT(bindsCtrl.activeSubmap(), QStringLiteral("resize"), 2000);
+        bindsCtrl.resetActiveSubmap();
+        QTRY_COMPARE_WITH_TIMEOUT(bindsCtrl.activeSubmap(), QString(), 2000);
 
         // Blocking call wire-protocol round-trip (valid call succeeds, error frame returns false).
         {

@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QString>
 #include <QVariantList>
+#include <QVariantMap>
 
 namespace Phosphor::ControlModule {
 
@@ -18,15 +19,18 @@ class PhosphorIpcBridge;
 /**
  * Controller for the Key Bindings page (`phosphor:binds`).
  *
- * Stages user command binds in the `binds` array of config.json, saves them
- * on apply() and invokes `binds.reload`, and reads active compositor binds
- * via `binds.list` when connected.
+ * Stages user command, compositor action, mouse/wheel, switch, and submap
+ * binds in the `binds` array of config.json, saves them on apply() and invokes
+ * `binds.reload`, and reads active compositor binds and submap state via IPC
+ * when connected.
  */
 class BindsPageController final : public PhosphorControl::PageController
 {
     Q_OBJECT
     Q_PROPERTY(QVariantList binds READ binds NOTIFY bindsChanged)
     Q_PROPERTY(QVariantList liveBinds READ liveBinds NOTIFY liveBindsChanged)
+    Q_PROPERTY(QString activeSubmap READ activeSubmap NOTIFY activeSubmapChanged)
+    Q_PROPERTY(QVariantList availableActions READ availableActions CONSTANT)
 
 public:
     BindsPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
@@ -34,11 +38,18 @@ public:
 
     [[nodiscard]] QVariantList binds() const;
     [[nodiscard]] QVariantList liveBinds() const;
+    [[nodiscard]] QString activeSubmap() const;
+    [[nodiscard]] QVariantList availableActions() const;
 
     Q_INVOKABLE bool addBind(const QString& combo, const QString& command);
     Q_INVOKABLE bool updateBind(int index, const QString& combo, const QString& command);
+    Q_INVOKABLE bool addBindEx(const QVariantMap& spec);
+    Q_INVOKABLE bool updateBindEx(int index, const QVariantMap& spec);
     Q_INVOKABLE bool removeBind(int index);
     Q_INVOKABLE void refreshLiveBinds();
+    Q_INVOKABLE void refreshActiveSubmap();
+    Q_INVOKABLE void resetActiveSubmap();
+    Q_INVOKABLE QString formatRecordedKey(int qtKey, int qtModifiers) const;
 
     [[nodiscard]] bool isDirty() const override;
     [[nodiscard]] bool supportsReset() const override;
@@ -51,18 +62,27 @@ public Q_SLOTS:
 Q_SIGNALS:
     void bindsChanged();
     void liveBindsChanged();
+    void activeSubmapChanged();
 
 private:
     struct BindEntry
     {
         QString id;
         QString combo;
+        QString action;
         QString command;
+        QString submap;
+        bool allowWhenLocked = false;
+        bool repeat = false;
+        bool onRelease = false;
+        bool inhibitBypass = false;
         QJsonObject rawObject;
 
         bool operator==(const BindEntry& other) const noexcept
         {
-            return id == other.id && combo == other.combo && command == other.command;
+            return id == other.id && combo == other.combo && action == other.action && command == other.command
+                && submap == other.submap && allowWhenLocked == other.allowWhenLocked && repeat == other.repeat
+                && onRelease == other.onRelease && inhibitBypass == other.inhibitBypass;
         }
     };
 
@@ -70,6 +90,8 @@ private:
     [[nodiscard]] QVariantList toVariantList(const QList<BindEntry>& entries) const;
     [[nodiscard]] static QString generateUniqueId(const QList<BindEntry>& entries);
     [[nodiscard]] static bool isValidKeyCombo(const QString& combo);
+    [[nodiscard]] static bool isValidCompositorAction(const QString& action);
+    [[nodiscard]] static bool isValidSubmapName(const QString& submap);
     [[nodiscard]] static QString formatCommandTokens(const QStringList& tokens);
     void setStaged(const QList<BindEntry>& next);
     void updateDirty();
@@ -79,7 +101,9 @@ private:
     QList<BindEntry> m_saved;
     QList<BindEntry> m_staged;
     QVariantList m_liveBinds;
+    QString m_activeSubmap;
     quint64 m_liveBindsGen = 0;
+    quint64 m_activeSubmapGen = 0;
     bool m_dirty = false;
 };
 

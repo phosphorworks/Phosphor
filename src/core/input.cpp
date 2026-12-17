@@ -457,6 +457,311 @@ bool parseKeyCombo(std::string_view spec, std::uint32_t& outMods, std::uint32_t&
     return outKeysym != 0;
 }
 
+const char* bindTriggerKindName(BindTriggerKind kind) noexcept
+{
+    switch (kind) {
+    case BindTriggerKind::MouseButton:
+        return "mouse";
+    case BindTriggerKind::Wheel:
+        return "wheel";
+    case BindTriggerKind::Switch:
+        return "switch";
+    case BindTriggerKind::Key:
+    default:
+        return "key";
+    }
+}
+
+const char* wheelDirectionName(WheelDirection dir) noexcept
+{
+    switch (dir) {
+    case WheelDirection::Up:
+        return "WheelUp";
+    case WheelDirection::Down:
+        return "WheelDown";
+    case WheelDirection::Left:
+        return "WheelLeft";
+    case WheelDirection::Right:
+        return "WheelRight";
+    case WheelDirection::None:
+    default:
+        return "";
+    }
+}
+
+const char* switchEventKindName(SwitchEventKind ev) noexcept
+{
+    switch (ev) {
+    case SwitchEventKind::LidClose:
+        return "lid-close";
+    case SwitchEventKind::LidOpen:
+        return "lid-open";
+    case SwitchEventKind::TabletModeOn:
+        return "tablet-mode-on";
+    case SwitchEventKind::TabletModeOff:
+        return "tablet-mode-off";
+    case SwitchEventKind::None:
+    default:
+        return "";
+    }
+}
+
+bool parseSwitchEventKind(std::string_view spec, SwitchEventKind& outEvent) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "lid-close") || iequalsAscii(s, "lid_close") || iequalsAscii(s, "lid:on")
+        || iequalsAscii(s, "switch:lid-close")) {
+        outEvent = SwitchEventKind::LidClose;
+        return true;
+    }
+    if (iequalsAscii(s, "lid-open") || iequalsAscii(s, "lid_open") || iequalsAscii(s, "lid:off")
+        || iequalsAscii(s, "switch:lid-open")) {
+        outEvent = SwitchEventKind::LidOpen;
+        return true;
+    }
+    if (iequalsAscii(s, "tablet-mode-on") || iequalsAscii(s, "tablet_mode_on") || iequalsAscii(s, "tablet-mode:on")
+        || iequalsAscii(s, "switch:tablet-mode-on")) {
+        outEvent = SwitchEventKind::TabletModeOn;
+        return true;
+    }
+    if (iequalsAscii(s, "tablet-mode-off") || iequalsAscii(s, "tablet_mode_off") || iequalsAscii(s, "tablet-mode:off")
+        || iequalsAscii(s, "switch:tablet-mode-off")) {
+        outEvent = SwitchEventKind::TabletModeOff;
+        return true;
+    }
+    return false;
+}
+
+std::string formatMouseButtonName(std::uint32_t button)
+{
+    switch (button) {
+    case 272:
+        return "MouseLeft";
+    case 273:
+        return "MouseRight";
+    case 274:
+        return "MouseMiddle";
+    case 275:
+        return "MouseSide";
+    case 276:
+        return "MouseExtra";
+    default:
+        return "Mouse:" + std::to_string(button);
+    }
+}
+
+bool parseBindTrigger(std::string_view spec, BindTriggerKind& outKind, std::uint32_t& outMods, std::uint32_t& outKeysym,
+                      std::uint32_t& outMouseButton, WheelDirection& outWheel, SwitchEventKind& outSwitch) noexcept
+{
+    outKind = BindTriggerKind::Key;
+    outMods = ModNone;
+    outKeysym = 0;
+    outMouseButton = 0;
+    outWheel = WheelDirection::None;
+    outSwitch = SwitchEventKind::None;
+
+    const std::string_view trimmed = trimAscii(spec);
+    if (trimmed.empty()) {
+        return false;
+    }
+
+    SwitchEventKind sw = SwitchEventKind::None;
+    if (parseSwitchEventKind(trimmed, sw)) {
+        outKind = BindTriggerKind::Switch;
+        outSwitch = sw;
+        return true;
+    }
+
+    // Split optional modifier prefix tokens from final trigger token.
+    std::uint32_t mods = ModNone;
+    std::size_t pos = 0;
+    std::string_view lastToken;
+    bool validPrefix = true;
+    while (pos < trimmed.size()) {
+        const std::size_t plus = trimmed.find('+', pos);
+        const std::string_view tok =
+            trimAscii(plus == std::string_view::npos ? trimmed.substr(pos) : trimmed.substr(pos, plus - pos));
+        if (tok.empty()) {
+            return false;
+        }
+        if (plus != std::string_view::npos) {
+            if (iequalsAscii(tok, "shift")) {
+                mods |= ModShift;
+            } else if (iequalsAscii(tok, "ctrl") || iequalsAscii(tok, "control")) {
+                mods |= ModCtrl;
+            } else if (iequalsAscii(tok, "alt") || iequalsAscii(tok, "mod1")) {
+                mods |= ModAlt;
+            } else if (iequalsAscii(tok, "super") || iequalsAscii(tok, "meta") || iequalsAscii(tok, "logo")
+                       || iequalsAscii(tok, "mod4")) {
+                mods |= ModSuper;
+            } else {
+                validPrefix = false;
+                break;
+            }
+            pos = plus + 1;
+        } else {
+            lastToken = tok;
+            break;
+        }
+    }
+    if (!validPrefix || lastToken.empty()) {
+        return false;
+    }
+
+    // Wheel triggers.
+    if (iequalsAscii(lastToken, "wheelup") || iequalsAscii(lastToken, "wheel-up")
+        || iequalsAscii(lastToken, "wheel_up")) {
+        outKind = BindTriggerKind::Wheel;
+        outMods = mods;
+        outWheel = WheelDirection::Up;
+        return true;
+    }
+    if (iequalsAscii(lastToken, "wheeldown") || iequalsAscii(lastToken, "wheel-down")
+        || iequalsAscii(lastToken, "wheel_down")) {
+        outKind = BindTriggerKind::Wheel;
+        outMods = mods;
+        outWheel = WheelDirection::Down;
+        return true;
+    }
+    if (iequalsAscii(lastToken, "wheelleft") || iequalsAscii(lastToken, "wheel-left")
+        || iequalsAscii(lastToken, "wheel_left")) {
+        outKind = BindTriggerKind::Wheel;
+        outMods = mods;
+        outWheel = WheelDirection::Left;
+        return true;
+    }
+    if (iequalsAscii(lastToken, "wheelright") || iequalsAscii(lastToken, "wheel-right")
+        || iequalsAscii(lastToken, "wheel_right")) {
+        outKind = BindTriggerKind::Wheel;
+        outMods = mods;
+        outWheel = WheelDirection::Right;
+        return true;
+    }
+
+    // Mouse button triggers.
+    auto matchMouseButton = [](std::string_view tok, std::uint32_t& btnOut) noexcept -> bool {
+        if (iequalsAscii(tok, "mouseleft") || iequalsAscii(tok, "mouse-left") || iequalsAscii(tok, "btn_left")) {
+            btnOut = 272u;
+            return true;
+        }
+        if (iequalsAscii(tok, "mouseright") || iequalsAscii(tok, "mouse-right") || iequalsAscii(tok, "btn_right")) {
+            btnOut = 273u;
+            return true;
+        }
+        if (iequalsAscii(tok, "mousemiddle") || iequalsAscii(tok, "mouse-middle") || iequalsAscii(tok, "btn_middle")) {
+            btnOut = 274u;
+            return true;
+        }
+        if (iequalsAscii(tok, "mouseside") || iequalsAscii(tok, "mouseback") || iequalsAscii(tok, "btn_side")) {
+            btnOut = 275u;
+            return true;
+        }
+        if (iequalsAscii(tok, "mouseextra") || iequalsAscii(tok, "mouseforward") || iequalsAscii(tok, "btn_extra")) {
+            btnOut = 276u;
+            return true;
+        }
+        if (tok.size() > 6 && iequalsAscii(tok.substr(0, 6), "mouse:")) {
+            const std::string_view numStr = tok.substr(6);
+            if (numStr.empty() || numStr.size() > 4) {
+                return false;
+            }
+            std::uint32_t val = 0;
+            for (char ch : numStr) {
+                if (ch < '0' || ch > '9') {
+                    return false;
+                }
+                val = val * 10u + static_cast<std::uint32_t>(ch - '0');
+            }
+            if (val >= 272u && val <= 287u) {
+                btnOut = val;
+                return true;
+            }
+        }
+        return false;
+    };
+    std::uint32_t btn = 0;
+    if (matchMouseButton(lastToken, btn)) {
+        outKind = BindTriggerKind::MouseButton;
+        outMods = mods;
+        outMouseButton = btn;
+        return true;
+    }
+
+    // Default: XKB key combo.
+    if (parseKeyCombo(trimmed, outMods, outKeysym)) {
+        outKind = BindTriggerKind::Key;
+        return true;
+    }
+    return false;
+}
+
+bool isValidSubmapName(std::string_view submap) noexcept
+{
+    const std::string_view s = trimAscii(submap);
+    if (s.empty()) {
+        return true;
+    }
+    if (s.size() > 64 || iequalsAscii(s, "reset") || iequalsAscii(s, "default")) {
+        return false;
+    }
+    for (char ch : s) {
+        if (ch <= 0x20 || ch >= 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isValidCompositorAction(std::string_view action) noexcept
+{
+    const std::string_view s = trimAscii(action);
+    if (s.empty() || s.size() > 128) {
+        return false;
+    }
+    const std::size_t sp = s.find(' ');
+    const std::string_view verb = (sp == std::string_view::npos) ? s : s.substr(0, sp);
+    const std::string_view arg = (sp == std::string_view::npos) ? std::string_view{} : trimAscii(s.substr(sp + 1));
+
+    if (arg.empty()) {
+        return iequalsAscii(verb, "close") || iequalsAscii(verb, "maximize") || iequalsAscii(verb, "fullscreen")
+            || iequalsAscii(verb, "minimize") || iequalsAscii(verb, "toggle-floating")
+            || iequalsAscii(verb, "workspace-next") || iequalsAscii(verb, "workspace-prev")
+            || iequalsAscii(verb, "overview") || iequalsAscii(verb, "lock") || iequalsAscii(verb, "reload-config")
+            || iequalsAscii(verb, "zoom-in") || iequalsAscii(verb, "zoom-out") || iequalsAscii(verb, "zoom-reset")
+            || iequalsAscii(verb, "layout-next") || iequalsAscii(verb, "quit") || iequalsAscii(verb, "submap-reset");
+    }
+
+    auto parseWorkspaceNumber = [](std::string_view numStr) noexcept -> bool {
+        if (numStr.empty() || numStr.size() > 2) {
+            return false;
+        }
+        std::uint32_t v = 0;
+        for (char ch : numStr) {
+            if (ch < '0' || ch > '9') {
+                return false;
+            }
+            v = v * 10u + static_cast<std::uint32_t>(ch - '0');
+        }
+        return v >= 1u && v <= 64u;
+    };
+
+    if (iequalsAscii(verb, "workspace") || iequalsAscii(verb, "move-to-workspace")) {
+        return parseWorkspaceNumber(arg);
+    }
+    if (iequalsAscii(verb, "submap")) {
+        if (arg.empty() || arg.size() > 64) {
+            return false;
+        }
+        for (char ch : arg) {
+            if (ch <= 0x20 || ch >= 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 bool parseFocusPolicy(std::string_view spec, FocusPolicy& outPolicy) noexcept
 {
     const std::string_view trimmed = trimAscii(spec);
@@ -481,6 +786,9 @@ InputManager::InputManager()
     m_pressedKeys.reserve(MaxPressedKeys);
     m_suppressedKeys.reserve(MaxSuppressedKeys);
     m_pressedButtons.reserve(MaxPressedButtons);
+    m_suppressedButtons.reserve(MaxPressedButtons);
+    m_pendingReleaseKeys.reserve(MaxSuppressedKeys);
+    m_pendingReleaseButtons.reserve(MaxPressedButtons);
     m_binds.reserve(64);
 }
 
@@ -509,6 +817,11 @@ void InputManager::shutdown()
     m_pressedKeys.clear();
     m_suppressedKeys.clear();
     m_pressedButtons.clear();
+    m_suppressedButtons.clear();
+    m_pendingReleaseKeys.clear();
+    m_pendingReleaseButtons.clear();
+    m_repeatBind = ActiveRepeatBind{};
+    m_activeSubmap.clear();
 }
 
 bool InputManager::setKeyboardConfig(const KeyboardConfig& config)
@@ -606,6 +919,24 @@ void InputManager::unregisterShortcutBind(std::string_view id)
                   m_binds.end());
 }
 
+void InputManager::setActiveSubmap(std::string submap)
+{
+    const std::string_view trimmed = trimAscii(submap);
+    std::string normalized;
+    if (!trimmed.empty() && !iequalsAscii(trimmed, "reset") && !iequalsAscii(trimmed, "default")) {
+        normalized.assign(trimmed.data(), trimmed.size());
+    }
+    if (m_activeSubmap == normalized) {
+        return;
+    }
+    m_activeSubmap = std::move(normalized);
+    clearKeybindRepeat();
+    if (m_submapChangedCb) {
+        const std::string copy = m_activeSubmap;
+        m_submapChangedCb(m_submapChangedUserData, copy);
+    }
+}
+
 void InputManager::addUserCommandBind(std::string id, std::uint32_t mods, std::uint32_t keysym,
                                       std::vector<std::string> command)
 {
@@ -615,10 +946,49 @@ void InputManager::addUserCommandBind(std::string id, std::uint32_t mods, std::u
     }
     Keybind entry{};
     entry.id = std::move(id);
+    entry.trigger = BindTriggerKind::Key;
     entry.mods = mods;
     entry.keysym = normSym;
     entry.command = std::move(command);
     entry.isShortcut = false;
+    m_binds.push_back(std::move(entry));
+}
+
+void InputManager::addUserBind(Keybind entry)
+{
+    entry.isShortcut = false;
+    const std::string_view trimmedSubmap = trimAscii(entry.submap);
+    if (!isValidSubmapName(trimmedSubmap)) {
+        return;
+    }
+    entry.submap.assign(trimmedSubmap.data(), trimmedSubmap.size());
+
+    const bool hasCommand = !entry.command.empty() && !entry.command[0].empty();
+    const bool hasAction = isValidCompositorAction(entry.action);
+    if (!hasAction) {
+        entry.action.clear();
+    }
+    if (!hasCommand && !hasAction) {
+        return;
+    }
+    if (entry.trigger == BindTriggerKind::Key) {
+        entry.keysym = normalizeBindKeysym(entry.keysym);
+        if (entry.keysym == 0) {
+            return;
+        }
+    } else if (entry.trigger == BindTriggerKind::MouseButton) {
+        if (entry.mouseButton == 0) {
+            return;
+        }
+    } else if (entry.trigger == BindTriggerKind::Wheel) {
+        if (entry.wheelDirection == WheelDirection::None) {
+            return;
+        }
+    } else if (entry.trigger == BindTriggerKind::Switch) {
+        if (entry.switchEvent == SwitchEventKind::None) {
+            return;
+        }
+    }
     m_binds.push_back(std::move(entry));
 }
 
@@ -629,21 +999,97 @@ void InputManager::clearUserCommandBinds()
                                      return !b.isShortcut;
                                  }),
                   m_binds.end());
+    clearKeybindRepeat();
 }
 
-bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool shortcutsInhibited)
+void InputManager::fireBindPayload(const std::string& action, const std::vector<std::string>& command)
+{
+    if (!action.empty() && m_actionRunner) {
+        const std::string actionCopy = action;
+        m_actionRunner(m_actionRunnerUserData, actionCopy);
+    }
+    if (!command.empty() && !command[0].empty()) {
+        const std::vector<std::string> cmdCopy = command;
+        if (m_commandRunner) {
+            m_commandRunner(m_commandRunnerUserData, cmdCopy);
+        } else {
+            (void)spawnDetachedCommand(cmdCopy);
+        }
+    }
+}
+
+void InputManager::clearKeybindRepeat() noexcept
+{
+    m_repeatBind = ActiveRepeatBind{};
+}
+
+void InputManager::syncKeybindRepeatModifiers() noexcept
+{
+    if (m_repeatBind.active && m_keymap.activeModifiers() != m_repeatBind.mods) {
+        clearKeybindRepeat();
+    }
+}
+
+void InputManager::clearPendingReleaseBinds() noexcept
+{
+    m_pendingReleaseKeys.clear();
+    m_pendingReleaseButtons.clear();
+}
+
+void InputManager::advanceKeybindRepeat(std::uint64_t nowNs, bool sessionLocked, bool shortcutsInhibited)
+{
+    if (!m_repeatBind.active || m_keyboardConfig.repeatRate <= 0) {
+        return;
+    }
+    if ((sessionLocked && !m_repeatBind.allowWhenLocked)
+        || (shortcutsInhibited && !sessionLocked && !m_repeatBind.inhibitBypass)
+        || m_keymap.activeModifiers() != m_repeatBind.mods) {
+        clearKeybindRepeat();
+        return;
+    }
+    if (nowNs < m_repeatBind.nextFireNs) {
+        return;
+    }
+    const std::uint64_t intervalNs = 1'000'000'000ULL / static_cast<std::uint64_t>(m_keyboardConfig.repeatRate);
+    m_repeatBind.nextFireNs = nowNs + std::max<std::uint64_t>(1'000'000ULL, intervalNs);
+    const std::string actionCopy = m_repeatBind.action;
+    const std::vector<std::string> cmdCopy = m_repeatBind.command;
+    fireBindPayload(actionCopy, cmdCopy);
+}
+
+bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool shortcutsInhibited, bool sessionLocked,
+                                std::uint64_t nowNs)
 {
     if (!pressed) {
-        auto it = std::find(m_suppressedKeys.begin(), m_suppressedKeys.end(), evdevKeycode);
-        if (it != m_suppressedKeys.end()) {
-            m_suppressedKeys.erase(it);
-            return true;
+        if (m_repeatBind.active
+            && (m_repeatBind.keycode == evdevKeycode || m_keymap.activeModifiers() != m_repeatBind.mods)) {
+            clearKeybindRepeat();
         }
-        return false;
+        std::vector<PendingReleaseBind> toFire;
+        for (auto it = m_pendingReleaseKeys.begin(); it != m_pendingReleaseKeys.end();) {
+            if (it->code == evdevKeycode) {
+                toFire.push_back(std::move(*it));
+                it = m_pendingReleaseKeys.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        const bool firedRelease = !toFire.empty();
+        auto supIt = std::find(m_suppressedKeys.begin(), m_suppressedKeys.end(), evdevKeycode);
+        const bool wasSuppressed = (supIt != m_suppressedKeys.end());
+        if (wasSuppressed) {
+            m_suppressedKeys.erase(supIt);
+        }
+        for (const PendingReleaseBind& pending : toFire) {
+            if (!sessionLocked || pending.allowWhenLocked) {
+                fireBindPayload(pending.action, pending.command);
+            }
+        }
+        return wasSuppressed || firedRelease;
     }
 
-    if (shortcutsInhibited || m_binds.empty()) {
-        return false;
+    if (m_repeatBind.active) {
+        clearKeybindRepeat();
     }
 
     const std::uint32_t activeMods = m_keymap.activeModifiers();
@@ -656,10 +1102,21 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
 
     for (std::size_t i = 0; i < m_binds.size(); ++i) {
         const Keybind& b = m_binds[i];
-        if (b.keysym == 0 || b.mods != activeMods) {
+        if (b.trigger != BindTriggerKind::Key || b.keysym == 0 || b.mods != activeMods) {
+            continue;
+        }
+        if (b.submap != m_activeSubmap) {
             continue;
         }
         if (b.keysym != baseSym && b.keysym != stateSym) {
+            continue;
+        }
+        const bool allowLocked = (b.flags & BindFlagAllowWhenLocked) != 0;
+        if (sessionLocked && !allowLocked) {
+            continue;
+        }
+        const bool bypassInhibit = (b.flags & BindFlagInhibitBypass) != 0;
+        if (shortcutsInhibited && !sessionLocked && !bypassInhibit) {
             continue;
         }
 
@@ -678,18 +1135,166 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
                     m_shortcutCb(m_shortcutUserData, triggeredId);
                 }
             }
-        } else {
-            const std::vector<std::string> cmd = b.command;
-            if (m_commandRunner) {
-                m_commandRunner(m_commandRunnerUserData, cmd);
-            } else {
-                (void)spawnDetachedCommand(cmd);
-            }
+            return true;
         }
+
+        const std::string actionCopy = b.action;
+        const std::vector<std::string> cmdCopy = b.command;
+        const std::uint32_t flags = b.flags;
+        if ((flags & BindFlagOnRelease) != 0) {
+            if (m_pendingReleaseKeys.size() < MaxSuppressedKeys) {
+                m_pendingReleaseKeys.push_back(PendingReleaseBind{evdevKeycode, actionCopy, cmdCopy, allowLocked});
+            }
+            return true;
+        }
+
+        if ((flags & BindFlagRepeat) != 0 && m_keyboardConfig.repeatRate > 0) {
+            const std::uint64_t delayNs =
+                static_cast<std::uint64_t>(std::max<std::int32_t>(50, m_keyboardConfig.repeatDelayMs)) * 1'000'000ULL;
+            m_repeatBind.active = true;
+            m_repeatBind.keycode = evdevKeycode;
+            m_repeatBind.mods = activeMods;
+            m_repeatBind.nextFireNs = nowNs + delayNs;
+            m_repeatBind.allowWhenLocked = allowLocked;
+            m_repeatBind.inhibitBypass = bypassInhibit;
+            m_repeatBind.action = actionCopy;
+            m_repeatBind.command = cmdCopy;
+        }
+        fireBindPayload(actionCopy, cmdCopy);
+        return true;
+    }
+
+    // Escape exits an active named submap when not explicitly bound in that submap.
+    if (!m_activeSubmap.empty() && !sessionLocked && activeMods == ModNone
+        && (baseSym == XKB_KEY_Escape || stateSym == XKB_KEY_Escape)) {
+        if (std::find(m_suppressedKeys.begin(), m_suppressedKeys.end(), evdevKeycode) == m_suppressedKeys.end()
+            && m_suppressedKeys.size() < MaxSuppressedKeys) {
+            m_suppressedKeys.push_back(evdevKeycode);
+        }
+        setActiveSubmap({});
         return true;
     }
 
     return false;
+}
+
+bool InputManager::interceptPointerButton(std::uint32_t button, bool pressed, bool shortcutsInhibited,
+                                          bool sessionLocked)
+{
+    if (!pressed) {
+        std::vector<PendingReleaseBind> toFire;
+        for (auto it = m_pendingReleaseButtons.begin(); it != m_pendingReleaseButtons.end();) {
+            if (it->code == button) {
+                toFire.push_back(std::move(*it));
+                it = m_pendingReleaseButtons.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        const bool firedRelease = !toFire.empty();
+        auto supIt = std::find(m_suppressedButtons.begin(), m_suppressedButtons.end(), button);
+        const bool wasSuppressed = (supIt != m_suppressedButtons.end());
+        if (wasSuppressed) {
+            m_suppressedButtons.erase(supIt);
+        }
+        for (const PendingReleaseBind& pending : toFire) {
+            if (!sessionLocked || pending.allowWhenLocked) {
+                fireBindPayload(pending.action, pending.command);
+            }
+        }
+        return wasSuppressed || firedRelease;
+    }
+
+    if (m_binds.empty()) {
+        return false;
+    }
+    const std::uint32_t activeMods = m_keymap.activeModifiers();
+    for (std::size_t i = 0; i < m_binds.size(); ++i) {
+        const Keybind& b = m_binds[i];
+        if (b.trigger != BindTriggerKind::MouseButton || b.mouseButton != button || b.mods != activeMods
+            || b.submap != m_activeSubmap) {
+            continue;
+        }
+        const bool allowLocked = (b.flags & BindFlagAllowWhenLocked) != 0;
+        if (sessionLocked && !allowLocked) {
+            continue;
+        }
+        const bool bypassInhibit = (b.flags & BindFlagInhibitBypass) != 0;
+        if (shortcutsInhibited && !sessionLocked && !bypassInhibit) {
+            continue;
+        }
+        if (std::find(m_suppressedButtons.begin(), m_suppressedButtons.end(), button) == m_suppressedButtons.end()
+            && m_suppressedButtons.size() < MaxPressedButtons) {
+            m_suppressedButtons.push_back(button);
+        }
+        const std::string actionCopy = b.action;
+        const std::vector<std::string> cmdCopy = b.command;
+        if ((b.flags & BindFlagOnRelease) != 0) {
+            if (m_pendingReleaseButtons.size() < MaxPressedButtons) {
+                m_pendingReleaseButtons.push_back(PendingReleaseBind{button, actionCopy, cmdCopy, allowLocked});
+            }
+            return true;
+        }
+        fireBindPayload(actionCopy, cmdCopy);
+        return true;
+    }
+    return false;
+}
+
+bool InputManager::interceptPointerWheel(WheelDirection direction, bool shortcutsInhibited, bool sessionLocked)
+{
+    if (direction == WheelDirection::None || m_binds.empty()) {
+        return false;
+    }
+    const std::uint32_t activeMods = m_keymap.activeModifiers();
+    for (std::size_t i = 0; i < m_binds.size(); ++i) {
+        const Keybind& b = m_binds[i];
+        if (b.trigger != BindTriggerKind::Wheel || b.wheelDirection != direction || b.mods != activeMods
+            || b.submap != m_activeSubmap) {
+            continue;
+        }
+        const bool allowLocked = (b.flags & BindFlagAllowWhenLocked) != 0;
+        if (sessionLocked && !allowLocked) {
+            continue;
+        }
+        const bool bypassInhibit = (b.flags & BindFlagInhibitBypass) != 0;
+        if (shortcutsInhibited && !sessionLocked && !bypassInhibit) {
+            continue;
+        }
+        const std::string actionCopy = b.action;
+        const std::vector<std::string> cmdCopy = b.command;
+        fireBindPayload(actionCopy, cmdCopy);
+        return true;
+    }
+    return false;
+}
+
+bool InputManager::dispatchSwitchEvent(SwitchEventKind ev, bool sessionLocked)
+{
+    if (ev == SwitchEventKind::None || m_binds.empty()) {
+        return false;
+    }
+    bool dispatched = false;
+    // Snapshot matching payloads first so reload-config inside a callback cannot invalidate m_binds.
+    std::vector<std::pair<std::string, std::vector<std::string>>> matched;
+    for (const Keybind& b : m_binds) {
+        if (b.trigger != BindTriggerKind::Switch || b.switchEvent != ev) {
+            continue;
+        }
+        if (!b.submap.empty() && b.submap != m_activeSubmap) {
+            continue;
+        }
+        const bool allowLocked = (b.flags & BindFlagAllowWhenLocked) != 0;
+        if (sessionLocked && !allowLocked) {
+            continue;
+        }
+        matched.emplace_back(b.action, b.command);
+    }
+    for (const auto& [act, cmd] : matched) {
+        fireBindPayload(act, cmd);
+        dispatched = true;
+    }
+    return dispatched;
 }
 
 void InputManager::reapSpawnedChildren() noexcept

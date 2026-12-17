@@ -955,7 +955,74 @@ bool PhosphorConfigManager::reload()
         }
     }
 
-    // 3. User command binds.
+    // 3. User command, compositor action, mouse/wheel, submap, and switch binds.
+    auto readBoolFlag = [](const QJsonObject& obj, QLatin1String canonical, QLatin1String alias,
+                           bool defaultValue) -> bool {
+        if (obj.contains(canonical)) {
+            const QJsonValue v = obj.value(canonical);
+            if (v.isBool()) {
+                return v.toBool();
+            }
+            qCWarning(lcPhosphorConfig) << "Ignoring non-boolean bind flag:" << canonical;
+        }
+        if (!alias.isEmpty() && obj.contains(alias)) {
+            const QJsonValue v = obj.value(alias);
+            if (v.isBool()) {
+                return v.toBool();
+            }
+            qCWarning(lcPhosphorConfig) << "Ignoring non-boolean bind flag:" << alias;
+        }
+        return defaultValue;
+    };
+
+    auto parseBindFlags = [&readBoolFlag](const QJsonObject& obj, bool defaultAllowWhenLocked) -> std::uint32_t {
+        std::uint32_t flags = BindFlagNone;
+        if (readBoolFlag(obj, QLatin1String("allowWhenLocked"), QLatin1String("allow_when_locked"),
+                         defaultAllowWhenLocked)) {
+            flags |= BindFlagAllowWhenLocked;
+        }
+        if (readBoolFlag(obj, QLatin1String("repeat"), QLatin1String(""), false)) {
+            flags |= BindFlagRepeat;
+        }
+        if (readBoolFlag(obj, QLatin1String("onRelease"), QLatin1String("on_release"), false)) {
+            flags |= BindFlagOnRelease;
+        }
+        if (readBoolFlag(obj, QLatin1String("inhibitBypass"), QLatin1String("inhibit_bypass"), false)) {
+            flags |= BindFlagInhibitBypass;
+        }
+        return flags;
+    };
+
+    auto parseBindPayload = [](const QJsonObject& obj, std::string& outAction,
+                               std::vector<std::string>& outCmd) -> bool {
+        outAction.clear();
+        outCmd.clear();
+        if (obj.value(QLatin1String("action")).isString()) {
+            const std::string act = obj.value(QLatin1String("action")).toString().trimmed().toStdString();
+            if (isValidCompositorAction(act)) {
+                outAction = act;
+            } else if (!act.empty()) {
+                qCWarning(lcPhosphorConfig) << "Ignoring unknown bind action:" << QString::fromStdString(act);
+            }
+        }
+        if (obj.value(QLatin1String("command")).isArray()) {
+            for (const QJsonValue& cv : obj.value(QLatin1String("command")).toArray()) {
+                const std::string s = cv.toString().toStdString();
+                if (!s.empty()) {
+                    outCmd.push_back(s);
+                }
+            }
+        } else if (obj.value(QLatin1String("command")).isString()) {
+            const QStringList parts = QProcess::splitCommand(obj.value(QLatin1String("command")).toString());
+            for (const QString& p : parts) {
+                if (!p.isEmpty()) {
+                    outCmd.push_back(p.toStdString());
+                }
+            }
+        }
+        return !outAction.empty() || !outCmd.empty();
+    };
+
     if (root.value(QLatin1String("binds")).isArray()) {
         const QJsonArray arr = root.value(QLatin1String("binds")).toArray();
         int idx = 0;
@@ -964,40 +1031,87 @@ bool PhosphorConfigManager::reload()
                 continue;
             }
             const QJsonObject obj = val.toObject();
-            const std::string combo = obj.value(QLatin1String("combo")).toString().toStdString();
+            const std::string combo = obj.value(QLatin1String("combo")).toString().trimmed().toStdString();
+            BindTriggerKind trigger = BindTriggerKind::Key;
             std::uint32_t mods = 0;
             std::uint32_t keysym = 0;
-            if (!parseKeyCombo(combo, mods, keysym)) {
+            std::uint32_t mouseBtn = 0;
+            WheelDirection wheel = WheelDirection::None;
+            SwitchEventKind swEv = SwitchEventKind::None;
+            if (!parseBindTrigger(combo, trigger, mods, keysym, mouseBtn, wheel, swEv)) {
                 qCWarning(lcPhosphorConfig) << "Skipping invalid bind combo:" << QString::fromStdString(combo);
                 continue;
             }
-            std::vector<std::string> cmd;
-            if (obj.value(QLatin1String("command")).isArray()) {
-                for (const QJsonValue& cv : obj.value(QLatin1String("command")).toArray()) {
-                    const std::string s = cv.toString().toStdString();
-                    if (!s.empty()) {
-                        cmd.push_back(s);
-                    }
+            std::string submap;
+            if (obj.contains(QLatin1String("submap"))) {
+                const QJsonValue smVal = obj.value(QLatin1String("submap"));
+                if (!smVal.isString()) {
+                    qCWarning(lcPhosphorConfig)
+                        << "Skipping bind with non-string submap:" << QString::fromStdString(combo);
+                    continue;
                 }
-            } else if (obj.value(QLatin1String("command")).isString()) {
-                const QStringList parts = QProcess::splitCommand(obj.value(QLatin1String("command")).toString());
-                for (const QString& p : parts) {
-                    if (!p.isEmpty()) {
-                        cmd.push_back(p.toStdString());
-                    }
+                const std::string smStr = smVal.toString().trimmed().toStdString();
+                if (!isValidSubmapName(smStr)) {
+                    qCWarning(lcPhosphorConfig) << "Skipping bind with invalid submap:" << smVal.toString();
+                    continue;
                 }
+                submap = smStr;
             }
-            if (cmd.empty()) {
+            std::string action;
+            std::vector<std::string> cmd;
+            if (!parseBindPayload(obj, action, cmd)) {
                 continue;
             }
             ConfigBindEntry entry;
-            entry.id = obj.value(QLatin1String("id")).toString().toStdString();
+            entry.id = obj.value(QLatin1String("id")).toString().trimmed().toStdString();
             if (entry.id.empty()) {
                 entry.id = "config-bind-" + std::to_string(idx);
             }
             entry.combo = combo;
+            entry.trigger = trigger;
             entry.mods = mods;
             entry.keysym = keysym;
+            entry.mouseButton = mouseBtn;
+            entry.wheelDirection = wheel;
+            entry.switchEvent = swEv;
+            entry.flags = parseBindFlags(obj, /*defaultAllowWhenLocked=*/false);
+            entry.submap = std::move(submap);
+            entry.action = std::move(action);
+            entry.command = std::move(cmd);
+            next.binds.push_back(std::move(entry));
+            ++idx;
+        }
+    }
+
+    if (root.value(QLatin1String("switches")).isArray()) {
+        const QJsonArray arr = root.value(QLatin1String("switches")).toArray();
+        int idx = 0;
+        for (const QJsonValue& val : arr) {
+            if (!val.isObject()) {
+                continue;
+            }
+            const QJsonObject obj = val.toObject();
+            const std::string swStr = obj.value(QLatin1String("switch")).toString().trimmed().toStdString();
+            SwitchEventKind swEv = SwitchEventKind::None;
+            if (!parseSwitchEventKind(swStr, swEv)) {
+                qCWarning(lcPhosphorConfig) << "Skipping invalid switch event:" << QString::fromStdString(swStr);
+                continue;
+            }
+            std::string action;
+            std::vector<std::string> cmd;
+            if (!parseBindPayload(obj, action, cmd)) {
+                continue;
+            }
+            ConfigBindEntry entry;
+            entry.id = obj.value(QLatin1String("id")).toString().trimmed().toStdString();
+            if (entry.id.empty()) {
+                entry.id = "config-switch-" + std::to_string(idx);
+            }
+            entry.combo = switchEventKindName(swEv);
+            entry.trigger = BindTriggerKind::Switch;
+            entry.switchEvent = swEv;
+            entry.flags = parseBindFlags(obj, /*defaultAllowWhenLocked=*/true);
+            entry.action = std::move(action);
             entry.command = std::move(cmd);
             next.binds.push_back(std::move(entry));
             ++idx;
@@ -1564,12 +1678,28 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         compositor.setKeyboardRepeat(m_data.keyboard.repeatRate, m_data.keyboard.repeatDelayMs);
     }
 
+    auto toKeybind = [](const ConfigBindEntry& b) -> Keybind {
+        Keybind kb;
+        kb.id = b.id;
+        kb.trigger = b.trigger;
+        kb.mods = b.mods;
+        kb.keysym = b.keysym;
+        kb.mouseButton = b.mouseButton;
+        kb.wheelDirection = b.wheelDirection;
+        kb.switchEvent = b.switchEvent;
+        kb.flags = b.flags;
+        kb.submap = b.submap;
+        kb.action = b.action;
+        kb.command = b.command;
+        kb.isShortcut = false;
+        return kb;
+    };
     compositor.input().clearUserCommandBinds();
     for (const ConfigBindEntry& b : m_cliBinds) {
-        compositor.input().addUserCommandBind(b.id, b.mods, b.keysym, b.command);
+        compositor.input().addUserBind(toKeybind(b));
     }
     for (const ConfigBindEntry& b : m_data.binds) {
-        compositor.input().addUserCommandBind(b.id, b.mods, b.keysym, b.command);
+        compositor.input().addUserBind(toKeybind(b));
     }
 
     if (xwayland) {

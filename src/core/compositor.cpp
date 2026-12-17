@@ -152,6 +152,7 @@ Compositor::Compositor()
     m_sessionLockSurfaces.reserve(8);
     m_views.reserve(64);
     initSceneLayers();
+    m_input.setActionRunner(&Compositor::handleBindAction, this);
 }
 
 Compositor::~Compositor()
@@ -298,6 +299,7 @@ void Compositor::shutdown()
     m_displayPolicyObserver = DisplayPolicyObserver{};
     m_accessibilityObserver = AccessibilityObserver{};
     m_scriptingObserver = ScriptingObserver{};
+    m_bindActionHooks = BindActionHooks{};
     m_vrrMode = VrrMode::Off;
     m_allowTearing = false;
     m_globalHdrEnabled = false;
@@ -4420,6 +4422,8 @@ void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
+    m_input.clearKeybindRepeat();
+    m_input.clearPendingReleaseBinds();
     const std::vector<std::uint32_t> heldKeys = m_input.pressedKeys();
     for (const std::uint32_t key : heldKeys) {
         injectKey(timeMs, key, false);
@@ -5942,6 +5946,19 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         m_pointerObserver.onPointerButton(m_pointerObserver.userData, timeMs, button, pressed, m_input.pointerX(),
                                           m_input.pointerY());
     }
+    if (!pressed) {
+        const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+        if (m_input.interceptPointerButton(button, false, inhibited, m_sessionLocked)) {
+            if (m_wlDataDevice.isDragActive() && m_input.pressedButtons().empty()) {
+                m_wlDataDevice.onPointerButtonReleased();
+                updatePointerAfterGrabOrUnlock(timeMs);
+            } else if (m_interactiveGrab.kind != InteractiveGrabKind::None && m_input.pressedButtons().empty()) {
+                endInteractiveGrab(/*cancelled=*/false, /*restorePointerFocus=*/false);
+                updatePointerAfterGrabOrUnlock(timeMs);
+            }
+            return;
+        }
+    }
     if (m_wlDataDevice.isDragActive()) {
         if (!pressed && m_input.pressedButtons().empty()) {
             m_wlDataDevice.onPointerButtonReleased();
@@ -5994,6 +6011,12 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             || m_input.pressedButtons().empty()) {
             endInteractiveGrab(/*cancelled=*/false, /*restorePointerFocus=*/false);
             updatePointerAfterGrabOrUnlock(timeMs);
+            return;
+        }
+    }
+    if (pressed && m_interactiveGrab.kind == InteractiveGrabKind::None) {
+        const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+        if (m_input.interceptPointerButton(button, true, inhibited, m_sessionLocked)) {
             return;
         }
     }
@@ -6216,6 +6239,18 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
         }
         m_pointerOverOverlay = false;
     }
+    if (std::isfinite(value) && std::abs(value) > 1e-6) {
+        WheelDirection dir = WheelDirection::None;
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+            dir = (value < 0.0) ? WheelDirection::Up : WheelDirection::Down;
+        } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+            dir = (value < 0.0) ? WheelDirection::Left : WheelDirection::Right;
+        }
+        const bool scrollInhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+        if (m_input.interceptPointerWheel(dir, scrollInhibited, m_sessionLocked)) {
+            return;
+        }
+    }
     const double scaled = value * static_cast<double>(activePointerScrollFactor());
     m_wlSeat.sendPointerAxis(timeMs, axis, scaled);
 }
@@ -6329,6 +6364,22 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
     if (m_pointerOverOverlay) {
         return;
     }
+    const bool scrollInhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+    if (hasVert && !vertStop && std::abs(vertVal) > 1e-6) {
+        const WheelDirection dir = (vertVal < 0.0) ? WheelDirection::Up : WheelDirection::Down;
+        if (m_input.interceptPointerWheel(dir, scrollInhibited, m_sessionLocked)) {
+            hasVert = false;
+        }
+    }
+    if (hasHoriz && !horizStop && std::abs(horizVal) > 1e-6) {
+        const WheelDirection dir = (horizVal < 0.0) ? WheelDirection::Left : WheelDirection::Right;
+        if (m_input.interceptPointerWheel(dir, scrollInhibited, m_sessionLocked)) {
+            hasHoriz = false;
+        }
+    }
+    if (!hasVert && !hasHoriz) {
+        return;
+    }
     const float factor = activePointerScrollFactor();
     const auto scaleV120 = [factor](std::int32_t v120) noexcept -> std::int32_t {
         if (v120 == 0 || std::abs(factor - 1.0f) <= 1e-4f) {
@@ -6412,10 +6463,13 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     const std::size_t utf8Len = m_input.keymap().lookupKeyUtf8(evdevKeycode, keysym, utf8Buf, sizeof(utf8Buf));
     const std::uint32_t modsBefore = m_input.keymap().activeModifiers();
 
-    // Never invoke global shortcuts while the session is locked.
-    const bool inhibited = m_sessionLocked || m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
-    const bool consumed = m_sessionLocked ? false : m_input.interceptKey(evdevKeycode, pressed, inhibited);
+    // Dispatch keybinds (allowWhenLocked / inhibitBypass / repeat / onRelease / submaps handled in InputManager).
+    const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+    const bool consumed = m_input.interceptKey(evdevKeycode, pressed, inhibited, m_sessionLocked, currentMonotonicNs());
     const bool modsChanged = m_input.keymap().updateKey(evdevKeycode, pressed);
+    if (modsChanged) {
+        m_input.syncKeybindRepeatModifiers();
+    }
 
     bool overlayConsumed = false;
     if (!consumed && !m_sessionLocked && m_overlayInputHooks.hasExclusiveKeyboard && m_overlayInputHooks.onKey
@@ -6439,6 +6493,159 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     }
 }
 
+void Compositor::injectSwitchToggle(SwitchEventKind ev)
+{
+    if (ev != SwitchEventKind::LidClose) {
+        notifyUserActivity();
+    }
+    (void)m_input.dispatchSwitchEvent(ev, m_sessionLocked);
+}
+
+void Compositor::handleBindAction(void* userData, std::string_view action)
+{
+    if (auto* const self = static_cast<Compositor*>(userData)) {
+        self->executeBindAction(action);
+    }
+}
+
+void Compositor::executeBindAction(std::string_view action)
+{
+    auto trim = [](std::string_view s) noexcept -> std::string_view {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+            s.remove_prefix(1);
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
+            s.remove_suffix(1);
+        }
+        return s;
+    };
+    auto eq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const std::string_view s = trim(action);
+    if (s.empty()) {
+        return;
+    }
+    const std::size_t sp = s.find(' ');
+    const std::string_view verb = (sp == std::string_view::npos) ? s : s.substr(0, sp);
+    const std::string_view arg = (sp == std::string_view::npos) ? std::string_view{} : trim(s.substr(sp + 1));
+
+    if (eq(verb, "submap-reset")) {
+        m_input.setActiveSubmap({});
+        return;
+    }
+    if (eq(verb, "lock")) {
+        if (m_bindActionHooks.onLock) {
+            m_bindActionHooks.onLock(m_bindActionHooks.userData);
+        }
+        return;
+    }
+    if (eq(verb, "zoom-in")) {
+        zoomIn();
+        return;
+    }
+    if (eq(verb, "zoom-out")) {
+        zoomOut();
+        return;
+    }
+    if (eq(verb, "zoom-reset")) {
+        resetZoom();
+        return;
+    }
+    if (eq(verb, "layout-next")) {
+        const std::uint32_t count = m_input.keymap().layoutCount();
+        if (count > 1u) {
+            const std::uint32_t next = (m_input.keymap().wireState().group + 1u) % count;
+            if (m_input.keymap().setActiveGroup(next)) {
+                const XkbModifierWireState mods = m_input.keymap().wireState();
+                if (!m_textInputMethod.forwardModifiersToGrab(mods)) {
+                    m_wlSeat.sendModifiers(mods);
+                }
+                m_display.flushClients();
+            }
+        }
+        return;
+    }
+    if (m_sessionLocked) {
+        return;
+    }
+    if (eq(verb, "submap")) {
+        m_input.setActiveSubmap(std::string(arg));
+        return;
+    }
+    if (eq(verb, "reload-config")) {
+        if (m_bindActionHooks.onReloadConfig) {
+            m_bindActionHooks.onReloadConfig(m_bindActionHooks.userData);
+        }
+        return;
+    }
+    if (eq(verb, "quit")) {
+        if (m_bindActionHooks.onQuit) {
+            m_bindActionHooks.onQuit(m_bindActionHooks.userData);
+        }
+        return;
+    }
+    if (eq(verb, "close")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            closeView(av);
+        }
+    } else if (eq(verb, "maximize")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            (void)setViewMaximized(av, !isViewMaximized(av));
+        }
+    } else if (eq(verb, "fullscreen")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            (void)setViewFullscreen(av, !isViewFullscreen(av));
+        }
+    } else if (eq(verb, "minimize")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            (void)setViewMinimized(av, true);
+        }
+    } else if (eq(verb, "toggle-floating")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            if (const ViewHot* const vh = m_views.hot(av)) {
+                (void)setViewFloating(av, !vh->floating);
+            }
+        }
+    } else if (eq(verb, "workspace-next")) {
+        (void)activateWorkspaceInDirection(WorkspaceDirection::Right, {}, /*wrap=*/true);
+    } else if (eq(verb, "workspace-prev")) {
+        (void)activateWorkspaceInDirection(WorkspaceDirection::Left, {}, /*wrap=*/true);
+    } else if (eq(verb, "overview")) {
+        setWorkspaceOverview(!isWorkspaceOverview());
+    } else if ((eq(verb, "workspace") || eq(verb, "move-to-workspace")) && !arg.empty()) {
+        std::uint32_t num = 0;
+        bool valid = arg.size() <= 2;
+        for (char ch : arg) {
+            if (ch < '0' || ch > '9') {
+                valid = false;
+                break;
+            }
+            num = num * 10u + static_cast<std::uint32_t>(ch - '0');
+        }
+        if (valid && num >= 1u && num <= 64u) {
+            if (eq(verb, "workspace")) {
+                (void)activateWorkspaceByNumber(num);
+            } else if (const ViewId av = activeView(); av.isValid()) {
+                if (const WorkspaceId ws = workspaceByNumber(num); ws.isValid()) {
+                    (void)moveViewToWorkspace(av, ws);
+                }
+            }
+        }
+    }
+}
+
 void Compositor::injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked,
                                  std::uint32_t group, bool fromVirtualKeyboard)
 {
@@ -6452,6 +6659,7 @@ void Compositor::injectModifiers(std::uint32_t depressed, std::uint32_t latched,
         return;
     }
     if (m_input.keymap().updateMask(depressed, latched, locked, group)) {
+        m_input.syncKeybindRepeatModifiers();
         const XkbModifierWireState mods = m_input.keymap().wireState();
         const bool grabbedMods = m_textInputMethod.forwardModifiersToGrab(mods);
         if (!grabbedMods) {
@@ -7100,6 +7308,7 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
+    m_input.clearKeybindRepeat();
 
     std::uint32_t prevRow = 0;
     std::uint32_t prevCol = 0;
@@ -10576,6 +10785,8 @@ void Compositor::setSessionLocked(bool locked)
             m_effectsObserver.onOverviewChanged(m_effectsObserver.userData, false);
         }
         m_ssdConsumedButtonCount = 0;
+        m_input.setActiveSubmap({});
+        m_input.clearKeybindRepeat();
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             endInteractiveGrab(/*cancelled=*/true);
         }
@@ -10741,6 +10952,7 @@ void Compositor::advanceIdleTimers(std::uint64_t nowNs)
 
 void Compositor::advanceInputTimers(std::uint64_t nowNs)
 {
+    m_input.advanceKeybindRepeat(nowNs, m_sessionLocked, m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus()));
     if ((m_pendingFfmView.isValid() || m_pendingFfmClearFocus) && m_pendingFfmDeadlineNs > 0
         && nowNs >= m_pendingFfmDeadlineNs) {
         applyDeferredFocusTarget(m_pendingFfmView, m_pendingFfmClearFocus);

@@ -1541,6 +1541,112 @@ private Q_SLOTS:
         QCOMPARE(serialized.value(QStringLiteral("cursor")).toMap().value(QStringLiteral("size")).toInt(), 32);
         QCOMPARE(serialized.value(QStringLiteral("input")).toMap().value(QStringLiteral("devices")).toList().size(), 1);
 
+        // Tier 2B: binds (actions, flags, submap, mouse/wheel) + top-level switches + BindsIpcTarget submap RPC.
+        const QString cfgPath3 = dir.filePath(QStringLiteral("tier2-binds.json"));
+        QVERIFY(writeTextFile(cfgPath3,
+                              R"json({
+            "binds": [
+                {
+                    "id": "b-action",
+                    "combo": "Super+Q",
+                    "action": "close",
+                    "allow_when_locked": true,
+                    "onRelease": true,
+                    "inhibit_bypass": true
+                },
+                {
+                    "id": "b-submap",
+                    "combo": "Super+WheelUp",
+                    "action": "zoom-in",
+                    "submap": "resize",
+                    "repeat": true
+                },
+                {
+                    "id": "b-precedence",
+                    "combo": "Super+W",
+                    "action": "close",
+                    "allowWhenLocked": false,
+                    "allow_when_locked": true
+                },
+                {
+                    "id": "b-bad-submap",
+                    "combo": "Super+Z",
+                    "action": "close",
+                    "submap": "reset"
+                }
+            ],
+            "switches": [
+                {
+                    "id": "sw-lid",
+                    "switch": "lid-close",
+                    "action": "lock"
+                },
+                {
+                    "id": "sw-explicit-false",
+                    "switch": "lid-open",
+                    "action": "zoom-reset",
+                    "allowWhenLocked": false
+                },
+                {
+                    "id": "sw-mistyped",
+                    "switch": "tablet-mode-on",
+                    "action": "overview",
+                    "allowWhenLocked": "yes"
+                }
+            ]
+        })json"));
+        PhosphorConfigManager cfg3(cfgPath3);
+        QVERIFY(cfg3.reload());
+        QCOMPARE(cfg3.data().binds.size(), std::size_t{6});
+        QCOMPARE(cfg3.data().binds[0].action, std::string("close"));
+        QVERIFY((cfg3.data().binds[0].flags & BindFlagAllowWhenLocked) != 0);
+        QVERIFY((cfg3.data().binds[0].flags & BindFlagOnRelease) != 0);
+        QVERIFY((cfg3.data().binds[0].flags & BindFlagInhibitBypass) != 0);
+        QCOMPARE(cfg3.data().binds[1].trigger, BindTriggerKind::Wheel);
+        QCOMPARE(cfg3.data().binds[1].submap, std::string("resize"));
+        // Canonical allowWhenLocked: false overrides snake_case allow_when_locked: true.
+        QVERIFY((cfg3.data().binds[2].flags & BindFlagAllowWhenLocked) == 0);
+        // Switches: default true, explicit false respected, mistyped falls back to default true.
+        QCOMPARE(cfg3.data().binds[3].trigger, BindTriggerKind::Switch);
+        QCOMPARE(cfg3.data().binds[3].switchEvent, SwitchEventKind::LidClose);
+        QVERIFY((cfg3.data().binds[3].flags & BindFlagAllowWhenLocked) != 0);
+        QVERIFY((cfg3.data().binds[4].flags & BindFlagAllowWhenLocked) == 0);
+        QVERIFY((cfg3.data().binds[5].flags & BindFlagAllowWhenLocked) != 0);
+
+        cfg3.applyTo(comp, nullptr, &mgr);
+
+        BindsIpcTarget bindsTarget(&comp, &cfg3, nullptr, &mgr, nullptr);
+        const QVariantList listed = bindsTarget.list();
+        QVERIFY(listed.size() >= 6);
+        bool sawWheel = false;
+        bool sawSwitch = false;
+        for (const QVariant& item : listed) {
+            const QVariantMap m = item.toMap();
+            if (m.value(QStringLiteral("id")).toString() == QStringLiteral("b-submap")) {
+                QCOMPARE(m.value(QStringLiteral("trigger")).toString(), QStringLiteral("wheel"));
+                QCOMPARE(m.value(QStringLiteral("action")).toString(), QStringLiteral("zoom-in"));
+                QCOMPARE(m.value(QStringLiteral("submap")).toString(), QStringLiteral("resize"));
+                QCOMPARE(m.value(QStringLiteral("repeat")).toBool(), true);
+                sawWheel = true;
+            } else if (m.value(QStringLiteral("id")).toString() == QStringLiteral("sw-lid")) {
+                QCOMPARE(m.value(QStringLiteral("trigger")).toString(), QStringLiteral("switch"));
+                QCOMPARE(m.value(QStringLiteral("allowWhenLocked")).toBool(), true);
+                sawSwitch = true;
+            }
+        }
+        QVERIFY(sawWheel);
+        QVERIFY(sawSwitch);
+
+        QSignalSpy submapSpy(&bindsTarget, &BindsIpcTarget::submapChanged);
+        QVERIFY(bindsTarget.setSubmap(QStringLiteral("resize")));
+        QCOMPARE(submapSpy.count(), 1);
+        QCOMPARE(bindsTarget.submap(), QStringLiteral("resize"));
+        QVERIFY(!bindsTarget.setSubmap(QStringLiteral("bad space")));
+        QVERIFY(!bindsTarget.setSubmap(QString::fromUtf8("résumé")));
+        QCOMPARE(bindsTarget.submap(), QStringLiteral("resize"));
+        QVERIFY(bindsTarget.setSubmap(QStringLiteral("reset")));
+        QCOMPARE(bindsTarget.submap(), QString());
+
         mgr.stop();
     }
 

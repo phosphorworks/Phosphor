@@ -29,8 +29,8 @@
             "Id": "binds",
             "Name": "Key bindings",
             "Icon": "preferences-desktop-keyboard-shortcuts",
-            "Keywords": ["bind", "shortcut", "key", "command", "hotkey"],
-            "Anchors": ["bindsList"]
+            "Keywords": ["bind", "shortcut", "key", "command", "action", "hotkey", "submap", "mouse", "wheel", "switch", "lid", "record"],
+            "Anchors": ["addBind", "bindsList"]
         },
         {
             "Id": "decorations",
@@ -97,7 +97,8 @@
         {"Page": "cursor", "Anchor": "cursorTheme", "Title": "Cursor theme", "Keywords": ["cursor", "xcursor", "theme", "pointer"]},
         {"Page": "cursor", "Anchor": "cursorSize", "Title": "Cursor size", "Keywords": ["cursor", "size", "pointer", "xcursor"]},
         {"Page": "cursor", "Anchor": "shakeToFind", "Title": "Shake pointer to find", "Keywords": ["shake", "find", "cursor", "enlarge"]},
-        {"Page": "binds", "Anchor": "bindsList", "Title": "User command bindings", "Keywords": ["bind", "shortcut", "command", "key"]},
+        {"Page": "binds", "Anchor": "addBind", "Title": "Add key, mouse, or switch binding", "Keywords": ["bind", "shortcut", "record", "action", "submap", "mouse", "wheel", "switch", "lid"]},
+        {"Page": "binds", "Anchor": "bindsList", "Title": "Configured bindings", "Keywords": ["bind", "shortcut", "command", "action", "key", "submap"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
         {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},
         {"Page": "decorations", "Anchor": "tabIndicator", "Title": "Scrolling tab indicator", "Keywords": ["tab", "indicator", "chips", "bar", "scrolling"]},
