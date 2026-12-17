@@ -26,6 +26,8 @@ bool EffectsPageController::EffectsState::operator==(const EffectsState& other) 
 {
     return animationsEnabled == other.animationsEnabled && blurEnabled == other.blurEnabled
         && blurRadiusPx == other.blurRadiusPx && std::abs(blurStrength - other.blurStrength) < 1e-3
+        && std::abs(blurNoise - other.blurNoise) < 1e-3 && std::abs(blurBrightness - other.blurBrightness) < 1e-3
+        && std::abs(blurContrast - other.blurContrast) < 1e-3 && std::abs(blurSaturation - other.blurSaturation) < 1e-3
         && analyticShadows == other.analyticShadows && wobblyEnabled == other.wobblyEnabled
         && std::abs(wobblyStiffness - other.wobblyStiffness) < 1e-3 && std::abs(wobblyDrag - other.wobblyDrag) < 1e-3
         && layoutTransitionMs == other.layoutTransitionMs && workspaceSwitchMs == other.workspaceSwitchMs
@@ -114,6 +116,54 @@ void EffectsPageController::setBlurStrength(double strength)
 {
     EffectsState next = m_staged;
     next.blurStrength = std::isfinite(strength) ? std::clamp(strength, 0.0, 1.0) : 1.0;
+    setStaged(next);
+}
+
+double EffectsPageController::blurNoise() const noexcept
+{
+    return m_staged.blurNoise;
+}
+
+void EffectsPageController::setBlurNoise(double noise)
+{
+    EffectsState next = m_staged;
+    next.blurNoise = std::isfinite(noise) ? std::clamp(noise, 0.0, 0.25) : 0.0;
+    setStaged(next);
+}
+
+double EffectsPageController::blurBrightness() const noexcept
+{
+    return m_staged.blurBrightness;
+}
+
+void EffectsPageController::setBlurBrightness(double brightness)
+{
+    EffectsState next = m_staged;
+    next.blurBrightness = std::isfinite(brightness) ? std::clamp(brightness, 0.2, 2.0) : 1.0;
+    setStaged(next);
+}
+
+double EffectsPageController::blurContrast() const noexcept
+{
+    return m_staged.blurContrast;
+}
+
+void EffectsPageController::setBlurContrast(double contrast)
+{
+    EffectsState next = m_staged;
+    next.blurContrast = std::isfinite(contrast) ? std::clamp(contrast, 0.2, 2.0) : 1.0;
+    setStaged(next);
+}
+
+double EffectsPageController::blurSaturation() const noexcept
+{
+    return m_staged.blurSaturation;
+}
+
+void EffectsPageController::setBlurSaturation(double saturation)
+{
+    EffectsState next = m_staged;
+    next.blurSaturation = std::isfinite(saturation) ? std::clamp(saturation, 0.0, 2.0) : 1.0;
     setStaged(next);
 }
 
@@ -216,6 +266,76 @@ int EffectsPageController::maxBlurRadiusPx() const noexcept
     return kMaxBlurRadiusPx;
 }
 
+int EffectsPageController::minBlurStrengthPercent() const noexcept
+{
+    return 0;
+}
+
+int EffectsPageController::maxBlurStrengthPercent() const noexcept
+{
+    return 100;
+}
+
+int EffectsPageController::minBlurNoisePercent() const noexcept
+{
+    return 0;
+}
+
+int EffectsPageController::maxBlurNoisePercent() const noexcept
+{
+    return 25;
+}
+
+int EffectsPageController::minBlurBrightnessPercent() const noexcept
+{
+    return 20;
+}
+
+int EffectsPageController::maxBlurBrightnessPercent() const noexcept
+{
+    return 200;
+}
+
+int EffectsPageController::minBlurContrastPercent() const noexcept
+{
+    return 20;
+}
+
+int EffectsPageController::maxBlurContrastPercent() const noexcept
+{
+    return 200;
+}
+
+int EffectsPageController::minBlurSaturationPercent() const noexcept
+{
+    return 0;
+}
+
+int EffectsPageController::maxBlurSaturationPercent() const noexcept
+{
+    return 200;
+}
+
+int EffectsPageController::minWobblyStiffnessPercent() const noexcept
+{
+    return 2;
+}
+
+int EffectsPageController::maxWobblyStiffnessPercent() const noexcept
+{
+    return 40;
+}
+
+int EffectsPageController::minWobblyDragPercent() const noexcept
+{
+    return 50;
+}
+
+int EffectsPageController::maxWobblyDragPercent() const noexcept
+{
+    return 98;
+}
+
 int EffectsPageController::minAnimationDurationMs() const noexcept
 {
     return kMinAnimationDurationMs;
@@ -278,6 +398,10 @@ void EffectsPageController::apply()
     obj.insert(QLatin1String("blurEnabled"), m_staged.blurEnabled);
     obj.insert(QLatin1String("blurRadiusPx"), m_staged.blurRadiusPx);
     obj.insert(QLatin1String("blurStrength"), m_staged.blurStrength);
+    obj.insert(QLatin1String("blurNoise"), m_staged.blurNoise);
+    obj.insert(QLatin1String("blurBrightness"), m_staged.blurBrightness);
+    obj.insert(QLatin1String("blurContrast"), m_staged.blurContrast);
+    obj.insert(QLatin1String("blurSaturation"), m_staged.blurSaturation);
     obj.insert(QLatin1String("analyticShadows"), m_staged.analyticShadows);
     obj.insert(QLatin1String("wobblyEnabled"), m_staged.wobblyEnabled);
     obj.insert(QLatin1String("wobblyStiffness"), m_staged.wobblyStiffness);
@@ -300,7 +424,6 @@ void EffectsPageController::apply()
                     {m_saved.blurEnabled, m_saved.blurRadiusPx, m_saved.blurStrength}, {});
         m_ipc->call(QStringLiteral("effects"), QStringLiteral("setWobbly"), {m_saved.wobblyEnabled}, {});
         m_store->scheduleReload(false);
-        refreshStatus();
     }
 
     Q_EMIT applyResult(true, QString());
@@ -348,6 +471,22 @@ bool EffectsPageController::loadFromStore(EffectsState& outState, QString& error
     if (obj.contains(QLatin1String("blurStrength"))) {
         const double v = obj.value(QLatin1String("blurStrength")).toDouble(1.0);
         outState.blurStrength = std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 1.0;
+    }
+    if (obj.contains(QLatin1String("blurNoise"))) {
+        const double v = obj.value(QLatin1String("blurNoise")).toDouble(0.0);
+        outState.blurNoise = std::isfinite(v) ? std::clamp(v, 0.0, 0.25) : 0.0;
+    }
+    if (obj.contains(QLatin1String("blurBrightness"))) {
+        const double v = obj.value(QLatin1String("blurBrightness")).toDouble(1.0);
+        outState.blurBrightness = std::isfinite(v) ? std::clamp(v, 0.2, 2.0) : 1.0;
+    }
+    if (obj.contains(QLatin1String("blurContrast"))) {
+        const double v = obj.value(QLatin1String("blurContrast")).toDouble(1.0);
+        outState.blurContrast = std::isfinite(v) ? std::clamp(v, 0.2, 2.0) : 1.0;
+    }
+    if (obj.contains(QLatin1String("blurSaturation"))) {
+        const double v = obj.value(QLatin1String("blurSaturation")).toDouble(1.0);
+        outState.blurSaturation = std::isfinite(v) ? std::clamp(v, 0.0, 2.0) : 1.0;
     }
     if (obj.contains(QLatin1String("analyticShadows"))) {
         outState.analyticShadows = obj.value(QLatin1String("analyticShadows")).toBool(true);

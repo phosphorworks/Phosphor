@@ -886,14 +886,24 @@ void TestPhase10Xwayland::sizeHintsClampingAndBackoffPolicy()
     XwaylandScaleMode parsed = XwaylandScaleMode::AppScale;
     QVERIFY(parseXwaylandScaleMode("compositor", parsed));
     QCOMPARE(parsed, XwaylandScaleMode::CompositorScale);
+    QCOMPARE(std::string_view(xwaylandScaleModeName(parsed)), std::string_view("compositor"));
     QVERIFY(parseXwaylandScaleMode("app", parsed));
     QCOMPARE(parsed, XwaylandScaleMode::AppScale);
+    QCOMPARE(std::string_view(xwaylandScaleModeName(parsed)), std::string_view("app"));
+    QVERIFY(parseXwaylandScaleMode("unscaled", parsed));
+    QCOMPARE(parsed, XwaylandScaleMode::Unscaled);
+    QCOMPARE(std::string_view(xwaylandScaleModeName(parsed)), std::string_view("unscaled"));
+    QVERIFY(parseXwaylandScaleMode("zero-scaling", parsed));
+    QCOMPARE(parsed, XwaylandScaleMode::Unscaled);
     QVERIFY(!parseXwaylandScaleMode("invalid", parsed));
 
     QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::AppScale, 1.0), 1.0);
     QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::AppScale, 1.5), 2.0);
     QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::AppScale, 2.0), 2.0);
     QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::CompositorScale, 2.0), 1.0);
+    QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::Unscaled, 1.0), 1.0);
+    QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::Unscaled, 1.5), 1.5);
+    QCOMPARE(computeXwaylandScaleFactor(XwaylandScaleMode::Unscaled, 2.25), 2.25);
 
     QCOMPARE(computeXwaylandBackoffMs(500, 1), 500u);
     QCOMPARE(computeXwaylandBackoffMs(500, 2), 1000u);

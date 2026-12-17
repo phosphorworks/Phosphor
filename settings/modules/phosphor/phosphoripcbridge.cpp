@@ -232,6 +232,11 @@ void PhosphorIpcBridge::subscribeSignals()
                              makeLogReply("outputs.outputRemoved"));
     (void)m_client.subscribe(QStringLiteral("binds"), QStringLiteral("reloaded"), makeLogReply("binds.reloaded"));
     (void)m_client.subscribe(QStringLiteral("config"), QStringLiteral("reloaded"), makeLogReply("config.reloaded"));
+    (void)m_client.subscribe(QStringLiteral("accessibility"), QStringLiteral("changed"),
+                             makeLogReply("accessibility.changed"));
+    (void)m_client.subscribe(QStringLiteral("plugins"), QStringLiteral("changed"), makeLogReply("plugins.changed"));
+    (void)m_client.subscribe(QStringLiteral("session"), QStringLiteral("lockedChanged"),
+                             makeLogReply("session.lockedChanged"));
 }
 
 void PhosphorIpcBridge::setConnected(bool value)

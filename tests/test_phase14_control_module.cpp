@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <aboutpagecontroller.h>
+#include <accessibilitypagecontroller.h>
 #include <bindspagecontroller.h>
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
@@ -9,14 +10,22 @@
 #include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
+#include <pluginspagecontroller.h>
+#include <sessionpagecontroller.h>
+#include <xwaylandpagecontroller.h>
 
 #include <backend/HeadlessBackend.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <ipc/AccessibilityIpcTarget.h>
 #include <ipc/BindsIpcTarget.h>
 #include <ipc/ConfigIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
 #include <ipc/OutputsIpcTarget.h>
+#include <ipc/PluginsIpcTarget.h>
+#include <ipc/SessionIpcTarget.h>
+#include <scripting/PluginHost.h>
+#include <session/SessionManager.h>
 
 #include <PhosphorIpc/IpcRouter.h>
 
@@ -276,6 +285,199 @@ private Q_SLOTS:
         AboutPageController about(QStringLiteral("phosphor:about"));
         QVERIFY(!about.isDirty());
         QVERIFY(!about.version().isEmpty());
+
+        // Tier 1 controllers: Accessibility, XWayland, Session, Plugins, extended Decorations/Effects/Outputs.
+        AccessibilityPageController a11y(QStringLiteral("phosphor:accessibility"), &store, nullptr);
+        QVERIFY(!a11y.isDirty());
+        QCOMPARE(a11y.zoomFactor(), 1.0);
+        a11y.setZoomFactor(2.5);
+        a11y.setZoomStep(0.5);
+        a11y.setZoomTracking(QStringLiteral("push"));
+        a11y.setFollowPointer(false);
+        a11y.setInvertColors(true);
+        a11y.setGrayscale(true);
+        a11y.setReducedMotion(true);
+        QVERIFY(a11y.isDirty());
+        a11y.apply();
+        QVERIFY(!a11y.isDirty());
+        QVERIFY(mgr.reload());
+        QVERIFY(std::abs(mgr.data().accessibility.zoomFactor - 2.5f) < 1e-3f);
+        QVERIFY(std::abs(mgr.data().accessibility.zoomStep - 0.5f) < 1e-3f);
+        QCOMPARE(mgr.data().accessibility.trackingMode, ZoomTrackingMode::Push);
+        QCOMPARE(mgr.data().accessibility.followPointer, false);
+        QCOMPARE(mgr.data().accessibility.invertColors, true);
+        QCOMPARE(mgr.data().accessibility.grayscale, true);
+        QCOMPARE(mgr.data().accessibility.reducedMotion, true);
+
+        XwaylandPageController xw(QStringLiteral("phosphor:xwayland"), &store);
+        QVERIFY(!xw.restartRequired());
+        xw.setEnabled(false);
+        QVERIFY(xw.restartRequired());
+        xw.setScaleMode(QStringLiteral("zero-scaling"));
+        QCOMPARE(xw.scaleMode(), QStringLiteral("unscaled"));
+        QSignalSpy xwValSpy(&xw, &XwaylandPageController::valuesChanged);
+        xw.apply();
+        QCOMPARE(xwValSpy.count(), 0);
+        QVERIFY(!xw.isDirty());
+        QVERIFY(xw.restartRequired());
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().xwaylandEnabled, false);
+        QCOMPARE(mgr.data().xwaylandScaleMode, XwaylandScaleMode::Unscaled);
+
+        // Regression: discard must emit valuesChanged when restartRequired flips while staged matches reloaded.
+        xw.setEnabled(true);
+        {
+            QJsonObject xwObj;
+            QString err2;
+            QVERIFY(store.readSectionObject(QStringLiteral("xwayland"), xwObj, err2));
+            xwObj.insert(QLatin1String("enabled"), true);
+            QVERIFY(store.writeSectionObject(QStringLiteral("xwayland"), xwObj, err2));
+        }
+        xwValSpy.clear();
+        xw.discard();
+        QCOMPARE(xw.restartRequired(), false);
+        QCOMPARE(xwValSpy.count(), 1);
+        // Restore disabled/unscaled state for subsequent checks.
+        xw.setEnabled(false);
+        xw.apply();
+
+        SessionPageController sess(QStringLiteral("phosphor:session"), &store, nullptr);
+        sess.setLockCommand(QStringLiteral("swaylock --image \"C:\\wall paper\\a\"\"\"b\" \"\""));
+        QCOMPARE(sess.lockCommand(), QStringLiteral("swaylock --image \"C:\\wall paper\\a\"\"\"b\""));
+        sess.setLockCommand(QStringLiteral("swaylock --color \"#050916\""));
+        sess.setLockBeforeSleep(false);
+        sess.setIdleLockTimeoutSec(180);
+        sess.setIdleDpmsTimeoutSec(420);
+        sess.apply();
+        QVERIFY(!sess.isDirty());
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().lockCommand,
+                 (QStringList{QStringLiteral("swaylock"), QStringLiteral("--color"), QStringLiteral("#050916")}));
+        QCOMPARE(mgr.data().lockBeforeSleep, false);
+        QCOMPARE(mgr.data().idleLockTimeoutSec, 180);
+        QCOMPARE(mgr.data().idleDpmsTimeoutSec, 420);
+
+        PluginsPageController plugins(QStringLiteral("phosphor:plugins"), &store, nullptr);
+        plugins.setEnabled(false);
+        QVERIFY(plugins.addSearchPath(QStringLiteral("/tmp/phosphor-extra-plugins")));
+        QVERIFY(!plugins.addSearchPath(QStringLiteral("/tmp/phosphor-extra-plugins")));
+        QVERIFY(plugins.addDisabledPlugin(QStringLiteral("noisy-plugin")));
+        plugins.setTimeoutMs(250);
+        plugins.setMemoryCapMiB(32);
+        plugins.apply();
+        QVERIFY(!plugins.isDirty());
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().plugins.enabled, false);
+        QCOMPARE(mgr.data().plugins.paths, QStringList{QStringLiteral("/tmp/phosphor-extra-plugins")});
+        QCOMPARE(mgr.data().plugins.disabled, QStringList{QStringLiteral("noisy-plugin")});
+        QCOMPARE(mgr.data().plugins.timeoutMs, 250);
+        QCOMPARE(mgr.data().plugins.memoryCapMiB, 32);
+
+        // Extended Effects fields.
+        EffectsPageController fxExt(QStringLiteral("phosphor:effects"), &store, nullptr);
+        fxExt.setBlurNoise(0.12);
+        fxExt.setBlurBrightness(1.25);
+        fxExt.setBlurContrast(0.85);
+        fxExt.setBlurSaturation(1.4);
+        fxExt.setWobblyStiffness(0.25);
+        fxExt.setWobblyDrag(0.90);
+        fxExt.apply();
+        QVERIFY(mgr.reload());
+        QVERIFY(std::abs(mgr.data().effects.blurNoise - 0.12f) < 1e-3f);
+        QVERIFY(std::abs(mgr.data().effects.blurBrightness - 1.25f) < 1e-3f);
+        QVERIFY(std::abs(mgr.data().effects.blurContrast - 0.85f) < 1e-3f);
+        QVERIFY(std::abs(mgr.data().effects.blurSaturation - 1.4f) < 1e-3f);
+        QVERIFY(std::abs(mgr.data().effects.wobblyStiffness - 0.25f) < 1e-3f);
+        QVERIFY(std::abs(mgr.data().effects.wobblyDrag - 0.90f) < 1e-3f);
+
+        // Extended Decorations fields (compact, inactiveBorderWidth, straight-RGBA colors, paths, tabIndicator).
+        DecorationsPageController decoExt(QStringLiteral("phosphor:decorations"), &store);
+        decoExt.setCompact(true);
+        decoExt.setInactiveBorderWidth(3);
+        decoExt.setShadowOffsetX(6);
+        decoExt.setShadowOffsetY(10);
+        decoExt.setShadowColor(QStringLiteral("#80102030"));
+        decoExt.setActiveTitleColor(QStringLiteral("#ff112233"));
+        QVERIFY(decoExt.addSurfacePackPath(QStringLiteral("/tmp/custom-surface-packs")));
+        decoExt.setTabIndicatorEnabled(false);
+        decoExt.setTabIndicatorStyle(QStringLiteral("chips"));
+        decoExt.setTabIndicatorEdge(QStringLiteral("top"));
+        decoExt.setTabIndicatorFraction(0.75);
+        decoExt.setTabIndicatorSpacingPx(8);
+        decoExt.setTabIndicatorBarThicknessPx(6);
+        decoExt.setTabIndicatorChipThicknessPx(32);
+        decoExt.setTabIndicatorChipRadiusPx(10);
+        decoExt.apply();
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().decorationStyle.compact, true);
+        QCOMPARE(mgr.data().decorationStyle.inactiveBorderWidth, 3);
+        QCOMPARE(mgr.data().decorationStyle.shadowOffsetX, 6);
+        QCOMPARE(mgr.data().decorationStyle.shadowOffsetY, 10);
+        // Straight RGBA: #80102030 -> R=0x10/255, G=0x20/255, B=0x30/255, A=0x80/255 (not premultiplied).
+        QVERIFY(std::abs(mgr.data().decorationStyle.shadowColor[0] - (16.0f / 255.0f)) < 1e-3f);
+        QVERIFY(std::abs(mgr.data().decorationStyle.shadowColor[3] - (128.0f / 255.0f)) < 1e-3f);
+        QCOMPARE(mgr.data().surfacePackPaths, QStringList{QStringLiteral("/tmp/custom-surface-packs")});
+        QVERIFY(mgr.data().hasTabIndicatorConfig);
+        QCOMPARE(mgr.data().tabIndicator.enabled, false);
+        QCOMPARE(mgr.data().tabIndicator.style, TabIndicatorStyle::Chips);
+        QCOMPARE(mgr.data().tabIndicator.edge, TabIndicatorEdge::Top);
+        QVERIFY(std::abs(mgr.data().tabIndicator.fraction - 0.75f) < 1e-3f);
+        QCOMPARE(mgr.data().tabIndicator.spacingPx, 8);
+        QCOMPARE(mgr.data().tabIndicator.barThicknessPx, 6);
+        QCOMPARE(mgr.data().tabIndicator.chipThicknessPx, 32);
+        QCOMPARE(mgr.data().tabIndicator.chipRadiusPx, std::uint16_t{10});
+
+        // Regression: DecorationsPageController keeps surface-pack-derived keys sparse on untouched edits.
+        {
+            QTemporaryDir sparseDir;
+            QVERIFY(sparseDir.isValid());
+            PhosphorConfigStore sparseStore(sparseDir.filePath(QStringLiteral("config.json")), nullptr);
+            DecorationsPageController sparseDeco(QStringLiteral("phosphor:decorations"), &sparseStore);
+            sparseDeco.setBorderPack(QStringLiteral("neon-border"));
+            sparseDeco.apply();
+            QJsonObject decObj;
+            QString err2;
+            QVERIFY(sparseStore.readSectionObject(QStringLiteral("decorations"), decObj, err2));
+            QCOMPARE(decObj.value(QLatin1String("borderPack")).toString(), QStringLiteral("neon-border"));
+            QVERIFY(!decObj.contains(QLatin1String("borderWidth")));
+            QVERIFY(!decObj.contains(QLatin1String("shadowColor")));
+        }
+
+        // Regression: OutputsPageController saved-output key isolation, integer transform, and extra-key preservation.
+        {
+            QTemporaryDir outDir;
+            QVERIFY(outDir.isValid());
+            PhosphorConfigStore outStore(outDir.filePath(QStringLiteral("config.json")), nullptr);
+            QString err2;
+            QJsonObject seeded;
+            seeded.insert(QLatin1String("name"), QStringLiteral("DP-1"));
+            seeded.insert(QLatin1String("make"), QStringLiteral("Acme"));
+            seeded.insert(QLatin1String("model"), QStringLiteral("M1"));
+            seeded.insert(QLatin1String("serial"), QStringLiteral("SER-1"));
+            seeded.insert(QLatin1String("transform"), 1);
+            seeded.insert(QLatin1String("width"), 0);
+            seeded.insert(QLatin1String("height"), 0);
+            seeded.insert(QLatin1String("customVendorKey"), QStringLiteral("keep"));
+            QVERIFY(outStore.writeSectionArray(QStringLiteral("outputs"), QJsonArray{seeded}, err2));
+
+            OutputsPageController outCtrl(QStringLiteral("phosphor:outputs"), &outStore, nullptr);
+            QCOMPARE(outCtrl.savedOutputs().size(), 1);
+            QCOMPARE(outCtrl.savedOutputs().first().toMap().value(QLatin1String("transform")).toString(),
+                     QStringLiteral("90"));
+            QVERIFY(!outCtrl.savedOutputs().first().toMap().contains(QLatin1String("width")));
+
+            // Upserting a connector-only entry on DP-1 must NOT clobber the serial-pinned entry.
+            QVERIFY(outCtrl.upsertSavedOutput(
+                QVariantMap{{QStringLiteral("name"), QStringLiteral("DP-1")}, {QStringLiteral("scale"), 1.25}}));
+            QCOMPARE(outCtrl.savedOutputs().size(), 2);
+            outCtrl.apply();
+
+            QJsonArray persisted;
+            QVERIFY(outStore.readSectionArray(QStringLiteral("outputs"), persisted, err2));
+            QCOMPARE(persisted.size(), 2);
+            QCOMPARE(persisted.at(0).toObject().value(QLatin1String("customVendorKey")).toString(),
+                     QStringLiteral("keep"));
+        }
     }
 
     void testLiveIpcRoundTripWithHeadlessCompositor()
@@ -300,28 +502,47 @@ private Q_SLOTS:
         Compositor comp;
         OutputSpec spec;
         spec.name = "HEADLESS-1";
+        spec.make = "PhosphorTest";
+        spec.model = "VirtualPanel";
+        spec.serial = "SN-001";
         spec.width = 1920;
         spec.height = 1080;
         spec.scale = 1.0;
+        spec.modes = {
+            OutputModeInfo{1920, 1080, 60000, true},
+            OutputModeInfo{2560, 1440, 120000, false},
+        };
         std::vector<OutputSpec> specs{spec};
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
         QCOMPARE(comp.outputs().size(), std::size_t{1});
         const OutputId oid = comp.outputs().ids().front();
         QVERIFY(oid.isValid());
 
+        SessionManagerOptions sessOpts;
+        SessionManager sessionMgr(&comp, std::move(sessOpts));
+        QVERIFY(sessionMgr.start());
+        PluginHost pluginHost(&comp);
+
         PhosphorConfigManager configMgr(cfgPath);
         QVERIFY(configMgr.reload());
-        configMgr.applyTo(comp);
+        configMgr.applyTo(comp, nullptr, &sessionMgr);
 
         PhosphorIpc::IpcRouter router;
         OutputsIpcTarget outputsTarget(&comp, nullptr, &router);
-        ConfigIpcTarget configTarget(&configMgr, &comp, nullptr, nullptr, &router);
-        BindsIpcTarget bindsTarget(&comp, &configMgr, nullptr, nullptr, &router);
+        ConfigIpcTarget configTarget(&configMgr, &comp, nullptr, &sessionMgr, &router);
+        configTarget.setPluginHost(&pluginHost);
+        BindsIpcTarget bindsTarget(&comp, &configMgr, nullptr, &sessionMgr, &router);
         EffectsIpcTarget effectsTarget(&comp, &router);
+        AccessibilityIpcTarget a11yTarget(&comp, &router);
+        SessionIpcTarget sessionTarget(&comp, &sessionMgr, &router);
+        PluginsIpcTarget pluginsTarget(&pluginHost, &router);
         QVERIFY(router.registerTarget(QStringLiteral("outputs"), &outputsTarget));
         QVERIFY(router.registerTarget(QStringLiteral("config"), &configTarget));
         QVERIFY(router.registerTarget(QStringLiteral("binds"), &bindsTarget));
         QVERIFY(router.registerTarget(QStringLiteral("effects"), &effectsTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("accessibility"), &a11yTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("session"), &sessionTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("plugins"), &pluginsTarget));
         QVERIFY(router.start(sockPath));
 
         PhosphorIpcBridge ipc(sockPath);
@@ -329,21 +550,32 @@ private Q_SLOTS:
         OutputsPageController outputsCtrl(QStringLiteral("phosphor:outputs"), &store, &ipc);
         EffectsPageController effectsCtrl(QStringLiteral("phosphor:effects"), &store, &ipc);
         BindsPageController bindsCtrl(QStringLiteral("phosphor:binds"), &store, &ipc);
+        AccessibilityPageController a11yCtrl(QStringLiteral("phosphor:accessibility"), &store, &ipc);
+        SessionPageController sessionCtrl(QStringLiteral("phosphor:session"), &store, &ipc);
+        PluginsPageController pluginsCtrl(QStringLiteral("phosphor:plugins"), &store, &ipc);
 
         ipc.start();
         QTRY_VERIFY_WITH_TIMEOUT(ipc.isConnected(), 2000);
         QTRY_COMPARE_WITH_TIMEOUT(outputsCtrl.outputs().size(), 1, 2000);
-        QCOMPARE(outputsCtrl.outputs().first().toMap().value(QLatin1String("name")).toString(),
-                 QStringLiteral("HEADLESS-1"));
+        const QVariantMap firstOut = outputsCtrl.outputs().first().toMap();
+        QCOMPARE(firstOut.value(QLatin1String("name")).toString(), QStringLiteral("HEADLESS-1"));
+        QCOMPARE(firstOut.value(QLatin1String("modes")).toList().size(), 2);
 
-        // Live output scale via IPC.
+        // Live output scale via IPC, then snapshot to config.json and verify persistence.
         QSignalSpy liveSpy(&outputsCtrl, &OutputsPageController::liveActionFinished);
         outputsCtrl.applyOutputScale(QStringLiteral("HEADLESS-1"), 1.5);
         QTRY_COMPARE_WITH_TIMEOUT(liveSpy.count(), 1, 2000);
         QCOMPARE(liveSpy.first().first().toBool(), true);
         QVERIFY(std::abs(comp.outputs().hot(oid)->fractionalScale - 1.5) < 1e-3);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            std::abs(outputsCtrl.outputs().first().toMap().value(QLatin1String("scale")).toDouble() - 1.5) < 1e-3,
+            2000);
+        QVERIFY(outputsCtrl.saveOutputConfig(QStringLiteral("HEADLESS-1")));
+        QCOMPARE(outputsCtrl.savedOutputs().size(), 1);
+        QCOMPARE(outputsCtrl.savedOutputs().first().toMap().value(QLatin1String("serial")).toString(),
+                 QStringLiteral("SN-001"));
 
-        // Display policy apply pushes VRR + tearing live and persists to config.json.
+        // Display policy apply pushes VRR + tearing live and persists both display and outputs to config.json.
         outputsCtrl.setVrrMode(QStringLiteral("fullscreen"));
         outputsCtrl.setAllowTearing(true);
         outputsCtrl.setHdr(true);
@@ -351,6 +583,35 @@ private Q_SLOTS:
         outputsCtrl.apply();
         QTRY_COMPARE_WITH_TIMEOUT(comp.vrrMode(), VrrMode::Fullscreen, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.allowTearing(), true, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(configMgr.data().outputs.size(), std::size_t{1}, 2000);
+
+        // Accessibility live apply round-trip and live zoom reset decoupled from staged config.
+        a11yCtrl.setZoomFactor(2.0);
+        a11yCtrl.setGrayscale(true);
+        a11yCtrl.setReducedMotion(true);
+        a11yCtrl.apply();
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(comp.accessibilityState().zoomFactor - 2.0f) < 1e-3f, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(comp.accessibilityState().grayscale, true, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(comp.accessibilityState().reducedMotion, true, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(a11yCtrl.liveZoomFactor() - 2.0) < 1e-3, 2000);
+        a11yCtrl.resetZoomLive();
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(comp.accessibilityState().zoomFactor - 1.0f) < 1e-3f, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(a11yCtrl.liveZoomFactor() - 1.0) < 1e-3, 2000);
+        QVERIFY(!a11yCtrl.isDirty());
+
+        // Session live apply pushes idle timeouts to SessionManager via config.reload.
+        sessionCtrl.setIdleLockTimeoutSec(120);
+        sessionCtrl.setIdleDpmsTimeoutSec(240);
+        sessionCtrl.apply();
+        QTRY_COMPARE_WITH_TIMEOUT(sessionMgr.idleLockTimeoutSec(), 120, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(sessionMgr.idleDpmsTimeoutSec(), 240, 2000);
+
+        // Plugins live apply pushes timeout and memory cap to PluginHost via config.reload.
+        pluginsCtrl.setTimeoutMs(300);
+        pluginsCtrl.setMemoryCapMiB(48);
+        pluginsCtrl.apply();
+        QTRY_COMPARE_WITH_TIMEOUT(pluginHost.config().timeoutMs, 300, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(pluginHost.config().memoryCapMiB, 48, 2000);
 
         // Effects apply pushes animations, blur, and wobbly live.
         effectsCtrl.setAnimationsEnabled(false);
@@ -387,10 +648,14 @@ private Q_SLOTS:
 
         ipc.stop();
         router.stop();
+        router.unregisterTarget(QStringLiteral("plugins"), &pluginsTarget);
+        router.unregisterTarget(QStringLiteral("session"), &sessionTarget);
+        router.unregisterTarget(QStringLiteral("accessibility"), &a11yTarget);
         router.unregisterTarget(QStringLiteral("effects"), &effectsTarget);
         router.unregisterTarget(QStringLiteral("binds"), &bindsTarget);
         router.unregisterTarget(QStringLiteral("config"), &configTarget);
         router.unregisterTarget(QStringLiteral("outputs"), &outputsTarget);
+        sessionMgr.stop();
     }
 };
 

@@ -44,6 +44,8 @@ struct SessionManagerOptions
     QString xauthorityPath;
     QStringList lockCommand{QStringLiteral("lambent-lock")};
     bool lockBeforeSleep = true;
+    std::int32_t idleLockTimeoutSec = 300;
+    std::int32_t idleDpmsTimeoutSec = 600;
     int sleepLockTimeoutMs = 2000;
 
     bool exportEnvironment = false;
@@ -125,6 +127,18 @@ public:
         return m_options.lockBeforeSleep;
     }
 
+    void setIdleLockTimeoutSec(std::int32_t seconds);
+    [[nodiscard]] std::int32_t idleLockTimeoutSec() const noexcept
+    {
+        return m_options.idleLockTimeoutSec;
+    }
+
+    void setIdleDpmsTimeoutSec(std::int32_t seconds);
+    [[nodiscard]] std::int32_t idleDpmsTimeoutSec() const noexcept
+    {
+        return m_options.idleDpmsTimeoutSec;
+    }
+
     /// Update X11 DISPLAY and XAUTHORITY once rootless XWayland starts or stops.
     void updateX11Environment(const QString& display, const QString& xauthority);
 
@@ -200,6 +214,12 @@ private:
     };
 
     static void onCompositorSessionLockedChanged(void* userData, bool locked);
+    static void onIdleLockTriggered(void* userData);
+    static void onIdleDpmsTriggered(void* userData);
+    static void onIdleDpmsResumed(void* userData);
+
+    void syncIdleWatchers();
+    void clearIdleWatchers();
 
     void exportActivationEnvironment(bool startTarget);
     void unsetActivationEnvironment();
@@ -230,6 +250,11 @@ private:
     quint32 m_nextScreenSaverCookie = 1;
     std::uint32_t m_lastEmittedInhibitCount = 0;
     std::uint64_t m_sessionGeneration = 0;
+    std::uint64_t m_idleLockWatcherId = 0;
+    std::uint64_t m_idleDpmsWatcherId = 0;
+    std::int32_t m_syncedIdleLockSec = -1;
+    std::int32_t m_syncedIdleDpmsSec = -1;
+    bool m_dpmsOffByIdle = false;
     std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverInhibits;
 
     QTimer m_sleepLockTimer;

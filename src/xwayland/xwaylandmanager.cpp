@@ -37,7 +37,7 @@ void XwaylandManager::syncOutputScale()
     m_effectiveScale = nextScale;
     m_compositor->setXwaylandScale(nextScale);
     if (m_wm.isConnected()) {
-        m_wm.setXwaylandScale(nextScale);
+        m_wm.setXwaylandScale(nextScale, m_options.scaleMode);
         m_wm.updateOutputsAndRootProperties();
     }
 }
@@ -202,7 +202,8 @@ void XwaylandManager::handleServerReady(void* userData, int wmFd, std::int32_t /
     self->m_effectiveScale = computeXwaylandScaleFactor(self->m_options.scaleMode, self->computeMaxOutputScale());
     self->m_compositor->setXwaylandScale(self->m_effectiveScale);
 
-    if (!self->m_wm.init(*self->m_compositor, wmFd, self->m_effectiveScale, &self->m_selection)) {
+    if (!self->m_wm.init(*self->m_compositor, wmFd, self->m_effectiveScale, &self->m_selection,
+                         self->m_options.scaleMode)) {
         return;
     }
     (void)self->m_selection.init(*self->m_compositor, self->m_wm, self->m_options.incrChunkThresholdBytes);

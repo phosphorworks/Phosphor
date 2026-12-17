@@ -3,8 +3,9 @@
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
 # phosphor-control ModuleHost (Facet) loads. It exposes outputs, input, key
-# bindings, decorations, compositor effects, and about pages backed by
-# Phosphor's JSON config and live PhosphorIpc socket.
+# bindings, decorations, compositor effects, accessibility, XWayland, session
+# and power, plugins, and about pages backed by Phosphor's JSON config and live
+# PhosphorIpc socket.
 
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorSuite.cmake")
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorLinkFirewall.cmake")
@@ -30,11 +31,15 @@ qt_add_qml_module(phosphor_control_module_qml
     OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/qml/org/phosphor/compositor/controlmodule
     QML_FILES
         qml/AboutPage.qml
+        qml/AccessibilityPage.qml
         qml/BindsPage.qml
         qml/DecorationsPage.qml
         qml/EffectsPage.qml
         qml/InputPage.qml
         qml/OutputsPage.qml
+        qml/PluginsPage.qml
+        qml/SessionPage.qml
+        qml/XwaylandPage.qml
 )
 if(TARGET PhosphorControlQmlSharedplugin)
     add_dependencies(phosphor_control_module_qml PhosphorControlQmlSharedplugin)
@@ -49,6 +54,8 @@ endif()
 add_library(phosphor_control_module_core STATIC
     aboutpagecontroller.cpp
     aboutpagecontroller.h
+    accessibilitypagecontroller.cpp
+    accessibilitypagecontroller.h
     bindspagecontroller.cpp
     bindspagecontroller.h
     decorationspagecontroller.cpp
@@ -66,6 +73,12 @@ add_library(phosphor_control_module_core STATIC
     phosphoripcbridge.cpp
     phosphoripcbridge.h
     phosphormodulelogging.h
+    pluginspagecontroller.cpp
+    pluginspagecontroller.h
+    sessionpagecontroller.cpp
+    sessionpagecontroller.h
+    xwaylandpagecontroller.cpp
+    xwaylandpagecontroller.h
 )
 target_include_directories(phosphor_control_module_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(phosphor_control_module_core PRIVATE

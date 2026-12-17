@@ -4,6 +4,7 @@
 #include "phosphorcomposition.h"
 
 #include "aboutpagecontroller.h"
+#include "accessibilitypagecontroller.h"
 #include "bindspagecontroller.h"
 #include "decorationspagecontroller.h"
 #include "effectspagecontroller.h"
@@ -12,6 +13,9 @@
 #include "phosphorconfigstore.h"
 #include "phosphoripcbridge.h"
 #include "phosphormodulelogging.h"
+#include "pluginspagecontroller.h"
+#include "sessionpagecontroller.h"
+#include "xwaylandpagecontroller.h"
 
 #include <PhosphorConfig/JsonBackend.h>
 #include <PhosphorControl/ApplicationController.h>
@@ -62,6 +66,26 @@ QString PhosphorComposition::effectsPageId()
     return QStringLiteral("effects");
 }
 
+QString PhosphorComposition::accessibilityPageId()
+{
+    return QStringLiteral("accessibility");
+}
+
+QString PhosphorComposition::xwaylandPageId()
+{
+    return QStringLiteral("xwayland");
+}
+
+QString PhosphorComposition::sessionPageId()
+{
+    return QStringLiteral("session");
+}
+
+QString PhosphorComposition::pluginsPageId()
+{
+    return QStringLiteral("plugins");
+}
+
 QString PhosphorComposition::aboutPageId()
 {
     return QStringLiteral("about");
@@ -94,6 +118,10 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
     m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
+    m_accessibility = new AccessibilityPageController(context.pageId(accessibilityPageId()), m_store, m_ipc, this);
+    m_xwayland = new XwaylandPageController(context.pageId(xwaylandPageId()), m_store, this);
+    m_session = new SessionPageController(context.pageId(sessionPageId()), m_store, m_ipc, this);
+    m_plugins = new PluginsPageController(context.pageId(pluginsPageId()), m_store, m_ipc, this);
     m_about = new AboutPageController(m_aboutScopedId, this);
 
     connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, &PhosphorComposition::refreshConnectionNotice);
@@ -105,6 +133,10 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
     context.registerPage(decorationsPageId(), m_decorations, qmlSource("DecorationsPage.qml"));
     context.registerPage(effectsPageId(), m_effects, qmlSource("EffectsPage.qml"));
+    context.registerPage(accessibilityPageId(), m_accessibility, qmlSource("AccessibilityPage.qml"));
+    context.registerPage(xwaylandPageId(), m_xwayland, qmlSource("XwaylandPage.qml"));
+    context.registerPage(sessionPageId(), m_session, qmlSource("SessionPage.qml"));
+    context.registerPage(pluginsPageId(), m_plugins, qmlSource("PluginsPage.qml"));
     context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));
     context.registerNotice(m_connectionNotice);
 }

@@ -308,7 +308,7 @@ int main(int argc, char* argv[])
                                         QStringLiteral("Disable rootless XWayland startup."));
     QCommandLineOption xwaylandScaleModeOption(
         QStringLiteral("xwayland-scale-mode"),
-        QStringLiteral("X11 scaling policy: app (default, Xft.dpi + scaled X11 space) or compositor."),
+        QStringLiteral("X11 scaling policy: app (default, Xft.dpi + scaled X11 space), compositor, or unscaled."),
         QStringLiteral("mode"));
     QCommandLineOption printX11DisplayOption(
         QStringLiteral("print-x11-display"),
@@ -572,6 +572,8 @@ int main(int argc, char* argv[])
     sessionOpts.ipcSocketPath = ipcSocketPath;
     sessionOpts.lockCommand = configManager.data().lockCommand;
     sessionOpts.lockBeforeSleep = configManager.data().lockBeforeSleep;
+    sessionOpts.idleLockTimeoutSec = configManager.data().idleLockTimeoutSec;
+    sessionOpts.idleDpmsTimeoutSec = configManager.data().idleDpmsTimeoutSec;
     sessionOpts.exportEnvironment = fullSession;
     sessionOpts.enableAutostart = fullSession;
     sessionOpts.connectLogind = fullSession;
@@ -643,6 +645,9 @@ int main(int argc, char* argv[])
     if (!placementController.start()) {
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
     }
+    if (configManager.data().hasTabIndicatorConfig) {
+        compositor.setTabIndicatorConfig(configManager.data().tabIndicator);
+    }
     if (parser.isSet(testModeOption) && configManager.usingDefaults()) {
         Phosphor::EffectsConfig fx = compositor.effectsConfig();
         fx.animationsEnabled = false;
@@ -654,6 +659,10 @@ int main(int argc, char* argv[])
 
     PhosphorIpc::IpcRouter ipcRouter;
     Phosphor::OutputsIpcTarget outputsIpcTarget(&compositor, &placementController, &ipcRouter);
+    QObject::connect(&placementController, &Phosphor::PlacementController::outputAdded, &placementController,
+                     [&configManager, &compositor](Phosphor::OutputId oid) {
+                         (void)configManager.applyOutputConfig(compositor, oid);
+                     });
     Phosphor::WindowsIpcTarget windowsIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::WorkspacesIpcTarget workspacesIpcTarget(&compositor, &placementController, &ipcRouter);
     Phosphor::PlacementIpcTarget placementIpcTarget(&compositor, &placementController);

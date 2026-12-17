@@ -27,31 +27,160 @@ Q_LOGGING_CATEGORY(lcPhosphorConfig, "phosphor.config", QtInfoMsg)
 
 namespace {
 
-[[nodiscard]] bool parseColorString(const QString& text, std::array<float, 4>& outPremul)
+[[nodiscard]] bool parseColorString(const QString& text, std::array<float, 4>& outStraightRgba)
 {
     const QColor c(text);
     if (!c.isValid()) {
         return false;
     }
-    const float a = static_cast<float>(c.alphaF());
-    outPremul = {
-        static_cast<float>(c.redF()) * a,
-        static_cast<float>(c.greenF()) * a,
-        static_cast<float>(c.blueF()) * a,
-        a,
+    outStraightRgba = {
+        static_cast<float>(c.redF()),
+        static_cast<float>(c.greenF()),
+        static_cast<float>(c.blueF()),
+        static_cast<float>(c.alphaF()),
     };
     return true;
 }
 
-[[nodiscard]] QString formatColorHex(const std::array<float, 4>& premul)
+[[nodiscard]] QString formatColorHex(const std::array<float, 4>& straightRgba)
 {
-    const float a = std::clamp(premul[3], 0.0f, 1.0f);
-    const float r = (a > 1e-4f) ? std::clamp(premul[0] / a, 0.0f, 1.0f) : 0.0f;
-    const float g = (a > 1e-4f) ? std::clamp(premul[1] / a, 0.0f, 1.0f) : 0.0f;
-    const float b = (a > 1e-4f) ? std::clamp(premul[2] / a, 0.0f, 1.0f) : 0.0f;
+    const float r = std::clamp(straightRgba[0], 0.0f, 1.0f);
+    const float g = std::clamp(straightRgba[1], 0.0f, 1.0f);
+    const float b = std::clamp(straightRgba[2], 0.0f, 1.0f);
+    const float a = std::clamp(straightRgba[3], 0.0f, 1.0f);
     QColor c;
     c.setRgbF(r, g, b, a);
     return c.name(QColor::HexArgb);
+}
+
+[[nodiscard]] bool parseOutputTransformValue(const QJsonValue& val, std::int32_t& outTransform)
+{
+    if (val.isDouble()) {
+        const double d = val.toDouble();
+        if (!std::isfinite(d) || d < -0.5 || d > 7.5) {
+            return false;
+        }
+        const int n = static_cast<int>(std::lround(d));
+        if (n >= 0 && n <= 7) {
+            outTransform = n;
+            return true;
+        }
+        return false;
+    }
+    if (!val.isString()) {
+        return false;
+    }
+    const QString lowered = val.toString().trimmed().toLower();
+    bool ok = false;
+    const int n = lowered.toInt(&ok);
+    if (ok && n >= 0 && n <= 7) {
+        outTransform = n;
+        return true;
+    }
+    if (lowered == QLatin1String("normal")) {
+        outTransform = 0;
+        return true;
+    }
+    if (lowered == QLatin1String("90")) {
+        outTransform = 1;
+        return true;
+    }
+    if (lowered == QLatin1String("180")) {
+        outTransform = 2;
+        return true;
+    }
+    if (lowered == QLatin1String("270")) {
+        outTransform = 3;
+        return true;
+    }
+    if (lowered == QLatin1String("flipped")) {
+        outTransform = 4;
+        return true;
+    }
+    if (lowered == QLatin1String("flipped-90")) {
+        outTransform = 5;
+        return true;
+    }
+    if (lowered == QLatin1String("flipped-180")) {
+        outTransform = 6;
+        return true;
+    }
+    if (lowered == QLatin1String("flipped-270")) {
+        outTransform = 7;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] QString outputTransformName(std::int32_t transform)
+{
+    switch (transform) {
+    case 1:
+        return QStringLiteral("90");
+    case 2:
+        return QStringLiteral("180");
+    case 3:
+        return QStringLiteral("270");
+    case 4:
+        return QStringLiteral("flipped");
+    case 5:
+        return QStringLiteral("flipped-90");
+    case 6:
+        return QStringLiteral("flipped-180");
+    case 7:
+        return QStringLiteral("flipped-270");
+    case 0:
+    default:
+        return QStringLiteral("normal");
+    }
+}
+
+[[nodiscard]] const OutputConfigEntry* findMatchingOutputEntry(const std::vector<OutputConfigEntry>& entries,
+                                                               const QString& name, const QString& make,
+                                                               const QString& model, const QString& serial)
+{
+    auto edidMatches = [&](const OutputConfigEntry& e) {
+        const bool hasEdid = !e.make.isEmpty() || !e.model.isEmpty() || !e.serial.isEmpty();
+        if (!hasEdid) {
+            return false;
+        }
+        if (!e.make.isEmpty() && e.make != make) {
+            return false;
+        }
+        if (!e.model.isEmpty() && e.model != model) {
+            return false;
+        }
+        if (!e.serial.isEmpty() && e.serial != serial) {
+            return false;
+        }
+        return true;
+    };
+
+    // 1. Prefer an EDID match that includes a serial number.
+    for (const OutputConfigEntry& e : entries) {
+        if (!e.serial.isEmpty() && edidMatches(e)) {
+            return &e;
+        }
+    }
+    // 2. Prefer an EDID make/model match that also matches connector name (handles identical monitors without serial).
+    for (const OutputConfigEntry& e : entries) {
+        if (e.serial.isEmpty() && !e.name.isEmpty() && e.name == name && edidMatches(e)) {
+            return &e;
+        }
+    }
+    // 3. Fall back to any EDID make/model match (survives port move).
+    for (const OutputConfigEntry& e : entries) {
+        if (e.serial.isEmpty() && edidMatches(e)) {
+            return &e;
+        }
+    }
+    // 4. Fall back to connector-name match only for entries with no EDID constraints.
+    for (const OutputConfigEntry& e : entries) {
+        if (e.make.isEmpty() && e.model.isEmpty() && e.serial.isEmpty() && !e.name.isEmpty() && e.name == name) {
+            return &e;
+        }
+    }
+    return nullptr;
 }
 
 [[nodiscard]] QString focusPolicyName(FocusPolicy p)
@@ -177,13 +306,20 @@ bool PhosphorConfigManager::reload()
     if (decObj.contains(QLatin1String("enabled"))) {
         next.decorationStyle.enabled = decObj.value(QLatin1String("enabled")).toBool(true);
     }
+    if (decObj.contains(QLatin1String("compact"))) {
+        next.decorationStyle.compact = decObj.value(QLatin1String("compact")).toBool(false);
+    }
     if (decObj.contains(QLatin1String("titleBarHeight"))) {
         next.decorationStyle.titleBarHeight =
-            std::clamp<std::int32_t>(decObj.value(QLatin1String("titleBarHeight")).toInt(28), 0, 128);
+            std::clamp<std::int32_t>(decObj.value(QLatin1String("titleBarHeight")).toInt(42), 0, 128);
     }
     if (decObj.contains(QLatin1String("borderWidth"))) {
         next.decorationStyle.borderWidth =
             std::clamp<std::int32_t>(decObj.value(QLatin1String("borderWidth")).toInt(2), 0, 32);
+    }
+    if (decObj.contains(QLatin1String("inactiveBorderWidth"))) {
+        next.decorationStyle.inactiveBorderWidth =
+            std::clamp<std::int32_t>(decObj.value(QLatin1String("inactiveBorderWidth")).toInt(1), 0, 32);
     }
     if (decObj.contains(QLatin1String("cornerRadius"))) {
         const auto r =
@@ -232,6 +368,51 @@ bool PhosphorConfigManager::reload()
     }
     if (decObj.contains(QLatin1String("shadowColor"))) {
         (void)parseColorString(decObj.value(QLatin1String("shadowColor")).toString(), next.decorationStyle.shadowColor);
+    }
+    if (decObj.value(QLatin1String("tabIndicator")).isObject()) {
+        next.hasTabIndicatorConfig = true;
+        const QJsonObject tiObj = decObj.value(QLatin1String("tabIndicator")).toObject();
+        if (tiObj.contains(QLatin1String("enabled"))) {
+            next.tabIndicator.enabled = tiObj.value(QLatin1String("enabled")).toBool(true);
+        }
+        if (tiObj.contains(QLatin1String("style"))) {
+            const QString s = tiObj.value(QLatin1String("style")).toString().trimmed().toLower();
+            if (s == QLatin1String("chips")) {
+                next.tabIndicator.style = TabIndicatorStyle::Chips;
+            } else if (s == QLatin1String("bar")) {
+                next.tabIndicator.style = TabIndicatorStyle::Bar;
+            }
+        }
+        if (tiObj.contains(QLatin1String("edge"))) {
+            const QString e = tiObj.value(QLatin1String("edge")).toString().trimmed().toLower();
+            if (e == QLatin1String("top")) {
+                next.tabIndicator.edge = TabIndicatorEdge::Top;
+            } else if (e == QLatin1String("left")) {
+                next.tabIndicator.edge = TabIndicatorEdge::Left;
+            }
+        }
+        if (tiObj.contains(QLatin1String("fraction"))) {
+            const double v = tiObj.value(QLatin1String("fraction")).toDouble(0.5);
+            if (std::isfinite(v)) {
+                next.tabIndicator.fraction = static_cast<float>(std::clamp(v, 0.05, 1.0));
+            }
+        }
+        if (tiObj.contains(QLatin1String("spacingPx"))) {
+            next.tabIndicator.spacingPx =
+                std::clamp<std::int32_t>(tiObj.value(QLatin1String("spacingPx")).toInt(4), 0, 64);
+        }
+        if (tiObj.contains(QLatin1String("barThicknessPx"))) {
+            next.tabIndicator.barThicknessPx =
+                std::clamp<std::int32_t>(tiObj.value(QLatin1String("barThicknessPx")).toInt(4), 1, 64);
+        }
+        if (tiObj.contains(QLatin1String("chipThicknessPx"))) {
+            next.tabIndicator.chipThicknessPx =
+                std::clamp<std::int32_t>(tiObj.value(QLatin1String("chipThicknessPx")).toInt(28), 1, 64);
+        }
+        if (tiObj.contains(QLatin1String("chipRadiusPx"))) {
+            next.tabIndicator.chipRadiusPx =
+                static_cast<std::uint16_t>(std::clamp<int>(tiObj.value(QLatin1String("chipRadiusPx")).toInt(6), 0, 64));
+        }
     }
 
     // 2. Input & keyboard.
@@ -473,6 +654,78 @@ bool PhosphorConfigManager::reload()
         }
     }
 
+    // 7b. Per-output configuration entries (matched by EDID make/model/serial or connector name).
+    if (root.contains(QLatin1String("outputs"))) {
+        const QJsonValue outputsVal = root.value(QLatin1String("outputs"));
+        if (!outputsVal.isArray()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-array outputs configuration section";
+        } else {
+            for (const QJsonValue& item : outputsVal.toArray()) {
+                if (!item.isObject()) {
+                    continue;
+                }
+                const QJsonObject obj = item.toObject();
+                OutputConfigEntry entry;
+                entry.name = obj.value(QLatin1String("name")).toString().trimmed();
+                entry.make = obj.value(QLatin1String("make")).toString().trimmed();
+                entry.model = obj.value(QLatin1String("model")).toString().trimmed();
+                entry.serial = obj.value(QLatin1String("serial")).toString().trimmed();
+                if (entry.name.isEmpty() && entry.make.isEmpty() && entry.model.isEmpty() && entry.serial.isEmpty()) {
+                    continue;
+                }
+                if (obj.value(QLatin1String("enabled")).isBool()) {
+                    entry.enabled = obj.value(QLatin1String("enabled")).toBool();
+                }
+                if (obj.value(QLatin1String("width")).isDouble() && obj.value(QLatin1String("height")).isDouble()) {
+                    const double dw = obj.value(QLatin1String("width")).toDouble();
+                    const double dh = obj.value(QLatin1String("height")).toDouble();
+                    if (std::isfinite(dw) && std::isfinite(dh) && dw >= 1.0 && dw <= 16384.0 && dh >= 1.0
+                        && dh <= 16384.0) {
+                        entry.width = static_cast<std::int32_t>(std::lround(dw));
+                        entry.height = static_cast<std::int32_t>(std::lround(dh));
+                    }
+                }
+                if (obj.value(QLatin1String("refreshMilliHz")).isDouble()) {
+                    const double dr = obj.value(QLatin1String("refreshMilliHz")).toDouble();
+                    if (std::isfinite(dr) && dr >= 1.0 && dr <= 1000000.0) {
+                        entry.refreshMilliHz = static_cast<std::int32_t>(std::lround(dr));
+                    }
+                }
+                if (obj.value(QLatin1String("x")).isDouble() && obj.value(QLatin1String("y")).isDouble()) {
+                    const double dx = obj.value(QLatin1String("x")).toDouble();
+                    const double dy = obj.value(QLatin1String("y")).toDouble();
+                    if (std::isfinite(dx) && std::isfinite(dy)) {
+                        entry.x = static_cast<std::int32_t>(std::lround(std::clamp(dx, -65536.0, 65536.0)));
+                        entry.y = static_cast<std::int32_t>(std::lround(std::clamp(dy, -65536.0, 65536.0)));
+                    }
+                }
+                if (obj.value(QLatin1String("scale")).isDouble()) {
+                    const double s = obj.value(QLatin1String("scale")).toDouble();
+                    if (std::isfinite(s) && s >= 0.1 && s <= 16.0) {
+                        entry.scale = s;
+                    }
+                }
+                if (obj.contains(QLatin1String("transform"))) {
+                    std::int32_t tr = 0;
+                    if (parseOutputTransformValue(obj.value(QLatin1String("transform")), tr)) {
+                        entry.transform = tr;
+                    }
+                }
+                if (obj.value(QLatin1String("hdr")).isBool()) {
+                    entry.hdr = obj.value(QLatin1String("hdr")).toBool();
+                }
+                if (obj.value(QLatin1String("sdrBrightnessNits")).isDouble()) {
+                    const double nits = obj.value(QLatin1String("sdrBrightnessNits")).toDouble();
+                    if (std::isfinite(nits)) {
+                        entry.sdrBrightnessNits = std::clamp(nits, static_cast<double>(kMinSdrBrightnessNits),
+                                                             static_cast<double>(kMaxSdrBrightnessNits));
+                    }
+                }
+                next.outputs.push_back(std::move(entry));
+            }
+        }
+    }
+
     if (root.contains(QLatin1String("accessibility"))) {
         const QJsonValue a11yVal = root.value(QLatin1String("accessibility"));
         if (!a11yVal.isObject()) {
@@ -674,16 +927,108 @@ bool PhosphorConfigManager::reload()
     return true;
 }
 
+bool PhosphorConfigManager::applyOutputConfig(Compositor& compositor, OutputId outputId) const
+{
+    if (m_data.outputs.empty() || !outputId.isValid()) {
+        return false;
+    }
+    const OutputHot* const oh = compositor.outputs().hot(outputId);
+    const OutputCold* const oc = compositor.outputs().cold(outputId);
+    if (!oh || !oc) {
+        return false;
+    }
+    const OutputConfigEntry* const entry =
+        findMatchingOutputEntry(m_data.outputs, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
+                                QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
+    if (!entry) {
+        return false;
+    }
+
+    const bool nextEnabled = entry->enabled.value_or(oh->enabled);
+    const std::int32_t fallbackRefresh = (oh->refreshMilliHz > 0) ? oh->refreshMilliHz : 60000;
+    const std::int32_t nextRefresh = entry->refreshMilliHz.value_or(fallbackRefresh);
+    const bool enableChanged = entry->enabled.has_value() && (*entry->enabled != oh->enabled);
+    const bool modeChanged = nextEnabled && entry->width.has_value() && entry->height.has_value()
+        && (*entry->width != oh->pixelWidth || *entry->height != oh->pixelHeight || nextRefresh != oh->refreshMilliHz);
+
+    // Commit KMS modeset / enablement through the active backend only when hardware mode or enablement actually
+    // changes.
+    if (compositor.backend() && (enableChanged || modeChanged)) {
+        OutputConfigProposal prop;
+        prop.output = outputId;
+        prop.enabled = nextEnabled;
+        if (nextEnabled) {
+            if (entry->width.has_value() && entry->height.has_value()) {
+                prop.hasMode = true;
+                prop.width = *entry->width;
+                prop.height = *entry->height;
+                prop.refreshMilliHz = nextRefresh;
+            }
+            if (entry->x.has_value() && entry->y.has_value()) {
+                prop.hasPosition = true;
+                prop.x = *entry->x;
+                prop.y = *entry->y;
+            }
+            if (entry->transform.has_value()) {
+                prop.hasTransform = true;
+                prop.transform = *entry->transform;
+            }
+            if (entry->scale.has_value()) {
+                prop.hasScale = true;
+                prop.scale = *entry->scale;
+            }
+        }
+        const std::vector<OutputConfigProposal> proposals{prop};
+        if (!compositor.backend()->applyOutputConfiguration(proposals, /*commit=*/true)) {
+            qCWarning(lcPhosphorConfig) << "Backend rejected persisted output configuration for"
+                                        << QString::fromStdString(oc->name);
+            return false;
+        }
+    }
+
+    if (entry->enabled.has_value()) {
+        (void)compositor.setOutputEnabled(outputId, *entry->enabled);
+        if (!*entry->enabled) {
+            return true;
+        }
+    }
+    if (entry->width.has_value() && entry->height.has_value()) {
+        (void)compositor.setOutputMode(outputId, *entry->width, *entry->height, nextRefresh);
+    }
+    if (entry->scale.has_value()) {
+        (void)compositor.setOutputScale(outputId, *entry->scale);
+    }
+    if (entry->transform.has_value()) {
+        (void)compositor.setOutputTransform(outputId, *entry->transform);
+    }
+    if (entry->x.has_value() && entry->y.has_value()) {
+        (void)compositor.setOutputPosition(outputId, *entry->x, *entry->y);
+    }
+    if (entry->sdrBrightnessNits.has_value()) {
+        (void)compositor.setOutputSdrBrightness(outputId, static_cast<float>(*entry->sdrBrightnessNits));
+    }
+    if (entry->hdr.has_value()) {
+        (void)compositor.setOutputHdr(outputId, *entry->hdr);
+    }
+    return true;
+}
+
 void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwayland, SessionManager* session) const
 {
     compositor.setDecorationMode(m_data.decorationMode);
     compositor.setDecorationStyle(m_data.decorationStyle);
+    if (m_data.hasTabIndicatorConfig) {
+        compositor.setTabIndicatorConfig(m_data.tabIndicator);
+    }
     compositor.setEffectsConfig(m_data.effects);
     compositor.setWorkspaceGridConfig(m_data.workspaces);
     compositor.setVrrMode(m_data.vrrMode);
     compositor.setAllowTearing(m_data.allowTearing);
     compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits));
     compositor.setGlobalHdr(m_data.hdr);
+    for (const OutputId oid : compositor.outputs().ids()) {
+        (void)applyOutputConfig(compositor, oid);
+    }
     AccessibilityState nextAccessibility = m_data.accessibility;
     nextAccessibility.centerX = compositor.accessibilityState().centerX;
     nextAccessibility.centerY = compositor.accessibilityState().centerY;
@@ -717,6 +1062,8 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     if (session) {
         session->setLockCommand(m_data.lockCommand);
         session->setLockBeforeSleep(m_data.lockBeforeSleep);
+        session->setIdleLockTimeoutSec(m_data.idleLockTimeoutSec);
+        session->setIdleDpmsTimeoutSec(m_data.idleDpmsTimeoutSec);
     }
 }
 
@@ -727,11 +1074,26 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         radiiList.append(static_cast<int>(r));
     }
 
+    QVariantMap tabInd;
+    tabInd.insert(QStringLiteral("enabled"), m_data.tabIndicator.enabled);
+    tabInd.insert(QStringLiteral("style"),
+                  m_data.tabIndicator.style == TabIndicatorStyle::Chips ? QStringLiteral("chips")
+                                                                        : QStringLiteral("bar"));
+    tabInd.insert(QStringLiteral("edge"),
+                  m_data.tabIndicator.edge == TabIndicatorEdge::Top ? QStringLiteral("top") : QStringLiteral("left"));
+    tabInd.insert(QStringLiteral("fraction"), static_cast<double>(m_data.tabIndicator.fraction));
+    tabInd.insert(QStringLiteral("spacingPx"), m_data.tabIndicator.spacingPx);
+    tabInd.insert(QStringLiteral("barThicknessPx"), m_data.tabIndicator.barThicknessPx);
+    tabInd.insert(QStringLiteral("chipThicknessPx"), m_data.tabIndicator.chipThicknessPx);
+    tabInd.insert(QStringLiteral("chipRadiusPx"), static_cast<int>(m_data.tabIndicator.chipRadiusPx));
+
     QVariantMap dec;
     dec.insert(QStringLiteral("mode"), QString::fromLatin1(decorationModeName(m_data.decorationMode)));
     dec.insert(QStringLiteral("enabled"), m_data.decorationStyle.enabled);
+    dec.insert(QStringLiteral("compact"), m_data.decorationStyle.compact);
     dec.insert(QStringLiteral("titleBarHeight"), m_data.decorationStyle.titleBarHeight);
     dec.insert(QStringLiteral("borderWidth"), m_data.decorationStyle.borderWidth);
+    dec.insert(QStringLiteral("inactiveBorderWidth"), m_data.decorationStyle.inactiveBorderWidth);
     dec.insert(QStringLiteral("cornerRadii"), radiiList);
     dec.insert(QStringLiteral("activeTitleColor"), formatColorHex(m_data.decorationStyle.activeTitleColor));
     dec.insert(QStringLiteral("inactiveTitleColor"), formatColorHex(m_data.decorationStyle.inactiveTitleColor));
@@ -744,7 +1106,9 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     dec.insert(QStringLiteral("shadowColor"), formatColorHex(m_data.decorationStyle.shadowColor));
     dec.insert(QStringLiteral("borderPack"), m_data.borderPackId);
     dec.insert(QStringLiteral("shadowPack"), m_data.shadowPackId);
+    dec.insert(QStringLiteral("surfacePackPaths"), m_data.surfacePackPaths);
     dec.insert(QStringLiteral("loadedSurfacePacks"), m_loadedSurfacePacks);
+    dec.insert(QStringLiteral("tabIndicator"), tabInd);
 
     QVariantMap inp;
     inp.insert(QStringLiteral("focusPolicy"), focusPolicyName(m_data.focusPolicy));
@@ -813,6 +1177,51 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     wsMap.insert(QStringLiteral("rows"), static_cast<int>(m_data.workspaces.rows));
     wsMap.insert(QStringLiteral("columns"), static_cast<int>(m_data.workspaces.columns));
 
+    QVariantList outputsList;
+    outputsList.reserve(static_cast<qsizetype>(m_data.outputs.size()));
+    for (const OutputConfigEntry& o : m_data.outputs) {
+        QVariantMap om;
+        if (!o.name.isEmpty()) {
+            om.insert(QStringLiteral("name"), o.name);
+        }
+        if (!o.make.isEmpty()) {
+            om.insert(QStringLiteral("make"), o.make);
+        }
+        if (!o.model.isEmpty()) {
+            om.insert(QStringLiteral("model"), o.model);
+        }
+        if (!o.serial.isEmpty()) {
+            om.insert(QStringLiteral("serial"), o.serial);
+        }
+        if (o.enabled.has_value()) {
+            om.insert(QStringLiteral("enabled"), *o.enabled);
+        }
+        if (o.width.has_value() && o.height.has_value()) {
+            om.insert(QStringLiteral("width"), *o.width);
+            om.insert(QStringLiteral("height"), *o.height);
+        }
+        if (o.refreshMilliHz.has_value()) {
+            om.insert(QStringLiteral("refreshMilliHz"), *o.refreshMilliHz);
+        }
+        if (o.x.has_value() && o.y.has_value()) {
+            om.insert(QStringLiteral("x"), *o.x);
+            om.insert(QStringLiteral("y"), *o.y);
+        }
+        if (o.scale.has_value()) {
+            om.insert(QStringLiteral("scale"), *o.scale);
+        }
+        if (o.transform.has_value()) {
+            om.insert(QStringLiteral("transform"), outputTransformName(*o.transform));
+        }
+        if (o.hdr.has_value()) {
+            om.insert(QStringLiteral("hdr"), *o.hdr);
+        }
+        if (o.sdrBrightnessNits.has_value()) {
+            om.insert(QStringLiteral("sdrBrightnessNits"), *o.sdrBrightnessNits);
+        }
+        outputsList.append(om);
+    }
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
@@ -820,6 +1229,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     root.insert(QStringLiteral("accessibility"), a11y);
     root.insert(QStringLiteral("decorations"), dec);
     root.insert(QStringLiteral("display"), disp);
+    root.insert(QStringLiteral("outputs"), outputsList);
     root.insert(QStringLiteral("effects"), fx);
     root.insert(QStringLiteral("input"), inp);
     root.insert(QStringLiteral("plugins"), plug);
