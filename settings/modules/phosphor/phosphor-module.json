@@ -8,8 +8,8 @@
             "Id": "outputs",
             "Name": "Outputs",
             "Icon": "video-display",
-            "Keywords": ["output", "monitor", "display", "resolution", "scale", "vrr", "tearing", "hdr"],
-            "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness"]
+            "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "hdr", "edid"],
+            "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness", "connectedOutputs", "savedOutputs"]
         },
         {
             "Id": "input",
@@ -29,15 +29,43 @@
             "Id": "decorations",
             "Name": "Decorations",
             "Icon": "preferences-desktop-theme",
-            "Keywords": ["decoration", "titlebar", "border", "corner", "shadow", "ssd", "csd"],
-            "Anchors": ["decorationMode", "ssdEnabled", "titleBarHeight", "borderWidth", "cornerRadius", "shadowEnabled"]
+            "Keywords": ["decoration", "titlebar", "compact", "border", "corner", "shadow", "color", "tab", "ssd", "csd"],
+            "Anchors": ["decorationMode", "ssdEnabled", "compactTitlebar", "titleBarHeight", "borderWidth", "cornerRadius", "decorationColors", "shadowEnabled", "tabIndicator"]
         },
         {
             "Id": "effects",
             "Name": "Compositor effects",
             "Icon": "preferences-desktop-effects",
-            "Keywords": ["effect", "animation", "blur", "shadow", "wobbly", "shader", "pack"],
-            "Anchors": ["animationsEnabled", "blurEnabled", "blurRadiusPx", "analyticShadows", "wobblyEnabled"]
+            "Keywords": ["effect", "animation", "blur", "noise", "shadow", "wobbly", "stiffness", "drag", "shader", "pack"],
+            "Anchors": ["animationsEnabled", "blurEnabled", "blurRadiusPx", "blurNoise", "analyticShadows", "wobblyEnabled", "wobblyStiffness"]
+        },
+        {
+            "Id": "accessibility",
+            "Name": "Accessibility",
+            "Icon": "preferences-desktop-accessibility",
+            "Keywords": ["accessibility", "zoom", "magnifier", "invert", "grayscale", "reduced motion"],
+            "Anchors": ["zoomFactor", "zoomStep", "zoomTracking", "followPointer", "invertColors", "grayscale", "reducedMotion"]
+        },
+        {
+            "Id": "xwayland",
+            "Name": "XWayland",
+            "Icon": "preferences-system-windows",
+            "Keywords": ["xwayland", "x11", "scaling", "unscaled", "zero-scaling", "hidpi"],
+            "Anchors": ["xwaylandEnabled", "xwaylandScaleMode"]
+        },
+        {
+            "Id": "session",
+            "Name": "Session and power",
+            "Icon": "system-lock-screen",
+            "Keywords": ["session", "power", "lock", "sleep", "idle", "dpms", "suspend"],
+            "Anchors": ["lockCommand", "lockBeforeSleep", "idleLockTimeout", "idleDpmsTimeout"]
+        },
+        {
+            "Id": "plugins",
+            "Name": "Plugins",
+            "Icon": "preferences-plugin",
+            "Keywords": ["plugin", "luau", "script", "sandbox", "watchdog", "memory"],
+            "Anchors": ["pluginsEnabled", "pluginTimeout", "pluginMemoryCap", "pluginPaths", "pluginsDisabled"]
         },
         {
             "Id": "about",
@@ -50,13 +78,25 @@
         {"Page": "outputs", "Anchor": "vrrMode", "Title": "Variable refresh rate", "Keywords": ["vrr", "freesync", "adaptive sync", "refresh"]},
         {"Page": "outputs", "Anchor": "allowTearing", "Title": "Allow tearing", "Keywords": ["tearing", "vsync", "async flip", "latency"]},
         {"Page": "outputs", "Anchor": "hdr", "Title": "HDR output", "Keywords": ["hdr", "pq", "brightness", "color"]},
+        {"Page": "outputs", "Anchor": "savedOutputs", "Title": "Saved output configurations", "Keywords": ["output", "monitor", "edid", "persist", "layout"]},
         {"Page": "input", "Anchor": "focusPolicy", "Title": "Window focus policy", "Keywords": ["focus", "click", "follow mouse", "sloppy"]},
         {"Page": "input", "Anchor": "xkbLayout", "Title": "Keyboard layout", "Keywords": ["xkb", "keymap", "keyboard", "layout", "variant"]},
         {"Page": "binds", "Anchor": "bindsList", "Title": "User command bindings", "Keywords": ["bind", "shortcut", "command", "key"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
         {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},
+        {"Page": "decorations", "Anchor": "tabIndicator", "Title": "Scrolling tab indicator", "Keywords": ["tab", "indicator", "chips", "bar", "scrolling"]},
         {"Page": "effects", "Anchor": "animationsEnabled", "Title": "Compositor animations", "Keywords": ["animation", "motion", "transition", "duration"]},
-        {"Page": "effects", "Anchor": "blurEnabled", "Title": "Backdrop blur", "Keywords": ["blur", "kawase", "glass", "frost"]},
-        {"Page": "effects", "Anchor": "wobblyEnabled", "Title": "Wobbly windows", "Keywords": ["wobbly", "spring", "physics", "drag"]}
+        {"Page": "effects", "Anchor": "blurEnabled", "Title": "Backdrop blur", "Keywords": ["blur", "kawase", "glass", "frost", "noise"]},
+        {"Page": "effects", "Anchor": "wobblyEnabled", "Title": "Wobbly windows", "Keywords": ["wobbly", "spring", "physics", "stiffness", "drag"]},
+        {"Page": "accessibility", "Anchor": "zoomFactor", "Title": "Screen zoom", "Keywords": ["zoom", "magnifier", "accessibility", "scale"]},
+        {"Page": "accessibility", "Anchor": "invertColors", "Title": "Invert colors", "Keywords": ["invert", "color", "contrast", "accessibility"]},
+        {"Page": "accessibility", "Anchor": "grayscale", "Title": "Grayscale filter", "Keywords": ["grayscale", "monochrome", "accessibility"]},
+        {"Page": "accessibility", "Anchor": "reducedMotion", "Title": "Reduced motion", "Keywords": ["reduced motion", "animation", "accessibility"]},
+        {"Page": "xwayland", "Anchor": "xwaylandEnabled", "Title": "Rootless XWayland", "Keywords": ["xwayland", "x11", "legacy"]},
+        {"Page": "xwayland", "Anchor": "xwaylandScaleMode", "Title": "X11 scaling mode", "Keywords": ["xwayland", "x11", "scale", "unscaled", "zero-scaling"]},
+        {"Page": "session", "Anchor": "lockCommand", "Title": "Screen lock command", "Keywords": ["lock", "locker", "lambent-lock", "session"]},
+        {"Page": "session", "Anchor": "idleLockTimeout", "Title": "Idle lock timeout", "Keywords": ["idle", "lock", "timeout", "power"]},
+        {"Page": "session", "Anchor": "idleDpmsTimeout", "Title": "Idle display power-off", "Keywords": ["idle", "dpms", "screen off", "power"]},
+        {"Page": "plugins", "Anchor": "pluginsEnabled", "Title": "Luau compositor plugins", "Keywords": ["plugin", "luau", "script", "sandbox"]}
     ]
 }

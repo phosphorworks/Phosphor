@@ -1371,8 +1371,115 @@ private Q_SLOTS:
         mgr.stop();
         QCOMPARE(inhibitCountSpy.count(), countSpiesBeforeStop);
         QCOMPARE(spawnedCommands.size(), std::size_t{2});
-        QVERIFY(spawnedCommands[0].contains(QStringLiteral("stop")));
+        QCOMPARE(spawnedCommands[0].contains(QStringLiteral("stop")), true);
         QVERIFY(spawnedCommands[1].contains(QStringLiteral("unset-environment")));
+    }
+
+    void testTier1PerOutputEdidPersistenceAndIdleTimeouts()
+    {
+        Compositor comp;
+        OutputSpec spec;
+        spec.name = "DP-2";
+        spec.make = "AcmeDisplays";
+        spec.model = "Pro32";
+        spec.serial = "ACME-999";
+        spec.width = 1920;
+        spec.height = 1080;
+        spec.scale = 1.0;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        const OutputId oid = comp.outputs().ids().front();
+        QVERIFY(oid.isValid());
+
+        // Write a config.json whose output entry was originally on DP-1 but matches DP-2 via EDID serial.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(R"({
+                "outputs": [
+                    {
+                        "name": "DP-1",
+                        "make": "AcmeDisplays",
+                        "model": "Pro32",
+                        "serial": "ACME-999",
+                        "scale": 1.75,
+                        "transform": "90",
+                        "x": 100,
+                        "y": 50
+                    }
+                ],
+                "session": {
+                    "lockCommand": ["fake-lock"],
+                    "idleLockTimeoutSec": 2,
+                    "idleDpmsTimeoutSec": 4
+                }
+            })");
+        }
+
+        int lockLaunches = 0;
+        SessionManagerOptions opts;
+        opts.lockCommand = {QStringLiteral("fake-lock")};
+        opts.idleLockTimeoutSec = 0;
+        opts.idleDpmsTimeoutSec = 0;
+        opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+            if (!args.isEmpty() && args.first() == QLatin1String("fake-lock")) {
+                ++lockLaunches;
+            }
+            return true;
+        };
+        SessionManager mgr(&comp, std::move(opts));
+        QVERIFY(mgr.start());
+
+        PhosphorConfigManager cfg(cfgPath);
+        QVERIFY(cfg.reload());
+        cfg.applyTo(comp, nullptr, &mgr);
+
+        // EDID serial matched DP-2 even though entry.name was DP-1.
+        QVERIFY(std::abs(comp.outputs().hot(oid)->fractionalScale - 1.75) < 1e-3);
+        QCOMPARE(comp.outputs().hot(oid)->transform, 1);
+        QCOMPARE(comp.outputs().hot(oid)->logicalGeometry.x, 100);
+        QCOMPARE(comp.outputs().hot(oid)->logicalGeometry.y, 50);
+
+        // Idle lock triggers after 2 seconds and idle DPMS triggers after 4 seconds.
+        const std::uint64_t t0 = comp.currentMonotonicNs();
+        comp.idle().notifyUserActivity(t0);
+        comp.idle().advanceTimers(t0 + 2'500'000'000ULL);
+        QCOMPARE(lockLaunches, 1);
+        QCOMPARE(comp.outputs().hot(oid)->powerOn, true);
+
+        comp.idle().advanceTimers(t0 + 4'500'000'000ULL);
+        QCOMPARE(comp.outputs().hot(oid)->powerOn, false);
+
+        // User activity wakes displays back up.
+        comp.idle().notifyUserActivity(t0 + 5'000'000'000ULL);
+        QCOMPARE(comp.outputs().hot(oid)->powerOn, true);
+
+        // Changing idleLockTimeoutSec must not reset the idleDpmsTimeoutSec countdown.
+        const std::uint64_t t1 = t0 + 5'000'000'000ULL;
+        comp.idle().advanceTimers(t1 + 3'000'000'000ULL);
+        QCOMPARE(comp.outputs().hot(oid)->powerOn, true);
+        mgr.setIdleLockTimeoutSec(10);
+        comp.idle().advanceTimers(t1 + 4'500'000'000ULL);
+        QCOMPARE(comp.outputs().hot(oid)->powerOn, false);
+
+        // An EDID-pinned output entry for DP-2 (serial ACME-999) must NOT match a different monitor on DP-2.
+        Compositor comp2;
+        OutputSpec specOther;
+        specOther.name = "DP-2";
+        specOther.make = "OtherCorp";
+        specOther.model = "Basic24";
+        specOther.serial = "OTHER-111";
+        specOther.width = 1920;
+        specOther.height = 1080;
+        specOther.scale = 1.0;
+        QVERIFY(comp2.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{specOther})));
+        const OutputId oid2 = comp2.outputs().ids().front();
+        QVERIFY(!cfg.applyOutputConfig(comp2, oid2));
+        QVERIFY(std::abs(comp2.outputs().hot(oid2)->fractionalScale - 1.0) < 1e-3);
+
+        mgr.stop();
     }
 
 private:

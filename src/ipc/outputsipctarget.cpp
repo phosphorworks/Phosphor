@@ -158,6 +158,16 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
     const bool vrrCapable = m_compositor->backend() && m_compositor->backend()->supportsVrr(id);
     const bool adaptiveSync = m_compositor->resolveOutputAdaptiveSync(id);
     const bool asyncPageFlip = m_compositor->backend() && m_compositor->backend()->supportsAsyncPageFlip();
+    QVariantList modesList;
+    modesList.reserve(static_cast<qsizetype>(oc->modes.size()));
+    for (const OutputModeInfo& m : oc->modes) {
+        modesList.append(QVariantMap{
+            {QStringLiteral("width"), m.width},
+            {QStringLiteral("height"), m.height},
+            {QStringLiteral("refreshMilliHz"), m.refreshMilliHz},
+            {QStringLiteral("preferred"), m.preferred},
+        });
+    }
     return QVariantMap{
         {QStringLiteral("id"), QString::number(id.raw)},
         {QStringLiteral("name"), toQString(oc->name)},
@@ -172,6 +182,7 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("pixelWidth"), oh->pixelWidth},
         {QStringLiteral("pixelHeight"), oh->pixelHeight},
         {QStringLiteral("refreshMilliHz"), oh->refreshMilliHz},
+        {QStringLiteral("modes"), modesList},
         {QStringLiteral("scale"), oh->fractionalScale},
         {QStringLiteral("wlScale"), oh->wlScale},
         {QStringLiteral("transform"), transformToString(oh->transform)},

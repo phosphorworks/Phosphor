@@ -44,7 +44,8 @@ XwaylandWm::~XwaylandWm()
     shutdown();
 }
 
-bool XwaylandWm::init(Compositor& compositor, int wmFd, double xwaylandScale, XwaylandSelection* selectionBridge)
+bool XwaylandWm::init(Compositor& compositor, int wmFd, double xwaylandScale, XwaylandSelection* selectionBridge,
+                      XwaylandScaleMode scaleMode)
 {
     shutdown();
     if (wmFd < 0) {
@@ -52,6 +53,7 @@ bool XwaylandWm::init(Compositor& compositor, int wmFd, double xwaylandScale, Xw
     }
     m_compositor = &compositor;
     m_selectionBridge = selectionBridge;
+    m_scaleMode = scaleMode;
     m_xwaylandScale =
         (std::isfinite(xwaylandScale) && xwaylandScale >= 1.0) ? std::clamp(xwaylandScale, 1.0, 4.0) : 1.0;
 
@@ -340,8 +342,9 @@ void XwaylandWm::updateRootResourceManager()
     if (!m_conn || !m_screen) {
         return;
     }
-    const std::int32_t dpi = static_cast<std::int32_t>(std::lround(96.0 * m_xwaylandScale));
-    const std::int32_t cursorSize = static_cast<std::int32_t>(std::lround(24.0 * m_xwaylandScale));
+    const double dpiScale = (m_scaleMode == XwaylandScaleMode::Unscaled) ? 1.0 : m_xwaylandScale;
+    const std::int32_t dpi = static_cast<std::int32_t>(std::lround(96.0 * dpiScale));
+    const std::int32_t cursorSize = static_cast<std::int32_t>(std::lround(24.0 * dpiScale));
     const std::string res = "Xft.dpi:\t" + std::to_string(dpi) + "\nXcursor.size:\t" + std::to_string(cursorSize)
         + "\nXft.antialias:\t1\nXft.hinting:\t1\n";
     xcb_change_property(m_conn, XCB_PROP_MODE_REPLACE, m_screen->root, m_atoms.resourceManager, XCB_ATOM_STRING, 8,
@@ -392,13 +395,16 @@ void XwaylandWm::updateOutputsAndRootProperties()
     xcb_flush(m_conn);
 }
 
-void XwaylandWm::setXwaylandScale(double scale)
+void XwaylandWm::setXwaylandScale(double scale, XwaylandScaleMode scaleMode)
 {
     const double clamped = (std::isfinite(scale) && scale >= 1.0) ? std::clamp(scale, 1.0, 4.0) : 1.0;
-    if (std::abs(clamped - m_xwaylandScale) < 1e-6) {
+    const bool scaleChanged = std::abs(clamped - m_xwaylandScale) >= 1e-6;
+    const bool modeChanged = (m_scaleMode != scaleMode);
+    if (!scaleChanged && !modeChanged) {
         return;
     }
     m_xwaylandScale = clamped;
+    m_scaleMode = scaleMode;
     updateOutputsAndRootProperties();
 
     // Re-convert existing windows' raw X11 size hints to the new logical scale.

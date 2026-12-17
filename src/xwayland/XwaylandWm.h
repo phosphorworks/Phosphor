@@ -171,7 +171,8 @@ public:
     XwaylandWm(const XwaylandWm&) = delete;
     XwaylandWm& operator=(const XwaylandWm&) = delete;
 
-    [[nodiscard]] bool init(Compositor& compositor, int wmFd, double xwaylandScale, XwaylandSelection* selectionBridge);
+    [[nodiscard]] bool init(Compositor& compositor, int wmFd, double xwaylandScale, XwaylandSelection* selectionBridge,
+                            XwaylandScaleMode scaleMode = XwaylandScaleMode::AppScale);
     void shutdown();
 
     [[nodiscard]] bool isConnected() const noexcept
@@ -203,7 +204,7 @@ public:
         return m_xwaylandScale;
     }
 
-    void setXwaylandScale(double scale);
+    void setXwaylandScale(double scale, XwaylandScaleMode scaleMode = XwaylandScaleMode::AppScale);
     void updateOutputsAndRootProperties();
 
     // ── Callbacks from Compositor::XwaylandHooks ─────────────────────────
@@ -281,6 +282,7 @@ private:
     xcb_window_t m_wmWindow = XCB_WINDOW_NONE;
     wl_event_source* m_xcbEventSource = nullptr;
     double m_xwaylandScale = 1.0;
+    XwaylandScaleMode m_scaleMode = XwaylandScaleMode::AppScale;
 
     bool m_hasSync = false;
     std::uint8_t m_syncFirstEvent = 0;

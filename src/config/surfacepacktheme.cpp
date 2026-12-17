@@ -47,18 +47,17 @@ namespace {
     return outColor.isValid();
 }
 
-[[nodiscard]] bool parseColorRgba(const QVariant& value, std::array<float, 4>& outPremulRgba)
+[[nodiscard]] bool parseColorRgba(const QVariant& value, std::array<float, 4>& outStraightRgba)
 {
     QColor c;
     if (!extractQColor(value, c)) {
         return false;
     }
-    const float a = static_cast<float>(c.alphaF());
-    outPremulRgba = {
-        static_cast<float>(c.redF()) * a,
-        static_cast<float>(c.greenF()) * a,
-        static_cast<float>(c.blueF()) * a,
-        a,
+    outStraightRgba = {
+        static_cast<float>(c.redF()),
+        static_cast<float>(c.greenF()),
+        static_cast<float>(c.blueF()),
+        static_cast<float>(c.alphaF()),
     };
     return true;
 }
@@ -175,9 +174,9 @@ SurfacePackThemeResult resolveDecorationStyleFromSurfacePacks(const QStringList&
             if (extractQColor(v, c)) {
                 const float a = std::clamp(static_cast<float>(c.alphaF()) * strength, 0.0f, 1.0f);
                 sRgba = {
-                    static_cast<float>(c.redF()) * a,
-                    static_cast<float>(c.greenF()) * a,
-                    static_cast<float>(c.blueF()) * a,
+                    static_cast<float>(c.redF()),
+                    static_cast<float>(c.greenF()),
+                    static_cast<float>(c.blueF()),
                     a,
                 };
             }

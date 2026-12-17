@@ -101,17 +101,29 @@ bool PhosphorConfigStore::writeSectionObject(const QString& section, const QJson
 
 bool PhosphorConfigStore::writeSectionArray(const QString& section, const QJsonArray& arr, QString& errorOut)
 {
+    return mutateRoot(
+        [&](QJsonObject& root) {
+            root.insert(section, arr);
+        },
+        section, errorOut);
+}
+
+bool PhosphorConfigStore::mutateRoot(const std::function<void(QJsonObject&)>& mutator, const QString& sectionLabel,
+                                     QString& errorOut)
+{
     QJsonObject root;
     if (!readRoot(root, errorOut)) {
         return false;
     }
-    root.insert(section, arr);
+    if (mutator) {
+        mutator(root);
+    }
     m_backend->replaceRoot(root);
     if (!m_backend->commit()) {
         errorOut = QCoreApplication::translate("phosphor", "Could not save Phosphor configuration file.");
         return false;
     }
-    Q_EMIT fileWritten(section);
+    Q_EMIT fileWritten(sectionLabel);
     return true;
 }
 

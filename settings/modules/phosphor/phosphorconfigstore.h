@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QString>
 
+#include <functional>
 #include <memory>
 
 namespace PhosphorConfig {
@@ -50,6 +51,7 @@ public:
 
     bool writeSectionObject(const QString& section, const QJsonObject& obj, QString& errorOut);
     bool writeSectionArray(const QString& section, const QJsonArray& arr, QString& errorOut);
+    bool mutateRoot(const std::function<void(QJsonObject&)>& mutator, const QString& sectionLabel, QString& errorOut);
 
     void scheduleReload(bool bindsOnly = false);
     [[nodiscard]] bool hasPendingReload() const noexcept;

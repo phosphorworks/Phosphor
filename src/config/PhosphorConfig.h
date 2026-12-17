@@ -17,6 +17,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,10 +52,31 @@ struct PluginsConfig
     std::int32_t memoryCapMiB = kDefaultMemoryCapMiB;
 };
 
+struct OutputConfigEntry
+{
+    QString name;
+    QString make;
+    QString model;
+    QString serial;
+
+    std::optional<bool> enabled;
+    std::optional<std::int32_t> width;
+    std::optional<std::int32_t> height;
+    std::optional<std::int32_t> refreshMilliHz;
+    std::optional<std::int32_t> x;
+    std::optional<std::int32_t> y;
+    std::optional<double> scale;
+    std::optional<std::int32_t> transform;
+    std::optional<bool> hdr;
+    std::optional<double> sdrBrightnessNits;
+};
+
 struct PhosphorConfigData
 {
     DecorationMode decorationMode = DecorationMode::ServerSide;
     DecorationStyle decorationStyle{};
+    TabIndicatorConfig tabIndicator{};
+    bool hasTabIndicatorConfig = false;
     QString borderPackId = QStringLiteral("border");
     QString shadowPackId = QStringLiteral("shadow");
     QStringList surfacePackPaths;
@@ -84,6 +106,7 @@ struct PhosphorConfigData
     bool allowTearing = false;
     bool hdr = false;
     double sdrBrightnessNits = static_cast<double>(kDefaultSdrBrightnessNits);
+    std::vector<OutputConfigEntry> outputs;
     AccessibilityState accessibility{};
     PluginsConfig plugins{};
     WorkspaceGridConfig workspaces{};
@@ -118,6 +141,10 @@ public:
 
     /// Apply the active configuration to compositor, optional XWayland, and optional SessionManager.
     void applyTo(Compositor& compositor, XwaylandManager* xwayland = nullptr, SessionManager* session = nullptr) const;
+
+    /// Apply any matching per-output configuration entry from `outputs` to @p outputId.
+    /// Returns true if a matching entry was found and applied.
+    bool applyOutputConfig(Compositor& compositor, OutputId outputId) const;
 
     [[nodiscard]] const PhosphorConfigData& data() const noexcept
     {

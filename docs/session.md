@@ -50,11 +50,12 @@ warning and keeps the previous valid configuration (or falls back to defaults at
 | `decorations` | `mode` (`server`, `client`, `auto`), `enabled`, `titleBarHeight`, `borderWidth`, `cornerRadius`, `cornerRadii`, `activeTitleColor`, `inactiveTitleColor`, `activeBorderColor`, `inactiveBorderColor`, `shadowEnabled`, `shadowRadius`, `shadowOffsetX`, `shadowOffsetY`, `shadowColor`, `borderPack`, `shadowPack`, `surfacePackPaths`, `packParameters` | `server`, 28 px title bar, 2 px border, 10 px radii, 16 px shadow |
 | `input` | `focusPolicy`, `raiseOnClick`, `raiseOnFocus`, `xkbLayout`, `xkbVariant`, `xkbOptions`, `repeatRate`, `repeatDelayMs` | `click`, `us`, 25 keys/s, 600 ms delay |
 | `binds` | Array of `{ "id", "combo", "command" }` objects | Empty (CLI `--bind` entries stay active across reloads) |
-| `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`) | `true`, `app` |
-| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec` (exposed in `config.list`), `idleDpmsTimeoutSec` (exposed in `config.list`) | `["lambent-lock"]`, `true`, 300 s, 600 s |
+| `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`, `unscaled`) | `true`, `app` |
+| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambent-lock"]`, `true`, 300 s, 600 s |
 
-Explicit CLI flags override loaded configuration values at startup. External idle daemons can read `idleLockTimeoutSec`
-and `idleDpmsTimeoutSec` from `config.list`.
+Explicit CLI flags override loaded configuration values at startup. `SessionManager` enforces `idleLockTimeoutSec`
+and `idleDpmsTimeoutSec` through internal `ExtIdleGlobal` watchers (0 disables a timer), and `config.list` and
+`session.status` expose both values.
 
 ## IPC targets
 

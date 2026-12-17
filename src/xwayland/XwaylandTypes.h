@@ -17,9 +17,12 @@ namespace Phosphor {
 ///   resolution while Phosphor maps X11 coordinates back to logical space.
 /// - CompositorScale: XWayland reports 1x logical output coordinates and Phosphor
 ///   scales X11 window surfaces up in the GPU renderer.
+/// - Unscaled (zero-scaling): XWayland runs at the exact physical output scale
+///   (1 X11 pixel = 1 physical pixel) without inflating Xft.dpi or upscaling.
 enum class XwaylandScaleMode : std::uint8_t {
     AppScale = 0,
     CompositorScale = 1,
+    Unscaled = 2,
 };
 
 [[nodiscard]] inline bool parseXwaylandScaleMode(std::string_view raw, XwaylandScaleMode& outMode) noexcept
@@ -32,12 +35,24 @@ enum class XwaylandScaleMode : std::uint8_t {
         outMode = XwaylandScaleMode::CompositorScale;
         return true;
     }
+    if (raw == "unscaled" || raw == "zero" || raw == "zero-scaling" || raw == "none") {
+        outMode = XwaylandScaleMode::Unscaled;
+        return true;
+    }
     return false;
 }
 
 [[nodiscard]] inline const char* xwaylandScaleModeName(XwaylandScaleMode mode) noexcept
 {
-    return mode == XwaylandScaleMode::CompositorScale ? "compositor" : "app";
+    switch (mode) {
+    case XwaylandScaleMode::AppScale:
+        return "app";
+    case XwaylandScaleMode::CompositorScale:
+        return "compositor";
+    case XwaylandScaleMode::Unscaled:
+        return "unscaled";
+    }
+    return "app";
 }
 
 /// Configuration for the XWayland server, rootless WM, and selection bridge.
@@ -69,6 +84,9 @@ enum class XwaylandState : std::uint8_t {
     }
     if (!(maxOutputScale > 1.0)) {
         return 1.0;
+    }
+    if (mode == XwaylandScaleMode::Unscaled) {
+        return std::clamp(maxOutputScale, 1.0, 4.0);
     }
     double ceilScale = 1.0;
     while (ceilScale < maxOutputScale && ceilScale < 4.0) {

@@ -19,17 +19,18 @@ Phosphor runs `Xwayland` as a rootless child process with `-rootless`, `-noreset
 | Option | Values | Effect |
 | --- | --- | --- |
 | `--no-xwayland` | flag | Disables rootless XWayland startup. |
-| `--xwayland-scale-mode` | `app` (default), `compositor` | Sets the X11 HiDPI and mixed-scale policy. |
+| `--xwayland-scale-mode` | `app` (default), `compositor`, `unscaled` | Sets the X11 HiDPI and mixed-scale policy. |
 | `--print-x11-display` | flag | Prints the assigned X11 `DISPLAY` name to standard output when XWayland is ready. |
 
 ## Fractional and mixed-scale policy
 
-X11 uses one shared root coordinate space and has no per-output fractional scale protocol. Phosphor supports two modes through `--xwayland-scale-mode`:
+X11 uses one shared root coordinate space and has no per-output fractional scale protocol. Phosphor supports three modes through `--xwayland-scale-mode`:
 
 | Mode | CLI value | Behavior |
 | --- | --- | --- |
 | App-scaled (default) | `app` | Sets XWayland output scale to `ceil(maxOutputScale)` (1 to 4) and writes `Xft.dpi` and `Xcursor.size` to root `RESOURCE_MANAGER`. X11 apps render natively at HiDPI resolution, and Phosphor maps X11 coordinates back to logical space. |
 | Compositor-scaled | `compositor` | Keeps XWayland at scale 1 and `Xft.dpi: 96`. Phosphor scales X11 surfaces up in the GPU renderer on HiDPI and fractional outputs. |
+| Unscaled (zero-scaling) | `unscaled` | Runs XWayland at the exact physical output scale (1 X11 pixel equals 1 physical pixel) while keeping `Xft.dpi: 96` and `Xcursor.size: 24`. |
 
 Phosphor defaults to `app` mode so modern X11 toolkits and games render sharply on HiDPI outputs. Mixed-scale outputs keep matching logical window sizes. Switch to `compositor` mode for legacy X11 apps that ignore `Xft.dpi`.
 

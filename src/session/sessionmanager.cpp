@@ -102,6 +102,8 @@ SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions opt
     , m_compositor(compositor)
     , m_options(std::move(options))
 {
+    m_options.idleLockTimeoutSec = std::clamp<std::int32_t>(m_options.idleLockTimeoutSec, 0, 86400);
+    m_options.idleDpmsTimeoutSec = std::clamp<std::int32_t>(m_options.idleDpmsTimeoutSec, 0, 86400);
     m_sleepLockTimer.setSingleShot(true);
     QObject::connect(&m_sleepLockTimer, &QTimer::timeout, this, &SessionManager::onSleepLockTimeout);
 }
@@ -128,6 +130,7 @@ bool SessionManager::start()
 
     if (m_compositor) {
         m_compositor->setSessionObserver(SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged});
+        syncIdleWatchers();
     }
 
     if (m_options.exportEnvironment) {
@@ -170,6 +173,7 @@ void SessionManager::stop()
         }
 
         if (m_compositor) {
+            clearIdleWatchers();
             m_compositor->setSessionObserver(SessionObserver{});
         }
     }
@@ -189,6 +193,123 @@ void SessionManager::setLockCommand(const QStringList& command)
 void SessionManager::setLockBeforeSleep(bool enabled) noexcept
 {
     m_options.lockBeforeSleep = enabled;
+}
+
+void SessionManager::setIdleLockTimeoutSec(std::int32_t seconds)
+{
+    const std::int32_t clamped = std::clamp<std::int32_t>(seconds, 0, 86400);
+    if (m_options.idleLockTimeoutSec == clamped) {
+        return;
+    }
+    m_options.idleLockTimeoutSec = clamped;
+    if (m_running) {
+        syncIdleWatchers();
+    }
+}
+
+void SessionManager::setIdleDpmsTimeoutSec(std::int32_t seconds)
+{
+    const std::int32_t clamped = std::clamp<std::int32_t>(seconds, 0, 86400);
+    if (m_options.idleDpmsTimeoutSec == clamped) {
+        return;
+    }
+    m_options.idleDpmsTimeoutSec = clamped;
+    if (m_running) {
+        syncIdleWatchers();
+    }
+}
+
+void SessionManager::onIdleLockTriggered(void* userData)
+{
+    auto* self = static_cast<SessionManager*>(userData);
+    if (!self || !self->m_running) {
+        return;
+    }
+    (void)self->requestLock();
+}
+
+void SessionManager::onIdleDpmsTriggered(void* userData)
+{
+    auto* self = static_cast<SessionManager*>(userData);
+    if (!self || !self->m_running || !self->m_compositor) {
+        return;
+    }
+    self->m_dpmsOffByIdle = true;
+    for (const OutputId oid : self->m_compositor->outputs().ids()) {
+        (void)self->m_compositor->setOutputPowerMode(oid, false);
+    }
+}
+
+void SessionManager::onIdleDpmsResumed(void* userData)
+{
+    auto* self = static_cast<SessionManager*>(userData);
+    if (!self || !self->m_running || !self->m_compositor || !self->m_dpmsOffByIdle) {
+        return;
+    }
+    self->m_dpmsOffByIdle = false;
+    for (const OutputId oid : self->m_compositor->outputs().ids()) {
+        (void)self->m_compositor->setOutputPowerMode(oid, true);
+    }
+}
+
+void SessionManager::syncIdleWatchers()
+{
+    if (!m_compositor) {
+        return;
+    }
+    auto syncOne = [&](std::uint64_t& watcherId, std::int32_t& syncedSec, std::int32_t timeoutSec,
+                       void (*onIdled)(void*), void (*onResumed)(void*)) {
+        if (syncedSec == timeoutSec && (timeoutSec <= 0 || watcherId != 0)) {
+            return;
+        }
+        syncedSec = timeoutSec;
+        if (timeoutSec <= 0) {
+            if (watcherId != 0) {
+                m_compositor->idle().removeInternalWatcher(watcherId);
+                watcherId = 0;
+            }
+            return;
+        }
+        const auto timeoutMs = static_cast<std::uint32_t>(timeoutSec) * 1000u;
+        if (watcherId == 0) {
+            watcherId = m_compositor->idle().addInternalWatcher(timeoutMs, /*respectInhibitors=*/true, this, onIdled,
+                                                                onResumed);
+        } else {
+            m_compositor->idle().updateInternalWatcherTimeout(watcherId, timeoutMs);
+        }
+    };
+
+    syncOne(m_idleLockWatcherId, m_syncedIdleLockSec, m_options.idleLockTimeoutSec,
+            &SessionManager::onIdleLockTriggered, nullptr);
+    syncOne(m_idleDpmsWatcherId, m_syncedIdleDpmsSec, m_options.idleDpmsTimeoutSec,
+            &SessionManager::onIdleDpmsTriggered, &SessionManager::onIdleDpmsResumed);
+    if (m_options.idleDpmsTimeoutSec <= 0 && m_dpmsOffByIdle) {
+        m_dpmsOffByIdle = false;
+        for (const OutputId oid : m_compositor->outputs().ids()) {
+            (void)m_compositor->setOutputPowerMode(oid, true);
+        }
+    }
+}
+
+void SessionManager::clearIdleWatchers()
+{
+    m_syncedIdleLockSec = -1;
+    m_syncedIdleDpmsSec = -1;
+    if (!m_compositor) {
+        m_idleLockWatcherId = 0;
+        m_idleDpmsWatcherId = 0;
+        m_dpmsOffByIdle = false;
+        return;
+    }
+    if (m_idleLockWatcherId != 0) {
+        m_compositor->idle().removeInternalWatcher(m_idleLockWatcherId);
+        m_idleLockWatcherId = 0;
+    }
+    if (m_idleDpmsWatcherId != 0) {
+        m_compositor->idle().removeInternalWatcher(m_idleDpmsWatcherId);
+        m_idleDpmsWatcherId = 0;
+    }
+    m_dpmsOffByIdle = false;
 }
 
 void SessionManager::updateX11Environment(const QString& display, const QString& xauthority)
@@ -463,6 +584,8 @@ QVariantMap SessionManager::statusMap() const
     map.insert(QStringLiteral("currentDesktop"), m_options.currentDesktop);
     map.insert(QStringLiteral("lockCommand"), m_options.lockCommand);
     map.insert(QStringLiteral("lockBeforeSleep"), m_options.lockBeforeSleep);
+    map.insert(QStringLiteral("idleLockTimeoutSec"), m_options.idleLockTimeoutSec);
+    map.insert(QStringLiteral("idleDpmsTimeoutSec"), m_options.idleDpmsTimeoutSec);
     map.insert(QStringLiteral("sleepInhibitorHeld"), isSleepInhibitorHeld());
     map.insert(QStringLiteral("waitingForSleepLock"), m_waitingForSleepLock);
     map.insert(QStringLiteral("screenSaverInhibitCount"), static_cast<int>(m_screenSaverInhibits.size()));

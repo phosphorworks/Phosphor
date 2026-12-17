@@ -1155,6 +1155,7 @@ target_link_libraries(test_phase14_control_module
     PRIVATE
         phosphor_control_module_core
         phosphor_core
+        phosphor_scripting
         phosphor_session
         phosphor_ipc_targets
         PhosphorIpc::PhosphorIpc
