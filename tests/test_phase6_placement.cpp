@@ -1432,6 +1432,36 @@ private Q_SLOTS:
         QCOMPARE(parseStrip().value(QLatin1String("columns")).toArray().size(), 3);
         QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
 
+        // 9a. Linked columns: link columns 0 and 1, verify stripModelJson link ids and
+        // scrollColumnGroups replay map, then unlink cleanly.
+        scrollService->focusColumnAt(QStringLiteral("OUT-1"), 0);
+        QVERIFY(settleClients());
+        scrollService->setColumnWidthProportion(QStringLiteral("OUT-1"), 0.35);
+        QVERIFY(settleClients());
+        scrollService->focusColumnAt(QStringLiteral("OUT-1"), 1);
+        QVERIFY(settleClients());
+        scrollService->setColumnWidthProportion(QStringLiteral("OUT-1"), 0.35);
+        QVERIFY(settleClients());
+        scrollService->focusColumnAt(QStringLiteral("OUT-1"), 0);
+        QVERIFY(settleClients());
+        QVERIFY(scrollService->linkColumn(QString(), +1));
+        QVERIFY(settleClients());
+        const QJsonArray linkedCols = parseStrip().value(QLatin1String("columns")).toArray();
+        QCOMPARE(linkedCols.size(), 3);
+        const int linkId = linkedCols.at(0).toObject().value(QLatin1String("link")).toInt(0);
+        QVERIFY(linkId > 0);
+        QCOMPARE(linkedCols.at(1).toObject().value(QLatin1String("link")).toInt(0), linkId);
+        QCOMPARE(linkedCols.at(2).toObject().value(QLatin1String("link")).toInt(-1), 0);
+        QVERIFY(scrollService->scrollColumnGroups().contains(QStringLiteral("OUT-1")));
+        QVERIFY(scrollService->unlinkColumn(QString()));
+        QVERIFY(settleClients());
+        const QJsonArray unlinkedCols = parseStrip().value(QLatin1String("columns")).toArray();
+        QCOMPARE(unlinkedCols.size(), 3);
+        QCOMPARE(unlinkedCols.at(0).toObject().value(QLatin1String("link")).toInt(-1), 0);
+        QCOMPARE(unlinkedCols.at(1).toObject().value(QLatin1String("link")).toInt(-1), 0);
+        QCOMPARE(unlinkedCols.at(2).toObject().value(QLatin1String("link")).toInt(-1), 0);
+        QVERIFY(scrollService->scrollColumnGroups().isEmpty());
+
         // Destroy winC normally and winB while fullscreen-held. Both must vanish from strip and cached tiles.
         winC.destroy();
         QVERIFY(settleClients());
