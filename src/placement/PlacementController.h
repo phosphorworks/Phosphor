@@ -18,6 +18,7 @@
 #include <PhosphorCompositor/PlacementSnapHandler.h>
 #include <PhosphorCompositor/PlacementTilingHandler.h>
 #include <PhosphorEngine/InteractiveResize.h>
+#include <PhosphorEngine/TouchpadGestures.h>
 #include <PhosphorEngineRuntime/EnginePlacementTransport.h>
 #include <PhosphorEngineRuntime/EngineRuntime.h>
 #include <PhosphorPlacementDBus/PlacementDBusHost.h>
@@ -196,7 +197,8 @@ public:
     /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
     void reloadWindowRules();
 
-    /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers) immediately.
+    /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers, touchpad gestures)
+    /// immediately.
     void syncFacetSettingsToEffects();
 
     [[nodiscard]] std::uint64_t interactiveResizeTransactionsStarted() const noexcept
@@ -262,6 +264,16 @@ private:
     static void cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
     static void cbWorkspacesUpdated(void* userData);
     static void cbActivationRequested(void* userData, ViewId id, std::string_view appId);
+    static bool cbPointerSwipeBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers);
+    static bool cbPointerSwipeUpdate(void* userData, std::uint32_t timeMs, double dx, double dy);
+    static bool cbPointerSwipeEnd(void* userData, std::uint32_t timeMs, bool cancelled);
+    static bool cbPointerPinchBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers);
+    static bool cbPointerPinchUpdate(void* userData, std::uint32_t timeMs, double dx, double dy, double scale,
+                                     double rotation);
+    static bool cbPointerPinchEnd(void* userData, std::uint32_t timeMs, bool cancelled);
+    static bool cbPointerHoldBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers);
+    static bool cbPointerHoldEnd(void* userData, std::uint32_t timeMs, bool cancelled);
+    static void cbPointerGestureCancelled(void* userData, std::uint32_t timeMs);
 
     void handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold);
     void handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold);
@@ -285,6 +297,15 @@ private:
     void dispatchInteractiveResizeFrames(const QVector<PhosphorEngine::WindowFrameProposal>& frames);
     void handleWorkspaceChanged(WorkspaceId activeWorkspace);
     void handleWorkspacesUpdated();
+    bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
+    bool handlePointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy);
+    bool handlePointerSwipeEnd(std::uint32_t timeMs, bool cancelled);
+    bool handlePointerPinchBegin(std::uint32_t timeMs, std::uint32_t fingers);
+    bool handlePointerPinchUpdate(std::uint32_t timeMs, double dx, double dy, double scale, double rotation);
+    bool handlePointerPinchEnd(std::uint32_t timeMs, bool cancelled);
+    bool handlePointerHoldBegin(std::uint32_t timeMs, std::uint32_t fingers);
+    bool handlePointerHoldEnd(std::uint32_t timeMs, bool cancelled);
+    void handlePointerGestureCancelled(std::uint32_t timeMs);
 
     void connectRuntimeSignals();
     void initEffectsRuntime();
@@ -297,6 +318,7 @@ private:
     void clearWindowRuleState(ViewId id);
     [[nodiscard]] bool effectiveKeepFloatingAboveForScreen(const QString& screenId) const;
     void syncTabIndicatorConfigFromSettings();
+    void syncGestureConfigFromSettings();
     void syncDecorationPolicyFromSettings();
     void syncShaderAndMotionTreesFromSettings();
     void syncDecorationTreeFromSettings();
@@ -304,6 +326,22 @@ private:
     [[nodiscard]] QString screenIdForView(ViewId id) const;
     [[nodiscard]] QString screenIdAtRect(const RectI& rect) const;
     [[nodiscard]] bool isManagedScreen(const QString& screenId) const;
+    [[nodiscard]] bool scrollAxisVerticalForScreen(const QString& screenId) const;
+    [[nodiscard]] PhosphorEngine::TouchpadGestures::PlacementMode placementModeForScreen(const QString& screenId) const;
+    struct GestureTarget
+    {
+        OutputId output;
+        QString screenId;
+        RectI workArea;
+        PhosphorEngine::TouchpadGestures::PlacementMode mode = PhosphorEngine::TouchpadGestures::PlacementMode::None;
+        bool stripVertical = false;
+    };
+    [[nodiscard]] bool resolveGestureTarget(GestureTarget& out) const;
+    [[nodiscard]] OutputId outputIdForScreenId(const QString& screenId) const noexcept;
+    void cancelActiveTouchpadGesture();
+    void resetTouchpadGestureState();
+    void replayBufferedSwipeToClients();
+    void finishAndDispatchGestureOutcome(const PhosphorEngine::TouchpadGestures::GestureOutcome& outcome);
     [[nodiscard]] QSize effectiveMinSizeForView(ViewId id) const;
     void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
     void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, bool reapplyOnly = false);
@@ -368,6 +406,39 @@ private:
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;
     std::uint64_t m_interactiveResizeTxCount = 0;
+
+    // Touchpad gesture recognition and 1:1 scrolling strip pan state (workspace#130).
+    enum class GesturePhase : std::uint8_t {
+        Idle = 0,
+        PendingSwipe = 1,
+        Claimed = 2,
+        Replayed = 3,
+        Cancelled = 4,
+    };
+    struct BufferedSwipeUpdate
+    {
+        std::uint32_t timeMs = 0;
+        double dx = 0.0;
+        double dy = 0.0;
+    };
+    static constexpr std::size_t kMaxBufferedSwipeUpdates = 64;
+
+    PhosphorEngine::TouchpadGestures::GestureStateMachine m_gestureMachine;
+    std::optional<PhosphorEngine::TouchpadGestures::GestureConfig> m_pendingGestureConfig;
+    GesturePhase m_gesturePhase = GesturePhase::Idle;
+    PhosphorEngine::TouchpadGestures::GestureType m_gestureType = PhosphorEngine::TouchpadGestures::GestureType::Swipe;
+    PhosphorEngine::TouchpadGestures::PlacementMode m_gestureMode =
+        PhosphorEngine::TouchpadGestures::PlacementMode::None;
+    OutputId m_gestureOutput;
+    QString m_gestureScreenId;
+    RectI m_gestureWorkArea;
+    bool m_gestureStripVertical = false;
+    bool m_gesturePanActive = false;
+    bool m_gestureHasLastTime = false;
+    std::uint32_t m_gestureLastTimeMs = 0;
+    std::uint32_t m_pendingSwipeBeginTimeMs = 0;
+    std::uint32_t m_pendingSwipeFingers = 0;
+    std::vector<BufferedSwipeUpdate> m_bufferedSwipeUpdates;
 };
 
 } // namespace Phosphor
