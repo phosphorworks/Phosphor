@@ -71,6 +71,9 @@ QVariantMap ConfigIpcTarget::reload()
     if (ok && m_pluginHost) {
         m_pluginHost->applyConfig(m_config->data().plugins);
     }
+    if (ok && m_session) {
+        m_session->runReloadCommands();
+    }
     emitReloaded(ok);
     if (m_onReloaded) {
         m_onReloaded();
@@ -78,6 +81,39 @@ QVariantMap ConfigIpcTarget::reload()
     QVariantMap result = m_config->toVariantMap();
     result.insert(QStringLiteral("ok"), ok);
     return result;
+}
+
+QVariantMap ConfigIpcTarget::validate(const QString& path)
+{
+    if (!m_config) {
+        sendErrorReply(QStringLiteral("Configuration manager is unavailable"));
+        return {};
+    }
+    return m_config->validateFile(path);
+}
+
+QVariantMap ConfigIpcTarget::schema()
+{
+    return PhosphorConfigManager::configSchema();
+}
+
+QVariantMap ConfigIpcTarget::diagnostics()
+{
+    QVariantMap out;
+    if (m_config) {
+        out.insert(QStringLiteral("configPath"), m_config->configPath());
+        out.insert(QStringLiteral("usingDefaults"), m_config->usingDefaults());
+        out.insert(QStringLiteral("lastError"), m_config->lastError());
+        out.insert(QStringLiteral("configWatchReload"), m_config->data().configWatchReload);
+    }
+    if (m_compositor) {
+        const RenderCompatibilityConfig& rc = m_compositor->renderCompatibilityConfig();
+        out.insert(QStringLiteral("primaryGpu"), QString::fromStdString(rc.primaryGpu));
+        out.insert(QStringLiteral("directScanout"), rc.directScanout);
+        out.insert(QStringLiteral("explicitSync"), rc.explicitSync);
+        out.insert(QStringLiteral("vfrIdle"), rc.vfrIdle);
+    }
+    return out;
 }
 
 } // namespace Phosphor

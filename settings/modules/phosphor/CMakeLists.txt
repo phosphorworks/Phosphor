@@ -3,9 +3,10 @@
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
 # phosphor-control ModuleHost (Facet) loads. It exposes outputs, input, cursor,
-# key bindings, decorations, compositor effects, accessibility, XWayland,
-# session and power, plugins, and about pages backed by Phosphor's JSON config
-# and live PhosphorIpc socket.
+# key bindings, gestures, decorations, compositor effects, accessibility,
+# XWayland, session and power, startup and privacy, plugins, system and
+# compatibility, and about pages backed by Phosphor's JSON config and live
+# PhosphorIpc socket.
 
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorSuite.cmake")
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorLinkFirewall.cmake")
@@ -33,13 +34,16 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/AboutPage.qml
         qml/AccessibilityPage.qml
         qml/BindsPage.qml
+        qml/CompatibilityPage.qml
         qml/CursorPage.qml
         qml/DecorationsPage.qml
         qml/EffectsPage.qml
+        qml/GesturesPage.qml
         qml/InputPage.qml
         qml/OutputsPage.qml
         qml/PluginsPage.qml
         qml/SessionPage.qml
+        qml/StartupPage.qml
         qml/XwaylandPage.qml
 )
 if(TARGET PhosphorControlQmlSharedplugin)
@@ -59,12 +63,16 @@ add_library(phosphor_control_module_core STATIC
     accessibilitypagecontroller.h
     bindspagecontroller.cpp
     bindspagecontroller.h
+    compatibilitypagecontroller.cpp
+    compatibilitypagecontroller.h
     cursorpagecontroller.cpp
     cursorpagecontroller.h
     decorationspagecontroller.cpp
     decorationspagecontroller.h
     effectspagecontroller.cpp
     effectspagecontroller.h
+    gesturespagecontroller.cpp
+    gesturespagecontroller.h
     inputpagecontroller.cpp
     inputpagecontroller.h
     outputspagecontroller.cpp
@@ -80,6 +88,8 @@ add_library(phosphor_control_module_core STATIC
     pluginspagecontroller.h
     sessionpagecontroller.cpp
     sessionpagecontroller.h
+    startuppagecontroller.cpp
+    startuppagecontroller.h
     xwaylandpagecontroller.cpp
     xwaylandpagecontroller.h
 )

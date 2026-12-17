@@ -33,6 +33,13 @@
             "Anchors": ["addBind", "bindsList"]
         },
         {
+            "Id": "gestures",
+            "Name": "Gestures",
+            "Icon": "input-touchpad",
+            "Keywords": ["gesture", "swipe", "touchpad", "hot corner", "edge", "drag", "overview", "workspace"],
+            "Anchors": ["swipe3Horizontal", "swipe3Vertical", "swipe4Horizontal", "swipe4Vertical", "swipeDistancePx", "dndEdgeWorkspaceSwitch", "hotCorners"]
+        },
+        {
             "Id": "decorations",
             "Name": "Decorations",
             "Icon": "preferences-desktop-theme",
@@ -57,6 +64,7 @@
             "Id": "xwayland",
             "Name": "XWayland",
             "Icon": "preferences-system-windows",
+            "Visibility": "AdvancedOnly",
             "Keywords": ["xwayland", "x11", "scaling", "unscaled", "zero-scaling", "hidpi"],
             "Anchors": ["xwaylandEnabled", "xwaylandScaleMode"]
         },
@@ -68,11 +76,27 @@
             "Anchors": ["lockCommand", "lockBeforeSleep", "idleLockTimeout", "idleDpmsTimeout"]
         },
         {
+            "Id": "startup",
+            "Name": "Startup and privacy",
+            "Icon": "system-run",
+            "Keywords": ["startup", "autostart", "exec", "environment", "env", "screencast", "privacy", "capture", "block"],
+            "Anchors": ["startupCommands", "xdgAutostart", "sessionEnvironment", "screencastPrivacy"]
+        },
+        {
             "Id": "plugins",
             "Name": "Plugins",
             "Icon": "preferences-plugin",
+            "Visibility": "AdvancedOnly",
             "Keywords": ["plugin", "luau", "script", "sandbox", "watchdog", "memory"],
             "Anchors": ["pluginsEnabled", "pluginTimeout", "pluginMemoryCap", "pluginPaths", "pluginsDisabled"]
+        },
+        {
+            "Id": "compatibility",
+            "Name": "System and compatibility",
+            "Icon": "preferences-system",
+            "Visibility": "AdvancedOnly",
+            "Keywords": ["gpu", "scanout", "sync", "vfr", "validate", "schema", "import", "export", "watch", "reload"],
+            "Anchors": ["primaryGpu", "directScanout", "explicitSync", "vfrIdle", "configManagement", "configWatchReload", "validateConfig"]
         },
         {
             "Id": "about",
@@ -99,6 +123,8 @@
         {"Page": "cursor", "Anchor": "shakeToFind", "Title": "Shake pointer to find", "Keywords": ["shake", "find", "cursor", "enlarge"]},
         {"Page": "binds", "Anchor": "addBind", "Title": "Add key, mouse, or switch binding", "Keywords": ["bind", "shortcut", "record", "action", "submap", "mouse", "wheel", "switch", "lid"]},
         {"Page": "binds", "Anchor": "bindsList", "Title": "Configured bindings", "Keywords": ["bind", "shortcut", "command", "action", "key", "submap"]},
+        {"Page": "gestures", "Anchor": "swipe3Horizontal", "Title": "Touchpad swipe gestures", "Keywords": ["gesture", "swipe", "3-finger", "4-finger", "touchpad"]},
+        {"Page": "gestures", "Anchor": "hotCorners", "Title": "Screen hot corners", "Keywords": ["hot corner", "screen edge", "overview", "corner"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
         {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},
         {"Page": "decorations", "Anchor": "tabIndicator", "Title": "Scrolling tab indicator", "Keywords": ["tab", "indicator", "chips", "bar", "scrolling"]},
@@ -114,6 +140,11 @@
         {"Page": "session", "Anchor": "lockCommand", "Title": "Screen lock command", "Keywords": ["lock", "locker", "lambent-lock", "session"]},
         {"Page": "session", "Anchor": "idleLockTimeout", "Title": "Idle lock timeout", "Keywords": ["idle", "lock", "timeout", "power"]},
         {"Page": "session", "Anchor": "idleDpmsTimeout", "Title": "Idle display power-off", "Keywords": ["idle", "dpms", "screen off", "power"]},
-        {"Page": "plugins", "Anchor": "pluginsEnabled", "Title": "Luau compositor plugins", "Keywords": ["plugin", "luau", "script", "sandbox"]}
+        {"Page": "startup", "Anchor": "startupCommands", "Title": "Startup and autostart commands", "Keywords": ["startup", "exec-once", "autostart", "launch"]},
+        {"Page": "startup", "Anchor": "sessionEnvironment", "Title": "Session environment variables", "Keywords": ["env", "environment", "variable", "export"]},
+        {"Page": "startup", "Anchor": "screencastPrivacy", "Title": "Screencast privacy rules", "Keywords": ["screencast", "privacy", "block", "redact", "capture"]},
+        {"Page": "plugins", "Anchor": "pluginsEnabled", "Title": "Luau compositor plugins", "Keywords": ["plugin", "luau", "script", "sandbox"]},
+        {"Page": "compatibility", "Anchor": "directScanout", "Title": "Direct scanout and GPU compatibility", "Keywords": ["gpu", "direct scanout", "explicit sync", "vfr"]},
+        {"Page": "compatibility", "Anchor": "validateConfig", "Title": "Validate, import, or export configuration", "Keywords": ["validate", "schema", "import", "export", "json"]}
     ]
 }

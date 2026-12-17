@@ -1,0 +1,527 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "gesturespagecontroller.h"
+
+#include "phosphorconfigstore.h"
+
+#include <QCoreApplication>
+#include <QJsonObject>
+
+#include <algorithm>
+#include <cmath>
+
+namespace Phosphor::ControlModule {
+
+namespace {
+
+QString normalizeSwipeAction(const QString& raw, const QString& fallback)
+{
+    const QString s = raw.trimmed().toLower();
+    if (s == QLatin1String("none") || s == QLatin1String("off")) {
+        return QStringLiteral("none");
+    }
+    if (s == QLatin1String("workspace-switch") || s == QLatin1String("workspace_switch")
+        || s == QLatin1String("workspace")) {
+        return QStringLiteral("workspace-switch");
+    }
+    if (s == QLatin1String("overview")) {
+        return QStringLiteral("overview");
+    }
+    if (s == QLatin1String("scrolling-pan") || s == QLatin1String("scrolling_pan") || s == QLatin1String("pan")) {
+        return QStringLiteral("scrolling-pan");
+    }
+    return fallback;
+}
+
+QString normalizeHotCornerAction(const QString& raw, const QString& fallback)
+{
+    const QString s = raw.trimmed().toLower();
+    if (s == QLatin1String("none") || s == QLatin1String("off")) {
+        return QStringLiteral("none");
+    }
+    if (s == QLatin1String("overview")) {
+        return QStringLiteral("overview");
+    }
+    if (s == QLatin1String("workspace-next") || s == QLatin1String("workspace_next")) {
+        return QStringLiteral("workspace-next");
+    }
+    if (s == QLatin1String("workspace-prev") || s == QLatin1String("workspace_prev")) {
+        return QStringLiteral("workspace-prev");
+    }
+    if (s == QLatin1String("lock")) {
+        return QStringLiteral("lock");
+    }
+    if (s == QLatin1String("close")) {
+        return QStringLiteral("close");
+    }
+    return fallback;
+}
+
+int readClampedInt(const QJsonObject& obj, QLatin1String key, int minVal, int maxVal, int defaultVal)
+{
+    const QJsonValue v = obj.value(key);
+    if (!v.isDouble()) {
+        return defaultVal;
+    }
+    const double d = v.toDouble();
+    if (!std::isfinite(d)) {
+        return defaultVal;
+    }
+    const double clamped = std::clamp(d, static_cast<double>(minVal), static_cast<double>(maxVal));
+    return static_cast<int>(std::lround(clamped));
+}
+
+} // namespace
+
+GesturesPageController::GesturesPageController(const QString& id, PhosphorConfigStore* store, QObject* parent)
+    : PageController(id, parent)
+    , m_store(store)
+{
+    QString err;
+    State initial;
+    if (loadFromStore(initial, err)) {
+        m_saved = initial;
+    }
+    m_staged = m_saved;
+}
+
+QString GesturesPageController::swipe3Horizontal() const
+{
+    return m_staged.swipe3Horizontal;
+}
+
+void GesturesPageController::setSwipe3Horizontal(const QString& value)
+{
+    const QString norm = normalizeSwipeAction(value, m_staged.swipe3Horizontal);
+    if (m_staged.swipe3Horizontal == norm) {
+        return;
+    }
+    m_staged.swipe3Horizontal = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::swipe3Vertical() const
+{
+    return m_staged.swipe3Vertical;
+}
+
+void GesturesPageController::setSwipe3Vertical(const QString& value)
+{
+    const QString norm = normalizeSwipeAction(value, m_staged.swipe3Vertical);
+    if (m_staged.swipe3Vertical == norm) {
+        return;
+    }
+    m_staged.swipe3Vertical = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::swipe4Horizontal() const
+{
+    return m_staged.swipe4Horizontal;
+}
+
+void GesturesPageController::setSwipe4Horizontal(const QString& value)
+{
+    const QString norm = normalizeSwipeAction(value, m_staged.swipe4Horizontal);
+    if (m_staged.swipe4Horizontal == norm) {
+        return;
+    }
+    m_staged.swipe4Horizontal = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::swipe4Vertical() const
+{
+    return m_staged.swipe4Vertical;
+}
+
+void GesturesPageController::setSwipe4Vertical(const QString& value)
+{
+    const QString norm = normalizeSwipeAction(value, m_staged.swipe4Vertical);
+    if (m_staged.swipe4Vertical == norm) {
+        return;
+    }
+    m_staged.swipe4Vertical = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+int GesturesPageController::swipeDistancePx() const noexcept
+{
+    return m_staged.swipeDistancePx;
+}
+
+void GesturesPageController::setSwipeDistancePx(int value)
+{
+    const int clamped = std::clamp(value, 40, 400);
+    if (m_staged.swipeDistancePx == clamped) {
+        return;
+    }
+    m_staged.swipeDistancePx = clamped;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+bool GesturesPageController::invertHorizontal() const noexcept
+{
+    return m_staged.invertHorizontal;
+}
+
+void GesturesPageController::setInvertHorizontal(bool value)
+{
+    if (m_staged.invertHorizontal == value) {
+        return;
+    }
+    m_staged.invertHorizontal = value;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+bool GesturesPageController::invertVertical() const noexcept
+{
+    return m_staged.invertVertical;
+}
+
+void GesturesPageController::setInvertVertical(bool value)
+{
+    if (m_staged.invertVertical == value) {
+        return;
+    }
+    m_staged.invertVertical = value;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+bool GesturesPageController::dndEdgeWorkspaceSwitch() const noexcept
+{
+    return m_staged.dndEdgeWorkspaceSwitch;
+}
+
+void GesturesPageController::setDndEdgeWorkspaceSwitch(bool value)
+{
+    if (m_staged.dndEdgeWorkspaceSwitch == value) {
+        return;
+    }
+    m_staged.dndEdgeWorkspaceSwitch = value;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+int GesturesPageController::dndEdgeDelayMs() const noexcept
+{
+    return m_staged.dndEdgeDelayMs;
+}
+
+void GesturesPageController::setDndEdgeDelayMs(int value)
+{
+    const int clamped = std::clamp(value, 100, 2000);
+    if (m_staged.dndEdgeDelayMs == clamped) {
+        return;
+    }
+    m_staged.dndEdgeDelayMs = clamped;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::topLeft() const
+{
+    return m_staged.topLeft;
+}
+
+void GesturesPageController::setTopLeft(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.topLeft);
+    if (m_staged.topLeft == norm) {
+        return;
+    }
+    m_staged.topLeft = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::topRight() const
+{
+    return m_staged.topRight;
+}
+
+void GesturesPageController::setTopRight(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.topRight);
+    if (m_staged.topRight == norm) {
+        return;
+    }
+    m_staged.topRight = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::bottomLeft() const
+{
+    return m_staged.bottomLeft;
+}
+
+void GesturesPageController::setBottomLeft(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.bottomLeft);
+    if (m_staged.bottomLeft == norm) {
+        return;
+    }
+    m_staged.bottomLeft = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+QString GesturesPageController::bottomRight() const
+{
+    return m_staged.bottomRight;
+}
+
+void GesturesPageController::setBottomRight(const QString& value)
+{
+    const QString norm = normalizeHotCornerAction(value, m_staged.bottomRight);
+    if (m_staged.bottomRight == norm) {
+        return;
+    }
+    m_staged.bottomRight = norm;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+int GesturesPageController::hotCornerDelayMs() const noexcept
+{
+    return m_staged.hotCornerDelayMs;
+}
+
+void GesturesPageController::setHotCornerDelayMs(int value)
+{
+    const int clamped = std::clamp(value, 0, 2000);
+    if (m_staged.hotCornerDelayMs == clamped) {
+        return;
+    }
+    m_staged.hotCornerDelayMs = clamped;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+int GesturesPageController::hotCornerBarrierPx() const noexcept
+{
+    return m_staged.hotCornerBarrierPx;
+}
+
+void GesturesPageController::setHotCornerBarrierPx(int value)
+{
+    const int clamped = std::clamp(value, 0, 64);
+    if (m_staged.hotCornerBarrierPx == clamped) {
+        return;
+    }
+    m_staged.hotCornerBarrierPx = clamped;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+bool GesturesPageController::isDirty() const
+{
+    return m_dirty;
+}
+
+bool GesturesPageController::supportsReset() const
+{
+    return true;
+}
+
+void GesturesPageController::apply()
+{
+    if (!m_dirty) {
+        Q_EMIT applyResult(true, QString());
+        return;
+    }
+    if (!m_store) {
+        Q_EMIT applyResult(false, QCoreApplication::translate("phosphor", "Configuration store is unavailable."));
+        return;
+    }
+
+    QString err;
+    const State target = m_staged;
+    const State defaults{};
+    const bool ok = m_store->mutateRoot(
+        [&target, &defaults](QJsonObject& root) {
+            QJsonObject obj = root.value(QLatin1String("gestures")).toObject();
+            auto setOrRemoveStr = [&](QLatin1String key, const QString& val, const QString& defVal) {
+                if (val == defVal) {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key, val);
+                }
+            };
+            auto setOrRemoveInt = [&](QLatin1String key, int val, int defVal) {
+                if (val == defVal) {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key, val);
+                }
+            };
+            auto setOrRemoveBool = [&](QLatin1String key, bool val, bool defVal) {
+                if (val == defVal) {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key, val);
+                }
+            };
+
+            setOrRemoveStr(QLatin1String("swipe3Horizontal"), target.swipe3Horizontal, defaults.swipe3Horizontal);
+            setOrRemoveStr(QLatin1String("swipe3Vertical"), target.swipe3Vertical, defaults.swipe3Vertical);
+            setOrRemoveStr(QLatin1String("swipe4Horizontal"), target.swipe4Horizontal, defaults.swipe4Horizontal);
+            setOrRemoveStr(QLatin1String("swipe4Vertical"), target.swipe4Vertical, defaults.swipe4Vertical);
+            setOrRemoveInt(QLatin1String("swipeDistancePx"), target.swipeDistancePx, defaults.swipeDistancePx);
+            setOrRemoveBool(QLatin1String("invertHorizontal"), target.invertHorizontal, defaults.invertHorizontal);
+            setOrRemoveBool(QLatin1String("invertVertical"), target.invertVertical, defaults.invertVertical);
+            setOrRemoveBool(QLatin1String("dndEdgeWorkspaceSwitch"), target.dndEdgeWorkspaceSwitch,
+                            defaults.dndEdgeWorkspaceSwitch);
+            setOrRemoveInt(QLatin1String("dndEdgeDelayMs"), target.dndEdgeDelayMs, defaults.dndEdgeDelayMs);
+            setOrRemoveInt(QLatin1String("hotCornerDelayMs"), target.hotCornerDelayMs, defaults.hotCornerDelayMs);
+            setOrRemoveInt(QLatin1String("hotCornerBarrierPx"), target.hotCornerBarrierPx, defaults.hotCornerBarrierPx);
+
+            QJsonObject hc = obj.value(QLatin1String("hotCorners")).toObject();
+            auto setCorner = [&](QLatin1String key, const QString& val, const QString& defVal) {
+                obj.remove(key);
+                if (val == defVal) {
+                    hc.remove(key);
+                } else {
+                    hc.insert(key, val);
+                }
+            };
+            setCorner(QLatin1String("topLeft"), target.topLeft, defaults.topLeft);
+            setCorner(QLatin1String("topRight"), target.topRight, defaults.topRight);
+            setCorner(QLatin1String("bottomLeft"), target.bottomLeft, defaults.bottomLeft);
+            setCorner(QLatin1String("bottomRight"), target.bottomRight, defaults.bottomRight);
+            if (hc.isEmpty()) {
+                obj.remove(QLatin1String("hotCorners"));
+            } else {
+                obj.insert(QLatin1String("hotCorners"), hc);
+            }
+
+            if (obj.isEmpty()) {
+                root.remove(QLatin1String("gestures"));
+            } else {
+                root.insert(QLatin1String("gestures"), obj);
+            }
+        },
+        QStringLiteral("gestures"), err);
+
+    if (!ok) {
+        Q_EMIT applyResult(false, err);
+        return;
+    }
+
+    m_saved = m_staged;
+    updateDirty();
+    m_store->scheduleReload(false);
+    Q_EMIT applyResult(true, QString());
+}
+
+void GesturesPageController::discard()
+{
+    State reloaded;
+    QString err;
+    if (!loadFromStore(reloaded, err)) {
+        Q_EMIT discardResult(false, err);
+        return;
+    }
+    const bool changed = !(m_staged == reloaded);
+    m_saved = reloaded;
+    m_staged = m_saved;
+    updateDirty();
+    if (changed) {
+        Q_EMIT stateChanged();
+    }
+    Q_EMIT discardResult(true, QString());
+}
+
+void GesturesPageController::resetToDefaults()
+{
+    const State defaults{};
+    if (m_staged == defaults) {
+        return;
+    }
+    m_staged = defaults;
+    updateDirty();
+    Q_EMIT stateChanged();
+}
+
+bool GesturesPageController::loadFromStore(State& outState, QString& errorOut) const
+{
+    outState = State{};
+    if (!m_store) {
+        errorOut = QCoreApplication::translate("phosphor", "Configuration store is unavailable.");
+        return false;
+    }
+    QJsonObject obj;
+    if (!m_store->readSectionObject(QStringLiteral("gestures"), obj, errorOut)) {
+        return false;
+    }
+    if (obj.value(QLatin1String("swipe3Horizontal")).isString()) {
+        outState.swipe3Horizontal =
+            normalizeSwipeAction(obj.value(QLatin1String("swipe3Horizontal")).toString(), outState.swipe3Horizontal);
+    }
+    if (obj.value(QLatin1String("swipe3Vertical")).isString()) {
+        outState.swipe3Vertical =
+            normalizeSwipeAction(obj.value(QLatin1String("swipe3Vertical")).toString(), outState.swipe3Vertical);
+    }
+    if (obj.value(QLatin1String("swipe4Horizontal")).isString()) {
+        outState.swipe4Horizontal =
+            normalizeSwipeAction(obj.value(QLatin1String("swipe4Horizontal")).toString(), outState.swipe4Horizontal);
+    }
+    if (obj.value(QLatin1String("swipe4Vertical")).isString()) {
+        outState.swipe4Vertical =
+            normalizeSwipeAction(obj.value(QLatin1String("swipe4Vertical")).toString(), outState.swipe4Vertical);
+    }
+    outState.swipeDistancePx = readClampedInt(obj, QLatin1String("swipeDistancePx"), 40, 400, outState.swipeDistancePx);
+    if (obj.value(QLatin1String("invertHorizontal")).isBool()) {
+        outState.invertHorizontal = obj.value(QLatin1String("invertHorizontal")).toBool();
+    }
+    if (obj.value(QLatin1String("invertVertical")).isBool()) {
+        outState.invertVertical = obj.value(QLatin1String("invertVertical")).toBool();
+    }
+    if (obj.value(QLatin1String("dndEdgeWorkspaceSwitch")).isBool()) {
+        outState.dndEdgeWorkspaceSwitch = obj.value(QLatin1String("dndEdgeWorkspaceSwitch")).toBool();
+    }
+    outState.dndEdgeDelayMs = readClampedInt(obj, QLatin1String("dndEdgeDelayMs"), 100, 2000, outState.dndEdgeDelayMs);
+    outState.hotCornerDelayMs =
+        readClampedInt(obj, QLatin1String("hotCornerDelayMs"), 0, 2000, outState.hotCornerDelayMs);
+    outState.hotCornerBarrierPx =
+        readClampedInt(obj, QLatin1String("hotCornerBarrierPx"), 0, 64, outState.hotCornerBarrierPx);
+
+    const QJsonObject hc =
+        obj.value(QLatin1String("hotCorners")).isObject() ? obj.value(QLatin1String("hotCorners")).toObject() : obj;
+    if (hc.value(QLatin1String("topLeft")).isString()) {
+        outState.topLeft = normalizeHotCornerAction(hc.value(QLatin1String("topLeft")).toString(), outState.topLeft);
+    }
+    if (hc.value(QLatin1String("topRight")).isString()) {
+        outState.topRight = normalizeHotCornerAction(hc.value(QLatin1String("topRight")).toString(), outState.topRight);
+    }
+    if (hc.value(QLatin1String("bottomLeft")).isString()) {
+        outState.bottomLeft =
+            normalizeHotCornerAction(hc.value(QLatin1String("bottomLeft")).toString(), outState.bottomLeft);
+    }
+    if (hc.value(QLatin1String("bottomRight")).isString()) {
+        outState.bottomRight =
+            normalizeHotCornerAction(hc.value(QLatin1String("bottomRight")).toString(), outState.bottomRight);
+    }
+    return true;
+}
+
+void GesturesPageController::updateDirty()
+{
+    const bool nextDirty = !(m_staged == m_saved);
+    if (m_dirty == nextDirty) {
+        return;
+    }
+    m_dirty = nextDirty;
+    Q_EMIT dirtyChanged();
+}
+
+} // namespace Phosphor::ControlModule

@@ -366,7 +366,7 @@ void ExtImageCopyCaptureGlobal::updateCursorSessionState(CursorSession& cs, bool
         logicalPixelW = swapped ? oh->pixelHeight : oh->pixelWidth;
         logicalPixelH = swapped ? oh->pixelWidth : oh->pixelHeight;
     } else if (cs.sourceKind == SourceKind::Toplevel) {
-        if (m_compositor->isSessionLocked()) {
+        if (m_compositor->isSessionLocked() || m_compositor->isViewBlockedFromScreencast(cs.view)) {
             if (cs.entered) {
                 cs.entered = false;
                 ext_image_copy_capture_cursor_session_v1_send_leave(cs.resource);
@@ -725,6 +725,34 @@ void ExtImageCopyCaptureGlobal::onSessionLockChanged(bool /*locked*/)
     }
 }
 
+void ExtImageCopyCaptureGlobal::onScreencastPolicyChanged()
+{
+    for (auto& [res, cs] : m_cursorSessions) {
+        if (cs && !cs->stopped) {
+            updateCursorSessionState(*cs, /*forceNotify=*/false);
+        }
+    }
+    bool anyDirty = false;
+    for (auto& [res, s] : m_sessions) {
+        if (s && !s->stopped && (s->kind == SourceKind::Toplevel || s->kind == SourceKind::Output)) {
+            s->dirty = true;
+            s->pendingDamage.add(RectI{0, 0, s->width, s->height});
+            anyDirty = true;
+        }
+    }
+    for (auto& [res, f] : m_frames) {
+        if (f && f->session && !f->session->resource && !f->session->stopped
+            && (f->session->kind == SourceKind::Toplevel || f->session->kind == SourceKind::Output)) {
+            f->session->dirty = true;
+            f->session->pendingDamage.add(RectI{0, 0, f->session->width, f->session->height});
+            anyDirty = true;
+        }
+    }
+    if (anyDirty && m_compositor && hasPendingCaptures()) {
+        m_compositor->scheduleCaptureTick();
+    }
+}
+
 bool ExtImageCopyCaptureGlobal::hasPendingCaptures() const noexcept
 {
     for (const auto& [res, f] : m_frames) {
@@ -811,10 +839,122 @@ void ExtImageCopyCaptureGlobal::fulfillPendingFrames(std::uint64_t presentTimeNs
             if (hooks.captureOutputRgba) {
                 capturedOk = hooks.captureOutputRgba(hooks.userData, session.output, session.paintCursors,
                                                      m_pixelStaging.data(), bw, bh, bw * 4);
+                if (capturedOk && !m_compositor->isSessionLocked() && !m_compositor->screencastBlockAppIds().empty()) {
+                    if (const OutputHot* const oh = m_compositor->outputs().hot(session.output);
+                        oh && !oh->logicalGeometry.isEmpty()) {
+                        const bool streamActive = m_compositor->isWorkspaceStreamActiveForOutput(session.output);
+                        const bool zoomedOrAnimated =
+                            m_compositor->accessibilityState().zoomFactor > 1.0f || m_compositor->hasActiveEffects();
+                        bool anyBlockedPresent = false;
+                        for (const ViewId vid : m_compositor->views().ids()) {
+                            const ViewHot* const vh = m_compositor->views().hot(vid);
+                            if (!vh || !vh->mapped || !m_compositor->isViewBlockedFromScreencast(vid)) {
+                                continue;
+                            }
+                            if (streamActive || m_compositor->isViewVisibleOnActiveWorkspace(vid)
+                                || m_compositor->hasActiveMinimizeTransform(vid)) {
+                                anyBlockedPresent = true;
+                                break;
+                            }
+                        }
+                        if (anyBlockedPresent && (streamActive || zoomedOrAnimated)) {
+                            std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
+                            for (std::size_t i = 3; i < neededBytes; i += 4) {
+                                m_pixelStaging[i] = 0xFFu;
+                            }
+                        } else if (anyBlockedPresent) {
+                            const double scale = oh->fractionalScale > 0.0 ? oh->fractionalScale : 1.0;
+                            const bool swapped = isTransformAxesSwapped(oh->transform);
+                            const std::int32_t logicalPixelW = swapped ? bh : bw;
+                            const std::int32_t logicalPixelH = swapped ? bw : bh;
+                            auto redactLogicalRect = [&](const RectI& rect) {
+                                if (rect.isEmpty() || !rect.intersects(oh->logicalGeometry)) {
+                                    return;
+                                }
+                                const RectI clipped = rect.intersected(oh->logicalGeometry);
+                                const std::int32_t lx0 =
+                                    std::clamp(static_cast<std::int32_t>(std::floor(
+                                                   static_cast<double>(clipped.x - oh->logicalGeometry.x) * scale)),
+                                               0, logicalPixelW);
+                                const std::int32_t ly0 =
+                                    std::clamp(static_cast<std::int32_t>(std::floor(
+                                                   static_cast<double>(clipped.y - oh->logicalGeometry.y) * scale)),
+                                               0, logicalPixelH);
+                                const std::int32_t lx1 = std::clamp(
+                                    static_cast<std::int32_t>(std::ceil(
+                                        static_cast<double>(clipped.right64() - oh->logicalGeometry.x) * scale)),
+                                    0, logicalPixelW);
+                                const std::int32_t ly1 = std::clamp(
+                                    static_cast<std::int32_t>(std::ceil(
+                                        static_cast<double>(clipped.bottom64() - oh->logicalGeometry.y) * scale)),
+                                    0, logicalPixelH);
+                                const RectI phys = transformLogicalPixelsToPhysical(
+                                    RectI::fromEdges(lx0, ly0, lx1, ly1), logicalPixelW, logicalPixelH, oh->transform);
+                                const std::int32_t x0 = std::clamp(phys.x, 0, bw);
+                                const std::int32_t y0 = std::clamp(phys.y, 0, bh);
+                                const std::int32_t x1 = std::clamp(static_cast<std::int32_t>(phys.right64()), 0, bw);
+                                const std::int32_t y1 = std::clamp(static_cast<std::int32_t>(phys.bottom64()), 0, bh);
+                                for (std::int32_t py = y0; py < y1; ++py) {
+                                    std::uint8_t* const row = m_pixelStaging.data()
+                                        + static_cast<std::size_t>(py) * static_cast<std::size_t>(bw) * 4u;
+                                    for (std::int32_t px = x0; px < x1; ++px) {
+                                        row[static_cast<std::size_t>(px) * 4u + 0u] = 0u;
+                                        row[static_cast<std::size_t>(px) * 4u + 1u] = 0u;
+                                        row[static_cast<std::size_t>(px) * 4u + 2u] = 0u;
+                                        row[static_cast<std::size_t>(px) * 4u + 3u] = 0xFFu;
+                                    }
+                                }
+                            };
+                            for (const ViewId vid : m_compositor->views().ids()) {
+                                const ViewHot* const vh = m_compositor->views().hot(vid);
+                                if (!vh || !vh->mapped || !m_compositor->isViewVisibleOnActiveWorkspace(vid)
+                                    || !m_compositor->isViewBlockedFromScreencast(vid)) {
+                                    continue;
+                                }
+                                redactLogicalRect(m_compositor->viewFrameGeometry(vid));
+                            }
+                            for (const XdgPopupId pid : m_compositor->xdgPopups().ids()) {
+                                const XdgPopupHot* const ph = m_compositor->xdgPopups().hot(pid);
+                                if (!ph) {
+                                    continue;
+                                }
+                                const SurfaceHot* const sh = m_compositor->surfaces().hot(ph->surface);
+                                if (!sh || !sh->committed.mapped) {
+                                    continue;
+                                }
+                                XdgSurfaceId ancXdg = ph->parentXdgSurface;
+                                bool blockedOwner = false;
+                                for (int depth = 0; depth < 8 && ancXdg.isValid(); ++depth) {
+                                    const XdgSurfaceHot* const xsh = m_compositor->xdgSurfaces().hot(ancXdg);
+                                    if (!xsh) {
+                                        break;
+                                    }
+                                    if (xsh->toplevel.isValid()) {
+                                        if (const XdgToplevelHot* const tl =
+                                                m_compositor->xdgToplevels().hot(xsh->toplevel)) {
+                                            blockedOwner = m_compositor->isViewBlockedFromScreencast(tl->view);
+                                        }
+                                        break;
+                                    }
+                                    if (xsh->popup.isValid()) {
+                                        if (const XdgPopupHot* const pph = m_compositor->xdgPopups().hot(xsh->popup)) {
+                                            ancXdg = pph->parentXdgSurface;
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                if (blockedOwner) {
+                                    redactLogicalRect(m_compositor->scene().globalGeometry(sh->contentNode));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else if (session.kind == SourceKind::Toplevel) {
-            if (m_compositor->isSessionLocked()) {
-                // Session lock privacy invariant: never expose user toplevel contents while locked.
+            if (m_compositor->isSessionLocked() || m_compositor->isViewBlockedFromScreencast(session.view)) {
+                // Privacy invariant: never expose user toplevel contents while locked or blocked from screencast.
                 for (std::size_t i = 3; i < neededBytes; i += 4) {
                     m_pixelStaging[i] = 0xFFu;
                 }

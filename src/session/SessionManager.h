@@ -4,6 +4,8 @@
 #pragma once
 
 #include <QDBusContext>
+#include <QList>
+#include <QMap>
 #include <QObject>
 #include <QProcessEnvironment>
 #include <QString>
@@ -52,6 +54,7 @@ struct SessionManagerOptions
 
     bool exportEnvironment = false;
     bool enableAutostart = false;
+    bool enableStartupCommands = false;
     bool connectLogind = false;
     bool enableScreenSaverBridge = false;
 
@@ -155,6 +158,29 @@ public:
         return m_options.cursorSize;
     }
 
+    /// True when @p name is a valid POSIX environment variable name not reserved by core session state.
+    [[nodiscard]] static bool isValidUserEnvironmentName(const QString& name) noexcept;
+
+    /// Update custom user environment variables exported to child processes and session activation.
+    void setExtraEnvironment(const QMap<QString, QString>& env);
+    [[nodiscard]] QMap<QString, QString> extraEnvironment() const
+    {
+        return m_extraEnvironment;
+    }
+
+    /// Update startup (execOnce) and reload (execOnReload) command lists.
+    void setStartupCommands(const QList<QStringList>& execOnce, const QList<QStringList>& execOnReload);
+    void setXdgAutostartEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool xdgAutostartEnabled() const noexcept
+    {
+        return m_xdgAutostartPreference;
+    }
+
+    /// Launch configured execOnce commands (at most once per session) and execOnReload commands.
+    void runStartupCommands();
+    /// Launch configured execOnReload commands after a live configuration reload.
+    void runReloadCommands();
+
     /// Spawn the configured lock client (or report true if already locked).
     bool requestLock();
 
@@ -238,6 +264,7 @@ private:
     void unsetActivationEnvironment();
     void unsetX11ActivationEnvironment();
     void unsetCursorThemeActivationEnvironment();
+    void unsetExtraActivationEnvironment(const QStringList& keys, std::function<void()> onFinished = {});
     void launchAutostartEntries();
     void setupLogind();
     void teardownLogind();
@@ -269,6 +296,11 @@ private:
     std::int32_t m_syncedIdleLockSec = -1;
     std::int32_t m_syncedIdleDpmsSec = -1;
     bool m_dpmsOffByIdle = false;
+    bool m_xdgAutostartPreference = true;
+    bool m_execOnceRan = false;
+    QMap<QString, QString> m_extraEnvironment;
+    QList<QStringList> m_execOnceCommands;
+    QList<QStringList> m_execOnReloadCommands;
     std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverInhibits;
 
     QTimer m_sleepLockTimer;

@@ -56,6 +56,7 @@ public:
     void onViewClosed(ViewId viewId);
     void onCursorUpdated();
     void onSessionLockChanged(bool locked);
+    void onScreencastPolicyChanged();
 
     [[nodiscard]] bool hasPendingCaptures() const noexcept;
     void fulfillPendingFrames(std::uint64_t presentTimeNs);

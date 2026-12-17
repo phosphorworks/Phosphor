@@ -6,9 +6,11 @@
 #include "aboutpagecontroller.h"
 #include "accessibilitypagecontroller.h"
 #include "bindspagecontroller.h"
+#include "compatibilitypagecontroller.h"
 #include "cursorpagecontroller.h"
 #include "decorationspagecontroller.h"
 #include "effectspagecontroller.h"
+#include "gesturespagecontroller.h"
 #include "inputpagecontroller.h"
 #include "outputspagecontroller.h"
 #include "phosphorconfigstore.h"
@@ -16,6 +18,7 @@
 #include "phosphormodulelogging.h"
 #include "pluginspagecontroller.h"
 #include "sessionpagecontroller.h"
+#include "startuppagecontroller.h"
 #include "xwaylandpagecontroller.h"
 
 #include <PhosphorConfig/JsonBackend.h>
@@ -62,6 +65,11 @@ QString PhosphorComposition::bindsPageId()
     return QStringLiteral("binds");
 }
 
+QString PhosphorComposition::gesturesPageId()
+{
+    return QStringLiteral("gestures");
+}
+
 QString PhosphorComposition::decorationsPageId()
 {
     return QStringLiteral("decorations");
@@ -87,9 +95,19 @@ QString PhosphorComposition::sessionPageId()
     return QStringLiteral("session");
 }
 
+QString PhosphorComposition::startupPageId()
+{
+    return QStringLiteral("startup");
+}
+
 QString PhosphorComposition::pluginsPageId()
 {
     return QStringLiteral("plugins");
+}
+
+QString PhosphorComposition::compatibilityPageId()
+{
+    return QStringLiteral("compatibility");
 }
 
 QString PhosphorComposition::aboutPageId()
@@ -123,15 +141,33 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_input = new InputPageController(context.pageId(inputPageId()), m_store, m_ipc, this);
     m_cursor = new CursorPageController(context.pageId(cursorPageId()), m_store, m_ipc, this);
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
+    m_gestures = new GesturesPageController(context.pageId(gesturesPageId()), m_store, this);
     m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
     m_accessibility = new AccessibilityPageController(context.pageId(accessibilityPageId()), m_store, m_ipc, this);
     m_xwayland = new XwaylandPageController(context.pageId(xwaylandPageId()), m_store, this);
     m_session = new SessionPageController(context.pageId(sessionPageId()), m_store, m_ipc, this);
+    m_startup = new StartupPageController(context.pageId(startupPageId()), m_store, this);
     m_plugins = new PluginsPageController(context.pageId(pluginsPageId()), m_store, m_ipc, this);
+    m_compatibility = new CompatibilityPageController(context.pageId(compatibilityPageId()), m_store, m_ipc, this);
     m_about = new AboutPageController(m_aboutScopedId, this);
 
     connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, &PhosphorComposition::refreshConnectionNotice);
+    connect(m_store, &PhosphorConfigStore::fileWritten, this, [this](const QString& section) {
+        if (section != QLatin1String("import")) {
+            return;
+        }
+        // Refresh every sibling page controller after a full config import.
+        PhosphorControl::PageController* const siblings[] = {
+            m_outputs, m_input,         m_cursor,   m_binds,   m_gestures, m_decorations,
+            m_effects, m_accessibility, m_xwayland, m_session, m_startup,  m_plugins,
+        };
+        for (PhosphorControl::PageController* ctrl : siblings) {
+            if (ctrl) {
+                ctrl->discard();
+            }
+        }
+    });
     m_ipc->start();
     refreshConnectionNotice();
 
@@ -139,12 +175,15 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(inputPageId(), m_input, qmlSource("InputPage.qml"));
     context.registerPage(cursorPageId(), m_cursor, qmlSource("CursorPage.qml"));
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
+    context.registerPage(gesturesPageId(), m_gestures, qmlSource("GesturesPage.qml"));
     context.registerPage(decorationsPageId(), m_decorations, qmlSource("DecorationsPage.qml"));
     context.registerPage(effectsPageId(), m_effects, qmlSource("EffectsPage.qml"));
     context.registerPage(accessibilityPageId(), m_accessibility, qmlSource("AccessibilityPage.qml"));
     context.registerPage(xwaylandPageId(), m_xwayland, qmlSource("XwaylandPage.qml"));
     context.registerPage(sessionPageId(), m_session, qmlSource("SessionPage.qml"));
+    context.registerPage(startupPageId(), m_startup, qmlSource("StartupPage.qml"));
     context.registerPage(pluginsPageId(), m_plugins, qmlSource("PluginsPage.qml"));
+    context.registerPage(compatibilityPageId(), m_compatibility, qmlSource("CompatibilityPage.qml"));
     context.registerPage(aboutPageId(), m_about, qmlSource("AboutPage.qml"));
     context.registerNotice(m_connectionNotice);
 }

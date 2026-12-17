@@ -11,6 +11,8 @@
 #include <core/Input.h>
 #include <xwayland/XwaylandTypes.h>
 
+#include <QList>
+#include <QMap>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
@@ -59,6 +61,19 @@ struct PluginsConfig
     std::int32_t memoryCapMiB = kDefaultMemoryCapMiB;
 };
 
+struct StartupConfig
+{
+    QList<QStringList> execOnce;
+    QList<QStringList> execOnReload;
+    bool xdgAutostart = true;
+    QMap<QString, QString> environment;
+};
+
+struct PrivacyConfig
+{
+    QStringList screencastBlockAppIds;
+};
+
 struct OutputConfigEntry
 {
     QString name;
@@ -96,6 +111,7 @@ struct PhosphorConfigData
     KeyboardConfig keyboard{};
     InputDeviceConfigs inputDevices{};
     CursorConfig cursor{};
+    GestureConfig gestures{};
     std::vector<ConfigBindEntry> binds;
 
     XwaylandScaleMode xwaylandScaleMode = XwaylandScaleMode::AppScale;
@@ -105,6 +121,10 @@ struct PhosphorConfigData
     bool lockBeforeSleep = true;
     std::int32_t idleLockTimeoutSec = 300;
     std::int32_t idleDpmsTimeoutSec = 600;
+    StartupConfig startup{};
+    PrivacyConfig privacy{};
+    RenderCompatibilityConfig render{};
+    bool configWatchReload = true;
 
     EffectsConfig effects{[]() {
         EffectsConfig cfg{};
@@ -175,6 +195,15 @@ public:
 
     /// Serialize active config state for the `config.list` IPC verb.
     [[nodiscard]] QVariantMap toVariantMap() const;
+
+    /// Validate a config JSON file (defaults to m_configPath) and return structured diagnostics.
+    [[nodiscard]] QVariantMap validateFile(const QString& path = {}) const;
+
+    /// Validate raw config JSON bytes and return structured diagnostics.
+    [[nodiscard]] static QVariantMap validateJsonBytes(const QByteArray& bytes, const QString& sourceLabel = {});
+
+    /// Return a structured JSON Schema describing all supported Phosphor config sections.
+    [[nodiscard]] static QVariantMap configSchema();
 
 private:
     QString m_configPath;

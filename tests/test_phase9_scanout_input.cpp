@@ -1085,6 +1085,7 @@ private Q_SLOTS:
     void inputOverridesPressureCurveAndXcursorParser();
     void focusKeyboardAndCursorPoliciesRuntime();
     void bindingsActionsFlagsSubmapsAndSwitches();
+    void gesturesHotCornersScreencastPrivacyAndDirectScanoutToggle();
 };
 
 void TestPhase9ScanoutInput::blackBackgroundElisionAndIneligibility()
@@ -2602,6 +2603,181 @@ void TestPhase9ScanoutInput::bindingsActionsFlagsSubmapsAndSwitches()
     comp.executeBindAction("zoom-reset");
     QCOMPARE(comp.accessibilityState().zoomFactor, 1.0f);
     comp.setSessionLocked(false);
+
+    comp.setClockOverrideNs(std::nullopt);
+    comp.shutdown();
+}
+
+void TestPhase9ScanoutInput::gesturesHotCornersScreencastPrivacyAndDirectScanoutToggle()
+{
+    // 1. Enum parsers.
+    SwipeGestureAction sw = SwipeGestureAction::None;
+    QVERIFY(parseSwipeGestureAction("workspace-switch", sw));
+    QCOMPARE(sw, SwipeGestureAction::WorkspaceSwitch);
+    QVERIFY(parseSwipeGestureAction("overview", sw));
+    QCOMPARE(sw, SwipeGestureAction::Overview);
+    QVERIFY(parseSwipeGestureAction("scrolling-pan", sw));
+    QCOMPARE(sw, SwipeGestureAction::ScrollingPan);
+    QVERIFY(!parseSwipeGestureAction("bogus", sw));
+
+    HotCornerAction hc = HotCornerAction::None;
+    QVERIFY(parseHotCornerAction("overview", hc));
+    QCOMPARE(hc, HotCornerAction::Overview);
+    QVERIFY(parseHotCornerAction("workspace-next", hc));
+    QCOMPARE(hc, HotCornerAction::WorkspaceNext);
+    QVERIFY(!parseHotCornerAction("bogus", hc));
+
+    // 2. Runtime compositor: 4-finger swipe overview + workspace switch, hot corner with delay + latch,
+    // screencast app-ID matching, and direct scanout toggle.
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1920;
+    spec.height = 1080;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-tier2c"));
+
+    WorkspaceGridConfig grid{};
+    grid.rows = 1;
+    grid.columns = 3;
+    comp.setWorkspaceGridConfig(grid);
+    (void)comp.createWorkspace("ws-2");
+    (void)comp.createWorkspace("ws-3");
+    const WorkspaceId ws0 = comp.activeWorkspace();
+
+    GestureConfig gcfg;
+    gcfg.swipe4Horizontal = SwipeGestureAction::WorkspaceSwitch;
+    gcfg.swipe4Vertical = SwipeGestureAction::Overview;
+    gcfg.swipeDistancePx = 80;
+    gcfg.topLeft = HotCornerAction::Overview;
+    gcfg.hotCornerDelayMs = 100;
+    gcfg.hotCornerBarrierPx = 10;
+    comp.setGestureConfig(gcfg);
+
+    // 4-finger horizontal swipe switches workspace.
+    comp.injectPointerSwipeBegin(10, 4);
+    comp.injectPointerSwipeUpdate(15, 100.0, 5.0);
+    comp.injectPointerSwipeEnd(20, false);
+    QVERIFY(comp.activeWorkspace() != ws0);
+
+    // 4-finger vertical swipe toggles overview on, and a second 4-finger swipe toggles overview back off.
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+    comp.injectPointerSwipeBegin(30, 4);
+    comp.injectPointerSwipeUpdate(35, 0.0, -100.0);
+    comp.injectPointerSwipeEnd(40, false);
+    QCOMPARE(comp.isWorkspaceOverview(), true);
+
+    comp.injectPointerSwipeBegin(42, 4);
+    comp.injectPointerSwipeUpdate(45, 0.0, 100.0);
+    comp.injectPointerSwipeEnd(48, false);
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+
+    // Swipe axis lock: once horizontal axis locks (>20px), subsequent vertical drift does not toggle overview.
+    const WorkspaceId wsBeforeAxisLock = comp.activeWorkspace();
+    comp.injectPointerSwipeBegin(49, 4);
+    comp.injectPointerSwipeUpdate(50, -35.0, 2.0);
+    comp.injectPointerSwipeUpdate(51, -60.0, -150.0);
+    comp.injectPointerSwipeEnd(52, false);
+    QVERIFY(comp.activeWorkspace() != wsBeforeAxisLock);
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+
+    // Hot corner (top-left) fires after 100ms delay, latches until pointer leaves corner.
+    std::uint64_t t = 10'000'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.injectPointerMotionAbsolute(50, 2.0, 2.0);
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+    t += 60'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+    t += 60'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.isWorkspaceOverview(), true);
+
+    // Turning overview off while still in corner does NOT re-trigger while latched.
+    comp.setWorkspaceOverview(false);
+    t += 200'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.injectPointerMotionAbsolute(60, 3.0, 3.0);
+    comp.advanceInputTimers(t + 200'000'000ULL);
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+
+    // Leaving corner and re-entering re-arms hot corner; VT switch (releaseAllPressedInput) cancels pending dwell.
+    comp.injectPointerMotionAbsolute(70, 500.0, 500.0);
+    t += 500'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.injectPointerMotionAbsolute(75, 1.0, 1.0);
+    comp.releaseAllPressedInput(76);
+    t += 200'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+
+    // Re-enter after VT switch -> fires cleanly.
+    comp.injectPointerMotionAbsolute(78, 500.0, 500.0);
+    comp.injectPointerMotionAbsolute(80, 1.0, 1.0);
+    t += 150'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.isWorkspaceOverview(), true);
+    comp.setWorkspaceOverview(false);
+
+    // Session lock suppresses hot-corner triggers.
+    comp.injectPointerMotionAbsolute(82, 500.0, 500.0);
+    comp.setSessionLocked(true);
+    comp.injectPointerMotionAbsolute(83, 1.0, 1.0);
+    t += 200'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.isWorkspaceOverview(), false);
+    comp.setSessionLocked(false);
+
+    // Direct scanout and explicit-sync compatibility toggles.
+    RenderCompatibilityConfig rc;
+    rc.directScanout = false;
+    rc.explicitSync = false;
+    rc.vfrIdle = true;
+    rc.primaryGpu = "/dev/dri/card0";
+    comp.setRenderCompatibilityConfig(rc);
+    QCOMPARE(comp.renderCompatibilityConfig().directScanout, false);
+    QCOMPARE(comp.renderCompatibilityConfig().explicitSync, false);
+    QCOMPARE(comp.renderCompatibilityConfig().vfrIdle, true);
+    const OutputId oid = comp.outputs().ids().front();
+    QCOMPARE(comp.evaluateOutputDirectScanout(oid).status, DirectScanoutStatus::Ineligible);
+
+    // When explicitSync is false, filterGlobal hides wp_linux_drm_syncobj_manager_v1 from new clients.
+    {
+        wl_display* syncClientDisp = wl_display_connect(comp.display().socketName().c_str());
+        QVERIFY(syncClientDisp != nullptr);
+        bool sawSyncObj = false;
+        static const wl_registry_listener kSyncCheckListener = {
+            .global =
+                [](void* data, wl_registry*, std::uint32_t, const char* iface, std::uint32_t) {
+                    if (std::strcmp(iface, "wp_linux_drm_syncobj_manager_v1") == 0) {
+                        *static_cast<bool*>(data) = true;
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry* syncReg = wl_display_get_registry(syncClientDisp);
+        wl_registry_add_listener(syncReg, &kSyncCheckListener, &sawSyncObj);
+        pumpWayland(comp, syncClientDisp);
+        QCOMPARE(sawSyncObj, false);
+        wl_registry_destroy(syncReg);
+        wl_display_disconnect(syncClientDisp);
+    }
+
+    // Screencast privacy app-ID blocking (case-insensitive substring).
+    const SurfaceId s1 = comp.createSurface(nullptr);
+    const ViewId v1 =
+        comp.createXwaylandView(s1, RectI{0, 0, 400, 300}, "Secrets", "org.keepassxc.KeePassXC", ViewSizeHints{});
+    QVERIFY(v1.isValid());
+    QCOMPARE(comp.isViewBlockedFromScreencast(v1), false);
+    comp.setScreencastBlockAppIds({"keepassxc"});
+    QCOMPARE(comp.isViewBlockedFromScreencast(v1), true);
 
     comp.setClockOverrideNs(std::nullopt);
     comp.shutdown();

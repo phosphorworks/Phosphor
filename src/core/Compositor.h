@@ -1239,6 +1239,22 @@ public:
     void setTabletConfig(const TabletConfig& config);
     void setFocusConfig(const FocusConfig& config);
     void setCursorConfig(const CursorConfig& config);
+    void setGestureConfig(const GestureConfig& config);
+    [[nodiscard]] const GestureConfig& gestureConfig() const noexcept
+    {
+        return m_input.gestureConfig();
+    }
+    void setScreencastBlockAppIds(std::vector<std::string> patterns);
+    [[nodiscard]] const std::vector<std::string>& screencastBlockAppIds() const noexcept
+    {
+        return m_screencastBlockAppIds;
+    }
+    [[nodiscard]] bool isViewBlockedFromScreencast(ViewId viewId) const noexcept;
+    void setRenderCompatibilityConfig(const RenderCompatibilityConfig& config);
+    [[nodiscard]] const RenderCompatibilityConfig& renderCompatibilityConfig() const noexcept
+    {
+        return m_renderCompat;
+    }
     void setFocusPolicy(FocusPolicy policy) noexcept;
     void setRaiseOnClick(bool enabled) noexcept;
     void setRaiseOnFocus(bool enabled) noexcept;
@@ -1517,6 +1533,10 @@ public:
     /// Returns true if any effect is still animating.
     bool advanceEffects(std::uint64_t nowNs);
     [[nodiscard]] bool hasActiveEffects() const noexcept;
+    [[nodiscard]] bool hasPendingCaptures() const noexcept
+    {
+        return m_extImageCopyCapture.hasPendingCaptures();
+    }
 
     /// Window shading: collapses client body to 0 while keeping SSD title bar visible.
     bool setViewShaded(ViewId viewId, bool shaded);
@@ -2416,6 +2436,36 @@ private:
     std::int32_t m_hwCursorCachedThemeSize = 0;
     std::uint32_t m_hwCursorCachedThemeShape = 0;
     bool m_hwCursorValid = false;
+    enum class HotCornerSlot : std::uint8_t {
+        None = 0,
+        TopLeft = 1,
+        TopRight = 2,
+        BottomLeft = 3,
+        BottomRight = 4,
+    };
+
+    void updateHotCornersAndDndEdge(double globalX, double globalY, std::uint64_t nowNs);
+    void executeHotCornerAction(HotCornerAction action);
+    void resetGestureAndEdgeState() noexcept;
+
+    std::vector<std::string> m_screencastBlockAppIds;
+    RenderCompatibilityConfig m_renderCompat{};
+    bool m_swipeGestureActive = false;
+    bool m_swipeFired = false;
+    bool m_swipeConsumedByPlacement = false;
+    std::uint8_t m_swipeLockedAxis = 0; // 0 = none, 1 = horizontal, 2 = vertical
+    std::uint32_t m_swipeFingers = 0;
+    double m_swipeAccumX = 0.0;
+    double m_swipeAccumY = 0.0;
+    HotCornerSlot m_pendingHotCorner = HotCornerSlot::None;
+    HotCornerSlot m_latchedHotCorner = HotCornerSlot::None;
+    std::uint64_t m_pendingHotCornerDeadlineNs = 0;
+    bool m_pendingDndEdgeActive = false;
+    bool m_dndEdgeLatched = false;
+    WorkspaceDirection m_pendingDndEdgeDir = WorkspaceDirection::Right;
+    OutputId m_pendingDndEdgeOutput;
+    std::uint64_t m_pendingDndEdgeDeadlineNs = 0;
+
     PointerObserver m_pointerObserver{};
     std::vector<OutputId> m_pointerForceSwCursorOutputs;
     std::vector<OutputId> m_pointerActiveTrailOutputs;
