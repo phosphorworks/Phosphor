@@ -7,6 +7,7 @@
 #include <backend/drm/KmsOps.h>
 #include <backend/drm/SeatSession.h>
 #include <core/Compositor.h>
+#include <core/CursorTheme.h>
 #include <core/FramePlan.h>
 #include <core/Input.h>
 
@@ -431,6 +432,7 @@ public:
         m_inner.stop(compositor);
     }
 
+    using IBackend::applyInputDeviceConfig;
     void applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet) override
     {
         lastTouchpad = touchpad;
@@ -1080,6 +1082,8 @@ private Q_SLOTS:
     void pointerGesturesV3Protocol();
     void tabletV2ProtocolAndConfigMapping();
     void touchpadAndTabletConfigParsersAndDynamicApply();
+    void inputOverridesPressureCurveAndXcursorParser();
+    void focusKeyboardAndCursorPoliciesRuntime();
 };
 
 void TestPhase9ScanoutInput::blackBackgroundElisionAndIneligibility()
@@ -2073,6 +2077,270 @@ void TestPhase9ScanoutInput::touchpadAndTabletConfigParsersAndDynamicApply()
     QVERIFY(spyRaw->lastTablet.leftHanded);
     QCOMPARE(spyRaw->lastTablet.rotationDegrees, 90);
 
+    comp.shutdown();
+}
+
+void TestPhase9ScanoutInput::inputOverridesPressureCurveAndXcursorParser()
+{
+    // 1. Per-device override matching (name substring case-insensitive + vendor/product IDs).
+    InputDeviceOverride byName;
+    byName.matchName = "logitech";
+    QVERIFY(matchInputDeviceOverride(byName, "Logitech G Pro Wireless", 0x046d, 0xc088));
+    QVERIFY(!matchInputDeviceOverride(byName, "SynPS/2 Synaptics TouchPad", 0x0002, 0x0007));
+
+    InputDeviceOverride byIds;
+    byIds.vendorId = 0x046d;
+    byIds.productId = 0xc088;
+    QVERIFY(matchInputDeviceOverride(byIds, "Any Name", 0x046d, 0xc088));
+    QVERIFY(!matchInputDeviceOverride(byIds, "Any Name", 0x046d, 0xc089));
+
+    InputDeviceOverride emptyRule;
+    QVERIFY(!matchInputDeviceOverride(emptyRule, "Logitech", 0x046d, 0xc088));
+
+    // 2. Tablet pressure curve mapping.
+    TabletConfig tab;
+    tab.pressureMin = 0.2f;
+    tab.pressureMax = 0.8f;
+    tab.pressureGamma = 2.0f;
+    QCOMPARE(mapTabletPressure(tab, 0.0f), 0.0f);
+    QCOMPARE(mapTabletPressure(tab, 0.2f), 0.0f);
+    QVERIFY(std::abs(mapTabletPressure(tab, 0.5f) - 0.25f) < 1e-4f);
+    QCOMPARE(mapTabletPressure(tab, 0.8f), 1.0f);
+    QCOMPARE(mapTabletPressure(tab, 1.0f), 1.0f);
+
+    // 3. Effective XKB options composition (deduplicates existing tokens).
+    KeyboardConfig kb;
+    kb.options = "ctrl:nocaps,grp:alt_shift_toggle";
+    kb.layoutToggleShortcut = "grp:alt_shift_toggle";
+    kb.composeKey = "compose:ralt";
+    QCOMPARE(QString::fromStdString(buildEffectiveXkbOptions(kb)),
+             QStringLiteral("ctrl:nocaps,grp:alt_shift_toggle,compose:ralt"));
+
+    // 4. Binary XCursor parser (synthetic 2x2 image chunk + nearest-size selection).
+    auto appendLe32 = [](std::vector<std::uint8_t>& buf, std::uint32_t v) {
+        buf.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        buf.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+        buf.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    };
+    std::vector<std::uint8_t> xcur;
+    // Header: "Xcur", headerSize=16, version=0x10000, ntoc=1
+    xcur.insert(xcur.end(), {'X', 'c', 'u', 'r'});
+    appendLe32(xcur, 16u);
+    appendLe32(xcur, 0x00010000u);
+    appendLe32(xcur, 1u);
+    // TOC entry: type=0xFFFD0002 (image), subtype=24 (nominal size), position=28
+    appendLe32(xcur, 0xFFFD0002u);
+    appendLe32(xcur, 24u);
+    appendLe32(xcur, 28u);
+    // Image chunk at offset 28: headerSize=36, type=0xFFFD0002, subtype=24, version=1,
+    // width=2, height=2, xhot=1, yhot=1, delay=0, followed by 4 ARGB pixels.
+    appendLe32(xcur, 36u);
+    appendLe32(xcur, 0xFFFD0002u);
+    appendLe32(xcur, 24u);
+    appendLe32(xcur, 1u);
+    appendLe32(xcur, 2u);
+    appendLe32(xcur, 2u);
+    appendLe32(xcur, 1u);
+    appendLe32(xcur, 1u);
+    appendLe32(xcur, 0u);
+    // ARGB8888: A=0xFF, R=0x12, G=0x34, B=0x56
+    for (int i = 0; i < 4; ++i) {
+        appendLe32(xcur, 0xFF123456u);
+    }
+    const CursorBitmap bmp = parseXcursorBytes(xcur.data(), xcur.size(), 24);
+    QVERIFY(bmp.isValid());
+    QCOMPARE(bmp.width, 2);
+    QCOMPARE(bmp.height, 2);
+    QCOMPARE(bmp.hotspotX, 1);
+    QCOMPARE(bmp.hotspotY, 1);
+    QCOMPARE(bmp.rgbaPixels[0], std::uint8_t{0x12});
+    QCOMPARE(bmp.rgbaPixels[1], std::uint8_t{0x34});
+    QCOMPARE(bmp.rgbaPixels[2], std::uint8_t{0x56});
+    QCOMPARE(bmp.rgbaPixels[3], std::uint8_t{0xFF});
+
+    QVERIFY(!parseXcursorBytes(xcur.data(), 8, 24).isValid());
+
+    // Malformed XCursor with pos wraparound (0xFFFFFFF0) and huge subtype/hotspots must fail safely without UB.
+    {
+        std::vector<std::uint8_t> bad;
+        bad.insert(bad.end(), {'X', 'c', 'u', 'r'});
+        appendLe32(bad, 16u);
+        appendLe32(bad, 0x00010000u);
+        appendLe32(bad, 1u);
+        appendLe32(bad, 0xFFFD0002u);
+        appendLe32(bad, 0xFFFFFFFFu); // huge subtype
+        appendLe32(bad, 0xFFFFFFF0u); // pos + 36 wraps in uint32
+        QVERIFY(!parseXcursorBytes(bad.data(), bad.size(), 24).isValid());
+    }
+    for (std::uint32_t s = 1; s <= 34; ++s) {
+        QVERIFY(!cursorShapeNames(s).empty());
+    }
+}
+
+void TestPhase9ScanoutInput::focusKeyboardAndCursorPoliciesRuntime()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1920;
+    spec.height = 1080;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-tier2"));
+
+    // Create two mapped views directly so we can exercise focus, warp, FFM, and per-window layout.
+    const SurfaceId s1 = comp.createSurface(nullptr);
+    const SurfaceId s2 = comp.createSurface(nullptr);
+    if (SurfaceHot* sh1 = comp.surfaces().hot(s1)) {
+        sh1->committed.mapped = true;
+        sh1->committed.surfaceWidth = 400;
+        sh1->committed.surfaceHeight = 300;
+        comp.scene().setGeometry(sh1->contentNode, RectI{0, 0, 400, 300});
+    }
+    if (SurfaceHot* sh2 = comp.surfaces().hot(s2)) {
+        sh2->committed.mapped = true;
+        sh2->committed.surfaceWidth = 400;
+        sh2->committed.surfaceHeight = 300;
+        comp.scene().setGeometry(sh2->contentNode, RectI{0, 0, 400, 300});
+    }
+    const ViewId v1 = comp.createXwaylandView(s1, RectI{100, 100, 400, 300}, "Win1", "app.one", ViewSizeHints{});
+    const ViewId v2 = comp.createXwaylandView(s2, RectI{700, 100, 400, 300}, "Win2", "app.two", ViewSizeHints{});
+    comp.setXwaylandViewMapped(v1, true);
+    comp.setXwaylandViewMapped(v2, true);
+    comp.syncViewDecorations(v1);
+    comp.syncViewDecorations(v2);
+
+    // 1. NumLock on startup + per-window keyboard layout (2 layouts: us,de).
+    KeyboardConfig kb;
+    kb.layout = "us,de";
+    kb.numlockOnStartup = true;
+    kb.perWindowLayout = true;
+    QVERIFY(comp.setKeyboardConfig(kb));
+    QVERIFY(comp.input().keymap().layoutCount() >= 2u);
+    QVERIFY(comp.input().keymap().wireState().locked != 0u);
+
+    comp.focusView(v1);
+    QCOMPARE(comp.activeView(), v1);
+    QVERIFY(comp.input().keymap().setActiveGroup(1));
+    QCOMPARE(comp.input().keymap().wireState().group, 1u);
+
+    comp.focusView(v2);
+    QCOMPARE(comp.activeView(), v2);
+    QCOMPARE(comp.input().keymap().wireState().group, 0u);
+
+    comp.focusView(v1);
+    QCOMPARE(comp.input().keymap().wireState().group, 1u);
+
+    // 2. Warp pointer to focused window + middle-click paste + focus-stealing prevention.
+    FocusConfig fc;
+    fc.policy = FocusPolicy::Click;
+    fc.warpMouseToFocus = true;
+    fc.middleClickPaste = false;
+    fc.focusStealingPrevention = FocusStealingPrevention::Extreme;
+    comp.setFocusConfig(fc);
+    QCOMPARE(comp.dataDevice().isPrimarySelectionEnabled(), false);
+
+    comp.input().setPointerPosition(10.0, 10.0);
+    comp.focusView(v2);
+    QCOMPARE(comp.activeView(), v2);
+    // Center of v2 (700..1100, 100..400) is (900, 250).
+    QVERIFY(std::abs(comp.input().pointerX() - 900.0) < 1.5);
+    QVERIFY(std::abs(comp.input().pointerY() - 250.0) < 1.5);
+
+    // Clicking inside v1's SSD titlebar must NOT warp pointer to window center.
+    const RectI v1Frame = comp.viewFrameGeometry(v1);
+    const double titleClickX = static_cast<double>(v1Frame.x + 20);
+    const double titleClickY = static_cast<double>(v1Frame.y + 8);
+    comp.injectPointerMotionAbsolute(5, titleClickX, titleClickY);
+    comp.injectPointerButton(6, 272 /* BTN_LEFT */, true);
+    QCOMPARE(comp.activeView(), v1);
+    QVERIFY(std::abs(comp.input().pointerX() - titleClickX) < 1.5);
+    QVERIFY(std::abs(comp.input().pointerY() - titleClickY) < 1.5);
+    comp.injectPointerButton(7, 272 /* BTN_LEFT */, false);
+    comp.focusView(v2);
+
+    // Extreme focus-stealing prevention blocks activation of v1 while v2 is active and marks v1 urgent.
+    comp.handleSurfaceActivationRequest(s1, SurfaceId{}, "app.one");
+    QCOMPARE(comp.activeView(), v2);
+    QVERIFY(comp.views().hot(v1)->urgent);
+
+    // FocusStealingPrevention::None allows activation immediately.
+    fc.focusStealingPrevention = FocusStealingPrevention::None;
+    fc.warpMouseToFocus = false;
+    comp.setFocusConfig(fc);
+    comp.handleSurfaceActivationRequest(s1, SurfaceId{}, "app.one");
+    QCOMPARE(comp.activeView(), v1);
+
+    // 3. Focus-follows-mouse delay.
+    std::uint64_t t = 10'000'000'000ULL;
+    comp.setClockOverrideNs(t);
+    fc.policy = FocusPolicy::Sloppy;
+    fc.focusFollowsMouseDelayMs = 150;
+    comp.setFocusConfig(fc);
+
+    comp.injectPointerMotionAbsolute(10, 800.0, 200.0);
+    QCOMPARE(comp.activeView(), v1); // deferred
+    t += 100'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.activeView(), v1); // still before deadline
+    t += 60'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.activeView(), v2); // now focused
+
+    // 4. Cursor auto-hide on typing, inactivity timeout, force software, and shake-to-find.
+    comp.notifyCursorChanged(/*ensureVisible=*/true);
+    QVERIFY(comp.softwareCursor().visible);
+
+    CursorConfig cc;
+    cc.size = 32;
+    cc.hideWhenTyping = true;
+    cc.hideAfterInactiveMs = 500;
+    cc.hardwarePolicy = HardwareCursorPolicy::ForceSoftware;
+    cc.shakeToFind = true;
+    comp.setCursorConfig(cc);
+    QVERIFY(comp.isCursorEffectivelySoftwareForced());
+
+    // Modifier key (KEY_LEFTSHIFT=42) does NOT hide cursor; regular key (KEY_A=30) hides it.
+    comp.injectKey(20, 42, true);
+    QVERIFY(!comp.isCursorHiddenByTyping());
+    comp.injectKey(21, 30, true);
+    QVERIFY(comp.isCursorHiddenByTyping());
+    QVERIFY(!comp.softwareCursor().visible);
+    comp.injectKey(22, 30, false);
+    comp.injectKey(23, 42, false);
+
+    // Pointer motion restores cursor.
+    t += 10'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.injectPointerMotionRelative(25, 10.0, 0.0);
+    QVERIFY(!comp.isCursorHiddenByTyping());
+    QVERIFY(comp.softwareCursor().visible);
+
+    // Inactivity timeout hides cursor after 500ms.
+    t += 600'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QVERIFY(comp.isCursorHiddenByInactivity());
+    QVERIFY(!comp.softwareCursor().visible);
+
+    // Rapid alternating pointer shakes trigger shake-to-find enlargement and decay back to 1.0.
+    for (int i = 0; i < 6; ++i) {
+        t += 20'000'000ULL;
+        comp.setClockOverrideNs(t);
+        comp.injectPointerMotionRelative(static_cast<std::uint32_t>(100 + i * 20), (i % 2 == 0) ? 60.0 : -60.0, 0.0);
+    }
+    QVERIFY(comp.cursorShakeScale() > 2.0f);
+    QVERIFY(comp.hasActiveEffects());
+
+    t += 900'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(comp.cursorShakeScale(), 1.0f);
+
+    comp.setClockOverrideNs(std::nullopt);
     comp.shutdown();
 }
 

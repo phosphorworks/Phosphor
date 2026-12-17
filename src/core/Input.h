@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +24,49 @@ enum class FocusPolicy : std::uint8_t {
     Click = 0,
     FollowMouse = 1,
     Sloppy = 2,
+};
+
+/// Focus-stealing prevention policy for client activation requests.
+enum class FocusStealingPrevention : std::uint8_t {
+    None = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Extreme = 4,
+};
+
+/// Focus and pointer interaction settings.
+struct FocusConfig
+{
+    FocusPolicy policy = FocusPolicy::Click;
+    bool raiseOnClick = true;
+    bool raiseOnFocus = false;
+    bool warpMouseToFocus = false;
+    std::uint32_t focusFollowsMouseDelayMs = 0; ///< 0..2000 ms
+    double focusFollowsMouseMaxScrollAmount = 0.0; ///< 0 disables scroll-gated FFM suppression
+    bool middleClickPaste = true;
+    FocusStealingPrevention focusStealingPrevention = FocusStealingPrevention::Low;
+
+    [[nodiscard]] bool operator==(const FocusConfig&) const noexcept = default;
+};
+
+/// Hardware vs software cursor rendering policy.
+enum class HardwareCursorPolicy : std::uint8_t {
+    Auto = 0,
+    ForceSoftware = 1,
+};
+
+/// Cursor theme, size, visibility, and findability settings.
+struct CursorConfig
+{
+    std::string theme; ///< Empty uses system/XCursor default theme
+    std::int32_t size = 24; ///< Clamped to [16, 96]
+    std::uint32_t hideAfterInactiveMs = 0; ///< 0 disables inactivity auto-hide
+    bool hideWhenTyping = false;
+    HardwareCursorPolicy hardwarePolicy = HardwareCursorPolicy::Auto;
+    bool shakeToFind = false;
+
+    [[nodiscard]] bool operator==(const CursorConfig&) const noexcept = default;
 };
 
 /// Canonical modifier bits used for compositor keybinds and shortcut matching.
@@ -44,6 +88,12 @@ struct KeyboardConfig
     std::string options;
     std::int32_t repeatRate = 25;
     std::int32_t repeatDelayMs = 600;
+    bool numlockOnStartup = false;
+    std::string layoutToggleShortcut; ///< XKB grp:* option (e.g. "grp:alt_shift_toggle")
+    std::string composeKey; ///< XKB compose:* option (e.g. "compose:ralt")
+    bool perWindowLayout = false;
+
+    [[nodiscard]] bool operator==(const KeyboardConfig&) const noexcept = default;
 };
 
 /// Touchpad tap button mapping (libinput_config_tap_button_map).
@@ -80,6 +130,22 @@ enum class SendEventsMode : std::uint8_t {
     DisabledOnExternalMouse = 2,
 };
 
+/// Mouse configuration applied via libinput_device_config_*.
+struct MouseConfig
+{
+    double accelSpeed = 0.0; ///< Clamped to [-1.0, 1.0]
+    AccelProfile accelProfile = AccelProfile::Adaptive;
+    bool naturalScroll = false;
+    bool leftHanded = false;
+    bool middleEmulation = false;
+    double scrollFactor = 1.0; ///< Clamped to [0.1, 10.0]
+    ScrollMethod scrollMethod = ScrollMethod::None;
+    std::uint32_t scrollButton = 0; ///< Linux BTN_* code (0 = default)
+    bool scrollButtonLock = false;
+
+    [[nodiscard]] bool operator==(const MouseConfig&) const noexcept = default;
+};
+
 /// Touchpad configuration applied via libinput_device_config_* (workspace#6 Phase 9).
 struct TouchpadConfig
 {
@@ -95,12 +161,26 @@ struct TouchpadConfig
     ClickMethod clickMethod = ClickMethod::ButtonAreas;
     AccelProfile accelProfile = AccelProfile::Adaptive;
     double accelSpeed = 0.0; ///< Clamped to [-1.0, 1.0]
+    double scrollFactor = 1.0; ///< Clamped to [0.1, 10.0]
     SendEventsMode sendEventsMode = SendEventsMode::Enabled;
 
     [[nodiscard]] bool operator==(const TouchpadConfig&) const noexcept = default;
 };
 
-/// Drawing tablet configuration (output binding, orientation, active region).
+/// Trackpoint / pointing-stick configuration applied via libinput_device_config_*.
+struct TrackpointConfig
+{
+    double accelSpeed = 0.0; ///< Clamped to [-1.0, 1.0]
+    AccelProfile accelProfile = AccelProfile::Adaptive;
+    bool naturalScroll = false;
+    double scrollFactor = 1.0; ///< Clamped to [0.1, 10.0]
+    std::uint32_t scrollButton = 274; ///< BTN_MIDDLE
+    bool scrollButtonLock = false;
+
+    [[nodiscard]] bool operator==(const TrackpointConfig&) const noexcept = default;
+};
+
+/// Drawing tablet configuration (output binding, orientation, active region, pressure).
 struct TabletConfig
 {
     /// Target output name (empty maps across the combined enabled output bounding box).
@@ -116,8 +196,74 @@ struct TabletConfig
     double regionW = 1.0;
     double regionH = 1.0;
     bool relativeMode = false;
+    /// Stylus pressure range and curve exponent applied to normalized [0, 1] pressure.
+    float pressureMin = 0.0f; ///< Clamped to [0.0, 0.95]
+    float pressureMax = 1.0f; ///< Clamped to [pressureMin + 0.05, 1.0]
+    float pressureGamma = 1.0f; ///< Clamped to [0.25, 4.0]
 
     [[nodiscard]] bool operator==(const TabletConfig&) const noexcept = default;
+};
+
+/// Touchscreen output mapping and calibration configuration.
+struct TouchConfig
+{
+    std::string outputName;
+    bool hasCalibrationMatrix = false;
+    std::array<float, 6> calibrationMatrix{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+
+    [[nodiscard]] bool operator==(const TouchConfig&) const noexcept = default;
+};
+
+/// Per-device input override matched by device name (substring/exact) and/or vendor:product ID.
+struct InputDeviceOverride
+{
+    std::string matchName;
+    std::optional<std::uint32_t> vendorId;
+    std::optional<std::uint32_t> productId;
+
+    std::optional<double> accelSpeed;
+    std::optional<AccelProfile> accelProfile;
+    std::optional<bool> naturalScroll;
+    std::optional<bool> leftHanded;
+    std::optional<bool> middleEmulation;
+    std::optional<double> scrollFactor;
+    std::optional<ScrollMethod> scrollMethod;
+    std::optional<std::uint32_t> scrollButton;
+    std::optional<bool> scrollButtonLock;
+    std::optional<bool> tapToClick;
+    std::optional<bool> disableWhileTyping;
+    std::optional<SendEventsMode> sendEventsMode;
+    std::optional<std::string> outputName;
+
+    [[nodiscard]] bool operator==(const InputDeviceOverride&) const noexcept = default;
+};
+
+/// Aggregate libinput device configuration (global categories + per-device overrides).
+struct InputDeviceConfigs
+{
+    MouseConfig mouse{};
+    TouchpadConfig touchpad{};
+    TrackpointConfig trackpoint{};
+    TabletConfig tablet{};
+    TouchConfig touch{};
+    std::vector<InputDeviceOverride> overrides;
+
+    [[nodiscard]] bool operator==(const InputDeviceConfigs&) const noexcept = default;
+};
+
+/// Runtime descriptor of one connected libinput device (for `input.devices` IPC).
+struct InputDeviceInfo
+{
+    std::string sysname;
+    std::string name;
+    std::string type; ///< "mouse", "touchpad", "trackpoint", "keyboard", "tablet", "touch", "other"
+    std::uint32_t vendorId = 0;
+    std::uint32_t productId = 0;
+    bool hasPointer = false;
+    bool hasKeyboard = false;
+    bool hasTouch = false;
+    bool hasTablet = false;
+    bool hasGesture = false;
 };
 
 /// Tablet tool capability bitmask matching zwp_tablet_tool_v2_capability.
@@ -255,6 +401,15 @@ public:
     /// Returns true if the serialized modifier wire state changed.
     bool updateMask(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group) noexcept;
 
+    /// Toggle the NumLock locked modifier bit. Returns true if the modifier wire state changed.
+    bool setNumLock(bool enabled) noexcept;
+
+    /// Switch the active XKB layout group (clamped to valid range). Returns true if state changed.
+    bool setActiveGroup(std::uint32_t group) noexcept;
+
+    [[nodiscard]] std::uint32_t layoutCount() const noexcept;
+    [[nodiscard]] std::string layoutName(std::uint32_t group) const;
+
     [[nodiscard]] XkbModifierWireState wireState() const noexcept
     {
         return m_wireState;
@@ -289,6 +444,7 @@ private:
     std::uint32_t m_ctrlIdx = 0xFFFFFFFFu;
     std::uint32_t m_altIdx = 0xFFFFFFFFu;
     std::uint32_t m_superIdx = 0xFFFFFFFFu;
+    std::uint32_t m_numLockIdx = 0xFFFFFFFFu;
     XkbModifierWireState m_wireState{};
 };
 
@@ -310,12 +466,33 @@ struct PointerCursorState
 /// Parse a focus policy string ("click", "follow-mouse", "sloppy").
 [[nodiscard]] bool parseFocusPolicy(std::string_view spec, FocusPolicy& outPolicy) noexcept;
 
-/// Parse touchpad enum config strings (case-insensitive).
+/// Parse and format focus-stealing prevention and hardware cursor policies.
+[[nodiscard]] bool parseFocusStealingPrevention(std::string_view spec, FocusStealingPrevention& outValue) noexcept;
+[[nodiscard]] const char* focusStealingPreventionName(FocusStealingPrevention value) noexcept;
+[[nodiscard]] bool parseHardwareCursorPolicy(std::string_view spec, HardwareCursorPolicy& outValue) noexcept;
+[[nodiscard]] const char* hardwareCursorPolicyName(HardwareCursorPolicy value) noexcept;
+
+/// Parse and format touchpad/mouse enum config strings (case-insensitive).
 [[nodiscard]] bool parseTapButtonMap(std::string_view spec, TapButtonMap& outValue) noexcept;
+[[nodiscard]] const char* tapButtonMapName(TapButtonMap value) noexcept;
 [[nodiscard]] bool parseScrollMethod(std::string_view spec, ScrollMethod& outValue) noexcept;
+[[nodiscard]] const char* scrollMethodName(ScrollMethod value) noexcept;
 [[nodiscard]] bool parseClickMethod(std::string_view spec, ClickMethod& outValue) noexcept;
+[[nodiscard]] const char* clickMethodName(ClickMethod value) noexcept;
 [[nodiscard]] bool parseAccelProfile(std::string_view spec, AccelProfile& outValue) noexcept;
+[[nodiscard]] const char* accelProfileName(AccelProfile value) noexcept;
 [[nodiscard]] bool parseSendEventsMode(std::string_view spec, SendEventsMode& outValue) noexcept;
+[[nodiscard]] const char* sendEventsModeName(SendEventsMode value) noexcept;
+
+/// Combine KeyboardConfig.options with layoutToggleShortcut and composeKey without duplicates.
+[[nodiscard]] std::string buildEffectiveXkbOptions(const KeyboardConfig& config);
+
+/// True when @p rule matches a device with @p deviceName, @p vendorId, and @p productId.
+[[nodiscard]] bool matchInputDeviceOverride(const InputDeviceOverride& rule, std::string_view deviceName,
+                                            std::uint32_t vendorId, std::uint32_t productId) noexcept;
+
+/// Apply TabletConfig pressure range and gamma curve to a normalized [0, 1] stylus pressure.
+[[nodiscard]] float mapTabletPressure(const TabletConfig& config, float rawPressure) noexcept;
 
 /// Compute the 2x3 row-major libinput calibration matrix for @p config.
 [[nodiscard]] std::array<float, 6> computeTabletCalibrationMatrix(const TabletConfig& config) noexcept;
@@ -357,13 +534,31 @@ public:
     void setTouchpadConfig(const TouchpadConfig& config) noexcept;
     [[nodiscard]] const TouchpadConfig& touchpadConfig() const noexcept
     {
-        return m_touchpadConfig;
+        return m_deviceConfigs.touchpad;
     }
 
     void setTabletConfig(const TabletConfig& config);
     [[nodiscard]] const TabletConfig& tabletConfig() const noexcept
     {
-        return m_tabletConfig;
+        return m_deviceConfigs.tablet;
+    }
+
+    void setInputDeviceConfigs(const InputDeviceConfigs& configs);
+    [[nodiscard]] const InputDeviceConfigs& inputDeviceConfigs() const noexcept
+    {
+        return m_deviceConfigs;
+    }
+
+    void setFocusConfig(const FocusConfig& config) noexcept;
+    [[nodiscard]] const FocusConfig& focusConfig() const noexcept
+    {
+        return m_focusConfig;
+    }
+
+    void setCursorConfig(const CursorConfig& config);
+    [[nodiscard]] const CursorConfig& cursorConfig() const noexcept
+    {
+        return m_cursorConfig;
     }
 
     [[nodiscard]] XkbKeymapState& keymap() noexcept
@@ -379,32 +574,32 @@ public:
     // ── Focus policy ─────────────────────────────────────────────────────
     void setFocusPolicy(FocusPolicy policy) noexcept
     {
-        m_focusPolicy = policy;
+        m_focusConfig.policy = policy;
     }
 
     [[nodiscard]] FocusPolicy focusPolicy() const noexcept
     {
-        return m_focusPolicy;
+        return m_focusConfig.policy;
     }
 
     void setRaiseOnClick(bool enabled) noexcept
     {
-        m_raiseOnClick = enabled;
+        m_focusConfig.raiseOnClick = enabled;
     }
 
     [[nodiscard]] bool raiseOnClick() const noexcept
     {
-        return m_raiseOnClick;
+        return m_focusConfig.raiseOnClick;
     }
 
     void setRaiseOnFocus(bool enabled) noexcept
     {
-        m_raiseOnFocus = enabled;
+        m_focusConfig.raiseOnFocus = enabled;
     }
 
     [[nodiscard]] bool raiseOnFocus() const noexcept
     {
-        return m_raiseOnFocus;
+        return m_focusConfig.raiseOnFocus;
     }
 
     // ── Pointer & keyboard focus state ───────────────────────────────────
@@ -520,12 +715,10 @@ public:
 
 private:
     KeyboardConfig m_keyboardConfig;
-    TouchpadConfig m_touchpadConfig;
-    TabletConfig m_tabletConfig;
+    InputDeviceConfigs m_deviceConfigs;
+    FocusConfig m_focusConfig;
+    CursorConfig m_cursorConfig;
     XkbKeymapState m_keymap;
-    FocusPolicy m_focusPolicy = FocusPolicy::Click;
-    bool m_raiseOnClick = true;
-    bool m_raiseOnFocus = false;
 
     double m_pointerX = 0.0;
     double m_pointerY = 0.0;

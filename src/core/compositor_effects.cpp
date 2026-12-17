@@ -253,7 +253,7 @@ bool Compositor::hasActiveEffects() const noexcept
     return !m_transform2Ds.empty() || !m_transform3Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty()
         || !m_wobblyMeshes.empty() || !m_heldMoves.empty() || !m_tabSwitches.empty() || m_desktopPeek.active
         || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide || m_workspaceStream.cubeYawAnimating
-        || m_workspaceStream.cubePitchAnimating;
+        || m_workspaceStream.cubePitchAnimating || m_cursorShakeScale > 1.001f;
 }
 
 float Compositor::nextLegSeed() noexcept
@@ -709,6 +709,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
 {
     PHOSPHOR_ZONE_SCOPED_N("Compositor::advanceEffects");
     tickMotionClocks(nowNs);
+    advanceInputTimers(nowNs);
     if (m_motionHooks.onAdvanceStripAnimations) {
         m_motionHooks.onAdvanceStripAnimations(m_motionHooks.userData, nowNs);
     }
@@ -3357,13 +3358,12 @@ void Compositor::populatePlanAccessibilityFields(const OutputHot& oh, OutputFram
 void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh,
                                           OutputFramePlan& outPass) const noexcept
 {
-    const bool hwCursor = !m_accessibility.hasPostPass() && !isPointerForcingSoftwareCursor(outputId) && m_backend
-        && m_backend->usesHardwareCursor(outputId);
+    const bool hwCursor =
+        !isCursorEffectivelySoftwareForced(outputId) && m_backend && m_backend->usesHardwareCursor(outputId);
     if (hwCursor || !m_cursor.visible || m_cursor.width <= 0 || m_cursor.height <= 0) {
         return;
     }
-    const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
-                              m_cursor.width, m_cursor.height};
+    const RectI cursorLogical = scaledCursorLogicalRect(m_cursor);
     if (!cursorLogical.intersects(oh.logicalGeometry)) {
         return;
     }

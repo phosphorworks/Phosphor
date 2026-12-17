@@ -104,6 +104,8 @@ SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions opt
 {
     m_options.idleLockTimeoutSec = std::clamp<std::int32_t>(m_options.idleLockTimeoutSec, 0, 86400);
     m_options.idleDpmsTimeoutSec = std::clamp<std::int32_t>(m_options.idleDpmsTimeoutSec, 0, 86400);
+    m_options.cursorTheme = m_options.cursorTheme.trimmed();
+    m_options.cursorSize = std::clamp(m_options.cursorSize, 16, 96);
     m_sleepLockTimer.setSingleShot(true);
     QObject::connect(&m_sleepLockTimer, &QTimer::timeout, this, &SessionManager::onSleepLockTimeout);
 }
@@ -325,6 +327,24 @@ void SessionManager::updateX11Environment(const QString& display, const QString&
     }
 }
 
+void SessionManager::setCursorEnvironment(const QString& theme, int size)
+{
+    const QString trimmed = theme.trimmed();
+    const int clampedSize = std::clamp(size, 16, 96);
+    if (m_options.cursorTheme == trimmed && m_options.cursorSize == clampedSize) {
+        return;
+    }
+    const bool clearingTheme = !m_options.cursorTheme.isEmpty() && trimmed.isEmpty();
+    m_options.cursorTheme = trimmed;
+    m_options.cursorSize = clampedSize;
+    if (m_running && m_options.exportEnvironment) {
+        if (clearingTheme) {
+            unsetCursorThemeActivationEnvironment();
+        }
+        exportActivationEnvironment(/*startTarget=*/false);
+    }
+}
+
 bool SessionManager::isSessionLocked() const noexcept
 {
     return m_compositor && m_compositor->isSessionLocked();
@@ -356,6 +376,14 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
     } else {
         env.remove(QStringLiteral("DISPLAY"));
         env.remove(QStringLiteral("XAUTHORITY"));
+    }
+    if (!m_options.cursorTheme.isEmpty()) {
+        env.insert(QStringLiteral("XCURSOR_THEME"), m_options.cursorTheme);
+    } else {
+        env.remove(QStringLiteral("XCURSOR_THEME"));
+    }
+    if (m_options.cursorSize > 0) {
+        env.insert(QStringLiteral("XCURSOR_SIZE"), QString::number(std::clamp(m_options.cursorSize, 16, 96)));
     }
     return env;
 }
@@ -856,6 +884,12 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
             vars.append(QStringLiteral("XAUTHORITY"));
         }
     }
+    if (!m_options.cursorTheme.isEmpty()) {
+        vars.append(QStringLiteral("XCURSOR_THEME"));
+    }
+    if (m_options.cursorSize > 0) {
+        vars.append(QStringLiteral("XCURSOR_SIZE"));
+    }
 
     QStringList dbusArgs{QStringLiteral("--systemd")};
     dbusArgs.append(vars);
@@ -892,6 +926,15 @@ void SessionManager::unsetX11ActivationEnvironment()
                    QStringList{QStringLiteral("--user"), QStringLiteral("unset-environment"), QStringLiteral("DISPLAY"),
                                QStringLiteral("XAUTHORITY")},
                    env);
+}
+
+void SessionManager::unsetCursorThemeActivationEnvironment()
+{
+    const QProcessEnvironment env = childProcessEnvironment();
+    runHelperAsync(
+        QStringLiteral("systemctl"),
+        QStringList{QStringLiteral("--user"), QStringLiteral("unset-environment"), QStringLiteral("XCURSOR_THEME")},
+        env);
 }
 
 void SessionManager::unsetActivationEnvironment()

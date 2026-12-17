@@ -85,7 +85,10 @@ struct PhosphorConfigData
     FocusPolicy focusPolicy = FocusPolicy::Click;
     bool raiseOnClick = true;
     bool raiseOnFocus = false;
+    FocusConfig focus{};
     KeyboardConfig keyboard{};
+    InputDeviceConfigs inputDevices{};
+    CursorConfig cursor{};
     std::vector<ConfigBindEntry> binds;
 
     XwaylandScaleMode xwaylandScaleMode = XwaylandScaleMode::AppScale;

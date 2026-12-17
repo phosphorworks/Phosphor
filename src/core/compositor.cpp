@@ -457,8 +457,43 @@ void Compositor::shutdown()
     m_outputDamageRings = {};
     m_outputSchedulers = {};
     m_cursor = SoftwareCursorState{};
+    m_cursorThemeCache.clear();
     m_compositorCursorShape = 0;
     m_cursorHiddenByClient = false;
+    m_cursorHiddenByTyping = false;
+    m_cursorHiddenByInactivity = false;
+    m_cursorWasVisibleBeforeAutoHide = false;
+    m_numlockStartupApplied = false;
+    m_inPointerFocusUpdate = false;
+    m_lastPointerActivityNs = 0;
+    m_lastUserInputNs = 0;
+    m_pendingFfmView = ViewId{};
+    m_pendingFfmClearFocus = false;
+    m_pendingFfmDeadlineNs = 0;
+    m_ffmScrollAccum = 0.0;
+    m_lastScrollNs = 0;
+    m_scrollOriginX = 0.0;
+    m_scrollOriginY = 0.0;
+    m_shakeLastDx = 0.0;
+    m_shakeLastDy = 0.0;
+    m_shakeLastMotionNs = 0;
+    m_shakePeakNs = 0;
+    m_shakeReversals = 0;
+    m_shakeDistance = 0.0;
+    m_shakePeakScale = 1.0f;
+    m_cursorShakeScale = 1.0f;
+    m_hwCursorPixels.clear();
+    m_hwCursorWidth = 0;
+    m_hwCursorHeight = 0;
+    m_hwCursorStride = 0;
+    m_hwCursorCachedSurface = SurfaceId{};
+    m_hwCursorCachedSurfaceSerial = 0;
+    m_hwCursorCachedFallback = false;
+    m_hwCursorCachedThemeBitmap = false;
+    m_hwCursorCachedTheme.clear();
+    m_hwCursorCachedThemeSize = 0;
+    m_hwCursorCachedThemeShape = 0;
+    m_hwCursorValid = false;
     m_pointerForceSwCursorOutputs.clear();
     m_pointerActiveTrailOutputs.clear();
     m_pointerNeedsCursorSprite = false;
@@ -3328,6 +3363,18 @@ const OutputFrameScheduler* Compositor::outputScheduler(OutputId outputId) const
     return &m_outputSchedulers[oh->bitIndex];
 }
 
+RectI Compositor::scaledCursorLogicalRect(const SoftwareCursorState& cursor) const noexcept
+{
+    const float shakeScale = std::max(1.0f, m_cursorShakeScale);
+    const std::int32_t scaledW =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(cursor.width * shakeScale)));
+    const std::int32_t scaledH =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(cursor.height * shakeScale)));
+    const std::int32_t scaledHotX = static_cast<std::int32_t>(std::lround(cursor.hotspotX * shakeScale));
+    const std::int32_t scaledHotY = static_cast<std::int32_t>(std::lround(cursor.hotspotY * shakeScale));
+    return RectI{cursor.logicalX - scaledHotX, cursor.logicalY - scaledHotY, scaledW, scaledH};
+}
+
 void Compositor::setSoftwareCursor(const SoftwareCursorState& cursor) noexcept
 {
     const bool bothHidden = !m_cursor.visible && !cursor.visible;
@@ -3340,13 +3387,11 @@ void Compositor::setSoftwareCursor(const SoftwareCursorState& cursor) noexcept
         return;
     }
     if (m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
-        damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
-                               m_cursor.width, m_cursor.height});
+        damageGlobalRect(scaledCursorLogicalRect(m_cursor));
     }
     m_cursor = cursor;
     if (m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
-        damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
-                               m_cursor.width, m_cursor.height});
+        damageGlobalRect(scaledCursorLogicalRect(m_cursor));
     }
     m_extImageCopyCapture.onCursorUpdated();
 }
@@ -4484,6 +4529,7 @@ void Compositor::syncBackendHardwareCursor()
                                 m_hwCursorCachedSurface = m_cursor.surface;
                                 m_hwCursorCachedSurfaceSerial = csh->committed.contentSerial;
                                 m_hwCursorCachedFallback = false;
+                                m_hwCursorCachedThemeBitmap = false;
                                 m_hwCursorValid = true;
                                 ++m_hwCursorContentSerial;
                                 pixelsUsable = true;
@@ -4497,40 +4543,72 @@ void Compositor::syncBackendHardwareCursor()
             m_hwCursorValid = false;
         }
     } else {
-        const std::int32_t w = std::clamp<std::int32_t>(m_cursor.width, 1, static_cast<std::int32_t>(maxCursorW));
-        const std::int32_t h = std::clamp<std::int32_t>(m_cursor.height, 1, static_cast<std::int32_t>(maxCursorH));
-        if (!m_hwCursorValid || !m_hwCursorCachedFallback || m_hwCursorWidth != w || m_hwCursorHeight != h) {
-            const std::int32_t dstStride = w * 4;
-            m_hwCursorPixels.resize(static_cast<std::size_t>(dstStride) * static_cast<std::size_t>(h));
-            const auto r = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[0], 0.0f, 1.0f) * 255.0f);
-            const auto g = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[1], 0.0f, 1.0f) * 255.0f);
-            const auto b = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[2], 0.0f, 1.0f) * 255.0f);
-            const auto a = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[3], 0.0f, 1.0f) * 255.0f);
-            for (std::size_t i = 0; i < m_hwCursorPixels.size(); i += 4) {
-                m_hwCursorPixels[i + 0] = r;
-                m_hwCursorPixels[i + 1] = g;
-                m_hwCursorPixels[i + 2] = b;
-                m_hwCursorPixels[i + 3] = a;
+        const PointerCursorState cs = effectiveCursorState();
+        const std::uint32_t shape =
+            (cs.shape != 0) ? cs.shape : static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        const CursorConfig& cursorCfg = m_input.cursorConfig();
+        const std::int32_t targetSize = std::clamp(cursorCfg.size, 16, 96);
+        const CursorBitmap* const themeBmp = m_cursorThemeCache.resolve(cursorCfg.theme, targetSize, shape);
+        const bool themeFits = themeBmp && themeBmp->isValid()
+            && static_cast<std::uint32_t>(themeBmp->width) <= maxCursorW
+            && static_cast<std::uint32_t>(themeBmp->height) <= maxCursorH;
+        if (themeFits) {
+            const bool cacheHit = m_hwCursorValid && m_hwCursorCachedThemeBitmap
+                && m_hwCursorCachedTheme == cursorCfg.theme && m_hwCursorCachedThemeSize == targetSize
+                && m_hwCursorCachedThemeShape == shape;
+            if (!cacheHit) {
+                m_hwCursorPixels = themeBmp->rgbaPixels;
+                m_hwCursorWidth = themeBmp->width;
+                m_hwCursorHeight = themeBmp->height;
+                m_hwCursorStride = themeBmp->width * 4;
+                m_hwCursorCachedSurface = {};
+                m_hwCursorCachedSurfaceSerial = 0;
+                m_hwCursorCachedFallback = false;
+                m_hwCursorCachedThemeBitmap = true;
+                m_hwCursorCachedTheme = cursorCfg.theme;
+                m_hwCursorCachedThemeSize = targetSize;
+                m_hwCursorCachedThemeShape = shape;
+                m_hwCursorValid = true;
+                ++m_hwCursorContentSerial;
             }
-            m_hwCursorWidth = w;
-            m_hwCursorHeight = h;
-            m_hwCursorStride = dstStride;
-            m_hwCursorCachedSurface = {};
-            m_hwCursorCachedSurfaceSerial = 0;
-            m_hwCursorCachedFallback = true;
-            m_hwCursorValid = true;
-            ++m_hwCursorContentSerial;
+            pixelsUsable = true;
+        } else {
+            const std::int32_t w = std::clamp<std::int32_t>(m_cursor.width, 1, static_cast<std::int32_t>(maxCursorW));
+            const std::int32_t h = std::clamp<std::int32_t>(m_cursor.height, 1, static_cast<std::int32_t>(maxCursorH));
+            if (!m_hwCursorValid || !m_hwCursorCachedFallback || m_hwCursorWidth != w || m_hwCursorHeight != h) {
+                const std::int32_t dstStride = w * 4;
+                m_hwCursorPixels.resize(static_cast<std::size_t>(dstStride) * static_cast<std::size_t>(h));
+                const auto r = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[0], 0.0f, 1.0f) * 255.0f);
+                const auto g = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[1], 0.0f, 1.0f) * 255.0f);
+                const auto b = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[2], 0.0f, 1.0f) * 255.0f);
+                const auto a = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[3], 0.0f, 1.0f) * 255.0f);
+                for (std::size_t i = 0; i < m_hwCursorPixels.size(); i += 4) {
+                    m_hwCursorPixels[i + 0] = r;
+                    m_hwCursorPixels[i + 1] = g;
+                    m_hwCursorPixels[i + 2] = b;
+                    m_hwCursorPixels[i + 3] = a;
+                }
+                m_hwCursorWidth = w;
+                m_hwCursorHeight = h;
+                m_hwCursorStride = dstStride;
+                m_hwCursorCachedSurface = {};
+                m_hwCursorCachedSurfaceSerial = 0;
+                m_hwCursorCachedFallback = true;
+                m_hwCursorCachedThemeBitmap = false;
+                m_hwCursorValid = true;
+                ++m_hwCursorContentSerial;
+            }
+            pixelsUsable = true;
         }
-        pixelsUsable = true;
     }
 
-    const bool forceSoftwareCursor = m_accessibility.hasPostPass();
+    const bool forceSoftwareCursor = isCursorEffectivelySoftwareForced();
     SoftwareCursorState hiddenCursorState = m_cursor;
     hiddenCursorState.visible = false;
 
     bool allEnabledUseHwCursor = !forceSoftwareCursor && !m_outputs.empty();
     for (const OutputId oid : m_outputs.ids()) {
-        const bool outputForceSw = forceSoftwareCursor || isPointerForcingSoftwareCursor(oid);
+        const bool outputForceSw = isCursorEffectivelySoftwareForced(oid);
         const SoftwareCursorState& hwCursorState = outputForceSw ? hiddenCursorState : m_cursor;
         const std::uint8_t* const pixelPtr = (!outputForceSw && pixelsUsable) ? m_hwCursorPixels.data() : nullptr;
         const std::int32_t pW = (!outputForceSw && pixelsUsable) ? m_hwCursorWidth : 0;
@@ -4716,6 +4794,10 @@ bool Compositor::setKeyboardConfig(const KeyboardConfig& config)
     for (const std::uint32_t keycode : m_input.pressedKeys()) {
         (void)m_input.keymap().updateKey(keycode, true);
     }
+    if (config.numlockOnStartup && !m_numlockStartupApplied) {
+        (void)m_input.keymap().setNumLock(true);
+        m_numlockStartupApplied = true;
+    }
     m_wlSeat.broadcastKeymap();
     m_wlSeat.broadcastRepeatInfo();
     m_textInputMethod.broadcastKeymap();
@@ -4733,9 +4815,95 @@ void Compositor::setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs)
     m_textInputMethod.broadcastRepeatInfo();
 }
 
+void Compositor::setFocusConfig(const FocusConfig& config)
+{
+    m_input.setFocusConfig(config);
+    m_wlDataDevice.setPrimarySelectionEnabled(config.middleClickPaste);
+    if (config.policy == FocusPolicy::Click) {
+        m_pendingFfmView = ViewId{};
+        m_pendingFfmClearFocus = false;
+        m_pendingFfmDeadlineNs = 0;
+    }
+}
+
+void Compositor::setCursorConfig(const CursorConfig& config)
+{
+    const CursorConfig prev = m_input.cursorConfig();
+    m_input.setCursorConfig(config);
+    const CursorConfig& cur = m_input.cursorConfig();
+    if (prev.theme != cur.theme || prev.size != cur.size) {
+        m_cursorThemeCache.clear();
+        m_hwCursorCachedThemeBitmap = false;
+        m_hwCursorValid = false;
+    }
+    bool visibilityChanged = false;
+    if (!cur.hideWhenTyping && m_cursorHiddenByTyping) {
+        m_cursorHiddenByTyping = false;
+        visibilityChanged = true;
+    }
+    if (cur.hideAfterInactiveMs == 0 && m_cursorHiddenByInactivity) {
+        m_cursorHiddenByInactivity = false;
+        visibilityChanged = true;
+    }
+    if (!cur.shakeToFind && m_cursorShakeScale > 1.0f) {
+        m_cursorShakeScale = 1.0f;
+        m_shakeReversals = 0;
+        m_shakeDistance = 0.0;
+        damageAllOutputs();
+    }
+    if (prev != cur || visibilityChanged) {
+        notifyCursorChanged();
+        syncBackendHardwareCursor();
+    }
+}
+
+bool Compositor::isCursorEffectivelySoftwareForced(OutputId outputId) const noexcept
+{
+    if (m_accessibility.hasPostPass()) {
+        return true;
+    }
+    if (m_input.cursorConfig().hardwarePolicy == HardwareCursorPolicy::ForceSoftware) {
+        return true;
+    }
+    if (m_cursorShakeScale > 1.01f) {
+        return true;
+    }
+    if (outputId.isValid() && isPointerForcingSoftwareCursor(outputId)) {
+        return true;
+    }
+    return false;
+}
+
+void Compositor::resolveDefaultCursorMetrics(std::uint32_t shape, std::int32_t& outW, std::int32_t& outH,
+                                             std::int32_t& outHotX, std::int32_t& outHotY) noexcept
+{
+    const CursorConfig& cfg = m_input.cursorConfig();
+    const std::int32_t targetSize = std::clamp(cfg.size, 16, 96);
+    const std::uint32_t effectiveShape =
+        (shape != 0) ? shape : static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    try {
+        if (const CursorBitmap* const bmp = m_cursorThemeCache.resolve(cfg.theme, targetSize, effectiveShape);
+            bmp && bmp->isValid()) {
+            outW = bmp->width;
+            outH = bmp->height;
+            outHotX = bmp->hotspotX;
+            outHotY = bmp->hotspotY;
+            return;
+        }
+    } catch (...) {
+    }
+    outW = targetSize;
+    outH = targetSize;
+}
+
 void Compositor::setFocusPolicy(FocusPolicy policy) noexcept
 {
     m_input.setFocusPolicy(policy);
+    if (policy == FocusPolicy::Click) {
+        m_pendingFfmView = ViewId{};
+        m_pendingFfmClearFocus = false;
+        m_pendingFfmDeadlineNs = 0;
+    }
 }
 
 void Compositor::setRaiseOnClick(bool enabled) noexcept
@@ -4931,9 +5099,16 @@ void Compositor::focusView(ViewId viewId)
         return;
     }
 
+    m_pendingFfmView = ViewId{};
+    m_pendingFfmClearFocus = false;
+    m_pendingFfmDeadlineNs = 0;
+
     m_input.setActiveView(ViewId{});
 
     if (ViewHot* prevVh = m_views.hot(prevView)) {
+        if (m_input.keyboardConfig().perWindowLayout) {
+            prevVh->xkbLayoutGroup = m_input.keymap().wireState().group;
+        }
         if (prevVh->toplevel.isValid()) {
             sendToplevelActivation(prevVh->toplevel, false);
         } else if (prevVh->isXwayland && m_xwaylandHooks.onViewActivated) {
@@ -5010,6 +5185,40 @@ void Compositor::focusView(ViewId viewId)
     syncViewDecorations(viewId);
     if (!suppressWaylandKb) {
         m_wlSeat.setKeyboardFocus(nextVh->surface);
+    }
+    if (m_input.keyboardConfig().perWindowLayout && m_input.keymap().layoutCount() > 1) {
+        if (m_input.keymap().setActiveGroup(nextVh->xkbLayoutGroup)) {
+            const XkbModifierWireState mods = m_input.keymap().wireState();
+            const bool grabbedMods = m_textInputMethod.forwardModifiersToGrab(mods);
+            if (!grabbedMods) {
+                m_wlSeat.sendModifiers(mods);
+            }
+        }
+    }
+    if (!m_inPointerFocusUpdate && m_input.focusConfig().warpMouseToFocus && !m_sessionLocked
+        && m_interactiveGrab.kind == InteractiveGrabKind::None && !m_wlSeat.isPointerLocked()
+        && !m_wlDataDevice.isDragActive() && !nextVh->geometry.isEmpty()) {
+        const auto curPx = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
+        const auto curPy = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
+        const RectI frameGeom = viewFrameGeometry(viewId);
+        if (!nextVh->geometry.contains(curPx, curPy) && !frameGeom.contains(curPx, curPy)) {
+            double cx = static_cast<double>(nextVh->geometry.x) + static_cast<double>(nextVh->geometry.width) * 0.5;
+            double cy = static_cast<double>(nextVh->geometry.y) + static_cast<double>(nextVh->geometry.height) * 0.5;
+            clampPointerToOutputs(cx, cy);
+            m_input.setPointerPosition(cx, cy);
+            syncSoftwareCursorPosition();
+            m_inPointerFocusUpdate = true;
+            double lx = 0.0;
+            double ly = 0.0;
+            const SurfaceId warpSurf = surfaceAt(cx, cy, lx, ly);
+            if (warpSurf != m_input.pointerFocus()) {
+                m_wlPointerGestures.onPointerFocusChanged(warpSurf, 0);
+                m_wlSeat.setPointerFocus(warpSurf, lx, ly);
+                m_wlSeat.sendPointerFrame();
+            }
+            m_inPointerFocusUpdate = false;
+            syncBackendHardwareCursor();
+        }
     }
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewFocusChanged) {
@@ -5192,17 +5401,22 @@ void Compositor::notifyCursorChanged(bool ensureVisible) noexcept
     const PointerCursorState cs = effectiveCursorState();
     const SurfaceHot* const cursorSh = (cs.hasSurface && cs.surface.isValid()) ? m_surfaces.hot(cs.surface) : nullptr;
     const bool hasMappedSurface = (cursorSh != nullptr && cursorSh->committed.mapped);
-    const bool effectivelyHidden = cs.hidden || (cs.hasSurface && !hasMappedSurface);
+    const bool hiddenByClient = cs.hidden || (cs.hasSurface && !hasMappedSurface);
+    const bool hiddenByPolicy = m_cursorHiddenByTyping || m_cursorHiddenByInactivity;
 
     SoftwareCursorState sw = m_cursor;
-    if (effectivelyHidden) {
+    if (hiddenByClient) {
         if (sw.visible || ensureVisible) {
             m_cursorHiddenByClient = true;
         }
         sw.visible = false;
-    } else if (ensureVisible || m_cursorHiddenByClient) {
+    } else if (hiddenByPolicy) {
+        m_cursorHiddenByClient = false;
+        sw.visible = false;
+    } else if (ensureVisible || m_cursorHiddenByClient || m_cursorWasVisibleBeforeAutoHide) {
         sw.visible = true;
         m_cursorHiddenByClient = false;
+        m_cursorWasVisibleBeforeAutoHide = false;
     }
     sw.logicalX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
     sw.logicalY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
@@ -5214,13 +5428,16 @@ void Compositor::notifyCursorChanged(bool ensureVisible) noexcept
         sw.height = std::max<std::int32_t>(1, cursorSh->committed.surfaceHeight);
     } else {
         sw.surface = SurfaceId{};
-        sw.width = 16;
-        sw.height = 16;
+        resolveDefaultCursorMetrics(cs.shape, sw.width, sw.height, sw.hotspotX, sw.hotspotY);
     }
     setSoftwareCursor(sw);
     m_extImageCopyCapture.onCursorUpdated();
     if (m_backend) {
-        m_backend->onCursorChanged(cs);
+        PointerCursorState backendCs = cs;
+        if (hiddenByClient || hiddenByPolicy) {
+            backendCs.hidden = true;
+        }
+        m_backend->onCursorChanged(backendCs);
     }
 }
 
@@ -5247,8 +5464,7 @@ void Compositor::syncSoftwareCursorPosition() noexcept
         }
     } else {
         sw.surface = SurfaceId{};
-        sw.width = 16;
-        sw.height = 16;
+        resolveDefaultCursorMetrics(cs.shape, sw.width, sw.height, sw.hotspotX, sw.hotspotY);
     }
     setSoftwareCursor(sw);
 }
@@ -5402,29 +5618,198 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
         setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
     }
 
-    const FocusPolicy policy = m_input.focusPolicy();
-    if (policy == FocusPolicy::FollowMouse) {
-        if (focusTargetView.isValid()) {
-            if (m_input.activeView() != focusTargetView) {
-                focusView(focusTargetView);
-                if (m_input.raiseOnFocus()) {
-                    raiseView(focusTargetView);
+    const FocusConfig& focusCfg = m_input.focusConfig();
+    const FocusPolicy policy = focusCfg.policy;
+    if (policy == FocusPolicy::FollowMouse || policy == FocusPolicy::Sloppy) {
+        const std::uint64_t nowNs = currentMonotonicNs();
+        constexpr std::uint64_t kScrollSuppressWindowNs = 500ULL * 1'000'000ULL;
+        const bool scrollSuppressed = focusCfg.focusFollowsMouseMaxScrollAmount > 0.0
+            && m_ffmScrollAccum > focusCfg.focusFollowsMouseMaxScrollAmount && m_lastScrollNs > 0
+            && nowNs >= m_lastScrollNs && (nowNs - m_lastScrollNs) <= kScrollSuppressWindowNs;
+        if (!scrollSuppressed) {
+            bool wantChange = false;
+            bool clearFocus = false;
+            ViewId targetView;
+            if (focusTargetView.isValid()) {
+                if (m_input.activeView() != focusTargetView) {
+                    wantChange = true;
+                    targetView = focusTargetView;
+                }
+            } else if (policy == FocusPolicy::FollowMouse && m_input.activeView().isValid()) {
+                const SurfaceHot* const hitHot = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
+                if (!hitHot || hitHot->role != SurfaceRole::InputPopup) {
+                    wantChange = true;
+                    clearFocus = true;
                 }
             }
-        } else if (m_input.activeView().isValid()) {
-            const SurfaceHot* const hitHot = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
-            if (!hitHot || hitHot->role != SurfaceRole::InputPopup) {
-                focusView(ViewId{});
-            }
-        }
-    } else if (policy == FocusPolicy::Sloppy) {
-        if (focusTargetView.isValid() && m_input.activeView() != focusTargetView) {
-            focusView(focusTargetView);
-            if (m_input.raiseOnFocus()) {
-                raiseView(focusTargetView);
+            if (!wantChange) {
+                m_pendingFfmView = ViewId{};
+                m_pendingFfmClearFocus = false;
+                m_pendingFfmDeadlineNs = 0;
+            } else if (focusCfg.focusFollowsMouseDelayMs == 0) {
+                applyDeferredFocusTarget(targetView, clearFocus);
+            } else if (m_pendingFfmView != targetView || m_pendingFfmClearFocus != clearFocus
+                       || m_pendingFfmDeadlineNs == 0) {
+                m_pendingFfmView = targetView;
+                m_pendingFfmClearFocus = clearFocus;
+                m_pendingFfmDeadlineNs =
+                    nowNs + static_cast<std::uint64_t>(focusCfg.focusFollowsMouseDelayMs) * 1'000'000ULL;
             }
         }
     }
+}
+
+void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus)
+{
+    m_pendingFfmView = ViewId{};
+    m_pendingFfmClearFocus = false;
+    m_pendingFfmDeadlineNs = 0;
+    if (m_input.focusPolicy() == FocusPolicy::Click || m_sessionLocked || m_pointerOverOverlay
+        || m_interactiveGrab.kind != InteractiveGrabKind::None || m_wlDataDevice.isDragActive()) {
+        return;
+    }
+    const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+    m_inPointerFocusUpdate = true;
+    if (clearFocus) {
+        if (m_input.activeView().isValid()) {
+            focusView(ViewId{});
+        }
+    } else if (target.isValid() && m_views.alive(target) && m_input.activeView() != target) {
+        focusView(target);
+        if (m_input.raiseOnFocus()) {
+            raiseView(target);
+        }
+    }
+    m_inPointerFocusUpdate = prevInPointerUpdate;
+}
+
+void Compositor::recordPointerActivityForCursor(std::uint64_t nowNs, double dx, double dy)
+{
+    m_lastPointerActivityNs = nowNs;
+    const bool wasHidden = m_cursorHiddenByTyping || m_cursorHiddenByInactivity;
+    if (wasHidden) {
+        m_cursorHiddenByTyping = false;
+        m_cursorHiddenByInactivity = false;
+        notifyCursorChanged();
+    }
+    if (dx != 0.0 || dy != 0.0) {
+        if (m_ffmScrollAccum > 0.0
+            && std::hypot(m_input.pointerX() - m_scrollOriginX, m_input.pointerY() - m_scrollOriginY) >= 16.0) {
+            m_ffmScrollAccum = 0.0;
+        }
+        updateShakeToFind(nowNs, dx, dy);
+    }
+}
+
+void Compositor::updateShakeToFind(std::uint64_t nowNs, double dx, double dy)
+{
+    if (!m_input.cursorConfig().shakeToFind) {
+        return;
+    }
+    const double step = std::hypot(dx, dy);
+    if (step < 2.0) {
+        return;
+    }
+    constexpr std::uint64_t kGapResetNs = 250ULL * 1'000'000ULL;
+    if (m_shakeLastMotionNs == 0 || nowNs < m_shakeLastMotionNs || (nowNs - m_shakeLastMotionNs) > kGapResetNs) {
+        m_shakeReversals = 0;
+        m_shakeDistance = 0.0;
+        m_shakeLastDx = dx;
+        m_shakeLastDy = dy;
+        m_shakeLastMotionNs = nowNs;
+        return;
+    }
+    const double dot = dx * m_shakeLastDx + dy * m_shakeLastDy;
+    if (dot < -16.0) {
+        ++m_shakeReversals;
+    }
+    m_shakeDistance += step;
+    m_shakeLastDx = dx;
+    m_shakeLastDy = dy;
+    m_shakeLastMotionNs = nowNs;
+    if (m_shakeReversals >= 3 && m_shakeDistance >= 180.0) {
+        const float prevScale = m_cursorShakeScale;
+        m_shakePeakNs = nowNs;
+        m_cursorShakeScale = std::min(3.0f, std::max(m_cursorShakeScale, 2.5f) + 0.15f);
+        m_shakePeakScale = m_cursorShakeScale;
+        if (std::abs(m_cursorShakeScale - prevScale) > 0.005f) {
+            syncBackendHardwareCursor();
+            damageAllOutputs();
+        }
+    }
+}
+
+bool Compositor::isModifierEvdevKeycode(std::uint32_t evdevKeycode) const noexcept
+{
+    switch (evdevKeycode) {
+    case 29: // KEY_LEFTCTRL
+    case 42: // KEY_LEFTSHIFT
+    case 54: // KEY_RIGHTSHIFT
+    case 56: // KEY_LEFTALT
+    case 58: // KEY_CAPSLOCK
+    case 69: // KEY_NUMLOCK
+    case 70: // KEY_SCROLLLOCK
+    case 97: // KEY_RIGHTCTRL
+    case 100: // KEY_RIGHTALT
+    case 125: // KEY_LEFTMETA
+    case 126: // KEY_RIGHTMETA
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool Compositor::shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface) const noexcept
+{
+    const ViewId activeVid = m_input.activeView();
+    if (!activeVid.isValid()) {
+        return true;
+    }
+    const ViewHot* const activeVh = m_views.hot(activeVid);
+    if (!activeVh) {
+        return true;
+    }
+    if (activeVh->surface == targetSurface) {
+        return true;
+    }
+    const FocusStealingPrevention policy = m_input.focusConfig().focusStealingPrevention;
+    if (policy == FocusStealingPrevention::None) {
+        return true;
+    }
+    if (policy == FocusStealingPrevention::Extreme) {
+        return false;
+    }
+
+    auto surfaceClient = [this](SurfaceId sid) noexcept -> wl_client* {
+        if (!sid.isValid()) {
+            return nullptr;
+        }
+        const SurfaceCold* const sc = m_surfaces.cold(sid);
+        return (sc && sc->resource) ? wl_resource_get_client(sc->resource) : nullptr;
+    };
+    const wl_client* const activeClient = surfaceClient(activeVh->surface);
+    const wl_client* const sourceClient = surfaceClient(sourceSurface);
+    const bool sourceMatchesActive = sourceSurface.isValid()
+        && (sourceSurface == activeVh->surface || (activeClient != nullptr && sourceClient == activeClient));
+    if (sourceMatchesActive) {
+        return true;
+    }
+    if (policy == FocusStealingPrevention::High) {
+        return false;
+    }
+    const std::uint64_t nowNs = currentMonotonicNs();
+    const std::uint64_t quietNs =
+        (m_lastUserInputNs > 0 && nowNs >= m_lastUserInputNs) ? (nowNs - m_lastUserInputNs) : UINT64_MAX;
+    if (policy == FocusStealingPrevention::Medium) {
+        return quietNs >= 1'000ULL * 1'000'000ULL;
+    }
+    // FocusStealingPrevention::Low: block only during an active input burst when unauthenticated.
+    const wl_client* const targetClient = surfaceClient(targetSurface);
+    const bool sameClient = (activeClient != nullptr && targetClient == activeClient);
+    if (sameClient || sourceSurface.isValid()) {
+        return true;
+    }
+    return quietNs >= 100ULL * 1'000'000ULL;
 }
 
 void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double globalX, double globalY, double dxUnaccel,
@@ -5458,6 +5843,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
         clampPointerToOutputs(globalX, globalY);
     }
     m_input.setPointerPosition(globalX, globalY);
+    recordPointerActivityForCursor(currentMonotonicNs(), dx, dy);
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(globalX, globalY);
     if (m_pointerObserver.onPointerMotion) {
@@ -5513,6 +5899,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
         clampPointerToOutputs(nextX, nextY);
     }
     m_input.setPointerPosition(nextX, nextY);
+    recordPointerActivityForCursor(currentMonotonicNs(), dx, dy);
     syncSoftwareCursorPosition();
     updateAccessibilityZoomForPointer(nextX, nextY);
     if (m_pointerObserver.onPointerMotion) {
@@ -5545,6 +5932,12 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         return;
     }
     notifyUserActivity();
+    recordPointerActivityForCursor(currentMonotonicNs(), 0.0, 0.0);
+    if (pressed) {
+        m_pendingFfmView = ViewId{};
+        m_pendingFfmClearFocus = false;
+        m_pendingFfmDeadlineNs = 0;
+    }
     if (m_pointerObserver.onPointerButton) {
         m_pointerObserver.onPointerButton(m_pointerObserver.userData, timeMs, button, pressed, m_input.pointerX(),
                                           m_input.pointerY());
@@ -5664,7 +6057,12 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 if (m_input.raiseOnClick()) {
                     raiseView(decView);
                 }
-                focusView(decView);
+                {
+                    const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+                    m_inPointerFocusUpdate = true;
+                    focusView(decView);
+                    m_inPointerFocusUpdate = prevInPointerUpdate;
+                }
                 bool startedGrab = false;
                 if (part == DecorationHitPart::ButtonClose || part == DecorationHitPart::ButtonMaximize
                     || part == DecorationHitPart::ButtonMinimize) {
@@ -5744,7 +6142,10 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             if (m_input.raiseOnClick()) {
                 raiseView(hitView);
             }
+            const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+            m_inPointerFocusUpdate = true;
             focusView(hitView);
+            m_inPointerFocusUpdate = prevInPointerUpdate;
         } else if (const SurfaceHot* const sh = m_surfaces.hot(hitSurf); sh && sh->role == SurfaceRole::LayerSurface) {
             const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
             if (!hasExclusiveOverlayKeyboard() && (!exclusiveLayer.isValid() || exclusiveLayer == hitSurf)) {
@@ -5790,6 +6191,19 @@ float Compositor::activePointerScrollFactor() const noexcept
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
     notifyUserActivity();
+    const std::uint64_t scrollNowNs = currentMonotonicNs();
+    recordPointerActivityForCursor(scrollNowNs, 0.0, 0.0);
+    if (m_input.focusConfig().focusFollowsMouseMaxScrollAmount > 0.0 && std::isfinite(value)) {
+        const double delta = std::abs(value);
+        if (delta > 0.0) {
+            if (m_ffmScrollAccum == 0.0) {
+                m_scrollOriginX = m_input.pointerX();
+                m_scrollOriginY = m_input.pointerY();
+            }
+            m_ffmScrollAccum += delta;
+            m_lastScrollNs = scrollNowNs;
+        }
+    }
     if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         return;
     }
@@ -5875,6 +6289,20 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
         return;
     }
     notifyUserActivity();
+    const std::uint64_t scrollNowNs = currentMonotonicNs();
+    recordPointerActivityForCursor(scrollNowNs, 0.0, 0.0);
+    if (m_input.focusConfig().focusFollowsMouseMaxScrollAmount > 0.0) {
+        const double delta =
+            (hasVert && !vertStop ? std::abs(vertVal) : 0.0) + (hasHoriz && !horizStop ? std::abs(horizVal) : 0.0);
+        if (delta > 0.0) {
+            if (m_ffmScrollAccum == 0.0) {
+                m_scrollOriginX = m_input.pointerX();
+                m_scrollOriginY = m_input.pointerY();
+            }
+            m_ffmScrollAccum += delta;
+            m_lastScrollNs = scrollNowNs;
+        }
+    }
     if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         return;
     }
@@ -5963,6 +6391,12 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         return;
     }
     notifyUserActivity();
+    if (pressed && m_input.cursorConfig().hideWhenTyping && !isModifierEvdevKeycode(evdevKeycode)
+        && !m_cursorHiddenByTyping) {
+        m_cursorWasVisibleBeforeAutoHide = m_cursorWasVisibleBeforeAutoHide || m_cursor.visible;
+        m_cursorHiddenByTyping = true;
+        notifyCursorChanged();
+    }
 
     // Pressing Escape (evdev KEY_ESC = 1) cancels an active interactive move/resize grab.
     constexpr std::uint32_t kEvdevKeyEsc = 1;
@@ -9559,7 +9993,7 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     }
 }
 
-void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId /*sourceSurface*/,
+void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, SurfaceId sourceSurface,
                                                 std::string_view appId)
 {
     const ViewId viewId = viewIdFromSurface(targetSurface);
@@ -9567,7 +10001,7 @@ void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, Surface
     if (!vh || !vh->mapped) {
         return;
     }
-    if (isViewVisibleOnActiveWorkspace(viewId)) {
+    if (isViewVisibleOnActiveWorkspace(viewId) && shouldAllowActivation(targetSurface, sourceSurface)) {
         raiseView(viewId);
         focusView(viewId);
     } else if (!vh->urgent) {
@@ -10294,12 +10728,49 @@ void Compositor::updateLayerKeyboardFocus()
 
 void Compositor::notifyUserActivity()
 {
-    m_extIdle.notifyUserActivity(currentMonotonicNs());
+    const std::uint64_t nowNs = currentMonotonicNs();
+    m_lastUserInputNs = nowNs;
+    m_extIdle.notifyUserActivity(nowNs);
 }
 
 void Compositor::advanceIdleTimers(std::uint64_t nowNs)
 {
     m_extIdle.advanceTimers(nowNs);
+    advanceInputTimers(nowNs);
+}
+
+void Compositor::advanceInputTimers(std::uint64_t nowNs)
+{
+    if ((m_pendingFfmView.isValid() || m_pendingFfmClearFocus) && m_pendingFfmDeadlineNs > 0
+        && nowNs >= m_pendingFfmDeadlineNs) {
+        applyDeferredFocusTarget(m_pendingFfmView, m_pendingFfmClearFocus);
+    }
+    const CursorConfig& cursorCfg = m_input.cursorConfig();
+    if (cursorCfg.hideAfterInactiveMs > 0 && !m_cursorHiddenByInactivity && m_lastPointerActivityNs > 0) {
+        const std::uint64_t timeoutNs = static_cast<std::uint64_t>(cursorCfg.hideAfterInactiveMs) * 1'000'000ULL;
+        if (nowNs >= m_lastPointerActivityNs && (nowNs - m_lastPointerActivityNs) >= timeoutNs) {
+            m_cursorWasVisibleBeforeAutoHide = m_cursorWasVisibleBeforeAutoHide || m_cursor.visible;
+            m_cursorHiddenByInactivity = true;
+            notifyCursorChanged();
+        }
+    }
+    if (m_cursorShakeScale > 1.0f) {
+        constexpr std::uint64_t kHoldNs = 350ULL * 1'000'000ULL;
+        constexpr std::uint64_t kDecayNs = 450ULL * 1'000'000ULL;
+        if (nowNs > m_shakePeakNs + kHoldNs) {
+            const std::uint64_t elapsed = nowNs - (m_shakePeakNs + kHoldNs);
+            const float t = std::min(1.0f, static_cast<float>(elapsed) / static_cast<float>(kDecayNs));
+            const float nextScale = (t >= 1.0f) ? 1.0f : (1.0f + (m_shakePeakScale - 1.0f) * (1.0f - t));
+            m_cursorShakeScale = (nextScale <= 1.01f) ? 1.0f : nextScale;
+            if (m_cursorShakeScale == 1.0f) {
+                m_shakePeakScale = 1.0f;
+                m_shakeReversals = 0;
+                m_shakeDistance = 0.0;
+                syncBackendHardwareCursor();
+            }
+            damageAllOutputs();
+        }
+    }
 }
 
 // ── Phase 9: Direct Scanout & Debounced Feedback ─────────────────────────────
@@ -10461,12 +10932,10 @@ DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
     const bool gammaLutActive = !hwGamma && (oh->gammaGeneration != 0 && oc && !oc->gammaRed.empty());
 
     bool cursorOnOutput = false;
-    const bool hwCursor = !m_accessibility.hasPostPass() && !isPointerForcingSoftwareCursor(outputId) && m_backend
-        && m_backend->usesHardwareCursor(outputId);
+    const bool hwCursor =
+        !isCursorEffectivelySoftwareForced(outputId) && m_backend && m_backend->usesHardwareCursor(outputId);
     if (!hwCursor && m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
-        const RectI cursorLogical{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
-                                  m_cursor.width, m_cursor.height};
-        cursorOnOutput = cursorLogical.intersects(outputBounds);
+        cursorOnOutput = scaledCursorLogicalRect(m_cursor).intersects(outputBounds);
     }
 
     auto drawList = m_frameArena.makeVector<DrawListEntry>(m_scene.nodeCount());
@@ -10694,11 +11163,19 @@ bool Compositor::trySubmitDirectScanout(OutputId outputId, const DirectScanoutPl
 
 // ── Phase 9: Input Device Config, Pointer Gestures & Tablet v2 ───────────────
 
+void Compositor::setInputDeviceConfigs(const InputDeviceConfigs& config)
+{
+    m_input.setInputDeviceConfigs(config);
+    if (m_backend) {
+        m_backend->applyInputDeviceConfig(m_input.inputDeviceConfigs());
+    }
+}
+
 void Compositor::setTouchpadConfig(const TouchpadConfig& config)
 {
     m_input.setTouchpadConfig(config);
     if (m_backend) {
-        m_backend->applyInputDeviceConfig(m_input.touchpadConfig(), m_input.tabletConfig());
+        m_backend->applyInputDeviceConfig(m_input.inputDeviceConfigs());
     }
 }
 
@@ -10706,7 +11183,7 @@ void Compositor::setTabletConfig(const TabletConfig& config)
 {
     m_input.setTabletConfig(config);
     if (m_backend) {
-        m_backend->applyInputDeviceConfig(m_input.touchpadConfig(), m_input.tabletConfig());
+        m_backend->applyInputDeviceConfig(m_input.inputDeviceConfigs());
     }
 }
 
@@ -10720,6 +11197,9 @@ void Compositor::cancelActivePointerGestures(std::uint32_t timeMs)
 
 void Compositor::enterPointerOverOverlay(std::uint32_t timeMs)
 {
+    m_pendingFfmView = ViewId{};
+    m_pendingFfmClearFocus = false;
+    m_pendingFfmDeadlineNs = 0;
     const bool wasOverOverlay = m_pointerOverOverlay;
     m_pointerOverOverlay = true;
     if (!wasOverOverlay) {

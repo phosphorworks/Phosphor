@@ -15,8 +15,15 @@
             "Id": "input",
             "Name": "Input",
             "Icon": "input-keyboard",
-            "Keywords": ["input", "focus", "keyboard", "xkb", "layout", "repeat"],
-            "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "xkbLayout", "repeatRate", "repeatDelayMs"]
+            "Keywords": ["input", "focus", "keyboard", "xkb", "layout", "repeat", "mouse", "touchpad", "trackpoint", "tablet", "touch", "numlock", "compose", "paste"],
+            "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "warpMouseToFocus", "focusFollowsMouseDelayMs", "middleClickPaste", "focusStealingPrevention", "xkbLayout", "layoutToggleShortcut", "composeKey", "numlockOnStartup", "perWindowLayout", "repeatRate", "repeatDelayMs", "mouseAccelSpeed", "mouseNaturalScroll", "touchpadTapToClick", "touchpadNaturalScroll", "touchpadDisableWhileTyping", "tabletOutputName", "deviceOverrides"]
+        },
+        {
+            "Id": "cursor",
+            "Name": "Cursor",
+            "Icon": "input-mouse",
+            "Keywords": ["cursor", "pointer", "theme", "xcursor", "size", "hide", "typing", "inactive", "shake", "software"],
+            "Anchors": ["cursorTheme", "cursorSize", "hideWhenTyping", "hideAfterInactiveMs", "cursorHardwarePolicy", "shakeToFind"]
         },
         {
             "Id": "binds",
@@ -80,7 +87,16 @@
         {"Page": "outputs", "Anchor": "hdr", "Title": "HDR output", "Keywords": ["hdr", "pq", "brightness", "color"]},
         {"Page": "outputs", "Anchor": "savedOutputs", "Title": "Saved output configurations", "Keywords": ["output", "monitor", "edid", "persist", "layout"]},
         {"Page": "input", "Anchor": "focusPolicy", "Title": "Window focus policy", "Keywords": ["focus", "click", "follow mouse", "sloppy"]},
-        {"Page": "input", "Anchor": "xkbLayout", "Title": "Keyboard layout", "Keywords": ["xkb", "keymap", "keyboard", "layout", "variant"]},
+        {"Page": "input", "Anchor": "warpMouseToFocus", "Title": "Warp pointer to focused window", "Keywords": ["warp", "cursor", "pointer", "focus"]},
+        {"Page": "input", "Anchor": "middleClickPaste", "Title": "Middle-click paste", "Keywords": ["middle click", "paste", "primary selection", "clipboard"]},
+        {"Page": "input", "Anchor": "focusStealingPrevention", "Title": "Focus-stealing prevention", "Keywords": ["focus stealing", "activation", "urgent"]},
+        {"Page": "input", "Anchor": "xkbLayout", "Title": "Keyboard layout", "Keywords": ["xkb", "keymap", "keyboard", "layout", "variant", "compose", "numlock"]},
+        {"Page": "input", "Anchor": "mouseAccelSpeed", "Title": "Mouse pointer speed", "Keywords": ["mouse", "acceleration", "speed", "flat", "adaptive"]},
+        {"Page": "input", "Anchor": "touchpadTapToClick", "Title": "Touchpad tap to click", "Keywords": ["touchpad", "tap", "natural scroll", "palm", "libinput"]},
+        {"Page": "input", "Anchor": "deviceOverrides", "Title": "Per-device input overrides", "Keywords": ["device", "override", "libinput", "mouse", "touchpad"]},
+        {"Page": "cursor", "Anchor": "cursorTheme", "Title": "Cursor theme", "Keywords": ["cursor", "xcursor", "theme", "pointer"]},
+        {"Page": "cursor", "Anchor": "cursorSize", "Title": "Cursor size", "Keywords": ["cursor", "size", "pointer", "xcursor"]},
+        {"Page": "cursor", "Anchor": "shakeToFind", "Title": "Shake pointer to find", "Keywords": ["shake", "find", "cursor", "enlarge"]},
         {"Page": "binds", "Anchor": "bindsList", "Title": "User command bindings", "Keywords": ["bind", "shortcut", "command", "key"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
         {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},

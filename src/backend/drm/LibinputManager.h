@@ -101,6 +101,12 @@ public:
     /// Update touchpad and tablet configuration and apply immediately to all connected devices.
     void applyDeviceConfigs(const TouchpadConfig& touchpad, const TabletConfig& tablet);
 
+    /// Update all input device configurations (mouse, touchpad, trackpoint, tablet, touch, overrides).
+    void applyDeviceConfigs(const InputDeviceConfigs& configs);
+
+    /// Enumerate connected libinput devices with their classified type and capabilities.
+    [[nodiscard]] std::vector<InputDeviceInfo> listDevices() const;
+
 private:
     static int openRestricted(const char* path, int flags, void* userData);
     static void closeRestricted(int fd, void* userData);
@@ -116,8 +122,8 @@ private:
     struct libinput* m_libinput = nullptr;
     LibinputSessionCallbacks m_callbacks{};
     SessionHotkeyTracker m_hotkeys;
-    TouchpadConfig m_touchpadConfig;
-    TabletConfig m_tabletConfig;
+    InputDeviceConfigs m_deviceConfigs;
+    std::unordered_map<struct libinput_device*, double> m_deviceScrollFactor;
     struct PadControlLoc
     {
         std::uint32_t groupIndex = 0;
