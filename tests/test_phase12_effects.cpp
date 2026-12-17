@@ -7,8 +7,10 @@
 #include <core/DecorationStyle.h>
 #include <core/Effects.h>
 #include <core/FramePlan.h>
+#include <gpu/DecorationThemePack.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <gpu/SsdChromeCache.h>
 #include <ipc/EffectsIpcTarget.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
@@ -475,6 +477,7 @@ private Q_SLOTS:
     void closeGhostLifecycleAndDecoratedCapture();
     void minimizeUnminimizeAndIconRect();
     void ghostCleanupOnOutputRemoveDisableAndDeviceLoss();
+    void tier2dWindowBehaviorAndSvgDecorationTheme();
 };
 
 void Phase12EffectsTest::analyticShadowGaussianAndCutout()
@@ -2100,6 +2103,235 @@ void Phase12EffectsTest::ghostCleanupOnOutputRemoveDisableAndDeviceLoss()
         QCOMPARE(renderer.renderFrame(comp, 64, true), std::uint32_t{1});
     }
 
+    client.disconnect();
+}
+
+void Phase12EffectsTest::tier2dWindowBehaviorAndSvgDecorationTheme()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    // 1. Data-driven SVG decoration theme pack discovery, token resolution, traversal defense, and 9-slice
+    // rasterization.
+    {
+        const QString themesRoot = env.dir.filePath(QStringLiteral("decorations"));
+        const QString packDir = QDir(themesRoot).filePath(QStringLiteral("neon-frame"));
+        QVERIFY(QDir().mkpath(packDir));
+
+        auto writeFile = [](const QString& path, const QByteArray& data) {
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return false;
+            }
+            return f.write(data) == data.size();
+        };
+
+        QVERIFY(writeFile(QDir(packDir).filePath(QStringLiteral("titlebar-active.svg")),
+                          QByteArrayLiteral("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='42'>"
+                                            "<rect width='64' height='42' fill='{{accent}}'/></svg>")));
+        QVERIFY(writeFile(QDir(packDir).filePath(QStringLiteral("btn-close.svg")),
+                          QByteArrayLiteral("<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'>"
+                                            "<circle cx='12' cy='12' r='9' fill='{{danger}}'/></svg>")));
+        QVERIFY(writeFile(QDir(packDir).filePath(QStringLiteral("manifest.json")), QByteArrayLiteral(R"json({
+                "id": "neon-frame",
+                "name": "Neon Frame",
+                "description": "Test 9-slice SVG decoration pack",
+                "titlebarSvg": "titlebar-active.svg",
+                "nineSlice": {"left": 8, "top": 4, "right": 8, "bottom": 4},
+                "buttons": {
+                    "close": {"normal": "btn-close.svg"},
+                    "pin": {"normal": "../escape.svg"}
+                },
+                "paletteDefaults": {"accent": "#ff00ff00", "danger": "#ffff2233"}
+            })json")));
+
+        const auto discovered = discoverDecorationThemePacks({themesRoot});
+        QVERIFY(!discovered.empty());
+        const auto loaded = loadDecorationThemePack(QStringLiteral("neon-frame"), {themesRoot});
+        QVERIFY(loaded.has_value());
+        QCOMPARE(loaded->id, QStringLiteral("neon-frame"));
+        QCOMPARE(loaded->titlebarNineSlice.left, 8);
+        QVERIFY(!loaded->titlebarActiveSvg.isEmpty());
+        QVERIFY(loaded->buttons.contains(QStringLiteral("close")));
+        // Path traversal asset ("../escape.svg") must be rejected and left empty.
+        QVERIFY(!loaded->buttons.contains(QStringLiteral("pin"))
+                || loaded->buttons.value(QStringLiteral("pin")).normal.isEmpty());
+
+        DecorationStyle style{};
+        style.accentColor = {1.0f, 0.0f, 0.0f, 1.0f}; // pure red accent
+        style.themeFollowsPalette = true;
+        style.leftButtons = {SsdButton::Pin, SsdButton::None, SsdButton::None, SsdButton::None, SsdButton::None};
+        style.leftButtonCount = 1;
+        style.rightButtons = {SsdButton::Shade, SsdButton::Close, SsdButton::None, SsdButton::None, SsdButton::None};
+        style.rightButtonCount = 2;
+
+        const QByteArray resolvedFollow =
+            resolveDecorationThemeSvgTokens(loaded->titlebarActiveSvg, *loaded, style, 1.0f);
+        QVERIFY(resolvedFollow.contains("#ff0000"));
+
+        style.themeFollowsPalette = false;
+        const QByteArray resolvedPackDefault =
+            resolveDecorationThemeSvgTokens(loaded->titlebarActiveSvg, *loaded, style, 1.0f);
+        QVERIFY(resolvedPackDefault.contains("#00ff00"));
+
+        style.themeFollowsPalette = true;
+        const QImage rendered =
+            SsdChromeCache::rasterizeTitlebar(320, 42, 1.0, QStringLiteral("Demo"), QImage(), 1.0f, SsdButton::None,
+                                              SsdButton::None, true, style, &(*loaded));
+        QCOMPARE(rendered.width(), 320);
+        QCOMPARE(rendered.height(), 42);
+        // Center-bottom area away from title text should carry the resolved red accent fill from the SVG titlebar.
+        const QColor sample = rendered.pixelColor(160, 38);
+        QVERIFY2(sample.red() > 200 && sample.green() < 40,
+                 qPrintable(QStringLiteral("Expected red SVG theme fill, got rgb(%1,%2,%3)")
+                                .arg(sample.red())
+                                .arg(sample.green())
+                                .arg(sample.blue())));
+
+        // Malformed SVG titlebar must fall back cleanly to solid activeTitleColor instead of staying transparent.
+        DecorationThemePack brokenPack = *loaded;
+        brokenPack.titlebarActiveSvg = QByteArrayLiteral("<not-valid-svg");
+        style.activeTitleColor = {0.1f, 0.2f, 0.9f, 1.0f};
+        const QImage fallbackRendered = SsdChromeCache::rasterizeTitlebar(
+            320, 42, 1.0, QString(), QImage(), 1.0f, SsdButton::None, SsdButton::None, false, style, &brokenPack);
+        const QColor fbSample = fallbackRendered.pixelColor(160, 21);
+        QVERIFY2(fbSample.blue() > 200 && fbSample.alpha() == 255,
+                 qPrintable(QStringLiteral("Expected opaque blue fallback fill, got rgba(%1,%2,%3,%4)")
+                                .arg(fbSample.red())
+                                .arg(fbSample.green())
+                                .arg(fbSample.blue())
+                                .arg(fbSample.alpha())));
+    }
+
+    // 2. Titlebar custom buttons (left Pin, right Shade), configurable middle-click/wheel actions,
+    //    floating placement policies, resizeBorderPx, snapResistancePx, and inactive window dimming.
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(800, 600)}),
+                      "phosphor-p12-tier2d"));
+    auto shutdownGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    DecorationStyle style = comp.decorationStyle();
+    style.leftButtons = {SsdButton::Pin, SsdButton::None, SsdButton::None, SsdButton::None, SsdButton::None};
+    style.leftButtonCount = 1;
+    style.rightButtons = {SsdButton::Shade, SsdButton::Close, SsdButton::None, SsdButton::None, SsdButton::None};
+    style.rightButtonCount = 2;
+    comp.setDecorationStyle(style);
+
+    WindowBehaviorConfig winCfg{};
+    winCfg.titlebarDoubleClick = TitlebarAction::Maximize;
+    winCfg.titlebarMiddleClick = TitlebarAction::Minimize;
+    winCfg.titlebarWheelUp = TitlebarAction::Shade;
+    winCfg.titlebarWheelDown = TitlebarAction::Shade;
+    winCfg.floatingPlacement = FloatingPlacementPolicy::Centered;
+    winCfg.resizeBorderPx = 12;
+    winCfg.snapResistancePx = 16;
+    winCfg.inactiveDimStrength = 0.35f;
+    winCfg.inactiveDimDurationMs = 100;
+    comp.setWindowBehaviorConfig(winCfg);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+
+    // Centered floating placement: newly mapped 200x160 SSD window (+ 42px titlebar) lands centered in 800x600.
+    TestToplevel w1;
+    QVERIFY(w1.map(client, comp, 200, 160, 0xFF224488u, /*requestSsd=*/true));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId v1 = comp.views().ids().front();
+    const ViewHot* vh1 = comp.views().hot(v1);
+    QVERIFY(vh1 != nullptr);
+    QCOMPARE(vh1->geometry.x, 300);
+    QCOMPARE(vh1->geometry.y, 199 + style.resolvedTitleBarHeight());
+
+    // Hit-test custom left Pin button, right Shade button, and 12px outside resize border.
+    const std::int32_t tbH = style.resolvedTitleBarHeight();
+    std::int32_t titleLeft = 0;
+    std::int32_t titleRight = 0;
+    const auto layout = computeSsdButtonLayout(vh1->geometry.width, tbH, style, titleLeft, titleRight);
+    const std::int32_t titlebarTopY = vh1->geometry.y - tbH;
+    QVERIFY(layout.size() >= 3);
+    const double pinCx = vh1->geometry.x + layout[0].localRect.x + layout[0].localRect.width * 0.5;
+    const double pinCy = titlebarTopY + layout[0].localRect.y + layout[0].localRect.height * 0.5;
+    ViewId hitView;
+    QCOMPARE(comp.hitTestDecoration(pinCx, pinCy, hitView), DecorationHitPart::ButtonPin);
+    QCOMPARE(hitView, v1);
+
+    const double shadeCx = vh1->geometry.x + layout[1].localRect.x + layout[1].localRect.width * 0.5;
+    const double shadeCy = titlebarTopY + layout[1].localRect.y + layout[1].localRect.height * 0.5;
+    QCOMPARE(comp.hitTestDecoration(shadeCx, shadeCy, hitView), DecorationHitPart::ButtonShade);
+    QCOMPARE(hitView, v1);
+
+    // Resize border 10px outside left edge (within resizeBorderPx=12).
+    QCOMPARE(comp.hitTestDecoration(vh1->geometry.x - 10.0, vh1->geometry.y + 80.0, hitView),
+             DecorationHitPart::ResizeLeft);
+    QCOMPARE(hitView, v1);
+
+    // Click left Pin button -> toggles sticky.
+    comp.injectPointerMotionAbsolute(100, pinCx, pinCy);
+    comp.injectPointerButton(101, BTN_LEFT, true);
+    comp.injectPointerButton(102, BTN_LEFT, false);
+    QCOMPARE(comp.views().hot(v1)->sticky, true);
+
+    // Click right Shade button -> toggles shaded.
+    comp.injectPointerMotionAbsolute(110, shadeCx, shadeCy);
+    comp.injectPointerButton(111, BTN_LEFT, true);
+    comp.injectPointerButton(112, BTN_LEFT, false);
+    QVERIFY(comp.isViewShaded(v1));
+
+    // Wheel down over titlebar via injectPointerScrollGroup (native DRM/libinput path) -> executes configured Shade
+    // action (unshades).
+    const double tbCenterX = vh1->geometry.x + vh1->geometry.width * 0.5;
+    const double tbCenterY = titlebarTopY + tbH * 0.5;
+    comp.injectPointerMotionAbsolute(120, tbCenterX, tbCenterY);
+    comp.injectPointerScrollGroup(121, 0, /*hasVert=*/true, 10.0, false, 0, false, false, 0.0, false, 0, false);
+    QVERIFY(!comp.isViewShaded(v1));
+
+    // Map 2nd window -> v1 becomes unfocused and gains enabled ssdDimOverlayNode with alpha ~0.35; v2 focused has it
+    // disabled!
+    winCfg.floatingPlacement = FloatingPlacementPolicy::UnderCursor;
+    comp.setWindowBehaviorConfig(winCfg);
+    comp.injectPointerMotionAbsolute(130, 600.0, 420.0);
+    TestToplevel w2;
+    QVERIFY(w2.map(client, comp, 180, 120, 0xFF448822u, /*requestSsd=*/true));
+    QCOMPARE(comp.views().size(), std::size_t{2});
+    const ViewId v2 = (comp.views().ids()[0] == v1) ? comp.views().ids()[1] : comp.views().ids()[0];
+    const ViewHot* vh2 = comp.views().hot(v2);
+    QVERIFY(vh2 != nullptr);
+    comp.focusView(v2);
+    QCOMPARE(comp.activeView(), v2);
+    QVERIFY(std::abs((vh2->geometry.x + vh2->geometry.width / 2) - 600) <= 4);
+
+    // Advance focus fade so v1 settles to unfocused and v2 to focused.
+    (void)comp.advanceEffects(comp.currentMonotonicNs() + 500'000'000ULL);
+    const ViewHot* vh1After = comp.views().hot(v1);
+    const ViewHot* vh2After = comp.views().hot(v2);
+    QVERIFY(vh1After && vh1After->ssdDimOverlayNode.isValid());
+    QVERIFY(vh2After && vh2After->ssdDimOverlayNode.isValid());
+    const NodeHot* dim1 = comp.scene().hot(vh1After->ssdDimOverlayNode);
+    const NodeHot* dim2 = comp.scene().hot(vh2After->ssdDimOverlayNode);
+    QVERIFY(dim1 && hasNodeFlag(dim1->flags, NodeFlags::Enabled));
+    QVERIFY(std::abs(dim1->colorRgba[3] - 0.35f) < 0.03f);
+    QVERIFY(dim2 && !hasNodeFlag(dim2->flags, NodeFlags::Enabled));
+
+    // Interactive move snap resistance: dragging v2 within 10px of left output edge snaps outer SSD border flush to x=0
+    // (content x = borderWidth).
+    QVERIFY(comp.setViewGeometry(v2, RectI{40, 100, 180, 120}, false));
+    comp.injectPointerMotionAbsolute(200, 130.0, 100.0 - tbH * 0.5);
+    comp.injectPointerButton(201, BTN_LEFT, true);
+    comp.injectPointerMotionAbsolute(202, 98.0, 100.0 - tbH * 0.5); // raw x = 8 (< 16 snap)
+    comp.injectPointerButton(203, BTN_LEFT, false);
+    QCOMPARE(comp.views().hot(v2)->geometry.x, style.borderWidth);
+
+    // Middle-click on v2 titlebar -> executes configured Minimize action.
+    const ViewHot* vh2Now = comp.views().hot(v2);
+    comp.injectPointerMotionAbsolute(210, vh2Now->geometry.x + 90.0, vh2Now->geometry.y - tbH * 0.5);
+    comp.injectPointerButton(211, BTN_MIDDLE, true);
+    comp.injectPointerButton(212, BTN_MIDDLE, false);
+    QVERIFY(comp.views().hot(v2)->minimized);
+
+    w2.destroy();
+    w1.destroy();
     client.disconnect();
 }
 

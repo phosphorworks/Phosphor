@@ -515,6 +515,8 @@ add_library(phosphor_gpu STATIC
     src/gpu/motionruntime.cpp
     src/gpu/AnimationPackController.h
     src/gpu/animationpackcontroller.cpp
+    src/gpu/DecorationThemePack.h
+    src/gpu/decorationthemepack.cpp
     src/gpu/SsdChromeCache.h
     src/gpu/ssdchromecache.cpp
     src/gpu/SurfaceDecorationController.h
@@ -574,6 +576,7 @@ target_link_libraries(phosphor_gpu
         Qt6::Gui
         Qt6::GuiPrivate
         Qt6::ShaderToolsPrivate
+        Qt6::Svg
         Vulkan::Headers
         PkgConfig::LIBDRM
 )

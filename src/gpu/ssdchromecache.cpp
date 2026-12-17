@@ -14,6 +14,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QSvgRenderer>
 
 #include <algorithm>
 #include <cmath>
@@ -56,8 +57,75 @@ namespace {
     return 1.0;
 }
 
+[[nodiscard]] bool renderNineSliceSvg(QPainter& p, const QByteArray& svgBytes, const QRectF& targetRect,
+                                      const NineSliceInsets& insets, double scale)
+{
+    if (svgBytes.isEmpty() || targetRect.isEmpty()) {
+        return false;
+    }
+    QSvgRenderer svg(svgBytes);
+    if (!svg.isValid()) {
+        return false;
+    }
+    if (insets.isEmpty()) {
+        svg.render(&p, targetRect);
+        return true;
+    }
+    constexpr int kMaxNineSliceRasterPx = 4096;
+    const QSize defSize = svg.defaultSize();
+    const int srcLogW = std::clamp(std::max(defSize.width(), insets.left + insets.right + 2), 1, kMaxNineSliceRasterPx);
+    const int srcLogH =
+        std::clamp(std::max(defSize.height(), insets.top + insets.bottom + 2), 1, kMaxNineSliceRasterPx);
+    const double clampedScale = std::clamp(scale, 0.1, 8.0);
+    const int srcPxW = std::clamp(static_cast<int>(std::lround(static_cast<double>(srcLogW) * clampedScale)), 1,
+                                  kMaxNineSliceRasterPx);
+    const int srcPxH = std::clamp(static_cast<int>(std::lround(static_cast<double>(srcLogH) * clampedScale)), 1,
+                                  kMaxNineSliceRasterPx);
+    QImage srcImg(srcPxW, srcPxH, QImage::Format_RGBA8888_Premultiplied);
+    if (srcImg.isNull()) {
+        return false;
+    }
+    srcImg.fill(Qt::transparent);
+    {
+        QPainter sp(&srcImg);
+        svg.render(&sp, QRectF(0.0, 0.0, static_cast<qreal>(srcPxW), static_cast<qreal>(srcPxH)));
+    }
+
+    const qreal l = std::min<qreal>(insets.left, targetRect.width() * 0.5);
+    const qreal r = std::min<qreal>(insets.right, targetRect.width() * 0.5);
+    const qreal t = std::min<qreal>(insets.top, targetRect.height() * 0.5);
+    const qreal b = std::min<qreal>(insets.bottom, targetRect.height() * 0.5);
+    const qreal sl = std::clamp<qreal>(insets.left * clampedScale, 0.0, srcPxW * 0.5);
+    const qreal sr = std::clamp<qreal>(insets.right * clampedScale, 0.0, srcPxW * 0.5);
+    const qreal st = std::clamp<qreal>(insets.top * clampedScale, 0.0, srcPxH * 0.5);
+    const qreal sb = std::clamp<qreal>(insets.bottom * clampedScale, 0.0, srcPxH * 0.5);
+
+    const qreal dx[4] = {targetRect.left(), targetRect.left() + l, targetRect.right() - r, targetRect.right()};
+    const qreal dy[4] = {targetRect.top(), targetRect.top() + t, targetRect.bottom() - b, targetRect.bottom()};
+    const qreal sx[4] = {0.0, sl, static_cast<qreal>(srcPxW) - sr, static_cast<qreal>(srcPxW)};
+    const qreal sy[4] = {0.0, st, static_cast<qreal>(srcPxH) - sb, static_cast<qreal>(srcPxH)};
+
+    for (int row = 0; row < 3; ++row) {
+        const qreal dh = dy[row + 1] - dy[row];
+        const qreal sh = sy[row + 1] - sy[row];
+        if (dh <= 0.0 || sh <= 0.0) {
+            continue;
+        }
+        for (int col = 0; col < 3; ++col) {
+            const qreal dw = dx[col + 1] - dx[col];
+            const qreal sw = sx[col + 1] - sx[col];
+            if (dw <= 0.0 || sw <= 0.0) {
+                continue;
+            }
+            p.drawImage(QRectF(dx[col], dy[row], dw, dh), srcImg, QRectF(sx[col], sy[row], sw, sh));
+        }
+    }
+    return true;
+}
+
 void drawWindowButtonGlyph(QPainter& p, SsdButton btn, const QRectF& rect, const QColor& glyphColor,
-                           const QColor& hoverFill, bool hovered, bool pressed)
+                           const QColor& hoverFill, bool hovered, bool pressed, float focusFade,
+                           const DecorationStyle& style, const DecorationThemePack* themePack)
 {
     p.save();
     const QPointF center = rect.center();
@@ -66,6 +134,33 @@ void drawWindowButtonGlyph(QPainter& p, SsdButton btn, const QRectF& rect, const
         p.scale(SsdChromeCache::kPressScale, SsdChromeCache::kPressScale);
         p.translate(-center);
     }
+
+    if (themePack) {
+        const QString btnKey = QString::fromLatin1(ssdButtonName(btn));
+        if (const auto it = themePack->buttons.constFind(btnKey); it != themePack->buttons.constEnd()) {
+            const DecorationButtonSvgs& svgs = it.value();
+            const QByteArray* chosen = nullptr;
+            if (pressed && !svgs.pressed.isEmpty()) {
+                chosen = &svgs.pressed;
+            } else if (hovered && !svgs.hover.isEmpty()) {
+                chosen = &svgs.hover;
+            } else if (focusFade < 0.5f && !svgs.inactive.isEmpty()) {
+                chosen = &svgs.inactive;
+            } else if (!svgs.normal.isEmpty()) {
+                chosen = &svgs.normal;
+            }
+            if (chosen) {
+                const QByteArray resolved = resolveDecorationThemeSvgTokens(*chosen, *themePack, style, focusFade);
+                QSvgRenderer svg(resolved);
+                if (svg.isValid()) {
+                    svg.render(&p, rect);
+                    p.restore();
+                    return;
+                }
+            }
+        }
+    }
+
     if (hovered || pressed) {
         p.setPen(Qt::NoPen);
         p.setBrush(hoverFill);
@@ -84,6 +179,12 @@ void drawWindowButtonGlyph(QPainter& p, SsdButton btn, const QRectF& rect, const
     } else if (btn == SsdButton::Close) {
         p.drawLine(QPointF(center.x() - 4.2, center.y() - 4.2), QPointF(center.x() + 4.2, center.y() + 4.2));
         p.drawLine(QPointF(center.x() + 4.2, center.y() - 4.2), QPointF(center.x() - 4.2, center.y() + 4.2));
+    } else if (btn == SsdButton::Pin) {
+        p.drawEllipse(center, 3.8, 3.8);
+        p.drawLine(QPointF(center.x(), center.y() + 3.8), QPointF(center.x(), center.y() + 6.2));
+    } else if (btn == SsdButton::Shade) {
+        p.drawLine(QPointF(center.x() - 4.2, center.y() + 1.5), QPointF(center.x(), center.y() - 2.8));
+        p.drawLine(QPointF(center.x(), center.y() - 2.8), QPointF(center.x() + 4.2, center.y() + 1.5));
     }
     p.restore();
 }
@@ -170,10 +271,32 @@ QImage SsdChromeCache::decodeToplevelIcon(const Compositor& compositor, ViewId v
     return {};
 }
 
+const DecorationThemePack* SsdChromeCache::resolveActiveThemePack(const DecorationStyle& style)
+{
+    if (style.decorationTheme.empty()) {
+        m_loadedThemeId.clear();
+        m_loadedThemeRevision = style.themeRevision;
+        m_loadedThemePack.reset();
+        return nullptr;
+    }
+    if (m_loadedThemeId == style.decorationTheme && m_loadedThemeRevision == style.themeRevision) {
+        return m_loadedThemePack ? &(*m_loadedThemePack) : nullptr;
+    }
+    m_loadedThemeId = style.decorationTheme;
+    m_loadedThemeRevision = style.themeRevision;
+    QStringList extraPaths;
+    extraPaths.reserve(static_cast<qsizetype>(style.themeSearchPaths.size()));
+    for (const std::string& p : style.themeSearchPaths) {
+        extraPaths.append(QString::fromStdString(p));
+    }
+    m_loadedThemePack = loadDecorationThemePack(QString::fromStdString(style.decorationTheme), extraPaths);
+    return m_loadedThemePack ? &(*m_loadedThemePack) : nullptr;
+}
+
 QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t logicalHeight, double scale,
                                          const QString& title, const QImage& iconImage, float focusFade,
                                          SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
-                                         const DecorationStyle& style)
+                                         const DecorationStyle& style, const DecorationThemePack* themePack)
 {
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
     const int pxW = std::max(1, static_cast<int>(std::lround(static_cast<double>(logicalWidth) * effScale)));
@@ -189,44 +312,50 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
     p.scale(static_cast<qreal>(pxW) / static_cast<qreal>(std::max(1, logicalWidth)),
             static_cast<qreal>(pxH) / static_cast<qreal>(std::max(1, logicalHeight)));
 
-    // Surface background fill.
-    const QColor bg = lerpColor(style.inactiveTitleColor, style.activeTitleColor, focusFade);
-    p.fillRect(QRectF(0.0, 0.0, static_cast<qreal>(logicalWidth), static_cast<qreal>(logicalHeight)), bg);
+    // Surface background fill (or 9-slice SVG titlebar asset from active decoration theme pack).
+    const QRectF fullRect(0.0, 0.0, static_cast<qreal>(logicalWidth), static_cast<qreal>(logicalHeight));
+    bool renderedThemeBg = false;
+    if (themePack) {
+        const QByteArray& rawBg = (focusFade < 0.5f && !themePack->titlebarInactiveSvg.isEmpty())
+            ? themePack->titlebarInactiveSvg
+            : themePack->titlebarActiveSvg;
+        if (!rawBg.isEmpty()) {
+            const QByteArray resolved = resolveDecorationThemeSvgTokens(rawBg, *themePack, style, focusFade);
+            renderedThemeBg = renderNineSliceSvg(p, resolved, fullRect, themePack->titlebarNineSlice, effScale);
+        }
+    }
+    if (!renderedThemeBg) {
+        const QColor bg = lerpColor(style.inactiveTitleColor, style.activeTitleColor, focusFade);
+        p.fillRect(fullRect, bg);
+    }
 
     const QColor textCol = lerpColor(style.mutedTextColor, style.textColor, focusFade);
     const QColor hoverFill = colorFromRgba(style.hoverFillColor);
 
-    // Leading 16 px toplevel icon (Metrics.padCard = 16, Metrics.iconSmall = 16, Metrics.iconGap = 10).
-    qreal titleLeft = 16.0;
+    std::int32_t titleLeftInt = 16;
+    std::int32_t titleRightInt = std::max(16, logicalWidth - 8);
+    const SsdButtonLayout btnSlots = showButtons
+        ? computeSsdButtonLayout(logicalWidth, logicalHeight, style, titleLeftInt, titleRightInt)
+        : SsdButtonLayout{};
+
+    // Leading 16 px toplevel icon placed after any left-side titlebar buttons.
+    qreal titleLeft = static_cast<qreal>(titleLeftInt);
     if (!iconImage.isNull()) {
         const qreal iconSize = 16.0;
-        const qreal iconX = 16.0;
+        const qreal iconX = titleLeft;
         const qreal iconY = (static_cast<qreal>(logicalHeight) - iconSize) * 0.5;
         p.drawImage(QRectF(iconX, iconY, iconSize, iconSize), iconImage);
         titleLeft = iconX + iconSize + 10.0;
     }
 
-    // Trailing 3 monochrome 28 px buttons matching WindowFrame.qml (rightMargin = 8, spacing = 2).
-    qreal titleRight = static_cast<qreal>(logicalWidth) - 8.0;
-    if (showButtons) {
-        const qreal btnSize = static_cast<qreal>(std::clamp<std::int32_t>(logicalHeight - 10, 12, 28));
-        const qreal btnGap = 2.0;
-        const qreal rightMargin = 8.0;
-        const qreal btnY = (static_cast<qreal>(logicalHeight) - btnSize) * 0.5;
-        const qreal closeX = static_cast<qreal>(logicalWidth) - rightMargin - btnSize;
-        const qreal maxX = closeX - btnGap - btnSize;
-        const qreal minX = maxX - btnGap - btnSize;
-        titleRight = minX - 8.0;
-
-        drawWindowButtonGlyph(p, SsdButton::Minimize, QRectF(minX, btnY, btnSize, btnSize), textCol, hoverFill,
-                              hoveredButton == SsdButton::Minimize, pressedButton == SsdButton::Minimize);
-        drawWindowButtonGlyph(p, SsdButton::Maximize, QRectF(maxX, btnY, btnSize, btnSize), textCol, hoverFill,
-                              hoveredButton == SsdButton::Maximize, pressedButton == SsdButton::Maximize);
-        drawWindowButtonGlyph(p, SsdButton::Close, QRectF(closeX, btnY, btnSize, btnSize), textCol, hoverFill,
-                              hoveredButton == SsdButton::Close, pressedButton == SsdButton::Close);
+    for (const SsdButtonSlot& slot : btnSlots) {
+        const QRectF btnRect(slot.localRect.x, slot.localRect.y, slot.localRect.width, slot.localRect.height);
+        drawWindowButtonGlyph(p, slot.button, btnRect, textCol, hoverFill, hoveredButton == slot.button,
+                              pressedButton == slot.button, focusFade, style, themePack);
     }
 
     // 12 px DemiBold elided title (Metrics.textLabel = 12, Metrics.weightStrong = Font.DemiBold).
+    const qreal titleRight = static_cast<qreal>(titleRightInt);
     const qreal availW = titleRight - titleLeft;
     if (!title.isEmpty() && availW > 8.0) {
         const QFont uiFont = resolveUiFont(12, QFont::DemiBold);
@@ -363,6 +492,7 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
     std::vector<std::pair<TabGroupId, TabChipKey>> updatedTabChips;
 
     const DecorationStyle& style = compositor.decorationStyle();
+    const DecorationThemePack* const activeThemePack = resolveActiveThemePack(style);
     const std::int32_t tbH = style.resolvedTitleBarHeight();
 
     // 1. Synchronize cached SSD title bars for all mapped SSD views.
@@ -432,7 +562,7 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
             const QImage iconImg = decodeToplevelIcon(compositor, vid, scale);
             const QImage rendered =
                 rasterizeTitlebar(vh->geometry.width, tbH, scale, title, iconImg, focusVal, vh->hoveredSsdButton,
-                                  vh->pressedSsdButton, vh->ssdButtonsVisible, style);
+                                  vh->pressedSsdButton, vh->ssdButtonsVisible, style, activeThemePack);
             if (prepareEntryTexture(renderer, entry, rendered, pendingUploads)) {
                 updatedTitlebars.emplace_back(vid, key);
             }

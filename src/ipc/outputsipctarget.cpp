@@ -168,6 +168,17 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
             {QStringLiteral("preferred"), m.preferred},
         });
     }
+    QString mirrorSourceName;
+    if (oh->mirrorOf.isValid()) {
+        if (const OutputCold* const mc = m_compositor->outputs().cold(oh->mirrorOf)) {
+            mirrorSourceName = toQString(mc->name);
+        }
+    }
+    const QString vrrOverrideStr =
+        oh->vrrOverride.has_value() ? QString::fromLatin1(vrrModeName(*oh->vrrOverride)) : QStringLiteral("inherit");
+    const QString directScanoutOverrideStr = oh->directScanoutOverride.has_value()
+        ? (*oh->directScanoutOverride ? QStringLiteral("on") : QStringLiteral("off"))
+        : QStringLiteral("inherit");
     return QVariantMap{
         {QStringLiteral("id"), QString::number(id.raw)},
         {QStringLiteral("name"), toQString(oc->name)},
@@ -187,15 +198,24 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("wlScale"), oh->wlScale},
         {QStringLiteral("transform"), transformToString(oh->transform)},
         {QStringLiteral("enabled"), oh->enabled},
+        {QStringLiteral("primary"), oh->primary},
+        {QStringLiteral("mirrorOf"), mirrorSourceName},
         {QStringLiteral("vrrCapable"), vrrCapable},
         {QStringLiteral("adaptiveSync"), adaptiveSync},
         {QStringLiteral("vrrMode"), QString::fromLatin1(vrrModeName(m_compositor->vrrMode()))},
+        {QStringLiteral("vrrOverride"), vrrOverrideStr},
+        {QStringLiteral("directScanoutOverride"), directScanoutOverrideStr},
         {QStringLiteral("allowTearing"), m_compositor->allowTearing()},
         {QStringLiteral("asyncPageFlip"), asyncPageFlip},
         {QStringLiteral("hdrCapable"), oh->hdrCapable},
         {QStringLiteral("hdrEnabled"), oh->hdrEnabled},
+        {QStringLiteral("hdrMinLuminanceNits"), static_cast<double>(oh->hdrMinLuminanceNits)},
         {QStringLiteral("hdrMaxLuminanceNits"), static_cast<double>(oh->hdrMaxLuminanceNits)},
         {QStringLiteral("sdrBrightnessNits"), static_cast<double>(oh->sdrBrightnessNits)},
+        {QStringLiteral("iccProfile"), toQString(oc->iccProfilePath)},
+        {QStringLiteral("colorSpace"), toQString(oc->colorSpace)},
+        {QStringLiteral("bitDepth"), oh->bitDepth},
+        {QStringLiteral("nightLight"), oh->nightLightEnabled},
         {QStringLiteral("usableArea"),
          QVariantMap{
              {QStringLiteral("x"), oh->usableArea.x},
@@ -341,7 +361,7 @@ bool OutputsIpcTarget::setVrrMode(const QString& mode)
     const QByteArray utf8 = mode.toUtf8();
     VrrMode parsed = VrrMode::Off;
     if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), parsed)) {
-        sendErrorReply(QStringLiteral("VRR mode must be off, fullscreen, or on: %1").arg(mode));
+        sendErrorReply(QStringLiteral("VRR mode must be off, fullscreen, on, or on-demand: %1").arg(mode));
         return false;
     }
     m_compositor->setVrrMode(parsed);
@@ -405,6 +425,193 @@ bool OutputsIpcTarget::setSdrBrightness(const QString& name, double nits)
     if (!m_placement) {
         const OutputHot* const after = m_compositor->outputs().hot(oid);
         if (after && std::abs(after->sdrBrightnessNits - prevNits) >= 1e-3f) {
+            emitOutputChanged(oid);
+        }
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::setPrimary(const QString& name)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    if (!m_compositor->setOutputPrimary(oid)) {
+        sendErrorReply(QStringLiteral("Failed to mark output %1 as primary").arg(name));
+        return false;
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::setMirror(const QString& name, const QString& sourceName)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    OutputId srcId;
+    if (!sourceName.trimmed().isEmpty()) {
+        srcId = resolveOutput(sourceName.trimmed());
+        if (!srcId.isValid()) {
+            sendErrorReply(QStringLiteral("Unknown mirror source output: %1").arg(sourceName));
+            return false;
+        }
+    }
+    const OutputHot* const before = m_compositor->outputs().hot(oid);
+    const OutputId prevMirror = before ? before->mirrorOf : OutputId{};
+    if (!m_compositor->setOutputMirror(oid, srcId)) {
+        sendErrorReply(QStringLiteral("Cannot mirror output %1 to %2").arg(name, sourceName));
+        return false;
+    }
+    if (!m_placement) {
+        const OutputHot* const after = m_compositor->outputs().hot(oid);
+        if (after && after->mirrorOf != prevMirror) {
+            emitOutputChanged(oid);
+        }
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::setOutputVrr(const QString& name, const QString& mode)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    const QString trimmed = mode.trimmed().toLower();
+    std::optional<VrrMode> parsed;
+    if (!trimmed.isEmpty() && trimmed != QLatin1String("inherit") && trimmed != QLatin1String("default")) {
+        const QByteArray utf8 = trimmed.toUtf8();
+        VrrMode v = VrrMode::Off;
+        if (!parseVrrMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), v)) {
+            sendErrorReply(
+                QStringLiteral("Per-output VRR mode must be inherit, off, fullscreen, on, or on-demand: %1").arg(mode));
+            return false;
+        }
+        parsed = v;
+    }
+    if (!m_compositor->setOutputVrrMode(oid, parsed)) {
+        sendErrorReply(QStringLiteral("Failed to update per-output VRR mode for %1").arg(name));
+        return false;
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::setOutputDirectScanout(const QString& name, const QString& mode)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    const QString trimmed = mode.trimmed().toLower();
+    std::optional<bool> parsed;
+    if (trimmed == QLatin1String("on") || trimmed == QLatin1String("true") || trimmed == QLatin1String("enabled")) {
+        parsed = true;
+    } else if (trimmed == QLatin1String("off") || trimmed == QLatin1String("false")
+               || trimmed == QLatin1String("disabled")) {
+        parsed = false;
+    } else if (!trimmed.isEmpty() && trimmed != QLatin1String("inherit") && trimmed != QLatin1String("default")) {
+        sendErrorReply(QStringLiteral("Per-output direct scanout must be inherit, on, or off: %1").arg(mode));
+        return false;
+    }
+    const OutputHot* const before = m_compositor->outputs().hot(oid);
+    const std::optional<bool> prevDs = before ? before->directScanoutOverride : std::nullopt;
+    if (!m_compositor->setOutputDirectScanout(oid, parsed)) {
+        sendErrorReply(QStringLiteral("Failed to update per-output direct scanout for %1").arg(name));
+        return false;
+    }
+    if (!m_placement) {
+        const OutputHot* const after = m_compositor->outputs().hot(oid);
+        if (after && after->directScanoutOverride != prevDs) {
+            emitOutputChanged(oid);
+        }
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::setColorManagement(const QString& name, const QString& iccProfile, const QString& colorSpace,
+                                          int bitDepth, double hdrMinLuminance, double hdrMaxLuminance, bool nightLight)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    if (bitDepth != 8 && bitDepth != 10) {
+        sendErrorReply(QStringLiteral("Bit depth must be 8 or 10"));
+        return false;
+    }
+    const QString csTrim = colorSpace.trimmed().toLower();
+    if (!csTrim.isEmpty() && csTrim != QLatin1String("srgb") && csTrim != QLatin1String("display-p3")
+        && csTrim != QLatin1String("bt2020") && csTrim != QLatin1String("scrgb") && csTrim != QLatin1String("icc")) {
+        sendErrorReply(
+            QStringLiteral("Color space must be srgb, display-p3, bt2020, scrgb, or icc: %1").arg(colorSpace));
+        return false;
+    }
+    if (!std::isfinite(hdrMinLuminance) || !std::isfinite(hdrMaxLuminance) || hdrMinLuminance < 0.0
+        || hdrMinLuminance > 100.0 || hdrMaxLuminance < 0.0 || hdrMaxLuminance > 10000.0
+        || (hdrMaxLuminance > 0.0 && hdrMinLuminance > hdrMaxLuminance)) {
+        sendErrorReply(QStringLiteral("HDR luminance range must be finite, within bounds, and min <= max"));
+        return false;
+    }
+    const OutputHot* const beforeHot = m_compositor->outputs().hot(oid);
+    const OutputCold* const beforeCold = m_compositor->outputs().cold(oid);
+    const std::string prevIcc = beforeCold ? beforeCold->iccProfilePath : std::string{};
+    const std::string prevCs = beforeCold ? beforeCold->colorSpace : std::string{};
+    const std::int32_t prevBd = beforeHot ? beforeHot->bitDepth : 8;
+    const float prevMin = beforeHot ? beforeHot->hdrMinLuminanceNits : 0.0f;
+    const float prevMax = beforeHot ? beforeHot->hdrMaxLuminanceNits : 0.0f;
+    const bool prevNl = beforeHot ? beforeHot->nightLightEnabled : true;
+
+    const QByteArray iccUtf8 = iccProfile.trimmed().toUtf8();
+    const QByteArray csUtf8 = (csTrim.isEmpty() ? QStringLiteral("srgb") : csTrim).toUtf8();
+    if (!m_compositor->setOutputColorManagement(
+            oid, std::string_view(iccUtf8.constData(), static_cast<std::size_t>(iccUtf8.size())),
+            std::string_view(csUtf8.constData(), static_cast<std::size_t>(csUtf8.size())), bitDepth,
+            static_cast<float>(hdrMinLuminance), static_cast<float>(hdrMaxLuminance), nightLight)) {
+        sendErrorReply(QStringLiteral("Failed to update color management on output %1").arg(name));
+        return false;
+    }
+    if (!m_placement) {
+        const OutputHot* const afterHot = m_compositor->outputs().hot(oid);
+        const OutputCold* const afterCold = m_compositor->outputs().cold(oid);
+        if (afterHot && afterCold
+            && (afterCold->iccProfilePath != prevIcc || afterCold->colorSpace != prevCs || afterHot->bitDepth != prevBd
+                || std::abs(afterHot->hdrMinLuminanceNits - prevMin) >= 1e-4f
+                || std::abs(afterHot->hdrMaxLuminanceNits - prevMax) >= 1e-4f
+                || afterHot->nightLightEnabled != prevNl)) {
+            emitOutputChanged(oid);
+        }
+    }
+    return true;
+}
+
+bool OutputsIpcTarget::addCustomMode(const QString& name, int width, int height, int refreshMilliHz)
+{
+    const OutputId oid = resolveOutput(name);
+    if (!m_compositor || !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
+        return false;
+    }
+    if (width < 320 || height < 200 || width > 16384 || height > 16384 || refreshMilliHz < 1000
+        || refreshMilliHz > 1000000) {
+        sendErrorReply(QStringLiteral("Custom mode must be 320..16384 x 200..16384 at 1..1000 Hz"));
+        return false;
+    }
+    const OutputCold* const beforeCold = m_compositor->outputs().cold(oid);
+    const std::size_t prevModeCount = beforeCold ? beforeCold->modes.size() : 0;
+    if (!m_compositor->addCustomOutputMode(oid, width, height, refreshMilliHz)) {
+        sendErrorReply(QStringLiteral("Failed to add custom mode to output %1").arg(name));
+        return false;
+    }
+    if (!m_placement) {
+        const OutputCold* const afterCold = m_compositor->outputs().cold(oid);
+        if (afterCold && afterCold->modes.size() != prevModeCount) {
             emitOutputChanged(oid);
         }
     }

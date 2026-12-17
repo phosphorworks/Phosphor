@@ -489,6 +489,7 @@ struct ViewHot
     NodeId viewRootNode;
     NodeId ssdTitleBarNode;
     NodeId ssdTitleBarTexNode;
+    NodeId ssdDimOverlayNode;
     NodeId ssdBtnCloseNode;
     NodeId ssdBtnMaxNode;
     NodeId ssdBtnMinNode;
@@ -836,6 +837,15 @@ public:
     bool setOutputHdr(OutputId id, bool enabled);
     void syncBackendOutputHdr(OutputId id);
     bool setOutputSdrBrightness(OutputId id, float nits);
+    bool setOutputPrimary(OutputId id);
+    [[nodiscard]] OutputId primaryOutput() const noexcept;
+    bool setOutputMirror(OutputId id, OutputId sourceOutput);
+    bool setOutputVrrMode(OutputId id, std::optional<VrrMode> mode);
+    bool setOutputDirectScanout(OutputId id, std::optional<bool> enabled);
+    bool setOutputColorManagement(OutputId id, std::string_view iccProfilePath, std::string_view colorSpace,
+                                  std::int32_t bitDepth, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
+                                  bool nightLightEnabled);
+    bool addCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz);
     void setGlobalHdr(bool enabled);
     [[nodiscard]] bool globalHdrEnabled() const noexcept
     {
@@ -1469,6 +1479,17 @@ public:
     {
         return m_decorationStyle;
     }
+
+    void setWindowBehaviorConfig(const WindowBehaviorConfig& config);
+    [[nodiscard]] const WindowBehaviorConfig& windowBehaviorConfig() const noexcept
+    {
+        return m_windowBehavior;
+    }
+    void executeTitlebarAction(ViewId viewId, TitlebarAction action);
+    void syncViewInactiveDim(ViewId viewId);
+    [[nodiscard]] std::uint32_t effectiveFocusFadeMs() const noexcept;
+    [[nodiscard]] bool tryHandleTitlebarWheel(double vertValue);
+    void notifyOutputStateChanged(OutputId id);
 
     /// Bind or clear the GPU-rasterized design-language title bar texture for @p viewId.
     void setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId);
@@ -2450,6 +2471,7 @@ private:
 
     std::vector<std::string> m_screencastBlockAppIds;
     RenderCompatibilityConfig m_renderCompat{};
+    WindowBehaviorConfig m_windowBehavior{};
     bool m_swipeGestureActive = false;
     bool m_swipeFired = false;
     bool m_swipeConsumedByPlacement = false;

@@ -47,6 +47,13 @@ public:
     Q_INVOKABLE bool setAllowTearing(bool allow);
     Q_INVOKABLE bool setHdr(const QString& name, bool enabled);
     Q_INVOKABLE bool setSdrBrightness(const QString& name, double nits);
+    Q_INVOKABLE bool setPrimary(const QString& name);
+    Q_INVOKABLE bool setMirror(const QString& name, const QString& sourceName);
+    Q_INVOKABLE bool setOutputVrr(const QString& name, const QString& mode);
+    Q_INVOKABLE bool setOutputDirectScanout(const QString& name, const QString& mode);
+    Q_INVOKABLE bool setColorManagement(const QString& name, const QString& iccProfile, const QString& colorSpace,
+                                        int bitDepth, double hdrMinLuminance, double hdrMaxLuminance, bool nightLight);
+    Q_INVOKABLE bool addCustomMode(const QString& name, int width, int height, int refreshMilliHz);
 
 Q_SIGNALS:
     void outputAdded(const QVariantMap& output);

@@ -62,12 +62,27 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
     };
 
     const QStringList knownKeys{
-        QStringLiteral("decorations"), QStringLiteral("input"),      QStringLiteral("cursor"),
-        QStringLiteral("binds"),       QStringLiteral("switches"),   QStringLiteral("gestures"),
-        QStringLiteral("xwayland"),    QStringLiteral("session"),    QStringLiteral("startup"),
-        QStringLiteral("privacy"),     QStringLiteral("render"),     QStringLiteral("effects"),
-        QStringLiteral("display"),     QStringLiteral("outputs"),    QStringLiteral("accessibility"),
-        QStringLiteral("plugins"),     QStringLiteral("workspaces"), QStringLiteral("configWatchReload"),
+        QStringLiteral("decorations"),
+        QStringLiteral("windows"),
+        QStringLiteral("input"),
+        QStringLiteral("cursor"),
+        QStringLiteral("binds"),
+        QStringLiteral("switches"),
+        QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),
+        QStringLiteral("session"),
+        QStringLiteral("startup"),
+        QStringLiteral("privacy"),
+        QStringLiteral("render"),
+        QStringLiteral("effects"),
+        QStringLiteral("display"),
+        QStringLiteral("outputs"),
+        QStringLiteral("displayProfiles"),
+        QStringLiteral("activeDisplayProfile"),
+        QStringLiteral("accessibility"),
+        QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),
+        QStringLiteral("configWatchReload"),
     };
     for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
         if (!knownKeys.contains(it.key())) {
@@ -77,11 +92,11 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
     }
 
     const QStringList objectSections{
-        QStringLiteral("decorations"), QStringLiteral("input"),      QStringLiteral("cursor"),
-        QStringLiteral("gestures"),    QStringLiteral("xwayland"),   QStringLiteral("session"),
-        QStringLiteral("startup"),     QStringLiteral("privacy"),    QStringLiteral("render"),
-        QStringLiteral("effects"),     QStringLiteral("display"),    QStringLiteral("accessibility"),
-        QStringLiteral("plugins"),     QStringLiteral("workspaces"),
+        QStringLiteral("decorations"),   QStringLiteral("windows"),  QStringLiteral("input"),
+        QStringLiteral("cursor"),        QStringLiteral("gestures"), QStringLiteral("xwayland"),
+        QStringLiteral("session"),       QStringLiteral("startup"),  QStringLiteral("privacy"),
+        QStringLiteral("render"),        QStringLiteral("effects"),  QStringLiteral("display"),
+        QStringLiteral("accessibility"), QStringLiteral("plugins"),  QStringLiteral("workspaces"),
     };
     for (const QString& key : objectSections) {
         if (root.contains(key) && !root.value(key).isObject()) {
@@ -89,12 +104,18 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
                     QCoreApplication::translate("phosphor", "Expected a JSON object."));
         }
     }
-    const QStringList arraySections{QStringLiteral("binds"), QStringLiteral("switches"), QStringLiteral("outputs")};
+    const QStringList arraySections{QStringLiteral("binds"), QStringLiteral("switches"), QStringLiteral("outputs"),
+                                    QStringLiteral("displayProfiles")};
     for (const QString& key : arraySections) {
         if (root.contains(key) && !root.value(key).isArray()) {
             addDiag(errors, key, QStringLiteral("error"),
                     QCoreApplication::translate("phosphor", "Expected a JSON array."));
         }
+    }
+    if (root.contains(QLatin1String("activeDisplayProfile"))
+        && !root.value(QLatin1String("activeDisplayProfile")).isString()) {
+        addDiag(errors, QStringLiteral("activeDisplayProfile"), QStringLiteral("error"),
+                QCoreApplication::translate("phosphor", "Expected a string value."));
     }
     if (root.contains(QLatin1String("configWatchReload")) && !root.value(QLatin1String("configWatchReload")).isBool()) {
         addDiag(errors, QStringLiteral("configWatchReload"), QStringLiteral("error"),
@@ -288,6 +309,213 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
             if (rObj.contains(key) && !rObj.value(key).isBool()) {
                 addDiag(errors, QStringLiteral("render.") + key, QStringLiteral("error"),
                         QCoreApplication::translate("phosphor", "Expected a boolean value."));
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("windows")).isObject()) {
+        const QJsonObject wObj = root.value(QLatin1String("windows")).toObject();
+        auto isValidTitlebarAction = [](const QString& raw) {
+            const QString s = raw.trimmed().toLower();
+            return s == QLatin1String("none") || s == QLatin1String("off") || s == QLatin1String("maximize")
+                || s == QLatin1String("shade") || s == QLatin1String("minimize") || s == QLatin1String("close")
+                || s == QLatin1String("pin") || s == QLatin1String("sticky") || s == QLatin1String("lower")
+                || s == QLatin1String("fullscreen") || s == QLatin1String("toggle-fullscreen");
+        };
+        auto isValidPlacement = [](const QString& raw) {
+            const QString s = raw.trimmed().toLower();
+            return s == QLatin1String("cascade") || s == QLatin1String("cascading") || s == QLatin1String("smart")
+                || s == QLatin1String("minimal-overlap") || s == QLatin1String("centered")
+                || s == QLatin1String("center") || s == QLatin1String("under-cursor")
+                || s == QLatin1String("under_cursor") || s == QLatin1String("cursor");
+        };
+        for (const QLatin1String key : {QLatin1String("titlebarDoubleClick"), QLatin1String("titlebarMiddleClick"),
+                                        QLatin1String("titlebarWheelUp"), QLatin1String("titlebarWheelDown")}) {
+            if (wObj.contains(key)) {
+                const QJsonValue v = wObj.value(key);
+                if (!v.isString() || !isValidTitlebarAction(v.toString())) {
+                    addDiag(errors, QStringLiteral("windows.") + key, QStringLiteral("error"),
+                            QCoreApplication::translate("phosphor", "Invalid titlebar action."));
+                }
+            }
+        }
+        if (wObj.contains(QLatin1String("floatingPlacement"))) {
+            const QJsonValue v = wObj.value(QLatin1String("floatingPlacement"));
+            if (!v.isString() || !isValidPlacement(v.toString())) {
+                addDiag(errors, QStringLiteral("windows.floatingPlacement"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Invalid floating window placement policy."));
+            }
+        }
+        for (const QLatin1String key : {QLatin1String("resizeBorderPx"), QLatin1String("snapResistancePx"),
+                                        QLatin1String("inactiveDimStrength"), QLatin1String("inactiveDimDurationMs")}) {
+            if (wObj.contains(key)) {
+                const QJsonValue v = wObj.value(key);
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    addDiag(errors, QStringLiteral("windows.") + key, QStringLiteral("error"),
+                            QCoreApplication::translate("phosphor", "Expected a finite number."));
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("decorations")).isObject()) {
+        const QJsonObject dObj = root.value(QLatin1String("decorations")).toObject();
+        auto isValidBtn = [](const QString& raw) {
+            const QString s = raw.trimmed().toLower();
+            return s == QLatin1String("minimize") || s == QLatin1String("min") || s == QLatin1String("maximize")
+                || s == QLatin1String("max") || s == QLatin1String("close") || s == QLatin1String("pin")
+                || s == QLatin1String("sticky") || s == QLatin1String("keep-above") || s == QLatin1String("shade");
+        };
+        for (const QLatin1String key : {QLatin1String("leftButtons"), QLatin1String("rightButtons")}) {
+            if (dObj.contains(key)) {
+                const QJsonValue v = dObj.value(key);
+                if (!v.isArray()) {
+                    addDiag(errors, QStringLiteral("decorations.") + key, QStringLiteral("error"),
+                            QCoreApplication::translate("phosphor", "Expected an array of titlebar button names."));
+                } else {
+                    const QJsonArray arr = v.toArray();
+                    for (int i = 0; i < arr.size(); ++i) {
+                        const QJsonValue item = arr.at(i);
+                        if (!item.isString() || !isValidBtn(item.toString())) {
+                            addDiag(errors, QStringLiteral("decorations.%1[%2]").arg(key).arg(i),
+                                    QStringLiteral("error"),
+                                    QCoreApplication::translate("phosphor", "Invalid titlebar button name."));
+                        }
+                    }
+                }
+            }
+        }
+        if (dObj.contains(QLatin1String("decorationTheme"))
+            && !dObj.value(QLatin1String("decorationTheme")).isString()) {
+            addDiag(errors, QStringLiteral("decorations.decorationTheme"), QStringLiteral("error"),
+                    QCoreApplication::translate("phosphor", "Expected a decoration theme identifier string."));
+        }
+        if (dObj.contains(QLatin1String("themeFollowsPalette"))
+            && !dObj.value(QLatin1String("themeFollowsPalette")).isBool()) {
+            addDiag(errors, QStringLiteral("decorations.themeFollowsPalette"), QStringLiteral("error"),
+                    QCoreApplication::translate("phosphor", "Expected a boolean value."));
+        }
+        if (dObj.contains(QLatin1String("themeSearchPaths"))) {
+            const QJsonValue v = dObj.value(QLatin1String("themeSearchPaths"));
+            if (!v.isArray()) {
+                addDiag(errors, QStringLiteral("decorations.themeSearchPaths"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected an array of directory paths."));
+            } else {
+                const QJsonArray arr = v.toArray();
+                for (int i = 0; i < arr.size(); ++i) {
+                    if (!arr.at(i).isString()) {
+                        addDiag(errors, QStringLiteral("decorations.themeSearchPaths[%1]").arg(i),
+                                QStringLiteral("error"),
+                                QCoreApplication::translate("phosphor", "Expected a directory path string."));
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("display")).isObject()) {
+        const QJsonObject dispObj = root.value(QLatin1String("display")).toObject();
+        if (dispObj.contains(QLatin1String("newOutputFallback"))) {
+            const QJsonValue fbVal = dispObj.value(QLatin1String("newOutputFallback"));
+            if (!fbVal.isObject()) {
+                addDiag(errors, QStringLiteral("display.newOutputFallback"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected a JSON object."));
+            } else {
+                const QJsonObject fbObj = fbVal.toObject();
+                if (fbObj.contains(QLatin1String("placement"))) {
+                    const QJsonValue pv = fbObj.value(QLatin1String("placement"));
+                    const QString pl = pv.toString().trimmed().toLower();
+                    if (!pv.isString()
+                        || (pl != QLatin1String("right") && pl != QLatin1String("left") && pl != QLatin1String("above")
+                            && pl != QLatin1String("below") && pl != QLatin1String("mirror-primary"))) {
+                        addDiag(errors, QStringLiteral("display.newOutputFallback.placement"), QStringLiteral("error"),
+                                QCoreApplication::translate("phosphor",
+                                                            "Expected right, left, above, below, or mirror-primary."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("scale"))) {
+                    const QJsonValue sv = fbObj.value(QLatin1String("scale"));
+                    if (!sv.isDouble() || !std::isfinite(sv.toDouble()) || sv.toDouble() < 0.1
+                        || sv.toDouble() > 16.0) {
+                        addDiag(
+                            errors, QStringLiteral("display.newOutputFallback.scale"), QStringLiteral("error"),
+                            QCoreApplication::translate("phosphor", "Expected a finite scale factor in [0.1, 16.0]."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("transform"))) {
+                    const QJsonValue tv = fbObj.value(QLatin1String("transform"));
+                    bool validTr = false;
+                    if (tv.isDouble()) {
+                        const double d = tv.toDouble();
+                        if (std::isfinite(d) && d >= -0.5 && d <= 7.5) {
+                            const int n = static_cast<int>(std::lround(d));
+                            validTr = (n >= 0 && n <= 7);
+                        }
+                    } else if (tv.isString()) {
+                        const QString lowered = tv.toString().trimmed().toLower();
+                        bool okNum = false;
+                        const int n = lowered.toInt(&okNum);
+                        validTr = (okNum && n >= 0 && n <= 7) || lowered == QLatin1String("normal")
+                            || lowered == QLatin1String("90") || lowered == QLatin1String("180")
+                            || lowered == QLatin1String("270") || lowered == QLatin1String("flipped")
+                            || lowered == QLatin1String("flipped-90") || lowered == QLatin1String("flipped-180")
+                            || lowered == QLatin1String("flipped-270");
+                    }
+                    if (!validTr) {
+                        addDiag(errors, QStringLiteral("display.newOutputFallback.transform"), QStringLiteral("error"),
+                                QCoreApplication::translate("phosphor", "Invalid output transform."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("vrr"))) {
+                    const QJsonValue vv = fbObj.value(QLatin1String("vrr"));
+                    const QString vs = vv.toString().trimmed().toLower();
+                    if (!vv.isString()
+                        || (vs != QLatin1String("off") && vs != QLatin1String("fullscreen") && vs != QLatin1String("on")
+                            && vs != QLatin1String("on-demand") && vs != QLatin1String("ondemand")
+                            && vs != QLatin1String("on_demand"))) {
+                        addDiag(errors, QStringLiteral("display.newOutputFallback.vrr"), QStringLiteral("error"),
+                                QCoreApplication::translate("phosphor", "Invalid VRR mode."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("hdr")) && !fbObj.value(QLatin1String("hdr")).isBool()) {
+                    addDiag(errors, QStringLiteral("display.newOutputFallback.hdr"), QStringLiteral("error"),
+                            QCoreApplication::translate("phosphor", "Expected a boolean value."));
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("displayProfiles")).isArray()) {
+        const QJsonArray profArr = root.value(QLatin1String("displayProfiles")).toArray();
+        for (int i = 0; i < profArr.size(); ++i) {
+            const QString pPath = QStringLiteral("displayProfiles[%1]").arg(i);
+            const QJsonValue pv = profArr.at(i);
+            if (!pv.isObject()) {
+                addDiag(errors, pPath, QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor", "Expected a JSON object."));
+                continue;
+            }
+            const QJsonObject pObj = pv.toObject();
+            const QJsonValue nv = pObj.value(QLatin1String("name"));
+            if (!nv.isString() || nv.toString().trimmed().isEmpty() || nv.toString().trimmed().size() > 64) {
+                addDiag(errors, pPath + QStringLiteral(".name"), QStringLiteral("error"),
+                        QCoreApplication::translate("phosphor",
+                                                    "Profile name must be a non-empty string up to 64 characters."));
+            }
+            if (pObj.contains(QLatin1String("outputs"))) {
+                const QJsonValue ov = pObj.value(QLatin1String("outputs"));
+                if (!ov.isArray()) {
+                    addDiag(errors, pPath + QStringLiteral(".outputs"), QStringLiteral("error"),
+                            QCoreApplication::translate("phosphor", "Expected an array of output objects."));
+                } else {
+                    const QJsonArray oArr = ov.toArray();
+                    for (int j = 0; j < oArr.size(); ++j) {
+                        if (!oArr.at(j).isObject()) {
+                            addDiag(errors, QStringLiteral("%1.outputs[%2]").arg(pPath).arg(j), QStringLiteral("error"),
+                                    QCoreApplication::translate("phosphor", "Expected a JSON object."));
+                        }
+                    }
+                }
             }
         }
     }

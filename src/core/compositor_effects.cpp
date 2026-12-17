@@ -1005,16 +1005,17 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         damageAllOutputs();
     }
 
-    // 5. Continuous 160 ms focus tint fade on mapped views (WindowFrame.qml Tint behavior).
+    // 5. Continuous focus tint & inactive-window dim fade on mapped views.
+    const std::uint32_t effectiveFadeMs = effectiveFocusFadeMs();
     const std::uint64_t fadeDurNs =
-        static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, m_decorationStyle.focusFadeMs)) * 1'000'000ULL;
+        static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, effectiveFadeMs)) * 1'000'000ULL;
     for (const ViewId vid : m_views.ids()) {
         ViewHot* const vh = m_views.hot(vid);
         if (!vh || !vh->focusFadeActive) {
             continue;
         }
         const float prevFade = vh->focusFade;
-        if (!m_effectsConfig.animationsEnabled || m_decorationStyle.focusFadeMs == 0
+        if (!m_effectsConfig.animationsEnabled || effectiveFadeMs == 0
             || (nowNs >= vh->focusFadeStartNs && (nowNs - vh->focusFadeStartNs) >= fadeDurNs)) {
             vh->focusFade = vh->focusFadeTarget;
             vh->focusFadeActive = false;
@@ -1028,6 +1029,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         if (std::abs(vh->focusFade - prevFade) > 1e-4f || !vh->focusFadeActive) {
             ++vh->titlebarCacheRevision;
             syncViewDecorations(vid);
+            syncViewInactiveDim(vid);
         }
     }
 

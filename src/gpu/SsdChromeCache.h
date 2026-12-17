@@ -5,6 +5,7 @@
 
 #include <core/DecorationStyle.h>
 #include <core/Handle.h>
+#include <gpu/DecorationThemePack.h>
 
 #include <QFont>
 #include <QImage>
@@ -15,6 +16,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -49,11 +52,12 @@ public:
     /// When @p deferDestroy is true and the renderer device is active, textures retire via DeferredDestroyQueue.
     void releaseGpuResources(Compositor* compositor, Renderer* renderer, bool deferDestroy = false);
 
-    /// Render one design-language SSD title bar into an ARGB32 premultiplied QImage.
+    /// Render one design-language (or active SVG theme pack) SSD title bar into an ARGB32 premultiplied QImage.
     [[nodiscard]] static QImage rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t logicalHeight, double scale,
                                                   const QString& title, const QImage& iconImage, float focusFade,
                                                   SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
-                                                  const DecorationStyle& style);
+                                                  const DecorationStyle& style,
+                                                  const DecorationThemePack* themePack = nullptr);
 
     /// Render a chips-mode tab indicator strip into an ARGB32 premultiplied QImage.
     [[nodiscard]] static QImage rasterizeTabChips(const RectI& barRectLogical,
@@ -125,11 +129,15 @@ private:
 
     [[nodiscard]] static QFont resolveUiFont(int pixelSize, QFont::Weight weight);
     [[nodiscard]] static QImage decodeToplevelIcon(const Compositor& compositor, ViewId viewId, double scale);
+    const DecorationThemePack* resolveActiveThemePack(const DecorationStyle& style);
     bool prepareEntryTexture(Renderer& renderer, CachedTextureEntry& entry, const QImage& image,
                              std::vector<PendingUpload>& outUploads);
 
     std::unordered_map<ViewId, CachedTextureEntry> m_titlebars;
     std::unordered_map<TabGroupId, CachedTextureEntry> m_tabChips;
+    std::string m_loadedThemeId;
+    std::uint64_t m_loadedThemeRevision = 0;
+    std::optional<DecorationThemePack> m_loadedThemePack;
     std::uint64_t m_titlebarRasterizeCount = 0;
     std::uint64_t m_tabChipRasterizeCount = 0;
 };
