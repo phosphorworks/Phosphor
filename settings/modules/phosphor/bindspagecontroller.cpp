@@ -336,6 +336,10 @@ QVariantList BindsPageController::availableActions() const
         makeActionOption(QCoreApplication::translate("phosphor", "Ungroup active window"),
                          QStringLiteral("tab-group-ungroup")),
         makeActionOption(QCoreApplication::translate("phosphor", "Clear active tag view"), QStringLiteral("tag-clear")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Toggle live PiP portal"),
+                         QStringLiteral("toggle-pip")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Toggle capture privacy"),
+                         QStringLiteral("toggle-private")),
         makeActionOption(QCoreApplication::translate("phosphor", "Zoom in"), QStringLiteral("zoom-in")),
         makeActionOption(QCoreApplication::translate("phosphor", "Zoom out"), QStringLiteral("zoom-out")),
         makeActionOption(QCoreApplication::translate("phosphor", "Reset zoom"), QStringLiteral("zoom-reset")),
@@ -886,6 +890,7 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
             || verb == QLatin1String("layout-mode-next") || verb == QLatin1String("tab-group-create")
             || verb == QLatin1String("tab-group-next") || verb == QLatin1String("tab-group-prev")
             || verb == QLatin1String("tab-group-ungroup") || verb == QLatin1String("tag-clear")
+            || verb == QLatin1String("toggle-pip") || verb == QLatin1String("toggle-private")
             || verb == QLatin1String("quit") || verb == QLatin1String("submap-reset");
     }
 

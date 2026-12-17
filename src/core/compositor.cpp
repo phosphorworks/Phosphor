@@ -291,6 +291,10 @@ void Compositor::shutdown()
     m_desktopPeek = DesktopPeekState{};
     m_tagRegistry.clear();
     m_globalActiveTagMask = 0;
+    m_privateTagMask = 0;
+    m_capturingWithoutPrivateViews = false;
+    m_portalMirrors.clear();
+    m_overviewDrag = OverviewDragState{};
     m_hoveredSsdView = ViewId{};
     m_hoveredSsdButton = SsdButton::None;
     m_pressedSsdView = ViewId{};
@@ -470,6 +474,12 @@ void Compositor::shutdown()
     m_numlockStartupApplied = false;
     m_inPointerFocusUpdate = false;
     m_screencastBlockAppIds.clear();
+    m_privateTagMask = 0;
+    m_privacyRedactionMode = PrivacyRedactionMode::Blackout;
+    m_capturingWithoutPrivateViews = false;
+    m_portalMirrors.clear();
+    m_nextPortalMirrorId = 1;
+    m_overviewDrag = OverviewDragState{};
     m_renderCompat = RenderCompatibilityConfig{};
     m_windowBehavior = WindowBehaviorConfig{};
     m_appearanceConfig = AppearanceConfig{};
@@ -695,6 +705,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
             updateSurfacePrimaryOutput(sid);
         }
     }
+    relocatePortalsForOutputs();
     if (m_observer.onOutputUpdated) {
         if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
             if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
@@ -831,6 +842,8 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
             updateSurfacePrimaryOutput(sid);
         }
     }
+    cancelOverviewDrag();
+    relocatePortalsForOutputs();
     if (m_observer.onOutputUpdated) {
         if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
             if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
@@ -886,6 +899,8 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
         }
     }
     syncLockBackdrops();
+    cancelOverviewDrag();
+    relocatePortalsForOutputs();
     if (m_observer.onOutputUpdated) {
         if (const OutputHot* const curHot = m_outputs.hot(id); curHot) {
             if (const OutputCold* const curCold = m_outputs.cold(id); curCold) {
@@ -929,9 +944,13 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     if (!enabled) {
         releaseOutputDirectScanoutPins(id);
         clearOutputStripScrollState(id);
+        cancelOverviewDrag();
         m_extImageCopyCapture.onOutputDisabled(id);
     }
     oh->enabled = enabled;
+    if (!enabled) {
+        relocatePortalsForOutputs();
+    }
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
         m_outputSchedulers[oh->bitIndex].markDamage();
@@ -1433,6 +1452,8 @@ bool Compositor::removeOutput(OutputId id)
         updateLayerKeyboardFocus();
     }
     clearOutputStripScrollState(id);
+    cancelOverviewDrag();
+    relocatePortalsForOutputs();
     if (m_motionHooks.onOutputRemoved) {
         m_motionHooks.onOutputRemoved(m_motionHooks.userData, id);
     }
@@ -3087,6 +3108,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
         if (const ViewId updatedView = viewIdFromSurface(rootSurf); updatedView.isValid()) {
             m_extImageCopyCapture.onViewUpdated(updatedView);
+            damagePortalsForView(updatedView);
         }
         if (isCursorRole) {
             sc->committedRegions.accumulatedDamage.clear();
@@ -4296,18 +4318,40 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOut
         bool deliver = true;
         if (haveOutputs && fh->surface.isValid()) {
             if (const SurfaceHot* const sh = m_surfaces.hot(fh->surface); sh && sh->committed.mapped) {
-                deliver = sh->committed.visible;
-                if (deliver && onlyOutput.isValid()) {
+                const bool mirroredByPortal = isSurfaceMirroredByVisiblePortal(fh->surface, onlyOutput);
+                deliver = sh->committed.visible || mirroredByPortal;
+                if (deliver && !mirroredByPortal && onlyOutput.isValid()) {
                     const bool onThisOutput = sh->committed.primaryOutput == onlyOutput
                         || (!sh->committed.primaryOutput.isValid() && onlyOutputBit != 0
                             && (sh->committed.activeOutputsMask & onlyOutputBit) != 0);
                     deliver = onThisOutput;
-                } else if (deliver && !onlyOutput.isValid() && asyncBackend && sh->committed.primaryOutput.isValid()) {
-                    // Defer callbacks only while a page flip is pending or the output cannot present.
-                    if (const OutputHot* const primaryOh = m_outputs.hot(sh->committed.primaryOutput); primaryOh
-                        && primaryOh->enabled && primaryOh->powerOn
-                        && (m_backend->hasPendingPageFlip(sh->committed.primaryOutput)
-                            || !m_backend->canPresentOutput(sh->committed.primaryOutput))) {
+                } else if (deliver && !onlyOutput.isValid() && asyncBackend) {
+                    // Defer callbacks while every enabled+powered output displaying this surface
+                    // (directly or via a visible portal) has a pending page flip or cannot present.
+                    bool anyCheckedOutput = false;
+                    bool allDeferred = true;
+                    auto checkOutputDefer = [&](OutputId oid) {
+                        if (!oid.isValid()) {
+                            return;
+                        }
+                        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->powerOn) {
+                            anyCheckedOutput = true;
+                            if (!m_backend->hasPendingPageFlip(oid) && m_backend->canPresentOutput(oid)) {
+                                allDeferred = false;
+                            }
+                        }
+                    };
+                    if (sh->committed.visible && sh->committed.primaryOutput.isValid()) {
+                        checkOutputDefer(sh->committed.primaryOutput);
+                    }
+                    if (mirroredByPortal) {
+                        for (const OutputId oid : m_outputs.ids()) {
+                            if (isSurfaceMirroredByVisiblePortal(fh->surface, oid)) {
+                                checkOutputDefer(oid);
+                            }
+                        }
+                    }
+                    if (anyCheckedOutput && allDeferred) {
                         deliver = false;
                     }
                 }
@@ -4362,11 +4406,21 @@ void Compositor::runVisibilityAndDamage()
             continue;
         }
         const SurfaceHot* const sh = m_surfaces.hot(fh->surface);
-        if (!sh || !sh->committed.visible || !sh->committed.primaryOutput.isValid()) {
+        if (!sh || !sh->committed.mapped) {
             continue;
         }
-        if (const OutputHot* const oh = m_outputs.hot(sh->committed.primaryOutput); oh && oh->bitIndex < 64) {
-            m_outputSchedulers[oh->bitIndex].setFrameCallbackPending(true);
+        if (sh->committed.visible && sh->committed.primaryOutput.isValid()) {
+            if (const OutputHot* const oh = m_outputs.hot(sh->committed.primaryOutput); oh && oh->bitIndex < 64) {
+                m_outputSchedulers[oh->bitIndex].setFrameCallbackPending(true);
+            }
+        }
+        if (!m_sessionLocked && !m_portalMirrors.empty()) {
+            for (const OutputId oid : m_outputs.ids()) {
+                if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->powerOn
+                    && oh->bitIndex < 64 && isSurfaceMirroredByVisiblePortal(fh->surface, oid)) {
+                    m_outputSchedulers[oh->bitIndex].setFrameCallbackPending(true);
+                }
+            }
         }
     }
 
@@ -4579,6 +4633,7 @@ void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
     m_pendingDndEdgeOutput = OutputId{};
     m_pendingDndEdgeDeadlineNs = 0;
     m_wlTabletV2.releaseAllProximityAndPadFocus(timeMs);
+    cancelOverviewDrag();
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
@@ -5055,9 +5110,181 @@ void Compositor::setScreencastBlockAppIds(std::vector<std::string> patterns)
     m_extImageCopyCapture.onScreencastPolicyChanged();
 }
 
+std::string_view privacyRedactionModeName(PrivacyRedactionMode mode) noexcept
+{
+    switch (mode) {
+    case PrivacyRedactionMode::Omit:
+        return "omit";
+    case PrivacyRedactionMode::Blur:
+        return "blur";
+    case PrivacyRedactionMode::Blackout:
+    default:
+        return "blackout";
+    }
+}
+
+bool parsePrivacyRedactionMode(std::string_view name, PrivacyRedactionMode& outMode) noexcept
+{
+    while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) {
+        name.remove_prefix(1);
+    }
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
+        name.remove_suffix(1);
+    }
+    auto eq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            if (ca != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (eq(name, "blackout") || eq(name, "black")) {
+        outMode = PrivacyRedactionMode::Blackout;
+        return true;
+    }
+    if (eq(name, "omit") || eq(name, "hide")) {
+        outMode = PrivacyRedactionMode::Omit;
+        return true;
+    }
+    if (eq(name, "blur")) {
+        outMode = PrivacyRedactionMode::Blur;
+        return true;
+    }
+    return false;
+}
+
+bool Compositor::setViewPrivate(ViewId viewId, bool isPrivate)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->privateInCapture == isPrivate) {
+        return true;
+    }
+    vh->privateInCapture = isPrivate;
+    m_extImageCopyCapture.onScreencastPolicyChanged();
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::isViewPrivate(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh && vh->privateInCapture;
+}
+
+bool Compositor::setTagPrivate(std::string_view tag, bool isPrivate)
+{
+    const std::string norm = normalizeTagName(tag);
+    if (norm.empty()) {
+        return false;
+    }
+    std::optional<std::uint8_t> bit = findTagBit(norm);
+    if (!bit.has_value()) {
+        if (!isPrivate) {
+            return true;
+        }
+        bit = internTagBit(norm);
+        if (!bit.has_value()) {
+            return false;
+        }
+    }
+    const std::uint64_t mask = (std::uint64_t{1} << *bit);
+    const std::uint64_t next = isPrivate ? (m_privateTagMask | mask) : (m_privateTagMask & ~mask);
+    if (next == m_privateTagMask) {
+        return true;
+    }
+    m_privateTagMask = next;
+    m_extImageCopyCapture.onScreencastPolicyChanged();
+    if (m_placementObserver.onWorkspacesUpdated) {
+        m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
+    }
+    return true;
+}
+
+bool Compositor::isTagPrivate(std::string_view tag) const noexcept
+{
+    const std::string norm = normalizeTagName(tag);
+    if (norm.empty()) {
+        return false;
+    }
+    const auto bit = findTagBit(norm);
+    return bit.has_value() && ((m_privateTagMask & (std::uint64_t{1} << *bit)) != 0);
+}
+
+std::vector<std::string> Compositor::privateTags() const
+{
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < m_tagRegistry.size(); ++i) {
+        if ((m_privateTagMask & (std::uint64_t{1} << i)) != 0) {
+            out.push_back(m_tagRegistry[i]);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void Compositor::setPrivacyRedactionMode(PrivacyRedactionMode mode)
+{
+    if (m_privacyRedactionMode == mode) {
+        return;
+    }
+    m_privacyRedactionMode = mode;
+    m_extImageCopyCapture.onScreencastPolicyChanged();
+}
+
+bool Compositor::hasBlockedTabSwitch() const noexcept
+{
+    for (const TabSwitchState& ts : m_tabSwitches) {
+        if (ts.active && isViewBlockedFromScreencast(ts.outgoingView)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Compositor::hasAnyScreencastPrivacyTargets() const noexcept
+{
+    if (!m_screencastBlockAppIds.empty() || m_privateTagMask != 0) {
+        return true;
+    }
+    for (const ViewId vid : m_views.ids()) {
+        if (const ViewHot* const vh = m_views.hot(vid); vh && vh->mapped && vh->privateInCapture) {
+            return true;
+        }
+    }
+    for (const GhostId gid : m_ghosts.ids()) {
+        if (const GhostHot* const gh = m_ghosts.hot(gid); gh && gh->active && gh->blockedFromScreencast) {
+            return true;
+        }
+    }
+    if (hasBlockedTabSwitch()) {
+        return true;
+    }
+    return false;
+}
+
 bool Compositor::isViewBlockedFromScreencast(ViewId viewId) const noexcept
 {
-    if (m_screencastBlockAppIds.empty() || !viewId.isValid()) {
+    if (!viewId.isValid()) {
+        return false;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->privateInCapture || ((vh->tagMask & m_privateTagMask) != 0)) {
+        return true;
+    }
+    if (m_screencastBlockAppIds.empty()) {
         return false;
     }
     const ViewCold* const vc = m_views.cold(viewId);
@@ -5083,6 +5310,68 @@ bool Compositor::isViewBlockedFromScreencast(ViewId viewId) const noexcept
                 return true;
             }
         }
+    }
+    return false;
+}
+
+bool Compositor::isDrawEntryBlockedFromScreencast(ViewId viewId, SurfaceId surfaceId, GhostId ghostId) const noexcept
+{
+    if (viewId.isValid() && isViewBlockedFromScreencast(viewId)) {
+        return true;
+    }
+    if (ghostId.isValid()) {
+        if (const GhostHot* const gh = m_ghosts.hot(ghostId); gh
+            && (gh->blockedFromScreencast
+                || (gh->sourceView.isValid() && isViewBlockedFromScreencast(gh->sourceView)))) {
+            return true;
+        }
+    }
+    if (!surfaceId.isValid()) {
+        return false;
+    }
+    SurfaceId rootSurf = surfaceId;
+    for (int depth = 0; depth < 64; ++depth) {
+        const SurfaceHot* const curSh = m_surfaces.hot(rootSurf);
+        if (!curSh || !curSh->subsurface.isValid()) {
+            break;
+        }
+        const SubsurfaceHot* const subH = m_subsurfaces.hot(curSh->subsurface);
+        if (!subH || !subH->parentSurface.isValid() || subH->parentSurface == rootSurf) {
+            break;
+        }
+        rootSurf = subH->parentSurface;
+    }
+    const SurfaceHot* const sh = m_surfaces.hot(rootSurf);
+    if (!sh) {
+        return false;
+    }
+    if (sh->xwaylandView.isValid() && isViewBlockedFromScreencast(sh->xwaylandView)) {
+        return true;
+    }
+    if (sh->xdgSurface.isValid()) {
+        XdgSurfaceId ancXdg = sh->xdgSurface;
+        for (int depth = 0; depth < 8 && ancXdg.isValid(); ++depth) {
+            const XdgSurfaceHot* const xsh = m_xdgSurfaces.hot(ancXdg);
+            if (!xsh) {
+                break;
+            }
+            if (xsh->toplevel.isValid()) {
+                if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xsh->toplevel)) {
+                    return isViewBlockedFromScreencast(tl->view);
+                }
+                break;
+            }
+            if (xsh->popup.isValid()) {
+                if (const XdgPopupHot* const ph = m_xdgPopups.hot(xsh->popup)) {
+                    ancXdg = ph->parentXdgSurface;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    if (const ViewId resolvedView = viewIdFromSurface(rootSurf); resolvedView.isValid()) {
+        return isViewBlockedFromScreencast(resolvedView);
     }
     return false;
 }
@@ -6004,19 +6293,30 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
 
     ViewId hoveredSsdView;
     SsdButton hoveredSsdBtn = SsdButton::None;
+    bool overPortal = false;
+    bool overPortalResize = false;
     if (!m_sessionLocked) {
-        ViewId decView;
-        const DecorationHitPart decPart = hitTestDecoration(globalX, globalY, decView);
-        if (decPart != DecorationHitPart::None && decView.isValid()
-            && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView)) {
+        std::uint64_t hoveredPortalId = 0;
+        if (hitTestPortalMirror(globalX, globalY, hoveredPortalId, overPortalResize)) {
+            overPortal = true;
             hitSurf = SurfaceId{};
             localX = 0.0;
             localY = 0.0;
-            focusTargetView = decView;
-            activeDecPart = decPart;
-            if (const SsdButton hoverBtn = ssdButtonForHitPart(decPart); hoverBtn != SsdButton::None) {
-                hoveredSsdView = decView;
-                hoveredSsdBtn = hoverBtn;
+            focusTargetView = ViewId{};
+        } else {
+            ViewId decView;
+            const DecorationHitPart decPart = hitTestDecoration(globalX, globalY, decView);
+            if (decPart != DecorationHitPart::None && decView.isValid()
+                && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView)) {
+                hitSurf = SurfaceId{};
+                localX = 0.0;
+                localY = 0.0;
+                focusTargetView = decView;
+                activeDecPart = decPart;
+                if (const SsdButton hoverBtn = ssdButtonForHitPart(decPart); hoverBtn != SsdButton::None) {
+                    hoveredSsdView = decView;
+                    hoveredSsdBtn = hoverBtn;
+                }
             }
         }
     }
@@ -6053,7 +6353,10 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
         m_wlSeat.onPointerMoved(globalX, globalY);
     }
 
-    if (activeDecPart != DecorationHitPart::None) {
+    if (overPortal) {
+        setCompositorCursorShape(overPortalResize ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE
+                                                  : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+    } else if (activeDecPart != DecorationHitPart::None) {
         setCompositorCursorShape(cursorShapeForDecorationPart(activeDecPart));
     } else if (hitSurf.isValid()) {
         setCompositorCursorShape(0);
@@ -6078,7 +6381,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
                     wantChange = true;
                     targetView = focusTargetView;
                 }
-            } else if (policy == FocusPolicy::FollowMouse && m_input.activeView().isValid()) {
+            } else if (!overPortal && policy == FocusPolicy::FollowMouse && m_input.activeView().isValid()) {
                 const SurfaceHot* const hitHot = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
                 if (!hitHot || hitHot->role != SurfaceRole::InputPopup) {
                     wantChange = true;
@@ -6108,7 +6411,8 @@ void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus)
     m_pendingFfmClearFocus = false;
     m_pendingFfmDeadlineNs = 0;
     if (m_input.focusPolicy() == FocusPolicy::Click || m_sessionLocked || m_pointerOverOverlay
-        || m_interactiveGrab.kind != InteractiveGrabKind::None || m_wlDataDevice.isDragActive()) {
+        || m_interactiveGrab.kind != InteractiveGrabKind::None || m_wlDataDevice.isDragActive() || m_overviewDrag.active
+        || m_workspaceStream.overviewActive) {
         return;
     }
     const bool prevInPointerUpdate = m_inPointerFocusUpdate;
@@ -6297,6 +6601,29 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
         updateInteractiveGrabMotion(globalX, globalY);
         return;
     }
+    if (m_overviewDrag.active && m_workspaceStream.overviewActive && !m_sessionLocked) {
+        m_overviewDrag.currentX = globalX;
+        m_overviewDrag.currentY = globalY;
+        if (!m_overviewDrag.dragging && m_overviewDrag.draggedView.isValid()) {
+            const double dist = std::hypot(globalX - m_overviewDrag.startX, globalY - m_overviewDrag.startY);
+            if (dist >= OverviewDragState::kDragThresholdPx) {
+                m_overviewDrag.dragging = true;
+            }
+        }
+        if (m_overviewDrag.dragging) {
+            OutputId hoverOut;
+            WorkspaceId hoverWs;
+            ViewId hoverView;
+            std::string hoverTag;
+            (void)hitTestOverviewTarget(globalX, globalY, hoverOut, hoverWs, hoverView, hoverTag,
+                                        m_overviewDrag.draggedView);
+            m_overviewDrag.hoverWorkspace = hoverWs;
+            m_overviewDrag.hoverView = hoverView;
+            m_overviewDrag.hoverTag = std::move(hoverTag);
+            damageAllOutputs();
+        }
+        return;
+    }
     if (m_wlDataDevice.isDragActive()) {
         updateHotCornersAndDndEdge(globalX, globalY, motionNowNs);
         m_wlDataDevice.onPointerMotion(timeMs, globalX, globalY);
@@ -6356,6 +6683,29 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
         updateInteractiveGrabMotion(nextX, nextY);
         return;
     }
+    if (m_overviewDrag.active && m_workspaceStream.overviewActive && !m_sessionLocked) {
+        m_overviewDrag.currentX = nextX;
+        m_overviewDrag.currentY = nextY;
+        if (!m_overviewDrag.dragging && m_overviewDrag.draggedView.isValid()) {
+            const double dist = std::hypot(nextX - m_overviewDrag.startX, nextY - m_overviewDrag.startY);
+            if (dist >= OverviewDragState::kDragThresholdPx) {
+                m_overviewDrag.dragging = true;
+            }
+        }
+        if (m_overviewDrag.dragging) {
+            OutputId hoverOut;
+            WorkspaceId hoverWs;
+            ViewId hoverView;
+            std::string hoverTag;
+            (void)hitTestOverviewTarget(nextX, nextY, hoverOut, hoverWs, hoverView, hoverTag,
+                                        m_overviewDrag.draggedView);
+            m_overviewDrag.hoverWorkspace = hoverWs;
+            m_overviewDrag.hoverView = hoverView;
+            m_overviewDrag.hoverTag = std::move(hoverTag);
+            damageAllOutputs();
+        }
+        return;
+    }
     if (m_wlDataDevice.isDragActive()) {
         updateHotCornersAndDndEdge(nextX, nextY, motionNowNs);
         m_wlDataDevice.onPointerMotion(timeMs, nextX, nextY);
@@ -6396,6 +6746,9 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (m_input.interceptPointerButton(button, false, inhibited, m_sessionLocked)) {
             if (m_wlDataDevice.isDragActive() && m_input.pressedButtons().empty()) {
                 m_wlDataDevice.onPointerButtonReleased();
+                updatePointerAfterGrabOrUnlock(timeMs);
+            } else if (m_overviewDrag.active && m_input.pressedButtons().empty()) {
+                cancelOverviewDrag();
                 updatePointerAfterGrabOrUnlock(timeMs);
             } else if (m_interactiveGrab.kind != InteractiveGrabKind::None && m_input.pressedButtons().empty()) {
                 endInteractiveGrab(/*cancelled=*/false, /*restorePointerFocus=*/false);
@@ -6457,6 +6810,48 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             }
         }
     }
+    if (!pressed && m_overviewDrag.active) {
+        if (m_overviewDrag.triggerButton == 0 || m_overviewDrag.triggerButton == button
+            || m_input.pressedButtons().empty()) {
+            const OverviewDragState drag = std::move(m_overviewDrag);
+            m_overviewDrag = OverviewDragState{};
+            if (!m_sessionLocked && m_workspaceStream.overviewActive) {
+                if (drag.dragging && drag.draggedView.isValid() && m_views.alive(drag.draggedView)) {
+                    if (!drag.hoverTag.empty()) {
+                        (void)addViewTag(drag.draggedView, drag.hoverTag);
+                    } else if (drag.hoverView.isValid() && drag.hoverView != drag.draggedView
+                               && m_views.alive(drag.hoverView)) {
+                        if (drag.hoverWorkspace.isValid() && drag.hoverWorkspace != drag.sourceWorkspace) {
+                            (void)moveViewToWorkspace(drag.draggedView, drag.hoverWorkspace);
+                        }
+                        (void)mergeViewOrGroupIntoTarget(drag.draggedView, drag.hoverView);
+                    } else if (drag.hoverWorkspace.isValid() && drag.hoverWorkspace != drag.sourceWorkspace) {
+                        (void)moveViewToWorkspace(drag.draggedView, drag.hoverWorkspace);
+                    }
+                    damageAllOutputs();
+                } else {
+                    const double dragDist = std::hypot(drag.currentX - drag.startX, drag.currentY - drag.startY);
+                    if (dragDist < OverviewDragState::kDragThresholdPx) {
+                        if (!drag.hoverTag.empty()) {
+                            setWorkspaceOverview(false);
+                            (void)toggleActiveTag(drag.hoverTag, drag.output);
+                        } else if (drag.sourceWorkspace.isValid() && m_workspaces.alive(drag.sourceWorkspace)) {
+                            setWorkspaceOverview(false);
+                            (void)activateWorkspace(drag.sourceWorkspace, drag.output);
+                            if (drag.draggedView.isValid() && isViewVisibleOnActiveWorkspace(drag.draggedView)) {
+                                raiseView(drag.draggedView);
+                                focusView(drag.draggedView);
+                            }
+                        } else {
+                            (void)handleOverviewClick(drag.currentX, drag.currentY);
+                        }
+                    }
+                }
+            }
+            updatePointerAfterGrabOrUnlock(timeMs);
+            return;
+        }
+    }
     if (!pressed && m_interactiveGrab.kind != InteractiveGrabKind::None) {
         if (m_interactiveGrab.triggerButton == 0 || m_interactiveGrab.triggerButton == button
             || m_input.pressedButtons().empty()) {
@@ -6465,14 +6860,14 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             return;
         }
     }
-    if (pressed && m_interactiveGrab.kind == InteractiveGrabKind::None) {
+    if (pressed && m_interactiveGrab.kind == InteractiveGrabKind::None && !m_overviewDrag.active) {
         const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
         if (m_input.interceptPointerButton(button, true, inhibited, m_sessionLocked)) {
             return;
         }
     }
     if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
-        && m_overlayInputHooks.onPointerButton) {
+        && !m_overviewDrag.active && m_overlayInputHooks.onPointerButton) {
         if (m_overlayInputHooks.onPointerButton(m_overlayInputHooks.userData, timeMs, button, pressed,
                                                 m_input.pointerX(), m_input.pointerY())) {
             enterPointerOverOverlay(timeMs);
@@ -6491,15 +6886,65 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             && (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive())) {
             if (button == 272 /* BTN_LEFT */) {
                 if (m_workspaceStream.overviewActive) {
-                    (void)handleOverviewClick(m_input.pointerX(), m_input.pointerY());
-                } else {
-                    (void)handleWorkspaceStream3DClick(m_input.pointerX(), m_input.pointerY());
+                    OutputId hitOut;
+                    WorkspaceId hitWs;
+                    ViewId hitView;
+                    std::string hitTag;
+                    (void)hitTestOverviewTarget(m_input.pointerX(), m_input.pointerY(), hitOut, hitWs, hitView, hitTag);
+                    m_overviewDrag = OverviewDragState{};
+                    m_overviewDrag.active = true;
+                    m_overviewDrag.dragging = false;
+                    m_overviewDrag.draggedView = hitView;
+                    m_overviewDrag.sourceWorkspace = hitWs;
+                    m_overviewDrag.hoverWorkspace = hitWs;
+                    m_overviewDrag.hoverTag = std::move(hitTag);
+                    m_overviewDrag.output = hitOut;
+                    m_overviewDrag.startX = m_input.pointerX();
+                    m_overviewDrag.startY = m_input.pointerY();
+                    m_overviewDrag.currentX = m_input.pointerX();
+                    m_overviewDrag.currentY = m_input.pointerY();
+                    m_overviewDrag.triggerButton = button;
+                    clearOverlayPointerFocus();
+                    cancelActivePointerGestures(timeMs);
+                    m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+                    return;
                 }
+                (void)handleWorkspaceStream3DClick(m_input.pointerX(), m_input.pointerY());
             }
             if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
                 m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
             }
             return;
+        }
+        if (!m_sessionLocked && !m_wlSeat.isPointerLocked()) {
+            std::uint64_t hitPortalId = 0;
+            bool hitPortalResize = false;
+            if (hitTestPortalMirror(m_input.pointerX(), m_input.pointerY(), hitPortalId, hitPortalResize)) {
+                if (button == 272 /* BTN_LEFT */) {
+                    if (const PortalMirror* const pm = findPortalMirror(hitPortalId)) {
+                        m_interactiveGrab = InteractiveGrabState{};
+                        m_interactiveGrab.kind =
+                            hitPortalResize ? InteractiveGrabKind::PortalResize : InteractiveGrabKind::PortalMove;
+                        m_interactiveGrab.portalId = hitPortalId;
+                        m_interactiveGrab.view = pm->sourceView;
+                        m_interactiveGrab.portalDragged = false;
+                        m_interactiveGrab.triggerButton = button;
+                        m_interactiveGrab.startPointerX = m_input.pointerX();
+                        m_interactiveGrab.startPointerY = m_input.pointerY();
+                        m_interactiveGrab.startGeometry = pm->geometry;
+                        clearOverlayPointerFocus();
+                        cancelActivePointerGestures(timeMs);
+                        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+                        setCompositorCursorShape(hitPortalResize ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE
+                                                                 : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
+                        return;
+                    }
+                }
+                if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                    m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                }
+                return;
+            }
         }
         double lx = 0.0;
         double ly = 0.0;
@@ -6715,6 +7160,13 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
         }
         m_pointerOverOverlay = false;
     }
+    if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None) {
+        std::uint64_t portalId = 0;
+        bool portalResize = false;
+        if (hitTestPortalMirror(m_input.pointerX(), m_input.pointerY(), portalId, portalResize)) {
+            return;
+        }
+    }
     if (std::isfinite(value) && std::abs(value) > 1e-6) {
         WheelDirection dir = WheelDirection::None;
         if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
@@ -6839,6 +7291,13 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
             return;
         }
         m_pointerOverOverlay = false;
+    }
+    if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None) {
+        std::uint64_t portalId = 0;
+        bool portalResize = false;
+        if (hitTestPortalMirror(m_input.pointerX(), m_input.pointerY(), portalId, portalResize)) {
+            return;
+        }
     }
     if (m_pointerOverOverlay) {
         return;
@@ -7160,6 +7619,14 @@ void Compositor::executeBindAction(std::string_view action)
         }
     } else if (eq(verb, "tag-toggle") && !arg.empty()) {
         (void)toggleActiveTag(arg, defaultWorkspaceOutput());
+    } else if (eq(verb, "toggle-pip")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            (void)togglePortalMirror(av);
+        }
+    } else if (eq(verb, "toggle-private")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            (void)setViewPrivate(av, !isViewPrivate(av));
+        }
     } else if ((eq(verb, "workspace") || eq(verb, "move-to-workspace")) && !arg.empty()) {
         std::uint32_t num = 0;
         bool valid = arg.size() <= 2;
@@ -7667,6 +8134,7 @@ bool Compositor::removeWorkspace(WorkspaceId id)
         m_workspaceStream.toWorkspace = {};
         m_workspaceStream.progress = 1.0f;
     }
+    cancelOverviewDrag();
     m_workspaces.erase(id);
     m_workspaceOrder.erase(std::remove(m_workspaceOrder.begin(), m_workspaceOrder.end(), id), m_workspaceOrder.end());
     recomputeWorkspaceCoordinates();
@@ -8473,11 +8941,15 @@ bool Compositor::addViewTag(ViewId viewId, std::string_view tag)
     if (!bit.has_value()) {
         return false;
     }
+    const bool wasBlocked = isViewBlockedFromScreencast(viewId);
     vc->tags.push_back(norm);
     std::sort(vc->tags.begin(), vc->tags.end());
     vh->tagMask |= (std::uint64_t{1} << *bit);
     syncViewVisibility(viewId);
     damageAllOutputs();
+    if (isViewBlockedFromScreencast(viewId) != wasBlocked) {
+        m_extImageCopyCapture.onScreencastPolicyChanged();
+    }
     if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
         focusTopmostMappedView();
     }
@@ -8502,12 +8974,16 @@ bool Compositor::removeViewTag(ViewId viewId, std::string_view tag)
     if (it == vc->tags.end()) {
         return true;
     }
+    const bool wasBlocked = isViewBlockedFromScreencast(viewId);
     vc->tags.erase(it);
     if (const auto bit = findTagBit(norm)) {
         vh->tagMask &= ~(std::uint64_t{1} << *bit);
     }
     syncViewVisibility(viewId);
     damageAllOutputs();
+    if (isViewBlockedFromScreencast(viewId) != wasBlocked) {
+        m_extImageCopyCapture.onScreencastPolicyChanged();
+    }
     if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
         focusTopmostMappedView();
     }
@@ -8558,10 +9034,14 @@ bool Compositor::setViewTags(ViewId viewId, std::span<const std::string> tags)
     if (vc->tags == normalized && vh->tagMask == newMask) {
         return true;
     }
+    const bool wasBlocked = isViewBlockedFromScreencast(viewId);
     vc->tags = std::move(normalized);
     vh->tagMask = newMask;
     syncViewVisibility(viewId);
     damageAllOutputs();
+    if (isViewBlockedFromScreencast(viewId) != wasBlocked) {
+        m_extImageCopyCapture.onScreencastPolicyChanged();
+    }
     if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
         focusTopmostMappedView();
     }
@@ -9454,6 +9934,7 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
                 hot.isReversed = true;
                 hot.isCompositeTexture = cap.isComposite;
                 hot.sticky = vh->sticky;
+                hot.blockedFromScreencast = isViewBlockedFromScreencast(viewId);
                 hot.active = true;
 
                 GhostCold cold;
@@ -11261,6 +11742,35 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
     if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
         return;
     }
+    if (m_interactiveGrab.kind == InteractiveGrabKind::PortalMove
+        || m_interactiveGrab.kind == InteractiveGrabKind::PortalResize) {
+        if (!findPortalMirror(m_interactiveGrab.portalId)) {
+            endInteractiveGrab(/*cancelled=*/true);
+            return;
+        }
+        const std::int32_t dx = static_cast<std::int32_t>(std::lround(globalX - m_interactiveGrab.startPointerX));
+        const std::int32_t dy = static_cast<std::int32_t>(std::lround(globalY - m_interactiveGrab.startPointerY));
+        if (m_interactiveGrab.kind == InteractiveGrabKind::PortalMove) {
+            if (!m_interactiveGrab.portalDragged && std::hypot(dx, dy) >= 6.0) {
+                m_interactiveGrab.portalDragged = true;
+            }
+            if (m_interactiveGrab.portalDragged) {
+                const RectI nextGeom{m_interactiveGrab.startGeometry.x + dx, m_interactiveGrab.startGeometry.y + dy,
+                                     m_interactiveGrab.startGeometry.width, m_interactiveGrab.startGeometry.height};
+                (void)setPortalMirrorGeometry(m_interactiveGrab.portalId, nextGeom);
+            }
+        } else {
+            m_interactiveGrab.portalDragged = true;
+            const std::int32_t nextW = std::clamp(m_interactiveGrab.startGeometry.width + dx, PortalMirror::kMinWidth,
+                                                  PortalMirror::kMaxWidth);
+            const std::int32_t nextH = std::clamp(m_interactiveGrab.startGeometry.height + dy, PortalMirror::kMinHeight,
+                                                  PortalMirror::kMaxHeight);
+            const RectI nextGeom{m_interactiveGrab.startGeometry.x, m_interactiveGrab.startGeometry.y, nextW, nextH};
+            (void)setPortalMirrorGeometry(m_interactiveGrab.portalId, nextGeom);
+        }
+        return;
+    }
+
     ViewHot* const vh = m_views.hot(m_interactiveGrab.view);
     if (!vh || !vh->mapped) {
         endInteractiveGrab(/*cancelled=*/true);
@@ -11474,6 +11984,44 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     }
     const InteractiveGrabState grab = m_interactiveGrab;
     m_interactiveGrab = InteractiveGrabState{};
+
+    if (grab.kind == InteractiveGrabKind::PortalMove || grab.kind == InteractiveGrabKind::PortalResize) {
+        if (cancelled) {
+            (void)setPortalMirrorGeometry(grab.portalId, grab.startGeometry);
+        } else if (grab.kind == InteractiveGrabKind::PortalMove && !grab.portalDragged && grab.view.isValid()
+                   && m_views.alive(grab.view)) {
+            // Plain click on a PiP corner portal jumps directly to the mirrored source view.
+            const ViewHot* vh = m_views.hot(grab.view);
+            if (vh && vh->mapped) {
+                if (vh->minimized) {
+                    (void)setViewMinimized(grab.view, false);
+                    vh = m_views.hot(grab.view);
+                }
+                if (vh && vh->tabGroup.isValid()) {
+                    if (const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup);
+                        tgh && tgh->activeView != grab.view) {
+                        (void)activateTabInGroup(vh->tabGroup, grab.view);
+                        vh = m_views.hot(grab.view);
+                    }
+                }
+                if (vh && !isViewVisibleOnActiveWorkspace(grab.view) && vh->workspace.isValid()) {
+                    (void)activateWorkspace(vh->workspace, vh->output);
+                }
+                if (isViewVisibleOnActiveWorkspace(grab.view)) {
+                    raiseView(grab.view);
+                    focusView(grab.view);
+                }
+            }
+        }
+        if (!m_shuttingDown) {
+            if (m_sessionLocked) {
+                setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+            } else if (restorePointerFocus) {
+                updatePointerAfterGrabOrUnlock(0);
+            }
+        }
+        return;
+    }
 
     if (grab.kind == InteractiveGrabKind::TabTearOff) {
         if (!m_shuttingDown) {
@@ -12108,6 +12656,7 @@ void Compositor::setSessionLocked(bool locked)
 
     if (locked) {
         const bool wasOverview = m_workspaceStream.overviewActive;
+        cancelOverviewDrag();
         destroyMotionTrack(m_workspaceStream.motionTrackId);
         resetWorkspaceCubeTracks();
         m_workspaceStream.cubeDragging = false;
@@ -12510,7 +13059,7 @@ DirectScanoutPlan Compositor::evaluateOutputDirectScanout(OutputId outputId)
         }
         return plan;
     }
-    if (!m_renderCompat.directScanout || hasActivePointerTrail(outputId)) {
+    if (!m_renderCompat.directScanout || hasActivePointerTrail(outputId) || hasVisiblePortalMirrorOnOutput(outputId)) {
         updateOutputScanoutDebounce(outputId, plan);
         return plan;
     }

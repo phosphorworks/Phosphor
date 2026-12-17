@@ -1079,6 +1079,7 @@ private Q_SLOTS:
     void extImageCopyCaptureToplevelAndStopOnClose();
     void extImageCopyCaptureProtocolErrorsAndSandboxDenied();
     void extImageCopyCaptureSessionLockPrivacy();
+    void extImageCopyCapturePerWindowAndPerTagRedaction();
     void wpTearingControlAndDrmAsyncVrr();
     void displayConfigAndOutputsIpcVrrTearing();
 };
@@ -2171,6 +2172,281 @@ void Phase13aCaptureVrrTearingTest::displayConfigAndOutputsIpcVrrTearing()
     QCOMPARE(comp.vrrMode(), VrrMode::Fullscreen);
     QVERIFY(comp.allowTearing());
     QVERIFY(changedSpy.count() >= 4);
+}
+
+void Phase13aCaptureVrrTearingTest::extImageCopyCapturePerWindowAndPerTagRedaction()
+{
+#ifndef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    QSKIP("ext-image-copy-capture-v1 XML not available in wayland-protocols");
+#else
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    comp.setBackgroundColor({0.05f, 0.05f, 0.08f, 1.0f});
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)})));
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        comp.shutdown();
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto renGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 320, 240);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName()));
+    pump(comp, {&client});
+    QVERIFY(client.outputCaptureMgr != nullptr);
+    QVERIFY(client.copyCaptureMgr != nullptr);
+    QVERIFY(client.output != nullptr);
+
+    // Map blue full-output background window, then bright red private window covering center (80..240, 60..180).
+    ToplevelWindow blueWin;
+    QVERIFY(blueWin.mapSolid(client, comp, 320, 240, 0xFF2060D0u, "PublicBlue", "org.example.Public"));
+    const ViewId blueVid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(blueVid, RectI{0, 0, 320, 240}));
+
+    ToplevelWindow redWin;
+    QVERIFY(redWin.mapSolid(client, comp, 160, 120, 0xFFE02020u, "PrivateRed", "org.example.Secret"));
+    ViewId redVid;
+    for (const ViewId vid : comp.views().ids()) {
+        if (vid != blueVid) {
+            redVid = vid;
+            break;
+        }
+    }
+    QVERIFY(redVid.isValid());
+    QVERIFY(comp.setViewGeometry(redVid, RectI{80, 60, 160, 120}));
+    comp.raiseView(redVid);
+    QVERIFY(comp.setViewPrivate(redVid, true));
+
+    QVERIFY(renderer.renderFrame(comp, 100, true) >= 1u);
+
+    // Local display must still render the red private window normally.
+    QImage localImg;
+    QVERIFY(renderer.captureOutput(comp, outId, localImg));
+    const QColor localCenter = localImg.pixelColor(160, 120);
+    QVERIFY2(localCenter.red() > 190 && localCenter.blue() < 60,
+             qPrintable(QStringLiteral("Expected local red center, got RGB(%1,%2,%3)")
+                            .arg(localCenter.red())
+                            .arg(localCenter.green())
+                            .arg(localCenter.blue())));
+
+    ext_image_capture_source_v1* src =
+        ext_output_image_capture_source_manager_v1_create_source(client.outputCaptureMgr, client.output);
+    auto srcGuard = qScopeGuard([&]() {
+        if (src) {
+            ext_image_capture_source_v1_destroy(src);
+        }
+    });
+    QVERIFY(src != nullptr);
+
+    CaptureSessionState sess;
+    sess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, src, 0));
+    pump(comp, {&client});
+    QCOMPARE(sess.doneCount, 1);
+
+    auto captureOneFrame = [&](ShmBuffer& buf, std::uint32_t tsMs) -> bool {
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, buf.buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        comp.damageAllOutputs();
+        if (renderer.renderFrame(comp, tsMs, true) < 1u) {
+            return false;
+        }
+        pump(comp, {&client});
+        const bool ok = !f.failed && f.ready;
+        f.destroy();
+        return ok;
+    };
+
+    // 1. Blackout mode: pre-fill with opaque white so unwritten or transparent pixels fail.
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blackout);
+    ShmBuffer blackoutBuf;
+    QVERIFY(blackoutBuf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureOneFrame(blackoutBuf, 116));
+    const std::uint32_t boCenter = blackoutBuf.pixelAt(160, 120);
+    QCOMPARE(boCenter, 0xFF000000u);
+    const std::uint32_t boCorner = blackoutBuf.pixelAt(16, 16);
+    QVERIFY(static_cast<std::uint8_t>(boCorner & 0xFFu) > 180);
+
+    // 2. Omit mode: red private window is omitted so underlying blue window shows through at (160, 120).
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Omit);
+    ShmBuffer omitBuf;
+    QVERIFY(omitBuf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureOneFrame(omitBuf, 132));
+    const std::uint32_t omCenter = omitBuf.pixelAt(160, 120);
+    const std::uint8_t omR = static_cast<std::uint8_t>((omCenter >> 16) & 0xFFu);
+    const std::uint8_t omB = static_cast<std::uint8_t>(omCenter & 0xFFu);
+    QVERIFY2(omR < 50 && omB > 180,
+             qPrintable(QStringLiteral("Expected omitted private window to reveal blue underneath, got R=%1 B=%2")
+                            .arg(omR)
+                            .arg(omB)));
+
+    // 3. Per-tag privacy under Omit mode: clear per-window flag, mark tag "secret" private instead.
+    QVERIFY(comp.setViewPrivate(redVid, false));
+    QVERIFY(comp.addViewTag(redVid, "secret"));
+    QVERIFY(comp.setTagPrivate("secret", true));
+    ShmBuffer tagOmitBuf;
+    QVERIFY(tagOmitBuf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureOneFrame(tagOmitBuf, 148));
+    const std::uint32_t tagCenter = tagOmitBuf.pixelAt(160, 120);
+    QVERIFY(static_cast<std::uint8_t>((tagCenter >> 16) & 0xFFu) < 50);
+    QVERIFY(static_cast<std::uint8_t>(tagCenter & 0xFFu) > 180);
+
+    // 4. DesktopPeek + Omit mode must still omit the private window cleanly without leaking red.
+    comp.setDesktopPeek(true);
+    ShmBuffer peekOmitBuf;
+    QVERIFY(peekOmitBuf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureOneFrame(peekOmitBuf, 156));
+    const std::uint32_t peekCenter = peekOmitBuf.pixelAt(160, 120);
+    QVERIFY(static_cast<std::uint8_t>((peekCenter >> 16) & 0xFFu) < 60);
+    comp.setDesktopPeek(false);
+
+    // 5. Blur mode: paint alternating 4px red/green stripes into redWin so blur mixes R and G to mid-range.
+    {
+        auto* px = reinterpret_cast<std::uint32_t*>(redWin.shmBuf.data);
+        for (std::int32_t y = 0; y < redWin.shmBuf.height; ++y) {
+            for (std::int32_t x = 0; x < redWin.shmBuf.width; ++x) {
+                px[static_cast<std::size_t>(y) * static_cast<std::size_t>(redWin.shmBuf.width)
+                   + static_cast<std::size_t>(x)] = ((x / 4) % 2 == 0) ? 0xFFE02020u : 0xFF20E020u;
+            }
+        }
+        wl_surface_attach(redWin.surface, redWin.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(redWin.surface, 0, 0, redWin.shmBuf.width, redWin.shmBuf.height);
+        wl_surface_commit(redWin.surface);
+        pump(comp, {&client});
+        QVERIFY(renderer.renderFrame(comp, 160, true) >= 1u);
+        QImage stripedLocal;
+        QVERIFY(renderer.captureOutput(comp, outId, stripedLocal));
+        // Verify sharp local stripe contrast before testing blur.
+        QVERIFY(stripedLocal.pixelColor(81, 120).red() > 190 && stripedLocal.pixelColor(81, 120).green() < 60);
+        QVERIFY(stripedLocal.pixelColor(85, 120).green() > 190 && stripedLocal.pixelColor(85, 120).red() < 60);
+    }
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blur);
+    ShmBuffer blurBuf;
+    QVERIFY(blurBuf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureOneFrame(blurBuf, 164));
+    const std::uint32_t blCenter = blurBuf.pixelAt(160, 120);
+    const std::uint8_t blA = static_cast<std::uint8_t>((blCenter >> 24) & 0xFFu);
+    const std::uint8_t blR = static_cast<std::uint8_t>((blCenter >> 16) & 0xFFu);
+    const std::uint8_t blG = static_cast<std::uint8_t>((blCenter >> 8) & 0xFFu);
+    const std::uint8_t blB = static_cast<std::uint8_t>(blCenter & 0xFFu);
+    QCOMPARE(blA, std::uint8_t{0xFFu});
+    QVERIFY2(blR > 70 && blR < 180 && blG > 70 && blG < 180 && blB < 80,
+             qPrintable(QStringLiteral("Expected blurred red/green mix, got RGBA(%1,%2,%3,%4)")
+                            .arg(blR)
+                            .arg(blG)
+                            .arg(blB)
+                            .arg(blA)));
+    const std::uint32_t blCorner = blurBuf.pixelAt(16, 16);
+    QVERIFY(static_cast<std::uint8_t>(blCorner & 0xFFu) > 180);
+
+    // 6. Private PiP portal mirroring a private window on another workspace is redacted in Output capture.
+    const WorkspaceId ws2 = comp.createWorkspace("HiddenWS");
+    QVERIFY(comp.moveViewToWorkspace(redVid, ws2));
+    const std::uint64_t portalId = comp.createPortalMirror(redVid, RectI{80, 60, 160, 120});
+    QVERIFY(portalId != 0);
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blackout);
+    ShmBuffer portalBoBuf;
+    QVERIFY(portalBoBuf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureOneFrame(portalBoBuf, 176));
+    QCOMPARE(portalBoBuf.pixelAt(160, 120), 0xFF000000u);
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Omit);
+    ShmBuffer portalOmBuf;
+    QVERIFY(portalOmBuf.create(client.shm, 320, 240, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureOneFrame(portalOmBuf, 184));
+    QVERIFY(static_cast<std::uint8_t>(portalOmBuf.pixelAt(160, 120) & 0xFFu) > 180);
+    QVERIFY(comp.removePortalMirror(portalId));
+    QVERIFY(comp.moveViewToWorkspace(redVid, comp.activeWorkspace()));
+
+    // 7. SourceKind::Toplevel capture redaction for Blackout, Omit, Blur, and session-lock override.
+    QVERIFY(client.toplevelCaptureMgr != nullptr);
+    ext_foreign_toplevel_handle_v1* redForeign = nullptr;
+    for (const auto& rec : client.foreignHandles) {
+        if (rec->appId == "org.example.Secret") {
+            redForeign = rec->handle;
+            break;
+        }
+    }
+    QVERIFY(redForeign != nullptr);
+    ext_image_capture_source_v1* tlSrc =
+        ext_foreign_toplevel_image_capture_source_manager_v1_create_source(client.toplevelCaptureMgr, redForeign);
+    auto tlSrcGuard = qScopeGuard([&]() {
+        if (tlSrc) {
+            ext_image_capture_source_v1_destroy(tlSrc);
+        }
+    });
+    QVERIFY(tlSrc != nullptr);
+    CaptureSessionState tlSess;
+    tlSess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, tlSrc, 0));
+    pump(comp, {&client});
+    QCOMPARE(tlSess.doneCount, 1);
+
+    auto captureToplevelFrame = [&](ShmBuffer& buf, std::uint32_t tsMs) -> bool {
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(tlSess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, buf.buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 160, 120);
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        comp.damageAllOutputs();
+        if (renderer.renderFrame(comp, tsMs, true) < 1u) {
+            return false;
+        }
+        pump(comp, {&client});
+        const bool ok = !f.failed && f.ready;
+        f.destroy();
+        return ok;
+    };
+
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blackout);
+    ShmBuffer tlBoBuf;
+    QVERIFY(tlBoBuf.create(client.shm, 160, 120, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureToplevelFrame(tlBoBuf, 196));
+    QCOMPARE(tlBoBuf.pixelAt(80, 60), 0xFF000000u);
+
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Omit);
+    ShmBuffer tlOmBuf;
+    QVERIFY(tlOmBuf.create(client.shm, 160, 120, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureToplevelFrame(tlOmBuf, 204));
+    QCOMPARE(tlOmBuf.pixelAt(80, 60), 0xFF000000u);
+
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blur);
+    ShmBuffer tlBlBuf;
+    QVERIFY(tlBlBuf.create(client.shm, 160, 120, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureToplevelFrame(tlBlBuf, 212));
+    const std::uint32_t tlBlPx = tlBlBuf.pixelAt(80, 60);
+    const std::uint8_t tlR = static_cast<std::uint8_t>((tlBlPx >> 16) & 0xFFu);
+    const std::uint8_t tlG = static_cast<std::uint8_t>((tlBlPx >> 8) & 0xFFu);
+    QCOMPARE(static_cast<std::uint8_t>((tlBlPx >> 24) & 0xFFu), std::uint8_t{0xFFu});
+    QVERIFY2(tlR > 70 && tlR < 180 && tlG > 70 && tlG < 180,
+             qPrintable(QStringLiteral("Expected blurred toplevel stripes, got R=%1 G=%2").arg(tlR).arg(tlG)));
+
+    // Session lock overrides Blur to solid blackout.
+    comp.setSessionLocked(true);
+    ShmBuffer tlLockBuf;
+    QVERIFY(tlLockBuf.create(client.shm, 160, 120, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(captureToplevelFrame(tlLockBuf, 220));
+    QCOMPARE(tlLockBuf.pixelAt(80, 60), 0xFF000000u);
+    comp.setSessionLocked(false);
+
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+#endif
 }
 
 int main(int argc, char** argv)

@@ -6051,7 +6051,9 @@ bool Renderer::handleCaptureOutputRgba(void* userData, OutputId outputId, bool p
     // (which can re-enter renderFrame()). HDR outputs always capture through renderOutputOffscreenCapture()
     // so hdr_encode.frag tone-maps linear BT.2020 to SDR sRGB.
     const bool swapchainMatchesTrails = paintCursors || !self->m_lastPresentedHadPointerTrail.contains(outputId);
-    if (!oh->hdrEnabled && swapchainMatchesTrails && (!cursorOnOutput || swapchainHasCursor == paintCursors)) {
+    const bool omitPrivate = comp.isCapturingWithoutPrivateViews();
+    if (!omitPrivate && !oh->hdrEnabled && swapchainMatchesTrails
+        && (!cursorOnOutput || swapchainHasCursor == paintCursors)) {
         if (self->tryReadbackSwapchainToRgba(comp, outputId, dstRgba, width, height, dstStride)) {
             return true;
         }

@@ -761,7 +761,8 @@ bool isValidCompositorAction(std::string_view action) noexcept
             || iequalsAscii(verb, "layout-next") || iequalsAscii(verb, "layout-mode-next")
             || iequalsAscii(verb, "tab-group-create") || iequalsAscii(verb, "tab-group-next")
             || iequalsAscii(verb, "tab-group-prev") || iequalsAscii(verb, "tab-group-ungroup")
-            || iequalsAscii(verb, "tag-clear") || iequalsAscii(verb, "quit") || iequalsAscii(verb, "submap-reset");
+            || iequalsAscii(verb, "tag-clear") || iequalsAscii(verb, "toggle-pip")
+            || iequalsAscii(verb, "toggle-private") || iequalsAscii(verb, "quit") || iequalsAscii(verb, "submap-reset");
     }
 
     auto parseWorkspaceNumber = [](std::string_view numStr) noexcept -> bool {

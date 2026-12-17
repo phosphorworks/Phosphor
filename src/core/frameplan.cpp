@@ -143,8 +143,8 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     const bool allowDirectScanout =
         oh->directScanoutOverride.value_or(compositor.renderCompatibilityConfig().directScanout);
     if (cursorOnOutput || gammaLutActive || !allowDirectScanout || compositor.isWorkspaceStreamActiveForOutput(outputId)
-        || compositor.hasActivePointerTrail(outputId) || compositor.hasAccessibilityPostPass()
-        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || compositor.hasActivePointerTrail(outputId) || compositor.hasVisiblePortalMirrorOnOutput(outputId)
+        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -336,8 +336,8 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
         return plan;
     }
     if (cursorOnOutput || gammaLutActive || compositor.isWorkspaceStreamActiveForOutput(outputId)
-        || compositor.hasActivePointerTrail(outputId) || compositor.hasAccessibilityPostPass()
-        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || compositor.hasActivePointerTrail(outputId) || compositor.hasVisiblePortalMirrorOnOutput(outputId)
+        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -1113,8 +1113,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         }
     }
 
-    // Compositor-native scrolling tab indicators (bar or chips) above window layers, below software cursor.
+    // Compositor-native scrolling tab indicators (bar or chips) above window layers, below PiP portals and cursor.
     compositor.appendTabIndicatorDraws(outputId, *oh, 0, 0, outPlan.draws);
+
+    // Zero-copy live PiP corner portals above window layers and tab bars, below software cursor.
+    compositor.appendPortalMirrorDraws(outputId, *oh, outPlan.draws);
 
     // Software cursor drawn on top of all scene layers when intersecting this output
     // (omitted when the backend is actively displaying the hardware cursor plane).

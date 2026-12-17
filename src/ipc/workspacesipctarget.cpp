@@ -554,4 +554,55 @@ bool WorkspacesIpcTarget::clearActiveTags(const QString& output)
     return true;
 }
 
+bool WorkspacesIpcTarget::setTagPrivate(const QString& tag, bool isPrivate)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QByteArray utf8 = tag.toUtf8();
+    if (!m_compositor->setTagPrivate(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                                     isPrivate)) {
+        sendErrorReply(QStringLiteral("Invalid tag name: %1").arg(tag));
+        return false;
+    }
+    return true;
+}
+
+QStringList WorkspacesIpcTarget::privateTags()
+{
+    QStringList out;
+    if (!m_compositor) {
+        return out;
+    }
+    for (const std::string& t : m_compositor->privateTags()) {
+        out.append(toQString(t));
+    }
+    return out;
+}
+
+bool WorkspacesIpcTarget::setPrivacyRedactionMode(const QString& mode)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QByteArray utf8 = mode.toUtf8();
+    PrivacyRedactionMode parsed = PrivacyRedactionMode::Blackout;
+    if (!parsePrivacyRedactionMode(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), parsed)) {
+        sendErrorReply(QStringLiteral("Unknown privacy redaction mode: %1").arg(mode));
+        return false;
+    }
+    m_compositor->setPrivacyRedactionMode(parsed);
+    return true;
+}
+
+QString WorkspacesIpcTarget::privacyRedactionMode()
+{
+    if (!m_compositor) {
+        return {};
+    }
+    return toQString(privacyRedactionModeName(m_compositor->privacyRedactionMode()));
+}
+
 } // namespace Phosphor
