@@ -70,6 +70,7 @@ private Q_SLOTS:
     void configParsingAndInvalidFallbacks();
     void configReloadPreservesPluginsOnError();
     void ipcTargetRoundTrip();
+    void ws106HooksAndDeclarativeActions();
 
 private:
     QTemporaryDir m_runtimeDir;
@@ -178,7 +179,7 @@ return plugin
     const PluginInvokeResult res = host.invokeAction(QStringLiteral("test.sandbox"), QStringLiteral("check"));
     QVERIFY2(res.ok, qPrintable(res.error));
     const QVariantMap payload = res.result.toMap();
-    QCOMPARE(payload.value(QStringLiteral("apiVersion")).toInt(), 1);
+    QCOMPARE(payload.value(QStringLiteral("apiVersion")).toInt(), 2);
     QCOMPARE(payload.value(QStringLiteral("hasIo")).toBool(), false);
     QCOMPARE(payload.value(QStringLiteral("hasOsExecute")).toBool(), false);
     QCOMPARE(payload.value(QStringLiteral("hasOsGetenv")).toBool(), false);
@@ -930,6 +931,295 @@ return plugin
     client.close();
     router.stop();
     router.unregisterTarget(QStringLiteral("plugins"), &target);
+}
+
+void Phase13dScriptingTest::ws106HooksAndDeclarativeActions()
+{
+    auto comp = makeHeadlessCompositor();
+    QVERIFY(comp != nullptr);
+
+    const OutputId out1 = comp->outputs().ids().front();
+    const WorkspaceId ws1 = comp->activeWorkspace();
+
+    PluginHost host(comp.get());
+    PluginsConfig cfg;
+    cfg.enabled = true;
+    host.applyConfig(cfg);
+
+    QString err;
+    const QByteArray script = R"luau(
+local plugin = {
+    id = "ws106.hooks",
+    name = "WS106 Hooks",
+    version = "1.0.0",
+}
+
+local seen = {
+    outputProfile = 0,
+    tagChanged = 0,
+    tabGroup = 0,
+    scratchpad = 0,
+    ruleMatch = 0,
+    lastScratchpad = "",
+    ruleMatchedShielded = false,
+}
+
+function plugin.onOutputProfileChanged(_out, _ctx)
+    seen.outputProfile += 1
+    return {}
+end
+
+function plugin.onTagChanged(info, _ctx)
+    seen.tagChanged += 1
+    return {}
+end
+
+function plugin.onTabGroupChanged(groups, _ctx)
+    seen.tabGroup += 1
+    return {}
+end
+
+function plugin.onScratchpadChanged(info, _ctx)
+    seen.scratchpad += 1
+    seen.lastScratchpad = info.name or ""
+    return {}
+end
+
+function plugin.onWindowRuleMatch(win, _ctx)
+    seen.ruleMatch += 1
+    if win.appId == "org.test.Shielded" then
+        seen.ruleMatchedShielded = true
+    end
+    if win.appId == "org.secret.Vault" or win.title == "RenamedVault" then
+        return {
+            phosphor.addWindowTag(win.id, "vault"),
+            phosphor.setWindowPrivate(win.id, true),
+        }
+    end
+    return {}
+end
+
+function plugin.onAction(name, args, ctx)
+    if name == "stats" then
+        local spWs = 0
+        if #ctx.compositor.scratchpads > 0 then
+            spWs = ctx.compositor.scratchpads[1].workspace
+        end
+        return {
+            outputProfile = seen.outputProfile,
+            tagChanged = seen.tagChanged,
+            tabGroup = seen.tabGroup,
+            scratchpad = seen.scratchpad,
+            ruleMatch = seen.ruleMatch,
+            ruleMatchedShielded = seen.ruleMatchedShielded,
+            lastScratchpad = seen.lastScratchpad,
+            wsLayoutMode = ctx.compositor.workspaces[1].layoutMode,
+            wsLayoutScriptId = ctx.compositor.workspaces[1].layoutScriptId,
+            activeTagsCount = #ctx.compositor.activeTags,
+            tabGroupsCount = #ctx.compositor.tabGroups,
+            portalsCount = #ctx.compositor.portals,
+            scratchpadsCount = #ctx.compositor.scratchpads,
+            firstScratchpadWorkspace = spWs,
+        }
+    elseif name == "focusRight" then
+        return phosphor.focusDirection("right")
+    elseif name == "applyAll" then
+        return {
+            phosphor.setWorkspaceLayoutMode(nil, "luau", "custom/grid.luau"),
+            phosphor.toggleActiveTag("vault"),
+            phosphor.groupWindows(args.w1, args.w2),
+            phosphor.bindScratchpad("drop", args.w2, "workspace"),
+            phosphor.togglePortal(args.w1),
+        }
+    elseif name == "hideDrop" then
+        return phosphor.hideScratchpad("drop")
+    elseif name == "showDrop" then
+        return phosphor.showScratchpad("drop")
+    elseif name == "toggleDrop" then
+        return phosphor.toggleScratchpad("drop")
+    elseif name == "bindProj" then
+        return phosphor.bindScratchpad("projpad", args.w2, "project", "alpha")
+    elseif name == "groupTwo" then
+        return phosphor.groupWindows(args.a, args.b)
+    elseif name == "ungroup" then
+        return {
+            phosphor.ungroupWindow(args.w2),
+            phosphor.removeWindowTag(args.w1, "vault"),
+        }
+    elseif name == "badActions" then
+        return {
+            phosphor.focusDirection("sideways"),
+            phosphor.setWorkspaceLayoutMode(1, "bogus"),
+            phosphor.setWorkspaceLayoutMode(1, "luau", "../escape.luau"),
+            phosphor.bindScratchpad("../bad", args.w1, "global"),
+            phosphor.bindScratchpad("ok", args.w1, "bogus"),
+            phosphor.toggleScratchpad("missing"),
+        }
+    end
+    return nil
+end
+
+return plugin
+)luau";
+    QVERIFY2(host.loadPluginSource(QStringLiteral("ws106"), script, {}, &err), qPrintable(err));
+
+    // Managed views with real surfaces trigger onWindowRuleMatch on mapping.
+    auto makeMappedView = [&](const char* appId, const char* title, RectI geom) -> ViewId {
+        const SurfaceId surf = comp->createSurface(nullptr);
+        const ViewId vid = comp->createXwaylandView(surf, geom, title, appId, ViewSizeHints{});
+        if (!vid.isValid()) {
+            return {};
+        }
+        comp->setXwaylandViewMapped(vid, true);
+        return vid;
+    };
+
+    // Surface-less view is rule-shielded and must NOT trigger onWindowRuleMatch or groupWindows.
+    const ViewId vShielded = comp->createXwaylandView(SurfaceId{}, RectI{20, 450, 300, 200}, "Shielded",
+                                                      "org.test.Shielded", ViewSizeHints{});
+    QVERIFY(vShielded.isValid());
+    comp->setXwaylandViewMapped(vShielded, true);
+    const QString idShielded = QString::fromStdString(comp->views().cold(vShielded)->stableId);
+
+    const ViewId v1 = makeMappedView("org.secret.Vault", "Vault", RectI{20, 20, 500, 400});
+    const ViewId v2 = makeMappedView("org.test.Term", "Term", RectI{600, 20, 500, 400});
+    QVERIFY(v1.isValid() && v2.isValid());
+    const QString id1 = QString::fromStdString(comp->views().cold(v1)->stableId);
+    const QString id2 = QString::fromStdString(comp->views().cold(v2)->stableId);
+
+    // onWindowRuleMatch tagged v1 with "vault" and marked it private automatically, and ignored vShielded.
+    QVERIFY(comp->isViewPrivate(v1));
+    QCOMPARE(comp->viewTags(v1), std::vector<std::string>{"vault"});
+
+    // Metadata update triggers onWindowRuleMatch on managed views too.
+    comp->updateXwaylandViewMetadata(v2, "RenamedVault", "org.test.Term", ViewSizeHints{});
+    QVERIFY(comp->isViewPrivate(v2));
+    QVERIFY(comp->setViewPrivate(v2, false));
+    QVERIFY(comp->removeViewTag(v2, "vault"));
+
+    // groupWindows rejects rule-shielded and fullscreen views.
+    const PluginInvokeResult shieldedGroupRes =
+        host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("groupTwo"),
+                          QVariantMap{{QStringLiteral("a"), id1}, {QStringLiteral("b"), idShielded}});
+    QVERIFY(shieldedGroupRes.ok);
+    QCOMPARE(shieldedGroupRes.appliedActions, 0);
+    QCOMPARE(shieldedGroupRes.rejectedActions, 1);
+
+    QVERIFY(comp->setViewFullscreen(v2, true));
+    const PluginInvokeResult fsGroupRes =
+        host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("groupTwo"),
+                          QVariantMap{{QStringLiteral("a"), id1}, {QStringLiteral("b"), id2}});
+    QVERIFY(fsGroupRes.ok);
+    QCOMPARE(fsGroupRes.appliedActions, 0);
+    QCOMPARE(fsGroupRes.rejectedActions, 1);
+    QVERIFY(comp->setViewFullscreen(v2, false));
+
+    // Directional focus via Luau action moves focus from v1 to v2 while both are visible and ungrouped.
+    comp->focusView(v1);
+    QCOMPARE(comp->activeView(), v1);
+    const PluginInvokeResult focusRes = host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("focusRight"));
+    QVERIFY2(focusRes.ok, qPrintable(focusRes.error));
+    QCOMPARE(focusRes.appliedActions, 1);
+    QCOMPARE(comp->activeView(), v2);
+
+    // Trigger output profile change hook via real output scale mutation.
+    QVERIFY(comp->setOutputScale(out1, 1.5));
+
+    // Invoke applyAll declarative actions (nil workspace defaults to active workspace, scriptId validated).
+    const PluginInvokeResult applyRes =
+        host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("applyAll"),
+                          QVariantMap{{QStringLiteral("w1"), id1}, {QStringLiteral("w2"), id2}});
+    QVERIFY2(applyRes.ok, qPrintable(applyRes.error));
+    QCOMPARE(applyRes.appliedActions, 5);
+    QCOMPARE(applyRes.rejectedActions, 0);
+    QCOMPARE(comp->workspaceLayoutMode(ws1), WorkspaceLayoutMode::Luau);
+    QCOMPARE(comp->workspaceLayoutScriptId(ws1), std::string_view("custom/grid.luau"));
+    QCOMPARE(comp->tabGroups().size(), std::size_t{1});
+    QCOMPARE(comp->portalMirrors().size(), std::size_t{1});
+    QCOMPARE(comp->scratchpads().size(), std::size_t{1});
+
+    // Separate hide, show, and toggle scratchpad calls with explicit minimized assertions (works even with active tag
+    // filter).
+    const PluginInvokeResult hideRes = host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("hideDrop"));
+    QVERIFY(hideRes.ok);
+    QCOMPARE(hideRes.appliedActions, 1);
+    QVERIFY(comp->views().hot(v2)->minimized);
+
+    const PluginInvokeResult showRes = host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("showDrop"));
+    QVERIFY(showRes.ok);
+    QCOMPARE(showRes.appliedActions, 1);
+    QVERIFY(!comp->views().hot(v2)->minimized);
+    QCOMPARE(comp->activeView(), v2);
+
+    const PluginInvokeResult toggleHideRes =
+        host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("toggleDrop"));
+    QVERIFY(toggleHideRes.ok);
+    QCOMPARE(toggleHideRes.appliedActions, 1);
+    QVERIFY(comp->views().hot(v2)->minimized);
+
+    const PluginInvokeResult toggleShowRes =
+        host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("toggleDrop"));
+    QVERIFY(toggleShowRes.ok);
+    QCOMPARE(toggleShowRes.appliedActions, 1);
+    QVERIFY(!comp->views().hot(v2)->minimized);
+
+    // Session lock blocks WS106 mutating plugin actions.
+    comp->setSessionLocked(true);
+    const PluginInvokeResult lockedRes = host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("hideDrop"));
+    QVERIFY(lockedRes.ok);
+    QCOMPARE(lockedRes.appliedActions, 0);
+    QCOMPARE(lockedRes.rejectedActions, 1);
+    QVERIFY(!comp->views().hot(v2)->minimized);
+    comp->setSessionLocked(false);
+
+    // Trigger external compositor tag, tab group, and scratchpad events (outside plugin dispatch
+    // so the re-entrancy guard allows hook delivery).
+    QVERIFY(comp->toggleActiveTag("code", out1));
+    QVERIFY(comp->cycleTabInGroup(comp->views().hot(v1)->tabGroup, 1));
+    QVERIFY(comp->toggleScratchpad("drop"));
+    QVERIFY(comp->toggleScratchpad("drop"));
+
+    // Inspect recorded hook counts and enriched compositor snapshot (including scratchpad workspace number).
+    const PluginInvokeResult statsRes = host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("stats"));
+    QVERIFY(statsRes.ok);
+    const QVariantMap stats = statsRes.result.toMap();
+    QVERIFY(stats.value(QStringLiteral("outputProfile")).toInt() >= 1);
+    QVERIFY(stats.value(QStringLiteral("tagChanged")).toInt() >= 1);
+    QVERIFY(stats.value(QStringLiteral("tabGroup")).toInt() >= 1);
+    QVERIFY(stats.value(QStringLiteral("scratchpad")).toInt() >= 1);
+    QVERIFY(stats.value(QStringLiteral("ruleMatch")).toInt() >= 3);
+    QCOMPARE(stats.value(QStringLiteral("ruleMatchedShielded")).toBool(), false);
+    QCOMPARE(stats.value(QStringLiteral("lastScratchpad")).toString(), QStringLiteral("drop"));
+    QCOMPARE(stats.value(QStringLiteral("wsLayoutMode")).toString(), QStringLiteral("luau"));
+    QCOMPARE(stats.value(QStringLiteral("wsLayoutScriptId")).toString(), QStringLiteral("custom/grid.luau"));
+    QCOMPARE(stats.value(QStringLiteral("activeTagsCount")).toInt(), 2);
+    QCOMPARE(stats.value(QStringLiteral("tabGroupsCount")).toInt(), 1);
+    QCOMPARE(stats.value(QStringLiteral("portalsCount")).toInt(), 1);
+    QCOMPARE(stats.value(QStringLiteral("scratchpadsCount")).toInt(), 1);
+    QCOMPARE(stats.value(QStringLiteral("firstScratchpadWorkspace")).toInt(), 1);
+
+    // Project-scoped bindScratchpad via Luau replaces v2's prior workspace scratchpad cleanly.
+    const PluginInvokeResult projRes = host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("bindProj"),
+                                                         QVariantMap{{QStringLiteral("w2"), id2}});
+    QVERIFY(projRes.ok);
+    QCOMPARE(projRes.appliedActions, 1);
+    QCOMPARE(comp->scratchpadNameForView(v2), std::string_view("projpad"));
+
+    // Ungroup + removeWindowTag.
+    const PluginInvokeResult ungroupRes =
+        host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("ungroup"),
+                          QVariantMap{{QStringLiteral("w1"), id1}, {QStringLiteral("w2"), id2}});
+    QVERIFY(ungroupRes.ok);
+    QCOMPARE(ungroupRes.appliedActions, 2);
+    QCOMPARE(comp->tabGroups().size(), std::size_t{0});
+    QVERIFY(comp->viewTags(v1).empty());
+
+    // Malformed actions (including scriptId path traversal) are cleanly rejected.
+    const PluginInvokeResult badRes = host.invokeAction(QStringLiteral("ws106.hooks"), QStringLiteral("badActions"),
+                                                        QVariantMap{{QStringLiteral("w1"), id1}});
+    QVERIFY(badRes.ok);
+    QCOMPARE(badRes.appliedActions, 0);
+    QCOMPARE(badRes.rejectedActions, 6);
 }
 
 QTEST_GUILESS_MAIN(Phase13dScriptingTest)

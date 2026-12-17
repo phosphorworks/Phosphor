@@ -64,6 +64,7 @@ public:
     Q_INVOKABLE QStringList privateTags();
     Q_INVOKABLE bool setPrivacyRedactionMode(const QString& mode);
     Q_INVOKABLE QString privacyRedactionMode();
+    Q_INVOKABLE QVariantMap liveSnapshot();
 
 Q_SIGNALS:
     void workspaceChanged(const QVariantMap& workspace);

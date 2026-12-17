@@ -340,6 +340,10 @@ QVariantList BindsPageController::availableActions() const
                          QStringLiteral("toggle-pip")),
         makeActionOption(QCoreApplication::translate("phosphor", "Toggle capture privacy"),
                          QStringLiteral("toggle-private")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Focus window left"), QStringLiteral("focus-left")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Focus window right"), QStringLiteral("focus-right")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Focus window up"), QStringLiteral("focus-up")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Focus window down"), QStringLiteral("focus-down")),
         makeActionOption(QCoreApplication::translate("phosphor", "Zoom in"), QStringLiteral("zoom-in")),
         makeActionOption(QCoreApplication::translate("phosphor", "Zoom out"), QStringLiteral("zoom-out")),
         makeActionOption(QCoreApplication::translate("phosphor", "Reset zoom"), QStringLiteral("zoom-reset")),
@@ -891,7 +895,9 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
             || verb == QLatin1String("tab-group-next") || verb == QLatin1String("tab-group-prev")
             || verb == QLatin1String("tab-group-ungroup") || verb == QLatin1String("tag-clear")
             || verb == QLatin1String("toggle-pip") || verb == QLatin1String("toggle-private")
-            || verb == QLatin1String("quit") || verb == QLatin1String("submap-reset");
+            || verb == QLatin1String("focus-left") || verb == QLatin1String("focus-right")
+            || verb == QLatin1String("focus-up") || verb == QLatin1String("focus-down") || verb == QLatin1String("quit")
+            || verb == QLatin1String("submap-reset");
     }
 
     if (verb == QLatin1String("workspace") || verb == QLatin1String("move-to-workspace")) {
@@ -942,6 +948,21 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
 
     if (verb == QLatin1String("tag-view") || verb == QLatin1String("tag-toggle")) {
         if (arg.isEmpty() || arg.size() > 48) {
+            return false;
+        }
+        for (const QChar ch : arg) {
+            const ushort uc = ch.unicode();
+            const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9')
+                || uc == '-' || uc == '_' || uc == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (verb == QLatin1String("scratchpad")) {
+        if (arg.isEmpty() || arg.size() > 64 || arg == QLatin1String(".") || arg == QLatin1String("..")) {
             return false;
         }
         for (const QChar ch : arg) {

@@ -2065,6 +2065,7 @@ void Compositor::clearViewEffects(ViewId viewId)
         cancelOverviewDrag();
     }
     (void)removePortalsForView(viewId);
+    (void)unbindScratchpadsForView(viewId);
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
     cancelTabSwitch(viewId);
@@ -2198,6 +2199,9 @@ TabGroupId Compositor::createTabGroup(ViewId initialView)
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
+    if (m_scriptingObserver.onTabGroupChanged && !m_shuttingDown) {
+        m_scriptingObserver.onTabGroupChanged(m_scriptingObserver.userData);
+    }
     return gid;
 }
 
@@ -2279,6 +2283,9 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
+    if (m_scriptingObserver.onTabGroupChanged && !m_shuttingDown) {
+        m_scriptingObserver.onTabGroupChanged(m_scriptingObserver.userData);
+    }
     return true;
 }
 
@@ -2349,6 +2356,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
+    if (m_scriptingObserver.onTabGroupChanged && !m_shuttingDown) {
+        m_scriptingObserver.onTabGroupChanged(m_scriptingObserver.userData);
+    }
     return true;
 }
 
@@ -2397,6 +2407,9 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     }
     if (m_placementObserver.onTabGroupsChanged) {
         m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
+    }
+    if (m_scriptingObserver.onTabGroupChanged && !m_shuttingDown) {
+        m_scriptingObserver.onTabGroupChanged(m_scriptingObserver.userData);
     }
     return true;
 }
@@ -4749,6 +4762,517 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
 
     appendSoftwareCursorDraw(outputId, *oh, outPass);
     outPlan.outputPasses.push_back(std::move(outPass));
+}
+
+// ── Smart dropdown scratchpads (workspace#106) ───────────────────────────────
+
+std::string_view scratchpadScopeName(ScratchpadScope scope) noexcept
+{
+    switch (scope) {
+    case ScratchpadScope::Global:
+        return "global";
+    case ScratchpadScope::Workspace:
+        return "workspace";
+    case ScratchpadScope::Project:
+        return "project";
+    }
+    return "global";
+}
+
+bool parseScratchpadScope(std::string_view name, ScratchpadScope& outScope) noexcept
+{
+    auto trimWs = [](std::string_view sv) noexcept {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+            sv.remove_suffix(1);
+        }
+        return sv;
+    };
+    const std::string_view t = trimWs(name);
+    if (t.empty()) {
+        outScope = ScratchpadScope::Global;
+        return true;
+    }
+    auto eq = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            if (ca != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (eq(t, "global")) {
+        outScope = ScratchpadScope::Global;
+        return true;
+    }
+    if (eq(t, "workspace")) {
+        outScope = ScratchpadScope::Workspace;
+        return true;
+    }
+    if (eq(t, "project")) {
+        outScope = ScratchpadScope::Project;
+        return true;
+    }
+    return false;
+}
+
+std::string Compositor::normalizeScratchpadName(std::string_view raw)
+{
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty() || raw.size() > ScratchpadEntry::kMaxNameLen || raw == "." || raw == "..") {
+        return {};
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (const char ch : raw) {
+        if (ch >= 'A' && ch <= 'Z') {
+            out.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') {
+            out.push_back(ch);
+        } else {
+            return {};
+        }
+    }
+    return out;
+}
+
+ScratchpadEntry* Compositor::resolveScratchpadMutable(std::string_view normalizedName) noexcept
+{
+    if (normalizedName.empty()) {
+        return nullptr;
+    }
+    const OutputId activeOut = defaultWorkspaceOutput();
+    const WorkspaceId activeWs = activeOut.isValid() ? activeWorkspaceForOutput(activeOut) : m_activeWorkspace;
+
+    if (!m_activeProjectName.empty()) {
+        for (ScratchpadEntry& e : m_scratchpads) {
+            if (e.name == normalizedName && e.scope == ScratchpadScope::Project
+                && e.projectName == m_activeProjectName) {
+                return &e;
+            }
+        }
+    }
+    if (activeWs.isValid()) {
+        for (ScratchpadEntry& e : m_scratchpads) {
+            if (e.name == normalizedName && e.scope == ScratchpadScope::Workspace && e.boundWorkspace == activeWs) {
+                return &e;
+            }
+        }
+    }
+    for (ScratchpadEntry& e : m_scratchpads) {
+        if (e.name == normalizedName && e.scope == ScratchpadScope::Global) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+bool Compositor::isScratchpadActivelyShown(ViewId viewId) const noexcept
+{
+    if (!viewId.isValid()) {
+        return false;
+    }
+    for (const ScratchpadEntry& e : m_scratchpads) {
+        if (e.view == viewId && e.visible) {
+            return true;
+        }
+    }
+    return false;
+}
+
+RectI Compositor::computeScratchpadDropdownGeometry(const ScratchpadEntry& entry, OutputId outputId) const noexcept
+{
+    RectI area{0, 0, 1920, 1080};
+    const OutputHot* oh = outputId.isValid() ? m_outputs.hot(outputId) : nullptr;
+    if (!oh || !oh->enabled) {
+        oh = nullptr;
+        for (const OutputId oid : m_outputs.ids()) {
+            if (const OutputHot* const cand = m_outputs.hot(oid); cand && cand->enabled) {
+                oh = cand;
+                break;
+            }
+        }
+    }
+    if (oh) {
+        area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    }
+    if (area.width <= 0 || area.height <= 0) {
+        area = RectI{0, 0, 1920, 1080};
+    }
+
+    // Reserve SSD decoration insets so the frame (including title bar) stays inside usableArea.
+    const ExclusiveInsets decInsets = viewDecorationInsets(entry.view);
+    const std::int32_t insetW = decInsets.left + decInsets.right;
+    const std::int32_t insetH = decInsets.top + decInsets.bottom;
+    area.x += decInsets.left;
+    area.y += decInsets.top;
+    area.width = std::max<std::int32_t>(1, area.width - insetW);
+    area.height = std::max<std::int32_t>(1, area.height - insetH);
+
+    constexpr std::int32_t kTopMargin = 16;
+    constexpr std::int32_t kMinW = 320;
+    constexpr std::int32_t kMinH = 200;
+
+    std::int32_t w = entry.savedGeometry.width > 0 ? entry.savedGeometry.width : (area.width * 7) / 10;
+    std::int32_t h = entry.savedGeometry.height > 0 ? entry.savedGeometry.height : (area.height * 55) / 100;
+    w = std::clamp(w, std::min(kMinW, area.width), area.width);
+    h = std::clamp(h, std::min(kMinH, area.height), area.height);
+
+    std::int32_t x = area.x + (area.width - w) / 2;
+    std::int32_t y = area.y + std::min(kTopMargin, std::max<std::int32_t>(0, area.height - h));
+    if (entry.savedGeometry.width > 0 && entry.savedGeometry.height > 0) {
+        const std::int32_t maxX = area.x + std::max<std::int32_t>(0, area.width - w);
+        const std::int32_t maxY = area.y + std::max<std::int32_t>(0, area.height - h);
+        if (entry.savedGeometry.x >= area.x && entry.savedGeometry.x <= maxX && entry.savedGeometry.y >= area.y
+            && entry.savedGeometry.y <= maxY) {
+            x = entry.savedGeometry.x;
+            y = entry.savedGeometry.y;
+        }
+    }
+    return RectI{x, y, w, h};
+}
+
+bool Compositor::bindScratchpad(std::string_view name, ViewId viewId, ScratchpadScope scope,
+                                std::string_view projectName)
+{
+    const std::string normName = normalizeScratchpadName(name);
+    if (normName.empty()) {
+        return false;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped || isRuleShieldedView(viewId)) {
+        return false;
+    }
+
+    std::string normProject;
+    WorkspaceId boundWs;
+    if (scope == ScratchpadScope::Project) {
+        normProject = projectName.empty() ? m_activeProjectName : normalizeScratchpadName(projectName);
+        if (normProject.empty()) {
+            return false;
+        }
+    } else if (scope == ScratchpadScope::Workspace) {
+        boundWs = vh->workspace.isValid() ? vh->workspace : activeWorkspaceForOutput(defaultWorkspaceOutput());
+        if (!boundWs.isValid() || !m_workspaces.alive(boundWs)) {
+            return false;
+        }
+    }
+
+    // A view may only belong to one scratchpad entry at a time. Collect displaced names for hooks.
+    std::vector<std::string> displacedNames;
+    for (auto it = m_scratchpads.begin(); it != m_scratchpads.end();) {
+        if (it->view == viewId) {
+            const bool sameTuple = (it->name == normName && it->scope == scope && it->projectName == normProject
+                                    && it->boundWorkspace == boundWs);
+            if (!sameTuple) {
+                displacedNames.push_back(it->name);
+            }
+            it = m_scratchpads.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Replace existing binding with identical (name, scope, scope-key).
+    for (ScratchpadEntry& e : m_scratchpads) {
+        if (e.name == normName && e.scope == scope && e.projectName == normProject && e.boundWorkspace == boundWs) {
+            e.view = viewId;
+            e.savedGeometry = vh->geometry;
+            e.visible = !vh->minimized && isViewVisibleOnActiveWorkspace(viewId);
+            const bool visibleNow = e.visible;
+            if (m_placementObserver.onScratchpadsChanged) {
+                m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+            }
+            if (m_scriptingObserver.onScratchpadChanged && !m_shuttingDown) {
+                for (const std::string& oldName : displacedNames) {
+                    m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, oldName, false);
+                }
+                m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, normName, visibleNow);
+            }
+            return true;
+        }
+    }
+
+    if (m_scratchpads.size() >= ScratchpadEntry::kMaxScratchpads) {
+        return false;
+    }
+
+    ScratchpadEntry entry;
+    entry.name = normName;
+    entry.scope = scope;
+    entry.projectName = std::move(normProject);
+    entry.boundWorkspace = boundWs;
+    entry.view = viewId;
+    entry.savedGeometry = vh->geometry;
+    entry.visible = !vh->minimized && isViewVisibleOnActiveWorkspace(viewId);
+    const bool visibleNow = entry.visible;
+    m_scratchpads.push_back(std::move(entry));
+
+    if (m_placementObserver.onScratchpadsChanged) {
+        m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+    }
+    if (m_scriptingObserver.onScratchpadChanged && !m_shuttingDown) {
+        for (const std::string& oldName : displacedNames) {
+            m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, oldName, false);
+        }
+        m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, normName, visibleNow);
+    }
+    return true;
+}
+
+bool Compositor::unbindScratchpad(std::string_view name)
+{
+    const std::string normName = normalizeScratchpadName(name);
+    if (normName.empty()) {
+        return false;
+    }
+    ScratchpadEntry* const target = resolveScratchpadMutable(normName);
+    if (!target) {
+        return false;
+    }
+    const std::size_t idx = static_cast<std::size_t>(target - m_scratchpads.data());
+    m_scratchpads.erase(m_scratchpads.begin() + static_cast<std::ptrdiff_t>(idx));
+    if (m_placementObserver.onScratchpadsChanged) {
+        m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+    }
+    if (m_scriptingObserver.onScratchpadChanged && !m_shuttingDown) {
+        m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, normName, false);
+    }
+    return true;
+}
+
+bool Compositor::unbindScratchpadsForView(ViewId viewId)
+{
+    if (!viewId.isValid() || m_scratchpads.empty()) {
+        return false;
+    }
+    std::vector<std::string> removedNames;
+    for (auto it = m_scratchpads.begin(); it != m_scratchpads.end();) {
+        if (it->view == viewId) {
+            removedNames.push_back(it->name);
+            it = m_scratchpads.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (removedNames.empty()) {
+        return false;
+    }
+    if (m_placementObserver.onScratchpadsChanged) {
+        m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+    }
+    if (m_scriptingObserver.onScratchpadChanged && !m_shuttingDown) {
+        for (const std::string& spName : removedNames) {
+            m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, spName, false);
+        }
+    }
+    return true;
+}
+
+bool Compositor::showScratchpad(std::string_view name)
+{
+    if (m_sessionLocked) {
+        return false;
+    }
+    const std::string normName = normalizeScratchpadName(name);
+    if (normName.empty()) {
+        return false;
+    }
+    ScratchpadEntry* entry = resolveScratchpadMutable(normName);
+    if (!entry) {
+        return false;
+    }
+    const ViewId viewId = entry->view;
+    const ViewHot* vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped) {
+        (void)unbindScratchpadsForView(viewId);
+        return false;
+    }
+
+    const OutputId targetOut = defaultWorkspaceOutput();
+    const WorkspaceId targetWs = targetOut.isValid() ? activeWorkspaceForOutput(targetOut) : m_activeWorkspace;
+    const ScratchpadEntry entrySnapshot = *entry;
+
+    // Mark visible before mutating view visibility/focus so active-tag filters do not suppress it.
+    entry->visible = true;
+
+    if (isViewFullscreen(viewId)) {
+        (void)setViewFullscreen(viewId, false);
+    }
+    if (isViewMaximized(viewId)) {
+        (void)setViewMaximized(viewId, false);
+    }
+    (void)setViewFloating(viewId, true);
+    if (targetWs.isValid() && !isViewOnWorkspace(viewId, targetWs)) {
+        (void)moveViewToWorkspace(viewId, targetWs);
+    }
+    if (targetOut.isValid() && m_outputs.alive(targetOut)) {
+        if (ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->output != targetOut) {
+            curVh->output = targetOut;
+        }
+    }
+    // Compute dropdown geometry after exiting fullscreen/maximized so SSD decoration insets are live.
+    const RectI dropGeom = computeScratchpadDropdownGeometry(entrySnapshot, targetOut);
+    (void)setViewGeometry(viewId, dropGeom, /*interactive=*/false, /*forceConfigure=*/true);
+    if (const ViewHot* const afterGeom = m_views.hot(viewId); afterGeom && afterGeom->minimized) {
+        (void)setViewMinimized(viewId, false);
+    }
+    if (const ViewHot* const afterUnmin = m_views.hot(viewId); afterUnmin && afterUnmin->tabGroup.isValid()) {
+        if (const TabGroupHot* const tgh = m_tabGroups.hot(afterUnmin->tabGroup); tgh && tgh->activeView != viewId) {
+            (void)activateTabInGroup(afterUnmin->tabGroup, viewId);
+            if (const ViewHot* const afterTab = m_views.hot(viewId);
+                afterTab && afterTab->mapped && afterTab->geometry != dropGeom) {
+                (void)setViewGeometry(viewId, dropGeom, /*interactive=*/false, /*forceConfigure=*/true,
+                                      /*skipAnimation=*/true);
+            }
+        }
+    }
+    if (const ViewHot* const liveVh = m_views.hot(viewId); !liveVh || !liveVh->mapped) {
+        for (ScratchpadEntry& e : m_scratchpads) {
+            if (e.view == viewId && e.name == normName) {
+                e.visible = false;
+                break;
+            }
+        }
+        return false;
+    }
+    syncViewVisibility(viewId);
+    raiseView(viewId);
+    focusView(viewId);
+
+    // Re-lookup in case observers mutated or unbound m_scratchpads.
+    bool found = false;
+    for (ScratchpadEntry& e : m_scratchpads) {
+        if (e.view == viewId && e.name == normName) {
+            e.visible = true;
+            e.savedGeometry = dropGeom;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    if (m_placementObserver.onScratchpadsChanged) {
+        m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+    }
+    if (m_scriptingObserver.onScratchpadChanged && !m_shuttingDown) {
+        m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, normName, true);
+    }
+    return true;
+}
+
+bool Compositor::hideScratchpad(std::string_view name)
+{
+    if (m_sessionLocked) {
+        return false;
+    }
+    const std::string normName = normalizeScratchpadName(name);
+    if (normName.empty()) {
+        return false;
+    }
+    ScratchpadEntry* entry = resolveScratchpadMutable(normName);
+    if (!entry) {
+        return false;
+    }
+    const ViewId viewId = entry->view;
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped) {
+        (void)unbindScratchpadsForView(viewId);
+        return false;
+    }
+    const bool changed = !vh->minimized || entry->visible;
+    if (!vh->geometry.isEmpty()) {
+        entry->savedGeometry = vh->geometry;
+    }
+    entry->visible = false;
+    if (!vh->minimized) {
+        (void)setViewMinimized(viewId, true);
+    } else {
+        syncViewVisibility(viewId);
+    }
+
+    bool found = false;
+    for (ScratchpadEntry& e : m_scratchpads) {
+        if (e.view == viewId && e.name == normName) {
+            e.visible = false;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    if (changed) {
+        if (m_placementObserver.onScratchpadsChanged) {
+            m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+        }
+        if (m_scriptingObserver.onScratchpadChanged && !m_shuttingDown) {
+            m_scriptingObserver.onScratchpadChanged(m_scriptingObserver.userData, normName, false);
+        }
+    }
+    return true;
+}
+
+bool Compositor::toggleScratchpad(std::string_view name)
+{
+    if (m_sessionLocked) {
+        return false;
+    }
+    const std::string normName = normalizeScratchpadName(name);
+    if (normName.empty()) {
+        return false;
+    }
+    ScratchpadEntry* const entry = resolveScratchpadMutable(normName);
+    if (!entry) {
+        return false;
+    }
+    const ViewHot* const vh = m_views.hot(entry->view);
+    if (!vh || !vh->mapped) {
+        (void)unbindScratchpadsForView(entry->view);
+        return false;
+    }
+    const bool currentlyShown = !vh->minimized && isViewVisibleOnActiveWorkspace(entry->view);
+    return currentlyShown ? hideScratchpad(normName) : showScratchpad(normName);
+}
+
+std::string_view Compositor::scratchpadNameForView(ViewId viewId) const noexcept
+{
+    if (!viewId.isValid()) {
+        return {};
+    }
+    for (const ScratchpadEntry& e : m_scratchpads) {
+        if (e.view == viewId) {
+            return e.name;
+        }
+    }
+    return {};
+}
+
+void Compositor::setActiveProjectName(std::string_view projectName)
+{
+    const std::string next = projectName.empty() ? std::string{} : normalizeScratchpadName(projectName);
+    if (!projectName.empty() && next.empty()) {
+        return;
+    }
+    if (m_activeProjectName == next) {
+        return;
+    }
+    m_activeProjectName = next;
+    if (m_placementObserver.onScratchpadsChanged) {
+        m_placementObserver.onScratchpadsChanged(m_placementObserver.userData);
+    }
 }
 
 } // namespace Phosphor

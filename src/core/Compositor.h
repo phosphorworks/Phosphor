@@ -481,6 +481,32 @@ struct PortalMirror
     bool sticky = true;
 };
 
+/// Scope for a smart dropdown scratchpad binding (workspace#106).
+enum class ScratchpadScope : std::uint8_t {
+    Global = 0,
+    Workspace = 1,
+    Project = 2,
+};
+
+[[nodiscard]] std::string_view scratchpadScopeName(ScratchpadScope scope) noexcept;
+[[nodiscard]] bool parseScratchpadScope(std::string_view name, ScratchpadScope& outScope) noexcept;
+
+/// Named dropdown scratchpad binding (workspace#106).
+struct ScratchpadEntry
+{
+    static constexpr std::size_t kMaxScratchpads = 32;
+    static constexpr std::size_t kMaxNameLen = 64;
+    static constexpr std::size_t kMaxProjectLen = 64;
+
+    std::string name;
+    ScratchpadScope scope = ScratchpadScope::Global;
+    std::string projectName;
+    WorkspaceId boundWorkspace;
+    ViewId view;
+    RectI savedGeometry;
+    bool visible = false;
+};
+
 /// Pill rect in the overview tag drop dock (workspace#106).
 struct OverviewTagPill
 {
@@ -722,6 +748,7 @@ struct PlacementObserver
                                          std::string_view scriptId) = nullptr;
     void (*onTabGroupsChanged)(void* userData) = nullptr;
     void (*onPortalsChanged)(void* userData) = nullptr;
+    void (*onScratchpadsChanged)(void* userData) = nullptr;
     void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
     /// Touchpad pointer gestures (workspace#130). Returning true claims the event
     /// so Compositor does not forward it to Wayland clients.
@@ -830,6 +857,10 @@ struct ScriptingObserver
     void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
     void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
+    void (*onOutputProfileChanged)(void* userData, OutputId id) = nullptr;
+    void (*onTagChanged)(void* userData, OutputId output) = nullptr;
+    void (*onTabGroupChanged)(void* userData) = nullptr;
+    void (*onScratchpadChanged)(void* userData, std::string_view name, bool visible) = nullptr;
 };
 
 /**
@@ -1402,6 +1433,10 @@ public:
     /// Set the active view (updates XDG_TOPLEVEL_STATE_ACTIVATED and keyboard focus).
     void focusView(ViewId viewId);
 
+    /// Focus the nearest visible window in @p direction from the active view.
+    /// Returns false when no candidate exists in that direction (boundary).
+    bool focusViewInDirection(WorkspaceDirection direction);
+
     /// Input injection entry points (called by WaylandBackend, virtual input, and tests).
     void injectPointerMotionAbsolute(std::uint32_t timeMs, double globalX, double globalY, double dxUnaccel = 0.0,
                                      double dyUnaccel = 0.0);
@@ -1753,6 +1788,26 @@ public:
                                            bool& outResizeCorner) const noexcept;
     void appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
                                  std::pmr::vector<QuadDrawItem>& outDraws) const;
+
+    /// Smart dropdown scratchpads (workspace#106).
+    [[nodiscard]] static std::string normalizeScratchpadName(std::string_view raw);
+    bool bindScratchpad(std::string_view name, ViewId viewId, ScratchpadScope scope = ScratchpadScope::Global,
+                        std::string_view projectName = {});
+    bool unbindScratchpad(std::string_view name);
+    bool unbindScratchpadsForView(ViewId viewId);
+    bool showScratchpad(std::string_view name);
+    bool hideScratchpad(std::string_view name);
+    bool toggleScratchpad(std::string_view name);
+    [[nodiscard]] const std::vector<ScratchpadEntry>& scratchpads() const noexcept
+    {
+        return m_scratchpads;
+    }
+    [[nodiscard]] std::string_view scratchpadNameForView(ViewId viewId) const noexcept;
+    void setActiveProjectName(std::string_view projectName);
+    [[nodiscard]] std::string_view activeProjectName() const noexcept
+    {
+        return m_activeProjectName;
+    }
 
     /// Interactive overview drag-and-drop (workspace#106).
     [[nodiscard]] bool computeOverviewTagPills(OutputId outputId, std::vector<OverviewTagPill>& outPills) const;
@@ -2615,6 +2670,12 @@ private:
     bool m_capturingWithoutPrivateViews = false;
     std::vector<PortalMirror> m_portalMirrors;
     std::uint64_t m_nextPortalMirrorId = 1;
+    std::vector<ScratchpadEntry> m_scratchpads;
+    std::string m_activeProjectName;
+    [[nodiscard]] ScratchpadEntry* resolveScratchpadMutable(std::string_view normalizedName) noexcept;
+    [[nodiscard]] bool isScratchpadActivelyShown(ViewId viewId) const noexcept;
+    [[nodiscard]] RectI computeScratchpadDropdownGeometry(const ScratchpadEntry& entry,
+                                                          OutputId outputId) const noexcept;
     OverviewDragState m_overviewDrag{};
     [[nodiscard]] std::optional<std::uint8_t> findTagBit(std::string_view normalized) const noexcept;
     [[nodiscard]] std::optional<std::uint8_t> internTagBit(std::string_view normalized);

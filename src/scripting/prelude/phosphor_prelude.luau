@@ -18,10 +18,14 @@ local function makeAction(actionType: string, fields: { [string]: any }?): { [st
 end
 
 local phosphor = {
-	apiVersion = 1,
+	apiVersion = 2,
 
 	focusWindow = function(windowId: string)
 		return makeAction("focusWindow", { windowId = windowId })
+	end,
+
+	focusDirection = function(direction: string)
+		return makeAction("focusDirection", { direction = direction })
 	end,
 
 	closeWindow = function(windowId: string)
@@ -80,6 +84,68 @@ local phosphor = {
 
 	setGrayscale = function(enabled: boolean)
 		return makeAction("setGrayscale", { enabled = enabled })
+	end,
+
+	addWindowTag = function(windowId: string, tag: string)
+		return makeAction("addWindowTag", { windowId = windowId, tag = tag })
+	end,
+
+	removeWindowTag = function(windowId: string, tag: string)
+		return makeAction("removeWindowTag", { windowId = windowId, tag = tag })
+	end,
+
+	toggleActiveTag = function(tag: string)
+		return makeAction("toggleActiveTag", { tag = tag })
+	end,
+
+	groupWindows = function(anchorWindowId: string, windowId: string)
+		return makeAction("groupWindows", { anchorWindowId = anchorWindowId, windowId = windowId })
+	end,
+
+	ungroupWindow = function(windowId: string)
+		return makeAction("ungroupWindow", { windowId = windowId })
+	end,
+
+	setWorkspaceLayoutMode = function(workspace: (number | string)?, mode: string, scriptId: string?)
+		local fields: { [string]: any } = { mode = mode }
+		if workspace ~= nil then
+			fields.workspace = workspace
+		end
+		if scriptId ~= nil then
+			fields.scriptId = scriptId
+		end
+		return makeAction("setWorkspaceLayoutMode", fields)
+	end,
+
+	bindScratchpad = function(name: string, windowId: string, scope: string?, project: string?)
+		local fields: { [string]: any } = { name = name, windowId = windowId }
+		if scope ~= nil then
+			fields.scope = scope
+		end
+		if project ~= nil then
+			fields.project = project
+		end
+		return makeAction("bindScratchpad", fields)
+	end,
+
+	toggleScratchpad = function(name: string)
+		return makeAction("toggleScratchpad", { name = name })
+	end,
+
+	showScratchpad = function(name: string)
+		return makeAction("showScratchpad", { name = name })
+	end,
+
+	hideScratchpad = function(name: string)
+		return makeAction("hideScratchpad", { name = name })
+	end,
+
+	togglePortal = function(windowId: string)
+		return makeAction("togglePortal", { windowId = windowId })
+	end,
+
+	setWindowPrivate = function(windowId: string, isPrivate: boolean)
+		return makeAction("setWindowPrivate", { windowId = windowId, private = isPrivate })
 	end,
 
 	log = function(message: string)

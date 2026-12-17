@@ -40,6 +40,7 @@ public:
 
     Q_INVOKABLE QVariantList list();
     Q_INVOKABLE bool focus(const QString& windowId);
+    Q_INVOKABLE bool focusDirection(const QString& direction);
     Q_INVOKABLE bool close(const QString& windowId);
     Q_INVOKABLE bool moveToWorkspace(const QString& windowId, const QString& workspace);
     Q_INVOKABLE bool moveToOutput(const QString& windowId, const QString& outputName);
@@ -62,6 +63,13 @@ public:
     Q_INVOKABLE bool togglePortal(const QString& windowId);
     Q_INVOKABLE QVariantList listPortals();
     Q_INVOKABLE bool setPortalGeometry(const QString& portalId, int x, int y, int width, int height);
+    Q_INVOKABLE bool bindScratchpad(const QString& name, const QString& windowId,
+                                    const QString& scope = QStringLiteral("global"), const QString& project = {});
+    Q_INVOKABLE bool unbindScratchpad(const QString& name);
+    Q_INVOKABLE bool toggleScratchpad(const QString& name);
+    Q_INVOKABLE bool showScratchpad(const QString& name);
+    Q_INVOKABLE bool hideScratchpad(const QString& name);
+    Q_INVOKABLE QVariantList listScratchpads();
 
 Q_SIGNALS:
     void windowOpened(const QVariantMap& window);
@@ -72,6 +80,7 @@ Q_SIGNALS:
     void windowStateChanged(const QVariantMap& window);
     void tabGroupsChanged(const QVariantList& groups);
     void portalsChanged(const QVariantList& portals);
+    void scratchpadsChanged(const QVariantList& scratchpads);
 
 private:
     [[nodiscard]] ViewId resolveView(const QString& windowId) const noexcept;

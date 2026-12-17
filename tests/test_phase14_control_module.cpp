@@ -1490,16 +1490,32 @@ private Q_SLOTS:
         }));
         bool hasTogglePipAction = false;
         bool hasTogglePrivateAction = false;
+        bool hasFocusLeftAction = false;
+        bool hasFocusRightAction = false;
+        bool hasFocusUpAction = false;
+        bool hasFocusDownAction = false;
         for (const QVariant& opt : bindsCtrl.availableActions()) {
             const QString val = opt.toMap().value(QStringLiteral("value")).toString();
             if (val == QStringLiteral("toggle-pip")) {
                 hasTogglePipAction = true;
             } else if (val == QStringLiteral("toggle-private")) {
                 hasTogglePrivateAction = true;
+            } else if (val == QStringLiteral("focus-left")) {
+                hasFocusLeftAction = true;
+            } else if (val == QStringLiteral("focus-right")) {
+                hasFocusRightAction = true;
+            } else if (val == QStringLiteral("focus-up")) {
+                hasFocusUpAction = true;
+            } else if (val == QStringLiteral("focus-down")) {
+                hasFocusDownAction = true;
             }
         }
         QVERIFY(hasTogglePipAction);
         QVERIFY(hasTogglePrivateAction);
+        QVERIFY(hasFocusLeftAction);
+        QVERIFY(hasFocusRightAction);
+        QVERIFY(hasFocusUpAction);
+        QVERIFY(hasFocusDownAction);
         QVERIFY(bindsCtrl.addBindEx(QVariantMap{
             {QStringLiteral("combo"), QStringLiteral("Super+Alt+Equal")},
             {QStringLiteral("action"), QStringLiteral("toggle-pip")},
@@ -1508,6 +1524,18 @@ private Q_SLOTS:
             {QStringLiteral("combo"), QStringLiteral("Super+Alt+BackSpace")},
             {QStringLiteral("action"), QStringLiteral("toggle-private")},
         }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+H")},
+            {QStringLiteral("action"), QStringLiteral("focus-left")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+L")},
+            {QStringLiteral("action"), QStringLiteral("focus-right")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+Grave")},
+            {QStringLiteral("action"), QStringLiteral("scratchpad term")},
+        }));
         QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
             {QStringLiteral("combo"), QStringLiteral("Super+Alt+Insert")},
             {QStringLiteral("action"), QStringLiteral("toggle-pip extra")},
@@ -1515,6 +1543,18 @@ private Q_SLOTS:
         QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
             {QStringLiteral("combo"), QStringLiteral("Super+Alt+Delete")},
             {QStringLiteral("action"), QStringLiteral("toggle-private extra")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+Home")},
+            {QStringLiteral("action"), QStringLiteral("focus-left extra")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+End")},
+            {QStringLiteral("action"), QStringLiteral("scratchpad ../bad")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+Prior")},
+            {QStringLiteral("action"), QStringLiteral("scratchpad two words")},
         }));
 
         // 4. DecorationsPageController discovers nested phosphor-packages decoration packs.

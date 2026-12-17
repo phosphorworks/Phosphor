@@ -88,6 +88,14 @@ WindowsIpcTarget::WindowsIpcTarget(Compositor* compositor, PlacementController* 
                                          QJsonArray{QJsonArray::fromVariantList(portals)});
             }
         });
+        QObject::connect(m_placement, &PlacementController::scratchpadsChanged, this, [this]() {
+            const QVariantList pads = listScratchpads();
+            Q_EMIT scratchpadsChanged(pads);
+            if (m_router) {
+                m_router->broadcastEvent(QStringLiteral("windows"), QStringLiteral("scratchpadsChanged"),
+                                         QJsonArray{QJsonArray::fromVariantList(pads)});
+            }
+        });
     }
 }
 
@@ -302,6 +310,7 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         {QStringLiteral("urgent"), vh->urgent},
         {QStringLiteral("private"), vh->privateInCapture},
         {QStringLiteral("blockedFromCapture"), m_compositor->isViewBlockedFromScreencast(id)},
+        {QStringLiteral("scratchpad"), toQString(m_compositor->scratchpadNameForView(id))},
     };
 }
 
@@ -356,6 +365,29 @@ bool WindowsIpcTarget::focus(const QString& windowId)
     m_compositor->raiseView(vid);
     m_compositor->focusView(vid);
     return true;
+}
+
+bool WindowsIpcTarget::focusDirection(const QString& direction)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QString norm = direction.trimmed().toLower();
+    WorkspaceDirection dir = WorkspaceDirection::Right;
+    if (norm == QLatin1String("left")) {
+        dir = WorkspaceDirection::Left;
+    } else if (norm == QLatin1String("right")) {
+        dir = WorkspaceDirection::Right;
+    } else if (norm == QLatin1String("up")) {
+        dir = WorkspaceDirection::Up;
+    } else if (norm == QLatin1String("down")) {
+        dir = WorkspaceDirection::Down;
+    } else {
+        sendErrorReply(QStringLiteral("Unknown direction: %1").arg(direction));
+        return false;
+    }
+    return m_compositor->focusViewInDirection(dir);
 }
 
 bool WindowsIpcTarget::close(const QString& windowId)
@@ -761,6 +793,125 @@ bool WindowsIpcTarget::setPortalGeometry(const QString& portalId, int x, int y, 
         return false;
     }
     return true;
+}
+
+bool WindowsIpcTarget::bindScratchpad(const QString& name, const QString& windowId, const QString& scope,
+                                      const QString& project)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    const QByteArray scopeUtf8 = scope.toUtf8();
+    ScratchpadScope parsedScope = ScratchpadScope::Global;
+    if (!parseScratchpadScope(std::string_view(scopeUtf8.constData(), static_cast<std::size_t>(scopeUtf8.size())),
+                              parsedScope)) {
+        sendErrorReply(QStringLiteral("Unknown scratchpad scope: %1").arg(scope));
+        return false;
+    }
+    const QByteArray nameUtf8 = name.toUtf8();
+    const QByteArray projectUtf8 = project.toUtf8();
+    if (!m_compositor->bindScratchpad(
+            std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())), vid, parsedScope,
+            std::string_view(projectUtf8.constData(), static_cast<std::size_t>(projectUtf8.size())))) {
+        sendErrorReply(QStringLiteral("Failed to bind scratchpad: %1").arg(name));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::unbindScratchpad(const QString& name)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QByteArray nameUtf8 = name.toUtf8();
+    if (!m_compositor->unbindScratchpad(
+            std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())))) {
+        sendErrorReply(QStringLiteral("Unknown scratchpad: %1").arg(name));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::toggleScratchpad(const QString& name)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QByteArray nameUtf8 = name.toUtf8();
+    if (!m_compositor->toggleScratchpad(
+            std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())))) {
+        sendErrorReply(QStringLiteral("Unknown or unavailable scratchpad: %1").arg(name));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::showScratchpad(const QString& name)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QByteArray nameUtf8 = name.toUtf8();
+    if (!m_compositor->showScratchpad(
+            std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())))) {
+        sendErrorReply(QStringLiteral("Unknown or unavailable scratchpad: %1").arg(name));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::hideScratchpad(const QString& name)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QByteArray nameUtf8 = name.toUtf8();
+    if (!m_compositor->hideScratchpad(
+            std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())))) {
+        sendErrorReply(QStringLiteral("Unknown or unavailable scratchpad: %1").arg(name));
+        return false;
+    }
+    return true;
+}
+
+QVariantList WindowsIpcTarget::listScratchpads()
+{
+    QVariantList out;
+    if (!m_compositor) {
+        return out;
+    }
+    for (const ScratchpadEntry& entry : m_compositor->scratchpads()) {
+        QString stableId;
+        bool visibleNow = false;
+        if (const ViewCold* const vc = m_compositor->views().cold(entry.view)) {
+            stableId = toQString(vc->stableId);
+        }
+        if (const ViewHot* const vh = m_compositor->views().hot(entry.view)) {
+            visibleNow = vh->mapped && !vh->minimized && m_compositor->isViewVisibleOnActiveWorkspace(entry.view);
+        }
+        int wsNumber = 0;
+        if (entry.boundWorkspace.isValid()) {
+            if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(entry.boundWorkspace)) {
+                wsNumber = static_cast<int>(wh->number);
+            }
+        }
+        out.append(QVariantMap{
+            {QStringLiteral("name"), toQString(entry.name)},
+            {QStringLiteral("scope"), toQString(scratchpadScopeName(entry.scope))},
+            {QStringLiteral("project"), toQString(entry.projectName)},
+            {QStringLiteral("workspace"), wsNumber},
+            {QStringLiteral("windowId"), stableId},
+            {QStringLiteral("visible"), visibleNow},
+        });
+    }
+    return out;
 }
 
 } // namespace Phosphor

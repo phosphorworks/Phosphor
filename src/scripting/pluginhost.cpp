@@ -55,9 +55,14 @@ const QStringList& knownHookNames()
         QStringLiteral("onWindowClosed"),
         QStringLiteral("onWindowFocused"),
         QStringLiteral("onWindowMetadataChanged"),
+        QStringLiteral("onWindowRuleMatch"),
         QStringLiteral("onWorkspaceChanged"),
         QStringLiteral("onOutputAdded"),
         QStringLiteral("onOutputRemoved"),
+        QStringLiteral("onOutputProfileChanged"),
+        QStringLiteral("onTagChanged"),
+        QStringLiteral("onTabGroupChanged"),
+        QStringLiteral("onScratchpadChanged"),
         QStringLiteral("onAction"),
     };
     return hooks;
@@ -280,6 +285,10 @@ PluginHost::PluginHost(Compositor* compositor, QObject* parent)
             &PluginHost::handleViewFocusChanged,
             &PluginHost::handleViewMetadataChanged,
             &PluginHost::handleWorkspaceChanged,
+            &PluginHost::handleOutputProfileChanged,
+            &PluginHost::handleTagChanged,
+            &PluginHost::handleTabGroupChanged,
+            &PluginHost::handleScratchpadChanged,
         });
         m_observerAttached = true;
     }
@@ -835,11 +844,19 @@ void PluginHost::handleOutputRemoved(void* userData, OutputId id, std::string_vi
 void PluginHost::handleViewMapped(void* userData, ViewId id)
 {
     auto* self = static_cast<PluginHost*>(userData);
-    const QString hook = QStringLiteral("onWindowCreated");
-    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->hasEnabledHook(hook)) {
+    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->m_compositor) {
         return;
     }
-    self->dispatchHook(hook, {self->buildViewSnapshot(id), self->buildContextMap()});
+    const QString createdHook = QStringLiteral("onWindowCreated");
+    if (self->hasEnabledHook(createdHook)) {
+        self->dispatchHook(createdHook, {self->buildViewSnapshot(id), self->buildContextMap()});
+    }
+    const QString ruleHook = QStringLiteral("onWindowRuleMatch");
+    if (self->hasEnabledHook(ruleHook) && !self->m_compositor->isRuleShieldedView(id)) {
+        if (const ViewHot* const vh = self->m_compositor->views().hot(id); vh && vh->mapped) {
+            self->dispatchHook(ruleHook, {self->buildViewSnapshot(id), self->buildContextMap()});
+        }
+    }
 }
 
 void PluginHost::handleViewUnmapped(void* userData, ViewId id)
@@ -887,11 +904,19 @@ void PluginHost::handleViewFocusChanged(void* userData, ViewId id)
 void PluginHost::handleViewMetadataChanged(void* userData, ViewId id)
 {
     auto* self = static_cast<PluginHost*>(userData);
-    const QString hook = QStringLiteral("onWindowMetadataChanged");
-    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->hasEnabledHook(hook)) {
+    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->m_compositor) {
         return;
     }
-    self->dispatchHook(hook, {self->buildViewSnapshot(id), self->buildContextMap()});
+    const QString metaHook = QStringLiteral("onWindowMetadataChanged");
+    if (self->hasEnabledHook(metaHook)) {
+        self->dispatchHook(metaHook, {self->buildViewSnapshot(id), self->buildContextMap()});
+    }
+    const QString ruleHook = QStringLiteral("onWindowRuleMatch");
+    if (self->hasEnabledHook(ruleHook) && !self->m_compositor->isRuleShieldedView(id)) {
+        if (const ViewHot* const vh = self->m_compositor->views().hot(id); vh && vh->mapped) {
+            self->dispatchHook(ruleHook, {self->buildViewSnapshot(id), self->buildContextMap()});
+        }
+    }
 }
 
 void PluginHost::handleWorkspaceChanged(void* userData, WorkspaceId activeWorkspace)
@@ -902,6 +927,70 @@ void PluginHost::handleWorkspaceChanged(void* userData, WorkspaceId activeWorksp
         return;
     }
     self->dispatchHook(hook, {self->buildWorkspaceSnapshot(activeWorkspace), self->buildContextMap()});
+}
+
+void PluginHost::handleOutputProfileChanged(void* userData, OutputId id)
+{
+    auto* self = static_cast<PluginHost*>(userData);
+    const QString hook = QStringLiteral("onOutputProfileChanged");
+    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->hasEnabledHook(hook)) {
+        return;
+    }
+    const QVariantMap outSnap = id.isValid() ? self->buildOutputSnapshot(id) : QVariantMap{};
+    self->dispatchHook(hook, {outSnap, self->buildContextMap()});
+}
+
+void PluginHost::handleTagChanged(void* userData, OutputId output)
+{
+    auto* self = static_cast<PluginHost*>(userData);
+    const QString hook = QStringLiteral("onTagChanged");
+    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->m_compositor
+        || !self->hasEnabledHook(hook)) {
+        return;
+    }
+    QString outputName;
+    if (output.isValid()) {
+        if (const OutputCold* const oc = self->m_compositor->outputs().cold(output)) {
+            outputName = QString::fromStdString(oc->name);
+        }
+    }
+    QStringList activeTags;
+    for (const std::string& t : self->m_compositor->activeTagsForOutput(output)) {
+        activeTags.append(QString::fromStdString(t));
+    }
+    QStringList knownTags;
+    for (const std::string& t : self->m_compositor->allKnownTags()) {
+        knownTags.append(QString::fromStdString(t));
+    }
+    QVariantMap payload;
+    payload.insert(QStringLiteral("output"), outputName);
+    payload.insert(QStringLiteral("activeTags"), activeTags);
+    payload.insert(QStringLiteral("knownTags"), knownTags);
+    payload.insert(QStringLiteral("tagViewActive"), self->m_compositor->isTagViewActive(output));
+    self->dispatchHook(hook, {payload, self->buildContextMap()});
+}
+
+void PluginHost::handleTabGroupChanged(void* userData)
+{
+    auto* self = static_cast<PluginHost*>(userData);
+    const QString hook = QStringLiteral("onTabGroupChanged");
+    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->hasEnabledHook(hook)) {
+        return;
+    }
+    self->dispatchHook(hook, {self->buildTabGroupsSnapshot(), self->buildContextMap()});
+}
+
+void PluginHost::handleScratchpadChanged(void* userData, std::string_view name, bool visible)
+{
+    auto* self = static_cast<PluginHost*>(userData);
+    const QString hook = QStringLiteral("onScratchpadChanged");
+    if (!self || !self->m_config.enabled || self->m_dispatchDepth > 0 || !self->hasEnabledHook(hook)) {
+        return;
+    }
+    QVariantMap payload;
+    payload.insert(QStringLiteral("name"), QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())));
+    payload.insert(QStringLiteral("visible"), visible);
+    self->dispatchHook(hook, {payload, self->buildContextMap()});
 }
 
 void PluginHost::dispatchHook(const QString& hookName, const QVariantList& args)
@@ -1298,6 +1387,288 @@ bool PluginHost::executeSingleAction(const std::shared_ptr<LoadedPlugin>& plugin
         return true;
     }
 
+    if (type == QLatin1String("focusDirection")) {
+        QString dirStr;
+        if (!extractStrictString(action, QStringLiteral("direction"), 16, dirStr)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("focusDirection requires string 'direction'");
+            }
+            return false;
+        }
+        const QString norm = dirStr.trimmed().toLower();
+        WorkspaceDirection dir = WorkspaceDirection::Right;
+        if (norm == QLatin1String("left")) {
+            dir = WorkspaceDirection::Left;
+        } else if (norm == QLatin1String("right")) {
+            dir = WorkspaceDirection::Right;
+        } else if (norm == QLatin1String("up")) {
+            dir = WorkspaceDirection::Up;
+        } else if (norm == QLatin1String("down")) {
+            dir = WorkspaceDirection::Down;
+        } else {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Invalid direction: %1").arg(dirStr);
+            }
+            return false;
+        }
+        (void)m_compositor->focusViewInDirection(dir);
+        return true;
+    }
+
+    if (type == QLatin1String("addWindowTag") || type == QLatin1String("removeWindowTag")) {
+        ViewId vid;
+        QString tag;
+        if (!resolveView(vid) || !extractStrictString(action, QStringLiteral("tag"), 48, tag)) {
+            if (rejectReason && rejectReason->isEmpty()) {
+                *rejectReason = QStringLiteral("%1 requires string 'tag'").arg(type);
+            }
+            return false;
+        }
+        const QByteArray utf8 = tag.toUtf8();
+        const std::string_view sv(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+        const bool ok = (type == QLatin1String("addWindowTag")) ? m_compositor->addViewTag(vid, sv)
+                                                                : m_compositor->removeViewTag(vid, sv);
+        if (!ok && rejectReason) {
+            *rejectReason = QStringLiteral("Invalid tag or tag limit reached: %1").arg(tag);
+        }
+        return ok;
+    }
+
+    if (type == QLatin1String("toggleActiveTag")) {
+        QString tag;
+        if (!extractStrictString(action, QStringLiteral("tag"), 48, tag)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("toggleActiveTag requires string 'tag'");
+            }
+            return false;
+        }
+        OutputId activeOut;
+        if (const WorkspaceHot* const awh = m_compositor->workspaces().hot(m_compositor->activeWorkspace())) {
+            activeOut = awh->output;
+        }
+        const QByteArray utf8 = tag.toUtf8();
+        if (!m_compositor->toggleActiveTag(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                                           activeOut)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Invalid tag name: %1").arg(tag);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (type == QLatin1String("groupWindows")) {
+        QString anchorStr;
+        ViewId vid;
+        if (!extractStrictString(action, QStringLiteral("anchorWindowId"), kMaxWindowIdLen, anchorStr)
+            || !resolveView(vid)) {
+            if (rejectReason && rejectReason->isEmpty()) {
+                *rejectReason = QStringLiteral("groupWindows requires string 'anchorWindowId' and 'windowId'");
+            }
+            return false;
+        }
+        const QByteArray anchorUtf8 = anchorStr.toUtf8();
+        const ViewId anchorVid = m_compositor->viewIdFromStableId(
+            std::string_view(anchorUtf8.constData(), static_cast<std::size_t>(anchorUtf8.size())));
+        const ViewHot* const anchorVh = anchorVid.isValid() ? m_compositor->views().hot(anchorVid) : nullptr;
+        if (!anchorVh || !anchorVh->mapped || anchorVid == m_closingView || anchorVid == vid) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Invalid anchorWindowId for groupWindows");
+            }
+            return false;
+        }
+        if (m_compositor->isRuleShieldedView(anchorVid) || m_compositor->isRuleShieldedView(vid)
+            || m_compositor->isViewFullscreen(anchorVid) || m_compositor->isViewFullscreen(vid)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Cannot tab-group rule-shielded or fullscreen windows");
+            }
+            return false;
+        }
+        TabGroupId gid = anchorVh->tabGroup;
+        bool createdAnchor = false;
+        if (!gid.isValid() || !m_compositor->tabGroups().alive(gid)) {
+            gid = m_compositor->createTabGroup(anchorVid);
+            if (!gid.isValid()) {
+                if (rejectReason) {
+                    *rejectReason = QStringLiteral("Failed to create tab group");
+                }
+                return false;
+            }
+            createdAnchor = true;
+        }
+        if (!m_compositor->addViewToTabGroup(gid, vid)) {
+            if (createdAnchor) {
+                (void)m_compositor->removeViewFromTabGroup(anchorVid);
+            }
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Failed to add window to tab group");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (type == QLatin1String("ungroupWindow")) {
+        ViewId vid;
+        if (!resolveView(vid)) {
+            return false;
+        }
+        if (!m_compositor->removeViewFromTabGroup(vid)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Window is not in a tab group");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (type == QLatin1String("setWorkspaceLayoutMode")) {
+        WorkspaceId ws = resolveWorkspaceArg(*m_compositor, action);
+        if (!ws.isValid() && !action.contains(QStringLiteral("workspace"))) {
+            ws = m_compositor->activeWorkspace();
+        }
+        QString modeStr;
+        if (!ws.isValid() || !extractStrictString(action, QStringLiteral("mode"), 32, modeStr)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("setWorkspaceLayoutMode requires valid 'workspace' and string 'mode'");
+            }
+            return false;
+        }
+        QString scriptId;
+        if (const auto it = action.constFind(QStringLiteral("scriptId")); it != action.constEnd()) {
+            if (it.value().typeId() != QMetaType::QString || it.value().toString().size() > 128) {
+                if (rejectReason) {
+                    *rejectReason = QStringLiteral("setWorkspaceLayoutMode 'scriptId' must be a bounded string");
+                }
+                return false;
+            }
+            scriptId = it.value().toString();
+        }
+        const QByteArray modeUtf8 = modeStr.toUtf8();
+        WorkspaceLayoutMode parsed = WorkspaceLayoutMode::Default;
+        if (!parseWorkspaceLayoutMode(std::string_view(modeUtf8.constData(), static_cast<std::size_t>(modeUtf8.size())),
+                                      parsed)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Unknown workspace layout mode: %1").arg(modeStr);
+            }
+            return false;
+        }
+        const QByteArray scriptUtf8 = scriptId.toUtf8();
+        if (!m_compositor->setWorkspaceLayoutMode(
+                ws, parsed, std::string_view(scriptUtf8.constData(), static_cast<std::size_t>(scriptUtf8.size())))) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Invalid layout scriptId: %1").arg(scriptId);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (type == QLatin1String("bindScratchpad")) {
+        QString name;
+        ViewId vid;
+        if (!extractStrictString(action, QStringLiteral("name"), static_cast<int>(ScratchpadEntry::kMaxNameLen), name)
+            || !resolveView(vid)) {
+            if (rejectReason && rejectReason->isEmpty()) {
+                *rejectReason = QStringLiteral("bindScratchpad requires string 'name' and 'windowId'");
+            }
+            return false;
+        }
+        QString scopeStr = QStringLiteral("global");
+        if (const auto it = action.constFind(QStringLiteral("scope")); it != action.constEnd()) {
+            if (it.value().typeId() != QMetaType::QString || it.value().toString().size() > 32) {
+                if (rejectReason) {
+                    *rejectReason = QStringLiteral("bindScratchpad 'scope' must be a string");
+                }
+                return false;
+            }
+            scopeStr = it.value().toString();
+        }
+        QString projectStr;
+        if (const auto it = action.constFind(QStringLiteral("project")); it != action.constEnd()) {
+            if (it.value().typeId() != QMetaType::QString
+                || it.value().toString().size() > static_cast<int>(ScratchpadEntry::kMaxProjectLen)) {
+                if (rejectReason) {
+                    *rejectReason = QStringLiteral("bindScratchpad 'project' must be a bounded string");
+                }
+                return false;
+            }
+            projectStr = it.value().toString();
+        }
+        const QByteArray scopeUtf8 = scopeStr.toUtf8();
+        ScratchpadScope scope = ScratchpadScope::Global;
+        if (!parseScratchpadScope(std::string_view(scopeUtf8.constData(), static_cast<std::size_t>(scopeUtf8.size())),
+                                  scope)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Unknown scratchpad scope: %1").arg(scopeStr);
+            }
+            return false;
+        }
+        const QByteArray nameUtf8 = name.toUtf8();
+        const QByteArray projUtf8 = projectStr.toUtf8();
+        if (!m_compositor->bindScratchpad(
+                std::string_view(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size())), vid, scope,
+                std::string_view(projUtf8.constData(), static_cast<std::size_t>(projUtf8.size())))) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Failed to bind scratchpad: %1").arg(name);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (type == QLatin1String("toggleScratchpad") || type == QLatin1String("showScratchpad")
+        || type == QLatin1String("hideScratchpad")) {
+        QString name;
+        if (!extractStrictString(action, QStringLiteral("name"), static_cast<int>(ScratchpadEntry::kMaxNameLen),
+                                 name)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("%1 requires string 'name'").arg(type);
+            }
+            return false;
+        }
+        const QByteArray nameUtf8 = name.toUtf8();
+        const std::string_view sv(nameUtf8.constData(), static_cast<std::size_t>(nameUtf8.size()));
+        bool ok = false;
+        if (type == QLatin1String("toggleScratchpad")) {
+            ok = m_compositor->toggleScratchpad(sv);
+        } else if (type == QLatin1String("showScratchpad")) {
+            ok = m_compositor->showScratchpad(sv);
+        } else {
+            ok = m_compositor->hideScratchpad(sv);
+        }
+        if (!ok && rejectReason) {
+            *rejectReason = QStringLiteral("Unknown or unavailable scratchpad: %1").arg(name);
+        }
+        return ok;
+    }
+
+    if (type == QLatin1String("togglePortal")) {
+        ViewId vid;
+        if (!resolveView(vid)) {
+            return false;
+        }
+        if (!m_compositor->togglePortalMirror(vid)) {
+            if (rejectReason) {
+                *rejectReason = QStringLiteral("Failed to toggle portal mirror");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (type == QLatin1String("setWindowPrivate")) {
+        ViewId vid;
+        bool isPrivate = false;
+        if (!resolveView(vid) || !extractStrictBool(action, QStringLiteral("private"), isPrivate)) {
+            if (rejectReason && rejectReason->isEmpty()) {
+                *rejectReason = QStringLiteral("setWindowPrivate requires boolean 'private'");
+            }
+            return false;
+        }
+        return m_compositor->setViewPrivate(vid, isPrivate);
+    }
+
     if (rejectReason) {
         *rejectReason = QStringLiteral("Unknown action type: %1").arg(type);
     }
@@ -1358,6 +1729,27 @@ QVariantMap PluginHost::buildCompositorSnapshot() const
         }
     }
     snap.insert(QStringLiteral("windows"), winList);
+
+    OutputId activeOut;
+    if (const WorkspaceHot* const awh = m_compositor->workspaces().hot(m_compositor->activeWorkspace())) {
+        activeOut = awh->output;
+    }
+    QStringList activeTags;
+    for (const std::string& t : m_compositor->activeTagsForOutput(activeOut)) {
+        activeTags.append(QString::fromStdString(t));
+    }
+    QStringList knownTags;
+    for (const std::string& t : m_compositor->allKnownTags()) {
+        knownTags.append(QString::fromStdString(t));
+    }
+    snap.insert(QStringLiteral("activeTags"), activeTags);
+    snap.insert(QStringLiteral("knownTags"), knownTags);
+    snap.insert(QStringLiteral("tabGroups"), buildTabGroupsSnapshot());
+    snap.insert(QStringLiteral("portals"), buildPortalsSnapshot());
+    snap.insert(QStringLiteral("scratchpads"), buildScratchpadsSnapshot());
+    snap.insert(QStringLiteral("activeProject"),
+                QString::fromUtf8(m_compositor->activeProjectName().data(),
+                                  static_cast<qsizetype>(m_compositor->activeProjectName().size())));
     return snap;
 }
 
@@ -1396,6 +1788,16 @@ QVariantMap PluginHost::buildViewSnapshot(ViewId id) const
     } else {
         m.insert(QStringLiteral("output"), QString());
     }
+    QStringList tags;
+    for (const std::string& t : vc->tags) {
+        tags.append(QString::fromStdString(t));
+    }
+    m.insert(QStringLiteral("tags"), tags);
+    m.insert(QStringLiteral("tabGroup"),
+             vh->tabGroup.isValid() ? QStringLiteral("group:%1").arg(vh->tabGroup.raw) : QString());
+    m.insert(QStringLiteral("private"), vh->privateInCapture);
+    const std::string_view sp = m_compositor->scratchpadNameForView(id);
+    m.insert(QStringLiteral("scratchpad"), QString::fromUtf8(sp.data(), static_cast<qsizetype>(sp.size())));
     return m;
 }
 
@@ -1414,6 +1816,9 @@ QVariantMap PluginHost::buildWorkspaceSnapshot(WorkspaceId id) const
     m.insert(QStringLiteral("name"), QString::fromStdString(wc->name));
     m.insert(QStringLiteral("uuid"), QString::fromStdString(wc->uuid));
     m.insert(QStringLiteral("active"), wh->active);
+    const std::string_view modeSv = workspaceLayoutModeName(wh->layoutMode);
+    m.insert(QStringLiteral("layoutMode"), QString::fromUtf8(modeSv.data(), static_cast<qsizetype>(modeSv.size())));
+    m.insert(QStringLiteral("layoutScriptId"), QString::fromStdString(wc->layoutScriptId));
     return m;
 }
 
@@ -1437,7 +1842,106 @@ QVariantMap PluginHost::buildOutputSnapshot(OutputId id) const
     m.insert(QStringLiteral("pixelHeight"), oh->pixelHeight);
     m.insert(QStringLiteral("scale"), oh->fractionalScale);
     m.insert(QStringLiteral("hdr"), oh->hdrEnabled);
+    QStringList outTags;
+    for (const std::string& t : m_compositor->activeTagsForOutput(id)) {
+        outTags.append(QString::fromStdString(t));
+    }
+    m.insert(QStringLiteral("activeTags"), outTags);
     return m;
+}
+
+QVariantList PluginHost::buildTabGroupsSnapshot() const
+{
+    QVariantList list;
+    if (!m_compositor) {
+        return list;
+    }
+    for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
+        const TabGroupHot* const gh = m_compositor->tabGroups().hot(gid);
+        const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
+        if (!gh || !gc) {
+            continue;
+        }
+        QStringList members;
+        for (const ViewId vid : gc->views) {
+            if (const ViewCold* const vc = m_compositor->views().cold(vid)) {
+                members.append(QString::fromStdString(vc->stableId));
+            }
+        }
+        QString activeWin;
+        if (const ViewCold* const avc = m_compositor->views().cold(gh->activeView)) {
+            activeWin = QString::fromStdString(avc->stableId);
+        }
+        int wsNum = 0;
+        if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(gh->workspace)) {
+            wsNum = static_cast<int>(wh->number);
+        }
+        list.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("group:%1").arg(gid.raw)},
+            {QStringLiteral("activeWindow"), activeWin},
+            {QStringLiteral("workspace"), wsNum},
+            {QStringLiteral("windowCount"), static_cast<int>(members.size())},
+            {QStringLiteral("windows"), members},
+        });
+    }
+    return list;
+}
+
+QVariantList PluginHost::buildPortalsSnapshot() const
+{
+    QVariantList list;
+    if (!m_compositor) {
+        return list;
+    }
+    for (const PortalMirror& pm : m_compositor->portalMirrors()) {
+        QString stableId;
+        if (const ViewCold* const vc = m_compositor->views().cold(pm.sourceView)) {
+            stableId = QString::fromStdString(vc->stableId);
+        }
+        list.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("portal:%1").arg(pm.id)},
+            {QStringLiteral("windowId"), stableId},
+            {QStringLiteral("x"), pm.geometry.x},
+            {QStringLiteral("y"), pm.geometry.y},
+            {QStringLiteral("width"), pm.geometry.width},
+            {QStringLiteral("height"), pm.geometry.height},
+        });
+    }
+    return list;
+}
+
+QVariantList PluginHost::buildScratchpadsSnapshot() const
+{
+    QVariantList list;
+    if (!m_compositor) {
+        return list;
+    }
+    for (const ScratchpadEntry& entry : m_compositor->scratchpads()) {
+        QString stableId;
+        bool visibleNow = false;
+        if (const ViewCold* const vc = m_compositor->views().cold(entry.view)) {
+            stableId = QString::fromStdString(vc->stableId);
+        }
+        if (const ViewHot* const vh = m_compositor->views().hot(entry.view)) {
+            visibleNow = vh->mapped && !vh->minimized && m_compositor->isViewVisibleOnActiveWorkspace(entry.view);
+        }
+        int wsNum = 0;
+        if (entry.boundWorkspace.isValid()) {
+            if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(entry.boundWorkspace)) {
+                wsNum = static_cast<int>(wh->number);
+            }
+        }
+        const std::string_view scopeSv = scratchpadScopeName(entry.scope);
+        list.append(QVariantMap{
+            {QStringLiteral("name"), QString::fromStdString(entry.name)},
+            {QStringLiteral("scope"), QString::fromUtf8(scopeSv.data(), static_cast<qsizetype>(scopeSv.size()))},
+            {QStringLiteral("project"), QString::fromStdString(entry.projectName)},
+            {QStringLiteral("workspace"), wsNum},
+            {QStringLiteral("windowId"), stableId},
+            {QStringLiteral("visible"), visibleNow},
+        });
+    }
+    return list;
 }
 
 std::shared_ptr<PluginHost::LoadedPlugin> PluginHost::findPlugin(const QString& pluginId) const

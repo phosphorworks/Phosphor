@@ -873,6 +873,7 @@ bool PlacementController::start()
         .onWorkspaceLayoutModeChanged = &PlacementController::cbWorkspaceLayoutModeChanged,
         .onTabGroupsChanged = &PlacementController::cbTabGroupsChanged,
         .onPortalsChanged = &PlacementController::cbPortalsChanged,
+        .onScratchpadsChanged = &PlacementController::cbScratchpadsChanged,
         .onActivationRequested = &PlacementController::cbActivationRequested,
         .onPointerSwipeBegin = &PlacementController::cbPointerSwipeBegin,
         .onPointerSwipeUpdate = &PlacementController::cbPointerSwipeUpdate,
@@ -2755,6 +2756,11 @@ void PlacementController::cbPortalsChanged(void* userData)
     static_cast<PlacementController*>(userData)->handlePortalsChanged();
 }
 
+void PlacementController::cbScratchpadsChanged(void* userData)
+{
+    static_cast<PlacementController*>(userData)->handleScratchpadsChanged();
+}
+
 void PlacementController::cbActivationRequested(void* userData, ViewId id, std::string_view /*appId*/)
 {
     static_cast<PlacementController*>(userData)->handleViewStateChanged(id);
@@ -3452,6 +3458,11 @@ void PlacementController::handleTabGroupsChanged()
 void PlacementController::handlePortalsChanged()
 {
     Q_EMIT portalsChanged();
+}
+
+void PlacementController::handleScratchpadsChanged()
+{
+    Q_EMIT scratchpadsChanged();
 }
 
 void PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace)
