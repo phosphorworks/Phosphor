@@ -371,6 +371,53 @@ bool PhosphorConfigManager::reload()
     if (decObj.contains(QLatin1String("shadowColor"))) {
         (void)parseColorString(decObj.value(QLatin1String("shadowColor")).toString(), next.decorationStyle.shadowColor);
     }
+    auto parseButtonList = [](const QJsonValue& val, std::array<SsdButton, 5>& outArr, std::uint8_t& outCount) {
+        if (!val.isArray()) {
+            return;
+        }
+        outArr = {SsdButton::None, SsdButton::None, SsdButton::None, SsdButton::None, SsdButton::None};
+        outCount = 0;
+        for (const QJsonValue& item : val.toArray()) {
+            if (!item.isString() || outCount >= 5u) {
+                continue;
+            }
+            const QByteArray raw = item.toString().trimmed().toLower().toUtf8();
+            SsdButton btn = SsdButton::None;
+            if (parseSsdButton(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), btn)) {
+                outArr[outCount++] = btn;
+            }
+        }
+    };
+    if (decObj.contains(QLatin1String("leftButtons"))) {
+        parseButtonList(decObj.value(QLatin1String("leftButtons")), next.decorationStyle.leftButtons,
+                        next.decorationStyle.leftButtonCount);
+    }
+    if (decObj.contains(QLatin1String("rightButtons"))) {
+        parseButtonList(decObj.value(QLatin1String("rightButtons")), next.decorationStyle.rightButtons,
+                        next.decorationStyle.rightButtonCount);
+    }
+    if (decObj.value(QLatin1String("decorationTheme")).isString()) {
+        next.decorationStyle.decorationTheme =
+            decObj.value(QLatin1String("decorationTheme")).toString().trimmed().toStdString();
+    }
+    if (decObj.value(QLatin1String("themeFollowsPalette")).isBool()) {
+        next.decorationStyle.themeFollowsPalette = decObj.value(QLatin1String("themeFollowsPalette")).toBool();
+    }
+    if (decObj.value(QLatin1String("themeSearchPaths")).isArray()) {
+        for (const QJsonValue& item : decObj.value(QLatin1String("themeSearchPaths")).toArray()) {
+            if (item.isString()) {
+                const QString cleaned = QDir::cleanPath(item.toString().trimmed());
+                if (!cleaned.isEmpty()) {
+                    const std::string stdPath = cleaned.toStdString();
+                    if (std::find(next.decorationStyle.themeSearchPaths.begin(),
+                                  next.decorationStyle.themeSearchPaths.end(), stdPath)
+                        == next.decorationStyle.themeSearchPaths.end()) {
+                        next.decorationStyle.themeSearchPaths.push_back(stdPath);
+                    }
+                }
+            }
+        }
+    }
     if (decObj.value(QLatin1String("tabIndicator")).isObject()) {
         next.hasTabIndicatorConfig = true;
         const QJsonObject tiObj = decObj.value(QLatin1String("tabIndicator")).toObject();
@@ -1273,8 +1320,166 @@ bool PhosphorConfigManager::reload()
                     }
                 }
             }
+            if (dispObj.value(QLatin1String("newOutputFallback")).isObject()) {
+                const QJsonObject fbObj = dispObj.value(QLatin1String("newOutputFallback")).toObject();
+                next.newOutputFallback.configured = true;
+                if (fbObj.value(QLatin1String("placement")).isString()) {
+                    const QString pl = fbObj.value(QLatin1String("placement")).toString().trimmed().toLower();
+                    if (pl == QLatin1String("right") || pl == QLatin1String("left") || pl == QLatin1String("above")
+                        || pl == QLatin1String("below") || pl == QLatin1String("mirror-primary")) {
+                        next.newOutputFallback.placement = pl;
+                    }
+                }
+                if (fbObj.value(QLatin1String("scale")).isDouble()) {
+                    const double s = fbObj.value(QLatin1String("scale")).toDouble();
+                    if (std::isfinite(s) && s >= 0.1 && s <= 16.0) {
+                        next.newOutputFallback.scale = s;
+                    }
+                }
+                if (fbObj.contains(QLatin1String("transform"))) {
+                    std::int32_t tr = 0;
+                    if (parseOutputTransformValue(fbObj.value(QLatin1String("transform")), tr)) {
+                        next.newOutputFallback.transform = tr;
+                    }
+                }
+                if (fbObj.value(QLatin1String("vrr")).isString()) {
+                    const QByteArray raw = fbObj.value(QLatin1String("vrr")).toString().toUtf8();
+                    VrrMode parsed = VrrMode::Off;
+                    if (parseVrrMode(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), parsed)) {
+                        next.newOutputFallback.vrr = parsed;
+                    }
+                }
+                if (fbObj.value(QLatin1String("hdr")).isBool()) {
+                    next.newOutputFallback.hdr = fbObj.value(QLatin1String("hdr")).toBool();
+                }
+            }
         }
     }
+
+    auto parseOutputEntryObj = [](const QJsonObject& obj, OutputConfigEntry& entry) -> bool {
+        entry.name = obj.value(QLatin1String("name")).toString().trimmed();
+        entry.make = obj.value(QLatin1String("make")).toString().trimmed();
+        entry.model = obj.value(QLatin1String("model")).toString().trimmed();
+        entry.serial = obj.value(QLatin1String("serial")).toString().trimmed();
+        if (entry.name.isEmpty() && entry.make.isEmpty() && entry.model.isEmpty() && entry.serial.isEmpty()) {
+            return false;
+        }
+        if (obj.value(QLatin1String("enabled")).isBool()) {
+            entry.enabled = obj.value(QLatin1String("enabled")).toBool();
+        }
+        if (obj.value(QLatin1String("primary")).isBool()) {
+            entry.primary = obj.value(QLatin1String("primary")).toBool();
+        }
+        if (obj.value(QLatin1String("mirrorOf")).isString()) {
+            entry.mirrorOf = obj.value(QLatin1String("mirrorOf")).toString().trimmed();
+        }
+        if (obj.value(QLatin1String("width")).isDouble() && obj.value(QLatin1String("height")).isDouble()) {
+            const double dw = obj.value(QLatin1String("width")).toDouble();
+            const double dh = obj.value(QLatin1String("height")).toDouble();
+            if (std::isfinite(dw) && std::isfinite(dh) && dw >= 1.0 && dw <= 16384.0 && dh >= 1.0 && dh <= 16384.0) {
+                entry.width = static_cast<std::int32_t>(std::lround(dw));
+                entry.height = static_cast<std::int32_t>(std::lround(dh));
+            }
+        }
+        if (obj.value(QLatin1String("refreshMilliHz")).isDouble()) {
+            const double dr = obj.value(QLatin1String("refreshMilliHz")).toDouble();
+            if (std::isfinite(dr) && dr >= 1.0 && dr <= 1000000.0) {
+                entry.refreshMilliHz = static_cast<std::int32_t>(std::lround(dr));
+            }
+        }
+        if (obj.value(QLatin1String("x")).isDouble() && obj.value(QLatin1String("y")).isDouble()) {
+            const double dx = obj.value(QLatin1String("x")).toDouble();
+            const double dy = obj.value(QLatin1String("y")).toDouble();
+            if (std::isfinite(dx) && std::isfinite(dy)) {
+                entry.x = static_cast<std::int32_t>(std::lround(std::clamp(dx, -65536.0, 65536.0)));
+                entry.y = static_cast<std::int32_t>(std::lround(std::clamp(dy, -65536.0, 65536.0)));
+            }
+        }
+        if (obj.value(QLatin1String("scale")).isDouble()) {
+            const double s = obj.value(QLatin1String("scale")).toDouble();
+            if (std::isfinite(s) && s >= 0.1 && s <= 16.0) {
+                entry.scale = s;
+            }
+        }
+        if (obj.contains(QLatin1String("transform"))) {
+            std::int32_t tr = 0;
+            if (parseOutputTransformValue(obj.value(QLatin1String("transform")), tr)) {
+                entry.transform = tr;
+            }
+        }
+        if (obj.value(QLatin1String("vrr")).isString()) {
+            const QByteArray raw = obj.value(QLatin1String("vrr")).toString().toUtf8();
+            VrrMode parsed = VrrMode::Off;
+            if (parseVrrMode(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), parsed)) {
+                entry.vrr = parsed;
+            }
+        }
+        if (obj.value(QLatin1String("directScanout")).isBool()) {
+            entry.directScanout = obj.value(QLatin1String("directScanout")).toBool();
+        }
+        if (obj.value(QLatin1String("hdr")).isBool()) {
+            entry.hdr = obj.value(QLatin1String("hdr")).toBool();
+        }
+        if (obj.value(QLatin1String("sdrBrightnessNits")).isDouble()) {
+            const double nits = obj.value(QLatin1String("sdrBrightnessNits")).toDouble();
+            if (std::isfinite(nits)) {
+                entry.sdrBrightnessNits = std::clamp(nits, static_cast<double>(kMinSdrBrightnessNits),
+                                                     static_cast<double>(kMaxSdrBrightnessNits));
+            }
+        }
+        if (obj.value(QLatin1String("iccProfile")).isString()) {
+            entry.iccProfile = obj.value(QLatin1String("iccProfile")).toString().trimmed();
+        }
+        if (obj.value(QLatin1String("colorSpace")).isString()) {
+            const QString cs = obj.value(QLatin1String("colorSpace")).toString().trimmed().toLower();
+            if (cs == QLatin1String("srgb") || cs == QLatin1String("display-p3") || cs == QLatin1String("bt2020")
+                || cs == QLatin1String("scrgb") || cs == QLatin1String("icc")) {
+                entry.colorSpace = cs;
+            }
+        }
+        if (obj.value(QLatin1String("bitDepth")).isDouble()) {
+            const double bd = obj.value(QLatin1String("bitDepth")).toDouble();
+            if (std::isfinite(bd)) {
+                const int bdi = static_cast<int>(std::lround(bd));
+                if (bdi == 8 || bdi == 10) {
+                    entry.bitDepth = bdi;
+                }
+            }
+        }
+        if (obj.value(QLatin1String("hdrMinLuminance")).isDouble()) {
+            const double v = obj.value(QLatin1String("hdrMinLuminance")).toDouble();
+            if (std::isfinite(v) && v >= 0.0 && v <= 100.0) {
+                entry.hdrMinLuminance = v;
+            }
+        }
+        if (obj.value(QLatin1String("hdrMaxLuminance")).isDouble()) {
+            const double v = obj.value(QLatin1String("hdrMaxLuminance")).toDouble();
+            if (std::isfinite(v) && v >= 0.0 && v <= 10000.0) {
+                entry.hdrMaxLuminance = v;
+            }
+        }
+        if (obj.value(QLatin1String("nightLight")).isBool()) {
+            entry.nightLight = obj.value(QLatin1String("nightLight")).toBool();
+        }
+        if (obj.value(QLatin1String("customModes")).isArray()) {
+            for (const QJsonValue& mv : obj.value(QLatin1String("customModes")).toArray()) {
+                if (!mv.isObject()) {
+                    continue;
+                }
+                const QJsonObject mo = mv.toObject();
+                const double mw = mo.value(QLatin1String("width")).toDouble(0.0);
+                const double mh = mo.value(QLatin1String("height")).toDouble(0.0);
+                const double mr = mo.value(QLatin1String("refreshMilliHz")).toDouble(60000.0);
+                if (std::isfinite(mw) && std::isfinite(mh) && std::isfinite(mr) && mw >= 320.0 && mw <= 16384.0
+                    && mh >= 200.0 && mh <= 16384.0 && mr >= 1000.0 && mr <= 1000000.0) {
+                    entry.customModes.push_back(OutputModeInfo{static_cast<std::int32_t>(std::lround(mw)),
+                                                               static_cast<std::int32_t>(std::lround(mh)),
+                                                               static_cast<std::int32_t>(std::lround(mr)), false});
+                }
+            }
+        }
+        return true;
+    };
 
     // 7b. Per-output configuration entries (matched by EDID make/model/serial or connector name).
     if (root.contains(QLatin1String("outputs"))) {
@@ -1286,65 +1491,41 @@ bool PhosphorConfigManager::reload()
                 if (!item.isObject()) {
                     continue;
                 }
-                const QJsonObject obj = item.toObject();
                 OutputConfigEntry entry;
-                entry.name = obj.value(QLatin1String("name")).toString().trimmed();
-                entry.make = obj.value(QLatin1String("make")).toString().trimmed();
-                entry.model = obj.value(QLatin1String("model")).toString().trimmed();
-                entry.serial = obj.value(QLatin1String("serial")).toString().trimmed();
-                if (entry.name.isEmpty() && entry.make.isEmpty() && entry.model.isEmpty() && entry.serial.isEmpty()) {
-                    continue;
+                if (parseOutputEntryObj(item.toObject(), entry)) {
+                    next.outputs.push_back(std::move(entry));
                 }
-                if (obj.value(QLatin1String("enabled")).isBool()) {
-                    entry.enabled = obj.value(QLatin1String("enabled")).toBool();
-                }
-                if (obj.value(QLatin1String("width")).isDouble() && obj.value(QLatin1String("height")).isDouble()) {
-                    const double dw = obj.value(QLatin1String("width")).toDouble();
-                    const double dh = obj.value(QLatin1String("height")).toDouble();
-                    if (std::isfinite(dw) && std::isfinite(dh) && dw >= 1.0 && dw <= 16384.0 && dh >= 1.0
-                        && dh <= 16384.0) {
-                        entry.width = static_cast<std::int32_t>(std::lround(dw));
-                        entry.height = static_cast<std::int32_t>(std::lround(dh));
-                    }
-                }
-                if (obj.value(QLatin1String("refreshMilliHz")).isDouble()) {
-                    const double dr = obj.value(QLatin1String("refreshMilliHz")).toDouble();
-                    if (std::isfinite(dr) && dr >= 1.0 && dr <= 1000000.0) {
-                        entry.refreshMilliHz = static_cast<std::int32_t>(std::lround(dr));
-                    }
-                }
-                if (obj.value(QLatin1String("x")).isDouble() && obj.value(QLatin1String("y")).isDouble()) {
-                    const double dx = obj.value(QLatin1String("x")).toDouble();
-                    const double dy = obj.value(QLatin1String("y")).toDouble();
-                    if (std::isfinite(dx) && std::isfinite(dy)) {
-                        entry.x = static_cast<std::int32_t>(std::lround(std::clamp(dx, -65536.0, 65536.0)));
-                        entry.y = static_cast<std::int32_t>(std::lround(std::clamp(dy, -65536.0, 65536.0)));
-                    }
-                }
-                if (obj.value(QLatin1String("scale")).isDouble()) {
-                    const double s = obj.value(QLatin1String("scale")).toDouble();
-                    if (std::isfinite(s) && s >= 0.1 && s <= 16.0) {
-                        entry.scale = s;
-                    }
-                }
-                if (obj.contains(QLatin1String("transform"))) {
-                    std::int32_t tr = 0;
-                    if (parseOutputTransformValue(obj.value(QLatin1String("transform")), tr)) {
-                        entry.transform = tr;
-                    }
-                }
-                if (obj.value(QLatin1String("hdr")).isBool()) {
-                    entry.hdr = obj.value(QLatin1String("hdr")).toBool();
-                }
-                if (obj.value(QLatin1String("sdrBrightnessNits")).isDouble()) {
-                    const double nits = obj.value(QLatin1String("sdrBrightnessNits")).toDouble();
-                    if (std::isfinite(nits)) {
-                        entry.sdrBrightnessNits = std::clamp(nits, static_cast<double>(kMinSdrBrightnessNits),
-                                                             static_cast<double>(kMaxSdrBrightnessNits));
-                    }
-                }
-                next.outputs.push_back(std::move(entry));
             }
+        }
+    }
+
+    // 7c. Named display profiles (Tier 2D).
+    if (root.value(QLatin1String("activeDisplayProfile")).isString()) {
+        next.activeDisplayProfile = root.value(QLatin1String("activeDisplayProfile")).toString().trimmed();
+    }
+    if (root.value(QLatin1String("displayProfiles")).isArray()) {
+        for (const QJsonValue& pv : root.value(QLatin1String("displayProfiles")).toArray()) {
+            if (!pv.isObject()) {
+                continue;
+            }
+            const QJsonObject pObj = pv.toObject();
+            DisplayProfileConfig prof;
+            prof.name = pObj.value(QLatin1String("name")).toString().trimmed();
+            if (prof.name.isEmpty() || prof.name.size() > 64) {
+                continue;
+            }
+            if (pObj.value(QLatin1String("outputs")).isArray()) {
+                for (const QJsonValue& ov : pObj.value(QLatin1String("outputs")).toArray()) {
+                    if (!ov.isObject()) {
+                        continue;
+                    }
+                    OutputConfigEntry entry;
+                    if (parseOutputEntryObj(ov.toObject(), entry)) {
+                        prof.outputs.push_back(std::move(entry));
+                    }
+                }
+            }
+            next.displayProfiles.push_back(std::move(prof));
         }
     }
 
@@ -1729,6 +1910,59 @@ bool PhosphorConfigManager::reload()
             }
         }
     }
+    // 15. Window behavior and titlebar actions (Tier 2D).
+    if (root.contains(QLatin1String("windows"))) {
+        const QJsonValue winVal = root.value(QLatin1String("windows"));
+        if (!winVal.isObject()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-object windows section";
+        } else {
+            const QJsonObject wObj = winVal.toObject();
+            auto parseTbAct = [&](QLatin1String key, TitlebarAction& dst) {
+                if (wObj.value(key).isString()) {
+                    const QByteArray raw = wObj.value(key).toString().trimmed().toLower().toUtf8();
+                    TitlebarAction parsed = TitlebarAction::None;
+                    if (parseTitlebarAction(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                            parsed)) {
+                        dst = parsed;
+                    }
+                }
+            };
+            parseTbAct(QLatin1String("titlebarDoubleClick"), next.windowBehavior.titlebarDoubleClick);
+            parseTbAct(QLatin1String("titlebarMiddleClick"), next.windowBehavior.titlebarMiddleClick);
+            parseTbAct(QLatin1String("titlebarWheelUp"), next.windowBehavior.titlebarWheelUp);
+            parseTbAct(QLatin1String("titlebarWheelDown"), next.windowBehavior.titlebarWheelDown);
+            if (wObj.value(QLatin1String("floatingPlacement")).isString()) {
+                const QByteArray raw =
+                    wObj.value(QLatin1String("floatingPlacement")).toString().trimmed().toLower().toUtf8();
+                FloatingPlacementPolicy fp = FloatingPlacementPolicy::Cascade;
+                if (parseFloatingPlacementPolicy(
+                        std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), fp)) {
+                    next.windowBehavior.floatingPlacement = fp;
+                }
+            }
+            if (wObj.contains(QLatin1String("resizeBorderPx"))) {
+                (void)parseClampedInt(wObj.value(QLatin1String("resizeBorderPx")), 0, 32,
+                                      next.windowBehavior.resizeBorderPx);
+            }
+            if (wObj.contains(QLatin1String("snapResistancePx"))) {
+                (void)parseClampedInt(wObj.value(QLatin1String("snapResistancePx")), 0, 64,
+                                      next.windowBehavior.snapResistancePx);
+            }
+            if (wObj.value(QLatin1String("inactiveDimStrength")).isDouble()) {
+                const double d = wObj.value(QLatin1String("inactiveDimStrength")).toDouble();
+                if (std::isfinite(d)) {
+                    next.windowBehavior.inactiveDimStrength = static_cast<float>(std::clamp(d, 0.0, 0.85));
+                }
+            }
+            if (wObj.contains(QLatin1String("inactiveDimDurationMs"))) {
+                std::int32_t ms = 160;
+                if (parseClampedInt(wObj.value(QLatin1String("inactiveDimDurationMs")), 0, 2000, ms)) {
+                    next.windowBehavior.inactiveDimDurationMs = static_cast<std::uint32_t>(ms);
+                }
+            }
+        }
+    }
+
     if (root.value(QLatin1String("configWatchReload")).isBool()) {
         next.configWatchReload = root.value(QLatin1String("configWatchReload")).toBool();
     }
@@ -1741,7 +1975,12 @@ bool PhosphorConfigManager::reload()
 
 bool PhosphorConfigManager::applyOutputConfig(Compositor& compositor, OutputId outputId) const
 {
-    if (m_data.outputs.empty() || !outputId.isValid()) {
+    return applyOutputConfigInternal(compositor, outputId, /*applyMirror=*/true);
+}
+
+bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, OutputId outputId, bool applyMirror) const
+{
+    if (!outputId.isValid()) {
         return false;
     }
     const OutputHot* const oh = compositor.outputs().hot(outputId);
@@ -1749,11 +1988,99 @@ bool PhosphorConfigManager::applyOutputConfig(Compositor& compositor, OutputId o
     if (!oh || !oc) {
         return false;
     }
+    const std::vector<OutputConfigEntry>* sourceEntries = &m_data.outputs;
+    if (!m_data.activeDisplayProfile.isEmpty()) {
+        for (const DisplayProfileConfig& prof : m_data.displayProfiles) {
+            if (prof.name == m_data.activeDisplayProfile) {
+                sourceEntries = &prof.outputs;
+                break;
+            }
+        }
+    }
     const OutputConfigEntry* const entry =
-        findMatchingOutputEntry(m_data.outputs, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
+        findMatchingOutputEntry(*sourceEntries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
                                 QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
     if (!entry) {
-        return false;
+        // Apply new-output fallback rule if configured (placement only once per output so reloads never leapfrog).
+        const NewOutputFallbackConfig& fb = m_data.newOutputFallback;
+        if (!fb.configured) {
+            return false;
+        }
+        bool appliedFallback = false;
+        if (fb.scale.has_value()) {
+            (void)compositor.setOutputScale(outputId, *fb.scale);
+            appliedFallback = true;
+        }
+        if (fb.transform.has_value()) {
+            (void)compositor.setOutputTransform(outputId, *fb.transform);
+            appliedFallback = true;
+        }
+        if (fb.vrr.has_value()) {
+            (void)compositor.setOutputVrrMode(outputId, *fb.vrr);
+            appliedFallback = true;
+        }
+        if (fb.hdr.has_value()) {
+            (void)compositor.setOutputHdr(outputId, *fb.hdr);
+            appliedFallback = true;
+        }
+        const auto placedKey = std::make_pair(reinterpret_cast<std::uintptr_t>(&compositor), outputId.raw);
+        if (!m_fallbackPlacedOutputs.contains(placedKey)) {
+            if (fb.placement == QLatin1String("mirror-primary")) {
+                const OutputId prim = compositor.primaryOutput();
+                if (prim.isValid() && prim != outputId) {
+                    (void)compositor.setOutputMirror(outputId, prim);
+                    m_fallbackPlacedOutputs.insert(placedKey);
+                    appliedFallback = true;
+                }
+            } else if (fb.placement == QLatin1String("right") || fb.placement == QLatin1String("left")
+                       || fb.placement == QLatin1String("above") || fb.placement == QLatin1String("below")) {
+                bool hasOther = false;
+                std::int32_t minX = std::numeric_limits<std::int32_t>::max();
+                std::int32_t minY = std::numeric_limits<std::int32_t>::max();
+                std::int32_t maxRight = std::numeric_limits<std::int32_t>::min();
+                std::int32_t maxBottom = std::numeric_limits<std::int32_t>::min();
+                for (const OutputId oid : compositor.outputs().ids()) {
+                    if (oid == outputId) {
+                        continue;
+                    }
+                    if (const OutputHot* const other = compositor.outputs().hot(oid); other && other->enabled) {
+                        hasOther = true;
+                        minX = std::min(minX, other->logicalGeometry.x);
+                        minY = std::min(minY, other->logicalGeometry.y);
+                        maxRight = std::max(maxRight, other->logicalGeometry.x + other->logicalGeometry.width);
+                        maxBottom = std::max(maxBottom, other->logicalGeometry.y + other->logicalGeometry.height);
+                    }
+                }
+                if (hasOther) {
+                    const OutputHot* const curHot = compositor.outputs().hot(outputId);
+                    const std::int32_t curW = curHot ? std::max(1, curHot->logicalGeometry.width) : 1920;
+                    const std::int32_t curH = curHot ? std::max(1, curHot->logicalGeometry.height) : 1080;
+                    std::int32_t targetX = 0;
+                    std::int32_t targetY = 0;
+                    if (fb.placement == QLatin1String("right")) {
+                        targetX = maxRight;
+                        targetY = minY;
+                    } else if (fb.placement == QLatin1String("left")) {
+                        targetX = minX - curW;
+                        targetY = minY;
+                    } else if (fb.placement == QLatin1String("above")) {
+                        targetX = minX;
+                        targetY = minY - curH;
+                    } else {
+                        targetX = minX;
+                        targetY = maxBottom;
+                    }
+                    (void)compositor.setOutputPosition(outputId, targetX, targetY);
+                    m_fallbackPlacedOutputs.insert(placedKey);
+                    appliedFallback = true;
+                }
+            }
+        }
+        return appliedFallback;
+    }
+
+    for (const OutputModeInfo& cm : entry->customModes) {
+        (void)compositor.addCustomOutputMode(outputId, cm.width, cm.height, cm.refreshMilliHz);
     }
 
     const bool nextEnabled = entry->enabled.value_or(oh->enabled);
@@ -1816,12 +2143,39 @@ bool PhosphorConfigManager::applyOutputConfig(Compositor& compositor, OutputId o
     if (entry->x.has_value() && entry->y.has_value()) {
         (void)compositor.setOutputPosition(outputId, *entry->x, *entry->y);
     }
+    if (entry->primary.value_or(false)) {
+        (void)compositor.setOutputPrimary(outputId);
+    }
+    if (applyMirror) {
+        if (!entry->mirrorOf.isEmpty()) {
+            const OutputId mirrorSrc = compositor.outputByName(entry->mirrorOf.toStdString());
+            if (mirrorSrc.isValid()) {
+                (void)compositor.setOutputMirror(outputId, mirrorSrc);
+            }
+        } else {
+            (void)compositor.setOutputMirror(outputId, OutputId{});
+        }
+    }
+    (void)compositor.setOutputVrrMode(outputId, entry->vrr);
+    (void)compositor.setOutputDirectScanout(outputId, entry->directScanout);
     if (entry->sdrBrightnessNits.has_value()) {
         (void)compositor.setOutputSdrBrightness(outputId, static_cast<float>(*entry->sdrBrightnessNits));
     }
     if (entry->hdr.has_value()) {
         (void)compositor.setOutputHdr(outputId, *entry->hdr);
     }
+    // Always apply resolved color management defaults for matched entries so switching profiles resets omitted fields
+    // while preserving EDID-probed HDR luminance when hdrMinLuminance/hdrMaxLuminance are omitted.
+    const OutputCold* const curOc = compositor.outputs().cold(outputId);
+    const std::string icc = entry->iccProfile.toStdString();
+    const std::string cs = entry->colorSpace.isEmpty() ? std::string("srgb") : entry->colorSpace.toStdString();
+    const std::int32_t bd = entry->bitDepth.value_or(8);
+    const float defaultMinLum = curOc ? curOc->edidHdrMinLuminanceNits : 0.0f;
+    const float defaultMaxLum = curOc ? curOc->edidHdrMaxLuminanceNits : 0.0f;
+    const float minLum = static_cast<float>(entry->hdrMinLuminance.value_or(static_cast<double>(defaultMinLum)));
+    const float maxLum = static_cast<float>(entry->hdrMaxLuminance.value_or(static_cast<double>(defaultMaxLum)));
+    const bool nl = entry->nightLight.value_or(true);
+    (void)compositor.setOutputColorManagement(outputId, icc, cs, bd, minLum, maxLum, nl);
     return true;
 }
 
@@ -1829,6 +2183,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
 {
     compositor.setDecorationMode(m_data.decorationMode);
     compositor.setDecorationStyle(m_data.decorationStyle);
+    compositor.setWindowBehaviorConfig(m_data.windowBehavior);
     if (m_data.hasTabIndicatorConfig) {
         compositor.setTabIndicatorConfig(m_data.tabIndicator);
     }
@@ -1838,7 +2193,54 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setAllowTearing(m_data.allowTearing);
     compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits));
     compositor.setGlobalHdr(m_data.hdr);
+
+    // Ordered multi-pass output application:
+    // 1. Classify matched vs unmatched outputs and clear mirrors on matched outputs first (prevents stale cycles when
+    //    swapping mirror direction A->B to B->A).
+    const std::vector<OutputConfigEntry>* sourceEntries = &m_data.outputs;
+    if (!m_data.activeDisplayProfile.isEmpty()) {
+        for (const DisplayProfileConfig& prof : m_data.displayProfiles) {
+            if (prof.name == m_data.activeDisplayProfile) {
+                sourceEntries = &prof.outputs;
+                break;
+            }
+        }
+    }
+    std::vector<std::pair<OutputId, const OutputConfigEntry*>> matchedOutputs;
+    std::vector<OutputId> unmatchedOutputs;
     for (const OutputId oid : compositor.outputs().ids()) {
+        const OutputCold* const oc = compositor.outputs().cold(oid);
+        if (!oc) {
+            continue;
+        }
+        const OutputConfigEntry* const entry =
+            findMatchingOutputEntry(*sourceEntries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
+                                    QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
+        if (entry) {
+            matchedOutputs.emplace_back(oid, entry);
+            (void)compositor.setOutputMirror(oid, OutputId{});
+        } else {
+            unmatchedOutputs.push_back(oid);
+        }
+    }
+    // 2. Apply matched outputs (mode, position, primary, color, VRR, direct scanout) without applying mirrors yet.
+    for (const auto& [oid, _entry] : matchedOutputs) {
+        (void)applyOutputConfigInternal(compositor, oid, /*applyMirror=*/false);
+    }
+    // 3. Apply mirrorOf links on enabled matched outputs now that all source positions are finalized.
+    for (const auto& [oid, entry] : matchedOutputs) {
+        if (!entry || (entry->enabled.has_value() && !*entry->enabled)) {
+            continue;
+        }
+        if (!entry->mirrorOf.isEmpty()) {
+            const OutputId mirrorSrc = compositor.outputByName(entry->mirrorOf.toStdString());
+            if (mirrorSrc.isValid()) {
+                (void)compositor.setOutputMirror(oid, mirrorSrc);
+            }
+        }
+    }
+    // 4. Apply new-output fallback to unmatched outputs after matched outputs & primary are configured.
+    for (const OutputId oid : unmatchedOutputs) {
         (void)applyOutputConfig(compositor, oid);
     }
     AccessibilityState nextAccessibility = m_data.accessibility;
@@ -1960,6 +2362,48 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     dec.insert(QStringLiteral("surfacePackPaths"), m_data.surfacePackPaths);
     dec.insert(QStringLiteral("loadedSurfacePacks"), m_loadedSurfacePacks);
     dec.insert(QStringLiteral("tabIndicator"), tabInd);
+    {
+        QStringList leftBtns;
+        for (std::uint8_t i = 0; i < std::min<std::uint8_t>(m_data.decorationStyle.leftButtonCount, 5u); ++i) {
+            if (m_data.decorationStyle.leftButtons[i] != SsdButton::None) {
+                leftBtns.append(QString::fromLatin1(ssdButtonName(m_data.decorationStyle.leftButtons[i])));
+            }
+        }
+        QStringList rightBtns;
+        for (std::uint8_t i = 0; i < std::min<std::uint8_t>(m_data.decorationStyle.rightButtonCount, 5u); ++i) {
+            if (m_data.decorationStyle.rightButtons[i] != SsdButton::None) {
+                rightBtns.append(QString::fromLatin1(ssdButtonName(m_data.decorationStyle.rightButtons[i])));
+            }
+        }
+        dec.insert(QStringLiteral("leftButtons"), leftBtns);
+        dec.insert(QStringLiteral("rightButtons"), rightBtns);
+        dec.insert(QStringLiteral("decorationTheme"), QString::fromStdString(m_data.decorationStyle.decorationTheme));
+        dec.insert(QStringLiteral("themeFollowsPalette"), m_data.decorationStyle.themeFollowsPalette);
+        QStringList themePaths;
+        themePaths.reserve(static_cast<qsizetype>(m_data.decorationStyle.themeSearchPaths.size()));
+        for (const std::string& p : m_data.decorationStyle.themeSearchPaths) {
+            themePaths.append(QString::fromStdString(p));
+        }
+        dec.insert(QStringLiteral("themeSearchPaths"), themePaths);
+    }
+
+    QVariantMap winMap;
+    winMap.insert(QStringLiteral("titlebarDoubleClick"),
+                  QString::fromLatin1(titlebarActionName(m_data.windowBehavior.titlebarDoubleClick)));
+    winMap.insert(QStringLiteral("titlebarMiddleClick"),
+                  QString::fromLatin1(titlebarActionName(m_data.windowBehavior.titlebarMiddleClick)));
+    winMap.insert(QStringLiteral("titlebarWheelUp"),
+                  QString::fromLatin1(titlebarActionName(m_data.windowBehavior.titlebarWheelUp)));
+    winMap.insert(QStringLiteral("titlebarWheelDown"),
+                  QString::fromLatin1(titlebarActionName(m_data.windowBehavior.titlebarWheelDown)));
+    winMap.insert(QStringLiteral("floatingPlacement"),
+                  QString::fromLatin1(floatingPlacementPolicyName(m_data.windowBehavior.floatingPlacement)));
+    winMap.insert(QStringLiteral("resizeBorderPx"), m_data.windowBehavior.resizeBorderPx);
+    winMap.insert(QStringLiteral("snapResistancePx"), m_data.windowBehavior.snapResistancePx);
+    winMap.insert(QStringLiteral("inactiveDimStrength"),
+                  static_cast<double>(m_data.windowBehavior.inactiveDimStrength));
+    winMap.insert(QStringLiteral("inactiveDimDurationMs"),
+                  static_cast<int>(m_data.windowBehavior.inactiveDimDurationMs));
 
     QVariantMap inp;
     inp.insert(QStringLiteral("focusPolicy"), focusPolicyName(m_data.focusPolicy));
@@ -2162,6 +2606,23 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     disp.insert(QStringLiteral("allowTearing"), m_data.allowTearing);
     disp.insert(QStringLiteral("hdr"), m_data.hdr);
     disp.insert(QStringLiteral("sdrBrightnessNits"), m_data.sdrBrightnessNits);
+    if (m_data.newOutputFallback.configured) {
+        QVariantMap fb;
+        fb.insert(QStringLiteral("placement"), m_data.newOutputFallback.placement);
+        if (m_data.newOutputFallback.scale.has_value()) {
+            fb.insert(QStringLiteral("scale"), *m_data.newOutputFallback.scale);
+        }
+        if (m_data.newOutputFallback.transform.has_value()) {
+            fb.insert(QStringLiteral("transform"), outputTransformName(*m_data.newOutputFallback.transform));
+        }
+        if (m_data.newOutputFallback.vrr.has_value()) {
+            fb.insert(QStringLiteral("vrr"), QString::fromLatin1(vrrModeName(*m_data.newOutputFallback.vrr)));
+        }
+        if (m_data.newOutputFallback.hdr.has_value()) {
+            fb.insert(QStringLiteral("hdr"), *m_data.newOutputFallback.hdr);
+        }
+        disp.insert(QStringLiteral("newOutputFallback"), fb);
+    }
 
     QVariantMap a11y;
     a11y.insert(QStringLiteral("zoom"), static_cast<double>(m_data.accessibility.zoomFactor));
@@ -2187,9 +2648,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     wsMap.insert(QStringLiteral("rows"), static_cast<int>(m_data.workspaces.rows));
     wsMap.insert(QStringLiteral("columns"), static_cast<int>(m_data.workspaces.columns));
 
-    QVariantList outputsList;
-    outputsList.reserve(static_cast<qsizetype>(m_data.outputs.size()));
-    for (const OutputConfigEntry& o : m_data.outputs) {
+    auto serializeOutputEntry = [](const OutputConfigEntry& o) -> QVariantMap {
         QVariantMap om;
         if (!o.name.isEmpty()) {
             om.insert(QStringLiteral("name"), o.name);
@@ -2205,6 +2664,12 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         }
         if (o.enabled.has_value()) {
             om.insert(QStringLiteral("enabled"), *o.enabled);
+        }
+        if (o.primary.has_value()) {
+            om.insert(QStringLiteral("primary"), *o.primary);
+        }
+        if (!o.mirrorOf.isEmpty()) {
+            om.insert(QStringLiteral("mirrorOf"), o.mirrorOf);
         }
         if (o.width.has_value() && o.height.has_value()) {
             om.insert(QStringLiteral("width"), *o.width);
@@ -2223,13 +2688,69 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         if (o.transform.has_value()) {
             om.insert(QStringLiteral("transform"), outputTransformName(*o.transform));
         }
+        if (o.vrr.has_value()) {
+            om.insert(QStringLiteral("vrr"), QString::fromLatin1(vrrModeName(*o.vrr)));
+        }
+        if (o.directScanout.has_value()) {
+            om.insert(QStringLiteral("directScanout"), *o.directScanout);
+        }
         if (o.hdr.has_value()) {
             om.insert(QStringLiteral("hdr"), *o.hdr);
         }
         if (o.sdrBrightnessNits.has_value()) {
             om.insert(QStringLiteral("sdrBrightnessNits"), *o.sdrBrightnessNits);
         }
-        outputsList.append(om);
+        if (!o.iccProfile.isEmpty()) {
+            om.insert(QStringLiteral("iccProfile"), o.iccProfile);
+        }
+        if (!o.colorSpace.isEmpty()) {
+            om.insert(QStringLiteral("colorSpace"), o.colorSpace);
+        }
+        if (o.bitDepth.has_value()) {
+            om.insert(QStringLiteral("bitDepth"), *o.bitDepth);
+        }
+        if (o.hdrMinLuminance.has_value()) {
+            om.insert(QStringLiteral("hdrMinLuminance"), *o.hdrMinLuminance);
+        }
+        if (o.hdrMaxLuminance.has_value()) {
+            om.insert(QStringLiteral("hdrMaxLuminance"), *o.hdrMaxLuminance);
+        }
+        if (o.nightLight.has_value()) {
+            om.insert(QStringLiteral("nightLight"), *o.nightLight);
+        }
+        if (!o.customModes.empty()) {
+            QVariantList modesList;
+            modesList.reserve(static_cast<qsizetype>(o.customModes.size()));
+            for (const OutputModeInfo& cm : o.customModes) {
+                modesList.append(QVariantMap{
+                    {QStringLiteral("width"), cm.width},
+                    {QStringLiteral("height"), cm.height},
+                    {QStringLiteral("refreshMilliHz"), cm.refreshMilliHz},
+                });
+            }
+            om.insert(QStringLiteral("customModes"), modesList);
+        }
+        return om;
+    };
+
+    QVariantList outputsList;
+    outputsList.reserve(static_cast<qsizetype>(m_data.outputs.size()));
+    for (const OutputConfigEntry& o : m_data.outputs) {
+        outputsList.append(serializeOutputEntry(o));
+    }
+
+    QVariantList profilesList;
+    profilesList.reserve(static_cast<qsizetype>(m_data.displayProfiles.size()));
+    for (const DisplayProfileConfig& prof : m_data.displayProfiles) {
+        QVariantList profOuts;
+        profOuts.reserve(static_cast<qsizetype>(prof.outputs.size()));
+        for (const OutputConfigEntry& o : prof.outputs) {
+            profOuts.append(serializeOutputEntry(o));
+        }
+        profilesList.append(QVariantMap{
+            {QStringLiteral("name"), prof.name},
+            {QStringLiteral("outputs"), profOuts},
+        });
     }
 
     QVariantMap gest;
@@ -2303,6 +2824,9 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     root.insert(QStringLiteral("privacy"), privMap);
     root.insert(QStringLiteral("render"), renMap);
     root.insert(QStringLiteral("startup"), startMap);
+    root.insert(QStringLiteral("windows"), winMap);
+    root.insert(QStringLiteral("displayProfiles"), profilesList);
+    root.insert(QStringLiteral("activeDisplayProfile"), m_data.activeDisplayProfile);
     root.insert(QStringLiteral("workspaces"), wsMap);
     root.insert(QStringLiteral("xwayland"), xw);
     root.insert(QStringLiteral("session"), sess);
@@ -2338,12 +2862,27 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
 
     const QJsonObject root = doc.object();
     const QStringList knownKeys{
-        QStringLiteral("decorations"), QStringLiteral("input"),      QStringLiteral("cursor"),
-        QStringLiteral("binds"),       QStringLiteral("switches"),   QStringLiteral("gestures"),
-        QStringLiteral("xwayland"),    QStringLiteral("session"),    QStringLiteral("startup"),
-        QStringLiteral("privacy"),     QStringLiteral("render"),     QStringLiteral("effects"),
-        QStringLiteral("display"),     QStringLiteral("outputs"),    QStringLiteral("accessibility"),
-        QStringLiteral("plugins"),     QStringLiteral("workspaces"), QStringLiteral("configWatchReload"),
+        QStringLiteral("decorations"),
+        QStringLiteral("windows"),
+        QStringLiteral("input"),
+        QStringLiteral("cursor"),
+        QStringLiteral("binds"),
+        QStringLiteral("switches"),
+        QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),
+        QStringLiteral("session"),
+        QStringLiteral("startup"),
+        QStringLiteral("privacy"),
+        QStringLiteral("render"),
+        QStringLiteral("effects"),
+        QStringLiteral("display"),
+        QStringLiteral("outputs"),
+        QStringLiteral("displayProfiles"),
+        QStringLiteral("activeDisplayProfile"),
+        QStringLiteral("accessibility"),
+        QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),
+        QStringLiteral("configWatchReload"),
     };
     for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
         if (!knownKeys.contains(it.key())) {
@@ -2353,22 +2892,28 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
     }
 
     const QStringList objectSections{
-        QStringLiteral("decorations"), QStringLiteral("input"),      QStringLiteral("cursor"),
-        QStringLiteral("gestures"),    QStringLiteral("xwayland"),   QStringLiteral("session"),
-        QStringLiteral("startup"),     QStringLiteral("privacy"),    QStringLiteral("render"),
-        QStringLiteral("effects"),     QStringLiteral("display"),    QStringLiteral("accessibility"),
-        QStringLiteral("plugins"),     QStringLiteral("workspaces"),
+        QStringLiteral("decorations"),   QStringLiteral("windows"),  QStringLiteral("input"),
+        QStringLiteral("cursor"),        QStringLiteral("gestures"), QStringLiteral("xwayland"),
+        QStringLiteral("session"),       QStringLiteral("startup"),  QStringLiteral("privacy"),
+        QStringLiteral("render"),        QStringLiteral("effects"),  QStringLiteral("display"),
+        QStringLiteral("accessibility"), QStringLiteral("plugins"),  QStringLiteral("workspaces"),
     };
     for (const QString& key : objectSections) {
         if (root.contains(key) && !root.value(key).isObject()) {
             addDiag(errors, key, QStringLiteral("error"), QStringLiteral("Expected a JSON object."));
         }
     }
-    const QStringList arraySections{QStringLiteral("binds"), QStringLiteral("switches"), QStringLiteral("outputs")};
+    const QStringList arraySections{QStringLiteral("binds"), QStringLiteral("switches"), QStringLiteral("outputs"),
+                                    QStringLiteral("displayProfiles")};
     for (const QString& key : arraySections) {
         if (root.contains(key) && !root.value(key).isArray()) {
             addDiag(errors, key, QStringLiteral("error"), QStringLiteral("Expected a JSON array."));
         }
+    }
+    if (root.contains(QLatin1String("activeDisplayProfile"))
+        && !root.value(QLatin1String("activeDisplayProfile")).isString()) {
+        addDiag(errors, QStringLiteral("activeDisplayProfile"), QStringLiteral("error"),
+                QStringLiteral("Expected a profile name string."));
     }
     if (root.contains(QLatin1String("configWatchReload")) && !root.value(QLatin1String("configWatchReload")).isBool()) {
         addDiag(errors, QStringLiteral("configWatchReload"), QStringLiteral("error"),
@@ -2665,6 +3210,171 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
         }
     }
 
+    if (root.value(QLatin1String("windows")).isObject()) {
+        const QJsonObject wObj = root.value(QLatin1String("windows")).toObject();
+        for (const QLatin1String key : {QLatin1String("titlebarDoubleClick"), QLatin1String("titlebarMiddleClick"),
+                                        QLatin1String("titlebarWheelUp"), QLatin1String("titlebarWheelDown")}) {
+            if (wObj.contains(key)) {
+                TitlebarAction act = TitlebarAction::None;
+                const QJsonValue v = wObj.value(key);
+                if (!v.isString() || !parseTitlebarAction(v.toString().trimmed().toLower().toStdString(), act)) {
+                    addDiag(errors, QStringLiteral("windows.") + key, QStringLiteral("error"),
+                            QStringLiteral("Invalid titlebar action."));
+                }
+            }
+        }
+        if (wObj.contains(QLatin1String("floatingPlacement"))) {
+            FloatingPlacementPolicy fp = FloatingPlacementPolicy::Cascade;
+            const QJsonValue v = wObj.value(QLatin1String("floatingPlacement"));
+            if (!v.isString() || !parseFloatingPlacementPolicy(v.toString().trimmed().toLower().toStdString(), fp)) {
+                addDiag(errors, QStringLiteral("windows.floatingPlacement"), QStringLiteral("error"),
+                        QStringLiteral("Invalid floating window placement policy."));
+            }
+        }
+        for (const QLatin1String key : {QLatin1String("resizeBorderPx"), QLatin1String("snapResistancePx"),
+                                        QLatin1String("inactiveDimStrength"), QLatin1String("inactiveDimDurationMs")}) {
+            if (wObj.contains(key)) {
+                const QJsonValue v = wObj.value(key);
+                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
+                    addDiag(errors, QStringLiteral("windows.") + key, QStringLiteral("error"),
+                            QStringLiteral("Expected a finite number."));
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("decorations")).isObject()) {
+        const QJsonObject dObj = root.value(QLatin1String("decorations")).toObject();
+        for (const QLatin1String key : {QLatin1String("leftButtons"), QLatin1String("rightButtons")}) {
+            if (dObj.contains(key)) {
+                const QJsonValue v = dObj.value(key);
+                if (!v.isArray()) {
+                    addDiag(errors, QStringLiteral("decorations.") + key, QStringLiteral("error"),
+                            QStringLiteral("Expected an array of titlebar button names."));
+                } else {
+                    const QJsonArray arr = v.toArray();
+                    for (int i = 0; i < arr.size(); ++i) {
+                        SsdButton btn = SsdButton::None;
+                        const QJsonValue item = arr.at(i);
+                        if (!item.isString()
+                            || !parseSsdButton(item.toString().trimmed().toLower().toStdString(), btn)) {
+                            addDiag(errors, QStringLiteral("decorations.%1[%2]").arg(key).arg(i),
+                                    QStringLiteral("error"), QStringLiteral("Invalid titlebar button name."));
+                        }
+                    }
+                }
+            }
+        }
+        if (dObj.contains(QLatin1String("decorationTheme"))
+            && !dObj.value(QLatin1String("decorationTheme")).isString()) {
+            addDiag(errors, QStringLiteral("decorations.decorationTheme"), QStringLiteral("error"),
+                    QStringLiteral("Expected a decoration theme identifier string."));
+        }
+        if (dObj.contains(QLatin1String("themeFollowsPalette"))
+            && !dObj.value(QLatin1String("themeFollowsPalette")).isBool()) {
+            addDiag(errors, QStringLiteral("decorations.themeFollowsPalette"), QStringLiteral("error"),
+                    QStringLiteral("Expected a boolean value."));
+        }
+        if (dObj.contains(QLatin1String("themeSearchPaths"))) {
+            const QJsonValue v = dObj.value(QLatin1String("themeSearchPaths"));
+            if (!v.isArray()) {
+                addDiag(errors, QStringLiteral("decorations.themeSearchPaths"), QStringLiteral("error"),
+                        QStringLiteral("Expected an array of directory paths."));
+            } else {
+                const QJsonArray arr = v.toArray();
+                for (int i = 0; i < arr.size(); ++i) {
+                    if (!arr.at(i).isString()) {
+                        addDiag(errors, QStringLiteral("decorations.themeSearchPaths[%1]").arg(i),
+                                QStringLiteral("error"), QStringLiteral("Expected a directory path string."));
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("display")).isObject()) {
+        const QJsonObject dispObj = root.value(QLatin1String("display")).toObject();
+        if (dispObj.contains(QLatin1String("newOutputFallback"))) {
+            const QJsonValue fbVal = dispObj.value(QLatin1String("newOutputFallback"));
+            if (!fbVal.isObject()) {
+                addDiag(errors, QStringLiteral("display.newOutputFallback"), QStringLiteral("error"),
+                        QStringLiteral("Expected a JSON object."));
+            } else {
+                const QJsonObject fbObj = fbVal.toObject();
+                if (fbObj.contains(QLatin1String("placement"))) {
+                    const QJsonValue pv = fbObj.value(QLatin1String("placement"));
+                    const QString pl = pv.toString().trimmed().toLower();
+                    if (!pv.isString()
+                        || (pl != QLatin1String("right") && pl != QLatin1String("left") && pl != QLatin1String("above")
+                            && pl != QLatin1String("below") && pl != QLatin1String("mirror-primary"))) {
+                        addDiag(errors, QStringLiteral("display.newOutputFallback.placement"), QStringLiteral("error"),
+                                QStringLiteral("Expected right, left, above, below, or mirror-primary."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("scale"))) {
+                    const QJsonValue sv = fbObj.value(QLatin1String("scale"));
+                    if (!sv.isDouble() || !std::isfinite(sv.toDouble()) || sv.toDouble() < 0.1
+                        || sv.toDouble() > 16.0) {
+                        addDiag(errors, QStringLiteral("display.newOutputFallback.scale"), QStringLiteral("error"),
+                                QStringLiteral("Expected a finite scale factor in [0.1, 16.0]."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("transform"))) {
+                    std::int32_t tr = 0;
+                    if (!parseOutputTransformValue(fbObj.value(QLatin1String("transform")), tr)) {
+                        addDiag(errors, QStringLiteral("display.newOutputFallback.transform"), QStringLiteral("error"),
+                                QStringLiteral("Invalid output transform."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("vrr"))) {
+                    VrrMode vm = VrrMode::Off;
+                    const QJsonValue vv = fbObj.value(QLatin1String("vrr"));
+                    if (!vv.isString() || !parseVrrMode(vv.toString().trimmed().toLower().toStdString(), vm)) {
+                        addDiag(errors, QStringLiteral("display.newOutputFallback.vrr"), QStringLiteral("error"),
+                                QStringLiteral("Invalid VRR mode."));
+                    }
+                }
+                if (fbObj.contains(QLatin1String("hdr")) && !fbObj.value(QLatin1String("hdr")).isBool()) {
+                    addDiag(errors, QStringLiteral("display.newOutputFallback.hdr"), QStringLiteral("error"),
+                            QStringLiteral("Expected a boolean value."));
+                }
+            }
+        }
+    }
+
+    if (root.value(QLatin1String("displayProfiles")).isArray()) {
+        const QJsonArray profArr = root.value(QLatin1String("displayProfiles")).toArray();
+        for (int i = 0; i < profArr.size(); ++i) {
+            const QString pPath = QStringLiteral("displayProfiles[%1]").arg(i);
+            const QJsonValue pv = profArr.at(i);
+            if (!pv.isObject()) {
+                addDiag(errors, pPath, QStringLiteral("error"), QStringLiteral("Expected a JSON object."));
+                continue;
+            }
+            const QJsonObject pObj = pv.toObject();
+            const QJsonValue nv = pObj.value(QLatin1String("name"));
+            if (!nv.isString() || nv.toString().trimmed().isEmpty() || nv.toString().trimmed().size() > 64) {
+                addDiag(errors, pPath + QStringLiteral(".name"), QStringLiteral("error"),
+                        QStringLiteral("Profile name must be a non-empty string up to 64 characters."));
+            }
+            if (pObj.contains(QLatin1String("outputs"))) {
+                const QJsonValue ov = pObj.value(QLatin1String("outputs"));
+                if (!ov.isArray()) {
+                    addDiag(errors, pPath + QStringLiteral(".outputs"), QStringLiteral("error"),
+                            QStringLiteral("Expected an array of output objects."));
+                } else {
+                    const QJsonArray oArr = ov.toArray();
+                    for (int j = 0; j < oArr.size(); ++j) {
+                        if (!oArr.at(j).isObject()) {
+                            addDiag(errors, QStringLiteral("%1.outputs[%2]").arg(pPath).arg(j), QStringLiteral("error"),
+                                    QStringLiteral("Expected a JSON object."));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     QVariantMap out;
     out.insert(QStringLiteral("valid"), errors.isEmpty());
     out.insert(QStringLiteral("path"), sourceLabel);
@@ -2744,7 +3454,12 @@ QVariantMap PhosphorConfigManager::configSchema()
     QVariantMap props;
     props.insert(
         QStringLiteral("decorations"),
-        prop(QStringLiteral("object"), QStringLiteral("Window decoration mode, borders, corners, and shadows.")));
+        prop(QStringLiteral("object"),
+             QStringLiteral("Window decoration mode, borders, corners, shadows, buttons, and SVG theme packs.")));
+    props.insert(QStringLiteral("windows"),
+                 prop(QStringLiteral("object"),
+                      QStringLiteral("Titlebar click/wheel actions, floating placement, resize border, snap "
+                                     "resistance, and inactive dimming.")));
     props.insert(
         QStringLiteral("input"),
         prop(QStringLiteral("object"), QStringLiteral("Focus policy, XKB keyboard, libinput devices, and overrides.")));
@@ -2779,9 +3494,14 @@ QVariantMap PhosphorConfigManager::configSchema()
     props.insert(
         QStringLiteral("display"),
         prop(QStringLiteral("object"), QStringLiteral("Global VRR, tearing, HDR, and SDR brightness policy.")));
-    props.insert(QStringLiteral("outputs"),
-                 prop(QStringLiteral("array"),
-                      QStringLiteral("Per-output persisted modes, positions, scales, transforms, and HDR.")));
+    props.insert(
+        QStringLiteral("outputs"),
+        prop(QStringLiteral("array"),
+             QStringLiteral("Per-output persisted modes, positions, scales, transforms, VRR, ICC/color, and HDR.")));
+    props.insert(QStringLiteral("displayProfiles"),
+                 prop(QStringLiteral("array"), QStringLiteral("Named multi-monitor display layout profiles.")));
+    props.insert(QStringLiteral("activeDisplayProfile"),
+                 prop(QStringLiteral("string"), QStringLiteral("Active named display profile (empty uses outputs).")));
     props.insert(QStringLiteral("accessibility"),
                  prop(QStringLiteral("object"), QStringLiteral("Screen zoom, invert, grayscale, and reduced motion.")));
     props.insert(QStringLiteral("plugins"),

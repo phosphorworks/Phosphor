@@ -8,8 +8,8 @@
             "Id": "outputs",
             "Name": "Outputs",
             "Icon": "video-display",
-            "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "hdr", "edid"],
-            "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness", "connectedOutputs", "savedOutputs"]
+            "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "hdr", "edid", "mirror", "primary", "profile", "icc", "color", "night light", "modeline"],
+            "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness", "monitorArrangement", "displayProfiles", "connectedOutputs", "savedOutputs"]
         },
         {
             "Id": "input",
@@ -43,8 +43,8 @@
             "Id": "decorations",
             "Name": "Decorations",
             "Icon": "preferences-desktop-theme",
-            "Keywords": ["decoration", "titlebar", "compact", "border", "corner", "shadow", "color", "tab", "ssd", "csd"],
-            "Anchors": ["decorationMode", "ssdEnabled", "compactTitlebar", "titleBarHeight", "borderWidth", "cornerRadius", "decorationColors", "shadowEnabled", "tabIndicator"]
+            "Keywords": ["decoration", "titlebar", "compact", "border", "corner", "shadow", "color", "tab", "ssd", "csd", "theme", "svg", "button", "pin", "shade", "placement", "snap", "dim"],
+            "Anchors": ["decorationMode", "ssdEnabled", "compactTitlebar", "titleBarHeight", "borderWidth", "cornerRadius", "decorationTheme", "titlebarButtons", "windowBehavior", "decorationColors", "shadowEnabled", "tabIndicator"]
         },
         {
             "Id": "effects",
@@ -109,6 +109,8 @@
         {"Page": "outputs", "Anchor": "vrrMode", "Title": "Variable refresh rate", "Keywords": ["vrr", "freesync", "adaptive sync", "refresh"]},
         {"Page": "outputs", "Anchor": "allowTearing", "Title": "Allow tearing", "Keywords": ["tearing", "vsync", "async flip", "latency"]},
         {"Page": "outputs", "Anchor": "hdr", "Title": "HDR output", "Keywords": ["hdr", "pq", "brightness", "color"]},
+        {"Page": "outputs", "Anchor": "monitorArrangement", "Title": "Monitor arrangement", "Keywords": ["arrange", "monitor", "position", "layout", "drag", "snap"]},
+        {"Page": "outputs", "Anchor": "displayProfiles", "Title": "Display profiles and new monitors", "Keywords": ["profile", "dock", "laptop", "fallback", "mirror", "hotplug"]},
         {"Page": "outputs", "Anchor": "savedOutputs", "Title": "Saved output configurations", "Keywords": ["output", "monitor", "edid", "persist", "layout"]},
         {"Page": "input", "Anchor": "focusPolicy", "Title": "Window focus policy", "Keywords": ["focus", "click", "follow mouse", "sloppy"]},
         {"Page": "input", "Anchor": "warpMouseToFocus", "Title": "Warp pointer to focused window", "Keywords": ["warp", "cursor", "pointer", "focus"]},
@@ -127,6 +129,9 @@
         {"Page": "gestures", "Anchor": "hotCorners", "Title": "Screen hot corners", "Keywords": ["hot corner", "screen edge", "overview", "corner"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
         {"Page": "decorations", "Anchor": "cornerRadius", "Title": "Window corner radius", "Keywords": ["corner", "radius", "rounded", "border"]},
+        {"Page": "decorations", "Anchor": "decorationTheme", "Title": "SVG decoration theme pack", "Keywords": ["theme", "svg", "9-slice", "window decoration", "palette"]},
+        {"Page": "decorations", "Anchor": "titlebarButtons", "Title": "Titlebar buttons and actions", "Keywords": ["titlebar", "button", "close", "maximize", "minimize", "pin", "shade", "double click", "middle click", "scroll"]},
+        {"Page": "decorations", "Anchor": "windowBehavior", "Title": "Floating window placement and behavior", "Keywords": ["floating", "placement", "cascade", "smart", "center", "resize border", "snap", "dim", "inactive"]},
         {"Page": "decorations", "Anchor": "tabIndicator", "Title": "Scrolling tab indicator", "Keywords": ["tab", "indicator", "chips", "bar", "scrolling"]},
         {"Page": "effects", "Anchor": "animationsEnabled", "Title": "Compositor animations", "Keywords": ["animation", "motion", "transition", "duration"]},
         {"Page": "effects", "Anchor": "blurEnabled", "Title": "Backdrop blur", "Keywords": ["blur", "kawase", "glass", "frost", "noise"]},

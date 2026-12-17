@@ -1050,14 +1050,30 @@ private Q_SLOTS:
                  QStringLiteral("SN-001"));
 
         // Display policy apply pushes VRR + tearing live and persists both display and outputs to config.json.
-        outputsCtrl.setVrrMode(QStringLiteral("fullscreen"));
+        outputsCtrl.setVrrMode(QStringLiteral("on-demand"));
         outputsCtrl.setAllowTearing(true);
         outputsCtrl.setHdr(true);
         outputsCtrl.setSdrBrightnessNits(250.0);
         outputsCtrl.apply();
-        QTRY_COMPARE_WITH_TIMEOUT(comp.vrrMode(), VrrMode::Fullscreen, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(comp.vrrMode(), VrrMode::OnDemand, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.allowTearing(), true, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(configMgr.data().outputs.size(), std::size_t{1}, 2000);
+
+        // Live per-output Tier 2D actions via OutputsPageController IPC.
+        outputsCtrl.applyOutputVrr(QStringLiteral("HEADLESS-1"), QStringLiteral("fullscreen"));
+        QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().hot(oid)->vrrOverride.has_value()
+                                     && *comp.outputs().hot(oid)->vrrOverride == VrrMode::Fullscreen,
+                                 2000);
+        outputsCtrl.applyOutputDirectScanout(QStringLiteral("HEADLESS-1"), QStringLiteral("off"));
+        QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().hot(oid)->directScanoutOverride.has_value()
+                                     && !*comp.outputs().hot(oid)->directScanoutOverride,
+                                 2000);
+        outputsCtrl.applyOutputColorManagement(QStringLiteral("HEADLESS-1"), QStringLiteral("/tmp/live.icc"),
+                                               QStringLiteral("icc"), 10, 0.05, 800.0, false);
+        QTRY_COMPARE_WITH_TIMEOUT(comp.outputs().hot(oid)->bitDepth, 10, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(comp.outputs().hot(oid)->nightLightEnabled, false, 2000);
+        outputsCtrl.addOutputCustomMode(QStringLiteral("HEADLESS-1"), 1600, 900, 75000);
+        QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().cold(oid)->modes.size() >= 3, 2000);
 
         // Accessibility live apply round-trip and live zoom reset decoupled from staged config.
         a11yCtrl.setZoomFactor(2.0);
@@ -1164,6 +1180,191 @@ private Q_SLOTS:
         router.unregisterTarget(QStringLiteral("config"), &configTarget);
         router.unregisterTarget(QStringLiteral("outputs"), &outputsTarget);
         sessionMgr.stop();
+    }
+
+    void tier2dOutputsAndDecorationsControllers()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath(QStringLiteral("config.json"));
+
+        // Seed unknown keys in both decorations and windows to verify preservation.
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(R"json({
+                "decorations": {"customUnknownDec": "keep"},
+                "windows": {"customUnknownWin": 99}
+            })json");
+        }
+
+        // Create a discoverable SVG decoration theme pack in a custom theme folder.
+        const QString themeRoot = dir.filePath(QStringLiteral("themes"));
+        const QString packDir = QDir(themeRoot).filePath(QStringLiteral("aurora-svg"));
+        QVERIFY(QDir().mkpath(packDir));
+        {
+            QFile mf(QDir(packDir).filePath(QStringLiteral("manifest.json")));
+            QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            mf.write(R"json({"id": "aurora-svg", "name": "Aurora SVG", "description": "Glow frame"})json");
+        }
+
+        PhosphorConfigStore store(cfgPath, nullptr);
+
+        // 1. OutputsPageController: display profiles, new-output fallback, on-demand VRR, extended saved output fields.
+        {
+            OutputsPageController outCtrl(QStringLiteral("phosphor:outputs"), &store, nullptr);
+            outCtrl.setVrrMode(QStringLiteral("on-demand"));
+            outCtrl.setFallbackPlacement(QStringLiteral("mirror-primary"));
+            outCtrl.setFallbackScale(1.5);
+            outCtrl.setFallbackVrr(QStringLiteral("fullscreen"));
+            outCtrl.setFallbackHdr(QStringLiteral("on"));
+            QVERIFY(outCtrl.upsertSavedOutput(QVariantMap{
+                {QStringLiteral("name"), QStringLiteral("DP-1")},
+                {QStringLiteral("primary"), true},
+                {QStringLiteral("vrr"), QStringLiteral("on-demand")},
+                {QStringLiteral("directScanout"), false},
+                {QStringLiteral("colorSpace"), QStringLiteral("display-p3")},
+                {QStringLiteral("bitDepth"), 10},
+                {QStringLiteral("nightLight"), false},
+            }));
+            QVERIFY(outCtrl.saveDisplayProfile(QStringLiteral("DeskDock")));
+            QCOMPARE(outCtrl.activeDisplayProfile(), QStringLiteral("DeskDock"));
+            QCOMPARE(outCtrl.displayProfiles().size(), 1);
+            QVERIFY(outCtrl.isDirty());
+            outCtrl.apply();
+            QVERIFY(!outCtrl.isDirty());
+
+            // Reload into a fresh controller and verify full persistence.
+            OutputsPageController reloaded(QStringLiteral("phosphor:outputs"), &store, nullptr);
+            QCOMPARE(reloaded.vrrMode(), QStringLiteral("on-demand"));
+            QCOMPARE(reloaded.fallbackPlacement(), QStringLiteral("mirror-primary"));
+            QVERIFY(std::abs(reloaded.fallbackScale() - 1.5) < 1e-3);
+            QCOMPARE(reloaded.fallbackVrr(), QStringLiteral("fullscreen"));
+            QCOMPARE(reloaded.fallbackHdr(), QStringLiteral("on"));
+            QCOMPARE(reloaded.activeDisplayProfile(), QStringLiteral("DeskDock"));
+            QCOMPARE(reloaded.displayProfiles().size(), 1);
+            QCOMPARE(reloaded.savedOutputs().size(), 1);
+            QCOMPARE(reloaded.savedOutputs().first().toMap().value(QStringLiteral("bitDepth")).toInt(), 10);
+
+            // Remove profile clears activeDisplayProfile and persists cleanly.
+            QVERIFY(reloaded.removeDisplayProfile(QStringLiteral("DeskDock")));
+            QCOMPARE(reloaded.activeDisplayProfile(), QString());
+            reloaded.discard();
+            QCOMPARE(reloaded.displayProfiles().size(), 1);
+        }
+
+        // 2. DecorationsPageController: SVG theme discovery, titlebar buttons, window behavior, unknown-key
+        // preservation.
+        {
+            DecorationsPageController decCtrl(QStringLiteral("phosphor:decorations"), &store);
+            QVERIFY(decCtrl.addThemeSearchPath(themeRoot));
+            bool foundAurora = false;
+            for (const QVariant& item : decCtrl.availableDecorationThemes()) {
+                if (item.toMap().value(QStringLiteral("id")).toString() == QLatin1String("aurora-svg")) {
+                    foundAurora = true;
+                }
+            }
+            QVERIFY(foundAurora);
+
+            decCtrl.setDecorationTheme(QStringLiteral("aurora-svg"));
+            decCtrl.setThemeFollowsPalette(false);
+            QVERIFY(decCtrl.addTitlebarButton(QStringLiteral("left"), QStringLiteral("pin")));
+            QVERIFY(decCtrl.addTitlebarButton(QStringLiteral("right"), QStringLiteral("shade")));
+            QVERIFY(decCtrl.moveTitlebarButton(QStringLiteral("right"), 3, -1));
+            QVERIFY(decCtrl.moveTitlebarButtonToOtherSide(QStringLiteral("left"), 0));
+            QVERIFY(decCtrl.rightButtons().contains(QStringLiteral("pin")));
+            decCtrl.setTitlebarDoubleClick(QStringLiteral("maximize"));
+            decCtrl.setTitlebarMiddleClick(QStringLiteral("minimize"));
+            decCtrl.setTitlebarWheelUp(QStringLiteral("shade"));
+            decCtrl.setTitlebarWheelDown(QStringLiteral("lower"));
+            decCtrl.setFloatingPlacement(QStringLiteral("smart"));
+            decCtrl.setResizeBorderPx(14);
+            decCtrl.setSnapResistancePx(22);
+            decCtrl.setInactiveDimStrength(0.4);
+            decCtrl.setInactiveDimDurationMs(240);
+            decCtrl.apply();
+            QVERIFY(!decCtrl.isDirty());
+
+            QJsonObject root;
+            QString err;
+            QVERIFY(store.readRoot(root, err));
+            QCOMPARE(
+                root.value(QLatin1String("decorations")).toObject().value(QLatin1String("customUnknownDec")).toString(),
+                QStringLiteral("keep"));
+            QCOMPARE(root.value(QLatin1String("windows")).toObject().value(QLatin1String("customUnknownWin")).toInt(),
+                     99);
+            QCOMPARE(
+                root.value(QLatin1String("decorations")).toObject().value(QLatin1String("decorationTheme")).toString(),
+                QStringLiteral("aurora-svg"));
+            QCOMPARE(
+                root.value(QLatin1String("windows")).toObject().value(QLatin1String("floatingPlacement")).toString(),
+                QStringLiteral("smart"));
+
+            DecorationsPageController decReloaded(QStringLiteral("phosphor:decorations"), &store);
+            QCOMPARE(decReloaded.decorationTheme(), QStringLiteral("aurora-svg"));
+            QCOMPARE(decReloaded.themeFollowsPalette(), false);
+            QCOMPARE(decReloaded.titlebarDoubleClick(), QStringLiteral("maximize"));
+            QCOMPARE(decReloaded.titlebarMiddleClick(), QStringLiteral("minimize"));
+            QCOMPARE(decReloaded.floatingPlacement(), QStringLiteral("smart"));
+            QCOMPARE(decReloaded.resizeBorderPx(), 14);
+            QCOMPARE(decReloaded.snapResistancePx(), 22);
+            QVERIFY(std::abs(decReloaded.inactiveDimStrength() - 0.4) < 1e-3);
+            QCOMPARE(decReloaded.inactiveDimDurationMs(), 240);
+
+            decReloaded.resetToDefaults();
+            QCOMPARE(decReloaded.decorationTheme(), QString());
+            QCOMPARE(decReloaded.titlebarDoubleClick(), QStringLiteral("shade"));
+            QCOMPARE(decReloaded.floatingPlacement(), QStringLiteral("cascade"));
+        }
+
+        // 3. Offline CompatibilityPageController validation accepts Tier 2D top-level keys with zero warnings,
+        //    and rejects invalid Tier 2D windows / newOutputFallback values.
+        {
+            CompatibilityPageController compat(QStringLiteral("phosphor:compatibility"), &store, nullptr);
+            compat.validateConfig();
+            QCOMPARE(compat.validationValid(), true);
+            QCOMPARE(compat.validationDiagnostics().size(), 0);
+
+            const QString badPath = dir.filePath(QStringLiteral("bad-tier2d.json"));
+            QFile bf(badPath);
+            QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            bf.write(R"json({
+                "windows": {"floatingPlacement": "diagonal", "resizeBorderPx": "bad"},
+                "display": {"newOutputFallback": {"placement": "diagonal"}}
+            })json");
+            bf.close();
+            PhosphorConfigStore badStore(badPath, nullptr);
+            CompatibilityPageController badCompat(QStringLiteral("phosphor:compatibility"), &badStore, nullptr);
+            badCompat.validateConfig();
+            QCOMPARE(badCompat.validationValid(), false);
+            QVERIFY(badCompat.validationDiagnostics().size() >= 3);
+        }
+
+        // 4. Reverting newOutputFallback to defaults removes managed keys while preserving transform/unknown keys.
+        {
+            const QString fbPath = dir.filePath(QStringLiteral("fb-preserve.json"));
+            QFile ff(fbPath);
+            QVERIFY(ff.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            ff.write(R"json({
+                "display": {
+                    "newOutputFallback": {"placement": "below", "transform": "90", "customFb": 7}
+                }
+            })json");
+            ff.close();
+            PhosphorConfigStore fbStore(fbPath, nullptr);
+            OutputsPageController fbCtrl(QStringLiteral("phosphor:outputs"), &fbStore, nullptr);
+            fbCtrl.resetToDefaults();
+            QVERIFY(fbCtrl.isDirty());
+            fbCtrl.apply();
+            QJsonObject root;
+            QString err;
+            QVERIFY(fbStore.readRoot(root, err));
+            const QJsonObject fbObj =
+                root.value(QLatin1String("display")).toObject().value(QLatin1String("newOutputFallback")).toObject();
+            QVERIFY(!fbObj.contains(QLatin1String("placement")));
+            QCOMPARE(fbObj.value(QLatin1String("transform")).toString(), QStringLiteral("90"));
+            QCOMPARE(fbObj.value(QLatin1String("customFb")).toInt(), 7);
+        }
     }
 };
 

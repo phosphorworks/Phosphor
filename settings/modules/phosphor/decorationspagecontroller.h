@@ -8,6 +8,7 @@
 #include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
 
 namespace Phosphor::ControlModule {
 
@@ -15,7 +16,7 @@ class PhosphorConfigStore;
 
 /**
  * Controller for the Decorations page (`phosphor:decorations`), editing the
- * `decorations` section of Phosphor's config.json.
+ * `decorations` and `windows` sections of Phosphor's config.json.
  */
 class DecorationsPageController final : public PhosphorControl::PageController
 {
@@ -39,6 +40,21 @@ class DecorationsPageController final : public PhosphorControl::PageController
     Q_PROPERTY(QString borderPack READ borderPack WRITE setBorderPack NOTIFY valuesChanged)
     Q_PROPERTY(QString shadowPack READ shadowPack WRITE setShadowPack NOTIFY valuesChanged)
     Q_PROPERTY(QStringList surfacePackPaths READ surfacePackPaths NOTIFY valuesChanged)
+    Q_PROPERTY(QString decorationTheme READ decorationTheme WRITE setDecorationTheme NOTIFY valuesChanged)
+    Q_PROPERTY(bool themeFollowsPalette READ themeFollowsPalette WRITE setThemeFollowsPalette NOTIFY valuesChanged)
+    Q_PROPERTY(QStringList themeSearchPaths READ themeSearchPaths NOTIFY valuesChanged)
+    Q_PROPERTY(QVariantList availableDecorationThemes READ availableDecorationThemes NOTIFY themeOptionsChanged)
+    Q_PROPERTY(QStringList leftButtons READ leftButtons NOTIFY valuesChanged)
+    Q_PROPERTY(QStringList rightButtons READ rightButtons NOTIFY valuesChanged)
+    Q_PROPERTY(QString titlebarDoubleClick READ titlebarDoubleClick WRITE setTitlebarDoubleClick NOTIFY valuesChanged)
+    Q_PROPERTY(QString titlebarMiddleClick READ titlebarMiddleClick WRITE setTitlebarMiddleClick NOTIFY valuesChanged)
+    Q_PROPERTY(QString titlebarWheelUp READ titlebarWheelUp WRITE setTitlebarWheelUp NOTIFY valuesChanged)
+    Q_PROPERTY(QString titlebarWheelDown READ titlebarWheelDown WRITE setTitlebarWheelDown NOTIFY valuesChanged)
+    Q_PROPERTY(QString floatingPlacement READ floatingPlacement WRITE setFloatingPlacement NOTIFY valuesChanged)
+    Q_PROPERTY(int resizeBorderPx READ resizeBorderPx WRITE setResizeBorderPx NOTIFY valuesChanged)
+    Q_PROPERTY(int snapResistancePx READ snapResistancePx WRITE setSnapResistancePx NOTIFY valuesChanged)
+    Q_PROPERTY(double inactiveDimStrength READ inactiveDimStrength WRITE setInactiveDimStrength NOTIFY valuesChanged)
+    Q_PROPERTY(int inactiveDimDurationMs READ inactiveDimDurationMs WRITE setInactiveDimDurationMs NOTIFY valuesChanged)
     Q_PROPERTY(bool tabIndicatorEnabled READ tabIndicatorEnabled WRITE setTabIndicatorEnabled NOTIFY valuesChanged)
     Q_PROPERTY(QString tabIndicatorStyle READ tabIndicatorStyle WRITE setTabIndicatorStyle NOTIFY valuesChanged)
     Q_PROPERTY(QString tabIndicatorEdge READ tabIndicatorEdge WRITE setTabIndicatorEdge NOTIFY valuesChanged)
@@ -68,6 +84,14 @@ class DecorationsPageController final : public PhosphorControl::PageController
     Q_PROPERTY(int maxTabIndicatorThicknessPx READ maxTabIndicatorThicknessPx CONSTANT)
     Q_PROPERTY(int minTabIndicatorChipRadiusPx READ minTabIndicatorChipRadiusPx CONSTANT)
     Q_PROPERTY(int maxTabIndicatorChipRadiusPx READ maxTabIndicatorChipRadiusPx CONSTANT)
+    Q_PROPERTY(int minResizeBorderPx READ minResizeBorderPx CONSTANT)
+    Q_PROPERTY(int maxResizeBorderPx READ maxResizeBorderPx CONSTANT)
+    Q_PROPERTY(int minSnapResistancePx READ minSnapResistancePx CONSTANT)
+    Q_PROPERTY(int maxSnapResistancePx READ maxSnapResistancePx CONSTANT)
+    Q_PROPERTY(int minInactiveDimPercent READ minInactiveDimPercent CONSTANT)
+    Q_PROPERTY(int maxInactiveDimPercent READ maxInactiveDimPercent CONSTANT)
+    Q_PROPERTY(int minInactiveDimDurationMs READ minInactiveDimDurationMs CONSTANT)
+    Q_PROPERTY(int maxInactiveDimDurationMs READ maxInactiveDimDurationMs CONSTANT)
 
 public:
     DecorationsPageController(const QString& id, PhosphorConfigStore* store, QObject* parent = nullptr);
@@ -130,6 +154,53 @@ public:
     Q_INVOKABLE bool addSurfacePackPath(const QString& path);
     Q_INVOKABLE bool removeSurfacePackPath(int index);
 
+    [[nodiscard]] QString decorationTheme() const;
+    void setDecorationTheme(const QString& themeId);
+
+    [[nodiscard]] bool themeFollowsPalette() const noexcept;
+    void setThemeFollowsPalette(bool follows);
+
+    [[nodiscard]] QStringList themeSearchPaths() const;
+    Q_INVOKABLE bool addThemeSearchPath(const QString& path);
+    Q_INVOKABLE bool removeThemeSearchPath(int index);
+
+    [[nodiscard]] QVariantList availableDecorationThemes() const;
+    Q_INVOKABLE void refreshDecorationThemes();
+
+    [[nodiscard]] QStringList leftButtons() const;
+    [[nodiscard]] QStringList rightButtons() const;
+    Q_INVOKABLE bool addTitlebarButton(const QString& side, const QString& button);
+    Q_INVOKABLE bool removeTitlebarButton(const QString& side, int index);
+    Q_INVOKABLE bool moveTitlebarButton(const QString& side, int index, int delta);
+    Q_INVOKABLE bool moveTitlebarButtonToOtherSide(const QString& side, int index);
+
+    [[nodiscard]] QString titlebarDoubleClick() const;
+    void setTitlebarDoubleClick(const QString& action);
+
+    [[nodiscard]] QString titlebarMiddleClick() const;
+    void setTitlebarMiddleClick(const QString& action);
+
+    [[nodiscard]] QString titlebarWheelUp() const;
+    void setTitlebarWheelUp(const QString& action);
+
+    [[nodiscard]] QString titlebarWheelDown() const;
+    void setTitlebarWheelDown(const QString& action);
+
+    [[nodiscard]] QString floatingPlacement() const;
+    void setFloatingPlacement(const QString& policy);
+
+    [[nodiscard]] int resizeBorderPx() const noexcept;
+    void setResizeBorderPx(int px);
+
+    [[nodiscard]] int snapResistancePx() const noexcept;
+    void setSnapResistancePx(int px);
+
+    [[nodiscard]] double inactiveDimStrength() const noexcept;
+    void setInactiveDimStrength(double strength);
+
+    [[nodiscard]] int inactiveDimDurationMs() const noexcept;
+    void setInactiveDimDurationMs(int ms);
+
     [[nodiscard]] bool tabIndicatorEnabled() const noexcept;
     void setTabIndicatorEnabled(bool enabled);
 
@@ -172,6 +243,14 @@ public:
     [[nodiscard]] int maxTabIndicatorThicknessPx() const noexcept;
     [[nodiscard]] int minTabIndicatorChipRadiusPx() const noexcept;
     [[nodiscard]] int maxTabIndicatorChipRadiusPx() const noexcept;
+    [[nodiscard]] int minResizeBorderPx() const noexcept;
+    [[nodiscard]] int maxResizeBorderPx() const noexcept;
+    [[nodiscard]] int minSnapResistancePx() const noexcept;
+    [[nodiscard]] int maxSnapResistancePx() const noexcept;
+    [[nodiscard]] int minInactiveDimPercent() const noexcept;
+    [[nodiscard]] int maxInactiveDimPercent() const noexcept;
+    [[nodiscard]] int minInactiveDimDurationMs() const noexcept;
+    [[nodiscard]] int maxInactiveDimDurationMs() const noexcept;
 
     [[nodiscard]] bool isDirty() const override;
     [[nodiscard]] bool supportsReset() const override;
@@ -183,6 +262,7 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void valuesChanged();
+    void themeOptionsChanged();
 
 private:
     struct DecorationsState
@@ -206,6 +286,20 @@ private:
         QString borderPack = QStringLiteral("border");
         QString shadowPack = QStringLiteral("shadow");
         QStringList surfacePackPaths;
+        QString decorationTheme;
+        bool themeFollowsPalette = true;
+        QStringList themeSearchPaths;
+        QStringList leftButtons;
+        QStringList rightButtons{QStringLiteral("minimize"), QStringLiteral("maximize"), QStringLiteral("close")};
+        QString titlebarDoubleClick = QStringLiteral("shade");
+        QString titlebarMiddleClick = QStringLiteral("none");
+        QString titlebarWheelUp = QStringLiteral("none");
+        QString titlebarWheelDown = QStringLiteral("none");
+        QString floatingPlacement = QStringLiteral("cascade");
+        int resizeBorderPx = 8;
+        int snapResistancePx = 12;
+        double inactiveDimStrength = 0.0;
+        int inactiveDimDurationMs = 160;
         bool tabIndicatorEnabled = true;
         QString tabIndicatorStyle = QStringLiteral("bar");
         QString tabIndicatorEdge = QStringLiteral("left");
@@ -217,6 +311,7 @@ private:
 
         bool operator==(const DecorationsState& other) const noexcept;
         bool tabIndicatorEquals(const DecorationsState& other) const noexcept;
+        bool windowsEquals(const DecorationsState& other) const noexcept;
     };
 
     [[nodiscard]] bool loadFromStore(DecorationsState& outState, QString& errorOut) const;
@@ -224,12 +319,16 @@ private:
     [[nodiscard]] static QString normalizeHexColor(const QString& color, const QString& fallback);
     [[nodiscard]] static QString normalizeTabStyle(const QString& style);
     [[nodiscard]] static QString normalizeTabEdge(const QString& edge);
+    [[nodiscard]] static QString normalizeButtonName(const QString& button);
+    [[nodiscard]] static QString normalizeTitlebarAction(const QString& action, const QString& fallback);
+    [[nodiscard]] static QString normalizeFloatingPlacement(const QString& policy);
     void setStaged(const DecorationsState& next);
     void updateDirty();
 
     QPointer<PhosphorConfigStore> m_store;
     DecorationsState m_saved;
     DecorationsState m_staged;
+    QVariantList m_availableThemes;
     bool m_dirty = false;
 };
 

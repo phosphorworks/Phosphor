@@ -20,7 +20,9 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Phosphor {
@@ -82,6 +84,8 @@ struct OutputConfigEntry
     QString serial;
 
     std::optional<bool> enabled;
+    std::optional<bool> primary;
+    QString mirrorOf;
     std::optional<std::int32_t> width;
     std::optional<std::int32_t> height;
     std::optional<std::int32_t> refreshMilliHz;
@@ -89,14 +93,40 @@ struct OutputConfigEntry
     std::optional<std::int32_t> y;
     std::optional<double> scale;
     std::optional<std::int32_t> transform;
+    std::optional<VrrMode> vrr;
+    std::optional<bool> directScanout;
     std::optional<bool> hdr;
     std::optional<double> sdrBrightnessNits;
+    QString iccProfile;
+    QString colorSpace;
+    std::optional<std::int32_t> bitDepth;
+    std::optional<double> hdrMinLuminance;
+    std::optional<double> hdrMaxLuminance;
+    std::optional<bool> nightLight;
+    std::vector<OutputModeInfo> customModes;
+};
+
+struct DisplayProfileConfig
+{
+    QString name;
+    std::vector<OutputConfigEntry> outputs;
+};
+
+struct NewOutputFallbackConfig
+{
+    bool configured = false;
+    QString placement = QStringLiteral("right"); ///< right, left, above, below, mirror-primary
+    std::optional<double> scale;
+    std::optional<std::int32_t> transform;
+    std::optional<VrrMode> vrr;
+    std::optional<bool> hdr;
 };
 
 struct PhosphorConfigData
 {
     DecorationMode decorationMode = DecorationMode::ServerSide;
     DecorationStyle decorationStyle{};
+    WindowBehaviorConfig windowBehavior{};
     TabIndicatorConfig tabIndicator{};
     bool hasTabIndicatorConfig = false;
     QString borderPackId = QStringLiteral("border");
@@ -137,6 +167,9 @@ struct PhosphorConfigData
     bool hdr = false;
     double sdrBrightnessNits = static_cast<double>(kDefaultSdrBrightnessNits);
     std::vector<OutputConfigEntry> outputs;
+    QString activeDisplayProfile;
+    std::vector<DisplayProfileConfig> displayProfiles;
+    NewOutputFallbackConfig newOutputFallback{};
     AccessibilityState accessibility{};
     PluginsConfig plugins{};
     WorkspaceGridConfig workspaces{};
@@ -206,6 +239,8 @@ public:
     [[nodiscard]] static QVariantMap configSchema();
 
 private:
+    bool applyOutputConfigInternal(Compositor& compositor, OutputId outputId, bool applyMirror) const;
+
     QString m_configPath;
     PhosphorConfigData m_data{};
     std::vector<ConfigBindEntry> m_cliBinds;
@@ -213,6 +248,7 @@ private:
     bool m_usingDefaults = true;
     bool m_hasLoadedValidConfig = false;
     QString m_lastError;
+    mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_fallbackPlacedOutputs;
 };
 
 } // namespace Phosphor

@@ -23,11 +23,12 @@ namespace Phosphor {
 struct PointerCursorState;
 struct SoftwareCursorState;
 
-/// Global Variable Refresh Rate policy (Phase 13a).
+/// Global and per-output Variable Refresh Rate policy (Phase 13a / Tier 2D).
 enum class VrrMode : std::uint8_t {
     Off = 0,
     Fullscreen = 1,
     On = 2,
+    OnDemand = 3,
 };
 
 /// Pointer constraint state mirrored onto a nested parent Wayland seat.
@@ -46,6 +47,8 @@ enum class HostPointerConstraint : std::uint8_t {
         return "fullscreen";
     case VrrMode::On:
         return "on";
+    case VrrMode::OnDemand:
+        return "on-demand";
     }
     return "off";
 }
@@ -81,6 +84,10 @@ enum class HostPointerConstraint : std::uint8_t {
     }
     if (eqLower(text, "on")) {
         outMode = VrrMode::On;
+        return true;
+    }
+    if (eqLower(text, "on-demand") || eqLower(text, "on_demand") || eqLower(text, "ondemand")) {
+        outMode = VrrMode::OnDemand;
         return true;
     }
     return false;
@@ -202,6 +209,12 @@ struct OutputHot
     WorkspaceId activeWorkspace;
     bool enabled = true;
     bool powerOn = true;
+    bool primary = false;
+    OutputId mirrorOf;
+    std::optional<VrrMode> vrrOverride;
+    std::optional<bool> directScanoutOverride;
+    std::int32_t bitDepth = 8;
+    bool nightLightEnabled = true;
     bool adaptiveSync = false;
     bool hdrCapable = false;
     bool hdrEnabled = false;
@@ -212,7 +225,7 @@ struct OutputHot
     ColorImageDescription colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
 };
 
-/// Cold per-output metadata (strings, EDID identifiers, modes, gamma LUT).
+/// Cold per-output metadata (strings, EDID identifiers, modes, gamma LUT, color profile).
 struct OutputCold
 {
     std::string name;
@@ -220,6 +233,10 @@ struct OutputCold
     std::string make;
     std::string model;
     std::string serial;
+    std::string iccProfilePath;
+    std::string colorSpace = "srgb";
+    float edidHdrMaxLuminanceNits = 0.0f;
+    float edidHdrMinLuminanceNits = 0.0f;
     std::vector<OutputModeInfo> modes;
     std::vector<std::uint16_t> gammaRed;
     std::vector<std::uint16_t> gammaGreen;

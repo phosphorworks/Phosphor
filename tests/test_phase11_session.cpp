@@ -10,6 +10,7 @@
 #include <gpu/Renderer.h>
 #include <ipc/BindsIpcTarget.h>
 #include <ipc/ConfigIpcTarget.h>
+#include <ipc/OutputsIpcTarget.h>
 #include <ipc/SessionIpcTarget.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 #include <session/SessionManager.h>
@@ -1811,6 +1812,220 @@ private Q_SLOTS:
 
         startupMgr.stop();
         mgr.stop();
+    }
+
+    void tier2dDisplaysProfilesAndWindowBehaviorConfig()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        OutputSpec s1{};
+        s1.name = "DP-1";
+        s1.make = "Phosphor";
+        s1.model = "Studio27";
+        s1.serial = "SN-2D-1";
+        s1.width = 2560;
+        s1.height = 1440;
+        s1.refreshMilliHz = 144000;
+        s1.scale = 1.0;
+        s1.x = 0;
+        s1.y = 0;
+
+        OutputSpec s2{};
+        s2.name = "HDMI-A-1";
+        s2.make = "Generic";
+        s2.model = "Travel15";
+        s2.serial = "SN-2D-2";
+        s2.width = 1920;
+        s2.height = 1080;
+        s2.refreshMilliHz = 60000;
+        s2.scale = 1.0;
+        s2.x = 0;
+        s2.y = 0;
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{s1, s2}), "phosphor-p11-tier2d"));
+        QCOMPARE(comp.outputs().size(), std::size_t{2});
+        const OutputId out1 = comp.outputByName("DP-1");
+        const OutputId out2 = comp.outputByName("HDMI-A-1");
+        QVERIFY(out1.isValid() && out2.isValid());
+
+        const QString cfgPath = dir.filePath(QStringLiteral("tier2d-config.json"));
+        QVERIFY(writeTextFile(cfgPath, R"json({
+            "display": {
+                "vrr": "on-demand",
+                "allowTearing": true,
+                "newOutputFallback": {
+                    "placement": "below",
+                    "scale": 1.25,
+                    "vrr": "fullscreen",
+                    "hdr": false
+                }
+            },
+            "activeDisplayProfile": "DeskDock",
+            "displayProfiles": [
+                {
+                    "name": "DeskDock",
+                    "outputs": [
+                        {
+                            "name": "DP-1",
+                            "serial": "SN-2D-1",
+                            "make": "Phosphor",
+                            "model": "Studio27",
+                            "primary": true,
+                            "vrr": "on",
+                            "directScanout": false,
+                            "colorSpace": "display-p3",
+                            "bitDepth": 10,
+                            "iccProfile": "/tmp/studio27.icc",
+                            "hdrMinLuminance": 0.05,
+                            "hdrMaxLuminance": 1000.0,
+                            "nightLight": false,
+                            "customModes": [{"width": 1920, "height": 1200, "refreshMilliHz": 75000}]
+                        }
+                    ]
+                }
+            ],
+            "decorations": {
+                "leftButtons": ["pin"],
+                "rightButtons": ["shade", "maximize", "close"],
+                "decorationTheme": "obsidian-svg",
+                "themeFollowsPalette": false,
+                "themeSearchPaths": ["/tmp/custom-decorations"]
+            },
+            "windows": {
+                "titlebarDoubleClick": "maximize",
+                "titlebarMiddleClick": "minimize",
+                "titlebarWheelUp": "shade",
+                "titlebarWheelDown": "lower",
+                "floatingPlacement": "smart",
+                "resizeBorderPx": 14,
+                "snapResistancePx": 20,
+                "inactiveDimStrength": 0.30,
+                "inactiveDimDurationMs": 220
+            }
+        })json"));
+
+        PhosphorConfigManager cfg(cfgPath);
+        QVERIFY(cfg.reload());
+        cfg.applyTo(comp);
+
+        QCOMPARE(comp.vrrMode(), VrrMode::OnDemand);
+        QCOMPARE(comp.primaryOutput(), out1);
+        const OutputHot* oh1 = comp.outputs().hot(out1);
+        const OutputCold* oc1 = comp.outputs().cold(out1);
+        QVERIFY(oh1 && oc1);
+        QVERIFY(oh1->vrrOverride.has_value() && *oh1->vrrOverride == VrrMode::On);
+        QVERIFY(oh1->directScanoutOverride.has_value() && *oh1->directScanoutOverride == false);
+        QCOMPARE(oh1->bitDepth, 10);
+        QCOMPARE(oh1->nightLightEnabled, false);
+        QCOMPARE(QString::fromStdString(oc1->colorSpace), QStringLiteral("display-p3"));
+        QCOMPARE(QString::fromStdString(oc1->iccProfilePath), QStringLiteral("/tmp/studio27.icc"));
+        bool foundCustomMode = false;
+        for (const OutputModeInfo& m : oc1->modes) {
+            if (m.width == 1920 && m.height == 1200 && m.refreshMilliHz == 75000) {
+                foundCustomMode = true;
+            }
+        }
+        QVERIFY(foundCustomMode);
+
+        // Unknown 2nd output received newOutputFallback ("below" DP-1, scale 1.25, VRR fullscreen).
+        const OutputHot* oh2 = comp.outputs().hot(out2);
+        QVERIFY(oh2 != nullptr);
+        QVERIFY(std::abs(oh2->fractionalScale - 1.25) < 1e-3);
+        QVERIFY(oh2->vrrOverride.has_value() && *oh2->vrrOverride == VrrMode::Fullscreen);
+        const std::int32_t initialOut2Y = oh2->logicalGeometry.y;
+        QCOMPARE(initialOut2Y, oh1->logicalGeometry.y + oh1->logicalGeometry.height);
+
+        // Reloading config must NOT leapfrog already-placed unmatched outputs.
+        cfg.applyTo(comp);
+        QCOMPARE(comp.outputs().hot(out2)->logicalGeometry.y, initialOut2Y);
+
+        // toVariantMap() exposes displayProfiles, display.newOutputFallback, and decorations.themeSearchPaths.
+        const QVariantMap vm = cfg.toVariantMap();
+        QCOMPARE(vm.value(QStringLiteral("displayProfiles")).toList().size(), 1);
+        QVERIFY(vm.value(QStringLiteral("display")).toMap().contains(QStringLiteral("newOutputFallback")));
+        QCOMPARE(vm.value(QStringLiteral("decorations"))
+                     .toMap()
+                     .value(QStringLiteral("themeSearchPaths"))
+                     .toStringList()
+                     .size(),
+                 1);
+
+        // Decorations & windows behavior applied to compositor.
+        QCOMPARE(comp.decorationStyle().leftButtonCount, std::uint8_t{1});
+        QCOMPARE(comp.decorationStyle().leftButtons[0], SsdButton::Pin);
+        QCOMPARE(comp.decorationStyle().rightButtonCount, std::uint8_t{3});
+        QCOMPARE(comp.decorationStyle().rightButtons[0], SsdButton::Shade);
+        QCOMPARE(QString::fromStdString(comp.decorationStyle().decorationTheme), QStringLiteral("obsidian-svg"));
+        QCOMPARE(comp.decorationStyle().themeFollowsPalette, false);
+        QCOMPARE(comp.windowBehaviorConfig().titlebarDoubleClick, TitlebarAction::Maximize);
+        QCOMPARE(comp.windowBehaviorConfig().titlebarMiddleClick, TitlebarAction::Minimize);
+        QCOMPARE(comp.windowBehaviorConfig().titlebarWheelUp, TitlebarAction::Shade);
+        QCOMPARE(comp.windowBehaviorConfig().titlebarWheelDown, TitlebarAction::Lower);
+        QCOMPARE(comp.windowBehaviorConfig().floatingPlacement, FloatingPlacementPolicy::Smart);
+        QCOMPARE(comp.windowBehaviorConfig().resizeBorderPx, 14);
+        QCOMPARE(comp.windowBehaviorConfig().snapResistancePx, 20);
+        QVERIFY(std::abs(comp.windowBehaviorConfig().inactiveDimStrength - 0.30f) < 1e-3f);
+        QCOMPARE(comp.windowBehaviorConfig().inactiveDimDurationMs, std::uint32_t{220});
+
+        // OutputsIpcTarget live verbs: setPrimary, setMirror (valid + cycle/self rejection), VRR, directScanout, color,
+        // custom mode.
+        OutputsIpcTarget outTarget(&comp, nullptr, nullptr);
+        QVERIFY(outTarget.setPrimary(QStringLiteral("HDMI-A-1")));
+        QCOMPARE(comp.primaryOutput(), out2);
+        QVERIFY(!outTarget.setMirror(QStringLiteral("DP-1"), QStringLiteral("DP-1")));
+        QVERIFY(outTarget.setMirror(QStringLiteral("HDMI-A-1"), QStringLiteral("DP-1")));
+        QCOMPARE(comp.outputs().hot(out2)->mirrorOf, out1);
+        // Moving mirror source propagates position to mirroring output.
+        QVERIFY(comp.setOutputPosition(out1, 120, 40));
+        QCOMPARE(comp.outputs().hot(out2)->logicalGeometry.x, 120);
+        QCOMPARE(comp.outputs().hot(out2)->logicalGeometry.y, 40);
+        QVERIFY(!outTarget.setMirror(QStringLiteral("DP-1"), QStringLiteral("HDMI-A-1"))); // cycle rejected
+        QVERIFY(outTarget.setMirror(QStringLiteral("HDMI-A-1"), QString())); // clear mirror
+        QVERIFY(!comp.outputs().hot(out2)->mirrorOf.isValid());
+
+        // Invalid colorSpace and min > max rejected by IPC.
+        QVERIFY(!outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), QString(), QStringLiteral("bogus-cs"), 8, 0.0,
+                                              0.0, true));
+        QVERIFY(!outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), QString(), QStringLiteral("srgb"), 8, 50.0,
+                                              10.0, true));
+
+        QVERIFY(outTarget.setOutputVrr(QStringLiteral("DP-1"), QStringLiteral("inherit")));
+        QVERIFY(!comp.outputs().hot(out1)->vrrOverride.has_value());
+        QVERIFY(outTarget.setOutputDirectScanout(QStringLiteral("DP-1"), QStringLiteral("on")));
+        QVERIFY(comp.outputs().hot(out1)->directScanoutOverride.has_value()
+                && *comp.outputs().hot(out1)->directScanoutOverride);
+        QVERIFY(outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), QStringLiteral("/tmp/t.icc"),
+                                             QStringLiteral("icc"), 10, 0.1, 600.0, false));
+        QVERIFY(outTarget.addCustomMode(QStringLiteral("HDMI-A-1"), 1600, 900, 72000));
+
+        const QVariantList listed = outTarget.list();
+        QCOMPARE(listed.size(), 2);
+        bool sawHdmi = false;
+        for (const QVariant& v : listed) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("name")).toString() == QLatin1String("HDMI-A-1")) {
+                sawHdmi = true;
+                QCOMPARE(m.value(QStringLiteral("primary")).toBool(), true);
+                QCOMPARE(m.value(QStringLiteral("colorSpace")).toString(), QStringLiteral("icc"));
+                QCOMPARE(m.value(QStringLiteral("bitDepth")).toInt(), 10);
+                QCOMPARE(m.value(QStringLiteral("nightLight")).toBool(), false);
+            }
+        }
+        QVERIFY(sawHdmi);
+
+        // Structured validation and schema parity for Tier 2D sections.
+        const QVariantMap valRes = cfg.validateFile(cfgPath);
+        QCOMPARE(valRes.value(QStringLiteral("valid")).toBool(), true);
+        QCOMPARE(valRes.value(QStringLiteral("warnings")).toList().size(), 0);
+        const QVariantMap schemaProps =
+            PhosphorConfigManager::configSchema().value(QStringLiteral("properties")).toMap();
+        QVERIFY(schemaProps.contains(QStringLiteral("windows")));
+        QVERIFY(schemaProps.contains(QStringLiteral("displayProfiles")));
+        QVERIFY(schemaProps.contains(QStringLiteral("activeDisplayProfile")));
+
+        comp.shutdown();
     }
 
 private:

@@ -7,8 +7,13 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
+#include <QStandardPaths>
+#include <QVariantMap>
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +31,16 @@ constexpr int kMinShadowRadius = 0;
 constexpr int kMaxShadowRadius = 128;
 constexpr int kMinShadowOffset = -64;
 constexpr int kMaxShadowOffset = 64;
+constexpr int kMinResizeBorderPx = 0;
+constexpr int kMaxResizeBorderPx = 32;
+constexpr int kMinSnapResistancePx = 0;
+constexpr int kMaxSnapResistancePx = 64;
+constexpr int kMinInactiveDimPercent = 0;
+constexpr int kMaxInactiveDimPercent = 85;
+constexpr int kMinInactiveDimDurationMs = 0;
+constexpr int kMaxInactiveDimDurationMs = 2000;
+constexpr int kMaxButtonsPerSide = 5;
+constexpr qint64 kMaxManifestBytes = 256 * 1024;
 
 [[nodiscard]] bool isHexDigit(QChar ch) noexcept
 {
@@ -45,6 +60,16 @@ bool DecorationsPageController::DecorationsState::tabIndicatorEquals(const Decor
         && tabIndicatorChipRadiusPx == other.tabIndicatorChipRadiusPx;
 }
 
+bool DecorationsPageController::DecorationsState::windowsEquals(const DecorationsState& other) const noexcept
+{
+    return titlebarDoubleClick == other.titlebarDoubleClick && titlebarMiddleClick == other.titlebarMiddleClick
+        && titlebarWheelUp == other.titlebarWheelUp && titlebarWheelDown == other.titlebarWheelDown
+        && floatingPlacement == other.floatingPlacement && resizeBorderPx == other.resizeBorderPx
+        && snapResistancePx == other.snapResistancePx
+        && std::abs(inactiveDimStrength - other.inactiveDimStrength) < 1e-3
+        && inactiveDimDurationMs == other.inactiveDimDurationMs;
+}
+
 bool DecorationsPageController::DecorationsState::operator==(const DecorationsState& other) const noexcept
 {
     return mode == other.mode && enabled == other.enabled && compact == other.compact
@@ -55,7 +80,10 @@ bool DecorationsPageController::DecorationsState::operator==(const DecorationsSt
         && shadowEnabled == other.shadowEnabled && shadowRadius == other.shadowRadius
         && shadowOffsetX == other.shadowOffsetX && shadowOffsetY == other.shadowOffsetY
         && shadowColor == other.shadowColor && borderPack == other.borderPack && shadowPack == other.shadowPack
-        && surfacePackPaths == other.surfacePackPaths && tabIndicatorEquals(other);
+        && surfacePackPaths == other.surfacePackPaths && decorationTheme == other.decorationTheme
+        && themeFollowsPalette == other.themeFollowsPalette && themeSearchPaths == other.themeSearchPaths
+        && leftButtons == other.leftButtons && rightButtons == other.rightButtons && windowsEquals(other)
+        && tabIndicatorEquals(other);
 }
 
 DecorationsPageController::DecorationsPageController(const QString& id, PhosphorConfigStore* store, QObject* parent)
@@ -68,6 +96,7 @@ DecorationsPageController::DecorationsPageController(const QString& id, Phosphor
         m_saved = initial;
     }
     m_staged = m_saved;
+    refreshDecorationThemes();
 }
 
 QString DecorationsPageController::decorationMode() const
@@ -318,6 +347,401 @@ bool DecorationsPageController::removeSurfacePackPath(int index)
     return true;
 }
 
+QString DecorationsPageController::decorationTheme() const
+{
+    return m_staged.decorationTheme;
+}
+
+void DecorationsPageController::setDecorationTheme(const QString& themeId)
+{
+    DecorationsState next = m_staged;
+    next.decorationTheme = themeId.trimmed();
+    setStaged(next);
+    refreshDecorationThemes();
+}
+
+bool DecorationsPageController::themeFollowsPalette() const noexcept
+{
+    return m_staged.themeFollowsPalette;
+}
+
+void DecorationsPageController::setThemeFollowsPalette(bool follows)
+{
+    DecorationsState next = m_staged;
+    next.themeFollowsPalette = follows;
+    setStaged(next);
+}
+
+QStringList DecorationsPageController::themeSearchPaths() const
+{
+    return m_staged.themeSearchPaths;
+}
+
+bool DecorationsPageController::addThemeSearchPath(const QString& path)
+{
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
+    }
+    const QString cleaned = QDir::cleanPath(trimmed);
+    if (cleaned.isEmpty() || m_staged.themeSearchPaths.contains(cleaned)) {
+        return false;
+    }
+    DecorationsState next = m_staged;
+    next.themeSearchPaths.append(cleaned);
+    setStaged(next);
+    refreshDecorationThemes();
+    return true;
+}
+
+bool DecorationsPageController::removeThemeSearchPath(int index)
+{
+    if (index < 0 || index >= m_staged.themeSearchPaths.size()) {
+        return false;
+    }
+    DecorationsState next = m_staged;
+    next.themeSearchPaths.removeAt(index);
+    setStaged(next);
+    refreshDecorationThemes();
+    return true;
+}
+
+QVariantList DecorationsPageController::availableDecorationThemes() const
+{
+    return m_availableThemes;
+}
+
+void DecorationsPageController::refreshDecorationThemes()
+{
+    QVariantList result;
+    result.append(QVariantMap{
+        {QStringLiteral("id"), QString()},
+        {QStringLiteral("name"), QCoreApplication::translate("phosphor", "Built-in")},
+        {QStringLiteral("description"),
+         QCoreApplication::translate("phosphor", "Procedural vector chrome using active decoration colors.")},
+    });
+
+    // Match discoverDecorationThemePacks() precedence: custom themeSearchPaths first, then XDG data dirs + /usr/share.
+    QStringList roots;
+    for (const QString& extra : m_staged.themeSearchPaths) {
+        const QString cleaned = QDir::cleanPath(extra.trimmed());
+        if (!cleaned.isEmpty() && !roots.contains(cleaned)) {
+            roots.append(cleaned);
+        }
+    }
+    const QString userData = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (!userData.isEmpty()) {
+        const QString cand = QDir(userData).filePath(QStringLiteral("phosphor-works/decorations"));
+        if (!roots.contains(cand)) {
+            roots.append(cand);
+        }
+    }
+    for (const QString& base : QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation)) {
+        const QString cand = QDir(base).filePath(QStringLiteral("phosphor-works/decorations"));
+        if (!roots.contains(cand)) {
+            roots.append(cand);
+        }
+    }
+    const QString usrShare = QStringLiteral("/usr/share/phosphor-works/decorations");
+    if (!roots.contains(usrShare)) {
+        roots.append(usrShare);
+    }
+
+    auto readPackFromDir = [](const QString& dirPath, QVariantMap& outEntry, QString& outId) -> bool {
+        const QFileInfo dirFi(dirPath);
+        if (!dirFi.exists() || !dirFi.isDir()) {
+            return false;
+        }
+        const QString canonRoot = dirFi.canonicalFilePath();
+        if (canonRoot.isEmpty()) {
+            return false;
+        }
+        const QFileInfo manifestFi(QDir(canonRoot).filePath(QStringLiteral("manifest.json")));
+        if (!manifestFi.exists() || !manifestFi.isFile()) {
+            return false;
+        }
+        const QString canonManifest = manifestFi.canonicalFilePath();
+        const bool contained = (canonRoot == QLatin1String("/"))
+            ? canonManifest.startsWith(QLatin1Char('/'))
+            : (canonManifest == canonRoot || canonManifest.startsWith(canonRoot + QLatin1Char('/')));
+        if (!contained) {
+            return false;
+        }
+        QFile f(canonManifest);
+        if (!f.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        const QByteArray raw = f.read(kMaxManifestBytes + 1);
+        if (raw.isEmpty() || raw.size() > kMaxManifestBytes) {
+            return false;
+        }
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            return false;
+        }
+        const QJsonObject obj = doc.object();
+        QString packId = obj.value(QLatin1String("id")).toString().trimmed();
+        if (packId.isEmpty()) {
+            packId = QFileInfo(canonRoot).fileName().trimmed();
+        }
+        if (packId.isEmpty() || packId.size() > 128) {
+            return false;
+        }
+        QString packName = obj.value(QLatin1String("name")).toString().trimmed();
+        if (packName.isEmpty()) {
+            packName = packId;
+        }
+        outId = packId;
+        outEntry = QVariantMap{
+            {QStringLiteral("id"), packId},
+            {QStringLiteral("name"), packName},
+            {QStringLiteral("description"), obj.value(QLatin1String("description")).toString().trimmed()},
+            {QStringLiteral("surfaceShaderPack"), obj.value(QLatin1String("surfaceShaderPack")).toString().trimmed()},
+        };
+        return true;
+    };
+
+    QStringList seenIds;
+    for (const QString& rootPath : roots) {
+        const QDir rootDir(rootPath);
+        if (!rootDir.exists()) {
+            continue;
+        }
+        const QFileInfoList entries = rootDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo& fi : entries) {
+            QVariantMap entry;
+            QString packId;
+            if (!readPackFromDir(fi.absoluteFilePath(), entry, packId) || seenIds.contains(packId)) {
+                continue;
+            }
+            seenIds.append(packId);
+            result.append(entry);
+        }
+    }
+
+    if (!m_staged.decorationTheme.isEmpty() && !seenIds.contains(m_staged.decorationTheme)) {
+        QVariantMap absEntry;
+        QString absId;
+        if (QDir::isAbsolutePath(m_staged.decorationTheme)
+            && readPackFromDir(m_staged.decorationTheme, absEntry, absId)) {
+            absEntry.insert(QStringLiteral("id"), m_staged.decorationTheme);
+            result.append(absEntry);
+        } else {
+            result.append(QVariantMap{
+                {QStringLiteral("id"), m_staged.decorationTheme},
+                {QStringLiteral("name"),
+                 QCoreApplication::translate("phosphor", "%1 (not installed)").arg(m_staged.decorationTheme)},
+                {QStringLiteral("description"),
+                 QCoreApplication::translate("phosphor",
+                                             "Configured decoration theme pack not found in search paths.")},
+            });
+        }
+    }
+
+    if (m_availableThemes != result) {
+        m_availableThemes = result;
+        Q_EMIT themeOptionsChanged();
+    }
+}
+
+QStringList DecorationsPageController::leftButtons() const
+{
+    return m_staged.leftButtons;
+}
+
+QStringList DecorationsPageController::rightButtons() const
+{
+    return m_staged.rightButtons;
+}
+
+bool DecorationsPageController::addTitlebarButton(const QString& side, const QString& button)
+{
+    const QString normBtn = normalizeButtonName(button);
+    if (normBtn.isEmpty()) {
+        return false;
+    }
+    const bool isLeft = (side.trimmed().toLower() == QLatin1String("left"));
+    const bool isRight = (side.trimmed().toLower() == QLatin1String("right"));
+    if (!isLeft && !isRight) {
+        return false;
+    }
+    DecorationsState next = m_staged;
+    QStringList& target = isLeft ? next.leftButtons : next.rightButtons;
+    if (target.size() >= kMaxButtonsPerSide || target.contains(normBtn)) {
+        return false;
+    }
+    target.append(normBtn);
+    setStaged(next);
+    return true;
+}
+
+bool DecorationsPageController::removeTitlebarButton(const QString& side, int index)
+{
+    const bool isLeft = (side.trimmed().toLower() == QLatin1String("left"));
+    const bool isRight = (side.trimmed().toLower() == QLatin1String("right"));
+    if (!isLeft && !isRight) {
+        return false;
+    }
+    DecorationsState next = m_staged;
+    QStringList& target = isLeft ? next.leftButtons : next.rightButtons;
+    if (index < 0 || index >= target.size()) {
+        return false;
+    }
+    target.removeAt(index);
+    setStaged(next);
+    return true;
+}
+
+bool DecorationsPageController::moveTitlebarButton(const QString& side, int index, int delta)
+{
+    const bool isLeft = (side.trimmed().toLower() == QLatin1String("left"));
+    const bool isRight = (side.trimmed().toLower() == QLatin1String("right"));
+    if ((!isLeft && !isRight) || delta == 0) {
+        return false;
+    }
+    DecorationsState next = m_staged;
+    QStringList& target = isLeft ? next.leftButtons : next.rightButtons;
+    const int dst = index + delta;
+    if (index < 0 || index >= target.size() || dst < 0 || dst >= target.size()) {
+        return false;
+    }
+    target.swapItemsAt(index, dst);
+    setStaged(next);
+    return true;
+}
+
+bool DecorationsPageController::moveTitlebarButtonToOtherSide(const QString& side, int index)
+{
+    const bool isLeft = (side.trimmed().toLower() == QLatin1String("left"));
+    const bool isRight = (side.trimmed().toLower() == QLatin1String("right"));
+    if (!isLeft && !isRight) {
+        return false;
+    }
+    DecorationsState next = m_staged;
+    QStringList& src = isLeft ? next.leftButtons : next.rightButtons;
+    QStringList& dst = isLeft ? next.rightButtons : next.leftButtons;
+    if (index < 0 || index >= src.size() || dst.size() >= kMaxButtonsPerSide) {
+        return false;
+    }
+    const QString btn = src.at(index);
+    if (dst.contains(btn)) {
+        return false;
+    }
+    src.removeAt(index);
+    dst.append(btn);
+    setStaged(next);
+    return true;
+}
+
+QString DecorationsPageController::titlebarDoubleClick() const
+{
+    return m_staged.titlebarDoubleClick;
+}
+
+void DecorationsPageController::setTitlebarDoubleClick(const QString& action)
+{
+    DecorationsState next = m_staged;
+    next.titlebarDoubleClick = normalizeTitlebarAction(action, QStringLiteral("shade"));
+    setStaged(next);
+}
+
+QString DecorationsPageController::titlebarMiddleClick() const
+{
+    return m_staged.titlebarMiddleClick;
+}
+
+void DecorationsPageController::setTitlebarMiddleClick(const QString& action)
+{
+    DecorationsState next = m_staged;
+    next.titlebarMiddleClick = normalizeTitlebarAction(action, QStringLiteral("none"));
+    setStaged(next);
+}
+
+QString DecorationsPageController::titlebarWheelUp() const
+{
+    return m_staged.titlebarWheelUp;
+}
+
+void DecorationsPageController::setTitlebarWheelUp(const QString& action)
+{
+    DecorationsState next = m_staged;
+    next.titlebarWheelUp = normalizeTitlebarAction(action, QStringLiteral("none"));
+    setStaged(next);
+}
+
+QString DecorationsPageController::titlebarWheelDown() const
+{
+    return m_staged.titlebarWheelDown;
+}
+
+void DecorationsPageController::setTitlebarWheelDown(const QString& action)
+{
+    DecorationsState next = m_staged;
+    next.titlebarWheelDown = normalizeTitlebarAction(action, QStringLiteral("none"));
+    setStaged(next);
+}
+
+QString DecorationsPageController::floatingPlacement() const
+{
+    return m_staged.floatingPlacement;
+}
+
+void DecorationsPageController::setFloatingPlacement(const QString& policy)
+{
+    DecorationsState next = m_staged;
+    next.floatingPlacement = normalizeFloatingPlacement(policy);
+    setStaged(next);
+}
+
+int DecorationsPageController::resizeBorderPx() const noexcept
+{
+    return m_staged.resizeBorderPx;
+}
+
+void DecorationsPageController::setResizeBorderPx(int px)
+{
+    DecorationsState next = m_staged;
+    next.resizeBorderPx = std::clamp(px, kMinResizeBorderPx, kMaxResizeBorderPx);
+    setStaged(next);
+}
+
+int DecorationsPageController::snapResistancePx() const noexcept
+{
+    return m_staged.snapResistancePx;
+}
+
+void DecorationsPageController::setSnapResistancePx(int px)
+{
+    DecorationsState next = m_staged;
+    next.snapResistancePx = std::clamp(px, kMinSnapResistancePx, kMaxSnapResistancePx);
+    setStaged(next);
+}
+
+double DecorationsPageController::inactiveDimStrength() const noexcept
+{
+    return m_staged.inactiveDimStrength;
+}
+
+void DecorationsPageController::setInactiveDimStrength(double strength)
+{
+    DecorationsState next = m_staged;
+    next.inactiveDimStrength = std::isfinite(strength) ? std::clamp(strength, 0.0, 0.85) : 0.0;
+    setStaged(next);
+}
+
+int DecorationsPageController::inactiveDimDurationMs() const noexcept
+{
+    return m_staged.inactiveDimDurationMs;
+}
+
+void DecorationsPageController::setInactiveDimDurationMs(int ms)
+{
+    DecorationsState next = m_staged;
+    next.inactiveDimDurationMs = std::clamp(ms, kMinInactiveDimDurationMs, kMaxInactiveDimDurationMs);
+    setStaged(next);
+}
+
 bool DecorationsPageController::tabIndicatorEnabled() const noexcept
 {
     return m_staged.tabIndicatorEnabled;
@@ -504,6 +928,46 @@ int DecorationsPageController::maxTabIndicatorChipRadiusPx() const noexcept
     return 64;
 }
 
+int DecorationsPageController::minResizeBorderPx() const noexcept
+{
+    return kMinResizeBorderPx;
+}
+
+int DecorationsPageController::maxResizeBorderPx() const noexcept
+{
+    return kMaxResizeBorderPx;
+}
+
+int DecorationsPageController::minSnapResistancePx() const noexcept
+{
+    return kMinSnapResistancePx;
+}
+
+int DecorationsPageController::maxSnapResistancePx() const noexcept
+{
+    return kMaxSnapResistancePx;
+}
+
+int DecorationsPageController::minInactiveDimPercent() const noexcept
+{
+    return kMinInactiveDimPercent;
+}
+
+int DecorationsPageController::maxInactiveDimPercent() const noexcept
+{
+    return kMaxInactiveDimPercent;
+}
+
+int DecorationsPageController::minInactiveDimDurationMs() const noexcept
+{
+    return kMinInactiveDimDurationMs;
+}
+
+int DecorationsPageController::maxInactiveDimDurationMs() const noexcept
+{
+    return kMaxInactiveDimDurationMs;
+}
+
 bool DecorationsPageController::isDirty() const
 {
     return m_dirty;
@@ -525,75 +989,129 @@ void DecorationsPageController::apply()
         return;
     }
 
-    QJsonObject obj;
     QString err;
-    if (!m_store->readSectionObject(QStringLiteral("decorations"), obj, err)) {
-        Q_EMIT applyResult(false, err);
-        return;
-    }
-    obj.insert(QLatin1String("mode"), m_staged.mode);
-    obj.insert(QLatin1String("enabled"), m_staged.enabled);
-    obj.insert(QLatin1String("compact"), m_staged.compact);
-    obj.insert(QLatin1String("titleBarHeight"), m_staged.titleBarHeight);
-    obj.insert(QLatin1String("inactiveBorderWidth"), m_staged.inactiveBorderWidth);
-    obj.insert(QLatin1String("activeTitleColor"), m_staged.activeTitleColor);
-    obj.insert(QLatin1String("inactiveTitleColor"), m_staged.inactiveTitleColor);
-    // Keep surface-pack-derived keys sparse so editing unrelated decoration fields
-    // (such as borderPack, shadowPack, or surfacePackPaths) does not overwrite pack defaults.
-    if (obj.contains(QLatin1String("borderWidth")) || m_staged.borderWidth != m_saved.borderWidth) {
-        obj.insert(QLatin1String("borderWidth"), m_staged.borderWidth);
-    }
-    if (obj.contains(QLatin1String("cornerRadius")) || m_staged.cornerRadius != m_saved.cornerRadius) {
-        obj.insert(QLatin1String("cornerRadius"), m_staged.cornerRadius);
-    }
-    // Clear per-corner cornerRadii when the user explicitly edited the uniform
-    // cornerRadius so the compositor does not ignore the new uniform value.
-    if (m_staged.cornerRadius != m_saved.cornerRadius) {
-        obj.remove(QLatin1String("cornerRadii"));
-    }
-    if (obj.contains(QLatin1String("activeBorderColor")) || m_staged.activeBorderColor != m_saved.activeBorderColor) {
-        obj.insert(QLatin1String("activeBorderColor"), m_staged.activeBorderColor);
-    }
-    if (obj.contains(QLatin1String("inactiveBorderColor"))
-        || m_staged.inactiveBorderColor != m_saved.inactiveBorderColor) {
-        obj.insert(QLatin1String("inactiveBorderColor"), m_staged.inactiveBorderColor);
-    }
-    if (obj.contains(QLatin1String("shadowEnabled")) || m_staged.shadowEnabled != m_saved.shadowEnabled) {
-        obj.insert(QLatin1String("shadowEnabled"), m_staged.shadowEnabled);
-    }
-    if (obj.contains(QLatin1String("shadowRadius")) || m_staged.shadowRadius != m_saved.shadowRadius) {
-        obj.insert(QLatin1String("shadowRadius"), m_staged.shadowRadius);
-    }
-    if (obj.contains(QLatin1String("shadowOffsetX")) || m_staged.shadowOffsetX != m_saved.shadowOffsetX) {
-        obj.insert(QLatin1String("shadowOffsetX"), m_staged.shadowOffsetX);
-    }
-    if (obj.contains(QLatin1String("shadowOffsetY")) || m_staged.shadowOffsetY != m_saved.shadowOffsetY) {
-        obj.insert(QLatin1String("shadowOffsetY"), m_staged.shadowOffsetY);
-    }
-    if (obj.contains(QLatin1String("shadowColor")) || m_staged.shadowColor != m_saved.shadowColor) {
-        obj.insert(QLatin1String("shadowColor"), m_staged.shadowColor);
-    }
-    obj.insert(QLatin1String("borderPack"), m_staged.borderPack);
-    obj.insert(QLatin1String("shadowPack"), m_staged.shadowPack);
-    QJsonArray pathArr;
-    for (const QString& p : m_staged.surfacePackPaths) {
-        pathArr.append(p);
-    }
-    obj.insert(QLatin1String("surfacePackPaths"), pathArr);
-    if (obj.contains(QLatin1String("tabIndicator")) || !m_staged.tabIndicatorEquals(m_saved)) {
-        QJsonObject tiObj = obj.value(QLatin1String("tabIndicator")).toObject();
-        tiObj.insert(QLatin1String("enabled"), m_staged.tabIndicatorEnabled);
-        tiObj.insert(QLatin1String("style"), m_staged.tabIndicatorStyle);
-        tiObj.insert(QLatin1String("edge"), m_staged.tabIndicatorEdge);
-        tiObj.insert(QLatin1String("fraction"), m_staged.tabIndicatorFraction);
-        tiObj.insert(QLatin1String("spacingPx"), m_staged.tabIndicatorSpacingPx);
-        tiObj.insert(QLatin1String("barThicknessPx"), m_staged.tabIndicatorBarThicknessPx);
-        tiObj.insert(QLatin1String("chipThicknessPx"), m_staged.tabIndicatorChipThicknessPx);
-        tiObj.insert(QLatin1String("chipRadiusPx"), m_staged.tabIndicatorChipRadiusPx);
-        obj.insert(QLatin1String("tabIndicator"), tiObj);
-    }
+    const bool windowsChanged = !m_staged.windowsEquals(m_saved);
+    const bool committed = m_store->mutateRoot(
+        [&](QJsonObject& root) {
+            QJsonObject obj = root.value(QLatin1String("decorations")).toObject();
+            obj.insert(QLatin1String("mode"), m_staged.mode);
+            obj.insert(QLatin1String("enabled"), m_staged.enabled);
+            obj.insert(QLatin1String("compact"), m_staged.compact);
+            obj.insert(QLatin1String("titleBarHeight"), m_staged.titleBarHeight);
+            obj.insert(QLatin1String("inactiveBorderWidth"), m_staged.inactiveBorderWidth);
+            obj.insert(QLatin1String("activeTitleColor"), m_staged.activeTitleColor);
+            obj.insert(QLatin1String("inactiveTitleColor"), m_staged.inactiveTitleColor);
+            // Keep surface-pack-derived keys sparse so editing unrelated decoration fields
+            // (such as borderPack, shadowPack, or surfacePackPaths) does not overwrite pack defaults.
+            if (obj.contains(QLatin1String("borderWidth")) || m_staged.borderWidth != m_saved.borderWidth) {
+                obj.insert(QLatin1String("borderWidth"), m_staged.borderWidth);
+            }
+            if (obj.contains(QLatin1String("cornerRadius")) || m_staged.cornerRadius != m_saved.cornerRadius) {
+                obj.insert(QLatin1String("cornerRadius"), m_staged.cornerRadius);
+            }
+            // Clear per-corner cornerRadii when the user explicitly edited the uniform
+            // cornerRadius so the compositor does not ignore the new uniform value.
+            if (m_staged.cornerRadius != m_saved.cornerRadius) {
+                obj.remove(QLatin1String("cornerRadii"));
+            }
+            if (obj.contains(QLatin1String("activeBorderColor"))
+                || m_staged.activeBorderColor != m_saved.activeBorderColor) {
+                obj.insert(QLatin1String("activeBorderColor"), m_staged.activeBorderColor);
+            }
+            if (obj.contains(QLatin1String("inactiveBorderColor"))
+                || m_staged.inactiveBorderColor != m_saved.inactiveBorderColor) {
+                obj.insert(QLatin1String("inactiveBorderColor"), m_staged.inactiveBorderColor);
+            }
+            if (obj.contains(QLatin1String("shadowEnabled")) || m_staged.shadowEnabled != m_saved.shadowEnabled) {
+                obj.insert(QLatin1String("shadowEnabled"), m_staged.shadowEnabled);
+            }
+            if (obj.contains(QLatin1String("shadowRadius")) || m_staged.shadowRadius != m_saved.shadowRadius) {
+                obj.insert(QLatin1String("shadowRadius"), m_staged.shadowRadius);
+            }
+            if (obj.contains(QLatin1String("shadowOffsetX")) || m_staged.shadowOffsetX != m_saved.shadowOffsetX) {
+                obj.insert(QLatin1String("shadowOffsetX"), m_staged.shadowOffsetX);
+            }
+            if (obj.contains(QLatin1String("shadowOffsetY")) || m_staged.shadowOffsetY != m_saved.shadowOffsetY) {
+                obj.insert(QLatin1String("shadowOffsetY"), m_staged.shadowOffsetY);
+            }
+            if (obj.contains(QLatin1String("shadowColor")) || m_staged.shadowColor != m_saved.shadowColor) {
+                obj.insert(QLatin1String("shadowColor"), m_staged.shadowColor);
+            }
+            obj.insert(QLatin1String("borderPack"), m_staged.borderPack);
+            obj.insert(QLatin1String("shadowPack"), m_staged.shadowPack);
+            QJsonArray pathArr;
+            for (const QString& p : m_staged.surfacePackPaths) {
+                pathArr.append(p);
+            }
+            obj.insert(QLatin1String("surfacePackPaths"), pathArr);
+            if (obj.contains(QLatin1String("decorationTheme")) || m_staged.decorationTheme != m_saved.decorationTheme) {
+                if (m_staged.decorationTheme.isEmpty()) {
+                    obj.remove(QLatin1String("decorationTheme"));
+                } else {
+                    obj.insert(QLatin1String("decorationTheme"), m_staged.decorationTheme);
+                }
+            }
+            if (obj.contains(QLatin1String("themeFollowsPalette"))
+                || m_staged.themeFollowsPalette != m_saved.themeFollowsPalette) {
+                obj.insert(QLatin1String("themeFollowsPalette"), m_staged.themeFollowsPalette);
+            }
+            if (obj.contains(QLatin1String("themeSearchPaths"))
+                || m_staged.themeSearchPaths != m_saved.themeSearchPaths) {
+                if (m_staged.themeSearchPaths.isEmpty()) {
+                    obj.remove(QLatin1String("themeSearchPaths"));
+                } else {
+                    QJsonArray themePaths;
+                    for (const QString& p : m_staged.themeSearchPaths) {
+                        themePaths.append(p);
+                    }
+                    obj.insert(QLatin1String("themeSearchPaths"), themePaths);
+                }
+            }
+            if (obj.contains(QLatin1String("leftButtons")) || m_staged.leftButtons != m_saved.leftButtons) {
+                QJsonArray lbArr;
+                for (const QString& b : m_staged.leftButtons) {
+                    lbArr.append(b);
+                }
+                obj.insert(QLatin1String("leftButtons"), lbArr);
+            }
+            if (obj.contains(QLatin1String("rightButtons")) || m_staged.rightButtons != m_saved.rightButtons) {
+                QJsonArray rbArr;
+                for (const QString& b : m_staged.rightButtons) {
+                    rbArr.append(b);
+                }
+                obj.insert(QLatin1String("rightButtons"), rbArr);
+            }
+            if (obj.contains(QLatin1String("tabIndicator")) || !m_staged.tabIndicatorEquals(m_saved)) {
+                QJsonObject tiObj = obj.value(QLatin1String("tabIndicator")).toObject();
+                tiObj.insert(QLatin1String("enabled"), m_staged.tabIndicatorEnabled);
+                tiObj.insert(QLatin1String("style"), m_staged.tabIndicatorStyle);
+                tiObj.insert(QLatin1String("edge"), m_staged.tabIndicatorEdge);
+                tiObj.insert(QLatin1String("fraction"), m_staged.tabIndicatorFraction);
+                tiObj.insert(QLatin1String("spacingPx"), m_staged.tabIndicatorSpacingPx);
+                tiObj.insert(QLatin1String("barThicknessPx"), m_staged.tabIndicatorBarThicknessPx);
+                tiObj.insert(QLatin1String("chipThicknessPx"), m_staged.tabIndicatorChipThicknessPx);
+                tiObj.insert(QLatin1String("chipRadiusPx"), m_staged.tabIndicatorChipRadiusPx);
+                obj.insert(QLatin1String("tabIndicator"), tiObj);
+            }
+            root.insert(QLatin1String("decorations"), obj);
 
-    if (!m_store->writeSectionObject(QStringLiteral("decorations"), obj, err)) {
+            if (root.contains(QLatin1String("windows")) || windowsChanged) {
+                QJsonObject winObj = root.value(QLatin1String("windows")).toObject();
+                winObj.insert(QLatin1String("titlebarDoubleClick"), m_staged.titlebarDoubleClick);
+                winObj.insert(QLatin1String("titlebarMiddleClick"), m_staged.titlebarMiddleClick);
+                winObj.insert(QLatin1String("titlebarWheelUp"), m_staged.titlebarWheelUp);
+                winObj.insert(QLatin1String("titlebarWheelDown"), m_staged.titlebarWheelDown);
+                winObj.insert(QLatin1String("floatingPlacement"), m_staged.floatingPlacement);
+                winObj.insert(QLatin1String("resizeBorderPx"), m_staged.resizeBorderPx);
+                winObj.insert(QLatin1String("snapResistancePx"), m_staged.snapResistancePx);
+                winObj.insert(QLatin1String("inactiveDimStrength"), m_staged.inactiveDimStrength);
+                winObj.insert(QLatin1String("inactiveDimDurationMs"), m_staged.inactiveDimDurationMs);
+                root.insert(QLatin1String("windows"), winObj);
+            }
+        },
+        QStringLiteral("decorations"), err);
+
+    if (!committed) {
         Q_EMIT applyResult(false, err);
         return;
     }
@@ -614,12 +1132,14 @@ void DecorationsPageController::discard()
     }
     m_saved = reloaded;
     setStaged(m_saved);
+    refreshDecorationThemes();
     Q_EMIT discardResult(true, QString());
 }
 
 void DecorationsPageController::resetToDefaults()
 {
     setStaged(DecorationsState{});
+    refreshDecorationThemes();
 }
 
 bool DecorationsPageController::loadFromStore(DecorationsState& outState, QString& errorOut) const
@@ -629,10 +1149,11 @@ bool DecorationsPageController::loadFromStore(DecorationsState& outState, QStrin
         errorOut = QCoreApplication::translate("phosphor", "Configuration store is unavailable.");
         return false;
     }
-    QJsonObject obj;
-    if (!m_store->readSectionObject(QStringLiteral("decorations"), obj, errorOut)) {
+    QJsonObject root;
+    if (!m_store->readRoot(root, errorOut)) {
         return false;
     }
+    const QJsonObject obj = root.value(QLatin1String("decorations")).toObject();
     if (obj.contains(QLatin1String("mode"))) {
         outState.mode = normalizeMode(obj.value(QLatin1String("mode")).toString());
     }
@@ -718,6 +1239,41 @@ bool DecorationsPageController::loadFromStore(DecorationsState& outState, QStrin
             }
         }
     }
+    if (obj.value(QLatin1String("decorationTheme")).isString()) {
+        outState.decorationTheme = obj.value(QLatin1String("decorationTheme")).toString().trimmed();
+    }
+    if (obj.value(QLatin1String("themeFollowsPalette")).isBool()) {
+        outState.themeFollowsPalette = obj.value(QLatin1String("themeFollowsPalette")).toBool();
+    }
+    if (obj.value(QLatin1String("themeSearchPaths")).isArray()) {
+        for (const QJsonValue& v : obj.value(QLatin1String("themeSearchPaths")).toArray()) {
+            const QString cleaned = QDir::cleanPath(v.toString().trimmed());
+            if (!cleaned.isEmpty() && !outState.themeSearchPaths.contains(cleaned)) {
+                outState.themeSearchPaths.append(cleaned);
+            }
+        }
+    }
+    auto parseButtons = [](const QJsonValue& val, QStringList& dst) {
+        if (!val.isArray()) {
+            return;
+        }
+        dst.clear();
+        for (const QJsonValue& item : val.toArray()) {
+            if (!item.isString() || dst.size() >= kMaxButtonsPerSide) {
+                continue;
+            }
+            const QString norm = normalizeButtonName(item.toString());
+            if (!norm.isEmpty() && !dst.contains(norm)) {
+                dst.append(norm);
+            }
+        }
+    };
+    if (obj.contains(QLatin1String("leftButtons"))) {
+        parseButtons(obj.value(QLatin1String("leftButtons")), outState.leftButtons);
+    }
+    if (obj.contains(QLatin1String("rightButtons"))) {
+        parseButtons(obj.value(QLatin1String("rightButtons")), outState.rightButtons);
+    }
     if (obj.value(QLatin1String("tabIndicator")).isObject()) {
         const QJsonObject tiObj = obj.value(QLatin1String("tabIndicator")).toObject();
         if (tiObj.contains(QLatin1String("enabled"))) {
@@ -746,6 +1302,45 @@ bool DecorationsPageController::loadFromStore(DecorationsState& outState, QStrin
         }
         if (tiObj.contains(QLatin1String("chipRadiusPx"))) {
             outState.tabIndicatorChipRadiusPx = std::clamp(tiObj.value(QLatin1String("chipRadiusPx")).toInt(6), 0, 64);
+        }
+    }
+    if (root.value(QLatin1String("windows")).isObject()) {
+        const QJsonObject winObj = root.value(QLatin1String("windows")).toObject();
+        if (winObj.value(QLatin1String("titlebarDoubleClick")).isString()) {
+            outState.titlebarDoubleClick = normalizeTitlebarAction(
+                winObj.value(QLatin1String("titlebarDoubleClick")).toString(), outState.titlebarDoubleClick);
+        }
+        if (winObj.value(QLatin1String("titlebarMiddleClick")).isString()) {
+            outState.titlebarMiddleClick = normalizeTitlebarAction(
+                winObj.value(QLatin1String("titlebarMiddleClick")).toString(), outState.titlebarMiddleClick);
+        }
+        if (winObj.value(QLatin1String("titlebarWheelUp")).isString()) {
+            outState.titlebarWheelUp = normalizeTitlebarAction(
+                winObj.value(QLatin1String("titlebarWheelUp")).toString(), outState.titlebarWheelUp);
+        }
+        if (winObj.value(QLatin1String("titlebarWheelDown")).isString()) {
+            outState.titlebarWheelDown = normalizeTitlebarAction(
+                winObj.value(QLatin1String("titlebarWheelDown")).toString(), outState.titlebarWheelDown);
+        }
+        if (winObj.value(QLatin1String("floatingPlacement")).isString()) {
+            outState.floatingPlacement =
+                normalizeFloatingPlacement(winObj.value(QLatin1String("floatingPlacement")).toString());
+        }
+        if (winObj.contains(QLatin1String("resizeBorderPx"))) {
+            outState.resizeBorderPx = std::clamp(winObj.value(QLatin1String("resizeBorderPx")).toInt(8),
+                                                 kMinResizeBorderPx, kMaxResizeBorderPx);
+        }
+        if (winObj.contains(QLatin1String("snapResistancePx"))) {
+            outState.snapResistancePx = std::clamp(winObj.value(QLatin1String("snapResistancePx")).toInt(12),
+                                                   kMinSnapResistancePx, kMaxSnapResistancePx);
+        }
+        if (winObj.value(QLatin1String("inactiveDimStrength")).isDouble()) {
+            const double d = winObj.value(QLatin1String("inactiveDimStrength")).toDouble(0.0);
+            outState.inactiveDimStrength = std::isfinite(d) ? std::clamp(d, 0.0, 0.85) : 0.0;
+        }
+        if (winObj.contains(QLatin1String("inactiveDimDurationMs"))) {
+            outState.inactiveDimDurationMs = std::clamp(winObj.value(QLatin1String("inactiveDimDurationMs")).toInt(160),
+                                                        kMinInactiveDimDurationMs, kMaxInactiveDimDurationMs);
         }
     }
     return true;
@@ -797,6 +1392,73 @@ QString DecorationsPageController::normalizeTabEdge(const QString& edge)
 {
     const QString lower = edge.trimmed().toLower();
     return lower == QLatin1String("top") ? QStringLiteral("top") : QStringLiteral("left");
+}
+
+QString DecorationsPageController::normalizeButtonName(const QString& button)
+{
+    const QString lower = button.trimmed().toLower();
+    if (lower == QLatin1String("minimize") || lower == QLatin1String("min")) {
+        return QStringLiteral("minimize");
+    }
+    if (lower == QLatin1String("maximize") || lower == QLatin1String("max")) {
+        return QStringLiteral("maximize");
+    }
+    if (lower == QLatin1String("close")) {
+        return QStringLiteral("close");
+    }
+    if (lower == QLatin1String("pin") || lower == QLatin1String("sticky") || lower == QLatin1String("keep-above")) {
+        return QStringLiteral("pin");
+    }
+    if (lower == QLatin1String("shade")) {
+        return QStringLiteral("shade");
+    }
+    return {};
+}
+
+QString DecorationsPageController::normalizeTitlebarAction(const QString& action, const QString& fallback)
+{
+    const QString lower = action.trimmed().toLower();
+    if (lower == QLatin1String("none") || lower == QLatin1String("off")) {
+        return QStringLiteral("none");
+    }
+    if (lower == QLatin1String("maximize")) {
+        return QStringLiteral("maximize");
+    }
+    if (lower == QLatin1String("shade")) {
+        return QStringLiteral("shade");
+    }
+    if (lower == QLatin1String("minimize")) {
+        return QStringLiteral("minimize");
+    }
+    if (lower == QLatin1String("close")) {
+        return QStringLiteral("close");
+    }
+    if (lower == QLatin1String("pin") || lower == QLatin1String("sticky")) {
+        return QStringLiteral("pin");
+    }
+    if (lower == QLatin1String("lower")) {
+        return QStringLiteral("lower");
+    }
+    if (lower == QLatin1String("fullscreen") || lower == QLatin1String("toggle-fullscreen")) {
+        return QStringLiteral("fullscreen");
+    }
+    return fallback;
+}
+
+QString DecorationsPageController::normalizeFloatingPlacement(const QString& policy)
+{
+    const QString lower = policy.trimmed().toLower();
+    if (lower == QLatin1String("smart") || lower == QLatin1String("minimal-overlap")) {
+        return QStringLiteral("smart");
+    }
+    if (lower == QLatin1String("centered") || lower == QLatin1String("center")) {
+        return QStringLiteral("centered");
+    }
+    if (lower == QLatin1String("under-cursor") || lower == QLatin1String("under_cursor")
+        || lower == QLatin1String("cursor")) {
+        return QStringLiteral("under-cursor");
+    }
+    return QStringLiteral("cascade");
 }
 
 void DecorationsPageController::setStaged(const DecorationsState& next)
