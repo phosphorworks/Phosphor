@@ -53,6 +53,13 @@ public:
     Q_INVOKABLE bool unpinWindow(const QString& windowId, const QString& workspace);
     Q_INVOKABLE bool setWindowWorkspaces(const QString& windowId, const QStringList& workspaces);
     Q_INVOKABLE bool setWindowSticky(const QString& windowId, bool sticky);
+    Q_INVOKABLE bool setLayoutMode(const QString& workspace, const QString& mode, const QString& scriptId = {});
+    Q_INVOKABLE QVariantMap layoutMode(const QString& workspace);
+    Q_INVOKABLE bool cycleLayoutMode(const QString& workspace = {});
+    Q_INVOKABLE QVariantMap listTags(const QString& output = {});
+    Q_INVOKABLE bool setActiveTags(const QStringList& tags, const QString& output = {});
+    Q_INVOKABLE bool toggleActiveTag(const QString& tag, const QString& output = {});
+    Q_INVOKABLE bool clearActiveTags(const QString& output = {});
 
 Q_SIGNALS:
     void workspaceChanged(const QVariantMap& workspace);

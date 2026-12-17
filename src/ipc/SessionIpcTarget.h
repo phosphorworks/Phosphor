@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include <config/ProjectSessionStore.h>
+
 #include <PhosphorIpc/IpcCallContext.h>
 
 #include <QObject>
+#include <QString>
+#include <QStringList>
 #include <QVariantMap>
 
 namespace PhosphorIpc {
@@ -18,10 +22,11 @@ class Compositor;
 class SessionManager;
 
 /**
- * @brief IPC target registered under "session" (workspace#6 Phase 11).
+ * @brief IPC target registered under "session" (workspace#6 Phase 11, workspace#106).
  *
- * Exposes session.quit, session.lock, and session.status, and broadcasts
- * session.lockedChanged events when ext_session_lock_v1 state transitions.
+ * Exposes session.quit, session.lock, session.status, and atomic named project
+ * session management (saveProjectSession, restoreProjectSession,
+ * listProjectSessions, deleteProjectSession), and broadcasts session events.
  */
 class SessionIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -32,17 +37,26 @@ public:
                      QObject* parent = nullptr);
     ~SessionIpcTarget() override = default;
 
+    void setProjectSessionDirectory(const QString& directory);
+
     Q_INVOKABLE bool quit();
     Q_INVOKABLE bool lock();
     Q_INVOKABLE QVariantMap status();
+    Q_INVOKABLE QVariantMap saveProjectSession(const QString& name);
+    Q_INVOKABLE QVariantMap restoreProjectSession(const QString& name);
+    Q_INVOKABLE QStringList listProjectSessions();
+    Q_INVOKABLE bool deleteProjectSession(const QString& name);
 
 Q_SIGNALS:
     void lockedChanged(bool locked);
+    void projectSessionSaved(const QVariantMap& summary);
+    void projectSessionRestored(const QVariantMap& result);
 
 private:
     Compositor* m_compositor = nullptr;
     SessionManager* m_session = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;
+    ProjectSessionStore m_projectSessions;
 };
 
 } // namespace Phosphor

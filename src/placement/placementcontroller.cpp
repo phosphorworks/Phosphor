@@ -14,11 +14,13 @@
 #include <PhosphorEngineRules/ExclusionRules.h>
 #include <PhosphorEngineRules/MatchFields.h>
 #include <PhosphorEngineRules/Registration.h>
+#include <PhosphorEngineRuntime/AutotileService.h>
 #include <PhosphorEngineRuntime/ConfigDefaults.h>
 #include <PhosphorEngineRuntime/ControlService.h>
 #include <PhosphorEngineRuntime/DecorationSurfaces.h>
 #include <PhosphorEngineRuntime/DragResolver.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
+#include <PhosphorEngineRuntime/LayoutService.h>
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/ScreenModeRouter.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
@@ -43,6 +45,8 @@
 #include <PhosphorSurface/SurfacePackLocation.h>
 #include <PhosphorWorkspaces/IVirtualDesktopBackend.h>
 #include <PhosphorZoneRendering/OverlayPackLocation.h>
+#include <PhosphorZones/AssignmentEntry.h>
+#include <PhosphorZones/LayoutRegistry.h>
 
 #include "xdg-shell-server-protocol.h"
 
@@ -866,6 +870,8 @@ bool PlacementController::start()
         .onFrameFinished = &PlacementController::cbFrameFinished,
         .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
         .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
+        .onWorkspaceLayoutModeChanged = &PlacementController::cbWorkspaceLayoutModeChanged,
+        .onTabGroupsChanged = &PlacementController::cbTabGroupsChanged,
         .onActivationRequested = &PlacementController::cbActivationRequested,
         .onPointerSwipeBegin = &PlacementController::cbPointerSwipeBegin,
         .onPointerSwipeUpdate = &PlacementController::cbPointerSwipeUpdate,
@@ -880,6 +886,11 @@ bool PlacementController::start()
 
     syncInitialOutputsAndViews();
     m_running = true;
+    for (const WorkspaceId wid : m_compositor->orderedWorkspaces()) {
+        if (m_compositor->workspaceLayoutMode(wid) != WorkspaceLayoutMode::Default) {
+            applyWorkspaceLayoutMode(wid);
+        }
+    }
     return true;
 }
 
@@ -2495,10 +2506,11 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     }
     const int cursorX = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerX())) : 0;
     const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
+    const bool effectiveCancelled = cancelled || m_moveEndCancelled;
 
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
-        QVariantList{dragId, cursorX, cursorY, 0, 0, cancelled},
+        QVariantList{dragId, cursorX, cursorY, 0, 0, effectiveCancelled},
         [this, fallbackVid = vid, fallbackDragId = dragId](const PhosphorCompositor::TransportReply& reply) {
             if (!reply.ok || !m_compositor || reply.count() < 1) {
                 return;
@@ -2726,6 +2738,17 @@ void PlacementController::cbWorkspacesUpdated(void* userData)
     static_cast<PlacementController*>(userData)->handleWorkspacesUpdated();
 }
 
+void PlacementController::cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
+                                                       std::string_view scriptId)
+{
+    static_cast<PlacementController*>(userData)->handleWorkspaceLayoutModeChanged(workspace, mode, scriptId);
+}
+
+void PlacementController::cbTabGroupsChanged(void* userData)
+{
+    static_cast<PlacementController*>(userData)->handleTabGroupsChanged();
+}
+
 void PlacementController::cbActivationRequested(void* userData, ViewId id, std::string_view /*appId*/)
 {
     static_cast<PlacementController*>(userData)->handleViewStateChanged(id);
@@ -2794,6 +2817,13 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
         m_overlayManager->onOutputChanged(id);
     }
     m_host.notifyOutputsChanged();
+    if (m_compositor && hot.enabled) {
+        for (const WorkspaceId wid : m_compositor->orderedWorkspaces()) {
+            if (m_compositor->workspaceLayoutMode(wid) != WorkspaceLayoutMode::Default) {
+                applyWorkspaceLayoutMode(wid);
+            }
+        }
+    }
     Q_EMIT outputAdded(id);
 }
 
@@ -3319,6 +3349,7 @@ void PlacementController::handleFrameFinished(std::uint64_t /*frameSequence*/)
 
 void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled)
 {
+    const QScopedValueRollback<bool> moveCancelGuard(m_moveEndCancelled, !isResize && cancelled);
     m_host.notifyWindowMoveResizeEnded(id, isResize);
 
     if (!isResize || !m_activeResizeSession.has_value() || m_activeResizeView != id) {
@@ -3398,6 +3429,113 @@ void PlacementController::handleWorkspacesUpdated()
         m_desktopBackend->notifyWorkspacesUpdated();
     }
     Q_EMIT workspacesUpdated();
+}
+
+void PlacementController::handleWorkspaceLayoutModeChanged(WorkspaceId workspace, WorkspaceLayoutMode /*mode*/,
+                                                           std::string_view /*scriptId*/)
+{
+    applyWorkspaceLayoutMode(workspace);
+    Q_EMIT workspaceLayoutModeChanged(workspace);
+}
+
+void PlacementController::handleTabGroupsChanged()
+{
+    Q_EMIT tabGroupsChanged();
+}
+
+void PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace)
+{
+    if (!m_running || !m_compositor || !m_runtime) {
+        return;
+    }
+    auto* const layoutService = m_runtime->layoutService();
+    auto* const layoutManager = m_runtime->layoutManager();
+    const WorkspaceHot* const wh = m_compositor->workspaces().hot(workspace);
+    const WorkspaceCold* const wc = m_compositor->workspaces().cold(workspace);
+    if (!layoutService || !layoutManager || !wh || !wc) {
+        return;
+    }
+    const std::uint32_t wsPos = m_compositor->workspacePosition(workspace);
+    if (wsPos == 0) {
+        return;
+    }
+
+    QStringList targetScreens;
+    auto appendOutputScreen = [&](OutputId oid) {
+        const OutputHot* const oh = m_compositor->outputs().hot(oid);
+        const OutputCold* const oc = m_compositor->outputs().cold(oid);
+        if (!oh || !oh->enabled || !oc || oc->name.empty()) {
+            return;
+        }
+        const QString screenId = PhosphorScreens::ScreenIdentity::idForName(utf8ToQString(oc->name));
+        if (!screenId.isEmpty() && !targetScreens.contains(screenId)) {
+            targetScreens.append(screenId);
+        }
+    };
+    if (m_compositor->workspaceSwitchMode() == WorkspaceSwitchMode::PerOutput && wh->output.isValid()) {
+        appendOutputScreen(wh->output);
+    } else {
+        for (const OutputId oid : m_compositor->outputs().ids()) {
+            appendOutputScreen(oid);
+        }
+    }
+    if (targetScreens.isEmpty()) {
+        return;
+    }
+
+    const int desktopNum = static_cast<int>(wsPos);
+    QSet<QString> changedScreens;
+    if (wh->layoutMode == WorkspaceLayoutMode::Default) {
+        for (const QString& screenId : targetScreens) {
+            if (layoutManager->hasExplicitAssignment(screenId, desktopNum, QString{})) {
+                layoutManager->clearAssignment(screenId, desktopNum, QString{});
+                changedScreens.insert(screenId);
+            }
+        }
+    } else {
+        PhosphorZones::AssignmentEntry::Mode targetMode = PhosphorZones::AssignmentEntry::Snapping;
+        QString requestedAlgorithm;
+        switch (wh->layoutMode) {
+        case WorkspaceLayoutMode::Scroll:
+            targetMode = PhosphorZones::AssignmentEntry::Scrolling;
+            break;
+        case WorkspaceLayoutMode::Snap:
+            targetMode = PhosphorZones::AssignmentEntry::Snapping;
+            break;
+        case WorkspaceLayoutMode::Autotile:
+            targetMode = PhosphorZones::AssignmentEntry::Autotile;
+            if (!wc->layoutScriptId.empty()) {
+                const QString candidate = utf8ToQString(wc->layoutScriptId);
+                if (auto* const ats = m_runtime->autotileService();
+                    ats && ats->availableAlgorithms().contains(candidate)) {
+                    requestedAlgorithm = candidate;
+                }
+            }
+            break;
+        case WorkspaceLayoutMode::Luau:
+            targetMode = PhosphorZones::AssignmentEntry::Autotile;
+            break;
+        case WorkspaceLayoutMode::Default:
+            break;
+        }
+        for (const QString& screenId : targetScreens) {
+            PhosphorZones::AssignmentEntry entry = layoutManager->assignmentWriteSeed(screenId, desktopNum, QString{});
+            entry.mode = targetMode;
+            if (!requestedAlgorithm.isEmpty()) {
+                entry.tilingAlgorithm = requestedAlgorithm;
+            }
+            const bool alreadySame = layoutManager->hasExplicitAssignment(screenId, desktopNum, QString{})
+                && layoutManager->exactContextDeclaresEngineMode(screenId, desktopNum, QString{})
+                && (layoutManager->exactContextEntry(screenId, desktopNum, QString{}) == entry);
+            if (!alreadySame) {
+                layoutManager->setAssignmentEntryDirect(screenId, desktopNum, QString{}, entry);
+                changedScreens.insert(screenId);
+            }
+        }
+    }
+    if (!changedScreens.isEmpty()) {
+        layoutService->applyAssignmentChangesFor(changedScreens);
+    }
 }
 
 void PlacementController::resetTouchpadGestureState()
@@ -3538,6 +3676,24 @@ PlacementController::placementModeForScreen(const QString& screenId) const
     namespace TG = PhosphorEngine::TouchpadGestures;
     if (screenId.isEmpty()) {
         return TG::PlacementMode::None;
+    }
+    if (m_compositor) {
+        const OutputId oid = outputIdForScreenId(screenId);
+        const WorkspaceId activeWs =
+            oid.isValid() ? m_compositor->activeWorkspaceForOutput(oid) : m_compositor->activeWorkspace();
+        if (activeWs.isValid()) {
+            switch (m_compositor->workspaceLayoutMode(activeWs)) {
+            case WorkspaceLayoutMode::Scroll:
+                return TG::PlacementMode::Scroll;
+            case WorkspaceLayoutMode::Snap:
+                return TG::PlacementMode::Snap;
+            case WorkspaceLayoutMode::Autotile:
+            case WorkspaceLayoutMode::Luau:
+                return TG::PlacementMode::Autotile;
+            case WorkspaceLayoutMode::Default:
+                break;
+            }
+        }
     }
     if (m_tilingHandler && m_tilingHandler->isScrollingScreen(screenId)) {
         return TG::PlacementMode::Scroll;

@@ -2049,6 +2049,13 @@ void Compositor::clearViewEffects(ViewId viewId)
         m_pressedSsdView = ViewId{};
         m_pressedSsdButton = SsdButton::None;
     }
+    if (m_interactiveGrab.tabDropTarget == viewId) {
+        const RectI targetBounds = viewFrameGeometry(viewId);
+        m_interactiveGrab.tabDropTarget = ViewId{};
+        if (!targetBounds.isEmpty()) {
+            damageGlobalRect(targetBounds);
+        }
+    }
     cancelGhostsForView(viewId);
     cancelLayoutCrossfade(viewId);
     cancelTabSwitch(viewId);
@@ -2179,6 +2186,9 @@ TabGroupId Compositor::createTabGroup(ViewId initialView)
     if (m_effectsObserver.onTabGroupsChanged) {
         m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
     }
+    if (m_placementObserver.onTabGroupsChanged) {
+        m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
+    }
     return gid;
 }
 
@@ -2209,9 +2219,9 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
 
     const RectI groupGeom = gh->geometry;
     const WorkspaceId groupWs = gh->workspace;
-    vh->tabGroup = groupId;
-    if (groupWs.isValid() && m_workspaces.alive(groupWs) && vh->workspace != groupWs) {
-        vh->workspace = groupWs;
+    bool groupFloating = vh->floating;
+    if (const ViewHot* const activeVh = gh->activeView.isValid() ? m_views.hot(gh->activeView) : nullptr) {
+        groupFloating = activeVh->floating;
     }
     if (!groupGeom.isEmpty() && vh->geometry != groupGeom) {
         (void)setViewGeometry(viewId, groupGeom, /*interactive=*/false, /*forceConfigure=*/true);
@@ -2219,8 +2229,24 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
 
     gh = m_tabGroups.hot(groupId);
     gc = m_tabGroups.cold(groupId);
-    if (!gh || !gc) {
+    vh = m_views.hot(viewId);
+    if (!gh || !gc || !vh || !vh->mapped || vh->tabGroup.isValid()) {
         return false;
+    }
+    const bool floatingChanged = (vh->floating != groupFloating);
+    const bool workspaceChanged = (groupWs.isValid() && m_workspaces.alive(groupWs) && vh->workspace != groupWs);
+    vh->tabGroup = groupId;
+    vh->floating = groupFloating;
+    if (floatingChanged) {
+        if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+            tl->autoFloatedByDialog = false;
+        }
+        if (vh->surface.isValid()) {
+            syncSurfaceBackgroundBlur(vh->surface);
+        }
+    }
+    if (workspaceChanged) {
+        vh->workspace = groupWs;
     }
     gc->views.push_back(viewId);
     gh->tabCount = static_cast<std::uint32_t>(gc->views.size());
@@ -2235,8 +2261,14 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
         syncViewVisibility(member);
     }
     damageAllOutputs();
+    if ((floatingChanged || workspaceChanged) && m_placementObserver.onViewStateChanged && m_views.alive(viewId)) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
     if (m_effectsObserver.onTabGroupsChanged) {
         m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
+    }
+    if (m_placementObserver.onTabGroupsChanged) {
+        m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
     return true;
 }
@@ -2305,6 +2337,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
     if (m_effectsObserver.onTabGroupsChanged) {
         m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
     }
+    if (m_placementObserver.onTabGroupsChanged) {
+        m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
+    }
     return true;
 }
 
@@ -2329,23 +2364,30 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     if (const ViewHot* const prevVh = m_views.hot(prevActive); prevVh && !prevVh->geometry.isEmpty()) {
         gh->geometry = prevVh->geometry;
     }
+    const RectI groupGeom = gh->geometry;
+    const std::vector<ViewId> members = gc->views;
     startTabSwitch(prevActive, viewId, reversedTab);
     gh->activeView = viewId;
     ++gh->indicatorCacheRevision;
 
     if (const ViewHot* const nextVh = m_views.hot(viewId);
-        nextVh && !gh->geometry.isEmpty() && nextVh->geometry != gh->geometry) {
-        (void)setViewGeometry(viewId, gh->geometry, /*interactive=*/false, /*forceConfigure=*/true,
+        nextVh && !groupGeom.isEmpty() && nextVh->geometry != groupGeom) {
+        (void)setViewGeometry(viewId, groupGeom, /*interactive=*/false, /*forceConfigure=*/true,
                               /*skipAnimation=*/true);
     }
-    for (const ViewId member : gc->views) {
-        syncViewVisibility(member);
+    for (const ViewId member : members) {
+        if (m_views.alive(member)) {
+            syncViewVisibility(member);
+        }
     }
     raiseView(viewId);
     focusView(viewId);
     damageAllOutputs();
     if (m_effectsObserver.onTabGroupsChanged) {
         m_effectsObserver.onTabGroupsChanged(m_effectsObserver.userData);
+    }
+    if (m_placementObserver.onTabGroupsChanged) {
+        m_placementObserver.onTabGroupsChanged(m_placementObserver.userData);
     }
     return true;
 }
@@ -2362,6 +2404,111 @@ bool Compositor::cycleTabInGroup(TabGroupId groupId, std::int32_t delta)
     const auto n = static_cast<std::ptrdiff_t>(gc->views.size());
     const std::ptrdiff_t nextIdx = ((idx + delta) % n + n) % n;
     return activateTabInGroup(groupId, gc->views[static_cast<std::size_t>(nextIdx)]);
+}
+
+ViewId Compositor::findTabDropTarget(ViewId draggedView, double globalX, double globalY) const
+{
+    if (m_sessionLocked || !draggedView.isValid()) {
+        return {};
+    }
+    const ViewHot* const dragVh = m_views.hot(draggedView);
+    if (!dragVh || !dragVh->mapped || isRuleShieldedView(draggedView)) {
+        return {};
+    }
+    const TabGroupId draggedGroup = dragVh->tabGroup;
+    const std::int32_t px = static_cast<std::int32_t>(std::floor(globalX));
+    const std::int32_t py = static_cast<std::int32_t>(std::floor(globalY));
+    std::vector<RectI> segments;
+    for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+        const ViewId cand = *it;
+        if (cand == draggedView || !isViewVisibleOnActiveWorkspace(cand)) {
+            continue;
+        }
+        const ViewHot* const cvh = m_views.hot(cand);
+        if (!cvh || !cvh->mapped || cvh->minimized) {
+            continue;
+        }
+        if (draggedGroup.isValid() && cvh->tabGroup == draggedGroup) {
+            continue;
+        }
+        const RectI frame = viewFrameGeometry(cand);
+        const bool eligible = !isViewFullscreen(cand) && !isRuleShieldedView(cand);
+        if (eligible) {
+            if (cvh->tabGroup.isValid()) {
+                RectI barRect;
+                if (computeTabIndicatorLayout(cvh->tabGroup, barRect, segments) && barRect.contains(px, py)) {
+                    return cand;
+                }
+            }
+            if (!frame.isEmpty()) {
+                const ExclusiveInsets ins = viewDecorationInsets(cand);
+                const std::int32_t dropBandHeight = std::min(frame.height, std::max<std::int32_t>(ins.top, 36));
+                const RectI dropZone{frame.x, frame.y, frame.width, dropBandHeight};
+                if (dropZone.contains(px, py)) {
+                    return cand;
+                }
+            }
+        }
+        // Stop at the topmost visible window covering the pointer so occluded windows behind it are never targeted.
+        if (!frame.isEmpty() && frame.contains(px, py)) {
+            return {};
+        }
+    }
+    return {};
+}
+
+bool Compositor::mergeViewOrGroupIntoTarget(ViewId draggedView, ViewId targetView)
+{
+    if (!draggedView.isValid() || !targetView.isValid() || draggedView == targetView) {
+        return false;
+    }
+    const ViewHot* const dragVh = m_views.hot(draggedView);
+    const ViewHot* const targetVh = m_views.hot(targetView);
+    if (!dragVh || !dragVh->mapped || !targetVh || !targetVh->mapped || isViewFullscreen(targetView)
+        || isRuleShieldedView(draggedView) || isRuleShieldedView(targetView)) {
+        return false;
+    }
+    if (dragVh->tabGroup.isValid() && dragVh->tabGroup == targetVh->tabGroup) {
+        return true;
+    }
+
+    // Collect all views to move before modifying groups (handles dragging a whole group onto another).
+    std::vector<ViewId> toAttach;
+    if (dragVh->tabGroup.isValid()) {
+        if (const TabGroupCold* const gc = m_tabGroups.cold(dragVh->tabGroup)) {
+            toAttach = gc->views;
+        }
+    }
+    if (toAttach.empty()) {
+        toAttach.push_back(draggedView);
+    }
+
+    TabGroupId targetGroup = targetVh->tabGroup;
+    const bool createdTargetGroup = !targetGroup.isValid();
+    if (createdTargetGroup) {
+        targetGroup = createTabGroup(targetView);
+        if (!targetGroup.isValid()) {
+            return false;
+        }
+    }
+
+    bool attachedAny = false;
+    for (const ViewId vid : toAttach) {
+        if (vid == targetView || !m_views.alive(vid)) {
+            continue;
+        }
+        if (addViewToTabGroup(targetGroup, vid)) {
+            attachedAny = true;
+        }
+    }
+    if (!attachedAny) {
+        if (createdTargetGroup) {
+            (void)removeViewFromTabGroup(targetView);
+        }
+        return false;
+    }
+    (void)activateTabInGroup(targetGroup, draggedView);
+    return true;
 }
 
 void Compositor::setWorkspaceOverview(bool active)
@@ -3041,6 +3188,36 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
                 item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
             }
             outDraws.push_back(item);
+        }
+    }
+
+    // Highlight active drag-to-group drop target band while dragging a window over another window's titlebar/tab bar.
+    if (m_interactiveGrab.kind == InteractiveGrabKind::Move && m_interactiveGrab.tabDropTarget.isValid()
+        && isViewVisibleOnActiveWorkspace(m_interactiveGrab.tabDropTarget)
+        && !isViewFullscreen(m_interactiveGrab.tabDropTarget) && !isRuleShieldedView(m_interactiveGrab.tabDropTarget)) {
+        const RectI targetFrame = viewFrameGeometry(m_interactiveGrab.tabDropTarget);
+        if (!targetFrame.isEmpty()) {
+            const ExclusiveInsets ins = viewDecorationInsets(m_interactiveGrab.tabDropTarget);
+            const std::int32_t bandH = std::min(targetFrame.height, std::max<std::int32_t>(ins.top, 36));
+            const RectI bandLogical =
+                RectI{targetFrame.x, targetFrame.y, targetFrame.width, bandH}.translated(shiftX, shiftY);
+            if (bandLogical.intersects(oh.logicalGeometry)) {
+                const RectI bandPx =
+                    logicalToOutputPixels(bandLogical, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight, effScale,
+                                          /*expandForFractionalFilter=*/false);
+                if (!bandPx.isEmpty()) {
+                    const float alpha = std::clamp(m_decorationStyle.accentColor[3] * 0.35f, 0.0f, 1.0f);
+                    QuadDrawItem dropOverlay;
+                    dropOverlay.op = DrawOpKind::SolidRect;
+                    dropOverlay.dstPixels = bandPx;
+                    dropOverlay.colorRgba = {m_decorationStyle.accentColor[0] * alpha,
+                                             m_decorationStyle.accentColor[1] * alpha,
+                                             m_decorationStyle.accentColor[2] * alpha, alpha};
+                    dropOverlay.opacity = 1.0f;
+                    dropOverlay.opaque = false;
+                    outDraws.push_back(dropOverlay);
+                }
+            }
         }
     }
 }

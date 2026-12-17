@@ -289,6 +289,8 @@ void Compositor::shutdown()
     m_tabSwitches.clear();
     m_stripScrollStates.clear();
     m_desktopPeek = DesktopPeekState{};
+    m_tagRegistry.clear();
+    m_globalActiveTagMask = 0;
     m_hoveredSsdView = ViewId{};
     m_hoveredSsdButton = SsdButton::None;
     m_pressedSsdView = ViewId{};
@@ -541,6 +543,7 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     hot.physicalHeightMm = spec.physicalHeightMm;
     hot.fractionalScale = spec.scale;
     hot.wlScale = wlScaleFromFractional(spec.scale);
+    hot.activeTagMask = (m_workspaceGrid.mode == WorkspaceSwitchMode::GlobalSync) ? m_globalActiveTagMask : 0;
     hot.logicalGeometry = RectI{
         spec.x,
         spec.y,
@@ -6528,7 +6531,23 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 if (tabOwnerView.isValid()
                     && (isOwnClientBody || !isSurfaceAboveViewDecoration(hitSurf, hitView, tabOwnerView))) {
                     (void)activateTabInGroup(hitTabGroup, hitTabView);
-                    if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                    const ViewHot* const tvh = m_views.hot(hitTabView);
+                    if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
+                        // Begin a lightweight TabTearOff grab: releasing before kTabTearOffThresholdPx
+                        // keeps this as a plain tab click; dragging past the threshold detaches the tab
+                        // into a standalone interactive move.
+                        m_interactiveGrab = InteractiveGrabState{};
+                        m_interactiveGrab.kind = InteractiveGrabKind::TabTearOff;
+                        m_interactiveGrab.view = hitTabView;
+                        m_interactiveGrab.tabGroup = hitTabGroup;
+                        m_interactiveGrab.triggerButton = button;
+                        m_interactiveGrab.startPointerX = m_input.pointerX();
+                        m_interactiveGrab.startPointerY = m_input.pointerY();
+                        m_interactiveGrab.startGeometry = tvh->geometry;
+                        clearOverlayPointerFocus();
+                        cancelActivePointerGestures(timeMs);
+                        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+                    } else if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
                         m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
                     }
                     return;
@@ -7094,6 +7113,53 @@ void Compositor::executeBindAction(std::string_view action)
         (void)activateWorkspaceInDirection(WorkspaceDirection::Left, {}, /*wrap=*/true);
     } else if (eq(verb, "overview")) {
         setWorkspaceOverview(!isWorkspaceOverview());
+    } else if (eq(verb, "layout-mode-next")) {
+        const WorkspaceId activeWs = activeWorkspaceForOutput(defaultWorkspaceOutput());
+        if (activeWs.isValid()) {
+            (void)cycleWorkspaceLayoutMode(activeWs);
+        }
+    } else if (eq(verb, "layout-mode") && !arg.empty()) {
+        const std::size_t sp2 = arg.find(' ');
+        const std::string_view modeTok = (sp2 == std::string_view::npos) ? arg : arg.substr(0, sp2);
+        const std::string_view scriptTok =
+            (sp2 == std::string_view::npos) ? std::string_view{} : trim(arg.substr(sp2 + 1));
+        WorkspaceLayoutMode parsedMode = WorkspaceLayoutMode::Default;
+        if (parseWorkspaceLayoutMode(modeTok, parsedMode)) {
+            const WorkspaceId activeWs = activeWorkspaceForOutput(defaultWorkspaceOutput());
+            if (activeWs.isValid()) {
+                (void)setWorkspaceLayoutMode(activeWs, parsedMode, scriptTok);
+            }
+        }
+    } else if (eq(verb, "tab-group-create")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            (void)createTabGroup(av);
+        }
+    } else if (eq(verb, "tab-group-next")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            if (const ViewHot* const vh = m_views.hot(av); vh && vh->tabGroup.isValid()) {
+                (void)cycleTabInGroup(vh->tabGroup, 1);
+            }
+        }
+    } else if (eq(verb, "tab-group-prev")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            if (const ViewHot* const vh = m_views.hot(av); vh && vh->tabGroup.isValid()) {
+                (void)cycleTabInGroup(vh->tabGroup, -1);
+            }
+        }
+    } else if (eq(verb, "tab-group-ungroup")) {
+        if (const ViewId av = activeView(); av.isValid()) {
+            (void)removeViewFromTabGroup(av);
+        }
+    } else if (eq(verb, "tag-clear")) {
+        clearActiveTags(defaultWorkspaceOutput());
+    } else if (eq(verb, "tag-view") && !arg.empty()) {
+        const std::string tag = normalizeTagName(arg);
+        if (!tag.empty()) {
+            const std::array<std::string, 1> list{tag};
+            (void)setActiveTags(list, defaultWorkspaceOutput());
+        }
+    } else if (eq(verb, "tag-toggle") && !arg.empty()) {
+        (void)toggleActiveTag(arg, defaultWorkspaceOutput());
     } else if ((eq(verb, "workspace") || eq(verb, "move-to-workspace")) && !arg.empty()) {
         std::uint32_t num = 0;
         bool valid = arg.size() <= 2;
@@ -7416,6 +7482,7 @@ void Compositor::setWorkspaceGridConfig(const WorkspaceGridConfig& config)
         for (const OutputId oid : m_outputs.ids()) {
             if (OutputHot* const oh = m_outputs.hot(oid)) {
                 oh->activeWorkspace = m_activeWorkspace;
+                oh->activeTagMask = m_globalActiveTagMask;
             }
         }
         for (const WorkspaceId wid : m_workspaceOrder) {
@@ -7772,13 +7839,24 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
 
     OutputHot* const targetOh = (perOutput && outId.isValid()) ? m_outputs.hot(outId) : nullptr;
     const WorkspaceId prevWs = targetOh ? targetOh->activeWorkspace : m_activeWorkspace;
-    if (prevWs == id && target->active) {
+    const bool hadActiveTagView = targetOh ? (targetOh->activeTagMask != 0) : (m_globalActiveTagMask != 0);
+    if (prevWs == id && target->active && !hadActiveTagView) {
         return true;
     }
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
     }
     m_input.clearKeybindRepeat();
+    if (targetOh) {
+        targetOh->activeTagMask = 0;
+    } else {
+        m_globalActiveTagMask = 0;
+        for (const OutputId oid : m_outputs.ids()) {
+            if (OutputHot* const oh = m_outputs.hot(oid)) {
+                oh->activeTagMask = 0;
+            }
+        }
+    }
 
     std::uint32_t prevRow = 0;
     std::uint32_t prevCol = 0;
@@ -8089,6 +8167,10 @@ bool Compositor::isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept
             return false;
         }
     }
+    const std::uint64_t activeTags = activeTagMaskForOutput(vh->output);
+    if (activeTags != 0) {
+        return vh->sticky || ((vh->tagMask & activeTags) != 0);
+    }
     const WorkspaceId activeWs = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
         ? activeWorkspaceForOutput(vh->output)
         : m_activeWorkspace;
@@ -8109,10 +8191,17 @@ void Compositor::syncViewVisibility(ViewId viewId)
                 tabActive = false;
             }
         }
-        const WorkspaceId activeWs = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
-            ? activeWorkspaceForOutput(vh->output)
-            : m_activeWorkspace;
-        const bool wsActive = isViewOnWorkspace(viewId, activeWs);
+        const std::uint64_t activeTags = activeTagMaskForOutput(vh->output);
+        bool wsActive = false;
+        if (activeTags != 0) {
+            wsActive = vh->sticky || ((vh->tagMask & activeTags) != 0);
+        } else {
+            const WorkspaceId activeWs =
+                (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
+                ? activeWorkspaceForOutput(vh->output)
+                : m_activeWorkspace;
+            wsActive = isViewOnWorkspace(viewId, activeWs);
+        }
         minimizeRetained = tabActive && wsActive;
     }
     const bool visible = isViewVisibleOnActiveWorkspace(viewId) || minimizeRetained;
@@ -8125,6 +8214,533 @@ void Compositor::syncViewVisibility(ViewId viewId)
         }
     }
     syncViewDecorations(viewId);
+}
+
+std::string_view workspaceLayoutModeName(WorkspaceLayoutMode mode) noexcept
+{
+    switch (mode) {
+    case WorkspaceLayoutMode::Scroll:
+        return "scroll";
+    case WorkspaceLayoutMode::Snap:
+        return "snap";
+    case WorkspaceLayoutMode::Autotile:
+        return "autotile";
+    case WorkspaceLayoutMode::Luau:
+        return "luau";
+    case WorkspaceLayoutMode::Default:
+    default:
+        return "default";
+    }
+}
+
+bool parseWorkspaceLayoutMode(std::string_view name, WorkspaceLayoutMode& outMode) noexcept
+{
+    while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) {
+        name.remove_prefix(1);
+    }
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
+        name.remove_suffix(1);
+    }
+    auto eq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            if (ca != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (eq(name, "default") || eq(name, "inherit")) {
+        outMode = WorkspaceLayoutMode::Default;
+        return true;
+    }
+    if (eq(name, "scroll") || eq(name, "scrolling")) {
+        outMode = WorkspaceLayoutMode::Scroll;
+        return true;
+    }
+    if (eq(name, "snap") || eq(name, "snapping") || eq(name, "zones")) {
+        outMode = WorkspaceLayoutMode::Snap;
+        return true;
+    }
+    if (eq(name, "autotile") || eq(name, "tiling") || eq(name, "tile")) {
+        outMode = WorkspaceLayoutMode::Autotile;
+        return true;
+    }
+    if (eq(name, "luau") || eq(name, "script")) {
+        outMode = WorkspaceLayoutMode::Luau;
+        return true;
+    }
+    return false;
+}
+
+bool isValidLayoutScriptId(std::string_view scriptId) noexcept
+{
+    if (scriptId.empty() || scriptId.size() > 128) {
+        return false;
+    }
+    if (scriptId.front() == '/' || scriptId.back() == '/') {
+        return false;
+    }
+    std::size_t segStart = 0;
+    for (std::size_t i = 0; i <= scriptId.size(); ++i) {
+        const bool atSep = (i == scriptId.size() || scriptId[i] == '/');
+        if (atSep) {
+            const std::string_view seg = scriptId.substr(segStart, i - segStart);
+            if (seg.empty() || seg == "." || seg == "..") {
+                return false;
+            }
+            segStart = i + 1;
+            continue;
+        }
+        const char ch = scriptId[i];
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-'
+            || ch == '_' || ch == '.' || ch == ':';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId)
+{
+    WorkspaceHot* const wh = m_workspaces.hot(id);
+    WorkspaceCold* const wc = m_workspaces.cold(id);
+    if (!wh || !wc) {
+        return false;
+    }
+    while (!scriptId.empty() && (scriptId.front() == ' ' || scriptId.front() == '\t')) {
+        scriptId.remove_prefix(1);
+    }
+    while (!scriptId.empty() && (scriptId.back() == ' ' || scriptId.back() == '\t')) {
+        scriptId.remove_suffix(1);
+    }
+    std::string cleanedScript;
+    if (!scriptId.empty()) {
+        if (mode != WorkspaceLayoutMode::Luau && mode != WorkspaceLayoutMode::Autotile) {
+            return false;
+        }
+        if (!isValidLayoutScriptId(scriptId)) {
+            return false;
+        }
+        cleanedScript.assign(scriptId.data(), scriptId.size());
+    }
+    if (wh->layoutMode == mode && wc->layoutScriptId == cleanedScript) {
+        return true;
+    }
+    wh->layoutMode = mode;
+    wc->layoutScriptId = std::move(cleanedScript);
+    if (m_placementObserver.onWorkspaceLayoutModeChanged) {
+        m_placementObserver.onWorkspaceLayoutModeChanged(m_placementObserver.userData, id, wh->layoutMode,
+                                                         wc->layoutScriptId);
+    }
+    if (m_placementObserver.onWorkspacesUpdated) {
+        m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
+    }
+    return true;
+}
+
+WorkspaceLayoutMode Compositor::workspaceLayoutMode(WorkspaceId id) const noexcept
+{
+    const WorkspaceHot* const wh = m_workspaces.hot(id);
+    return wh ? wh->layoutMode : WorkspaceLayoutMode::Default;
+}
+
+std::string_view Compositor::workspaceLayoutScriptId(WorkspaceId id) const noexcept
+{
+    const WorkspaceCold* const wc = m_workspaces.cold(id);
+    return wc ? std::string_view(wc->layoutScriptId) : std::string_view{};
+}
+
+bool Compositor::cycleWorkspaceLayoutMode(WorkspaceId id)
+{
+    const WorkspaceHot* const wh = m_workspaces.hot(id);
+    if (!wh) {
+        return false;
+    }
+    WorkspaceLayoutMode next = WorkspaceLayoutMode::Scroll;
+    switch (wh->layoutMode) {
+    case WorkspaceLayoutMode::Default:
+        next = WorkspaceLayoutMode::Scroll;
+        break;
+    case WorkspaceLayoutMode::Scroll:
+        next = WorkspaceLayoutMode::Snap;
+        break;
+    case WorkspaceLayoutMode::Snap:
+        next = WorkspaceLayoutMode::Autotile;
+        break;
+    case WorkspaceLayoutMode::Autotile:
+    case WorkspaceLayoutMode::Luau:
+        next = WorkspaceLayoutMode::Scroll;
+        break;
+    }
+    return setWorkspaceLayoutMode(id, next, {});
+}
+
+std::string Compositor::normalizeTagName(std::string_view raw)
+{
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty() || raw.size() > 48) {
+        return {};
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (const char ch : raw) {
+        char c = ch;
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok) {
+            return {};
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::optional<std::uint8_t> Compositor::findTagBit(std::string_view normalized) const noexcept
+{
+    for (std::size_t i = 0; i < m_tagRegistry.size(); ++i) {
+        if (m_tagRegistry[i] == normalized) {
+            return static_cast<std::uint8_t>(i);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint8_t> Compositor::internTagBit(std::string_view normalized)
+{
+    if (normalized.empty()) {
+        return std::nullopt;
+    }
+    if (const auto existing = findTagBit(normalized)) {
+        return existing;
+    }
+    if (m_tagRegistry.size() >= kMaxKnownTags) {
+        return std::nullopt;
+    }
+    const auto bit = static_cast<std::uint8_t>(m_tagRegistry.size());
+    m_tagRegistry.emplace_back(normalized.data(), normalized.size());
+    return bit;
+}
+
+void Compositor::syncAllViewVisibilitiesAfterTagChange()
+{
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None
+        && !isViewVisibleOnActiveWorkspace(m_interactiveGrab.view)) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    for (const ViewId vid : m_views.ids()) {
+        syncViewVisibility(vid);
+    }
+    syncGhostVisibility();
+    damageAllOutputs();
+    if (m_input.activeView().isValid() && !isViewVisibleOnActiveWorkspace(m_input.activeView())) {
+        focusTopmostMappedView();
+    }
+    if (m_placementObserver.onWorkspacesUpdated) {
+        m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
+    }
+}
+
+bool Compositor::addViewTag(ViewId viewId, std::string_view tag)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    ViewCold* const vc = m_views.cold(viewId);
+    if (!vh || !vc) {
+        return false;
+    }
+    const std::string norm = normalizeTagName(tag);
+    if (norm.empty()) {
+        return false;
+    }
+    if (std::find(vc->tags.begin(), vc->tags.end(), norm) != vc->tags.end()) {
+        return true;
+    }
+    if (vc->tags.size() >= kMaxTagsPerView) {
+        return false;
+    }
+    const auto bit = internTagBit(norm);
+    if (!bit.has_value()) {
+        return false;
+    }
+    vc->tags.push_back(norm);
+    std::sort(vc->tags.begin(), vc->tags.end());
+    vh->tagMask |= (std::uint64_t{1} << *bit);
+    syncViewVisibility(viewId);
+    damageAllOutputs();
+    if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
+        focusTopmostMappedView();
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::removeViewTag(ViewId viewId, std::string_view tag)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    ViewCold* const vc = m_views.cold(viewId);
+    if (!vh || !vc) {
+        return false;
+    }
+    const std::string norm = normalizeTagName(tag);
+    if (norm.empty()) {
+        return false;
+    }
+    const auto it = std::find(vc->tags.begin(), vc->tags.end(), norm);
+    if (it == vc->tags.end()) {
+        return true;
+    }
+    vc->tags.erase(it);
+    if (const auto bit = findTagBit(norm)) {
+        vh->tagMask &= ~(std::uint64_t{1} << *bit);
+    }
+    syncViewVisibility(viewId);
+    damageAllOutputs();
+    if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
+        focusTopmostMappedView();
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+bool Compositor::setViewTags(ViewId viewId, std::span<const std::string> tags)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    ViewCold* const vc = m_views.cold(viewId);
+    if (!vh || !vc) {
+        return false;
+    }
+    std::vector<std::string> normalized;
+    normalized.reserve(tags.size());
+    std::size_t newTagCount = 0;
+    for (const std::string& raw : tags) {
+        const std::string norm = normalizeTagName(raw);
+        if (norm.empty()) {
+            return false;
+        }
+        if (std::find(normalized.begin(), normalized.end(), norm) != normalized.end()) {
+            continue;
+        }
+        if (normalized.size() >= kMaxTagsPerView) {
+            return false;
+        }
+        if (!findTagBit(norm).has_value()) {
+            ++newTagCount;
+        }
+        normalized.push_back(norm);
+    }
+    if (m_tagRegistry.size() + newTagCount > kMaxKnownTags) {
+        return false;
+    }
+    std::uint64_t newMask = 0;
+    for (const std::string& norm : normalized) {
+        const auto bit = internTagBit(norm);
+        if (!bit.has_value()) {
+            return false;
+        }
+        newMask |= (std::uint64_t{1} << *bit);
+    }
+    std::sort(normalized.begin(), normalized.end());
+    if (vc->tags == normalized && vh->tagMask == newMask) {
+        return true;
+    }
+    vc->tags = std::move(normalized);
+    vh->tagMask = newMask;
+    syncViewVisibility(viewId);
+    damageAllOutputs();
+    if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
+        focusTopmostMappedView();
+    }
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
+std::vector<std::string> Compositor::viewTags(ViewId viewId) const
+{
+    const ViewCold* const vc = m_views.cold(viewId);
+    return vc ? vc->tags : std::vector<std::string>{};
+}
+
+std::vector<std::string> Compositor::allKnownTags() const
+{
+    std::vector<std::string> out = m_tagRegistry;
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::uint64_t Compositor::activeTagMaskForOutput(OutputId outputId) const noexcept
+{
+    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && outputId.isValid()) {
+        if (const OutputHot* const oh = m_outputs.hot(outputId)) {
+            return oh->activeTagMask;
+        }
+    }
+    return m_globalActiveTagMask;
+}
+
+bool Compositor::isTagViewActive(OutputId outputId) const noexcept
+{
+    if (outputId.isValid()) {
+        return activeTagMaskForOutput(outputId) != 0;
+    }
+    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+        for (const OutputId oid : m_outputs.ids()) {
+            if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->activeTagMask != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return m_globalActiveTagMask != 0;
+}
+
+std::vector<std::string> Compositor::activeTagsForOutput(OutputId outputId) const
+{
+    const std::uint64_t mask = outputId.isValid() ? activeTagMaskForOutput(outputId) : m_globalActiveTagMask;
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < m_tagRegistry.size(); ++i) {
+        if ((mask & (std::uint64_t{1} << i)) != 0) {
+            out.push_back(m_tagRegistry[i]);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool Compositor::setActiveTags(std::span<const std::string> tags, OutputId targetOutput)
+{
+    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
+    OutputHot* targetOh = nullptr;
+    if (perOutput && targetOutput.isValid()) {
+        targetOh = m_outputs.hot(targetOutput);
+        if (!targetOh) {
+            return false;
+        }
+    }
+    std::vector<std::string> normalized;
+    normalized.reserve(tags.size());
+    std::size_t newTagCount = 0;
+    for (const std::string& raw : tags) {
+        const std::string norm = normalizeTagName(raw);
+        if (norm.empty()) {
+            return false;
+        }
+        if (std::find(normalized.begin(), normalized.end(), norm) != normalized.end()) {
+            continue;
+        }
+        if (!findTagBit(norm).has_value()) {
+            ++newTagCount;
+        }
+        normalized.push_back(norm);
+    }
+    if (m_tagRegistry.size() + newTagCount > kMaxKnownTags) {
+        return false;
+    }
+    std::uint64_t mask = 0;
+    for (const std::string& norm : normalized) {
+        const auto bit = internTagBit(norm);
+        if (!bit.has_value()) {
+            return false;
+        }
+        mask |= (std::uint64_t{1} << *bit);
+    }
+    if (targetOh) {
+        if (targetOh->activeTagMask == mask) {
+            return true;
+        }
+        targetOh->activeTagMask = mask;
+    } else {
+        bool anyChanged = (m_globalActiveTagMask != mask);
+        m_globalActiveTagMask = mask;
+        for (const OutputId oid : m_outputs.ids()) {
+            if (OutputHot* const oh = m_outputs.hot(oid)) {
+                if (oh->activeTagMask != mask) {
+                    oh->activeTagMask = mask;
+                    anyChanged = true;
+                }
+            }
+        }
+        if (!anyChanged) {
+            return true;
+        }
+    }
+    syncAllViewVisibilitiesAfterTagChange();
+    return true;
+}
+
+bool Compositor::toggleActiveTag(std::string_view tag, OutputId targetOutput)
+{
+    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
+    OutputHot* targetOh = nullptr;
+    if (perOutput && targetOutput.isValid()) {
+        targetOh = m_outputs.hot(targetOutput);
+        if (!targetOh) {
+            return false;
+        }
+    }
+    const std::string norm = normalizeTagName(tag);
+    if (norm.empty()) {
+        return false;
+    }
+    const auto bit = internTagBit(norm);
+    if (!bit.has_value()) {
+        return false;
+    }
+    const std::uint64_t bitMask = (std::uint64_t{1} << *bit);
+    if (targetOh) {
+        targetOh->activeTagMask ^= bitMask;
+    } else {
+        m_globalActiveTagMask ^= bitMask;
+        for (const OutputId oid : m_outputs.ids()) {
+            if (OutputHot* const oh = m_outputs.hot(oid)) {
+                oh->activeTagMask = m_globalActiveTagMask;
+            }
+        }
+    }
+    syncAllViewVisibilitiesAfterTagChange();
+    return true;
+}
+
+void Compositor::clearActiveTags(OutputId targetOutput)
+{
+    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
+    bool changed = false;
+    if (perOutput && targetOutput.isValid()) {
+        if (OutputHot* const oh = m_outputs.hot(targetOutput); oh && oh->activeTagMask != 0) {
+            oh->activeTagMask = 0;
+            changed = true;
+        }
+    } else {
+        if (m_globalActiveTagMask != 0) {
+            m_globalActiveTagMask = 0;
+            changed = true;
+        }
+        for (const OutputId oid : m_outputs.ids()) {
+            if (OutputHot* const oh = m_outputs.hot(oid); oh && oh->activeTagMask != 0) {
+                oh->activeTagMask = 0;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        syncAllViewVisibilitiesAfterTagChange();
+    }
 }
 
 bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
@@ -8580,15 +9196,35 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
     if (vh->floating == floating) {
         return true;
     }
-    vh->floating = floating;
-    if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
-        tl->autoFloatedByDialog = false;
+    const TabGroupId gid = vh->tabGroup;
+    std::vector<ViewId> affected;
+    if (gid.isValid()) {
+        if (const TabGroupCold* const tgc = m_tabGroups.cold(gid)) {
+            affected = tgc->views;
+        }
     }
-    if (vh->surface.isValid()) {
-        syncSurfaceBackgroundBlur(vh->surface);
+    if (affected.empty()) {
+        affected.push_back(viewId);
+    }
+    for (const ViewId member : affected) {
+        ViewHot* const mvh = m_views.hot(member);
+        if (!mvh) {
+            continue;
+        }
+        mvh->floating = floating;
+        if (XdgToplevelHot* const tl = mvh->toplevel.isValid() ? m_xdgToplevels.hot(mvh->toplevel) : nullptr) {
+            tl->autoFloatedByDialog = false;
+        }
+        if (mvh->surface.isValid()) {
+            syncSurfaceBackgroundBlur(mvh->surface);
+        }
     }
     if (m_placementObserver.onViewStateChanged) {
-        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+        for (const ViewId member : affected) {
+            if (m_views.alive(member)) {
+                m_placementObserver.onViewStateChanged(m_placementObserver.userData, member);
+            }
+        }
     }
     return true;
 }
@@ -10634,6 +11270,40 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
     const std::int32_t dxTotal = static_cast<std::int32_t>(std::lround(globalX - m_interactiveGrab.startPointerX));
     const std::int32_t dyTotal = static_cast<std::int32_t>(std::lround(globalY - m_interactiveGrab.startPointerY));
 
+    if (m_interactiveGrab.kind == InteractiveGrabKind::TabTearOff) {
+        const double dist =
+            std::hypot(globalX - m_interactiveGrab.startPointerX, globalY - m_interactiveGrab.startPointerY);
+        if (dist >= kTabTearOffThresholdPx) {
+            const ViewId tearView = m_interactiveGrab.view;
+            const std::uint32_t triggerBtn = m_interactiveGrab.triggerButton;
+            const RectI origGeom = m_interactiveGrab.startGeometry;
+            m_interactiveGrab = InteractiveGrabState{};
+            bool transitioned = false;
+            if (removeViewFromTabGroup(tearView)) {
+                if (!origGeom.isEmpty()) {
+                    const std::int32_t nextX = static_cast<std::int32_t>(std::lround(globalX)) - origGeom.width / 2;
+                    const std::int32_t nextY = static_cast<std::int32_t>(std::lround(globalY));
+                    (void)setViewGeometry(tearView, RectI{nextX, nextY, origGeom.width, origGeom.height},
+                                          /*interactive=*/false, /*forceConfigure=*/false, /*skipAnimation=*/true);
+                }
+                transitioned = beginInteractiveMove(tearView, triggerBtn);
+            }
+            if (!transitioned) {
+                if (triggerBtn != 0 && m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                    m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = triggerBtn;
+                }
+                if (!m_shuttingDown) {
+                    if (m_sessionLocked) {
+                        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+                    } else {
+                        updatePointerAfterGrabOrUnlock(0);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if (m_interactiveGrab.kind == InteractiveGrabKind::Move) {
         std::int32_t targetX = m_interactiveGrab.startGeometry.x + dxTotal;
         std::int32_t targetY = m_interactiveGrab.startGeometry.y + dyTotal;
@@ -10733,6 +11403,29 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
             if (m_placementObserver.onViewGeometryChanged) {
                 m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, m_interactiveGrab.view, moved);
             }
+            if (m_interactiveGrab.kind != InteractiveGrabKind::Move) {
+                return;
+            }
+        }
+        const double dragDist =
+            std::hypot(globalX - m_interactiveGrab.startPointerX, globalY - m_interactiveGrab.startPointerY);
+        const ViewId nextDropTarget = (dragDist >= kTabDropMoveThresholdPx)
+            ? findTabDropTarget(m_interactiveGrab.view, globalX, globalY)
+            : ViewId{};
+        if (nextDropTarget != m_interactiveGrab.tabDropTarget) {
+            if (m_interactiveGrab.tabDropTarget.isValid()) {
+                const RectI prevTargetBounds = viewFrameGeometry(m_interactiveGrab.tabDropTarget);
+                if (!prevTargetBounds.isEmpty()) {
+                    damageGlobalRect(prevTargetBounds);
+                }
+            }
+            m_interactiveGrab.tabDropTarget = nextDropTarget;
+            if (nextDropTarget.isValid()) {
+                const RectI nextTargetBounds = viewFrameGeometry(nextDropTarget);
+                if (!nextTargetBounds.isEmpty()) {
+                    damageGlobalRect(nextTargetBounds);
+                }
+            }
         }
         if (m_placementObserver.onViewMoveResizeUpdated) {
             m_placementObserver.onViewMoveResizeUpdated(m_placementObserver.userData, m_interactiveGrab.view,
@@ -10782,6 +11475,24 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     const InteractiveGrabState grab = m_interactiveGrab;
     m_interactiveGrab = InteractiveGrabState{};
 
+    if (grab.kind == InteractiveGrabKind::TabTearOff) {
+        if (!m_shuttingDown) {
+            if (m_sessionLocked) {
+                setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+            } else if (restorePointerFocus) {
+                updatePointerAfterGrabOrUnlock(0);
+            }
+        }
+        return;
+    }
+
+    if (grab.tabDropTarget.isValid()) {
+        const RectI targetBounds = viewFrameGeometry(grab.tabDropTarget);
+        if (!targetBounds.isEmpty()) {
+            damageGlobalRect(targetBounds);
+        }
+    }
+
     const bool isResize = (grab.kind == InteractiveGrabKind::Resize);
     if (!isResize && activeHeldMoveForView(grab.view)) {
         endHeldMove(grab.view);
@@ -10805,8 +11516,17 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
         }
     }
 
+    bool mergedIntoGroup = false;
+    if (!isResize && !cancelled && grab.tabDropTarget.isValid() && m_views.alive(grab.view)
+        && m_views.alive(grab.tabDropTarget) && isViewVisibleOnActiveWorkspace(grab.tabDropTarget)
+        && !isViewFullscreen(grab.tabDropTarget) && !isRuleShieldedView(grab.view)
+        && !isRuleShieldedView(grab.tabDropTarget)) {
+        mergedIntoGroup = mergeViewOrGroupIntoTarget(grab.view, grab.tabDropTarget);
+    }
+
     if (m_placementObserver.onViewMoveResizeFinished) {
-        m_placementObserver.onViewMoveResizeFinished(m_placementObserver.userData, grab.view, isResize, cancelled);
+        m_placementObserver.onViewMoveResizeFinished(m_placementObserver.userData, grab.view, isResize,
+                                                     cancelled || mergedIntoGroup);
     }
     if (!m_shuttingDown) {
         if (m_sessionLocked) {

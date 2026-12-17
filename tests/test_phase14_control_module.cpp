@@ -1444,6 +1444,50 @@ private Q_SLOTS:
             {QStringLiteral("combo"), QStringLiteral("Super+Alt+U")},
             {QStringLiteral("action"), QStringLiteral("plugin:onlyone")},
         }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+1")},
+            {QStringLiteral("action"), QStringLiteral("layout-mode scroll")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+2")},
+            {QStringLiteral("action"), QStringLiteral("layout-mode luau custom/grid.luau")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+3")},
+            {QStringLiteral("action"), QStringLiteral("layout-mode-next")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+4")},
+            {QStringLiteral("action"), QStringLiteral("tab-group-next")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+5")},
+            {QStringLiteral("action"), QStringLiteral("tag-view code")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+6")},
+            {QStringLiteral("action"), QStringLiteral("tag-toggle docs")},
+        }));
+        QVERIFY(bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+7")},
+            {QStringLiteral("action"), QStringLiteral("tag-clear")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+8")},
+            {QStringLiteral("action"), QStringLiteral("tag-view bad/tag")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+9")},
+            {QStringLiteral("action"), QStringLiteral("layout-mode bogus")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+0")},
+            {QStringLiteral("action"), QStringLiteral("layout-mode luau ../escape.luau")},
+        }));
+        QVERIFY(!bindsCtrl.addBindEx(QVariantMap{
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt+Minus")},
+            {QStringLiteral("action"), QStringLiteral("layout-mode scroll trailing")},
+        }));
 
         // 4. DecorationsPageController discovers nested phosphor-packages decoration packs.
         const QString pkgRoot = dir.filePath(QStringLiteral("packages"));

@@ -420,6 +420,19 @@ struct WorkspaceGridConfig
     std::uint32_t columns = 0; ///< Grid column count (0 = automatic ceil(count / rows))
 };
 
+/// Per-workspace placement layout mode (workspace#106).
+enum class WorkspaceLayoutMode : std::uint8_t {
+    Default = 0, ///< Inherit global/screen placement mode.
+    Scroll = 1, ///< Scrolling strip layout.
+    Snap = 2, ///< Zone snapping layout.
+    Autotile = 3, ///< Automatic tiling layout.
+    Luau = 4, ///< Sandboxed Luau layout script.
+};
+
+[[nodiscard]] std::string_view workspaceLayoutModeName(WorkspaceLayoutMode mode) noexcept;
+[[nodiscard]] bool parseWorkspaceLayoutMode(std::string_view name, WorkspaceLayoutMode& outMode) noexcept;
+[[nodiscard]] bool isValidLayoutScriptId(std::string_view scriptId) noexcept;
+
 /// Hot per-workspace state in the compositor's flat workspace table.
 struct WorkspaceHot
 {
@@ -427,6 +440,7 @@ struct WorkspaceHot
     OutputId output; ///< Owning output in PerOutput mode (invalid in GlobalSync)
     std::uint32_t row = 0;
     std::uint32_t column = 0;
+    WorkspaceLayoutMode layoutMode = WorkspaceLayoutMode::Default;
     bool active = false;
 };
 
@@ -434,6 +448,7 @@ struct WorkspaceCold
 {
     std::string name;
     std::string uuid;
+    std::string layoutScriptId; ///< Optional Luau script or tiling algorithm identifier
 };
 
 /// Active pointer move/resize grab state (zero heap allocations).
@@ -441,12 +456,15 @@ enum class InteractiveGrabKind : std::uint8_t {
     None = 0,
     Move = 1,
     Resize = 2,
+    TabTearOff = 3,
 };
 
 struct InteractiveGrabState
 {
     InteractiveGrabKind kind = InteractiveGrabKind::None;
     ViewId view;
+    TabGroupId tabGroup; ///< Owning tab group during TabTearOff
+    ViewId tabDropTarget; ///< Highlighted drop target view during Move
     std::uint32_t edges = 0;
     std::uint32_t triggerButton = 0;
     double startPointerX = 0.0;
@@ -544,6 +562,7 @@ struct ViewHot
     std::uint32_t xkbLayoutGroup = 0; ///< Remembered XKB layout group for per-window keyboard layout
     std::uint32_t cropExpectedSerial = 0;
     std::uint32_t resizeEdges = 0;
+    std::uint64_t tagMask = 0; ///< Bitmask of normalized multi-tag memberships (workspace#106)
 };
 
 struct ViewCold
@@ -552,6 +571,7 @@ struct ViewCold
     std::string title;
     std::string appId;
     std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
+    std::vector<std::string> tags; ///< Sorted normalized multi-tag labels assigned to this view (workspace#106)
 };
 
 /// Hot per-tab-group state (Phase 12).
@@ -636,6 +656,9 @@ struct PlacementObserver
     void (*onFrameFinished)(void* userData, std::uint64_t frameSequence) = nullptr;
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
     void (*onWorkspacesUpdated)(void* userData) = nullptr;
+    void (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
+                                         std::string_view scriptId) = nullptr;
+    void (*onTabGroupsChanged)(void* userData) = nullptr;
     void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
     /// Touchpad pointer gestures (workspace#130). Returning true claims the event
     /// so Compositor does not forward it to Wayland clients.
@@ -1426,6 +1449,27 @@ public:
     [[nodiscard]] bool isViewOnWorkspace(ViewId viewId, WorkspaceId workspaceId) const noexcept;
     [[nodiscard]] bool isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept;
 
+    // ── Per-workspace layout modes & multi-tag views (workspace#106) ─────
+    bool setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId = {});
+    [[nodiscard]] WorkspaceLayoutMode workspaceLayoutMode(WorkspaceId id) const noexcept;
+    [[nodiscard]] std::string_view workspaceLayoutScriptId(WorkspaceId id) const noexcept;
+    bool cycleWorkspaceLayoutMode(WorkspaceId id);
+
+    static constexpr std::size_t kMaxKnownTags = 64;
+    static constexpr std::size_t kMaxTagsPerView = 16;
+    [[nodiscard]] static std::string normalizeTagName(std::string_view raw);
+    bool addViewTag(ViewId viewId, std::string_view tag);
+    bool removeViewTag(ViewId viewId, std::string_view tag);
+    bool setViewTags(ViewId viewId, std::span<const std::string> tags);
+    [[nodiscard]] std::vector<std::string> viewTags(ViewId viewId) const;
+    [[nodiscard]] std::vector<std::string> allKnownTags() const;
+    bool setActiveTags(std::span<const std::string> tags, OutputId targetOutput = {});
+    bool toggleActiveTag(std::string_view tag, OutputId targetOutput = {});
+    void clearActiveTags(OutputId targetOutput = {});
+    [[nodiscard]] std::vector<std::string> activeTagsForOutput(OutputId outputId = {}) const;
+    [[nodiscard]] std::uint64_t activeTagMaskForOutput(OutputId outputId) const noexcept;
+    [[nodiscard]] bool isTagViewActive(OutputId outputId = {}) const noexcept;
+
     [[nodiscard]] ViewId activeView() const noexcept
     {
         return m_input.activeView();
@@ -1587,11 +1631,19 @@ public:
     [[nodiscard]] bool isViewShaded(ViewId viewId) const noexcept;
 
     /// Tab groups: stack multiple views into one shared tabbed frame.
+    static constexpr double kTabTearOffThresholdPx = 24.0;
+    static constexpr double kTabDropMoveThresholdPx = 8.0;
     [[nodiscard]] TabGroupId createTabGroup(ViewId initialView);
     bool addViewToTabGroup(TabGroupId groupId, ViewId viewId);
     bool removeViewFromTabGroup(ViewId viewId);
     bool activateTabInGroup(TabGroupId groupId, ViewId viewId);
     bool cycleTabInGroup(TabGroupId groupId, std::int32_t delta);
+    [[nodiscard]] ViewId findTabDropTarget(ViewId draggedView, double globalX, double globalY) const;
+    [[nodiscard]] ViewId activeTabDropTarget() const noexcept
+    {
+        return m_interactiveGrab.tabDropTarget;
+    }
+    bool mergeViewOrGroupIntoTarget(ViewId draggedView, ViewId targetView);
     [[nodiscard]] const SlotMap<TabGroupId, TabGroupHot, TabGroupCold>& tabGroups() const noexcept
     {
         return m_tabGroups;
@@ -2440,6 +2492,11 @@ private:
     WorkspaceId m_activeWorkspace;
     std::uint32_t m_nextWorkspaceNumber = 1;
     std::uint64_t m_nextStableViewId = 1;
+    std::vector<std::string> m_tagRegistry;
+    std::uint64_t m_globalActiveTagMask = 0;
+    [[nodiscard]] std::optional<std::uint8_t> findTagBit(std::string_view normalized) const noexcept;
+    [[nodiscard]] std::optional<std::uint8_t> internTagBit(std::string_view normalized);
+    void syncAllViewVisibilitiesAfterTagChange();
     DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
     CursorThemeCache m_cursorThemeCache;

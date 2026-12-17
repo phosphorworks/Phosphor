@@ -166,6 +166,8 @@ QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
         {QStringLiteral("row"), static_cast<int>(wh->row)},
         {QStringLiteral("column"), static_cast<int>(wh->column)},
         {QStringLiteral("active"), wh->active},
+        {QStringLiteral("layoutMode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
+        {QStringLiteral("layoutScriptId"), toQString(wc->layoutScriptId)},
         {QStringLiteral("windowCount"), windowCount},
     };
 }
@@ -390,6 +392,166 @@ bool WorkspacesIpcTarget::setWindowSticky(const QString& windowId, bool sticky)
         return false;
     }
     return m_compositor->setViewSticky(vid, sticky);
+}
+
+bool WorkspacesIpcTarget::setLayoutMode(const QString& workspace, const QString& mode, const QString& scriptId)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const WorkspaceId wid = workspace.isEmpty() ? m_compositor->activeWorkspace() : resolveWorkspace(workspace);
+    if (!wid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown workspace: %1").arg(workspace));
+        return false;
+    }
+    const QByteArray modeUtf8 = mode.toUtf8();
+    WorkspaceLayoutMode parsed = WorkspaceLayoutMode::Default;
+    if (!parseWorkspaceLayoutMode(std::string_view(modeUtf8.constData(), static_cast<std::size_t>(modeUtf8.size())),
+                                  parsed)) {
+        sendErrorReply(QStringLiteral("Unknown workspace layout mode: %1").arg(mode));
+        return false;
+    }
+    const QByteArray scriptUtf8 = scriptId.toUtf8();
+    if (!m_compositor->setWorkspaceLayoutMode(
+            wid, parsed, std::string_view(scriptUtf8.constData(), static_cast<std::size_t>(scriptUtf8.size())))) {
+        sendErrorReply(QStringLiteral("Invalid layout script identifier: %1").arg(scriptId));
+        return false;
+    }
+    return true;
+}
+
+QVariantMap WorkspacesIpcTarget::layoutMode(const QString& workspace)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return {};
+    }
+    const WorkspaceId wid = workspace.isEmpty() ? m_compositor->activeWorkspace() : resolveWorkspace(workspace);
+    const WorkspaceHot* const wh = wid.isValid() ? m_compositor->workspaces().hot(wid) : nullptr;
+    const WorkspaceCold* const wc = wid.isValid() ? m_compositor->workspaces().cold(wid) : nullptr;
+    if (!wh || !wc) {
+        sendErrorReply(QStringLiteral("Unknown workspace: %1").arg(workspace));
+        return {};
+    }
+    return QVariantMap{
+        {QStringLiteral("workspace"), static_cast<int>(wh->number)},
+        {QStringLiteral("uuid"), toQString(wc->uuid)},
+        {QStringLiteral("mode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
+        {QStringLiteral("scriptId"), toQString(wc->layoutScriptId)},
+    };
+}
+
+bool WorkspacesIpcTarget::cycleLayoutMode(const QString& workspace)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const WorkspaceId wid = workspace.isEmpty() ? m_compositor->activeWorkspace() : resolveWorkspace(workspace);
+    if (!wid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown workspace: %1").arg(workspace));
+        return false;
+    }
+    return m_compositor->cycleWorkspaceLayoutMode(wid);
+}
+
+QVariantMap WorkspacesIpcTarget::listTags(const QString& output)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return {};
+    }
+    const OutputId oid = output.isEmpty() ? OutputId{} : resolveOutput(output);
+    if (!output.isEmpty() && !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(output));
+        return {};
+    }
+    QStringList allTags;
+    for (const std::string& t : m_compositor->allKnownTags()) {
+        allTags.append(toQString(t));
+    }
+    QStringList activeTags;
+    for (const std::string& t : m_compositor->activeTagsForOutput(oid)) {
+        activeTags.append(toQString(t));
+    }
+    QVariantMap perOut;
+    for (const OutputId outId : m_compositor->outputs().ids()) {
+        const OutputCold* const oc = m_compositor->outputs().cold(outId);
+        if (!oc || oc->name.empty()) {
+            continue;
+        }
+        QStringList oTags;
+        for (const std::string& t : m_compositor->activeTagsForOutput(outId)) {
+            oTags.append(toQString(t));
+        }
+        perOut.insert(toQString(oc->name), oTags);
+    }
+    return QVariantMap{
+        {QStringLiteral("tags"), allTags},
+        {QStringLiteral("activeTags"), activeTags},
+        {QStringLiteral("tagViewActive"), m_compositor->isTagViewActive(oid)},
+        {QStringLiteral("perOutputActiveTags"), perOut},
+    };
+}
+
+bool WorkspacesIpcTarget::setActiveTags(const QStringList& tags, const QString& output)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const OutputId oid = output.isEmpty() ? OutputId{} : resolveOutput(output);
+    if (!output.isEmpty() && !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(output));
+        return false;
+    }
+    std::vector<std::string> stdTags;
+    stdTags.reserve(static_cast<std::size_t>(tags.size()));
+    for (const QString& t : tags) {
+        const QByteArray utf8 = t.toUtf8();
+        stdTags.emplace_back(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    }
+    if (!m_compositor->setActiveTags(stdTags, oid)) {
+        sendErrorReply(QStringLiteral("Invalid tag name or tag registry full"));
+        return false;
+    }
+    return true;
+}
+
+bool WorkspacesIpcTarget::toggleActiveTag(const QString& tag, const QString& output)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const OutputId oid = output.isEmpty() ? OutputId{} : resolveOutput(output);
+    if (!output.isEmpty() && !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(output));
+        return false;
+    }
+    const QByteArray utf8 = tag.toUtf8();
+    if (!m_compositor->toggleActiveTag(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                                       oid)) {
+        sendErrorReply(QStringLiteral("Invalid tag name: %1").arg(tag));
+        return false;
+    }
+    return true;
+}
+
+bool WorkspacesIpcTarget::clearActiveTags(const QString& output)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const OutputId oid = output.isEmpty() ? OutputId{} : resolveOutput(output);
+    if (!output.isEmpty() && !oid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown output: %1").arg(output));
+        return false;
+    }
+    m_compositor->clearActiveTags(oid);
+    return true;
 }
 
 } // namespace Phosphor

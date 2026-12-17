@@ -237,6 +237,8 @@ Q_SIGNALS:
     void viewStateChanged(Phosphor::ViewId id);
     void workspaceChanged(Phosphor::WorkspaceId activeWorkspace);
     void workspacesUpdated();
+    void workspaceLayoutModeChanged(Phosphor::WorkspaceId workspace);
+    void tabGroupsChanged();
     void outputAdded(Phosphor::OutputId id);
     void outputChanged(Phosphor::OutputId id);
     void outputRemoved(Phosphor::OutputId id);
@@ -263,6 +265,9 @@ private:
     static void cbFrameFinished(void* userData, std::uint64_t frameSequence);
     static void cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
     static void cbWorkspacesUpdated(void* userData);
+    static void cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
+                                             std::string_view scriptId);
+    static void cbTabGroupsChanged(void* userData);
     static void cbActivationRequested(void* userData, ViewId id, std::string_view appId);
     static bool cbPointerSwipeBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers);
     static bool cbPointerSwipeUpdate(void* userData, std::uint32_t timeMs, double dx, double dy);
@@ -297,6 +302,9 @@ private:
     void dispatchInteractiveResizeFrames(const QVector<PhosphorEngine::WindowFrameProposal>& frames);
     void handleWorkspaceChanged(WorkspaceId activeWorkspace);
     void handleWorkspacesUpdated();
+    void handleWorkspaceLayoutModeChanged(WorkspaceId workspace, WorkspaceLayoutMode mode, std::string_view scriptId);
+    void handleTabGroupsChanged();
+    void applyWorkspaceLayoutMode(WorkspaceId workspace);
     bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
     bool handlePointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy);
     bool handlePointerSwipeEnd(std::uint32_t timeMs, bool cancelled);
@@ -403,6 +411,7 @@ private:
     QSet<std::uint64_t> m_floatingViews;
     QSet<std::uint64_t> m_fullscreenViews;
     bool m_applyingEngineFloat = false;
+    bool m_moveEndCancelled = false;
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;
     std::uint64_t m_interactiveResizeTxCount = 0;
