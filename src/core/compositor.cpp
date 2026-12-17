@@ -866,6 +866,7 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     }
     if (!enabled) {
         releaseOutputDirectScanoutPins(id);
+        clearOutputStripScrollState(id);
         m_extImageCopyCapture.onOutputDisabled(id);
     }
     oh->enabled = enabled;
@@ -4369,7 +4370,7 @@ void Compositor::requestAllViewsReconfigure()
 
 void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
 {
-    m_wlPointerGestures.cancelActiveGesture(timeMs);
+    cancelActivePointerGestures(timeMs);
     m_wlTabletV2.releaseAllProximityAndPadFocus(timeMs);
     if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
         endInteractiveGrab(/*cancelled=*/true);
@@ -5050,7 +5051,7 @@ void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, m_input.pointerX(),
                                                m_input.pointerY())) {
-        m_pointerOverOverlay = true;
+        enterPointerOverOverlay(timeMs);
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
@@ -5472,7 +5473,7 @@ void Compositor::injectPointerMotionAbsolute(std::uint32_t timeMs, double global
     }
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, globalX, globalY)) {
-        m_pointerOverOverlay = true;
+        enterPointerOverOverlay(timeMs);
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
@@ -5527,7 +5528,7 @@ void Compositor::injectPointerMotionRelative(std::uint32_t timeMs, double dx, do
     }
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
         && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, timeMs, nextX, nextY)) {
-        m_pointerOverOverlay = true;
+        enterPointerOverOverlay(timeMs);
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
@@ -5607,7 +5608,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         && m_overlayInputHooks.onPointerButton) {
         if (m_overlayInputHooks.onPointerButton(m_overlayInputHooks.userData, timeMs, button, pressed,
                                                 m_input.pointerX(), m_input.pointerY())) {
-            m_pointerOverOverlay = true;
+            enterPointerOverOverlay(timeMs);
             if (m_input.pointerFocus().isValid()) {
                 m_wlSeat.setPointerFocus({}, 0.0, 0.0);
             }
@@ -5796,7 +5797,7 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
         && !m_wlDataDevice.isDragActive() && m_overlayInputHooks.onPointerAxis) {
         if (m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs, axis, value, m_input.pointerX(),
                                               m_input.pointerY())) {
-            m_pointerOverOverlay = true;
+            enterPointerOverOverlay(timeMs);
             return;
         }
         m_pointerOverOverlay = false;
@@ -5892,7 +5893,7 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
             consumed = true;
         }
         if (consumed) {
-            m_pointerOverOverlay = true;
+            enterPointerOverOverlay(timeMs);
             return;
         }
         m_pointerOverOverlay = false;
@@ -9265,6 +9266,7 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
 
     // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
     clearOverlayPointerFocus();
+    cancelActivePointerGestures(0);
     m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
     setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
     raiseView(viewId);
@@ -9327,6 +9329,7 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
 
     // Revoke client and overlay pointer focus while the compositor owns the interactive grab.
     clearOverlayPointerFocus();
+    cancelActivePointerGestures(0);
     m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
     setCompositorCursorShape(cursorShapeForResizeEdges(edges));
     raiseView(viewId);
@@ -10150,7 +10153,7 @@ void Compositor::setSessionLocked(bool locked)
         m_scene.setEnabled(m_layerOverlay, false);
         syncLockBackdrops();
         m_scene.setEnabled(m_layerLock, true);
-        m_wlPointerGestures.cancelActiveGesture(0);
+        cancelActivePointerGestures(0);
         m_wlTabletV2.releaseAllProximityAndPadFocus(0);
         m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
         focusLockSurface();
@@ -10707,10 +10710,39 @@ void Compositor::setTabletConfig(const TabletConfig& config)
     }
 }
 
+void Compositor::cancelActivePointerGestures(std::uint32_t timeMs)
+{
+    m_wlPointerGestures.cancelActiveGesture(timeMs);
+    if (m_placementObserver.onPointerGestureCancelled) {
+        m_placementObserver.onPointerGestureCancelled(m_placementObserver.userData, timeMs);
+    }
+}
+
+void Compositor::enterPointerOverOverlay(std::uint32_t timeMs)
+{
+    const bool wasOverOverlay = m_pointerOverOverlay;
+    m_pointerOverOverlay = true;
+    if (!wasOverOverlay) {
+        cancelActivePointerGestures(timeMs);
+    }
+}
+
+bool Compositor::pointerGesturesSuppressed() const noexcept
+{
+    return m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None
+        || m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()
+        || m_wlDataDevice.isDragActive();
+}
+
 void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
     notifyUserActivity();
-    if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+    if (pointerGesturesSuppressed()) {
+        return;
+    }
+    if (m_placementObserver.onPointerSwipeBegin
+        && m_placementObserver.onPointerSwipeBegin(m_placementObserver.userData, timeMs, fingers)) {
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
         return;
     }
     m_wlPointerGestures.sendSwipeBegin(timeMs, fingers);
@@ -10722,19 +10754,33 @@ void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, doubl
     if (m_sessionLocked || m_pointerOverOverlay) {
         return;
     }
+    if (m_placementObserver.onPointerSwipeUpdate
+        && m_placementObserver.onPointerSwipeUpdate(m_placementObserver.userData, timeMs, dx, dy)) {
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
+        return;
+    }
     m_wlPointerGestures.sendSwipeUpdate(timeMs, dx, dy);
 }
 
 void Compositor::injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
 {
     notifyUserActivity();
+    if (m_placementObserver.onPointerSwipeEnd
+        && m_placementObserver.onPointerSwipeEnd(m_placementObserver.userData, timeMs, cancelled)) {
+        return;
+    }
     m_wlPointerGestures.sendSwipeEnd(timeMs, cancelled);
 }
 
 void Compositor::injectPointerPinchBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
     notifyUserActivity();
-    if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+    if (pointerGesturesSuppressed()) {
+        return;
+    }
+    if (m_placementObserver.onPointerPinchBegin
+        && m_placementObserver.onPointerPinchBegin(m_placementObserver.userData, timeMs, fingers)) {
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
         return;
     }
     m_wlPointerGestures.sendPinchBegin(timeMs, fingers);
@@ -10746,19 +10792,33 @@ void Compositor::injectPointerPinchUpdate(std::uint32_t timeMs, double dx, doubl
     if (m_sessionLocked || m_pointerOverOverlay) {
         return;
     }
+    if (m_placementObserver.onPointerPinchUpdate
+        && m_placementObserver.onPointerPinchUpdate(m_placementObserver.userData, timeMs, dx, dy, scale, rotation)) {
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
+        return;
+    }
     m_wlPointerGestures.sendPinchUpdate(timeMs, dx, dy, scale, rotation);
 }
 
 void Compositor::injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled)
 {
     notifyUserActivity();
+    if (m_placementObserver.onPointerPinchEnd
+        && m_placementObserver.onPointerPinchEnd(m_placementObserver.userData, timeMs, cancelled)) {
+        return;
+    }
     m_wlPointerGestures.sendPinchEnd(timeMs, cancelled);
 }
 
 void Compositor::injectPointerHoldBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
     notifyUserActivity();
-    if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+    if (pointerGesturesSuppressed()) {
+        return;
+    }
+    if (m_placementObserver.onPointerHoldBegin
+        && m_placementObserver.onPointerHoldBegin(m_placementObserver.userData, timeMs, fingers)) {
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
         return;
     }
     m_wlPointerGestures.sendHoldBegin(timeMs, fingers);
@@ -10767,7 +10827,32 @@ void Compositor::injectPointerHoldBegin(std::uint32_t timeMs, std::uint32_t fing
 void Compositor::injectPointerHoldEnd(std::uint32_t timeMs, bool cancelled)
 {
     notifyUserActivity();
+    if (m_placementObserver.onPointerHoldEnd
+        && m_placementObserver.onPointerHoldEnd(m_placementObserver.userData, timeMs, cancelled)) {
+        return;
+    }
     m_wlPointerGestures.sendHoldEnd(timeMs, cancelled);
+}
+
+void Compositor::forwardPointerSwipeBeginToClients(std::uint32_t timeMs, std::uint32_t fingers)
+{
+    if (pointerGesturesSuppressed()) {
+        return;
+    }
+    m_wlPointerGestures.sendSwipeBegin(timeMs, fingers);
+}
+
+void Compositor::forwardPointerSwipeUpdateToClients(std::uint32_t timeMs, double dx, double dy)
+{
+    if (m_sessionLocked || m_pointerOverOverlay) {
+        return;
+    }
+    m_wlPointerGestures.sendSwipeUpdate(timeMs, dx, dy);
+}
+
+void Compositor::forwardPointerSwipeEndToClients(std::uint32_t timeMs, bool cancelled)
+{
+    m_wlPointerGestures.sendSwipeEnd(timeMs, cancelled);
 }
 
 void Compositor::addTabletDevice(const TabletDeviceInfo& info)

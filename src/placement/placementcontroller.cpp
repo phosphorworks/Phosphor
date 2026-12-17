@@ -15,10 +15,12 @@
 #include <PhosphorEngineRules/MatchFields.h>
 #include <PhosphorEngineRules/Registration.h>
 #include <PhosphorEngineRuntime/ConfigDefaults.h>
+#include <PhosphorEngineRuntime/ControlService.h>
 #include <PhosphorEngineRuntime/DecorationSurfaces.h>
 #include <PhosphorEngineRuntime/DragResolver.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
 #include <PhosphorEngineRuntime/RuleService.h>
+#include <PhosphorEngineRuntime/ScreenModeRouter.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/ShaderService.h>
@@ -865,6 +867,15 @@ bool PlacementController::start()
         .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
         .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
         .onActivationRequested = &PlacementController::cbActivationRequested,
+        .onPointerSwipeBegin = &PlacementController::cbPointerSwipeBegin,
+        .onPointerSwipeUpdate = &PlacementController::cbPointerSwipeUpdate,
+        .onPointerSwipeEnd = &PlacementController::cbPointerSwipeEnd,
+        .onPointerPinchBegin = &PlacementController::cbPointerPinchBegin,
+        .onPointerPinchUpdate = &PlacementController::cbPointerPinchUpdate,
+        .onPointerPinchEnd = &PlacementController::cbPointerPinchEnd,
+        .onPointerHoldBegin = &PlacementController::cbPointerHoldBegin,
+        .onPointerHoldEnd = &PlacementController::cbPointerHoldEnd,
+        .onPointerGestureCancelled = &PlacementController::cbPointerGestureCancelled,
     });
 
     syncInitialOutputsAndViews();
@@ -878,6 +889,9 @@ void PlacementController::stop()
         return;
     }
     m_running = false;
+    m_pendingGestureConfig.reset();
+    cancelActiveTouchpadGesture();
+    resetTouchpadGestureState();
 
     if (m_activeResizeSession.has_value() && m_runtime && m_runtime->windowTracker()) {
         m_runtime->windowTracker()->cancelInteractiveResize(*m_activeResizeSession);
@@ -1019,6 +1033,35 @@ void PlacementController::connectRuntimeSignals()
                                      .resizing = false,
                                  });
                              }
+                             if (m_motionRuntime && !targets.empty()) {
+                                 QSet<std::uint64_t> seededOutputs;
+                                 for (const auto& req : requests) {
+                                     if (!req.validationError().isEmpty() || req.floating || req.viewDelta == 0
+                                         || req.screenId.isEmpty()) {
+                                         continue;
+                                     }
+                                     const OutputId oid = outputIdForScreenId(req.screenId);
+                                     if (!oid.isValid() || seededOutputs.contains(oid.raw)) {
+                                         continue;
+                                     }
+                                     seededOutputs.insert(oid.raw);
+                                     if (m_gesturePanActive && oid == m_gestureOutput) {
+                                         cancelActiveTouchpadGesture();
+                                     }
+                                     const OutputHot* const oh = m_compositor->outputs().hot(oid);
+                                     const RectI workArea = oh
+                                         ? (!oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry)
+                                         : RectI{};
+                                     const bool vertical = scrollAxisVerticalForScreen(req.screenId);
+                                     if (req.viewImmediate || !m_compositor->effectsConfig().animationsEnabled) {
+                                         m_motionRuntime->applyStripImmediateDelta(
+                                             oid, static_cast<double>(req.viewDelta), vertical, workArea);
+                                     } else {
+                                         (void)m_motionRuntime->applyStripBatchDelta(
+                                             oid, static_cast<double>(req.viewDelta), vertical, workArea);
+                                     }
+                                 }
+                             }
                              if (!targets.empty()) {
                                  recordEngineMoveTargets(targets);
                                  (void)m_compositor->beginLayoutTransaction(targets);
@@ -1086,6 +1129,7 @@ void PlacementController::connectRuntimeSignals()
                     }
                 }
                 m_tilingHandler->setManagedScreens(screenIds);
+                cancelActiveTouchpadGesture();
                 reevaluateAllWindowRules();
             });
     }
@@ -1097,8 +1141,17 @@ void PlacementController::connectRuntimeSignals()
                 if (m_tilingHandler) {
                     m_tilingHandler->setScrollingScreens(screenIds);
                 }
+                cancelActiveTouchpadGesture();
                 reevaluateAllWindowRules();
             });
+        QObject::connect(scrolling, &PhosphorEngineRuntime::ScrollingService::scrollEffectBehaviourChanged, this,
+                         [this](const QVariantMap& /*behaviour*/) {
+                             if (m_gesturePhase != GesturePhase::Idle
+                                 && m_gestureMode == PhosphorEngine::TouchpadGestures::PlacementMode::Scroll
+                                 && scrollAxisVerticalForScreen(m_gestureScreenId) != m_gestureStripVertical) {
+                                 cancelActiveTouchpadGesture();
+                             }
+                         });
     }
 
     if (auto* wt = m_runtime->windowTracker()) {
@@ -1270,6 +1323,33 @@ void PlacementController::connectRuntimeSignals()
         });
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingKeepFloatingAboveChanged, this, [this]() {
             reevaluateAllWindowRules();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::snappingEnabledChanged, this, [this]() {
+            if (m_runtime && m_runtime->settings() && !m_runtime->settings()->snappingEnabled()
+                && m_gestureMode == PhosphorEngine::TouchpadGestures::PlacementMode::Snap) {
+                cancelActiveTouchpadGesture();
+            }
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::gesturesEnabledChanged, this, [this]() {
+            syncGestureConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::gesturesNaturalScrollChanged, this, [this]() {
+            syncGestureConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::gesturesSwipeThresholdChanged, this, [this]() {
+            syncGestureConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::gesturesPinchThresholdChanged, this, [this]() {
+            syncGestureConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::gesturesAxisLockDeadzoneChanged, this, [this]() {
+            syncGestureConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::gesturesPanSensitivityChanged, this, [this]() {
+            syncGestureConfigFromSettings();
+        });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::gesturesBindingsChanged, this, [this]() {
+            syncGestureConfigFromSettings();
         });
     }
 
@@ -1517,6 +1597,34 @@ void PlacementController::syncTabIndicatorConfigFromSettings()
     m_compositor->setTabIndicatorConfig(cfg);
 }
 
+void PlacementController::syncGestureConfigFromSettings()
+{
+    if (!m_runtime || !m_runtime->settings()) {
+        return;
+    }
+    const auto* const settings = m_runtime->settings();
+    PhosphorEngine::TouchpadGestures::GestureConfig cfg;
+    cfg.enabled = settings->gesturesEnabled();
+    cfg.naturalScroll = settings->gesturesNaturalScroll();
+    cfg.swipeThreshold = settings->gesturesSwipeThreshold();
+    cfg.pinchThreshold = settings->gesturesPinchThreshold();
+    cfg.axisLockDeadzone = settings->gesturesAxisLockDeadzone();
+    cfg.panSensitivity = settings->gesturesPanSensitivity();
+    cfg.bindings = PhosphorEngine::TouchpadGestures::bindingsFromVariantList(settings->gesturesBindings());
+    if (!cfg.enabled) {
+        m_pendingGestureConfig.reset();
+        cancelActiveTouchpadGesture();
+        m_gestureMachine.setConfig(cfg);
+        return;
+    }
+    if (m_gesturePhase == GesturePhase::PendingSwipe || m_gesturePhase == GesturePhase::Claimed) {
+        m_pendingGestureConfig = std::move(cfg);
+        return;
+    }
+    m_pendingGestureConfig.reset();
+    m_gestureMachine.setConfig(cfg);
+}
+
 void PlacementController::syncFacetSettingsToEffects()
 {
     if (m_compositor && m_runtime && m_runtime->settings()) {
@@ -1528,6 +1636,7 @@ void PlacementController::syncFacetSettingsToEffects()
     syncDecorationTreeFromSettings();
     syncDecorationPolicyFromSettings();
     syncTabIndicatorConfigFromSettings();
+    syncGestureConfigFromSettings();
 }
 
 void PlacementController::reloadWindowRules()
@@ -2060,6 +2169,46 @@ bool PlacementController::isManagedScreen(const QString& screenId) const
     return false;
 }
 
+bool PlacementController::scrollAxisVerticalForScreen(const QString& screenId) const
+{
+    if (!m_runtime || !m_runtime->scrollingService() || screenId.isEmpty()) {
+        return false;
+    }
+    const QVariantMap behaviour = m_runtime->scrollingService()->scrollEffectBehaviour();
+    const QStringList verticalScreens =
+        behaviour.value(PhosphorEngineRuntime::ScrollingService::verticalAxisKey()).toStringList();
+    if (verticalScreens.contains(screenId)) {
+        return true;
+    }
+    for (const QString& entry : verticalScreens) {
+        if (PhosphorIdentity::VirtualScreenId::samePhysical(entry, screenId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+OutputId PlacementController::outputIdForScreenId(const QString& screenId) const noexcept
+{
+    if (!m_compositor || screenId.isEmpty()) {
+        return {};
+    }
+    for (const OutputId oid : m_compositor->outputs().ids()) {
+        const OutputHot* const oh = m_compositor->outputs().hot(oid);
+        const OutputCold* const oc = m_compositor->outputs().cold(oid);
+        if (!oh || !oc || !oh->enabled) {
+            continue;
+        }
+        const QString name = utf8ToQString(oc->name);
+        const QString canonical = PhosphorScreens::ScreenIdentity::idForName(name);
+        if (canonical == screenId || name == screenId
+            || PhosphorIdentity::VirtualScreenId::samePhysical(canonical, screenId)) {
+            return oid;
+        }
+    }
+    return {};
+}
+
 QSize PlacementController::effectiveMinSizeForView(ViewId id) const
 {
     if (!m_compositor) {
@@ -2582,6 +2731,52 @@ void PlacementController::cbActivationRequested(void* userData, ViewId id, std::
     static_cast<PlacementController*>(userData)->handleViewStateChanged(id);
 }
 
+bool PlacementController::cbPointerSwipeBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerSwipeBegin(timeMs, fingers);
+}
+
+bool PlacementController::cbPointerSwipeUpdate(void* userData, std::uint32_t timeMs, double dx, double dy)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerSwipeUpdate(timeMs, dx, dy);
+}
+
+bool PlacementController::cbPointerSwipeEnd(void* userData, std::uint32_t timeMs, bool cancelled)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerSwipeEnd(timeMs, cancelled);
+}
+
+bool PlacementController::cbPointerPinchBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerPinchBegin(timeMs, fingers);
+}
+
+bool PlacementController::cbPointerPinchUpdate(void* userData, std::uint32_t timeMs, double dx, double dy, double scale,
+                                               double rotation)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerPinchUpdate(timeMs, dx, dy, scale, rotation);
+}
+
+bool PlacementController::cbPointerPinchEnd(void* userData, std::uint32_t timeMs, bool cancelled)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerPinchEnd(timeMs, cancelled);
+}
+
+bool PlacementController::cbPointerHoldBegin(void* userData, std::uint32_t timeMs, std::uint32_t fingers)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerHoldBegin(timeMs, fingers);
+}
+
+bool PlacementController::cbPointerHoldEnd(void* userData, std::uint32_t timeMs, bool cancelled)
+{
+    return static_cast<PlacementController*>(userData)->handlePointerHoldEnd(timeMs, cancelled);
+}
+
+void PlacementController::cbPointerGestureCancelled(void* userData, std::uint32_t timeMs)
+{
+    static_cast<PlacementController*>(userData)->handlePointerGestureCancelled(timeMs);
+}
+
 // ── Instance event handlers ──────────────────────────────────────────────────
 
 void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold)
@@ -2604,6 +2799,9 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
 
 void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot, const OutputCold& cold)
 {
+    if (!hot.enabled && id == m_gestureOutput) {
+        cancelActiveTouchpadGesture();
+    }
     if (m_screenSource) {
         m_screenSource->onOutputUpdated(id, hot, cold);
     }
@@ -2647,6 +2845,9 @@ void PlacementController::handleOutputWorkAreaChanged(OutputId id, const OutputH
 
 void PlacementController::handleOutputAboutToBeRemoved(OutputId id)
 {
+    if (id == m_gestureOutput) {
+        cancelActiveTouchpadGesture();
+    }
     if (!m_screenChangeHandler || !m_compositor) {
         return;
     }
@@ -3182,6 +3383,7 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
 
 void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
 {
+    cancelActiveTouchpadGesture();
     if (m_desktopBackend) {
         m_desktopBackend->notifyWorkspaceChanged(activeWorkspace);
     }
@@ -3196,6 +3398,406 @@ void PlacementController::handleWorkspacesUpdated()
         m_desktopBackend->notifyWorkspacesUpdated();
     }
     Q_EMIT workspacesUpdated();
+}
+
+void PlacementController::resetTouchpadGestureState()
+{
+    m_gesturePhase = GesturePhase::Idle;
+    m_gestureMode = PhosphorEngine::TouchpadGestures::PlacementMode::None;
+    m_gestureOutput = {};
+    m_gestureScreenId.clear();
+    m_gestureWorkArea = {};
+    m_gestureStripVertical = false;
+    m_gesturePanActive = false;
+    m_gestureHasLastTime = false;
+    m_gestureLastTimeMs = 0;
+    m_pendingSwipeBeginTimeMs = 0;
+    m_pendingSwipeFingers = 0;
+    m_bufferedSwipeUpdates.clear();
+    if (m_pendingGestureConfig.has_value()) {
+        m_gestureMachine.setConfig(*m_pendingGestureConfig);
+        m_pendingGestureConfig.reset();
+    }
+}
+
+void PlacementController::cancelActiveTouchpadGesture()
+{
+    if (m_gesturePhase == GesturePhase::Cancelled && !m_gestureMachine.isActive() && !m_gesturePanActive) {
+        return;
+    }
+    if (m_gesturePhase == GesturePhase::Idle && !m_gestureMachine.isActive() && !m_gesturePanActive) {
+        return;
+    }
+    const bool needDrain = (m_gesturePhase == GesturePhase::PendingSwipe || m_gesturePhase == GesturePhase::Claimed
+                            || m_gesturePhase == GesturePhase::Cancelled);
+    const auto activeType = m_gestureType;
+    const auto outcome = m_gestureMachine.cancel();
+    if (outcome.kind == PhosphorEngine::TouchpadGestures::OutcomeKind::CancelScrollPan || m_gesturePanActive) {
+        if (m_motionRuntime && m_gestureOutput.isValid()) {
+            m_motionRuntime->cancelStripInteractivePan(m_gestureOutput);
+        }
+    }
+    resetTouchpadGestureState();
+    if (needDrain) {
+        // Keep swallowing remaining Update/End events for the suppressed gesture
+        // so Wayland clients never see an unpaired Update or End without Begin.
+        m_gesturePhase = GesturePhase::Cancelled;
+        m_gestureType = activeType;
+    }
+}
+
+void PlacementController::replayBufferedSwipeToClients()
+{
+    if (!m_compositor) {
+        m_bufferedSwipeUpdates.clear();
+        return;
+    }
+    m_compositor->forwardPointerSwipeBeginToClients(m_pendingSwipeBeginTimeMs, m_pendingSwipeFingers);
+    for (const BufferedSwipeUpdate& upd : m_bufferedSwipeUpdates) {
+        m_compositor->forwardPointerSwipeUpdateToClients(upd.timeMs, upd.dx, upd.dy);
+    }
+    m_bufferedSwipeUpdates.clear();
+}
+
+void PlacementController::finishAndDispatchGestureOutcome(
+    const PhosphorEngine::TouchpadGestures::GestureOutcome& outcome)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    const OutputId output = m_gestureOutput;
+    const QString screenId = m_gestureScreenId;
+    const TG::PlacementMode mode = m_gestureMode;
+    const bool hadPan = m_gesturePanActive;
+
+    double commitDeltaPx = outcome.totalPanPx;
+    switch (outcome.kind) {
+    case TG::OutcomeKind::None:
+    case TG::OutcomeKind::CancelScrollPan:
+    case TG::OutcomeKind::TriggerAction:
+        if (hadPan && m_motionRuntime && output.isValid()) {
+            m_motionRuntime->cancelStripInteractivePan(output);
+        }
+        break;
+    case TG::OutcomeKind::CommitScrollPan:
+        if (hadPan && m_motionRuntime && output.isValid()) {
+            commitDeltaPx = -m_motionRuntime->stripOffsetForOutput(output);
+            m_motionRuntime->endStripInteractivePan(output);
+        }
+        break;
+    }
+
+    // Reset gesture state before synchronous engine dispatch so re-entrant
+    // signals (e.g. windowsTileRequested, scrollingScreensChanged) observe Idle.
+    resetTouchpadGestureState();
+
+    if (outcome.kind == TG::OutcomeKind::CommitScrollPan) {
+        if (m_runtime && m_runtime->scrollingService() && !screenId.isEmpty()) {
+            m_runtime->scrollingService()->commitScrollPan(screenId, commitDeltaPx, outcome.velocityPxPerSec);
+        }
+    } else if (outcome.kind == TG::OutcomeKind::TriggerAction) {
+        if (m_runtime && m_runtime->controlService() && !screenId.isEmpty()) {
+            m_runtime->controlService()->triggerGestureAction(screenId, static_cast<int>(mode),
+                                                              static_cast<int>(outcome.action),
+                                                              static_cast<int>(outcome.resolvedDirection));
+        }
+    }
+}
+
+namespace {
+
+[[nodiscard]] OutputId outputAtCursor(const Compositor& comp) noexcept
+{
+    const auto px = static_cast<std::int32_t>(std::floor(comp.input().pointerX()));
+    const auto py = static_cast<std::int32_t>(std::floor(comp.input().pointerY()));
+    OutputId firstEnabled;
+    for (const OutputId oid : comp.outputs().ids()) {
+        const OutputHot* const oh = comp.outputs().hot(oid);
+        if (!oh || !oh->enabled) {
+            continue;
+        }
+        if (!firstEnabled.isValid()) {
+            firstEnabled = oid;
+        }
+        const RectI g = oh->logicalGeometry;
+        if (px >= g.x && px < g.x + g.width && py >= g.y && py < g.y + g.height) {
+            return oid;
+        }
+    }
+    if (const ViewId active = comp.activeView(); active.isValid()) {
+        if (const ViewHot* const vh = comp.views().hot(active); vh && vh->output.isValid()) {
+            return vh->output;
+        }
+    }
+    return firstEnabled;
+}
+
+} // namespace
+
+PhosphorEngine::TouchpadGestures::PlacementMode
+PlacementController::placementModeForScreen(const QString& screenId) const
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (screenId.isEmpty()) {
+        return TG::PlacementMode::None;
+    }
+    if (m_tilingHandler && m_tilingHandler->isScrollingScreen(screenId)) {
+        return TG::PlacementMode::Scroll;
+    }
+    if (m_tilingHandler && m_tilingHandler->isManagedScreen(screenId)) {
+        return TG::PlacementMode::Autotile;
+    }
+    if (m_runtime && m_runtime->settings() && m_runtime->settings()->snappingEnabled()
+        && (!m_runtime->screenModeRouter() || m_runtime->screenModeRouter()->isSnapMode(screenId))) {
+        return TG::PlacementMode::Snap;
+    }
+    return TG::PlacementMode::None;
+}
+
+bool PlacementController::resolveGestureTarget(GestureTarget& out) const
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (!m_running || !m_compositor || !m_runtime) {
+        return false;
+    }
+    if (m_compositor->isSessionLocked() || m_compositor->interactiveGrab().kind != InteractiveGrabKind::None) {
+        return false;
+    }
+    const OutputId oid = outputAtCursor(*m_compositor);
+    if (!oid.isValid() || m_compositor->outputHasFullscreenView(oid)) {
+        return false;
+    }
+    const OutputHot* const oh = m_compositor->outputs().hot(oid);
+    const OutputCold* const oc = m_compositor->outputs().cold(oid);
+    if (!oh || !oc) {
+        return false;
+    }
+    const QString physicalId = PhosphorScreens::ScreenIdentity::idForName(utf8ToQString(oc->name));
+    if (physicalId.isEmpty()) {
+        return false;
+    }
+    QString effectiveId = physicalId;
+    if (const auto* const sm = m_runtime->screenManager()) {
+        const QPoint cursorPt(static_cast<int>(std::floor(m_compositor->input().pointerX())),
+                              static_cast<int>(std::floor(m_compositor->input().pointerY())));
+        const QString virtualId = sm->virtualScreenAt(cursorPt, physicalId);
+        if (!virtualId.isEmpty()) {
+            effectiveId = virtualId;
+        }
+    }
+    const TG::PlacementMode mode = placementModeForScreen(effectiveId);
+    if (mode == TG::PlacementMode::None) {
+        return false;
+    }
+    out.output = oid;
+    out.screenId = effectiveId;
+    out.workArea = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    out.mode = mode;
+    out.stripVertical = (mode == TG::PlacementMode::Scroll) && scrollAxisVerticalForScreen(effectiveId);
+    return true;
+}
+
+bool PlacementController::handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase != GesturePhase::Idle) {
+        cancelActiveTouchpadGesture();
+        resetTouchpadGestureState();
+    }
+    GestureTarget target;
+    if (!resolveGestureTarget(target)) {
+        return false;
+    }
+    if (!m_gestureMachine.beginSwipe(static_cast<int>(fingers), target.mode, target.stripVertical,
+                                     /*suppressed=*/false)) {
+        return false;
+    }
+    m_gesturePhase = GesturePhase::PendingSwipe;
+    m_gestureType = TG::GestureType::Swipe;
+    m_gestureMode = target.mode;
+    m_gestureOutput = target.output;
+    m_gestureScreenId = target.screenId;
+    m_gestureWorkArea = target.workArea;
+    m_gestureStripVertical = target.stripVertical;
+    m_gesturePanActive = false;
+    m_gestureHasLastTime = true;
+    m_gestureLastTimeMs = timeMs;
+    m_pendingSwipeBeginTimeMs = timeMs;
+    m_pendingSwipeFingers = fingers;
+    m_bufferedSwipeUpdates.clear();
+    return true;
+}
+
+bool PlacementController::handlePointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase == GesturePhase::Cancelled && m_gestureType == TG::GestureType::Swipe) {
+        return true;
+    }
+    if (m_gesturePhase == GesturePhase::Idle || m_gesturePhase == GesturePhase::Replayed
+        || m_gestureType != TG::GestureType::Swipe) {
+        return false;
+    }
+    if (!std::isfinite(dx) || !std::isfinite(dy)) {
+        return true;
+    }
+    double dtSec = 0.016;
+    if (m_gestureHasLastTime) {
+        const std::uint32_t deltaMs = timeMs - m_gestureLastTimeMs;
+        if (deltaMs > 0 && deltaMs < 0x80000000u) {
+            dtSec = std::clamp(static_cast<double>(deltaMs) / 1000.0, 0.001, 0.25);
+        }
+    }
+    m_gestureLastTimeMs = timeMs;
+    m_gestureHasLastTime = true;
+
+    const TG::SwipeUpdate upd = m_gestureMachine.updateSwipe(dx, dy, dtSec);
+    if (!upd.axisLocked && upd.claimed) {
+        if (m_bufferedSwipeUpdates.size() < kMaxBufferedSwipeUpdates) {
+            m_bufferedSwipeUpdates.push_back(BufferedSwipeUpdate{timeMs, dx, dy});
+        }
+        return true;
+    }
+    if (!upd.claimed) {
+        replayBufferedSwipeToClients();
+        m_gesturePhase = GesturePhase::Replayed;
+        return false;
+    }
+
+    m_gesturePhase = GesturePhase::Claimed;
+    m_bufferedSwipeUpdates.clear();
+    if (upd.continuousPan && m_motionRuntime && m_gestureOutput.isValid()) {
+        if (!m_gesturePanActive) {
+            m_motionRuntime->beginStripInteractivePan(m_gestureOutput, m_gestureStripVertical, m_gestureWorkArea);
+            m_gesturePanActive = true;
+        }
+        m_motionRuntime->updateStripInteractivePan(m_gestureOutput, upd.panDeltaPx);
+    }
+    return true;
+}
+
+bool PlacementController::handlePointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase == GesturePhase::Cancelled && m_gestureType == TG::GestureType::Swipe) {
+        resetTouchpadGestureState();
+        return true;
+    }
+    if (m_gesturePhase == GesturePhase::Idle || m_gestureType != TG::GestureType::Swipe) {
+        return false;
+    }
+    if (m_gesturePhase == GesturePhase::Replayed) {
+        resetTouchpadGestureState();
+        return false;
+    }
+    if (m_gesturePhase == GesturePhase::PendingSwipe) {
+        (void)m_gestureMachine.cancel();
+        replayBufferedSwipeToClients();
+        resetTouchpadGestureState();
+        return false;
+    }
+    const TG::GestureOutcome outcome = cancelled ? m_gestureMachine.cancel() : m_gestureMachine.endSwipe();
+    finishAndDispatchGestureOutcome(outcome);
+    Q_UNUSED(timeMs);
+    return true;
+}
+
+bool PlacementController::handlePointerPinchBegin(std::uint32_t timeMs, std::uint32_t fingers)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase != GesturePhase::Idle) {
+        cancelActiveTouchpadGesture();
+        resetTouchpadGestureState();
+    }
+    GestureTarget target;
+    if (!resolveGestureTarget(target)) {
+        return false;
+    }
+    if (!m_gestureMachine.beginPinch(static_cast<int>(fingers), target.mode, /*suppressed=*/false)) {
+        return false;
+    }
+    m_gesturePhase = GesturePhase::Claimed;
+    m_gestureType = TG::GestureType::Pinch;
+    m_gestureMode = target.mode;
+    m_gestureOutput = target.output;
+    m_gestureScreenId = target.screenId;
+    m_gestureLastTimeMs = timeMs;
+    m_gestureHasLastTime = true;
+    return true;
+}
+
+bool PlacementController::handlePointerPinchUpdate(std::uint32_t timeMs, double /*dx*/, double /*dy*/, double scale,
+                                                   double /*rotation*/)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase == GesturePhase::Cancelled && m_gestureType == TG::GestureType::Pinch) {
+        return true;
+    }
+    if (m_gesturePhase != GesturePhase::Claimed || m_gestureType != TG::GestureType::Pinch) {
+        return false;
+    }
+    m_gestureLastTimeMs = timeMs;
+    (void)m_gestureMachine.updatePinch(scale);
+    return true;
+}
+
+bool PlacementController::handlePointerPinchEnd(std::uint32_t timeMs, bool cancelled)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase == GesturePhase::Cancelled && m_gestureType == TG::GestureType::Pinch) {
+        resetTouchpadGestureState();
+        return true;
+    }
+    if (m_gesturePhase != GesturePhase::Claimed || m_gestureType != TG::GestureType::Pinch) {
+        return false;
+    }
+    const TG::GestureOutcome outcome = cancelled ? m_gestureMachine.cancel() : m_gestureMachine.endPinch();
+    finishAndDispatchGestureOutcome(outcome);
+    Q_UNUSED(timeMs);
+    return true;
+}
+
+bool PlacementController::handlePointerHoldBegin(std::uint32_t timeMs, std::uint32_t fingers)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase != GesturePhase::Idle) {
+        cancelActiveTouchpadGesture();
+        resetTouchpadGestureState();
+    }
+    GestureTarget target;
+    if (!resolveGestureTarget(target)) {
+        return false;
+    }
+    if (!m_gestureMachine.beginHold(static_cast<int>(fingers), target.mode, /*suppressed=*/false)) {
+        return false;
+    }
+    m_gesturePhase = GesturePhase::Claimed;
+    m_gestureType = TG::GestureType::Hold;
+    m_gestureMode = target.mode;
+    m_gestureOutput = target.output;
+    m_gestureScreenId = target.screenId;
+    m_gestureLastTimeMs = timeMs;
+    m_gestureHasLastTime = true;
+    return true;
+}
+
+bool PlacementController::handlePointerHoldEnd(std::uint32_t timeMs, bool cancelled)
+{
+    namespace TG = PhosphorEngine::TouchpadGestures;
+    if (m_gesturePhase == GesturePhase::Cancelled && m_gestureType == TG::GestureType::Hold) {
+        resetTouchpadGestureState();
+        return true;
+    }
+    if (m_gesturePhase != GesturePhase::Claimed || m_gestureType != TG::GestureType::Hold) {
+        return false;
+    }
+    const TG::GestureOutcome outcome = cancelled ? m_gestureMachine.cancel() : m_gestureMachine.endHold();
+    finishAndDispatchGestureOutcome(outcome);
+    Q_UNUSED(timeMs);
+    return true;
+}
+
+void PlacementController::handlePointerGestureCancelled(std::uint32_t /*timeMs*/)
+{
+    cancelActiveTouchpadGesture();
 }
 
 } // namespace Phosphor

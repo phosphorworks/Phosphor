@@ -188,6 +188,14 @@ public:
                               const RectI& workAreaLogical = RectI{});
     void applyStripImmediateDelta(OutputId outputId, double deltaPx, bool verticalAxis,
                                   const RectI& workAreaLogical = RectI{});
+    /// Interactive 1:1 touchpad pan for a scrolling strip (workspace#130).
+    /// Captures any in-flight spring offset without discontinuity; endStripInteractivePan()
+    /// hands off continuously to the settle spring or a following applyStripBatchDelta().
+    void beginStripInteractivePan(OutputId outputId, bool verticalAxis, const RectI& workAreaLogical = RectI{});
+    void updateStripInteractivePan(OutputId outputId, double panDeltaAlongAxisPx);
+    void endStripInteractivePan(OutputId outputId);
+    void cancelStripInteractivePan(OutputId outputId);
+    [[nodiscard]] bool isStripInteractivePanning(OutputId outputId) const noexcept;
     [[nodiscard]] double stripOffsetForOutput(OutputId outputId) const noexcept;
     [[nodiscard]] bool hasActiveStripAnimations() const noexcept;
     void forgetStripOutput(OutputId outputId);
@@ -248,6 +256,10 @@ private:
     static bool handleStepTrack(void* ud, std::uint64_t trackId, float* outProgress, bool* outActive);
     static void handleDestroyTrack(void* ud, std::uint64_t trackId);
     static void handleOutputRemoved(void* ud, OutputId outputId);
+    static void handleAdvanceStripAnimations(void* ud, std::uint64_t nowNs);
+    static void handleCancelStripAnimations(void* ud);
+    void cancelNonInteractiveStripAnimations();
+    OutputClock& syncOutputClockFromCompositor(OutputId outputId);
 
     QObject m_staggerContext;
     FrameRequestCallback m_onFrameRequest;
@@ -269,6 +281,8 @@ private:
         float legSeed = 0.0f;
         std::int32_t frameCounter = 0;
         bool verticalAxis = false;
+        bool interactivePan = false;
+        double interactivePanOffset = 0.0;
         bool liveLeg = false;
         bool fading = false;
         bool pushedToCompositor = false;

@@ -202,6 +202,9 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         cancelAllTabSwitches();
         m_heldMoves.clear();
         m_stripScrollStates.clear();
+        if (m_motionHooks.onCancelStripAnimations) {
+            m_motionHooks.onCancelStripAnimations(m_motionHooks.userData);
+        }
         destroyMotionTrack(m_desktopPeek.motionTrackId);
         if (m_desktopPeek.active) {
             m_desktopPeek.active = false;
@@ -706,6 +709,9 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
 {
     PHOSPHOR_ZONE_SCOPED_N("Compositor::advanceEffects");
     tickMotionClocks(nowNs);
+    if (m_motionHooks.onAdvanceStripAnimations) {
+        m_motionHooks.onAdvanceStripAnimations(m_motionHooks.userData, nowNs);
+    }
 
     // 1. 2D view transformers (open / minimize / unminimize, z = 1).
     auto transformViewBounds = [](const RectI& base, const RectI& pivot, const Transform2DState& tr) noexcept -> RectI {
@@ -2373,6 +2379,7 @@ void Compositor::setWorkspaceOverview(bool active)
     m_workspaceStream.mode = active ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
     m_workspaceStream.progress = 1.0f;
     if (active) {
+        cancelActivePointerGestures(0);
         m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
     } else {
         updatePointerAfterGrabOrUnlock(0);
@@ -2402,6 +2409,7 @@ void Compositor::setWorkspaceCube(bool active)
     m_workspaceStream.progress = 1.0f;
 
     if (active) {
+        cancelActivePointerGestures(0);
         m_workspaceStream.mode = WorkspaceStreamMode::Cube;
         const OutputId cubeOut = defaultWorkspaceOutput();
         const std::vector<WorkspaceId> cubeWorkspaces = workspacesForOutput(cubeOut);
@@ -2566,6 +2574,7 @@ void Compositor::setWorkspaceOverview3D(bool active)
     m_workspaceStream.progress = 1.0f;
 
     if (active) {
+        cancelActivePointerGestures(0);
         m_workspaceStream.mode = WorkspaceStreamMode::Overview3D;
         m_workspaceStream.cubeYawDeg = 0.0f;
         m_workspaceStream.cubeTargetYawDeg = 0.0f;

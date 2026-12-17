@@ -200,6 +200,10 @@ struct MotionHooks
     void (*onDestroyTrack)(void* userData, std::uint64_t trackId) = nullptr;
     /// Notify the motion runtime that @p outputId was removed so bound tracks rebind safely.
     void (*onOutputRemoved)(void* userData, OutputId outputId) = nullptr;
+    /// Advance per-output scrolling strip animations (interactive pan and spring settle) for @p nowNs.
+    void (*onAdvanceStripAnimations)(void* userData, std::uint64_t nowNs) = nullptr;
+    /// Cancel active non-interactive strip spring/fade legs (e.g. when animations are disabled).
+    void (*onCancelStripAnimations)(void* userData) = nullptr;
 };
 
 /// 2D view transformer (z = 1) for open, close, minimize, and unminimize animations.

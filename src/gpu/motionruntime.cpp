@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace Phosphor {
 
@@ -74,18 +75,40 @@ void MotionRuntime::attachCompositor(Compositor& compositor)
         &MotionRuntime::handleStepTrack,
         &MotionRuntime::handleDestroyTrack,
         &MotionRuntime::handleOutputRemoved,
+        &MotionRuntime::handleAdvanceStripAnimations,
+        &MotionRuntime::handleCancelStripAnimations,
     };
     compositor.setMotionHooks(hooks);
 }
 
 void MotionRuntime::detachCompositor(Compositor& compositor)
 {
+    for (auto& [oid, entry] : m_stripEntries) {
+        if (entry.pushedToCompositor) {
+            compositor.clearOutputStripScrollState(oid);
+            entry.pushedToCompositor = false;
+        }
+    }
+    m_stripEntries.clear();
     compositor.setMotionHooks(MotionHooks{});
     if (m_compositor == &compositor) {
         m_compositor = nullptr;
     }
     m_tracks.clear();
     m_viewMotionOverrides.clear();
+}
+
+OutputClock& MotionRuntime::syncOutputClockFromCompositor(OutputId outputId)
+{
+    OutputClock& clock = ensureOutputClock(outputId);
+    if (m_compositor) {
+        double hz = 60.0;
+        if (const OutputHot* const oh = m_compositor->outputs().hot(outputId); oh && oh->refreshMilliHz > 0) {
+            hz = static_cast<double>(oh->refreshMilliHz) / 1000.0;
+        }
+        tickOutputClock(outputId, m_compositor->currentMonotonicNs(), hz);
+    }
+    return clock;
 }
 
 bool MotionRuntime::reducedMotion() const noexcept
@@ -415,18 +438,23 @@ bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool
         entry.workAreaLogical = workAreaLogical;
     }
 
-    // An axis mismatch cancels any in-flight leg cleanly rather than retargeting across axes.
-    if (entry.liveLeg && entry.verticalAxis != verticalAxis) {
+    // An axis mismatch cancels any in-flight leg or interactive pan cleanly rather than retargeting across axes.
+    if ((entry.liveLeg || entry.interactivePan) && entry.verticalAxis != verticalAxis) {
         entry.animatedView.cancel();
         entry.liveLeg = false;
         entry.fading = false;
+        entry.interactivePan = false;
+        entry.interactivePanOffset = 0.0;
         entry.sampler.reset();
     }
     entry.verticalAxis = verticalAxis;
 
+    const double panResidual = entry.interactivePan ? std::exchange(entry.interactivePanOffset, 0.0) : 0.0;
+    entry.interactivePan = false;
+
     const double prevCommitted = entry.committedView;
     entry.committedView += clampedDelta;
-    OutputClock& clock = ensureOutputClock(outputId);
+    OutputClock& clock = syncOutputClockFromCompositor(outputId);
 
     if (entry.liveLeg && entry.animatedView.isAnimating()) {
         // Compensate the committed step jump so velocity smoothing sees only spring motion.
@@ -436,9 +464,21 @@ bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool
             clock.requestFrame();
             return true;
         }
+        // retarget() returned false because animatedView is already at committedView
+        // (e.g., interactive pan landed directly on the committed column): stop the leg
+        // here rather than falling through and replaying a fresh slide from prevCommitted.
+        entry.animatedView.cancel();
+        entry.liveLeg = false;
+        entry.fading = false;
+        entry.sampler.reset();
+        if (m_compositor && entry.pushedToCompositor) {
+            m_compositor->clearOutputStripScrollState(outputId);
+            entry.pushedToCompositor = false;
+        }
+        return false;
     }
 
-    // Fresh scrolling leg.
+    // Fresh scrolling leg (folding any residual interactive pan offset so there is zero jump).
     entry.sampler.reset();
     entry.legSeed = static_cast<float>(std::fmod(static_cast<double>(m_stripSeedCounter++) * 0.6180339887498949, 1.0));
     entry.frameCounter = 0;
@@ -449,7 +489,7 @@ bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool
     if (!spec.profile.curve) {
         spec.profile.curve = std::make_shared<PhosphorAnimation::Spring>(18.0, 0.85);
     }
-    if (!entry.animatedView.start(prevCommitted, entry.committedView, std::move(spec))) {
+    if (!entry.animatedView.start(prevCommitted - panResidual, entry.committedView, std::move(spec))) {
         entry.liveLeg = false;
         return false;
     }
@@ -474,18 +514,153 @@ void MotionRuntime::applyStripImmediateDelta(OutputId outputId, double deltaPx, 
         entry.workAreaLogical = workAreaLogical;
     }
     entry.committedView += clampedDelta;
-    if (entry.liveLeg || entry.fading) {
+    if (entry.liveLeg || entry.fading || entry.interactivePan) {
+        entry.animatedView.cancel();
+        entry.liveLeg = false;
+        entry.fading = false;
+        entry.interactivePan = false;
+        entry.interactivePanOffset = 0.0;
+        entry.sampler.reset();
+    }
+}
+
+void MotionRuntime::beginStripInteractivePan(OutputId outputId, bool verticalAxis, const RectI& workAreaLogical)
+{
+    if (!outputId.isValid()) {
+        return;
+    }
+    StripEntry& entry = m_stripEntries[outputId];
+    entry.output = outputId;
+    if (!workAreaLogical.isEmpty()) {
+        entry.workAreaLogical = workAreaLogical;
+    }
+    const bool enteringPan = !entry.interactivePan;
+    if (entry.verticalAxis != verticalAxis) {
+        entry.animatedView.cancel();
+        entry.liveLeg = false;
+        entry.fading = false;
+        entry.committedView = 0.0;
+        entry.interactivePanOffset = 0.0;
+        entry.sampler.reset();
+        entry.verticalAxis = verticalAxis;
+    } else if (entry.liveLeg && entry.animatedView.isAnimating()) {
+        // Capture current in-flight spring offset so grabbing the strip mid-flight has zero jump.
+        entry.interactivePanOffset = entry.committedView - entry.animatedView.value();
         entry.animatedView.cancel();
         entry.liveLeg = false;
         entry.fading = false;
         entry.sampler.reset();
+    } else if (enteringPan) {
+        entry.interactivePanOffset = 0.0;
+        entry.fading = false;
+        entry.sampler.reset();
     }
+    if (enteringPan) {
+        entry.legSeed =
+            static_cast<float>(std::fmod(static_cast<double>(m_stripSeedCounter++) * 0.6180339887498949, 1.0));
+        entry.frameCounter = 0;
+    }
+    entry.interactivePan = true;
+}
+
+void MotionRuntime::updateStripInteractivePan(OutputId outputId, double panDeltaAlongAxisPx)
+{
+    if (!outputId.isValid() || !std::isfinite(panDeltaAlongAxisPx) || std::abs(panDeltaAlongAxisPx) < 1e-6) {
+        return;
+    }
+    const auto it = m_stripEntries.find(outputId);
+    if (it == m_stripEntries.end() || !it->second.interactivePan) {
+        return;
+    }
+    StripEntry& entry = it->second;
+    entry.interactivePanOffset =
+        std::clamp(entry.interactivePanOffset - panDeltaAlongAxisPx, -kMaxStripDeltaPx, kMaxStripDeltaPx);
+    OutputClock& clock = ensureOutputClock(outputId);
+    if (m_compositor) {
+        StripScrollState ss;
+        ss.output = outputId;
+        ss.workAreaLogical = entry.workAreaLogical;
+        ss.offsetLogicalPx = entry.interactivePanOffset;
+        ss.velocityLogicalPxPerSec = 0.0;
+        ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
+        ss.legSeed = entry.legSeed;
+        ss.frameCounter = entry.frameCounter++;
+        ss.verticalAxis = entry.verticalAxis;
+        ss.active = true;
+        m_compositor->setOutputStripScrollState(outputId, ss);
+        entry.pushedToCompositor = true;
+    }
+    clock.requestFrame();
+}
+
+void MotionRuntime::endStripInteractivePan(OutputId outputId)
+{
+    const auto it = m_stripEntries.find(outputId);
+    if (it == m_stripEntries.end() || !it->second.interactivePan) {
+        return;
+    }
+    StripEntry& entry = it->second;
+    entry.interactivePan = false;
+    const double residual = std::exchange(entry.interactivePanOffset, 0.0);
+    if (std::abs(residual) < 1e-3 || (m_compositor && !m_compositor->effectsConfig().animationsEnabled)) {
+        if (m_compositor && entry.pushedToCompositor) {
+            m_compositor->clearOutputStripScrollState(outputId);
+            entry.pushedToCompositor = false;
+        }
+        return;
+    }
+
+    OutputClock& clock = syncOutputClockFromCompositor(outputId);
+
+    entry.sampler.reset();
+    entry.legSeed = static_cast<float>(std::fmod(static_cast<double>(m_stripSeedCounter++) * 0.6180339887498949, 1.0));
+    entry.frameCounter = 0;
+
+    PhosphorAnimation::MotionSpec<double> spec;
+    spec.clock = &clock;
+    spec.profile = resolveProfile(PhosphorAnimation::ProfilePaths::ScrollingView, 220);
+    if (!spec.profile.curve) {
+        spec.profile.curve = std::make_shared<PhosphorAnimation::Spring>(18.0, 0.85);
+    }
+    spec.retargetPolicy = PhosphorAnimation::RetargetPolicy::PreserveVelocity;
+    // Start at the current rendered view (committedView - residual) targeting committedView:
+    // if commitScrollPan snaps back, the strip glides back to 0; if commitScrollPan commits a
+    // column change, applyStripBatchDelta() retargets this live leg continuously with zero jump.
+    if (!entry.animatedView.start(entry.committedView - residual, entry.committedView, std::move(spec))) {
+        entry.liveLeg = false;
+        if (m_compositor && entry.pushedToCompositor) {
+            m_compositor->clearOutputStripScrollState(outputId);
+            entry.pushedToCompositor = false;
+        }
+        return;
+    }
+    (void)entry.animatedView.advance();
+    entry.liveLeg = entry.animatedView.isAnimating();
+    entry.fading = false;
+    clock.requestFrame();
+}
+
+void MotionRuntime::cancelStripInteractivePan(OutputId outputId)
+{
+    endStripInteractivePan(outputId);
+}
+
+bool MotionRuntime::isStripInteractivePanning(OutputId outputId) const noexcept
+{
+    const auto it = m_stripEntries.find(outputId);
+    return it != m_stripEntries.end() && it->second.interactivePan;
 }
 
 double MotionRuntime::stripOffsetForOutput(OutputId outputId) const noexcept
 {
     const auto it = m_stripEntries.find(outputId);
-    if (it == m_stripEntries.end() || !it->second.liveLeg) {
+    if (it == m_stripEntries.end()) {
+        return 0.0;
+    }
+    if (it->second.interactivePan) {
+        return it->second.interactivePanOffset;
+    }
+    if (!it->second.liveLeg) {
         return 0.0;
     }
     return it->second.committedView - it->second.animatedView.value();
@@ -494,7 +669,7 @@ double MotionRuntime::stripOffsetForOutput(OutputId outputId) const noexcept
 bool MotionRuntime::hasActiveStripAnimations() const noexcept
 {
     for (const auto& [oid, entry] : m_stripEntries) {
-        if (entry.liveLeg || entry.fading) {
+        if (entry.interactivePan || entry.liveLeg || entry.fading) {
             return true;
         }
     }
@@ -503,7 +678,12 @@ bool MotionRuntime::hasActiveStripAnimations() const noexcept
 
 void MotionRuntime::forgetStripOutput(OutputId outputId)
 {
-    m_stripEntries.erase(outputId);
+    if (const auto it = m_stripEntries.find(outputId); it != m_stripEntries.end()) {
+        if (m_compositor && it->second.pushedToCompositor) {
+            m_compositor->clearOutputStripScrollState(outputId);
+        }
+        m_stripEntries.erase(it);
+    }
 }
 
 bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t nowNs)
@@ -513,7 +693,25 @@ bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t
     bool anyActive = false;
 
     for (auto& [oid, entry] : m_stripEntries) {
-        if (!entry.liveLeg && !entry.fading && !entry.pushedToCompositor) {
+        if (!entry.interactivePan && !entry.liveLeg && !entry.fading && !entry.pushedToCompositor) {
+            continue;
+        }
+        if (entry.interactivePan) {
+            const double offsetPx = entry.interactivePanOffset;
+            const double velPx = entry.sampler.sampleLive(offsetPx, nowMs);
+            StripScrollState ss;
+            ss.output = oid;
+            ss.workAreaLogical = entry.workAreaLogical;
+            ss.offsetLogicalPx = offsetPx;
+            ss.velocityLogicalPxPerSec = velPx;
+            ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
+            ss.legSeed = entry.legSeed;
+            ss.frameCounter = entry.frameCounter++;
+            ss.verticalAxis = entry.verticalAxis;
+            ss.active = true;
+            compositor.setOutputStripScrollState(oid, ss);
+            entry.pushedToCompositor = true;
+            anyActive = true;
             continue;
         }
         if (entry.liveLeg || entry.fading) {
@@ -627,6 +825,37 @@ void MotionRuntime::handleOutputRemoved(void* ud, OutputId outputId)
 {
     if (auto* self = static_cast<MotionRuntime*>(ud)) {
         self->removeOutputClock(outputId);
+    }
+}
+
+void MotionRuntime::handleAdvanceStripAnimations(void* ud, std::uint64_t nowNs)
+{
+    if (auto* self = static_cast<MotionRuntime*>(ud); self && self->m_compositor) {
+        (void)self->advanceStripAnimations(*self->m_compositor, nowNs);
+    }
+}
+
+void MotionRuntime::handleCancelStripAnimations(void* ud)
+{
+    if (auto* self = static_cast<MotionRuntime*>(ud)) {
+        self->cancelNonInteractiveStripAnimations();
+    }
+}
+
+void MotionRuntime::cancelNonInteractiveStripAnimations()
+{
+    for (auto& [oid, entry] : m_stripEntries) {
+        if (entry.interactivePan) {
+            continue;
+        }
+        entry.animatedView.cancel();
+        entry.liveLeg = false;
+        entry.fading = false;
+        entry.sampler.reset();
+        if (m_compositor && entry.pushedToCompositor) {
+            m_compositor->clearOutputStripScrollState(oid);
+            entry.pushedToCompositor = false;
+        }
     }
 }
 

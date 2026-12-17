@@ -632,6 +632,19 @@ struct PlacementObserver
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
     void (*onWorkspacesUpdated)(void* userData) = nullptr;
     void (*onActivationRequested)(void* userData, ViewId id, std::string_view appId) = nullptr;
+    /// Touchpad pointer gestures (workspace#130). Returning true claims the event
+    /// so Compositor does not forward it to Wayland clients.
+    bool (*onPointerSwipeBegin)(void* userData, std::uint32_t timeMs, std::uint32_t fingers) = nullptr;
+    bool (*onPointerSwipeUpdate)(void* userData, std::uint32_t timeMs, double dx, double dy) = nullptr;
+    bool (*onPointerSwipeEnd)(void* userData, std::uint32_t timeMs, bool cancelled) = nullptr;
+    bool (*onPointerPinchBegin)(void* userData, std::uint32_t timeMs, std::uint32_t fingers) = nullptr;
+    bool (*onPointerPinchUpdate)(void* userData, std::uint32_t timeMs, double dx, double dy, double scale,
+                                 double rotation) = nullptr;
+    bool (*onPointerPinchEnd)(void* userData, std::uint32_t timeMs, bool cancelled) = nullptr;
+    bool (*onPointerHoldBegin)(void* userData, std::uint32_t timeMs, std::uint32_t fingers) = nullptr;
+    bool (*onPointerHoldEnd)(void* userData, std::uint32_t timeMs, bool cancelled) = nullptr;
+    /// Fired when Compositor cancels active input (session lock, releaseAllPressedInput, interactive grab).
+    void (*onPointerGestureCancelled)(void* userData, std::uint32_t timeMs) = nullptr;
 };
 
 /// Plain function-pointer hooks for in-process overlay pointer and keyboard routing (no QObject in core).
@@ -1246,6 +1259,10 @@ public:
     void injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled);
     void injectPointerHoldBegin(std::uint32_t timeMs, std::uint32_t fingers);
     void injectPointerHoldEnd(std::uint32_t timeMs, bool cancelled);
+    /// Forward buffered swipe events directly to Wayland clients without re-invoking PlacementObserver.
+    void forwardPointerSwipeBeginToClients(std::uint32_t timeMs, std::uint32_t fingers);
+    void forwardPointerSwipeUpdateToClients(std::uint32_t timeMs, double dx, double dy);
+    void forwardPointerSwipeEndToClients(std::uint32_t timeMs, bool cancelled);
 
     // ── Tablet v2 devices & events (Phase 9) ─────────────────────────────
     void addTabletDevice(const TabletDeviceInfo& info);
@@ -2298,6 +2315,9 @@ private:
     std::uint8_t m_ssdConsumedButtonCount = 0;
     bool m_sessionLockLatchedNotified = false;
     bool m_pointerOverOverlay = false;
+    void cancelActivePointerGestures(std::uint32_t timeMs);
+    void enterPointerOverOverlay(std::uint32_t timeMs);
+    [[nodiscard]] bool pointerGesturesSuppressed() const noexcept;
     InteractiveGrabState m_interactiveGrab{};
     void recomputeWorkspaceCoordinates() noexcept;
     bool ensurePerOutputWorkspaces();
