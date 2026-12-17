@@ -207,6 +207,7 @@ struct OutputHot
     std::uint64_t gammaGeneration = 0;
     NodeId sceneNode;
     WorkspaceId activeWorkspace;
+    std::uint64_t activeTagMask = 0; ///< Non-zero when multi-tag view overrides workspace filter on this output
     bool enabled = true;
     bool powerOn = true;
     bool primary = false;

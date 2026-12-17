@@ -72,6 +72,14 @@ WindowsIpcTarget::WindowsIpcTarget(Compositor* compositor, PlacementController* 
         QObject::connect(m_placement, &PlacementController::viewStateChanged, this, [this](ViewId id) {
             broadcastViewEvent(QStringLiteral("windowStateChanged"), id);
         });
+        QObject::connect(m_placement, &PlacementController::tabGroupsChanged, this, [this]() {
+            const QVariantList groups = listGroups();
+            Q_EMIT tabGroupsChanged(groups);
+            if (m_router) {
+                m_router->broadcastEvent(QStringLiteral("windows"), QStringLiteral("tabGroupsChanged"),
+                                         QJsonArray{QJsonArray::fromVariantList(groups)});
+            }
+        });
     }
 }
 
@@ -119,6 +127,42 @@ ViewId WindowsIpcTarget::resolveView(const QString& windowId) const noexcept
         const ViewId vid{raw};
         if (m_compositor->views().alive(vid)) {
             return vid;
+        }
+    }
+    return {};
+}
+
+TabGroupId WindowsIpcTarget::resolveGroup(const QString& groupOrWindowId) const noexcept
+{
+    if (!m_compositor || groupOrWindowId.isEmpty()) {
+        return {};
+    }
+    static constexpr QLatin1StringView kGroupPrefix("group:");
+    if (groupOrWindowId.startsWith(kGroupPrefix)) {
+        bool ok = false;
+        const quint64 raw = groupOrWindowId.mid(kGroupPrefix.size()).toULongLong(&ok);
+        if (ok && raw != 0) {
+            const TabGroupId gid{raw};
+            if (m_compositor->tabGroups().alive(gid)) {
+                return gid;
+            }
+        }
+        return {};
+    }
+    const ViewId vid = resolveView(groupOrWindowId);
+    if (vid.isValid()) {
+        if (const ViewHot* const vh = m_compositor->views().hot(vid);
+            vh && vh->tabGroup.isValid() && m_compositor->tabGroups().alive(vh->tabGroup)) {
+            return vh->tabGroup;
+        }
+        return {};
+    }
+    bool ok = false;
+    const quint64 raw = groupOrWindowId.toULongLong(&ok);
+    if (ok && raw != 0) {
+        const TabGroupId gid{raw};
+        if (m_compositor->tabGroups().alive(gid)) {
+            return gid;
         }
     }
     return {};
@@ -199,6 +243,27 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         }
     }
 
+    QString tabGroupStr;
+    int tabIndex = -1;
+    int tabCount = 0;
+    if (vh->tabGroup.isValid()) {
+        if (const TabGroupCold* const tgc = m_compositor->tabGroups().cold(vh->tabGroup)) {
+            tabGroupStr = QStringLiteral("group:%1").arg(vh->tabGroup.raw);
+            tabCount = static_cast<int>(tgc->views.size());
+            for (std::size_t i = 0; i < tgc->views.size(); ++i) {
+                if (tgc->views[i] == id) {
+                    tabIndex = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+    }
+
+    QStringList tags;
+    for (const std::string& t : vc->tags) {
+        tags.append(toQString(t));
+    }
+
     return QVariantMap{
         {QStringLiteral("id"), QString::number(id.raw)},
         {QStringLiteral("stableId"), toQString(vc->stableId)},
@@ -209,6 +274,10 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         {QStringLiteral("workspace"), workspaceNumber},
         {QStringLiteral("workspaceUuid"), workspaceUuid},
         {QStringLiteral("workspaces"), workspaceNumbers},
+        {QStringLiteral("tags"), tags},
+        {QStringLiteral("tabGroup"), tabGroupStr},
+        {QStringLiteral("tabIndex"), tabIndex},
+        {QStringLiteral("tabCount"), tabCount},
         {QStringLiteral("x"), vh->geometry.x},
         {QStringLiteral("y"), vh->geometry.y},
         {QStringLiteral("width"), vh->geometry.width},
@@ -251,16 +320,28 @@ bool WindowsIpcTarget::focus(const QString& windowId)
     if (!vh || !vh->mapped) {
         return false;
     }
-    const WorkspaceId activeWs = m_compositor->activeWorkspaceForOutput(vh->output);
-    if (vh->workspace.isValid() && !m_compositor->isViewOnWorkspace(vid, activeWs)) {
-        (void)m_compositor->activateWorkspace(vh->workspace, vh->output);
+    if (vh->minimized) {
+        (void)m_compositor->setViewMinimized(vid, false);
         vh = m_compositor->views().hot(vid);
         if (!vh || !vh->mapped) {
             return false;
         }
     }
-    if (vh->minimized) {
-        (void)m_compositor->setViewMinimized(vid, false);
+    if (vh->tabGroup.isValid()) {
+        if (const TabGroupHot* const tgh = m_compositor->tabGroups().hot(vh->tabGroup); tgh && tgh->activeView != vid) {
+            (void)m_compositor->activateTabInGroup(vh->tabGroup, vid);
+            vh = m_compositor->views().hot(vid);
+            if (!vh || !vh->mapped) {
+                return false;
+            }
+        }
+    }
+    if (!m_compositor->isViewVisibleOnActiveWorkspace(vid) && vh->workspace.isValid()) {
+        (void)m_compositor->activateWorkspace(vh->workspace, vh->output);
+        vh = m_compositor->views().hot(vid);
+        if (!vh || !vh->mapped) {
+            return false;
+        }
     }
     m_compositor->raiseView(vid);
     m_compositor->focusView(vid);
@@ -337,6 +418,206 @@ bool WindowsIpcTarget::setMaximized(const QString& windowId, bool maximized)
         return false;
     }
     return m_compositor->setViewMaximized(vid, maximized);
+}
+
+QVariantList WindowsIpcTarget::listGroups()
+{
+    QVariantList result;
+    if (!m_compositor) {
+        return result;
+    }
+    for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
+        const TabGroupHot* const gh = m_compositor->tabGroups().hot(gid);
+        const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
+        if (!gh || !gc) {
+            continue;
+        }
+        QStringList windows;
+        for (const ViewId vid : gc->views) {
+            if (const ViewCold* const vc = m_compositor->views().cold(vid)) {
+                windows.append(toQString(vc->stableId));
+            }
+        }
+        QString activeWindow;
+        if (const ViewCold* const avc = m_compositor->views().cold(gh->activeView)) {
+            activeWindow = toQString(avc->stableId);
+        }
+        int wsNumber = 0;
+        if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(gh->workspace)) {
+            wsNumber = static_cast<int>(wh->number);
+        }
+        result.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("group:%1").arg(gid.raw)},
+            {QStringLiteral("activeWindow"), activeWindow},
+            {QStringLiteral("workspace"), wsNumber},
+            {QStringLiteral("windowCount"), static_cast<int>(gc->views.size())},
+            {QStringLiteral("windows"), windows},
+            {QStringLiteral("x"), gh->geometry.x},
+            {QStringLiteral("y"), gh->geometry.y},
+            {QStringLiteral("width"), gh->geometry.width},
+            {QStringLiteral("height"), gh->geometry.height},
+        });
+    }
+    return result;
+}
+
+QString WindowsIpcTarget::createGroup(const QString& windowId)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return {};
+    }
+    const TabGroupId gid = m_compositor->createTabGroup(vid);
+    if (!gid.isValid()) {
+        sendErrorReply(QStringLiteral("Cannot create tab group for window: %1").arg(windowId));
+        return {};
+    }
+    return QStringLiteral("group:%1").arg(gid.raw);
+}
+
+bool WindowsIpcTarget::addToGroup(const QString& groupOrWindowId, const QString& windowId)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const ViewId vid = resolveView(windowId);
+    if (!vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    TabGroupId gid = resolveGroup(groupOrWindowId);
+    ViewId createdAnchor;
+    if (!gid.isValid()) {
+        const ViewId anchorVid = resolveView(groupOrWindowId);
+        if (!anchorVid.isValid() || anchorVid == vid) {
+            sendErrorReply(QStringLiteral("Unknown tab group or anchor window: %1").arg(groupOrWindowId));
+            return false;
+        }
+        gid = m_compositor->createTabGroup(anchorVid);
+        if (!gid.isValid()) {
+            sendErrorReply(QStringLiteral("Cannot create tab group for anchor window: %1").arg(groupOrWindowId));
+            return false;
+        }
+        createdAnchor = anchorVid;
+    }
+    if (!m_compositor->addViewToTabGroup(gid, vid)) {
+        if (createdAnchor.isValid()) {
+            (void)m_compositor->removeViewFromTabGroup(createdAnchor);
+        }
+        sendErrorReply(QStringLiteral("Failed to add window '%1' to group").arg(windowId));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::removeFromGroup(const QString& windowId)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    if (!m_compositor->removeViewFromTabGroup(vid)) {
+        sendErrorReply(QStringLiteral("Window is not in a tab group: %1").arg(windowId));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::activateTab(const QString& groupOrWindowId, const QString& windowId)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const ViewId targetView = windowId.isEmpty() ? resolveView(groupOrWindowId) : resolveView(windowId);
+    TabGroupId gid;
+    if (windowId.isEmpty()) {
+        if (const ViewHot* const vh = targetView.isValid() ? m_compositor->views().hot(targetView) : nullptr) {
+            gid = vh->tabGroup;
+        }
+    } else {
+        gid = resolveGroup(groupOrWindowId);
+    }
+    if (!gid.isValid() || !targetView.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown tab group or window"));
+        return false;
+    }
+    if (!m_compositor->activateTabInGroup(gid, targetView)) {
+        sendErrorReply(QStringLiteral("Window does not belong to the specified tab group"));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::cycleTab(const QString& groupOrWindowId, int delta)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const TabGroupId gid = resolveGroup(groupOrWindowId);
+    if (!gid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown tab group or grouped window: %1").arg(groupOrWindowId));
+        return false;
+    }
+    if (!m_compositor->cycleTabInGroup(gid, delta)) {
+        sendErrorReply(QStringLiteral("Tab group requires at least two windows to cycle"));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::addTag(const QString& windowId, const QString& tag)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    const QByteArray utf8 = tag.toUtf8();
+    if (!m_compositor->addViewTag(vid, std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+        sendErrorReply(QStringLiteral("Invalid tag name or tag limit reached: %1").arg(tag));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::removeTag(const QString& windowId, const QString& tag)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    const QByteArray utf8 = tag.toUtf8();
+    if (!m_compositor->removeViewTag(vid, std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+        sendErrorReply(QStringLiteral("Invalid tag name: %1").arg(tag));
+        return false;
+    }
+    return true;
+}
+
+bool WindowsIpcTarget::setTags(const QString& windowId, const QStringList& tags)
+{
+    const ViewId vid = resolveView(windowId);
+    if (!m_compositor || !vid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown window: %1").arg(windowId));
+        return false;
+    }
+    std::vector<std::string> stdTags;
+    stdTags.reserve(static_cast<std::size_t>(tags.size()));
+    for (const QString& t : tags) {
+        const QByteArray utf8 = t.toUtf8();
+        stdTags.emplace_back(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    }
+    if (!m_compositor->setViewTags(vid, stdTags)) {
+        sendErrorReply(QStringLiteral("Invalid tag list or tag limit reached"));
+        return false;
+    }
+    return true;
 }
 
 } // namespace Phosphor

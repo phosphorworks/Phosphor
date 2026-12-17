@@ -325,6 +325,17 @@ QVariantList BindsPageController::availableActions() const
         makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 4"),
                          QStringLiteral("move-to-workspace 4")),
         makeActionOption(QCoreApplication::translate("phosphor", "Toggle overview"), QStringLiteral("overview")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Cycle workspace layout mode"),
+                         QStringLiteral("layout-mode-next")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Create window tab group"),
+                         QStringLiteral("tab-group-create")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Next tab in group"),
+                         QStringLiteral("tab-group-next")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Previous tab in group"),
+                         QStringLiteral("tab-group-prev")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Ungroup active window"),
+                         QStringLiteral("tab-group-ungroup")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Clear active tag view"), QStringLiteral("tag-clear")),
         makeActionOption(QCoreApplication::translate("phosphor", "Zoom in"), QStringLiteral("zoom-in")),
         makeActionOption(QCoreApplication::translate("phosphor", "Zoom out"), QStringLiteral("zoom-out")),
         makeActionOption(QCoreApplication::translate("phosphor", "Reset zoom"), QStringLiteral("zoom-reset")),
@@ -872,11 +883,71 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
             || verb == QLatin1String("lock") || verb == QLatin1String("reload-config")
             || verb == QLatin1String("zoom-in") || verb == QLatin1String("zoom-out")
             || verb == QLatin1String("zoom-reset") || verb == QLatin1String("layout-next")
+            || verb == QLatin1String("layout-mode-next") || verb == QLatin1String("tab-group-create")
+            || verb == QLatin1String("tab-group-next") || verb == QLatin1String("tab-group-prev")
+            || verb == QLatin1String("tab-group-ungroup") || verb == QLatin1String("tag-clear")
             || verb == QLatin1String("quit") || verb == QLatin1String("submap-reset");
     }
 
     if (verb == QLatin1String("workspace") || verb == QLatin1String("move-to-workspace")) {
         return parseStrictAsciiUint(arg, 1, 2, 1, 64);
+    }
+
+    if (verb == QLatin1String("layout-mode")) {
+        const qsizetype sp2 = arg.indexOf(QLatin1Char(' '));
+        const QString modeTok = (sp2 < 0 ? arg : arg.left(sp2)).toLower();
+        const QString scriptTok = (sp2 < 0 ? QString() : arg.mid(sp2 + 1).trimmed());
+        const bool allowsScript = modeTok == QLatin1String("autotile") || modeTok == QLatin1String("tiling")
+            || modeTok == QLatin1String("tile") || modeTok == QLatin1String("luau")
+            || modeTok == QLatin1String("script");
+        const bool modeOk = allowsScript || modeTok == QLatin1String("default") || modeTok == QLatin1String("inherit")
+            || modeTok == QLatin1String("scroll") || modeTok == QLatin1String("scrolling")
+            || modeTok == QLatin1String("snap") || modeTok == QLatin1String("snapping")
+            || modeTok == QLatin1String("zones");
+        if (!modeOk) {
+            return false;
+        }
+        if (scriptTok.isEmpty()) {
+            return true;
+        }
+        if (!allowsScript || scriptTok.size() > 128 || scriptTok.startsWith(QLatin1Char('/'))
+            || scriptTok.endsWith(QLatin1Char('/'))) {
+            return false;
+        }
+        qsizetype segStart = 0;
+        for (qsizetype i = 0; i <= scriptTok.size(); ++i) {
+            const bool atSep = (i == scriptTok.size() || scriptTok.at(i) == QLatin1Char('/'));
+            if (atSep) {
+                const QStringView seg = QStringView(scriptTok).sliced(segStart, i - segStart);
+                if (seg.isEmpty() || seg == QLatin1String(".") || seg == QLatin1String("..")) {
+                    return false;
+                }
+                segStart = i + 1;
+                continue;
+            }
+            const ushort uc = scriptTok.at(i).unicode();
+            const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9')
+                || uc == '-' || uc == '_' || uc == '.' || uc == ':';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (verb == QLatin1String("tag-view") || verb == QLatin1String("tag-toggle")) {
+        if (arg.isEmpty() || arg.size() > 48) {
+            return false;
+        }
+        for (const QChar ch : arg) {
+            const ushort uc = ch.unicode();
+            const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9')
+                || uc == '-' || uc == '_' || uc == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
     }
 
     if (verb == QLatin1String("submap")) {

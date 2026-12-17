@@ -9,6 +9,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -45,6 +46,15 @@ public:
     Q_INVOKABLE bool setFloating(const QString& windowId, bool floating);
     Q_INVOKABLE bool setFullscreen(const QString& windowId, bool fullscreen);
     Q_INVOKABLE bool setMaximized(const QString& windowId, bool maximized);
+    Q_INVOKABLE QVariantList listGroups();
+    Q_INVOKABLE QString createGroup(const QString& windowId);
+    Q_INVOKABLE bool addToGroup(const QString& groupOrWindowId, const QString& windowId);
+    Q_INVOKABLE bool removeFromGroup(const QString& windowId);
+    Q_INVOKABLE bool activateTab(const QString& groupOrWindowId, const QString& windowId = {});
+    Q_INVOKABLE bool cycleTab(const QString& groupOrWindowId, int delta = 1);
+    Q_INVOKABLE bool addTag(const QString& windowId, const QString& tag);
+    Q_INVOKABLE bool removeTag(const QString& windowId, const QString& tag);
+    Q_INVOKABLE bool setTags(const QString& windowId, const QStringList& tags);
 
 Q_SIGNALS:
     void windowOpened(const QVariantMap& window);
@@ -53,9 +63,11 @@ Q_SIGNALS:
     void windowGeometryChanged(const QVariantMap& window);
     void windowMetadataChanged(const QVariantMap& window);
     void windowStateChanged(const QVariantMap& window);
+    void tabGroupsChanged(const QVariantList& groups);
 
 private:
     [[nodiscard]] ViewId resolveView(const QString& windowId) const noexcept;
+    [[nodiscard]] TabGroupId resolveGroup(const QString& groupOrWindowId) const noexcept;
     [[nodiscard]] WorkspaceId resolveWorkspace(const QString& workspace) const noexcept;
     [[nodiscard]] OutputId resolveOutput(const QString& outputName) const noexcept;
     [[nodiscard]] QVariantMap describeView(ViewId id) const;

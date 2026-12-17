@@ -758,7 +758,10 @@ bool isValidCompositorAction(std::string_view action) noexcept
             || iequalsAscii(verb, "workspace-next") || iequalsAscii(verb, "workspace-prev")
             || iequalsAscii(verb, "overview") || iequalsAscii(verb, "lock") || iequalsAscii(verb, "reload-config")
             || iequalsAscii(verb, "zoom-in") || iequalsAscii(verb, "zoom-out") || iequalsAscii(verb, "zoom-reset")
-            || iequalsAscii(verb, "layout-next") || iequalsAscii(verb, "quit") || iequalsAscii(verb, "submap-reset");
+            || iequalsAscii(verb, "layout-next") || iequalsAscii(verb, "layout-mode-next")
+            || iequalsAscii(verb, "tab-group-create") || iequalsAscii(verb, "tab-group-next")
+            || iequalsAscii(verb, "tab-group-prev") || iequalsAscii(verb, "tab-group-ungroup")
+            || iequalsAscii(verb, "tag-clear") || iequalsAscii(verb, "quit") || iequalsAscii(verb, "submap-reset");
     }
 
     auto parseWorkspaceNumber = [](std::string_view numStr) noexcept -> bool {
@@ -777,6 +780,58 @@ bool isValidCompositorAction(std::string_view action) noexcept
 
     if (iequalsAscii(verb, "workspace") || iequalsAscii(verb, "move-to-workspace")) {
         return parseWorkspaceNumber(arg);
+    }
+    if (iequalsAscii(verb, "layout-mode")) {
+        const std::size_t sp2 = arg.find(' ');
+        const std::string_view modeTok = (sp2 == std::string_view::npos) ? arg : arg.substr(0, sp2);
+        const std::string_view scriptTok =
+            (sp2 == std::string_view::npos) ? std::string_view{} : trimAscii(arg.substr(sp2 + 1));
+        const bool allowsScript = iequalsAscii(modeTok, "autotile") || iequalsAscii(modeTok, "tiling")
+            || iequalsAscii(modeTok, "tile") || iequalsAscii(modeTok, "luau") || iequalsAscii(modeTok, "script");
+        const bool modeOk = allowsScript || iequalsAscii(modeTok, "default") || iequalsAscii(modeTok, "inherit")
+            || iequalsAscii(modeTok, "scroll") || iequalsAscii(modeTok, "scrolling") || iequalsAscii(modeTok, "snap")
+            || iequalsAscii(modeTok, "snapping") || iequalsAscii(modeTok, "zones");
+        if (!modeOk) {
+            return false;
+        }
+        if (scriptTok.empty()) {
+            return true;
+        }
+        if (!allowsScript || scriptTok.size() > 128 || scriptTok.front() == '/' || scriptTok.back() == '/') {
+            return false;
+        }
+        std::size_t segStart = 0;
+        for (std::size_t i = 0; i <= scriptTok.size(); ++i) {
+            const bool atSep = (i == scriptTok.size() || scriptTok[i] == '/');
+            if (atSep) {
+                const std::string_view seg = scriptTok.substr(segStart, i - segStart);
+                if (seg.empty() || seg == "." || seg == "..") {
+                    return false;
+                }
+                segStart = i + 1;
+                continue;
+            }
+            const char ch = scriptTok[i];
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+                || ch == '-' || ch == '_' || ch == '.' || ch == ':';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (iequalsAscii(verb, "tag-view") || iequalsAscii(verb, "tag-toggle")) {
+        if (arg.empty() || arg.size() > 48) {
+            return false;
+        }
+        for (const char ch : arg) {
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+                || ch == '-' || ch == '_' || ch == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
     }
     if (iequalsAscii(verb, "submap")) {
         if (arg.empty() || arg.size() > 64) {
