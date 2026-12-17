@@ -18,6 +18,7 @@ namespace Phosphor::ControlModule {
 class AboutPageController;
 class AccessibilityPageController;
 class BindsPageController;
+class CursorPageController;
 class DecorationsPageController;
 class EffectsPageController;
 class InputPageController;
@@ -31,7 +32,7 @@ class XwaylandPageController;
 /**
  * Owns one loaded instance of the `phosphor` control module for a host
  * ApplicationController. Creates the IPC bridge, config store, connection
- * notice, and page controllers for Outputs, Input, Binds, Decorations,
+ * notice, and page controllers for Outputs, Input, Cursor, Binds, Decorations,
  * Effects, Accessibility, XWayland, Session, Plugins, and About.
  */
 class PhosphorComposition final : public QObject
@@ -47,6 +48,7 @@ public:
 
     [[nodiscard]] static QString outputsPageId();
     [[nodiscard]] static QString inputPageId();
+    [[nodiscard]] static QString cursorPageId();
     [[nodiscard]] static QString bindsPageId();
     [[nodiscard]] static QString decorationsPageId();
     [[nodiscard]] static QString effectsPageId();
@@ -66,6 +68,7 @@ private:
     PhosphorControl::Notice* m_connectionNotice = nullptr;
     OutputsPageController* m_outputs = nullptr;
     InputPageController* m_input = nullptr;
+    CursorPageController* m_cursor = nullptr;
     BindsPageController* m_binds = nullptr;
     DecorationsPageController* m_decorations = nullptr;
     EffectsPageController* m_effects = nullptr;

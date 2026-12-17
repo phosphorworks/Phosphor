@@ -4,6 +4,7 @@
 #include <aboutpagecontroller.h>
 #include <accessibilitypagecontroller.h>
 #include <bindspagecontroller.h>
+#include <cursorpagecontroller.h>
 #include <decorationspagecontroller.h>
 #include <effectspagecontroller.h>
 #include <inputpagecontroller.h>
@@ -21,6 +22,7 @@
 #include <ipc/BindsIpcTarget.h>
 #include <ipc/ConfigIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
+#include <ipc/InputIpcTarget.h>
 #include <ipc/OutputsIpcTarget.h>
 #include <ipc/PluginsIpcTarget.h>
 #include <ipc/SessionIpcTarget.h>
@@ -177,6 +179,170 @@ private Q_SLOTS:
         QCOMPARE(input.focusPolicy(), QStringLiteral("click"));
         QCOMPARE(input.xkbLayout(), QStringLiteral("us"));
         QCOMPARE(input.repeatRate(), 25);
+
+        // Extended Tier 2 InputPageController + CursorPageController round-trip.
+        input.setWarpMouseToFocus(true);
+        input.setFocusFollowsMouseDelayMs(150);
+        input.setMiddleClickPaste(false);
+        input.setFocusStealingPrevention(QStringLiteral("high"));
+        input.setNumlockOnStartup(true);
+        input.setLayoutToggleShortcut(QStringLiteral("grp:alt_shift_toggle"));
+        input.setComposeKey(QStringLiteral("compose:ralt"));
+        input.setPerWindowLayout(true);
+        input.setMouseAccelProfile(QStringLiteral("flat"));
+        input.setMouseNaturalScroll(true);
+        input.setTouchpadTapToClick(false);
+        input.setTouchpadClickMethod(QStringLiteral("clickfinger"));
+        input.setTabletOutputName(QStringLiteral("DP-1"));
+        input.setTabletRotationDegrees(90);
+        input.addDeviceOverride(QStringLiteral("Logitech"));
+        input.updateDeviceOverride(0, QVariantMap{{QStringLiteral("naturalScroll"), true}});
+        QVERIFY(input.isDirty());
+        inputApplySpy.clear();
+        input.apply();
+        QCOMPARE(inputApplySpy.count(), 1);
+        QCOMPARE(inputApplySpy.first().first().toBool(), true);
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().focus.warpMouseToFocus, true);
+        QCOMPARE(mgr.data().focus.focusFollowsMouseDelayMs, 150u);
+        QCOMPARE(mgr.data().focus.middleClickPaste, false);
+        QCOMPARE(mgr.data().focus.focusStealingPrevention, FocusStealingPrevention::High);
+        QCOMPARE(mgr.data().keyboard.numlockOnStartup, true);
+        QCOMPARE(mgr.data().keyboard.perWindowLayout, true);
+        QCOMPARE(mgr.data().inputDevices.mouse.accelProfile, AccelProfile::Flat);
+        QCOMPARE(mgr.data().inputDevices.touchpad.clickMethod, ClickMethod::Clickfinger);
+        QCOMPARE(mgr.data().inputDevices.overrides.size(), std::size_t{1});
+
+        CursorPageController cursorCtrl(QStringLiteral("phosphor:cursor"), &store);
+        QVERIFY(!cursorCtrl.isDirty());
+        QCOMPARE(cursorCtrl.size(), 24);
+        cursorCtrl.setTheme(QStringLiteral("Breeze"));
+        cursorCtrl.setSize(200); // clamps to 96
+        QCOMPARE(cursorCtrl.size(), 96);
+        cursorCtrl.setSize(32);
+        cursorCtrl.setHideWhenTyping(true);
+        cursorCtrl.setHideAfterInactiveMs(3000);
+        cursorCtrl.setHardwarePolicy(QStringLiteral("software"));
+        cursorCtrl.setShakeToFind(true);
+        QVERIFY(cursorCtrl.isDirty());
+        QSignalSpy cursorApplySpy(&cursorCtrl, &CursorPageController::applyResult);
+        cursorCtrl.apply();
+        QCOMPARE(cursorApplySpy.count(), 1);
+        QCOMPARE(cursorApplySpy.first().first().toBool(), true);
+        QVERIFY(!cursorCtrl.isDirty());
+        QVERIFY(mgr.reload());
+        QCOMPARE(QString::fromStdString(mgr.data().cursor.theme), QStringLiteral("Breeze"));
+        QCOMPARE(mgr.data().cursor.size, 32);
+        QCOMPARE(mgr.data().cursor.hideWhenTyping, true);
+        QCOMPARE(mgr.data().cursor.hideAfterInactiveMs, 3000u);
+        QCOMPARE(mgr.data().cursor.hardwarePolicy, HardwareCursorPolicy::ForceSoftware);
+        QCOMPARE(mgr.data().cursor.shakeToFind, true);
+
+        // CursorPageController discard, resetToDefaults, sparse theme removal & unknown-key preservation.
+        {
+            QJsonObject curObj;
+            QString curErr;
+            QVERIFY(store.readSectionObject(QStringLiteral("cursor"), curObj, curErr));
+            curObj.insert(QLatin1String("customExtra"), QStringLiteral("preserve-me"));
+            QVERIFY(store.writeSectionObject(QStringLiteral("cursor"), curObj, curErr));
+        }
+        cursorCtrl.setTheme(QStringLiteral("Other"));
+        QVERIFY(cursorCtrl.isDirty());
+        QSignalSpy cursorDiscardSpy(&cursorCtrl, &CursorPageController::discardResult);
+        cursorCtrl.discard();
+        QCOMPARE(cursorDiscardSpy.count(), 1);
+        QCOMPARE(cursorDiscardSpy.first().first().toBool(), true);
+        QCOMPARE(cursorCtrl.theme(), QStringLiteral("Breeze"));
+        cursorCtrl.resetToDefaults();
+        QVERIFY(cursorCtrl.isDirty());
+        QCOMPARE(cursorCtrl.theme(), QString());
+        cursorCtrl.apply();
+        {
+            QJsonObject curObj;
+            QString curErr;
+            QVERIFY(store.readSectionObject(QStringLiteral("cursor"), curObj, curErr));
+            QVERIFY(!curObj.contains(QLatin1String("theme")));
+            QCOMPARE(curObj.value(QLatin1String("customExtra")).toString(), QStringLiteral("preserve-me"));
+        }
+
+        // Enum alias parity, unknown XKB option preservation, float-epsilon dirty, and deviceOverridesChanged
+        // isolation.
+        {
+            QTemporaryDir aliasDir;
+            QVERIFY(aliasDir.isValid());
+            const QString aliasCfg = aliasDir.filePath(QStringLiteral("alias.json"));
+            QFile f(aliasCfg);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(R"json({
+                "input": {
+                    "focusStealingPrevention": "normal",
+                    "layoutToggleShortcut": "grp:shifts_toggle",
+                    "composeKey": "compose:lwin",
+                    "mouse": { "scrollMethod": "button", "scrollButton": 704 },
+                    "touchpad": { "scrollMethod": "2fg", "clickMethod": "click-finger", "sendEventsMode": "off" },
+                    "tablet": { "calibrationMatrix": [1, 0, 0, 0, 1, 0], "rotationDegrees": 360 },
+                    "devices": [
+                        { "vendorId": -1 },
+                        { "vendorId": 100000 }
+                    ]
+                }
+            })json");
+            f.close();
+
+            PhosphorConfigManager aliasMgr(aliasCfg);
+            QVERIFY(aliasMgr.reload());
+            QCOMPARE(aliasMgr.data().inputDevices.tablet.rotationDegrees, 0);
+            QCOMPARE(aliasMgr.data().inputDevices.overrides.size(), std::size_t{0});
+
+            PhosphorConfigStore aliasStore(aliasCfg, nullptr);
+            InputPageController aliasCtrl(QStringLiteral("phosphor:input"), &aliasStore);
+            QCOMPARE(aliasCtrl.tabletRotationDegrees(), 0);
+            QCOMPARE(aliasCtrl.deviceOverrides().size(), 0);
+            QCOMPARE(aliasCtrl.focusStealingPrevention(), QStringLiteral("medium"));
+            QCOMPARE(aliasCtrl.mouseScrollMethod(), QStringLiteral("on-button-down"));
+            QCOMPARE(aliasCtrl.mouseScrollButton(), 704);
+            QCOMPARE(aliasCtrl.touchpadScrollMethod(), QStringLiteral("two-finger"));
+            QCOMPARE(aliasCtrl.touchpadClickMethod(), QStringLiteral("clickfinger"));
+            QCOMPARE(aliasCtrl.touchpadSendEventsMode(), QStringLiteral("disabled"));
+            // Unknown XKB toggle/compose options must be preserved in combo models.
+            bool foundCustomToggle = false;
+            for (const QVariant& item : aliasCtrl.layoutToggleOptions()) {
+                if (item.toMap().value(QLatin1String("value")).toString() == QLatin1String("grp:shifts_toggle")) {
+                    foundCustomToggle = true;
+                }
+            }
+            QVERIFY(foundCustomToggle);
+            bool foundCustomCompose = false;
+            for (const QVariant& item : aliasCtrl.composeKeyOptions()) {
+                if (item.toMap().value(QLatin1String("value")).toString() == QLatin1String("compose:lwin")) {
+                    foundCustomCompose = true;
+                }
+            }
+            QVERIFY(foundCustomCompose);
+
+            // Float-epsilon dirty check + deviceOverridesChanged must NOT emit on unrelated edits.
+            QSignalSpy overridesSpy(&aliasCtrl, &InputPageController::deviceOverridesChanged);
+            aliasCtrl.setTabletPressureMin(0.1);
+            QVERIFY(aliasCtrl.isDirty());
+            aliasCtrl.setTabletPressureMin(0.0);
+            QVERIFY(!aliasCtrl.isDirty());
+            QCOMPARE(overridesSpy.count(), 0);
+
+            // Editing tablet preserves unknown calibrationMatrix and keeps untouched trackpoint/touch sparse.
+            aliasCtrl.setTabletLeftHanded(true);
+            aliasCtrl.apply();
+            QJsonObject writtenInput;
+            QString aliasErr;
+            QVERIFY(aliasStore.readSectionObject(QStringLiteral("input"), writtenInput, aliasErr));
+            QCOMPARE(writtenInput.value(QLatin1String("tablet"))
+                         .toObject()
+                         .value(QLatin1String("calibrationMatrix"))
+                         .toArray()
+                         .size(),
+                     6);
+            QVERIFY(!writtenInput.contains(QLatin1String("trackpoint")));
+            QVERIFY(!writtenInput.contains(QLatin1String("touch")));
+        }
 
         // Decorations page controller defaults, modes, and cornerRadii override handling.
         DecorationsPageController deco(QStringLiteral("phosphor:decorations"), &store);
@@ -534,6 +700,7 @@ private Q_SLOTS:
         BindsIpcTarget bindsTarget(&comp, &configMgr, nullptr, &sessionMgr, &router);
         EffectsIpcTarget effectsTarget(&comp, &router);
         AccessibilityIpcTarget a11yTarget(&comp, &router);
+        InputIpcTarget inputTarget(&comp, &router);
         SessionIpcTarget sessionTarget(&comp, &sessionMgr, &router);
         PluginsIpcTarget pluginsTarget(&pluginHost, &router);
         QVERIFY(router.registerTarget(QStringLiteral("outputs"), &outputsTarget));
@@ -541,6 +708,7 @@ private Q_SLOTS:
         QVERIFY(router.registerTarget(QStringLiteral("binds"), &bindsTarget));
         QVERIFY(router.registerTarget(QStringLiteral("effects"), &effectsTarget));
         QVERIFY(router.registerTarget(QStringLiteral("accessibility"), &a11yTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("input"), &inputTarget));
         QVERIFY(router.registerTarget(QStringLiteral("session"), &sessionTarget));
         QVERIFY(router.registerTarget(QStringLiteral("plugins"), &pluginsTarget));
         QVERIFY(router.start(sockPath));
@@ -646,10 +814,31 @@ private Q_SLOTS:
             QVERIFY(!okInvalid);
         }
 
+        // InputIpcTarget live query (status, devices, cursorThemes) + CursorPageController live reload.
+        {
+            CursorPageController liveCursor(QStringLiteral("phosphor:cursor"), &store, &ipc);
+            liveCursor.setTheme(QStringLiteral("TestCursor"));
+            liveCursor.setSize(40);
+            liveCursor.setShakeToFind(true);
+            liveCursor.apply();
+            QTRY_COMPARE_WITH_TIMEOUT(comp.input().cursorConfig().size, 40, 2000);
+            QTRY_COMPARE_WITH_TIMEOUT(comp.input().cursorConfig().shakeToFind, true, 2000);
+            QTRY_COMPARE_WITH_TIMEOUT(sessionMgr.cursorTheme(), QStringLiteral("TestCursor"), 2000);
+            QTRY_COMPARE_WITH_TIMEOUT(sessionMgr.cursorSize(), 40, 2000);
+
+            const QVariantMap inputStatus =
+                router.invoke(QStringLiteral("input"), QStringLiteral("status"), {}).toMap();
+            QCOMPARE(inputStatus.value(QStringLiteral("cursorTheme")).toString(), QStringLiteral("TestCursor"));
+            QCOMPARE(inputStatus.value(QStringLiteral("cursorSize")).toInt(), 40);
+            QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("devices"), {}).isValid());
+            QVERIFY(router.invoke(QStringLiteral("input"), QStringLiteral("cursorThemes"), {}).isValid());
+        }
+
         ipc.stop();
         router.stop();
         router.unregisterTarget(QStringLiteral("plugins"), &pluginsTarget);
         router.unregisterTarget(QStringLiteral("session"), &sessionTarget);
+        router.unregisterTarget(QStringLiteral("input"), &inputTarget);
         router.unregisterTarget(QStringLiteral("accessibility"), &a11yTarget);
         router.unregisterTarget(QStringLiteral("effects"), &effectsTarget);
         router.unregisterTarget(QStringLiteral("binds"), &bindsTarget);

@@ -9,6 +9,7 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <ipc/AccessibilityIpcTarget.h>
+#include <ipc/InputIpcTarget.h>
 #include <ipc/BindsIpcTarget.h>
 #include <ipc/ConfigIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
@@ -616,14 +617,23 @@ int main(int argc, char* argv[])
         xwaylandManager.setScaleMode(xwaylandScaleMode);
     }
     if (hasXkbOverride) {
-        const Phosphor::KeyboardConfig currentKb = compositor.input().keyboardConfig();
-        if (!hasRepeatRateOverride) {
-            kbConfig.repeatRate = currentKb.repeatRate;
+        Phosphor::KeyboardConfig mergedKb = compositor.input().keyboardConfig();
+        if (parser.isSet(xkbLayoutOption)) {
+            mergedKb.layout = kbConfig.layout;
         }
-        if (!hasRepeatDelayOverride) {
-            kbConfig.repeatDelayMs = currentKb.repeatDelayMs;
+        if (parser.isSet(xkbVariantOption)) {
+            mergedKb.variant = kbConfig.variant;
         }
-        if (!compositor.setKeyboardConfig(kbConfig)) {
+        if (parser.isSet(xkbOptionsOption)) {
+            mergedKb.options = kbConfig.options;
+        }
+        if (hasRepeatRateOverride) {
+            mergedKb.repeatRate = kbConfig.repeatRate;
+        }
+        if (hasRepeatDelayOverride) {
+            mergedKb.repeatDelayMs = kbConfig.repeatDelayMs;
+        }
+        if (!compositor.setKeyboardConfig(mergedKb)) {
             QTextStream(stderr) << "Warning: failed to apply XKB keyboard configuration\n";
         }
     } else if (hasRepeatRateOverride || hasRepeatDelayOverride) {
@@ -674,6 +684,7 @@ int main(int argc, char* argv[])
     Phosphor::EffectsIpcTarget effectsIpcTarget(&compositor, &ipcRouter);
     effectsIpcTarget.setPlacementController(&placementController);
     Phosphor::AccessibilityIpcTarget accessibilityIpcTarget(&compositor, &ipcRouter);
+    Phosphor::InputIpcTarget inputIpcTarget(&compositor, &ipcRouter);
     Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
     configIpcTarget.setPluginHost(&pluginHost);
     bindsIpcTarget.setPluginHost(&pluginHost);
@@ -694,6 +705,7 @@ int main(int argc, char* argv[])
     (void)ipcRouter.registerTarget(QStringLiteral("binds"), &bindsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("effects"), &effectsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("input"), &inputIpcTarget);
 
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
     if (parser.isSet(testModeOption)) {
@@ -800,6 +812,7 @@ int main(int argc, char* argv[])
         ipcRouter.unregisterTarget(QStringLiteral("test"), testIpcTarget.get());
         testIpcTarget.reset();
     }
+    ipcRouter.unregisterTarget(QStringLiteral("input"), &inputIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("effects"), &effectsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("binds"), &bindsIpcTarget);

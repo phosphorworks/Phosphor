@@ -7,6 +7,7 @@
 #include <core/ColorState.h>
 #include <core/DamageRing.h>
 #include <core/Handle.h>
+#include <core/Input.h>
 #include <core/RectRegion.h>
 
 #include <cstdint>
@@ -21,8 +22,6 @@ namespace Phosphor {
 
 struct PointerCursorState;
 struct SoftwareCursorState;
-struct TouchpadConfig;
-struct TabletConfig;
 
 /// Global Variable Refresh Rate policy (Phase 13a).
 enum class VrrMode : std::uint8_t {
@@ -581,6 +580,18 @@ public:
     /// Apply updated touchpad and drawing-tablet device configurations to active input devices.
     virtual void applyInputDeviceConfig(const TouchpadConfig& /*touchpad*/, const TabletConfig& /*tablet*/)
     {
+    }
+
+    /// Apply full input device configurations (mouse, touchpad, trackpoint, tablet, touch, overrides).
+    virtual void applyInputDeviceConfig(const InputDeviceConfigs& configs)
+    {
+        applyInputDeviceConfig(configs.touchpad, configs.tablet);
+    }
+
+    /// Enumerate currently connected input devices reported by the backend.
+    [[nodiscard]] virtual std::vector<InputDeviceInfo> listInputDevices() const
+    {
+        return {};
     }
 };
 

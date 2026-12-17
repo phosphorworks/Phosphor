@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
-# phosphor-control ModuleHost (Facet) loads. It exposes outputs, input, key
-# bindings, decorations, compositor effects, accessibility, XWayland, session
-# and power, plugins, and about pages backed by Phosphor's JSON config and live
-# PhosphorIpc socket.
+# phosphor-control ModuleHost (Facet) loads. It exposes outputs, input, cursor,
+# key bindings, decorations, compositor effects, accessibility, XWayland,
+# session and power, plugins, and about pages backed by Phosphor's JSON config
+# and live PhosphorIpc socket.
 
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorSuite.cmake")
 include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorLinkFirewall.cmake")
@@ -33,6 +33,7 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/AboutPage.qml
         qml/AccessibilityPage.qml
         qml/BindsPage.qml
+        qml/CursorPage.qml
         qml/DecorationsPage.qml
         qml/EffectsPage.qml
         qml/InputPage.qml
@@ -58,6 +59,8 @@ add_library(phosphor_control_module_core STATIC
     accessibilitypagecontroller.h
     bindspagecontroller.cpp
     bindspagecontroller.h
+    cursorpagecontroller.cpp
+    cursorpagecontroller.h
     decorationspagecontroller.cpp
     decorationspagecontroller.h
     effectspagecontroller.cpp

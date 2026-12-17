@@ -1479,6 +1479,68 @@ private Q_SLOTS:
         QVERIFY(!cfg.applyOutputConfig(comp2, oid2));
         QVERIFY(std::abs(comp2.outputs().hot(oid2)->fractionalScale - 1.0) < 1e-3);
 
+        // Extended Tier 2 input & cursor config + SessionManager XCURSOR_* environment export.
+        const QString cfgPath2 = dir.filePath(QStringLiteral("tier2-input-cursor.json"));
+        QVERIFY(writeTextFile(cfgPath2,
+                              R"json({
+            "input": {
+                "focusPolicy": "sloppy",
+                "warpMouseToFocus": true,
+                "focusFollowsMouseDelayMs": 120,
+                "middleClickPaste": false,
+                "focusStealingPrevention": "high",
+                "xkbLayout": "us,de",
+                "numlockOnStartup": true,
+                "layoutToggleShortcut": "grp:alt_shift_toggle",
+                "composeKey": "compose:ralt",
+                "perWindowLayout": true,
+                "mouse": { "accelSpeed": -0.25, "accelProfile": "flat", "naturalScroll": true, "scrollFactor": 1.5 },
+                "touchpad": { "tapToClick": false, "naturalScroll": true, "clickMethod": "clickfinger", "sendEventsMode": "disabled-on-external-mouse" },
+                "trackpoint": { "accelSpeed": 0.4, "naturalScroll": true, "scrollButton": 274 },
+                "tablet": { "outputName": "DP-2", "rotationDegrees": 90, "pressureMin": 0.1, "pressureMax": 0.9, "pressureGamma": 1.5 },
+                "touch": { "outputName": "eDP-1" },
+                "devices": [
+                    { "matchName": "Logitech", "accelProfile": "flat", "naturalScroll": true }
+                ]
+            },
+            "cursor": {
+                "theme": "Adwaita",
+                "size": 32,
+                "hideAfterInactiveMs": 4000,
+                "hideWhenTyping": true,
+                "hardwarePolicy": "software",
+                "shakeToFind": true
+            }
+        })json"));
+        PhosphorConfigManager cfg2(cfgPath2);
+        QVERIFY(cfg2.reload());
+        cfg2.applyTo(comp, nullptr, &mgr);
+
+        QCOMPARE(comp.input().focusConfig().warpMouseToFocus, true);
+        QCOMPARE(comp.input().focusConfig().focusFollowsMouseDelayMs, 120u);
+        QCOMPARE(comp.input().focusConfig().middleClickPaste, false);
+        QCOMPARE(comp.dataDevice().isPrimarySelectionEnabled(), false);
+        QCOMPARE(comp.input().focusConfig().focusStealingPrevention, FocusStealingPrevention::High);
+        QCOMPARE(comp.input().keyboardConfig().numlockOnStartup, true);
+        QCOMPARE(comp.input().keyboardConfig().perWindowLayout, true);
+        QCOMPARE(comp.input().inputDeviceConfigs().mouse.accelProfile, AccelProfile::Flat);
+        QCOMPARE(comp.input().inputDeviceConfigs().touchpad.clickMethod, ClickMethod::Clickfinger);
+        QCOMPARE(comp.input().inputDeviceConfigs().overrides.size(), std::size_t{1});
+        QCOMPARE(QString::fromStdString(comp.input().cursorConfig().theme), QStringLiteral("Adwaita"));
+        QCOMPARE(comp.input().cursorConfig().size, 32);
+        QCOMPARE(comp.input().cursorConfig().hardwarePolicy, HardwareCursorPolicy::ForceSoftware);
+        QCOMPARE(comp.input().cursorConfig().shakeToFind, true);
+
+        const QProcessEnvironment childEnv = mgr.childProcessEnvironment();
+        QCOMPARE(childEnv.value(QStringLiteral("XCURSOR_THEME")), QStringLiteral("Adwaita"));
+        QCOMPARE(childEnv.value(QStringLiteral("XCURSOR_SIZE")), QStringLiteral("32"));
+
+        const QVariantMap serialized = cfg2.toVariantMap();
+        QCOMPARE(serialized.value(QStringLiteral("cursor")).toMap().value(QStringLiteral("theme")).toString(),
+                 QStringLiteral("Adwaita"));
+        QCOMPARE(serialized.value(QStringLiteral("cursor")).toMap().value(QStringLiteral("size")).toInt(), 32);
+        QCOMPARE(serialized.value(QStringLiteral("input")).toMap().value(QStringLiteral("devices")).toList().size(), 1);
+
         mgr.stop();
     }
 

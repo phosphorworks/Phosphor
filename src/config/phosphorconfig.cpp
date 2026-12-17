@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace Phosphor {
 
@@ -415,37 +416,543 @@ bool PhosphorConfigManager::reload()
         }
     }
 
-    // 2. Input & keyboard.
+    auto parseClampedInt = [](const QJsonValue& val, std::int32_t minVal, std::int32_t maxVal,
+                              std::int32_t& outVal) -> bool {
+        if (!val.isDouble()) {
+            return false;
+        }
+        const double d = val.toDouble(std::numeric_limits<double>::quiet_NaN());
+        if (!std::isfinite(d)) {
+            return false;
+        }
+        const double clamped = std::clamp(d, static_cast<double>(minVal), static_cast<double>(maxVal));
+        outVal = static_cast<std::int32_t>(std::lround(clamped));
+        return true;
+    };
+
+    // 2. Input, keyboard, libinput devices & cursor.
     const QJsonObject inputObj = root.value(QLatin1String("input")).toObject();
     if (inputObj.contains(QLatin1String("focusPolicy"))) {
         FocusPolicy fp = FocusPolicy::Click;
         const QByteArray raw = inputObj.value(QLatin1String("focusPolicy")).toString().toUtf8();
         if (parseFocusPolicy(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), fp)) {
             next.focusPolicy = fp;
+            next.focus.policy = fp;
         }
     }
     if (inputObj.contains(QLatin1String("raiseOnClick"))) {
         next.raiseOnClick = inputObj.value(QLatin1String("raiseOnClick")).toBool(true);
+        next.focus.raiseOnClick = next.raiseOnClick;
     }
     if (inputObj.contains(QLatin1String("raiseOnFocus"))) {
         next.raiseOnFocus = inputObj.value(QLatin1String("raiseOnFocus")).toBool(false);
+        next.focus.raiseOnFocus = next.raiseOnFocus;
     }
-    if (inputObj.contains(QLatin1String("xkbLayout"))) {
-        next.keyboard.layout = inputObj.value(QLatin1String("xkbLayout")).toString().toStdString();
+    if (inputObj.contains(QLatin1String("warpMouseToFocus"))) {
+        next.focus.warpMouseToFocus = inputObj.value(QLatin1String("warpMouseToFocus")).toBool(false);
     }
-    if (inputObj.contains(QLatin1String("xkbVariant"))) {
-        next.keyboard.variant = inputObj.value(QLatin1String("xkbVariant")).toString().toStdString();
+    if (inputObj.contains(QLatin1String("focusFollowsMouseDelayMs"))) {
+        std::int32_t parsedDelay = 0;
+        if (parseClampedInt(inputObj.value(QLatin1String("focusFollowsMouseDelayMs")), 0, 2000, parsedDelay)) {
+            next.focus.focusFollowsMouseDelayMs = static_cast<std::uint32_t>(parsedDelay);
+        }
     }
-    if (inputObj.contains(QLatin1String("xkbOptions"))) {
-        next.keyboard.options = inputObj.value(QLatin1String("xkbOptions")).toString().toStdString();
+    if (inputObj.contains(QLatin1String("focusFollowsMouseMaxScrollAmount"))) {
+        const double rawMaxScroll = inputObj.value(QLatin1String("focusFollowsMouseMaxScrollAmount")).toDouble(0.0);
+        if (std::isfinite(rawMaxScroll)) {
+            next.focus.focusFollowsMouseMaxScrollAmount = std::clamp(rawMaxScroll, 0.0, 1000.0);
+        }
+    }
+    if (inputObj.contains(QLatin1String("middleClickPaste"))) {
+        next.focus.middleClickPaste = inputObj.value(QLatin1String("middleClickPaste")).toBool(true);
+    }
+    if (inputObj.contains(QLatin1String("focusStealingPrevention"))) {
+        FocusStealingPrevention fsp = FocusStealingPrevention::Low;
+        const QByteArray raw = inputObj.value(QLatin1String("focusStealingPrevention")).toString().toUtf8();
+        if (parseFocusStealingPrevention(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                         fsp)) {
+            next.focus.focusStealingPrevention = fsp;
+        }
+    }
+    if (inputObj.value(QLatin1String("xkbRules")).isString()) {
+        next.keyboard.rules = inputObj.value(QLatin1String("xkbRules")).toString().trimmed().toStdString();
+    }
+    if (inputObj.value(QLatin1String("xkbModel")).isString()) {
+        next.keyboard.model = inputObj.value(QLatin1String("xkbModel")).toString().trimmed().toStdString();
+    }
+    if (inputObj.value(QLatin1String("xkbLayout")).isString()) {
+        next.keyboard.layout = inputObj.value(QLatin1String("xkbLayout")).toString().trimmed().toStdString();
+    }
+    if (inputObj.value(QLatin1String("xkbVariant")).isString()) {
+        next.keyboard.variant = inputObj.value(QLatin1String("xkbVariant")).toString().trimmed().toStdString();
+    }
+    if (inputObj.value(QLatin1String("xkbOptions")).isString()) {
+        next.keyboard.options = inputObj.value(QLatin1String("xkbOptions")).toString().trimmed().toStdString();
     }
     if (inputObj.contains(QLatin1String("repeatRate"))) {
-        next.keyboard.repeatRate =
-            std::clamp<std::int32_t>(inputObj.value(QLatin1String("repeatRate")).toInt(25), 0, 200);
+        (void)parseClampedInt(inputObj.value(QLatin1String("repeatRate")), 0, 200, next.keyboard.repeatRate);
     }
     if (inputObj.contains(QLatin1String("repeatDelayMs"))) {
-        next.keyboard.repeatDelayMs =
-            std::clamp<std::int32_t>(inputObj.value(QLatin1String("repeatDelayMs")).toInt(600), 100, 5000);
+        (void)parseClampedInt(inputObj.value(QLatin1String("repeatDelayMs")), 100, 5000, next.keyboard.repeatDelayMs);
+    }
+    if (inputObj.contains(QLatin1String("numlockOnStartup"))) {
+        next.keyboard.numlockOnStartup = inputObj.value(QLatin1String("numlockOnStartup")).toBool(false);
+    }
+    if (inputObj.value(QLatin1String("layoutToggleShortcut")).isString()) {
+        next.keyboard.layoutToggleShortcut =
+            inputObj.value(QLatin1String("layoutToggleShortcut")).toString().trimmed().toStdString();
+    }
+    if (inputObj.value(QLatin1String("composeKey")).isString()) {
+        next.keyboard.composeKey = inputObj.value(QLatin1String("composeKey")).toString().trimmed().toStdString();
+    }
+    if (inputObj.contains(QLatin1String("perWindowLayout"))) {
+        next.keyboard.perWindowLayout = inputObj.value(QLatin1String("perWindowLayout")).toBool(false);
+    }
+
+    auto parseCalibrationArray = [](const QJsonValue& val, std::array<float, 6>& outMatrix) -> bool {
+        if (!val.isArray()) {
+            return false;
+        }
+        const QJsonArray arr = val.toArray();
+        if (arr.size() != 6) {
+            return false;
+        }
+        std::array<float, 6> parsed{};
+        for (int i = 0; i < 6; ++i) {
+            const double d = arr.at(i).toDouble(std::numeric_limits<double>::quiet_NaN());
+            if (!std::isfinite(d)) {
+                return false;
+            }
+            parsed[static_cast<std::size_t>(i)] = static_cast<float>(d);
+        }
+        outMatrix = parsed;
+        return true;
+    };
+
+    if (inputObj.value(QLatin1String("mouse")).isObject()) {
+        const QJsonObject mo = inputObj.value(QLatin1String("mouse")).toObject();
+        auto& m = next.inputDevices.mouse;
+        if (mo.contains(QLatin1String("accelSpeed"))) {
+            const double v = mo.value(QLatin1String("accelSpeed")).toDouble(0.0);
+            if (std::isfinite(v)) {
+                m.accelSpeed = std::clamp(v, -1.0, 1.0);
+            }
+        }
+        if (mo.contains(QLatin1String("accelProfile"))) {
+            const QByteArray raw = mo.value(QLatin1String("accelProfile")).toString().toUtf8();
+            AccelProfile ap = AccelProfile::Adaptive;
+            if (parseAccelProfile(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), ap)) {
+                m.accelProfile = ap;
+            }
+        }
+        if (mo.contains(QLatin1String("naturalScroll"))) {
+            m.naturalScroll = mo.value(QLatin1String("naturalScroll")).toBool(false);
+        }
+        if (mo.contains(QLatin1String("leftHanded"))) {
+            m.leftHanded = mo.value(QLatin1String("leftHanded")).toBool(false);
+        }
+        if (mo.contains(QLatin1String("middleEmulation"))) {
+            m.middleEmulation = mo.value(QLatin1String("middleEmulation")).toBool(false);
+        }
+        if (mo.contains(QLatin1String("scrollFactor"))) {
+            const double v = mo.value(QLatin1String("scrollFactor")).toDouble(1.0);
+            if (std::isfinite(v)) {
+                m.scrollFactor = std::clamp(v, 0.1, 10.0);
+            }
+        }
+        if (mo.contains(QLatin1String("scrollMethod"))) {
+            const QByteArray raw = mo.value(QLatin1String("scrollMethod")).toString().toUtf8();
+            ScrollMethod sm = ScrollMethod::None;
+            if (parseScrollMethod(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), sm)) {
+                m.scrollMethod = sm;
+            }
+        }
+        if (mo.contains(QLatin1String("scrollButton"))) {
+            std::int32_t btn = 0;
+            if (parseClampedInt(mo.value(QLatin1String("scrollButton")), 0, 767, btn)) {
+                m.scrollButton = static_cast<std::uint32_t>(btn);
+            }
+        }
+        if (mo.contains(QLatin1String("scrollButtonLock"))) {
+            m.scrollButtonLock = mo.value(QLatin1String("scrollButtonLock")).toBool(false);
+        }
+    }
+
+    if (inputObj.value(QLatin1String("touchpad")).isObject()) {
+        const QJsonObject tpObj = inputObj.value(QLatin1String("touchpad")).toObject();
+        auto& tp = next.inputDevices.touchpad;
+        if (tpObj.contains(QLatin1String("tapToClick"))) {
+            tp.tapToClick = tpObj.value(QLatin1String("tapToClick")).toBool(true);
+        }
+        if (tpObj.contains(QLatin1String("tapAndDrag"))) {
+            tp.tapAndDrag = tpObj.value(QLatin1String("tapAndDrag")).toBool(true);
+        }
+        if (tpObj.contains(QLatin1String("tapDragLock"))) {
+            tp.tapDragLock = tpObj.value(QLatin1String("tapDragLock")).toBool(false);
+        }
+        if (tpObj.contains(QLatin1String("tapButtonMap"))) {
+            const QByteArray raw = tpObj.value(QLatin1String("tapButtonMap")).toString().toUtf8();
+            TapButtonMap tbm = TapButtonMap::Lrm;
+            if (parseTapButtonMap(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), tbm)) {
+                tp.tapButtonMap = tbm;
+            }
+        }
+        if (tpObj.contains(QLatin1String("naturalScroll"))) {
+            tp.naturalScroll = tpObj.value(QLatin1String("naturalScroll")).toBool(false);
+        }
+        if (tpObj.contains(QLatin1String("disableWhileTyping"))) {
+            tp.disableWhileTyping = tpObj.value(QLatin1String("disableWhileTyping")).toBool(true);
+        }
+        if (tpObj.contains(QLatin1String("leftHanded"))) {
+            tp.leftHanded = tpObj.value(QLatin1String("leftHanded")).toBool(false);
+        }
+        if (tpObj.contains(QLatin1String("middleEmulation"))) {
+            tp.middleEmulation = tpObj.value(QLatin1String("middleEmulation")).toBool(false);
+        }
+        if (tpObj.contains(QLatin1String("scrollMethod"))) {
+            const QByteArray raw = tpObj.value(QLatin1String("scrollMethod")).toString().toUtf8();
+            ScrollMethod sm = ScrollMethod::TwoFinger;
+            if (parseScrollMethod(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), sm)) {
+                tp.scrollMethod = sm;
+            }
+        }
+        if (tpObj.contains(QLatin1String("clickMethod"))) {
+            const QByteArray raw = tpObj.value(QLatin1String("clickMethod")).toString().toUtf8();
+            ClickMethod cm = ClickMethod::ButtonAreas;
+            if (parseClickMethod(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), cm)) {
+                tp.clickMethod = cm;
+            }
+        }
+        if (tpObj.contains(QLatin1String("accelProfile"))) {
+            const QByteArray raw = tpObj.value(QLatin1String("accelProfile")).toString().toUtf8();
+            AccelProfile ap = AccelProfile::Adaptive;
+            if (parseAccelProfile(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), ap)) {
+                tp.accelProfile = ap;
+            }
+        }
+        if (tpObj.contains(QLatin1String("accelSpeed"))) {
+            const double v = tpObj.value(QLatin1String("accelSpeed")).toDouble(0.0);
+            if (std::isfinite(v)) {
+                tp.accelSpeed = std::clamp(v, -1.0, 1.0);
+            }
+        }
+        if (tpObj.contains(QLatin1String("scrollFactor"))) {
+            const double v = tpObj.value(QLatin1String("scrollFactor")).toDouble(1.0);
+            if (std::isfinite(v)) {
+                tp.scrollFactor = std::clamp(v, 0.1, 10.0);
+            }
+        }
+        if (tpObj.contains(QLatin1String("sendEventsMode"))) {
+            const QByteArray raw = tpObj.value(QLatin1String("sendEventsMode")).toString().toUtf8();
+            SendEventsMode sem = SendEventsMode::Enabled;
+            if (parseSendEventsMode(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), sem)) {
+                tp.sendEventsMode = sem;
+            }
+        }
+    }
+
+    if (inputObj.value(QLatin1String("trackpoint")).isObject()) {
+        const QJsonObject trkObj = inputObj.value(QLatin1String("trackpoint")).toObject();
+        auto& trk = next.inputDevices.trackpoint;
+        if (trkObj.contains(QLatin1String("accelSpeed"))) {
+            const double v = trkObj.value(QLatin1String("accelSpeed")).toDouble(0.0);
+            if (std::isfinite(v)) {
+                trk.accelSpeed = std::clamp(v, -1.0, 1.0);
+            }
+        }
+        if (trkObj.contains(QLatin1String("accelProfile"))) {
+            const QByteArray raw = trkObj.value(QLatin1String("accelProfile")).toString().toUtf8();
+            AccelProfile ap = AccelProfile::Adaptive;
+            if (parseAccelProfile(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), ap)) {
+                trk.accelProfile = ap;
+            }
+        }
+        if (trkObj.contains(QLatin1String("naturalScroll"))) {
+            trk.naturalScroll = trkObj.value(QLatin1String("naturalScroll")).toBool(false);
+        }
+        if (trkObj.contains(QLatin1String("scrollFactor"))) {
+            const double v = trkObj.value(QLatin1String("scrollFactor")).toDouble(1.0);
+            if (std::isfinite(v)) {
+                trk.scrollFactor = std::clamp(v, 0.1, 10.0);
+            }
+        }
+        if (trkObj.contains(QLatin1String("scrollButton"))) {
+            std::int32_t btn = 274;
+            if (parseClampedInt(trkObj.value(QLatin1String("scrollButton")), 0, 767, btn)) {
+                trk.scrollButton = static_cast<std::uint32_t>(btn);
+            }
+        }
+        if (trkObj.contains(QLatin1String("scrollButtonLock"))) {
+            trk.scrollButtonLock = trkObj.value(QLatin1String("scrollButtonLock")).toBool(false);
+        }
+    }
+
+    if (inputObj.value(QLatin1String("tablet")).isObject()) {
+        const QJsonObject tabObj = inputObj.value(QLatin1String("tablet")).toObject();
+        auto& tab = next.inputDevices.tablet;
+        if (tabObj.value(QLatin1String("outputName")).isString()) {
+            tab.outputName = tabObj.value(QLatin1String("outputName")).toString().trimmed().toStdString();
+        }
+        if (tabObj.contains(QLatin1String("leftHanded"))) {
+            tab.leftHanded = tabObj.value(QLatin1String("leftHanded")).toBool(false);
+        }
+        if (tabObj.contains(QLatin1String("rotationDegrees"))) {
+            const QJsonValue rv = tabObj.value(QLatin1String("rotationDegrees"));
+            const double d = rv.toDouble(std::numeric_limits<double>::quiet_NaN());
+            if (rv.isDouble() && std::isfinite(d) && std::trunc(d) == d) {
+                if (d == 0.0 || d == 90.0 || d == 180.0 || d == 270.0) {
+                    tab.rotationDegrees = static_cast<std::int32_t>(d);
+                }
+            }
+        }
+        if (tabObj.contains(QLatin1String("calibrationMatrix"))) {
+            tab.hasCalibrationMatrix =
+                parseCalibrationArray(tabObj.value(QLatin1String("calibrationMatrix")), tab.calibrationMatrix);
+        }
+        if (tabObj.contains(QLatin1String("regionX"))) {
+            const double v = tabObj.value(QLatin1String("regionX")).toDouble(0.0);
+            if (std::isfinite(v)) {
+                tab.regionX = std::clamp(v, 0.0, 0.99);
+            }
+        }
+        if (tabObj.contains(QLatin1String("regionY"))) {
+            const double v = tabObj.value(QLatin1String("regionY")).toDouble(0.0);
+            if (std::isfinite(v)) {
+                tab.regionY = std::clamp(v, 0.0, 0.99);
+            }
+        }
+        if (tabObj.contains(QLatin1String("regionW"))) {
+            const double v = tabObj.value(QLatin1String("regionW")).toDouble(1.0);
+            if (std::isfinite(v)) {
+                tab.regionW = std::clamp(v, 0.01, std::max(0.01, 1.0 - tab.regionX));
+            }
+        }
+        if (tabObj.contains(QLatin1String("regionH"))) {
+            const double v = tabObj.value(QLatin1String("regionH")).toDouble(1.0);
+            if (std::isfinite(v)) {
+                tab.regionH = std::clamp(v, 0.01, std::max(0.01, 1.0 - tab.regionY));
+            }
+        }
+        tab.regionW = std::clamp(tab.regionW, 0.01, std::max(0.01, 1.0 - tab.regionX));
+        tab.regionH = std::clamp(tab.regionH, 0.01, std::max(0.01, 1.0 - tab.regionY));
+        if (tabObj.contains(QLatin1String("relativeMode"))) {
+            tab.relativeMode = tabObj.value(QLatin1String("relativeMode")).toBool(false);
+        }
+        if (tabObj.contains(QLatin1String("pressureMin"))) {
+            const double v = tabObj.value(QLatin1String("pressureMin")).toDouble(0.0);
+            if (std::isfinite(v)) {
+                tab.pressureMin = static_cast<float>(std::clamp(v, 0.0, 0.95));
+            }
+        }
+        if (tabObj.contains(QLatin1String("pressureMax"))) {
+            const double v = tabObj.value(QLatin1String("pressureMax")).toDouble(1.0);
+            if (std::isfinite(v)) {
+                tab.pressureMax = static_cast<float>(std::clamp(v, static_cast<double>(tab.pressureMin) + 0.05, 1.0));
+            }
+        }
+        if (tab.pressureMax < tab.pressureMin + 0.05f) {
+            tab.pressureMax = std::min(1.0f, tab.pressureMin + 0.05f);
+        }
+        if (tabObj.contains(QLatin1String("pressureGamma"))) {
+            const double v = tabObj.value(QLatin1String("pressureGamma")).toDouble(1.0);
+            if (std::isfinite(v)) {
+                tab.pressureGamma = static_cast<float>(std::clamp(v, 0.25, 4.0));
+            }
+        }
+    }
+
+    if (inputObj.value(QLatin1String("touch")).isObject()) {
+        const QJsonObject touchObj = inputObj.value(QLatin1String("touch")).toObject();
+        auto& touch = next.inputDevices.touch;
+        if (touchObj.value(QLatin1String("outputName")).isString()) {
+            touch.outputName = touchObj.value(QLatin1String("outputName")).toString().trimmed().toStdString();
+        }
+        if (touchObj.contains(QLatin1String("calibrationMatrix"))) {
+            touch.hasCalibrationMatrix =
+                parseCalibrationArray(touchObj.value(QLatin1String("calibrationMatrix")), touch.calibrationMatrix);
+        }
+    }
+
+    if (inputObj.value(QLatin1String("devices")).isArray()) {
+        const QJsonArray devsArr = inputObj.value(QLatin1String("devices")).toArray();
+        for (const QJsonValue& dv : devsArr) {
+            if (!dv.isObject()) {
+                continue;
+            }
+            const QJsonObject dObj = dv.toObject();
+            InputDeviceOverride ov{};
+            if (dObj.value(QLatin1String("matchName")).isString()) {
+                ov.matchName = dObj.value(QLatin1String("matchName")).toString().trimmed().toStdString();
+            }
+            if (dObj.contains(QLatin1String("vendorId"))) {
+                const QJsonValue vv = dObj.value(QLatin1String("vendorId"));
+                const double d = vv.toDouble(std::numeric_limits<double>::quiet_NaN());
+                if (vv.isDouble() && std::isfinite(d) && std::trunc(d) == d && d >= 0.0 && d <= 65535.0) {
+                    ov.vendorId = static_cast<std::uint32_t>(d);
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid input.devices vendorId";
+                }
+            }
+            if (dObj.contains(QLatin1String("productId"))) {
+                const QJsonValue pv = dObj.value(QLatin1String("productId"));
+                const double d = pv.toDouble(std::numeric_limits<double>::quiet_NaN());
+                if (pv.isDouble() && std::isfinite(d) && std::trunc(d) == d && d >= 0.0 && d <= 65535.0) {
+                    ov.productId = static_cast<std::uint32_t>(d);
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid input.devices productId";
+                }
+            }
+            if (ov.matchName.empty() && !ov.vendorId.has_value() && !ov.productId.has_value()) {
+                continue;
+            }
+            if (dObj.contains(QLatin1String("accelSpeed"))) {
+                const QJsonValue val = dObj.value(QLatin1String("accelSpeed"));
+                const double v = val.toDouble(std::numeric_limits<double>::quiet_NaN());
+                if (val.isDouble() && std::isfinite(v)) {
+                    ov.accelSpeed = std::clamp(v, -1.0, 1.0);
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices accelSpeed";
+                }
+            }
+            if (dObj.contains(QLatin1String("accelProfile"))) {
+                const QJsonValue val = dObj.value(QLatin1String("accelProfile"));
+                const QByteArray raw = val.toString().toUtf8();
+                AccelProfile ap = AccelProfile::Adaptive;
+                if (val.isString()
+                    && parseAccelProfile(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), ap)) {
+                    ov.accelProfile = ap;
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid input.devices accelProfile";
+                }
+            }
+            if (dObj.contains(QLatin1String("naturalScroll"))) {
+                const QJsonValue val = dObj.value(QLatin1String("naturalScroll"));
+                if (val.isBool()) {
+                    ov.naturalScroll = val.toBool();
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices naturalScroll";
+                }
+            }
+            if (dObj.contains(QLatin1String("leftHanded"))) {
+                const QJsonValue val = dObj.value(QLatin1String("leftHanded"));
+                if (val.isBool()) {
+                    ov.leftHanded = val.toBool();
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices leftHanded";
+                }
+            }
+            if (dObj.contains(QLatin1String("middleEmulation"))) {
+                const QJsonValue val = dObj.value(QLatin1String("middleEmulation"));
+                if (val.isBool()) {
+                    ov.middleEmulation = val.toBool();
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices middleEmulation";
+                }
+            }
+            if (dObj.contains(QLatin1String("scrollFactor"))) {
+                const QJsonValue val = dObj.value(QLatin1String("scrollFactor"));
+                const double v = val.toDouble(std::numeric_limits<double>::quiet_NaN());
+                if (val.isDouble() && std::isfinite(v)) {
+                    ov.scrollFactor = std::clamp(v, 0.1, 10.0);
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices scrollFactor";
+                }
+            }
+            if (dObj.contains(QLatin1String("scrollMethod"))) {
+                const QJsonValue val = dObj.value(QLatin1String("scrollMethod"));
+                const QByteArray raw = val.toString().toUtf8();
+                ScrollMethod sm = ScrollMethod::None;
+                if (val.isString()
+                    && parseScrollMethod(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())), sm)) {
+                    ov.scrollMethod = sm;
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid input.devices scrollMethod";
+                }
+            }
+            if (dObj.contains(QLatin1String("scrollButton"))) {
+                std::int32_t btn = 0;
+                if (parseClampedInt(dObj.value(QLatin1String("scrollButton")), 0, 767, btn)) {
+                    ov.scrollButton = static_cast<std::uint32_t>(btn);
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices scrollButton";
+                }
+            }
+            if (dObj.contains(QLatin1String("scrollButtonLock"))) {
+                const QJsonValue val = dObj.value(QLatin1String("scrollButtonLock"));
+                if (val.isBool()) {
+                    ov.scrollButtonLock = val.toBool();
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices scrollButtonLock";
+                }
+            }
+            if (dObj.contains(QLatin1String("tapToClick"))) {
+                const QJsonValue val = dObj.value(QLatin1String("tapToClick"));
+                if (val.isBool()) {
+                    ov.tapToClick = val.toBool();
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices tapToClick";
+                }
+            }
+            if (dObj.contains(QLatin1String("disableWhileTyping"))) {
+                const QJsonValue val = dObj.value(QLatin1String("disableWhileTyping"));
+                if (val.isBool()) {
+                    ov.disableWhileTyping = val.toBool();
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices disableWhileTyping";
+                }
+            }
+            if (dObj.contains(QLatin1String("sendEventsMode"))) {
+                const QJsonValue val = dObj.value(QLatin1String("sendEventsMode"));
+                const QByteArray raw = val.toString().toUtf8();
+                SendEventsMode sem = SendEventsMode::Enabled;
+                if (val.isString()
+                    && parseSendEventsMode(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                           sem)) {
+                    ov.sendEventsMode = sem;
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring invalid input.devices sendEventsMode";
+                }
+            }
+            if (dObj.contains(QLatin1String("outputName"))) {
+                const QJsonValue val = dObj.value(QLatin1String("outputName"));
+                if (val.isString()) {
+                    ov.outputName = val.toString().trimmed().toStdString();
+                } else {
+                    qCWarning(lcPhosphorConfig) << "Ignoring mistyped input.devices outputName";
+                }
+            }
+            next.inputDevices.overrides.push_back(std::move(ov));
+        }
+    }
+
+    if (root.value(QLatin1String("cursor")).isObject()) {
+        const QJsonObject curObj = root.value(QLatin1String("cursor")).toObject();
+        if (curObj.value(QLatin1String("theme")).isString()) {
+            next.cursor.theme = curObj.value(QLatin1String("theme")).toString().trimmed().toStdString();
+        }
+        if (curObj.contains(QLatin1String("size"))) {
+            (void)parseClampedInt(curObj.value(QLatin1String("size")), 16, 96, next.cursor.size);
+        }
+        if (curObj.contains(QLatin1String("hideAfterInactiveMs"))) {
+            std::int32_t ms = 0;
+            if (parseClampedInt(curObj.value(QLatin1String("hideAfterInactiveMs")), 0, 600000, ms)) {
+                next.cursor.hideAfterInactiveMs = static_cast<std::uint32_t>(ms);
+            }
+        }
+        if (curObj.contains(QLatin1String("hideWhenTyping"))) {
+            next.cursor.hideWhenTyping = curObj.value(QLatin1String("hideWhenTyping")).toBool(false);
+        }
+        if (curObj.contains(QLatin1String("hardwarePolicy"))) {
+            const QByteArray raw = curObj.value(QLatin1String("hardwarePolicy")).toString().toUtf8();
+            HardwareCursorPolicy hcp = HardwareCursorPolicy::Auto;
+            if (parseHardwareCursorPolicy(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())),
+                                          hcp)) {
+                next.cursor.hardwarePolicy = hcp;
+            }
+        }
+        if (curObj.contains(QLatin1String("shakeToFind"))) {
+            next.cursor.shakeToFind = curObj.value(QLatin1String("shakeToFind")).toBool(false);
+        }
     }
 
     // 3. User command binds.
@@ -1034,13 +1541,22 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     nextAccessibility.centerY = compositor.accessibilityState().centerY;
     compositor.setAccessibilityState(nextAccessibility);
 
-    compositor.input().setFocusPolicy(m_data.focusPolicy);
-    compositor.input().setRaiseOnClick(m_data.raiseOnClick);
-    compositor.input().setRaiseOnFocus(m_data.raiseOnFocus);
+    FocusConfig effectiveFocus = m_data.focus;
+    effectiveFocus.policy = m_data.focusPolicy;
+    effectiveFocus.raiseOnClick = m_data.raiseOnClick;
+    effectiveFocus.raiseOnFocus = m_data.raiseOnFocus;
+    compositor.setFocusConfig(effectiveFocus);
+    compositor.setInputDeviceConfigs(m_data.inputDevices);
+    compositor.setCursorConfig(m_data.cursor);
 
     const KeyboardConfig& currentKb = compositor.input().keyboardConfig();
-    if (currentKb.layout != m_data.keyboard.layout || currentKb.variant != m_data.keyboard.variant
-        || currentKb.options != m_data.keyboard.options) {
+    if (currentKb.rules != m_data.keyboard.rules || currentKb.model != m_data.keyboard.model
+        || currentKb.layout != m_data.keyboard.layout || currentKb.variant != m_data.keyboard.variant
+        || currentKb.options != m_data.keyboard.options
+        || currentKb.layoutToggleShortcut != m_data.keyboard.layoutToggleShortcut
+        || currentKb.composeKey != m_data.keyboard.composeKey
+        || currentKb.numlockOnStartup != m_data.keyboard.numlockOnStartup
+        || currentKb.perWindowLayout != m_data.keyboard.perWindowLayout) {
         if (!compositor.setKeyboardConfig(m_data.keyboard)) {
             qCWarning(lcPhosphorConfig) << "Failed to apply XKB keyboard config from config file";
         }
@@ -1064,6 +1580,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         session->setLockBeforeSleep(m_data.lockBeforeSleep);
         session->setIdleLockTimeoutSec(m_data.idleLockTimeoutSec);
         session->setIdleDpmsTimeoutSec(m_data.idleDpmsTimeoutSec);
+        session->setCursorEnvironment(QString::fromStdString(m_data.cursor.theme), m_data.cursor.size);
     }
 }
 
@@ -1114,11 +1631,170 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     inp.insert(QStringLiteral("focusPolicy"), focusPolicyName(m_data.focusPolicy));
     inp.insert(QStringLiteral("raiseOnClick"), m_data.raiseOnClick);
     inp.insert(QStringLiteral("raiseOnFocus"), m_data.raiseOnFocus);
+    inp.insert(QStringLiteral("warpMouseToFocus"), m_data.focus.warpMouseToFocus);
+    inp.insert(QStringLiteral("focusFollowsMouseDelayMs"), static_cast<int>(m_data.focus.focusFollowsMouseDelayMs));
+    inp.insert(QStringLiteral("focusFollowsMouseMaxScrollAmount"), m_data.focus.focusFollowsMouseMaxScrollAmount);
+    inp.insert(QStringLiteral("middleClickPaste"), m_data.focus.middleClickPaste);
+    inp.insert(QStringLiteral("focusStealingPrevention"),
+               QString::fromLatin1(focusStealingPreventionName(m_data.focus.focusStealingPrevention)));
     inp.insert(QStringLiteral("repeatRate"), m_data.keyboard.repeatRate);
     inp.insert(QStringLiteral("repeatDelayMs"), m_data.keyboard.repeatDelayMs);
+    inp.insert(QStringLiteral("xkbRules"), QString::fromStdString(m_data.keyboard.rules));
+    inp.insert(QStringLiteral("xkbModel"), QString::fromStdString(m_data.keyboard.model));
     inp.insert(QStringLiteral("xkbLayout"), QString::fromStdString(m_data.keyboard.layout));
     inp.insert(QStringLiteral("xkbVariant"), QString::fromStdString(m_data.keyboard.variant));
     inp.insert(QStringLiteral("xkbOptions"), QString::fromStdString(m_data.keyboard.options));
+    inp.insert(QStringLiteral("numlockOnStartup"), m_data.keyboard.numlockOnStartup);
+    inp.insert(QStringLiteral("layoutToggleShortcut"), QString::fromStdString(m_data.keyboard.layoutToggleShortcut));
+    inp.insert(QStringLiteral("composeKey"), QString::fromStdString(m_data.keyboard.composeKey));
+    inp.insert(QStringLiteral("perWindowLayout"), m_data.keyboard.perWindowLayout);
+
+    {
+        QVariantMap mo;
+        const auto& m = m_data.inputDevices.mouse;
+        mo.insert(QStringLiteral("accelSpeed"), m.accelSpeed);
+        mo.insert(QStringLiteral("accelProfile"), QString::fromLatin1(accelProfileName(m.accelProfile)));
+        mo.insert(QStringLiteral("naturalScroll"), m.naturalScroll);
+        mo.insert(QStringLiteral("leftHanded"), m.leftHanded);
+        mo.insert(QStringLiteral("middleEmulation"), m.middleEmulation);
+        mo.insert(QStringLiteral("scrollFactor"), m.scrollFactor);
+        mo.insert(QStringLiteral("scrollMethod"), QString::fromLatin1(scrollMethodName(m.scrollMethod)));
+        mo.insert(QStringLiteral("scrollButton"), static_cast<int>(m.scrollButton));
+        mo.insert(QStringLiteral("scrollButtonLock"), m.scrollButtonLock);
+        inp.insert(QStringLiteral("mouse"), mo);
+    }
+    {
+        QVariantMap tp;
+        const auto& t = m_data.inputDevices.touchpad;
+        tp.insert(QStringLiteral("tapToClick"), t.tapToClick);
+        tp.insert(QStringLiteral("tapAndDrag"), t.tapAndDrag);
+        tp.insert(QStringLiteral("tapDragLock"), t.tapDragLock);
+        tp.insert(QStringLiteral("tapButtonMap"), QString::fromLatin1(tapButtonMapName(t.tapButtonMap)));
+        tp.insert(QStringLiteral("naturalScroll"), t.naturalScroll);
+        tp.insert(QStringLiteral("disableWhileTyping"), t.disableWhileTyping);
+        tp.insert(QStringLiteral("leftHanded"), t.leftHanded);
+        tp.insert(QStringLiteral("middleEmulation"), t.middleEmulation);
+        tp.insert(QStringLiteral("scrollMethod"), QString::fromLatin1(scrollMethodName(t.scrollMethod)));
+        tp.insert(QStringLiteral("clickMethod"), QString::fromLatin1(clickMethodName(t.clickMethod)));
+        tp.insert(QStringLiteral("accelProfile"), QString::fromLatin1(accelProfileName(t.accelProfile)));
+        tp.insert(QStringLiteral("accelSpeed"), t.accelSpeed);
+        tp.insert(QStringLiteral("scrollFactor"), t.scrollFactor);
+        tp.insert(QStringLiteral("sendEventsMode"), QString::fromLatin1(sendEventsModeName(t.sendEventsMode)));
+        inp.insert(QStringLiteral("touchpad"), tp);
+    }
+    {
+        QVariantMap trk;
+        const auto& t = m_data.inputDevices.trackpoint;
+        trk.insert(QStringLiteral("accelSpeed"), t.accelSpeed);
+        trk.insert(QStringLiteral("accelProfile"), QString::fromLatin1(accelProfileName(t.accelProfile)));
+        trk.insert(QStringLiteral("naturalScroll"), t.naturalScroll);
+        trk.insert(QStringLiteral("scrollFactor"), t.scrollFactor);
+        trk.insert(QStringLiteral("scrollButton"), static_cast<int>(t.scrollButton));
+        trk.insert(QStringLiteral("scrollButtonLock"), t.scrollButtonLock);
+        inp.insert(QStringLiteral("trackpoint"), trk);
+    }
+    {
+        QVariantMap tab;
+        const auto& t = m_data.inputDevices.tablet;
+        tab.insert(QStringLiteral("outputName"), QString::fromStdString(t.outputName));
+        tab.insert(QStringLiteral("leftHanded"), t.leftHanded);
+        tab.insert(QStringLiteral("rotationDegrees"), t.rotationDegrees);
+        tab.insert(QStringLiteral("regionX"), t.regionX);
+        tab.insert(QStringLiteral("regionY"), t.regionY);
+        tab.insert(QStringLiteral("regionW"), t.regionW);
+        tab.insert(QStringLiteral("regionH"), t.regionH);
+        tab.insert(QStringLiteral("relativeMode"), t.relativeMode);
+        tab.insert(QStringLiteral("pressureMin"), static_cast<double>(t.pressureMin));
+        tab.insert(QStringLiteral("pressureMax"), static_cast<double>(t.pressureMax));
+        tab.insert(QStringLiteral("pressureGamma"), static_cast<double>(t.pressureGamma));
+        if (t.hasCalibrationMatrix) {
+            QVariantList mat;
+            for (float f : t.calibrationMatrix) {
+                mat.append(static_cast<double>(f));
+            }
+            tab.insert(QStringLiteral("calibrationMatrix"), mat);
+        }
+        inp.insert(QStringLiteral("tablet"), tab);
+    }
+    {
+        QVariantMap touch;
+        const auto& t = m_data.inputDevices.touch;
+        touch.insert(QStringLiteral("outputName"), QString::fromStdString(t.outputName));
+        if (t.hasCalibrationMatrix) {
+            QVariantList mat;
+            for (float f : t.calibrationMatrix) {
+                mat.append(static_cast<double>(f));
+            }
+            touch.insert(QStringLiteral("calibrationMatrix"), mat);
+        }
+        inp.insert(QStringLiteral("touch"), touch);
+    }
+    {
+        QVariantList devList;
+        for (const InputDeviceOverride& ov : m_data.inputDevices.overrides) {
+            QVariantMap dm;
+            if (!ov.matchName.empty()) {
+                dm.insert(QStringLiteral("matchName"), QString::fromStdString(ov.matchName));
+            }
+            if (ov.vendorId.has_value()) {
+                dm.insert(QStringLiteral("vendorId"), static_cast<int>(*ov.vendorId));
+            }
+            if (ov.productId.has_value()) {
+                dm.insert(QStringLiteral("productId"), static_cast<int>(*ov.productId));
+            }
+            if (ov.accelSpeed.has_value()) {
+                dm.insert(QStringLiteral("accelSpeed"), *ov.accelSpeed);
+            }
+            if (ov.accelProfile.has_value()) {
+                dm.insert(QStringLiteral("accelProfile"), QString::fromLatin1(accelProfileName(*ov.accelProfile)));
+            }
+            if (ov.naturalScroll.has_value()) {
+                dm.insert(QStringLiteral("naturalScroll"), *ov.naturalScroll);
+            }
+            if (ov.leftHanded.has_value()) {
+                dm.insert(QStringLiteral("leftHanded"), *ov.leftHanded);
+            }
+            if (ov.middleEmulation.has_value()) {
+                dm.insert(QStringLiteral("middleEmulation"), *ov.middleEmulation);
+            }
+            if (ov.scrollFactor.has_value()) {
+                dm.insert(QStringLiteral("scrollFactor"), *ov.scrollFactor);
+            }
+            if (ov.scrollMethod.has_value()) {
+                dm.insert(QStringLiteral("scrollMethod"), QString::fromLatin1(scrollMethodName(*ov.scrollMethod)));
+            }
+            if (ov.scrollButton.has_value()) {
+                dm.insert(QStringLiteral("scrollButton"), static_cast<int>(*ov.scrollButton));
+            }
+            if (ov.scrollButtonLock.has_value()) {
+                dm.insert(QStringLiteral("scrollButtonLock"), *ov.scrollButtonLock);
+            }
+            if (ov.tapToClick.has_value()) {
+                dm.insert(QStringLiteral("tapToClick"), *ov.tapToClick);
+            }
+            if (ov.disableWhileTyping.has_value()) {
+                dm.insert(QStringLiteral("disableWhileTyping"), *ov.disableWhileTyping);
+            }
+            if (ov.sendEventsMode.has_value()) {
+                dm.insert(QStringLiteral("sendEventsMode"),
+                          QString::fromLatin1(sendEventsModeName(*ov.sendEventsMode)));
+            }
+            if (ov.outputName.has_value()) {
+                dm.insert(QStringLiteral("outputName"), QString::fromStdString(*ov.outputName));
+            }
+            devList.append(dm);
+        }
+        inp.insert(QStringLiteral("devices"), devList);
+    }
+
+    QVariantMap cur;
+    cur.insert(QStringLiteral("theme"), QString::fromStdString(m_data.cursor.theme));
+    cur.insert(QStringLiteral("size"), m_data.cursor.size);
+    cur.insert(QStringLiteral("hideAfterInactiveMs"), static_cast<int>(m_data.cursor.hideAfterInactiveMs));
+    cur.insert(QStringLiteral("hideWhenTyping"), m_data.cursor.hideWhenTyping);
+    cur.insert(QStringLiteral("hardwarePolicy"),
+               QString::fromLatin1(hardwareCursorPolicyName(m_data.cursor.hardwarePolicy)));
+    cur.insert(QStringLiteral("shakeToFind"), m_data.cursor.shakeToFind);
 
     QVariantMap xw;
     xw.insert(QStringLiteral("enabled"), m_data.xwaylandEnabled);
@@ -1227,6 +1903,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
     root.insert(QStringLiteral("lastError"), m_lastError);
     root.insert(QStringLiteral("accessibility"), a11y);
+    root.insert(QStringLiteral("cursor"), cur);
     root.insert(QStringLiteral("decorations"), dec);
     root.insert(QStringLiteral("display"), disp);
     root.insert(QStringLiteral("outputs"), outputsList);

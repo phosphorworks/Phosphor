@@ -169,6 +169,8 @@ add_library(phosphor_core STATIC
     src/core/FramePlan.h
     src/core/frameplan.cpp
     src/core/Input.h
+    src/core/CursorTheme.h
+    src/core/cursortheme.cpp
     src/core/input.cpp
     src/core/LayoutTransaction.h
     src/core/layouttransaction.cpp
@@ -734,6 +736,8 @@ endif()
 add_library(phosphor_ipc_targets STATIC
     src/ipc/AccessibilityIpcTarget.h
     src/ipc/accessibilityipctarget.cpp
+    src/ipc/InputIpcTarget.h
+    src/ipc/inputipctarget.cpp
     src/ipc/BindsIpcTarget.h
     src/ipc/bindsipctarget.cpp
     src/ipc/ConfigIpcTarget.h

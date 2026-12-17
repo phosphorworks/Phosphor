@@ -176,6 +176,7 @@ void LibinputManager::stop()
     m_deviceToPadId.clear();
     m_deviceToTabletId.clear();
     m_groupToTabletId.clear();
+    m_deviceScrollFactor.clear();
     m_padRingMap.clear();
     m_padStripMap.clear();
     for (struct libinput_device* dev : m_devices) {
@@ -361,13 +362,31 @@ void LibinputManager::handleEvent(struct libinput_event* ev)
         double vertVal = 0.0;
         std::int32_t vertV120 = 0;
         bool vertStop = false;
+        double scrollScale = 1.0;
+        if (struct libinput_device* const dev = libinput_event_get_device(ev)) {
+            if (const auto sfIt = m_deviceScrollFactor.find(dev); sfIt != m_deviceScrollFactor.end()) {
+                scrollScale = sfIt->second;
+            }
+        }
+        auto scaleV120 = [scrollScale](double rawV120) -> std::int32_t {
+            if (std::abs(rawV120) < 1e-6) {
+                return 0;
+            }
+            const auto scaled = static_cast<std::int32_t>(
+                std::clamp<long long>(std::llround(rawV120 * scrollScale), std::numeric_limits<std::int32_t>::min(),
+                                      std::numeric_limits<std::int32_t>::max()));
+            if (scaled == 0) {
+                return rawV120 > 0.0 ? 1 : -1;
+            }
+            return scaled;
+        };
         if (hasVert) {
-            vertVal = libinput_event_pointer_get_scroll_value(ptr, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+            vertVal = libinput_event_pointer_get_scroll_value(ptr, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL) * scrollScale;
             if (!isWheel && std::abs(vertVal) < 1e-6) {
                 vertStop = true;
             } else if (isWheel) {
-                vertV120 = static_cast<std::int32_t>(std::lround(
-                    libinput_event_pointer_get_scroll_value_v120(ptr, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)));
+                vertV120 =
+                    scaleV120(libinput_event_pointer_get_scroll_value_v120(ptr, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL));
             }
         }
 
@@ -375,12 +394,13 @@ void LibinputManager::handleEvent(struct libinput_event* ev)
         std::int32_t horizV120 = 0;
         bool horizStop = false;
         if (hasHoriz) {
-            horizVal = libinput_event_pointer_get_scroll_value(ptr, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
+            horizVal =
+                libinput_event_pointer_get_scroll_value(ptr, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL) * scrollScale;
             if (!isWheel && std::abs(horizVal) < 1e-6) {
                 horizStop = true;
             } else if (isWheel) {
-                horizV120 = static_cast<std::int32_t>(std::lround(
-                    libinput_event_pointer_get_scroll_value_v120(ptr, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)));
+                horizV120 = scaleV120(
+                    libinput_event_pointer_get_scroll_value_v120(ptr, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL));
             }
         }
 
@@ -481,7 +501,8 @@ void LibinputManager::handleEvent(struct libinput_event* ev)
         }
         if (libinput_event_tablet_tool_pressure_has_changed(t)) {
             axisEv.hasPressure = true;
-            axisEv.pressure = libinput_event_tablet_tool_get_pressure(t);
+            axisEv.pressure = static_cast<double>(mapTabletPressure(
+                m_deviceConfigs.tablet, static_cast<float>(libinput_event_tablet_tool_get_pressure(t))));
         }
         if (libinput_event_tablet_tool_distance_has_changed(t)) {
             axisEv.hasDistance = true;
@@ -602,13 +623,118 @@ void LibinputManager::handleEvent(struct libinput_event* ev)
 
 void LibinputManager::applyDeviceConfigs(const TouchpadConfig& touchpad, const TabletConfig& tablet)
 {
-    m_touchpadConfig = touchpad;
-    m_tabletConfig = tablet;
+    m_deviceConfigs.touchpad = touchpad;
+    m_deviceConfigs.tablet = tablet;
     for (struct libinput_device* dev : m_devices) {
         if (dev) {
             applyConfigToDevice(dev);
         }
     }
+}
+
+void LibinputManager::applyDeviceConfigs(const InputDeviceConfigs& configs)
+{
+    m_deviceConfigs = configs;
+    for (struct libinput_device* dev : m_devices) {
+        if (dev) {
+            applyConfigToDevice(dev);
+        }
+    }
+}
+
+namespace {
+enum class ClassifiedDeviceKind : std::uint8_t {
+    Tablet = 0,
+    Touchpad = 1,
+    Trackpoint = 2,
+    Touch = 3,
+    Mouse = 4,
+    Keyboard = 5,
+    Other = 6,
+};
+
+[[nodiscard]] ClassifiedDeviceKind classifyLibinputDevice(struct libinput_device* dev, std::string_view devName)
+{
+    const bool hasTablet = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_TOOL) != 0
+        || libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_PAD) != 0;
+    if (hasTablet) {
+        return ClassifiedDeviceKind::Tablet;
+    }
+    const bool hasGesture = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_GESTURE) != 0;
+    if (libinput_device_config_tap_get_finger_count(dev) > 0 || hasGesture) {
+        return ClassifiedDeviceKind::Touchpad;
+    }
+    const bool hasPointer = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_POINTER) != 0;
+    const bool hasTouch = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH) != 0;
+    if (hasPointer) {
+        std::string lowerName(devName);
+        for (char& ch : lowerName) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        if (lowerName.find("trackpoint") != std::string::npos || lowerName.find("dualpoint stick") != std::string::npos
+            || lowerName.find("pointing stick") != std::string::npos) {
+            return ClassifiedDeviceKind::Trackpoint;
+        }
+        return ClassifiedDeviceKind::Mouse;
+    }
+    if (hasTouch) {
+        return ClassifiedDeviceKind::Touch;
+    }
+    if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD) != 0) {
+        return ClassifiedDeviceKind::Keyboard;
+    }
+    return ClassifiedDeviceKind::Other;
+}
+
+[[nodiscard]] const char* deviceKindName(ClassifiedDeviceKind kind) noexcept
+{
+    switch (kind) {
+    case ClassifiedDeviceKind::Tablet:
+        return "tablet";
+    case ClassifiedDeviceKind::Touchpad:
+        return "touchpad";
+    case ClassifiedDeviceKind::Trackpoint:
+        return "trackpoint";
+    case ClassifiedDeviceKind::Touch:
+        return "touch";
+    case ClassifiedDeviceKind::Mouse:
+        return "mouse";
+    case ClassifiedDeviceKind::Keyboard:
+        return "keyboard";
+    case ClassifiedDeviceKind::Other:
+    default:
+        return "other";
+    }
+}
+} // namespace
+
+std::vector<InputDeviceInfo> LibinputManager::listDevices() const
+{
+    std::vector<InputDeviceInfo> result;
+    result.reserve(m_devices.size());
+    for (struct libinput_device* dev : m_devices) {
+        if (!dev) {
+            continue;
+        }
+        InputDeviceInfo info;
+        const char* const sys = libinput_device_get_sysname(dev);
+        const char* const name = libinput_device_get_name(dev);
+        info.sysname = sys ? sys : "";
+        info.name = name ? name : "";
+        info.vendorId = libinput_device_get_id_vendor(dev);
+        info.productId = libinput_device_get_id_product(dev);
+        info.hasPointer = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_POINTER) != 0;
+        info.hasKeyboard = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD) != 0;
+        info.hasTouch = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH) != 0;
+        info.hasTablet = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_TOOL) != 0
+            || libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_PAD) != 0;
+        info.hasGesture = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_GESTURE) != 0;
+        info.type = deviceKindName(classifyLibinputDevice(dev, info.name));
+        result.push_back(std::move(info));
+    }
+    return result;
 }
 
 void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
@@ -617,44 +743,22 @@ void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
         return;
     }
 
-    const bool isTablet = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_TOOL) != 0
-        || libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_PAD) != 0;
-    const bool isTouchpad = !isTablet
-        && (libinput_device_config_tap_get_finger_count(dev) > 0
-            || libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_GESTURE) != 0);
+    const char* const rawName = libinput_device_get_name(dev);
+    const std::string_view devName = rawName ? std::string_view(rawName) : std::string_view{};
+    const std::uint32_t vendorId = libinput_device_get_id_vendor(dev);
+    const std::uint32_t productId = libinput_device_get_id_product(dev);
 
-    // Touchpad configuration applies strictly to touchpads so keyboards, external mice,
-    // and drawing tablets are never disabled or altered by touchpad settings.
-    if (isTouchpad) {
-        if (libinput_device_config_tap_get_finger_count(dev) > 0) {
-            (void)libinput_device_config_tap_set_enabled(
-                dev, m_touchpadConfig.tapToClick ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED);
-            (void)libinput_device_config_tap_set_drag_enabled(
-                dev, m_touchpadConfig.tapAndDrag ? LIBINPUT_CONFIG_DRAG_ENABLED : LIBINPUT_CONFIG_DRAG_DISABLED);
-            (void)libinput_device_config_tap_set_drag_lock_enabled(
-                dev,
-                m_touchpadConfig.tapDragLock ? LIBINPUT_CONFIG_DRAG_LOCK_ENABLED : LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
-            (void)libinput_device_config_tap_set_button_map(dev,
-                                                            m_touchpadConfig.tapButtonMap == TapButtonMap::Lmr
-                                                                ? LIBINPUT_CONFIG_TAP_MAP_LMR
-                                                                : LIBINPUT_CONFIG_TAP_MAP_LRM);
-        }
-        if (libinput_device_config_scroll_has_natural_scroll(dev) != 0) {
-            (void)libinput_device_config_scroll_set_natural_scroll_enabled(dev, m_touchpadConfig.naturalScroll ? 1 : 0);
-        }
-        if (libinput_device_config_dwt_is_available(dev) != 0) {
-            (void)libinput_device_config_dwt_set_enabled(
-                dev, m_touchpadConfig.disableWhileTyping ? LIBINPUT_CONFIG_DWT_ENABLED : LIBINPUT_CONFIG_DWT_DISABLED);
-        }
-        if (libinput_device_config_middle_emulation_is_available(dev) != 0) {
-            (void)libinput_device_config_middle_emulation_set_enabled(dev,
-                                                                      m_touchpadConfig.middleEmulation
-                                                                          ? LIBINPUT_CONFIG_MIDDLE_EMULATION_ENABLED
-                                                                          : LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED);
-        }
+    const ClassifiedDeviceKind kind = classifyLibinputDevice(dev, devName);
+    const bool isTablet = (kind == ClassifiedDeviceKind::Tablet);
+    const bool isTouchpad = (kind == ClassifiedDeviceKind::Touchpad);
+    const bool isTrackpoint = (kind == ClassifiedDeviceKind::Trackpoint);
+    const bool isMouse = (kind == ClassifiedDeviceKind::Mouse);
+    const bool isTouch = (kind == ClassifiedDeviceKind::Touch);
+
+    auto applyScrollMethod = [&](ScrollMethod method) {
         if (const std::uint32_t scrollMethods = libinput_device_config_scroll_get_methods(dev); scrollMethods != 0) {
             enum libinput_config_scroll_method want = LIBINPUT_CONFIG_SCROLL_NO_SCROLL;
-            switch (m_touchpadConfig.scrollMethod) {
+            switch (method) {
             case ScrollMethod::TwoFinger:
                 want = LIBINPUT_CONFIG_SCROLL_2FG;
                 break;
@@ -673,9 +777,146 @@ void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
                 (void)libinput_device_config_scroll_set_method(dev, want);
             }
         }
+    };
+
+    auto applyAccel = [&](AccelProfile profile, double speed) {
+        if (libinput_device_config_accel_is_available(dev) != 0) {
+            const std::uint32_t profiles = libinput_device_config_accel_get_profiles(dev);
+            const enum libinput_config_accel_profile wantProf = (profile == AccelProfile::Flat)
+                ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
+                : LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
+            if ((profiles & static_cast<std::uint32_t>(wantProf)) != 0) {
+                (void)libinput_device_config_accel_set_profile(dev, wantProf);
+            }
+            (void)libinput_device_config_accel_set_speed(dev, std::clamp(speed, -1.0, 1.0));
+        }
+    };
+
+    auto applySendEvents = [&](SendEventsMode mode) {
+        if (const std::uint32_t modes = libinput_device_config_send_events_get_modes(dev); modes != 0) {
+            std::uint32_t wantMode = LIBINPUT_CONFIG_SEND_EVENTS_ENABLED;
+            if (mode == SendEventsMode::Disabled) {
+                wantMode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED;
+            } else if (mode == SendEventsMode::DisabledOnExternalMouse) {
+                wantMode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE;
+            }
+            if (wantMode == LIBINPUT_CONFIG_SEND_EVENTS_ENABLED || (modes & wantMode) != 0) {
+                (void)libinput_device_config_send_events_set_mode(dev, wantMode);
+            }
+        }
+    };
+
+    // Merge matching per-device overrides (in declaration order; later matching rule wins).
+    InputDeviceOverride mergedOv;
+    bool hasOverride = false;
+    for (const InputDeviceOverride& rule : m_deviceConfigs.overrides) {
+        if (!matchInputDeviceOverride(rule, devName, vendorId, productId)) {
+            continue;
+        }
+        hasOverride = true;
+        if (rule.accelSpeed) {
+            mergedOv.accelSpeed = rule.accelSpeed;
+        }
+        if (rule.accelProfile) {
+            mergedOv.accelProfile = rule.accelProfile;
+        }
+        if (rule.naturalScroll) {
+            mergedOv.naturalScroll = rule.naturalScroll;
+        }
+        if (rule.leftHanded) {
+            mergedOv.leftHanded = rule.leftHanded;
+        }
+        if (rule.middleEmulation) {
+            mergedOv.middleEmulation = rule.middleEmulation;
+        }
+        if (rule.scrollFactor) {
+            mergedOv.scrollFactor = rule.scrollFactor;
+        }
+        if (rule.scrollMethod) {
+            mergedOv.scrollMethod = rule.scrollMethod;
+        }
+        if (rule.scrollButton) {
+            mergedOv.scrollButton = rule.scrollButton;
+        }
+        if (rule.scrollButtonLock) {
+            mergedOv.scrollButtonLock = rule.scrollButtonLock;
+        }
+        if (rule.tapToClick) {
+            mergedOv.tapToClick = rule.tapToClick;
+        }
+        if (rule.disableWhileTyping) {
+            mergedOv.disableWhileTyping = rule.disableWhileTyping;
+        }
+        if (rule.sendEventsMode) {
+            mergedOv.sendEventsMode = rule.sendEventsMode;
+        }
+    }
+
+    double resolvedScrollFactor = 1.0;
+
+    if (isTouchpad) {
+        TouchpadConfig tp = m_deviceConfigs.touchpad;
+        if (hasOverride) {
+            if (mergedOv.accelSpeed) {
+                tp.accelSpeed = *mergedOv.accelSpeed;
+            }
+            if (mergedOv.accelProfile) {
+                tp.accelProfile = *mergedOv.accelProfile;
+            }
+            if (mergedOv.naturalScroll) {
+                tp.naturalScroll = *mergedOv.naturalScroll;
+            }
+            if (mergedOv.leftHanded) {
+                tp.leftHanded = *mergedOv.leftHanded;
+            }
+            if (mergedOv.middleEmulation) {
+                tp.middleEmulation = *mergedOv.middleEmulation;
+            }
+            if (mergedOv.scrollFactor) {
+                tp.scrollFactor = *mergedOv.scrollFactor;
+            }
+            if (mergedOv.scrollMethod) {
+                tp.scrollMethod = *mergedOv.scrollMethod;
+            }
+            if (mergedOv.tapToClick) {
+                tp.tapToClick = *mergedOv.tapToClick;
+            }
+            if (mergedOv.disableWhileTyping) {
+                tp.disableWhileTyping = *mergedOv.disableWhileTyping;
+            }
+            if (mergedOv.sendEventsMode) {
+                tp.sendEventsMode = *mergedOv.sendEventsMode;
+            }
+        }
+        resolvedScrollFactor = tp.scrollFactor;
+
+        if (libinput_device_config_tap_get_finger_count(dev) > 0) {
+            (void)libinput_device_config_tap_set_enabled(
+                dev, tp.tapToClick ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED);
+            (void)libinput_device_config_tap_set_drag_enabled(
+                dev, tp.tapAndDrag ? LIBINPUT_CONFIG_DRAG_ENABLED : LIBINPUT_CONFIG_DRAG_DISABLED);
+            (void)libinput_device_config_tap_set_drag_lock_enabled(
+                dev, tp.tapDragLock ? LIBINPUT_CONFIG_DRAG_LOCK_ENABLED : LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
+            (void)libinput_device_config_tap_set_button_map(
+                dev, tp.tapButtonMap == TapButtonMap::Lmr ? LIBINPUT_CONFIG_TAP_MAP_LMR : LIBINPUT_CONFIG_TAP_MAP_LRM);
+        }
+        if (libinput_device_config_scroll_has_natural_scroll(dev) != 0) {
+            (void)libinput_device_config_scroll_set_natural_scroll_enabled(dev, tp.naturalScroll ? 1 : 0);
+        }
+        if (libinput_device_config_dwt_is_available(dev) != 0) {
+            (void)libinput_device_config_dwt_set_enabled(
+                dev, tp.disableWhileTyping ? LIBINPUT_CONFIG_DWT_ENABLED : LIBINPUT_CONFIG_DWT_DISABLED);
+        }
+        if (libinput_device_config_middle_emulation_is_available(dev) != 0) {
+            (void)libinput_device_config_middle_emulation_set_enabled(dev,
+                                                                      tp.middleEmulation
+                                                                          ? LIBINPUT_CONFIG_MIDDLE_EMULATION_ENABLED
+                                                                          : LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED);
+        }
+        applyScrollMethod(tp.scrollMethod);
         if (const std::uint32_t clickMethods = libinput_device_config_click_get_methods(dev); clickMethods != 0) {
             enum libinput_config_click_method want = LIBINPUT_CONFIG_CLICK_METHOD_NONE;
-            switch (m_touchpadConfig.clickMethod) {
+            switch (tp.clickMethod) {
             case ClickMethod::ButtonAreas:
                 want = LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS;
                 break;
@@ -691,41 +932,171 @@ void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
                 (void)libinput_device_config_click_set_method(dev, want);
             }
         }
-        if (libinput_device_config_accel_is_available(dev) != 0) {
-            const std::uint32_t profiles = libinput_device_config_accel_get_profiles(dev);
-            const enum libinput_config_accel_profile wantProf = (m_touchpadConfig.accelProfile == AccelProfile::Flat)
-                ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
-                : LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
-            if ((profiles & static_cast<std::uint32_t>(wantProf)) != 0) {
-                (void)libinput_device_config_accel_set_profile(dev, wantProf);
-            }
-            (void)libinput_device_config_accel_set_speed(dev, std::clamp(m_touchpadConfig.accelSpeed, -1.0, 1.0));
+        applyAccel(tp.accelProfile, tp.accelSpeed);
+        applySendEvents(tp.sendEventsMode);
+        if (libinput_device_config_left_handed_is_available(dev) != 0) {
+            (void)libinput_device_config_left_handed_set(dev, tp.leftHanded ? 1 : 0);
         }
-        if (const std::uint32_t modes = libinput_device_config_send_events_get_modes(dev); modes != 0) {
-            std::uint32_t wantMode = LIBINPUT_CONFIG_SEND_EVENTS_ENABLED;
-            if (m_touchpadConfig.sendEventsMode == SendEventsMode::Disabled) {
-                wantMode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED;
-            } else if (m_touchpadConfig.sendEventsMode == SendEventsMode::DisabledOnExternalMouse) {
-                wantMode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE;
+    } else if (isMouse) {
+        MouseConfig mc = m_deviceConfigs.mouse;
+        SendEventsMode sendMode = SendEventsMode::Enabled;
+        if (hasOverride) {
+            if (mergedOv.accelSpeed) {
+                mc.accelSpeed = *mergedOv.accelSpeed;
             }
-            if (wantMode == LIBINPUT_CONFIG_SEND_EVENTS_ENABLED || (modes & wantMode) != 0) {
-                (void)libinput_device_config_send_events_set_mode(dev, wantMode);
+            if (mergedOv.accelProfile) {
+                mc.accelProfile = *mergedOv.accelProfile;
             }
+            if (mergedOv.naturalScroll) {
+                mc.naturalScroll = *mergedOv.naturalScroll;
+            }
+            if (mergedOv.leftHanded) {
+                mc.leftHanded = *mergedOv.leftHanded;
+            }
+            if (mergedOv.middleEmulation) {
+                mc.middleEmulation = *mergedOv.middleEmulation;
+            }
+            if (mergedOv.scrollFactor) {
+                mc.scrollFactor = *mergedOv.scrollFactor;
+            }
+            if (mergedOv.scrollMethod) {
+                mc.scrollMethod = *mergedOv.scrollMethod;
+            }
+            if (mergedOv.scrollButton) {
+                mc.scrollButton = *mergedOv.scrollButton;
+            }
+            if (mergedOv.scrollButtonLock) {
+                mc.scrollButtonLock = *mergedOv.scrollButtonLock;
+            }
+            if (mergedOv.sendEventsMode) {
+                sendMode = *mergedOv.sendEventsMode;
+            }
+        }
+        resolvedScrollFactor = mc.scrollFactor;
+        applyAccel(mc.accelProfile, mc.accelSpeed);
+        if (libinput_device_config_scroll_has_natural_scroll(dev) != 0) {
+            (void)libinput_device_config_scroll_set_natural_scroll_enabled(dev, mc.naturalScroll ? 1 : 0);
         }
         if (libinput_device_config_left_handed_is_available(dev) != 0) {
-            (void)libinput_device_config_left_handed_set(dev, m_touchpadConfig.leftHanded ? 1 : 0);
+            (void)libinput_device_config_left_handed_set(dev, mc.leftHanded ? 1 : 0);
         }
+        if (libinput_device_config_middle_emulation_is_available(dev) != 0) {
+            (void)libinput_device_config_middle_emulation_set_enabled(dev,
+                                                                      mc.middleEmulation
+                                                                          ? LIBINPUT_CONFIG_MIDDLE_EMULATION_ENABLED
+                                                                          : LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED);
+        }
+        applyScrollMethod(mc.scrollMethod);
+        const std::uint32_t scrollBtn =
+            (mc.scrollButton != 0) ? mc.scrollButton : libinput_device_config_scroll_get_default_button(dev);
+        if (scrollBtn != 0) {
+            (void)libinput_device_config_scroll_set_button(dev, scrollBtn);
+        }
+        (void)libinput_device_config_scroll_set_button_lock(dev,
+                                                            mc.scrollButtonLock
+                                                                ? LIBINPUT_CONFIG_SCROLL_BUTTON_LOCK_ENABLED
+                                                                : LIBINPUT_CONFIG_SCROLL_BUTTON_LOCK_DISABLED);
+        applySendEvents(sendMode);
+    } else if (isTrackpoint) {
+        TrackpointConfig tr = m_deviceConfigs.trackpoint;
+        ScrollMethod scrollMethod = ScrollMethod::OnButtonDown;
+        std::optional<bool> leftHanded;
+        std::optional<bool> middleEmulation;
+        SendEventsMode sendMode = SendEventsMode::Enabled;
+        if (hasOverride) {
+            if (mergedOv.accelSpeed) {
+                tr.accelSpeed = *mergedOv.accelSpeed;
+            }
+            if (mergedOv.accelProfile) {
+                tr.accelProfile = *mergedOv.accelProfile;
+            }
+            if (mergedOv.naturalScroll) {
+                tr.naturalScroll = *mergedOv.naturalScroll;
+            }
+            if (mergedOv.leftHanded) {
+                leftHanded = *mergedOv.leftHanded;
+            }
+            if (mergedOv.middleEmulation) {
+                middleEmulation = *mergedOv.middleEmulation;
+            }
+            if (mergedOv.scrollFactor) {
+                tr.scrollFactor = *mergedOv.scrollFactor;
+            }
+            if (mergedOv.scrollMethod) {
+                scrollMethod = *mergedOv.scrollMethod;
+            }
+            if (mergedOv.scrollButton) {
+                tr.scrollButton = *mergedOv.scrollButton;
+            }
+            if (mergedOv.scrollButtonLock) {
+                tr.scrollButtonLock = *mergedOv.scrollButtonLock;
+            }
+            if (mergedOv.sendEventsMode) {
+                sendMode = *mergedOv.sendEventsMode;
+            }
+        }
+        resolvedScrollFactor = tr.scrollFactor;
+        applyAccel(tr.accelProfile, tr.accelSpeed);
+        if (libinput_device_config_scroll_has_natural_scroll(dev) != 0) {
+            (void)libinput_device_config_scroll_set_natural_scroll_enabled(dev, tr.naturalScroll ? 1 : 0);
+        }
+        if (libinput_device_config_left_handed_is_available(dev) != 0) {
+            (void)libinput_device_config_left_handed_set(dev, leftHanded.value_or(false) ? 1 : 0);
+        }
+        if (libinput_device_config_middle_emulation_is_available(dev) != 0) {
+            (void)libinput_device_config_middle_emulation_set_enabled(dev,
+                                                                      middleEmulation.value_or(false)
+                                                                          ? LIBINPUT_CONFIG_MIDDLE_EMULATION_ENABLED
+                                                                          : LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED);
+        }
+        applyScrollMethod(scrollMethod);
+        const std::uint32_t trScrollBtn =
+            (tr.scrollButton != 0) ? tr.scrollButton : libinput_device_config_scroll_get_default_button(dev);
+        if (trScrollBtn != 0) {
+            (void)libinput_device_config_scroll_set_button(dev, trScrollBtn);
+        }
+        (void)libinput_device_config_scroll_set_button_lock(dev,
+                                                            tr.scrollButtonLock
+                                                                ? LIBINPUT_CONFIG_SCROLL_BUTTON_LOCK_ENABLED
+                                                                : LIBINPUT_CONFIG_SCROLL_BUTTON_LOCK_DISABLED);
+        applySendEvents(sendMode);
+    } else if (isTouch) {
+        if (libinput_device_config_calibration_has_matrix(dev) != 0) {
+            const bool matrixValid = m_deviceConfigs.touch.hasCalibrationMatrix
+                && std::all_of(m_deviceConfigs.touch.calibrationMatrix.begin(),
+                               m_deviceConfigs.touch.calibrationMatrix.end(), [](float v) {
+                                   return std::isfinite(v);
+                               });
+            if (matrixValid) {
+                (void)libinput_device_config_calibration_set_matrix(dev,
+                                                                    m_deviceConfigs.touch.calibrationMatrix.data());
+            } else {
+                float defaultMat[6]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+                (void)libinput_device_config_calibration_get_default_matrix(dev, defaultMat);
+                (void)libinput_device_config_calibration_set_matrix(dev, defaultMat);
+            }
+        }
+        const SendEventsMode sendMode =
+            (hasOverride && mergedOv.sendEventsMode) ? *mergedOv.sendEventsMode : SendEventsMode::Enabled;
+        applySendEvents(sendMode);
     }
 
-    // Left-handed mode and calibration matrix for drawing tablets.
+    // Left-handed mode, send-events, and calibration matrix for drawing tablets.
     // Avoid applying left-handed 180-degree rotation twice when both APIs are available.
     if (isTablet) {
+        TabletConfig tabCfg = m_deviceConfigs.tablet;
+        if (hasOverride && mergedOv.leftHanded) {
+            tabCfg.leftHanded = *mergedOv.leftHanded;
+        }
+        const SendEventsMode sendMode =
+            (hasOverride && mergedOv.sendEventsMode) ? *mergedOv.sendEventsMode : SendEventsMode::Enabled;
+        applySendEvents(sendMode);
         const bool hasLeftHanded = libinput_device_config_left_handed_is_available(dev) != 0;
         if (hasLeftHanded) {
-            (void)libinput_device_config_left_handed_set(dev, m_tabletConfig.leftHanded ? 1 : 0);
+            (void)libinput_device_config_left_handed_set(dev, tabCfg.leftHanded ? 1 : 0);
         }
         if (libinput_device_config_calibration_has_matrix(dev) != 0) {
-            TabletConfig matrixCfg = m_tabletConfig;
+            TabletConfig matrixCfg = tabCfg;
             if (hasLeftHanded) {
                 matrixCfg.leftHanded = false;
             }
@@ -733,6 +1104,8 @@ void LibinputManager::applyConfigToDevice(struct libinput_device* dev)
             (void)libinput_device_config_calibration_set_matrix(dev, matrix.data());
         }
     }
+
+    m_deviceScrollFactor[dev] = std::isfinite(resolvedScrollFactor) ? std::clamp(resolvedScrollFactor, 0.1, 10.0) : 1.0;
 }
 
 void LibinputManager::onDeviceAdded(struct libinput_device* dev)
@@ -824,6 +1197,7 @@ void LibinputManager::onDeviceRemoved(struct libinput_device* dev)
     if (!dev) {
         return;
     }
+    m_deviceScrollFactor.erase(dev);
     m_padRingMap.erase(dev);
     m_padStripMap.erase(dev);
     if (const auto padIt = m_deviceToPadId.find(dev); padIt != m_deviceToPadId.end()) {

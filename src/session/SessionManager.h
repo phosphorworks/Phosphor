@@ -47,6 +47,8 @@ struct SessionManagerOptions
     std::int32_t idleLockTimeoutSec = 300;
     std::int32_t idleDpmsTimeoutSec = 600;
     int sleepLockTimeoutMs = 2000;
+    QString cursorTheme;
+    int cursorSize = 24;
 
     bool exportEnvironment = false;
     bool enableAutostart = false;
@@ -142,6 +144,17 @@ public:
     /// Update X11 DISPLAY and XAUTHORITY once rootless XWayland starts or stops.
     void updateX11Environment(const QString& display, const QString& xauthority);
 
+    /// Update XCURSOR_THEME and XCURSOR_SIZE for child processes and activation environment.
+    void setCursorEnvironment(const QString& theme, int size);
+    [[nodiscard]] QString cursorTheme() const
+    {
+        return m_options.cursorTheme;
+    }
+    [[nodiscard]] int cursorSize() const noexcept
+    {
+        return m_options.cursorSize;
+    }
+
     /// Spawn the configured lock client (or report true if already locked).
     bool requestLock();
 
@@ -224,6 +237,7 @@ private:
     void exportActivationEnvironment(bool startTarget);
     void unsetActivationEnvironment();
     void unsetX11ActivationEnvironment();
+    void unsetCursorThemeActivationEnvironment();
     void launchAutostartEntries();
     void setupLogind();
     void teardownLogind();

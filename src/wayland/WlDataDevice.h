@@ -98,6 +98,12 @@ public:
     void onPointerButtonReleased();
     void cancelActiveDrag();
 
+    void setPrimarySelectionEnabled(bool enabled);
+    [[nodiscard]] bool isPrimarySelectionEnabled() const noexcept
+    {
+        return m_primarySelectionEnabled;
+    }
+
     // ── External data bridge API (used by XWayland clipboard/primary/XDND) ──
     void setBridgeHooks(const DataBridgeHooks& hooks) noexcept
     {
@@ -324,6 +330,7 @@ private:
     DataSourceBinding* m_clipboardSource = nullptr;
     DataSourceBinding* m_primarySource = nullptr;
     DataSourceBinding* m_droppedWaylandDragSource = nullptr;
+    bool m_primarySelectionEnabled = true;
     std::unique_ptr<DataSourceBinding> m_externalClipboard;
     std::unique_ptr<DataSourceBinding> m_externalPrimary;
     std::unique_ptr<DataSourceBinding> m_externalDrag;

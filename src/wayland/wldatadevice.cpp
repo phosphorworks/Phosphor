@@ -99,6 +99,7 @@ void WlDataDeviceGlobal::clearBindings()
     m_drag = ActiveDragState{};
     m_clipboardSource = nullptr;
     m_primarySource = nullptr;
+    m_primarySelectionEnabled = true;
     m_droppedWaylandDragSource = nullptr;
     m_externalClipboard.reset();
     m_externalPrimary.reset();
@@ -280,8 +281,24 @@ void WlDataDeviceGlobal::setClipboardSource(DataSourceBinding* src, bool notifyB
     }
 }
 
+void WlDataDeviceGlobal::setPrimarySelectionEnabled(bool enabled)
+{
+    if (m_primarySelectionEnabled == enabled) {
+        return;
+    }
+    m_primarySelectionEnabled = enabled;
+    if (!enabled) {
+        setPrimarySource(nullptr, /*notifyBridge=*/true);
+        m_externalPrimary.reset();
+    }
+}
+
 void WlDataDeviceGlobal::setPrimarySource(DataSourceBinding* src, bool notifyBridge)
 {
+    if (!m_primarySelectionEnabled && src != nullptr) {
+        sendSourceCancelled(*src);
+        return;
+    }
     if (m_primarySource == src) {
         return;
     }
@@ -307,6 +324,9 @@ void WlDataDeviceGlobal::setPrimarySource(DataSourceBinding* src, bool notifyBri
 
 void WlDataDeviceGlobal::setExternalSelection(bool isPrimary, std::vector<std::string> mimeTypes)
 {
+    if (isPrimary && !m_primarySelectionEnabled) {
+        return;
+    }
     auto ext = std::make_unique<DataSourceBinding>();
     ext->owner = this;
     ext->kind = SourceKind::External;

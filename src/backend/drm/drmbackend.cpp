@@ -316,7 +316,7 @@ bool DrmBackend::start(Compositor& compositor)
             &DrmBackend::onEmergencyQuitRequested,
         };
         if (m_libinput.start(compositor, m_seat, m_udev.udevHandle(), m_seat.seatName(), inputCbs)) {
-            m_libinput.applyDeviceConfigs(compositor.input().touchpadConfig(), compositor.input().tabletConfig());
+            m_libinput.applyDeviceConfigs(compositor.input().inputDeviceConfigs());
             registerEpollFd(m_libinput.fd(), kEpollTagLibinput);
             (void)m_libinput.dispatch();
         }
@@ -1027,6 +1027,16 @@ void DrmBackend::clearOverlayPlanes(OutputId outputId)
 void DrmBackend::applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet)
 {
     m_libinput.applyDeviceConfigs(touchpad, tablet);
+}
+
+void DrmBackend::applyInputDeviceConfig(const InputDeviceConfigs& configs)
+{
+    m_libinput.applyDeviceConfigs(configs);
+}
+
+std::vector<InputDeviceInfo> DrmBackend::listInputDevices() const
+{
+    return m_libinput.listDevices();
 }
 
 void DrmBackend::onSeatDisabled(void* userData)

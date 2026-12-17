@@ -6,6 +6,7 @@
 #include "aboutpagecontroller.h"
 #include "accessibilitypagecontroller.h"
 #include "bindspagecontroller.h"
+#include "cursorpagecontroller.h"
 #include "decorationspagecontroller.h"
 #include "effectspagecontroller.h"
 #include "inputpagecontroller.h"
@@ -49,6 +50,11 @@ QString PhosphorComposition::outputsPageId()
 QString PhosphorComposition::inputPageId()
 {
     return QStringLiteral("input");
+}
+
+QString PhosphorComposition::cursorPageId()
+{
+    return QStringLiteral("cursor");
 }
 
 QString PhosphorComposition::bindsPageId()
@@ -114,7 +120,8 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_connectionNotice = new PhosphorControl::Notice(this);
 
     m_outputs = new OutputsPageController(context.pageId(outputsPageId()), m_store, m_ipc, this);
-    m_input = new InputPageController(context.pageId(inputPageId()), m_store, this);
+    m_input = new InputPageController(context.pageId(inputPageId()), m_store, m_ipc, this);
+    m_cursor = new CursorPageController(context.pageId(cursorPageId()), m_store, m_ipc, this);
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
     m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
@@ -130,6 +137,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
 
     context.registerPage(outputsPageId(), m_outputs, qmlSource("OutputsPage.qml"));
     context.registerPage(inputPageId(), m_input, qmlSource("InputPage.qml"));
+    context.registerPage(cursorPageId(), m_cursor, qmlSource("CursorPage.qml"));
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
     context.registerPage(decorationsPageId(), m_decorations, qmlSource("DecorationsPage.qml"));
     context.registerPage(effectsPageId(), m_effects, qmlSource("EffectsPage.qml"));

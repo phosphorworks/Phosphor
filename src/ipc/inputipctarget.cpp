@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <ipc/InputIpcTarget.h>
+
+#include <backend/IBackend.h>
+#include <core/Compositor.h>
+#include <core/CursorTheme.h>
+#include <core/Input.h>
+
+#include <PhosphorIpc/IpcRouter.h>
+
+#include <QJsonArray>
+
+namespace Phosphor {
+
+InputIpcTarget::InputIpcTarget(Compositor* compositor, PhosphorIpc::IpcRouter* router, QObject* parent)
+    : QObject(parent)
+    , m_compositor(compositor)
+    , m_router(router)
+{
+}
+
+QVariantList InputIpcTarget::devices()
+{
+    QVariantList out;
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return out;
+    }
+    const IBackend* const backend = m_compositor->backend();
+    if (!backend) {
+        return out;
+    }
+    const std::vector<InputDeviceInfo> list = backend->listInputDevices();
+    out.reserve(static_cast<qsizetype>(list.size()));
+    for (const InputDeviceInfo& dev : list) {
+        QVariantMap m;
+        m.insert(QStringLiteral("sysname"), QString::fromStdString(dev.sysname));
+        m.insert(QStringLiteral("name"), QString::fromStdString(dev.name));
+        m.insert(QStringLiteral("type"), QString::fromStdString(dev.type));
+        m.insert(QStringLiteral("vendorId"), static_cast<int>(dev.vendorId));
+        m.insert(QStringLiteral("productId"), static_cast<int>(dev.productId));
+        m.insert(QStringLiteral("hasPointer"), dev.hasPointer);
+        m.insert(QStringLiteral("hasKeyboard"), dev.hasKeyboard);
+        m.insert(QStringLiteral("hasTouch"), dev.hasTouch);
+        m.insert(QStringLiteral("hasTablet"), dev.hasTablet);
+        m.insert(QStringLiteral("hasGesture"), dev.hasGesture);
+        out.append(m);
+    }
+    return out;
+}
+
+QStringList InputIpcTarget::cursorThemes()
+{
+    const std::vector<std::string> themes = discoverCursorThemes();
+    QStringList out;
+    out.reserve(static_cast<qsizetype>(themes.size()));
+    for (const std::string& t : themes) {
+        out.append(QString::fromStdString(t));
+    }
+    return out;
+}
+
+QVariantMap InputIpcTarget::status()
+{
+    QVariantMap out;
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return out;
+    }
+    const InputManager& inp = m_compositor->input();
+    const XkbModifierWireState wire = inp.keymap().wireState();
+    const std::uint32_t count = inp.keymap().layoutCount();
+    const CursorConfig& cur = inp.cursorConfig();
+    const FocusConfig& foc = inp.focusConfig();
+
+    out.insert(QStringLiteral("layoutIndex"), static_cast<int>(wire.group));
+    out.insert(QStringLiteral("layoutCount"), static_cast<int>(count));
+    out.insert(QStringLiteral("layoutName"), QString::fromStdString(inp.keymap().layoutName(wire.group)));
+    out.insert(QStringLiteral("pointerX"), inp.pointerX());
+    out.insert(QStringLiteral("pointerY"), inp.pointerY());
+    out.insert(QStringLiteral("cursorTheme"), QString::fromStdString(cur.theme));
+    out.insert(QStringLiteral("cursorSize"), cur.size);
+    out.insert(QStringLiteral("cursorHiddenByTyping"), m_compositor->isCursorHiddenByTyping());
+    out.insert(QStringLiteral("cursorHiddenByInactivity"), m_compositor->isCursorHiddenByInactivity());
+    out.insert(QStringLiteral("cursorHardwarePolicy"),
+               QString::fromLatin1(hardwareCursorPolicyName(cur.hardwarePolicy)));
+    out.insert(QStringLiteral("middleClickPaste"), foc.middleClickPaste);
+    out.insert(QStringLiteral("focusStealingPrevention"),
+               QString::fromLatin1(focusStealingPreventionName(foc.focusStealingPrevention)));
+    return out;
+}
+
+bool InputIpcTarget::setLayoutGroup(int group)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const std::uint32_t count = m_compositor->input().keymap().layoutCount();
+    if (group < 0 || static_cast<std::uint32_t>(group) >= count) {
+        sendErrorReply(QStringLiteral("Layout group index is out of range"));
+        return false;
+    }
+    if (m_compositor->input().keymap().setActiveGroup(static_cast<std::uint32_t>(group))) {
+        const XkbModifierWireState mods = m_compositor->input().keymap().wireState();
+        const bool grabbed = m_compositor->textInputMethod().forwardModifiersToGrab(mods);
+        if (!grabbed) {
+            m_compositor->seat().sendModifiers(mods);
+        }
+        m_compositor->display().flushClients();
+        if (m_router) {
+            m_router->broadcastEvent(QStringLiteral("input"), QStringLiteral("layoutChanged"), QJsonArray{group});
+        }
+    }
+    return true;
+}
+
+} // namespace Phosphor

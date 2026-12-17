@@ -130,6 +130,7 @@ void XkbKeymapState::shutdown()
     m_ctrlIdx = 0xFFFFFFFFu;
     m_altIdx = 0xFFFFFFFFu;
     m_superIdx = 0xFFFFFFFFu;
+    m_numLockIdx = 0xFFFFFFFFu;
     m_wireState = XkbModifierWireState{};
 }
 
@@ -142,12 +143,13 @@ bool XkbKeymapState::init(const KeyboardConfig& config)
         }
     }
 
+    const std::string effectiveOptions = buildEffectiveXkbOptions(config);
     xkb_rule_names names{};
     names.rules = config.rules.empty() ? nullptr : config.rules.c_str();
     names.model = config.model.empty() ? nullptr : config.model.c_str();
     names.layout = config.layout.empty() ? nullptr : config.layout.c_str();
     names.variant = config.variant.empty() ? nullptr : config.variant.c_str();
-    names.options = config.options.empty() ? nullptr : config.options.c_str();
+    names.options = effectiveOptions.empty() ? nullptr : effectiveOptions.c_str();
 
     xkb_keymap* keymap = xkb_keymap_new_from_names(m_context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     if (!keymap) {
@@ -238,6 +240,7 @@ void XkbKeymapState::refreshModifierIndices() noexcept
     m_ctrlIdx = xkb_keymap_mod_get_index(m_keymap, XKB_MOD_NAME_CTRL);
     m_altIdx = xkb_keymap_mod_get_index(m_keymap, XKB_MOD_NAME_ALT);
     m_superIdx = xkb_keymap_mod_get_index(m_keymap, XKB_MOD_NAME_LOGO);
+    m_numLockIdx = xkb_keymap_mod_get_index(m_keymap, XKB_MOD_NAME_NUM);
 }
 
 bool XkbKeymapState::refreshWireState() noexcept
@@ -274,6 +277,49 @@ bool XkbKeymapState::updateMask(std::uint32_t depressed, std::uint32_t latched, 
     }
     (void)xkb_state_update_mask(m_state, depressed, latched, locked, 0, 0, group);
     return refreshWireState();
+}
+
+bool XkbKeymapState::setNumLock(bool enabled) noexcept
+{
+    if (!m_state || m_numLockIdx == XKB_MOD_INVALID || m_numLockIdx >= 32u) {
+        return false;
+    }
+    const std::uint32_t bit = 1u << m_numLockIdx;
+    const std::uint32_t nextLocked = enabled ? (m_wireState.locked | bit) : (m_wireState.locked & ~bit);
+    if (nextLocked == m_wireState.locked) {
+        return false;
+    }
+    return updateMask(m_wireState.depressed, m_wireState.latched, nextLocked, m_wireState.group);
+}
+
+bool XkbKeymapState::setActiveGroup(std::uint32_t group) noexcept
+{
+    if (!m_state || !m_keymap) {
+        return false;
+    }
+    const std::uint32_t count = layoutCount();
+    if (count == 0) {
+        return false;
+    }
+    const std::uint32_t clamped = std::min(group, count - 1u);
+    if (clamped == m_wireState.group) {
+        return false;
+    }
+    return updateMask(m_wireState.depressed, m_wireState.latched, m_wireState.locked, clamped);
+}
+
+std::uint32_t XkbKeymapState::layoutCount() const noexcept
+{
+    return m_keymap ? static_cast<std::uint32_t>(xkb_keymap_num_layouts(m_keymap)) : 0u;
+}
+
+std::string XkbKeymapState::layoutName(std::uint32_t group) const
+{
+    if (!m_keymap || group >= layoutCount()) {
+        return {};
+    }
+    const char* const name = xkb_keymap_layout_get_name(m_keymap, static_cast<xkb_layout_index_t>(group));
+    return name ? std::string(name) : std::string{};
 }
 
 std::uint32_t XkbKeymapState::activeModifiers() const noexcept
@@ -688,6 +734,68 @@ bool InputManager::spawnDetachedCommand(const std::vector<std::string>& command)
     return rc == 0;
 }
 
+bool parseFocusStealingPrevention(std::string_view spec, FocusStealingPrevention& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "none") || iequalsAscii(s, "off")) {
+        outValue = FocusStealingPrevention::None;
+        return true;
+    }
+    if (iequalsAscii(s, "low")) {
+        outValue = FocusStealingPrevention::Low;
+        return true;
+    }
+    if (iequalsAscii(s, "medium") || iequalsAscii(s, "normal")) {
+        outValue = FocusStealingPrevention::Medium;
+        return true;
+    }
+    if (iequalsAscii(s, "high")) {
+        outValue = FocusStealingPrevention::High;
+        return true;
+    }
+    if (iequalsAscii(s, "extreme")) {
+        outValue = FocusStealingPrevention::Extreme;
+        return true;
+    }
+    return false;
+}
+
+const char* focusStealingPreventionName(FocusStealingPrevention value) noexcept
+{
+    switch (value) {
+    case FocusStealingPrevention::None:
+        return "none";
+    case FocusStealingPrevention::Low:
+        return "low";
+    case FocusStealingPrevention::Medium:
+        return "medium";
+    case FocusStealingPrevention::High:
+        return "high";
+    case FocusStealingPrevention::Extreme:
+        return "extreme";
+    }
+    return "low";
+}
+
+bool parseHardwareCursorPolicy(std::string_view spec, HardwareCursorPolicy& outValue) noexcept
+{
+    const std::string_view s = trimAscii(spec);
+    if (iequalsAscii(s, "auto") || iequalsAscii(s, "hardware")) {
+        outValue = HardwareCursorPolicy::Auto;
+        return true;
+    }
+    if (iequalsAscii(s, "force-software") || iequalsAscii(s, "force_software") || iequalsAscii(s, "software")) {
+        outValue = HardwareCursorPolicy::ForceSoftware;
+        return true;
+    }
+    return false;
+}
+
+const char* hardwareCursorPolicyName(HardwareCursorPolicy value) noexcept
+{
+    return value == HardwareCursorPolicy::ForceSoftware ? "software" : "auto";
+}
+
 bool parseTapButtonMap(std::string_view spec, TapButtonMap& outValue) noexcept
 {
     const std::string_view s = trimAscii(spec);
@@ -700,6 +808,11 @@ bool parseTapButtonMap(std::string_view spec, TapButtonMap& outValue) noexcept
         return true;
     }
     return false;
+}
+
+const char* tapButtonMapName(TapButtonMap value) noexcept
+{
+    return value == TapButtonMap::Lmr ? "lmr" : "lrm";
 }
 
 bool parseScrollMethod(std::string_view spec, ScrollMethod& outValue) noexcept
@@ -724,6 +837,21 @@ bool parseScrollMethod(std::string_view spec, ScrollMethod& outValue) noexcept
     return false;
 }
 
+const char* scrollMethodName(ScrollMethod value) noexcept
+{
+    switch (value) {
+    case ScrollMethod::TwoFinger:
+        return "two-finger";
+    case ScrollMethod::Edge:
+        return "edge";
+    case ScrollMethod::OnButtonDown:
+        return "on-button-down";
+    case ScrollMethod::None:
+        return "none";
+    }
+    return "two-finger";
+}
+
 bool parseClickMethod(std::string_view spec, ClickMethod& outValue) noexcept
 {
     const std::string_view s = trimAscii(spec);
@@ -742,6 +870,19 @@ bool parseClickMethod(std::string_view spec, ClickMethod& outValue) noexcept
     return false;
 }
 
+const char* clickMethodName(ClickMethod value) noexcept
+{
+    switch (value) {
+    case ClickMethod::ButtonAreas:
+        return "button-areas";
+    case ClickMethod::Clickfinger:
+        return "clickfinger";
+    case ClickMethod::None:
+        return "none";
+    }
+    return "button-areas";
+}
+
 bool parseAccelProfile(std::string_view spec, AccelProfile& outValue) noexcept
 {
     const std::string_view s = trimAscii(spec);
@@ -754,6 +895,11 @@ bool parseAccelProfile(std::string_view spec, AccelProfile& outValue) noexcept
         return true;
     }
     return false;
+}
+
+const char* accelProfileName(AccelProfile value) noexcept
+{
+    return value == AccelProfile::Flat ? "flat" : "adaptive";
 }
 
 bool parseSendEventsMode(std::string_view spec, SendEventsMode& outValue) noexcept
@@ -772,6 +918,101 @@ bool parseSendEventsMode(std::string_view spec, SendEventsMode& outValue) noexce
         return true;
     }
     return false;
+}
+
+const char* sendEventsModeName(SendEventsMode value) noexcept
+{
+    switch (value) {
+    case SendEventsMode::Enabled:
+        return "enabled";
+    case SendEventsMode::Disabled:
+        return "disabled";
+    case SendEventsMode::DisabledOnExternalMouse:
+        return "disabled-on-external-mouse";
+    }
+    return "enabled";
+}
+
+std::string buildEffectiveXkbOptions(const KeyboardConfig& config)
+{
+    std::vector<std::string> tokens;
+    auto appendCsv = [&](std::string_view csv) {
+        std::size_t pos = 0;
+        while (pos <= csv.size()) {
+            const std::size_t comma = csv.find(',', pos);
+            const std::string_view part =
+                trimAscii(comma == std::string_view::npos ? csv.substr(pos) : csv.substr(pos, comma - pos));
+            if (!part.empty()) {
+                const std::string s(part);
+                if (std::find(tokens.begin(), tokens.end(), s) == tokens.end()) {
+                    tokens.push_back(s);
+                }
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+    };
+    appendCsv(config.options);
+    appendCsv(config.layoutToggleShortcut);
+    appendCsv(config.composeKey);
+    std::string out;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append(tokens[i]);
+    }
+    return out;
+}
+
+bool matchInputDeviceOverride(const InputDeviceOverride& rule, std::string_view deviceName, std::uint32_t vendorId,
+                              std::uint32_t productId) noexcept
+{
+    const bool hasName = !rule.matchName.empty();
+    const bool hasVendor = rule.vendorId.has_value();
+    const bool hasProduct = rule.productId.has_value();
+    if (!hasName && !hasVendor && !hasProduct) {
+        return false;
+    }
+    if (hasVendor && *rule.vendorId != vendorId) {
+        return false;
+    }
+    if (hasProduct && *rule.productId != productId) {
+        return false;
+    }
+    if (hasName) {
+        // Case-insensitive substring match so partial product names and exact names both match.
+        if (deviceName.size() < rule.matchName.size()) {
+            return false;
+        }
+        const std::size_t n = rule.matchName.size();
+        bool found = false;
+        for (std::size_t i = 0; i + n <= deviceName.size(); ++i) {
+            if (iequalsAscii(deviceName.substr(i, n), rule.matchName)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+float mapTabletPressure(const TabletConfig& config, float rawPressure) noexcept
+{
+    const float p = std::isfinite(rawPressure) ? std::clamp(rawPressure, 0.0f, 1.0f) : 0.0f;
+    const float pMin = std::isfinite(config.pressureMin) ? std::clamp(config.pressureMin, 0.0f, 0.95f) : 0.0f;
+    const float pMax = std::isfinite(config.pressureMax) ? std::clamp(config.pressureMax, pMin + 0.05f, 1.0f) : 1.0f;
+    const float gamma = std::isfinite(config.pressureGamma) ? std::clamp(config.pressureGamma, 0.25f, 4.0f) : 1.0f;
+    const float remapped = std::clamp((p - pMin) / (pMax - pMin), 0.0f, 1.0f);
+    if (std::abs(gamma - 1.0f) < 1e-4f) {
+        return remapped;
+    }
+    return std::clamp(std::pow(remapped, gamma), 0.0f, 1.0f);
 }
 
 std::array<float, 6> computeTabletCalibrationMatrix(const TabletConfig& config) noexcept
@@ -838,23 +1079,96 @@ void mapTabletNormalizedToGlobal(const TabletConfig& config, double normX, doubl
 
 void InputManager::setTouchpadConfig(const TouchpadConfig& config) noexcept
 {
-    m_touchpadConfig = config;
-    if (!std::isfinite(m_touchpadConfig.accelSpeed)) {
-        m_touchpadConfig.accelSpeed = 0.0;
-    } else {
-        m_touchpadConfig.accelSpeed = std::clamp(m_touchpadConfig.accelSpeed, -1.0, 1.0);
-    }
+    TouchpadConfig sanitized = config;
+    sanitized.accelSpeed = std::isfinite(sanitized.accelSpeed) ? std::clamp(sanitized.accelSpeed, -1.0, 1.0) : 0.0;
+    sanitized.scrollFactor =
+        std::isfinite(sanitized.scrollFactor) ? std::clamp(sanitized.scrollFactor, 0.1, 10.0) : 1.0;
+    m_deviceConfigs.touchpad = sanitized;
 }
 
 void InputManager::setTabletConfig(const TabletConfig& config)
 {
-    m_tabletConfig = config;
-    m_tabletConfig.regionX = std::isfinite(config.regionX) ? std::clamp(config.regionX, 0.0, 0.999) : 0.0;
-    m_tabletConfig.regionY = std::isfinite(config.regionY) ? std::clamp(config.regionY, 0.0, 0.999) : 0.0;
-    m_tabletConfig.regionW =
-        std::isfinite(config.regionW) ? std::clamp(config.regionW, 1e-4, 1.0 - m_tabletConfig.regionX) : 1.0;
-    m_tabletConfig.regionH =
-        std::isfinite(config.regionH) ? std::clamp(config.regionH, 1e-4, 1.0 - m_tabletConfig.regionY) : 1.0;
+    TabletConfig sanitized = config;
+    sanitized.regionX = std::isfinite(config.regionX) ? std::clamp(config.regionX, 0.0, 0.999) : 0.0;
+    sanitized.regionY = std::isfinite(config.regionY) ? std::clamp(config.regionY, 0.0, 0.999) : 0.0;
+    const double maxW = std::max(1e-4, 1.0 - sanitized.regionX);
+    const double maxH = std::max(1e-4, 1.0 - sanitized.regionY);
+    sanitized.regionW = std::isfinite(config.regionW) ? std::clamp(config.regionW, 1e-4, maxW) : maxW;
+    sanitized.regionH = std::isfinite(config.regionH) ? std::clamp(config.regionH, 1e-4, maxH) : maxH;
+    sanitized.pressureMin = std::isfinite(config.pressureMin) ? std::clamp(config.pressureMin, 0.0f, 0.95f) : 0.0f;
+    sanitized.pressureMax =
+        std::isfinite(config.pressureMax) ? std::clamp(config.pressureMax, sanitized.pressureMin + 0.05f, 1.0f) : 1.0f;
+    sanitized.pressureGamma =
+        std::isfinite(config.pressureGamma) ? std::clamp(config.pressureGamma, 0.25f, 4.0f) : 1.0f;
+    if (sanitized.hasCalibrationMatrix) {
+        const bool allFinite =
+            std::all_of(sanitized.calibrationMatrix.begin(), sanitized.calibrationMatrix.end(), [](float v) {
+                return std::isfinite(v);
+            });
+        if (!allFinite) {
+            sanitized.hasCalibrationMatrix = false;
+            sanitized.calibrationMatrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        }
+    }
+    m_deviceConfigs.tablet = std::move(sanitized);
+}
+
+void InputManager::setInputDeviceConfigs(const InputDeviceConfigs& configs)
+{
+    InputDeviceConfigs sanitized = configs;
+    sanitized.mouse.accelSpeed =
+        std::isfinite(sanitized.mouse.accelSpeed) ? std::clamp(sanitized.mouse.accelSpeed, -1.0, 1.0) : 0.0;
+    sanitized.mouse.scrollFactor =
+        std::isfinite(sanitized.mouse.scrollFactor) ? std::clamp(sanitized.mouse.scrollFactor, 0.1, 10.0) : 1.0;
+    sanitized.mouse.scrollButton = std::min<std::uint32_t>(sanitized.mouse.scrollButton, 767u);
+    sanitized.trackpoint.accelSpeed =
+        std::isfinite(sanitized.trackpoint.accelSpeed) ? std::clamp(sanitized.trackpoint.accelSpeed, -1.0, 1.0) : 0.0;
+    sanitized.trackpoint.scrollFactor = std::isfinite(sanitized.trackpoint.scrollFactor)
+        ? std::clamp(sanitized.trackpoint.scrollFactor, 0.1, 10.0)
+        : 1.0;
+    sanitized.trackpoint.scrollButton = std::min<std::uint32_t>(sanitized.trackpoint.scrollButton, 767u);
+    if (sanitized.touch.hasCalibrationMatrix) {
+        const bool allFinite = std::all_of(sanitized.touch.calibrationMatrix.begin(),
+                                           sanitized.touch.calibrationMatrix.end(), [](float v) {
+                                               return std::isfinite(v);
+                                           });
+        if (!allFinite) {
+            sanitized.touch.hasCalibrationMatrix = false;
+            sanitized.touch.calibrationMatrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        }
+    }
+    for (InputDeviceOverride& ov : sanitized.overrides) {
+        if (ov.accelSpeed.has_value()) {
+            ov.accelSpeed = std::isfinite(*ov.accelSpeed) ? std::clamp(*ov.accelSpeed, -1.0, 1.0) : 0.0;
+        }
+        if (ov.scrollFactor.has_value()) {
+            ov.scrollFactor = std::isfinite(*ov.scrollFactor) ? std::clamp(*ov.scrollFactor, 0.1, 10.0) : 1.0;
+        }
+        if (ov.scrollButton.has_value()) {
+            ov.scrollButton = std::min<std::uint32_t>(*ov.scrollButton, 767u);
+        }
+    }
+    m_deviceConfigs = std::move(sanitized);
+    setTouchpadConfig(m_deviceConfigs.touchpad);
+    setTabletConfig(m_deviceConfigs.tablet);
+}
+
+void InputManager::setFocusConfig(const FocusConfig& config) noexcept
+{
+    FocusConfig sanitized = config;
+    sanitized.focusFollowsMouseDelayMs = std::min<std::uint32_t>(sanitized.focusFollowsMouseDelayMs, 2000u);
+    sanitized.focusFollowsMouseMaxScrollAmount = std::isfinite(sanitized.focusFollowsMouseMaxScrollAmount)
+        ? std::clamp(sanitized.focusFollowsMouseMaxScrollAmount, 0.0, 1000.0)
+        : 0.0;
+    m_focusConfig = sanitized;
+}
+
+void InputManager::setCursorConfig(const CursorConfig& config)
+{
+    CursorConfig sanitized = config;
+    sanitized.size = std::clamp<std::int32_t>(sanitized.size, 16, 96);
+    sanitized.hideAfterInactiveMs = std::min<std::uint32_t>(sanitized.hideAfterInactiveMs, 600000u);
+    m_cursorConfig = std::move(sanitized);
 }
 
 } // namespace Phosphor

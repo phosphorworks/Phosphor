@@ -153,6 +153,8 @@ public:
     bool stageOverlayPlane(OutputId outputId, const OverlayPlaneBuffer& buffer, int acquireSyncFd) override;
     void clearOverlayPlanes(OutputId outputId) override;
     void applyInputDeviceConfig(const TouchpadConfig& touchpad, const TabletConfig& tablet) override;
+    void applyInputDeviceConfig(const InputDeviceConfigs& configs) override;
+    [[nodiscard]] std::vector<InputDeviceInfo> listInputDevices() const override;
 
     /// Trigger a connector hotplug / link-status reprobe explicitly (also called from udev).
     bool handleHotplug();

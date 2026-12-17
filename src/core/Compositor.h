@@ -6,6 +6,7 @@
 #include <backend/IBackend.h>
 #include <core/AccessibilityState.h>
 #include <core/CommitQueue.h>
+#include <core/CursorTheme.h>
 #include <core/DamageRing.h>
 #include <core/DecorationStyle.h>
 #include <core/Effects.h>
@@ -537,6 +538,7 @@ struct ViewHot
     bool decorationsExcluded = false;
     float opacity = 1.0f; ///< Per-view rule/appearance opacity in [0.0, 1.0]
     float scrollFactor = 1.0f; ///< Per-view pointer wheel/touchpad scroll multiplier in [0.05, 10.0]
+    std::uint32_t xkbLayoutGroup = 0; ///< Remembered XKB layout group for per-window keyboard layout
     std::uint32_t cropExpectedSerial = 0;
     std::uint32_t resizeEdges = 0;
 };
@@ -1218,11 +1220,28 @@ public:
 
     [[nodiscard]] bool setKeyboardConfig(const KeyboardConfig& config);
     void setKeyboardRepeat(std::int32_t rate, std::int32_t delayMs);
+    void setInputDeviceConfigs(const InputDeviceConfigs& config);
     void setTouchpadConfig(const TouchpadConfig& config);
     void setTabletConfig(const TabletConfig& config);
+    void setFocusConfig(const FocusConfig& config);
+    void setCursorConfig(const CursorConfig& config);
     void setFocusPolicy(FocusPolicy policy) noexcept;
     void setRaiseOnClick(bool enabled) noexcept;
     void setRaiseOnFocus(bool enabled) noexcept;
+    void advanceInputTimers(std::uint64_t nowNs);
+    [[nodiscard]] bool isCursorHiddenByTyping() const noexcept
+    {
+        return m_cursorHiddenByTyping;
+    }
+    [[nodiscard]] bool isCursorHiddenByInactivity() const noexcept
+    {
+        return m_cursorHiddenByInactivity;
+    }
+    [[nodiscard]] float cursorShakeScale() const noexcept
+    {
+        return m_cursorShakeScale;
+    }
+    [[nodiscard]] bool isCursorEffectivelySoftwareForced(OutputId outputId = {}) const noexcept;
 
     /// Top-down hit test in global logical coordinates (zero heap allocations).
     [[nodiscard]] SurfaceId surfaceAt(double globalX, double globalY, double& outLocalX, double& outLocalY,
@@ -2077,6 +2096,14 @@ private:
                                                ViewId excludeView = {}) const noexcept;
     void updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion);
     void updatePointerAfterGrabOrUnlock(std::uint32_t timeMs);
+    void recordPointerActivityForCursor(std::uint64_t nowNs, double dx, double dy);
+    void updateShakeToFind(std::uint64_t nowNs, double dx, double dy);
+    void applyDeferredFocusTarget(ViewId target, bool clearFocus);
+    [[nodiscard]] bool isModifierEvdevKeycode(std::uint32_t evdevKeycode) const noexcept;
+    [[nodiscard]] bool shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface) const noexcept;
+    void resolveDefaultCursorMetrics(std::uint32_t shape, std::int32_t& outW, std::int32_t& outH, std::int32_t& outHotX,
+                                     std::int32_t& outHotY) noexcept;
+    [[nodiscard]] RectI scaledCursorLogicalRect(const SoftwareCursorState& cursor) const noexcept;
     void updateAccessibilityZoomForPointer(double globalX, double globalY, bool notify = true) noexcept;
     void notifyAccessibilityChanged() noexcept;
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
@@ -2333,8 +2360,31 @@ private:
     std::uint64_t m_nextStableViewId = 1;
     DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
+    CursorThemeCache m_cursorThemeCache;
     std::uint32_t m_compositorCursorShape = 0;
     bool m_cursorHiddenByClient = false;
+    bool m_cursorHiddenByTyping = false;
+    bool m_cursorHiddenByInactivity = false;
+    bool m_cursorWasVisibleBeforeAutoHide = false;
+    bool m_numlockStartupApplied = false;
+    bool m_inPointerFocusUpdate = false;
+    std::uint64_t m_lastPointerActivityNs = 0;
+    std::uint64_t m_lastUserInputNs = 0;
+    ViewId m_pendingFfmView;
+    bool m_pendingFfmClearFocus = false;
+    std::uint64_t m_pendingFfmDeadlineNs = 0;
+    double m_ffmScrollAccum = 0.0;
+    std::uint64_t m_lastScrollNs = 0;
+    double m_scrollOriginX = 0.0;
+    double m_scrollOriginY = 0.0;
+    double m_shakeLastDx = 0.0;
+    double m_shakeLastDy = 0.0;
+    std::uint64_t m_shakeLastMotionNs = 0;
+    std::uint64_t m_shakePeakNs = 0;
+    std::uint32_t m_shakeReversals = 0;
+    double m_shakeDistance = 0.0;
+    float m_shakePeakScale = 1.0f;
+    float m_cursorShakeScale = 1.0f;
     std::vector<std::uint8_t> m_hwCursorPixels;
     std::int32_t m_hwCursorWidth = 0;
     std::int32_t m_hwCursorHeight = 0;
@@ -2343,6 +2393,10 @@ private:
     std::uint64_t m_hwCursorCachedSurfaceSerial = 0;
     std::uint64_t m_hwCursorContentSerial = 0;
     bool m_hwCursorCachedFallback = false;
+    bool m_hwCursorCachedThemeBitmap = false;
+    std::string m_hwCursorCachedTheme;
+    std::int32_t m_hwCursorCachedThemeSize = 0;
+    std::uint32_t m_hwCursorCachedThemeShape = 0;
     bool m_hwCursorValid = false;
     PointerObserver m_pointerObserver{};
     std::vector<OutputId> m_pointerForceSwCursorOutputs;
