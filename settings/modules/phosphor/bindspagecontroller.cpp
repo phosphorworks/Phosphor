@@ -12,6 +12,7 @@
 #include <QProcess>
 #include <QSet>
 #include <QVariantMap>
+#include <Qt>
 
 namespace Phosphor::ControlModule {
 
@@ -24,6 +25,18 @@ bool isModifierToken(const QString& lower)
         || lower == QLatin1String("meta") || lower == QLatin1String("logo") || lower == QLatin1String("mod4");
 }
 
+bool isSwitchTriggerToken(const QString& lower)
+{
+    return lower == QLatin1String("lid-close") || lower == QLatin1String("lid_close")
+        || lower == QLatin1String("lid:on") || lower == QLatin1String("switch:lid-close")
+        || lower == QLatin1String("lid-open") || lower == QLatin1String("lid_open") || lower == QLatin1String("lid:off")
+        || lower == QLatin1String("switch:lid-open") || lower == QLatin1String("tablet-mode-on")
+        || lower == QLatin1String("tablet_mode_on") || lower == QLatin1String("tablet-mode:on")
+        || lower == QLatin1String("switch:tablet-mode-on") || lower == QLatin1String("tablet-mode-off")
+        || lower == QLatin1String("tablet_mode_off") || lower == QLatin1String("tablet-mode:off")
+        || lower == QLatin1String("switch:tablet-mode-off");
+}
+
 QStringList nonEmptyCommandTokens(const QString& command)
 {
     QStringList result;
@@ -34,6 +47,183 @@ QStringList nonEmptyCommandTokens(const QString& command)
         }
     }
     return result;
+}
+
+bool readBoolFlag(const QJsonObject& obj, QLatin1String canonical, QLatin1String alias, bool defaultValue)
+{
+    if (obj.contains(canonical)) {
+        const QJsonValue v = obj.value(canonical);
+        if (v.isBool()) {
+            return v.toBool();
+        }
+    }
+    if (!alias.isEmpty() && obj.contains(alias)) {
+        const QJsonValue v = obj.value(alias);
+        if (v.isBool()) {
+            return v.toBool();
+        }
+    }
+    return defaultValue;
+}
+
+bool parseStrictAsciiUint(const QString& text, int minDigits, int maxDigits, int minValue, int maxValue)
+{
+    if (text.size() < minDigits || text.size() > maxDigits) {
+        return false;
+    }
+    int val = 0;
+    for (const QChar ch : text) {
+        const ushort uc = ch.unicode();
+        if (uc < '0' || uc > '9') {
+            return false;
+        }
+        val = val * 10 + static_cast<int>(uc - '0');
+    }
+    return val >= minValue && val <= maxValue;
+}
+
+QVariantMap makeActionOption(const QString& text, const QString& value)
+{
+    QVariantMap m;
+    m.insert(QStringLiteral("text"), text);
+    m.insert(QStringLiteral("value"), value);
+    return m;
+}
+
+QString qtKeyToXkbName(int qtKey)
+{
+    if (qtKey >= Qt::Key_A && qtKey <= Qt::Key_Z) {
+        return QString(QChar::fromLatin1(static_cast<char>('A' + (qtKey - Qt::Key_A))));
+    }
+    if (qtKey >= Qt::Key_0 && qtKey <= Qt::Key_9) {
+        return QString(QChar::fromLatin1(static_cast<char>('0' + (qtKey - Qt::Key_0))));
+    }
+    if (qtKey >= Qt::Key_F1 && qtKey <= Qt::Key_F24) {
+        return QStringLiteral("F%1").arg(1 + (qtKey - Qt::Key_F1));
+    }
+    switch (qtKey) {
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+        return QStringLiteral("Return");
+    case Qt::Key_Escape:
+        return QStringLiteral("Escape");
+    case Qt::Key_Tab:
+    case Qt::Key_Backtab:
+        return QStringLiteral("Tab");
+    case Qt::Key_Backspace:
+        return QStringLiteral("BackSpace");
+    case Qt::Key_Space:
+        return QStringLiteral("space");
+    case Qt::Key_Delete:
+        return QStringLiteral("Delete");
+    case Qt::Key_Insert:
+        return QStringLiteral("Insert");
+    case Qt::Key_Home:
+        return QStringLiteral("Home");
+    case Qt::Key_End:
+        return QStringLiteral("End");
+    case Qt::Key_PageUp:
+        return QStringLiteral("Prior");
+    case Qt::Key_PageDown:
+        return QStringLiteral("Next");
+    case Qt::Key_Left:
+        return QStringLiteral("Left");
+    case Qt::Key_Right:
+        return QStringLiteral("Right");
+    case Qt::Key_Up:
+        return QStringLiteral("Up");
+    case Qt::Key_Down:
+        return QStringLiteral("Down");
+    case Qt::Key_Print:
+        return QStringLiteral("Print");
+    case Qt::Key_Pause:
+        return QStringLiteral("Pause");
+    case Qt::Key_Menu:
+        return QStringLiteral("Menu");
+    case Qt::Key_Minus:
+        return QStringLiteral("minus");
+    case Qt::Key_Equal:
+        return QStringLiteral("equal");
+    case Qt::Key_Plus:
+        return QStringLiteral("plus");
+    case Qt::Key_BracketLeft:
+        return QStringLiteral("bracketleft");
+    case Qt::Key_BracketRight:
+        return QStringLiteral("bracketright");
+    case Qt::Key_Backslash:
+        return QStringLiteral("backslash");
+    case Qt::Key_Semicolon:
+        return QStringLiteral("semicolon");
+    case Qt::Key_Apostrophe:
+        return QStringLiteral("apostrophe");
+    case Qt::Key_Comma:
+        return QStringLiteral("comma");
+    case Qt::Key_Period:
+        return QStringLiteral("period");
+    case Qt::Key_Slash:
+        return QStringLiteral("slash");
+    case Qt::Key_QuoteLeft:
+        return QStringLiteral("grave");
+    case Qt::Key_Exclam:
+        return QStringLiteral("exclam");
+    case Qt::Key_At:
+        return QStringLiteral("at");
+    case Qt::Key_NumberSign:
+        return QStringLiteral("numbersign");
+    case Qt::Key_Dollar:
+        return QStringLiteral("dollar");
+    case Qt::Key_Percent:
+        return QStringLiteral("percent");
+    case Qt::Key_AsciiCircum:
+        return QStringLiteral("asciicircum");
+    case Qt::Key_Ampersand:
+        return QStringLiteral("ampersand");
+    case Qt::Key_Asterisk:
+        return QStringLiteral("asterisk");
+    case Qt::Key_ParenLeft:
+        return QStringLiteral("parenleft");
+    case Qt::Key_ParenRight:
+        return QStringLiteral("parenright");
+    case Qt::Key_Underscore:
+        return QStringLiteral("underscore");
+    case Qt::Key_BraceLeft:
+        return QStringLiteral("braceleft");
+    case Qt::Key_BraceRight:
+        return QStringLiteral("braceright");
+    case Qt::Key_Bar:
+        return QStringLiteral("bar");
+    case Qt::Key_Colon:
+        return QStringLiteral("colon");
+    case Qt::Key_QuoteDbl:
+        return QStringLiteral("quotedbl");
+    case Qt::Key_Less:
+        return QStringLiteral("less");
+    case Qt::Key_Greater:
+        return QStringLiteral("greater");
+    case Qt::Key_Question:
+        return QStringLiteral("question");
+    case Qt::Key_AsciiTilde:
+        return QStringLiteral("asciitilde");
+    case Qt::Key_VolumeUp:
+        return QStringLiteral("XF86AudioRaiseVolume");
+    case Qt::Key_VolumeDown:
+        return QStringLiteral("XF86AudioLowerVolume");
+    case Qt::Key_VolumeMute:
+        return QStringLiteral("XF86AudioMute");
+    case Qt::Key_MediaPlay:
+    case Qt::Key_MediaTogglePlayPause:
+        return QStringLiteral("XF86AudioPlay");
+    case Qt::Key_MediaNext:
+        return QStringLiteral("XF86AudioNext");
+    case Qt::Key_MediaPrevious:
+        return QStringLiteral("XF86AudioPrev");
+    case Qt::Key_MonBrightnessUp:
+        return QStringLiteral("XF86MonBrightnessUp");
+    case Qt::Key_MonBrightnessDown:
+        return QStringLiteral("XF86MonBrightnessDown");
+    default:
+        return QString();
+    }
 }
 
 } // namespace
@@ -55,22 +245,43 @@ BindsPageController::BindsPageController(const QString& id, PhosphorConfigStore*
         connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, [this] {
             if (!m_ipc.isNull() && m_ipc->isConnected()) {
                 refreshLiveBinds();
+                refreshActiveSubmap();
             } else {
                 ++m_liveBindsGen;
+                ++m_activeSubmapGen;
                 if (!m_liveBinds.isEmpty()) {
                     m_liveBinds.clear();
                     Q_EMIT liveBindsChanged();
                 }
+                if (!m_activeSubmap.isEmpty()) {
+                    m_activeSubmap.clear();
+                    Q_EMIT activeSubmapChanged();
+                }
             }
         });
         connect(m_ipc, &PhosphorIpcBridge::eventReceived, this,
-                [this](const QString& target, const QString&, const QJsonArray&) {
+                [this](const QString& target, const QString& eventName, const QJsonArray& args) {
+                    if (target == QLatin1String("binds") && eventName == QLatin1String("submapChanged")) {
+                        if (!args.isEmpty() && args.at(0).isString()) {
+                            ++m_activeSubmapGen;
+                            const QString nextSubmap = args.at(0).toString();
+                            if (m_activeSubmap != nextSubmap) {
+                                m_activeSubmap = nextSubmap;
+                                Q_EMIT activeSubmapChanged();
+                            }
+                        } else {
+                            refreshActiveSubmap();
+                        }
+                        return;
+                    }
                     if (target == QLatin1String("binds") || target == QLatin1String("config")) {
                         refreshLiveBinds();
+                        refreshActiveSubmap();
                     }
                 });
         if (m_ipc->isConnected()) {
             refreshLiveBinds();
+            refreshActiveSubmap();
         }
     }
 }
@@ -85,21 +296,55 @@ QVariantList BindsPageController::liveBinds() const
     return m_liveBinds;
 }
 
+QString BindsPageController::activeSubmap() const
+{
+    return m_activeSubmap;
+}
+
+QVariantList BindsPageController::availableActions() const
+{
+    return {
+        makeActionOption(QCoreApplication::translate("phosphor", "Close focused window"), QStringLiteral("close")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Toggle maximize"), QStringLiteral("maximize")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Toggle fullscreen"), QStringLiteral("fullscreen")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Minimize window"), QStringLiteral("minimize")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Toggle floating"), QStringLiteral("toggle-floating")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Next workspace"), QStringLiteral("workspace-next")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Previous workspace"),
+                         QStringLiteral("workspace-prev")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 1"), QStringLiteral("workspace 1")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 2"), QStringLiteral("workspace 2")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 3"), QStringLiteral("workspace 3")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Workspace 4"), QStringLiteral("workspace 4")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 1"),
+                         QStringLiteral("move-to-workspace 1")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 2"),
+                         QStringLiteral("move-to-workspace 2")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 3"),
+                         QStringLiteral("move-to-workspace 3")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 4"),
+                         QStringLiteral("move-to-workspace 4")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Toggle overview"), QStringLiteral("overview")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Zoom in"), QStringLiteral("zoom-in")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Zoom out"), QStringLiteral("zoom-out")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Reset zoom"), QStringLiteral("zoom-reset")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Next keyboard layout"),
+                         QStringLiteral("layout-next")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Lock session"), QStringLiteral("lock")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Reload configuration"),
+                         QStringLiteral("reload-config")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Reset active submap"),
+                         QStringLiteral("submap-reset")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Quit compositor"), QStringLiteral("quit")),
+    };
+}
+
 bool BindsPageController::addBind(const QString& combo, const QString& command)
 {
-    const QString trimmedCombo = combo.trimmed();
-    const QString trimmedCmd = command.trimmed();
-    if (!isValidKeyCombo(trimmedCombo) || nonEmptyCommandTokens(trimmedCmd).isEmpty()) {
-        return false;
-    }
-    QList<BindEntry> next = m_staged;
-    BindEntry entry;
-    entry.id = generateUniqueId(next);
-    entry.combo = trimmedCombo;
-    entry.command = trimmedCmd;
-    next.append(entry);
-    setStaged(next);
-    return true;
+    QVariantMap spec;
+    spec.insert(QStringLiteral("combo"), combo);
+    spec.insert(QStringLiteral("command"), command);
+    return addBindEx(spec);
 }
 
 bool BindsPageController::updateBind(int index, const QString& combo, const QString& command)
@@ -108,13 +353,82 @@ bool BindsPageController::updateBind(int index, const QString& combo, const QStr
         return false;
     }
     const QString trimmedCombo = combo.trimmed();
-    const QString trimmedCmd = command.trimmed();
-    if (!isValidKeyCombo(trimmedCombo) || nonEmptyCommandTokens(trimmedCmd).isEmpty()) {
+    const QStringList cmdTokens = nonEmptyCommandTokens(command.trimmed());
+    if (!isValidKeyCombo(trimmedCombo) || cmdTokens.isEmpty()) {
         return false;
     }
     QList<BindEntry> next = m_staged;
     next[index].combo = trimmedCombo;
-    next[index].command = trimmedCmd;
+    next[index].action.clear();
+    next[index].command = formatCommandTokens(cmdTokens);
+    setStaged(next);
+    return true;
+}
+
+bool BindsPageController::addBindEx(const QVariantMap& spec)
+{
+    const QString combo = spec.value(QStringLiteral("combo")).toString().trimmed();
+    const QString action = spec.value(QStringLiteral("action")).toString().trimmed();
+    const QStringList cmdTokens = nonEmptyCommandTokens(spec.value(QStringLiteral("command")).toString().trimmed());
+    const QString command = cmdTokens.isEmpty() ? QString() : formatCommandTokens(cmdTokens);
+    const QString submap = spec.value(QStringLiteral("submap")).toString().trimmed();
+
+    if (!isValidKeyCombo(combo) || !isValidSubmapName(submap)) {
+        return false;
+    }
+    if (!action.isEmpty() && !isValidCompositorAction(action)) {
+        return false;
+    }
+    if (action.isEmpty() && command.isEmpty()) {
+        return false;
+    }
+
+    QList<BindEntry> next = m_staged;
+    BindEntry entry;
+    entry.id = generateUniqueId(next);
+    entry.combo = combo;
+    entry.action = action;
+    entry.command = command;
+    entry.submap = submap;
+    entry.allowWhenLocked = spec.value(QStringLiteral("allowWhenLocked")).toBool();
+    entry.repeat = spec.value(QStringLiteral("repeat")).toBool();
+    entry.onRelease = spec.value(QStringLiteral("onRelease")).toBool();
+    entry.inhibitBypass = spec.value(QStringLiteral("inhibitBypass")).toBool();
+    next.append(entry);
+    setStaged(next);
+    return true;
+}
+
+bool BindsPageController::updateBindEx(int index, const QVariantMap& spec)
+{
+    if (index < 0 || index >= m_staged.size()) {
+        return false;
+    }
+    const QString combo = spec.value(QStringLiteral("combo")).toString().trimmed();
+    const QString action = spec.value(QStringLiteral("action")).toString().trimmed();
+    const QStringList cmdTokens = nonEmptyCommandTokens(spec.value(QStringLiteral("command")).toString().trimmed());
+    const QString command = cmdTokens.isEmpty() ? QString() : formatCommandTokens(cmdTokens);
+    const QString submap = spec.value(QStringLiteral("submap")).toString().trimmed();
+
+    if (!isValidKeyCombo(combo) || !isValidSubmapName(submap)) {
+        return false;
+    }
+    if (!action.isEmpty() && !isValidCompositorAction(action)) {
+        return false;
+    }
+    if (action.isEmpty() && command.isEmpty()) {
+        return false;
+    }
+
+    QList<BindEntry> next = m_staged;
+    next[index].combo = combo;
+    next[index].action = action;
+    next[index].command = command;
+    next[index].submap = submap;
+    next[index].allowWhenLocked = spec.value(QStringLiteral("allowWhenLocked")).toBool();
+    next[index].repeat = spec.value(QStringLiteral("repeat")).toBool();
+    next[index].onRelease = spec.value(QStringLiteral("onRelease")).toBool();
+    next[index].inhibitBypass = spec.value(QStringLiteral("inhibitBypass")).toBool();
     setStaged(next);
     return true;
 }
@@ -150,6 +464,84 @@ void BindsPageController::refreshLiveBinds()
     });
 }
 
+void BindsPageController::refreshActiveSubmap()
+{
+    if (m_ipc.isNull() || !m_ipc->isConnected()) {
+        return;
+    }
+    const quint64 gen = ++m_activeSubmapGen;
+    const QPointer<BindsPageController> guard(this);
+    m_ipc->call(QStringLiteral("binds"), QStringLiteral("submap"), {},
+                [guard, gen](const PhosphorIpc::IpcReply& reply) {
+                    if (!guard || guard->m_ipc.isNull() || !guard->m_ipc->isConnected()
+                        || gen != guard->m_activeSubmapGen || reply.isError() || !reply.result.isString()) {
+                        return;
+                    }
+                    const QString nextSubmap = reply.result.toString();
+                    if (guard->m_activeSubmap != nextSubmap) {
+                        guard->m_activeSubmap = nextSubmap;
+                        Q_EMIT guard->activeSubmapChanged();
+                    }
+                });
+}
+
+void BindsPageController::resetActiveSubmap()
+{
+    if (m_ipc.isNull() || !m_ipc->isConnected()) {
+        return;
+    }
+    const QPointer<BindsPageController> guard(this);
+    m_ipc->call(QStringLiteral("binds"), QStringLiteral("setSubmap"), QJsonArray{QString()},
+                [guard](const PhosphorIpc::IpcReply& reply) {
+                    if (!guard || reply.isError()) {
+                        return;
+                    }
+                    guard->refreshActiveSubmap();
+                });
+}
+
+QString BindsPageController::formatRecordedKey(int qtKey, int qtModifiers) const
+{
+    switch (qtKey) {
+    case 0:
+    case Qt::Key_unknown:
+    case Qt::Key_Shift:
+    case Qt::Key_Control:
+    case Qt::Key_Alt:
+    case Qt::Key_AltGr:
+    case Qt::Key_Meta:
+    case Qt::Key_Super_L:
+    case Qt::Key_Super_R:
+    case Qt::Key_Hyper_L:
+    case Qt::Key_Hyper_R:
+    case Qt::Key_CapsLock:
+    case Qt::Key_NumLock:
+    case Qt::Key_ScrollLock:
+        return QString();
+    default:
+        break;
+    }
+    const QString keyName = qtKeyToXkbName(qtKey);
+    if (keyName.isEmpty()) {
+        return QString();
+    }
+    QStringList parts;
+    if ((qtModifiers & Qt::MetaModifier) != 0) {
+        parts.append(QStringLiteral("Super"));
+    }
+    if ((qtModifiers & Qt::ControlModifier) != 0) {
+        parts.append(QStringLiteral("Ctrl"));
+    }
+    if ((qtModifiers & Qt::AltModifier) != 0) {
+        parts.append(QStringLiteral("Alt"));
+    }
+    if ((qtModifiers & Qt::ShiftModifier) != 0) {
+        parts.append(QStringLiteral("Shift"));
+    }
+    parts.append(keyName);
+    return parts.join(QLatin1Char('+'));
+}
+
 bool BindsPageController::isDirty() const
 {
     return m_dirty;
@@ -172,17 +564,65 @@ void BindsPageController::apply()
     }
 
     QJsonArray arr;
+    QList<QJsonObject> serializedObjects;
+    serializedObjects.reserve(m_staged.size());
     for (int i = 0; i < m_staged.size(); ++i) {
         const BindEntry& entry = m_staged.at(i);
         QJsonObject obj = entry.rawObject;
         obj.insert(QLatin1String("id"), entry.id.isEmpty() ? QStringLiteral("config-bind-%1").arg(i) : entry.id);
         obj.insert(QLatin1String("combo"), entry.combo);
-        const QStringList argv = nonEmptyCommandTokens(entry.command);
-        QJsonArray cmdArr;
-        for (const QString& tok : argv) {
-            cmdArr.append(tok);
+
+        if (!entry.action.isEmpty()) {
+            obj.insert(QLatin1String("action"), entry.action);
+        } else {
+            obj.remove(QLatin1String("action"));
         }
-        obj.insert(QLatin1String("command"), cmdArr);
+
+        const QStringList argv = nonEmptyCommandTokens(entry.command);
+        if (!argv.isEmpty()) {
+            QJsonArray cmdArr;
+            for (const QString& tok : argv) {
+                cmdArr.append(tok);
+            }
+            obj.insert(QLatin1String("command"), cmdArr);
+        } else {
+            obj.remove(QLatin1String("command"));
+        }
+
+        if (!entry.submap.isEmpty()) {
+            obj.insert(QLatin1String("submap"), entry.submap);
+        } else {
+            obj.remove(QLatin1String("submap"));
+        }
+
+        obj.remove(QLatin1String("allow_when_locked"));
+        if (entry.allowWhenLocked) {
+            obj.insert(QLatin1String("allowWhenLocked"), true);
+        } else {
+            obj.remove(QLatin1String("allowWhenLocked"));
+        }
+
+        if (entry.repeat) {
+            obj.insert(QLatin1String("repeat"), true);
+        } else {
+            obj.remove(QLatin1String("repeat"));
+        }
+
+        obj.remove(QLatin1String("on_release"));
+        if (entry.onRelease) {
+            obj.insert(QLatin1String("onRelease"), true);
+        } else {
+            obj.remove(QLatin1String("onRelease"));
+        }
+
+        obj.remove(QLatin1String("inhibit_bypass"));
+        if (entry.inhibitBypass) {
+            obj.insert(QLatin1String("inhibitBypass"), true);
+        } else {
+            obj.remove(QLatin1String("inhibitBypass"));
+        }
+
+        serializedObjects.append(obj);
         arr.append(obj);
     }
 
@@ -192,6 +632,9 @@ void BindsPageController::apply()
         return;
     }
 
+    for (int i = 0; i < m_staged.size(); ++i) {
+        m_staged[i].rawObject = serializedObjects.at(i);
+    }
     m_saved = m_staged;
     updateDirty();
     m_store->scheduleReload(true);
@@ -206,8 +649,13 @@ void BindsPageController::discard()
         Q_EMIT discardResult(false, err);
         return;
     }
+    const bool visibleChanged = !(m_staged == reloaded);
     m_saved = reloaded;
-    setStaged(m_saved);
+    m_staged = m_saved;
+    updateDirty();
+    if (visibleChanged) {
+        Q_EMIT bindsChanged();
+    }
     Q_EMIT discardResult(true, QString());
 }
 
@@ -233,6 +681,28 @@ bool BindsPageController::loadFromStore(QList<BindEntry>& outEntries, QString& e
         }
         const QJsonObject obj = arr.at(i).toObject();
         const QString combo = obj.value(QLatin1String("combo")).toString().trimmed();
+        if (!isValidKeyCombo(combo)) {
+            continue;
+        }
+        QString submap;
+        if (obj.contains(QLatin1String("submap"))) {
+            const QJsonValue smVal = obj.value(QLatin1String("submap"));
+            if (!smVal.isString()) {
+                continue;
+            }
+            const QString sm = smVal.toString().trimmed();
+            if (!isValidSubmapName(sm)) {
+                continue;
+            }
+            submap = sm;
+        }
+        QString action;
+        if (obj.value(QLatin1String("action")).isString()) {
+            const QString candidate = obj.value(QLatin1String("action")).toString().trimmed();
+            if (isValidCompositorAction(candidate)) {
+                action = candidate;
+            }
+        }
         QString command;
         const QJsonValue cmdVal = obj.value(QLatin1String("command"));
         if (cmdVal.isArray()) {
@@ -245,18 +715,28 @@ bool BindsPageController::loadFromStore(QList<BindEntry>& outEntries, QString& e
             }
             command = formatCommandTokens(parts);
         } else if (cmdVal.isString()) {
-            command = cmdVal.toString().trimmed();
+            const QStringList parts = nonEmptyCommandTokens(cmdVal.toString().trimmed());
+            if (!parts.isEmpty()) {
+                command = formatCommandTokens(parts);
+            }
         }
-        if (combo.isEmpty() || command.isEmpty()) {
+        if (action.isEmpty() && command.isEmpty()) {
             continue;
         }
         BindEntry entry;
-        entry.id = obj.value(QLatin1String("id")).toString();
+        entry.id = obj.value(QLatin1String("id")).toString().trimmed();
         if (entry.id.isEmpty()) {
-            entry.id = QStringLiteral("config-bind-%1").arg(i);
+            entry.id = QStringLiteral("config-bind-%1").arg(outEntries.size());
         }
         entry.combo = combo;
+        entry.action = action;
         entry.command = command;
+        entry.submap = submap;
+        entry.allowWhenLocked =
+            readBoolFlag(obj, QLatin1String("allowWhenLocked"), QLatin1String("allow_when_locked"), false);
+        entry.repeat = readBoolFlag(obj, QLatin1String("repeat"), QLatin1String(""), false);
+        entry.onRelease = readBoolFlag(obj, QLatin1String("onRelease"), QLatin1String("on_release"), false);
+        entry.inhibitBypass = readBoolFlag(obj, QLatin1String("inhibitBypass"), QLatin1String("inhibit_bypass"), false);
         entry.rawObject = obj;
         outEntries.append(entry);
     }
@@ -271,7 +751,13 @@ QVariantList BindsPageController::toVariantList(const QList<BindEntry>& entries)
         QVariantMap map;
         map.insert(QStringLiteral("id"), e.id);
         map.insert(QStringLiteral("combo"), e.combo);
+        map.insert(QStringLiteral("action"), e.action);
         map.insert(QStringLiteral("command"), e.command);
+        map.insert(QStringLiteral("submap"), e.submap);
+        map.insert(QStringLiteral("allowWhenLocked"), e.allowWhenLocked);
+        map.insert(QStringLiteral("repeat"), e.repeat);
+        map.insert(QStringLiteral("onRelease"), e.onRelease);
+        map.insert(QStringLiteral("inhibitBypass"), e.inhibitBypass);
         out.append(map);
     }
     return out;
@@ -298,6 +784,9 @@ bool BindsPageController::isValidKeyCombo(const QString& combo)
     if (trimmed.isEmpty()) {
         return false;
     }
+    if (isSwitchTriggerToken(trimmed.toLower())) {
+        return true;
+    }
     const QStringList rawParts = trimmed.split(QLatin1Char('+'));
     if (rawParts.isEmpty()) {
         return false;
@@ -307,11 +796,18 @@ bool BindsPageController::isValidKeyCombo(const QString& combo)
         if (part.isEmpty()) {
             return false;
         }
+        const QString lower = part.toLower();
         if (i + 1 < rawParts.size()) {
-            if (!isModifierToken(part.toLower())) {
+            if (!isModifierToken(lower)) {
                 return false;
             }
         } else {
+            if (isModifierToken(lower) || isSwitchTriggerToken(lower)) {
+                return false;
+            }
+            if (lower.startsWith(QLatin1String("mouse:"))) {
+                return parseStrictAsciiUint(lower.mid(6), 1, 4, 272, 287);
+            }
             if (part.size() >= 64) {
                 return false;
             }
@@ -320,6 +816,69 @@ bool BindsPageController::isValidKeyCombo(const QString& combo)
                     return false;
                 }
             }
+        }
+    }
+    return true;
+}
+
+bool BindsPageController::isValidCompositorAction(const QString& action)
+{
+    const QString s = action.trimmed();
+    if (s.isEmpty() || s.size() > 128) {
+        return false;
+    }
+    const qsizetype sp = s.indexOf(QLatin1Char(' '));
+    const QString verb = (sp < 0 ? s : s.left(sp)).toLower();
+    const QString arg = (sp < 0 ? QString() : s.mid(sp + 1).trimmed());
+
+    if (arg.isEmpty()) {
+        return verb == QLatin1String("close") || verb == QLatin1String("maximize")
+            || verb == QLatin1String("fullscreen") || verb == QLatin1String("minimize")
+            || verb == QLatin1String("toggle-floating") || verb == QLatin1String("workspace-next")
+            || verb == QLatin1String("workspace-prev") || verb == QLatin1String("overview")
+            || verb == QLatin1String("lock") || verb == QLatin1String("reload-config")
+            || verb == QLatin1String("zoom-in") || verb == QLatin1String("zoom-out")
+            || verb == QLatin1String("zoom-reset") || verb == QLatin1String("layout-next")
+            || verb == QLatin1String("quit") || verb == QLatin1String("submap-reset");
+    }
+
+    if (verb == QLatin1String("workspace") || verb == QLatin1String("move-to-workspace")) {
+        return parseStrictAsciiUint(arg, 1, 2, 1, 64);
+    }
+
+    if (verb == QLatin1String("submap")) {
+        if (arg.isEmpty() || arg.size() > 64) {
+            return false;
+        }
+        for (const QChar ch : arg) {
+            const ushort uc = ch.unicode();
+            if (uc <= 0x20u || uc >= 0x7Fu) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool BindsPageController::isValidSubmapName(const QString& submap)
+{
+    const QString s = submap.trimmed();
+    if (s.isEmpty()) {
+        return true;
+    }
+    if (s.size() > 64) {
+        return false;
+    }
+    const QString lower = s.toLower();
+    if (lower == QLatin1String("reset") || lower == QLatin1String("default")) {
+        return false;
+    }
+    for (const QChar ch : s) {
+        const ushort uc = ch.unicode();
+        if (uc <= 0x20u || uc >= 0x7Fu) {
+            return false;
         }
     }
     return true;

@@ -342,12 +342,54 @@ struct TabletToolAxisEvent
     std::int32_t wheelClicks = 0;
 };
 
-/// One compositor keybind or registered global shortcut.
+/// Trigger source for a compositor binding (workspace#119 Tier 2).
+enum class BindTriggerKind : std::uint8_t {
+    Key = 0,
+    MouseButton = 1,
+    Wheel = 2,
+    Switch = 3,
+};
+
+/// Pointer wheel direction for wheel bindings.
+enum class WheelDirection : std::uint8_t {
+    None = 0,
+    Up = 1,
+    Down = 2,
+    Left = 3,
+    Right = 4,
+};
+
+/// Hardware switch toggle event (libinput LIBINPUT_EVENT_SWITCH_TOGGLE).
+enum class SwitchEventKind : std::uint8_t {
+    None = 0,
+    LidClose = 1,
+    LidOpen = 2,
+    TabletModeOn = 3,
+    TabletModeOff = 4,
+};
+
+/// Bitmask flags controlling when and how a binding fires.
+enum BindFlags : std::uint32_t {
+    BindFlagNone = 0,
+    BindFlagAllowWhenLocked = 1u << 0,
+    BindFlagRepeat = 1u << 1,
+    BindFlagOnRelease = 1u << 2,
+    BindFlagInhibitBypass = 1u << 3,
+};
+
+/// One compositor keybind, mouse/wheel/switch bind, or registered global shortcut.
 struct Keybind
 {
     std::string id;
+    BindTriggerKind trigger = BindTriggerKind::Key;
     std::uint32_t mods = ModNone;
     std::uint32_t keysym = 0; // xkb_keysym_t (lowercased for letters)
+    std::uint32_t mouseButton = 0; // Linux BTN_* code when trigger == MouseButton
+    WheelDirection wheelDirection = WheelDirection::None;
+    SwitchEventKind switchEvent = SwitchEventKind::None;
+    std::uint32_t flags = BindFlagNone;
+    std::string submap; ///< Empty means default/global submap
+    std::string action; ///< Built-in compositor action (alternative to command)
     std::vector<std::string> command;
     bool isShortcut = false;
 };
@@ -463,6 +505,23 @@ struct PointerCursorState
 /// into canonical @p outMods and lowercased xkb_keysym_t @p outKeysym.
 [[nodiscard]] bool parseKeyCombo(std::string_view spec, std::uint32_t& outMods, std::uint32_t& outKeysym) noexcept;
 
+/// Parse a key, mouse button, pointer wheel, or hardware switch trigger string.
+[[nodiscard]] bool parseBindTrigger(std::string_view spec, BindTriggerKind& outKind, std::uint32_t& outMods,
+                                    std::uint32_t& outKeysym, std::uint32_t& outMouseButton, WheelDirection& outWheel,
+                                    SwitchEventKind& outSwitch) noexcept;
+
+[[nodiscard]] const char* bindTriggerKindName(BindTriggerKind kind) noexcept;
+[[nodiscard]] const char* wheelDirectionName(WheelDirection dir) noexcept;
+[[nodiscard]] const char* switchEventKindName(SwitchEventKind ev) noexcept;
+[[nodiscard]] bool parseSwitchEventKind(std::string_view spec, SwitchEventKind& outEvent) noexcept;
+[[nodiscard]] std::string formatMouseButtonName(std::uint32_t button);
+
+/// True when @p action names a supported built-in compositor bind action.
+[[nodiscard]] bool isValidCompositorAction(std::string_view action) noexcept;
+
+/// True when @p submap is empty (global) or a valid printable ASCII submap name (1..64 bytes, not "reset"/"default").
+[[nodiscard]] bool isValidSubmapName(std::string_view submap) noexcept;
+
 /// Parse a focus policy string ("click", "follow-mouse", "sloppy").
 [[nodiscard]] bool parseFocusPolicy(std::string_view spec, FocusPolicy& outPolicy) noexcept;
 
@@ -514,6 +573,8 @@ class InputManager
 public:
     using ShortcutActivatedFn = void (*)(void* userData, std::string_view id);
     using CommandRunnerFn = void (*)(void* userData, const std::vector<std::string>& command);
+    using ActionRunnerFn = void (*)(void* userData, std::string_view action);
+    using SubmapChangedFn = void (*)(void* userData, std::string_view submap);
 
     InputManager();
     ~InputManager() = default;
@@ -693,9 +754,28 @@ public:
         m_commandRunnerUserData = userData;
     }
 
+    void setActionRunner(ActionRunnerFn fn, void* userData) noexcept
+    {
+        m_actionRunner = fn;
+        m_actionRunnerUserData = userData;
+    }
+
+    void setSubmapChangedCallback(SubmapChangedFn fn, void* userData) noexcept
+    {
+        m_submapChangedCb = fn;
+        m_submapChangedUserData = userData;
+    }
+
+    void setActiveSubmap(std::string submap);
+    [[nodiscard]] const std::string& activeSubmap() const noexcept
+    {
+        return m_activeSubmap;
+    }
+
     void registerShortcutBind(std::string id, std::uint32_t mods, std::uint32_t keysym);
     void unregisterShortcutBind(std::string_view id);
     void addUserCommandBind(std::string id, std::uint32_t mods, std::uint32_t keysym, std::vector<std::string> command);
+    void addUserBind(Keybind entry);
     void clearUserCommandBinds();
 
     [[nodiscard]] const std::vector<Keybind>& binds() const noexcept
@@ -704,9 +784,34 @@ public:
     }
 
     /// Check whether @p evdevKeycode (press or release) is intercepted by a
-    /// compositor shortcut or user bind. Bypassed when @p shortcutsInhibited is true.
-    /// Returns true when the event was consumed and must not reach the focused client.
-    [[nodiscard]] bool interceptKey(std::uint32_t evdevKeycode, bool pressed, bool shortcutsInhibited);
+    /// compositor shortcut or user bind. Bypassed when @p shortcutsInhibited is true
+    /// (unless BindFlagInhibitBypass is set) or when @p sessionLocked is true
+    /// (unless BindFlagAllowWhenLocked is set).
+    [[nodiscard]] bool interceptKey(std::uint32_t evdevKeycode, bool pressed, bool shortcutsInhibited,
+                                    bool sessionLocked = false, std::uint64_t nowNs = 0);
+
+    /// Check whether a pointer button press/release is intercepted by a mouse bind.
+    [[nodiscard]] bool interceptPointerButton(std::uint32_t button, bool pressed, bool shortcutsInhibited,
+                                              bool sessionLocked = false);
+
+    /// Check whether a pointer wheel step is intercepted by a wheel bind.
+    [[nodiscard]] bool interceptPointerWheel(WheelDirection direction, bool shortcutsInhibited,
+                                             bool sessionLocked = false);
+
+    /// Dispatch a hardware switch toggle event (lid / tablet mode) to matching binds.
+    [[nodiscard]] bool dispatchSwitchEvent(SwitchEventKind ev, bool sessionLocked = false);
+
+    /// Advance held keybind repeat timer for BindFlagRepeat binds.
+    void advanceKeybindRepeat(std::uint64_t nowNs, bool sessionLocked, bool shortcutsInhibited = false);
+    void clearKeybindRepeat() noexcept;
+    /// Clear active keybind repeat if the current modifier mask no longer matches the repeating bind.
+    void syncKeybindRepeatModifiers() noexcept;
+    /// Cancel all pending on-release binds without disturbing key/button suppression state.
+    void clearPendingReleaseBinds() noexcept;
+    [[nodiscard]] bool hasActiveKeybindRepeat() const noexcept
+    {
+        return m_repeatBind.active;
+    }
 
     /// Spawn a detached child process for a user command bind (default runner).
     static bool spawnDetachedCommand(const std::vector<std::string>& command);
@@ -714,6 +819,28 @@ public:
     static void reapSpawnedChildren() noexcept;
 
 private:
+    struct PendingReleaseBind
+    {
+        std::uint32_t code = 0; ///< evdev keycode or mouse button
+        std::string action;
+        std::vector<std::string> command;
+        bool allowWhenLocked = false;
+    };
+
+    struct ActiveRepeatBind
+    {
+        bool active = false;
+        std::uint32_t keycode = 0;
+        std::uint32_t mods = ModNone;
+        std::uint64_t nextFireNs = 0;
+        bool allowWhenLocked = false;
+        bool inhibitBypass = false;
+        std::string action;
+        std::vector<std::string> command;
+    };
+
+    void fireBindPayload(const std::string& action, const std::vector<std::string>& command);
+
     KeyboardConfig m_keyboardConfig;
     InputDeviceConfigs m_deviceConfigs;
     FocusConfig m_focusConfig;
@@ -730,12 +857,21 @@ private:
     std::vector<std::uint32_t> m_pressedKeys;
     std::vector<std::uint32_t> m_suppressedKeys;
     std::vector<std::uint32_t> m_pressedButtons;
+    std::vector<std::uint32_t> m_suppressedButtons;
+    std::vector<PendingReleaseBind> m_pendingReleaseKeys;
+    std::vector<PendingReleaseBind> m_pendingReleaseButtons;
+    ActiveRepeatBind m_repeatBind{};
+    std::string m_activeSubmap;
     std::vector<Keybind> m_binds;
 
     ShortcutActivatedFn m_shortcutCb = nullptr;
     void* m_shortcutUserData = nullptr;
     CommandRunnerFn m_commandRunner = nullptr;
     void* m_commandRunnerUserData = nullptr;
+    ActionRunnerFn m_actionRunner = nullptr;
+    void* m_actionRunnerUserData = nullptr;
+    SubmapChangedFn m_submapChangedCb = nullptr;
+    void* m_submapChangedUserData = nullptr;
 };
 
 } // namespace Phosphor

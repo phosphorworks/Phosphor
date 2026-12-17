@@ -720,6 +720,15 @@ struct AccessibilityObserver
     void (*onAccessibilityChanged)(void* userData, const AccessibilityState& state) = nullptr;
 };
 
+/// Plain function-pointer hooks for Qt-boundary bind actions (lock, reload-config, quit).
+struct BindActionHooks
+{
+    void* userData = nullptr;
+    void (*onLock)(void* userData) = nullptr;
+    void (*onReloadConfig)(void* userData) = nullptr;
+    void (*onQuit)(void* userData) = nullptr;
+};
+
 /// Plain function-pointer observer for Qt-boundary Luau scripting plugins (no QObject in core).
 struct ScriptingObserver
 {
@@ -883,6 +892,11 @@ public:
     void setScriptingObserver(const ScriptingObserver& observer) noexcept
     {
         m_scriptingObserver = observer;
+    }
+
+    void setBindActionHooks(const BindActionHooks& hooks) noexcept
+    {
+        m_bindActionHooks = hooks;
     }
 
     [[nodiscard]] const AccessibilityState& accessibilityState() const noexcept
@@ -1268,6 +1282,8 @@ public:
     void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard = false);
     void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group,
                          bool fromVirtualKeyboard = false);
+    void injectSwitchToggle(SwitchEventKind ev);
+    void executeBindAction(std::string_view action);
 
     // ── Pointer gestures (Phase 9) ───────────────────────────────────────
     void injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
@@ -2088,6 +2104,7 @@ private:
 
     static void handleBufferDestroyed(wl_listener* listener, void* data);
     static bool filterGlobal(const wl_client* client, const wl_global* global, void* data);
+    static void handleBindAction(void* userData, std::string_view action);
 
     [[nodiscard]] SurfaceId hitTestNodeReverse(NodeId nodeId, std::int64_t originX, std::int64_t originY,
                                                double globalX, double globalY, double screenX, double screenY,
@@ -2229,6 +2246,7 @@ private:
     DisplayPolicyObserver m_displayPolicyObserver;
     AccessibilityObserver m_accessibilityObserver;
     ScriptingObserver m_scriptingObserver;
+    BindActionHooks m_bindActionHooks;
     AccessibilityState m_accessibility{};
     VrrMode m_vrrMode = VrrMode::Off;
     bool m_allowTearing = false;

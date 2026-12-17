@@ -31,8 +31,15 @@ struct ConfigBindEntry
 {
     std::string id;
     std::string combo;
+    BindTriggerKind trigger = BindTriggerKind::Key;
     std::uint32_t mods = 0;
     std::uint32_t keysym = 0;
+    std::uint32_t mouseButton = 0;
+    WheelDirection wheelDirection = WheelDirection::None;
+    SwitchEventKind switchEvent = SwitchEventKind::None;
+    std::uint32_t flags = BindFlagNone;
+    std::string submap;
+    std::string action;
     std::vector<std::string> command;
 };
 

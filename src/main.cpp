@@ -718,6 +718,31 @@ int main(int argc, char* argv[])
         }
     }
 
+    struct BindActionContext
+    {
+        Phosphor::SessionManager* session = nullptr;
+        Phosphor::ConfigIpcTarget* configIpc = nullptr;
+    };
+    BindActionContext bindActionCtx{&sessionManager, &configIpcTarget};
+    Phosphor::BindActionHooks bindActionHooks;
+    bindActionHooks.userData = &bindActionCtx;
+    bindActionHooks.onLock = [](void* data) {
+        if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->session) {
+            (void)ctx->session->requestLock();
+        }
+    };
+    bindActionHooks.onReloadConfig = [](void* data) {
+        if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->configIpc) {
+            (void)ctx->configIpc->reload();
+        }
+    };
+    bindActionHooks.onQuit = [](void* data) {
+        if (auto* ctx = static_cast<BindActionContext*>(data); ctx && ctx->session) {
+            (void)ctx->session->requestQuit();
+        }
+    };
+    compositor.setBindActionHooks(bindActionHooks);
+
     (void)sessionManager.start();
 
     // Handle SIGINT and SIGTERM through libwayland's signalfd event source on
@@ -823,6 +848,7 @@ int main(int argc, char* argv[])
     ipcRouter.unregisterTarget(QStringLiteral("workspaces"), &workspacesIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("windows"), &windowsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("outputs"), &outputsIpcTarget);
+    compositor.setBindActionHooks(Phosphor::BindActionHooks{});
     pluginHost.unloadAll();
     sessionManager.stop();
     cmdRunnerCtx.sessionManager = nullptr;

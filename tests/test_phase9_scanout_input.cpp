@@ -1084,6 +1084,7 @@ private Q_SLOTS:
     void touchpadAndTabletConfigParsersAndDynamicApply();
     void inputOverridesPressureCurveAndXcursorParser();
     void focusKeyboardAndCursorPoliciesRuntime();
+    void bindingsActionsFlagsSubmapsAndSwitches();
 };
 
 void TestPhase9ScanoutInput::blackBackgroundElisionAndIneligibility()
@@ -2339,6 +2340,268 @@ void TestPhase9ScanoutInput::focusKeyboardAndCursorPoliciesRuntime()
     comp.setClockOverrideNs(t);
     comp.advanceInputTimers(t);
     QCOMPARE(comp.cursorShakeScale(), 1.0f);
+
+    comp.setClockOverrideNs(std::nullopt);
+    comp.shutdown();
+}
+
+void TestPhase9ScanoutInput::bindingsActionsFlagsSubmapsAndSwitches()
+{
+    // 1. Trigger parser: key, mouse, wheel, switch, and invalid inputs.
+    BindTriggerKind kind = BindTriggerKind::Key;
+    std::uint32_t mods = 0;
+    std::uint32_t sym = 0;
+    std::uint32_t btn = 0;
+    WheelDirection wheel = WheelDirection::None;
+    SwitchEventKind sw = SwitchEventKind::None;
+
+    QVERIFY(parseBindTrigger("Super+MouseLeft", kind, mods, sym, btn, wheel, sw));
+    QCOMPARE(kind, BindTriggerKind::MouseButton);
+    QCOMPARE(mods, ModSuper);
+    QCOMPARE(btn, 272u);
+
+    QVERIFY(parseBindTrigger("Alt+Mouse:277", kind, mods, sym, btn, wheel, sw));
+    QCOMPARE(kind, BindTriggerKind::MouseButton);
+    QCOMPARE(mods, ModAlt);
+    QCOMPARE(btn, 277u);
+
+    QVERIFY(parseBindTrigger("Super+WheelUp", kind, mods, sym, btn, wheel, sw));
+    QCOMPARE(kind, BindTriggerKind::Wheel);
+    QCOMPARE(mods, ModSuper);
+    QCOMPARE(wheel, WheelDirection::Up);
+
+    QVERIFY(parseBindTrigger("lid-close", kind, mods, sym, btn, wheel, sw));
+    QCOMPARE(kind, BindTriggerKind::Switch);
+    QCOMPARE(sw, SwitchEventKind::LidClose);
+
+    QVERIFY(parseBindTrigger("tablet-mode-on", kind, mods, sym, btn, wheel, sw));
+    QCOMPARE(kind, BindTriggerKind::Switch);
+    QCOMPARE(sw, SwitchEventKind::TabletModeOn);
+
+    QVERIFY(!parseBindTrigger("Super+Mouse:999", kind, mods, sym, btn, wheel, sw));
+    QVERIFY(!parseBindTrigger("Super+lid-close", kind, mods, sym, btn, wheel, sw));
+    QVERIFY(!parseBindTrigger("", kind, mods, sym, btn, wheel, sw));
+
+    // 2. Compositor action validator.
+    QVERIFY(isValidCompositorAction("close"));
+    QVERIFY(isValidCompositorAction("workspace 1"));
+    QVERIFY(isValidCompositorAction("move-to-workspace 64"));
+    QVERIFY(isValidCompositorAction("submap resize"));
+    QVERIFY(isValidCompositorAction("submap-reset"));
+    QVERIFY(!isValidCompositorAction("workspace 0"));
+    QVERIFY(!isValidCompositorAction("workspace 65"));
+    QVERIFY(!isValidCompositorAction("submap "));
+    QVERIFY(!isValidCompositorAction("submap bad name"));
+    QVERIFY(!isValidCompositorAction("unknown-action"));
+
+    // 3. Runtime flags, submaps, mouse/wheel binds, repeat, on-release, and hardware switches.
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+    Compositor comp;
+    OutputSpec spec;
+    spec.name = "HEADLESS-1";
+    spec.width = 1920;
+    spec.height = 1080;
+    spec.scale = 1.0;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-binds"));
+
+    KeyboardConfig kc;
+    kc.layout = "us";
+    kc.repeatRate = 20; // 50ms interval
+    kc.repeatDelayMs = 100;
+    QVERIFY(comp.input().setKeyboardConfig(kc));
+
+    std::vector<std::string> ranCommands;
+    comp.input().setCommandRunner(
+        [](void* ud, const std::vector<std::string>& cmd) {
+            auto* log = static_cast<std::vector<std::string>*>(ud);
+            if (!cmd.empty()) {
+                log->push_back(cmd[0]);
+            }
+        },
+        &ranCommands);
+
+    int lockHooks = 0;
+    int reloadHooks = 0;
+    int quitHooks = 0;
+    BindActionHooks hooks;
+    hooks.userData = nullptr;
+    hooks.onLock = [](void* ud) {
+        ++(*static_cast<int*>(ud));
+    };
+    hooks.userData = &lockHooks;
+    comp.setBindActionHooks(hooks);
+
+    std::vector<std::string> submapEvents;
+    comp.input().setSubmapChangedCallback(
+        [](void* ud, std::string_view sm) {
+            static_cast<std::vector<std::string>*>(ud)->emplace_back(sm);
+        },
+        &submapEvents);
+
+    auto addParsedBind = [&](std::string id, std::string_view trigger, std::string action, std::vector<std::string> cmd,
+                             std::uint32_t flags, std::string submap = {}) {
+        Keybind kb;
+        kb.id = std::move(id);
+        QVERIFY(parseBindTrigger(trigger, kb.trigger, kb.mods, kb.keysym, kb.mouseButton, kb.wheelDirection,
+                                 kb.switchEvent));
+        kb.action = std::move(action);
+        kb.command = std::move(cmd);
+        kb.flags = flags;
+        kb.submap = std::move(submap);
+        comp.input().addUserBind(std::move(kb));
+    };
+
+    // Normal bind (Super+a), allowWhenLocked bind (Super+b), onRelease bind (Super+c), repeat bind (Super+d).
+    addParsedBind("norm", "Super+a", {}, {"cmd-normal"}, BindFlagNone);
+    addParsedBind("locked", "Super+b", {}, {"cmd-locked"}, BindFlagAllowWhenLocked);
+    addParsedBind("release", "Super+c", {}, {"cmd-release"}, BindFlagOnRelease);
+    addParsedBind("rep", "Super+d", {}, {"cmd-repeat"}, BindFlagRepeat);
+    addParsedBind("bypass", "Super+e", {}, {"cmd-bypass"}, BindFlagInhibitBypass);
+    addParsedBind("enter-sm", "Super+r", "submap resize", {}, BindFlagNone);
+    addParsedBind("in-sm", "h", "zoom-in", {}, BindFlagNone, "resize");
+    addParsedBind("mouse-r", "Super+MouseRight", {}, {"cmd-mouse"}, BindFlagNone);
+    addParsedBind("wheel-u", "Super+WheelUp", "zoom-in", {}, BindFlagNone);
+    addParsedBind("lid", "lid-close", "lock", {}, BindFlagAllowWhenLocked);
+
+    // Keycodes on US layout: Super_L=125, a=30, b=48, c=46, d=32, e=18, r=19, h=35, Esc=1.
+    std::uint64_t t = 5'000'000'000ULL;
+    comp.setClockOverrideNs(t);
+
+    // Press Super.
+    comp.injectKey(1, 125, true);
+
+    // On-release bind: press does NOT fire, release fires.
+    comp.injectKey(2, 46, true);
+    QCOMPARE(ranCommands.size(), std::size_t{0});
+    comp.injectKey(3, 46, false);
+    QCOMPARE(ranCommands.size(), std::size_t{1});
+    QCOMPARE(ranCommands.back(), std::string("cmd-release"));
+
+    // Repeat bind: fires once on press, again after delay + interval, stops on release.
+    comp.injectKey(4, 32, true);
+    QCOMPARE(ranCommands.size(), std::size_t{2});
+    QCOMPARE(ranCommands.back(), std::string("cmd-repeat"));
+    QVERIFY(comp.input().hasActiveKeybindRepeat());
+
+    t += 110'000'000ULL; // past 100ms delay
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(ranCommands.size(), std::size_t{3});
+
+    t += 60'000'000ULL; // past 50ms interval
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(ranCommands.size(), std::size_t{4});
+
+    comp.injectKey(5, 32, false);
+    QVERIFY(!comp.input().hasActiveKeybindRepeat());
+    t += 200'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QCOMPARE(ranCommands.size(), std::size_t{4});
+
+    // Lock gating via InputManager::interceptKey directly (sessionLocked = true).
+    QVERIFY(!comp.input().interceptKey(30, true, /*shortcutsInhibited=*/false, /*sessionLocked=*/true, t));
+    QVERIFY(comp.input().interceptKey(48, true, /*shortcutsInhibited=*/false, /*sessionLocked=*/true, t));
+    QVERIFY(comp.input().interceptKey(48, false, /*shortcutsInhibited=*/false, /*sessionLocked=*/true, t));
+    QCOMPARE(ranCommands.back(), std::string("cmd-locked"));
+
+    // Inhibit bypass: normal bind blocked when inhibited, bypass bind fires.
+    QVERIFY(!comp.input().interceptKey(30, true, /*shortcutsInhibited=*/true, /*sessionLocked=*/false, t));
+    QVERIFY(comp.input().interceptKey(18, true, /*shortcutsInhibited=*/true, /*sessionLocked=*/false, t));
+    QVERIFY(comp.input().interceptKey(18, false, /*shortcutsInhibited=*/true, /*sessionLocked=*/false, t));
+    QCOMPARE(ranCommands.back(), std::string("cmd-bypass"));
+
+    // Mouse button & wheel binds while Super is held.
+    comp.injectPointerButton(10, 273 /* BTN_RIGHT */, true);
+    comp.injectPointerButton(11, 273, false);
+    QCOMPARE(ranCommands.back(), std::string("cmd-mouse"));
+
+    const float zoomBefore = comp.accessibilityState().zoomFactor;
+    comp.injectPointerAxis(12, /*axis=*/0 /* vertical */, /*value=*/-15.0);
+    QVERIFY(comp.accessibilityState().zoomFactor > zoomBefore);
+
+    // Submap: Super+r enters "resize", release Super, press h -> zoom-in, press Escape -> reset submap.
+    comp.injectKey(13, 19, true);
+    comp.injectKey(14, 19, false);
+    comp.injectKey(15, 125, false); // release Super
+    QCOMPARE(comp.input().activeSubmap(), std::string("resize"));
+    QVERIFY(!submapEvents.empty());
+    QCOMPARE(submapEvents.back(), std::string("resize"));
+
+    const float zoomBeforeSubmapKey = comp.accessibilityState().zoomFactor;
+    comp.injectKey(16, 35, true); // h
+    comp.injectKey(17, 35, false);
+    QVERIFY(comp.accessibilityState().zoomFactor > zoomBeforeSubmapKey);
+
+    comp.injectKey(18, 1, true); // Escape exits submap
+    comp.injectKey(19, 1, false);
+    QCOMPARE(comp.input().activeSubmap(), std::string());
+    QCOMPARE(submapEvents.back(), std::string());
+
+    // Hardware switch toggle fires lid-close -> lock hook.
+    QCOMPARE(lockHooks, 0);
+    comp.injectSwitchToggle(SwitchEventKind::LidClose);
+    QCOMPARE(lockHooks, 1);
+
+    // Built-in zoom-reset and reload/quit hooks.
+    comp.executeBindAction("zoom-reset");
+    QCOMPARE(comp.accessibilityState().zoomFactor, 1.0f);
+    BindActionHooks reloadQuitHooks;
+    struct HookCounts
+    {
+        int* reload;
+        int* quit;
+    } counts{&reloadHooks, &quitHooks};
+    reloadQuitHooks.userData = &counts;
+    reloadQuitHooks.onReloadConfig = [](void* ud) {
+        ++(*static_cast<HookCounts*>(ud)->reload);
+    };
+    reloadQuitHooks.onQuit = [](void* ud) {
+        ++(*static_cast<HookCounts*>(ud)->quit);
+    };
+    comp.setBindActionHooks(reloadQuitHooks);
+    comp.executeBindAction("reload-config");
+    comp.executeBindAction("quit");
+    QCOMPARE(reloadHooks, 1);
+    QCOMPARE(quitHooks, 1);
+
+    // Regression: releasing Super while holding repeat key stops active repeat immediately.
+    comp.injectKey(20, 125, true); // Super down
+    comp.injectKey(21, 32, true); // d down (BindFlagRepeat)
+    QVERIFY(comp.input().hasActiveKeybindRepeat());
+    comp.injectKey(22, 125, false); // Super up -> repeat must stop
+    QVERIFY(!comp.input().hasActiveKeybindRepeat());
+    comp.injectKey(23, 32, false);
+
+    // Regression: releaseAllPressedInput (VT switch) cancels pending onRelease binds without firing them.
+    const std::size_t cmdsBeforeVt = ranCommands.size();
+    comp.injectKey(24, 125, true);
+    comp.injectKey(25, 46, true); // Super+c (BindFlagOnRelease)
+    comp.releaseAllPressedInput(26);
+    QCOMPARE(ranCommands.size(), cmdsBeforeVt);
+
+    // Regression: locking session clears active submap & repeat, and blocks quit/reload-config/submap actions.
+    comp.input().setActiveSubmap("resize");
+    QCOMPARE(comp.input().activeSubmap(), std::string("resize"));
+    comp.setSessionLocked(true);
+    QCOMPARE(comp.input().activeSubmap(), std::string());
+    QVERIFY(!comp.input().hasActiveKeybindRepeat());
+
+    comp.executeBindAction("quit");
+    comp.executeBindAction("reload-config");
+    comp.executeBindAction("submap resize");
+    QCOMPARE(reloadHooks, 1);
+    QCOMPARE(quitHooks, 1);
+    QCOMPARE(comp.input().activeSubmap(), std::string());
+
+    // Lock-safe actions (zoom-in / zoom-reset) still work while locked.
+    comp.executeBindAction("zoom-in");
+    QVERIFY(comp.accessibilityState().zoomFactor > 1.0f);
+    comp.executeBindAction("zoom-reset");
+    QCOMPARE(comp.accessibilityState().zoomFactor, 1.0f);
+    comp.setSessionLocked(false);
 
     comp.setClockOverrideNs(std::nullopt);
     comp.shutdown();

@@ -463,6 +463,17 @@ void LibinputManager::handleEvent(struct libinput_event* ev)
                                            libinput_event_gesture_get_cancelled(g) != 0);
         break;
     }
+    case LIBINPUT_EVENT_SWITCH_TOGGLE: {
+        struct libinput_event_switch* const sw = libinput_event_get_switch_event(ev);
+        const enum libinput_switch kind = libinput_event_switch_get_switch(sw);
+        const bool on = (libinput_event_switch_get_switch_state(sw) == LIBINPUT_SWITCH_STATE_ON);
+        if (kind == LIBINPUT_SWITCH_LID) {
+            m_compositor->injectSwitchToggle(on ? SwitchEventKind::LidClose : SwitchEventKind::LidOpen);
+        } else if (kind == LIBINPUT_SWITCH_TABLET_MODE) {
+            m_compositor->injectSwitchToggle(on ? SwitchEventKind::TabletModeOn : SwitchEventKind::TabletModeOff);
+        }
+        break;
+    }
     case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY: {
         struct libinput_event_tablet_tool* const t = libinput_event_get_tablet_tool_event(ev);
         struct libinput_device* const dev = libinput_event_get_device(ev);

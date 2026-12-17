@@ -51,7 +51,16 @@ namespace {
 [[nodiscard]] QVariantMap describeBind(const Keybind& bind)
 {
     const QStringList mods = modifierNames(bind.mods);
-    const QString key = keysymName(bind.keysym);
+    QString key;
+    if (bind.trigger == BindTriggerKind::MouseButton) {
+        key = QString::fromStdString(formatMouseButtonName(bind.mouseButton));
+    } else if (bind.trigger == BindTriggerKind::Wheel) {
+        key = QString::fromLatin1(wheelDirectionName(bind.wheelDirection));
+    } else if (bind.trigger == BindTriggerKind::Switch) {
+        key = QString::fromLatin1(switchEventKindName(bind.switchEvent));
+    } else {
+        key = keysymName(bind.keysym);
+    }
     QStringList comboParts = mods;
     comboParts.append(key);
 
@@ -61,15 +70,31 @@ namespace {
         cmd.append(QString::fromUtf8(arg.data(), static_cast<qsizetype>(arg.size())));
     }
 
+    QString kindStr;
+    if (bind.isShortcut) {
+        kindStr = QStringLiteral("shortcut");
+    } else if (!bind.action.empty() && bind.command.empty()) {
+        kindStr = QStringLiteral("action");
+    } else {
+        kindStr = QStringLiteral("command");
+    }
+
     QVariantMap map;
     map.insert(QStringLiteral("id"), QString::fromUtf8(bind.id.data(), static_cast<qsizetype>(bind.id.size())));
-    map.insert(QStringLiteral("kind"), bind.isShortcut ? QStringLiteral("shortcut") : QStringLiteral("command"));
+    map.insert(QStringLiteral("kind"), kindStr);
+    map.insert(QStringLiteral("trigger"), QString::fromLatin1(bindTriggerKindName(bind.trigger)));
     map.insert(QStringLiteral("mods"), mods);
     map.insert(QStringLiteral("modsMask"), static_cast<int>(bind.mods));
     map.insert(QStringLiteral("keysym"), static_cast<int>(bind.keysym));
     map.insert(QStringLiteral("key"), key);
     map.insert(QStringLiteral("combo"), comboParts.join(QLatin1Char('+')));
+    map.insert(QStringLiteral("action"), QString::fromStdString(bind.action));
     map.insert(QStringLiteral("command"), cmd);
+    map.insert(QStringLiteral("submap"), QString::fromStdString(bind.submap));
+    map.insert(QStringLiteral("allowWhenLocked"), (bind.flags & BindFlagAllowWhenLocked) != 0);
+    map.insert(QStringLiteral("repeat"), (bind.flags & BindFlagRepeat) != 0);
+    map.insert(QStringLiteral("onRelease"), (bind.flags & BindFlagOnRelease) != 0);
+    map.insert(QStringLiteral("inhibitBypass"), (bind.flags & BindFlagInhibitBypass) != 0);
     return map;
 }
 
@@ -84,6 +109,57 @@ BindsIpcTarget::BindsIpcTarget(Compositor* compositor, PhosphorConfigManager* co
     , m_session(session)
     , m_router(router)
 {
+    if (m_compositor) {
+        m_compositor->input().setSubmapChangedCallback(&BindsIpcTarget::handleSubmapChanged, this);
+    }
+}
+
+BindsIpcTarget::~BindsIpcTarget()
+{
+    if (m_compositor) {
+        m_compositor->input().setSubmapChangedCallback(nullptr, nullptr);
+    }
+}
+
+void BindsIpcTarget::handleSubmapChanged(void* userData, std::string_view submap)
+{
+    auto* const self = static_cast<BindsIpcTarget*>(userData);
+    if (!self) {
+        return;
+    }
+    const QString name = QString::fromUtf8(submap.data(), static_cast<qsizetype>(submap.size()));
+    Q_EMIT self->submapChanged(name);
+    if (self->m_router) {
+        self->m_router->broadcastEvent(QStringLiteral("binds"), QStringLiteral("submapChanged"), QJsonArray{name});
+    }
+}
+
+QString BindsIpcTarget::submap()
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return {};
+    }
+    return QString::fromStdString(m_compositor->input().activeSubmap());
+}
+
+bool BindsIpcTarget::setSubmap(const QString& name)
+{
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return false;
+    }
+    const QString trimmed = name.trimmed();
+    const QByteArray utf8 = trimmed.toUtf8();
+    const std::string_view sv(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    const bool isResetAlias = trimmed.compare(QLatin1String("reset"), Qt::CaseInsensitive) == 0
+        || trimmed.compare(QLatin1String("default"), Qt::CaseInsensitive) == 0;
+    if (!isResetAlias && !isValidSubmapName(sv)) {
+        sendErrorReply(QStringLiteral("Submap name must be 1 to 64 printable ASCII characters without spaces"));
+        return false;
+    }
+    m_compositor->input().setActiveSubmap(std::string(sv));
+    return true;
 }
 
 void BindsIpcTarget::setOnReloadedCallback(std::function<void(bool)> callback)
