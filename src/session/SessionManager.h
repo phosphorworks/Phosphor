@@ -44,7 +44,7 @@ struct SessionManagerOptions
     QString ipcSocketPath;
     QString x11Display;
     QString xauthorityPath;
-    QStringList lockCommand{QStringLiteral("lambent-lock")};
+    QStringList lockCommand{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("lock.lock")};
     bool lockBeforeSleep = true;
     std::int32_t idleLockTimeoutSec = 300;
     std::int32_t idleDpmsTimeoutSec = 600;
@@ -295,6 +295,7 @@ private:
     quint32 m_nextScreenSaverCookie = 1;
     std::uint32_t m_lastEmittedInhibitCount = 0;
     std::uint64_t m_sessionGeneration = 0;
+    std::uint64_t m_sleepInhibitorGeneration = 0;
     std::uint64_t m_idleLockWatcherId = 0;
     std::uint64_t m_idleDpmsWatcherId = 0;
     std::int32_t m_syncedIdleLockSec = -1;

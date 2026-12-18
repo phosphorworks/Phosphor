@@ -6,6 +6,8 @@
 #include <config/SurfacePackTheme.h>
 #include <core/Compositor.h>
 #include <core/DecorationStyle.h>
+#include <core/FramePlan.h>
+#include <core/Visibility.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <ipc/BindsIpcTarget.h>
@@ -47,6 +49,8 @@
 #pragma clang diagnostic pop
 #endif
 #endif
+#include "ext-session-lock-v1-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -96,6 +100,33 @@ struct ScopedEnvVar
             qunsetenv(name.constData());
         }
     }
+};
+
+class PresentingMockBackend final : public IBackend
+{
+public:
+    explicit PresentingMockBackend(std::vector<OutputSpec> specs)
+        : m_inner(std::move(specs))
+    {
+    }
+
+    std::string_view name() const noexcept override
+    {
+        return "mock-drm";
+    }
+
+    bool start(Compositor& compositor) override
+    {
+        return m_inner.start(compositor);
+    }
+
+    void stop(Compositor& compositor) override
+    {
+        m_inner.stop(compositor);
+    }
+
+private:
+    HeadlessBackend m_inner;
 };
 
 struct ScopedTestEnv
@@ -246,6 +277,8 @@ struct DecoTestClient
     xdg_wm_base* wmBase = nullptr;
     zxdg_decoration_manager_v1* decoMgr = nullptr;
     zwlr_layer_shell_v1* layerShell = nullptr;
+    ext_session_lock_manager_v1* sessionLockMgr = nullptr;
+    zwp_idle_inhibit_manager_v1* idleInhibitMgr = nullptr;
 
     int pointerButtonPressCount = 0;
     int pointerButtonReleaseCount = 0;
@@ -308,6 +341,12 @@ struct DecoTestClient
         } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
             self->layerShell = static_cast<zwlr_layer_shell_v1*>(
                 wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, std::min(version, 4u)));
+        } else if (std::strcmp(iface, ext_session_lock_manager_v1_interface.name) == 0) {
+            self->sessionLockMgr = static_cast<ext_session_lock_manager_v1*>(
+                wl_registry_bind(reg, name, &ext_session_lock_manager_v1_interface, 1));
+        } else if (std::strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name) == 0) {
+            self->idleInhibitMgr = static_cast<zwp_idle_inhibit_manager_v1*>(
+                wl_registry_bind(reg, name, &zwp_idle_inhibit_manager_v1_interface, 1));
         }
     }
 
@@ -335,6 +374,12 @@ struct DecoTestClient
         }
         if (seat) {
             wl_seat_destroy(seat);
+        }
+        if (idleInhibitMgr) {
+            zwp_idle_inhibit_manager_v1_destroy(idleInhibitMgr);
+        }
+        if (sessionLockMgr) {
+            ext_session_lock_manager_v1_destroy(sessionLockMgr);
         }
         if (layerShell) {
             zwlr_layer_shell_v1_destroy(layerShell);
@@ -1298,7 +1343,8 @@ private Q_SLOTS:
         QVERIFY(!status.value(QStringLiteral("locked")).toBool());
 
         QVERIFY(router.invoke(QStringLiteral("session"), QStringLiteral("lock"), {}).toBool());
-        QCOMPARE(launchedLockArgs, (QStringList{QStringLiteral("lambent-lock")}));
+        QCOMPARE(launchedLockArgs,
+                 (QStringList{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("lock.lock")}));
         QCOMPARE(launchedLockEnv.value(QStringLiteral("WAYLAND_DISPLAY")),
                  QString::fromStdString(comp.display().socketName()));
 
@@ -3024,6 +3070,386 @@ private Q_SLOTS:
         QVERIFY(movedFrame.y >= usable1.y);
         QVERIFY(movedFrame.right() <= usable1.right());
         QVERIFY(movedFrame.bottom() <= usable1.bottom());
+    }
+
+    void testDefaultLockCommandSleepCoordinationIdleInhibitorsAndSessionUnit()
+    {
+        // 1. Default lockCommand in SessionManagerOptions and PhosphorConfigData is ["lambentctl", "call",
+        // "lock.lock"].
+        const QStringList expectedDefault{
+            QStringLiteral("lambentctl"),
+            QStringLiteral("call"),
+            QStringLiteral("lock.lock"),
+        };
+        const SessionManagerOptions defaultSessOpts{};
+        QCOMPARE(defaultSessOpts.lockCommand, expectedDefault);
+        const PhosphorConfigData defaultCfgData{};
+        QCOMPARE(defaultCfgData.lockCommand, expectedDefault);
+
+        // 2. Multi-token string and custom single-token lockCommand parsing in PhosphorConfigManager.
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+        const QString cfgPath = cfgDir.filePath(QStringLiteral("config.json"));
+        {
+            PhosphorConfigManager mgr(cfgPath);
+            QVERIFY(mgr.reload());
+            QCOMPARE(mgr.data().lockCommand, expectedDefault);
+
+            const QByteArray multiTokenJson =
+                "{\n"
+                "  \"session\": {\n"
+                "    \"lockCommand\": \"lambentctl call lock.lock\",\n"
+                "    \"idleLockTimeoutSec\": 2,\n"
+                "    \"idleDpmsTimeoutSec\": 4\n"
+                "  }\n"
+                "}\n";
+            QVERIFY(writeTextFile(cfgPath, multiTokenJson));
+            QVERIFY(mgr.reload());
+            QCOMPARE(mgr.data().lockCommand, expectedDefault);
+            QCOMPARE(mgr.data().idleLockTimeoutSec, 2);
+            QCOMPARE(mgr.data().idleDpmsTimeoutSec, 4);
+
+            const QByteArray singleTokenJson =
+                "{\n"
+                "  \"session\": {\n"
+                "    \"lockCommand\": \"swaylock\"\n"
+                "  }\n"
+                "}\n";
+            QVERIFY(writeTextFile(cfgPath, singleTokenJson));
+            QVERIFY(mgr.reload());
+            QCOMPARE(mgr.data().lockCommand, QStringList{QStringLiteral("swaylock")});
+
+            const QByteArray quotedTokenJson =
+                "{\n"
+                "  \"session\": {\n"
+                "    \"lockCommand\": \"swaylock --color \\\"#102030\\\"\"\n"
+                "  }\n"
+                "}\n";
+            QVERIFY(writeTextFile(cfgPath, quotedTokenJson));
+            QVERIFY(mgr.reload());
+            QCOMPARE(mgr.data().lockCommand,
+                     (QStringList{QStringLiteral("swaylock"), QStringLiteral("--color"), QStringLiteral("#102030")}));
+        }
+
+        // 3. PrepareForSleep coordination:
+        //    (a) Already locked and latched releases the inhibitor without spawning a duplicate lockCommand.
+        //    (b) Already locked with pending output latch waits for latch without spawning a duplicate lockCommand.
+        //    (c) Duplicate PrepareForSleep(true) while waiting spawns lockCommand only once.
+        //    (d) Synchronous lock inside requestLock() releases immediately without arming a stale timer.
+        //    (e) Early-release branches clear waiting state and stop the sleep lock timer.
+        {
+            Compositor comp;
+            QVERIFY(
+                comp.init(std::make_unique<PresentingMockBackend>(std::vector<OutputSpec>{makeOutputSpec(800, 600)}),
+                          "phosphor-p11-sleep-coord"));
+            auto compGuard = qScopeGuard([&comp]() {
+                comp.shutdown();
+            });
+            const OutputId outId = comp.outputs().ids().front();
+
+            int lockSpawns = 0;
+            QStringList lastSpawnArgs;
+            bool syncLockOnLaunch = false;
+            int pipeReadEnd = -1;
+            auto closePipe = qScopeGuard([&]() {
+                if (pipeReadEnd >= 0) {
+                    ::close(pipeReadEnd);
+                }
+            });
+
+            SessionManagerOptions opts;
+            opts.lockBeforeSleep = true;
+            opts.sleepLockTimeoutMs = 200;
+            opts.idleLockTimeoutSec = 0;
+            opts.idleDpmsTimeoutSec = 0;
+            opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+                ++lockSpawns;
+                lastSpawnArgs = args;
+                if (syncLockOnLaunch) {
+                    comp.setSessionLocked(true);
+                }
+                return true;
+            };
+            opts.sleepInhibitorAcquirer = [&]() -> int {
+                int fds[2]{-1, -1};
+                if (::pipe2(fds, O_CLOEXEC) != 0) {
+                    return -1;
+                }
+                if (pipeReadEnd >= 0) {
+                    ::close(pipeReadEnd);
+                }
+                pipeReadEnd = fds[0];
+                return fds[1];
+            };
+
+            SessionManager mgr(&comp, std::move(opts));
+            QVERIFY(mgr.start());
+            auto sessGuard = qScopeGuard([&mgr]() {
+                mgr.stop();
+            });
+
+            // (b) An ext_session_lock_v1 client locks first on a presentation backend (pending output latch).
+            DecoTestClient lockClient;
+            QVERIFY(lockClient.connect(comp.display().socketName(), comp));
+            QVERIFY(lockClient.sessionLockMgr != nullptr);
+            bool clientReceivedLocked = false;
+            static const ext_session_lock_v1_listener kLockListener = {
+                [](void* d, ext_session_lock_v1*) {
+                    *static_cast<bool*>(d) = true;
+                },
+                [](void*, ext_session_lock_v1*) { },
+            };
+            ext_session_lock_v1* lockObj = ext_session_lock_manager_v1_lock(lockClient.sessionLockMgr);
+            QVERIFY(lockObj != nullptr);
+            ext_session_lock_v1_add_listener(lockObj, &kLockListener, &clientReceivedLocked);
+            pumpWayland(lockClient.display, comp, 6);
+
+            QVERIFY(comp.isSessionLocked());
+            QVERIFY(comp.sessionLock().hasPendingLockedOutputs());
+            QVERIFY(!clientReceivedLocked);
+
+            // PrepareForSleep(true) must NOT spawn a duplicate lockCommand and must hold inhibitor until latch.
+            mgr.handlePrepareForSleep(true);
+            QCOMPARE(lockSpawns, 0);
+            QVERIFY(mgr.isWaitingForSleepLock());
+            QVERIFY(mgr.isSleepInhibitorHeld());
+
+            // Presenting the locked frame latches ext_session_lock_v1.locked and releases the delay inhibitor.
+            comp.sessionLock().onOutputPresented(outId);
+            pumpWayland(lockClient.display, comp, 4);
+            QVERIFY(clientReceivedLocked);
+            QVERIFY(!mgr.isWaitingForSleepLock());
+            QVERIFY(!mgr.isSleepInhibitorHeld());
+
+            // Resume -> re-acquires sleep inhibitor while STILL locked and latched.
+            mgr.handlePrepareForSleep(false);
+            QVERIFY(mgr.isSleepInhibitorHeld());
+
+            // (a) Already locked & latched -> releases inhibitor immediately with zero lockCommand spawns.
+            mgr.handlePrepareForSleep(true);
+            QCOMPARE(lockSpawns, 0);
+            QVERIFY(!mgr.isWaitingForSleepLock());
+            QVERIFY(!mgr.isSleepInhibitorHeld());
+
+            // Unlock cleanly.
+            ext_session_lock_v1_unlock_and_destroy(lockObj);
+            lockObj = nullptr;
+            pumpWayland(lockClient.display, comp, 6);
+            QVERIFY(!comp.isSessionLocked());
+
+            // (c) Duplicate PrepareForSleep(true) while unlocked and waiting must only launch default lockCommand once.
+            mgr.handlePrepareForSleep(false);
+            QVERIFY(mgr.isSleepInhibitorHeld());
+            mgr.handlePrepareForSleep(true);
+            mgr.handlePrepareForSleep(true);
+            QCOMPARE(lockSpawns, 1);
+            QCOMPARE(lastSpawnArgs, expectedDefault);
+            QVERIFY(mgr.isWaitingForSleepLock());
+            QVERIFY(mgr.isSleepInhibitorHeld());
+
+            // Timeout releases the inhibitor cleanly.
+            QTRY_VERIFY_WITH_TIMEOUT(!mgr.isSleepInhibitorHeld(), 1000);
+            QVERIFY(!mgr.isWaitingForSleepLock());
+
+            // (d) Synchronous lock latch inside requestLock() releases inhibitor without leaving timer waiting.
+            mgr.handlePrepareForSleep(false);
+            QVERIFY(mgr.isSleepInhibitorHeld());
+            syncLockOnLaunch = true;
+            mgr.handlePrepareForSleep(true);
+            QCOMPARE(lockSpawns, 2);
+            QVERIFY(!mgr.isWaitingForSleepLock());
+            QVERIFY(!mgr.isSleepInhibitorHeld());
+            comp.setSessionLocked(false);
+
+            // (e) Early-release branches clear stale waiting state and stop the sleep lock timer.
+            syncLockOnLaunch = false;
+            mgr.handlePrepareForSleep(false);
+            QVERIFY(mgr.isSleepInhibitorHeld());
+            mgr.handlePrepareForSleep(true);
+            QCOMPARE(lockSpawns, 3);
+            QVERIFY(mgr.isWaitingForSleepLock());
+            mgr.setLockBeforeSleep(false);
+            mgr.handlePrepareForSleep(true);
+            QCOMPARE(lockSpawns, 3);
+            QVERIFY(!mgr.isWaitingForSleepLock());
+            QVERIFY(!mgr.isSleepInhibitorHeld());
+
+            // Re-enable lockBeforeSleep, arm waiting state, then verify locked+latched early-release clears it too.
+            mgr.setLockBeforeSleep(true);
+            mgr.handlePrepareForSleep(false);
+            QVERIFY(mgr.isSleepInhibitorHeld());
+            mgr.handlePrepareForSleep(true);
+            QCOMPARE(lockSpawns, 4);
+            QVERIFY(mgr.isWaitingForSleepLock());
+            comp.setSessionLocked(true);
+            QVERIFY(!mgr.isWaitingForSleepLock());
+            QVERIFY(!mgr.isSleepInhibitorHeld());
+            comp.setSessionLocked(false);
+        }
+
+        // 4. Idle lock & DPMS timeouts: zwp_idle_inhibit_manager_v1 suppression, already-locked dedup,
+        //    real compositor input wake (pointer/key/button), and disabling via config.reload (0).
+        {
+            Compositor comp;
+            QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(800, 600)}),
+                              "phosphor-p11-idle-inhibit"));
+            auto compGuard = qScopeGuard([&comp]() {
+                comp.shutdown();
+            });
+            const OutputId outId = comp.outputs().ids().front();
+
+            DecoTestClient client;
+            QVERIFY(client.connect(comp.display().socketName(), comp));
+            QVERIFY(client.idleInhibitMgr != nullptr);
+
+            // Map a visible toplevel window so zwp_idle_inhibitor_v1 attaches to a mapped visible surface.
+            wl_surface* surf = wl_compositor_create_surface(client.compositor);
+            xdg_surface* xSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surf);
+            xdg_toplevel* xTop = xdg_surface_get_toplevel(xSurf);
+            static const xdg_surface_listener kXdgSurfListener = {
+                [](void*, xdg_surface* xs, std::uint32_t serial) {
+                    xdg_surface_ack_configure(xs, serial);
+                },
+            };
+            static const xdg_toplevel_listener kXdgTopListener = {
+                [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+                [](void*, xdg_toplevel*) { },
+                [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+                [](void*, xdg_toplevel*, wl_array*) { },
+            };
+            xdg_surface_add_listener(xSurf, &kXdgSurfListener, nullptr);
+            xdg_toplevel_add_listener(xTop, &kXdgTopListener, nullptr);
+            wl_surface_commit(surf);
+            pumpWayland(client.display, comp, 6);
+
+            ClientShmBuf shmBuf;
+            QVERIFY(shmBuf.create(client.shm, 200, 150, 0xFF336699u));
+            wl_surface_attach(surf, shmBuf.buffer, 0, 0);
+            wl_surface_damage_buffer(surf, 0, 0, 200, 150);
+            wl_surface_commit(surf);
+            pumpWayland(client.display, comp, 6);
+            QCOMPARE(comp.views().size(), std::size_t{1});
+            const SurfaceId sid = comp.views().hot(comp.views().ids().front())->surface;
+            QVERIFY(sid.isValid());
+            // Mark surface visible via a global visibility pass.
+            updateGlobalSurfaceVisibility(comp);
+            QVERIFY(comp.surfaces().hot(sid)->committed.visible);
+
+            int lockLaunches = 0;
+            SessionManagerOptions opts;
+            opts.idleLockTimeoutSec = 2;
+            opts.idleDpmsTimeoutSec = 4;
+            opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+                if (args == expectedDefault) {
+                    ++lockLaunches;
+                }
+                return true;
+            };
+            SessionManager mgr(&comp, std::move(opts));
+            QVERIFY(mgr.start());
+            auto sessGuard = qScopeGuard([&mgr]() {
+                mgr.stop();
+            });
+
+            // Attach zwp_idle_inhibitor_v1 to the visible mapped surface.
+            zwp_idle_inhibitor_v1* inhibitor =
+                zwp_idle_inhibit_manager_v1_create_inhibitor(client.idleInhibitMgr, surf);
+            QVERIFY(inhibitor != nullptr);
+            pumpWayland(client.display, comp, 4);
+            QVERIFY(comp.idle().isInhibited());
+
+            const std::uint64_t t0 = comp.currentMonotonicNs();
+            comp.idle().notifyUserActivity(t0);
+            comp.idle().advanceTimers(t0 + 10'000'000'000ULL);
+            QCOMPARE(lockLaunches, 0);
+            QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+            // Destroy inhibitor -> countdown restarts from release timestamp, then triggers lock and DPMS.
+            zwp_idle_inhibitor_v1_destroy(inhibitor);
+            inhibitor = nullptr;
+            pumpWayland(client.display, comp, 4);
+            QVERIFY(!comp.idle().isInhibited());
+
+            const std::uint64_t tRelease = comp.currentMonotonicNs();
+            comp.idle().advanceTimers(tRelease + 2'500'000'000ULL);
+            QCOMPARE(lockLaunches, 1);
+            QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+            comp.idle().advanceTimers(tRelease + 4'500'000'000ULL);
+            QVERIFY(!comp.outputs().hot(outId)->powerOn);
+
+            // Real compositor pointer motion wakes displays back up!
+            comp.injectPointerMotionAbsolute(100, 120.0, 140.0);
+            QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+            // Trigger DPMS off again, then verify keyboard key input wakes displays back up!
+            const std::uint64_t tAfterPtr = comp.currentMonotonicNs();
+            comp.idle().advanceTimers(tAfterPtr + 4'500'000'000ULL);
+            QVERIFY(!comp.outputs().hot(outId)->powerOn);
+            comp.injectKey(101, KEY_A, true);
+            comp.injectKey(102, KEY_A, false);
+            QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+            // Trigger DPMS off again, then verify pointer button input wakes displays back up!
+            const std::uint64_t tAfterKey = comp.currentMonotonicNs();
+            comp.idle().advanceTimers(tAfterKey + 4'500'000'000ULL);
+            QVERIFY(!comp.outputs().hot(outId)->powerOn);
+            comp.injectPointerButton(103, BTN_LEFT, true);
+            comp.injectPointerButton(104, BTN_LEFT, false);
+            QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+            // Already locked session must NOT spawn duplicate lockCommand when idleLockTimeoutSec fires.
+            comp.setSessionLocked(true);
+            const int launchesBeforeLockedIdle = lockLaunches;
+            const std::uint64_t tLocked = comp.currentMonotonicNs();
+            comp.idle().notifyUserActivity(tLocked);
+            comp.idle().advanceTimers(tLocked + 2'500'000'000ULL);
+            QCOMPARE(lockLaunches, launchesBeforeLockedIdle);
+            comp.setSessionLocked(false);
+
+            // Trigger DPMS off, then disable both idle timers via config.reload (0) -> wakes outputs & disables timers.
+            const std::uint64_t tBeforeDisable = comp.currentMonotonicNs();
+            comp.idle().notifyUserActivity(tBeforeDisable);
+            comp.idle().advanceTimers(tBeforeDisable + 4'500'000'000ULL);
+            QVERIFY(!comp.outputs().hot(outId)->powerOn);
+
+            const QByteArray disableIdleJson =
+                "{\n"
+                "  \"session\": {\n"
+                "    \"idleLockTimeoutSec\": 0,\n"
+                "    \"idleDpmsTimeoutSec\": 0\n"
+                "  }\n"
+                "}\n";
+            QVERIFY(writeTextFile(cfgPath, disableIdleJson));
+            PhosphorConfigManager disableCfg(cfgPath);
+            QVERIFY(disableCfg.reload());
+            disableCfg.applyTo(comp, nullptr, &mgr);
+            QCOMPARE(mgr.idleLockTimeoutSec(), 0);
+            QCOMPARE(mgr.idleDpmsTimeoutSec(), 0);
+            QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+            const int launchesAfterDisable = lockLaunches;
+            const std::uint64_t tDisabled = comp.currentMonotonicNs();
+            comp.idle().advanceTimers(tDisabled + 60'000'000'000ULL);
+            QCOMPARE(lockLaunches, launchesAfterDisable);
+            QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+            xdg_toplevel_destroy(xTop);
+            xdg_surface_destroy(xSurf);
+            wl_surface_destroy(surf);
+            pumpWayland(client.display, comp, 4);
+        }
+
+        // 5. Verify data/session/phosphor-session.target pulls in lambent.service via Wants= and Before=.
+        const QString targetPath = QStringLiteral(PHOSPHOR_SESSION_DATA_DIR "/phosphor-session.target");
+        QFile targetFile(targetPath);
+        QVERIFY2(targetFile.open(QIODevice::ReadOnly | QIODevice::Text),
+                 qPrintable(QStringLiteral("Unable to open ") + targetPath));
+        const QString targetContent = QString::fromUtf8(targetFile.readAll());
+        QVERIFY(targetContent.contains(QLatin1String("BindsTo=graphical-session.target")));
+        QVERIFY(targetContent.contains(QLatin1String("Before=graphical-session.target")));
+        QVERIFY(targetContent.contains(QLatin1String("Wants=lambent.service")));
+        QVERIFY(targetContent.contains(QLatin1String("Before=lambent.service")));
     }
 
 private:

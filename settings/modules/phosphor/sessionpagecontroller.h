@@ -74,7 +74,7 @@ Q_SIGNALS:
 private:
     struct SessionState
     {
-        QStringList lockCommand{QStringLiteral("lambent-lock")};
+        QStringList lockCommand{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("lock.lock")};
         bool lockBeforeSleep = true;
         int idleLockTimeoutSec = 300;
         int idleDpmsTimeoutSec = 600;

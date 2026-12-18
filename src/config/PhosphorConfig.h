@@ -149,7 +149,7 @@ struct PhosphorConfigData
     XwaylandScaleMode xwaylandScaleMode = XwaylandScaleMode::AppScale;
     bool xwaylandEnabled = true;
 
-    QStringList lockCommand{QStringLiteral("lambent-lock")};
+    QStringList lockCommand{QStringLiteral("lambentctl"), QStringLiteral("call"), QStringLiteral("lock.lock")};
     bool lockBeforeSleep = true;
     std::int32_t idleLockTimeoutSec = 300;
     std::int32_t idleDpmsTimeoutSec = 600;

@@ -13,7 +13,7 @@ Phosphor installs three session integration files for display managers, `systemd
 | Installed path | Purpose |
 | --- | --- |
 | `${CMAKE_INSTALL_DATADIR}/wayland-sessions/phosphor.desktop` | Display manager entry that starts `phosphor --session` with `DesktopNames=Phosphor` |
-| `lib/systemd/user/phosphor-session.target` | User unit (`BindsTo=graphical-session.target`, `Before=graphical-session.target`) |
+| `lib/systemd/user/phosphor-session.target` | User unit (`BindsTo=graphical-session.target`, `Before=graphical-session.target`, `Wants=lambent.service`, `Before=lambent.service`) |
 | `${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/phosphor-portals.conf` | Portal backend selection (`lambent;gtk;kde` for FileChooser, `wlr` for ScreenCast and Screenshot, `gtk;kde` default) |
 
 ## Session lifecycle
@@ -34,10 +34,11 @@ When session integration is active, Phosphor performs these steps at startup:
 When `QT_QPA_PLATFORMTHEME` is unset, Phosphor defaults it to `xdgdesktopportal` so Qt applications route file dialogs to
 Lambent. Any host or `startup.environment` value overrides this default.
 
-Before system suspend, `PrepareForSleep(true)` launches `session.lockCommand` when `session.lockBeforeSleep` is `true`.
-Phosphor holds the sleep delay inhibitor until `ext_session_lock_v1.locked` latches on all outputs or the 2000 ms
-timeout expires. On `PrepareForSleep(false)`, Phosphor turns all outputs back on, notifies user activity, and
-re-acquires the delay inhibitor.
+Before system suspend, `PrepareForSleep(true)` checks whether `ext_session_lock_v1` is already active. When unlocked and
+`session.lockBeforeSleep` is `true`, Phosphor launches `session.lockCommand`. When already locked, Phosphor skips
+launching a duplicate lock command. Phosphor holds the sleep delay inhibitor until `ext_session_lock_v1.locked` latches
+on all outputs or the 2000 ms timeout expires. On `PrepareForSleep(false)`, Phosphor turns all outputs back on, notifies
+user activity, and re-acquires the delay inhibitor.
 
 On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
 `PHOSPHOR_SOCKET`, and any Phosphor-defaulted `QT_QPA_PLATFORMTHEME` from the `systemd --user` environment.
@@ -54,7 +55,7 @@ warning and keeps the previous valid configuration (or falls back to defaults at
 | `input` | `focusPolicy`, `raiseOnClick`, `raiseOnFocus`, `xkbLayout`, `xkbVariant`, `xkbOptions`, `repeatRate`, `repeatDelayMs` | `click`, `us`, 25 keys/s, 600 ms delay |
 | `binds` | Array of `{ "id", "combo", "command" }` objects | Empty (CLI `--bind` entries stay active across reloads) |
 | `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`, `unscaled`) | `true`, `app` |
-| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambent-lock"]`, `true`, 300 s, 600 s |
+| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s |
 
 Explicit CLI flags override loaded configuration values at startup. `SessionManager` enforces `idleLockTimeoutSec`
 and `idleDpmsTimeoutSec` through internal `ExtIdleGlobal` watchers (0 disables a timer), and `config.list` and
