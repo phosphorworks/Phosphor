@@ -1086,6 +1086,7 @@ private Q_SLOTS:
     void tabletV2ProtocolAndConfigMapping();
     void touchpadAndTabletConfigParsersAndDynamicApply();
     void inputOverridesPressureCurveAndXcursorParser();
+    void defaultBrandingCursorThemesAndPrecedence();
     void focusKeyboardAndCursorPoliciesRuntime();
     void bindingsActionsFlagsSubmapsAndSwitches();
     void gesturesHotCornersScreencastPrivacyAndDirectScanoutToggle();
@@ -2586,6 +2587,219 @@ void TestPhase9ScanoutInput::inputOverridesPressureCurveAndXcursorParser()
         QVERIFY(ring->hasCurrentDamage());
         comp.shutdown();
     }
+}
+
+void TestPhase9ScanoutInput::defaultBrandingCursorThemesAndPrecedence()
+{
+    struct SavedEnvVar
+    {
+        const char* name;
+        bool had = false;
+        QByteArray value;
+    };
+    const std::array<SavedEnvVar, 3> savedVars{{
+        {"XCURSOR_THEME", qEnvironmentVariableIsSet("XCURSOR_THEME"), qgetenv("XCURSOR_THEME")},
+        {"XCURSOR_SIZE", qEnvironmentVariableIsSet("XCURSOR_SIZE"), qgetenv("XCURSOR_SIZE")},
+        {"XCURSOR_PATH", qEnvironmentVariableIsSet("XCURSOR_PATH"), qgetenv("XCURSOR_PATH")},
+    }};
+    auto restoreEnv = qScopeGuard([&]() {
+        for (const SavedEnvVar& v : savedVars) {
+            if (v.had) {
+                qputenv(v.name, v.value);
+            } else {
+                qunsetenv(v.name);
+            }
+        }
+    });
+    qunsetenv("XCURSOR_THEME");
+    qunsetenv("XCURSOR_SIZE");
+    qunsetenv("XCURSOR_PATH");
+
+    // 1. Precedence: explicit cursor.theme > XCURSOR_THEME > built-in "Phosphor" default.
+    {
+        ScopedTestEnv rtEnv;
+        QVERIFY(rtEnv.tempDir.isValid());
+        Compositor comp;
+        OutputSpec spec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-brand-cur"));
+
+        // Neither config nor XCURSOR_THEME set -> "Phosphor".
+        comp.setCursorConfig(CursorConfig{});
+        QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("Phosphor"));
+        QCOMPARE(QString::fromStdString(resolveEffectiveCursorTheme("")), QStringLiteral("Phosphor"));
+
+        // Omitted config + XCURSOR_THEME -> honors XCURSOR_THEME.
+        qputenv("XCURSOR_THEME", QByteArrayLiteral("CustomEnvTheme"));
+        QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("CustomEnvTheme"));
+
+        // Explicit config.theme overrides XCURSOR_THEME.
+        CursorConfig explicitCfg;
+        explicitCfg.theme = "Phosphor-Light";
+        comp.setCursorConfig(explicitCfg);
+        QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("Phosphor-Light"));
+
+        // Reject unsafe traversal components in config or XCURSOR_THEME.
+        static constexpr std::array<const char*, 6> kUnsafeThemes{".", "..", "a\\b", "/etc", "../etc", "../../etc"};
+        for (const char* bad : kUnsafeThemes) {
+            qputenv("XCURSOR_THEME", QByteArray(bad));
+            comp.setCursorConfig(CursorConfig{});
+            QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("Phosphor"));
+            CursorConfig unsafeCfg;
+            unsafeCfg.theme = bad;
+            comp.setCursorConfig(unsafeCfg);
+            QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("Phosphor"));
+        }
+
+        // Unsafe config.theme falls back to valid XCURSOR_THEME.
+        qputenv("XCURSOR_THEME", QByteArrayLiteral("CustomEnvTheme"));
+        for (const char* bad : kUnsafeThemes) {
+            CursorConfig unsafeCfg;
+            unsafeCfg.theme = bad;
+            comp.setCursorConfig(unsafeCfg);
+            QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("CustomEnvTheme"));
+        }
+
+        comp.shutdown();
+    }
+
+    // 2. Real XCursor loading from extracted branding v0.4.0 Phosphor and Phosphor-Light trees.
+#ifdef PHOSPHOR_BRAND_CURSORS_DIR
+    const QString brandCursorsDir = QStringLiteral(PHOSPHOR_BRAND_CURSORS_DIR);
+    QVERIFY2(QDir(brandCursorsDir).exists(), qPrintable(brandCursorsDir));
+    {
+        qunsetenv("XCURSOR_THEME");
+        CursorThemeCache cache;
+        cache.setSearchPathsOverride({brandCursorsDir.toStdString()});
+
+        struct ExpectedShape
+        {
+            std::uint32_t wpShape;
+            const char* name;
+            std::int32_t hotX24;
+            std::int32_t hotY24;
+            std::int32_t hotX48;
+            std::int32_t hotY48;
+        };
+        static constexpr std::array<ExpectedShape, 7> kKeyShapes{{
+            {1u, "default", 4, 3, 8, 6},
+            {4u, "pointer", 9, 3, 18, 6},
+            {5u, "progress", 4, 3, 8, 6},
+            {6u, "wait", 12, 12, 24, 24},
+            {9u, "text", 12, 12, 24, 24},
+            {15u, "not-allowed", 12, 12, 24, 24},
+            {29u, "nwse-resize", 12, 12, 24, 24},
+        }};
+
+        auto hasNonTransparentPixels = [](const CursorBitmap& bmp) {
+            for (std::size_t i = 3; i < bmp.rgbaPixels.size(); i += 4u) {
+                if (bmp.rgbaPixels[i] > 0u) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (const ExpectedShape& shape : kKeyShapes) {
+            const CursorBitmap* dark24 = cache.resolve("Phosphor", 24, shape.wpShape);
+            QVERIFY2(dark24 != nullptr && dark24->isValid(), shape.name);
+            QVERIFY2(dark24->fromXCursor, shape.name);
+            QCOMPARE(dark24->width, 24);
+            QCOMPARE(dark24->height, 24);
+            QCOMPARE(dark24->hotspotX, shape.hotX24);
+            QCOMPARE(dark24->hotspotY, shape.hotY24);
+            QVERIFY2(hasNonTransparentPixels(*dark24), shape.name);
+
+            const CursorBitmap* light24 = cache.resolve("Phosphor-Light", 24, shape.wpShape);
+            QVERIFY2(light24 != nullptr && light24->isValid(), shape.name);
+            QVERIFY2(light24->fromXCursor, shape.name);
+            QCOMPARE(light24->width, 24);
+            QCOMPARE(light24->height, 24);
+            QCOMPARE(light24->hotspotX, shape.hotX24);
+            QCOMPARE(light24->hotspotY, shape.hotY24);
+            QVERIFY2(hasNonTransparentPixels(*light24), shape.name);
+            QVERIFY2(dark24->rgbaPixels != light24->rgbaPixels, shape.name);
+
+            const CursorBitmap* dark48 = cache.resolve("Phosphor", 48, shape.wpShape);
+            QVERIFY2(dark48 != nullptr && dark48->isValid(), shape.name);
+            QVERIFY2(dark48->fromXCursor, shape.name);
+            QCOMPARE(dark48->width, 48);
+            QCOMPARE(dark48->height, 48);
+            QCOMPARE(dark48->hotspotX, shape.hotX48);
+            QCOMPARE(dark48->hotspotY, shape.hotY48);
+
+            const CursorBitmap* light48 = cache.resolve("Phosphor-Light", 48, shape.wpShape);
+            QVERIFY2(light48 != nullptr && light48->isValid(), shape.name);
+            QVERIFY2(light48->fromXCursor, shape.name);
+            QCOMPARE(light48->width, 48);
+            QCOMPARE(light48->height, 48);
+            QCOMPARE(light48->hotspotX, shape.hotX48);
+            QCOMPARE(light48->hotspotY, shape.hotY48);
+        }
+
+        // Default Compositor resolves "Phosphor", and live toggles invalidate cache, serial, and damage.
+        ScopedTestEnv rtEnv;
+        QVERIFY(rtEnv.tempDir.isValid());
+        Compositor comp;
+        OutputSpec spec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-brand-def"));
+        OutputId outId;
+        comp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold&) {
+            outId = id;
+        });
+        QVERIFY(outId.isValid());
+        OutputDamageRing* ring = comp.outputDamageRing(outId);
+        QVERIFY(ring != nullptr);
+
+        comp.cursorThemeCache().setSearchPathsOverride({brandCursorsDir.toStdString()});
+        comp.setCursorConfig(CursorConfig{});
+        comp.injectPointerMotionAbsolute(10, 60.0, 60.0);
+        comp.input().cursorState().shape = 1u;
+        comp.notifyCursorChanged(/*ensureVisible=*/true);
+
+        const CursorBitmap* expectedDark = cache.resolve("Phosphor", 24, 1u);
+        const CursorBitmap* expectedLight = cache.resolve("Phosphor-Light", 24, 1u);
+        QVERIFY(expectedDark != nullptr && expectedLight != nullptr);
+
+        const CursorBitmap& defaultSprite = comp.resolveCursorSprite(1u, 1.0);
+        QVERIFY(defaultSprite.isValid());
+        QVERIFY(defaultSprite.fromXCursor);
+        QCOMPARE(defaultSprite.width, 24);
+        QCOMPARE(defaultSprite.hotspotX, 4);
+        QCOMPARE(defaultSprite.hotspotY, 3);
+        QCOMPARE(defaultSprite.rgbaPixels, expectedDark->rgbaPixels);
+
+        // Toggle default "Phosphor" -> explicit "Phosphor-Light".
+        ring->commitFrame(1u);
+        QVERIFY(!ring->hasCurrentDamage());
+        const std::uint64_t darkSerial = comp.softwareCursor().spriteSerial;
+        CursorConfig lightCfg;
+        lightCfg.theme = "Phosphor-Light";
+        comp.setCursorConfig(lightCfg);
+        QVERIFY(ring->hasCurrentDamage());
+        QVERIFY(comp.softwareCursor().spriteSerial != darkSerial);
+        QCOMPARE(comp.resolveCursorSprite(1u, 1.0).rgbaPixels, expectedLight->rgbaPixels);
+
+        // Toggle back to empty config (default "Phosphor"), then switch via XCURSOR_THEME env change.
+        ring->commitFrame(2u);
+        QVERIFY(!ring->hasCurrentDamage());
+        const std::uint64_t lightSerial = comp.softwareCursor().spriteSerial;
+        comp.setCursorConfig(CursorConfig{});
+        QVERIFY(ring->hasCurrentDamage());
+        QVERIFY(comp.softwareCursor().spriteSerial != lightSerial);
+        QCOMPARE(comp.resolveCursorSprite(1u, 1.0).rgbaPixels, expectedDark->rgbaPixels);
+
+        ring->commitFrame(3u);
+        QVERIFY(!ring->hasCurrentDamage());
+        const std::uint64_t darkSerial2 = comp.softwareCursor().spriteSerial;
+        qputenv("XCURSOR_THEME", QByteArrayLiteral("Phosphor-Light"));
+        comp.setCursorConfig(CursorConfig{});
+        QVERIFY(ring->hasCurrentDamage());
+        QVERIFY(comp.softwareCursor().spriteSerial != darkSerial2);
+        QCOMPARE(comp.resolveCursorSprite(1u, 1.0).rgbaPixels, expectedLight->rgbaPixels);
+
+        comp.shutdown();
+    }
+#endif
 }
 
 void TestPhase9ScanoutInput::focusKeyboardAndCursorPoliciesRuntime()

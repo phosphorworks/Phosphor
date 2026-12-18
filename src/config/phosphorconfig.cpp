@@ -2441,7 +2441,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         session->setLockBeforeSleep(m_data.lockBeforeSleep);
         session->setIdleLockTimeoutSec(m_data.idleLockTimeoutSec);
         session->setIdleDpmsTimeoutSec(m_data.idleDpmsTimeoutSec);
-        session->setCursorEnvironment(QString::fromStdString(m_data.cursor.theme),
+        session->setCursorEnvironment(QString::fromStdString(compositor.effectiveCursorTheme()),
                                       compositor.effectiveCursorBaseSize());
         session->syncAppearanceEnvironment();
         session->setExtraEnvironment(m_data.startup.environment);

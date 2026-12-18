@@ -517,8 +517,12 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
         env.remove(QStringLiteral("DISPLAY"));
         env.remove(QStringLiteral("XAUTHORITY"));
     }
-    if (!m_options.cursorTheme.isEmpty()) {
-        env.insert(QStringLiteral("XCURSOR_THEME"), m_options.cursorTheme);
+    QString effectiveCursorTheme = m_options.cursorTheme;
+    if (effectiveCursorTheme.isEmpty() && m_compositor) {
+        effectiveCursorTheme = QString::fromStdString(m_compositor->effectiveCursorTheme());
+    }
+    if (!effectiveCursorTheme.isEmpty()) {
+        env.insert(QStringLiteral("XCURSOR_THEME"), effectiveCursorTheme);
     } else {
         env.remove(QStringLiteral("XCURSOR_THEME"));
     }
@@ -1050,7 +1054,7 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
             vars.append(QStringLiteral("XAUTHORITY"));
         }
     }
-    if (!m_options.cursorTheme.isEmpty()) {
+    if (env.contains(QStringLiteral("XCURSOR_THEME"))) {
         vars.append(QStringLiteral("XCURSOR_THEME"));
     }
     if (m_options.cursorSize > 0) {

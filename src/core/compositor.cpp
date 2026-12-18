@@ -470,6 +470,7 @@ void Compositor::shutdown()
     m_outputSchedulers = {};
     m_cursor = SoftwareCursorState{};
     m_cursorThemeCache.clear();
+    m_appliedCursorTheme.clear();
     m_compositorCursorShape = 0;
     m_cursorHiddenByClient = false;
     m_cursorHiddenByTyping = false;
@@ -5036,8 +5037,11 @@ void Compositor::setCursorConfig(const CursorConfig& config)
     const std::int32_t prevEffectiveSize = effectiveCursorBaseSize();
     m_input.setCursorConfig(config);
     const CursorConfig& cur = m_input.cursorConfig();
+    const std::string nextEffectiveTheme = effectiveCursorTheme();
     const std::int32_t nextEffectiveSize = effectiveCursorBaseSize();
-    const bool appearanceChanged = (prev.theme != cur.theme || prevEffectiveSize != nextEffectiveSize);
+    const bool appearanceChanged = (prev.theme != cur.theme || m_appliedCursorTheme != nextEffectiveTheme
+                                    || prevEffectiveSize != nextEffectiveSize);
+    m_appliedCursorTheme = nextEffectiveTheme;
     if (appearanceChanged) {
         m_cursorThemeCache.clear();
         m_hwCursorCachedSpriteBitmap = false;
@@ -5597,6 +5601,11 @@ bool Compositor::isCursorEffectivelySoftwareForced(OutputId outputId) const noex
     return false;
 }
 
+std::string Compositor::effectiveCursorTheme() const
+{
+    return resolveEffectiveCursorTheme(m_input.cursorConfig().theme);
+}
+
 std::int32_t Compositor::effectiveCursorBaseSize() const noexcept
 {
     if (!m_input.cursorConfig().sizeExplicit) {
@@ -5634,12 +5643,11 @@ double Compositor::outputScaleAtPointer() const noexcept
 
 const CursorBitmap& Compositor::resolveCursorSprite(std::uint32_t shape, double outputScale) const
 {
-    const CursorConfig& cfg = m_input.cursorConfig();
     const std::int32_t baseSize = effectiveCursorBaseSize();
     const double effScale = (std::isfinite(outputScale) && outputScale > 0.01) ? outputScale : 1.0;
     const std::int32_t targetSize = std::clamp<std::int32_t>(
         static_cast<std::int32_t>(std::lround(baseSize * effScale)), kMinCursorSize, kMaxCursorSize);
-    return m_cursorThemeCache.resolveOrFallback(cfg.theme, targetSize, normalizeCursorShape(shape));
+    return m_cursorThemeCache.resolveOrFallback(effectiveCursorTheme(), targetSize, normalizeCursorShape(shape));
 }
 
 void Compositor::resolveDefaultCursorMetrics(std::uint32_t shape, std::int32_t& outW, std::int32_t& outH,

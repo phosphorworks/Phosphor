@@ -1170,6 +1170,7 @@ public:
     {
         return m_cursorThemeCache;
     }
+    [[nodiscard]] std::string effectiveCursorTheme() const;
     [[nodiscard]] std::int32_t effectiveCursorBaseSize() const noexcept;
     [[nodiscard]] const CursorBitmap& resolveCursorSprite(std::uint32_t shape, double outputScale = 1.0) const;
 
@@ -2747,6 +2748,7 @@ private:
     DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
     mutable CursorThemeCache m_cursorThemeCache;
+    std::string m_appliedCursorTheme;
     std::uint32_t m_compositorCursorShape = 0;
     bool m_cursorHiddenByClient = false;
     bool m_cursorHiddenByTyping = false;

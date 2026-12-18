@@ -1578,6 +1578,48 @@ private Q_SLOTS:
             QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("XCURSOR_SIZE")), QStringLiteral("24"));
         }
 
+        // Omitting cursor.theme exports XCURSOR_THEME from env when set, else built-in "Phosphor" default.
+        {
+            const bool hadEnvTheme = qEnvironmentVariableIsSet("XCURSOR_THEME");
+            const QByteArray prevEnvTheme = qgetenv("XCURSOR_THEME");
+            auto restoreTheme = qScopeGuard([&]() {
+                if (hadEnvTheme) {
+                    qputenv("XCURSOR_THEME", prevEnvTheme);
+                } else {
+                    qunsetenv("XCURSOR_THEME");
+                }
+            });
+
+            qunsetenv("XCURSOR_THEME");
+            const QString cfgPathDefaultTheme = dir.filePath(QStringLiteral("tier2-cursor-default-theme.json"));
+            QVERIFY(writeTextFile(cfgPathDefaultTheme, R"json({"cursor": {"size": 24}})json"));
+            PhosphorConfigManager cfgDefaultTheme(cfgPathDefaultTheme);
+            QVERIFY(cfgDefaultTheme.reload());
+            cfgDefaultTheme.applyTo(comp, nullptr, &mgr);
+            QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("Phosphor"));
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("XCURSOR_THEME")), QStringLiteral("Phosphor"));
+
+            qputenv("XCURSOR_THEME", QByteArrayLiteral("EnvCursorTheme"));
+            cfgDefaultTheme.applyTo(comp, nullptr, &mgr);
+            QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("EnvCursorTheme"));
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("XCURSOR_THEME")),
+                     QStringLiteral("EnvCursorTheme"));
+
+            // Explicit cursor.theme overrides XCURSOR_THEME, and reverting to omitted theme restores env theme.
+            const QString cfgPathExplicitTheme = dir.filePath(QStringLiteral("tier2-cursor-explicit-theme.json"));
+            QVERIFY(writeTextFile(cfgPathExplicitTheme, R"json({"cursor": {"theme": "Adwaita", "size": 24}})json"));
+            PhosphorConfigManager cfgExplicitTheme(cfgPathExplicitTheme);
+            QVERIFY(cfgExplicitTheme.reload());
+            cfgExplicitTheme.applyTo(comp, nullptr, &mgr);
+            QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("Adwaita"));
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("XCURSOR_THEME")), QStringLiteral("Adwaita"));
+
+            cfgDefaultTheme.applyTo(comp, nullptr, &mgr);
+            QCOMPARE(QString::fromStdString(comp.effectiveCursorTheme()), QStringLiteral("EnvCursorTheme"));
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("XCURSOR_THEME")),
+                     QStringLiteral("EnvCursorTheme"));
+        }
+
         // Tier 2B: binds (actions, flags, submap, mouse/wheel) + top-level switches + BindsIpcTarget submap RPC.
         const QString cfgPath3 = dir.filePath(QStringLiteral("tier2-binds.json"));
         QVERIFY(writeTextFile(cfgPath3,

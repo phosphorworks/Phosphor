@@ -80,8 +80,8 @@ QVariantMap InputIpcTarget::status()
     out.insert(QStringLiteral("layoutName"), QString::fromStdString(inp.keymap().layoutName(wire.group)));
     out.insert(QStringLiteral("pointerX"), inp.pointerX());
     out.insert(QStringLiteral("pointerY"), inp.pointerY());
-    out.insert(QStringLiteral("cursorTheme"), QString::fromStdString(cur.theme));
-    out.insert(QStringLiteral("cursorSize"), cur.size);
+    out.insert(QStringLiteral("cursorTheme"), QString::fromStdString(m_compositor->effectiveCursorTheme()));
+    out.insert(QStringLiteral("cursorSize"), m_compositor->effectiveCursorBaseSize());
     out.insert(QStringLiteral("cursorHiddenByTyping"), m_compositor->isCursorHiddenByTyping());
     out.insert(QStringLiteral("cursorHiddenByInactivity"), m_compositor->isCursorHiddenByInactivity());
     out.insert(QStringLiteral("cursorHardwarePolicy"),

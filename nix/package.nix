@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The Phosphor Wayland compositor package: phosphor, phosphorctl, the bundled
-# shader packs and curves, placement host metadata, and Wayland session files.
+# shader packs, curves, and XCursor themes, placement host metadata, and
+# Wayland session files.
 # It links the phosphor-libs commit pinned in
 # cmake/PhosphorCompositorDependencies.cmake, built as its own derivation in
 # nix/phosphor-libs.nix (passthru.phosphorLibs).
@@ -83,6 +84,14 @@ let
         url = "https://github.com/phosphorworks/phosphor-shader-packs/archive/61fd41d94d6ccc0fbd8c4546ff91c9f53e166378.tar.gz";
         # sha256 e9ab5ba0bfda17e6024d98616557b0e66f53a9d84c4bdb9012880d71296ed3ec
         hash = "sha256-6atboL/aF+YCTZhhZVew5m9TqdhMS9uQEogNcSlu0+w=";
+      };
+    }
+    {
+      name = "phosphor-branding-0.4.0.tar.gz";
+      path = fetchurl {
+        url = "https://github.com/phosphorworks/branding/releases/download/v0.4.0/phosphor-branding-0.4.0.tar.gz";
+        # sha256 f0b7996f71a3916fb7ca6ccfe20f015011abc7369b1495a4cbe0da36114bd5e4
+        hash = "sha256-8LeZb3GjkW+3ymzP4g8BUBGrxzabFJWky+DaNhFL1eQ=";
       };
     }
   ];
@@ -230,6 +239,7 @@ stdenv.mkDerivation {
       boost
       bsd3
       hpndSellVariant
+      cc-by-sa-40
       cc0
     ];
     platforms = [

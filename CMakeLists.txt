@@ -82,6 +82,13 @@ option(PHOSPHOR_BUILD_BENCHMARKS "Build standalone headless Phosphor frame bench
 include(cmake/PhosphorCompositorDependencies.cmake)
 phosphor_compositor_fetch_dependency(phosphor-shader-packs)
 include("${phosphor-shader-packs_SOURCE_DIR}/cmake/PhosphorShaderPacks.cmake")
+phosphor_compositor_fetch_dependency(branding)
+if(EXISTS "${branding_SOURCE_DIR}/cmake/PhosphorBranding.cmake")
+    include("${branding_SOURCE_DIR}/cmake/PhosphorBranding.cmake")
+endif()
+if(IS_DIRECTORY "${branding_SOURCE_DIR}/cursors")
+    set(PHOSPHOR_BRAND_CURSORS_DIR "${branding_SOURCE_DIR}/cursors")
+endif()
 phosphor_compositor_add_phosphor_libs()
 phosphor_compositor_add_phosphor_engine_libs()
 phosphor_compositor_add_phosphor_components()
@@ -832,6 +839,14 @@ endif()
 add_subdirectory(settings/modules/phosphor)
 
 include(GNUInstallDirs)
+if(DEFINED KDE_INSTALL_FULL_ICONDIR AND NOT "${KDE_INSTALL_FULL_ICONDIR}" STREQUAL "")
+    set(_phosphor_install_icon_dir "${KDE_INSTALL_FULL_ICONDIR}")
+else()
+    set(_phosphor_install_icon_dir "${CMAKE_INSTALL_FULL_DATADIR}/icons")
+endif()
+target_compile_definitions(phosphor_core PRIVATE
+    "PHOSPHOR_INSTALL_ICONDIR=\"${_phosphor_install_icon_dir}\""
+)
 if(PHOSPHOR_COMPOSITOR_EMBEDDED_DEPS)
     set(PHOSPHOR_EMBED_APP "phosphor")
     phosphor_embedded_dirs(LIBDIR PHOSPHOR_PRIVATE_LIBDIR)
@@ -853,6 +868,29 @@ option(PHOSPHOR_INSTALL_SHADER_PACKS
 )
 if(PHOSPHOR_INSTALL_SHADER_PACKS)
     phosphor_install_shader_packs()
+endif()
+option(PHOSPHOR_INSTALL_BRAND_CURSORS
+    "Install the Phosphor and Phosphor-Light XCursor themes (off when the distribution packages branding cursors separately)"
+    ON
+)
+if(PHOSPHOR_INSTALL_BRAND_CURSORS)
+    if(COMMAND phosphor_install_brand_cursors AND IS_DIRECTORY "${branding_SOURCE_DIR}/cursors")
+        phosphor_install_brand_cursors()
+        if(NOT EXISTS "${branding_SOURCE_DIR}/LICENSE")
+            message(FATAL_ERROR
+                "branding at ${branding_SOURCE_DIR} is missing LICENSE required for CC-BY-SA-4.0.txt.")
+        endif()
+        install(FILES "${branding_SOURCE_DIR}/LICENSE"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/phosphor"
+                RENAME "CC-BY-SA-4.0.txt")
+    elseif(PROJECT_IS_TOP_LEVEL)
+        message(FATAL_ERROR
+            "branding at ${branding_SOURCE_DIR} lacks cursors/ or phosphor_install_brand_cursors(). "
+            "Use a branding >= 0.4.0 release archive or pass -DPHOSPHOR_INSTALL_BRAND_CURSORS=OFF.")
+    else()
+        message(STATUS
+            "Phosphor: skipping brand cursor install (branding at ${branding_SOURCE_DIR} has no cursors/ tree)")
+    endif()
 endif()
 install(DIRECTORY data/placement-hosts/
     DESTINATION "${CMAKE_INSTALL_DATADIR}/phosphor-works/placement-hosts"

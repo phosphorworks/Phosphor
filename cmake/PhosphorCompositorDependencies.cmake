@@ -3,7 +3,8 @@
 #
 # What Phosphor builds from that is not in this repository: the phosphor-libs,
 # phosphor-engine-libs, phosphor-components, and phosphor-shader-packs commits
-# it builds against, pinned to their archives by version, URL and SHA-256.
+# and the branding release it builds against, pinned to their archives by
+# version, URL and SHA-256.
 #
 # In the workspace superbuild (or when an outer project already added
 # phosphor-libs, phosphor-engine-libs, phosphor-components, and
@@ -37,7 +38,7 @@ if(NOT PHOSPHOR_FORGE)
 endif()
 
 # ─── Pins ────────────────────────────────────────────────────────────────────
-set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-components phosphor-shader-packs)
+set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-components phosphor-shader-packs branding)
 
 # The phosphor-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-libs)
 # Phosphor builds against. A commit, not a release, so VERSION is the hash.
@@ -67,6 +68,14 @@ set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_VERSION "61fd41d94d6ccc0fbd8c4
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_URL "${PHOSPHOR_FORGE}/phosphor-shader-packs/archive/61fd41d94d6ccc0fbd8c4546ff91c9f53e166378.tar.gz")
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_FILE "phosphor-shader-packs-61fd41d94d6ccc0fbd8c4546ff91c9f53e166378.tar.gz")
 set(PHOSPHOR_COMPOSITOR_DEP_phosphor-shader-packs_SHA256 "e9ab5ba0bfda17e6024d98616557b0e66f53a9d84c4bdb9012880d71296ed3ec")
+
+# The suite's branding release (CC-BY-SA-4.0, phosphorworks/branding): the
+# Phosphor and Phosphor-Light XCursor themes, installed via its
+# cmake/PhosphorBranding.cmake.
+set(PHOSPHOR_COMPOSITOR_DEP_branding_VERSION "0.4.0")
+set(PHOSPHOR_COMPOSITOR_DEP_branding_URL "${PHOSPHOR_FORGE}/branding/releases/download/v0.4.0/phosphor-branding-0.4.0.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_branding_FILE "phosphor-branding-0.4.0.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_branding_SHA256 "f0b7996f71a3916fb7ca6ccfe20f015011abc7369b1495a4cbe0da36114bd5e4")
 
 # Optional Tracy profiler client (BSD-3-Clause, wolfpld/tracy). Not in
 # PHOSPHOR_COMPOSITOR_DEPS because PHOSPHOR_TRACY is OFF by default and
