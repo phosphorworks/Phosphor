@@ -480,9 +480,15 @@ class DeterministicSplitAlgorithm final : public PhosphorTiles::TilingAlgorithm
     Q_OBJECT
 
 public:
-    explicit DeterministicSplitAlgorithm(QObject* parent = nullptr)
+    explicit DeterministicSplitAlgorithm(QObject* parent = nullptr, int maxWin = 0)
         : PhosphorTiles::TilingAlgorithm(parent)
+        , m_defaultMaxWindows(maxWin)
     {
+    }
+
+    int defaultMaxWindows() const override
+    {
+        return m_defaultMaxWindows > 0 ? m_defaultMaxWindows : PhosphorTiles::TilingAlgorithm::defaultMaxWindows();
     }
 
     QString name() const override
@@ -529,6 +535,9 @@ public:
                          params.screenGeometry.height() - params.outerGaps.top - params.outerGaps.bottom);
         return params.state->splitTree()->applyGeometry(area, params.innerGap);
     }
+
+private:
+    int m_defaultMaxWindows = 0;
 };
 
 class MockHostObserver final : public PhosphorCompositor::IHostObserver
@@ -2841,6 +2850,160 @@ private Q_SLOTS:
             QCoreApplication::processEvents();
         }
         QVERIFY(!placement.tilingHandler()->isWindowTiled(canon));
+    }
+
+    void testOverflowMoveNextScreenAndNextDesktop()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{
+            OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .x = 0, .y = 0, .hasExplicitPosition = true},
+            OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 1280, .y = 0, .hasExplicitPosition = true},
+        })));
+        const OutputId out1 = comp.outputByName("OUT-1");
+        const OutputId out2 = comp.outputByName("OUT-2");
+        QVERIFY(out1.isValid());
+        QVERIFY(out2.isValid());
+        const WorkspaceId ws1 = comp.activeWorkspace();
+        const WorkspaceId ws2 = comp.createWorkspace("W2");
+        QVERIFY(ws1.isValid());
+        QVERIFY(ws2.isValid());
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-overflow-split"), new DeterministicSplitAlgorithm(algoReg, 2));
+
+        rt->settings()->setDefaultAutotileAlgorithm(QStringLiteral("p6-overflow-split"));
+        rt->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-1"),
+                                                  QStringLiteral("autotile:p6-overflow-split"));
+        rt->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-2"),
+                                                  QStringLiteral("autotile:p6-overflow-split"));
+        rt->settings()->setAutotileMaxWindows(2);
+        rt->settings()->setAutotileOverflowBehavior(PhosphorTiles::AutotileOverflowBehavior::NextScreen);
+        rt->settings()->setAutotileOverflowFollowWindow(false);
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-2")));
+        QCOMPARE(autotile->effectiveMaxWindows(QStringLiteral("OUT-1")), 2);
+        QCOMPARE(autotile->effectiveMaxWindows(QStringLiteral("OUT-2")), 2);
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        auto pumpAll = [&]() {
+            for (int i = 0; i < 6; ++i) {
+                client.pump(comp);
+                comp.applyCommits();
+                QCoreApplication::processEvents();
+            }
+        };
+
+        // 1. Fill OUT-1 with 2 windows, then open a 3rd: overflows to OUT-2 and tiles there.
+        TestToplevel w1;
+        TestToplevel w2;
+        TestToplevel w3;
+        QVERIFY(w1.create(client, comp, "org.test.ovf", "Ovf1", 400, 300));
+        pumpAll();
+        QVERIFY(w2.create(client, comp, "org.test.ovf", "Ovf2", 400, 300));
+        pumpAll();
+        QCOMPARE(comp.stackingOrder().size(), std::size_t{2});
+        const ViewId v1 = comp.stackingOrder().at(0);
+        const ViewId v2 = comp.stackingOrder().at(1);
+        const QString c1 = placement.canonicalIdForView(v1);
+        const QString c2 = placement.canonicalIdForView(v2);
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(c1), QStringLiteral("OUT-1"));
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(c2), QStringLiteral("OUT-1"));
+
+        comp.focusView(v1);
+        pumpAll();
+        QVERIFY(w3.create(client, comp, "org.test.ovf", "Ovf3", 400, 300));
+        pumpAll();
+        QCOMPARE(comp.stackingOrder().size(), std::size_t{3});
+        ViewId v3{};
+        for (const ViewId vid : comp.stackingOrder()) {
+            if (vid != v1 && vid != v2) {
+                v3 = vid;
+                break;
+            }
+        }
+        QVERIFY(v3.isValid());
+        const QString c3 = placement.canonicalIdForView(v3);
+        QVERIFY(comp.views().hot(v3) != nullptr);
+        QCOMPARE(comp.views().hot(v3)->output, out2);
+        QVERIFY(!comp.views().hot(v3)->floating);
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(c3), QStringLiteral("OUT-2"));
+        QVERIFY(rt->tilingService()->currentTilesJson(QStringLiteral("OUT-2")).contains(c3));
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(c1), QStringLiteral("OUT-1"));
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(c2), QStringLiteral("OUT-1"));
+
+        // 2. NextDesktop with follow=false: 4th window moves to ws2 while view stays on ws1;
+        //    switching to ws2 tiles it via the desktop-switch catch-scan.
+        rt->settings()->setAutotileOverflowBehavior(PhosphorTiles::AutotileOverflowBehavior::NextDesktop);
+        rt->settings()->setAutotileOverflowFollowWindow(false);
+        comp.focusView(v1);
+        pumpAll();
+        TestToplevel w4;
+        QVERIFY(w4.create(client, comp, "org.test.ovf", "Ovf4", 400, 300));
+        pumpAll();
+        ViewId v4{};
+        for (const ViewId vid : comp.stackingOrder()) {
+            if (vid != v1 && vid != v2 && vid != v3) {
+                v4 = vid;
+                break;
+            }
+        }
+        QVERIFY(v4.isValid());
+        const QString c4 = placement.canonicalIdForView(v4);
+        QCOMPARE(comp.views().hot(v4)->workspace, ws2);
+        QCOMPARE(comp.views().hot(v4)->output, out1);
+        QCOMPARE(comp.activeWorkspace(), ws1);
+
+        QVERIFY(comp.activateWorkspace(ws2));
+        pumpAll();
+        QCOMPARE(comp.activeWorkspace(), ws2);
+        QTRY_VERIFY(rt->tilingService()->currentTilesJson(QStringLiteral("OUT-1")).contains(c4));
+
+        // 3. NextDesktop with follow=true: 5th window moves to ws2, switches workspace, and focuses v5.
+        QVERIFY(comp.activateWorkspace(ws1));
+        pumpAll();
+        QTRY_VERIFY(rt->tilingService()->currentTilesJson(QStringLiteral("OUT-1")).contains(c1));
+        rt->settings()->setAutotileOverflowFollowWindow(true);
+        comp.focusView(v1);
+        pumpAll();
+        TestToplevel w5;
+        QVERIFY(w5.create(client, comp, "org.test.ovf", "Ovf5", 400, 300));
+        pumpAll();
+        ViewId v5{};
+        for (const ViewId vid : comp.stackingOrder()) {
+            if (vid != v1 && vid != v2 && vid != v3 && vid != v4) {
+                v5 = vid;
+                break;
+            }
+        }
+        QVERIFY(v5.isValid());
+        const QString c5 = placement.canonicalIdForView(v5);
+        QCOMPARE(comp.views().hot(v5)->workspace, ws2);
+        QCOMPARE(comp.activeWorkspace(), ws2);
+        QCOMPARE(comp.input().activeView(), v5);
+        QTRY_VERIFY(rt->tilingService()->currentTilesJson(QStringLiteral("OUT-1")).contains(c5));
+
+        w5.destroy();
+        w4.destroy();
+        w3.destroy();
+        w2.destroy();
+        w1.destroy();
+        pumpAll();
     }
 };
 

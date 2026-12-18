@@ -1128,9 +1128,9 @@ void PlacementController::connectRuntimeSignals()
                 if (!m_tilingHandler) {
                     return;
                 }
+                const QSet<QString> nextScreens(screenIds.cbegin(), screenIds.cend());
+                const QSet<QString> prevScreens = m_tilingHandler->managedScreens();
                 if (!isDesktopSwitch) {
-                    const QSet<QString> nextScreens(screenIds.cbegin(), screenIds.cend());
-                    const QSet<QString> prevScreens = m_tilingHandler->managedScreens();
                     for (const QString& screen : prevScreens) {
                         if (!nextScreens.contains(screen)) {
                             const QSet<QString> tiled = m_tilingHandler->tiledWindowsOnScreen(screen);
@@ -1141,9 +1141,47 @@ void PlacementController::connectRuntimeSignals()
                         }
                     }
                 }
+                QSet<QString> addedScreens;
+                for (const QString& screen : nextScreens) {
+                    if (!prevScreens.contains(screen)) {
+                        addedScreens.insert(screen);
+                    }
+                }
                 m_tilingHandler->setManagedScreens(screenIds);
                 cancelActiveTouchpadGesture();
                 reevaluateAllWindowRules();
+                if ((isDesktopSwitch || !addedScreens.isEmpty()) && m_compositor && m_runtime) {
+                    const std::vector<ViewId> stackingSnapshot(m_compositor->stackingOrder().begin(),
+                                                               m_compositor->stackingOrder().end());
+                    auto* wt = m_runtime->windowTracker();
+                    for (const ViewId vid : stackingSnapshot) {
+                        if (!m_liveViews.contains(vid.raw)) {
+                            continue;
+                        }
+                        const ViewHot* const vh = m_compositor->views().hot(vid);
+                        const ViewCold* const vc = m_compositor->views().cold(vid);
+                        if (!vh || !vc || !vh->mapped || vh->minimized || vh->floating
+                            || m_compositor->isViewFullscreen(vid) || m_compositor->isEffectiveDialog(vh->toplevel)
+                            || !m_compositor->isViewVisibleOnActiveWorkspace(vid)) {
+                            continue;
+                        }
+                        const QString screenId = screenIdForView(vid);
+                        if (screenId.isEmpty() || !m_tilingHandler->isManagedScreen(screenId)) {
+                            continue;
+                        }
+                        if (!isDesktopSwitch && !addedScreens.contains(screenId)) {
+                            continue;
+                        }
+                        const QString canonicalId = canonicalIdForView(*vc);
+                        if (canonicalId.isEmpty() || m_tilingHandler->isWindowTiled(canonicalId)
+                            || (wt && wt->isWindowFloating(canonicalId))) {
+                            continue;
+                        }
+                        const QSize minSz = effectiveMinSizeForView(vid);
+                        (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz,
+                                                                  /*focusEligible=*/false);
+                    }
+                }
             });
     }
 
@@ -1218,27 +1256,60 @@ void PlacementController::connectRuntimeSignals()
                              }
                          });
 
-        // Every desktop move of the engine. The connection is direct, so the
-        // number is read in the numbering the engine decided in, before any
-        // workspace can be removed. The desktop id names the engine's desktop
-        // and is not a workspace id of this compositor. This compositor takes
-        // only the desktop leg: a move with no desktop leg (desktop below 1)
-        // is ignored, and the output leg of a move with both is dropped.
-        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowWorkspaceMoveRequested, this,
-                         [this](const QString& windowId, const QString& /*desktopId*/, int desktop,
-                                const QString& /*targetScreenId*/) {
-                             if (!m_compositor || desktop <= 0) {
-                                 return;
-                             }
-                             const ViewId vid = resolveViewByWindowId(windowId);
-                             WorkspaceId ws = m_compositor->workspaceAtPosition(static_cast<std::uint32_t>(desktop));
-                             if (!ws.isValid()) {
-                                 ws = m_compositor->workspaceByNumber(static_cast<std::uint32_t>(desktop));
-                             }
-                             if (vid.isValid() && ws.isValid()) {
-                                 (void)m_compositor->moveViewToWorkspace(vid, ws);
-                             }
-                         });
+        // Every desktop or output move of the engine. The connection is direct,
+        // so the number is read in the numbering the engine decided in, before
+        // any workspace can be removed. The desktop id names the engine's
+        // desktop and is not a workspace id of this compositor. Output-only
+        // moves (desktop below 1 with a targetScreenId) relocate the view onto
+        // the target output; combined moves apply the output leg before the
+        // workspace leg so per-output workspace reconciliation does not
+        // overwrite the requested workspace.
+        QObject::connect(
+            wt, &PhosphorEngineRuntime::WindowTracker::windowWorkspaceMoveRequested, this,
+            [this](const QString& windowId, const QString& /*desktopId*/, int desktop, const QString& targetScreenId) {
+                if (!m_compositor || (desktop <= 0 && targetScreenId.isEmpty())) {
+                    return;
+                }
+                const ViewId vid = resolveViewByWindowId(windowId);
+                if (!vid.isValid()) {
+                    return;
+                }
+                WorkspaceId ws;
+                if (desktop > 0) {
+                    ws = m_compositor->workspaceAtPosition(static_cast<std::uint32_t>(desktop));
+                    if (!ws.isValid()) {
+                        ws = m_compositor->workspaceByNumber(static_cast<std::uint32_t>(desktop));
+                    }
+                }
+                if (!targetScreenId.isEmpty()) {
+                    const OutputId targetOutput = outputIdForScreenId(targetScreenId);
+                    const ViewHot* const vh = m_compositor->views().hot(vid);
+                    if (targetOutput.isValid() && vh && vh->output != targetOutput) {
+                        bool insertedPending = false;
+                        if (ws.isValid()) {
+                            // Combined output+workspace move: suppress intermediate
+                            // screen-crossing announcement on the old workspace;
+                            // the workspace move below places the view on ws.
+                            const OutputCold* const oc = m_compositor->outputs().cold(targetOutput);
+                            if (oc) {
+                                m_pendingEngineScreen.insert(
+                                    vid.raw, PhosphorScreens::ScreenIdentity::idForName(utf8ToQString(oc->name)));
+                                insertedPending = true;
+                            }
+                        }
+                        (void)m_compositor->moveViewToOutput(vid, targetOutput);
+                        if (insertedPending) {
+                            // setViewGeometry dispatches onViewGeometryChanged synchronously;
+                            // clear any leftover mark if moveViewToOutput failed or geometry
+                            // was unchanged so a future user crossing is never suppressed.
+                            m_pendingEngineScreen.remove(vid.raw);
+                        }
+                    }
+                }
+                if (ws.isValid()) {
+                    (void)m_compositor->moveViewToWorkspace(vid, ws);
+                }
+            });
 
         QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::windowFloatingChanged, this,
                          [this](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
@@ -3427,6 +3498,47 @@ void PlacementController::handleViewMoveResizeFinished(ViewId id, bool isResize,
 void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
 {
     cancelActiveTouchpadGesture();
+    // Report per-screen desktop switches BEFORE notifyWorkspaceChanged() so
+    // VirtualDesktopManager::m_screenDesktopValues already holds the new
+    // desktop when currentDesktopChanged / managedScreensChanged runs.
+    if (m_compositor && m_runtime) {
+        if (auto* wt = m_runtime->windowTracker()) {
+            const auto screenIdForOutput = [this](OutputId oid) -> QString {
+                if (m_screenSource) {
+                    const QString id = m_screenSource->identifierForOutput(oid);
+                    if (!id.isEmpty()) {
+                        return id;
+                    }
+                }
+                if (const OutputCold* const oc = m_compositor->outputs().cold(oid)) {
+                    return PhosphorScreens::ScreenIdentity::idForName(utf8ToQString(oc->name));
+                }
+                return {};
+            };
+            const WorkspaceHot* const wh = m_compositor->workspaces().hot(activeWorkspace);
+            const std::uint32_t pos = m_compositor->workspacePosition(activeWorkspace);
+            const int desktop = pos > 0 ? static_cast<int>(pos) : (wh ? static_cast<int>(wh->number) : 0);
+            if (desktop >= 1) {
+                if (wh && wh->output.isValid()) {
+                    const QString sid = screenIdForOutput(wh->output);
+                    if (!sid.isEmpty()) {
+                        wt->screenDesktopChanged(sid, desktop);
+                    }
+                } else {
+                    for (const OutputId oid : m_compositor->outputs().ids()) {
+                        const OutputHot* const oh = m_compositor->outputs().hot(oid);
+                        if (!oh || !oh->enabled) {
+                            continue;
+                        }
+                        const QString sid = screenIdForOutput(oid);
+                        if (!sid.isEmpty()) {
+                            wt->screenDesktopChanged(sid, desktop);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (m_desktopBackend) {
         m_desktopBackend->notifyWorkspaceChanged(activeWorkspace);
     }
