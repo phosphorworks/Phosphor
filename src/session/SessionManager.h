@@ -190,7 +190,8 @@ public:
     bool requestQuit();
 
     /// Build the child process environment with WAYLAND_DISPLAY, PHOSPHOR_SOCKET,
-    /// XDG_CURRENT_DESKTOP, XDG_SESSION_TYPE, and optional DISPLAY/XAUTHORITY.
+    /// XDG_CURRENT_DESKTOP, XDG_SESSION_TYPE, default QT_QPA_PLATFORMTHEME=xdgdesktopportal
+    /// (preserving any user-supplied value), and optional DISPLAY/XAUTHORITY.
     [[nodiscard]] QProcessEnvironment childProcessEnvironment() const;
 
     /// Check startup logind LockedHint and trigger requestLock() when true.
@@ -285,6 +286,7 @@ private:
     SessionManagerOptions m_options;
     bool m_running = false;
     bool m_environmentExported = false;
+    bool m_injectedQtPlatformTheme = false;
     bool m_logindConnected = false;
     bool m_screenSaverRegistered = false;
     bool m_screenSaverAliasRegistered = false;

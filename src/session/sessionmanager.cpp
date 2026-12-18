@@ -503,6 +503,9 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
         env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), m_options.currentDesktop);
     }
     env.insert(QStringLiteral("XDG_SESSION_TYPE"), QStringLiteral("wayland"));
+    if (env.value(QStringLiteral("QT_QPA_PLATFORMTHEME")).isEmpty()) {
+        env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QStringLiteral("xdgdesktopportal"));
+    }
     if (!m_options.x11Display.isEmpty()) {
         env.insert(QStringLiteral("DISPLAY"), m_options.x11Display);
         if (!m_options.xauthorityPath.isEmpty()) {
@@ -1033,6 +1036,11 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
         QStringLiteral("XDG_CURRENT_DESKTOP"),
         QStringLiteral("XDG_SESSION_TYPE"),
     };
+    if (env.contains(QStringLiteral("QT_QPA_PLATFORMTHEME"))) {
+        vars.append(QStringLiteral("QT_QPA_PLATFORMTHEME"));
+    }
+    m_injectedQtPlatformTheme = qEnvironmentVariableIsEmpty("QT_QPA_PLATFORMTHEME")
+        && !m_extraEnvironment.contains(QStringLiteral("QT_QPA_PLATFORMTHEME"));
     if (!m_options.ipcSocketPath.isEmpty()) {
         vars.append(QStringLiteral("PHOSPHOR_SOCKET"));
     }
@@ -1143,6 +1151,10 @@ void SessionManager::unsetActivationEnvironment()
         QStringLiteral("PHOSPHOR_ICON_THEME"),
         QStringLiteral("PHOSPHOR_COLOR_SCHEME"),
     };
+    if (m_injectedQtPlatformTheme && !unsetArgs.contains(QStringLiteral("QT_QPA_PLATFORMTHEME"))) {
+        unsetArgs.append(QStringLiteral("QT_QPA_PLATFORMTHEME"));
+    }
+    m_injectedQtPlatformTheme = false;
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
         if (isValidUserEnvironmentName(it.key()) && !unsetArgs.contains(it.key())) {
             unsetArgs.append(it.key());
