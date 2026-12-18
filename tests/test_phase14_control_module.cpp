@@ -696,6 +696,7 @@ private Q_SLOTS:
         xw.apply();
 
         SessionPageController sess(QStringLiteral("phosphor:session"), &store, nullptr);
+        QCOMPARE(sess.lockCommand(), QStringLiteral("lambentctl call lock.lock"));
         sess.setLockCommand(QStringLiteral("swaylock --image \"C:\\wall paper\\a\"\"\"b\" \"\""));
         QCOMPARE(sess.lockCommand(), QStringLiteral("swaylock --image \"C:\\wall paper\\a\"\"\"b\""));
         sess.setLockCommand(QStringLiteral("swaylock --color \"#050916\""));

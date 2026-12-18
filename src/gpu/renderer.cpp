@@ -4028,10 +4028,63 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 if (pd.item->op == DrawOpKind::BlurBackdrop) {
+                    const auto blurClipsIntersect = [&](const OutputDamageRing::DamageList& clips) noexcept -> bool {
+                        if (pd.item->blurClipRectCount > 0) {
+                            const std::size_t begin = pd.item->blurClipRectOffset;
+                            const std::size_t end =
+                                std::min<std::size_t>(begin + pd.item->blurClipRectCount, out.blurClipRectsPx.size());
+                            for (std::size_t r = 0; r < clips.size(); ++r) {
+                                for (std::size_t c = begin; c < end; ++c) {
+                                    if (!clips[r]
+                                             .intersected(out.blurClipRectsPx[c])
+                                             .intersected(pd.item->dstPixels)
+                                             .isEmpty()) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+                        for (std::size_t r = 0; r < clips.size(); ++r) {
+                            if (!clips[r].intersected(pd.item->dstPixels).isEmpty()) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    const auto emitBlurClips = [&](const OutputDamageRing::DamageList& clips,
+                                                   QRhiShaderResourceBindings* blurSrb) {
+                        if (pd.item->blurClipRectCount > 0) {
+                            const std::size_t begin = pd.item->blurClipRectOffset;
+                            const std::size_t end =
+                                std::min<std::size_t>(begin + pd.item->blurClipRectCount, out.blurClipRectsPx.size());
+                            for (std::size_t r = 0; r < clips.size(); ++r) {
+                                for (std::size_t c = begin; c < end; ++c) {
+                                    const RectI clippedDmg =
+                                        clips[r].intersected(out.blurClipRectsPx[c]).intersected(pd.item->dstPixels);
+                                    if (!clippedDmg.isEmpty()) {
+                                        emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
+                                                 clippedDmg);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        for (std::size_t r = 0; r < clips.size(); ++r) {
+                            const RectI clippedDmg = clips[r].intersected(pd.item->dstPixels);
+                            if (!clippedDmg.isEmpty()) {
+                                emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
+                                         clippedDmg);
+                            }
+                        }
+                    };
                     if (pd.item->blur.optimizedStaticBackdrop) {
                         const auto cit = m_staticBlurCaches.find(out.output);
                         if (cit == m_staticBlurCaches.end() || !cit->second.valid || !cit->second.blurTex
                             || !cit->second.noBlurTex) {
+                            continue;
+                        }
+                        if (!blurClipsIntersect(out.renderDamagePx)) {
                             continue;
                         }
                         QRhiShaderResourceBindings* const blurSrb = makeBlurCompositeSrb(
@@ -4039,18 +4092,13 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                         if (!blurSrb) {
                             continue;
                         }
-                        for (std::size_t r = 0; r < out.renderDamagePx.size(); ++r) {
-                            const RectI clippedDmg = out.renderDamagePx[r].intersected(pd.item->dstPixels);
-                            if (!clippedDmg.isEmpty()) {
-                                emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
-                                         clippedDmg);
-                            }
-                        }
+                        emitBlurClips(out.renderDamagePx, blurSrb);
                         ++m_stats.staticBlurFastDraws;
                     } else {
-                        // Live backdrop blur: close current pass, copy sceneTex, run Dual-Kawase, resume pass,
-                        // and composite strictly inside fbDamageClipsPx.
-                        if (!sceneTex) {
+                        // Close the active pass, copy sceneTex, and run Dual-Kawase once for this blur node.
+                        // Then resume the pass and composite strictly inside fbDamageClipsPx.
+                        const auto& clips = !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
+                        if (!sceneTex || !blurClipsIntersect(clips)) {
                             continue;
                         }
                         const QSize outSz(out.pixelWidth, out.pixelHeight);
@@ -4081,15 +4129,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                             ? makeBlurCompositeSrb(liveBlur->texture.get(), liveNoBlur->texture.get(), pd.blurMaskTex)
                             : nullptr;
                         if (blurSrb) {
-                            const auto& clips =
-                                !out.fbDamageClipsPx.isEmpty() ? out.fbDamageClipsPx : out.renderDamagePx;
-                            for (std::size_t r = 0; r < clips.size(); ++r) {
-                                const RectI clippedDmg = clips[r].intersected(pd.item->dstPixels);
-                                if (!clippedDmg.isEmpty()) {
-                                    emitDraw(cb, activeSceneRpDesc, out.pixelWidth, out.pixelHeight, pd, blurSrb,
-                                             clippedDmg);
-                                }
-                            }
+                            emitBlurClips(clips, blurSrb);
                             ++m_stats.liveBlurDraws;
                         }
                     }

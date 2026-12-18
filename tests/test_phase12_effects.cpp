@@ -39,6 +39,18 @@
 #include "ext-background-effect-v1-client-protocol.h"
 #endif
 #include "ext-session-lock-v1-client-protocol.h"
+#ifndef Q_MOC_RUN
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
+#define namespace layer_namespace
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#endif
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -51,6 +63,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -274,6 +287,7 @@ struct TestClient
     xdg_wm_base* xdgWmBase = nullptr;
     zxdg_decoration_manager_v1* decorationMgr = nullptr;
     ext_session_lock_manager_v1* sessionLockMgr = nullptr;
+    zwlr_layer_shell_v1* layerShell = nullptr;
 #ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
     ext_background_effect_manager_v1* bgEffectMgr = nullptr;
     std::vector<std::uint32_t> bgCapabilitiesLog;
@@ -302,6 +316,9 @@ struct TestClient
         } else if (std::strcmp(iface, ext_session_lock_manager_v1_interface.name) == 0) {
             self->sessionLockMgr = static_cast<ext_session_lock_manager_v1*>(
                 wl_registry_bind(reg, name, &ext_session_lock_manager_v1_interface, 1));
+        } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+            self->layerShell = static_cast<zwlr_layer_shell_v1*>(
+                wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, std::min<std::uint32_t>(version, 4)));
         }
 #ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
         else if (std::strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0) {
@@ -338,6 +355,10 @@ struct TestClient
             bgEffectMgr = nullptr;
         }
 #endif
+        if (layerShell) {
+            zwlr_layer_shell_v1_destroy(layerShell);
+            layerShell = nullptr;
+        }
         if (sessionLockMgr) {
             ext_session_lock_manager_v1_destroy(sessionLockMgr);
             sessionLockMgr = nullptr;
@@ -472,6 +493,7 @@ private Q_SLOTS:
     void workspaceStreamsOverviewAndSlide();
     void effectsConfigAndIpcTarget();
     void extBackgroundEffectProtocolAndXrgbBlur();
+    void multiRectAndLiveLayerBackdropBlur();
     void sessionLockCancelsOverviewAndHidesWorkspaces();
     void tabGroupReassignMultiOutputFractionalAndClamp();
     void closeGhostLifecycleAndDecoratedCapture();
@@ -1374,6 +1396,394 @@ void Phase12EffectsTest::extBackgroundEffectProtocolAndXrgbBlur()
     bgSurf = nullptr;
     win.destroy();
     client.disconnect();
+#endif
+}
+
+void Phase12EffectsTest::multiRectAndLiveLayerBackdropBlur()
+{
+#ifndef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    QSKIP("ext_background_effect_v1 protocol XML unavailable on this system");
+#else
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(256, 256)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-multirect-blur"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 256, 256);
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.blurEnabled = true;
+    fx.blurRadiusPx = 12;
+    fx.blurStrength = 1.0f;
+    comp.setEffectsConfig(fx);
+
+    // Distinct dark static wallpaper in BACKGROUND layer (black).
+    comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+
+    // Live windows layer: left half bright green, right half bright red (high-contrast split at x=128).
+    // If a TOP layer surface wrongly used optimizedStaticBackdrop, it would blur black wallpaper instead of green/red!
+    const NodeId leftWin = comp.scene().createNode(NodeKind::Rect, comp.windowsLayerRoot(), "win-left-green");
+    comp.scene().setGeometry(leftWin, RectI{0, 0, 128, 256});
+    comp.scene().setColor(leftWin, {0.0f, 1.0f, 0.0f, 1.0f});
+    comp.scene().setOpaque(leftWin, true);
+
+    const NodeId rightWin = comp.scene().createNode(NodeKind::Rect, comp.windowsLayerRoot(), "win-right-red");
+    comp.scene().setGeometry(rightWin, RectI{128, 0, 128, 256});
+    comp.scene().setColor(rightWin, {1.0f, 0.0f, 0.0f, 1.0f});
+    comp.scene().setOpaque(rightWin, true);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    QVERIFY(client.bgEffectMgr != nullptr);
+    QVERIFY(client.layerShell != nullptr);
+
+    // 1. Map a full-screen translucent TOP layer surface with TWO disconnected blur rects:
+    //    top band {0, 16, 256, 56} and bottom band {0, 184, 256, 56}, leaving middle gap {0, 72, 256, 112} unblurred.
+    wl_surface* layerWlSurf = wl_compositor_create_surface(client.compositor);
+    QVERIFY(layerWlSurf != nullptr);
+    zwlr_layer_surface_v1* layerSurf = zwlr_layer_shell_v1_get_layer_surface(
+        client.layerShell, layerWlSurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "test-panel");
+    QVERIFY(layerSurf != nullptr);
+    struct LayerConfigureState
+    {
+        bool configured = false;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    } layerCfg;
+    static const zwlr_layer_surface_v1_listener kLayerListener = {
+        [](void* d, zwlr_layer_surface_v1* ls, std::uint32_t serial, std::uint32_t w, std::uint32_t h) {
+            auto* st = static_cast<LayerConfigureState*>(d);
+            st->configured = true;
+            st->width = w;
+            st->height = h;
+            zwlr_layer_surface_v1_ack_configure(ls, serial);
+        },
+        [](void*, zwlr_layer_surface_v1*) { },
+    };
+    zwlr_layer_surface_v1_add_listener(layerSurf, &kLayerListener, &layerCfg);
+    zwlr_layer_surface_v1_set_size(layerSurf, 256, 256);
+    zwlr_layer_surface_v1_set_anchor(layerSurf,
+                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                                         | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    wl_surface_commit(layerWlSurf);
+    pumpWayland(client.display, comp, 6);
+    QVERIFY(layerCfg.configured);
+
+    ShmClientBuffer layerBuf;
+    // Semi-transparent neutral tint (ARGB premultiplied: alpha 0x30, rgb 0x08) so backdrop dominates.
+    QVERIFY(layerBuf.create(client.shm, 256, 256, 0x30080808u, WL_SHM_FORMAT_ARGB8888));
+    wl_surface_attach(layerWlSurf, layerBuf.buffer, 0, 0);
+
+    ext_background_effect_surface_v1* layerBg =
+        ext_background_effect_manager_v1_get_background_effect(client.bgEffectMgr, layerWlSurf);
+    QVERIFY(layerBg != nullptr);
+    auto layerCleanup = qScopeGuard([&]() {
+        if (layerBg) {
+            ext_background_effect_surface_v1_destroy(layerBg);
+            layerBg = nullptr;
+        }
+        if (layerSurf) {
+            zwlr_layer_surface_v1_destroy(layerSurf);
+            layerSurf = nullptr;
+        }
+        if (layerWlSurf) {
+            wl_surface_destroy(layerWlSurf);
+            layerWlSurf = nullptr;
+        }
+        layerBuf.destroy();
+    });
+
+    wl_region* multiReg = wl_compositor_create_region(client.compositor);
+    wl_region_add(multiReg, 0, 16, 256, 56);
+    wl_region_add(multiReg, 0, 184, 256, 56);
+    ext_background_effect_surface_v1_set_blur_region(layerBg, multiReg);
+    wl_region_destroy(multiReg);
+    wl_surface_damage_buffer(layerWlSurf, 0, 0, 256, 256);
+    wl_surface_commit(layerWlSurf);
+    pumpWayland(client.display, comp, 6);
+
+    // Inspect FramePlan: verify layer surface uses live backdrop blur (NOT optimizedStaticBackdrop)
+    // and preserves both distinct blur clip rectangles (NOT collapsed into 1 bounding box).
+    {
+        FrameArena arena;
+        OutputFramePlan fullPlan(arena.resource());
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 256, 256});
+        buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                             {0.0f, 0.0f, 0.0f, 1.0f}, arena, fullPlan);
+
+        const QuadDrawItem* blurDraw = nullptr;
+        for (const QuadDrawItem& item : fullPlan.draws) {
+            if (item.op == DrawOpKind::BlurBackdrop) {
+                blurDraw = &item;
+                break;
+            }
+        }
+        QVERIFY2(blurDraw != nullptr, "Expected a BlurBackdrop draw item for TOP layer surface");
+        QVERIFY2(!blurDraw->blur.optimizedStaticBackdrop,
+                 "TOP layer surface must blur live composited backdrop, not static wallpaper only");
+        QCOMPARE(blurDraw->blurClipRectCount, std::uint32_t{2});
+        const RectI clip0 = fullPlan.blurClipRectsPx[blurDraw->blurClipRectOffset + 0];
+        const RectI clip1 = fullPlan.blurClipRectsPx[blurDraw->blurClipRectOffset + 1];
+        QCOMPARE(clip0, (RectI{0, 16, 256, 56}));
+        QCOMPARE(clip1, (RectI{0, 184, 256, 56}));
+        QVERIFY(!clip0.intersects(clip1));
+
+        // Partial damage strictly in the middle gap (farther than blur sample radius from both bands)
+        // must NOT trigger blur damage expansion or emit a BlurBackdrop draw item!
+        FrameArena gapArena;
+        OutputFramePlan gapPlan(gapArena.resource());
+        OutputDamageRing::DamageList gapDmg;
+        gapDmg.add(RectI{112, 120, 32, 16});
+        buildOutputFramePlan(comp, outId, gapDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                             {0.0f, 0.0f, 0.0f, 1.0f}, gapArena, gapPlan);
+        bool sawBlurInGap = false;
+        for (const QuadDrawItem& item : gapPlan.draws) {
+            if (item.op == DrawOpKind::BlurBackdrop) {
+                sawBlurInGap = true;
+            }
+        }
+        QVERIFY2(!sawBlurInGap, "Damage strictly inside the unblurred gap must not emit BlurBackdrop");
+    }
+
+    // Full Vulkan GPU pixel test with validation enabled:
+    QImage layerImg;
+    QVERIFY(renderer.captureOutput(comp, outId, layerImg));
+    QVERIFY2(renderer.stats().liveBlurDraws >= 1, "Layer surface backdrop blur must execute live blur pass");
+
+    // Inside top blur band (y=44, just left of x=128 split): red from right window bleeds across split AND green is
+    // present!
+    const QColor topNearSplit = layerImg.pixelColor(124, 44);
+    QVERIFY2(topNearSplit.red() > 20 && topNearSplit.green() > 40,
+             qPrintable(QStringLiteral("Expected live window blur in top band at (124,44), got rgb=(%1,%2,%3)")
+                            .arg(topNearSplit.red())
+                            .arg(topNearSplit.green())
+                            .arg(topNearSplit.blue())));
+
+    // Inside bottom blur band (y=212, just left of x=128 split): red bleeds across split!
+    const QColor botNearSplit = layerImg.pixelColor(124, 212);
+    QVERIFY2(botNearSplit.red() > 20 && botNearSplit.green() > 40,
+             qPrintable(QStringLiteral("Expected live window blur in bottom band at (124,212), got rgb=(%1,%2,%3)")
+                            .arg(botNearSplit.red())
+                            .arg(botNearSplit.green())
+                            .arg(botNearSplit.blue())));
+
+    // Inside the unblurred middle gap (y=128, just left of x=128 split): NO red bleed (sharp green + tiny neutral
+    // tint)!
+    const QColor gapLeft = layerImg.pixelColor(124, 128);
+    const QColor gapRight = layerImg.pixelColor(131, 128);
+    QVERIFY2(gapLeft.red() <= 12 && gapLeft.green() > 180,
+             qPrintable(QStringLiteral("Gap between blur rects must stay unblurred at (124,128), got rgb=(%1,%2,%3)")
+                            .arg(gapLeft.red())
+                            .arg(gapLeft.green())
+                            .arg(gapLeft.blue())));
+    QVERIFY2(gapRight.green() <= 12 && gapRight.red() > 180,
+             qPrintable(QStringLiteral("Gap between blur rects must stay unblurred at (131,128), got rgb=(%1,%2,%3)")
+                            .arg(gapRight.red())
+                            .arg(gapRight.green())
+                            .arg(gapRight.blue())));
+
+    // 2. Overlapping rects in wl_region must be decomposed into pairwise-disjoint blurClipRectsPx (no double-blending).
+    wl_region* overlapReg = wl_compositor_create_region(client.compositor);
+    wl_region_add(overlapReg, 16, 16, 120, 48);
+    wl_region_add(overlapReg, 80, 32, 120, 48);
+    wl_region_add(overlapReg, 16, 184, 120, 48);
+    ext_background_effect_surface_v1_set_blur_region(layerBg, overlapReg);
+    wl_region_destroy(overlapReg);
+    wl_surface_commit(layerWlSurf);
+    pumpWayland(client.display, comp, 6);
+
+    {
+        FrameArena arena;
+        OutputFramePlan ovPlan(arena.resource());
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 256, 256});
+        buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                             {0.0f, 0.0f, 0.0f, 1.0f}, arena, ovPlan);
+        const QuadDrawItem* blurDraw = nullptr;
+        for (const QuadDrawItem& item : ovPlan.draws) {
+            if (item.op == DrawOpKind::BlurBackdrop) {
+                blurDraw = &item;
+                break;
+            }
+        }
+        QVERIFY(blurDraw != nullptr);
+        QVERIFY(blurDraw->blurClipRectCount >= 2);
+        const std::size_t off = blurDraw->blurClipRectOffset;
+        const std::size_t cnt = blurDraw->blurClipRectCount;
+        for (std::size_t a = 0; a < cnt; ++a) {
+            for (std::size_t b = a + 1; b < cnt; ++b) {
+                QVERIFY2(!ovPlan.blurClipRectsPx[off + a].intersects(ovPlan.blurClipRectsPx[off + b]),
+                         "blurClipRectsPx must be pairwise disjoint to avoid double-blending");
+            }
+        }
+    }
+
+    // Destroy layer surface before testing multi-rect blur on a floating toplevel window.
+    ext_background_effect_surface_v1_destroy(layerBg);
+    layerBg = nullptr;
+    zwlr_layer_surface_v1_destroy(layerSurf);
+    layerSurf = nullptr;
+    wl_surface_destroy(layerWlSurf);
+    layerWlSurf = nullptr;
+    layerBuf.destroy();
+    pumpWayland(client.display, comp, 6);
+
+    // 3. Multi-rect blur on a floating xdg_toplevel window preserves distinct rects and keeps the gap sharp.
+    TestToplevel win;
+    QVERIFY(win.map(client, comp, 160, 200, 0x30080808u, /*requestSsd=*/false, WL_SHM_FORMAT_ARGB8888));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{48, 28, 160, 200}, /*interactive=*/false));
+    QVERIFY(comp.setViewFloating(vid, true));
+
+    ext_background_effect_surface_v1* winBg =
+        ext_background_effect_manager_v1_get_background_effect(client.bgEffectMgr, win.surface);
+    QVERIFY(winBg != nullptr);
+    wl_region* winReg = wl_compositor_create_region(client.compositor);
+    wl_region_add(winReg, 0, 0, 160, 48);
+    wl_region_add(winReg, 0, 152, 160, 48);
+    ext_background_effect_surface_v1_set_blur_region(winBg, winReg);
+    wl_region_destroy(winReg);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+
+    QImage winImg;
+    QVERIFY(renderer.captureOutput(comp, outId, winImg));
+    const QColor winTopBlur = winImg.pixelColor(124, 52);
+    const QColor winGap = winImg.pixelColor(124, 128);
+    const QColor winBotBlur = winImg.pixelColor(124, 204);
+    QVERIFY2(winTopBlur.red() > 20, "Floating window top blur rect must blur live backdrop");
+    QVERIFY2(winBotBlur.red() > 20, "Floating window bottom blur rect must blur live backdrop");
+    QVERIFY2(winGap.red() <= 12 && winGap.green() > 180, "Floating window gap between blur rects must stay unblurred");
+
+    ext_background_effect_surface_v1_destroy(winBg);
+    win.destroy();
+
+    // 4. Regression: negative-coordinate output + untrusted INT32_MIN blur rect + ClipChildren ancestor origin.
+    {
+        Compositor negComp;
+        OutputSpec negSpec = makeOutputSpec(256, 256);
+        negSpec.x = -1920;
+        negSpec.y = -1080;
+        QVERIFY(
+            negComp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{negSpec}), "phosphor-p12-neg-blur"));
+        auto negGuard = qScopeGuard([&negComp]() {
+            negComp.shutdown();
+        });
+        const OutputId negOutId = negComp.outputs().ids().front();
+
+        EffectsConfig negFx = negComp.effectsConfig();
+        negFx.blurEnabled = true;
+        negFx.blurRadiusPx = 12;
+        negFx.blurStrength = 1.0f;
+        negComp.setEffectsConfig(negFx);
+
+        TestClient negClient;
+        QVERIFY(negClient.connect(negComp.display().socketName(), negComp));
+        auto negClientGuard = qScopeGuard([&negClient]() {
+            negClient.disconnect();
+        });
+        QVERIFY(negClient.bgEffectMgr != nullptr);
+
+        TestToplevel negWin;
+        QVERIFY(negWin.map(negClient, negComp, 160, 120, 0x30080808u, /*requestSsd=*/false, WL_SHM_FORMAT_ARGB8888));
+        const ViewId negVid = negComp.views().ids().front();
+        QVERIFY(negComp.setViewGeometry(negVid, RectI{-1880, -1040, 160, 120}, /*interactive=*/false));
+        QVERIFY(negComp.setViewFloating(negVid, true));
+
+        ext_background_effect_surface_v1* negBg =
+            ext_background_effect_manager_v1_get_background_effect(negClient.bgEffectMgr, negWin.surface);
+        QVERIFY(negBg != nullptr);
+        wl_region* extremeReg = wl_compositor_create_region(negClient.compositor);
+        // Untrusted extreme negative rect must never underflow onto the negative-coordinate output.
+        wl_region_add(extremeReg, std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::min(),
+                      1000, 1000);
+        wl_region_add(extremeReg, 20, 10, 60, 40);
+        wl_region_add(extremeReg, 100, 10, 40, 40);
+        ext_background_effect_surface_v1_set_blur_region(negBg, extremeReg);
+        wl_region_destroy(extremeReg);
+        wl_surface_commit(negWin.surface);
+        pumpWayland(negClient.display, negComp, 6);
+
+        {
+            FrameArena arena;
+            OutputFramePlan negPlan(arena.resource());
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{-1920, -1080, 256, 256});
+            buildOutputFramePlan(negComp, negOutId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                                 {0.0f, 0.0f, 0.0f, 1.0f}, arena, negPlan);
+            const QuadDrawItem* blurDraw = nullptr;
+            for (const QuadDrawItem& item : negPlan.draws) {
+                if (item.op == DrawOpKind::BlurBackdrop) {
+                    blurDraw = &item;
+                    break;
+                }
+            }
+            QVERIFY(blurDraw != nullptr);
+            QCOMPARE(blurDraw->blurClipRectCount, std::uint32_t{2});
+            // Window at (-1880, -1040) on output (-1920, -1080) -> local (40, 40).
+            // Rects (20, 10, 60, 40) and (100, 10, 40, 40) map to output pixels (60, 50, 60, 40) and (140, 50, 40, 40).
+            QCOMPARE(negPlan.blurClipRectsPx[blurDraw->blurClipRectOffset + 0], (RectI{60, 50, 60, 40}));
+            QCOMPARE(negPlan.blurClipRectsPx[blurDraw->blurClipRectOffset + 1], (RectI{140, 50, 40, 40}));
+        }
+
+        // Clip the left half of the blur node via a ClipChildren ancestor; the unclipped rect on the right must stay
+        // at x=140 (not shifted by the ancestor clip offset!).
+        const ViewHot* negVh = negComp.views().hot(negVid);
+        QVERIFY(negVh && negVh->viewRootNode.isValid());
+        const NodeId clipParent = negComp.scene().createNode(NodeKind::Layer, negComp.windowsLayerRoot(), "blur-clip");
+        negComp.scene().setGeometry(clipParent, RectI{-1820, -1080, 156, 256});
+        negComp.scene().setClipChildren(clipParent, true);
+        QVERIFY(negComp.scene().reparent(negVh->viewRootNode, clipParent));
+        // View root was at (-1880, -1040); keep same global coordinates relative to clipParent (-1820, -1080).
+        negComp.scene().setPosition(negVh->viewRootNode, -60, 40);
+
+        {
+            FrameArena arena;
+            OutputFramePlan clippedPlan(arena.resource());
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{-1920, -1080, 256, 256});
+            buildOutputFramePlan(negComp, negOutId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                                 {0.0f, 0.0f, 0.0f, 1.0f}, arena, clippedPlan);
+            const QuadDrawItem* blurDraw = nullptr;
+            for (const QuadDrawItem& item : clippedPlan.draws) {
+                if (item.op == DrawOpKind::BlurBackdrop) {
+                    blurDraw = &item;
+                    break;
+                }
+            }
+            QVERIFY(blurDraw != nullptr);
+            // Clip starts at x=-1820 (output pixel x=100). First rect [60,120) clips to [100,120);
+            // second rect [140,180) must remain exact at [140,180).
+            QCOMPARE(blurDraw->blurClipRectCount, std::uint32_t{2});
+            QCOMPARE(clippedPlan.blurClipRectsPx[blurDraw->blurClipRectOffset + 0], (RectI{100, 50, 20, 40}));
+            QCOMPARE(clippedPlan.blurClipRectsPx[blurDraw->blurClipRectOffset + 1], (RectI{140, 50, 40, 40}));
+        }
+
+        ext_background_effect_surface_v1_destroy(negBg);
+        negWin.destroy();
+    }
 #endif
 }
 

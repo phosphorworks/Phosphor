@@ -619,11 +619,17 @@ phosphor_configure_test_properties(test_phase10_xwayland)
 add_executable(test_phase11_session
     test_phase11_session.cpp
     "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_IDLE_INHIBIT_CLIENT_HDR}"
 )
 add_dependencies(test_phase11_session phosphor_wayland_backend)
 target_include_directories(test_phase11_session
     PRIVATE
         "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_compile_definitions(test_phase11_session
+    PRIVATE
+        PHOSPHOR_SESSION_DATA_DIR="${PROJECT_SOURCE_DIR}/data/session"
 )
 target_link_libraries(test_phase11_session
     PRIVATE
@@ -659,6 +665,7 @@ set_property(TEST test_phase11_session APPEND PROPERTY ENVIRONMENT_MODIFICATION
 
 set(TEST_PHASE12_EXTRA_HEADERS
     "${TEST_SESSION_LOCK_CLIENT_HDR}"
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
 )
 if(DEFINED TEST_BG_EFFECT_CLIENT_HDR)
     list(APPEND TEST_PHASE12_EXTRA_HEADERS "${TEST_BG_EFFECT_CLIENT_HDR}")

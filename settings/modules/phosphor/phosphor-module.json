@@ -153,7 +153,7 @@
         {"Page": "accessibility", "Anchor": "reducedMotion", "Title": "Reduced motion", "Keywords": ["reduced motion", "animation", "accessibility"]},
         {"Page": "xwayland", "Anchor": "xwaylandEnabled", "Title": "Rootless XWayland", "Keywords": ["xwayland", "x11", "legacy"]},
         {"Page": "xwayland", "Anchor": "xwaylandScaleMode", "Title": "X11 scaling mode", "Keywords": ["xwayland", "x11", "scale", "unscaled", "zero-scaling"]},
-        {"Page": "session", "Anchor": "lockCommand", "Title": "Screen lock command", "Keywords": ["lock", "locker", "lambent-lock", "session"]},
+        {"Page": "session", "Anchor": "lockCommand", "Title": "Screen lock command", "Keywords": ["lock", "locker", "lambentctl", "session"]},
         {"Page": "session", "Anchor": "idleLockTimeout", "Title": "Idle lock timeout", "Keywords": ["idle", "lock", "timeout", "power"]},
         {"Page": "session", "Anchor": "idleDpmsTimeout", "Title": "Idle display power-off", "Keywords": ["idle", "dpms", "screen off", "power"]},
         {"Page": "startup", "Anchor": "startupCommands", "Title": "Startup and autostart commands", "Keywords": ["startup", "exec-once", "autostart", "launch"]},

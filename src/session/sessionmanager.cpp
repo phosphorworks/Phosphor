@@ -596,8 +596,28 @@ void SessionManager::checkStartupLockedHint()
 void SessionManager::handlePrepareForSleep(bool goingToSleep)
 {
     if (goingToSleep) {
-        if (!m_options.lockBeforeSleep || isSessionLocked()) {
+        if (!m_options.lockBeforeSleep) {
+            m_waitingForSleepLock = false;
+            m_sleepLockTimer.stop();
             releaseSleepInhibitor();
+            return;
+        }
+        if (isSessionLocked()) {
+            const bool pendingLatch = m_compositor && m_compositor->sessionLock().hasPendingLockedOutputs();
+            if (!pendingLatch) {
+                m_waitingForSleepLock = false;
+                m_sleepLockTimer.stop();
+                releaseSleepInhibitor();
+                return;
+            }
+            if (!m_waitingForSleepLock) {
+                m_waitingForSleepLock = true;
+                const int timeoutMs = std::max(50, m_options.sleepLockTimeoutMs);
+                m_sleepLockTimer.start(timeoutMs);
+            }
+            return;
+        }
+        if (m_waitingForSleepLock) {
             return;
         }
         m_waitingForSleepLock = true;
@@ -605,6 +625,10 @@ void SessionManager::handlePrepareForSleep(bool goingToSleep)
             // Do not hang suspend if the lock binary cannot be spawned.
             m_waitingForSleepLock = false;
             releaseSleepInhibitor();
+            return;
+        }
+        // Guard against a synchronous lock latch occurring inside requestLock().
+        if (!m_waitingForSleepLock) {
             return;
         }
         const int timeoutMs = std::max(50, m_options.sleepLockTimeoutMs);
@@ -1227,6 +1251,7 @@ void SessionManager::teardownLogind()
 void SessionManager::acquireSleepInhibitor()
 {
     releaseSleepInhibitor();
+    const std::uint64_t inhibitGen = ++m_sleepInhibitorGeneration;
     if (m_options.sleepInhibitorAcquirer) {
         m_sleepInhibitorFd = m_options.sleepInhibitorAcquirer();
         return;
@@ -1244,27 +1269,33 @@ void SessionManager::acquireSleepInhibitor()
 
     const std::uint64_t gen = m_sessionGeneration;
     auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher* w) {
-        w->deleteLater();
-        QDBusPendingReply<QDBusUnixFileDescriptor> reply(*w);
-        if (!reply.isValid() || !reply.value().isValid()) {
-            qCWarning(lcPhosphorSession) << "Failed to acquire logind sleep delay inhibitor:"
-                                         << reply.error().message();
-            return;
-        }
-        if (!m_running || m_sessionGeneration != gen || m_waitingForSleepLock) {
-            return;
-        }
-        releaseSleepInhibitor();
-        const int dupFd = ::fcntl(reply.value().fileDescriptor(), F_DUPFD_CLOEXEC, 0);
-        if (dupFd >= 0) {
-            m_sleepInhibitorFd = dupFd;
-        }
-    });
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                     [this, gen, inhibitGen](QDBusPendingCallWatcher* w) {
+                         w->deleteLater();
+                         QDBusPendingReply<QDBusUnixFileDescriptor> reply(*w);
+                         if (!reply.isValid() || !reply.value().isValid()) {
+                             qCWarning(lcPhosphorSession)
+                                 << "Failed to acquire logind sleep delay inhibitor:" << reply.error().message();
+                             return;
+                         }
+                         if (!m_running || m_sessionGeneration != gen || m_sleepInhibitorGeneration != inhibitGen
+                             || m_waitingForSleepLock) {
+                             return;
+                         }
+                         if (m_sleepInhibitorFd >= 0) {
+                             ::close(m_sleepInhibitorFd);
+                             m_sleepInhibitorFd = -1;
+                         }
+                         const int dupFd = ::fcntl(reply.value().fileDescriptor(), F_DUPFD_CLOEXEC, 0);
+                         if (dupFd >= 0) {
+                             m_sleepInhibitorFd = dupFd;
+                         }
+                     });
 }
 
 void SessionManager::releaseSleepInhibitor() noexcept
 {
+    ++m_sleepInhibitorGeneration;
     if (m_sleepInhibitorFd >= 0) {
         ::close(m_sleepInhibitorFd);
         m_sleepInhibitorFd = -1;

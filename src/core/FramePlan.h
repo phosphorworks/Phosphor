@@ -382,6 +382,8 @@ struct QuadDrawItem
     float shadowSoftnessPx = 0.0f;
     std::array<float, 2> shadowOffsetPx{0.0f, 0.0f};
     BlurParams blur{};
+    std::uint32_t blurClipRectOffset = 0; ///< Start index into OutputFramePlan::blurClipRectsPx
+    std::uint32_t blurClipRectCount = 0; ///< Number of pixel clip rects (0 = use full dstPixels)
     std::int32_t wobblyMeshIndex = -1; ///< Index into OutputFramePlan::wobblyMeshes when op == WobblySurface
     std::int32_t customShaderIndex = -1; ///< Index into OutputFramePlan::customShaderDraws for custom shader ops
     std::int32_t quad3DIndex = -1; ///< Index into OutputFramePlan::quad3Ds when op == Quad3D
@@ -578,6 +580,8 @@ struct OutputFramePlan
     std::pmr::vector<PointerTrailDrawData> pointerTrailDraws;
     /// Per-frame 3D quad transform payloads referenced by QuadDrawItem::quad3DIndex.
     std::pmr::vector<Quad3DData> quad3Ds;
+    /// Pairwise-disjoint multi-rect blur clip rectangles referenced by QuadDrawItem::blurClipRectOffset/Count.
+    std::pmr::vector<RectI> blurClipRectsPx;
     /// Back-to-front scene draws (including software cursor if visible).
     std::pmr::vector<QuadDrawItem> draws;
     /// Debug overlays drawn on top (damage=highlight / highlight-transparent).
@@ -589,6 +593,7 @@ struct OutputFramePlan
         , customShaderDraws(mr)
         , pointerTrailDraws(mr)
         , quad3Ds(mr)
+        , blurClipRectsPx(mr)
         , draws(mr)
         , debugOverlays(mr)
     {

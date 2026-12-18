@@ -15,8 +15,8 @@ Each shadow quad carries an un-offset inner cutout matching the window frame. Pi
 
 Phosphor wires `ext_background_effect_v1` blur regions and explicit scene `NodeKind::Blur` nodes to two blur paths:
 
-- **Static backdrop cache**: Tiled windows and top or overlay layer surfaces sample a per-output cached blur buffer (`optimized_blur_buffer`). Phosphor builds this buffer from the `BACKGROUND` and `BOTTOM` layers only, and rebuilds it only when those layers or the blur radius change. Static blur draws require zero Kawase passes per frame and zero damage expansion.
-- **Live backdrop blur**: Floating windows copy the current framebuffer backdrop, run a Dual-Kawase downscale and upscale pyramid (`kawase_down.frag`, `kawase_up.frag`), and composite the result with `blur_composite.frag`. Each Kawase pass clamps UV coordinates to texel centers (`[0.5 / tex_w, (valid_w - 0.5) / tex_w]`) to prevent edge bleed.
+- **Static backdrop cache**: Tiled windows sample a per-output cached blur buffer (`optimized_blur_buffer`). Phosphor builds this buffer from the `BACKGROUND` and `BOTTOM` layers only, and rebuilds it only when those layers or the blur radius change. Static blur draws require zero Kawase passes per frame and zero damage expansion.
+- **Live backdrop blur**: Floating windows and layer surfaces copy the framebuffer backdrop, run Dual-Kawase passes (`kawase_down.frag`, `kawase_up.frag`), and composite with `blur_composite.frag`. Panels, popouts, and drawers blur the live windows and wallpaper beneath them. Each Kawase pass clamps UV coordinates to texel centers (`[0.5 / tex_w, (valid_w - 0.5) / tex_w]`) to prevent edge bleed. Multi-rect `ext_background_effect_v1` blur regions preserve every clipped rectangle as pairwise-disjoint scissor clips so gaps between disconnected rectangles stay unblurred.
 
 Live backdrop blur uses two-step damage expansion:
 

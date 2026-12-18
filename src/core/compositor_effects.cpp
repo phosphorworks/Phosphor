@@ -3126,9 +3126,17 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
     const auto computeBlurLocalRect = [&](std::int32_t maxW, std::int32_t maxH) noexcept -> RectI {
         const RectI full{0, 0, maxW, maxH};
         if (sc && !sc->committedRegions.blurRegion.isEmpty()) {
-            // Per ext-background-effect-v1, clip blur_region strictly to surface extents
-            // (never fall back to full surface when the region is entirely out of bounds).
-            return sc->committedRegions.blurRegion.extents().intersected(full);
+            // Per ext-background-effect-v1, clip each blur_region rect strictly to surface extents
+            // (never fall back to full surface when all rects are out of bounds).
+            // FramePlan preserves every individual rect in blurClipRectsPx so gaps stay unblurred.
+            RectI bounds;
+            for (const RectI& r : sc->committedRegions.blurRegion.rects()) {
+                const RectI hit = r.intersected(full);
+                if (!hit.isEmpty()) {
+                    bounds = bounds.united(hit);
+                }
+            }
+            return bounds;
         }
         return full;
     };
@@ -3184,8 +3192,9 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
         bp.contrast = m_effectsConfig.blurContrast;
         bp.saturation = m_effectsConfig.blurSaturation;
         bp.ignoreAlphaThreshold = 0.05f;
-        // Panels on TOP/OVERLAY typically blur the static BACKGROUND+BOTTOM backdrop.
-        bp.optimizedStaticBackdrop = true;
+        // Layer surfaces on TOP/OVERLAY sit above normal windows, so blur the live
+        // composited backdrop (windows + wallpaper) rather than only the static wallpaper.
+        bp.optimizedStaticBackdrop = false;
         m_scene.setSurface(existingBlur, surfaceId);
         m_scene.setGeometry(existingBlur, blurLocal);
         m_scene.setBlurParams(existingBlur, bp);

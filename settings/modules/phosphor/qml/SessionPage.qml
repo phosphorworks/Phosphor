@@ -43,7 +43,7 @@ SettingsFlickable {
 
                             Layout.preferredWidth: Kirigami.Units.gridUnit * 14
                             Accessible.name: PhosphorI18n.i18n("Lock command")
-                            placeholderText: "lambent-lock"
+                            placeholderText: "lambentctl call lock.lock"
                             onTextEdited: root.controller.lockCommand = text
 
                             Binding on text {

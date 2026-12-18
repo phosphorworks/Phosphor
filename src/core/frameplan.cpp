@@ -527,6 +527,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     outPlan.staticBackdropDraws.clear();
     outPlan.wobblyMeshes.clear();
     outPlan.quad3Ds.clear();
+    outPlan.blurClipRectsPx.clear();
     outPlan.needsDepthBuffer = false;
     outPlan.directScanoutEligible = false;
     outPlan.directScanout = DirectScanoutPlan{};
@@ -601,19 +602,59 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     auto drawList = tempArena.makeVector<DrawListEntry>(drawListReserve);
     compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList);
 
+    using BlurRectList = FixedRectList<64, RectListOverflow::CollapseToBounds>;
+    const auto collectBlurLogicalRects = [&](const DrawListEntry& e, const RectI& clipBounds,
+                                             BlurRectList& outRects) noexcept {
+        outRects.clear();
+        const RectI blurBounds = e.globalGeometry.intersected(clipBounds);
+        if (blurBounds.isEmpty()) {
+            return;
+        }
+        if (e.surface.isValid()) {
+            if (const SurfaceCold* const sc = compositor.surfaces().cold(e.surface);
+                sc && !sc->committedRegions.blurRegion.isEmpty()) {
+                const NodeHot* const nh = compositor.scene().hot(e.node);
+                const RectI unclippedNodeGlobal = compositor.scene().globalGeometry(e.node);
+                const std::int64_t originX = nh ? (static_cast<std::int64_t>(unclippedNodeGlobal.x)
+                                                   - static_cast<std::int64_t>(nh->localGeometry.x))
+                                                : static_cast<std::int64_t>(unclippedNodeGlobal.x);
+                const std::int64_t originY = nh ? (static_cast<std::int64_t>(unclippedNodeGlobal.y)
+                                                   - static_cast<std::int64_t>(nh->localGeometry.y))
+                                                : static_cast<std::int64_t>(unclippedNodeGlobal.y);
+                for (const RectI& r : sc->committedRegions.blurRegion.rects()) {
+                    const RectI localClipped = nh ? r.intersected(nh->localGeometry) : r;
+                    if (localClipped.isEmpty()) {
+                        continue;
+                    }
+                    const RectI globalR =
+                        RectI::fromEdges(static_cast<std::int64_t>(localClipped.x) + originX,
+                                         static_cast<std::int64_t>(localClipped.y) + originY,
+                                         localClipped.right64() + originX, localClipped.bottom64() + originY)
+                            .intersected(blurBounds);
+                    if (!globalR.isEmpty()) {
+                        outRects.add(globalR);
+                    }
+                }
+                return;
+            }
+        }
+        outRects.add(blurBounds);
+    };
+
     // Two-step live blur damage expansion (workspace#32 section 7):
-    // 1) Expand damage by blur sampling radius and intersect with live blur bounds -> fbDamageLogical.
+    // 1) Expand damage by blur sampling radius and intersect with live blur rects -> fbDamageLogical.
     // 2) Expand that live blur region by sampling radius and subtract fbDamageLogical -> blurPaddingLogical.
     // Static-backdrop blur nodes sample the cached BACKGROUND+BOTTOM buffer and need zero damage expansion.
     const bool fullLogicalDamaged = (logicalDamage.size() == 1 && logicalDamage[0] == outputBounds);
     OutputDamageRing::DamageList fbDamageLogical = logicalDamage;
     OutputDamageRing::DamageList blurPaddingLogical;
+    BlurRectList blurLogicalRects;
     for (const DrawListEntry& e : drawList) {
         if (e.kind != NodeKind::Blur || !e.blur.isActive() || e.opacity <= 0.0f) {
             continue;
         }
-        const RectI blurBounds = e.globalGeometry.intersected(outputBounds);
-        if (blurBounds.isEmpty()) {
+        collectBlurLogicalRects(e, outputBounds, blurLogicalRects);
+        if (blurLogicalRects.isEmpty()) {
             continue;
         }
         if (e.blur.optimizedStaticBackdrop) {
@@ -635,18 +676,22 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         OutputDamageRing::DamageList blurStep1;
         for (std::size_t d = 0; d < logicalDamage.size(); ++d) {
             const RectI r = logicalDamage[d];
-            const RectI expanded = RectI::fromEdges(r.x - padLogical, r.y - padLogical, r.right64() + padLogical,
-                                                    r.bottom64() + padLogical);
-            const RectI hit = expanded.intersected(blurBounds);
-            if (!hit.isEmpty()) {
-                fbDamageLogical.add(hit);
-                blurStep1.add(hit);
+            const RectI expanded = RectI::fromEdges(static_cast<std::int64_t>(r.x) - padLogical,
+                                                    static_cast<std::int64_t>(r.y) - padLogical,
+                                                    r.right64() + padLogical, r.bottom64() + padLogical);
+            for (std::size_t b = 0; b < blurLogicalRects.size(); ++b) {
+                const RectI hit = expanded.intersected(blurLogicalRects[b]);
+                if (!hit.isEmpty()) {
+                    fbDamageLogical.add(hit);
+                    blurStep1.add(hit);
+                }
             }
         }
         for (std::size_t s = 0; s < blurStep1.size(); ++s) {
             const RectI r = blurStep1[s];
-            const RectI padExpanded = RectI::fromEdges(r.x - padLogical, r.y - padLogical, r.right64() + padLogical,
-                                                       r.bottom64() + padLogical)
+            const RectI padExpanded = RectI::fromEdges(static_cast<std::int64_t>(r.x) - padLogical,
+                                                       static_cast<std::int64_t>(r.y) - padLogical,
+                                                       r.right64() + padLogical, r.bottom64() + padLogical)
                                           .intersected(outputBounds);
             if (!padExpanded.isEmpty()) {
                 blurPaddingLogical.add(padExpanded);
@@ -744,6 +789,9 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         // off-screen surfaces map their UVs cleanly and scissor clips them.
         RectI geomLogical = e.globalGeometry;
         RectI cutoutLogical = e.cutoutGlobalGeometry;
+        const Transform2DState* activeTr2d = nullptr;
+        double tr2dCx = 0.0;
+        double tr2dCy = 0.0;
         if (e.ghost.isValid()) {
             if (const GhostHot* const gh = compositor.activeGhost(e.ghost)) {
                 const bool hasScale =
@@ -778,10 +826,11 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 const bool hasOffset = (std::abs(tr->curOffsetX) > 1e-3f || std::abs(tr->curOffsetY) > 1e-3f);
                 if (hasScale || hasOffset) {
                     if (const ViewHot* const vh = compositor.views().hot(e.view); vh && !vh->geometry.isEmpty()) {
-                        const double cx =
-                            static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
-                        const double cy =
-                            static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
+                        activeTr2d = tr;
+                        tr2dCx = static_cast<double>(vh->geometry.x) + static_cast<double>(vh->geometry.width) * 0.5;
+                        tr2dCy = static_cast<double>(vh->geometry.y) + static_cast<double>(vh->geometry.height) * 0.5;
+                        const double cx = tr2dCx;
+                        const double cy = tr2dCy;
                         const auto xformRect = [&](const RectI& r) noexcept -> RectI {
                             if (r.isEmpty()) {
                                 return r;
@@ -929,6 +978,56 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                 std::clamp<long>(std::lround(static_cast<double>(e.blur.radiusPx) * oh->fractionalScale), 1, 64));
             if (item.blur.optimizedStaticBackdrop) {
                 outPlan.maxStaticBlurRadiusPx = std::max(outPlan.maxStaticBlurRadiusPx, item.blur.radiusPx);
+            }
+            // Preserve each ext_background_effect_v1 blur rectangle as pairwise-disjoint pixel clips.
+            // Gaps between disconnected rectangles stay unblurred.
+            if (e.surface.isValid()) {
+                if (const SurfaceCold* const sc = compositor.surfaces().cold(e.surface);
+                    sc && !sc->committedRegions.blurRegion.isEmpty()) {
+                    collectBlurLogicalRects(e, e.globalGeometry, blurLogicalRects);
+                    BlurRectList clipPxList;
+                    for (std::size_t b = 0; b < blurLogicalRects.size(); ++b) {
+                        RectI br = blurLogicalRects[b];
+                        if (activeTr2d) {
+                            const double nx0 = tr2dCx + (static_cast<double>(br.x) - tr2dCx) * activeTr2d->curScaleX
+                                + activeTr2d->curOffsetX;
+                            const double ny0 = tr2dCy + (static_cast<double>(br.y) - tr2dCy) * activeTr2d->curScaleY
+                                + activeTr2d->curOffsetY;
+                            const double nx1 = tr2dCx
+                                + (static_cast<double>(br.right64()) - tr2dCx) * activeTr2d->curScaleX
+                                + activeTr2d->curOffsetX;
+                            const double ny1 = tr2dCy
+                                + (static_cast<double>(br.bottom64()) - tr2dCy) * activeTr2d->curScaleY
+                                + activeTr2d->curOffsetY;
+                            br = RectI::fromEdges(static_cast<std::int64_t>(std::lround(nx0)),
+                                                  static_cast<std::int64_t>(std::lround(ny0)),
+                                                  static_cast<std::int64_t>(std::lround(nx1)),
+                                                  static_cast<std::int64_t>(std::lround(ny1)));
+                        }
+                        const RectI rPx = toOutputPx(br).intersected(dstPx);
+                        if (!rPx.isEmpty()) {
+                            clipPxList.add(rPx);
+                        }
+                    }
+                    const auto& checkDamage = (!item.blur.optimizedStaticBackdrop && !outPlan.fbDamageClipsPx.isEmpty())
+                        ? outPlan.fbDamageClipsPx
+                        : outPlan.renderDamagePx;
+                    bool anyClipDamaged = false;
+                    for (std::size_t c = 0; c < clipPxList.size(); ++c) {
+                        if (checkDamage.intersects(clipPxList[c])) {
+                            anyClipDamaged = true;
+                            break;
+                        }
+                    }
+                    if (!anyClipDamaged) {
+                        continue;
+                    }
+                    item.blurClipRectOffset = static_cast<std::uint32_t>(outPlan.blurClipRectsPx.size());
+                    item.blurClipRectCount = static_cast<std::uint32_t>(clipPxList.size());
+                    for (std::size_t c = 0; c < clipPxList.size(); ++c) {
+                        outPlan.blurClipRectsPx.push_back(clipPxList[c]);
+                    }
+                }
             }
             if (e.surface.isValid()) {
                 if (const SurfaceHot* const sh = compositor.surfaces().hot(e.surface); sh && sh->committed.mapped) {
