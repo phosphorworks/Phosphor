@@ -745,6 +745,35 @@ RectI Transform3DState::projectedBounds(const RectI& viewRect) const noexcept
     return projectedBounds(viewRect, viewRect);
 }
 
+bool layerNamespaceMatchesPattern(std::string_view namespaceName, std::string_view pattern) noexcept
+{
+    if (pattern.empty()) {
+        return true;
+    }
+    std::size_t ni = 0;
+    std::size_t pi = 0;
+    std::size_t starPat = std::string_view::npos;
+    std::size_t starName = 0;
+    while (ni < namespaceName.size()) {
+        if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == namespaceName[ni])) {
+            ++ni;
+            ++pi;
+        } else if (pi < pattern.size() && pattern[pi] == '*') {
+            starPat = pi++;
+            starName = ni;
+        } else if (starPat != std::string_view::npos) {
+            pi = starPat + 1;
+            ni = ++starName;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.size() && pattern[pi] == '*') {
+        ++pi;
+    }
+    return pi == pattern.size();
+}
+
 bool WorkspaceStreamState::applyProgress(float evaluatedProgress, bool stillActive) noexcept
 {
     if (mode != WorkspaceStreamMode::SwitchSlide) {
@@ -774,6 +803,66 @@ bool WorkspaceStreamState::step(std::uint64_t nowNs) noexcept
     return applyProgress(easeOutCubic(rawT), true);
 }
 
+bool WorkspaceStreamState::applyOverviewProgress(float evaluatedValue, bool stillActive) noexcept
+{
+    if (!overviewAnimating) {
+        return false;
+    }
+    if (!stillActive) {
+        overviewProgress = std::clamp(overviewTargetProgress, 0.0f, 1.0f);
+        progress = overviewProgress;
+        overviewAnimating = false;
+        if (!overviewActive && mode == WorkspaceStreamMode::Overview) {
+            mode = WorkspaceStreamMode::None;
+        }
+        return false;
+    }
+    const float clamped =
+        std::isfinite(evaluatedValue) ? std::clamp(evaluatedValue, 0.0f, 1.0f) : overviewTargetProgress;
+    overviewProgress = clamped;
+    progress = clamped;
+    ++frameCounter;
+    return true;
+}
+
+bool WorkspaceStreamState::stepOverview(std::uint64_t nowNs) noexcept
+{
+    if (!overviewAnimating) {
+        return false;
+    }
+    if (overviewDurationNs == 0
+        || (nowNs >= overviewStartTimeNs && (nowNs - overviewStartTimeNs) >= overviewDurationNs)) {
+        return applyOverviewProgress(overviewTargetProgress, false);
+    }
+    const float rawT = (nowNs > overviewStartTimeNs)
+        ? static_cast<float>(static_cast<double>(nowNs - overviewStartTimeNs) / static_cast<double>(overviewDurationNs))
+        : 0.0f;
+    const float eased = easeOutCubic(rawT);
+    const float val = lerpF(overviewStartProgress, overviewTargetProgress, eased);
+    return applyOverviewProgress(val, true);
+}
+
+void WorkspaceStreamState::computeOverviewGridDimensions(std::size_t count, std::uint32_t gridRows,
+                                                         std::uint32_t gridCols, std::size_t& outRows,
+                                                         std::size_t& outCols) noexcept
+{
+    if (count == 0) {
+        outRows = 0;
+        outCols = 0;
+        return;
+    }
+    if (gridCols > 0) {
+        outCols = std::max<std::size_t>(1, gridCols);
+        outRows = std::max<std::size_t>(gridRows > 0 ? gridRows : 1, (count + outCols - 1) / outCols);
+    } else if (gridRows > 1) {
+        outRows = gridRows;
+        outCols = std::max<std::size_t>(1, (count + outRows - 1) / outRows);
+    } else {
+        outCols = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(count)))));
+        outRows = (count + outCols - 1) / outCols;
+    }
+}
+
 void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
                                                  const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles,
                                                  std::uint32_t gridRows, std::uint32_t gridCols)
@@ -785,16 +874,7 @@ void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> wo
     const std::size_t count = workspaces.size();
     std::size_t cols = 1;
     std::size_t rows = 1;
-    if (gridCols > 0) {
-        cols = std::max<std::size_t>(1, gridCols);
-        rows = std::max<std::size_t>(gridRows > 0 ? gridRows : 1, (count + cols - 1) / cols);
-    } else if (gridRows > 1) {
-        rows = gridRows;
-        cols = std::max<std::size_t>(1, (count + rows - 1) / rows);
-    } else {
-        cols = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(count)))));
-        rows = (count + cols - 1) / cols;
-    }
+    computeOverviewGridDimensions(count, gridRows, gridCols, rows, cols);
 
     const std::int32_t pad = std::clamp<std::int32_t>(std::min(outputBounds.width, outputBounds.height) / 30, 12, 48);
     const std::int32_t availW =
@@ -828,6 +908,47 @@ void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> wo
         tile.offscreenTargetId = static_cast<std::uint32_t>(i + 1);
         tile.active = (workspaces[i] == activeWorkspace);
         outTiles.push_back(tile);
+    }
+}
+
+void WorkspaceStreamState::interpolateOverviewTiles(std::vector<WorkspaceStreamTile>& tiles,
+                                                    WorkspaceId anchorWorkspace, const RectI& outputBounds,
+                                                    float progress) noexcept
+{
+    const float t = std::clamp(std::isfinite(progress) ? progress : 1.0f, 0.0f, 1.0f);
+    if (tiles.empty() || outputBounds.isEmpty() || t >= 0.999f) {
+        return;
+    }
+    std::size_t anchorIdx = 0;
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+        if (tiles[i].workspace == anchorWorkspace || (!anchorWorkspace.isValid() && tiles[i].active)) {
+            anchorIdx = i;
+            break;
+        }
+    }
+    const WorkspaceStreamTile anchor = tiles[anchorIdx];
+    if (anchor.dstRect.width <= 0 || anchor.dstRect.height <= 0) {
+        return;
+    }
+
+    const double ax = lerpF(static_cast<float>(outputBounds.x), static_cast<float>(anchor.dstRect.x), t);
+    const double ay = lerpF(static_cast<float>(outputBounds.y), static_cast<float>(anchor.dstRect.y), t);
+    const double aw = lerpF(static_cast<float>(outputBounds.width), static_cast<float>(anchor.dstRect.width), t);
+    const double ah = lerpF(static_cast<float>(outputBounds.height), static_cast<float>(anchor.dstRect.height), t);
+    const double scaleRatioX = aw / static_cast<double>(anchor.dstRect.width);
+    const double scaleRatioY = ah / static_cast<double>(anchor.dstRect.height);
+
+    for (WorkspaceStreamTile& tile : tiles) {
+        const double relX = static_cast<double>(tile.dstRect.x - anchor.dstRect.x);
+        const double relY = static_cast<double>(tile.dstRect.y - anchor.dstRect.y);
+        const auto nx = static_cast<std::int32_t>(std::lround(ax + relX * scaleRatioX));
+        const auto ny = static_cast<std::int32_t>(std::lround(ay + relY * scaleRatioY));
+        const auto nw = std::max<std::int32_t>(
+            1, static_cast<std::int32_t>(std::lround(static_cast<double>(tile.dstRect.width) * scaleRatioX)));
+        const auto nh = std::max<std::int32_t>(
+            1, static_cast<std::int32_t>(std::lround(static_cast<double>(tile.dstRect.height) * scaleRatioY)));
+        tile.dstRect = RectI{nx, ny, nw, nh};
+        tile.zoomScale = std::clamp(static_cast<float>(static_cast<double>(tile.zoomScale) * scaleRatioX), 0.10f, 1.0f);
     }
 }
 

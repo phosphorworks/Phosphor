@@ -175,6 +175,7 @@ struct PhosphorConfigData
     AccessibilityState accessibility{};
     PluginsConfig plugins{};
     WorkspaceGridConfig workspaces{};
+    std::vector<LayerRule> layerRules;
 };
 
 /**

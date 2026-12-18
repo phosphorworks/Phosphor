@@ -223,6 +223,9 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
             m_workspaceStream.cubePitchDeg = m_workspaceStream.cubeTargetPitchDeg;
             resetWorkspaceCubeTracks();
         }
+        snapOverviewAnimationToTarget();
+    } else if (m_effectsConfig.workspaceSwitchMs == 0 && m_workspaceStream.overviewAnimating) {
+        snapOverviewAnimationToTarget();
     }
     syncAllBuiltInViewTransformers();
     if (staticCacheBlurChanged) {
@@ -239,6 +242,82 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
     damageAllOutputs();
 }
 
+void Compositor::setLayerRules(std::vector<LayerRule> rules)
+{
+    if (m_layerRules == rules) {
+        return;
+    }
+    m_layerRules = std::move(rules);
+    if (m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        updatePointerAfterGrabOrUnlock(0);
+    }
+    damageAllOutputs();
+}
+
+bool Compositor::resolveLayerOverviewRule(SurfaceId surfaceId, bool& outOverviewBackdrop,
+                                          bool& outHideInOverview) const noexcept
+{
+    outOverviewBackdrop = false;
+    outHideInOverview = false;
+    if (!surfaceId.isValid()) {
+        return false;
+    }
+
+    SurfaceId cur = surfaceId;
+    LayerSurfaceId layerId;
+    for (int depth = 0; depth < 32 && cur.isValid(); ++depth) {
+        const SurfaceHot* const sh = m_surfaces.hot(cur);
+        if (!sh) {
+            break;
+        }
+        if (sh->layerSurface.isValid()) {
+            layerId = sh->layerSurface;
+            break;
+        }
+        if (sh->subsurface.isValid()) {
+            if (const SubsurfaceHot* const sub = m_subsurfaces.hot(sh->subsurface)) {
+                cur = sub->parentSurface;
+                continue;
+            }
+        }
+        if (sh->xdgSurface.isValid()) {
+            if (const XdgSurfaceHot* const xsh = m_xdgSurfaces.hot(sh->xdgSurface); xsh && xsh->popup.isValid()) {
+                if (const XdgPopupHot* const ph = m_xdgPopups.hot(xsh->popup)) {
+                    if (ph->parentLayerSurface.isValid()) {
+                        layerId = ph->parentLayerSurface;
+                        break;
+                    }
+                    if (ph->parentXdgSurface.isValid()) {
+                        if (const XdgSurfaceHot* const parentXsh = m_xdgSurfaces.hot(ph->parentXdgSurface)) {
+                            cur = parentXsh->surface;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    if (!layerId.isValid()) {
+        return false;
+    }
+    const LayerSurfaceCold* const lc = m_layerSurfaces.cold(layerId);
+    if (!lc) {
+        return true;
+    }
+    for (const LayerRule& rule : m_layerRules) {
+        if (layerNamespaceMatchesPattern(lc->namespaceName, rule.namespacePattern)) {
+            if (rule.overviewBackdrop) {
+                outOverviewBackdrop = true;
+            }
+            if (rule.hideInOverview) {
+                outHideInOverview = true;
+            }
+        }
+    }
+    return true;
+}
+
 bool Compositor::hasActiveEffects() const noexcept
 {
     for (const StripScrollState& ss : m_stripScrollStates) {
@@ -253,8 +332,8 @@ bool Compositor::hasActiveEffects() const noexcept
     }
     return !m_transform2Ds.empty() || !m_transform3Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty()
         || !m_wobblyMeshes.empty() || !m_heldMoves.empty() || !m_tabSwitches.empty() || m_desktopPeek.active
-        || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide || m_workspaceStream.cubeYawAnimating
-        || m_workspaceStream.cubePitchAnimating || m_cursorShakeScale > 1.001f;
+        || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide || m_workspaceStream.overviewAnimating
+        || m_workspaceStream.cubeYawAnimating || m_workspaceStream.cubePitchAnimating || m_cursorShakeScale > 1.001f;
 }
 
 float Compositor::nextLegSeed() noexcept
@@ -952,6 +1031,19 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         } else {
             damageAllOutputs();
         }
+    } else if (m_workspaceStream.mode == WorkspaceStreamMode::Overview && m_workspaceStream.overviewAnimating) {
+        float evalProgress = m_workspaceStream.overviewProgress;
+        bool evalActive = false;
+        const bool running = stepMotionTrack(m_workspaceStream.motionTrackId, evalProgress, evalActive)
+            ? m_workspaceStream.applyOverviewProgress(evalProgress, evalActive)
+            : m_workspaceStream.stepOverview(nowNs);
+        if (!running) {
+            destroyMotionTrack(m_workspaceStream.motionTrackId);
+            if (!m_workspaceStream.overviewActive) {
+                updatePointerAfterGrabOrUnlock(0);
+            }
+        }
+        damageAllOutputs();
     } else if (m_workspaceStream.mode == WorkspaceStreamMode::Cube
                || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
         auto stepCubeAxis = [&](float& curVal, float startVal, float targetVal, std::uint64_t& trackId,
@@ -2061,8 +2153,17 @@ void Compositor::clearViewEffects(ViewId viewId)
             damageGlobalRect(targetBounds);
         }
     }
-    if (m_overviewDrag.active && (m_overviewDrag.draggedView == viewId || m_overviewDrag.hoverView == viewId)) {
-        cancelOverviewDrag();
+    if (m_overviewDrag.active) {
+        if (m_overviewDrag.draggedView == viewId) {
+            cancelOverviewDrag();
+        } else if (m_overviewDrag.hoverView == viewId) {
+            m_overviewDrag.hoverView = {};
+            damageAllOutputs();
+        }
+    }
+    if (m_workspaceStream.overviewHoveredView == viewId) {
+        m_workspaceStream.overviewHoveredView = {};
+        damageAllOutputs();
     }
     (void)removePortalsForView(viewId);
     (void)unbindScratchpadsForView(viewId);
@@ -2533,6 +2634,73 @@ bool Compositor::mergeViewOrGroupIntoTarget(ViewId draggedView, ViewId targetVie
     return true;
 }
 
+void Compositor::snapOverviewAnimationToTarget() noexcept
+{
+    if (!m_workspaceStream.overviewAnimating) {
+        return;
+    }
+    destroyMotionTrack(m_workspaceStream.motionTrackId);
+    m_workspaceStream.overviewAnimating = false;
+    m_workspaceStream.overviewProgress = m_workspaceStream.overviewActive ? 1.0f : 0.0f;
+    m_workspaceStream.overviewStartProgress = m_workspaceStream.overviewProgress;
+    m_workspaceStream.overviewTargetProgress = m_workspaceStream.overviewProgress;
+    m_workspaceStream.progress = m_workspaceStream.overviewProgress;
+    if (!m_workspaceStream.overviewActive && m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        m_workspaceStream.mode = WorkspaceStreamMode::None;
+        updatePointerAfterGrabOrUnlock(0);
+    }
+    damageAllOutputs();
+}
+
+void Compositor::resetOverviewState() noexcept
+{
+    m_workspaceStream.overviewActive = false;
+    m_workspaceStream.overviewAnimating = false;
+    m_workspaceStream.overviewProgress = 0.0f;
+    m_workspaceStream.overviewStartProgress = 0.0f;
+    m_workspaceStream.overviewTargetProgress = 0.0f;
+    m_workspaceStream.overviewStartTimeNs = 0;
+    m_workspaceStream.overviewDurationNs = 0;
+    m_workspaceStream.overviewOriginalWorkspace = {};
+    m_workspaceStream.overviewSelectedWorkspace = {};
+    m_workspaceStream.overviewHoveredWorkspace = {};
+    m_workspaceStream.overviewHoveredView = {};
+}
+
+OutputId Compositor::overviewFocusOutput() const noexcept
+{
+    const double px = m_input.pointerX();
+    const double py = m_input.pointerY();
+    if (std::isfinite(px) && std::isfinite(py)) {
+        const auto gx = static_cast<std::int32_t>(std::floor(px));
+        const auto gy = static_cast<std::int32_t>(std::floor(py));
+        for (const OutputId oid : m_outputs.ids()) {
+            if (const OutputHot* const oh = m_outputs.hot(oid);
+                oh && oh->enabled && oh->logicalGeometry.contains(gx, gy)) {
+                return oid;
+            }
+        }
+    }
+    return defaultWorkspaceOutput();
+}
+
+void Compositor::updateOverviewHoverAt(double globalX, double globalY) noexcept
+{
+    if (!m_workspaceStream.overviewActive || m_sessionLocked) {
+        return;
+    }
+    OutputId hoverOut;
+    WorkspaceId hoverWs;
+    ViewId hoverView;
+    std::string hoverTag;
+    (void)hitTestOverviewTarget(globalX, globalY, hoverOut, hoverWs, hoverView, hoverTag);
+    if (hoverWs != m_workspaceStream.overviewHoveredWorkspace || hoverView != m_workspaceStream.overviewHoveredView) {
+        m_workspaceStream.overviewHoveredWorkspace = hoverWs;
+        m_workspaceStream.overviewHoveredView = hoverView;
+        damageAllOutputs();
+    }
+}
+
 void Compositor::setWorkspaceOverview(bool active)
 {
     if (active && m_sessionLocked) {
@@ -2547,16 +2715,66 @@ void Compositor::setWorkspaceOverview(bool active)
     if (!active) {
         cancelOverviewDrag();
     }
-    destroyMotionTrack(m_workspaceStream.motionTrackId);
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
+    const bool wasOverviewMode = (m_workspaceStream.mode == WorkspaceStreamMode::Overview);
+    const float startProgress = wasOverviewMode ? std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f) : 0.0f;
+    const float targetProgress = active ? 1.0f : 0.0f;
+
     m_workspaceStream.overviewActive = active;
-    m_workspaceStream.mode = active ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
-    m_workspaceStream.progress = 1.0f;
+    m_workspaceStream.overviewHoveredWorkspace = {};
+    m_workspaceStream.overviewHoveredView = {};
+    if (active) {
+        const OutputId focusOut = overviewFocusOutput();
+        const WorkspaceId curWs = activeWorkspaceForOutput(focusOut);
+        m_workspaceStream.overviewOriginalWorkspace = curWs;
+        m_workspaceStream.overviewSelectedWorkspace = curWs;
+    } else {
+        m_workspaceStream.overviewOriginalWorkspace = {};
+        m_workspaceStream.overviewSelectedWorkspace = {};
+    }
+
+    const bool animate = m_effectsConfig.animationsEnabled && m_effectsConfig.workspaceSwitchMs > 0
+        && !m_accessibility.reducedMotion && std::abs(targetProgress - startProgress) > 1e-3f;
+
+    if (animate) {
+        const std::uint32_t durMs = m_effectsConfig.workspaceSwitchMs;
+        m_workspaceStream.mode = WorkspaceStreamMode::Overview;
+        m_workspaceStream.overviewStartProgress = startProgress;
+        m_workspaceStream.overviewTargetProgress = targetProgress;
+        m_workspaceStream.overviewProgress = startProgress;
+        m_workspaceStream.progress = startProgress;
+        m_workspaceStream.overviewStartTimeNs = currentMonotonicNs();
+        m_workspaceStream.overviewDurationNs = static_cast<std::uint64_t>(durMs) * 1'000'000ULL;
+        m_workspaceStream.overviewAnimating = true;
+        if (m_motionHooks.onStartValueTrack) {
+            if (wasOverviewMode && m_workspaceStream.motionTrackId != 0 && m_motionHooks.onRetargetTrack
+                && m_motionHooks.onRetargetTrack(m_motionHooks.userData, m_workspaceStream.motionTrackId,
+                                                 static_cast<double>(targetProgress))) {
+                // Reusing in-flight track with velocity preservation.
+            } else {
+                destroyMotionTrack(m_workspaceStream.motionTrackId);
+                m_workspaceStream.motionTrackId =
+                    startMotionValueTrack(OutputId{}, MotionEventKind::WorkspaceOverview, durMs,
+                                          static_cast<double>(startProgress), static_cast<double>(targetProgress));
+            }
+        } else {
+            destroyMotionTrack(m_workspaceStream.motionTrackId);
+        }
+    } else {
+        destroyMotionTrack(m_workspaceStream.motionTrackId);
+        m_workspaceStream.overviewAnimating = false;
+        m_workspaceStream.overviewStartProgress = targetProgress;
+        m_workspaceStream.overviewTargetProgress = targetProgress;
+        m_workspaceStream.overviewProgress = targetProgress;
+        m_workspaceStream.progress = targetProgress;
+        m_workspaceStream.mode = active ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
+    }
+
     if (active) {
         cancelActivePointerGestures(0);
-        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
-    } else {
+        updatePointerAfterGrabOrUnlock(0);
+    } else if (!m_workspaceStream.overviewAnimating) {
         updatePointerAfterGrabOrUnlock(0);
     }
     damageAllOutputs();
@@ -2581,7 +2799,7 @@ void Compositor::setWorkspaceCube(bool active)
     destroyMotionTrack(m_workspaceStream.motionTrackId);
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
-    m_workspaceStream.overviewActive = false;
+    resetOverviewState();
     m_workspaceStream.progress = 1.0f;
 
     if (active) {
@@ -2747,7 +2965,7 @@ void Compositor::setWorkspaceOverview3D(bool active)
     destroyMotionTrack(m_workspaceStream.motionTrackId);
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
-    m_workspaceStream.overviewActive = false;
+    resetOverviewState();
     m_workspaceStream.progress = 1.0f;
 
     if (active) {
@@ -2828,37 +3046,6 @@ bool Compositor::handleWorkspaceStream3DClick(double globalX, double globalY)
         setWorkspaceOverview3D(false);
     }
     return true;
-}
-
-bool Compositor::handleOverviewClick(double globalX, double globalY)
-{
-    if (!m_workspaceStream.overviewActive || !std::isfinite(globalX) || !std::isfinite(globalY)) {
-        return false;
-    }
-    std::vector<WorkspaceStreamTile> tiles;
-    for (const OutputId oid : m_outputs.ids()) {
-        const OutputHot* const oh = m_outputs.hot(oid);
-        if (!oh || !oh->enabled) {
-            continue;
-        }
-        if (!oh->logicalGeometry.contains(static_cast<std::int32_t>(std::floor(globalX)),
-                                          static_cast<std::int32_t>(std::floor(globalY)))) {
-            continue;
-        }
-        const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(oid);
-        const WorkspaceId outActiveWs = activeWorkspaceForOutput(oid);
-        WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
-                                                    m_workspaceGrid.rows, m_workspaceGrid.columns);
-        for (const WorkspaceStreamTile& tile : tiles) {
-            if (tile.dstRect.contains(static_cast<std::int32_t>(std::floor(globalX)),
-                                      static_cast<std::int32_t>(std::floor(globalY)))) {
-                setWorkspaceOverview(false);
-                (void)activateWorkspace(tile.workspace, oid);
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 void Compositor::markStaticBackdropDirty() noexcept
@@ -3832,7 +4019,23 @@ void Compositor::appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
 void Compositor::cancelOverviewDrag() noexcept
 {
     if (m_overviewDrag.active) {
+        const std::uint32_t triggerButton = m_overviewDrag.triggerButton;
         m_overviewDrag = OverviewDragState{};
+        if (triggerButton != 0) {
+            const auto& pressedButtons = m_input.pressedButtons();
+            if (std::find(pressedButtons.begin(), pressedButtons.end(), triggerButton) != pressedButtons.end()) {
+                bool alreadyTracked = false;
+                for (std::uint8_t i = 0; i < m_ssdConsumedButtonCount; ++i) {
+                    if (m_ssdConsumedButtons[i] == triggerButton) {
+                        alreadyTracked = true;
+                        break;
+                    }
+                }
+                if (!alreadyTracked && m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                    m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = triggerButton;
+                }
+            }
+        }
         damageAllOutputs();
     }
 }
@@ -3865,7 +4068,8 @@ bool Compositor::computeOverviewTagPills(OutputId outputId, std::vector<Overview
         totalW += w + (i > 0 ? kPillGap : 0);
     }
     std::int32_t x = oh->logicalGeometry.x + std::max<std::int32_t>(12, (oh->logicalGeometry.width - totalW) / 2);
-    const std::int32_t y = oh->logicalGeometry.y + kTopMargin;
+    const std::int32_t topBaseY = !oh->usableArea.isEmpty() ? oh->usableArea.y : oh->logicalGeometry.y;
+    const std::int32_t y = topBaseY + kTopMargin;
     for (std::size_t i = 0; i < maxPills; ++i) {
         if (x + widths[i] > oh->logicalGeometry.right() - 12) {
             break;
@@ -3909,6 +4113,8 @@ bool Compositor::hitTestOverviewTarget(double globalX, double globalY, OutputId&
         const WorkspaceId outActiveWs = activeWorkspaceForOutput(oid);
         WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
                                                     m_workspaceGrid.rows, m_workspaceGrid.columns);
+        WorkspaceStreamState::interpolateOverviewTiles(tiles, outActiveWs, oh->logicalGeometry,
+                                                       m_workspaceStream.overviewProgress);
         for (const WorkspaceStreamTile& tile : tiles) {
             if (!tile.dstRect.contains(px, py)) {
                 continue;
@@ -4155,9 +4361,12 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     }
 
     std::vector<WorkspaceStreamTile> tiles;
-    if (m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+    const bool isOverview = (m_workspaceStream.mode == WorkspaceStreamMode::Overview);
+    const float overviewT = isOverview ? std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f) : 1.0f;
+    if (isOverview) {
         WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
                                                     m_workspaceGrid.rows, m_workspaceGrid.columns);
+        WorkspaceStreamState::interpolateOverviewTiles(tiles, outActiveWs, oh->logicalGeometry, overviewT);
     } else if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
         m_workspaceStream.computeSwitchSlideLayout(oh->logicalGeometry, tiles);
     }
@@ -4165,7 +4374,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         return;
     }
 
-    // Emit one offscreen pass per workspace tile scaled by tile.zoomScale (Wayfire render-scale rule).
+    // Emit one offscreen pass per visible workspace tile scaled by tile.zoomScale (Wayfire render-scale rule).
     // Assign FramePlan-unique offscreenTargetId values so multi-output frames never collide.
     auto bgEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
     auto bottomEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
@@ -4176,15 +4385,41 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         m_scene.flatten(m_layerBottom, oh->logicalGeometry, bottomEntries);
     }
 
+    auto tileBgEntries = arena.makeVector<DrawListEntry>(bgEntries.size());
+    auto tileBottomEntries = arena.makeVector<DrawListEntry>(bottomEntries.size());
+    if (isOverview) {
+        for (const DrawListEntry& e : bgEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            (void)resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
+            if (!isBackdrop && !hideInOverview) {
+                tileBgEntries.push_back(e);
+            }
+        }
+        for (const DrawListEntry& e : bottomEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            (void)resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
+            if (!isBackdrop && !hideInOverview) {
+                tileBottomEntries.push_back(e);
+            }
+        }
+    }
+
     auto childEntries = arena.makeVector<DrawListEntry>(32);
     for (WorkspaceStreamTile& tile : tiles) {
+        if (isOverview && !tile.dstRect.intersects(oh->logicalGeometry)) {
+            tile.offscreenTargetId = 0;
+            continue;
+        }
         const std::int32_t rtW =
             std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(oh->pixelWidth * tile.zoomScale)));
         const std::int32_t rtH =
             std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(oh->pixelHeight * tile.zoomScale)));
         const double effScale = oh->fractionalScale * static_cast<double>(tile.zoomScale);
         tile.offscreenTargetId = emitWorkspaceOffscreenPass(
-            tile.workspace, rtW, rtH, effScale, PassStageKind::WorkspaceStream, bgEntries, bottomEntries, childEntries);
+            tile.workspace, rtW, rtH, effScale, PassStageKind::WorkspaceStream, isOverview ? tileBgEntries : bgEntries,
+            isOverview ? tileBottomEntries : bottomEntries, childEntries);
     }
 
     // Build final output pass compositing the workspace stream tiles.
@@ -4202,12 +4437,89 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     outPass.clearDamagePx.add(fullPx);
     outPass.needsBackgroundClear = true;
 
-    const bool isOverview = (m_workspaceStream.mode == WorkspaceStreamMode::Overview);
+    auto topEntries = arena.makeVector<DrawListEntry>(isOverview ? m_scene.nodeCount() : 0);
+    auto ovEntries = arena.makeVector<DrawListEntry>(isOverview ? m_scene.nodeCount() : 0);
+    if (isOverview) {
+        if (m_layerTop.isValid()) {
+            m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
+        }
+        if (m_layerOverlay.isValid()) {
+            m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
+        }
+
+        // Render BACKGROUND, BOTTOM, and explicit overviewBackdrop layer-shell surfaces behind the workspace grid.
+        for (const DrawListEntry& e : bgEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            (void)resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
+            if (hideInOverview
+                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
+                continue;
+            }
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  outPass.draws);
+        }
+        for (const DrawListEntry& e : bottomEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            (void)resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
+            if (hideInOverview
+                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
+                continue;
+            }
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  outPass.draws);
+        }
+        for (const DrawListEntry& e : topEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            if (!resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview) || !isBackdrop || hideInOverview
+                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
+                continue;
+            }
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  outPass.draws);
+        }
+        for (const DrawListEntry& e : ovEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            if (!resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview) || !isBackdrop || hideInOverview
+                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
+                continue;
+            }
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  outPass.draws);
+        }
+        if (overviewT > 0.001f) {
+            QuadDrawItem scrim;
+            scrim.op = DrawOpKind::SolidRect;
+            scrim.dstPixels = fullPx;
+            scrim.colorRgba = {0.03f, 0.04f, 0.07f, 1.0f};
+            scrim.opacity = 0.42f * overviewT;
+            scrim.opaque = false;
+            outPass.draws.push_back(scrim);
+        }
+    }
+
     if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide && tiles.size() >= 2) {
         outPass.transitionFromTargetId = tiles[0].offscreenTargetId;
         outPass.transitionToTargetId = tiles[1].offscreenTargetId;
     }
+
+    WorkspaceId selectedWs = outActiveWs;
+    if (isOverview && m_workspaceStream.overviewSelectedWorkspace.isValid()) {
+        for (const WorkspaceId wid : outWorkspaces) {
+            if (wid == m_workspaceStream.overviewSelectedWorkspace) {
+                selectedWs = wid;
+                break;
+            }
+        }
+    }
+
     for (const WorkspaceStreamTile& tile : tiles) {
+        if (tile.offscreenTargetId == 0) {
+            continue;
+        }
         // Compute unclamped pixel coordinates so SwitchSlide tiles slide smoothly off-screen
         // under hardware scissor clipping instead of squishing against output edges.
         const double sx = static_cast<double>(tile.dstRect.x - oh->logicalGeometry.x) * oh->fractionalScale;
@@ -4220,18 +4532,29 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         if (tilePx.isEmpty() || !tilePx.intersects(fullPx)) {
             continue;
         }
-        if (isOverview
-            && (tile.active || (m_overviewDrag.dragging && m_overviewDrag.hoverWorkspace == tile.workspace))) {
-            const bool isDropTarget = (m_overviewDrag.dragging && m_overviewDrag.hoverWorkspace == tile.workspace);
+        const bool isDropTarget =
+            isOverview && m_overviewDrag.dragging && m_overviewDrag.hoverWorkspace == tile.workspace;
+        const bool isSelectedTile = isOverview && (tile.workspace == selectedWs);
+        const bool isHoveredTile =
+            isOverview && !m_overviewDrag.dragging && m_workspaceStream.overviewHoveredWorkspace == tile.workspace;
+        if (isOverview && overviewT > 0.05f && (isDropTarget || isSelectedTile || isHoveredTile)) {
             const std::int32_t pad =
                 std::max<std::int32_t>(2, static_cast<std::int32_t>(std::lround(3.0 * oh->fractionalScale)));
             QuadDrawItem border;
             border.op = DrawOpKind::SolidRect;
             border.dstPixels = RectI{tilePx.x - pad, tilePx.y - pad, tilePx.width + 2 * pad, tilePx.height + 2 * pad};
             border.cutoutPixels = tilePx;
-            border.colorRgba = isDropTarget ? std::array<float, 4>{0.34f, 0.84f, 0.66f, 1.0f}
-                                            : std::array<float, 4>{0.48f, 0.64f, 0.97f, 1.0f};
-            const auto r = static_cast<std::uint16_t>(std::lround(10.0 * oh->fractionalScale));
+            if (isDropTarget) {
+                border.colorRgba = {0.34f, 0.84f, 0.66f, 1.0f};
+                border.opacity = overviewT;
+            } else if (isSelectedTile) {
+                border.colorRgba = {0.48f, 0.64f, 0.97f, 1.0f};
+                border.opacity = overviewT;
+            } else {
+                border.colorRgba = {0.72f, 0.82f, 0.98f, 1.0f};
+                border.opacity = 0.78f * overviewT;
+            }
+            const auto r = static_cast<std::uint16_t>(std::lround(10.0 * oh->fractionalScale * overviewT));
             border.cornerRadiiPx = {r, r, r, r};
             border.cutoutCornerRadiiPx = {r, r, r, r};
             border.opaque = false;
@@ -4244,42 +4567,90 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         tileItem.dstPixels = tilePx;
         tileItem.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
         tileItem.opacity = 1.0f;
-        tileItem.opaque = !isOverview;
-        if (isOverview) {
-            const auto r = static_cast<std::uint16_t>(std::lround(8.0 * oh->fractionalScale));
+        tileItem.opaque = !isOverview || overviewT < 0.001f;
+        if (isOverview && overviewT > 0.001f) {
+            const auto r = static_cast<std::uint16_t>(std::lround(8.0 * oh->fractionalScale * overviewT));
             tileItem.cornerRadiiPx = {r, r, r, r};
         }
         outPass.draws.push_back(tileItem);
+
+        if (isOverview && overviewT > 0.05f && !m_overviewDrag.dragging
+            && m_workspaceStream.overviewHoveredWorkspace == tile.workspace
+            && m_workspaceStream.overviewHoveredView.isValid()) {
+            const ViewHot* const hvh = m_views.hot(m_workspaceStream.overviewHoveredView);
+            const RectI winFrame = (hvh && hvh->mapped && !hvh->minimized
+                                    && isViewOnWorkspace(m_workspaceStream.overviewHoveredView, tile.workspace))
+                ? viewFrameGeometry(m_workspaceStream.overviewHoveredView)
+                : RectI{};
+            if (!winFrame.isEmpty() && tile.zoomScale > 1e-4f) {
+                const double wx0 = static_cast<double>(tile.dstRect.x)
+                    + static_cast<double>(winFrame.x - oh->logicalGeometry.x) * static_cast<double>(tile.zoomScale);
+                const double wy0 = static_cast<double>(tile.dstRect.y)
+                    + static_cast<double>(winFrame.y - oh->logicalGeometry.y) * static_cast<double>(tile.zoomScale);
+                const double wx1 = static_cast<double>(tile.dstRect.x)
+                    + static_cast<double>(winFrame.right64() - oh->logicalGeometry.x)
+                        * static_cast<double>(tile.zoomScale);
+                const double wy1 = static_cast<double>(tile.dstRect.y)
+                    + static_cast<double>(winFrame.bottom64() - oh->logicalGeometry.y)
+                        * static_cast<double>(tile.zoomScale);
+                const RectI cardPx =
+                    RectI::fromEdges(
+                        static_cast<std::int64_t>(std::lround((wx0 - oh->logicalGeometry.x) * oh->fractionalScale)),
+                        static_cast<std::int64_t>(std::lround((wy0 - oh->logicalGeometry.y) * oh->fractionalScale)),
+                        static_cast<std::int64_t>(std::lround((wx1 - oh->logicalGeometry.x) * oh->fractionalScale)),
+                        static_cast<std::int64_t>(std::lround((wy1 - oh->logicalGeometry.y) * oh->fractionalScale)))
+                        .intersected(tilePx);
+                if (!cardPx.isEmpty()) {
+                    const std::int32_t pad =
+                        std::max<std::int32_t>(2, static_cast<std::int32_t>(std::lround(2.0 * oh->fractionalScale)));
+                    QuadDrawItem cardBorder;
+                    cardBorder.op = DrawOpKind::SolidRect;
+                    cardBorder.dstPixels =
+                        RectI{cardPx.x - pad, cardPx.y - pad, cardPx.width + 2 * pad, cardPx.height + 2 * pad}
+                            .intersected(tilePx);
+                    cardBorder.cutoutPixels = cardPx;
+                    cardBorder.colorRgba = {0.82f, 0.90f, 1.0f, 1.0f};
+                    cardBorder.opacity = 0.90f * overviewT;
+                    const auto cr = static_cast<std::uint16_t>(std::lround(6.0 * oh->fractionalScale * overviewT));
+                    cardBorder.cornerRadiiPx = {cr, cr, cr, cr};
+                    cardBorder.cutoutCornerRadiiPx = {cr, cr, cr, cr};
+                    cardBorder.opaque = false;
+                    outPass.draws.push_back(cardBorder);
+                }
+            }
+        }
     }
 
-    // Overview tag drop dock pills and zero-copy live dragged window thumbnail.
+    // Overview tag drop dock pills, zero-copy live dragged window thumbnail, and TOP/OVERLAY shell chrome.
     if (isOverview) {
-        std::vector<OverviewTagPill> pills;
-        if (computeOverviewTagPills(outputId, pills)) {
-            const auto pillRad =
-                static_cast<std::uint16_t>(std::clamp<long>(std::lround(12.0 * oh->fractionalScale), 0, 65535));
-            for (const OverviewTagPill& pill : pills) {
-                const RectI pillPx = logicalToOutputPixels(pill.rect, oh->logicalGeometry, oh->pixelWidth,
-                                                           oh->pixelHeight, oh->fractionalScale, false);
-                if (pillPx.isEmpty()) {
-                    continue;
+        if (overviewT > 0.05f) {
+            std::vector<OverviewTagPill> pills;
+            if (computeOverviewTagPills(outputId, pills)) {
+                const auto pillRad =
+                    static_cast<std::uint16_t>(std::clamp<long>(std::lround(12.0 * oh->fractionalScale), 0, 65535));
+                for (const OverviewTagPill& pill : pills) {
+                    const RectI pillPx = logicalToOutputPixels(pill.rect, oh->logicalGeometry, oh->pixelWidth,
+                                                               oh->pixelHeight, oh->fractionalScale, false);
+                    if (pillPx.isEmpty()) {
+                        continue;
+                    }
+                    const bool hovered = (m_overviewDrag.dragging && m_overviewDrag.hoverTag == pill.tag);
+                    QuadDrawItem pillDraw;
+                    pillDraw.op = DrawOpKind::SolidRect;
+                    pillDraw.dstPixels = pillPx;
+                    pillDraw.cornerRadiiPx = {pillRad, pillRad, pillRad, pillRad};
+                    pillDraw.colorRgba = hovered ? std::array<float, 4>{0.26f, 0.78f, 0.58f, 1.0f}
+                                                 : std::array<float, 4>{0.14f, 0.17f, 0.26f, 1.0f};
+                    pillDraw.opacity = (hovered ? 0.95f : 0.88f) * overviewT;
+                    pillDraw.opaque = false;
+                    outPass.draws.push_back(pillDraw);
                 }
-                const bool hovered = (m_overviewDrag.dragging && m_overviewDrag.hoverTag == pill.tag);
-                QuadDrawItem pillDraw;
-                pillDraw.op = DrawOpKind::SolidRect;
-                pillDraw.dstPixels = pillPx;
-                pillDraw.cornerRadiiPx = {pillRad, pillRad, pillRad, pillRad};
-                pillDraw.colorRgba = hovered ? std::array<float, 4>{0.26f, 0.78f, 0.58f, 0.95f}
-                                             : std::array<float, 4>{0.14f, 0.17f, 0.26f, 0.88f};
-                pillDraw.opacity = 1.0f;
-                pillDraw.opaque = false;
-                outPass.draws.push_back(pillDraw);
             }
         }
         if (m_overviewDrag.dragging && m_overviewDrag.draggedView.isValid()) {
             const ViewHot* const dvh = m_views.hot(m_overviewDrag.draggedView);
             const SurfaceHot* const dsh = (dvh && dvh->surface.isValid()) ? m_surfaces.hot(dvh->surface) : nullptr;
-            if (dvh && dvh->mapped && dsh && dsh->committed.mapped) {
+            if (dvh && dvh->mapped && !dvh->minimized && dsh && dsh->committed.mapped) {
                 constexpr std::int32_t kThumbW = 240;
                 constexpr std::int32_t kThumbH = 150;
                 const RectI thumbLogical{
@@ -4306,6 +4677,31 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                     }
                 }
             }
+        }
+
+        // Keep TOP and OVERLAY layer-shell surfaces (shell bar, popouts, OSDs) visible above overview
+        // unless moved to overviewBackdrop or hidden by a LayerRule. Skip non-layer surfaces such as XWayland OR.
+        for (const DrawListEntry& e : topEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            const bool isLayerSurf = resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
+            if ((e.surface.isValid() && !isLayerSurf) || isBackdrop || hideInOverview
+                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
+                continue;
+            }
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  outPass.draws);
+        }
+        for (const DrawListEntry& e : ovEntries) {
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            const bool isLayerSurf = resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
+            if ((e.surface.isValid() && !isLayerSurf) || isBackdrop || hideInOverview
+                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
+                continue;
+            }
+            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
+                                  outPass.draws);
         }
     }
 

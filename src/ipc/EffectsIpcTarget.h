@@ -44,6 +44,7 @@ public:
     Q_INVOKABLE bool reloadRules();
     Q_INVOKABLE bool setOverview(bool active);
     Q_INVOKABLE bool toggleOverview();
+    Q_INVOKABLE QVariantMap overviewState();
     Q_INVOKABLE bool setWobbly(bool enabled);
     Q_INVOKABLE bool setAnimations(bool enabled);
     Q_INVOKABLE bool setBlur(bool enabled, int radiusPx = -1, double strength = -1.0);

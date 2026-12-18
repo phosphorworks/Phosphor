@@ -1395,3 +1395,43 @@ set_property(TEST test_touchpad_gestures APPEND PROPERTY ENVIRONMENT_MODIFICATIO
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_native_overview
+    test_native_overview.cpp
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+)
+add_dependencies(test_native_overview phosphor_wayland_backend)
+target_include_directories(test_native_overview
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_native_overview
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_gpu
+        phosphor_session
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_native_overview PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_native_overview COMMAND test_native_overview)
+phosphor_configure_test_properties(test_native_overview)
+set_property(TEST test_native_overview APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_native_overview/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_native_overview APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

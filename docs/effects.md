@@ -47,11 +47,13 @@ Phosphor excludes views with active non-opaque transformers from opaque occlusio
 
 ## Workspace streams
 
-Workspace overview (`effects.setOverview`) and animated workspace switches (`workspaceSwitchMs`) render each participating workspace into a pooled offscreen render target scaled by its tile zoom factor. Phosphor then composites the tiles onto the output framebuffer. Clicking a tile in overview exits overview and activates that workspace.
+Workspace overview (`effects.setOverview`) and animated workspace switches (`workspaceSwitchMs`) render each participating workspace into a pooled offscreen render target scaled by its tile zoom factor. Phosphor animates overview entry and exit smoothly and completes immediately when reduced motion or a zero duration is active.
+
+Inside overview, Phosphor intercepts navigation keys (`Escape`, arrow keys, `Tab`, `Shift+Tab`, `Return`, `Space`, and unmodified `1` to `9`). Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the zoomed tiles. `BACKGROUND` and `BOTTOM` layer surfaces render behind the tiles with a dim scrim.
 
 ## Configuration
 
-Set effect options under the `"effects"` object in `$XDG_CONFIG_HOME/phosphor/config.json`:
+Set effect options under the `"effects"` object and per-namespace layer-shell overview rules under the `"layerRules"` array in `$XDG_CONFIG_HOME/phosphor/config.json`:
 
 ```json
 {
@@ -71,9 +73,15 @@ Set effect options under the `"effects"` object in `$XDG_CONFIG_HOME/phosphor/co
     "layoutTransitionMs": 200,
     "workspaceSwitchMs": 250,
     "windowAnimMs": 180
-  }
+  },
+  "layerRules": [
+    { "namespace": "shell-backdrop", "overviewBackdrop": true },
+    { "namespace": "shell-osd*", "hideInOverview": true }
+  ]
 }
 ```
+
+Each `layerRules` entry requires a non-empty `namespace` string (1 to 128 characters, supporting `*` and `?` wildcards). Set `overviewBackdrop` to place matching layer surfaces behind zoomed overview tiles. Set `hideInOverview` to hide matching layer surfaces while overview is active.
 
 ## IPC verbs
 
@@ -84,6 +92,7 @@ Drive effects at runtime through `phosphorctl` on the `effects` target:
 | `phosphorctl call effects.status` | Return active effect settings, overview state, and tab group count. |
 | `phosphorctl call effects.setOverview --arg active=true` | Enter or exit workspace overview mode. |
 | `phosphorctl call effects.toggleOverview` | Toggle workspace overview mode. |
+| `phosphorctl call effects.overviewState` | Return active overview status, zoom progress, and selected or hovered targets. |
 | `phosphorctl call effects.setWobbly --arg enabled=true` | Enable or disable wobbly window physics. |
 | `phosphorctl call effects.setAnimations --arg enabled=true` | Enable or disable view and workspace animations. |
 | `phosphorctl call effects.setBlur --arg enabled=true --arg radiusPx=12 --arg strength=1.0` | Configure blur enable state, radius in pixels, and strength. |
@@ -110,6 +119,7 @@ Phosphor broadcasts `effects.overviewChanged(bool)` and `effects.tabGroupsChange
 | `layoutTransitionMs` | 0 to 2000 ms | Phosphor clamps values to the nearest bound. A value of 0 disables layout crossfades. |
 | `workspaceSwitchMs` | 0 to 2000 ms | Phosphor clamps values to the nearest bound. A value of 0 disables workspace slide streams. |
 | `windowAnimMs` | 0 to 2000 ms | Phosphor clamps values to the nearest bound. A value of 0 disables window open animations. |
+| `layerRules[].namespace` | 1 to 128 characters | Phosphor ignores entries with an empty or oversized namespace and logs a warning. |
 
 ## Troubleshooting
 

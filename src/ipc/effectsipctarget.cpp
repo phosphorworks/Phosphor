@@ -92,7 +92,22 @@ QVariantMap EffectsIpcTarget::status()
     out.insert(QStringLiteral("layoutTransitionMs"), static_cast<int>(cfg.layoutTransitionMs));
     out.insert(QStringLiteral("workspaceSwitchMs"), static_cast<int>(cfg.workspaceSwitchMs));
     out.insert(QStringLiteral("windowAnimMs"), static_cast<int>(cfg.windowAnimMs));
+    const WorkspaceStreamState& ws = m_compositor->workspaceStream();
     out.insert(QStringLiteral("overviewActive"), m_compositor->isWorkspaceOverview());
+    out.insert(QStringLiteral("overviewProgress"), static_cast<double>(ws.overviewProgress));
+    out.insert(QStringLiteral("overviewAnimating"), ws.overviewAnimating);
+    const WorkspaceId selectedWs = (m_compositor->isWorkspaceOverview() && ws.overviewSelectedWorkspace.isValid()
+                                    && m_compositor->workspaces().alive(ws.overviewSelectedWorkspace))
+        ? ws.overviewSelectedWorkspace
+        : m_compositor->activeWorkspace();
+    if (selectedWs.isValid()) {
+        if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(selectedWs)) {
+            out.insert(QStringLiteral("selectedWorkspace"), QString::fromStdString(wc->uuid));
+        }
+        if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(selectedWs)) {
+            out.insert(QStringLiteral("selectedWorkspaceNumber"), static_cast<int>(wh->number));
+        }
+    }
     out.insert(QStringLiteral("activeEffects"), m_compositor->hasActiveEffects());
     out.insert(QStringLiteral("reducedMotion"), m_compositor->isReducedMotion());
     out.insert(QStringLiteral("tabGroupCount"), static_cast<int>(m_compositor->tabGroups().size()));
@@ -217,6 +232,59 @@ bool EffectsIpcTarget::toggleOverview()
     }
     m_compositor->setWorkspaceOverview(!m_compositor->isWorkspaceOverview());
     return m_compositor->isWorkspaceOverview();
+}
+
+QVariantMap EffectsIpcTarget::overviewState()
+{
+    QVariantMap out;
+    if (!m_compositor) {
+        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+        return out;
+    }
+    const WorkspaceStreamState& ws = m_compositor->workspaceStream();
+    const bool active = m_compositor->isWorkspaceOverview();
+    out.insert(QStringLiteral("active"), active);
+    out.insert(QStringLiteral("overviewActive"), active);
+    out.insert(QStringLiteral("progress"), static_cast<double>(ws.overviewProgress));
+    out.insert(QStringLiteral("overviewProgress"), static_cast<double>(ws.overviewProgress));
+    out.insert(QStringLiteral("animating"), ws.overviewAnimating);
+
+    const WorkspaceId selectedWs = (active && ws.overviewSelectedWorkspace.isValid()
+                                    && m_compositor->workspaces().alive(ws.overviewSelectedWorkspace))
+        ? ws.overviewSelectedWorkspace
+        : m_compositor->activeWorkspace();
+    QString selectedUuid;
+    QString selectedName;
+    int selectedNumber = 0;
+    if (selectedWs.isValid()) {
+        if (const WorkspaceCold* const wc = m_compositor->workspaces().cold(selectedWs)) {
+            selectedUuid = QString::fromStdString(wc->uuid);
+            selectedName = QString::fromStdString(wc->name);
+        }
+        if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(selectedWs)) {
+            selectedNumber = static_cast<int>(wh->number);
+        }
+    }
+    out.insert(QStringLiteral("selectedWorkspace"), selectedUuid);
+    out.insert(QStringLiteral("selectedWorkspaceName"), selectedName);
+    out.insert(QStringLiteral("selectedWorkspaceNumber"), selectedNumber);
+
+    QString hoveredUuid;
+    if (ws.overviewHoveredWorkspace.isValid()) {
+        if (const WorkspaceCold* const hwc = m_compositor->workspaces().cold(ws.overviewHoveredWorkspace)) {
+            hoveredUuid = QString::fromStdString(hwc->uuid);
+        }
+    }
+    out.insert(QStringLiteral("hoveredWorkspace"), hoveredUuid);
+
+    QString hoveredWinId;
+    if (ws.overviewHoveredView.isValid()) {
+        if (const ViewCold* const hvc = m_compositor->views().cold(ws.overviewHoveredView)) {
+            hoveredWinId = QString::fromStdString(hvc->stableId);
+        }
+    }
+    out.insert(QStringLiteral("hoveredWindowId"), hoveredWinId);
+    return out;
 }
 
 bool EffectsIpcTarget::setWobbly(bool enabled)
