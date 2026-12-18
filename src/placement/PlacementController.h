@@ -194,6 +194,9 @@ public:
         return m_ruleSet.count();
     }
 
+    /// Return true when tiling or scrolling placement manages @p id instead of floating clamping.
+    [[nodiscard]] bool isViewManagedByPlacement(ViewId id) const;
+
     /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
     void reloadWindowRules();
 
@@ -258,6 +261,7 @@ private:
     static void cbViewFocusChanged(void* userData, ViewId id);
     static void cbViewMetadataChanged(void* userData, ViewId id);
     static void cbViewStateChanged(void* userData, ViewId id);
+    static bool cbIsViewManagedByPlacement(void* userData, ViewId id);
     static bool cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                         const RectI& startGeometry);
     static void cbViewMoveResizeUpdated(void* userData, ViewId id, bool isResize, std::uint32_t edges, double pointerX,
