@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Phosphor {
@@ -594,6 +595,19 @@ struct StripScrollState
     bool active = false;
 };
 
+/// Per-namespace rule controlling wlr-layer-shell surface presentation in workspace overview (workspace#151).
+struct LayerRule
+{
+    std::string namespacePattern; ///< Exact namespace match or '*'/'?' wildcard glob (empty matches all namespaces)
+    bool overviewBackdrop = false; ///< Render matching layer surface behind zoomed overview workspace tiles
+    bool hideInOverview = false; ///< Hide matching layer surface while workspace overview is active
+
+    [[nodiscard]] bool operator==(const LayerRule&) const noexcept = default;
+};
+
+/// Return true when @p namespaceName matches @p pattern using '*' and '?' wildcards. Empty pattern matches all.
+[[nodiscard]] bool layerNamespaceMatchesPattern(std::string_view namespaceName, std::string_view pattern) noexcept;
+
 /// Active workspace stream mode (workspace#6 item 12, #32 Section 3 & #116).
 enum class WorkspaceStreamMode : std::uint8_t {
     None = 0,
@@ -643,6 +657,18 @@ struct WorkspaceStreamState
     std::int32_t frameCounter = 0;
     bool overviewActive = false;
 
+    // Smooth zoom animation and interactive focus/hover state for native Overview (workspace#151).
+    WorkspaceId overviewOriginalWorkspace; ///< Active workspace when overview opened (for Escape restore)
+    WorkspaceId overviewSelectedWorkspace; ///< Keyboard-focused workspace tile inside overview
+    WorkspaceId overviewHoveredWorkspace; ///< Pointer-hovered workspace tile inside overview
+    ViewId overviewHoveredView; ///< Pointer-hovered window card inside an overview tile
+    float overviewProgress = 0.0f; ///< Smooth zoom progress: 0.0 = desktop, 1.0 = overview grid
+    float overviewStartProgress = 0.0f; ///< Starting progress of the active overview animation leg
+    float overviewTargetProgress = 0.0f; ///< Target progress (1.0 when opening, 0.0 when closing)
+    std::uint64_t overviewStartTimeNs = 0; ///< Fallback leg start timestamp
+    std::uint64_t overviewDurationNs = 0; ///< Fallback leg duration
+    bool overviewAnimating = false; ///< True while overview zoom enter/exit animation is in flight
+
     float cubeYawDeg = 0.0f;
     float cubePitchDeg = 0.0f;
     float cubeZoom = 0.78f;
@@ -669,11 +695,25 @@ struct WorkspaceStreamState
     /// Apply externally evaluated curve/spring progress from MotionHooks.
     bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
 
+    /// Advance overview zoom animation to @p nowNs (fallback when MotionHooks is absent). Returns true while animating.
+    bool stepOverview(std::uint64_t nowNs) noexcept;
+
+    /// Apply externally evaluated overview progress value in [0, 1] from MotionHooks. Returns true while animating.
+    bool applyOverviewProgress(float evaluatedValue, bool stillActive) noexcept;
+
+    /// Compute overview grid row/column dimensions matching computeOverviewLayout.
+    static void computeOverviewGridDimensions(std::size_t count, std::uint32_t gridRows, std::uint32_t gridCols,
+                                              std::size_t& outRows, std::size_t& outCols) noexcept;
+
     /// Compute overview grid tiles and zoom scale for @p workspaces inside @p outputBounds.
     /// When @p gridRows > 0 (or @p gridCols > 0), lays out tiles using those grid dimensions.
     static void computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
                                       const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles,
                                       std::uint32_t gridRows = 0, std::uint32_t gridCols = 0);
+
+    /// Interpolate overview grid tiles between full-screen @p anchorWorkspace (progress = 0) and grid (progress = 1).
+    static void interpolateOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, WorkspaceId anchorWorkspace,
+                                         const RectI& outputBounds, float progress) noexcept;
 
     /// Compute 1D or 2D slide tiles for an active SwitchSlide stream.
     void computeSwitchSlideLayout(const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles) const;

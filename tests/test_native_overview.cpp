@@ -1,0 +1,1423 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <backend/HeadlessBackend.h>
+#include <config/PhosphorConfig.h>
+#include <core/Compositor.h>
+#include <gpu/GpuDevice.h>
+#include <gpu/MotionRuntime.h>
+#include <gpu/Renderer.h>
+#include <ipc/EffectsIpcTarget.h>
+
+#include <PhosphorIpc/IpcRouter.h>
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
+#define namespace namespace_
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#include "xdg-shell-client-protocol.h"
+#include <wayland-client.h>
+
+#include <QColor>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalSocket>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QString>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QVariantList>
+#include <QVariantMap>
+#include <QtPlugin>
+
+Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <memory>
+#include <poll.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace Phosphor;
+
+struct ScopedTestEnv
+{
+    QTemporaryDir dir;
+    struct SavedVar
+    {
+        QByteArray name;
+        QByteArray value;
+        bool wasSet = false;
+    };
+    std::vector<SavedVar> saved;
+
+    ScopedTestEnv()
+    {
+        if (!dir.isValid()) {
+            return;
+        }
+        const QString runtime = dir.path() + QStringLiteral("/runtime");
+        const QString config = dir.path() + QStringLiteral("/config");
+        const QString data = dir.path() + QStringLiteral("/data");
+        const QString cache = dir.path() + QStringLiteral("/cache");
+        QDir().mkpath(runtime);
+        QDir().mkpath(config);
+        QDir().mkpath(data);
+        QDir().mkpath(cache);
+        QFile::setPermissions(runtime, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        setVar("XDG_RUNTIME_DIR", runtime.toUtf8());
+        setVar("XDG_CONFIG_HOME", config.toUtf8());
+        setVar("XDG_DATA_HOME", data.toUtf8());
+        setVar("XDG_CACHE_HOME", cache.toUtf8());
+        setVar("HOME", dir.path().toUtf8());
+    }
+
+    void setVar(const char* name, const QByteArray& val)
+    {
+        SavedVar sv;
+        sv.name = QByteArray(name);
+        sv.wasSet = qEnvironmentVariableIsSet(name);
+        if (sv.wasSet) {
+            sv.value = qgetenv(name);
+        }
+        saved.push_back(std::move(sv));
+        qputenv(name, val);
+    }
+
+    [[nodiscard]] QString runtimePath(const QString& rel) const
+    {
+        return dir.path() + QStringLiteral("/runtime/") + rel;
+    }
+
+    ~ScopedTestEnv()
+    {
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+            if (it->wasSet) {
+                qputenv(it->name.constData(), it->value);
+            } else {
+                qunsetenv(it->name.constData());
+            }
+        }
+    }
+};
+
+OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h, const char* name = "HEADLESS-1")
+{
+    OutputSpec spec;
+    spec.name = name;
+    spec.width = w;
+    spec.height = h;
+    spec.refreshMilliHz = 60000;
+    spec.scale = 1.0;
+    return spec;
+}
+
+int createMemfd(std::size_t size)
+{
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, "phosphor-overview-test", 0u));
+    if (fd < 0) {
+        return -1;
+    }
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+struct ShmBuffer
+{
+    wl_shm_pool* pool = nullptr;
+    wl_buffer* buffer = nullptr;
+    void* data = nullptr;
+    std::size_t size = 0;
+
+    bool createSolid(wl_shm* shm, int w, int h, std::uint32_t argb)
+    {
+        const int stride = w * 4;
+        size = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
+        const int fd = createMemfd(size);
+        if (fd < 0) {
+            return false;
+        }
+        data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            data = nullptr;
+            close(fd);
+            return false;
+        }
+        auto* px = static_cast<std::uint32_t*>(data);
+        for (int i = 0; i < w * h; ++i) {
+            px[i] = argb;
+        }
+        pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(size));
+        close(fd);
+        if (!pool) {
+            return false;
+        }
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        return buffer != nullptr;
+    }
+
+    void destroy()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (data) {
+            munmap(data, size);
+            data = nullptr;
+        }
+        size = 0;
+    }
+
+    ~ShmBuffer()
+    {
+        destroy();
+    }
+};
+
+struct OverviewTestClient
+{
+    wl_display* dpy = nullptr;
+    wl_registry* reg = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    wl_seat* seat = nullptr;
+    wl_keyboard* keyboard = nullptr;
+    wl_pointer* pointer = nullptr;
+    wl_output* output = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+    zwlr_layer_shell_v1* layerShell = nullptr;
+
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> keyEvents; // (key, state)
+    std::vector<std::uint32_t> lastEnterKeys;
+    wl_surface* keyboardEnterSurface = nullptr;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pointerButtonEvents; // (button, state)
+    wl_surface* pointerEnterSurface = nullptr;
+    int pointerEnterCount = 0;
+    int pointerMotionCount = 0;
+
+    static void pump(wl_display* d, Compositor& comp, int rounds = 16)
+    {
+        const int fd = wl_display_get_fd(d);
+        for (int i = 0; i < rounds; ++i) {
+            wl_display_flush(d);
+            comp.display().dispatchPending(0);
+            comp.display().flushClients();
+            wl_display_dispatch_pending(d);
+            if (wl_display_prepare_read(d) == 0) {
+                pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN) != 0) {
+                    wl_display_read_events(d);
+                    wl_display_dispatch_pending(d);
+                } else {
+                    wl_display_cancel_read(d);
+                }
+            }
+        }
+    }
+
+    bool connect(const std::string& sockName, Compositor& comp)
+    {
+        dpy = wl_display_connect(sockName.c_str());
+        if (!dpy) {
+            return false;
+        }
+        reg = wl_display_get_registry(dpy);
+        static const wl_registry_listener kRegListener = {
+            .global =
+                [](void* data, wl_registry* r, std::uint32_t name, const char* iface, std::uint32_t ver) {
+                    auto* c = static_cast<OverviewTestClient*>(data);
+                    if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                        c->compositor = static_cast<wl_compositor*>(
+                            wl_registry_bind(r, name, &wl_compositor_interface, std::min(ver, 6u)));
+                    } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                        c->shm = static_cast<wl_shm*>(wl_registry_bind(r, name, &wl_shm_interface, 1));
+                    } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+                        c->seat =
+                            static_cast<wl_seat*>(wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 8u)));
+                    } else if (std::strcmp(iface, wl_output_interface.name) == 0 && !c->output) {
+                        c->output =
+                            static_cast<wl_output*>(wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u)));
+                    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                        c->wmBase = static_cast<xdg_wm_base*>(
+                            wl_registry_bind(r, name, &xdg_wm_base_interface, std::min(ver, 6u)));
+                    } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+                        c->layerShell = static_cast<zwlr_layer_shell_v1*>(
+                            wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u)));
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(reg, &kRegListener, this);
+        pump(dpy, comp, 12);
+
+        if (wmBase) {
+            static const xdg_wm_base_listener kWmListener = {
+                .ping =
+                    [](void*, xdg_wm_base* base, std::uint32_t serial) {
+                        xdg_wm_base_pong(base, serial);
+                    },
+            };
+            xdg_wm_base_add_listener(wmBase, &kWmListener, this);
+        }
+        if (seat) {
+            keyboard = wl_seat_get_keyboard(seat);
+            static const wl_keyboard_listener kKbListener = {
+                .keymap =
+                    [](void*, wl_keyboard*, std::uint32_t, std::int32_t fd, std::uint32_t) {
+                        if (fd >= 0) {
+                            close(fd);
+                        }
+                    },
+                .enter =
+                    [](void* data, wl_keyboard*, std::uint32_t, wl_surface* surface, wl_array* keys) {
+                        auto* c = static_cast<OverviewTestClient*>(data);
+                        c->keyboardEnterSurface = surface;
+                        c->lastEnterKeys.clear();
+                        if (keys && keys->data) {
+                            const auto* begin = static_cast<const std::uint32_t*>(keys->data);
+                            const std::size_t count = keys->size / sizeof(std::uint32_t);
+                            c->lastEnterKeys.assign(begin, begin + count);
+                        }
+                    },
+                .leave =
+                    [](void* data, wl_keyboard*, std::uint32_t, wl_surface* surface) {
+                        auto* c = static_cast<OverviewTestClient*>(data);
+                        if (c->keyboardEnterSurface == surface) {
+                            c->keyboardEnterSurface = nullptr;
+                        }
+                    },
+                .key =
+                    [](void* data, wl_keyboard*, std::uint32_t, std::uint32_t, std::uint32_t key, std::uint32_t state) {
+                        auto* c = static_cast<OverviewTestClient*>(data);
+                        c->keyEvents.emplace_back(key, state);
+                    },
+                .modifiers = [](void*, wl_keyboard*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                                std::uint32_t) { },
+                .repeat_info = [](void*, wl_keyboard*, std::int32_t, std::int32_t) { },
+            };
+            wl_keyboard_add_listener(keyboard, &kKbListener, this);
+
+            pointer = wl_seat_get_pointer(seat);
+            static const wl_pointer_listener kPtrListener = []() {
+                wl_pointer_listener l{};
+                l.enter = [](void* data, wl_pointer*, std::uint32_t, wl_surface* surface, wl_fixed_t, wl_fixed_t) {
+                    auto* c = static_cast<OverviewTestClient*>(data);
+                    c->pointerEnterSurface = surface;
+                    ++c->pointerEnterCount;
+                };
+                l.leave = [](void* data, wl_pointer*, std::uint32_t, wl_surface* surface) {
+                    auto* c = static_cast<OverviewTestClient*>(data);
+                    if (c->pointerEnterSurface == surface) {
+                        c->pointerEnterSurface = nullptr;
+                    }
+                };
+                l.motion = [](void* data, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t) {
+                    auto* c = static_cast<OverviewTestClient*>(data);
+                    ++c->pointerMotionCount;
+                };
+                l.button = [](void* data, wl_pointer*, std::uint32_t, std::uint32_t, std::uint32_t button,
+                              std::uint32_t state) {
+                    auto* c = static_cast<OverviewTestClient*>(data);
+                    c->pointerButtonEvents.emplace_back(button, state);
+                };
+                l.axis = [](void*, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t) { };
+                l.frame = [](void*, wl_pointer*) { };
+                l.axis_source = [](void*, wl_pointer*, std::uint32_t) { };
+                l.axis_stop = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+                l.axis_discrete = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+                l.axis_value120 = [](void*, wl_pointer*, std::uint32_t, std::int32_t) { };
+                l.axis_relative_direction = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) { };
+                return l;
+            }();
+            wl_pointer_add_listener(pointer, &kPtrListener, this);
+        }
+        pump(dpy, comp, 12);
+        return compositor && shm && wmBase;
+    }
+
+    void disconnect()
+    {
+        if (pointer) {
+            wl_pointer_destroy(pointer);
+            pointer = nullptr;
+        }
+        if (keyboard) {
+            wl_keyboard_destroy(keyboard);
+            keyboard = nullptr;
+        }
+        if (layerShell) {
+            zwlr_layer_shell_v1_destroy(layerShell);
+            layerShell = nullptr;
+        }
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+            wmBase = nullptr;
+        }
+        if (output) {
+            wl_output_destroy(output);
+            output = nullptr;
+        }
+        if (seat) {
+            wl_seat_destroy(seat);
+            seat = nullptr;
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+            shm = nullptr;
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+            compositor = nullptr;
+        }
+        if (reg) {
+            wl_registry_destroy(reg);
+            reg = nullptr;
+        }
+        if (dpy) {
+            wl_display_disconnect(dpy);
+            dpy = nullptr;
+        }
+    }
+
+    ~OverviewTestClient()
+    {
+        disconnect();
+    }
+};
+
+struct TestToplevel
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurface = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    ShmBuffer buf;
+    std::uint32_t lastConfigureSerial = 0;
+
+    bool map(OverviewTestClient& c, Compositor& comp, int w, int h, std::uint32_t argb)
+    {
+        surface = wl_compositor_create_surface(c.compositor);
+        xdgSurface = xdg_wm_base_get_xdg_surface(c.wmBase, surface);
+        toplevel = xdg_surface_get_toplevel(xdgSurface);
+        static const xdg_surface_listener kXdgListener = {
+            .configure =
+                [](void* data, xdg_surface* xs, std::uint32_t serial) {
+                    auto* self = static_cast<TestToplevel*>(data);
+                    self->lastConfigureSerial = serial;
+                    xdg_surface_ack_configure(xs, serial);
+                },
+        };
+        static const xdg_toplevel_listener kTlListener = {
+            .configure = [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            .close = [](void*, xdg_toplevel*) { },
+            .configure_bounds = [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            .wm_capabilities = [](void*, xdg_toplevel*, wl_array*) { },
+        };
+        xdg_surface_add_listener(xdgSurface, &kXdgListener, this);
+        xdg_toplevel_add_listener(toplevel, &kTlListener, this);
+        wl_surface_commit(surface);
+        OverviewTestClient::pump(c.dpy, comp, 12);
+        if (lastConfigureSerial == 0) {
+            return false;
+        }
+        if (!buf.createSolid(c.shm, w, h, argb)) {
+            return false;
+        }
+        wl_surface_attach(surface, buf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        OverviewTestClient::pump(c.dpy, comp, 12);
+        return true;
+    }
+
+    void destroy()
+    {
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurface) {
+            xdg_surface_destroy(xdgSurface);
+            xdgSurface = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+        buf.destroy();
+    }
+
+    ~TestToplevel()
+    {
+        destroy();
+    }
+};
+
+struct TestLayerSurface
+{
+    wl_surface* surface = nullptr;
+    zwlr_layer_surface_v1* layerSurface = nullptr;
+    ShmBuffer buf;
+    std::uint32_t configuredSerial = 0;
+    std::uint32_t configuredW = 0;
+    std::uint32_t configuredH = 0;
+
+    bool map(OverviewTestClient& c, Compositor& comp, std::uint32_t layer, const char* ns, std::uint32_t anchor,
+             std::uint32_t w, std::uint32_t h, std::int32_t exclusiveZone, std::uint32_t argb)
+    {
+        if (!c.layerShell) {
+            return false;
+        }
+        surface = wl_compositor_create_surface(c.compositor);
+        layerSurface = zwlr_layer_shell_v1_get_layer_surface(c.layerShell, surface, c.output, layer, ns);
+        static const zwlr_layer_surface_v1_listener kListener = {
+            .configure =
+                [](void* data, zwlr_layer_surface_v1* ls, std::uint32_t serial, std::uint32_t cw, std::uint32_t ch) {
+                    auto* self = static_cast<TestLayerSurface*>(data);
+                    self->configuredSerial = serial;
+                    self->configuredW = cw;
+                    self->configuredH = ch;
+                    zwlr_layer_surface_v1_ack_configure(ls, serial);
+                },
+            .closed = [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(layerSurface, &kListener, this);
+        zwlr_layer_surface_v1_set_anchor(layerSurface, anchor);
+        zwlr_layer_surface_v1_set_size(layerSurface, w, h);
+        zwlr_layer_surface_v1_set_exclusive_zone(layerSurface, exclusiveZone);
+        wl_surface_commit(surface);
+        OverviewTestClient::pump(c.dpy, comp, 12);
+        if (configuredSerial == 0) {
+            return false;
+        }
+        const int bufW = static_cast<int>(configuredW > 0 ? configuredW : w);
+        const int bufH = static_cast<int>(configuredH > 0 ? configuredH : h);
+        if (!buf.createSolid(c.shm, bufW, bufH, argb)) {
+            return false;
+        }
+        wl_surface_attach(surface, buf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, bufW, bufH);
+        wl_surface_commit(surface);
+        OverviewTestClient::pump(c.dpy, comp, 12);
+        return true;
+    }
+
+    void destroy()
+    {
+        if (layerSurface) {
+            zwlr_layer_surface_v1_destroy(layerSurface);
+            layerSurface = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+        buf.destroy();
+    }
+
+    ~TestLayerSurface()
+    {
+        destroy();
+    }
+};
+
+} // namespace
+
+class NativeOverviewTest : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void smoothZoomAnimationAndReducedMotion();
+    void keyboardNavigationAndClientSuppression();
+    void keyboardBalanceAndPreOverviewRelease();
+    void perOutputKeyboardDoesNotMigrateWorkspaces();
+    void windowHoverClickDismissAndCrossWorkspaceDrag();
+    void layerShellVisibilityBackdropAndRules();
+    void layerRulesConfigValidationAndReload();
+    void ipcToggleSetStateAndEvents();
+};
+
+void NativeOverviewTest::smoothZoomAnimationAndReducedMotion()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-anim"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+    QVERIFY(ws1.isValid() && ws2.isValid());
+
+    // 1. Core fallback smooth enter/exit progression and mid-flight reversal.
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.workspaceSwitchMs = 200;
+    comp.setEffectsConfig(fx);
+
+    comp.setClockOverrideNs(1'000'000'000ULL);
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+    QVERIFY(comp.isOverviewAnimating());
+    QVERIFY(comp.hasActiveEffects());
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::Overview);
+    QCOMPARE(comp.overviewProgress(), 0.0f);
+
+    // At 100ms (halfway), progress must be strictly between 0 and 1, and interpolated tiles must be mid-zoom.
+    comp.setClockOverrideNs(1'100'000'000ULL);
+    QVERIFY(comp.advanceEffects(1'100'000'000ULL));
+    const float midEnter = comp.overviewProgress();
+    QVERIFY2(midEnter > 0.1f && midEnter < 0.99f, qPrintable(QStringLiteral("midEnter=%1").arg(midEnter)));
+    QVERIFY(comp.isOverviewAnimating());
+    {
+        const OutputHot* const oh = comp.outputs().hot(outId);
+        QVERIFY(oh != nullptr);
+        std::vector<WorkspaceStreamTile> fullTiles;
+        WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry, fullTiles);
+        QCOMPARE(fullTiles.size(), std::size_t{2});
+        std::vector<WorkspaceStreamTile> midTiles = fullTiles;
+        WorkspaceStreamState::interpolateOverviewTiles(midTiles, ws1, oh->logicalGeometry, midEnter);
+        QVERIFY(midTiles[0].dstRect.width > fullTiles[0].dstRect.width);
+        QVERIFY(midTiles[0].dstRect.width < oh->logicalGeometry.width);
+    }
+
+    // At 200ms, enter completes cleanly at 1.0.
+    comp.setClockOverrideNs(1'200'000'000ULL);
+    comp.advanceEffects(1'200'000'000ULL);
+    QCOMPARE(comp.overviewProgress(), 1.0f);
+    QVERIFY(!comp.isOverviewAnimating());
+    QVERIFY(comp.isWorkspaceOverview());
+
+    // Exit animates smoothly 1.0 -> 0.0 while keeping WorkspaceStreamMode::Overview until settled.
+    comp.setClockOverrideNs(2'000'000'000ULL);
+    comp.setWorkspaceOverview(false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QVERIFY(comp.isOverviewAnimating());
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::Overview);
+    QCOMPARE(comp.overviewProgress(), 1.0f);
+
+    comp.setClockOverrideNs(2'100'000'000ULL);
+    QVERIFY(comp.advanceEffects(2'100'000'000ULL));
+    const float midExit = comp.overviewProgress();
+    QVERIFY2(midExit > 0.01f && midExit < 0.9f, qPrintable(QStringLiteral("midExit=%1").arg(midExit)));
+
+    // Mid-exit reversal preserves current progress cleanly without snapping to 0.
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+    QVERIFY(comp.isOverviewAnimating());
+    QVERIFY(std::abs(comp.overviewProgress() - midExit) < 1e-4f);
+    comp.setClockOverrideNs(2'350'000'000ULL);
+    comp.advanceEffects(2'350'000'000ULL);
+    QCOMPARE(comp.overviewProgress(), 1.0f);
+    QVERIFY(!comp.isOverviewAnimating());
+
+    // Full exit settles back to 0.0 and WorkspaceStreamMode::None.
+    comp.setClockOverrideNs(3'000'000'000ULL);
+    comp.setWorkspaceOverview(false);
+    comp.setClockOverrideNs(3'200'000'000ULL);
+    comp.advanceEffects(3'200'000'000ULL);
+    QCOMPARE(comp.overviewProgress(), 0.0f);
+    QVERIFY(!comp.isOverviewAnimating());
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::None);
+
+    // 2. MotionRuntime spring/curve pipeline integration.
+    MotionRuntime motion;
+    motion.attachCompositor(comp);
+    auto detachMotion = qScopeGuard([&]() {
+        motion.detachCompositor(comp);
+    });
+    comp.setClockOverrideNs(4'000'000'000ULL);
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isOverviewAnimating());
+    QVERIFY(comp.workspaceStream().motionTrackId != 0);
+    comp.setClockOverrideNs(4'080'000'000ULL);
+    comp.advanceEffects(4'080'000'000ULL);
+    const float motionMid = comp.overviewProgress();
+    QVERIFY2(motionMid > 0.05f && motionMid < 0.99f, qPrintable(QStringLiteral("motionMid=%1").arg(motionMid)));
+    comp.setClockOverrideNs(4'500'000'000ULL);
+    comp.advanceEffects(4'500'000'000ULL);
+    QCOMPARE(comp.overviewProgress(), 1.0f);
+    QVERIFY(!comp.isOverviewAnimating());
+    comp.setClockOverrideNs(4'600'000'000ULL);
+    comp.setWorkspaceOverview(false);
+    comp.setClockOverrideNs(5'100'000'000ULL);
+    comp.advanceEffects(5'100'000'000ULL);
+    QCOMPARE(comp.overviewProgress(), 0.0f);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::None);
+    motion.detachCompositor(comp);
+    detachMotion.dismiss();
+
+    // 3. Reduced motion completes immediately on enter and exit even when animationsEnabled is true.
+    comp.setReducedMotion(true);
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+    QVERIFY(!comp.isOverviewAnimating());
+    QCOMPARE(comp.overviewProgress(), 1.0f);
+
+    comp.setWorkspaceOverview(false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QVERIFY(!comp.isOverviewAnimating());
+    QCOMPARE(comp.overviewProgress(), 0.0f);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::None);
+
+    // 4. Zero-duration workspaceSwitchMs also completes immediately.
+    comp.setReducedMotion(false);
+    fx.workspaceSwitchMs = 0;
+    comp.setEffectsConfig(fx);
+    comp.setWorkspaceOverview(true);
+    QVERIFY(!comp.isOverviewAnimating());
+    QCOMPARE(comp.overviewProgress(), 1.0f);
+    comp.setWorkspaceOverview(false);
+    QVERIFY(!comp.isOverviewAnimating());
+    QCOMPARE(comp.overviewProgress(), 0.0f);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::None);
+}
+
+void NativeOverviewTest::keyboardNavigationAndClientSuppression()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-kbd"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    WorkspaceGridConfig gridCfg;
+    gridCfg.rows = 2;
+    gridCfg.columns = 2;
+    comp.setWorkspaceGridConfig(gridCfg);
+
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+    const WorkspaceId ws3 = comp.createWorkspace("WS3");
+    const WorkspaceId ws4 = comp.createWorkspace("WS4");
+    QVERIFY(ws1.isValid() && ws2.isValid() && ws3.isValid() && ws4.isValid());
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win1;
+    QVERIFY(win1.map(client, comp, 320, 240, 0xFF3366CCu));
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId v1 = comp.views().ids().front();
+    comp.focusView(v1);
+    OverviewTestClient::pump(client.dpy, comp, 8);
+
+    auto tapKey = [&](std::uint32_t code, std::uint32_t& t) {
+        comp.injectKey(t, code, true);
+        t += 10;
+        comp.injectKey(t, code, false);
+        t += 10;
+        OverviewTestClient::pump(client.dpy, comp, 6);
+    };
+
+    // Before overview opens, the focused Wayland client receives keystrokes normally.
+    std::uint32_t t = 100;
+    tapKey(KEY_A, t);
+    QVERIFY2(client.keyEvents.size() >= 2, "Focused Wayland client should receive keys outside overview");
+    client.keyEvents.clear();
+
+    // Enter overview with the selected tile starting on active workspace ws1.
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
+
+    // Navigate the 2x2 grid across all directions and tab order.
+    tapKey(KEY_RIGHT, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    tapKey(KEY_DOWN, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws4);
+    tapKey(KEY_LEFT, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws3);
+    tapKey(KEY_UP, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
+    tapKey(KEY_TAB, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+
+    // Shift+Tab moves backward to ws1.
+    comp.injectKey(t, KEY_LEFTSHIFT, true);
+    t += 5;
+    tapKey(KEY_TAB, t);
+    comp.injectKey(t, KEY_LEFTSHIFT, false);
+    t += 5;
+    OverviewTestClient::pump(client.dpy, comp, 6);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
+
+    // Arbitrary character key during overview must NOT leak to focused Wayland client.
+    tapKey(KEY_A, t);
+    QVERIFY2(client.keyEvents.empty(), "Focused Wayland client must receive zero keys during overview");
+
+    // Move to ws2 and press Escape to dismiss overview and keep original workspace ws1.
+    tapKey(KEY_RIGHT, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    tapKey(KEY_ESC, t);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws1);
+    QVERIFY2(client.keyEvents.empty(), "Escape press/release must not leak to focused Wayland client");
+
+    // Re-enter overview, move Right to ws2, and press Return to switch to ws2 and close overview.
+    comp.setWorkspaceOverview(true);
+    tapKey(KEY_RIGHT, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    tapKey(KEY_ENTER, t);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws2);
+    QVERIFY2(client.keyEvents.empty(), "Return press/release must not leak to focused Wayland client");
+
+    // Re-enter overview and press number key 3 with no modifiers to jump directly to ws3 and close overview.
+    comp.setWorkspaceOverview(true);
+    tapKey(KEY_3, t);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws3);
+
+    // Re-enter overview and press Shift+1 so the modifier blocks direct jump. Then move right to ws4 and confirm with
+    // Space.
+    comp.setWorkspaceOverview(true);
+    comp.injectKey(t, KEY_LEFTSHIFT, true);
+    t += 5;
+    tapKey(KEY_1, t);
+    comp.injectKey(t, KEY_LEFTSHIFT, false);
+    t += 5;
+    OverviewTestClient::pump(client.dpy, comp, 6);
+    QVERIFY(comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws3);
+    tapKey(KEY_RIGHT, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws4);
+    tapKey(KEY_SPACE, t);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws4);
+
+    win1.destroy();
+    client.disconnect();
+}
+
+void NativeOverviewTest::keyboardBalanceAndPreOverviewRelease()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-kbal"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+    QVERIFY(ws1.isValid() && ws2.isValid());
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel win1;
+    TestToplevel win2;
+    QVERIFY(win1.map(client, comp, 320, 240, 0xFF3366CCu));
+    QVERIFY(win2.map(client, comp, 320, 240, 0xFF33CC66u));
+    QCOMPARE(comp.views().size(), std::size_t{2});
+    const ViewId v1 = comp.views().ids()[0];
+    const ViewId v2 = comp.views().ids()[1];
+    QVERIFY(comp.moveViewToWorkspace(v2, ws2));
+    comp.focusView(v1);
+    OverviewTestClient::pump(client.dpy, comp, 8);
+    client.keyEvents.clear();
+
+    // 1. Pre-overview Super key press followed by release inside overview must deliver the release to the client.
+    comp.injectKey(10, KEY_LEFTMETA, true);
+    OverviewTestClient::pump(client.dpy, comp, 6);
+    QCOMPARE(client.keyEvents.size(), std::size_t{1});
+    QCOMPARE(client.keyEvents[0].first, static_cast<std::uint32_t>(KEY_LEFTMETA));
+    QCOMPARE(client.keyEvents[0].second, static_cast<std::uint32_t>(WL_KEYBOARD_KEY_STATE_PRESSED));
+    client.keyEvents.clear();
+
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+
+    comp.injectKey(20, KEY_LEFTMETA, false);
+    OverviewTestClient::pump(client.dpy, comp, 6);
+    QCOMPARE(client.keyEvents.size(), std::size_t{1});
+    QCOMPARE(client.keyEvents[0].first, static_cast<std::uint32_t>(KEY_LEFTMETA));
+    QCOMPARE(client.keyEvents[0].second, static_cast<std::uint32_t>(WL_KEYBOARD_KEY_STATE_RELEASED));
+    client.keyEvents.clear();
+
+    // 2. Pressing Return in overview to switch to ws2 and focus win2 must NOT include KEY_ENTER in wl_keyboard.enter.
+    comp.injectKey(30, KEY_RIGHT, true);
+    comp.injectKey(40, KEY_RIGHT, false);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+
+    client.lastEnterKeys.clear();
+    comp.injectKey(50, KEY_ENTER, true);
+    OverviewTestClient::pump(client.dpy, comp, 8);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws2);
+    QCOMPARE(comp.activeView(), v2);
+    QCOMPARE(client.keyboardEnterSurface, win2.surface);
+    QVERIFY2(std::find(client.lastEnterKeys.begin(), client.lastEnterKeys.end(), static_cast<std::uint32_t>(KEY_ENTER))
+                 == client.lastEnterKeys.end(),
+             "Overview-consumed KEY_ENTER must not appear in wl_keyboard.enter keys");
+
+    comp.injectKey(60, KEY_ENTER, false);
+    OverviewTestClient::pump(client.dpy, comp, 6);
+    QVERIFY2(client.keyEvents.empty(), "Swallowed KEY_ENTER press and release must not leak to win2");
+
+    win2.destroy();
+    win1.destroy();
+    client.disconnect();
+}
+
+void NativeOverviewTest::perOutputKeyboardDoesNotMigrateWorkspaces()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    OutputSpec s1 = makeOutputSpec(800, 600, "DP-1");
+    OutputSpec s2 = makeOutputSpec(800, 600, "DP-2");
+    s2.x = 800;
+    std::vector<OutputSpec> specs{s1, s2};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-perout"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    WorkspaceGridConfig gridCfg;
+    gridCfg.mode = WorkspaceSwitchMode::PerOutput;
+    comp.setWorkspaceGridConfig(gridCfg);
+
+    QCOMPARE(comp.outputs().ids().size(), std::size_t{2});
+    const OutputId dp1 = comp.outputs().ids()[0];
+    const OutputId dp2 = comp.outputs().ids()[1];
+    const WorkspaceId ws1a = comp.activeWorkspaceForOutput(dp1);
+    const WorkspaceId ws2a = comp.activeWorkspaceForOutput(dp2);
+    const WorkspaceId ws1b = comp.createWorkspace("DP1-WS2", dp1);
+    const WorkspaceId ws2b = comp.createWorkspace("DP2-WS2", dp2);
+    QVERIFY(ws1a.isValid() && ws2a.isValid() && ws1b.isValid() && ws2b.isValid());
+
+    // Open overview with pointer on DP-1, move selection right on DP-1, then move pointer to DP-2 and press Escape.
+    comp.injectPointerMotionAbsolute(10, 200.0, 200.0);
+    comp.setWorkspaceOverview(true);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1a);
+    comp.injectKey(20, KEY_RIGHT, true);
+    comp.injectKey(25, KEY_RIGHT, false);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1b);
+
+    comp.injectPointerMotionAbsolute(30, 1000.0, 200.0);
+    comp.injectKey(40, KEY_ESC, true);
+    comp.injectKey(45, KEY_ESC, false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    const WorkspaceHot* ws1aHot = comp.workspaces().hot(ws1a);
+    QVERIFY(ws1aHot != nullptr);
+    QCOMPARE(ws1aHot->output, dp1);
+    QCOMPARE(comp.activeWorkspaceForOutput(dp1), ws1a);
+    QCOMPARE(comp.activeWorkspaceForOutput(dp2), ws2a);
+
+    // Open overview on DP-1, select ws1b, move pointer to DP-2, and press Return. ws1b must stay owned by DP-1.
+    comp.injectPointerMotionAbsolute(50, 200.0, 200.0);
+    comp.setWorkspaceOverview(true);
+    comp.injectKey(60, KEY_RIGHT, true);
+    comp.injectKey(65, KEY_RIGHT, false);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws1b);
+
+    comp.injectPointerMotionAbsolute(70, 1000.0, 200.0);
+    comp.injectKey(80, KEY_ENTER, true);
+    comp.injectKey(85, KEY_ENTER, false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    const WorkspaceHot* ws1bHot = comp.workspaces().hot(ws1b);
+    QVERIFY(ws1bHot != nullptr);
+    QCOMPARE(ws1bHot->output, dp1);
+    QCOMPARE(comp.activeWorkspaceForOutput(dp1), ws1b);
+    QCOMPARE(comp.activeWorkspaceForOutput(dp2), ws2a);
+}
+
+void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-pick"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestToplevel w1, w2, w3;
+    QVERIFY(w1.map(client, comp, 300, 220, 0xFFFF3333u));
+    QVERIFY(w2.map(client, comp, 300, 220, 0xFF33FF33u));
+    QVERIFY(w3.map(client, comp, 300, 220, 0xFF3333FFu));
+    QCOMPARE(comp.views().size(), std::size_t{3});
+    const ViewId v1 = comp.views().ids()[0];
+    const ViewId v2 = comp.views().ids()[1];
+    const ViewId v3 = comp.views().ids()[2];
+    QVERIFY(comp.setViewGeometry(v1, RectI{40, 40, 300, 220}, false));
+    QVERIFY(comp.setViewGeometry(v2, RectI{420, 300, 300, 220}, false));
+    QVERIFY(comp.setViewGeometry(v3, RectI{80, 120, 300, 220}, false));
+    QVERIFY(comp.moveViewToWorkspace(v3, ws2));
+
+    const OutputHot* const oh = comp.outputs().hot(outId);
+    QVERIFY(oh != nullptr);
+    std::vector<WorkspaceStreamTile> tiles;
+    WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry, tiles);
+    QCOMPARE(tiles.size(), std::size_t{2});
+
+    auto viewCenterInTile = [&](const WorkspaceStreamTile& tile, ViewId vid) -> std::pair<double, double> {
+        const RectI g = comp.viewFrameGeometry(vid);
+        const double cx = static_cast<double>(tile.dstRect.x)
+            + static_cast<double>(g.x + g.width / 2 - oh->logicalGeometry.x) * static_cast<double>(tile.zoomScale);
+        const double cy = static_cast<double>(tile.dstRect.y)
+            + static_cast<double>(g.y + g.height / 2 - oh->logicalGeometry.y) * static_cast<double>(tile.zoomScale);
+        return {cx, cy};
+    };
+
+    // 1. Hovering a window card inside a tile updates hovered workspace and hovered view and emits card highlight.
+    comp.setWorkspaceOverview(true);
+    const auto [v2X, v2Y] = viewCenterInTile(tiles[0], v2);
+    comp.injectPointerMotionAbsolute(10, v2X, v2Y);
+    QCOMPARE(comp.overviewHoveredWorkspace(), ws1);
+    QCOMPARE(comp.overviewHoveredView(), v2);
+    {
+        FrameArena arena;
+        FramePlan plan(arena.resource());
+        comp.buildWorkspaceStreamPlan(outId, arena, plan);
+        QCOMPARE(plan.outputPasses.size(), std::size_t{1});
+        bool sawCardBorder = false;
+        for (const QuadDrawItem& draw : plan.outputPasses[0].draws) {
+            if (draw.op == DrawOpKind::SolidRect && !draw.cutoutPixels.isEmpty() && draw.colorRgba[0] > 0.75f
+                && draw.colorRgba[2] > 0.95f) {
+                sawCardBorder = true;
+                break;
+            }
+        }
+        QVERIFY2(sawCardBorder, "Expected hovered window card highlight cutout border in overview FramePlan");
+    }
+
+    // 2. Clicking empty space outside all tiles dismisses overview cleanly without switching workspace.
+    comp.injectPointerMotionAbsolute(20, 4.0, 4.0);
+    QVERIFY(!comp.overviewHoveredWorkspace().isValid());
+    comp.injectPointerButton(21, BTN_LEFT, true);
+    comp.injectPointerButton(22, BTN_LEFT, false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws1);
+
+    // 3. Dragging v1 from ws1 tile onto empty area of ws2 tile moves v1 to ws2 while keeping overview open.
+    comp.setWorkspaceOverview(true);
+    const auto [v1X, v1Y] = viewCenterInTile(tiles[0], v1);
+    const double ws2EmptyX = static_cast<double>(tiles[1].dstRect.right() - 12);
+    const double ws2EmptyY = static_cast<double>(tiles[1].dstRect.bottom() - 12);
+    comp.injectPointerMotionAbsolute(30, v1X, v1Y);
+    comp.injectPointerButton(31, BTN_LEFT, true);
+    comp.injectPointerMotionAbsolute(32, ws2EmptyX, ws2EmptyY);
+    QVERIFY(comp.overviewDrag().dragging);
+    QCOMPARE(comp.overviewDrag().draggedView, v1);
+    QCOMPARE(comp.overviewDrag().hoverWorkspace, ws2);
+    comp.injectPointerButton(33, BTN_LEFT, false);
+    QVERIFY(comp.isWorkspaceOverview());
+    const ViewHot* const v1AfterDrag = comp.views().hot(v1);
+    QVERIFY(v1AfterDrag != nullptr);
+    QCOMPARE(v1AfterDrag->workspace, ws2);
+
+    // 4. Left-clicking v3 in ws2 tile switches to ws2, focuses v3, and closes overview cleanly (even with animations
+    // on).
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.workspaceSwitchMs = 180;
+    comp.setEffectsConfig(fx);
+    comp.setClockOverrideNs(5'000'000'000ULL);
+
+    const auto [v3X, v3Y] = viewCenterInTile(tiles[1], v3);
+    comp.injectPointerMotionAbsolute(40, v3X, v3Y);
+    comp.injectPointerButton(41, BTN_LEFT, true);
+    comp.injectPointerButton(42, BTN_LEFT, false);
+    QVERIFY(!comp.isWorkspaceOverview());
+    QCOMPARE(comp.activeWorkspace(), ws2);
+    QCOMPARE(comp.activeView(), v3);
+    // Must zoom out via Overview close animation (not clobbered by a redundant SwitchSlide).
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::Overview);
+    QVERIFY(comp.isOverviewAnimating());
+    comp.setClockOverrideNs(5'250'000'000ULL);
+    comp.advanceEffects(5'250'000'000ULL);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::None);
+
+    w3.destroy();
+    w2.destroy();
+    w1.destroy();
+    client.disconnect();
+}
+
+void NativeOverviewTest::layerShellVisibilityBackdropAndRules()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    // Verify layerRules config loading, validation, schema, and application via PhosphorConfigManager.
+    const QByteArray cfgJson = R"JSON({
+        "effects": {
+            "animationsEnabled": false
+        },
+        "layerRules": [
+            { "namespace": "lambent-backdrop", "overviewBackdrop": true },
+            { "namespace": "hidden-*", "hideInOverview": true }
+        ]
+    })JSON";
+    const QVariantMap validation = PhosphorConfigManager::validateJsonBytes(cfgJson, QStringLiteral("test.json"));
+    QVERIFY2(validation.value(QStringLiteral("valid")).toBool(), "layerRules config must validate cleanly");
+    QVERIFY(validation.value(QStringLiteral("warnings")).toList().isEmpty());
+    QVERIFY(PhosphorConfigManager::configSchema()
+                .value(QStringLiteral("properties"))
+                .toMap()
+                .contains(QStringLiteral("layerRules")));
+
+    const QString cfgPath = env.dir.path() + QStringLiteral("/config/phosphor/config.json");
+    QDir().mkpath(QFileInfo(cfgPath).absolutePath());
+    {
+        QFile f(cfgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(cfgJson);
+    }
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(400, 300)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-layers"));
+
+    PhosphorConfigManager cfgMgr(cfgPath);
+    QVERIFY(cfgMgr.reload());
+    QCOMPARE(cfgMgr.data().layerRules.size(), std::size_t{2});
+    QCOMPARE(cfgMgr.toVariantMap().value(QStringLiteral("layerRules")).toList().size(), 2);
+    cfgMgr.applyTo(comp);
+    QCOMPARE(comp.layerRules().size(), std::size_t{2});
+
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+    QVERIFY(ws1.isValid() && ws2.isValid());
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        comp.shutdown();
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 400, 300);
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+
+    // BACKGROUND layer with overviewBackdrop=true (bright blue 0xFF2050FF).
+    TestLayerSurface backdropLayer;
+    QVERIFY(backdropLayer.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "lambent-backdrop",
+                              ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                                  | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                              0, 0, -1, 0xFF2050FFu));
+
+    // TOP layer bar (40px tall, bright yellow 0xFFFFFF20) stays visible and clickable in overview.
+    TestLayerSurface topBar;
+    QVERIFY(topBar.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "lambent-bar",
+                       ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                           | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                       0, 40, 40, 0xFFFFFF20u));
+
+    // TOP layer matching "hidden-*" (hideInOverview=true, bright magenta 0xFFFF20FF) hides in overview.
+    TestLayerSurface hiddenOsd;
+    QVERIFY(hiddenOsd.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "hidden-osd",
+                          ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT, 80, 40, 0,
+                          0xFFFF20FFu));
+
+    // Map one red window on ws1 so workspace tiles have distinct content.
+    TestToplevel w1;
+    QVERIFY(w1.map(client, comp, 360, 220, 0xFFE02020u));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId v1 = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(v1, RectI{20, 50, 360, 220}, false));
+
+    // Enter overview and verify pixel output.
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+
+    // Confirm overviewBackdrop layer is omitted from individual workspace tile offscreen passes.
+    {
+        FrameArena arena;
+        FramePlan ovPlan(arena.resource());
+        comp.buildWorkspaceStreamPlan(outId, arena, ovPlan);
+        QCOMPARE(ovPlan.offscreenPasses.size(), std::size_t{2});
+        // ws2 has no windows and its only background layer has overviewBackdrop=true -> 0 draws in ws2 tile pass.
+        QCOMPARE(ovPlan.offscreenPasses[1].draws.size(), std::size_t{0});
+    }
+
+    QImage img;
+    QVERIFY(renderer.captureOutput(comp, outId, img));
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    QCOMPARE(img.width(), 400);
+    QCOMPARE(img.height(), 300);
+
+    // 1. Top bar (y=15, x=200) must remain bright yellow above overview!
+    const QColor barPx = img.pixelColor(200, 15);
+    QVERIFY2(barPx.red() > 220 && barPx.green() > 220 && barPx.blue() < 60,
+             qPrintable(QStringLiteral("Expected yellow TOP bar above overview, got r=%1 g=%2 b=%3")
+                            .arg(barPx.red())
+                            .arg(barPx.green())
+                            .arg(barPx.blue())));
+
+    // 2. Hidden OSD area (bottom-right x=360, y=280) must NOT show magenta (shows dimmed blue backdrop instead).
+    const QColor hiddenPx = img.pixelColor(360, 280);
+    QVERIFY2(hiddenPx.blue() > hiddenPx.red() + 40 && hiddenPx.red() < 80,
+             qPrintable(QStringLiteral("Expected hidden-osd omitted over blue overview backdrop, got r=%1 g=%2 b=%3")
+                            .arg(hiddenPx.red())
+                            .arg(hiddenPx.green())
+                            .arg(hiddenPx.blue())));
+
+    // 3. Backdrop area outside tiles (bottom-left x=20, y=280) must show dimmed blue backdrop layer.
+    const QColor backdropPx = img.pixelColor(20, 280);
+    QVERIFY2(backdropPx.blue() > 80 && backdropPx.blue() > backdropPx.red() + 40,
+             qPrintable(QStringLiteral("Expected blue overview backdrop behind tiles, got r=%1 g=%2 b=%3")
+                            .arg(backdropPx.red())
+                            .arg(backdropPx.green())
+                            .arg(backdropPx.blue())));
+
+    // 4. Pointer hovering and clicking TOP bar reaches the layer client and keeps overview open!
+    client.pointerButtonEvents.clear();
+    client.pointerEnterSurface = nullptr;
+    comp.injectPointerMotionAbsolute(100, 200.0, 15.0);
+    comp.injectPointerButton(101, BTN_LEFT, true);
+    comp.injectPointerButton(102, BTN_LEFT, false);
+    OverviewTestClient::pump(client.dpy, comp, 12);
+    QCOMPARE(client.pointerEnterSurface, topBar.surface);
+    QCOMPARE(client.pointerButtonEvents.size(), std::size_t{2});
+    QCOMPARE(client.pointerButtonEvents[0].first, static_cast<std::uint32_t>(BTN_LEFT));
+    QCOMPARE(client.pointerButtonEvents[0].second, static_cast<std::uint32_t>(WL_POINTER_BUTTON_STATE_PRESSED));
+    QCOMPARE(client.pointerButtonEvents[1].second, static_cast<std::uint32_t>(WL_POINTER_BUTTON_STATE_RELEASED));
+    QVERIFY2(comp.isWorkspaceOverview(), "Clicking TOP bar surface must NOT dismiss overview");
+
+    // 5. Moving pointer over hidden-osd rect must NOT focus the hidden layer surface.
+    comp.injectPointerMotionAbsolute(110, 360.0, 280.0);
+    OverviewTestClient::pump(client.dpy, comp, 8);
+    QVERIFY(client.pointerEnterSurface != hiddenOsd.surface);
+
+    w1.destroy();
+    hiddenOsd.destroy();
+    topBar.destroy();
+    backdropLayer.destroy();
+    client.disconnect();
+}
+
+void NativeOverviewTest::layerRulesConfigValidationAndReload()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    // Malformed layerRules entries must fail validation and never silently match all namespaces.
+    const QByteArray malformedJson = R"JSON({
+        "layerRules": [
+            "not-an-object",
+            { "hideInOverview": true },
+            { "namespace": "   ", "hideInOverview": true },
+            { "namespace": "bad-bool", "overviewBackdrop": "yes", "hideInOverview": 1 },
+            { "namespace": "valid-bar", "overviewBackdrop": false, "hideInOverview": true, "extraKey": 42 }
+        ]
+    })JSON";
+    const QVariantMap val = PhosphorConfigManager::validateJsonBytes(malformedJson, QStringLiteral("malformed.json"));
+    QCOMPARE(val.value(QStringLiteral("valid")).toBool(), false);
+    QVERIFY(val.value(QStringLiteral("errors")).toList().size() >= 5);
+    QVERIFY(!val.value(QStringLiteral("warnings")).toList().isEmpty());
+
+    const QString cfgPath = env.dir.path() + QStringLiteral("/config/phosphor/config.json");
+    QDir().mkpath(QFileInfo(cfgPath).absolutePath());
+    {
+        QFile f(cfgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(malformedJson);
+    }
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-cfg"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    PhosphorConfigManager cfgMgr(cfgPath);
+    QVERIFY(cfgMgr.reload());
+    cfgMgr.applyTo(comp);
+    // Only the two entries with valid non-empty namespaces load. Non-boolean flags stay false.
+    QCOMPARE(comp.layerRules().size(), std::size_t{2});
+    QCOMPARE(comp.layerRules()[0].namespacePattern, std::string("bad-bool"));
+    QCOMPARE(comp.layerRules()[0].overviewBackdrop, false);
+    QCOMPARE(comp.layerRules()[0].hideInOverview, false);
+    QCOMPARE(comp.layerRules()[1].namespacePattern, std::string("valid-bar"));
+    QCOMPARE(comp.layerRules()[1].hideInOverview, true);
+
+    // Reloading after removing layerRules clears active rules cleanly.
+    {
+        QFile f(cfgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("{}");
+    }
+    QVERIFY(cfgMgr.reload());
+    cfgMgr.applyTo(comp);
+    QVERIFY(comp.layerRules().empty());
+}
+
+void NativeOverviewTest::ipcToggleSetStateAndEvents()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-ipc"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("Workspace 2");
+    QVERIFY(ws1.isValid() && ws2.isValid());
+    const WorkspaceCold* const ws1Cold = comp.workspaces().cold(ws1);
+    const WorkspaceCold* const ws2Cold = comp.workspaces().cold(ws2);
+    QVERIFY(ws1Cold != nullptr && ws2Cold != nullptr);
+    const QString ws1Uuid = QString::fromStdString(ws1Cold->uuid);
+    const QString ws2Uuid = QString::fromStdString(ws2Cold->uuid);
+
+    PhosphorIpc::IpcRouter router;
+    EffectsIpcTarget effectsIpc(&comp, &router);
+    QVERIFY(router.registerTarget(QStringLiteral("effects"), &effectsIpc));
+    const QString sockPath = env.runtimePath(QStringLiteral("phosphor-overview-ipc.sock"));
+    QVERIFY(router.start(sockPath));
+
+    QLocalSocket sub;
+    sub.connectToServer(sockPath);
+    QVERIFY(sub.waitForConnected(2000));
+    sub.write("{\"id\":1,\"type\":\"subscribe\",\"target\":\"effects\",\"signal\":\"overviewChanged\"}\n");
+    QVERIFY(sub.waitForBytesWritten(2000));
+    QTRY_VERIFY(router.hasSubscribers(QStringLiteral("effects"), QStringLiteral("overviewChanged")));
+
+    QSignalSpy spy(&effectsIpc, &EffectsIpcTarget::overviewChanged);
+
+    // 1. setOverview(true) + overviewState() + status() query.
+    QVERIFY(router.invoke(QStringLiteral("effects"), QStringLiteral("setOverview"), {true}).toBool());
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toBool(), true);
+
+    const QVariantMap st = router.invoke(QStringLiteral("effects"), QStringLiteral("overviewState"), {}).toMap();
+    QCOMPARE(st.value(QStringLiteral("active")).toBool(), true);
+    QCOMPARE(st.value(QStringLiteral("overviewActive")).toBool(), true);
+    QCOMPARE(st.value(QStringLiteral("overviewProgress")).toDouble(), 1.0);
+    QCOMPARE(st.value(QStringLiteral("selectedWorkspace")).toString(), ws1Uuid);
+    QCOMPARE(st.value(QStringLiteral("selectedWorkspaceNumber")).toInt(), 1);
+
+    const QVariantMap statusMap = router.invoke(QStringLiteral("effects"), QStringLiteral("status"), {}).toMap();
+    QCOMPARE(statusMap.value(QStringLiteral("overviewActive")).toBool(), true);
+    QCOMPARE(statusMap.value(QStringLiteral("overviewProgress")).toDouble(), 1.0);
+    QCOMPARE(statusMap.value(QStringLiteral("selectedWorkspace")).toString(), ws1Uuid);
+
+    // 2. Keyboard navigation updates selectedWorkspace visible via overviewState().
+    comp.injectKey(10, KEY_RIGHT, true);
+    comp.injectKey(20, KEY_RIGHT, false);
+    const QVariantMap stMoved = router.invoke(QStringLiteral("effects"), QStringLiteral("overviewState"), {}).toMap();
+    QCOMPARE(stMoved.value(QStringLiteral("selectedWorkspace")).toString(), ws2Uuid);
+    QCOMPARE(stMoved.value(QStringLiteral("selectedWorkspaceNumber")).toInt(), 2);
+
+    // 3. toggleOverview() closes overview and broadcasts overviewChanged(false).
+    QCOMPARE(router.invoke(QStringLiteral("effects"), QStringLiteral("toggleOverview"), {}).toBool(), false);
+    QCOMPARE(spy.count(), 2);
+    QCOMPARE(spy.at(1).at(0).toBool(), false);
+
+    const QVariantMap stClosed = router.invoke(QStringLiteral("effects"), QStringLiteral("overviewState"), {}).toMap();
+    QCOMPARE(stClosed.value(QStringLiteral("overviewActive")).toBool(), false);
+    QCOMPARE(stClosed.value(QStringLiteral("overviewProgress")).toDouble(), 0.0);
+
+    // 4. Verify wire subscriber received both overviewChanged events over Unix socket.
+    QByteArray payload;
+    QList<bool> receivedStates;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        [&]() {
+            if (sub.bytesAvailable() > 0 || sub.waitForReadyRead(20)) {
+                payload.append(sub.readAll());
+            }
+            receivedStates.clear();
+            for (const QByteArray& line : payload.split('\n')) {
+                if (line.trimmed().isEmpty()) {
+                    continue;
+                }
+                const QJsonObject obj = QJsonDocument::fromJson(line).object();
+                if (obj.value(QStringLiteral("type")).toString() == QLatin1String("event")
+                    && obj.value(QStringLiteral("subscriptionId")).toInt() == 1) {
+                    const QJsonArray args = obj.value(QStringLiteral("args")).toArray();
+                    if (!args.isEmpty()) {
+                        receivedStates.append(args.at(0).toBool());
+                    }
+                }
+            }
+            return receivedStates.size() >= 2;
+        }(),
+        2000);
+    QCOMPARE(receivedStates.at(0), true);
+    QCOMPARE(receivedStates.at(1), false);
+}
+
+int main(int argc, char** argv)
+{
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
+    QGuiApplication app(argc, argv);
+    NativeOverviewTest test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+#include "test_native_overview.moc"

@@ -1271,6 +1271,53 @@ bool PhosphorConfigManager::reload()
             static_cast<std::uint32_t>(std::clamp<int>(fxObj.value(QLatin1String("windowAnimMs")).toInt(180), 0, 2000));
     }
 
+    // 6b. Layer-shell overview rules (workspace#151).
+    if (root.contains(QLatin1String("layerRules"))) {
+        const QJsonValue lrVal = root.value(QLatin1String("layerRules"));
+        if (!lrVal.isArray()) {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-array layerRules configuration section";
+        } else {
+            for (const QJsonValue& item : lrVal.toArray()) {
+                if (!item.isObject()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-object layerRules entry";
+                    continue;
+                }
+                const QJsonObject obj = item.toObject();
+                const QJsonValue nsVal = obj.value(QLatin1String("namespace"));
+                if (!nsVal.isString()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring layerRules entry with missing or non-string namespace";
+                    continue;
+                }
+                const QString trimmed = nsVal.toString().trimmed();
+                if (trimmed.isEmpty() || trimmed.size() > 128) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring layerRules entry with empty or oversized namespace";
+                    continue;
+                }
+                LayerRule rule;
+                rule.namespacePattern = trimmed.toStdString();
+                if (obj.contains(QLatin1String("overviewBackdrop"))) {
+                    const QJsonValue bdVal = obj.value(QLatin1String("overviewBackdrop"));
+                    if (bdVal.isBool()) {
+                        rule.overviewBackdrop = bdVal.toBool();
+                    } else {
+                        qCWarning(lcPhosphorConfig)
+                            << "Ignoring non-boolean layerRules.overviewBackdrop for namespace:" << trimmed;
+                    }
+                }
+                if (obj.contains(QLatin1String("hideInOverview"))) {
+                    const QJsonValue hideVal = obj.value(QLatin1String("hideInOverview"));
+                    if (hideVal.isBool()) {
+                        rule.hideInOverview = hideVal.toBool();
+                    } else {
+                        qCWarning(lcPhosphorConfig)
+                            << "Ignoring non-boolean layerRules.hideInOverview for namespace:" << trimmed;
+                    }
+                }
+                next.layerRules.push_back(std::move(rule));
+            }
+        }
+    }
+
     // 7. Display (VRR, async tearing, HDR, and SDR brightness policy).
     if (root.contains(QLatin1String("display"))) {
         const QJsonValue dispVal = root.value(QLatin1String("display"));
@@ -2267,6 +2314,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         compositor.setTabIndicatorConfig(m_data.tabIndicator);
     }
     compositor.setEffectsConfig(m_data.effects);
+    compositor.setLayerRules(m_data.layerRules);
     compositor.setWorkspaceGridConfig(m_data.workspaces);
     compositor.setVrrMode(m_data.vrrMode);
     compositor.setAllowTearing(m_data.allowTearing);
@@ -2913,6 +2961,16 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     appearanceMap.insert(QStringLiteral("portalColorScheme"),
                          QString::fromLatin1(portalColorSchemeName(m_data.appearance.portalColorScheme)));
 
+    QVariantList layerRulesList;
+    layerRulesList.reserve(static_cast<qsizetype>(m_data.layerRules.size()));
+    for (const LayerRule& rule : m_data.layerRules) {
+        QVariantMap item;
+        item.insert(QStringLiteral("namespace"), QString::fromStdString(rule.namespacePattern));
+        item.insert(QStringLiteral("overviewBackdrop"), rule.overviewBackdrop);
+        item.insert(QStringLiteral("hideInOverview"), rule.hideInOverview);
+        layerRulesList.append(item);
+    }
+
     QVariantMap root;
     root.insert(QStringLiteral("configPath"), m_configPath);
     root.insert(QStringLiteral("usingDefaults"), m_usingDefaults);
@@ -2926,6 +2984,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     root.insert(QStringLiteral("gestures"), gest);
     root.insert(QStringLiteral("outputs"), outputsList);
     root.insert(QStringLiteral("effects"), fx);
+    root.insert(QStringLiteral("layerRules"), layerRulesList);
     root.insert(QStringLiteral("input"), inp);
     root.insert(QStringLiteral("plugins"), plug);
     root.insert(QStringLiteral("privacy"), privMap);
@@ -2969,17 +3028,29 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
 
     const QJsonObject root = doc.object();
     const QStringList knownKeys{
-        QStringLiteral("appearance"),      QStringLiteral("decorations"),
-        QStringLiteral("windows"),         QStringLiteral("input"),
-        QStringLiteral("cursor"),          QStringLiteral("binds"),
-        QStringLiteral("switches"),        QStringLiteral("gestures"),
-        QStringLiteral("xwayland"),        QStringLiteral("session"),
-        QStringLiteral("startup"),         QStringLiteral("privacy"),
-        QStringLiteral("render"),          QStringLiteral("effects"),
-        QStringLiteral("display"),         QStringLiteral("outputs"),
-        QStringLiteral("displayProfiles"), QStringLiteral("activeDisplayProfile"),
-        QStringLiteral("accessibility"),   QStringLiteral("plugins"),
-        QStringLiteral("workspaces"),      QStringLiteral("configWatchReload"),
+        QStringLiteral("appearance"),
+        QStringLiteral("decorations"),
+        QStringLiteral("windows"),
+        QStringLiteral("input"),
+        QStringLiteral("cursor"),
+        QStringLiteral("binds"),
+        QStringLiteral("switches"),
+        QStringLiteral("gestures"),
+        QStringLiteral("xwayland"),
+        QStringLiteral("session"),
+        QStringLiteral("startup"),
+        QStringLiteral("privacy"),
+        QStringLiteral("render"),
+        QStringLiteral("effects"),
+        QStringLiteral("layerRules"),
+        QStringLiteral("display"),
+        QStringLiteral("outputs"),
+        QStringLiteral("displayProfiles"),
+        QStringLiteral("activeDisplayProfile"),
+        QStringLiteral("accessibility"),
+        QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),
+        QStringLiteral("configWatchReload"),
     };
     for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
         if (!knownKeys.contains(it.key())) {
@@ -3002,7 +3073,7 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
         }
     }
     const QStringList arraySections{QStringLiteral("binds"), QStringLiteral("switches"), QStringLiteral("outputs"),
-                                    QStringLiteral("displayProfiles")};
+                                    QStringLiteral("displayProfiles"), QStringLiteral("layerRules")};
     for (const QString& key : arraySections) {
         if (root.contains(key) && !root.value(key).isArray()) {
             addDiag(errors, key, QStringLiteral("error"), QStringLiteral("Expected a JSON array."));
@@ -3016,6 +3087,48 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
     if (root.contains(QLatin1String("configWatchReload")) && !root.value(QLatin1String("configWatchReload")).isBool()) {
         addDiag(errors, QStringLiteral("configWatchReload"), QStringLiteral("error"),
                 QStringLiteral("Expected a boolean value."));
+    }
+
+    if (root.value(QLatin1String("layerRules")).isArray()) {
+        const QJsonArray arr = root.value(QLatin1String("layerRules")).toArray();
+        const QStringList knownRuleKeys{
+            QStringLiteral("namespace"),
+            QStringLiteral("overviewBackdrop"),
+            QStringLiteral("hideInOverview"),
+        };
+        for (int i = 0; i < arr.size(); ++i) {
+            const QString pfx = QStringLiteral("layerRules[%1]").arg(i);
+            if (!arr.at(i).isObject()) {
+                addDiag(errors, pfx, QStringLiteral("error"), QStringLiteral("Expected a layer rule object."));
+                continue;
+            }
+            const QJsonObject obj = arr.at(i).toObject();
+            for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+                if (!knownRuleKeys.contains(it.key())) {
+                    addDiag(warnings, pfx + QLatin1Char('.') + it.key(), QStringLiteral("warning"),
+                            QStringLiteral("Unknown layerRules property."));
+                }
+            }
+            if (!obj.contains(QLatin1String("namespace")) || !obj.value(QLatin1String("namespace")).isString()) {
+                addDiag(errors, pfx + QStringLiteral(".namespace"), QStringLiteral("error"),
+                        QStringLiteral("Expected a non-empty namespace pattern string."));
+            } else {
+                const QString trimmed = obj.value(QLatin1String("namespace")).toString().trimmed();
+                if (trimmed.isEmpty() || trimmed.size() > 128) {
+                    addDiag(errors, pfx + QStringLiteral(".namespace"), QStringLiteral("error"),
+                            QStringLiteral("Namespace pattern must be between 1 and 128 characters."));
+                }
+            }
+            if (obj.contains(QLatin1String("overviewBackdrop"))
+                && !obj.value(QLatin1String("overviewBackdrop")).isBool()) {
+                addDiag(errors, pfx + QStringLiteral(".overviewBackdrop"), QStringLiteral("error"),
+                        QStringLiteral("Expected a boolean value."));
+            }
+            if (obj.contains(QLatin1String("hideInOverview")) && !obj.value(QLatin1String("hideInOverview")).isBool()) {
+                addDiag(errors, pfx + QStringLiteral(".hideInOverview"), QStringLiteral("error"),
+                        QStringLiteral("Expected a boolean value."));
+            }
+        }
     }
 
     auto validateBindPayload = [&](const QJsonObject& obj, const QString& pfx) {
@@ -3670,6 +3783,27 @@ QVariantMap PhosphorConfigManager::configSchema()
     props.insert(
         QStringLiteral("effects"),
         prop(QStringLiteral("object"), QStringLiteral("Animations, backdrop blur, shadows, and wobbly windows.")));
+    {
+        QVariantMap ruleProps;
+        ruleProps.insert(QStringLiteral("namespace"),
+                         prop(QStringLiteral("string"),
+                              QStringLiteral("Layer-shell namespace pattern supporting '*' and '?' wildcards.")));
+        ruleProps.insert(QStringLiteral("overviewBackdrop"),
+                         prop(QStringLiteral("boolean"),
+                              QStringLiteral("Render matching layer surfaces behind zoomed overview tiles.")));
+        ruleProps.insert(QStringLiteral("hideInOverview"),
+                         prop(QStringLiteral("boolean"),
+                              QStringLiteral("Hide matching layer surfaces while workspace overview is active.")));
+        QVariantMap ruleItem;
+        ruleItem.insert(QStringLiteral("type"), QStringLiteral("object"));
+        ruleItem.insert(QStringLiteral("properties"), ruleProps);
+        ruleItem.insert(QStringLiteral("required"), QStringList{QStringLiteral("namespace")});
+        QVariantMap layerRulesProp = prop(
+            QStringLiteral("array"),
+            QStringLiteral("Per-namespace wlr-layer-shell rules (namespace, overviewBackdrop, and hideInOverview)."));
+        layerRulesProp.insert(QStringLiteral("items"), ruleItem);
+        props.insert(QStringLiteral("layerRules"), layerRulesProp);
+    }
     props.insert(
         QStringLiteral("display"),
         prop(QStringLiteral("object"), QStringLiteral("Global VRR, tearing, HDR, and SDR brightness policy.")));

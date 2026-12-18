@@ -205,7 +205,8 @@ void WlSeatGlobal::sendKeyboardEnterToClient(wl_client* client, wl_resource* sur
     wl_array keys;
     wl_array_init(&keys);
     for (const std::uint32_t keycode : m_compositor->input().pressedKeys()) {
-        if (m_compositor->input().isKeySuppressed(keycode) || m_compositor->textInputMethod().isKeyGrabbed(keycode)) {
+        if (m_compositor->input().isKeySuppressed(keycode) || m_compositor->isKeyOverviewConsumed(keycode)
+            || m_compositor->textInputMethod().isKeyGrabbed(keycode)) {
             continue;
         }
         if (void* ptr = wl_array_add(&keys, sizeof(std::uint32_t))) {
@@ -1084,6 +1085,7 @@ void WlSeatGlobal::seatGetKeyboard(wl_client* client, wl_resource* resource, std
             wl_array_init(&keys);
             for (const std::uint32_t keycode : self->m_compositor->input().pressedKeys()) {
                 if (self->m_compositor->input().isKeySuppressed(keycode)
+                    || self->m_compositor->isKeyOverviewConsumed(keycode)
                     || self->m_compositor->textInputMethod().isKeyGrabbed(keycode)) {
                     continue;
                 }

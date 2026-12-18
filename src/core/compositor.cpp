@@ -21,6 +21,7 @@
 #include "xdg-shell-server-protocol.h"
 #include <wayland-server-protocol.h>
 #include <xf86drm.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 #include <algorithm>
 #include <cmath>
@@ -523,6 +524,8 @@ void Compositor::shutdown()
     m_sessionLocked = false;
     m_sessionLockLatchedNotified = false;
     m_ssdConsumedButtonCount = 0;
+    m_overviewConsumedKeyCount = 0;
+    m_layerRules.clear();
     m_scene.clear();
     initSceneLayers();
     m_frameArena.reset();
@@ -5814,6 +5817,70 @@ SurfaceId Compositor::surfaceAt(double globalX, double globalY, double& outLocal
                               outLocalY, outView, excludeView);
 }
 
+SurfaceId Compositor::topOrOverlayLayerSurfaceAt(double globalX, double globalY, double& outLocalX,
+                                                 double& outLocalY) const noexcept
+{
+    outLocalX = 0.0;
+    outLocalY = 0.0;
+    if (m_sessionLocked || !std::isfinite(globalX) || !std::isfinite(globalY)) {
+        return {};
+    }
+    auto hitTestLayer = [&](NodeId layerNode) noexcept -> SurfaceId {
+        const NodeHot* const lh = m_scene.hot(layerNode);
+        if (!lh || !hasNodeFlag(lh->flags, NodeFlags::Enabled)) {
+            return {};
+        }
+        const std::int64_t ox = lh->localGeometry.x;
+        const std::int64_t oy = lh->localGeometry.y;
+        for (NodeId child = lh->lastChild; child.isValid();) {
+            const NodeHot* const ch = m_scene.hot(child);
+            if (!ch) {
+                break;
+            }
+            const NodeId prev = ch->prevSibling;
+            SurfaceId childSurf = ch->surface;
+            if (!childSurf.isValid()) {
+                for (NodeId gc = ch->firstChild; gc.isValid();) {
+                    const NodeHot* const gch = m_scene.hot(gc);
+                    if (!gch) {
+                        break;
+                    }
+                    if (gch->kind == NodeKind::Surface && gch->surface.isValid()) {
+                        childSurf = gch->surface;
+                        break;
+                    }
+                    gc = gch->nextSibling;
+                }
+            }
+            bool isBackdrop = false;
+            bool hideInOverview = false;
+            const bool isLayerSurf =
+                childSurf.isValid() && resolveLayerOverviewRule(childSurf, isBackdrop, hideInOverview);
+            if ((!childSurf.isValid() || isLayerSurf) && !isBackdrop && !hideInOverview) {
+                double lx = 0.0;
+                double ly = 0.0;
+                const SurfaceId hit = hitTestNodeReverse(child, ox, oy, globalX, globalY, globalX, globalY, ViewId{}, 0,
+                                                         lx, ly, nullptr, ViewId{});
+                if (hit.isValid()) {
+                    bool hitBackdrop = false;
+                    bool hitHide = false;
+                    if (resolveLayerOverviewRule(hit, hitBackdrop, hitHide) && !hitBackdrop && !hitHide) {
+                        outLocalX = lx;
+                        outLocalY = ly;
+                        return hit;
+                    }
+                }
+            }
+            child = prev;
+        }
+        return {};
+    };
+    if (const SurfaceId ovHit = hitTestLayer(m_layerOverlay); ovHit.isValid()) {
+        return ovHit;
+    }
+    return hitTestLayer(m_layerTop);
+}
+
 void Compositor::focusTopmostMappedView()
 {
     for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
@@ -6157,12 +6224,17 @@ void Compositor::clearOverlayPointerFocus()
 
 void Compositor::updatePointerAfterGrabOrUnlock(std::uint32_t timeMs)
 {
-    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
+    if (isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         m_pointerOverOverlay = false;
         if (m_input.pointerFocus().isValid()) {
             m_wlSeat.setPointerFocus({}, 0.0, 0.0);
         }
         setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        return;
+    }
+    if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        m_pointerOverOverlay = false;
+        updatePointerFocusAt(m_input.pointerX(), m_input.pointerY(), timeMs, /*sendMotion=*/false);
         return;
     }
     if (!m_sessionLocked && m_overlayInputHooks.onPointerMotion
@@ -6454,12 +6526,46 @@ bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView,
 
 void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint32_t timeMs, bool sendMotion)
 {
-    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
+    if (isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         if (m_input.pointerFocus().isValid()) {
             m_wlPointerGestures.onPointerFocusChanged(SurfaceId{}, timeMs);
             m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
         }
         setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        return;
+    }
+    if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        if (!m_overviewDrag.active && !m_sessionLocked) {
+            double layerLx = 0.0;
+            double layerLy = 0.0;
+            const SurfaceId layerSurf = topOrOverlayLayerSurfaceAt(globalX, globalY, layerLx, layerLy);
+            if (layerSurf.isValid()) {
+                if (m_workspaceStream.overviewHoveredWorkspace.isValid()
+                    || m_workspaceStream.overviewHoveredView.isValid()) {
+                    m_workspaceStream.overviewHoveredWorkspace = {};
+                    m_workspaceStream.overviewHoveredView = {};
+                    damageAllOutputs();
+                }
+                const SurfaceId prevFocus = m_input.pointerFocus();
+                if (layerSurf != prevFocus) {
+                    m_wlPointerGestures.onPointerFocusChanged(layerSurf, timeMs);
+                    m_wlSeat.setPointerFocus(layerSurf, layerLx, layerLy);
+                } else if (sendMotion) {
+                    m_wlSeat.sendPointerMotion(timeMs, layerLx, layerLy);
+                    m_wlSeat.onPointerMoved(globalX, globalY);
+                }
+                setCompositorCursorShape(0);
+                return;
+            }
+        }
+        if (m_input.pointerFocus().isValid()) {
+            m_wlPointerGestures.onPointerFocusChanged(SurfaceId{}, timeMs);
+            m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+        }
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        if (m_workspaceStream.overviewActive && !m_overviewDrag.active) {
+            updateOverviewHoverAt(globalX, globalY);
+        }
         return;
     }
     double localX = 0.0;
@@ -6920,7 +7026,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                                           m_input.pointerY());
     }
     if (!pressed) {
-        const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+        const bool inhibited = isShortcutsInhibitedEffective();
         if (m_input.interceptPointerButton(button, false, inhibited, m_sessionLocked)) {
             if (m_wlDataDevice.isDragActive() && m_input.pressedButtons().empty()) {
                 m_wlDataDevice.onPointerButtonReleased();
@@ -6994,7 +7100,8 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             const OverviewDragState drag = std::move(m_overviewDrag);
             m_overviewDrag = OverviewDragState{};
             if (!m_sessionLocked && m_workspaceStream.overviewActive) {
-                if (drag.dragging && drag.draggedView.isValid() && m_views.alive(drag.draggedView)) {
+                const ViewHot* const dragVh = drag.draggedView.isValid() ? m_views.hot(drag.draggedView) : nullptr;
+                if (drag.dragging && dragVh && dragVh->mapped && !dragVh->minimized) {
                     if (!drag.hoverTag.empty()) {
                         (void)addViewTag(drag.draggedView, drag.hoverTag);
                     } else if (drag.hoverView.isValid() && drag.hoverView != drag.draggedView
@@ -7014,19 +7121,24 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                             setWorkspaceOverview(false);
                             (void)toggleActiveTag(drag.hoverTag, drag.output);
                         } else if (drag.sourceWorkspace.isValid() && m_workspaces.alive(drag.sourceWorkspace)) {
-                            setWorkspaceOverview(false);
+                            // Activate target workspace before closing overview so zoom-in focuses the target
+                            // without launching a redundant SwitchSlide.
                             (void)activateWorkspace(drag.sourceWorkspace, drag.output);
                             if (drag.draggedView.isValid() && isViewVisibleOnActiveWorkspace(drag.draggedView)) {
                                 raiseView(drag.draggedView);
                                 focusView(drag.draggedView);
                             }
+                            setWorkspaceOverview(false);
                         } else {
-                            (void)handleOverviewClick(drag.currentX, drag.currentY);
+                            // Clicking outside all workspace tiles and tag pills dismisses overview.
+                            setWorkspaceOverview(false);
                         }
                     }
                 }
             }
-            updatePointerAfterGrabOrUnlock(timeMs);
+            if (!m_workspaceStream.overviewAnimating) {
+                updatePointerAfterGrabOrUnlock(timeMs);
+            }
             return;
         }
     }
@@ -7039,7 +7151,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         }
     }
     if (pressed && m_interactiveGrab.kind == InteractiveGrabKind::None && !m_overviewDrag.active) {
-        const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+        const bool inhibited = isShortcutsInhibitedEffective();
         if (m_input.interceptPointerButton(button, true, inhibited, m_sessionLocked)) {
             return;
         }
@@ -7060,10 +7172,60 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             return;
         }
+        if (m_overviewDrag.active) {
+            if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+            }
+            return;
+        }
         if (!m_sessionLocked && !m_wlSeat.isPointerLocked()
-            && (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive())) {
-            if (button == 272 /* BTN_LEFT */) {
-                if (m_workspaceStream.overviewActive) {
+            && (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview
+                || isWorkspaceCubeActive() || isWorkspaceOverview3DActive())) {
+            if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+                // Keep TOP and OVERLAY layer-shell surfaces (bar, popouts) clickable while overview is visible.
+                double layerLx = 0.0;
+                double layerLy = 0.0;
+                const SurfaceId layerSurf =
+                    topOrOverlayLayerSurfaceAt(m_input.pointerX(), m_input.pointerY(), layerLx, layerLy);
+                if (layerSurf.isValid()) {
+                    if (layerSurf != m_input.pointerFocus()) {
+                        m_wlPointerGestures.onPointerFocusChanged(layerSurf, timeMs);
+                        m_wlSeat.setPointerFocus(layerSurf, layerLx, layerLy);
+                    }
+                    setCompositorCursorShape(0);
+                    if (const SurfaceHot* const sh = m_surfaces.hot(layerSurf);
+                        sh && sh->role == SurfaceRole::LayerSurface) {
+                        const SurfaceId exclusiveLayer = exclusiveLayerKeyboardTarget();
+                        if (!hasExclusiveOverlayKeyboard()
+                            && (!exclusiveLayer.isValid() || exclusiveLayer == layerSurf)) {
+                            if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(sh->layerSurface); lh
+                                && !lh->closed
+                                && lh->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+                                m_wlSeat.setKeyboardFocus(layerSurf);
+                            }
+                        }
+                    }
+                    m_wlSeat.sendPointerButton(timeMs, button, true);
+                    return;
+                }
+            }
+            if (m_workspaceStream.overviewActive) {
+                // Clicking the overview canvas releases ON_DEMAND layer keyboard focus so overview regains keyboard
+                // navigation (unless a visible EXCLUSIVE layer surface holds focus).
+                if (isTopOrOverlayLayerKeyboardFocused()) {
+                    const SurfaceId excl = exclusiveLayerKeyboardTarget();
+                    bool exclBackdrop = false;
+                    bool exclHide = false;
+                    const bool exclVisibleInOverview = excl.isValid()
+                        && resolveLayerOverviewRule(excl, exclBackdrop, exclHide) && !exclBackdrop && !exclHide;
+                    if (!exclVisibleInOverview) {
+                        const ViewId activeView = m_input.activeView();
+                        const ViewHot* const avh = activeView.isValid() ? m_views.hot(activeView) : nullptr;
+                        m_wlSeat.setKeyboardFocus((avh && isViewVisibleOnActiveWorkspace(activeView)) ? avh->surface
+                                                                                                      : SurfaceId{});
+                    }
+                }
+                if (button == 272 /* BTN_LEFT */) {
                     OutputId hitOut;
                     WorkspaceId hitWs;
                     ViewId hitView;
@@ -7087,6 +7249,7 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                     m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
                     return;
                 }
+            } else if ((isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) && button == 272 /* BTN_LEFT */) {
                 (void)handleWorkspaceStream3DClick(m_input.pointerX(), m_input.pointerY());
             }
             if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
@@ -7326,7 +7489,28 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
             m_lastScrollNs = scrollNowNs;
         }
     }
-    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
+    if (m_overviewDrag.active || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
+        return;
+    }
+    if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        double layerLx = 0.0;
+        double layerLy = 0.0;
+        if (!topOrOverlayLayerSurfaceAt(m_input.pointerX(), m_input.pointerY(), layerLx, layerLy).isValid()) {
+            return;
+        }
+        if (std::isfinite(value) && std::abs(value) > 1e-6) {
+            WheelDirection dir = WheelDirection::None;
+            if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+                dir = (value < 0.0) ? WheelDirection::Up : WheelDirection::Down;
+            } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+                dir = (value < 0.0) ? WheelDirection::Left : WheelDirection::Right;
+            }
+            if (m_input.interceptPointerWheel(dir, isShortcutsInhibitedEffective(), m_sessionLocked)) {
+                return;
+            }
+        }
+        const double scaled = value * static_cast<double>(activePointerScrollFactor());
+        m_wlSeat.sendPointerAxis(timeMs, axis, scaled);
         return;
     }
     if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
@@ -7352,7 +7536,7 @@ void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, dou
         } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
             dir = (value < 0.0) ? WheelDirection::Left : WheelDirection::Right;
         }
-        const bool scrollInhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+        const bool scrollInhibited = isShortcutsInhibitedEffective();
         if (m_input.interceptPointerWheel(dir, scrollInhibited, m_sessionLocked)) {
             return;
         }
@@ -7447,11 +7631,21 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
             m_lastScrollNs = scrollNowNs;
         }
     }
-    if (m_workspaceStream.overviewActive || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
+    if (m_overviewDrag.active || isWorkspaceCubeActive() || isWorkspaceOverview3DActive()) {
         return;
     }
-    if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None
-        && !m_wlDataDevice.isDragActive() && m_overlayInputHooks.onPointerAxis) {
+    const bool inOverviewStream =
+        (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview);
+    if (inOverviewStream) {
+        double layerLx = 0.0;
+        double layerLy = 0.0;
+        if (!topOrOverlayLayerSurfaceAt(m_input.pointerX(), m_input.pointerY(), layerLx, layerLy).isValid()) {
+            return;
+        }
+    }
+    if (!inOverviewStream && !m_sessionLocked && !m_wlSeat.isPointerLocked()
+        && m_interactiveGrab.kind == InteractiveGrabKind::None && !m_wlDataDevice.isDragActive()
+        && m_overlayInputHooks.onPointerAxis) {
         bool consumed = false;
         if (hasVert && !vertStop
             && m_overlayInputHooks.onPointerAxis(m_overlayInputHooks.userData, timeMs, WL_POINTER_AXIS_VERTICAL_SCROLL,
@@ -7470,7 +7664,8 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
         }
         m_pointerOverOverlay = false;
     }
-    if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && m_interactiveGrab.kind == InteractiveGrabKind::None) {
+    if (!inOverviewStream && !m_sessionLocked && !m_wlSeat.isPointerLocked()
+        && m_interactiveGrab.kind == InteractiveGrabKind::None) {
         std::uint64_t portalId = 0;
         bool portalResize = false;
         if (hitTestPortalMirror(m_input.pointerX(), m_input.pointerY(), portalId, portalResize)) {
@@ -7480,10 +7675,11 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
     if (m_pointerOverOverlay) {
         return;
     }
-    const bool scrollInhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+    const bool scrollInhibited = isShortcutsInhibitedEffective();
     if (hasVert && !vertStop && std::abs(vertVal) > 1e-6) {
         const WheelDirection dir = (vertVal < 0.0) ? WheelDirection::Up : WheelDirection::Down;
-        if (m_input.interceptPointerWheel(dir, scrollInhibited, m_sessionLocked) || tryHandleTitlebarWheel(vertVal)) {
+        if (m_input.interceptPointerWheel(dir, scrollInhibited, m_sessionLocked)
+            || (!inOverviewStream && tryHandleTitlebarWheel(vertVal))) {
             hasVert = false;
         }
     }
@@ -7538,6 +7734,190 @@ void Compositor::injectPointerFrame()
     m_wlSeat.sendPointerFrame();
 }
 
+bool Compositor::isKeyOverviewConsumed(std::uint32_t evdevKeycode) const noexcept
+{
+    for (std::uint8_t i = 0; i < m_overviewConsumedKeyCount; ++i) {
+        if (m_overviewConsumedKeys[i] == evdevKeycode) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Compositor::isShortcutsInhibitedEffective() const noexcept
+{
+    if (m_workspaceStream.overviewActive && !isTopOrOverlayLayerKeyboardFocused()) {
+        return false;
+    }
+    return m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+}
+
+bool Compositor::isTopOrOverlayLayerKeyboardFocused() const noexcept
+{
+    auto isVisibleTopOrOverlayLayer = [&](SurfaceId surf) noexcept -> bool {
+        if (!surf.isValid()) {
+            return false;
+        }
+        const SurfaceHot* const sh = m_surfaces.hot(surf);
+        if (!sh || sh->role != SurfaceRole::LayerSurface || !sh->layerSurface.isValid()) {
+            return false;
+        }
+        const LayerSurfaceHot* const lh = m_layerSurfaces.hot(sh->layerSurface);
+        if (!lh || lh->closed || lh->keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+            return false;
+        }
+        if (lh->layer != ZWLR_LAYER_SHELL_V1_LAYER_TOP && lh->layer != ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
+            return false;
+        }
+        bool isBackdrop = false;
+        bool hideInOverview = false;
+        return resolveLayerOverviewRule(surf, isBackdrop, hideInOverview) && !isBackdrop && !hideInOverview;
+    };
+
+    if (const SurfaceId excl = exclusiveLayerKeyboardTarget(); excl.isValid() && isVisibleTopOrOverlayLayer(excl)) {
+        return true;
+    }
+    return isVisibleTopOrOverlayLayer(m_input.keyboardFocus());
+}
+
+bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t keysym, std::uint32_t mods)
+{
+    if (!m_workspaceStream.overviewActive || m_sessionLocked) {
+        return false;
+    }
+
+    constexpr std::uint32_t kEvdevEsc = 1;
+    constexpr std::uint32_t kEvdev1 = 2;
+    constexpr std::uint32_t kEvdev9 = 10;
+    constexpr std::uint32_t kEvdevTab = 15;
+    constexpr std::uint32_t kEvdevEnter = 28;
+    constexpr std::uint32_t kEvdevSpace = 57;
+    constexpr std::uint32_t kEvdevKpEnter = 96;
+    constexpr std::uint32_t kEvdevUp = 103;
+    constexpr std::uint32_t kEvdevLeft = 105;
+    constexpr std::uint32_t kEvdevRight = 106;
+    constexpr std::uint32_t kEvdevDown = 108;
+
+    const OutputId focusOut = overviewFocusOutput();
+    const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(focusOut);
+
+    // Escape dismisses overview and restores the original workspace on its owning output.
+    if (keysym == XKB_KEY_Escape || evdevKeycode == kEvdevEsc) {
+        const WorkspaceId origWs = m_workspaceStream.overviewOriginalWorkspace;
+        if (const WorkspaceHot* const origWh = origWs.isValid() ? m_workspaces.hot(origWs) : nullptr) {
+            const OutputId origOut = origWh->output.isValid() ? origWh->output : focusOut;
+            if (activeWorkspaceForOutput(origOut) != origWs) {
+                (void)activateWorkspace(origWs);
+            }
+        }
+        setWorkspaceOverview(false);
+        return true;
+    }
+
+    // Return / KP_Enter / Space switches to the highlighted workspace on its owning output and closes overview.
+    if (keysym == XKB_KEY_Return || keysym == XKB_KEY_KP_Enter || keysym == XKB_KEY_space
+        || (keysym == XKB_KEY_NoSymbol
+            && (evdevKeycode == kEvdevEnter || evdevKeycode == kEvdevKpEnter || evdevKeycode == kEvdevSpace))) {
+        WorkspaceId targetWs = m_workspaceStream.overviewSelectedWorkspace;
+        if (!targetWs.isValid() || !m_workspaces.alive(targetWs)) {
+            targetWs = activeWorkspaceForOutput(focusOut);
+        }
+        if (targetWs.isValid() && m_workspaces.alive(targetWs)) {
+            (void)activateWorkspace(targetWs);
+        }
+        setWorkspaceOverview(false);
+        return true;
+    }
+
+    // Number keys 1-9 (with no modifiers) jump directly to workspace 1-9 and close overview.
+    if (mods == ModNone) {
+        std::size_t numIdx = std::string::npos;
+        if (keysym >= XKB_KEY_1 && keysym <= XKB_KEY_9) {
+            numIdx = static_cast<std::size_t>(keysym - XKB_KEY_1);
+        } else if (keysym == XKB_KEY_NoSymbol && evdevKeycode >= kEvdev1 && evdevKeycode <= kEvdev9) {
+            numIdx = static_cast<std::size_t>(evdevKeycode - kEvdev1);
+        }
+        if (numIdx != std::string::npos) {
+            if (numIdx < outWorkspaces.size()) {
+                const WorkspaceId targetWs = outWorkspaces[numIdx];
+                m_workspaceStream.overviewSelectedWorkspace = targetWs;
+                (void)activateWorkspace(targetWs);
+                setWorkspaceOverview(false);
+            }
+            return true;
+        }
+    }
+
+    if (outWorkspaces.empty()) {
+        return true;
+    }
+
+    const std::size_t count = outWorkspaces.size();
+    std::size_t rows = 1;
+    std::size_t cols = 1;
+    WorkspaceStreamState::computeOverviewGridDimensions(count, m_workspaceGrid.rows, m_workspaceGrid.columns, rows,
+                                                        cols);
+    const std::size_t occupiedRows = std::max<std::size_t>(1, (count + cols - 1) / cols);
+
+    const WorkspaceId activeWs = activeWorkspaceForOutput(focusOut);
+    WorkspaceId curWs = m_workspaceStream.overviewSelectedWorkspace;
+    std::size_t curIdx = 0;
+    bool foundCur = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (outWorkspaces[i] == curWs) {
+            curIdx = i;
+            foundCur = true;
+            break;
+        }
+    }
+    if (!foundCur) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (outWorkspaces[i] == activeWs) {
+                curIdx = i;
+                break;
+            }
+        }
+    }
+
+    std::size_t nextIdx = curIdx;
+    bool moved = false;
+    const bool isShiftTab = (keysym == XKB_KEY_ISO_Left_Tab)
+        || ((keysym == XKB_KEY_Tab || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevTab))
+            && (mods & ModShift) != 0);
+    const bool isTab =
+        !isShiftTab && (keysym == XKB_KEY_Tab || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevTab));
+    const bool isRight = (keysym == XKB_KEY_Right || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevRight));
+    const bool isLeft = (keysym == XKB_KEY_Left || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevLeft));
+    const bool isDown = (keysym == XKB_KEY_Down || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevDown));
+    const bool isUp = (keysym == XKB_KEY_Up || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevUp));
+
+    if (isRight || isTab) {
+        nextIdx = (curIdx + 1) % count;
+        moved = true;
+    } else if (isLeft || isShiftTab) {
+        nextIdx = (curIdx + count - 1) % count;
+        moved = true;
+    } else if (isDown) {
+        const std::size_t r = curIdx / cols;
+        const std::size_t c = curIdx % cols;
+        const std::size_t nextR = (r + 1) % occupiedRows;
+        nextIdx = std::min(count - 1, nextR * cols + c);
+        moved = true;
+    } else if (isUp) {
+        const std::size_t r = curIdx / cols;
+        const std::size_t c = curIdx % cols;
+        const std::size_t nextR = (r + occupiedRows - 1) % occupiedRows;
+        nextIdx = std::min(count - 1, nextR * cols + c);
+        moved = true;
+    }
+
+    if (moved) {
+        m_workspaceStream.overviewSelectedWorkspace = outWorkspaces[nextIdx];
+        damageAllOutputs();
+    }
+    return true;
+}
+
 void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard)
 {
     if (fromVirtualKeyboard) {
@@ -7580,7 +7960,7 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     const std::uint32_t modsBefore = m_input.keymap().activeModifiers();
 
     // Dispatch keybinds (allowWhenLocked / inhibitBypass / repeat / onRelease / submaps handled in InputManager).
-    const bool inhibited = m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus());
+    const bool inhibited = isShortcutsInhibitedEffective();
     const bool consumed = m_input.interceptKey(evdevKeycode, pressed, inhibited, m_sessionLocked, currentMonotonicNs());
     const bool modsChanged = m_input.keymap().updateKey(evdevKeycode, pressed);
     if (modsChanged) {
@@ -7594,7 +7974,30 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
                                                     modsBefore, std::string_view(utf8Buf, utf8Len), pressed);
     }
 
-    if (!consumed && !overlayConsumed) {
+    bool overviewConsumed = false;
+    if (!pressed) {
+        for (std::uint8_t i = 0; i < m_overviewConsumedKeyCount; ++i) {
+            if (m_overviewConsumedKeys[i] == evdevKeycode) {
+                m_overviewConsumedKeys[i] = m_overviewConsumedKeys[m_overviewConsumedKeyCount - 1];
+                --m_overviewConsumedKeyCount;
+                overviewConsumed = true;
+                break;
+            }
+        }
+    }
+    if (pressed && !consumed && !overlayConsumed && !m_sessionLocked && m_workspaceStream.overviewActive
+        && !isTopOrOverlayLayerKeyboardFocused()) {
+        // Record before handleOverviewKey so any focus change (wl_keyboard.enter) excludes this key.
+        if (!isKeyOverviewConsumed(evdevKeycode) && m_overviewConsumedKeyCount < m_overviewConsumedKeys.size()) {
+            m_overviewConsumedKeys[m_overviewConsumedKeyCount++] = evdevKeycode;
+        }
+        if (!isModifierEvdevKeycode(evdevKeycode)) {
+            (void)handleOverviewKey(evdevKeycode, keysym, modsBefore);
+        }
+        overviewConsumed = true;
+    }
+
+    if (!consumed && !overlayConsumed && !overviewConsumed) {
         const bool grabbed = m_textInputMethod.forwardKeyToGrab(timeMs, evdevKeycode, pressed);
         if (!grabbed) {
             m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
@@ -8230,6 +8633,9 @@ WorkspaceId Compositor::createWorkspace(std::string_view name, OutputId targetOu
         m_activeWorkspace = id;
     }
     recomputeWorkspaceCoordinates();
+    if (m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        damageAllOutputs();
+    }
     m_extWorkspace.notifyWorkspacesChanged();
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
@@ -8322,6 +8728,16 @@ bool Compositor::removeWorkspace(WorkspaceId id)
         m_workspaceStream.toWorkspace = {};
         m_workspaceStream.progress = 1.0f;
     }
+    if (m_workspaceStream.overviewOriginalWorkspace == id) {
+        m_workspaceStream.overviewOriginalWorkspace = fallback;
+    }
+    if (m_workspaceStream.overviewSelectedWorkspace == id) {
+        m_workspaceStream.overviewSelectedWorkspace = fallback;
+    }
+    if (m_workspaceStream.overviewHoveredWorkspace == id) {
+        m_workspaceStream.overviewHoveredWorkspace = {};
+        m_workspaceStream.overviewHoveredView = {};
+    }
     cancelOverviewDrag();
     m_workspaces.erase(id);
     m_workspaceOrder.erase(std::remove(m_workspaceOrder.begin(), m_workspaceOrder.end(), id), m_workspaceOrder.end());
@@ -8352,7 +8768,7 @@ bool Compositor::removeWorkspace(WorkspaceId id)
         for (const ViewId vid : m_views.ids()) {
             syncViewVisibility(vid);
         }
-        if (anyMappedRelocated) {
+        if (anyMappedRelocated || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
             damageAllOutputs();
         }
     }
@@ -8560,7 +8976,8 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
 
     if (!m_sessionLocked && prevWs.isValid() && m_workspaces.alive(prevWs) && prevWs != id
         && m_effectsConfig.animationsEnabled && m_effectsConfig.workspaceSwitchMs > 0
-        && !m_workspaceStream.overviewActive && m_workspaceStream.mode != WorkspaceStreamMode::Cube
+        && !m_workspaceStream.overviewActive && m_workspaceStream.mode != WorkspaceStreamMode::Overview
+        && m_workspaceStream.mode != WorkspaceStreamMode::Cube
         && m_workspaceStream.mode != WorkspaceStreamMode::Overview3D) {
         std::int32_t dx = 0;
         std::int32_t dy = 0;
@@ -10086,6 +10503,20 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     }
     if (vh->minimized == minimized) {
         return true;
+    }
+    if (minimized) {
+        if (m_workspaceStream.overviewHoveredView == viewId) {
+            m_workspaceStream.overviewHoveredView = {};
+            damageAllOutputs();
+        }
+        if (m_overviewDrag.active) {
+            if (m_overviewDrag.draggedView == viewId) {
+                cancelOverviewDrag();
+            } else if (m_overviewDrag.hoverView == viewId) {
+                m_overviewDrag.hoverView = {};
+                damageAllOutputs();
+            }
+        }
     }
 
     // Cancel any in-flight minimize/unminimize ghost, layout crossfade, or 2D transform on this view.
@@ -13170,10 +13601,11 @@ void Compositor::setSessionLocked(bool locked)
         resetWorkspaceCubeTracks();
         m_workspaceStream.cubeDragging = false;
         m_workspaceStream.mode = WorkspaceStreamMode::None;
-        m_workspaceStream.overviewActive = false;
+        resetOverviewState();
         m_workspaceStream.fromWorkspace = {};
         m_workspaceStream.toWorkspace = {};
         m_workspaceStream.progress = 1.0f;
+        m_overviewConsumedKeyCount = 0;
         if (wasOverview && m_effectsObserver.onOverviewChanged) {
             m_effectsObserver.onOverviewChanged(m_effectsObserver.userData, false);
         }
@@ -13346,7 +13778,7 @@ void Compositor::advanceIdleTimers(std::uint64_t nowNs)
 
 void Compositor::advanceInputTimers(std::uint64_t nowNs)
 {
-    m_input.advanceKeybindRepeat(nowNs, m_sessionLocked, m_wlSeat.isShortcutsInhibited(m_input.keyboardFocus()));
+    m_input.advanceKeybindRepeat(nowNs, m_sessionLocked, isShortcutsInhibitedEffective());
     if (m_pendingHotCorner != HotCornerSlot::None && m_pendingHotCornerDeadlineNs > 0
         && nowNs >= m_pendingHotCornerDeadlineNs) {
         const HotCornerSlot corner = m_pendingHotCorner;
@@ -15208,6 +15640,7 @@ void Compositor::setAccessibilityState(const AccessibilityState& state)
         }
         m_wobblyMeshes.clear();
         m_heldMoves.clear();
+        snapOverviewAnimationToTarget();
         syncAllBuiltInViewTransformers();
     }
     if (m_accessibility.followPointer && m_accessibility.isZoomed()) {

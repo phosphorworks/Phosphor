@@ -1732,6 +1732,20 @@ public:
         return m_effectsConfig;
     }
 
+    /// Per-namespace layer-shell rules (overview backdrop placement and hide-in-overview).
+    void setLayerRules(std::vector<LayerRule> rules);
+    [[nodiscard]] const std::vector<LayerRule>& layerRules() const noexcept
+    {
+        return m_layerRules;
+    }
+    /// Resolve overview layer rules for @p surfaceId. Returns true when @p surfaceId belongs to a wlr-layer-shell
+    /// surface (including child subsurfaces and xdg_popups).
+    [[nodiscard]] bool resolveLayerOverviewRule(SurfaceId surfaceId, bool& outOverviewBackdrop,
+                                                bool& outHideInOverview) const noexcept;
+    [[nodiscard]] SurfaceId topOrOverlayLayerSurfaceAt(double globalX, double globalY, double& outLocalX,
+                                                       double& outLocalY) const noexcept;
+    [[nodiscard]] bool isKeyOverviewConsumed(std::uint32_t evdevKeycode) const noexcept;
+
     [[nodiscard]] bool isBackgroundBlurAvailable() const noexcept
     {
         return m_effectsConfig.blurEnabled && m_effectsConfig.blurRadiusPx > 0 && m_effectsConfig.blurStrength > 0.001f;
@@ -1841,6 +1855,26 @@ public:
     [[nodiscard]] bool isWorkspaceOverview() const noexcept
     {
         return m_workspaceStream.overviewActive;
+    }
+    [[nodiscard]] float overviewProgress() const noexcept
+    {
+        return m_workspaceStream.overviewProgress;
+    }
+    [[nodiscard]] bool isOverviewAnimating() const noexcept
+    {
+        return m_workspaceStream.overviewAnimating;
+    }
+    [[nodiscard]] WorkspaceId overviewSelectedWorkspace() const noexcept
+    {
+        return m_workspaceStream.overviewSelectedWorkspace;
+    }
+    [[nodiscard]] WorkspaceId overviewHoveredWorkspace() const noexcept
+    {
+        return m_workspaceStream.overviewHoveredWorkspace;
+    }
+    [[nodiscard]] ViewId overviewHoveredView() const noexcept
+    {
+        return m_workspaceStream.overviewHoveredView;
     }
     void setWorkspaceCube(bool active);
     [[nodiscard]] bool isWorkspaceCubeActive() const noexcept
@@ -2453,7 +2487,6 @@ private:
     void beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double pointerY);
     void updateWobblyTargetIfActive(ViewId viewId, const RectI& newGeom);
     void endWobblyGrabIfActive(ViewId viewId);
-    [[nodiscard]] bool handleOverviewClick(double globalX, double globalY);
     void initSceneLayers();
     void syncLockBackdrops();
     [[nodiscard]] NodeId layerRootNode(std::uint32_t layer) const noexcept;
@@ -2645,6 +2678,7 @@ private:
     ViewId m_pressedSsdView;
     SsdButton m_pressedSsdButton = SsdButton::None;
     EffectsConfig m_effectsConfig{};
+    std::vector<LayerRule> m_layerRules;
     SlotMap<GhostId, GhostHot, GhostCold> m_ghosts;
     std::vector<Transform2DState> m_transform2Ds;
     std::vector<Transform3DState> m_transform3Ds;
@@ -2666,6 +2700,15 @@ private:
     std::uint64_t m_staticBackdropRevision = 1;
     std::array<std::uint32_t, 8> m_ssdConsumedButtons{};
     std::uint8_t m_ssdConsumedButtonCount = 0;
+    std::array<std::uint32_t, 16> m_overviewConsumedKeys{};
+    std::uint8_t m_overviewConsumedKeyCount = 0;
+    void snapOverviewAnimationToTarget() noexcept;
+    void resetOverviewState() noexcept;
+    [[nodiscard]] OutputId overviewFocusOutput() const noexcept;
+    [[nodiscard]] bool isTopOrOverlayLayerKeyboardFocused() const noexcept;
+    [[nodiscard]] bool isShortcutsInhibitedEffective() const noexcept;
+    bool handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t keysym, std::uint32_t mods);
+    void updateOverviewHoverAt(double globalX, double globalY) noexcept;
     bool m_sessionLockLatchedNotified = false;
     bool m_pointerOverOverlay = false;
     void cancelActivePointerGestures(std::uint32_t timeMs);
