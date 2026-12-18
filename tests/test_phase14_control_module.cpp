@@ -463,14 +463,33 @@ private Q_SLOTS:
                  QStringLiteral("Super+Shift+asciitilde"));
         QCOMPARE(binds.formatRecordedKey(Qt::Key_Shift, Qt::ShiftModifier), QString());
 
-        // Reject invalid action, submap, modifier-only trigger, and non-strict mouse/workspace numbers.
+        // Reject invalid action, submap, multi-modifier-only trigger, and non-strict mouse/workspace numbers.
         QVERIFY(!binds.addBindEx({
             {QStringLiteral("combo"), QStringLiteral("Super+X")},
             {QStringLiteral("action"), QStringLiteral("no-such-action")},
         }));
         QVERIFY(!binds.addBindEx({
-            {QStringLiteral("combo"), QStringLiteral("Super")},
+            {QStringLiteral("combo"), QStringLiteral("Super+Alt")},
             {QStringLiteral("action"), QStringLiteral("close")},
+        }));
+        // Lone modifier-tap triggers (e.g. "Super", "Super_L") are valid, while modifier+modifier keysyms are rejected.
+        QVERIFY(binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super")},
+            {QStringLiteral("action"), QStringLiteral("overview")},
+        }));
+        QVERIFY(binds.removeBind(static_cast<int>(binds.binds().size()) - 1));
+        QVERIFY(binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super_L")},
+            {QStringLiteral("action"), QStringLiteral("overview")},
+        }));
+        QVERIFY(binds.removeBind(static_cast<int>(binds.binds().size()) - 1));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Super+Super_L")},
+            {QStringLiteral("action"), QStringLiteral("overview")},
+        }));
+        QVERIFY(!binds.addBindEx({
+            {QStringLiteral("combo"), QStringLiteral("Ctrl+Alt_L")},
+            {QStringLiteral("action"), QStringLiteral("overview")},
         }));
         QVERIFY(!binds.addBindEx({
             {QStringLiteral("combo"), QStringLiteral("Super+X")},
@@ -558,12 +577,138 @@ private Q_SLOTS:
                  QStringLiteral("close"));
         QVERIFY(!bindsReloaded.isDirty());
 
-        // resetToDefaults clears staged binds without clobbering disk until apply.
+        // resetToDefaults clears staged binds and restores useDefaultBinds without clobbering disk until apply.
+        QCOMPARE(bindsReloaded.useDefaultBinds(), false);
         bindsReloaded.resetToDefaults();
         QCOMPARE(bindsReloaded.binds().size(), 0);
+        QCOMPARE(bindsReloaded.useDefaultBinds(), true);
         QVERIFY(bindsReloaded.isDirty());
         bindsReloaded.discard();
         QCOMPARE(bindsReloaded.binds().size(), 4);
+        QCOMPARE(bindsReloaded.useDefaultBinds(), false);
+
+        // Verify apply() + resetToDefaults() preserve useDefaultBinds semantics in config.json.
+        {
+            QTemporaryDir defDir;
+            QVERIFY(defDir.isValid());
+            const QString defCfgPath = defDir.filePath(QStringLiteral("binds-defaults-roundtrip.json"));
+            PhosphorConfigStore defStore(defCfgPath, nullptr);
+            BindsPageController defBinds(QStringLiteral("phosphor:binds"), &defStore, nullptr);
+            QCOMPARE(defBinds.useDefaultBinds(), true);
+            QVERIFY(defBinds.addBind(QStringLiteral("Super+T"), QStringLiteral("afterglow")));
+            defBinds.apply();
+
+            QJsonObject rootAfterAdd;
+            QString defErr;
+            QVERIFY(defStore.readRoot(rootAfterAdd, defErr));
+            QCOMPARE(rootAfterAdd.value(QLatin1String("useDefaultBinds")).toBool(), true);
+            QCOMPARE(rootAfterAdd.value(QLatin1String("binds")).toArray().size(), 1);
+
+            PhosphorConfigManager defMgr(defCfgPath);
+            QVERIFY(defMgr.reload());
+            QCOMPARE(defMgr.data().useDefaultBinds, true);
+            QCOMPARE(defMgr.data().binds.size(), std::size_t{14});
+
+            defBinds.resetToDefaults();
+            QCOMPARE(defBinds.useDefaultBinds(), true);
+            defBinds.apply();
+            QJsonObject rootAfterReset;
+            QVERIFY(defStore.readRoot(rootAfterReset, defErr));
+            QVERIFY(!rootAfterReset.contains(QLatin1String("binds")));
+            QVERIFY(!rootAfterReset.contains(QLatin1String("useDefaultBinds")));
+            QVERIFY(defMgr.reload());
+            QCOMPARE(defMgr.data().useDefaultBinds, true);
+            QCOMPARE(defMgr.data().binds.size(), std::size_t{13});
+        }
+
+        // Verify disabled:true opt-out tombstones survive addBindEx()+apply(), stay out of binds(),
+        // and are cleared by resetToDefaults()+apply().
+        {
+            QTemporaryDir disDir;
+            QVERIFY(disDir.isValid());
+            const QString disCfgPath = disDir.filePath(QStringLiteral("binds-disabled-tombstones.json"));
+            QFile f(disCfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(R"json({
+                "useDefaultBinds": true,
+                "binds": [
+                    { "id": "default-overview", "disabled": true },
+                    { "combo": "Super+L", "disabled": true }
+                ]
+            })json");
+            f.close();
+
+            PhosphorConfigStore disStore(disCfgPath, nullptr);
+            BindsPageController disBinds(QStringLiteral("phosphor:binds"), &disStore, nullptr);
+            QCOMPARE(disBinds.useDefaultBinds(), true);
+            QCOMPARE(disBinds.binds().size(), 0);
+            QVERIFY(!disBinds.isDirty());
+
+            QVERIFY(disBinds.addBindEx({
+                {QStringLiteral("combo"), QStringLiteral("Super+T")},
+                {QStringLiteral("command"), QStringLiteral("afterglow")},
+            }));
+            QCOMPARE(disBinds.binds().size(), 1);
+            disBinds.apply();
+            QVERIFY(!disBinds.isDirty());
+
+            QJsonObject rootAfterAdd;
+            QString disErr;
+            QVERIFY(disStore.readRoot(rootAfterAdd, disErr));
+            QCOMPARE(rootAfterAdd.value(QLatin1String("useDefaultBinds")).toBool(), true);
+            const QJsonArray persisted = rootAfterAdd.value(QLatin1String("binds")).toArray();
+            QCOMPARE(persisted.size(), 3);
+            bool foundOverviewTombstone = false;
+            bool foundLockTombstone = false;
+            for (const QJsonValue& v : persisted) {
+                const QJsonObject o = v.toObject();
+                if (o.value(QLatin1String("disabled")).toBool(false)) {
+                    if (o.value(QLatin1String("id")).toString() == QLatin1String("default-overview")) {
+                        foundOverviewTombstone = true;
+                    }
+                    if (o.value(QLatin1String("combo")).toString() == QLatin1String("Super+L")) {
+                        foundLockTombstone = true;
+                    }
+                }
+            }
+            QVERIFY(foundOverviewTombstone);
+            QVERIFY(foundLockTombstone);
+
+            PhosphorConfigManager disMgr(disCfgPath);
+            QVERIFY(disMgr.reload());
+            QCOMPARE(disMgr.data().useDefaultBinds, true);
+            QCOMPARE(disMgr.data().binds.size(), std::size_t{12}); // 13 defaults - 2 disabled + 1 custom
+
+            // Re-binding Super+L over the prior {"combo": "Super+L", "disabled": true} tombstone survives reload.
+            QVERIFY(disBinds.addBindEx({
+                {QStringLiteral("combo"), QStringLiteral("Super+L")},
+                {QStringLiteral("command"), QStringLiteral("custom-locker")},
+            }));
+            disBinds.apply();
+            QVERIFY(disMgr.reload());
+            QCOMPARE(disMgr.data().binds.size(), std::size_t{13});
+            bool foundCustomSuperL = false;
+            for (const ConfigBindEntry& b : disMgr.data().binds) {
+                if (b.combo == "Super+L") {
+                    QCOMPARE(b.command, (std::vector<std::string>{"custom-locker"}));
+                    foundCustomSuperL = true;
+                }
+            }
+            QVERIFY(foundCustomSuperL);
+
+            // resetToDefaults() marks dirty and clears both custom binds and disabled tombstones on apply().
+            disBinds.resetToDefaults();
+            QVERIFY(disBinds.isDirty());
+            QCOMPARE(disBinds.binds().size(), 0);
+            disBinds.apply();
+            QVERIFY(!disBinds.isDirty());
+            QJsonObject rootAfterReset;
+            QVERIFY(disStore.readRoot(rootAfterReset, disErr));
+            QVERIFY(!rootAfterReset.contains(QLatin1String("binds")));
+            QVERIFY(!rootAfterReset.contains(QLatin1String("useDefaultBinds")));
+            QVERIFY(disMgr.reload());
+            QCOMPARE(disMgr.data().binds.size(), std::size_t{13});
+        }
 
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().binds.size(), std::size_t{5}); // 4 binds + 1 top-level switch

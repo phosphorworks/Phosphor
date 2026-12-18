@@ -28,6 +28,7 @@ class BindsPageController final : public PhosphorControl::PageController
 {
     Q_OBJECT
     Q_PROPERTY(QVariantList binds READ binds NOTIFY bindsChanged)
+    Q_PROPERTY(bool useDefaultBinds READ useDefaultBinds WRITE setUseDefaultBinds NOTIFY useDefaultBindsChanged)
     Q_PROPERTY(QVariantList liveBinds READ liveBinds NOTIFY liveBindsChanged)
     Q_PROPERTY(QString activeSubmap READ activeSubmap NOTIFY activeSubmapChanged)
     Q_PROPERTY(QVariantList availableActions READ availableActions CONSTANT)
@@ -37,6 +38,8 @@ public:
                         QObject* parent = nullptr);
 
     [[nodiscard]] QVariantList binds() const;
+    [[nodiscard]] bool useDefaultBinds() const noexcept;
+    void setUseDefaultBinds(bool enabled);
     [[nodiscard]] QVariantList liveBinds() const;
     [[nodiscard]] QString activeSubmap() const;
     [[nodiscard]] QVariantList availableActions() const;
@@ -61,6 +64,7 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void bindsChanged();
+    void useDefaultBindsChanged();
     void liveBindsChanged();
     void activeSubmapChanged();
 
@@ -86,7 +90,8 @@ private:
         }
     };
 
-    [[nodiscard]] bool loadFromStore(QList<BindEntry>& outEntries, QString& errorOut) const;
+    [[nodiscard]] bool loadFromStore(QList<BindEntry>& outEntries, QList<QJsonObject>& outDisabledEntries,
+                                     bool& outUseDefaultBinds, QString& errorOut) const;
     [[nodiscard]] QVariantList toVariantList(const QList<BindEntry>& entries) const;
     [[nodiscard]] static QString generateUniqueId(const QList<BindEntry>& entries);
     [[nodiscard]] static bool isValidKeyCombo(const QString& combo);
@@ -100,6 +105,10 @@ private:
     QPointer<PhosphorIpcBridge> m_ipc;
     QList<BindEntry> m_saved;
     QList<BindEntry> m_staged;
+    QList<QJsonObject> m_savedDisabledEntries;
+    QList<QJsonObject> m_stagedDisabledEntries;
+    bool m_savedUseDefaultBinds = true;
+    bool m_stagedUseDefaultBinds = true;
     QVariantList m_liveBinds;
     QString m_activeSubmap;
     quint64 m_liveBindsGen = 0;

@@ -53,7 +53,9 @@ warning and keeps the previous valid configuration (or falls back to defaults at
 | --- | --- | --- |
 | `decorations` | `mode` (`server`, `client`, `auto`), `enabled`, `compact`, `titleBarHeight`, `borderWidth`, `inactiveBorderWidth`, `cornerRadius`, `cornerRadii`, `activeTitleColor`, `inactiveTitleColor`, `activeBorderColor`, `inactiveBorderColor`, `shadowEnabled`, `shadowRadius`, `shadowOffsetX`, `shadowOffsetY`, `shadowColor`, `leftButtons`, `rightButtons`, `decorationTheme`, `borderPack`, `shadowPack`, `surfacePackPaths`, `packParameters` | `server`, `phosphor` preset: 36 px title bar (30 px compact), 1 px floating / 2 px active tiled border, 14 px floating / 10 px tiled / 0 px maximized radii, floating shadows on |
 | `input` | `focusPolicy`, `raiseOnClick`, `raiseOnFocus`, `xkbLayout`, `xkbVariant`, `xkbOptions`, `repeatRate`, `repeatDelayMs` | `click`, `us`, 25 keys/s, 600 ms delay |
-| `binds` | Array of `{ "id", "combo", "command" }` objects | Empty (CLI `--bind` entries stay active across reloads) |
+| `binds` | Array of `{ "id", "combo", "action", "command", "submap", "allowWhenLocked", "repeat", "onRelease", "inhibitBypass", "disabled" }` objects | Built-in session defaults when `binds` is omitted (CLI `--bind` entries stay active across reloads) |
+| `useDefaultBinds` | Boolean controlling whether built-in session keybinds load alongside `binds` | `true` when `binds` is omitted, `false` when `binds` is present |
+| `gestures` | `swipe3Horizontal`, `swipe3Vertical`, `swipe4Horizontal`, `swipe4Vertical`, `swipeDistancePx`, `pinchThreshold`, `invertHorizontal`, `invertVertical`, `bindings`, `dndEdgeWorkspaceSwitch`, `dndEdgeDelayMs`, `hotCorners`, `screenEdges`, `hotCornerDelayMs`, `hotCornerCooldownMs`, `hotCornerBarrierPx` | 3-finger horizontal `scrolling-pan`, 4-finger horizontal `workspace-switch`, 4-finger vertical `overview`, DnD edge switching on (450 ms), hot corners opt-in (`none`) |
 | `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`, `unscaled`) | `true`, `app` |
 | `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s |
 
@@ -79,6 +81,38 @@ on:
 ```
 
 To tile some screens only, keep snapping on and assign a tiling layout to those screens.
+
+## Input triggers and default session keybinds
+
+Phosphor supports lone modifier tap binds such as `Super`, `Super_L`, or `Super_R`. A modifier tap fires on key
+release only when no other key, pointer button, scroll, or gesture occurs during the press.
+
+When `config.json` omits `binds`, Phosphor installs these default session keybinds and exposes them through `binds.list`:
+
+| Combo | Action or command |
+| --- | --- |
+| `Super` | Native compositor `overview` toggle |
+| `Super+space` | `lambentctl call launcher.toggle` |
+| `Super+d` | `lambentctl call dashboard.toggle` |
+| `Super+l` | `lambentctl call lock.lock` |
+| `Super+c` | `lambentctl call control-center.toggle` |
+| `Super+Shift+e` | `lambentctl call power.toggle` |
+| `Super+slash` | `lambentctl call cheatsheet.toggle` |
+| `XF86AudioRaiseVolume`, `XF86AudioLowerVolume`, `XF86AudioMute`, `XF86AudioMicMute` | Adjust PipeWire audio with `wpctl` and call `lambentctl call osd.show` |
+| `XF86MonBrightnessUp`, `XF86MonBrightnessDown` | Adjust display backlight with `brightnessctl` and call `lambentctl call osd.show` |
+
+Set `"binds": []` or `"useDefaultBinds": false` to disable default binds. Set `"useDefaultBinds": true` alongside
+`binds` to override individual defaults while keeping the remaining entries. Set `"disabled": true` on a bind entry
+with a matching `combo` or `id` to remove one default bind without replacing it.
+
+Touchpad gestures mapped to `overview` scrub `overviewProgress` interactively during swipe or pinch updates and commit
+or revert on gesture end. Unmatched swipe axes and pinch directions replay cleanly to the focused Wayland client.
+Add `gestures.bindings` entries with `"gesture": "swipe:3:up"` or `"gesture": "pinch:3:in"` to bind custom actions or
+commands.
+
+Hot corners (`gestures.hotCorners.topLeft`, `topRight`, `bottomLeft`, `bottomRight`) default to `none` so users opt in
+explicitly. Phosphor triggers only outer output corners and latches each corner until the pointer leaves a hysteresis
+zone. It suppresses triggers during session lock, grabs, fullscreen views, or shortcut inhibits.
 
 ## IPC targets
 
@@ -163,6 +197,12 @@ loads an optional SVG decoration theme pack.
 | `shadowOffsetX` / `shadowOffsetY` | -64 to 64 px | Clamped to the range on config load |
 | `repeatRate` | 0 to 200 keys/s | Clamped to the range on config load |
 | `repeatDelayMs` | 100 to 5000 ms | Clamped to the range on config load |
+| `swipeDistancePx` | 40 to 400 px | Clamped to the range on config load |
+| `pinchThreshold` | 0.05 to 0.80 (scale delta from 1.0) | Clamped to the range on config load |
+| `dndEdgeDelayMs` | 100 to 2000 ms | Clamped to the range on config load |
+| `hotCornerDelayMs` | 0 to 2000 ms | Clamped to the range on config load |
+| `hotCornerCooldownMs` | 0 to 5000 ms | Clamped to the range on config load |
+| `hotCornerBarrierPx` | 0 to 64 px | Clamped to the range on config load |
 | `idleLockTimeoutSec` / `idleDpmsTimeoutSec` | 0 to 86400 s | Clamped to the range on config load |
 | Sleep lock wait timeout | 2000 ms | Releases the logind delay inhibitor so suspend does not hang |
 | Active ScreenSaver inhibits | 256 total, 32 per D-Bus peer | Rejects further `Inhibit` calls with `LimitsExceeded` |

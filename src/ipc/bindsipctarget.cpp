@@ -52,17 +52,33 @@ namespace {
 {
     const QStringList mods = modifierNames(bind.mods);
     QString key;
+    QString combo;
     if (bind.trigger == BindTriggerKind::MouseButton) {
         key = QString::fromStdString(formatMouseButtonName(bind.mouseButton));
+        QStringList comboParts = mods;
+        comboParts.append(key);
+        combo = comboParts.join(QLatin1Char('+'));
     } else if (bind.trigger == BindTriggerKind::Wheel) {
         key = QString::fromLatin1(wheelDirectionName(bind.wheelDirection));
+        QStringList comboParts = mods;
+        comboParts.append(key);
+        combo = comboParts.join(QLatin1Char('+'));
     } else if (bind.trigger == BindTriggerKind::Switch) {
         key = QString::fromLatin1(switchEventKindName(bind.switchEvent));
+        combo = key;
+    } else if (bind.trigger == BindTriggerKind::ModifierTap) {
+        if (bind.keysym != 0) {
+            key = keysymName(bind.keysym);
+        } else {
+            key = mods.isEmpty() ? QString() : mods.first();
+        }
+        combo = key;
     } else {
         key = keysymName(bind.keysym);
+        QStringList comboParts = mods;
+        comboParts.append(key);
+        combo = comboParts.join(QLatin1Char('+'));
     }
-    QStringList comboParts = mods;
-    comboParts.append(key);
 
     QStringList cmd;
     cmd.reserve(static_cast<qsizetype>(bind.command.size()));
@@ -87,7 +103,7 @@ namespace {
     map.insert(QStringLiteral("modsMask"), static_cast<int>(bind.mods));
     map.insert(QStringLiteral("keysym"), static_cast<int>(bind.keysym));
     map.insert(QStringLiteral("key"), key);
-    map.insert(QStringLiteral("combo"), comboParts.join(QLatin1Char('+')));
+    map.insert(QStringLiteral("combo"), combo);
     map.insert(QStringLiteral("action"), QString::fromStdString(bind.action));
     map.insert(QStringLiteral("command"), cmd);
     map.insert(QStringLiteral("submap"), QString::fromStdString(bind.submap));

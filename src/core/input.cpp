@@ -95,6 +95,51 @@ std::vector<pid_t>& spawnedChildPids()
     return static_cast<std::uint32_t>(xkb_keysym_to_lower(static_cast<xkb_keysym_t>(sym)));
 }
 
+[[nodiscard]] std::uint32_t modifierBitForToken(std::string_view tok) noexcept
+{
+    if (iequalsAscii(tok, "shift")) {
+        return ModShift;
+    }
+    if (iequalsAscii(tok, "ctrl") || iequalsAscii(tok, "control")) {
+        return ModCtrl;
+    }
+    if (iequalsAscii(tok, "alt") || iequalsAscii(tok, "mod1")) {
+        return ModAlt;
+    }
+    if (iequalsAscii(tok, "super") || iequalsAscii(tok, "meta") || iequalsAscii(tok, "logo")
+        || iequalsAscii(tok, "mod4")) {
+        return ModSuper;
+    }
+    return ModNone;
+}
+
+[[nodiscard]] std::uint32_t modifierBitForKeysym(std::uint32_t sym) noexcept
+{
+    switch (sym) {
+    case XKB_KEY_Super_L:
+    case XKB_KEY_Super_R:
+    case XKB_KEY_Meta_L:
+    case XKB_KEY_Meta_R:
+        return ModSuper;
+    case XKB_KEY_Alt_L:
+    case XKB_KEY_Alt_R:
+        return ModAlt;
+    case XKB_KEY_Control_L:
+    case XKB_KEY_Control_R:
+        return ModCtrl;
+    case XKB_KEY_Shift_L:
+    case XKB_KEY_Shift_R:
+        return ModShift;
+    default:
+        return ModNone;
+    }
+}
+
+[[nodiscard]] bool isSingleModifierBit(std::uint32_t mods) noexcept
+{
+    return mods == ModShift || mods == ModCtrl || mods == ModAlt || mods == ModSuper;
+}
+
 } // namespace
 
 XkbKeymapState::~XkbKeymapState()
@@ -466,6 +511,8 @@ const char* bindTriggerKindName(BindTriggerKind kind) noexcept
         return "wheel";
     case BindTriggerKind::Switch:
         return "switch";
+    case BindTriggerKind::ModifierTap:
+        return "modifier-tap";
     case BindTriggerKind::Key:
     default:
         return "key";
@@ -608,6 +655,17 @@ bool parseBindTrigger(std::string_view spec, BindTriggerKind& outKind, std::uint
         return false;
     }
 
+    // Lone modifier tap triggers (e.g. "Super", "Meta", "Alt", "Ctrl", "Shift").
+    if (const std::uint32_t tokMod = modifierBitForToken(lastToken); tokMod != ModNone) {
+        if (mods != ModNone) {
+            return false;
+        }
+        outKind = BindTriggerKind::ModifierTap;
+        outMods = tokMod;
+        outKeysym = 0;
+        return true;
+    }
+
     // Wheel triggers.
     if (iequalsAscii(lastToken, "wheelup") || iequalsAscii(lastToken, "wheel-up")
         || iequalsAscii(lastToken, "wheel_up")) {
@@ -687,8 +745,16 @@ bool parseBindTrigger(std::string_view spec, BindTriggerKind& outKind, std::uint
         return true;
     }
 
-    // Default: XKB key combo.
+    // Default: XKB key combo (or specific left/right modifier keysym tap such as "Super_L" / "Super_R").
     if (parseKeyCombo(trimmed, outMods, outKeysym)) {
+        if (const std::uint32_t symMod = modifierBitForKeysym(outKeysym); symMod != ModNone) {
+            if (outMods != ModNone) {
+                return false;
+            }
+            outKind = BindTriggerKind::ModifierTap;
+            outMods = symMod;
+            return true;
+        }
         outKind = BindTriggerKind::Key;
         return true;
     }
@@ -921,6 +987,7 @@ void InputManager::shutdown()
     m_suppressedButtons.clear();
     m_pendingReleaseKeys.clear();
     m_pendingReleaseButtons.clear();
+    m_pendingModifierTap = PendingModifierTap{};
     m_repeatBind = ActiveRepeatBind{};
     m_activeSubmap.clear();
 }
@@ -1032,6 +1099,7 @@ void InputManager::setActiveSubmap(std::string submap)
     }
     m_activeSubmap = std::move(normalized);
     clearKeybindRepeat();
+    m_pendingModifierTap = PendingModifierTap{};
     if (m_submapChangedCb) {
         const std::string copy = m_activeSubmap;
         m_submapChangedCb(m_submapChangedUserData, copy);
@@ -1089,6 +1157,18 @@ void InputManager::addUserBind(Keybind entry)
         if (entry.switchEvent == SwitchEventKind::None) {
             return;
         }
+    } else if (entry.trigger == BindTriggerKind::ModifierTap) {
+        if (!isSingleModifierBit(entry.mods)) {
+            return;
+        }
+        if (entry.keysym != 0) {
+            entry.keysym = normalizeBindKeysym(entry.keysym);
+            if (modifierBitForKeysym(entry.keysym) != entry.mods) {
+                return;
+            }
+        }
+        entry.flags &= ~BindFlagRepeat;
+        entry.flags |= BindFlagOnRelease;
     }
     m_binds.push_back(std::move(entry));
 }
@@ -1101,6 +1181,12 @@ void InputManager::clearUserCommandBinds()
                                  }),
                   m_binds.end());
     clearKeybindRepeat();
+    m_pendingModifierTap = PendingModifierTap{};
+}
+
+void InputManager::invokeBindPayload(const std::string& action, const std::vector<std::string>& command)
+{
+    fireBindPayload(action, command);
 }
 
 void InputManager::fireBindPayload(const std::string& action, const std::vector<std::string>& command)
@@ -1135,6 +1221,14 @@ void InputManager::clearPendingReleaseBinds() noexcept
 {
     m_pendingReleaseKeys.clear();
     m_pendingReleaseButtons.clear();
+    m_pendingModifierTap = PendingModifierTap{};
+}
+
+void InputManager::cancelPendingModifierTap() noexcept
+{
+    if (m_pendingModifierTap.active) {
+        m_pendingModifierTap.cancelled = true;
+    }
 }
 
 void InputManager::advanceKeybindRepeat(std::uint64_t nowNs, bool sessionLocked, bool shortcutsInhibited)
@@ -1162,6 +1256,14 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
                                 std::uint64_t nowNs)
 {
     if (!pressed) {
+        if (m_pendingModifierTap.active && m_pendingModifierTap.keycode == evdevKeycode) {
+            PendingModifierTap pending = std::move(m_pendingModifierTap);
+            m_pendingModifierTap = PendingModifierTap{};
+            if (!pending.cancelled && pending.submap == m_activeSubmap && (!sessionLocked || pending.allowWhenLocked)
+                && (!shortcutsInhibited || sessionLocked || pending.inhibitBypass)) {
+                fireBindPayload(pending.action, pending.command);
+            }
+        }
         if (m_repeatBind.active
             && (m_repeatBind.keycode == evdevKeycode || m_keymap.activeModifiers() != m_repeatBind.mods)) {
             clearKeybindRepeat();
@@ -1187,6 +1289,11 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
             }
         }
         return wasSuppressed || firedRelease;
+    }
+
+    const bool hadPendingModifierTap = m_pendingModifierTap.active;
+    if (hadPendingModifierTap) {
+        m_pendingModifierTap.cancelled = true;
     }
 
     if (m_repeatBind.active) {
@@ -1276,6 +1383,49 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
         return true;
     }
 
+    // Arm a lone modifier-tap bind when pressing a modifier with no other keys, modifiers, or buttons held.
+    if (!hadPendingModifierTap && activeMods == ModNone && m_pressedButtons.empty()) {
+        const bool noOtherKeysHeld =
+            m_pressedKeys.empty() || (m_pressedKeys.size() == 1u && m_pressedKeys[0] == evdevKeycode);
+        const std::uint32_t baseMod = modifierBitForKeysym(baseSym);
+        const std::uint32_t modBit = (baseMod != ModNone) ? baseMod : modifierBitForKeysym(stateSym);
+        if (noOtherKeysHeld && modBit != ModNone) {
+            const Keybind* exactMatch = nullptr;
+            const Keybind* genericMatch = nullptr;
+            for (const Keybind& b : m_binds) {
+                if (b.trigger != BindTriggerKind::ModifierTap || b.mods != modBit || b.submap != m_activeSubmap) {
+                    continue;
+                }
+                const bool allowLocked = (b.flags & BindFlagAllowWhenLocked) != 0;
+                if (sessionLocked && !allowLocked) {
+                    continue;
+                }
+                const bool bypassInhibit = (b.flags & BindFlagInhibitBypass) != 0;
+                if (shortcutsInhibited && !sessionLocked && !bypassInhibit) {
+                    continue;
+                }
+                if (b.keysym != 0) {
+                    if ((b.keysym == baseSym || b.keysym == stateSym) && !exactMatch) {
+                        exactMatch = &b;
+                    }
+                } else if (!genericMatch) {
+                    genericMatch = &b;
+                }
+            }
+            const Keybind* const matched = exactMatch ? exactMatch : genericMatch;
+            if (matched) {
+                m_pendingModifierTap.active = true;
+                m_pendingModifierTap.cancelled = false;
+                m_pendingModifierTap.keycode = evdevKeycode;
+                m_pendingModifierTap.allowWhenLocked = (matched->flags & BindFlagAllowWhenLocked) != 0;
+                m_pendingModifierTap.inhibitBypass = (matched->flags & BindFlagInhibitBypass) != 0;
+                m_pendingModifierTap.submap = m_activeSubmap;
+                m_pendingModifierTap.action = matched->action;
+                m_pendingModifierTap.command = matched->command;
+            }
+        }
+    }
+
     return false;
 }
 
@@ -1306,6 +1456,7 @@ bool InputManager::interceptPointerButton(std::uint32_t button, bool pressed, bo
         return wasSuppressed || firedRelease;
     }
 
+    cancelPendingModifierTap();
     if (m_binds.empty()) {
         return false;
     }
@@ -1344,6 +1495,9 @@ bool InputManager::interceptPointerButton(std::uint32_t button, bool pressed, bo
 
 bool InputManager::interceptPointerWheel(WheelDirection direction, bool shortcutsInhibited, bool sessionLocked)
 {
+    if (direction != WheelDirection::None) {
+        cancelPendingModifierTap();
+    }
     if (direction == WheelDirection::None || m_binds.empty()) {
         return false;
     }
@@ -1676,6 +1830,99 @@ const char* swipeGestureActionName(SwipeGestureAction value) noexcept
     }
 }
 
+bool parseGestureSpec(std::string_view spec, GestureKind& outKind, std::uint32_t& outFingers,
+                      GestureDirection& outDirection) noexcept
+{
+    outKind = GestureKind::Swipe;
+    outFingers = 0;
+    outDirection = GestureDirection::None;
+
+    const std::string_view s = trimAscii(spec);
+    const std::size_t sep1 = s.find(':');
+    if (sep1 == std::string_view::npos) {
+        return false;
+    }
+    const std::size_t sep2 = s.find(':', sep1 + 1);
+    if (sep2 == std::string_view::npos || s.find(':', sep2 + 1) != std::string_view::npos) {
+        return false;
+    }
+    const std::string_view kindTok = trimAscii(s.substr(0, sep1));
+    const std::string_view fingerTok = trimAscii(s.substr(sep1 + 1, sep2 - sep1 - 1));
+    const std::string_view dirTok = trimAscii(s.substr(sep2 + 1));
+
+    GestureKind kind = GestureKind::Swipe;
+    if (iequalsAscii(kindTok, "swipe")) {
+        kind = GestureKind::Swipe;
+    } else if (iequalsAscii(kindTok, "pinch")) {
+        kind = GestureKind::Pinch;
+    } else {
+        return false;
+    }
+
+    if (fingerTok.size() != 1u || fingerTok[0] < '2' || fingerTok[0] > '5') {
+        return false;
+    }
+    const std::uint32_t fingers = static_cast<std::uint32_t>(fingerTok[0] - '0');
+
+    GestureDirection dir = GestureDirection::None;
+    if (kind == GestureKind::Swipe) {
+        if (iequalsAscii(dirTok, "left")) {
+            dir = GestureDirection::Left;
+        } else if (iequalsAscii(dirTok, "right")) {
+            dir = GestureDirection::Right;
+        } else if (iequalsAscii(dirTok, "up")) {
+            dir = GestureDirection::Up;
+        } else if (iequalsAscii(dirTok, "down")) {
+            dir = GestureDirection::Down;
+        } else {
+            return false;
+        }
+    } else {
+        if (iequalsAscii(dirTok, "in") || iequalsAscii(dirTok, "inward")) {
+            dir = GestureDirection::In;
+        } else if (iequalsAscii(dirTok, "out") || iequalsAscii(dirTok, "outward")) {
+            dir = GestureDirection::Out;
+        } else {
+            return false;
+        }
+    }
+
+    outKind = kind;
+    outFingers = fingers;
+    outDirection = dir;
+    return true;
+}
+
+std::string formatGestureSpec(GestureKind kind, std::uint32_t fingers, GestureDirection direction)
+{
+    const char* kindStr = (kind == GestureKind::Pinch) ? "pinch" : "swipe";
+    const char* dirStr = "";
+    switch (direction) {
+    case GestureDirection::Left:
+        dirStr = "left";
+        break;
+    case GestureDirection::Right:
+        dirStr = "right";
+        break;
+    case GestureDirection::Up:
+        dirStr = "up";
+        break;
+    case GestureDirection::Down:
+        dirStr = "down";
+        break;
+    case GestureDirection::In:
+        dirStr = "in";
+        break;
+    case GestureDirection::Out:
+        dirStr = "out";
+        break;
+    case GestureDirection::None:
+    default:
+        return {};
+    }
+    return std::string(kindStr) + ":" + std::to_string(fingers) + ":" + dirStr;
+}
+
 bool parseHotCornerAction(std::string_view spec, HotCornerAction& outValue) noexcept
 {
     const std::string_view s = trimAscii(spec);
@@ -1966,14 +2213,42 @@ void InputManager::setCursorConfig(const CursorConfig& config)
     m_cursorConfig = std::move(sanitized);
 }
 
-void InputManager::setGestureConfig(const GestureConfig& config) noexcept
+void InputManager::setGestureConfig(const GestureConfig& config)
 {
     GestureConfig sanitized = config;
     sanitized.swipeDistancePx = std::clamp<std::int32_t>(sanitized.swipeDistancePx, 40, 400);
+    sanitized.pinchThreshold =
+        std::isfinite(sanitized.pinchThreshold) ? std::clamp(sanitized.pinchThreshold, 0.05, 0.80) : 0.25;
     sanitized.dndEdgeDelayMs = std::clamp<std::uint32_t>(sanitized.dndEdgeDelayMs, 100u, 2000u);
     sanitized.hotCornerDelayMs = std::min<std::uint32_t>(sanitized.hotCornerDelayMs, 2000u);
+    sanitized.hotCornerCooldownMs = std::min<std::uint32_t>(sanitized.hotCornerCooldownMs, 5000u);
     sanitized.hotCornerBarrierPx = std::clamp<std::int32_t>(sanitized.hotCornerBarrierPx, 0, 64);
-    m_gestureConfig = sanitized;
+
+    std::vector<CompositorGestureBind> validBindings;
+    validBindings.reserve(sanitized.bindings.size());
+    for (CompositorGestureBind& b : sanitized.bindings) {
+        if (b.fingers < 2u || b.fingers > 5u) {
+            continue;
+        }
+        const bool validDir = (b.kind == GestureKind::Swipe)
+            ? (b.direction == GestureDirection::Left || b.direction == GestureDirection::Right
+               || b.direction == GestureDirection::Up || b.direction == GestureDirection::Down)
+            : (b.direction == GestureDirection::In || b.direction == GestureDirection::Out);
+        if (!validDir) {
+            continue;
+        }
+        const bool hasAction = isValidCompositorAction(b.action);
+        if (!hasAction) {
+            b.action.clear();
+        }
+        const bool hasCmd = !b.command.empty() && !b.command[0].empty();
+        if (!hasAction && !hasCmd) {
+            continue;
+        }
+        validBindings.push_back(std::move(b));
+    }
+    sanitized.bindings = std::move(validBindings);
+    m_gestureConfig = std::move(sanitized);
 }
 
 } // namespace Phosphor

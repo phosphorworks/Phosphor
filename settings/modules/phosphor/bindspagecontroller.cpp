@@ -25,6 +25,14 @@ bool isModifierToken(const QString& lower)
         || lower == QLatin1String("meta") || lower == QLatin1String("logo") || lower == QLatin1String("mod4");
 }
 
+bool isModifierKeysymToken(const QString& lower)
+{
+    return lower == QLatin1String("super_l") || lower == QLatin1String("super_r") || lower == QLatin1String("meta_l")
+        || lower == QLatin1String("meta_r") || lower == QLatin1String("alt_l") || lower == QLatin1String("alt_r")
+        || lower == QLatin1String("control_l") || lower == QLatin1String("control_r")
+        || lower == QLatin1String("shift_l") || lower == QLatin1String("shift_r");
+}
+
 bool isSwitchTriggerToken(const QString& lower)
 {
     return lower == QLatin1String("lid-close") || lower == QLatin1String("lid_close")
@@ -236,10 +244,16 @@ BindsPageController::BindsPageController(const QString& id, PhosphorConfigStore*
 {
     QString err;
     QList<BindEntry> initial;
-    if (loadFromStore(initial, err)) {
+    QList<QJsonObject> initialDisabled;
+    bool initialUseDefaults = true;
+    if (loadFromStore(initial, initialDisabled, initialUseDefaults, err)) {
         m_saved = initial;
+        m_savedDisabledEntries = initialDisabled;
+        m_savedUseDefaultBinds = initialUseDefaults;
     }
     m_staged = m_saved;
+    m_stagedDisabledEntries = m_savedDisabledEntries;
+    m_stagedUseDefaultBinds = m_savedUseDefaultBinds;
 
     if (m_ipc) {
         connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, [this] {
@@ -289,6 +303,21 @@ BindsPageController::BindsPageController(const QString& id, PhosphorConfigStore*
 QVariantList BindsPageController::binds() const
 {
     return toVariantList(m_staged);
+}
+
+bool BindsPageController::useDefaultBinds() const noexcept
+{
+    return m_stagedUseDefaultBinds;
+}
+
+void BindsPageController::setUseDefaultBinds(bool enabled)
+{
+    if (m_stagedUseDefaultBinds == enabled) {
+        return;
+    }
+    m_stagedUseDefaultBinds = enabled;
+    updateDirty();
+    Q_EMIT useDefaultBindsChanged();
 }
 
 QVariantList BindsPageController::liveBinds() const
@@ -583,6 +612,11 @@ void BindsPageController::apply()
     }
 
     QJsonArray arr;
+    // Emit disabled tombstones before staged binds so tombstones only strip built-in defaults
+    // and never erase a newly staged bind on the same combo.
+    for (const QJsonObject& disabledObj : m_stagedDisabledEntries) {
+        arr.append(disabledObj);
+    }
     QList<QJsonObject> serializedObjects;
     serializedObjects.reserve(m_staged.size());
     for (int i = 0; i < m_staged.size(); ++i) {
@@ -645,8 +679,24 @@ void BindsPageController::apply()
         arr.append(obj);
     }
 
+    const bool useDefaults = m_stagedUseDefaultBinds;
+    const bool emptyArr = arr.isEmpty();
     QString err;
-    if (!m_store->writeSectionArray(QStringLiteral("binds"), arr, err)) {
+    const bool ok = m_store->mutateRoot(
+        [&arr, useDefaults, emptyArr](QJsonObject& root) {
+            if (emptyArr && useDefaults) {
+                root.remove(QLatin1String("binds"));
+                root.remove(QLatin1String("useDefaultBinds"));
+            } else if (useDefaults) {
+                root.insert(QLatin1String("useDefaultBinds"), true);
+                root.insert(QLatin1String("binds"), arr);
+            } else {
+                root.insert(QLatin1String("binds"), arr);
+                root.insert(QLatin1String("useDefaultBinds"), false);
+            }
+        },
+        QStringLiteral("binds"), err);
+    if (!ok) {
         Q_EMIT applyResult(false, err);
         return;
     }
@@ -655,6 +705,8 @@ void BindsPageController::apply()
         m_staged[i].rawObject = serializedObjects.at(i);
     }
     m_saved = m_staged;
+    m_savedDisabledEntries = m_stagedDisabledEntries;
+    m_savedUseDefaultBinds = m_stagedUseDefaultBinds;
     updateDirty();
     m_store->scheduleReload(true);
     Q_EMIT applyResult(true, QString());
@@ -663,42 +715,85 @@ void BindsPageController::apply()
 void BindsPageController::discard()
 {
     QList<BindEntry> reloaded;
+    QList<QJsonObject> reloadedDisabled;
+    bool reloadedUseDefaults = true;
     QString err;
-    if (!loadFromStore(reloaded, err)) {
+    if (!loadFromStore(reloaded, reloadedDisabled, reloadedUseDefaults, err)) {
         Q_EMIT discardResult(false, err);
         return;
     }
     const bool visibleChanged = !(m_staged == reloaded);
+    const bool useDefaultsChanged = (m_stagedUseDefaultBinds != reloadedUseDefaults);
     m_saved = reloaded;
+    m_savedDisabledEntries = reloadedDisabled;
+    m_savedUseDefaultBinds = reloadedUseDefaults;
     m_staged = m_saved;
+    m_stagedDisabledEntries = m_savedDisabledEntries;
+    m_stagedUseDefaultBinds = m_savedUseDefaultBinds;
     updateDirty();
     if (visibleChanged) {
         Q_EMIT bindsChanged();
+    }
+    if (useDefaultsChanged) {
+        Q_EMIT useDefaultBindsChanged();
     }
     Q_EMIT discardResult(true, QString());
 }
 
 void BindsPageController::resetToDefaults()
 {
-    setStaged({});
+    const bool bindsChangedFlag = !m_staged.isEmpty();
+    const bool useDefaultsChangedFlag = !m_stagedUseDefaultBinds;
+    m_staged.clear();
+    m_stagedDisabledEntries.clear();
+    m_stagedUseDefaultBinds = true;
+    updateDirty();
+    if (bindsChangedFlag) {
+        Q_EMIT bindsChanged();
+    }
+    if (useDefaultsChangedFlag) {
+        Q_EMIT useDefaultBindsChanged();
+    }
 }
 
-bool BindsPageController::loadFromStore(QList<BindEntry>& outEntries, QString& errorOut) const
+bool BindsPageController::loadFromStore(QList<BindEntry>& outEntries, QList<QJsonObject>& outDisabledEntries,
+                                        bool& outUseDefaultBinds, QString& errorOut) const
 {
     outEntries.clear();
+    outDisabledEntries.clear();
+    outUseDefaultBinds = true;
     if (!m_store) {
         errorOut = QCoreApplication::translate("phosphor", "Configuration store is unavailable.");
         return false;
     }
-    QJsonArray arr;
-    if (!m_store->readSectionArray(QStringLiteral("binds"), arr, errorOut)) {
+    QJsonObject root;
+    if (!m_store->readRoot(root, errorOut)) {
         return false;
     }
+    const bool hasBindsArray = root.value(QLatin1String("binds")).isArray();
+    const bool explicitUseDefaults =
+        root.contains(QLatin1String("useDefaultBinds")) && root.value(QLatin1String("useDefaultBinds")).isBool();
+    outUseDefaultBinds = explicitUseDefaults ? root.value(QLatin1String("useDefaultBinds")).toBool() : !hasBindsArray;
+    const QJsonArray arr = hasBindsArray ? root.value(QLatin1String("binds")).toArray() : QJsonArray{};
     for (int i = 0; i < arr.size(); ++i) {
         if (!arr.at(i).isObject()) {
             continue;
         }
         const QJsonObject obj = arr.at(i).toObject();
+        if (obj.value(QLatin1String("disabled")).toBool(false)) {
+            const QString rawId = obj.value(QLatin1String("id")).toString().trimmed();
+            const QString combo = obj.value(QLatin1String("combo")).toString().trimmed();
+            const bool comboOk = combo.isEmpty() ? !rawId.isEmpty() : isValidKeyCombo(combo);
+            bool submapOk = true;
+            if (obj.contains(QLatin1String("submap"))) {
+                const QJsonValue smVal = obj.value(QLatin1String("submap"));
+                submapOk = smVal.isString() && isValidSubmapName(smVal.toString().trimmed());
+            }
+            if (comboOk && submapOk) {
+                outDisabledEntries.append(obj);
+            }
+            continue;
+        }
         const QString combo = obj.value(QLatin1String("combo")).toString().trimmed();
         if (!isValidKeyCombo(combo)) {
             continue;
@@ -821,7 +916,8 @@ bool BindsPageController::isValidKeyCombo(const QString& combo)
                 return false;
             }
         } else {
-            if (isModifierToken(lower) || isSwitchTriggerToken(lower)) {
+            if (((isModifierToken(lower) || isModifierKeysymToken(lower)) && rawParts.size() > 1)
+                || isSwitchTriggerToken(lower)) {
                 return false;
             }
             if (lower.startsWith(QLatin1String("mouse:"))) {
@@ -1066,7 +1162,8 @@ void BindsPageController::setStaged(const QList<BindEntry>& next)
 
 void BindsPageController::updateDirty()
 {
-    const bool nextDirty = !(m_staged == m_saved);
+    const bool nextDirty = !(m_staged == m_saved) || (m_stagedDisabledEntries != m_savedDisabledEntries)
+        || (m_stagedUseDefaultBinds != m_savedUseDefaultBinds);
     if (m_dirty == nextDirty) {
         return;
     }

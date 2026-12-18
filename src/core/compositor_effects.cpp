@@ -347,7 +347,8 @@ bool Compositor::hasActiveEffects() const noexcept
     return !m_transform2Ds.empty() || !m_transform3Ds.empty() || !m_ghosts.empty() || !m_layoutCrossfades.empty()
         || !m_wobblyMeshes.empty() || !m_heldMoves.empty() || !m_tabSwitches.empty() || m_desktopPeek.active
         || m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide || m_workspaceStream.overviewAnimating
-        || m_workspaceStream.cubeYawAnimating || m_workspaceStream.cubePitchAnimating || m_cursorShakeScale > 1.001f;
+        || m_workspaceStream.overviewInteractive || m_workspaceStream.cubeYawAnimating
+        || m_workspaceStream.cubePitchAnimating || m_cursorShakeScale > 1.001f;
 }
 
 float Compositor::nextLegSeed() noexcept
@@ -2724,6 +2725,7 @@ void Compositor::resetOverviewState() noexcept
 {
     m_workspaceStream.overviewActive = false;
     m_workspaceStream.overviewAnimating = false;
+    m_workspaceStream.overviewInteractive = false;
     m_workspaceStream.overviewProgress = 0.0f;
     m_workspaceStream.overviewStartProgress = 0.0f;
     m_workspaceStream.overviewTargetProgress = 0.0f;
@@ -2774,6 +2776,16 @@ void Compositor::setWorkspaceOverview(bool active)
     if (active && m_sessionLocked) {
         return;
     }
+    if (m_workspaceStream.overviewInteractive) {
+        m_swipeOverviewInteractive = false;
+        m_pinchOverviewInteractive = false;
+        cancelActivePointerGestures(0);
+        if (m_workspaceStream.overviewActive == active) {
+            endOverviewInteractiveZoom(active);
+            return;
+        }
+        m_workspaceStream.overviewInteractive = false;
+    }
     if (m_workspaceStream.overviewActive == active) {
         return;
     }
@@ -2785,6 +2797,7 @@ void Compositor::setWorkspaceOverview(bool active)
     }
     resetWorkspaceCubeTracks();
     m_workspaceStream.cubeDragging = false;
+    m_workspaceStream.overviewInteractive = false;
     const bool wasOverviewMode = (m_workspaceStream.mode == WorkspaceStreamMode::Overview);
     const float startProgress = wasOverviewMode ? std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f) : 0.0f;
     const float targetProgress = active ? 1.0f : 0.0f;
@@ -2839,16 +2852,107 @@ void Compositor::setWorkspaceOverview(bool active)
         m_workspaceStream.mode = active ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
     }
 
-    if (active) {
-        cancelActivePointerGestures(0);
-        updatePointerAfterGrabOrUnlock(0);
-    } else if (!m_workspaceStream.overviewAnimating) {
+    cancelActivePointerGestures(0);
+    if (active || !m_workspaceStream.overviewAnimating) {
         updatePointerAfterGrabOrUnlock(0);
     }
     damageAllOutputs();
     if (m_effectsObserver.onOverviewChanged) {
         m_effectsObserver.onOverviewChanged(m_effectsObserver.userData, active);
     }
+}
+
+void Compositor::beginOverviewInteractiveZoom()
+{
+    if (m_sessionLocked) {
+        return;
+    }
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        endInteractiveGrab(/*cancelled=*/true);
+    }
+    resetWorkspaceCubeTracks();
+    m_workspaceStream.cubeDragging = false;
+    destroyMotionTrack(m_workspaceStream.motionTrackId);
+    m_workspaceStream.overviewAnimating = false;
+    m_workspaceStream.overviewInteractive = true;
+    if (!m_workspaceStream.overviewActive) {
+        const OutputId focusOut = overviewFocusOutput();
+        const WorkspaceId curWs = activeWorkspaceForOutput(focusOut);
+        m_workspaceStream.overviewOriginalWorkspace = curWs;
+        m_workspaceStream.overviewSelectedWorkspace = curWs;
+    }
+    m_workspaceStream.mode = WorkspaceStreamMode::Overview;
+    damageAllOutputs();
+}
+
+void Compositor::updateOverviewInteractiveZoom(float progress)
+{
+    if (!m_workspaceStream.overviewInteractive || m_sessionLocked) {
+        return;
+    }
+    const float clamped = std::isfinite(progress) ? std::clamp(progress, 0.0f, 1.0f) : 0.0f;
+    m_workspaceStream.mode = WorkspaceStreamMode::Overview;
+    m_workspaceStream.overviewProgress = clamped;
+    m_workspaceStream.progress = clamped;
+    damageAllOutputs();
+}
+
+void Compositor::endOverviewInteractiveZoom(bool commitOpen)
+{
+    const bool wasInteractive = m_workspaceStream.overviewInteractive;
+    m_workspaceStream.overviewInteractive = false;
+    if (!wasInteractive) {
+        return;
+    }
+    if (m_sessionLocked) {
+        m_workspaceStream.mode = WorkspaceStreamMode::None;
+        resetOverviewState();
+        damageAllOutputs();
+        return;
+    }
+    if (commitOpen != m_workspaceStream.overviewActive) {
+        setWorkspaceOverview(commitOpen);
+        return;
+    }
+
+    // Reverting to the starting overview state (cancelled gesture or below commit threshold).
+    const float startProgress = std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f);
+    const float targetProgress = commitOpen ? 1.0f : 0.0f;
+    const bool animate = m_effectsConfig.animationsEnabled && m_effectsConfig.workspaceSwitchMs > 0
+        && !m_accessibility.reducedMotion && std::abs(targetProgress - startProgress) > 1e-3f;
+    if (animate) {
+        const std::uint32_t durMs = m_effectsConfig.workspaceSwitchMs;
+        m_workspaceStream.mode = WorkspaceStreamMode::Overview;
+        m_workspaceStream.overviewStartProgress = startProgress;
+        m_workspaceStream.overviewTargetProgress = targetProgress;
+        m_workspaceStream.overviewProgress = startProgress;
+        m_workspaceStream.progress = startProgress;
+        m_workspaceStream.overviewStartTimeNs = currentMonotonicNs();
+        m_workspaceStream.overviewDurationNs = static_cast<std::uint64_t>(durMs) * 1'000'000ULL;
+        m_workspaceStream.overviewAnimating = true;
+        destroyMotionTrack(m_workspaceStream.motionTrackId);
+        if (m_motionHooks.onStartValueTrack) {
+            m_workspaceStream.motionTrackId =
+                startMotionValueTrack(OutputId{}, MotionEventKind::WorkspaceOverview, durMs,
+                                      static_cast<double>(startProgress), static_cast<double>(targetProgress));
+        }
+    } else {
+        destroyMotionTrack(m_workspaceStream.motionTrackId);
+        m_workspaceStream.overviewAnimating = false;
+        m_workspaceStream.overviewStartProgress = targetProgress;
+        m_workspaceStream.overviewTargetProgress = targetProgress;
+        m_workspaceStream.overviewProgress = targetProgress;
+        m_workspaceStream.progress = targetProgress;
+        m_workspaceStream.mode = commitOpen ? WorkspaceStreamMode::Overview : WorkspaceStreamMode::None;
+        if (!commitOpen) {
+            m_workspaceStream.overviewOriginalWorkspace = {};
+            m_workspaceStream.overviewSelectedWorkspace = {};
+            m_workspaceStream.overviewHoveredWorkspace = {};
+            m_workspaceStream.overviewHoveredView = {};
+            updatePointerAfterGrabOrUnlock(0);
+        }
+    }
+    damageAllOutputs();
 }
 
 void Compositor::setWorkspaceCube(bool active)

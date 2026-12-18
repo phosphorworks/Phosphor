@@ -412,6 +412,9 @@ void Compositor::shutdown()
     m_wlSubcompositor.clearBindings();
     m_wlCompositor.clearBindings();
     m_input.shutdown();
+    resetGestureAndEdgeState();
+    m_lastHotCornerFireNs = 0;
+    m_hasLastHotCornerFire = false;
 
     for (auto& [id, node] : m_bufferDestroyNodes) {
         if (node) {
@@ -719,6 +722,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
         }
     }
     relocatePortalsForOutputs();
+    clearPendingCornerAndEdgeDwell();
     notifyOutputStateChanged(id);
     return true;
 }
@@ -834,6 +838,7 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     }
     cancelOverviewDrag();
     relocatePortalsForOutputs();
+    clearPendingCornerAndEdgeDwell();
     notifyOutputStateChanged(id);
     return true;
 }
@@ -877,6 +882,7 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     syncLockBackdrops();
     cancelOverviewDrag();
     relocatePortalsForOutputs();
+    clearPendingCornerAndEdgeDwell();
     notifyOutputStateChanged(id);
     // Keep mirroring outputs aligned with their source output's desktop position.
     std::vector<OutputId> mirrorDependents;
@@ -1308,6 +1314,21 @@ bool Compositor::removeOutput(OutputId id)
     }
 
     destroyGhostsForOutput(id);
+    if (m_pendingHotCornerOutput == id) {
+        m_pendingHotCorner = HotCornerSlot::None;
+        m_pendingHotCornerOutput = OutputId{};
+        m_pendingHotCornerDeadlineNs = 0;
+    }
+    if (m_latchedHotCornerOutput == id) {
+        m_latchedHotCorner = HotCornerSlot::None;
+        m_latchedHotCornerOutput = OutputId{};
+    }
+    if (m_pendingDndEdgeOutput == id) {
+        m_pendingDndEdgeActive = false;
+        m_dndEdgeLatched = false;
+        m_pendingDndEdgeOutput = OutputId{};
+        m_pendingDndEdgeDeadlineNs = 0;
+    }
     m_outputManager.unpublishOutput(id);
     m_wlrOutputPower.onOutputRemoved(id);
     m_wlrGammaControl.onOutputRemoved(id);
@@ -3575,12 +3596,20 @@ bool Compositor::hasPendingOutputDamage() const noexcept
     return pending;
 }
 
+bool Compositor::hasPendingInputTimers() const noexcept
+{
+    const bool hotCornerArmed = (m_pendingHotCorner != HotCornerSlot::None && m_pendingHotCornerDeadlineNs > 0);
+    const bool dndEdgeArmed = (m_pendingDndEdgeActive && m_pendingDndEdgeDeadlineNs > 0);
+    const bool ffmArmed = ((m_pendingFfmView.isValid() || m_pendingFfmClearFocus) && m_pendingFfmDeadlineNs > 0);
+    return hotCornerArmed || dndEdgeArmed || m_input.hasActiveKeybindRepeat() || ffmArmed;
+}
+
 bool Compositor::frameClockMayStepDown(std::uint32_t renderedOutputs) const noexcept
 {
     // A frame callback that waits for a tick of its own output needs that tick at once: nothing else
     // wakes the clock for it.
     return isIdleVfrAllowed() && renderedOutputs == 0 && !m_frameCallbacksDeferredForTick && !hasPendingOutputDamage()
-        && !hasActiveEffects() && !hasPendingCaptures();
+        && !hasActiveEffects() && !hasPendingCaptures() && !hasPendingInputTimers();
 }
 
 bool Compositor::isOutputSkippedThisTick(OutputId outputId) const noexcept
@@ -4728,6 +4757,7 @@ void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
 {
     cancelActivePointerGestures(timeMs);
     m_pendingHotCorner = HotCornerSlot::None;
+    m_pendingHotCornerOutput = OutputId{};
     m_pendingHotCornerDeadlineNs = 0;
     m_pendingDndEdgeActive = false;
     m_dndEdgeLatched = false;
@@ -5198,6 +5228,7 @@ void Compositor::setCursorConfig(const CursorConfig& config)
 
 void Compositor::setGestureConfig(const GestureConfig& config)
 {
+    cancelActivePointerGestures(0);
     m_input.setGestureConfig(config);
     resetGestureAndEdgeState();
 }
@@ -5507,17 +5538,108 @@ void Compositor::resetGestureAndEdgeState() noexcept
     m_swipeGestureActive = false;
     m_swipeFired = false;
     m_swipeConsumedByPlacement = false;
+    m_swipeOverviewInteractive = false;
+    m_swipeOverviewStartOpen = false;
     m_swipeLockedAxis = 0;
+    m_swipeDirection = GestureDirection::None;
     m_swipeFingers = 0;
+    m_swipeBeginTimeMs = 0;
     m_swipeAccumX = 0.0;
     m_swipeAccumY = 0.0;
+    m_swipeBufferedUpdates.clear();
+    m_pinchGestureActive = false;
+    m_pinchFired = false;
+    m_pinchConsumedByPlacement = false;
+    m_pinchOverviewInteractive = false;
+    m_pinchOverviewStartOpen = false;
+    m_pinchFingers = 0;
+    m_pinchBeginTimeMs = 0;
+    m_pinchScale = 1.0;
+    m_pinchDirection = GestureDirection::None;
+    m_pinchBufferedUpdates.clear();
     m_pendingHotCorner = HotCornerSlot::None;
     m_latchedHotCorner = HotCornerSlot::None;
+    m_pendingHotCornerOutput = OutputId{};
+    m_latchedHotCornerOutput = OutputId{};
     m_pendingHotCornerDeadlineNs = 0;
     m_pendingDndEdgeActive = false;
     m_dndEdgeLatched = false;
     m_pendingDndEdgeOutput = OutputId{};
     m_pendingDndEdgeDeadlineNs = 0;
+}
+
+void Compositor::clearPendingCornerAndEdgeDwell() noexcept
+{
+    m_pendingHotCorner = HotCornerSlot::None;
+    m_pendingHotCornerOutput = OutputId{};
+    m_pendingHotCornerDeadlineNs = 0;
+    m_pendingDndEdgeActive = false;
+    m_pendingDndEdgeOutput = OutputId{};
+    m_pendingDndEdgeDeadlineNs = 0;
+}
+
+void Compositor::navigateOverviewSelection(WorkspaceDirection dir)
+{
+    if (!m_workspaceStream.overviewActive || m_sessionLocked) {
+        return;
+    }
+    const OutputId focusOut = overviewFocusOutput();
+    const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(focusOut);
+    if (outWorkspaces.empty()) {
+        return;
+    }
+    const std::size_t count = outWorkspaces.size();
+    std::size_t rows = 1;
+    std::size_t cols = 1;
+    WorkspaceStreamState::computeOverviewGridDimensions(count, m_workspaceGrid.rows, m_workspaceGrid.columns, rows,
+                                                        cols);
+    const std::size_t occupiedRows = std::max<std::size_t>(1, (count + cols - 1) / cols);
+
+    const WorkspaceId activeWs = activeWorkspaceForOutput(focusOut);
+    const WorkspaceId curWs = m_workspaceStream.overviewSelectedWorkspace;
+    std::size_t curIdx = 0;
+    bool foundCur = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (outWorkspaces[i] == curWs) {
+            curIdx = i;
+            foundCur = true;
+            break;
+        }
+    }
+    if (!foundCur) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (outWorkspaces[i] == activeWs) {
+                curIdx = i;
+                break;
+            }
+        }
+    }
+
+    std::size_t nextIdx = curIdx;
+    switch (dir) {
+    case WorkspaceDirection::Right:
+        nextIdx = (curIdx + 1) % count;
+        break;
+    case WorkspaceDirection::Left:
+        nextIdx = (curIdx + count - 1) % count;
+        break;
+    case WorkspaceDirection::Down: {
+        const std::size_t r = curIdx / cols;
+        const std::size_t c = curIdx % cols;
+        const std::size_t nextR = (r + 1) % occupiedRows;
+        nextIdx = std::min(count - 1, nextR * cols + c);
+        break;
+    }
+    case WorkspaceDirection::Up: {
+        const std::size_t r = curIdx / cols;
+        const std::size_t c = curIdx % cols;
+        const std::size_t nextR = (r + occupiedRows - 1) % occupiedRows;
+        nextIdx = std::min(count - 1, nextR * cols + c);
+        break;
+    }
+    }
+    m_workspaceStream.overviewSelectedWorkspace = outWorkspaces[nextIdx];
+    damageAllOutputs();
 }
 
 void Compositor::executeHotCornerAction(HotCornerAction action)
@@ -5564,6 +5686,8 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
     if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
         m_pendingHotCorner = HotCornerSlot::None;
         m_latchedHotCorner = HotCornerSlot::None;
+        m_pendingHotCornerOutput = OutputId{};
+        m_latchedHotCornerOutput = OutputId{};
         m_pendingHotCornerDeadlineNs = 0;
         m_pendingDndEdgeActive = false;
         m_dndEdgeLatched = false;
@@ -5605,10 +5729,44 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
         });
         return adjacent;
     };
+    auto hasAdjacentOutputAtVerticalEdgeY = [&](bool leftEdge, std::int64_t yCoord) noexcept -> bool {
+        bool adjacent = false;
+        m_outputs.forEach([&](OutputId otherId, const OutputHot& ooh, const OutputCold&) {
+            if (adjacent || otherId == outId || !ooh.enabled || ooh.logicalGeometry.isEmpty()) {
+                return;
+            }
+            const RectI& og = ooh.logicalGeometry;
+            if (og.y > yCoord || og.bottom64() <= yCoord) {
+                return;
+            }
+            if (leftEdge ? (og.right64() == g.x) : (og.x == g.right64())) {
+                adjacent = true;
+            }
+        });
+        return adjacent;
+    };
+    auto hasAdjacentOutputAtHorizontalEdgeX = [&](bool topEdge, std::int64_t xCoord) noexcept -> bool {
+        bool adjacent = false;
+        m_outputs.forEach([&](OutputId otherId, const OutputHot& ooh, const OutputCold&) {
+            if (adjacent || otherId == outId || !ooh.enabled || ooh.logicalGeometry.isEmpty()) {
+                return;
+            }
+            const RectI& og = ooh.logicalGeometry;
+            if (og.x > xCoord || og.right64() <= xCoord) {
+                return;
+            }
+            if (topEdge ? (og.bottom64() == g.y) : (og.y == g.bottom64())) {
+                adjacent = true;
+            }
+        });
+        return adjacent;
+    };
 
     if (m_wlDataDevice.isDragActive()) {
         m_pendingHotCorner = HotCornerSlot::None;
         m_latchedHotCorner = HotCornerSlot::None;
+        m_pendingHotCornerOutput = OutputId{};
+        m_latchedHotCornerOutput = OutputId{};
         m_pendingHotCornerDeadlineNs = 0;
         if (!cfg.dndEdgeWorkspaceSwitch || m_sessionLocked) {
             m_pendingDndEdgeActive = false;
@@ -5643,67 +5801,129 @@ void Compositor::updateHotCornersAndDndEdge(double globalX, double globalY, std:
     m_pendingDndEdgeOutput = OutputId{};
     m_pendingDndEdgeDeadlineNs = 0;
 
-    if (m_sessionLocked || m_interactiveGrab.kind != InteractiveGrabKind::None || m_pointerOverOverlay
-        || m_wlSeat.isPointerLocked()) {
+    if (m_sessionLocked || m_interactiveGrab.kind != InteractiveGrabKind::None || m_overviewDrag.active
+        || m_pointerOverOverlay || m_wlSeat.isPointerLocked() || isShortcutsInhibitedEffective()
+        || isWorkspaceCubeActive() || isWorkspaceOverview3DActive() || m_workspaceStream.overviewInteractive
+        || (!m_workspaceStream.overviewActive && outputHasFullscreenView(outId))) {
         m_pendingHotCorner = HotCornerSlot::None;
+        m_pendingHotCornerOutput = OutputId{};
         m_pendingHotCornerDeadlineNs = 0;
         return;
     }
 
     const double margin = static_cast<double>(cfg.hotCornerBarrierPx);
+    const double exitMargin = margin + std::max<double>(16.0, margin * 2.0);
     const bool nearLeft = globalX <= static_cast<double>(g.x) + margin;
     const bool nearRight = globalX >= static_cast<double>(g.right64()) - 1.0 - margin;
     const bool nearTop = globalY <= static_cast<double>(g.y) + margin;
     const bool nearBottom = globalY >= static_cast<double>(g.bottom64()) - 1.0 - margin;
 
+    const std::int64_t topY = g.y;
+    const std::int64_t bottomY = g.bottom64() - 1;
+    const std::int64_t leftX = g.x;
+    const std::int64_t rightX = g.right64() - 1;
+
     HotCornerSlot corner = HotCornerSlot::None;
     HotCornerAction action = HotCornerAction::None;
-    // Corners take precedence over outer screen edges when both match.
-    if (nearLeft && nearTop) {
+    // Outer corners take precedence over outer screen edges when both match.
+    // Interior corners shared with an adjacent output are never treated as hot corners.
+    if (cfg.topLeft != HotCornerAction::None && nearLeft && nearTop && !hasAdjacentOutputAtVerticalEdgeY(true, topY)
+        && !hasAdjacentOutputAtHorizontalEdgeX(true, leftX)) {
         corner = HotCornerSlot::TopLeft;
         action = cfg.topLeft;
-    } else if (nearRight && nearTop) {
+    } else if (cfg.topRight != HotCornerAction::None && nearRight && nearTop
+               && !hasAdjacentOutputAtVerticalEdgeY(false, topY) && !hasAdjacentOutputAtHorizontalEdgeX(true, rightX)) {
         corner = HotCornerSlot::TopRight;
         action = cfg.topRight;
-    } else if (nearLeft && nearBottom) {
+    } else if (cfg.bottomLeft != HotCornerAction::None && nearLeft && nearBottom
+               && !hasAdjacentOutputAtVerticalEdgeY(true, bottomY)
+               && !hasAdjacentOutputAtHorizontalEdgeX(false, leftX)) {
         corner = HotCornerSlot::BottomLeft;
         action = cfg.bottomLeft;
-    } else if (nearRight && nearBottom) {
+    } else if (cfg.bottomRight != HotCornerAction::None && nearRight && nearBottom
+               && !hasAdjacentOutputAtVerticalEdgeY(false, bottomY)
+               && !hasAdjacentOutputAtHorizontalEdgeX(false, rightX)) {
         corner = HotCornerSlot::BottomRight;
         action = cfg.bottomRight;
-    } else if (nearTop && !hasAdjacentOutputOnHorizontalEdge(true)) {
+    } else if (cfg.edgeTop != HotCornerAction::None && nearTop && !hasAdjacentOutputOnHorizontalEdge(true)) {
         corner = HotCornerSlot::EdgeTop;
         action = cfg.edgeTop;
-    } else if (nearBottom && !hasAdjacentOutputOnHorizontalEdge(false)) {
+    } else if (cfg.edgeBottom != HotCornerAction::None && nearBottom && !hasAdjacentOutputOnHorizontalEdge(false)) {
         corner = HotCornerSlot::EdgeBottom;
         action = cfg.edgeBottom;
-    } else if (nearLeft && !hasAdjacentOutputOnVerticalEdge(true)) {
+    } else if (cfg.edgeLeft != HotCornerAction::None && nearLeft && !hasAdjacentOutputOnVerticalEdge(true)) {
         corner = HotCornerSlot::EdgeLeft;
         action = cfg.edgeLeft;
-    } else if (nearRight && !hasAdjacentOutputOnVerticalEdge(false)) {
+    } else if (cfg.edgeRight != HotCornerAction::None && nearRight && !hasAdjacentOutputOnVerticalEdge(false)) {
         corner = HotCornerSlot::EdgeRight;
         action = cfg.edgeRight;
     }
 
+    auto insideHysteresisZone = [&](HotCornerSlot slot) noexcept -> bool {
+        if (m_latchedHotCornerOutput != outId) {
+            return false;
+        }
+        const bool inLeft = globalX <= static_cast<double>(g.x) + exitMargin;
+        const bool inRight = globalX >= static_cast<double>(g.right64()) - 1.0 - exitMargin;
+        const bool inTop = globalY <= static_cast<double>(g.y) + exitMargin;
+        const bool inBottom = globalY >= static_cast<double>(g.bottom64()) - 1.0 - exitMargin;
+        switch (slot) {
+        case HotCornerSlot::TopLeft:
+            return inLeft && inTop;
+        case HotCornerSlot::TopRight:
+            return inRight && inTop;
+        case HotCornerSlot::BottomLeft:
+            return inLeft && inBottom;
+        case HotCornerSlot::BottomRight:
+            return inRight && inBottom;
+        case HotCornerSlot::EdgeTop:
+            return inTop;
+        case HotCornerSlot::EdgeBottom:
+            return inBottom;
+        case HotCornerSlot::EdgeLeft:
+            return inLeft;
+        case HotCornerSlot::EdgeRight:
+            return inRight;
+        case HotCornerSlot::None:
+        default:
+            return false;
+        }
+    };
+
     if (corner == HotCornerSlot::None || action == HotCornerAction::None) {
         m_pendingHotCorner = HotCornerSlot::None;
-        m_latchedHotCorner = HotCornerSlot::None;
+        m_pendingHotCornerOutput = OutputId{};
         m_pendingHotCornerDeadlineNs = 0;
+        if (m_latchedHotCorner != HotCornerSlot::None && !insideHysteresisZone(m_latchedHotCorner)) {
+            m_latchedHotCorner = HotCornerSlot::None;
+            m_latchedHotCornerOutput = OutputId{};
+        }
         return;
     }
 
-    if (m_latchedHotCorner == corner) {
+    if (m_latchedHotCorner == corner && m_latchedHotCornerOutput == outId) {
         return;
+    }
+    if (cfg.hotCornerCooldownMs > 0 && m_hasLastHotCornerFire) {
+        const std::uint64_t cooldownNs = static_cast<std::uint64_t>(cfg.hotCornerCooldownMs) * 1'000'000ULL;
+        if (nowNs >= m_lastHotCornerFireNs && (nowNs - m_lastHotCornerFireNs) < cooldownNs) {
+            return;
+        }
     }
     if (cfg.hotCornerDelayMs == 0) {
         m_pendingHotCorner = HotCornerSlot::None;
+        m_pendingHotCornerOutput = OutputId{};
         m_pendingHotCornerDeadlineNs = 0;
         m_latchedHotCorner = corner;
+        m_latchedHotCornerOutput = outId;
+        m_lastHotCornerFireNs = nowNs;
+        m_hasLastHotCornerFire = true;
         executeHotCornerAction(action);
         return;
     }
-    if (m_pendingHotCorner != corner) {
+    if (m_pendingHotCorner != corner || m_pendingHotCornerOutput != outId) {
         m_pendingHotCorner = corner;
+        m_pendingHotCornerOutput = outId;
         m_pendingHotCornerDeadlineNs = nowNs + static_cast<std::uint64_t>(cfg.hotCornerDelayMs) * 1'000'000ULL;
     }
 }
@@ -7194,6 +7414,9 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         return;
     }
     notifyUserActivity();
+    if (pressed) {
+        m_input.cancelPendingModifierTap();
+    }
     recordPointerActivityForCursor(currentMonotonicNs(), 0.0, 0.0);
     if (pressed) {
         m_pendingFfmView = ViewId{};
@@ -7717,6 +7940,9 @@ float Compositor::activePointerScrollFactor() const noexcept
 void Compositor::injectPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
 {
     notifyUserActivity();
+    if (std::isfinite(value) && std::abs(value) > 1e-6) {
+        m_input.cancelPendingModifierTap();
+    }
     const std::uint64_t scrollNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(scrollNowNs, 0.0, 0.0);
     if (m_input.focusConfig().focusFollowsMouseMaxScrollAmount > 0.0 && std::isfinite(value)) {
@@ -7808,6 +8034,9 @@ void Compositor::injectPointerAxisStop(std::uint32_t timeMs, std::uint32_t axis)
 void Compositor::injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t discrete)
 {
     notifyUserActivity();
+    if (discrete != 0) {
+        m_input.cancelPendingModifierTap();
+    }
     if (m_pointerOverOverlay) {
         return;
     }
@@ -7831,6 +8060,9 @@ void Compositor::injectPointerAxisDiscrete(std::uint32_t axis, std::int32_t disc
 void Compositor::injectPointerAxisValue120(std::uint32_t axis, std::int32_t value120)
 {
     notifyUserActivity();
+    if (value120 != 0) {
+        m_input.cancelPendingModifierTap();
+    }
     if (m_pointerOverOverlay) {
         return;
     }
@@ -7858,6 +8090,9 @@ void Compositor::injectPointerScrollGroup(std::uint32_t timeMs, std::uint32_t so
         return;
     }
     notifyUserActivity();
+    if ((hasVert && !vertStop && std::abs(vertVal) > 1e-6) || (hasHoriz && !horizStop && std::abs(horizVal) > 1e-6)) {
+        m_input.cancelPendingModifierTap();
+    }
     const std::uint64_t scrollNowNs = currentMonotonicNs();
     recordPointerActivityForCursor(scrollNowNs, 0.0, 0.0);
     if (m_input.focusConfig().focusFollowsMouseMaxScrollAmount > 0.0) {
@@ -8093,35 +8328,6 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
         return true;
     }
 
-    const std::size_t count = outWorkspaces.size();
-    std::size_t rows = 1;
-    std::size_t cols = 1;
-    WorkspaceStreamState::computeOverviewGridDimensions(count, m_workspaceGrid.rows, m_workspaceGrid.columns, rows,
-                                                        cols);
-    const std::size_t occupiedRows = std::max<std::size_t>(1, (count + cols - 1) / cols);
-
-    const WorkspaceId activeWs = activeWorkspaceForOutput(focusOut);
-    WorkspaceId curWs = m_workspaceStream.overviewSelectedWorkspace;
-    std::size_t curIdx = 0;
-    bool foundCur = false;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (outWorkspaces[i] == curWs) {
-            curIdx = i;
-            foundCur = true;
-            break;
-        }
-    }
-    if (!foundCur) {
-        for (std::size_t i = 0; i < count; ++i) {
-            if (outWorkspaces[i] == activeWs) {
-                curIdx = i;
-                break;
-            }
-        }
-    }
-
-    std::size_t nextIdx = curIdx;
-    bool moved = false;
     const bool isShiftTab = (keysym == XKB_KEY_ISO_Left_Tab)
         || ((keysym == XKB_KEY_Tab || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevTab))
             && (mods & ModShift) != 0);
@@ -8133,28 +8339,13 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
     const bool isUp = (keysym == XKB_KEY_Up || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevUp));
 
     if (isRight || isTab) {
-        nextIdx = (curIdx + 1) % count;
-        moved = true;
+        navigateOverviewSelection(WorkspaceDirection::Right);
     } else if (isLeft || isShiftTab) {
-        nextIdx = (curIdx + count - 1) % count;
-        moved = true;
+        navigateOverviewSelection(WorkspaceDirection::Left);
     } else if (isDown) {
-        const std::size_t r = curIdx / cols;
-        const std::size_t c = curIdx % cols;
-        const std::size_t nextR = (r + 1) % occupiedRows;
-        nextIdx = std::min(count - 1, nextR * cols + c);
-        moved = true;
+        navigateOverviewSelection(WorkspaceDirection::Down);
     } else if (isUp) {
-        const std::size_t r = curIdx / cols;
-        const std::size_t c = curIdx % cols;
-        const std::size_t nextR = (r + occupiedRows - 1) % occupiedRows;
-        nextIdx = std::min(count - 1, nextR * cols + c);
-        moved = true;
-    }
-
-    if (moved) {
-        m_workspaceStream.overviewSelectedWorkspace = outWorkspaces[nextIdx];
-        damageAllOutputs();
+        navigateOverviewSelection(WorkspaceDirection::Up);
     }
     return true;
 }
@@ -8189,6 +8380,7 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     // Pressing Escape (evdev KEY_ESC = 1) cancels an active interactive move/resize grab.
     constexpr std::uint32_t kEvdevKeyEsc = 1;
     if (pressed && evdevKeycode == kEvdevKeyEsc && m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        m_input.cancelPendingModifierTap();
         endInteractiveGrab(/*cancelled=*/true);
         return;
     }
@@ -8201,11 +8393,24 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     const std::uint32_t modsBefore = m_input.keymap().activeModifiers();
 
     // Dispatch keybinds (allowWhenLocked / inhibitBypass / repeat / onRelease / submaps handled in InputManager).
+    // On release, update XKB modifier state before running release/modifier-tap binds so any focus change
+    // delivers a clean wl_keyboard.enter + modifiers snapshot without the just-released key.
+    const SurfaceId focusBefore = m_input.keyboardFocus();
     const bool inhibited = isShortcutsInhibitedEffective();
-    const bool consumed = m_input.interceptKey(evdevKeycode, pressed, inhibited, m_sessionLocked, currentMonotonicNs());
-    const bool modsChanged = m_input.keymap().updateKey(evdevKeycode, pressed);
-    if (modsChanged) {
-        m_input.syncKeybindRepeatModifiers();
+    bool consumed = false;
+    bool modsChanged = false;
+    if (!pressed) {
+        modsChanged = m_input.keymap().updateKey(evdevKeycode, false);
+        if (modsChanged) {
+            m_input.syncKeybindRepeatModifiers();
+        }
+        consumed = m_input.interceptKey(evdevKeycode, false, inhibited, m_sessionLocked, currentMonotonicNs());
+    } else {
+        consumed = m_input.interceptKey(evdevKeycode, true, inhibited, m_sessionLocked, currentMonotonicNs());
+        modsChanged = m_input.keymap().updateKey(evdevKeycode, true);
+        if (modsChanged) {
+            m_input.syncKeybindRepeatModifiers();
+        }
     }
 
     bool overlayConsumed = false;
@@ -8238,13 +8443,14 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         overviewConsumed = true;
     }
 
-    if (!consumed && !overlayConsumed && !overviewConsumed) {
+    const bool skipReleaseAfterFocusChange = (!pressed && m_input.keyboardFocus() != focusBefore);
+    if (!consumed && !overlayConsumed && !overviewConsumed && !skipReleaseAfterFocusChange) {
         const bool grabbed = m_textInputMethod.forwardKeyToGrab(timeMs, evdevKeycode, pressed);
         if (!grabbed) {
             m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
         }
     }
-    if (modsChanged) {
+    if (modsChanged && !skipReleaseAfterFocusChange) {
         const XkbModifierWireState mods = m_input.keymap().wireState();
         const bool grabbedMods = m_textInputMethod.forwardModifiersToGrab(mods);
         if (!grabbedMods) {
@@ -12774,7 +12980,9 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     if (m_sessionLocked || !isViewVisibleOnActiveWorkspace(viewId)) {
         return false;
     }
+    m_input.cancelPendingModifierTap();
     m_pendingHotCorner = HotCornerSlot::None;
+    m_pendingHotCornerOutput = OutputId{};
     m_pendingHotCornerDeadlineNs = 0;
     const bool endedPriorGrab = (m_interactiveGrab.kind != InteractiveGrabKind::None);
     if (endedPriorGrab) {
@@ -12836,7 +13044,9 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
         || (edges & kHorizontalBoth) == kHorizontalBoth || !isViewVisibleOnActiveWorkspace(viewId)) {
         return false;
     }
+    m_input.cancelPendingModifierTap();
     m_pendingHotCorner = HotCornerSlot::None;
+    m_pendingHotCornerOutput = OutputId{};
     m_pendingHotCornerDeadlineNs = 0;
     const bool endedPriorGrab = (m_interactiveGrab.kind != InteractiveGrabKind::None);
     if (endedPriorGrab) {
@@ -13980,6 +14190,7 @@ void Compositor::setSessionLocked(bool locked)
         m_ssdConsumedButtonCount = 0;
         m_input.setActiveSubmap({});
         m_input.clearKeybindRepeat();
+        m_input.cancelPendingModifierTap();
         resetGestureAndEdgeState();
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             endInteractiveGrab(/*cancelled=*/true);
@@ -14230,12 +14441,25 @@ void Compositor::advanceInputTimers(std::uint64_t nowNs)
     if (m_pendingHotCorner != HotCornerSlot::None && m_pendingHotCornerDeadlineNs > 0
         && nowNs >= m_pendingHotCornerDeadlineNs) {
         const HotCornerSlot corner = m_pendingHotCorner;
+        const OutputId cornerOut = m_pendingHotCornerOutput;
         m_pendingHotCorner = HotCornerSlot::None;
+        m_pendingHotCornerOutput = OutputId{};
         m_pendingHotCornerDeadlineNs = 0;
-        if (!m_sessionLocked && m_interactiveGrab.kind == InteractiveGrabKind::None && !m_pointerOverOverlay
-            && !m_wlDataDevice.isDragActive() && !m_wlSeat.isPointerLocked()) {
+        const GestureConfig& gcfg = m_input.gestureConfig();
+        const bool inCooldown = gcfg.hotCornerCooldownMs > 0 && m_hasLastHotCornerFire && nowNs >= m_lastHotCornerFireNs
+            && (nowNs - m_lastHotCornerFireNs) < static_cast<std::uint64_t>(gcfg.hotCornerCooldownMs) * 1'000'000ULL;
+        const OutputHot* const cornerOh = m_outputs.hot(cornerOut);
+        const bool cornerOutputValid = (cornerOh && cornerOh->enabled && cornerOh->powerOn);
+        const bool fsSuppressed = !m_workspaceStream.overviewActive && outputHasFullscreenView(cornerOut);
+        if (cornerOutputValid && !m_sessionLocked && m_interactiveGrab.kind == InteractiveGrabKind::None
+            && !m_overviewDrag.active && !m_pointerOverOverlay && !m_wlDataDevice.isDragActive()
+            && !m_wlSeat.isPointerLocked() && !isShortcutsInhibitedEffective() && !isWorkspaceCubeActive()
+            && !isWorkspaceOverview3DActive() && !m_workspaceStream.overviewInteractive && !fsSuppressed
+            && !inCooldown) {
             m_latchedHotCorner = corner;
-            const GestureConfig& gcfg = m_input.gestureConfig();
+            m_latchedHotCornerOutput = cornerOut;
+            m_lastHotCornerFireNs = nowNs;
+            m_hasLastHotCornerFire = true;
             HotCornerAction action = HotCornerAction::None;
             if (corner == HotCornerSlot::TopLeft) {
                 action = gcfg.topLeft;
@@ -14715,15 +14939,69 @@ void Compositor::setTabletConfig(const TabletConfig& config)
     }
 }
 
+void Compositor::replayBufferedSwipeToClient() noexcept
+{
+    if (pointerGesturesSuppressed()) {
+        m_swipeBufferedUpdates.clear();
+        return;
+    }
+    m_wlPointerGestures.sendSwipeBegin(m_swipeBeginTimeMs, m_swipeFingers);
+    for (const BufferedSwipeEvent& ev : m_swipeBufferedUpdates) {
+        m_wlPointerGestures.sendSwipeUpdate(ev.timeMs, ev.dx, ev.dy);
+    }
+    m_swipeBufferedUpdates.clear();
+}
+
+void Compositor::replayBufferedPinchToClient() noexcept
+{
+    if (pointerGesturesSuppressed()) {
+        m_pinchBufferedUpdates.clear();
+        return;
+    }
+    m_wlPointerGestures.sendPinchBegin(m_pinchBeginTimeMs, m_pinchFingers);
+    for (const BufferedPinchEvent& ev : m_pinchBufferedUpdates) {
+        m_wlPointerGestures.sendPinchUpdate(ev.timeMs, ev.dx, ev.dy, ev.scale, ev.rotation);
+    }
+    m_pinchBufferedUpdates.clear();
+}
+
 void Compositor::cancelActivePointerGestures(std::uint32_t timeMs)
 {
+    const bool revertSwipeOverview = m_swipeOverviewInteractive;
+    const bool swipeStartOpen = m_swipeOverviewStartOpen;
+    const bool revertPinchOverview = m_pinchOverviewInteractive;
+    const bool pinchStartOpen = m_pinchOverviewStartOpen;
+
     m_swipeGestureActive = false;
     m_swipeFired = false;
     m_swipeConsumedByPlacement = false;
+    m_swipeOverviewInteractive = false;
+    m_swipeOverviewStartOpen = false;
     m_swipeLockedAxis = 0;
+    m_swipeDirection = GestureDirection::None;
     m_swipeFingers = 0;
+    m_swipeBeginTimeMs = 0;
     m_swipeAccumX = 0.0;
     m_swipeAccumY = 0.0;
+    m_swipeBufferedUpdates.clear();
+
+    m_pinchGestureActive = false;
+    m_pinchFired = false;
+    m_pinchConsumedByPlacement = false;
+    m_pinchOverviewInteractive = false;
+    m_pinchOverviewStartOpen = false;
+    m_pinchFingers = 0;
+    m_pinchBeginTimeMs = 0;
+    m_pinchScale = 1.0;
+    m_pinchDirection = GestureDirection::None;
+    m_pinchBufferedUpdates.clear();
+
+    if (revertSwipeOverview) {
+        endOverviewInteractiveZoom(swipeStartOpen);
+    } else if (revertPinchOverview) {
+        endOverviewInteractiveZoom(pinchStartOpen);
+    }
+
     m_wlPointerGestures.cancelActiveGesture(timeMs);
     if (m_placementObserver.onPointerGestureCancelled) {
         m_placementObserver.onPointerGestureCancelled(m_placementObserver.userData, timeMs);
@@ -14736,6 +15014,7 @@ void Compositor::enterPointerOverOverlay(std::uint32_t timeMs)
     m_pendingFfmClearFocus = false;
     m_pendingFfmDeadlineNs = 0;
     m_pendingHotCorner = HotCornerSlot::None;
+    m_pendingHotCornerOutput = OutputId{};
     m_pendingHotCornerDeadlineNs = 0;
     const bool wasOverOverlay = m_pointerOverOverlay;
     m_pointerOverOverlay = true;
@@ -14751,16 +15030,72 @@ bool Compositor::pointerGesturesSuppressed() const noexcept
         || m_wlDataDevice.isDragActive();
 }
 
+namespace {
+
+[[nodiscard]] bool isOverviewActionString(std::string_view action) noexcept
+{
+    while (!action.empty() && (action.front() == ' ' || action.front() == '\t')) {
+        action.remove_prefix(1);
+    }
+    while (!action.empty() && (action.back() == ' ' || action.back() == '\t')) {
+        action.remove_suffix(1);
+    }
+    constexpr std::string_view kOverview = "overview";
+    if (action.size() != kOverview.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < action.size(); ++i) {
+        const char ch = (action[i] >= 'A' && action[i] <= 'Z') ? static_cast<char>(action[i] - 'A' + 'a') : action[i];
+        if (ch != kOverview[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] const CompositorGestureBind* findGestureBind(const GestureConfig& cfg, GestureKind kind,
+                                                           std::uint32_t fingers, GestureDirection dir) noexcept
+{
+    for (const CompositorGestureBind& b : cfg.bindings) {
+        if (b.kind == kind && b.fingers == fingers && b.direction == dir) {
+            return &b;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool hasAnyGestureBind(const GestureConfig& cfg, GestureKind kind, std::uint32_t fingers) noexcept
+{
+    for (const CompositorGestureBind& b : cfg.bindings) {
+        if (b.kind == kind && b.fingers == fingers) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
     notifyUserActivity();
+    m_input.cancelPendingModifierTap();
+    if (m_swipeGestureActive || m_swipeConsumedByPlacement || m_swipeOverviewInteractive || m_pinchGestureActive
+        || m_pinchConsumedByPlacement || m_pinchOverviewInteractive) {
+        cancelActivePointerGestures(timeMs);
+    }
     m_swipeGestureActive = false;
     m_swipeFired = false;
     m_swipeConsumedByPlacement = false;
+    m_swipeOverviewInteractive = false;
+    m_swipeOverviewStartOpen = false;
     m_swipeLockedAxis = 0;
+    m_swipeDirection = GestureDirection::None;
     m_swipeFingers = fingers;
+    m_swipeBeginTimeMs = timeMs;
     m_swipeAccumX = 0.0;
     m_swipeAccumY = 0.0;
+    m_swipeBufferedUpdates.clear();
 
     const GestureConfig& gcfg = m_input.gestureConfig();
     SwipeGestureAction hAct = SwipeGestureAction::None;
@@ -14772,6 +15107,13 @@ void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fin
         hAct = gcfg.swipe4Horizontal;
         vAct = gcfg.swipe4Vertical;
     }
+    const bool hasCustomHorizontalSwipe =
+        findGestureBind(gcfg, GestureKind::Swipe, fingers, GestureDirection::Left) != nullptr
+        || findGestureBind(gcfg, GestureKind::Swipe, fingers, GestureDirection::Right) != nullptr;
+    const bool hasCustomVerticalSwipe =
+        findGestureBind(gcfg, GestureKind::Swipe, fingers, GestureDirection::Up) != nullptr
+        || findGestureBind(gcfg, GestureKind::Swipe, fingers, GestureDirection::Down) != nullptr;
+    const bool hasCustomSwipe = hasCustomHorizontalSwipe || hasCustomVerticalSwipe;
 
     const bool hardSuppressed = m_sessionLocked || m_pointerOverOverlay
         || m_interactiveGrab.kind != InteractiveGrabKind::None || isWorkspaceCubeActive()
@@ -14780,19 +15122,29 @@ void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fin
         return;
     }
     if (m_workspaceStream.overviewActive) {
-        if ((fingers == 3u || fingers == 4u)
-            && (hAct == SwipeGestureAction::Overview || vAct == SwipeGestureAction::Overview)) {
+        const bool overviewNav =
+            ((fingers == 3u || fingers == 4u)
+             && (hAct == SwipeGestureAction::Overview || vAct == SwipeGestureAction::Overview
+                 || hAct == SwipeGestureAction::WorkspaceSwitch || vAct == SwipeGestureAction::WorkspaceSwitch
+                 || hAct == SwipeGestureAction::ScrollingPan))
+            || hasCustomSwipe;
+        if (overviewNav) {
             m_swipeGestureActive = true;
             m_wlPointerGestures.cancelActiveGesture(timeMs);
         }
         return;
     }
+    if (isShortcutsInhibitedEffective()) {
+        m_wlPointerGestures.sendSwipeBegin(timeMs, fingers);
+        return;
+    }
 
-    const bool wantsPlacementPan = (hAct == SwipeGestureAction::ScrollingPan || vAct == SwipeGestureAction::ScrollingPan
-                                    || (fingers != 3u && fingers != 4u));
+    const bool wantsPlacementPan = (hAct == SwipeGestureAction::ScrollingPan && !hasCustomHorizontalSwipe)
+        || (vAct == SwipeGestureAction::ScrollingPan && !hasCustomVerticalSwipe)
+        || (fingers != 3u && fingers != 4u && !hasCustomSwipe);
     const bool hasCompositorAction =
         (hAct == SwipeGestureAction::WorkspaceSwitch || hAct == SwipeGestureAction::Overview
-         || vAct == SwipeGestureAction::WorkspaceSwitch || vAct == SwipeGestureAction::Overview);
+         || vAct == SwipeGestureAction::WorkspaceSwitch || vAct == SwipeGestureAction::Overview || hasCustomSwipe);
     if (wantsPlacementPan && m_placementObserver.onPointerSwipeBegin
         && m_placementObserver.onPointerSwipeBegin(m_placementObserver.userData, timeMs, fingers)) {
         m_swipeConsumedByPlacement = true;
@@ -14800,9 +15152,8 @@ void Compositor::injectPointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fin
         m_wlPointerGestures.cancelActiveGesture(timeMs);
         return;
     }
-    if ((fingers == 3u || fingers == 4u) && hasCompositorAction) {
+    if (hasCompositorAction) {
         m_swipeGestureActive = true;
-        m_wlPointerGestures.cancelActiveGesture(timeMs);
         return;
     }
     m_wlPointerGestures.sendSwipeBegin(timeMs, fingers);
@@ -14820,6 +15171,9 @@ void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, doubl
             && m_placementObserver.onPointerSwipeUpdate(m_placementObserver.userData, timeMs, dx, dy)) {
             m_swipeAccumX += dx;
             m_swipeAccumY += dy;
+            if (m_swipeGestureActive && m_swipeLockedAxis == 0u && m_swipeBufferedUpdates.size() < 64u) {
+                m_swipeBufferedUpdates.push_back(BufferedSwipeEvent{timeMs, dx, dy});
+            }
             m_wlPointerGestures.cancelActiveGesture(timeMs);
             return;
         }
@@ -14829,33 +15183,136 @@ void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, doubl
         }
     }
     if (m_swipeGestureActive) {
+        if (m_swipeFired) {
+            return;
+        }
+        constexpr double kAxisLockDeadzonePx = 12.0;
         m_swipeAccumX += dx;
         m_swipeAccumY += dy;
-        if (m_swipeLockedAxis == 0u && std::hypot(m_swipeAccumX, m_swipeAccumY) >= 20.0) {
-            m_swipeLockedAxis = (std::abs(m_swipeAccumX) >= std::abs(m_swipeAccumY)) ? 1u : 2u;
-        }
         const GestureConfig& gcfg = m_input.gestureConfig();
+        const double effH = gcfg.invertHorizontal ? -m_swipeAccumX : m_swipeAccumX;
+        const double effV = gcfg.invertVertical ? -m_swipeAccumY : m_swipeAccumY;
+
+        bool justLocked = false;
+        if (m_swipeLockedAxis == 0u) {
+            if (m_swipeBufferedUpdates.size() < 64u) {
+                m_swipeBufferedUpdates.push_back(BufferedSwipeEvent{timeMs, dx, dy});
+            }
+            if (std::hypot(m_swipeAccumX, m_swipeAccumY) < kAxisLockDeadzonePx) {
+                return;
+            }
+            m_swipeLockedAxis = (std::abs(m_swipeAccumX) >= std::abs(m_swipeAccumY)) ? 1u : 2u;
+            const bool lockedHorizontal = (m_swipeLockedAxis == 1u);
+            m_swipeDirection = lockedHorizontal ? (effH >= 0.0 ? GestureDirection::Right : GestureDirection::Left)
+                                                : (effV >= 0.0 ? GestureDirection::Down : GestureDirection::Up);
+            justLocked = true;
+        }
+
+        const bool horizontal = (m_swipeLockedAxis == 1u);
+        SwipeGestureAction act = SwipeGestureAction::None;
+        if (m_swipeFingers == 3u) {
+            act = horizontal ? gcfg.swipe3Horizontal : gcfg.swipe3Vertical;
+        } else if (m_swipeFingers == 4u) {
+            act = horizontal ? gcfg.swipe4Horizontal : gcfg.swipe4Vertical;
+        }
+
+        const CompositorGestureBind* const customBind =
+            findGestureBind(gcfg, GestureKind::Swipe, m_swipeFingers, m_swipeDirection);
+
+        const bool customOverview =
+            customBind && customBind->command.empty() && isOverviewActionString(customBind->action);
+        const bool builtInOverview = !customBind && (act == SwipeGestureAction::Overview);
+        const bool axisOverview = customOverview || builtInOverview;
+        const bool axisWs = !customBind
+            && ((act == SwipeGestureAction::WorkspaceSwitch)
+                || (m_workspaceStream.overviewActive && horizontal && act == SwipeGestureAction::ScrollingPan));
+
+        if (!m_swipeOverviewInteractive && !axisOverview && !axisWs && !customBind) {
+            m_swipeGestureActive = false;
+            if (justLocked && !m_workspaceStream.overviewActive && !m_swipeBufferedUpdates.empty()) {
+                replayBufferedSwipeToClient();
+            } else {
+                m_swipeBufferedUpdates.clear();
+            }
+            return;
+        }
+        m_swipeBufferedUpdates.clear();
+
+        auto signedSwipeTravel = [&](GestureDirection d) noexcept -> double {
+            switch (d) {
+            case GestureDirection::Right:
+                return effH;
+            case GestureDirection::Left:
+                return -effH;
+            case GestureDirection::Down:
+                return effV;
+            case GestureDirection::Up:
+                return -effV;
+            case GestureDirection::None:
+            case GestureDirection::In:
+            case GestureDirection::Out:
+            default:
+                return 0.0;
+            }
+        };
+
         const double threshold = static_cast<double>(gcfg.swipeDistancePx);
-        const bool horizontal = (m_swipeLockedAxis == 1u)
-            || (m_swipeLockedAxis == 0u && std::abs(m_swipeAccumX) >= std::abs(m_swipeAccumY));
-        const double axisTravel = horizontal ? std::abs(m_swipeAccumX) : std::abs(m_swipeAccumY);
-        if (!m_swipeFired && axisTravel >= threshold) {
-            m_swipeFired = true;
-            const SwipeGestureAction hAct = (m_swipeFingers == 3u) ? gcfg.swipe3Horizontal : gcfg.swipe4Horizontal;
-            const SwipeGestureAction vAct = (m_swipeFingers == 3u) ? gcfg.swipe3Vertical : gcfg.swipe4Vertical;
-            const SwipeGestureAction act = horizontal ? hAct : vAct;
-            if (act == SwipeGestureAction::WorkspaceSwitch && !m_workspaceStream.overviewActive) {
-                if (horizontal) {
-                    const double eff = gcfg.invertHorizontal ? -m_swipeAccumX : m_swipeAccumX;
-                    (void)activateWorkspaceInDirection(
-                        eff >= 0.0 ? WorkspaceDirection::Right : WorkspaceDirection::Left, {}, /*wrap=*/true);
-                } else {
-                    const double eff = gcfg.invertVertical ? -m_swipeAccumY : m_swipeAccumY;
-                    (void)activateWorkspaceInDirection(eff >= 0.0 ? WorkspaceDirection::Down : WorkspaceDirection::Up,
-                                                       {}, /*wrap=*/true);
+        if (axisOverview || m_swipeOverviewInteractive) {
+            if (!m_swipeOverviewInteractive && !m_swipeFired) {
+                const bool canStart = customOverview
+                    || (!m_workspaceStream.overviewActive
+                            ? (horizontal ? (m_swipeDirection == GestureDirection::Right)
+                                          : (m_swipeDirection == GestureDirection::Up))
+                            : (horizontal ? (m_swipeDirection == GestureDirection::Left)
+                                          : (m_swipeDirection == GestureDirection::Down)));
+                if (!canStart) {
+                    return;
                 }
-            } else if (act == SwipeGestureAction::Overview) {
-                setWorkspaceOverview(!isWorkspaceOverview());
+                m_swipeOverviewInteractive = true;
+                m_swipeOverviewStartOpen = m_workspaceStream.overviewActive;
+                m_wlPointerGestures.cancelActiveGesture(timeMs);
+                beginOverviewInteractiveZoom();
+            }
+            if (m_swipeOverviewInteractive) {
+                float progress = m_workspaceStream.overviewProgress;
+                if (customOverview) {
+                    const double dirTravel = signedSwipeTravel(m_swipeDirection);
+                    const float norm = std::clamp(static_cast<float>(dirTravel / threshold), 0.0f, 1.0f);
+                    progress = m_swipeOverviewStartOpen ? (1.0f - norm) : norm;
+                } else if (!m_swipeOverviewStartOpen) {
+                    const double openDelta = horizontal ? effH : -effV;
+                    progress = std::clamp(static_cast<float>(openDelta / threshold), 0.0f, 1.0f);
+                } else {
+                    const double closeDelta = horizontal ? -effH : effV;
+                    progress = std::clamp(1.0f - static_cast<float>(closeDelta / threshold), 0.0f, 1.0f);
+                }
+                updateOverviewInteractiveZoom(progress);
+            }
+            return;
+        }
+
+        const double dirTravel = signedSwipeTravel(m_swipeDirection);
+        if (!m_swipeFired && dirTravel >= threshold) {
+            m_swipeFired = true;
+            m_wlPointerGestures.cancelActiveGesture(timeMs);
+            if (customBind) {
+                const std::string actionCopy = customBind->action;
+                const std::vector<std::string> cmdCopy = customBind->command;
+                m_input.invokeBindPayload(actionCopy, cmdCopy);
+            } else if (axisWs) {
+                WorkspaceDirection wsDir = WorkspaceDirection::Right;
+                if (m_swipeDirection == GestureDirection::Left) {
+                    wsDir = WorkspaceDirection::Left;
+                } else if (m_swipeDirection == GestureDirection::Down) {
+                    wsDir = WorkspaceDirection::Down;
+                } else if (m_swipeDirection == GestureDirection::Up) {
+                    wsDir = WorkspaceDirection::Up;
+                }
+                if (m_workspaceStream.overviewActive) {
+                    navigateOverviewSelection(wsDir);
+                } else {
+                    (void)activateWorkspaceInDirection(wsDir, {}, /*wrap=*/true);
+                }
             }
         }
         return;
@@ -14868,20 +15325,59 @@ void Compositor::injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
     notifyUserActivity();
     const bool wasPlacement = m_swipeConsumedByPlacement;
     const bool wasCompositor = m_swipeGestureActive;
+    const bool wasOverviewInteractive = m_swipeOverviewInteractive;
+    const bool overviewStartOpen = m_swipeOverviewStartOpen;
+    const std::uint8_t lockedAxis = m_swipeLockedAxis;
+    const float curOverviewProgress = m_workspaceStream.overviewProgress;
+
     m_swipeConsumedByPlacement = false;
     // Keep m_swipeGestureActive set across onPointerSwipeEnd so placement's
     // replayBufferedSwipeToClients() stays suppressed when compositor owns an orthogonal action.
     const bool placementHandled = wasPlacement && m_placementObserver.onPointerSwipeEnd
         && m_placementObserver.onPointerSwipeEnd(m_placementObserver.userData, timeMs, cancelled);
+
     m_swipeGestureActive = false;
     m_swipeFired = false;
+    m_swipeOverviewInteractive = false;
+    m_swipeOverviewStartOpen = false;
     m_swipeLockedAxis = 0;
-    m_swipeFingers = 0;
-    m_swipeAccumX = 0.0;
-    m_swipeAccumY = 0.0;
+    m_swipeDirection = GestureDirection::None;
+
     if (placementHandled) {
+        m_swipeFingers = 0;
+        m_swipeBeginTimeMs = 0;
+        m_swipeAccumX = 0.0;
+        m_swipeAccumY = 0.0;
+        m_swipeBufferedUpdates.clear();
         return;
     }
+    if (wasOverviewInteractive) {
+        m_swipeFingers = 0;
+        m_swipeBeginTimeMs = 0;
+        m_swipeAccumX = 0.0;
+        m_swipeAccumY = 0.0;
+        m_swipeBufferedUpdates.clear();
+        const bool commitOpen = cancelled
+            ? overviewStartOpen
+            : (!overviewStartOpen ? (curOverviewProgress >= 0.5f) : (curOverviewProgress > 0.5f));
+        endOverviewInteractiveZoom(commitOpen);
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
+        return;
+    }
+    if (wasCompositor && lockedAxis == 0u && !m_workspaceStream.overviewActive) {
+        replayBufferedSwipeToClient();
+        m_swipeFingers = 0;
+        m_swipeBeginTimeMs = 0;
+        m_swipeAccumX = 0.0;
+        m_swipeAccumY = 0.0;
+        m_wlPointerGestures.sendSwipeEnd(timeMs, cancelled);
+        return;
+    }
+    m_swipeFingers = 0;
+    m_swipeBeginTimeMs = 0;
+    m_swipeAccumX = 0.0;
+    m_swipeAccumY = 0.0;
+    m_swipeBufferedUpdates.clear();
     if (wasCompositor) {
         m_wlPointerGestures.cancelActiveGesture(timeMs);
         return;
@@ -14892,12 +15388,49 @@ void Compositor::injectPointerSwipeEnd(std::uint32_t timeMs, bool cancelled)
 void Compositor::injectPointerPinchBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
     notifyUserActivity();
-    if (pointerGesturesSuppressed()) {
+    m_input.cancelPendingModifierTap();
+    if (m_swipeGestureActive || m_swipeConsumedByPlacement || m_swipeOverviewInteractive || m_pinchGestureActive
+        || m_pinchConsumedByPlacement || m_pinchOverviewInteractive) {
+        cancelActivePointerGestures(timeMs);
+    }
+    m_pinchGestureActive = false;
+    m_pinchFired = false;
+    m_pinchConsumedByPlacement = false;
+    m_pinchOverviewInteractive = false;
+    m_pinchOverviewStartOpen = false;
+    m_pinchFingers = fingers;
+    m_pinchBeginTimeMs = timeMs;
+    m_pinchScale = 1.0;
+    m_pinchDirection = GestureDirection::None;
+    m_pinchBufferedUpdates.clear();
+
+    const bool hardSuppressed = m_sessionLocked || m_pointerOverOverlay
+        || m_interactiveGrab.kind != InteractiveGrabKind::None || isWorkspaceCubeActive()
+        || isWorkspaceOverview3DActive() || m_wlDataDevice.isDragActive();
+    if (hardSuppressed) {
         return;
     }
-    if (m_placementObserver.onPointerPinchBegin
+    const GestureConfig& gcfg = m_input.gestureConfig();
+    const bool hasCustomPinch = hasAnyGestureBind(gcfg, GestureKind::Pinch, fingers);
+    if (m_workspaceStream.overviewActive) {
+        if (hasCustomPinch) {
+            m_pinchGestureActive = true;
+            m_wlPointerGestures.cancelActiveGesture(timeMs);
+        }
+        return;
+    }
+    if (isShortcutsInhibitedEffective()) {
+        m_wlPointerGestures.sendPinchBegin(timeMs, fingers);
+        return;
+    }
+    if (!hasCustomPinch && m_placementObserver.onPointerPinchBegin
         && m_placementObserver.onPointerPinchBegin(m_placementObserver.userData, timeMs, fingers)) {
+        m_pinchConsumedByPlacement = true;
         m_wlPointerGestures.cancelActiveGesture(timeMs);
+        return;
+    }
+    if (hasCustomPinch) {
+        m_pinchGestureActive = true;
         return;
     }
     m_wlPointerGestures.sendPinchBegin(timeMs, fingers);
@@ -14906,12 +15439,77 @@ void Compositor::injectPointerPinchBegin(std::uint32_t timeMs, std::uint32_t fin
 void Compositor::injectPointerPinchUpdate(std::uint32_t timeMs, double dx, double dy, double scale, double rotation)
 {
     notifyUserActivity();
-    if (m_sessionLocked || m_pointerOverOverlay) {
+    if (m_sessionLocked || m_pointerOverOverlay || m_interactiveGrab.kind != InteractiveGrabKind::None
+        || m_wlDataDevice.isDragActive() || !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(scale)
+        || !std::isfinite(rotation)) {
         return;
     }
-    if (m_placementObserver.onPointerPinchUpdate
-        && m_placementObserver.onPointerPinchUpdate(m_placementObserver.userData, timeMs, dx, dy, scale, rotation)) {
-        m_wlPointerGestures.cancelActiveGesture(timeMs);
+    if (m_pinchConsumedByPlacement) {
+        if (m_placementObserver.onPointerPinchUpdate
+            && m_placementObserver.onPointerPinchUpdate(m_placementObserver.userData, timeMs, dx, dy, scale,
+                                                        rotation)) {
+            m_wlPointerGestures.cancelActiveGesture(timeMs);
+            return;
+        }
+        m_pinchConsumedByPlacement = false;
+    }
+    if (m_pinchGestureActive) {
+        if (m_pinchFired) {
+            return;
+        }
+        constexpr double kPinchDeadzone = 0.05;
+        m_pinchScale = scale;
+        const double delta = scale - 1.0;
+        bool justLocked = false;
+        if (m_pinchDirection == GestureDirection::None) {
+            if (m_pinchBufferedUpdates.size() < 64u) {
+                m_pinchBufferedUpdates.push_back(BufferedPinchEvent{timeMs, dx, dy, scale, rotation});
+            }
+            if (std::abs(delta) < kPinchDeadzone) {
+                return;
+            }
+            m_pinchDirection = (delta < 0.0) ? GestureDirection::In : GestureDirection::Out;
+            justLocked = true;
+        }
+        const GestureConfig& gcfg = m_input.gestureConfig();
+        const CompositorGestureBind* const customBind =
+            findGestureBind(gcfg, GestureKind::Pinch, m_pinchFingers, m_pinchDirection);
+        if (!m_pinchOverviewInteractive && !customBind) {
+            m_pinchGestureActive = false;
+            if (justLocked && !m_workspaceStream.overviewActive && !m_pinchBufferedUpdates.empty()) {
+                replayBufferedPinchToClient();
+            } else {
+                m_pinchBufferedUpdates.clear();
+            }
+            return;
+        }
+        m_pinchBufferedUpdates.clear();
+
+        const double dirTravel = (m_pinchDirection == GestureDirection::In) ? (1.0 - scale) : (scale - 1.0);
+        const bool isOverview = customBind && customBind->command.empty() && isOverviewActionString(customBind->action);
+        if (isOverview || m_pinchOverviewInteractive) {
+            if (!m_pinchOverviewInteractive && !m_pinchFired) {
+                m_pinchOverviewInteractive = true;
+                m_pinchOverviewStartOpen = m_workspaceStream.overviewActive;
+                m_wlPointerGestures.cancelActiveGesture(timeMs);
+                beginOverviewInteractiveZoom();
+            }
+            if (m_pinchOverviewInteractive) {
+                const double thresh = std::max(0.05, gcfg.pinchThreshold);
+                const float norm = std::clamp(static_cast<float>(dirTravel / thresh), 0.0f, 1.0f);
+                const float progress = m_pinchOverviewStartOpen ? (1.0f - norm) : norm;
+                updateOverviewInteractiveZoom(progress);
+            }
+            return;
+        }
+
+        if (!m_pinchFired && dirTravel >= gcfg.pinchThreshold && customBind) {
+            m_pinchFired = true;
+            m_wlPointerGestures.cancelActiveGesture(timeMs);
+            const std::string actionCopy = customBind->action;
+            const std::vector<std::string> cmdCopy = customBind->command;
+            m_input.invokeBindPayload(actionCopy, cmdCopy);
+        }
         return;
     }
     m_wlPointerGestures.sendPinchUpdate(timeMs, dx, dy, scale, rotation);
@@ -14920,8 +15518,54 @@ void Compositor::injectPointerPinchUpdate(std::uint32_t timeMs, double dx, doubl
 void Compositor::injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled)
 {
     notifyUserActivity();
-    if (m_placementObserver.onPointerPinchEnd
+    const bool wasPlacement = m_pinchConsumedByPlacement;
+    const bool wasCompositor = m_pinchGestureActive;
+    const bool wasOverviewInteractive = m_pinchOverviewInteractive;
+    const bool overviewStartOpen = m_pinchOverviewStartOpen;
+    const GestureDirection lockedDir = m_pinchDirection;
+    const float curOverviewProgress = m_workspaceStream.overviewProgress;
+
+    m_pinchConsumedByPlacement = false;
+    m_pinchGestureActive = false;
+    m_pinchFired = false;
+    m_pinchOverviewInteractive = false;
+    m_pinchOverviewStartOpen = false;
+    m_pinchDirection = GestureDirection::None;
+
+    if (wasPlacement && m_placementObserver.onPointerPinchEnd
         && m_placementObserver.onPointerPinchEnd(m_placementObserver.userData, timeMs, cancelled)) {
+        m_pinchFingers = 0;
+        m_pinchBeginTimeMs = 0;
+        m_pinchScale = 1.0;
+        m_pinchBufferedUpdates.clear();
+        return;
+    }
+    if (wasOverviewInteractive) {
+        m_pinchFingers = 0;
+        m_pinchBeginTimeMs = 0;
+        m_pinchScale = 1.0;
+        m_pinchBufferedUpdates.clear();
+        const bool commitOpen = cancelled
+            ? overviewStartOpen
+            : (!overviewStartOpen ? (curOverviewProgress >= 0.5f) : (curOverviewProgress > 0.5f));
+        endOverviewInteractiveZoom(commitOpen);
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
+        return;
+    }
+    if (wasCompositor && lockedDir == GestureDirection::None && !m_workspaceStream.overviewActive) {
+        replayBufferedPinchToClient();
+        m_pinchFingers = 0;
+        m_pinchBeginTimeMs = 0;
+        m_pinchScale = 1.0;
+        m_wlPointerGestures.sendPinchEnd(timeMs, cancelled);
+        return;
+    }
+    m_pinchFingers = 0;
+    m_pinchBeginTimeMs = 0;
+    m_pinchScale = 1.0;
+    m_pinchBufferedUpdates.clear();
+    if (wasCompositor) {
+        m_wlPointerGestures.cancelActiveGesture(timeMs);
         return;
     }
     m_wlPointerGestures.sendPinchEnd(timeMs, cancelled);
@@ -14930,6 +15574,7 @@ void Compositor::injectPointerPinchEnd(std::uint32_t timeMs, bool cancelled)
 void Compositor::injectPointerHoldBegin(std::uint32_t timeMs, std::uint32_t fingers)
 {
     notifyUserActivity();
+    m_input.cancelPendingModifierTap();
     if (pointerGesturesSuppressed()) {
         return;
     }
@@ -15180,6 +15825,7 @@ void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint3
 {
     notifyUserActivity();
     if (down) {
+        m_input.cancelPendingModifierTap();
         double lx = 0.0;
         double ly = 0.0;
         ViewId hitView;
@@ -15204,6 +15850,9 @@ void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint3
 void Compositor::injectTabletToolButton(std::uint32_t toolId, std::uint32_t button, bool pressed, std::uint32_t timeMs)
 {
     notifyUserActivity();
+    if (pressed) {
+        m_input.cancelPendingModifierTap();
+    }
     m_wlTabletV2.sendToolButton(toolId, button, pressed);
     m_wlTabletV2.sendToolFrame(toolId, timeMs);
 }

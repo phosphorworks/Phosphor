@@ -275,6 +275,36 @@ enum class SwipeGestureAction : std::uint8_t {
     ScrollingPan = 3,
 };
 
+/// Touchpad gesture kind for custom compositor gesture bindings.
+enum class GestureKind : std::uint8_t {
+    Swipe = 0,
+    Pinch = 1,
+};
+
+/// Touchpad gesture direction for custom compositor gesture bindings.
+enum class GestureDirection : std::uint8_t {
+    None = 0,
+    Left = 1,
+    Right = 2,
+    Up = 3,
+    Down = 4,
+    In = 5,
+    Out = 6,
+};
+
+/// Configurable compositor touchpad gesture binding (swipe or pinch -> action or command).
+struct CompositorGestureBind
+{
+    std::string id;
+    GestureKind kind = GestureKind::Swipe;
+    std::uint32_t fingers = 3; ///< Valid range [2, 5]. Out-of-range bindings are dropped.
+    GestureDirection direction = GestureDirection::None;
+    std::string action; ///< Built-in compositor action (validated by isValidCompositorAction)
+    std::vector<std::string> command;
+
+    [[nodiscard]] bool operator==(const CompositorGestureBind&) const noexcept = default;
+};
+
 /// Screen hot-corner trigger action.
 enum class HotCornerAction : std::uint8_t {
     None = 0,
@@ -293,8 +323,10 @@ struct GestureConfig
     SwipeGestureAction swipe4Horizontal = SwipeGestureAction::WorkspaceSwitch;
     SwipeGestureAction swipe4Vertical = SwipeGestureAction::Overview;
     std::int32_t swipeDistancePx = 120; ///< Clamped to [40, 400]
+    double pinchThreshold = 0.25; ///< Scale delta from 1.0 to trigger pinch in or out. Clamped to [0.05, 0.80].
     bool invertHorizontal = false;
     bool invertVertical = false;
+    std::vector<CompositorGestureBind> bindings;
 
     bool dndEdgeWorkspaceSwitch = true;
     std::uint32_t dndEdgeDelayMs = 450; ///< Clamped to [100, 2000]
@@ -308,6 +340,7 @@ struct GestureConfig
     HotCornerAction edgeLeft = HotCornerAction::None;
     HotCornerAction edgeRight = HotCornerAction::None;
     std::uint32_t hotCornerDelayMs = 150; ///< Clamped to [0, 2000]
+    std::uint32_t hotCornerCooldownMs = 0; ///< Clamped to [0, 5000]
     std::int32_t hotCornerBarrierPx = 8; ///< Clamped to [0, 64]
 
     [[nodiscard]] bool operator==(const GestureConfig&) const noexcept = default;
@@ -406,6 +439,7 @@ enum class BindTriggerKind : std::uint8_t {
     MouseButton = 1,
     Wheel = 2,
     Switch = 3,
+    ModifierTap = 4,
 };
 
 /// Pointer wheel direction for wheel bindings.
@@ -602,6 +636,9 @@ struct PointerCursorState
 [[nodiscard]] const char* sendEventsModeName(SendEventsMode value) noexcept;
 [[nodiscard]] bool parseSwipeGestureAction(std::string_view spec, SwipeGestureAction& outValue) noexcept;
 [[nodiscard]] const char* swipeGestureActionName(SwipeGestureAction value) noexcept;
+[[nodiscard]] bool parseGestureSpec(std::string_view spec, GestureKind& outKind, std::uint32_t& outFingers,
+                                    GestureDirection& outDirection) noexcept;
+[[nodiscard]] std::string formatGestureSpec(GestureKind kind, std::uint32_t fingers, GestureDirection direction);
 [[nodiscard]] bool parseHotCornerAction(std::string_view spec, HotCornerAction& outValue) noexcept;
 [[nodiscard]] const char* hotCornerActionName(HotCornerAction value) noexcept;
 
@@ -684,7 +721,7 @@ public:
         return m_cursorConfig;
     }
 
-    void setGestureConfig(const GestureConfig& config) noexcept;
+    void setGestureConfig(const GestureConfig& config);
     [[nodiscard]] const GestureConfig& gestureConfig() const noexcept
     {
         return m_gestureConfig;
@@ -876,6 +913,10 @@ public:
     void syncKeybindRepeatModifiers() noexcept;
     /// Cancel all pending on-release binds without disturbing key/button suppression state.
     void clearPendingReleaseBinds() noexcept;
+    /// Cancel any in-flight lone modifier-tap bind (e.g. on pointer button, scroll, or gesture).
+    void cancelPendingModifierTap() noexcept;
+    /// Invoke a compositor action and/or command through the configured bind runners.
+    void invokeBindPayload(const std::string& action, const std::vector<std::string>& command);
     [[nodiscard]] bool hasActiveKeybindRepeat() const noexcept
     {
         return m_repeatBind.active;
@@ -907,6 +948,18 @@ private:
         std::vector<std::string> command;
     };
 
+    struct PendingModifierTap
+    {
+        bool active = false;
+        bool cancelled = false;
+        std::uint32_t keycode = 0;
+        bool allowWhenLocked = false;
+        bool inhibitBypass = false;
+        std::string submap;
+        std::string action;
+        std::vector<std::string> command;
+    };
+
     void fireBindPayload(const std::string& action, const std::vector<std::string>& command);
 
     KeyboardConfig m_keyboardConfig;
@@ -929,6 +982,7 @@ private:
     std::vector<std::uint32_t> m_suppressedButtons;
     std::vector<PendingReleaseBind> m_pendingReleaseKeys;
     std::vector<PendingReleaseBind> m_pendingReleaseButtons;
+    PendingModifierTap m_pendingModifierTap{};
     ActiveRepeatBind m_repeatBind{};
     std::string m_activeSubmap;
     std::vector<Keybind> m_binds;
