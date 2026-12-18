@@ -7,11 +7,13 @@
 #include <gpu/Renderer.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
+#include "cursor-shape-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <wayland-client.h>
 
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QJsonDocument>
@@ -27,6 +29,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -182,6 +185,83 @@ struct TestClient
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
     xdg_wm_base* xdgWmBase = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+    wp_cursor_shape_manager_v1* cursorShapeMgr = nullptr;
+    wp_cursor_shape_device_v1* cursorShapeDev = nullptr;
+    std::uint32_t pointerEnterSerial = 0;
+
+    static void onPointerEnter(void* data, wl_pointer*, std::uint32_t serial, wl_surface*, wl_fixed_t, wl_fixed_t)
+    {
+        static_cast<TestClient*>(data)->pointerEnterSerial = serial;
+    }
+    static void onPointerLeave(void*, wl_pointer*, std::uint32_t, wl_surface*)
+    {
+    }
+    static void onPointerMotion(void*, wl_pointer*, std::uint32_t, wl_fixed_t, wl_fixed_t)
+    {
+    }
+    static void onPointerButton(void*, wl_pointer*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t)
+    {
+    }
+    static void onPointerAxis(void*, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t)
+    {
+    }
+    static void onPointerFrame(void*, wl_pointer*)
+    {
+    }
+    static void onPointerAxisSource(void*, wl_pointer*, std::uint32_t)
+    {
+    }
+    static void onPointerAxisStop(void*, wl_pointer*, std::uint32_t, std::uint32_t)
+    {
+    }
+    static void onPointerAxisDiscrete(void*, wl_pointer*, std::uint32_t, std::int32_t)
+    {
+    }
+    static void onPointerAxisValue120(void*, wl_pointer*, std::uint32_t, std::int32_t)
+    {
+    }
+    static void onPointerAxisRelDir(void*, wl_pointer*, std::uint32_t, std::uint32_t)
+    {
+    }
+
+    static const wl_pointer_listener& pointerListener() noexcept
+    {
+        static const wl_pointer_listener listener = []() {
+            wl_pointer_listener v{};
+            v.enter = onPointerEnter;
+            v.leave = onPointerLeave;
+            v.motion = onPointerMotion;
+            v.button = onPointerButton;
+            v.axis = onPointerAxis;
+            v.frame = onPointerFrame;
+            v.axis_source = onPointerAxisSource;
+            v.axis_stop = onPointerAxisStop;
+            v.axis_discrete = onPointerAxisDiscrete;
+            v.axis_value120 = onPointerAxisValue120;
+            v.axis_relative_direction = onPointerAxisRelDir;
+            return v;
+        }();
+        return listener;
+    }
+
+    static void onSeatCapabilities(void* data, wl_seat* s, std::uint32_t caps)
+    {
+        auto* self = static_cast<TestClient*>(data);
+        if ((caps & WL_SEAT_CAPABILITY_POINTER) != 0 && !self->pointer) {
+            self->pointer = wl_seat_get_pointer(s);
+            wl_pointer_add_listener(self->pointer, &pointerListener(), self);
+        }
+    }
+    static void onSeatName(void*, wl_seat*, const char*)
+    {
+    }
+
+    static constexpr wl_seat_listener kSeatListener = {
+        .capabilities = onSeatCapabilities,
+        .name = onSeatName,
+    };
 
     static void onRegistryGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface,
                                  std::uint32_t version)
@@ -195,6 +275,12 @@ struct TestClient
         } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
             self->xdgWmBase =
                 static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(version, 6u)));
+        } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+            self->seat = static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(version, 9u)));
+            wl_seat_add_listener(self->seat, &kSeatListener, self);
+        } else if (std::strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+            self->cursorShapeMgr = static_cast<wp_cursor_shape_manager_v1*>(
+                wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, std::min(version, 1u)));
         }
     }
 
@@ -235,6 +321,30 @@ struct TestClient
 
     void disconnect()
     {
+        if (cursorShapeDev) {
+            wp_cursor_shape_device_v1_destroy(cursorShapeDev);
+            cursorShapeDev = nullptr;
+        }
+        if (cursorShapeMgr) {
+            wp_cursor_shape_manager_v1_destroy(cursorShapeMgr);
+            cursorShapeMgr = nullptr;
+        }
+        if (pointer) {
+            if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(pointer)) >= WL_POINTER_RELEASE_SINCE_VERSION) {
+                wl_pointer_release(pointer);
+            } else {
+                wl_pointer_destroy(pointer);
+            }
+            pointer = nullptr;
+        }
+        if (seat) {
+            if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(seat)) >= WL_SEAT_RELEASE_SINCE_VERSION) {
+                wl_seat_release(seat);
+            } else {
+                wl_seat_destroy(seat);
+            }
+            seat = nullptr;
+        }
         if (xdgWmBase) {
             xdg_wm_base_destroy(xdgWmBase);
             xdgWmBase = nullptr;
@@ -435,6 +545,7 @@ private Q_SLOTS:
     void allEightWaylandBufferTransforms();
     void partialRedrawIdenticalToFullRedraw();
     void softwareCursorDebugModesAndClearCulling();
+    void cursorShapeSpritesAndBuiltInArrowFallback();
     void offscreenPassFrameGraphAndPoolClear();
     void fenceGatedDeferredDestroyAndFrameCompletion();
     void ipcTestModeAndPhosphorctl();
@@ -1189,6 +1300,518 @@ void TestPhase2Gpu::softwareCursorDebugModesAndClearCulling()
     QCOMPARE(m_device.validationErrorCount(), std::uint64_t{0});
     comp.shutdown();
     renderer.shutdown();
+}
+
+void TestPhase2Gpu::cursorShapeSpritesAndBuiltInArrowFallback()
+{
+    Renderer renderer;
+    QVERIFY(renderer.init(&m_device));
+
+    ObserverWiring wiring{&renderer};
+    Compositor comp;
+    comp.setObserver(
+        CompositorObserver{&wiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved, &wireSurfaceDestroyed});
+    comp.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+
+    std::vector<OutputSpec> specs;
+    specs.push_back(OutputSpec{"HEADLESS-1", 160, 120, 60000, 0, 0, 1.0});
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-gpu-cursor-shape"));
+    renderer.attachCompositor(comp);
+    auto compositorCleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+        renderer.shutdown();
+    });
+
+    // Pin cursor size to 24 and disable on-disk XCursor lookup to test the built-in arrow fallback.
+    CursorConfig baseCurCfg;
+    baseCurCfg.size = 24;
+    baseCurCfg.sizeExplicit = true;
+    comp.setCursorConfig(baseCurCfg);
+    comp.cursorThemeCache().setSearchPathsOverride({});
+
+    OutputId outId;
+    comp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold&) {
+        outId = id;
+    });
+    QVERIFY(outId.isValid());
+
+    const QString sockName = QString::fromStdString(comp.display().socketName());
+    std::atomic<bool> stopServer{false};
+    std::thread serverThread([&]() {
+        while (!stopServer.load(std::memory_order_acquire)) {
+            wl_event_loop_dispatch(comp.display().eventLoop(), 5);
+            comp.applyCommits();
+            comp.display().flushClients();
+        }
+    });
+    auto stopServerGuard = qScopeGuard([&]() {
+        stopServer.store(true, std::memory_order_release);
+        if (serverThread.joinable()) {
+            serverThread.join();
+        }
+    });
+
+    TestClient client;
+    wl_surface* surf = nullptr;
+    xdg_surface* xsurf = nullptr;
+    xdg_toplevel* xtop = nullptr;
+    ShmBufferClient winBuf;
+    wl_surface* curSurf = nullptr;
+    ShmBufferClient curBuf;
+
+    auto pumpBoth = [&]() {
+        if (!client.display) {
+            return;
+        }
+        for (int i = 0; i < 8; ++i) {
+            wl_display_flush(client.display);
+            wl_display_dispatch_pending(client.display);
+            wl_event_loop_dispatch(comp.display().eventLoop(), 5);
+            comp.applyCommits();
+            comp.display().flushClients();
+            if (wl_display_prepare_read(client.display) == 0) {
+                wl_display_flush(client.display);
+                struct pollfd pfd{};
+                pfd.fd = wl_display_get_fd(client.display);
+                pfd.events = POLLIN;
+                if (::poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLIN) != 0) {
+                    (void)wl_display_read_events(client.display);
+                } else {
+                    wl_display_cancel_read(client.display);
+                }
+                wl_display_dispatch_pending(client.display);
+            } else {
+                wl_display_dispatch_pending(client.display);
+            }
+        }
+    };
+
+    auto clientCleanup = qScopeGuard([&]() {
+        stopServer.store(true, std::memory_order_release);
+        if (serverThread.joinable()) {
+            serverThread.join();
+        }
+        if (curSurf) {
+            wl_surface_destroy(curSurf);
+            curSurf = nullptr;
+        }
+        curBuf.destroy();
+        if (xtop) {
+            xdg_toplevel_destroy(xtop);
+            xtop = nullptr;
+        }
+        if (xsurf) {
+            xdg_surface_destroy(xsurf);
+            xsurf = nullptr;
+        }
+        if (surf) {
+            wl_surface_destroy(surf);
+            surf = nullptr;
+        }
+        winBuf.destroy();
+        if (client.cursorShapeDev) {
+            wp_cursor_shape_device_v1_destroy(client.cursorShapeDev);
+            client.cursorShapeDev = nullptr;
+        }
+        if (client.cursorShapeMgr) {
+            wp_cursor_shape_manager_v1_destroy(client.cursorShapeMgr);
+            client.cursorShapeMgr = nullptr;
+        }
+        if (client.pointer) {
+            if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(client.pointer)) >= WL_POINTER_RELEASE_SINCE_VERSION) {
+                wl_pointer_release(client.pointer);
+            } else {
+                wl_pointer_destroy(client.pointer);
+            }
+            client.pointer = nullptr;
+        }
+        if (client.seat) {
+            if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(client.seat)) >= WL_SEAT_RELEASE_SINCE_VERSION) {
+                wl_seat_release(client.seat);
+            } else {
+                wl_seat_destroy(client.seat);
+            }
+            client.seat = nullptr;
+        }
+        if (client.xdgWmBase) {
+            xdg_wm_base_destroy(client.xdgWmBase);
+            client.xdgWmBase = nullptr;
+        }
+        if (client.shm) {
+            wl_shm_destroy(client.shm);
+            client.shm = nullptr;
+        }
+        if (client.compositor) {
+            wl_compositor_destroy(client.compositor);
+            client.compositor = nullptr;
+        }
+        if (client.registry) {
+            wl_registry_destroy(client.registry);
+            client.registry = nullptr;
+        }
+        pumpBoth();
+        if (client.display) {
+            wl_display_disconnect(client.display);
+            client.display = nullptr;
+        }
+    });
+
+    QVERIFY(client.connectAndBind(sockName.toUtf8().constData()));
+    // Second roundtrip so seat capabilities (wl_pointer) arrive.
+    wl_display_roundtrip(client.display);
+    QVERIFY(client.pointer != nullptr);
+    QVERIFY(client.cursorShapeMgr != nullptr);
+    client.cursorShapeDev = wp_cursor_shape_manager_v1_get_pointer(client.cursorShapeMgr, client.pointer);
+    QVERIFY(client.cursorShapeDev != nullptr);
+
+    // Map a dark blue-green 160x120 client surface filling the output.
+    surf = wl_compositor_create_surface(client.compositor);
+    xsurf = xdg_wm_base_get_xdg_surface(client.xdgWmBase, surf);
+    xtop = xdg_surface_get_toplevel(xsurf);
+    bool configured = false;
+    static constexpr xdg_surface_listener kXsurfL = {
+        .configure =
+            [](void* d, xdg_surface* xs, std::uint32_t serial) {
+                xdg_surface_ack_configure(xs, serial);
+                *static_cast<bool*>(d) = true;
+            },
+    };
+    xdg_surface_add_listener(xsurf, &kXsurfL, &configured);
+    wl_surface_commit(surf);
+    wl_display_roundtrip(client.display);
+    QVERIFY(configured);
+
+    QVERIFY(winBuf.create(client.shm, 160, 120, WL_SHM_FORMAT_XRGB8888));
+    winBuf.fill(0xFF104030u); // R=0x10, G=0x40, B=0x30
+    wl_surface_attach(surf, winBuf.buffer, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, 160, 120);
+    wl_surface_commit(surf);
+    wl_display_roundtrip(client.display);
+
+    stopServer.store(true, std::memory_order_release);
+    serverThread.join();
+
+    // Position the mapped view at (0, 0) and move the pointer onto it at (80, 60).
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{0, 0, 160, 120}));
+    comp.injectPointerMotionAbsolute(10, 80.0, 60.0);
+    comp.display().flushClients();
+
+    pumpBoth();
+    QVERIFY(client.pointerEnterSerial != 0);
+
+    // 1. Client sets wp_cursor_shape_v1 DEFAULT -> must emit DrawOpKind::CursorSprite and render a crisp arrow.
+    wp_cursor_shape_device_v1_set_shape(client.cursorShapeDev, client.pointerEnterSerial,
+                                        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    pumpBoth();
+
+    const SoftwareCursorState swDefault = comp.softwareCursor();
+    QVERIFY(swDefault.visible);
+    QVERIFY(!swDefault.surface.isValid());
+    QCOMPARE(swDefault.shape, static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT));
+    QCOMPARE(swDefault.width, 24);
+    QCOMPARE(swDefault.height, 24);
+    QVERIFY(swDefault.hotspotX > 0 && swDefault.hotspotY > 0);
+
+    // Verify FramePlan emits DrawOpKind::CursorSprite (never SolidRect).
+    {
+        OutputFramePlan plan(comp.frameArena().resource());
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 160, 120});
+        buildOutputFramePlan(comp, outId, fullDmg, swDefault, DebugRenderMode::None, comp.backgroundColor(),
+                             comp.frameArena(), plan);
+        bool sawCursorSprite = false;
+        for (const QuadDrawItem& item : plan.draws) {
+            if (item.isSoftwareCursor) {
+                QCOMPARE(item.op, DrawOpKind::CursorSprite);
+                QCOMPARE(item.cursorShape, static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT));
+                sawCursorSprite = true;
+            }
+        }
+        QVERIFY(sawCursorSprite);
+    }
+
+    QVERIFY(renderer.renderFrame(comp, 16, /*forceRenderAll=*/true) >= 1u);
+    QImage arrowFrame;
+    QVERIFY(renderer.captureOutput(comp, outId, arrowFrame));
+
+    const int bx = swDefault.logicalX - swDefault.hotspotX;
+    const int by = swDefault.logicalY - swDefault.hotspotY;
+    // Transparent cursor corners must preserve the exact underlying client background (#104030).
+    verifyPixelNear(arrowFrame, bx, by, 0x10, 0x40, 0x30, 255, 2);
+    verifyPixelNear(arrowFrame, bx + swDefault.width - 1, by, 0x10, 0x40, 0x30, 255, 2);
+    verifyPixelNear(arrowFrame, bx, by + swDefault.height - 1, 0x10, 0x40, 0x30, 255, 2);
+    verifyPixelNear(arrowFrame, bx + swDefault.width - 1, by + swDefault.height - 1, 0x10, 0x40, 0x30, 255, 2);
+
+    // Cursor bounding box must contain crisp white interior pixels, dark outline pixels, and background pixels.
+    int arrowWhitePx = 0;
+    int arrowOutlinePx = 0;
+    int arrowBgPx = 0;
+    for (int y = by; y < by + swDefault.height; ++y) {
+        const uchar* row = arrowFrame.constScanLine(y);
+        for (int x = bx; x < bx + swDefault.width; ++x) {
+            const uchar* px = row + x * 4;
+            if (px[0] >= 240 && px[1] >= 240 && px[2] >= 240) {
+                ++arrowWhitePx;
+            } else if (px[0] <= 40 && px[1] <= 45 && px[2] <= 50 && (std::abs(int(px[1]) - 0x40) > 15)) {
+                ++arrowOutlinePx;
+            } else if (std::abs(int(px[0]) - 0x10) <= 2 && std::abs(int(px[1]) - 0x40) <= 2
+                       && std::abs(int(px[2]) - 0x30) <= 2) {
+                ++arrowBgPx;
+            }
+        }
+    }
+    QVERIFY2(arrowWhitePx >= 40, qPrintable(QStringLiteral("arrowWhitePx=%1").arg(arrowWhitePx)));
+    QVERIFY2(arrowOutlinePx >= 25, qPrintable(QStringLiteral("arrowOutlinePx=%1").arg(arrowOutlinePx)));
+    QVERIFY2(arrowBgPx >= 200, qPrintable(QStringLiteral("arrowBgPx=%1").arg(arrowBgPx)));
+
+    // 2. ImageCaptureHooks::captureCursorRgba returns the resolved non-square arrow sprite (transparent corners + white
+    // interior).
+    {
+        const ImageCaptureHooks hooks = comp.imageCaptureHooks();
+        QVERIFY(hooks.captureCursorRgba != nullptr);
+        std::vector<std::uint8_t> cap(
+            static_cast<std::size_t>(swDefault.width) * static_cast<std::size_t>(swDefault.height) * 4u, 0xAAu);
+        QVERIFY(hooks.captureCursorRgba(hooks.userData, cap.data(), swDefault.width, swDefault.height,
+                                        swDefault.width * 4));
+        QCOMPARE(cap[3], std::uint8_t{0}); // top-left corner transparent
+        int capWhite = 0;
+        int capTransparent = 0;
+        for (std::size_t i = 0; i < cap.size(); i += 4u) {
+            if (cap[i + 3u] == 0u) {
+                ++capTransparent;
+            } else if (cap[i + 0u] >= 240u && cap[i + 1u] >= 240u && cap[i + 2u] >= 240u && cap[i + 3u] == 255u) {
+                ++capWhite;
+            }
+        }
+        QVERIFY(capTransparent > 200);
+        QVERIFY(capWhite >= 40);
+    }
+
+    // 2b. ForceSoftware cursor capture honors paintCursors=false without leaking the software cursor.
+    {
+        CursorConfig forceSwCfg = baseCurCfg;
+        forceSwCfg.hardwarePolicy = HardwareCursorPolicy::ForceSoftware;
+        comp.setCursorConfig(forceSwCfg);
+        QVERIFY(comp.isCursorEffectivelySoftwareForced(outId));
+        QVERIFY(renderer.renderFrame(comp, 24, /*forceRenderAll=*/true) >= 1u);
+
+        const ImageCaptureHooks hooks = comp.imageCaptureHooks();
+        QVERIFY(hooks.captureOutputRgba != nullptr);
+        std::vector<std::uint8_t> noCursorRgba(160u * 120u * 4u, 0u);
+        QVERIFY(hooks.captureOutputRgba(hooks.userData, outId, /*paintCursors=*/false, noCursorRgba.data(), 160, 120,
+                                        160 * 4));
+        for (int y = by; y < by + swDefault.height; ++y) {
+            for (int x = bx; x < bx + swDefault.width; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * 160u + static_cast<std::size_t>(x)) * 4u;
+                QVERIFY2(std::abs(int(noCursorRgba[off + 0u]) - 0x10) <= 2
+                             && std::abs(int(noCursorRgba[off + 1u]) - 0x40) <= 2
+                             && std::abs(int(noCursorRgba[off + 2u]) - 0x30) <= 2,
+                         qPrintable(QStringLiteral("Leaked cursor pixel at (%1,%2): rgb=(%3,%4,%5)")
+                                        .arg(x)
+                                        .arg(y)
+                                        .arg(noCursorRgba[off + 0u])
+                                        .arg(noCursorRgba[off + 1u])
+                                        .arg(noCursorRgba[off + 2u])));
+            }
+        }
+
+        std::vector<std::uint8_t> withCursorRgba(160u * 120u * 4u, 0u);
+        QVERIFY(hooks.captureOutputRgba(hooks.userData, outId, /*paintCursors=*/true, withCursorRgba.data(), 160, 120,
+                                        160 * 4));
+        int capArrowWhite = 0;
+        for (int y = by; y < by + swDefault.height; ++y) {
+            for (int x = bx; x < bx + swDefault.width; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * 160u + static_cast<std::size_t>(x)) * 4u;
+                if (withCursorRgba[off + 0u] >= 240u && withCursorRgba[off + 1u] >= 240u
+                    && withCursorRgba[off + 2u] >= 240u) {
+                    ++capArrowWhite;
+                }
+            }
+        }
+        QVERIFY(capArrowWhite >= 40);
+        comp.setCursorConfig(baseCurCfg);
+    }
+
+    // 3. Switching wp_cursor_shape_v1 to TEXT renders a different cursor sprite (I-beam).
+    wp_cursor_shape_device_v1_set_shape(client.cursorShapeDev, client.pointerEnterSerial,
+                                        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+    pumpBoth();
+    QCOMPARE(comp.softwareCursor().shape, static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT));
+    QVERIFY(renderer.renderFrame(comp, 32, /*forceRenderAll=*/false) >= 1u);
+    QImage textFrame;
+    QVERIFY(renderer.captureOutput(comp, outId, textFrame));
+    QVERIFY(textFrame != arrowFrame);
+
+    // 4. Synthetic XCursor theme on disk overrides the built-in fallback for POINTER shape.
+    QTemporaryDir syntheticIcons;
+    QVERIFY(syntheticIcons.isValid());
+    const QString cursorsDir = syntheticIcons.path() + QStringLiteral("/default/cursors");
+    QVERIFY(QDir().mkpath(cursorsDir));
+    {
+        auto appendLe32 = [](std::vector<std::uint8_t>& buf, std::uint32_t v) {
+            buf.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+            buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+            buf.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+            buf.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+        };
+        std::vector<std::uint8_t> xc;
+        xc.insert(xc.end(), {'X', 'c', 'u', 'r'});
+        appendLe32(xc, 16u);
+        appendLe32(xc, 0x00010000u);
+        appendLe32(xc, 1u);
+        appendLe32(xc, 0xFFFD0002u);
+        appendLe32(xc, 24u);
+        appendLe32(xc, 28u);
+        appendLe32(xc, 36u);
+        appendLe32(xc, 0xFFFD0002u);
+        appendLe32(xc, 24u);
+        appendLe32(xc, 1u);
+        appendLe32(xc, 24u);
+        appendLe32(xc, 24u);
+        appendLe32(xc, 4u);
+        appendLe32(xc, 4u);
+        appendLe32(xc, 0u);
+        for (int y = 0; y < 24; ++y) {
+            for (int x = 0; x < 24; ++x) {
+                const bool inside = (x >= 4 && x < 16 && y >= 4 && y < 16);
+                appendLe32(xc, inside ? 0xFF00E0F0u : 0x00000000u); // opaque cyan center, transparent border
+            }
+        }
+        QFile f(cursorsDir + QStringLiteral("/pointer"));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(reinterpret_cast<const char*>(xc.data()), static_cast<qint64>(xc.size()));
+    }
+    comp.cursorThemeCache().setSearchPathsOverride({syntheticIcons.path().toStdString()});
+    wp_cursor_shape_device_v1_set_shape(client.cursorShapeDev, client.pointerEnterSerial,
+                                        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+    pumpBoth();
+    QVERIFY(renderer.renderFrame(comp, 48, /*forceRenderAll=*/false) >= 1u);
+    QImage xcurFrame;
+    QVERIFY(renderer.captureOutput(comp, outId, xcurFrame));
+    // Hotspot is (4,4) at pointer (80,60), so the box starts at (76,56).
+    // Center (84,64) is cyan and corner (76,56) shows the background.
+    verifyPixelNear(xcurFrame, 76, 56, 0x10, 0x40, 0x30, 255, 2);
+    verifyPixelNear(xcurFrame, 84, 64, 0x00, 0xE0, 0xF0, 255, 2);
+
+    // 5. Client wl_pointer.set_cursor custom surface always takes priority over compositor shape cursor.
+    curSurf = wl_compositor_create_surface(client.compositor);
+    QVERIFY(curBuf.create(client.shm, 16, 16, WL_SHM_FORMAT_ARGB8888));
+    curBuf.fill(0xFFFF00FFu); // opaque magenta
+    wl_pointer_set_cursor(client.pointer, client.pointerEnterSerial, curSurf, 0, 0);
+    wl_surface_attach(curSurf, curBuf.buffer, 0, 0);
+    wl_surface_damage_buffer(curSurf, 0, 0, 16, 16);
+    wl_surface_commit(curSurf);
+    pumpBoth();
+    QVERIFY(comp.softwareCursor().surface.isValid());
+    QCOMPARE(comp.softwareCursor().shape, 0u);
+    QVERIFY(renderer.renderFrame(comp, 64, /*forceRenderAll=*/false) >= 1u);
+    QImage customFrame;
+    QVERIFY(renderer.captureOutput(comp, outId, customFrame));
+    verifyPixelNear(customFrame, 88, 68, 255, 0, 255, 255, 2);
+
+    // 6. Offscreen screencopy with paintCursors=true paints CursorSprite even when hardware cursor is active.
+    {
+        class FakeHwCursorBackend final : public IBackend
+        {
+        public:
+            [[nodiscard]] std::string_view name() const noexcept override
+            {
+                return "fake-hwcursor";
+            }
+            [[nodiscard]] bool start(Compositor&) override
+            {
+                return true;
+            }
+            void stop(Compositor&) override
+            {
+            }
+            [[nodiscard]] bool supportsHardwareCursor() const noexcept override
+            {
+                return true;
+            }
+            [[nodiscard]] bool usesHardwareCursor(OutputId) const noexcept override
+            {
+                return true;
+            }
+        };
+
+        Renderer hwRenderer;
+        QVERIFY(hwRenderer.init(&m_device));
+        ObserverWiring hwWiring{&hwRenderer};
+        Compositor hwComp;
+        hwComp.setObserver(CompositorObserver{&hwWiring, &wireOutputAdded, &wireOutputUpdated, &wireOutputRemoved,
+                                              &wireSurfaceDestroyed});
+        QVERIFY(hwComp.init(std::make_unique<FakeHwCursorBackend>(), "phosphor-gpu-hwcur-capture"));
+        hwRenderer.attachCompositor(hwComp);
+        auto hwCleanup = qScopeGuard([&]() {
+            hwRenderer.detachCompositor(hwComp);
+            hwComp.shutdown();
+            hwRenderer.shutdown();
+        });
+
+        hwComp.setCursorConfig(baseCurCfg);
+        hwComp.cursorThemeCache().setSearchPathsOverride({});
+        OutputSpec hwSpec{"HW-1", 128, 96, 60000, 0, 0, 1.0};
+        const OutputId hwOutId = hwComp.addOutput(hwSpec);
+        QVERIFY(hwOutId.isValid());
+        hwComp.setBackgroundColor({0.06f, 0.25f, 0.19f, 1.0f});
+        hwComp.injectPointerMotionAbsolute(10, 64.0, 48.0);
+        hwComp.input().cursorState().shape = static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        hwComp.notifyCursorChanged(/*ensureVisible=*/true);
+
+        // Normal live frame plan omits software cursor because hardware cursor is active.
+        {
+            OutputFramePlan livePlan(hwComp.frameArena().resource());
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{0, 0, 128, 96});
+            buildOutputFramePlan(hwComp, hwOutId, fullDmg, hwComp.softwareCursor(), DebugRenderMode::None,
+                                 hwComp.backgroundColor(), hwComp.frameArena(), livePlan);
+            bool sawSwCursor = false;
+            for (const QuadDrawItem& item : livePlan.draws) {
+                if (item.isSoftwareCursor) {
+                    sawSwCursor = true;
+                }
+            }
+            QVERIFY(!sawSwCursor);
+        }
+
+        // Offscreen capture frame plan emits DrawOpKind::CursorSprite despite active hardware cursor.
+        {
+            OutputFramePlan capPlan(hwComp.frameArena().resource());
+            capPlan.isOffscreenCapture = true;
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{0, 0, 128, 96});
+            buildOutputFramePlan(hwComp, hwOutId, fullDmg, hwComp.softwareCursor(), DebugRenderMode::None,
+                                 hwComp.backgroundColor(), hwComp.frameArena(), capPlan);
+            bool sawSprite = false;
+            for (const QuadDrawItem& item : capPlan.draws) {
+                if (item.isSoftwareCursor && item.op == DrawOpKind::CursorSprite) {
+                    sawSprite = true;
+                }
+            }
+            QVERIFY(sawSprite);
+        }
+
+        // End-to-end captureOutputRgba(paintCursors=true) renders the arrow cursor onto the offscreen image.
+        QVERIFY(hwRenderer.renderFrame(hwComp, 16, /*forceRenderAll=*/true) >= 1u);
+        const ImageCaptureHooks hwHooks = hwComp.imageCaptureHooks();
+        QVERIFY(hwHooks.captureOutputRgba != nullptr);
+        std::vector<std::uint8_t> capPixels(128u * 96u * 4u, 0u);
+        QVERIFY(hwHooks.captureOutputRgba(hwHooks.userData, hwOutId, /*paintCursors=*/true, capPixels.data(), 128, 96,
+                                          128 * 4));
+        int hwCapWhite = 0;
+        for (std::size_t i = 0; i < capPixels.size(); i += 4u) {
+            if (capPixels[i + 0u] >= 240u && capPixels[i + 1u] >= 240u && capPixels[i + 2u] >= 240u) {
+                ++hwCapWhite;
+            }
+        }
+        QVERIFY(hwCapWhite >= 40);
+    }
+
+    QCOMPARE(m_device.validationErrorCount(), std::uint64_t{0});
 }
 
 void TestPhase2Gpu::offscreenPassFrameGraphAndPoolClear()

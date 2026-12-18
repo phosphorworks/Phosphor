@@ -1259,19 +1259,32 @@ void ExtImageCopyCaptureGlobal::fulfillPendingFrames(std::uint64_t presentTimeNs
             if (hooks.captureCursorRgba) {
                 capturedOk = hooks.captureCursorRgba(hooks.userData, m_pixelStaging.data(), bw, bh, bw * 4);
             } else {
-                // Fallback cursor swatch when renderer hooks are not attached.
-                const auto& col = m_compositor->softwareCursor().fallbackColor;
-                const auto r = static_cast<std::uint8_t>(std::clamp(col[0], 0.0f, 1.0f) * 255.0f);
-                const auto g = static_cast<std::uint8_t>(std::clamp(col[1], 0.0f, 1.0f) * 255.0f);
-                const auto b = static_cast<std::uint8_t>(std::clamp(col[2], 0.0f, 1.0f) * 255.0f);
-                const auto a = static_cast<std::uint8_t>(std::clamp(col[3], 0.0f, 1.0f) * 255.0f);
-                for (std::size_t i = 0; i < neededBytes; i += 4) {
-                    m_pixelStaging[i + 0] = r;
-                    m_pixelStaging[i + 1] = g;
-                    m_pixelStaging[i + 2] = b;
-                    m_pixelStaging[i + 3] = a;
+                const SoftwareCursorState& cur = m_compositor->softwareCursor();
+                if (!cur.surface.isValid() && cur.shape != 0) {
+                    const double scale =
+                        (cur.width > 0) ? (static_cast<double>(bw) / static_cast<double>(cur.width)) : 1.0;
+                    const CursorBitmap& bmp = m_compositor->resolveCursorSprite(cur.shape, scale);
+                    if (bmp.isValid()) {
+                        copyOrScaleRgbaPremul(bmp.rgbaPixels.data(), bmp.width, bmp.height, m_pixelStaging.data(), bw,
+                                              bh, bw * 4);
+                        capturedOk = true;
+                    }
                 }
-                capturedOk = true;
+                if (!capturedOk) {
+                    // Fallback cursor swatch when renderer hooks are not attached.
+                    const auto& col = cur.fallbackColor;
+                    const auto r = static_cast<std::uint8_t>(std::clamp(col[0], 0.0f, 1.0f) * 255.0f);
+                    const auto g = static_cast<std::uint8_t>(std::clamp(col[1], 0.0f, 1.0f) * 255.0f);
+                    const auto b = static_cast<std::uint8_t>(std::clamp(col[2], 0.0f, 1.0f) * 255.0f);
+                    const auto a = static_cast<std::uint8_t>(std::clamp(col[3], 0.0f, 1.0f) * 255.0f);
+                    for (std::size_t i = 0; i < neededBytes; i += 4) {
+                        m_pixelStaging[i + 0] = r;
+                        m_pixelStaging[i + 1] = g;
+                        m_pixelStaging[i + 2] = b;
+                        m_pixelStaging[i + 3] = a;
+                    }
+                    capturedOk = true;
+                }
             }
         }
 

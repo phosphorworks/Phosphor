@@ -61,6 +61,7 @@ struct CursorConfig
 {
     std::string theme; ///< Empty uses system/XCursor default theme
     std::int32_t size = 24; ///< Clamped to [16, 96]
+    bool sizeExplicit = false; ///< True when size was explicitly set rather than defaulting to XCURSOR_SIZE
     std::uint32_t hideAfterInactiveMs = 0; ///< 0 disables inactivity auto-hide
     bool hideWhenTyping = false;
     HardwareCursorPolicy hardwarePolicy = HardwareCursorPolicy::Auto;

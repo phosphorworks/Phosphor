@@ -835,11 +835,11 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data,
 }
 
 void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const CustomShaderDrawData& data,
-                                               const CustomTextureLookup& texLookup, std::uint64_t frameSerial,
-                                               QRhiTexture* outUserTex[4], QRhiSampler* outUserSamplers[4],
-                                               std::array<QSize, 4>& outTexSizes, QRhiTexture*& outBackdropTex,
-                                               QRhiSampler*& outBackdropSampler, QRhiTexture*& outSharedBlurTex,
-                                               QRhiSampler*& outSharedBlurSampler)
+                                               const CustomTextureLookup& texLookup, double planScale,
+                                               std::uint64_t frameSerial, QRhiTexture* outUserTex[4],
+                                               QRhiSampler* outUserSamplers[4], std::array<QSize, 4>& outTexSizes,
+                                               QRhiTexture*& outBackdropTex, QRhiSampler*& outBackdropSampler,
+                                               QRhiTexture*& outSharedBlurTex, QRhiSampler*& outSharedBlurSampler)
 {
     for (int i = 0; i < 4; ++i) {
         outUserTex[i] = nullptr;
@@ -851,11 +851,15 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
     outSharedBlurTex = nullptr;
     outSharedBlurSampler = nullptr;
 
-    // Slot 0 (uTexture0 / binding 11): live surface texture, else offscreen target, else external sourceTextureId,
-    // else userTextureHandles[0].
+    // Slot 0 (uTexture0 / binding 11): live surface texture, else compositor cursor sprite,
+    // else offscreen target, else external sourceTextureId, else userTextureHandles[0].
     if (item.surface.isValid() && texLookup.resolveSurface) {
         (void)texLookup.resolveSurface(texLookup.userData, item.surface, item.buffer, &outUserTex[0],
                                        &outUserSamplers[0]);
+    }
+    if (!outUserTex[0] && item.cursorShape != 0 && texLookup.resolveCursorSprite) {
+        (void)texLookup.resolveCursorSprite(texLookup.userData, item.cursorShape, planScale, &outUserTex[0],
+                                            &outUserSamplers[0]);
     }
     if (!outUserTex[0] && data.sourceOffscreenTargetId != 0 && texLookup.resolveOffscreen) {
         (void)texLookup.resolveOffscreen(texLookup.userData, data.sourceOffscreenTargetId, &outUserTex[0],
@@ -1017,7 +1021,7 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
         QRhiSampler* backdropSampler = nullptr;
         QRhiTexture* sharedBlurTex = nullptr;
         QRhiSampler* sharedBlurSampler = nullptr;
-        resolveSlotTextures(item, data, texLookup, frameSerial, userTex, userSamplers, texSizes, backdropTex,
+        resolveSlotTextures(item, data, texLookup, planScale, frameSerial, userTex, userSamplers, texSizes, backdropTex,
                             backdropSampler, sharedBlurTex, sharedBlurSampler);
 
         const bool isMultipass = (data.bufferCount > 0 || data.bufferFeedback || !prog.bufferShaders.isEmpty());

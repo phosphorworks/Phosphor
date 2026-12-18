@@ -445,6 +445,7 @@ private:
         std::int32_t height = 0;
         std::uint64_t uploadedSerial = 0;
         std::uint64_t srbUboGeneration = 0;
+        std::uint64_t lastUsedFrame = 0;
     };
 
     struct GammaLutEntry
@@ -571,6 +572,8 @@ private:
                                                     bool blendEnabled);
     [[nodiscard]] SurfaceTextureEntry* uploadSurfaceShm(Compositor& compositor, SurfaceId surfaceId,
                                                         QRhiCommandBuffer* cb);
+    [[nodiscard]] SurfaceTextureEntry* uploadCursorSprite(const Compositor& compositor, std::uint32_t shape,
+                                                          double scale, QRhiCommandBuffer* cb);
     [[nodiscard]] bool ensureStaticBlurCacheTargets(StaticBlurCacheEntry& cache, const QSize& size,
                                                     QRhiTexture::Format format);
     void releaseStaticBlurCache(StaticBlurCacheEntry& cache);
@@ -644,6 +647,7 @@ private:
     std::unordered_set<OutputId> m_lastPresentedHadPointerTrail;
     std::unordered_map<OutputId, RectI> m_lastOverlayRectPx;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;
+    std::unordered_map<std::uint64_t, SurfaceTextureEntry> m_cursorSpriteTextures;
     std::unordered_map<OutputId, GammaLutEntry> m_outputGammaLuts;
     std::unordered_map<OutputId, StaticBlurCacheEntry> m_staticBlurCaches;
     std::unordered_map<std::uint64_t, ExternalTextureEntry> m_externalTextures;

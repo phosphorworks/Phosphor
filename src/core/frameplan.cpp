@@ -1122,11 +1122,10 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     // Software cursor drawn on top of all scene layers when intersecting this output
     // (omitted when the backend is actively displaying the hardware cursor plane).
     bool cursorOnOutput = false;
-    const bool hwCursor = !compositor.hasAccessibilityPostPass() && !compositor.isPointerForcingSoftwareCursor(outputId)
+    const bool hwCursor = !outPlan.isOffscreenCapture && !compositor.isCursorEffectivelySoftwareForced(outputId)
         && compositor.backend() && compositor.backend()->usesHardwareCursor(outputId);
     if (!hwCursor && cursor.visible && cursor.width > 0 && cursor.height > 0) {
-        const RectI cursorLogical{cursor.logicalX - cursor.hotspotX, cursor.logicalY - cursor.hotspotY, cursor.width,
-                                  cursor.height};
+        const RectI cursorLogical = compositor.scaledCursorLogicalRect(cursor);
         if (cursorLogical.intersects(outputBounds)) {
             cursorOnOutput = true;
             const double sx = static_cast<double>(cursorLogical.x - outputBounds.x) * oh->fractionalScale;
@@ -1194,10 +1193,16 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
                             cursorItem.renderIntent = csh->committed.renderIntent;
                             cursorItem.colorRepresentation = csh->committed.colorRepresentation;
                         }
+                    } else if (cursor.shape != 0) {
+                        cursorItem.op = DrawOpKind::CursorSprite;
+                        cursorItem.cursorShape = cursor.shape;
                     } else {
                         cursorItem.op = DrawOpKind::SolidRect;
                         cursorItem.colorRgba = cursor.fallbackColor;
                     }
+                } else if (cursor.shape != 0) {
+                    cursorItem.op = DrawOpKind::CursorSprite;
+                    cursorItem.cursorShape = cursor.shape;
                 } else {
                     cursorItem.op = DrawOpKind::SolidRect;
                     cursorItem.colorRgba = cursor.fallbackColor;

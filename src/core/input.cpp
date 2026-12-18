@@ -1959,6 +1959,9 @@ void InputManager::setCursorConfig(const CursorConfig& config)
 {
     CursorConfig sanitized = config;
     sanitized.size = std::clamp<std::int32_t>(sanitized.size, 16, 96);
+    if (sanitized.size != 24) {
+        sanitized.sizeExplicit = true;
+    }
     sanitized.hideAfterInactiveMs = std::min<std::uint32_t>(sanitized.hideAfterInactiveMs, 600000u);
     m_cursorConfig = std::move(sanitized);
 }

@@ -847,6 +847,85 @@ private Q_SLOTS:
                  qPrintable(QStringLiteral("Expected magenta uCursorSprite echoes, got %1").arg(magentaEchoPixels)));
     }
 
+    void testEchoCursorShapeSpriteBinding11()
+    {
+        PointerTestEnv env;
+        if (!env.init(640, 480, 1.0, /*useHwCursorBackend=*/true)) {
+            QSKIP("Vulkan/QRhi unavailable in test environment");
+        }
+
+        const std::uint64_t progId = env.controller.requestBakePack(QStringLiteral("echo"));
+        QVERIFY(progId != 0);
+        QVERIFY(waitForAllReady(env.renderer.shaderBaker()));
+        QVERIFY(isPackBakedReady(env.renderer.shaderBaker(), progId));
+
+        // Pin built-in arrow fallback cursor with no client wl_surface.
+        CursorConfig curCfg;
+        curCfg.size = 24;
+        curCfg.sizeExplicit = true;
+        env.compositor.setCursorConfig(curCfg);
+        env.compositor.cursorThemeCache().setSearchPathsOverride({});
+
+        QVariantMap echoParams;
+        echoParams.insert(QStringLiteral("tint"), 0.0);
+        echoParams.insert(QStringLiteral("glow"), 0.0);
+        echoParams.insert(QStringLiteral("opacity"), 1.0);
+        echoParams.insert(QStringLiteral("echoes"), 8.0);
+        env.controller.setPointerChain(makeSinglePackProfile(QStringLiteral("echo"), echoParams));
+
+        env.compositor.injectPointerMotionAbsolute(80, 100.0, 220.0);
+        env.compositor.input().cursorState().hasSurface = false;
+        env.compositor.input().cursorState().surface = SurfaceId{};
+        env.compositor.input().cursorState().shape = 1u;
+        env.compositor.notifyCursorChanged(/*ensureVisible=*/true);
+        QVERIFY(!env.compositor.softwareCursor().surface.isValid());
+        QCOMPARE(env.compositor.softwareCursor().shape, 1u);
+
+        renderDrivenFrame(env, 100, /*forceRenderAll=*/true);
+        std::uint32_t t = 100;
+        for (int step = 0; step < 10; ++step) {
+            t += 20;
+            env.compositor.injectPointerMotionAbsolute(t, 100.0 + step * 24.0, 220.0);
+        }
+        QVERIFY(renderDrivenFrame(env, t + 16) >= 1U);
+        QVERIFY(env.controller.isLiveOnOutput(env.outputId));
+        QVERIFY(env.compositor.pointerNeedsCursorSprite());
+
+        // Verify PointerTrailPass binds cursorShape=1 (no client surface) and sets hasSprite=true.
+        OutputFramePlan inspectPlan(env.compositor.frameArena().resource());
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 640, 480});
+        buildOutputFramePlan(env.compositor, env.outputId, fullDmg, env.compositor.softwareCursor(),
+                             DebugRenderMode::None, env.compositor.backgroundColor(), env.compositor.frameArena(),
+                             inspectPlan);
+        env.controller.augmentOutputPlan(env.compositor, inspectPlan);
+
+        bool foundTrail = false;
+        for (const QuadDrawItem& item : inspectPlan.draws) {
+            if (item.op == DrawOpKind::PointerTrailPass) {
+                foundTrail = true;
+                QVERIFY(!item.surface.isValid());
+                QCOMPARE(item.cursorShape, 1u);
+                QVERIFY(item.customShaderIndex >= 0);
+                QVERIFY(static_cast<std::size_t>(item.customShaderIndex) < inspectPlan.customShaderDraws.size());
+                const std::int32_t ptIdx =
+                    inspectPlan.customShaderDraws[static_cast<std::size_t>(item.customShaderIndex)].pointerTrailIndex;
+                QVERIFY(ptIdx >= 0);
+                QVERIFY(static_cast<std::size_t>(ptIdx) < inspectPlan.pointerTrailDraws.size());
+                QVERIFY(inspectPlan.pointerTrailDraws[static_cast<std::size_t>(ptIdx)].hasSprite);
+            }
+        }
+        QVERIFY(foundTrail);
+
+        // Verify bright white arrow cursor echoes render behind the moving pointer.
+        QImage img;
+        QVERIFY(env.renderer.captureOutput(env.compositor, env.outputId, img));
+        const int brightEchoPixels = countBrightPixelsInRect(img, QRect(105, 210, 195, 36), 80);
+        QVERIFY2(
+            brightEchoPixels >= 40,
+            qPrintable(QStringLiteral("Expected bright shape uCursorSprite echoes, got %1").arg(brightEchoPixels)));
+    }
+
     void testAfterglowMultipassFeedbackAndCleanReset()
     {
         PointerTestEnv env;

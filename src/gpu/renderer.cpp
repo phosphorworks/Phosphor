@@ -472,6 +472,16 @@ void Renderer::detachCompositor(Compositor& compositor) noexcept
     compositor.setImageCaptureHooks(ImageCaptureHooks{});
     compositor.clearDmabufHooks();
     if (m_attachedCompositor == &compositor) {
+        for (auto& [_, entry] : m_cursorSpriteTextures) {
+            if (entry.texture) {
+                m_customShaders.invalidateExternalTexture(entry.texture.get());
+            }
+            if (m_device) {
+                m_device->deferredDestroy().enqueue(std::move(entry.srb), m_frameSerial);
+                m_device->deferredDestroy().enqueue(std::move(entry.texture), m_frameSerial);
+            }
+        }
+        m_cursorSpriteTextures.clear();
         m_attachedCompositor = nullptr;
     }
 }
@@ -1101,6 +1111,7 @@ void Renderer::shutdown()
     m_externalTextureCopySerial.clear();
     m_frameCopiedExternalIds.clear();
     m_ownedSnapshots.clear();
+    m_cursorSpriteTextures.clear();
     m_surfaceTextures.clear();
     m_secondaryGpuBlitter.shutdown();
     m_secondaryGpuOutputs.clear();
@@ -2077,6 +2088,79 @@ bool Renderer::encodeKawaseChain(QRhiCommandBuffer* cb, QRhiTexture* srcTex, QRh
     return true;
 }
 
+Renderer::SurfaceTextureEntry* Renderer::uploadCursorSprite(const Compositor& compositor, std::uint32_t shape,
+                                                            double scale, QRhiCommandBuffer* cb)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !cb || shape == 0) {
+        return nullptr;
+    }
+    const CursorBitmap& bmp = compositor.resolveCursorSprite(shape, scale);
+    if (!bmp.isValid() || bmp.contentSerial == 0) {
+        return nullptr;
+    }
+    auto retireEntry = [this](SurfaceTextureEntry& stale) {
+        if (stale.texture) {
+            m_customShaders.invalidateExternalTexture(stale.texture.get());
+        }
+        m_device->deferredDestroy().enqueue(std::move(stale.srb), m_frameSerial);
+        m_device->deferredDestroy().enqueue(std::move(stale.texture), m_frameSerial);
+    };
+
+    if (const auto it = m_cursorSpriteTextures.find(bmp.contentSerial); it != m_cursorSpriteTextures.end()) {
+        if (it->second.texture && it->second.width == bmp.width && it->second.height == bmp.height
+            && it->second.uploadedSerial == bmp.contentSerial) {
+            it->second.lastUsedFrame = m_frameSerial;
+            return &it->second;
+        }
+        retireEntry(it->second);
+        m_cursorSpriteTextures.erase(it);
+    }
+
+    constexpr std::size_t kMaxCursorGpuTextures = 32;
+    if (m_cursorSpriteTextures.size() >= kMaxCursorGpuTextures) {
+        auto victim = m_cursorSpriteTextures.end();
+        for (auto it = m_cursorSpriteTextures.begin(); it != m_cursorSpriteTextures.end(); ++it) {
+            if (it->second.lastUsedFrame == m_frameSerial) {
+                continue;
+            }
+            if (victim == m_cursorSpriteTextures.end() || it->second.lastUsedFrame < victim->second.lastUsedFrame) {
+                victim = it;
+            }
+        }
+        if (victim != m_cursorSpriteTextures.end()) {
+            retireEntry(victim->second);
+            m_cursorSpriteTextures.erase(victim);
+        }
+    }
+
+    QRhi* const rhi = m_device->rhi();
+    SurfaceTextureEntry entry;
+    entry.format = QRhiTexture::RGBA8;
+    entry.width = bmp.width;
+    entry.height = bmp.height;
+    entry.texture.reset(rhi->newTexture(QRhiTexture::RGBA8, QSize(bmp.width, bmp.height), 1, {}));
+    if (!entry.texture || !entry.texture->create()) {
+        return nullptr;
+    }
+
+    QRhiResourceUpdateBatch* const batch = rhi->nextResourceUpdateBatch();
+    if (!batch) {
+        return nullptr;
+    }
+    const QByteArray rawCopy(reinterpret_cast<const char*>(bmp.rgbaPixels.data()),
+                             static_cast<qsizetype>(bmp.rgbaPixels.size()));
+    QRhiTextureSubresourceUploadDescription sub(rawCopy);
+    sub.setSourceSize(QSize(bmp.width, bmp.height));
+    sub.setDataStride(static_cast<quint32>(bmp.width * 4));
+    batch->uploadTexture(entry.texture.get(), QRhiTextureUploadDescription({QRhiTextureUploadEntry(0, 0, sub)}));
+    cb->resourceUpdate(batch);
+    entry.uploadedSerial = bmp.contentSerial;
+    entry.lastUsedFrame = m_frameSerial;
+
+    auto [inserted, _] = m_cursorSpriteTextures.insert_or_assign(bmp.contentSerial, std::move(entry));
+    return &inserted->second;
+}
+
 void Renderer::fillBlurCompositeParams(const QuadDrawItem& item, std::int32_t rtWidth, std::int32_t rtHeight,
                                        bool hasMaskTex, QuadParamsStd140& outParams) const noexcept
 {
@@ -2723,6 +2807,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             if ((item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface)
                 && item.surface.isValid() && !(item.buffer.isValid() && m_dmabufPool.entry(item.buffer))) {
                 (void)uploadSurfaceShm(compositor, item.surface, cb);
+            } else if ((item.op == DrawOpKind::CursorSprite || isCustomShaderDrawOp(item.op))
+                       && item.cursorShape != 0) {
+                (void)uploadCursorSprite(compositor, item.cursorShape, off.scale, cb);
             }
         }
     }
@@ -2745,6 +2832,9 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     }
                 }
                 (void)uploadSurfaceShm(compositor, item.surface, cb);
+            }
+            if ((item.op == DrawOpKind::CursorSprite || isCustomShaderDrawOp(item.op)) && item.cursorShape != 0) {
+                (void)uploadCursorSprite(compositor, item.cursorShape, out.scale, cb);
             }
         }
     }
@@ -2856,6 +2946,13 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 pd.externalTex = &it->second;
+            } else if (item.op == DrawOpKind::CursorSprite) {
+                const CursorBitmap& bmp = compositor.resolveCursorSprite(item.cursorShape, off.scale);
+                auto it = m_cursorSpriteTextures.find(bmp.contentSerial);
+                if (it == m_cursorSpriteTextures.end() || !ensureSurfaceSrb(it->second)) {
+                    continue;
+                }
+                pd.surfaceTex = &it->second;
             }
             QuadDrawItem uboItem = item;
             if (pd.externalTex && pd.externalTex->yInverted) {
@@ -3205,6 +3302,13 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                     continue;
                 }
                 pd.externalTex = &it->second;
+            } else if (item.op == DrawOpKind::CursorSprite) {
+                const CursorBitmap& bmp = compositor.resolveCursorSprite(item.cursorShape, out.scale);
+                auto it = m_cursorSpriteTextures.find(bmp.contentSerial);
+                if (it == m_cursorSpriteTextures.end() || !ensureSurfaceSrb(it->second)) {
+                    continue;
+                }
+                pd.surfaceTex = &it->second;
             }
             const bool wobblyNeedsColorOrYuv = item.op == DrawOpKind::WobblySurface
                 && (po.effectiveHdr || pd.useYuvShader
@@ -3231,7 +3335,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
             }
             const bool isTexturedDraw =
                 (item.op == DrawOpKind::TexturedSurface || item.op == DrawOpKind::WobblySurface
-                 || item.op == DrawOpKind::ExternalTexture || item.op == DrawOpKind::OffscreenTexture);
+                 || item.op == DrawOpKind::ExternalTexture || item.op == DrawOpKind::OffscreenTexture
+                 || item.op == DrawOpKind::CursorSprite);
             const bool wantColorShader = !pd.useYuvShader && isTexturedDraw
                 && (po.effectiveHdr || (item.hasColorDescription && !item.colorDescription.isDefaultSrgb())
                     || item.colorRepresentation.alphaMode != AlphaMode::PremultipliedElectrical);
@@ -3592,11 +3697,12 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         struct LookupCtx
         {
             Renderer* renderer = nullptr;
+            const Compositor* compositor = nullptr;
             const std::unordered_map<std::uint32_t, PooledRenderTarget*>* offscreenTargets = nullptr;
             OutputId outputId;
         };
         return std::pair<LookupCtx, CustomTextureLookup>{
-            LookupCtx{this, &offscreenTargets, outForBackdrop},
+            LookupCtx{this, &compositor, &offscreenTargets, outForBackdrop},
             CustomTextureLookup{
                 nullptr,
                 [](void* ud, SurfaceId surfId, BufferId bufId, QRhiTexture** outTex, QRhiSampler** outSampler) -> bool {
@@ -3679,6 +3785,24 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                             *outSampler = ctx->renderer->m_sampler.get();
                             return true;
                         }
+                    }
+                    return false;
+                },
+                [](void* ud, std::uint32_t shape, double scale, QRhiTexture** outTex,
+                   QRhiSampler** outSampler) -> bool {
+                    auto* ctx = static_cast<LookupCtx*>(ud);
+                    if (!ctx || !ctx->renderer || !ctx->compositor || !outTex || !outSampler || shape == 0) {
+                        return false;
+                    }
+                    const CursorBitmap& bmp = ctx->compositor->resolveCursorSprite(shape, scale);
+                    if (!bmp.isValid() || bmp.contentSerial == 0) {
+                        return false;
+                    }
+                    if (const auto it = ctx->renderer->m_cursorSpriteTextures.find(bmp.contentSerial);
+                        it != ctx->renderer->m_cursorSpriteTextures.end() && it->second.texture) {
+                        *outTex = it->second.texture.get();
+                        *outSampler = ctx->renderer->m_sampler.get();
+                        return true;
                     }
                     return false;
                 },
@@ -6040,10 +6164,9 @@ bool Renderer::handleCaptureOutputRgba(void* userData, OutputId outputId, bool p
 
     const SoftwareCursorState& cur = comp.softwareCursor();
     const bool cursorOnOutput = cur.visible && cur.width > 0 && cur.height > 0
-        && RectI{cur.logicalX - cur.hotspotX, cur.logicalY - cur.hotspotY, cur.width, cur.height}.intersects(
-            oh->logicalGeometry);
-    const bool hwCursor = !comp.hasAccessibilityPostPass() && !comp.isPointerForcingSoftwareCursor(outputId)
-        && comp.backend() && comp.backend()->usesHardwareCursor(outputId);
+        && comp.scaledCursorLogicalRect(cur).intersects(oh->logicalGeometry);
+    const bool hwCursor = !comp.isCursorEffectivelySoftwareForced(outputId) && comp.backend()
+        && comp.backend()->usesHardwareCursor(outputId);
     const bool swapchainHasCursor = cursorOnOutput && !hwCursor;
 
     // Use the already-presented swapchain buffer when direct scanout, overlay promotion, and HDR
@@ -6142,6 +6265,15 @@ bool Renderer::handleCaptureCursorRgba(void* userData, std::uint8_t* dstRgba, st
                     }
                 }
             }
+        }
+    }
+
+    if (!cur.surface.isValid() && cur.shape != 0) {
+        const double scale = (cur.width > 0) ? (static_cast<double>(width) / static_cast<double>(cur.width)) : 1.0;
+        const CursorBitmap& bmp = comp.resolveCursorSprite(cur.shape, scale);
+        if (bmp.isValid()) {
+            copyOrScaleRgbaPremul(bmp.rgbaPixels.data(), bmp.width, bmp.height, dstRgba, width, height, dstStride);
+            return true;
         }
     }
 
