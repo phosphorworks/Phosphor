@@ -1158,6 +1158,17 @@ public:
     {
         return m_cursor;
     }
+    [[nodiscard]] RectI scaledCursorLogicalRect(const SoftwareCursorState& cursor) const noexcept;
+    [[nodiscard]] CursorThemeCache& cursorThemeCache() noexcept
+    {
+        return m_cursorThemeCache;
+    }
+    [[nodiscard]] const CursorThemeCache& cursorThemeCache() const noexcept
+    {
+        return m_cursorThemeCache;
+    }
+    [[nodiscard]] std::int32_t effectiveCursorBaseSize() const noexcept;
+    [[nodiscard]] const CursorBitmap& resolveCursorSprite(std::uint32_t shape, double outputScale = 1.0) const;
 
     void setPointerObserver(const PointerObserver& observer) noexcept
     {
@@ -2405,9 +2416,9 @@ private:
     void applyDeferredFocusTarget(ViewId target, bool clearFocus);
     [[nodiscard]] bool isModifierEvdevKeycode(std::uint32_t evdevKeycode) const noexcept;
     [[nodiscard]] bool shouldAllowActivation(SurfaceId targetSurface, SurfaceId sourceSurface) const noexcept;
+    [[nodiscard]] double outputScaleAtPointer() const noexcept;
     void resolveDefaultCursorMetrics(std::uint32_t shape, std::int32_t& outW, std::int32_t& outH, std::int32_t& outHotX,
-                                     std::int32_t& outHotY) noexcept;
-    [[nodiscard]] RectI scaledCursorLogicalRect(const SoftwareCursorState& cursor) const noexcept;
+                                     std::int32_t& outHotY, std::uint64_t& outSpriteSerial) noexcept;
     void updateAccessibilityZoomForPointer(double globalX, double globalY, bool notify = true) noexcept;
     void notifyAccessibilityChanged() noexcept;
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
@@ -2682,7 +2693,7 @@ private:
     void syncAllViewVisibilitiesAfterTagChange();
     DmabufBackendHooks m_dmabufHooks{};
     SoftwareCursorState m_cursor{};
-    CursorThemeCache m_cursorThemeCache;
+    mutable CursorThemeCache m_cursorThemeCache;
     std::uint32_t m_compositorCursorShape = 0;
     bool m_cursorHiddenByClient = false;
     bool m_cursorHiddenByTyping = false;
@@ -2715,10 +2726,8 @@ private:
     std::uint64_t m_hwCursorCachedSurfaceSerial = 0;
     std::uint64_t m_hwCursorContentSerial = 0;
     bool m_hwCursorCachedFallback = false;
-    bool m_hwCursorCachedThemeBitmap = false;
-    std::string m_hwCursorCachedTheme;
-    std::int32_t m_hwCursorCachedThemeSize = 0;
-    std::uint32_t m_hwCursorCachedThemeShape = 0;
+    bool m_hwCursorCachedSpriteBitmap = false;
+    std::uint64_t m_hwCursorCachedSpriteSerial = 0;
     bool m_hwCursorValid = false;
     enum class HotCornerSlot : std::uint8_t {
         None = 0,

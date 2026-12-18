@@ -19,6 +19,8 @@
 #include "tablet-v2-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
+#include <QDir>
+#include <QFile>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTest>
@@ -36,6 +38,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -2177,6 +2180,411 @@ void TestPhase9ScanoutInput::inputOverridesPressureCurveAndXcursorParser()
     }
     for (std::uint32_t s = 1; s <= 34; ++s) {
         QVERIFY(!cursorShapeNames(s).empty());
+    }
+    QCOMPARE(normalizeCursorShape(0u), 1u);
+    QCOMPARE(normalizeCursorShape(99u), 1u);
+    QCOMPARE(normalizeCursorShape(9u), 9u);
+    {
+        const auto defNames = cursorShapeNames(1u);
+        QVERIFY(std::find(defNames.begin(), defNames.end(), "default") != defNames.end());
+        QVERIFY(std::find(defNames.begin(), defNames.end(), "left_ptr") != defNames.end());
+        const auto ptrNames = cursorShapeNames(4u);
+        QVERIFY(std::find(ptrNames.begin(), ptrNames.end(), "pointer") != ptrNames.end());
+        QVERIFY(std::find(ptrNames.begin(), ptrNames.end(), "hand2") != ptrNames.end());
+        const auto txtNames = cursorShapeNames(9u);
+        QVERIFY(std::find(txtNames.begin(), txtNames.end(), "text") != txtNames.end());
+        QVERIFY(std::find(txtNames.begin(), txtNames.end(), "xterm") != txtNames.end());
+    }
+
+    // 5. Multi-size XCursor selection, oversized/corrupt rejection, bounded file I/O, and theme inheritance.
+    auto buildMultiSizeXcursor =
+        [&](const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                                         std::uint32_t>>& specs) {
+            std::vector<std::uint8_t> buf;
+            buf.insert(buf.end(), {'X', 'c', 'u', 'r'});
+            appendLe32(buf, 16u);
+            appendLe32(buf, 0x00010000u);
+            appendLe32(buf, static_cast<std::uint32_t>(specs.size()));
+            const std::uint32_t tocBase = 16u;
+            std::uint32_t curOffset = tocBase + static_cast<std::uint32_t>(specs.size()) * 12u;
+            for (const auto& [nominal, w, h, hx, hy, argb] : specs) {
+                (void)hx;
+                (void)hy;
+                (void)argb;
+                appendLe32(buf, 0xFFFD0002u);
+                appendLe32(buf, nominal);
+                appendLe32(buf, curOffset);
+                curOffset += 36u + w * h * 4u;
+            }
+            for (const auto& [nominal, w, h, hx, hy, argb] : specs) {
+                appendLe32(buf, 36u);
+                appendLe32(buf, 0xFFFD0002u);
+                appendLe32(buf, nominal);
+                appendLe32(buf, 1u);
+                appendLe32(buf, w);
+                appendLe32(buf, h);
+                appendLe32(buf, hx);
+                appendLe32(buf, hy);
+                appendLe32(buf, 0u);
+                for (std::uint32_t i = 0; i < w * h; ++i) {
+                    appendLe32(buf, argb);
+                }
+            }
+            return buf;
+        };
+
+    const std::vector<std::uint8_t> multiXcur = buildMultiSizeXcursor({
+        {16u, 2u, 2u, 0u, 0u, 0xFF102030u},
+        {24u, 3u, 3u, 1u, 2u, 0xFF405060u},
+        {48u, 4u, 4u, 2u, 3u, 0xFF708090u},
+    });
+    const CursorBitmap picked16 = parseXcursorBytes(multiXcur.data(), multiXcur.size(), 18);
+    QVERIFY(picked16.isValid());
+    QCOMPARE(picked16.nominalSize, 16u);
+    QCOMPARE(picked16.width, 2);
+    QCOMPARE(picked16.rgbaPixels[0], std::uint8_t{0x10});
+
+    const CursorBitmap picked24 = parseXcursorBytes(multiXcur.data(), multiXcur.size(), 24);
+    QVERIFY(picked24.isValid());
+    QCOMPARE(picked24.nominalSize, 24u);
+    QCOMPARE(picked24.width, 3);
+    QCOMPARE(picked24.hotspotX, 1);
+    QCOMPARE(picked24.hotspotY, 2);
+    QCOMPARE(picked24.rgbaPixels[0], std::uint8_t{0x40});
+
+    // Equidistant between 24 and 48 (36) prefers larger 48 for crisper downscaling.
+    const CursorBitmap picked48 = parseXcursorBytes(multiXcur.data(), multiXcur.size(), 36);
+    QVERIFY(picked48.isValid());
+    QCOMPARE(picked48.nominalSize, 48u);
+    QCOMPARE(picked48.width, 4);
+    QCOMPARE(picked48.rgbaPixels[0], std::uint8_t{0x70});
+
+    // Oversized width (>256) and out-of-bounds hotspot must be rejected.
+    {
+        const std::vector<std::uint8_t> badHot = buildMultiSizeXcursor({{24u, 2u, 2u, 5u, 1u, 0xFFFFFFFFu}});
+        QVERIFY(!parseXcursorBytes(badHot.data(), badHot.size(), 24).isValid());
+
+        // Oversized 257x1 payload with full pixel data must fail on the 256px dimension cap.
+        const std::vector<std::uint8_t> badDim = buildMultiSizeXcursor({{24u, 257u, 1u, 0u, 0u, 0xFFFFFFFFu}});
+        QVERIFY(!parseXcursorBytes(badDim.data(), badDim.size(), 24).isValid());
+
+        // Truncated pixel payload must fail.
+        QVERIFY(!parseXcursorBytes(xcur.data(), xcur.size() - 4u, 24).isValid());
+    }
+
+    // Bounded file loader + theme Inherits= chain + FIFO non-blocking rejection.
+    {
+        QTemporaryDir iconRoot;
+        QVERIFY(iconRoot.isValid());
+        const QString childDir = iconRoot.path() + QStringLiteral("/child-theme");
+        const QString parentDir = iconRoot.path() + QStringLiteral("/parent-theme");
+        QVERIFY(QDir().mkpath(childDir + QStringLiteral("/cursors")));
+        QVERIFY(QDir().mkpath(parentDir + QStringLiteral("/cursors")));
+
+        {
+            QFile idx(childDir + QStringLiteral("/index.theme"));
+            QVERIFY(idx.open(QIODevice::WriteOnly));
+            idx.write("[Icon Theme]\nName=Child\nInherits=../../etc, parent-theme\n");
+        }
+        const QString parentPtr = parentDir + QStringLiteral("/cursors/left_ptr");
+        {
+            QFile curFile(parentPtr);
+            QVERIFY(curFile.open(QIODevice::WriteOnly));
+            curFile.write(reinterpret_cast<const char*>(multiXcur.data()), static_cast<qint64>(multiXcur.size()));
+        }
+
+        const CursorBitmap fromDisk = loadXcursorFile(parentPtr.toStdString(), 48);
+        QVERIFY(fromDisk.isValid());
+        QCOMPARE(fromDisk.width, 4);
+        QCOMPARE(fromDisk.hotspotX, 2);
+        QCOMPARE(fromDisk.hotspotY, 3);
+        QVERIFY(fromDisk.fromXCursor);
+
+        // Non-regular files (directory and FIFO) must fail immediately without blocking.
+        QVERIFY(!loadXcursorFile(parentDir.toStdString(), 24).isValid());
+        const QString fifoPath = iconRoot.path() + QStringLiteral("/cursor.fifo");
+        QCOMPARE(::mkfifo(fifoPath.toUtf8().constData(), 0600), 0);
+        QVERIFY(!loadXcursorFile(fifoPath.toStdString(), 24).isValid());
+
+        // Theme inheritance resolves child-theme -> parent-theme/cursors/left_ptr.
+        CursorThemeCache cache;
+        cache.setSearchPathsOverride({iconRoot.path().toStdString()});
+        const CursorBitmap* inherited = cache.resolve("child-theme", 24, 1u);
+        QVERIFY(inherited != nullptr);
+        QVERIFY(inherited->isValid());
+        QVERIFY(inherited->fromXCursor);
+        QCOMPARE(inherited->width, 3);
+        QCOMPARE(inherited->rgbaPixels[0], std::uint8_t{0x40});
+
+        // Missing shape falls back via resolveOrFallback() to crisp built-in cursor (never null/square).
+        const CursorBitmap& missingFb = cache.resolveOrFallback("child-theme", 24, 9u /* text */);
+        QVERIFY(missingFb.isValid());
+        QVERIFY(!missingFb.fromXCursor);
+        QCOMPARE(missingFb.width, 24);
+        QCOMPARE(missingFb.height, 24);
+    }
+
+    // 6. Built-in crisp antialiased arrow & shape fallback rasterizer invariants.
+    {
+        const CursorBitmap arrow24 = rasterizeFallbackCursor(1u, 24, 42u);
+        QVERIFY(arrow24.isValid());
+        QVERIFY(!arrow24.fromXCursor);
+        QCOMPARE(arrow24.width, 24);
+        QCOMPARE(arrow24.height, 24);
+        QCOMPARE(arrow24.contentSerial, 42ULL);
+        QVERIFY(arrow24.hotspotX > 0 && arrow24.hotspotX < 8);
+        QVERIFY(arrow24.hotspotY > 0 && arrow24.hotspotY < 8);
+
+        auto alphaAt = [](const CursorBitmap& b, int x, int y) -> std::uint8_t {
+            return b.rgbaPixels[(static_cast<std::size_t>(y) * static_cast<std::size_t>(b.width)
+                                 + static_cast<std::size_t>(x))
+                                    * 4u
+                                + 3u];
+        };
+        // All four corners must be fully transparent (proves non-square arrow).
+        QCOMPARE(alphaAt(arrow24, 0, 0), std::uint8_t{0});
+        QCOMPARE(alphaAt(arrow24, 23, 0), std::uint8_t{0});
+        QCOMPARE(alphaAt(arrow24, 0, 23), std::uint8_t{0});
+        QCOMPARE(alphaAt(arrow24, 23, 23), std::uint8_t{0});
+
+        int whiteInteriorCount = 0;
+        int darkOutlineCount = 0;
+        int transparentCount = 0;
+        for (std::size_t i = 0; i < arrow24.rgbaPixels.size(); i += 4u) {
+            const std::uint8_t r = arrow24.rgbaPixels[i + 0u];
+            const std::uint8_t g = arrow24.rgbaPixels[i + 1u];
+            const std::uint8_t b = arrow24.rgbaPixels[i + 2u];
+            const std::uint8_t a = arrow24.rgbaPixels[i + 3u];
+            // Premultiplied alpha invariant.
+            QVERIFY(r <= a && g <= a && b <= a);
+            if (a == 0u) {
+                ++transparentCount;
+            } else if (a == 255u && r >= 245u && g >= 245u && b >= 245u) {
+                ++whiteInteriorCount;
+            } else if (a >= 200u && r <= 60u && g <= 60u && b <= 60u) {
+                ++darkOutlineCount;
+            }
+        }
+        QVERIFY(transparentCount > 200);
+        QVERIFY(whiteInteriorCount >= 40);
+        QVERIFY(darkOutlineCount >= 30);
+
+        // HiDPI 48x48 fallback scales dimensions and hotspot cleanly.
+        const CursorBitmap arrow48 = rasterizeFallbackCursor(1u, 48, 43u);
+        QVERIFY(arrow48.isValid());
+        QCOMPARE(arrow48.width, 48);
+        QCOMPARE(arrow48.height, 48);
+        QCOMPARE(alphaAt(arrow48, 0, 0), std::uint8_t{0});
+        QCOMPARE(alphaAt(arrow48, 47, 47), std::uint8_t{0});
+
+        // Distinct fallback shapes (text I-beam, crosshair, ew-resize) differ from default arrow and center hotspot.
+        const CursorBitmap ibeam = rasterizeFallbackCursor(9u, 24, 44u);
+        QVERIFY(ibeam.isValid());
+        QCOMPARE(ibeam.hotspotX, 12);
+        QCOMPARE(ibeam.hotspotY, 12);
+        QVERIFY(ibeam.rgbaPixels != arrow24.rgbaPixels);
+
+        const CursorBitmap ewResize = rasterizeFallbackCursor(26u, 24, 45u);
+        QVERIFY(ewResize.isValid());
+        QCOMPARE(ewResize.hotspotX, 12);
+        QCOMPARE(ewResize.hotspotY, 12);
+        QVERIFY(ewResize.rgbaPixels != arrow24.rgbaPixels);
+        QVERIFY(ewResize.rgbaPixels != ibeam.rgbaPixels);
+    }
+
+    // 7. copyOrScaleRgbaPremul bilinear resampling (upsample, downsample, and stride padding).
+    {
+        CursorBitmap src;
+        src.width = 2;
+        src.height = 2;
+        src.rgbaPixels = {
+            // (0,0)=red, (1,0)=green
+            255u,
+            0u,
+            0u,
+            255u,
+            0u,
+            255u,
+            0u,
+            255u,
+            // (0,1)=blue, (1,1)=white
+            0u,
+            0u,
+            255u,
+            255u,
+            255u,
+            255u,
+            255u,
+            255u,
+        };
+
+        // Upsample 2x2 -> 4x4 with padded stride (20 bytes/row instead of 16).
+        constexpr int upW = 4;
+        constexpr int upH = 4;
+        constexpr int upStride = 20;
+        std::vector<std::uint8_t> upBuf(static_cast<std::size_t>(upH * upStride), 0xCDu);
+        copyOrScaleRgbaPremul(src.rgbaPixels.data(), src.width, src.height, upBuf.data(), upW, upH, upStride);
+
+        // Corners clamp near source corners (exact center-mapped bilinear values).
+        // For x=0: sx = 0.5*2/4 - 0.5 = -0.25 -> clamped to 0.0 -> (0,0) red.
+        QCOMPARE(upBuf[0], std::uint8_t{255});
+        QCOMPARE(upBuf[1], std::uint8_t{0});
+        QCOMPARE(upBuf[2], std::uint8_t{0});
+        QCOMPARE(upBuf[3], std::uint8_t{255});
+        // Interior pixel (1,1): sx = 1.5*0.5 - 0.5 = 0.25, sy = 0.25.
+        // R = 0.5625*255 + 0.0625*255 = 159.375 -> 159, G = 0.1875*255 + 0.0625*255 = 63.75 -> 64,
+        // B = 0.1875*255 + 0.0625*255 = 63.75 -> 64, A = 255.
+        const std::uint8_t* p11 = upBuf.data() + upStride + 4;
+        QCOMPARE(p11[0], std::uint8_t{159});
+        QCOMPARE(p11[1], std::uint8_t{64});
+        QCOMPARE(p11[2], std::uint8_t{64});
+        QCOMPARE(p11[3], std::uint8_t{255});
+        // Stride padding sentinel bytes remain untouched.
+        for (int y = 0; y < upH; ++y) {
+            for (int pad = upW * 4; pad < upStride; ++pad) {
+                QCOMPARE(upBuf[static_cast<std::size_t>(y * upStride + pad)], std::uint8_t{0xCD});
+            }
+        }
+
+        // Downsample 2x2 -> 1x1 averages all four texels: R=128, G=128, B=128, A=255.
+        std::vector<std::uint8_t> downBuf(8u, 0xEFu);
+        copyOrScaleRgbaPremul(src.rgbaPixels.data(), src.width, src.height, downBuf.data(), 1, 1, 8);
+        QCOMPARE(downBuf[0], std::uint8_t{128});
+        QCOMPARE(downBuf[1], std::uint8_t{128});
+        QCOMPARE(downBuf[2], std::uint8_t{128});
+        QCOMPARE(downBuf[3], std::uint8_t{255});
+        QCOMPARE(downBuf[4], std::uint8_t{0xEF});
+    }
+
+    // 8. XCURSOR_PATH, XCURSOR_THEME, XCURSOR_SIZE resolution and live theme-switch damage.
+    {
+        struct ScopedCursorEnv
+        {
+            struct SavedVar
+            {
+                const char* name;
+                bool had = false;
+                QByteArray value;
+            };
+            std::vector<SavedVar> saved;
+
+            void set(const char* name, const QByteArray& val)
+            {
+                saveOnce(name);
+                qputenv(name, val);
+            }
+            void unset(const char* name)
+            {
+                saveOnce(name);
+                qunsetenv(name);
+            }
+            void saveOnce(const char* name)
+            {
+                for (const SavedVar& s : saved) {
+                    if (std::strcmp(s.name, name) == 0) {
+                        return;
+                    }
+                }
+                SavedVar v{name, qEnvironmentVariableIsSet(name), qgetenv(name)};
+                saved.push_back(std::move(v));
+            }
+            ~ScopedCursorEnv()
+            {
+                for (const SavedVar& s : saved) {
+                    if (s.had) {
+                        qputenv(s.name, s.value);
+                    } else {
+                        qunsetenv(s.name);
+                    }
+                }
+            }
+        };
+
+        QTemporaryDir envRoot;
+        QVERIFY(envRoot.isValid());
+        const QString themeADir = envRoot.path() + QStringLiteral("/theme-alpha/cursors");
+        const QString themeBDir = envRoot.path() + QStringLiteral("/theme-beta/cursors");
+        QVERIFY(QDir().mkpath(themeADir));
+        QVERIFY(QDir().mkpath(themeBDir));
+
+        const std::vector<std::uint8_t> alphaXcur = buildMultiSizeXcursor({
+            {24u, 24u, 24u, 4u, 4u, 0xFF102030u},
+            {36u, 36u, 36u, 6u, 6u, 0xFF204060u},
+        });
+        const std::vector<std::uint8_t> betaXcur = buildMultiSizeXcursor({
+            {24u, 24u, 24u, 4u, 4u, 0xFFA0B0C0u},
+        });
+        {
+            QFile fa(themeADir + QStringLiteral("/left_ptr"));
+            QVERIFY(fa.open(QIODevice::WriteOnly));
+            fa.write(reinterpret_cast<const char*>(alphaXcur.data()), static_cast<qint64>(alphaXcur.size()));
+            QFile fb(themeBDir + QStringLiteral("/left_ptr"));
+            QVERIFY(fb.open(QIODevice::WriteOnly));
+            fb.write(reinterpret_cast<const char*>(betaXcur.data()), static_cast<qint64>(betaXcur.size()));
+        }
+
+        ScopedCursorEnv curEnv;
+        curEnv.set("XCURSOR_PATH", envRoot.path().toUtf8());
+        curEnv.set("XCURSOR_THEME", QByteArrayLiteral("theme-alpha"));
+        curEnv.set("XCURSOR_SIZE", QByteArrayLiteral("36"));
+
+        // Default CursorThemeCache resolves XCURSOR_PATH without search path override.
+        CursorThemeCache envCache;
+        const CursorBitmap* envBmp = envCache.resolve("theme-alpha", 36, 1u);
+        QVERIFY(envBmp != nullptr);
+        QVERIFY(envBmp->isValid());
+        QCOMPARE(envBmp->width, 36);
+        QCOMPARE(envBmp->rgbaPixels[0], std::uint8_t{0x20});
+
+        // Compositor inherits XCURSOR_THEME and XCURSOR_SIZE when CursorConfig.sizeExplicit is false.
+        ScopedTestEnv rtEnv;
+        QVERIFY(rtEnv.tempDir.isValid());
+        Compositor comp;
+        OutputSpec spec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-xcur-env"));
+        OutputId outId;
+        comp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold&) {
+            outId = id;
+        });
+        QVERIFY(outId.isValid());
+
+        comp.setCursorConfig(CursorConfig{});
+        QCOMPARE(comp.effectiveCursorBaseSize(), 36);
+        comp.injectPointerMotionAbsolute(10, 80.0, 80.0);
+        comp.input().cursorState().shape = 1u;
+        comp.notifyCursorChanged(/*ensureVisible=*/true);
+        QCOMPARE(comp.softwareCursor().width, 36);
+        QCOMPARE(comp.softwareCursor().height, 36);
+
+        // Switching to explicit size 24 overrides XCURSOR_SIZE=36 and updates cursor size and serial.
+        const std::uint64_t serialAt36 = comp.softwareCursor().spriteSerial;
+        CursorConfig cfgAlpha24;
+        cfgAlpha24.theme = "theme-alpha";
+        cfgAlpha24.size = 24;
+        cfgAlpha24.sizeExplicit = true;
+        comp.setCursorConfig(cfgAlpha24);
+        QCOMPARE(comp.effectiveCursorBaseSize(), 24);
+        QCOMPARE(comp.softwareCursor().width, 24);
+        QCOMPARE(comp.softwareCursor().height, 24);
+        QVERIFY(comp.softwareCursor().spriteSerial != serialAt36);
+
+        // Switching to theme-beta (identical 24x24 size and (4,4) hotspot) must emit damage and bump spriteSerial.
+        OutputDamageRing* ring = comp.outputDamageRing(outId);
+        QVERIFY(ring != nullptr);
+        ring->commitFrame(1u);
+        QVERIFY(!ring->hasCurrentDamage());
+        const std::uint64_t serialAlpha24 = comp.softwareCursor().spriteSerial;
+
+        CursorConfig cfgBeta24 = cfgAlpha24;
+        cfgBeta24.theme = "theme-beta";
+        comp.setCursorConfig(cfgBeta24);
+        QCOMPARE(comp.softwareCursor().width, 24);
+        QCOMPARE(comp.softwareCursor().height, 24);
+        QCOMPARE(comp.softwareCursor().hotspotX, 4);
+        QCOMPARE(comp.softwareCursor().hotspotY, 4);
+        QVERIFY(comp.softwareCursor().spriteSerial != serialAlpha24);
+        QVERIFY(ring->hasCurrentDamage());
+        comp.shutdown();
     }
 }
 

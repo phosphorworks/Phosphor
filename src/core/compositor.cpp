@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <utility>
 
@@ -513,10 +514,8 @@ void Compositor::shutdown()
     m_hwCursorCachedSurface = SurfaceId{};
     m_hwCursorCachedSurfaceSerial = 0;
     m_hwCursorCachedFallback = false;
-    m_hwCursorCachedThemeBitmap = false;
-    m_hwCursorCachedTheme.clear();
-    m_hwCursorCachedThemeSize = 0;
-    m_hwCursorCachedThemeShape = 0;
+    m_hwCursorCachedSpriteBitmap = false;
+    m_hwCursorCachedSpriteSerial = 0;
     m_hwCursorValid = false;
     m_pointerForceSwCursorOutputs.clear();
     m_pointerActiveTrailOutputs.clear();
@@ -3508,10 +3507,11 @@ RectI Compositor::scaledCursorLogicalRect(const SoftwareCursorState& cursor) con
 void Compositor::setSoftwareCursor(const SoftwareCursorState& cursor) noexcept
 {
     const bool bothHidden = !m_cursor.visible && !cursor.visible;
-    const bool identical = (m_cursor.visible == cursor.visible && m_cursor.surface == cursor.surface
-                            && m_cursor.logicalX == cursor.logicalX && m_cursor.logicalY == cursor.logicalY
-                            && m_cursor.hotspotX == cursor.hotspotX && m_cursor.hotspotY == cursor.hotspotY
-                            && m_cursor.width == cursor.width && m_cursor.height == cursor.height);
+    const bool identical =
+        (m_cursor.visible == cursor.visible && m_cursor.surface == cursor.surface && m_cursor.shape == cursor.shape
+         && m_cursor.spriteSerial == cursor.spriteSerial && m_cursor.logicalX == cursor.logicalX
+         && m_cursor.logicalY == cursor.logicalY && m_cursor.hotspotX == cursor.hotspotX
+         && m_cursor.hotspotY == cursor.hotspotY && m_cursor.width == cursor.width && m_cursor.height == cursor.height);
     if (bothHidden || identical) {
         m_cursor = cursor;
         return;
@@ -4700,7 +4700,8 @@ void Compositor::syncBackendHardwareCursor()
                                 m_hwCursorCachedSurface = m_cursor.surface;
                                 m_hwCursorCachedSurfaceSerial = csh->committed.contentSerial;
                                 m_hwCursorCachedFallback = false;
-                                m_hwCursorCachedThemeBitmap = false;
+                                m_hwCursorCachedSpriteBitmap = false;
+                                m_hwCursorCachedSpriteSerial = 0;
                                 m_hwCursorValid = true;
                                 ++m_hwCursorContentSerial;
                                 pixelsUsable = true;
@@ -4713,74 +4714,79 @@ void Compositor::syncBackendHardwareCursor()
         if (!pixelsUsable) {
             m_hwCursorValid = false;
         }
-    } else {
-        const PointerCursorState cs = effectiveCursorState();
-        const std::uint32_t shape =
-            (cs.shape != 0) ? cs.shape : static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
-        const CursorConfig& cursorCfg = m_input.cursorConfig();
-        const std::int32_t targetSize = std::clamp(cursorCfg.size, 16, 96);
-        const CursorBitmap* const themeBmp = m_cursorThemeCache.resolve(cursorCfg.theme, targetSize, shape);
-        const bool themeFits = themeBmp && themeBmp->isValid()
-            && static_cast<std::uint32_t>(themeBmp->width) <= maxCursorW
-            && static_cast<std::uint32_t>(themeBmp->height) <= maxCursorH;
-        if (themeFits) {
-            const bool cacheHit = m_hwCursorValid && m_hwCursorCachedThemeBitmap
-                && m_hwCursorCachedTheme == cursorCfg.theme && m_hwCursorCachedThemeSize == targetSize
-                && m_hwCursorCachedThemeShape == shape;
+    } else if (m_cursor.shape != 0) {
+        const CursorBitmap& spriteBmp = resolveCursorSprite(m_cursor.shape, 1.0);
+        const bool spriteFits = spriteBmp.isValid() && static_cast<std::uint32_t>(spriteBmp.width) <= maxCursorW
+            && static_cast<std::uint32_t>(spriteBmp.height) <= maxCursorH;
+        if (spriteFits) {
+            const bool cacheHit = m_hwCursorValid && m_hwCursorCachedSpriteBitmap
+                && m_hwCursorCachedSpriteSerial == spriteBmp.contentSerial && m_hwCursorWidth == spriteBmp.width
+                && m_hwCursorHeight == spriteBmp.height;
             if (!cacheHit) {
-                m_hwCursorPixels = themeBmp->rgbaPixels;
-                m_hwCursorWidth = themeBmp->width;
-                m_hwCursorHeight = themeBmp->height;
-                m_hwCursorStride = themeBmp->width * 4;
+                m_hwCursorPixels = spriteBmp.rgbaPixels;
+                m_hwCursorWidth = spriteBmp.width;
+                m_hwCursorHeight = spriteBmp.height;
+                m_hwCursorStride = spriteBmp.width * 4;
                 m_hwCursorCachedSurface = {};
                 m_hwCursorCachedSurfaceSerial = 0;
                 m_hwCursorCachedFallback = false;
-                m_hwCursorCachedThemeBitmap = true;
-                m_hwCursorCachedTheme = cursorCfg.theme;
-                m_hwCursorCachedThemeSize = targetSize;
-                m_hwCursorCachedThemeShape = shape;
+                m_hwCursorCachedSpriteBitmap = true;
+                m_hwCursorCachedSpriteSerial = spriteBmp.contentSerial;
                 m_hwCursorValid = true;
                 ++m_hwCursorContentSerial;
             }
             pixelsUsable = true;
         } else {
-            const std::int32_t w = std::clamp<std::int32_t>(m_cursor.width, 1, static_cast<std::int32_t>(maxCursorW));
-            const std::int32_t h = std::clamp<std::int32_t>(m_cursor.height, 1, static_cast<std::int32_t>(maxCursorH));
-            if (!m_hwCursorValid || !m_hwCursorCachedFallback || m_hwCursorWidth != w || m_hwCursorHeight != h) {
-                const std::int32_t dstStride = w * 4;
-                m_hwCursorPixels.resize(static_cast<std::size_t>(dstStride) * static_cast<std::size_t>(h));
-                const auto r = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[0], 0.0f, 1.0f) * 255.0f);
-                const auto g = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[1], 0.0f, 1.0f) * 255.0f);
-                const auto b = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[2], 0.0f, 1.0f) * 255.0f);
-                const auto a = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[3], 0.0f, 1.0f) * 255.0f);
-                for (std::size_t i = 0; i < m_hwCursorPixels.size(); i += 4) {
-                    m_hwCursorPixels[i + 0] = r;
-                    m_hwCursorPixels[i + 1] = g;
-                    m_hwCursorPixels[i + 2] = b;
-                    m_hwCursorPixels[i + 3] = a;
-                }
-                m_hwCursorWidth = w;
-                m_hwCursorHeight = h;
-                m_hwCursorStride = dstStride;
-                m_hwCursorCachedSurface = {};
-                m_hwCursorCachedSurfaceSerial = 0;
-                m_hwCursorCachedFallback = true;
-                m_hwCursorCachedThemeBitmap = false;
-                m_hwCursorValid = true;
-                ++m_hwCursorContentSerial;
-            }
-            pixelsUsable = true;
+            m_hwCursorValid = false;
         }
+    } else {
+        const std::int32_t w = std::clamp<std::int32_t>(m_cursor.width, 1, static_cast<std::int32_t>(maxCursorW));
+        const std::int32_t h = std::clamp<std::int32_t>(m_cursor.height, 1, static_cast<std::int32_t>(maxCursorH));
+        if (!m_hwCursorValid || !m_hwCursorCachedFallback || m_hwCursorWidth != w || m_hwCursorHeight != h) {
+            const std::int32_t dstStride = w * 4;
+            m_hwCursorPixels.resize(static_cast<std::size_t>(dstStride) * static_cast<std::size_t>(h));
+            const auto r = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[0], 0.0f, 1.0f) * 255.0f);
+            const auto g = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[1], 0.0f, 1.0f) * 255.0f);
+            const auto b = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[2], 0.0f, 1.0f) * 255.0f);
+            const auto a = static_cast<std::uint8_t>(std::clamp(m_cursor.fallbackColor[3], 0.0f, 1.0f) * 255.0f);
+            for (std::size_t i = 0; i < m_hwCursorPixels.size(); i += 4) {
+                m_hwCursorPixels[i + 0] = r;
+                m_hwCursorPixels[i + 1] = g;
+                m_hwCursorPixels[i + 2] = b;
+                m_hwCursorPixels[i + 3] = a;
+            }
+            m_hwCursorWidth = w;
+            m_hwCursorHeight = h;
+            m_hwCursorStride = dstStride;
+            m_hwCursorCachedSurface = {};
+            m_hwCursorCachedSurfaceSerial = 0;
+            m_hwCursorCachedFallback = true;
+            m_hwCursorCachedSpriteBitmap = false;
+            m_hwCursorCachedSpriteSerial = 0;
+            m_hwCursorValid = true;
+            ++m_hwCursorContentSerial;
+        }
+        pixelsUsable = true;
     }
 
     const bool forceSoftwareCursor = isCursorEffectivelySoftwareForced();
-    SoftwareCursorState hiddenCursorState = m_cursor;
+    SoftwareCursorState activeHwCursorState = m_cursor;
+    if (pixelsUsable && m_hwCursorCachedSpriteBitmap && !m_cursor.surface.isValid() && m_cursor.shape != 0) {
+        const CursorBitmap& spriteBmp = resolveCursorSprite(m_cursor.shape, 1.0);
+        if (spriteBmp.isValid()) {
+            activeHwCursorState.width = spriteBmp.width;
+            activeHwCursorState.height = spriteBmp.height;
+            activeHwCursorState.hotspotX = spriteBmp.hotspotX;
+            activeHwCursorState.hotspotY = spriteBmp.hotspotY;
+        }
+    }
+    SoftwareCursorState hiddenCursorState = activeHwCursorState;
     hiddenCursorState.visible = false;
 
     bool allEnabledUseHwCursor = !forceSoftwareCursor && !m_outputs.empty();
     for (const OutputId oid : m_outputs.ids()) {
         const bool outputForceSw = isCursorEffectivelySoftwareForced(oid);
-        const SoftwareCursorState& hwCursorState = outputForceSw ? hiddenCursorState : m_cursor;
+        const SoftwareCursorState& hwCursorState = outputForceSw ? hiddenCursorState : activeHwCursorState;
         const std::uint8_t* const pixelPtr = (!outputForceSw && pixelsUsable) ? m_hwCursorPixels.data() : nullptr;
         const std::int32_t pW = (!outputForceSw && pixelsUsable) ? m_hwCursorWidth : 0;
         const std::int32_t pH = (!outputForceSw && pixelsUsable) ? m_hwCursorHeight : 0;
@@ -5003,12 +5009,19 @@ void Compositor::setFocusConfig(const FocusConfig& config)
 void Compositor::setCursorConfig(const CursorConfig& config)
 {
     const CursorConfig prev = m_input.cursorConfig();
+    const std::int32_t prevEffectiveSize = effectiveCursorBaseSize();
     m_input.setCursorConfig(config);
     const CursorConfig& cur = m_input.cursorConfig();
-    if (prev.theme != cur.theme || prev.size != cur.size) {
+    const std::int32_t nextEffectiveSize = effectiveCursorBaseSize();
+    const bool appearanceChanged = (prev.theme != cur.theme || prevEffectiveSize != nextEffectiveSize);
+    if (appearanceChanged) {
         m_cursorThemeCache.clear();
-        m_hwCursorCachedThemeBitmap = false;
+        m_hwCursorCachedSpriteBitmap = false;
+        m_hwCursorCachedSpriteSerial = 0;
         m_hwCursorValid = false;
+        if (m_cursor.visible && m_cursor.width > 0 && m_cursor.height > 0) {
+            damageGlobalRect(scaledCursorLogicalRect(m_cursor));
+        }
     }
     bool visibilityChanged = false;
     if (!cur.hideWhenTyping && m_cursorHiddenByTyping) {
@@ -5025,7 +5038,7 @@ void Compositor::setCursorConfig(const CursorConfig& config)
         m_shakeDistance = 0.0;
         damageAllOutputs();
     }
-    if (prev != cur || visibilityChanged) {
+    if (prev != cur || appearanceChanged || visibilityChanged) {
         notifyCursorChanged();
         syncBackendHardwareCursor();
     }
@@ -5560,26 +5573,83 @@ bool Compositor::isCursorEffectivelySoftwareForced(OutputId outputId) const noex
     return false;
 }
 
-void Compositor::resolveDefaultCursorMetrics(std::uint32_t shape, std::int32_t& outW, std::int32_t& outH,
-                                             std::int32_t& outHotX, std::int32_t& outHotY) noexcept
+std::int32_t Compositor::effectiveCursorBaseSize() const noexcept
+{
+    if (!m_input.cursorConfig().sizeExplicit) {
+        if (const char* envSize = std::getenv("XCURSOR_SIZE"); envSize && envSize[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(envSize, &end, 10);
+            if (end != envSize && *end == '\0' && parsed > 0) {
+                return std::clamp<std::int32_t>(static_cast<std::int32_t>(parsed), 16, 96);
+            }
+        }
+    }
+    return std::clamp(m_input.cursorConfig().size, 16, 96);
+}
+
+double Compositor::outputScaleAtPointer() const noexcept
+{
+    const std::int32_t px = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
+    const std::int32_t py = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
+    double bestScale = 1.0;
+    bool foundContaining = false;
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (!oh.enabled || !oh.powerOn) {
+            return;
+        }
+        const double sc = (std::isfinite(oh.fractionalScale) && oh.fractionalScale > 0.01) ? oh.fractionalScale : 1.0;
+        if (oh.logicalGeometry.contains(px, py)) {
+            bestScale = sc;
+            foundContaining = true;
+        } else if (!foundContaining && sc > bestScale) {
+            bestScale = sc;
+        }
+    });
+    return bestScale;
+}
+
+const CursorBitmap& Compositor::resolveCursorSprite(std::uint32_t shape, double outputScale) const
 {
     const CursorConfig& cfg = m_input.cursorConfig();
-    const std::int32_t targetSize = std::clamp(cfg.size, 16, 96);
-    const std::uint32_t effectiveShape =
-        (shape != 0) ? shape : static_cast<std::uint32_t>(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    const std::int32_t baseSize = effectiveCursorBaseSize();
+    const double effScale = (std::isfinite(outputScale) && outputScale > 0.01) ? outputScale : 1.0;
+    const std::int32_t targetSize = std::clamp<std::int32_t>(
+        static_cast<std::int32_t>(std::lround(baseSize * effScale)), kMinCursorSize, kMaxCursorSize);
+    return m_cursorThemeCache.resolveOrFallback(cfg.theme, targetSize, normalizeCursorShape(shape));
+}
+
+void Compositor::resolveDefaultCursorMetrics(std::uint32_t shape, std::int32_t& outW, std::int32_t& outH,
+                                             std::int32_t& outHotX, std::int32_t& outHotY,
+                                             std::uint64_t& outSpriteSerial) noexcept
+{
+    const std::int32_t baseSize = effectiveCursorBaseSize();
+    const double effScale = outputScaleAtPointer();
+    const std::uint32_t effectiveShape = normalizeCursorShape(shape);
     try {
-        if (const CursorBitmap* const bmp = m_cursorThemeCache.resolve(cfg.theme, targetSize, effectiveShape);
-            bmp && bmp->isValid()) {
-            outW = bmp->width;
-            outH = bmp->height;
-            outHotX = bmp->hotspotX;
-            outHotY = bmp->hotspotY;
+        const CursorBitmap& bmp = resolveCursorSprite(effectiveShape, effScale);
+        if (bmp.isValid()) {
+            double imgScale = 1.0;
+            if (!bmp.fromXCursor) {
+                imgScale = effScale;
+            } else if (effScale > 1.001 && bmp.nominalSize > static_cast<std::uint32_t>(baseSize)) {
+                imgScale = static_cast<double>(bmp.nominalSize) / static_cast<double>(baseSize);
+            }
+            outW = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(bmp.width / imgScale)));
+            outH = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(bmp.height / imgScale)));
+            outHotX =
+                std::clamp<std::int32_t>(static_cast<std::int32_t>(std::lround(bmp.hotspotX / imgScale)), 0, outW);
+            outHotY =
+                std::clamp<std::int32_t>(static_cast<std::int32_t>(std::lround(bmp.hotspotY / imgScale)), 0, outH);
+            outSpriteSerial = bmp.contentSerial;
             return;
         }
     } catch (...) {
     }
-    outW = targetSize;
-    outH = targetSize;
+    outW = baseSize;
+    outH = baseSize;
+    outHotX = 0;
+    outHotY = 0;
+    outSpriteSerial = 0;
 }
 
 void Compositor::setFocusPolicy(FocusPolicy policy) noexcept
@@ -6239,15 +6309,18 @@ void Compositor::notifyCursorChanged(bool ensureVisible) noexcept
     }
     sw.logicalX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
     sw.logicalY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
-    sw.hotspotX = cs.hotspotX;
-    sw.hotspotY = cs.hotspotY;
     if (hasMappedSurface) {
         sw.surface = cs.surface;
+        sw.shape = 0;
+        sw.spriteSerial = 0;
+        sw.hotspotX = cs.hotspotX;
+        sw.hotspotY = cs.hotspotY;
         sw.width = std::max<std::int32_t>(1, cursorSh->committed.surfaceWidth);
         sw.height = std::max<std::int32_t>(1, cursorSh->committed.surfaceHeight);
     } else {
         sw.surface = SurfaceId{};
-        resolveDefaultCursorMetrics(cs.shape, sw.width, sw.height, sw.hotspotX, sw.hotspotY);
+        sw.shape = normalizeCursorShape(cs.shape);
+        resolveDefaultCursorMetrics(sw.shape, sw.width, sw.height, sw.hotspotX, sw.hotspotY, sw.spriteSerial);
     }
     setSoftwareCursor(sw);
     m_extImageCopyCapture.onCursorUpdated();
@@ -6273,17 +6346,20 @@ void Compositor::syncSoftwareCursorPosition() noexcept
     sw.logicalX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
     sw.logicalY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
     const PointerCursorState cs = effectiveCursorState();
-    sw.hotspotX = cs.hotspotX;
-    sw.hotspotY = cs.hotspotY;
     if (cs.hasSurface && cs.surface.isValid()) {
         sw.surface = cs.surface;
+        sw.shape = 0;
+        sw.spriteSerial = 0;
+        sw.hotspotX = cs.hotspotX;
+        sw.hotspotY = cs.hotspotY;
         if (const SurfaceHot* sh = m_surfaces.hot(cs.surface); sh && sh->committed.mapped) {
             sw.width = std::max<std::int32_t>(1, sh->committed.surfaceWidth);
             sw.height = std::max<std::int32_t>(1, sh->committed.surfaceHeight);
         }
-    } else {
+    } else if (m_cursor.shape != 0 || !m_cursor.visible) {
         sw.surface = SurfaceId{};
-        resolveDefaultCursorMetrics(cs.shape, sw.width, sw.height, sw.hotspotX, sw.hotspotY);
+        sw.shape = normalizeCursorShape(cs.shape);
+        resolveDefaultCursorMetrics(sw.shape, sw.width, sw.height, sw.hotspotX, sw.hotspotY, sw.spriteSerial);
     }
     setSoftwareCursor(sw);
 }

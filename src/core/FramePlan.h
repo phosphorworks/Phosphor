@@ -54,7 +54,10 @@ struct SoftwareCursorState
     std::int32_t hotspotY = 0;
     std::int32_t width = 16;
     std::int32_t height = 16;
-    SurfaceId surface; ///< Optional client cursor surface; built-in fallback when invalid
+    SurfaceId
+        surface; ///< Optional client cursor surface. Falls back to compositor sprite or solid swatch when invalid.
+    std::uint32_t shape = 0; ///< Non-zero wp_cursor_shape_device_v1 shape (1..34) for compositor sprite
+    std::uint64_t spriteSerial = 0; ///< Content serial of the resolved compositor sprite for damage tracking
     std::array<float, 4> fallbackColor{1.0f, 1.0f, 1.0f, 1.0f};
     bool visible = false;
 };
@@ -71,6 +74,7 @@ enum class DrawOpKind : std::uint8_t {
     FullscreenTransitionPass = 8,
     PointerTrailPass = 9,
     Quad3D = 10,
+    CursorSprite = 11,
 };
 
 [[nodiscard]] constexpr bool isCustomShaderDrawOp(DrawOpKind op) noexcept
@@ -358,6 +362,8 @@ struct QuadDrawItem
     BufferId buffer;
     std::uint32_t offscreenTargetId = 0; ///< Non-zero for DrawOpKind::OffscreenTexture
     std::uint64_t externalTextureId = 0; ///< Non-zero for DrawOpKind::ExternalTexture
+    std::uint32_t cursorShape =
+        0; ///< Non-zero wp_cursor_shape_device_v1 shape (1..34) for CursorSprite/PointerTrailPass
 
     /// Destination rectangle in output framebuffer pixels (top-left origin).
     RectI dstPixels;

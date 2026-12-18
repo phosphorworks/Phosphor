@@ -991,6 +991,60 @@ void Phase8DrmTest::testHardwareCursorTestOnlyFallbackAndShmRelease()
     kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 510'000'000ULL, 2});
     QVERIFY(drm->dispatchPageFlips());
 
+    // 2c. Compositor shape cursor with no on-disk XCursor theme uploads built-in crisp arrow fallback (not a white
+    // square).
+    {
+        CursorConfig curCfg;
+        curCfg.size = 24;
+        curCfg.sizeExplicit = true;
+        comp.setCursorConfig(curCfg);
+        comp.cursorThemeCache().setSearchPathsOverride({});
+        comp.input().setPointerPosition(105.0, 123.0);
+        comp.input().cursorState().hasSurface = false;
+        comp.input().cursorState().surface = SurfaceId{};
+        comp.input().cursorState().shape = 1u; // default arrow
+        comp.notifyCursorChanged(/*ensureVisible=*/true);
+        comp.syncBackendHardwareCursor();
+        QVERIFY(comp.backend()->usesHardwareCursor(oid));
+        QVERIFY(kmsOut->cursorFbId != 0);
+        const CursorBitmap& expectedArrow = comp.resolveCursorSprite(1u, 1.0);
+        QCOMPARE(kmsOut->cursorHotspotX, expectedArrow.hotspotX);
+        QCOMPARE(kmsOut->cursorHotspotY, expectedArrow.hotspotY);
+
+        const KmsDumbBuffer* activeBuf = nullptr;
+        for (const KmsDumbBuffer& b : kmsOut->cursorBuffers) {
+            if (b.fbId == kmsOut->cursorFbId && b.mapped) {
+                activeBuf = &b;
+                break;
+            }
+        }
+        QVERIFY(activeBuf != nullptr);
+        // Top-left corner (0, 0) in ARGB8888 (little-endian BGRA) must be transparent.
+        QCOMPARE(activeBuf->mapped[3], std::uint8_t{0});
+        int hwWhitePx = 0;
+        int hwOutlinePx = 0;
+        for (int y = 0; y < expectedArrow.height; ++y) {
+            const std::uint8_t* row = activeBuf->mapped + static_cast<std::ptrdiff_t>(y) * activeBuf->pitch;
+            for (int x = 0; x < expectedArrow.width; ++x) {
+                const std::uint8_t b = row[x * 4 + 0];
+                const std::uint8_t g = row[x * 4 + 1];
+                const std::uint8_t r = row[x * 4 + 2];
+                const std::uint8_t a = row[x * 4 + 3];
+                if (a == 255u && r >= 245u && g >= 245u && b >= 245u) {
+                    ++hwWhitePx;
+                } else if (a >= 200u && r <= 60u && g <= 60u && b <= 60u) {
+                    ++hwOutlinePx;
+                }
+            }
+        }
+        QVERIFY(hwWhitePx >= 40);
+        QVERIFY(hwOutlinePx >= 30);
+
+        comp.backend()->flushHardwareCursor(oid);
+        kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 515'000'000ULL, 3});
+        QVERIFY(drm->dispatchPageFlips());
+    }
+
     // 3. Client SHM cursor surface releases its wl_buffer once hardware cursor copies pixels.
     wl_display* const cDisp = wl_display_connect(comp.display().socketName().c_str());
     QVERIFY(cDisp != nullptr);

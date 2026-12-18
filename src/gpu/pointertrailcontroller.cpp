@@ -1043,6 +1043,7 @@ void PointerTrailController::augmentOutputPlan(const Compositor& compositor, Out
     QRectF cursorRectPx;
     SurfaceId cursorSurface;
     BufferId cursorBuffer;
+    std::uint32_t cursorShape = 0;
     bool hasCursorSprite = false;
     if (cur.visible && cur.width > 0 && cur.height > 0) {
         double cx = 0.0;
@@ -1062,6 +1063,9 @@ void PointerTrailController::augmentOutputPlan(const Compositor& compositor, Out
                 cursorBuffer = csh->committed.buffer;
                 hasCursorSprite = true;
             }
+        } else if (cur.shape != 0) {
+            cursorShape = cur.shape;
+            hasCursorSprite = true;
         }
     }
 
@@ -1167,6 +1171,7 @@ void PointerTrailController::augmentOutputPlan(const Compositor& compositor, Out
         if (stageNeedsSprite) {
             item.surface = cursorSurface;
             item.buffer = cursorBuffer;
+            item.cursorShape = cursorShape;
         }
 
         if (stage.effect.layer == PhosphorPointerShaders::PointerShaderEffect::Layer::Above) {

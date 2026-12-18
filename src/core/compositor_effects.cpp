@@ -4328,8 +4328,8 @@ void Compositor::populatePlanAccessibilityFields(const OutputHot& oh, OutputFram
 void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh,
                                           OutputFramePlan& outPass) const noexcept
 {
-    const bool hwCursor =
-        !isCursorEffectivelySoftwareForced(outputId) && m_backend && m_backend->usesHardwareCursor(outputId);
+    const bool hwCursor = !outPass.isOffscreenCapture && !isCursorEffectivelySoftwareForced(outputId) && m_backend
+        && m_backend->usesHardwareCursor(outputId);
     if (hwCursor || !m_cursor.visible || m_cursor.width <= 0 || m_cursor.height <= 0) {
         return;
     }
@@ -4375,10 +4375,16 @@ void Compositor::appendSoftwareCursorDraw(OutputId outputId, const OutputHot& oh
                     }
                 }
             }
+        } else if (m_cursor.shape != 0) {
+            cursorItem.op = DrawOpKind::CursorSprite;
+            cursorItem.cursorShape = m_cursor.shape;
         } else {
             cursorItem.op = DrawOpKind::SolidRect;
             cursorItem.colorRgba = m_cursor.fallbackColor;
         }
+    } else if (m_cursor.shape != 0) {
+        cursorItem.op = DrawOpKind::CursorSprite;
+        cursorItem.cursorShape = m_cursor.shape;
     } else {
         cursorItem.op = DrawOpKind::SolidRect;
         cursorItem.colorRgba = m_cursor.fallbackColor;

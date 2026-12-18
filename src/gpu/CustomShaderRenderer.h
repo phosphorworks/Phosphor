@@ -46,6 +46,9 @@ struct CustomTextureLookup
     bool (*resolveStaticBackdrop)(void* userData, QRhiTexture** outTex, QRhiSampler** outSampler) = nullptr;
     /// Resolve the output's shared Dual-Kawase blurred backdrop texture for Tier 1 lifted glass packs.
     bool (*resolveSharedBlurredBackdrop)(void* userData, QRhiTexture** outTex, QRhiSampler** outSampler) = nullptr;
+    /// Resolve a compositor-managed XCursor or fallback cursor sprite texture for PointerTrailPass.
+    bool (*resolveCursorSprite)(void* userData, std::uint32_t shape, double scale, QRhiTexture** outTex,
+                                QRhiSampler** outSampler) = nullptr;
 };
 
 /// Pipeline cache key for single-pass custom shaders.
@@ -248,7 +251,7 @@ private:
                          QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
                          std::uint64_t frameSerial);
     void resolveSlotTextures(const QuadDrawItem& item, const CustomShaderDrawData& data,
-                             const CustomTextureLookup& texLookup, std::uint64_t frameSerial,
+                             const CustomTextureLookup& texLookup, double planScale, std::uint64_t frameSerial,
                              QRhiTexture* outUserTex[4], QRhiSampler* outUserSamplers[4],
                              std::array<QSize, 4>& outTexSizes, QRhiTexture*& outBackdropTex,
                              QRhiSampler*& outBackdropSampler, QRhiTexture*& outSharedBlurTex,

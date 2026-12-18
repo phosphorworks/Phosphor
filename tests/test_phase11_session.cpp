@@ -1542,6 +1542,39 @@ private Q_SLOTS:
         QCOMPARE(serialized.value(QStringLiteral("cursor")).toMap().value(QStringLiteral("size")).toInt(), 32);
         QCOMPARE(serialized.value(QStringLiteral("input")).toMap().value(QStringLiteral("devices")).toList().size(), 1);
 
+        // Omitting cursor.size in JSON keeps sizeExplicit=false so XCURSOR_SIZE is honored across applyTo().
+        {
+            const bool hadEnvSize = qEnvironmentVariableIsSet("XCURSOR_SIZE");
+            const QByteArray prevEnvSize = qgetenv("XCURSOR_SIZE");
+            auto restoreEnv = qScopeGuard([&]() {
+                if (hadEnvSize) {
+                    qputenv("XCURSOR_SIZE", prevEnvSize);
+                } else {
+                    qunsetenv("XCURSOR_SIZE");
+                }
+            });
+            qputenv("XCURSOR_SIZE", QByteArrayLiteral("36"));
+
+            const QString cfgPathEnv = dir.filePath(QStringLiteral("tier2-cursor-env.json"));
+            QVERIFY(writeTextFile(cfgPathEnv, R"json({"cursor": {"theme": "Adwaita"}})json"));
+            PhosphorConfigManager cfgEnv(cfgPathEnv);
+            QVERIFY(cfgEnv.reload());
+            cfgEnv.applyTo(comp, nullptr, &mgr);
+            QCOMPARE(comp.input().cursorConfig().sizeExplicit, false);
+            QCOMPARE(comp.effectiveCursorBaseSize(), 36);
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("XCURSOR_SIZE")), QStringLiteral("36"));
+
+            // Explicit cursor.size=24 in JSON overrides XCURSOR_SIZE=36.
+            const QString cfgPathExplicit24 = dir.filePath(QStringLiteral("tier2-cursor-24.json"));
+            QVERIFY(writeTextFile(cfgPathExplicit24, R"json({"cursor": {"theme": "Adwaita", "size": 24}})json"));
+            PhosphorConfigManager cfgExp24(cfgPathExplicit24);
+            QVERIFY(cfgExp24.reload());
+            cfgExp24.applyTo(comp, nullptr, &mgr);
+            QCOMPARE(comp.input().cursorConfig().sizeExplicit, true);
+            QCOMPARE(comp.effectiveCursorBaseSize(), 24);
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("XCURSOR_SIZE")), QStringLiteral("24"));
+        }
+
         // Tier 2B: binds (actions, flags, submap, mouse/wheel) + top-level switches + BindsIpcTarget submap RPC.
         const QString cfgPath3 = dir.filePath(QStringLiteral("tier2-binds.json"));
         QVERIFY(writeTextFile(cfgPath3,

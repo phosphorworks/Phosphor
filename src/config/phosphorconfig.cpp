@@ -979,7 +979,9 @@ bool PhosphorConfigManager::reload()
             next.cursor.theme = curObj.value(QLatin1String("theme")).toString().trimmed().toStdString();
         }
         if (curObj.contains(QLatin1String("size"))) {
-            (void)parseClampedInt(curObj.value(QLatin1String("size")), 16, 96, next.cursor.size);
+            if (parseClampedInt(curObj.value(QLatin1String("size")), 16, 96, next.cursor.size)) {
+                next.cursor.sizeExplicit = true;
+            }
         }
         if (curObj.contains(QLatin1String("hideAfterInactiveMs"))) {
             std::int32_t ms = 0;
@@ -2391,7 +2393,8 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         session->setLockBeforeSleep(m_data.lockBeforeSleep);
         session->setIdleLockTimeoutSec(m_data.idleLockTimeoutSec);
         session->setIdleDpmsTimeoutSec(m_data.idleDpmsTimeoutSec);
-        session->setCursorEnvironment(QString::fromStdString(m_data.cursor.theme), m_data.cursor.size);
+        session->setCursorEnvironment(QString::fromStdString(m_data.cursor.theme),
+                                      compositor.effectiveCursorBaseSize());
         session->syncAppearanceEnvironment();
         session->setExtraEnvironment(m_data.startup.environment);
         session->setStartupCommands(m_data.startup.execOnce, m_data.startup.execOnReload);
