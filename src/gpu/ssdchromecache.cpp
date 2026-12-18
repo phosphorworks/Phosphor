@@ -11,9 +11,11 @@
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QIcon>
+#include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPolygonF>
 #include <QSvgRenderer>
 
 #include <algorithm>
@@ -123,8 +125,21 @@ namespace {
     return true;
 }
 
-void drawWindowButtonGlyph(QPainter& p, SsdButton btn, const QRectF& rect, const QColor& glyphColor,
-                           const QColor& hoverFill, bool hovered, bool pressed, float focusFade,
+[[nodiscard]] QColor withAlpha(const QColor& c, qreal alpha) noexcept
+{
+    QColor out = c;
+    out.setAlphaF(static_cast<float>(std::clamp<qreal>(alpha, 0.0, 1.0)));
+    return out;
+}
+
+[[nodiscard]] bool isDarkSurface(const QColor& c) noexcept
+{
+    const double luma = 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF();
+    return luma < 0.5;
+}
+
+void drawWindowButtonGlyph(QPainter& p, SsdButton btn, const QRectF& rect, bool hovered, bool pressed, float focusFade,
+                           bool isCompactBar, bool isDark, bool maximized, bool pinned, bool shaded,
                            const DecorationStyle& style, const DecorationThemePack* themePack)
 {
     p.save();
@@ -161,31 +176,250 @@ void drawWindowButtonGlyph(QPainter& p, SsdButton btn, const QRectF& rect, const
         }
     }
 
-    if (hovered || pressed) {
-        p.setPen(Qt::NoPen);
-        p.setBrush(hoverFill);
-        p.drawRoundedRect(rect, 10.0, 10.0);
+    const QColor textCol = colorFromRgba(style.textColor);
+    const QColor mutedCol = colorFromRgba(style.mutedTextColor);
+    const QColor accentCol = colorFromRgba(style.accentColor);
+    const QColor dangerCol = colorFromRgba(style.dangerColor);
+    const QColor inkCol = colorFromRgba(style.inkColor);
+    const QColor hoverFill = colorFromRgba(style.hoverFillColor);
+
+    const bool isClose = (btn == SsdButton::Close);
+    const bool isActiveToggle = (btn == SsdButton::Pin && pinned) || (btn == SsdButton::Shade && shaded);
+
+    // WindowButton.qml: quiet at rest. Neutral Theme.hover on non-close, Theme.danger tint on close hover/press only.
+    QColor bgFill(Qt::transparent);
+    if (isClose) {
+        if (pressed) {
+            bgFill = dangerCol;
+        } else if (hovered) {
+            bgFill = withAlpha(dangerCol, isDark ? 0.22 : 0.16);
+        }
+    } else {
+        if (pressed) {
+            bgFill = withAlpha(textCol, isDark ? 0.16 : 0.14);
+        } else if (hovered) {
+            bgFill = hoverFill;
+        } else if (isActiveToggle) {
+            bgFill = withAlpha(accentCol, isDark ? 0.20 : 0.15);
+        }
     }
 
-    // 1.7 stroke on the 24-unit icon grid scaled to 16 px icon box inside the 28 px target.
-    QPen pen(glyphColor, 1.7 * (16.0 / 24.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    const qreal btnRadius = static_cast<qreal>(ssdButtonCornerRadius(isCompactBar));
+    if (bgFill.alpha() > 0) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(bgFill);
+        p.drawRoundedRect(rect, btnRadius, btnRadius);
+    }
+
+    // Glyph color: quiet muted at rest (58% opacity when unfocused), text on neutral hover, danger/ink on close.
+    const qreal restAlpha = static_cast<qreal>(DecorationStyle::kUnfocusedButtonOpacity)
+        + (1.0 - static_cast<qreal>(DecorationStyle::kUnfocusedButtonOpacity)) * std::clamp(focusFade, 0.0f, 1.0f);
+    QColor glyphCol = withAlpha(mutedCol, mutedCol.alphaF() * restAlpha);
+    if (isClose && pressed) {
+        glyphCol = inkCol;
+    } else if (isClose && hovered) {
+        glyphCol = dangerCol;
+    } else if (hovered || pressed) {
+        glyphCol = textCol;
+    } else if (isActiveToggle) {
+        glyphCol = accentCol;
+    }
+
+    // Exact 24-unit icon grid with 1.7 stroke scaled to 14 px comfortable / 12 px compact (WindowButton.qml).
+    const qreal iconSize = isCompactBar ? 12.0 : 14.0;
+    const qreal iconScale = iconSize / 24.0;
+    p.translate(center.x() - iconSize * 0.5, center.y() - iconSize * 0.5);
+    p.scale(iconScale, iconScale);
+
+    QPen pen(glyphCol, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
     p.setPen(pen);
     p.setBrush(Qt::NoBrush);
 
     if (btn == SsdButton::Minimize) {
-        p.drawLine(QPointF(center.x() - 4.5, center.y()), QPointF(center.x() + 4.5, center.y()));
+        // M6 12 H18
+        p.drawLine(QPointF(6.0, 12.0), QPointF(18.0, 12.0));
     } else if (btn == SsdButton::Maximize) {
-        p.drawRoundedRect(QRectF(center.x() - 4.5, center.y() - 4.5, 9.0, 9.0), 1.5, 1.5);
+        if (maximized) {
+            // Restore: M9 6.5 H17.5 V15 M6.5 9 H15 V17.5 H6.5 Z
+            QPainterPath back;
+            back.moveTo(9.0, 6.5);
+            back.lineTo(17.5, 6.5);
+            back.lineTo(17.5, 15.0);
+            p.drawPath(back);
+            p.drawRect(QRectF(6.5, 9.0, 8.5, 8.5));
+        } else {
+            // Maximize: M6.5 6.5 H17.5 V17.5 H6.5 Z
+            p.drawRect(QRectF(6.5, 6.5, 11.0, 11.0));
+        }
     } else if (btn == SsdButton::Close) {
-        p.drawLine(QPointF(center.x() - 4.2, center.y() - 4.2), QPointF(center.x() + 4.2, center.y() + 4.2));
-        p.drawLine(QPointF(center.x() + 4.2, center.y() - 4.2), QPointF(center.x() - 4.2, center.y() + 4.2));
+        // M7 7 L17 17 M17 7 L7 17
+        p.drawLine(QPointF(7.0, 7.0), QPointF(17.0, 17.0));
+        p.drawLine(QPointF(17.0, 7.0), QPointF(7.0, 17.0));
     } else if (btn == SsdButton::Pin) {
-        p.drawEllipse(center, 3.8, 3.8);
-        p.drawLine(QPointF(center.x(), center.y() + 3.8), QPointF(center.x(), center.y() + 6.2));
+        // M8.5 5.5 H15.5 L14.5 11.5 L17 14 H7 L9.5 11.5 Z M12 14 V19
+        QPolygonF head;
+        head << QPointF(8.5, 5.5) << QPointF(15.5, 5.5) << QPointF(14.5, 11.5) << QPointF(17.0, 14.0)
+             << QPointF(7.0, 14.0) << QPointF(9.5, 11.5);
+        p.drawPolygon(head);
+        p.drawLine(QPointF(12.0, 14.0), QPointF(12.0, 19.0));
     } else if (btn == SsdButton::Shade) {
-        p.drawLine(QPointF(center.x() - 4.2, center.y() + 1.5), QPointF(center.x(), center.y() - 2.8));
-        p.drawLine(QPointF(center.x(), center.y() - 2.8), QPointF(center.x() + 4.2, center.y() + 1.5));
+        QPainterPath chev;
+        if (shaded) {
+            chev.moveTo(7.0, 10.0);
+            chev.lineTo(12.0, 15.0);
+            chev.lineTo(17.0, 10.0);
+        } else {
+            chev.moveTo(7.0, 14.5);
+            chev.lineTo(12.0, 9.5);
+            chev.lineTo(17.0, 14.5);
+        }
+        p.drawPath(chev);
     }
+    p.restore();
+}
+
+void drawIntegratedTabStrip(QPainter& p, std::int32_t logicalWidth, std::int32_t logicalHeight, float focusFade,
+                            bool isCompactBar, bool isDark, const DecorationStyle& style, const SsdTitlebarState& state,
+                            const QFont& strongFont, const QFont& bodyFont, const QFont& captionFont)
+{
+    const SsdTitlebarTabStripLayout layout =
+        computeSsdTitlebarTabStripLayout(logicalWidth, logicalHeight, state.tabs.size(), state.currentTabIndex, style);
+    if (layout.tabs.empty()) {
+        return;
+    }
+
+    const bool focused = (focusFade >= 0.5f);
+    const QColor textCol = colorFromRgba(style.textColor);
+    const QColor mutedCol = colorFromRgba(style.mutedTextColor);
+    const QColor accentCol = colorFromRgba(style.accentColor);
+    const QColor dangerCol = colorFromRgba(style.dangerColor);
+    const QColor lineCol = colorFromRgba(style.inactiveBorderColor);
+    const QColor hoverFill = colorFromRgba(style.hoverFillColor);
+    const qreal tabRadius = static_cast<qreal>(ssdButtonCornerRadius(isCompactBar));
+    const qreal contentOpacity = focused ? 1.0 : static_cast<qreal>(DecorationStyle::kUnfocusedTitleOpacity);
+
+    p.save();
+    p.setClipRect(QRectF(layout.stripRect.x, layout.stripRect.y, layout.stripRect.width, layout.stripRect.height));
+
+    for (const SsdTabSlot& slot : layout.tabs) {
+        if (slot.tabIndex >= state.tabs.size()) {
+            continue;
+        }
+        const SsdTitlebarTabItem& tab = state.tabs[slot.tabIndex];
+        const bool isCurrent = (static_cast<int>(slot.tabIndex) == state.currentTabIndex);
+        const bool isHovered = (static_cast<int>(slot.tabIndex) == state.hoveredTabIndex);
+        const bool showClose = !slot.closeButtonRect.isEmpty() && tab.closable && (isCurrent || isHovered);
+
+        const QRectF tabRect(slot.tabRect.x, slot.tabRect.y, slot.tabRect.width, slot.tabRect.height);
+
+        // Tab background & active border (TabStrip.qml lines 80-94).
+        QColor tabFill(Qt::transparent);
+        if (isCurrent) {
+            tabFill = focused ? withAlpha(accentCol, isDark ? 0.16 : 0.12) : withAlpha(textCol, isDark ? 0.08 : 0.06);
+        } else if (isHovered) {
+            tabFill = hoverFill;
+        }
+        if (tabFill.alpha() > 0 || isCurrent) {
+            p.setBrush(tabFill);
+            if (isCurrent) {
+                const QColor tabBorder = focused ? withAlpha(accentCol, 0.36) : lineCol;
+                p.setPen(QPen(tabBorder, 1.0));
+                p.drawRoundedRect(tabRect.adjusted(0.5, 0.5, -0.5, -0.5), tabRadius, tabRadius);
+            } else {
+                p.setPen(Qt::NoPen);
+                p.drawRoundedRect(tabRect, tabRadius, tabRadius);
+            }
+        }
+
+        // Bottom 2 px accent bar marks the active tab inside the integrated strip (TabStrip.qml lines 100-108).
+        if (isCurrent) {
+            const qreal barW = std::min(tabRect.width() - 4.0, std::max(12.0, tabRect.width() - 16.0));
+            if (barW > 2.0) {
+                const QRectF barRect(tabRect.center().x() - barW * 0.5, tabRect.bottom() - 2.0, barW, 2.0);
+                p.setPen(Qt::NoPen);
+                p.setBrush(tab.urgent ? dangerCol : (focused ? accentCol : mutedCol));
+                p.drawRoundedRect(barRect, 1.0, 1.0);
+            }
+        }
+
+        p.save();
+        p.setClipRect(tabRect, Qt::IntersectClip);
+
+        // Leading marks: optional 6 px urgent dot + optional 14/12 px icon (TabStrip.qml lines 117-142).
+        const qreal textRight =
+            showClose ? (static_cast<qreal>(slot.closeButtonRect.x) - 4.0) : (tabRect.right() - 6.0);
+        qreal curX = tabRect.left() + 8.0;
+        bool drewLeading = false;
+        if (tab.urgent && curX + 6.0 <= textRight) {
+            const qreal dotD = 6.0;
+            p.setPen(Qt::NoPen);
+            p.setBrush(dangerCol);
+            p.drawEllipse(QRectF(curX, tabRect.center().y() - dotD * 0.5, dotD, dotD));
+            curX += dotD + 6.0;
+            drewLeading = true;
+        }
+        if (!tab.icon.isNull()) {
+            const qreal iconSz = isCompactBar ? 12.0 : 14.0;
+            if (curX + iconSz <= textRight) {
+                p.save();
+                p.setOpacity(tab.urgent ? 1.0 : contentOpacity);
+                p.drawImage(QRectF(curX, tabRect.center().y() - iconSz * 0.5, iconSz, iconSz), tab.icon);
+                p.restore();
+                curX += iconSz + 6.0;
+                drewLeading = true;
+            }
+        }
+        const qreal textLeft = drewLeading ? curX : (tabRect.left() + 8.0);
+        const qreal availW = textRight - textLeft;
+
+        // Elided tab title (TabStrip.qml lines 144-162).
+        if (availW > 6.0 && !tab.title.isEmpty()) {
+            const QFont& f = isCurrent ? strongFont : bodyFont;
+            const QFontMetricsF fm(f);
+            const QColor baseTxt = (isCurrent && focused) ? textCol : mutedCol;
+            p.setFont(f);
+            p.setPen(withAlpha(baseTxt, baseTxt.alphaF() * contentOpacity));
+            const QString elided = fm.elidedText(tab.title, Qt::ElideRight, availW);
+            p.drawText(QRectF(textLeft, tabRect.top(), availW, tabRect.height()),
+                       Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided);
+        }
+
+        // Inline per-tab close button (TabStrip.qml lines 164-219).
+        if (showClose) {
+            const QRectF cRect(slot.closeButtonRect.x, slot.closeButtonRect.y, slot.closeButtonRect.width,
+                               slot.closeButtonRect.height);
+            const bool closeHovered = isHovered && state.hoveredTabClose;
+            if (closeHovered) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(withAlpha(dangerCol, 0.20));
+                p.drawRoundedRect(cRect, 5.0, 5.0);
+            }
+            p.save();
+            const qreal xSz = 10.0;
+            const qreal xScale = xSz / 24.0;
+            p.translate(cRect.center().x() - xSz * 0.5, cRect.center().y() - xSz * 0.5);
+            p.scale(xScale, xScale);
+            p.setPen(QPen(closeHovered ? dangerCol : mutedCol, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(7.0, 7.0), QPointF(17.0, 17.0));
+            p.drawLine(QPointF(17.0, 7.0), QPointF(7.0, 17.0));
+            p.restore();
+        }
+        p.restore();
+    }
+
+    // Overflow chip "+N" when a tabbed column holds more windows than fit (TabStrip.qml lines 224-244).
+    if (layout.overflowCount > 0 && !layout.overflowChipRect.isEmpty()) {
+        const QRectF chipRect(layout.overflowChipRect.x, layout.overflowChipRect.y, layout.overflowChipRect.width,
+                              layout.overflowChipRect.height);
+        const QColor fieldCol = isDark ? QColor(0x10, 0x1A, 0x36, 230) : QColor(0xEA, 0xEF, 0xF7, 230);
+        p.setBrush(fieldCol);
+        p.setPen(QPen(lineCol, 1.0));
+        p.drawRoundedRect(chipRect.adjusted(0.5, 0.5, -0.5, -0.5), tabRadius, tabRadius);
+        p.setFont(captionFont);
+        p.setPen(mutedCol);
+        p.drawText(chipRect, Qt::AlignCenter | Qt::TextSingleLine, QStringLiteral("+%1").arg(layout.overflowCount));
+    }
+
     p.restore();
 }
 
@@ -276,7 +510,7 @@ QImage SsdChromeCache::decodeToplevelIcon(const Compositor& compositor, ViewId v
 
 const DecorationThemePack* SsdChromeCache::resolveActiveThemePack(const DecorationStyle& style)
 {
-    if (style.decorationTheme.empty()) {
+    if (isBuiltinPhosphorTheme(style.decorationTheme)) {
         m_loadedThemeId.clear();
         m_loadedThemeRevision = style.themeRevision;
         m_loadedThemePack.reset();
@@ -300,7 +534,7 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
                                          const QString& title, const QImage& iconImage, float focusFade,
                                          SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
                                          const DecorationStyle& style, const DecorationThemePack* themePack,
-                                         const QString& preferredFontFamily)
+                                         const QString& preferredFontFamily, const SsdTitlebarState* state)
 {
     const double effScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
     const int pxW = std::max(1, static_cast<int>(std::lround(static_cast<double>(logicalWidth) * effScale)));
@@ -316,25 +550,80 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
     p.scale(static_cast<qreal>(pxW) / static_cast<qreal>(std::max(1, logicalWidth)),
             static_cast<qreal>(pxH) / static_cast<qreal>(std::max(1, logicalHeight)));
 
+    const SsdTitlebarState defaultState{};
+    const SsdTitlebarState& st = state ? *state : defaultState;
+    const float clampedFocus = std::clamp(focusFade, 0.0f, 1.0f);
+    const bool isCompactBar = (logicalHeight <= DecorationStyle::kCompactTitleBarHeight) || style.compact;
+    const QColor activeBg = colorFromRgba(style.activeTitleColor);
+    const bool isDark = isDarkSurface(activeBg);
+    const QColor textCol = colorFromRgba(style.textColor);
+    const QColor accentCol = colorFromRgba(style.accentColor);
+    const QColor dangerCol = colorFromRgba(style.dangerColor);
+    const QColor inkCol = colorFromRgba(style.inkColor);
+    const QColor lineCol = colorFromRgba(style.inactiveBorderColor);
+
     // Surface background fill (or 9-slice SVG titlebar asset from active decoration theme pack).
     const QRectF fullRect(0.0, 0.0, static_cast<qreal>(logicalWidth), static_cast<qreal>(logicalHeight));
     bool renderedThemeBg = false;
     if (themePack) {
-        const QByteArray& rawBg = (focusFade < 0.5f && !themePack->titlebarInactiveSvg.isEmpty())
+        const QByteArray& rawBg = (clampedFocus < 0.5f && !themePack->titlebarInactiveSvg.isEmpty())
             ? themePack->titlebarInactiveSvg
             : themePack->titlebarActiveSvg;
         if (!rawBg.isEmpty()) {
-            const QByteArray resolved = resolveDecorationThemeSvgTokens(rawBg, *themePack, style, focusFade);
+            const QByteArray resolved = resolveDecorationThemeSvgTokens(rawBg, *themePack, style, clampedFocus);
             renderedThemeBg = renderNineSliceSvg(p, resolved, fullRect, themePack->titlebarNineSlice, effScale);
         }
     }
     if (!renderedThemeBg) {
-        const QColor bg = lerpColor(style.inactiveTitleColor, style.activeTitleColor, focusFade);
+        // 1. Active/inactive luminance ladder fill (Theme.card -> Theme.surface).
+        const QColor bg = lerpColor(style.inactiveTitleColor, style.activeTitleColor, clampedFocus);
         p.fillRect(fullRect, bg);
-    }
 
-    const QColor textCol = lerpColor(style.mutedTextColor, style.textColor, focusFade);
-    const QColor hoverFill = colorFromRgba(style.hoverFillColor);
+        // 2. Subtle atmospheric top sheen echoing Lambent shell chrome (TitleBar.qml lines 71-86).
+        const QColor sheenFocused = withAlpha(accentCol, isDark ? 0.08 : 0.07);
+        const QColor sheenUnfocused = withAlpha(textCol, 0.03);
+        const QColor sheenTop = QColor::fromRgbF(
+            sheenUnfocused.redF() + (sheenFocused.redF() - sheenUnfocused.redF()) * clampedFocus,
+            sheenUnfocused.greenF() + (sheenFocused.greenF() - sheenUnfocused.greenF()) * clampedFocus,
+            sheenUnfocused.blueF() + (sheenFocused.blueF() - sheenUnfocused.blueF()) * clampedFocus,
+            sheenUnfocused.alphaF() + (sheenFocused.alphaF() - sheenUnfocused.alphaF()) * clampedFocus);
+        QLinearGradient sheen(0.0, 0.0, 0.0, static_cast<qreal>(logicalHeight));
+        sheen.setColorAt(0.0, sheenTop);
+        sheen.setColorAt(1.0, QColor(0, 0, 0, 0));
+        p.fillRect(fullRect, sheen);
+
+        // 3. Calm danger wash when urgent (no text pills or badges inside titlebars).
+        if (st.urgent) {
+            p.fillRect(fullRect, withAlpha(dangerCol, isDark ? 0.14 : 0.10));
+        }
+
+        // 4. Subtle top inner hairline specular highlight (TitleBar.qml lines 98-106).
+        const qreal rimInset = st.maximized ? 0.0 : std::max<qreal>(0.0, static_cast<qreal>(st.topRadius) * 0.45);
+        if (static_cast<qreal>(logicalWidth) > 2.0 * rimInset) {
+            QColor topRimCol;
+            if (st.urgent) {
+                topRimCol = withAlpha(dangerCol, 0.72);
+            } else if (isDark) {
+                topRimCol = withAlpha(textCol, 0.05 + (0.16 - 0.05) * static_cast<qreal>(clampedFocus));
+            } else {
+                const QColor lightRimBase = isDarkSurface(inkCol) ? QColor(255, 255, 255) : inkCol;
+                topRimCol = withAlpha(lightRimBase, 0.42 + (0.82 - 0.42) * static_cast<qreal>(clampedFocus));
+            }
+            p.setPen(QPen(topRimCol, 1.0));
+            p.drawLine(QPointF(rimInset, 0.5), QPointF(static_cast<qreal>(logicalWidth) - rimInset, 0.5));
+        }
+
+        // 5. Bottom 1 px separator hairline between header chrome and application viewport (TitleBar.qml lines
+        // 109-115).
+        if (logicalHeight >= 2) {
+            const QColor sepCol = st.urgent
+                ? withAlpha(dangerCol, 0.45)
+                : withAlpha(lineCol, lineCol.alphaF() * (0.70 + 0.30 * static_cast<qreal>(clampedFocus)));
+            p.setPen(QPen(sepCol, 1.0));
+            p.drawLine(QPointF(0.0, static_cast<qreal>(logicalHeight) - 0.5),
+                       QPointF(static_cast<qreal>(logicalWidth), static_cast<qreal>(logicalHeight) - 0.5));
+        }
+    }
 
     std::int32_t titleLeftInt = std::clamp<std::int32_t>(style.themeLayout.paddingLeft, 0, std::max(0, logicalWidth));
     std::int32_t titleRightInt = std::max<std::int32_t>(
@@ -343,33 +632,71 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
         ? computeSsdButtonLayout(logicalWidth, logicalHeight, style, titleLeftInt, titleRightInt)
         : SsdButtonLayout{};
 
-    // Leading 16 px toplevel icon placed after any left-side titlebar buttons.
-    qreal titleLeft = static_cast<qreal>(titleLeftInt);
-    if (!iconImage.isNull()) {
-        const qreal iconSize = 16.0;
-        const qreal iconX = titleLeft;
-        const qreal iconY = (static_cast<qreal>(logicalHeight) - iconSize) * 0.5;
-        p.drawImage(QRectF(iconX, iconY, iconSize, iconSize), iconImage);
-        titleLeft = iconX + iconSize + 10.0;
-    }
-
     for (const SsdButtonSlot& slot : btnSlots) {
         const QRectF btnRect(slot.localRect.x, slot.localRect.y, slot.localRect.width, slot.localRect.height);
-        drawWindowButtonGlyph(p, slot.button, btnRect, textCol, hoverFill, hoveredButton == slot.button,
-                              pressedButton == slot.button, focusFade, style, themePack);
+        drawWindowButtonGlyph(p, slot.button, btnRect, hoveredButton == slot.button, pressedButton == slot.button,
+                              clampedFocus, isCompactBar, isDark, st.maximized, st.pinned, st.shaded, style, themePack);
     }
 
-    // 12 px DemiBold elided title (Metrics.textLabel = 12, Metrics.weightStrong = Font.DemiBold).
-    const qreal titleRight = static_cast<qreal>(titleRightInt);
-    const qreal availW = titleRight - titleLeft;
-    if (!title.isEmpty() && availW > 8.0) {
-        const QFont uiFont = resolveUiFont(12, QFont::DemiBold, preferredFontFamily);
-        p.setFont(uiFont);
-        p.setPen(textCol);
-        const QFontMetricsF fm(uiFont);
-        const QString elided = fm.elidedText(title, Qt::ElideRight, availW);
-        p.drawText(QRectF(titleLeft, 0.0, availW, static_cast<qreal>(logicalHeight)),
-                   Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided);
+    const QFont strongFont = resolveUiFont(12, QFont::DemiBold, preferredFontFamily);
+    if (st.tabs.size() >= 2) {
+        // Integrated TabStrip replaces single-window title when a column holds multiple tabbed windows.
+        const QFont bodyFont = resolveUiFont(12, QFont::Medium, preferredFontFamily);
+        const QFont captionFont = resolveUiFont(11, QFont::DemiBold, preferredFontFamily);
+        drawIntegratedTabStrip(p, logicalWidth, logicalHeight, clampedFocus, isCompactBar, isDark, style, st,
+                               strongFont, bodyFont, captionFont);
+    } else {
+        // Single-window title area: optional 6 px urgent dot (pill-free), optional icon, and elided title.
+        const qreal titleRight = static_cast<qreal>(titleRightInt);
+        if (titleRight > static_cast<qreal>(titleLeftInt)) {
+            p.save();
+            p.setClipRect(QRectF(static_cast<qreal>(titleLeftInt), 0.0, titleRight - static_cast<qreal>(titleLeftInt),
+                                 static_cast<qreal>(logicalHeight)));
+            qreal curX = static_cast<qreal>(titleLeftInt);
+            bool hasLeadingMark = false;
+            bool drewIcon = false;
+            if (st.urgent && curX + 6.0 <= titleRight) {
+                constexpr qreal kDotSize = 6.0;
+                const qreal dotY = (static_cast<qreal>(logicalHeight) - kDotSize) * 0.5;
+                p.setPen(Qt::NoPen);
+                p.setBrush(dangerCol);
+                p.drawEllipse(QRectF(curX, dotY, kDotSize, kDotSize));
+                curX += kDotSize + 6.0;
+                hasLeadingMark = true;
+            }
+            if (!iconImage.isNull()) {
+                const qreal iconSize = isCompactBar ? 14.0 : 16.0;
+                if (curX + iconSize <= titleRight) {
+                    const qreal iconY = (static_cast<qreal>(logicalHeight) - iconSize) * 0.5;
+                    const qreal iconOpacity = (st.urgent || clampedFocus >= 0.5f)
+                        ? 1.0
+                        : static_cast<qreal>(DecorationStyle::kUnfocusedTitleOpacity);
+                    p.save();
+                    p.setOpacity(iconOpacity);
+                    p.drawImage(QRectF(curX, iconY, iconSize, iconSize), iconImage);
+                    p.restore();
+                    curX += iconSize;
+                    hasLeadingMark = true;
+                    drewIcon = true;
+                }
+            }
+            const qreal titleLeft = hasLeadingMark ? (curX + (drewIcon ? 10.0 : 4.0)) : curX;
+
+            // 12 px DemiBold elided title: full Theme.text on focus, 65% Theme.muted when unfocused.
+            const qreal availW = titleRight - titleLeft;
+            if (!title.isEmpty() && availW > 8.0) {
+                const qreal titleOpacity = static_cast<qreal>(DecorationStyle::kUnfocusedTitleOpacity)
+                    + (1.0 - static_cast<qreal>(DecorationStyle::kUnfocusedTitleOpacity)) * clampedFocus;
+                const QColor blendedTitle = lerpColor(style.mutedTextColor, style.textColor, clampedFocus);
+                p.setFont(strongFont);
+                p.setPen(withAlpha(blendedTitle, blendedTitle.alphaF() * titleOpacity));
+                const QFontMetricsF fm(strongFont);
+                const QString elided = fm.elidedText(title, Qt::ElideRight, availW);
+                p.drawText(QRectF(titleLeft, 0.0, availW, static_cast<qreal>(logicalHeight)),
+                           Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided);
+            }
+            p.restore();
+        }
     }
 
     p.end();
@@ -631,8 +958,30 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
                 std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(vh->geometry.width * scale)));
             const std::int32_t pxH = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(tbH * scale)));
             const bool isActive = (compositor.activeView() == vid);
+            const bool isMaximized = compositor.isViewMaximized(vid);
+            const bool isTiled = compositor.isViewTiled(vid);
+            const bool isPinned = vh->sticky || vh->keepAbove;
+            const std::array<std::uint16_t, 4> resolvedRadii = style.resolvedCornerRadii(isTiled, isMaximized);
+            const std::uint16_t topRad = std::max(resolvedRadii[0], resolvedRadii[1]);
             const float focusVal =
                 std::clamp(vh->focusFadeActive ? vh->focusFade : (isActive ? 1.0f : 0.0f), 0.0f, 1.0f);
+
+            const bool integratedTabs = compositor.hasIntegratedSsdTabStrip(vid);
+            std::uint64_t tabStripRev = 0;
+            bool anyTabUrgent = vh->urgent;
+            if (integratedTabs && vh->tabGroup.isValid()) {
+                if (const TabGroupHot* const gh = compositor.tabGroups().hot(vh->tabGroup)) {
+                    tabStripRev = gh->indicatorCacheRevision;
+                }
+                if (const TabGroupCold* const gc = compositor.tabGroups().cold(vh->tabGroup)) {
+                    for (const ViewId tabVid : gc->views) {
+                        if (const ViewHot* const tvh = compositor.views().hot(tabVid); tvh && tvh->urgent) {
+                            anyTabUrgent = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
             TitlebarKey key;
             key.pixelWidth = pxW;
@@ -641,10 +990,18 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
             key.titlebarRevision = vh->titlebarCacheRevision;
             key.iconRevision = vh->iconRevision;
             key.themeRevision = style.themeRevision;
+            key.tabStripRevision = tabStripRev;
             key.focusFadeByte = static_cast<std::uint8_t>(std::lround(focusVal * 255.0f));
+            key.topRadius = topRad;
             key.hovered = vh->hoveredSsdButton;
             key.pressed = vh->pressedSsdButton;
+            key.hoveredTabIndex = integratedTabs ? vh->hoveredTabIndex : std::int16_t{-1};
+            key.hoveredTabClose = integratedTabs && vh->hoveredTabClose;
             key.showButtons = vh->ssdButtonsVisible;
+            key.urgent = anyTabUrgent;
+            key.maximized = isMaximized;
+            key.pinned = isPinned;
+            key.shaded = vh->shaded;
 
             CachedTextureEntry& entry = m_titlebars[vid];
             if (entry.externalId != 0 && entry.texture && entry.titleKey == key) {
@@ -658,10 +1015,44 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
             if (const ViewCold* const vc = compositor.views().cold(vid)) {
                 title = QString::fromStdString(vc->title.empty() ? vc->appId : vc->title);
             }
-            const QImage iconImg = decodeToplevelIcon(compositor, vid, scale);
-            const QImage rendered =
-                rasterizeTitlebar(vh->geometry.width, tbH, scale, title, iconImg, focusVal, vh->hoveredSsdButton,
-                                  vh->pressedSsdButton, vh->ssdButtonsVisible, style, activeThemePack, uiFontFamily);
+            SsdTitlebarState tbState;
+            tbState.urgent = anyTabUrgent;
+            tbState.maximized = isMaximized;
+            tbState.pinned = isPinned;
+            tbState.shaded = vh->shaded;
+            tbState.topRadius = topRad;
+            tbState.hoveredTabIndex = integratedTabs ? static_cast<int>(vh->hoveredTabIndex) : -1;
+            tbState.hoveredTabClose = integratedTabs && vh->hoveredTabClose;
+
+            QImage iconImg;
+            if (integratedTabs && vh->tabGroup.isValid()) {
+                const TabGroupHot* const gh = compositor.tabGroups().hot(vh->tabGroup);
+                const TabGroupCold* const gc = compositor.tabGroups().cold(vh->tabGroup);
+                if (gh && gc && gc->views.size() >= 2) {
+                    tbState.tabs.reserve(gc->views.size());
+                    for (std::size_t i = 0; i < gc->views.size(); ++i) {
+                        const ViewId tabVid = gc->views[i];
+                        if (tabVid == gh->activeView) {
+                            tbState.currentTabIndex = static_cast<int>(i);
+                        }
+                        SsdTitlebarTabItem item;
+                        if (const ViewCold* const tvc = compositor.views().cold(tabVid)) {
+                            item.title = QString::fromStdString(tvc->title.empty() ? tvc->appId : tvc->title);
+                        }
+                        if (const ViewHot* const tvh = compositor.views().hot(tabVid)) {
+                            item.urgent = tvh->urgent;
+                        }
+                        item.icon = decodeToplevelIcon(compositor, tabVid, scale);
+                        tbState.tabs.push_back(std::move(item));
+                    }
+                }
+            } else {
+                iconImg = decodeToplevelIcon(compositor, vid, scale);
+            }
+
+            const QImage rendered = rasterizeTitlebar(vh->geometry.width, tbH, scale, title, iconImg, focusVal,
+                                                      vh->hoveredSsdButton, vh->pressedSsdButton, vh->ssdButtonsVisible,
+                                                      style, activeThemePack, uiFontFamily, &tbState);
             if (prepareEntryTexture(renderer, entry, rendered, pendingUploads)) {
                 updatedTitlebars.emplace_back(vid, key);
             }
@@ -702,8 +1093,9 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
                 continue;
             }
             const bool isActive = (compositor.activeView() == vid);
-            const std::int32_t bw = isActive ? std::clamp<std::int32_t>(style.borderWidth, 0, 20)
-                                             : std::clamp<std::int32_t>(style.inactiveBorderWidth, 0, 20);
+            const bool isTiled = compositor.isViewTiled(vid);
+            const std::int32_t bw = std::clamp<std::int32_t>(
+                style.resolvedBorderWidth(isTiled, isActive, /*maximized=*/false, vh->urgent), 0, 20);
             const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
             const std::int32_t outerW = vh->geometry.width + 2 * bw;
             const std::int32_t outerH = bodyH + tbH + 2 * bw;
@@ -746,7 +1138,9 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
     const bool wantChips = tabCfg.enabled && tabCfg.style == TabIndicatorStyle::Chips;
     std::vector<TabGroupId> staleGroups;
     for (const auto& [gid, entry] : m_tabChips) {
-        if (!wantChips || !compositor.tabGroups().alive(gid)) {
+        const TabGroupHot* const gh = compositor.tabGroups().hot(gid);
+        const bool integrated = gh && compositor.hasIntegratedSsdTabStrip(gh->activeView);
+        if (!wantChips || !compositor.tabGroups().alive(gid) || integrated) {
             staleGroups.push_back(gid);
         }
     }
@@ -772,7 +1166,7 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
         for (const TabGroupId gid : compositor.tabGroups().ids()) {
             const TabGroupHot* const gh = compositor.tabGroups().hot(gid);
             const TabGroupCold* const gc = compositor.tabGroups().cold(gid);
-            if (!gh || !gc || gc->views.size() < 2) {
+            if (!gh || !gc || gc->views.size() < 2 || compositor.hasIntegratedSsdTabStrip(gh->activeView)) {
                 continue;
             }
             RectI barRect;

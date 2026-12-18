@@ -356,8 +356,8 @@ SurfaceDecorationController::SurfaceDecorationController()
 {
     ensurePhosphorDecorationSurfacesRegistered();
 
-    // Seed theme colors from the WindowFrame design-language palette.
-    m_themeColors.accent = QColor(0x22, 0xD3, 0xEE, 0xFF);
+    // Seed theme colors from the formal Phosphor Window Chrome dark palette (Theme.qml).
+    m_themeColors.accent = QColor(0x3B, 0x82, 0xF6, 0xFF);
     m_themeColors.inactive = QColor(0x94, 0xA3, 0xB8, 0xFF);
     m_themeColors.background = QColor(0x07, 0x0F, 0x22, 0xFF);
     m_themeColors.foreground = QColor(0xE6, 0xED, 0xFF, 0xFF);
@@ -1129,16 +1129,18 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
                 }
             }
             const bool isActive = (compositor.activeView() == viewId);
-            const std::int32_t activeBw = std::clamp<std::int32_t>(style.borderWidth, 0, 20);
-            const std::int32_t inactiveBw = std::clamp<std::int32_t>(style.inactiveBorderWidth, 0, 20);
-            const std::int32_t effBw = isActive ? activeBw : inactiveBw;
-            const auto rgbaToHexArgb = [](const std::array<float, 4>& c) -> QString {
+            const bool isTiled = compositor.isViewTiled(viewId);
+            const bool isUrgent = vh->urgent;
+            const std::int32_t effBw =
+                std::clamp<std::int32_t>(style.resolvedBorderWidth(isTiled, isActive, isMaximized, isUrgent), 0, 20);
+            const auto rgbaToHexArgb = [](const std::array<float, 4>& c, float alphaScale = 1.0f) -> QString {
                 return QColor::fromRgbF(std::clamp(c[0], 0.0f, 1.0f), std::clamp(c[1], 0.0f, 1.0f),
-                                        std::clamp(c[2], 0.0f, 1.0f), std::clamp(c[3], 0.0f, 1.0f))
+                                        std::clamp(c[2], 0.0f, 1.0f), std::clamp(c[3] * alphaScale, 0.0f, 1.0f))
                     .name(QColor::HexArgb);
             };
-            const bool roundBottom = (style.cornerRadii[2] > 0 || style.cornerRadii[3] > 0);
-            const int cornerRad = std::clamp<int>(static_cast<int>(style.cornerRadii[0]), 0, 64);
+            const std::array<std::uint16_t, 4> effRadii = style.resolvedCornerRadii(isTiled, isMaximized);
+            const bool roundBottom = (effRadii[2] > 0 || effRadii[3] > 0);
+            const int cornerRad = std::clamp<int>(static_cast<int>(effRadii[0]), 0, 64);
 
             const QString borderId = QStringLiteral("border");
             const bool borderAllowed = (!ruleOv || !ruleOv->borderVisible.has_value() || *ruleOv->borderVisible);
@@ -1147,13 +1149,22 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
 
             // Append border before shadow so sequential Tier 2 and snapshot passes keep outer drop shadows intact.
             if (willAddBorder) {
+                const bool isDefaultAccentBorder = (std::abs(style.activeBorderColor[0] - (59.0f / 255.0f)) < 0.005f
+                                                    && std::abs(style.activeBorderColor[1] - (130.0f / 255.0f)) < 0.005f
+                                                    && std::abs(style.activeBorderColor[2] - (246.0f / 255.0f)) < 0.005f
+                                                    && style.activeBorderColor[3] >= 0.99f);
+                const float floatingAccentAlpha = (!isTiled && isDefaultAccentBorder) ? 0.82f : 1.0f;
+                const QString activeHex = isUrgent ? rgbaToHexArgb(style.dangerColor)
+                                                   : rgbaToHexArgb(style.activeBorderColor, floatingAccentAlpha);
+                const QString inactiveHex =
+                    isUrgent ? rgbaToHexArgb(style.dangerColor) : rgbaToHexArgb(style.inactiveBorderColor);
                 QVariantMap bp;
                 bp.insert(QStringLiteral("borderWidth"), effBw);
                 bp.insert(QStringLiteral("cornerRadius"), cornerRad);
                 bp.insert(QStringLiteral("roundBottomCorners"), roundBottom);
                 bp.insert(QStringLiteral("edgeSoftness"), 0.7);
-                bp.insert(QStringLiteral("activeColor"), rgbaToHexArgb(style.activeBorderColor));
-                bp.insert(QStringLiteral("inactiveColor"), rgbaToHexArgb(style.inactiveBorderColor));
+                bp.insert(QStringLiteral("activeColor"), activeHex);
+                bp.insert(QStringLiteral("inactiveColor"), inactiveHex);
                 bp.insert(QStringLiteral("useThemeNeutral"), false);
                 bp.insert(QStringLiteral("useSystemAccent"), false);
                 bp.insert(QStringLiteral("useWindowAccent"), false);
@@ -1163,8 +1174,8 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
             }
 
             const QString shadowId = QStringLiteral("shadow");
-            if (style.shadowEnabled && style.shadowRadius > 0 && style.shadowColor[3] > 0.001f
-                && m_registry.hasEffect(shadowId) && !enabledIds.contains(shadowId)) {
+            if (style.resolvedShadowEnabled(isTiled, isMaximized) && m_registry.hasEffect(shadowId)
+                && !enabledIds.contains(shadowId)) {
                 const int shadowCornerRad =
                     willAddBorder ? std::clamp<int>(cornerRad > 0 ? cornerRad + effBw : 0, 0, 64) : cornerRad;
                 QVariantMap sp;
@@ -1374,6 +1385,8 @@ SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, Vi
     key.focusFadeByte = static_cast<std::uint8_t>(std::lround(focusVal * 255.0f));
     key.opacityByte = static_cast<std::uint8_t>(std::lround(std::clamp(vh ? vh->opacity : 1.0f, 0.0f, 1.0f) * 255.0f));
     key.isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
+    key.isTiled = compositor.isViewTiled(viewId);
+    key.isUrgent = vh && vh->urgent;
     key.prefixCount = leadingStatic;
     return key;
 }

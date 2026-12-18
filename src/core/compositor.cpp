@@ -301,6 +301,9 @@ void Compositor::shutdown()
     m_overviewDrag = OverviewDragState{};
     m_hoveredSsdView = ViewId{};
     m_hoveredSsdButton = SsdButton::None;
+    m_hoveredTabView = ViewId{};
+    m_hoveredTabIndex = -1;
+    m_hoveredTabClose = false;
     m_pressedSsdView = ViewId{};
     m_pressedSsdButton = SsdButton::None;
     m_motionHooks = MotionHooks{};
@@ -6577,6 +6580,9 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
 
     ViewId hoveredSsdView;
     SsdButton hoveredSsdBtn = SsdButton::None;
+    ViewId hoveredTabView;
+    std::int16_t hoveredTabIdx = -1;
+    bool hoveredTabClose = false;
     bool overPortal = false;
     bool overPortalResize = false;
     if (!m_sessionLocked) {
@@ -6600,6 +6606,20 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
                 if (const SsdButton hoverBtn = ssdButtonForHitPart(decPart); hoverBtn != SsdButton::None) {
                     hoveredSsdView = decView;
                     hoveredSsdBtn = hoverBtn;
+                } else if (decPart == DecorationHitPart::TitleBar && hasIntegratedSsdTabStrip(decView)) {
+                    TabGroupId tabGid;
+                    ViewId tabVid;
+                    int tabIdx = -1;
+                    bool onClose = false;
+                    if (hitTestIntegratedTabStrip(globalX, globalY, tabGid, tabVid, tabIdx, onClose,
+                                                  /*forHover=*/true)) {
+                        const TabGroupHot* const tgh = m_tabGroups.hot(tabGid);
+                        if (tgh && tgh->activeView == decView) {
+                            hoveredTabView = decView;
+                            hoveredTabIdx = static_cast<std::int16_t>(tabIdx);
+                            hoveredTabClose = onClose;
+                        }
+                    }
                 }
             }
         }
@@ -6626,6 +6646,32 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
             }
         }
     }
+    if (hoveredTabView != m_hoveredTabView || hoveredTabIdx != m_hoveredTabIndex
+        || hoveredTabClose != m_hoveredTabClose) {
+        if (m_hoveredTabView.isValid()) {
+            if (ViewHot* const oldVh = m_views.hot(m_hoveredTabView)) {
+                oldVh->hoveredTabIndex = -1;
+                oldVh->hoveredTabClose = false;
+                ++oldVh->titlebarCacheRevision;
+                if (!oldVh->ssdBounds.isEmpty()) {
+                    damageGlobalRect(oldVh->ssdBounds);
+                }
+            }
+        }
+        m_hoveredTabView = hoveredTabView;
+        m_hoveredTabIndex = hoveredTabIdx;
+        m_hoveredTabClose = hoveredTabClose;
+        if (m_hoveredTabView.isValid()) {
+            if (ViewHot* const newVh = m_views.hot(m_hoveredTabView)) {
+                newVh->hoveredTabIndex = m_hoveredTabIndex;
+                newVh->hoveredTabClose = m_hoveredTabClose;
+                ++newVh->titlebarCacheRevision;
+                if (!newVh->ssdBounds.isEmpty()) {
+                    damageGlobalRect(newVh->ssdBounds);
+                }
+            }
+        }
+    }
 
     const SurfaceId prevFocus = m_input.pointerFocus();
 
@@ -6640,6 +6686,8 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
     if (overPortal) {
         setCompositorCursorShape(overPortalResize ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE
                                                   : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+    } else if (m_hoveredTabView.isValid() && m_hoveredTabIndex >= 0) {
+        setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
     } else if (activeDecPart != DecorationHitPart::None) {
         setCompositorCursorShape(cursorShapeForDecorationPart(activeDecPart));
     } else if (hitSurf.isValid()) {
@@ -7305,44 +7353,106 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
             }
         }
         if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && button == 272 /* BTN_LEFT */) {
-            TabGroupId hitTabGroup;
-            ViewId hitTabView;
-            if (hitTestTabIndicator(m_input.pointerX(), m_input.pointerY(), hitTabGroup, hitTabView)) {
-                const TabGroupHot* const hitGh = m_tabGroups.hot(hitTabGroup);
-                const ViewId tabOwnerView = hitGh ? hitGh->activeView : ViewId{};
-                const SurfaceHot* const hitSh = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
-                const bool isOwnClientBody = (hitView == tabOwnerView) && hitSh && hitSh->role != SurfaceRole::XdgPopup
-                    && hitSh->role != SurfaceRole::InputPopup
-                    && !(hitSh->role == SurfaceRole::XwaylandSurface && hitSh->xwaylandOverrideRedirect);
-                if (tabOwnerView.isValid()
-                    && (isOwnClientBody || !isSurfaceAboveViewDecoration(hitSurf, hitView, tabOwnerView))) {
-                    (void)activateTabInGroup(hitTabGroup, hitTabView);
-                    const ViewHot* const tvh = m_views.hot(hitTabView);
-                    if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
-                        // Begin a lightweight TabTearOff grab: releasing before kTabTearOffThresholdPx
-                        // keeps this as a plain tab click; dragging past the threshold detaches the tab
-                        // into a standalone interactive move.
-                        m_interactiveGrab = InteractiveGrabState{};
-                        m_interactiveGrab.kind = InteractiveGrabKind::TabTearOff;
-                        m_interactiveGrab.view = hitTabView;
-                        m_interactiveGrab.tabGroup = hitTabGroup;
-                        m_interactiveGrab.triggerButton = button;
-                        m_interactiveGrab.startPointerX = m_input.pointerX();
-                        m_interactiveGrab.startPointerY = m_input.pointerY();
-                        m_interactiveGrab.startGeometry = tvh->geometry;
-                        clearOverlayPointerFocus();
-                        cancelActivePointerGestures(timeMs);
-                        m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
-                    } else if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
-                        m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
-                    }
-                    return;
-                }
-            }
             ViewId decView;
             const DecorationHitPart part = hitTestDecoration(m_input.pointerX(), m_input.pointerY(), decView);
-            if (part != DecorationHitPart::None && decView.isValid()
-                && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView)) {
+            const bool decValid = (part != DecorationHitPart::None && decView.isValid()
+                                   && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView));
+
+            if (decValid && part == DecorationHitPart::TitleBar && hasIntegratedSsdTabStrip(decView)) {
+                TabGroupId hitTabGroup;
+                ViewId hitTabView;
+                int hitTabIdx = -1;
+                bool hitTabClose = false;
+                if (hitTestIntegratedTabStrip(m_input.pointerX(), m_input.pointerY(), hitTabGroup, hitTabView,
+                                              hitTabIdx, hitTabClose)) {
+                    const TabGroupHot* const hitGh = m_tabGroups.hot(hitTabGroup);
+                    if (hitGh && hitGh->activeView == decView) {
+                        if (hitTabClose) {
+                            closeView(hitTabView);
+                            if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                                m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                            }
+                            return;
+                        }
+                        if (m_input.raiseOnClick()) {
+                            raiseView(decView);
+                        }
+                        if (hitGh->activeView != hitTabView) {
+                            (void)activateTabInGroup(hitTabGroup, hitTabView);
+                        } else {
+                            const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+                            m_inPointerFocusUpdate = true;
+                            focusView(hitTabView);
+                            m_inPointerFocusUpdate = prevInPointerUpdate;
+                        }
+                        const ViewHot* const tvh = m_views.hot(hitTabView);
+                        if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
+                            // Begin a lightweight TabTearOff grab: releasing before kTabTearOffThresholdPx
+                            // keeps this as a plain tab click; dragging past the threshold detaches the tab
+                            // into a standalone interactive move.
+                            m_interactiveGrab = InteractiveGrabState{};
+                            m_interactiveGrab.kind = InteractiveGrabKind::TabTearOff;
+                            m_interactiveGrab.view = hitTabView;
+                            m_interactiveGrab.tabGroup = hitTabGroup;
+                            m_interactiveGrab.triggerButton = button;
+                            m_interactiveGrab.startPointerX = m_input.pointerX();
+                            m_interactiveGrab.startPointerY = m_input.pointerY();
+                            m_interactiveGrab.startGeometry = tvh->geometry;
+                            clearOverlayPointerFocus();
+                            cancelActivePointerGestures(timeMs);
+                            m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+                        } else if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                            m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                        }
+                        return;
+                    }
+                }
+            }
+
+            if (!decValid) {
+                TabGroupId hitTabGroup;
+                ViewId hitTabView;
+                if (hitTestTabIndicator(m_input.pointerX(), m_input.pointerY(), hitTabGroup, hitTabView)) {
+                    const TabGroupHot* const hitGh = m_tabGroups.hot(hitTabGroup);
+                    const ViewId tabOwnerView = hitGh ? hitGh->activeView : ViewId{};
+                    const SurfaceHot* const hitSh = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
+                    const bool isOwnClientBody = (hitView == tabOwnerView) && hitSh
+                        && hitSh->role != SurfaceRole::XdgPopup && hitSh->role != SurfaceRole::InputPopup
+                        && !(hitSh->role == SurfaceRole::XwaylandSurface && hitSh->xwaylandOverrideRedirect);
+                    if (tabOwnerView.isValid() && !hasIntegratedSsdTabStrip(tabOwnerView)
+                        && (isOwnClientBody || !isSurfaceAboveViewDecoration(hitSurf, hitView, tabOwnerView))) {
+                        if (m_input.raiseOnClick()) {
+                            raiseView(tabOwnerView);
+                        }
+                        if (hitGh->activeView != hitTabView) {
+                            (void)activateTabInGroup(hitTabGroup, hitTabView);
+                        } else {
+                            const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+                            m_inPointerFocusUpdate = true;
+                            focusView(hitTabView);
+                            m_inPointerFocusUpdate = prevInPointerUpdate;
+                        }
+                        const ViewHot* const tvh = m_views.hot(hitTabView);
+                        if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
+                            m_interactiveGrab = InteractiveGrabState{};
+                            m_interactiveGrab.kind = InteractiveGrabKind::TabTearOff;
+                            m_interactiveGrab.view = hitTabView;
+                            m_interactiveGrab.tabGroup = hitTabGroup;
+                            m_interactiveGrab.triggerButton = button;
+                            m_interactiveGrab.startPointerX = m_input.pointerX();
+                            m_interactiveGrab.startPointerY = m_input.pointerY();
+                            m_interactiveGrab.startGeometry = tvh->geometry;
+                            clearOverlayPointerFocus();
+                            cancelActivePointerGestures(timeMs);
+                            m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+                        } else if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                            m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                        }
+                        return;
+                    }
+                }
+            }
+            if (decValid) {
                 if (m_input.raiseOnClick()) {
                     raiseView(decView);
                 }
@@ -9425,6 +9535,12 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
     }
     wh->layoutMode = mode;
     wc->layoutScriptId = std::move(cleanedScript);
+    for (const ViewId vid : m_views.ids()) {
+        if (ViewHot* const vh = m_views.hot(vid); vh && vh->workspace == id && vh->mapped && vh->serverDecorations) {
+            ++vh->titlebarCacheRevision;
+            syncViewDecorations(vid);
+        }
+    }
     if (m_placementObserver.onWorkspaceLayoutModeChanged) {
         m_placementObserver.onWorkspaceLayoutModeChanged(m_placementObserver.userData, id, wh->layoutMode,
                                                          wc->layoutScriptId);
@@ -10332,6 +10448,8 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
         if (mvh->surface.isValid()) {
             syncSurfaceBackgroundBlur(mvh->surface);
         }
+        ++mvh->titlebarCacheRevision;
+        syncViewDecorations(member);
     }
     if (m_placementObserver.onViewStateChanged) {
         for (const ViewId member : affected) {
@@ -10389,6 +10507,9 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
                                            vh->xwaylandFullscreen, vh->minimized);
     }
 
+    if (ViewHot* const afterVh = m_views.hot(viewId)) {
+        ++afterVh->titlebarCacheRevision;
+    }
     syncViewDecorations(viewId);
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
@@ -10716,10 +10837,12 @@ bool Compositor::setViewSticky(ViewId viewId, bool sticky)
         return true;
     }
     vh->sticky = sticky;
+    ++vh->titlebarCacheRevision;
     if (!sticky) {
         (void)reconcileViewWorkspacesForOutput(viewId, vh->output);
     }
     syncViewVisibility(viewId);
+    syncViewDecorations(viewId);
     damageAllOutputs();
     if (m_input.activeView() == viewId && !isViewVisibleOnActiveWorkspace(viewId)) {
         focusTopmostMappedView();
@@ -10741,9 +10864,13 @@ bool Compositor::setViewKeepAbove(ViewId viewId, bool keepAbove)
         return true;
     }
     vh->keepAbove = keepAbove;
+    ++vh->titlebarCacheRevision;
     if (keepAbove) {
         vh->keepBelow = false;
         raiseView(viewId);
+    }
+    if (!vh->ssdBounds.isEmpty()) {
+        damageGlobalRect(vh->ssdBounds);
     }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
@@ -10762,8 +10889,15 @@ bool Compositor::setViewKeepBelow(ViewId viewId, bool keepBelow)
     }
     vh->keepBelow = keepBelow;
     if (keepBelow) {
+        const bool wasKeepAbove = vh->keepAbove;
         vh->keepAbove = false;
         lowerView(viewId);
+        if (wasKeepAbove) {
+            ++vh->titlebarCacheRevision;
+            if (!vh->ssdBounds.isEmpty()) {
+                damageGlobalRect(vh->ssdBounds);
+            }
+        }
     }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
@@ -11251,6 +11385,65 @@ void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
     }
 }
 
+bool Compositor::isViewTiled(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->floating || isViewMaximized(viewId) || isViewFullscreen(viewId)) {
+        return false;
+    }
+    if (m_placementObserver.isViewManagedByPlacement) {
+        return m_placementObserver.isViewManagedByPlacement(m_placementObserver.userData, viewId);
+    }
+    if (const WorkspaceHot* const wh = m_workspaces.hot(vh->workspace)) {
+        return wh->layoutMode == WorkspaceLayoutMode::Scroll || wh->layoutMode == WorkspaceLayoutMode::Autotile
+            || wh->layoutMode == WorkspaceLayoutMode::Luau;
+    }
+    return false;
+}
+
+bool Compositor::hasIntegratedSsdTabStrip(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !m_decorationStyle.enabled || !vh->serverDecorations || vh->noBorder || isViewFullscreen(viewId)
+        || m_decorationStyle.resolvedTitleBarHeight() <= 0 || !vh->tabGroup.isValid()) {
+        return false;
+    }
+    const TabGroupCold* const gc = m_tabGroups.cold(vh->tabGroup);
+    return gc && gc->views.size() >= 2;
+}
+
+bool Compositor::setViewUrgent(ViewId viewId, bool urgent)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return false;
+    }
+    if (vh->urgent == urgent) {
+        return true;
+    }
+    vh->urgent = urgent;
+    ++vh->titlebarCacheRevision;
+    if (vh->tabGroup.isValid()) {
+        if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
+            ++tgh->indicatorCacheRevision;
+            if (tgh->activeView.isValid() && tgh->activeView != viewId) {
+                if (ViewHot* const avh = m_views.hot(tgh->activeView)) {
+                    ++avh->titlebarCacheRevision;
+                    if (!avh->ssdBounds.isEmpty()) {
+                        damageGlobalRect(avh->ssdBounds);
+                    }
+                }
+            }
+        }
+    }
+    syncViewDecorations(viewId);
+    damageAllOutputs();
+    if (m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    return true;
+}
+
 ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
@@ -11258,8 +11451,9 @@ ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
         return {};
     }
     const bool maximized = isViewMaximized(viewId);
+    const bool tiled = isViewTiled(viewId);
     const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
-    const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+    const std::int32_t bw = m_decorationStyle.resolvedBorderWidth(tiled, /*active=*/true, maximized);
     return ExclusiveInsets{
         .top = tbH + bw,
         .bottom = bw,
@@ -11492,11 +11686,10 @@ void Compositor::syncViewDecorations(ViewId viewId)
     const std::int32_t h = vh->geometry.height;
     const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
     const bool isActive = (m_input.activeView() == viewId);
-    const std::int32_t activeBw = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 20);
-    const std::int32_t inactiveBw = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 20);
-    const std::int32_t bw = maximized ? 0 : (isActive ? activeBw : inactiveBw);
-    const std::array<std::uint16_t, 4> radii =
-        maximized ? std::array<std::uint16_t, 4>{0, 0, 0, 0} : m_decorationStyle.cornerRadii;
+    const bool tiled = isViewTiled(viewId);
+    const std::int32_t bw =
+        std::clamp<std::int32_t>(m_decorationStyle.resolvedBorderWidth(tiled, isActive, maximized, vh->urgent), 0, 20);
+    const std::array<std::uint16_t, 4> radii = m_decorationStyle.resolvedCornerRadii(tiled, maximized);
 
     // Lazily create SSD titlebar and button scene nodes inside viewRootNode.
     // Border and shadow rendering run through Tier 1 surface shader packs in SurfaceDecorationController.
@@ -11550,9 +11743,8 @@ void Compositor::syncViewDecorations(ViewId viewId)
     const RectI outerFrameLocal{-bw, -tbH - bw, w + 2 * bw, bodyH + tbH + 2 * bw};
     RectI totalLocal = outerFrameLocal;
 
-    // Include optional shadow bounds in ssdBounds for damage tracking while the Tier 1 shadow pack renders it.
-    const bool showShadow = m_decorationStyle.shadowEnabled && !maximized && m_decorationStyle.shadowRadius > 0
-        && m_decorationStyle.shadowColor[3] > 0.001f;
+    // Include optional floating shadow bounds in ssdBounds for damage tracking while the Tier 1 shadow pack renders it.
+    const bool showShadow = m_decorationStyle.resolvedShadowEnabled(tiled, maximized);
     if (showShadow) {
         const std::int32_t sr = m_decorationStyle.shadowRadius;
         const std::int32_t sx = outerFrameLocal.x - sr + m_decorationStyle.shadowOffsetX;
@@ -11591,8 +11783,8 @@ void Compositor::syncViewDecorations(ViewId viewId)
         m_scene.setOpacity(vh->ssdTitleBarTexNode, 1.0f);
         m_scene.setEnabled(vh->ssdTitleBarTexNode, hasCachedChrome);
 
-        const std::int32_t btnSize = std::clamp<std::int32_t>(tbH - 10, 12, 28);
-        const std::uint16_t btnRad = 10;
+        const bool isCompactBar = (tbH <= DecorationStyle::kCompactTitleBarHeight) || m_decorationStyle.compact;
+        const std::uint16_t btnRad = ssdButtonCornerRadius(isCompactBar);
         const std::array<std::uint16_t, 4> btnRadii{btnRad, btnRad, btnRad, btnRad};
         std::int32_t unusedTitleL = 0;
         std::int32_t unusedTitleR = 0;
@@ -11625,7 +11817,6 @@ void Compositor::syncViewDecorations(ViewId viewId)
                 m_scene.setEnabled(vh->ssdBtnMinNode, !hasCachedChrome);
             }
         }
-        (void)btnSize;
     } else {
         vh->ssdButtonsVisible = false;
         m_scene.setEnabled(vh->ssdTitleBarNode, false);
@@ -11690,8 +11881,9 @@ DecorationHitPart Compositor::hitTestDecoration(double globalX, double globalY, 
         const std::int32_t px = static_cast<std::int32_t>(fx);
         const std::int32_t py = static_cast<std::int32_t>(fy);
         const bool maximized = isViewMaximized(vid);
+        const bool tiled = isViewTiled(vid);
         const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
-        const std::int32_t bw = maximized ? 0 : std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
+        const std::int32_t bw = m_decorationStyle.resolvedBorderWidth(tiled, /*active=*/true, maximized);
         const std::int32_t resizeGrab = maximized
             ? 0
             : std::max<std::int32_t>(bw, std::clamp<std::int32_t>(m_windowBehavior.resizeBorderPx, 0, 32));
@@ -12214,6 +12406,14 @@ void Compositor::notifyViewMetadataChanged(ViewId viewId)
         if (vh->tabGroup.isValid()) {
             if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
                 ++tgh->indicatorCacheRevision;
+                if (tgh->activeView.isValid() && tgh->activeView != viewId) {
+                    if (ViewHot* const avh = m_views.hot(tgh->activeView)) {
+                        ++avh->titlebarCacheRevision;
+                        if (!avh->ssdBounds.isEmpty()) {
+                            damageGlobalRect(avh->ssdBounds);
+                        }
+                    }
+                }
             }
         }
         if (!vh->ssdBounds.isEmpty()) {
@@ -12703,8 +12903,13 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
             bool transitioned = false;
             if (removeViewFromTabGroup(tearView)) {
                 if (!origGeom.isEmpty()) {
+                    const ViewHot* const tvh = m_views.hot(tearView);
+                    const std::int32_t tbH = (tvh && m_decorationStyle.enabled && tvh->serverDecorations
+                                              && !tvh->noBorder && !isViewFullscreen(tearView))
+                        ? m_decorationStyle.resolvedTitleBarHeight()
+                        : 0;
                     const std::int32_t nextX = static_cast<std::int32_t>(std::lround(globalX)) - origGeom.width / 2;
-                    const std::int32_t nextY = static_cast<std::int32_t>(std::lround(globalY));
+                    const std::int32_t nextY = static_cast<std::int32_t>(std::lround(globalY)) + tbH / 2;
                     (void)setViewGeometry(tearView, RectI{nextX, nextY, origGeom.width, origGeom.height},
                                           /*interactive=*/false, /*forceConfigure=*/false, /*skipAnimation=*/true);
                 }
@@ -13032,16 +13237,7 @@ void Compositor::handleSurfaceActivationRequest(SurfaceId targetSurface, Surface
         raiseView(viewId);
         focusView(viewId);
     } else if (!vh->urgent) {
-        vh->urgent = true;
-        if (vh->tabGroup.isValid()) {
-            if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
-                ++tgh->indicatorCacheRevision;
-            }
-            damageAllOutputs();
-        }
-        if (m_placementObserver.onViewStateChanged) {
-            m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
-        }
+        (void)setViewUrgent(viewId, true);
     }
     if (m_placementObserver.onActivationRequested) {
         m_placementObserver.onActivationRequested(m_placementObserver.userData, viewId, appId);
@@ -13081,6 +13277,8 @@ bool Compositor::syncToplevelDialogFloating(XdgToplevelId toplevelId)
             if (vh->surface.isValid()) {
                 syncSurfaceBackgroundBlur(vh->surface);
             }
+            ++vh->titlebarCacheRevision;
+            syncViewDecorations(tl->view);
             return true;
         }
         return false;
@@ -13092,6 +13290,8 @@ bool Compositor::syncToplevelDialogFloating(XdgToplevelId toplevelId)
             if (vh->surface.isValid()) {
                 syncSurfaceBackgroundBlur(vh->surface);
             }
+            ++vh->titlebarCacheRevision;
+            syncViewDecorations(tl->view);
             return true;
         }
     }
@@ -15272,7 +15472,7 @@ void Compositor::syncViewInactiveDim(ViewId viewId)
     const bool showSsd = vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder && !maximized;
     if (showSsd) {
         const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
-        const auto& radii = m_decorationStyle.cornerRadii;
+        const auto radii = m_decorationStyle.resolvedCornerRadii(isViewTiled(viewId), maximized);
         dimRadii = (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]} : radii;
     }
     m_scene.raiseToTop(vh->ssdDimOverlayNode);

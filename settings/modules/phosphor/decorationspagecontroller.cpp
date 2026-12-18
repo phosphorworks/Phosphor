@@ -355,7 +355,8 @@ QString DecorationsPageController::decorationTheme() const
 void DecorationsPageController::setDecorationTheme(const QString& themeId)
 {
     DecorationsState next = m_staged;
-    next.decorationTheme = themeId.trimmed();
+    const QString trimmed = themeId.trimmed();
+    next.decorationTheme = (trimmed.compare(QLatin1String("phosphor"), Qt::CaseInsensitive) == 0) ? QString() : trimmed;
     setStaged(next);
     refreshDecorationThemes();
 }
@@ -416,9 +417,9 @@ void DecorationsPageController::refreshDecorationThemes()
     QVariantList result;
     result.append(QVariantMap{
         {QStringLiteral("id"), QString()},
-        {QStringLiteral("name"), QCoreApplication::translate("phosphor", "Built-in")},
+        {QStringLiteral("name"), QCoreApplication::translate("phosphor", "Phosphor (Built-in)")},
         {QStringLiteral("description"),
-         QCoreApplication::translate("phosphor", "Procedural vector chrome using active decoration colors.")},
+         QCoreApplication::translate("phosphor", "Formal Phosphor window chrome using active design-language tokens.")},
     });
 
     // Match discoverDecorationThemePacks() precedence: custom themeSearchPaths first, then XDG data dirs + /usr/share.
@@ -593,6 +594,9 @@ void DecorationsPageController::refreshDecorationThemes()
         if (!readPackFromDir(candidateDir, entry, packId, &obj, &canonRoot) || seenIds.contains(packId)) {
             return;
         }
+        if (packId.compare(QLatin1String("phosphor"), Qt::CaseInsensitive) == 0) {
+            return;
+        }
         if (requireDecorationPayload && !hasValidDecorationPayload(canonRoot, obj)) {
             return;
         }
@@ -618,7 +622,9 @@ void DecorationsPageController::refreshDecorationThemes()
         }
     }
 
-    if (!m_staged.decorationTheme.isEmpty() && !seenIds.contains(m_staged.decorationTheme)) {
+    const bool isBuiltinSelected = m_staged.decorationTheme.isEmpty()
+        || m_staged.decorationTheme.compare(QLatin1String("phosphor"), Qt::CaseInsensitive) == 0;
+    if (!isBuiltinSelected && !seenIds.contains(m_staged.decorationTheme)) {
         QVariantMap absEntry;
         QString absId;
         if (QDir::isAbsolutePath(m_staged.decorationTheme)
@@ -1135,13 +1141,32 @@ void DecorationsPageController::apply()
             if (obj.contains(QLatin1String("shadowColor")) || m_staged.shadowColor != m_saved.shadowColor) {
                 obj.insert(QLatin1String("shadowColor"), m_staged.shadowColor);
             }
-            obj.insert(QLatin1String("borderPack"), m_staged.borderPack);
-            obj.insert(QLatin1String("shadowPack"), m_staged.shadowPack);
-            QJsonArray pathArr;
-            for (const QString& p : m_staged.surfacePackPaths) {
-                pathArr.append(p);
+            if (m_staged.borderPack != m_saved.borderPack) {
+                if (m_staged.borderPack.isEmpty() || m_staged.borderPack == QLatin1String("border")) {
+                    obj.remove(QLatin1String("borderPack"));
+                } else {
+                    obj.insert(QLatin1String("borderPack"), m_staged.borderPack);
+                }
             }
-            obj.insert(QLatin1String("surfacePackPaths"), pathArr);
+            if (m_staged.shadowPack != m_saved.shadowPack) {
+                if (m_staged.shadowPack.isEmpty() || m_staged.shadowPack == QLatin1String("shadow")) {
+                    obj.remove(QLatin1String("shadowPack"));
+                } else {
+                    obj.insert(QLatin1String("shadowPack"), m_staged.shadowPack);
+                }
+            }
+            if (obj.contains(QLatin1String("surfacePackPaths"))
+                || m_staged.surfacePackPaths != m_saved.surfacePackPaths) {
+                if (m_staged.surfacePackPaths.isEmpty()) {
+                    obj.remove(QLatin1String("surfacePackPaths"));
+                } else {
+                    QJsonArray pathArr;
+                    for (const QString& p : m_staged.surfacePackPaths) {
+                        pathArr.append(p);
+                    }
+                    obj.insert(QLatin1String("surfacePackPaths"), pathArr);
+                }
+            }
             if (obj.contains(QLatin1String("decorationTheme")) || m_staged.decorationTheme != m_saved.decorationTheme) {
                 if (m_staged.decorationTheme.isEmpty()) {
                     obj.remove(QLatin1String("decorationTheme"));
@@ -1263,11 +1288,11 @@ bool DecorationsPageController::loadFromStore(DecorationsState& outState, QStrin
     }
     if (obj.contains(QLatin1String("titleBarHeight"))) {
         outState.titleBarHeight =
-            std::clamp(obj.value(QLatin1String("titleBarHeight")).toInt(42), kMinTitleBarHeight, kMaxTitleBarHeight);
+            std::clamp(obj.value(QLatin1String("titleBarHeight")).toInt(36), kMinTitleBarHeight, kMaxTitleBarHeight);
     }
     if (obj.contains(QLatin1String("borderWidth"))) {
         outState.borderWidth =
-            std::clamp(obj.value(QLatin1String("borderWidth")).toInt(2), kMinBorderWidth, kMaxBorderWidth);
+            std::clamp(obj.value(QLatin1String("borderWidth")).toInt(1), kMinBorderWidth, kMaxBorderWidth);
     }
     if (obj.contains(QLatin1String("inactiveBorderWidth"))) {
         outState.inactiveBorderWidth =
@@ -1305,7 +1330,7 @@ bool DecorationsPageController::loadFromStore(DecorationsState& outState, QStrin
             normalizeHexColor(obj.value(QLatin1String("inactiveBorderColor")).toString(), outState.inactiveBorderColor);
     }
     if (obj.contains(QLatin1String("shadowEnabled"))) {
-        outState.shadowEnabled = obj.value(QLatin1String("shadowEnabled")).toBool(false);
+        outState.shadowEnabled = obj.value(QLatin1String("shadowEnabled")).toBool(true);
     }
     if (obj.contains(QLatin1String("shadowRadius"))) {
         outState.shadowRadius =
@@ -1338,7 +1363,9 @@ bool DecorationsPageController::loadFromStore(DecorationsState& outState, QStrin
         }
     }
     if (obj.value(QLatin1String("decorationTheme")).isString()) {
-        outState.decorationTheme = obj.value(QLatin1String("decorationTheme")).toString().trimmed();
+        const QString trimmed = obj.value(QLatin1String("decorationTheme")).toString().trimmed();
+        outState.decorationTheme =
+            (trimmed.compare(QLatin1String("phosphor"), Qt::CaseInsensitive) == 0) ? QString() : trimmed;
     }
     if (obj.value(QLatin1String("themeFollowsPalette")).isBool()) {
         outState.themeFollowsPalette = obj.value(QLatin1String("themeFollowsPalette")).toBool();

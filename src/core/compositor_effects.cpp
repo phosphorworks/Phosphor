@@ -2142,6 +2142,11 @@ void Compositor::clearViewEffects(ViewId viewId)
         m_hoveredSsdView = ViewId{};
         m_hoveredSsdButton = SsdButton::None;
     }
+    if (m_hoveredTabView == viewId) {
+        m_hoveredTabView = ViewId{};
+        m_hoveredTabIndex = -1;
+        m_hoveredTabClose = false;
+    }
     if (m_pressedSsdView == viewId) {
         m_pressedSsdView = ViewId{};
         m_pressedSsdButton = SsdButton::None;
@@ -2372,6 +2377,9 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     }
     const std::vector<ViewId> members = gc->views;
     for (const ViewId member : members) {
+        if (ViewHot* const mvh = m_views.hot(member)) {
+            ++mvh->titlebarCacheRevision;
+        }
         syncViewVisibility(member);
     }
     damageAllOutputs();
@@ -2414,9 +2422,27 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         // Dissolve single-view or empty tab group cleanly.
         const std::vector<ViewId> remaining = gc->views;
         for (const ViewId rem : remaining) {
+            if (m_hoveredTabView == rem) {
+                m_hoveredTabView = ViewId{};
+                m_hoveredTabIndex = -1;
+                m_hoveredTabClose = false;
+            }
             if (ViewHot* const rvh = m_views.hot(rem)) {
                 rvh->tabGroup = {};
+                rvh->hoveredTabIndex = -1;
+                rvh->hoveredTabClose = false;
+                ++rvh->titlebarCacheRevision;
             }
+        }
+        if (m_hoveredTabView == viewId) {
+            m_hoveredTabView = ViewId{};
+            m_hoveredTabIndex = -1;
+            m_hoveredTabClose = false;
+        }
+        if (ViewHot* const removedVh = m_views.hot(viewId)) {
+            removedVh->hoveredTabIndex = -1;
+            removedVh->hoveredTabClose = false;
+            ++removedVh->titlebarCacheRevision;
         }
         m_tabGroups.erase(gid);
         syncViewVisibility(viewId);
@@ -2441,8 +2467,28 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
                 (void)setViewGeometry(newActive, groupGeom, /*interactive=*/false, /*forceConfigure=*/true);
             }
         }
+        if (m_hoveredTabView == viewId) {
+            m_hoveredTabView = ViewId{};
+            m_hoveredTabIndex = -1;
+            m_hoveredTabClose = false;
+        }
+        if (ViewHot* const removedVh = m_views.hot(viewId)) {
+            removedVh->hoveredTabIndex = -1;
+            removedVh->hoveredTabClose = false;
+            ++removedVh->titlebarCacheRevision;
+        }
         syncViewVisibility(viewId);
         for (const ViewId member : members) {
+            if (m_hoveredTabView == member) {
+                m_hoveredTabView = ViewId{};
+                m_hoveredTabIndex = -1;
+                m_hoveredTabClose = false;
+            }
+            if (ViewHot* const mvh = m_views.hot(member)) {
+                mvh->hoveredTabIndex = -1;
+                mvh->hoveredTabClose = false;
+                ++mvh->titlebarCacheRevision;
+            }
             syncViewVisibility(member);
         }
         if (m_input.activeView() == viewId && newActive.isValid()) {
@@ -2496,7 +2542,15 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
                               /*skipAnimation=*/true);
     }
     for (const ViewId member : members) {
-        if (m_views.alive(member)) {
+        if (m_hoveredTabView == member) {
+            m_hoveredTabView = ViewId{};
+            m_hoveredTabIndex = -1;
+            m_hoveredTabClose = false;
+        }
+        if (ViewHot* const mvh = m_views.hot(member)) {
+            mvh->hoveredTabIndex = -1;
+            mvh->hoveredTabClose = false;
+            ++mvh->titlebarCacheRevision;
             syncViewVisibility(member);
         }
     }
@@ -3227,7 +3281,7 @@ bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect
 {
     outBarRect = RectI{};
     outSegmentRects.clear();
-    if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
+    if (m_sessionLocked) {
         return false;
     }
     const TabGroupHot* const gh = m_tabGroups.hot(groupId);
@@ -3242,6 +3296,36 @@ bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect
     }
     const RectI col = activeVh->geometry;
     if (col.width <= 0 || col.height <= 0) {
+        return false;
+    }
+
+    // Integrated SSD titlebar TabStrip (TitleBar.qml & TabStrip.qml in design-language#22):
+    // when SSD titlebar is active, tabs live inside the single 36/30 px titlebar rather than a second bar.
+    if (hasIntegratedSsdTabStrip(gh->activeView)) {
+        const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
+        int currentIdx = 0;
+        for (std::size_t i = 0; i < gc->views.size(); ++i) {
+            if (gc->views[i] == gh->activeView) {
+                currentIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        const SsdTitlebarTabStripLayout strip =
+            computeSsdTitlebarTabStripLayout(col.width, tbH, gc->views.size(), currentIdx, m_decorationStyle);
+        if (strip.tabs.empty()) {
+            return false;
+        }
+        const std::int32_t originX = col.x;
+        const std::int32_t originY = col.y - tbH;
+        outBarRect = strip.stripRect.translated(originX, originY);
+        outSegmentRects.reserve(strip.tabs.size());
+        for (const SsdTabSlot& slot : strip.tabs) {
+            outSegmentRects.push_back(slot.tabRect.translated(originX, originY));
+        }
+        return true;
+    }
+
+    if (!m_tabIndicatorConfig.enabled) {
         return false;
     }
     const bool vertical = (m_tabIndicatorConfig.edge == TabIndicatorEdge::Left);
@@ -3281,11 +3365,127 @@ bool Compositor::computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect
     return true;
 }
 
+bool Compositor::hitTestIntegratedTabStrip(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView,
+                                           int& outTabIndex, bool& outOnCloseButton, bool forHover) const
+{
+    outGroup = TabGroupId{};
+    outView = ViewId{};
+    outTabIndex = -1;
+    outOnCloseButton = false;
+    if (m_sessionLocked || !m_decorationStyle.enabled) {
+        return false;
+    }
+    const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
+    if (tbH <= 0) {
+        return false;
+    }
+    for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
+        const ViewId vid = *it;
+        const ViewHot* const vh = m_views.hot(vid);
+        if (!vh || !vh->mapped || vh->minimized || !isViewVisibleOnActiveWorkspace(vid) || vh->geometry.width <= 0
+            || vh->geometry.height <= 0) {
+            continue;
+        }
+        double testX = globalX;
+        double testY = globalY;
+        if (hasActiveViewTransformers(vid)) {
+            if (!inverseTransformViewPoint(vid, globalX, globalY, testX, testY, /*includeWobbly=*/false)) {
+                continue;
+            }
+        }
+        const double fx = std::floor(testX);
+        const double fy = std::floor(testY);
+        constexpr double kMinInt32 = static_cast<double>(std::numeric_limits<std::int32_t>::min());
+        constexpr double kMaxInt32 = static_cast<double>(std::numeric_limits<std::int32_t>::max());
+        if (!std::isfinite(fx) || !std::isfinite(fy) || fx < kMinInt32 || fx > kMaxInt32 || fy < kMinInt32
+            || fy > kMaxInt32) {
+            continue;
+        }
+        const std::int32_t px = static_cast<std::int32_t>(fx);
+        const std::int32_t py = static_cast<std::int32_t>(fy);
+
+        // Compute the full interactive bounds of this view so any higher window's body, SSD titlebar, buttons,
+        // or resize border occludes lower tabbed windows cleanly.
+        const bool hasSsd = vh->serverDecorations && !vh->noBorder && !isViewFullscreen(vid);
+        const bool maximized = isViewMaximized(vid);
+        const std::int32_t viewTbH = hasSsd ? tbH : 0;
+        const std::int32_t bw =
+            hasSsd ? m_decorationStyle.resolvedBorderWidth(isViewTiled(vid), /*active=*/true, maximized) : 0;
+        const std::int32_t resizeGrab = (hasSsd && !maximized && !vh->shaded)
+            ? std::max<std::int32_t>(bw, std::clamp<std::int32_t>(m_windowBehavior.resizeBorderPx, 0, 32))
+            : 0;
+        const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;
+        const RectI frame{vh->geometry.x, vh->geometry.y - viewTbH, vh->geometry.width, bodyH + viewTbH};
+        const RectI outer{frame.x - resizeGrab, frame.y - resizeGrab, frame.width + 2 * resizeGrab,
+                          frame.height + 2 * resizeGrab};
+        if (!outer.contains(px, py)) {
+            continue;
+        }
+
+        if (!vh->tabGroup.isValid() || !hasIntegratedSsdTabStrip(vid)) {
+            // A higher non-tabbed (or CSD) window covers this point. Do not click through to lower tabs.
+            return false;
+        }
+        const TabGroupHot* const gh = m_tabGroups.hot(vh->tabGroup);
+        const TabGroupCold* const gc = m_tabGroups.cold(vh->tabGroup);
+        if (!gh || !gc || gh->activeView != vid || gc->views.size() < 2) {
+            return false;
+        }
+
+        const std::int32_t originX = vh->geometry.x;
+        const std::int32_t originY = vh->geometry.y - tbH;
+        const RectI tbGlobal{originX, originY, vh->geometry.width, tbH};
+        if (!tbGlobal.contains(px, py)) {
+            // Pointer is over this higher tabbed view's body or resize border, not its tab strip.
+            return false;
+        }
+
+        int currentIdx = 0;
+        for (std::size_t i = 0; i < gc->views.size(); ++i) {
+            if (gc->views[i] == gh->activeView) {
+                currentIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        const SsdTitlebarTabStripLayout strip =
+            computeSsdTitlebarTabStripLayout(vh->geometry.width, tbH, gc->views.size(), currentIdx, m_decorationStyle);
+        const std::int32_t lx = px - originX;
+        const std::int32_t ly = py - originY;
+        if (!strip.stripRect.contains(lx, ly)) {
+            return false;
+        }
+        for (const SsdTabSlot& slot : strip.tabs) {
+            if (!slot.tabRect.contains(lx, ly) || slot.tabIndex >= gc->views.size()) {
+                continue;
+            }
+            const bool isCurrent = (static_cast<int>(slot.tabIndex) == currentIdx);
+            const bool isHovered = forHover || (vh->hoveredTabIndex == static_cast<std::int16_t>(slot.tabIndex));
+            const bool closeVisible = !slot.closeButtonRect.isEmpty() && (isCurrent || isHovered);
+            outGroup = vh->tabGroup;
+            outView = gc->views[slot.tabIndex];
+            outTabIndex = static_cast<int>(slot.tabIndex);
+            outOnCloseButton = closeVisible && slot.closeButtonRect.contains(lx, ly);
+            return true;
+        }
+        // Inside this higher view's titlebar strip background (not on a tab pill), so stop walking lower views.
+        return false;
+    }
+    return false;
+}
+
 bool Compositor::hitTestTabIndicator(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView) const
 {
     outGroup = TabGroupId{};
     outView = ViewId{};
-    if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
+    if (m_sessionLocked) {
+        return false;
+    }
+    int tabIdx = -1;
+    bool onClose = false;
+    if (hitTestIntegratedTabStrip(globalX, globalY, outGroup, outView, tabIdx, onClose)) {
+        return true;
+    }
+    if (!m_tabIndicatorConfig.enabled) {
         return false;
     }
     const std::int32_t px = static_cast<std::int32_t>(std::floor(globalX));
@@ -3293,7 +3493,7 @@ bool Compositor::hitTestTabIndicator(double globalX, double globalY, TabGroupId&
     std::vector<RectI> segments;
     for (auto it = m_stackingOrder.rbegin(); it != m_stackingOrder.rend(); ++it) {
         const ViewHot* const vh = m_views.hot(*it);
-        if (!vh || !vh->tabGroup.isValid()) {
+        if (!vh || !vh->tabGroup.isValid() || hasIntegratedSsdTabStrip(*it)) {
             continue;
         }
         const TabGroupHot* const gh = m_tabGroups.hot(vh->tabGroup);
@@ -3323,97 +3523,104 @@ void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh,
                                          std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws) const
 {
     (void)outputId;
-    if (m_sessionLocked || !m_tabIndicatorConfig.enabled || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
+    if (m_sessionLocked || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
         return;
     }
     const double effScale = (std::isfinite(oh.fractionalScale) && oh.fractionalScale > 0.01) ? oh.fractionalScale : 1.0;
-    std::vector<RectI> segments;
-    for (const TabGroupId gid : m_tabGroups.ids()) {
-        const TabGroupHot* const gh = m_tabGroups.hot(gid);
-        const TabGroupCold* const gc = m_tabGroups.cold(gid);
-        if (!gh || !gc || gc->views.size() < 2) {
-            continue;
-        }
-        if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView)) {
-            continue;
-        }
-        RectI barRect;
-        if (!computeTabIndicatorLayout(gid, barRect, segments)) {
-            continue;
-        }
-        const RectI shiftedBar = barRect.translated(shiftX, shiftY);
-        if (!shiftedBar.intersects(oh.logicalGeometry)) {
-            continue;
-        }
-
-        bool anyPrivateTab = false;
-        if (m_capturingWithoutPrivateViews) {
-            for (const ViewId tabVid : gc->views) {
-                if (isViewBlockedFromScreencast(tabVid)) {
-                    anyPrivateTab = true;
-                    break;
-                }
-            }
-        }
-        if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0 && !anyPrivateTab) {
-            const RectI dstPx = logicalToOutputPixels(shiftedBar, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
-                                                      effScale, /*expandForFractionalFilter=*/false);
-            if (!dstPx.isEmpty()) {
-                QuadDrawItem item;
-                item.op = DrawOpKind::ExternalTexture;
-                item.externalTextureId = gh->indicatorTextureId;
-                item.dstPixels = dstPx;
-                item.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
-                item.opacity = 1.0f;
-                item.opaque = false;
-                outDraws.push_back(item);
-            }
-            continue;
-        }
-
-        const std::uint16_t rawRad = (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar)
-            ? static_cast<std::uint16_t>(std::max<std::int32_t>(1, m_tabIndicatorConfig.barThicknessPx / 2))
-            : m_tabIndicatorConfig.chipRadiusPx;
-        const auto scaledRad =
-            static_cast<std::uint16_t>(std::clamp<long>(std::lround(static_cast<double>(rawRad) * effScale), 0, 65535));
-        const std::array<std::uint16_t, 4> segRadii{scaledRad, scaledRad, scaledRad, scaledRad};
-
-        for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
-            const ViewId tabVid = gc->views[s];
-            const ViewHot* const tvh = m_views.hot(tabVid);
-            const bool isCurrent = (tabVid == gh->activeView);
-            const bool isUrgent = (tvh && tvh->urgent);
-            const RectI segLogical = segments[s].translated(shiftX, shiftY);
-            const RectI segPx = logicalToOutputPixels(segLogical, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
-                                                      effScale, /*expandForFractionalFilter=*/false);
-            if (segPx.isEmpty()) {
+    if (m_tabIndicatorConfig.enabled) {
+        std::vector<RectI> segments;
+        for (const TabGroupId gid : m_tabGroups.ids()) {
+            const TabGroupHot* const gh = m_tabGroups.hot(gid);
+            const TabGroupCold* const gc = m_tabGroups.cold(gid);
+            if (!gh || !gc || gc->views.size() < 2) {
                 continue;
             }
-            QuadDrawItem item;
-            item.op = DrawOpKind::SolidRect;
-            item.dstPixels = segPx;
-            item.cornerRadiiPx = segRadii;
-            item.opacity = 1.0f;
-            auto premulRgba = [](const std::array<float, 4>& c,
-                                 float scaleAlpha = 1.0f) noexcept -> std::array<float, 4> {
-                const float a = std::clamp(c[3] * scaleAlpha, 0.0f, 1.0f);
-                return {c[0] * a, c[1] * a, c[2] * a, a};
-            };
-            if (isUrgent) {
-                item.colorRgba = premulRgba(m_decorationStyle.dangerColor);
-                item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
-            } else if (isCurrent) {
-                item.colorRgba = premulRgba(m_decorationStyle.accentColor);
-                item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
-            } else if (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar) {
-                // Theme.tint(Theme.text, 0.35) premultiplied.
-                item.colorRgba = premulRgba(m_decorationStyle.textColor, 0.35f);
-                item.opaque = false;
-            } else {
-                item.colorRgba = premulRgba(m_decorationStyle.shellSurfaceColor);
-                item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+            // SSD views render their tabs integrated inside the titlebar (no stacked second tab bar).
+            if (hasIntegratedSsdTabStrip(gh->activeView)) {
+                continue;
             }
-            outDraws.push_back(item);
+            if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(gh->activeView)) {
+                continue;
+            }
+            RectI barRect;
+            if (!computeTabIndicatorLayout(gid, barRect, segments)) {
+                continue;
+            }
+            const RectI shiftedBar = barRect.translated(shiftX, shiftY);
+            if (!shiftedBar.intersects(oh.logicalGeometry)) {
+                continue;
+            }
+
+            bool anyPrivateTab = false;
+            if (m_capturingWithoutPrivateViews) {
+                for (const ViewId tabVid : gc->views) {
+                    if (isViewBlockedFromScreencast(tabVid)) {
+                        anyPrivateTab = true;
+                        break;
+                    }
+                }
+            }
+            if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0
+                && !anyPrivateTab) {
+                const RectI dstPx = logicalToOutputPixels(shiftedBar, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
+                                                          effScale, /*expandForFractionalFilter=*/false);
+                if (!dstPx.isEmpty()) {
+                    QuadDrawItem item;
+                    item.op = DrawOpKind::ExternalTexture;
+                    item.externalTextureId = gh->indicatorTextureId;
+                    item.dstPixels = dstPx;
+                    item.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+                    item.opacity = 1.0f;
+                    item.opaque = false;
+                    outDraws.push_back(item);
+                }
+                continue;
+            }
+
+            const std::uint16_t rawRad = (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar)
+                ? static_cast<std::uint16_t>(std::max<std::int32_t>(1, m_tabIndicatorConfig.barThicknessPx / 2))
+                : m_tabIndicatorConfig.chipRadiusPx;
+            const auto scaledRad = static_cast<std::uint16_t>(
+                std::clamp<long>(std::lround(static_cast<double>(rawRad) * effScale), 0, 65535));
+            const std::array<std::uint16_t, 4> segRadii{scaledRad, scaledRad, scaledRad, scaledRad};
+
+            for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
+                const ViewId tabVid = gc->views[s];
+                const ViewHot* const tvh = m_views.hot(tabVid);
+                const bool isCurrent = (tabVid == gh->activeView);
+                const bool isUrgent = (tvh && tvh->urgent);
+                const RectI segLogical = segments[s].translated(shiftX, shiftY);
+                const RectI segPx = logicalToOutputPixels(segLogical, oh.logicalGeometry, oh.pixelWidth, oh.pixelHeight,
+                                                          effScale, /*expandForFractionalFilter=*/false);
+                if (segPx.isEmpty()) {
+                    continue;
+                }
+                QuadDrawItem item;
+                item.op = DrawOpKind::SolidRect;
+                item.dstPixels = segPx;
+                item.cornerRadiiPx = segRadii;
+                item.opacity = 1.0f;
+                auto premulRgba = [](const std::array<float, 4>& c,
+                                     float scaleAlpha = 1.0f) noexcept -> std::array<float, 4> {
+                    const float a = std::clamp(c[3] * scaleAlpha, 0.0f, 1.0f);
+                    return {c[0] * a, c[1] * a, c[2] * a, a};
+                };
+                if (isUrgent) {
+                    item.colorRgba = premulRgba(m_decorationStyle.dangerColor);
+                    item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+                } else if (isCurrent) {
+                    item.colorRgba = premulRgba(m_decorationStyle.accentColor);
+                    item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+                } else if (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar) {
+                    // Theme.tint(Theme.text, 0.35) premultiplied.
+                    item.colorRgba = premulRgba(m_decorationStyle.textColor, 0.35f);
+                    item.opaque = false;
+                } else {
+                    item.colorRgba = premulRgba(m_decorationStyle.shellSurfaceColor);
+                    item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+                }
+                outDraws.push_back(item);
+            }
         }
     }
 

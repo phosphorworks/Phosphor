@@ -133,7 +133,7 @@ SettingsFlickable {
 
                 SettingsRow {
                     title: PhosphorI18n.i18n("Compact titlebars")
-                    description: PhosphorI18n.i18n("Use the compact 38 px titlebar density when titlebar height is at its default.")
+                    description: PhosphorI18n.i18n("Use the compact 30 px titlebar density when titlebar height is at its default.")
                     searchAnchor: "compactTitlebar"
 
                     SettingsSwitch {

@@ -623,6 +623,8 @@ struct ViewHot
     bool focusFadeActive = false;
     SsdButton hoveredSsdButton = SsdButton::None;
     SsdButton pressedSsdButton = SsdButton::None;
+    std::int16_t hoveredTabIndex = -1; ///< Hovered tab index inside an integrated SSD titlebar tab strip
+    bool hoveredTabClose = false; ///< True when pointer hovers the inline close button of hoveredTabIndex
     bool ssdButtonsVisible = false;
     bool mapped = false;
     bool serverDecorations = false;
@@ -1712,6 +1714,19 @@ public:
     /// Hit-test compositor-native tab indicators at (@p globalX, @p globalY).
     [[nodiscard]] bool hitTestTabIndicator(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView) const;
 
+    /// Hit-test an integrated SSD titlebar tab strip, reporting tab index and inline close button hit.
+    [[nodiscard]] bool hitTestIntegratedTabStrip(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView,
+                                                 int& outTabIndex, bool& outOnCloseButton, bool forHover = false) const;
+
+    /// True when @p viewId participates in tiling/scrolling chrome (10 px radius, 2 px active ring, zero shadow).
+    [[nodiscard]] bool isViewTiled(ViewId viewId) const noexcept;
+
+    /// True when @p viewId renders its tab group as an integrated SSD titlebar tab strip.
+    [[nodiscard]] bool hasIntegratedSsdTabStrip(ViewId viewId) const noexcept;
+
+    /// Mark or clear the urgent attention flag on @p viewId, updating titlebar chrome and tab indicators.
+    bool setViewUrgent(ViewId viewId, bool urgent);
+
     /// Emit compositor-native tab indicator draws for @p outputId, shifted by (@p shiftX, @p shiftY).
     void appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws) const;
@@ -2675,6 +2690,9 @@ private:
     TabIndicatorConfig m_tabIndicatorConfig{};
     ViewId m_hoveredSsdView;
     SsdButton m_hoveredSsdButton = SsdButton::None;
+    ViewId m_hoveredTabView;
+    std::int16_t m_hoveredTabIndex = -1;
+    bool m_hoveredTabClose = false;
     ViewId m_pressedSsdView;
     SsdButton m_pressedSsdButton = SsdButton::None;
     EffectsConfig m_effectsConfig{};

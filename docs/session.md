@@ -50,7 +50,7 @@ warning and keeps the previous valid configuration (or falls back to defaults at
 
 | Section | Keys | Default |
 | --- | --- | --- |
-| `decorations` | `mode` (`server`, `client`, `auto`), `enabled`, `titleBarHeight`, `borderWidth`, `cornerRadius`, `cornerRadii`, `activeTitleColor`, `inactiveTitleColor`, `activeBorderColor`, `inactiveBorderColor`, `shadowEnabled`, `shadowRadius`, `shadowOffsetX`, `shadowOffsetY`, `shadowColor`, `borderPack`, `shadowPack`, `surfacePackPaths`, `packParameters` | `server`, 28 px title bar, 2 px border, 10 px radii, 16 px shadow |
+| `decorations` | `mode` (`server`, `client`, `auto`), `enabled`, `compact`, `titleBarHeight`, `borderWidth`, `inactiveBorderWidth`, `cornerRadius`, `cornerRadii`, `activeTitleColor`, `inactiveTitleColor`, `activeBorderColor`, `inactiveBorderColor`, `shadowEnabled`, `shadowRadius`, `shadowOffsetX`, `shadowOffsetY`, `shadowColor`, `leftButtons`, `rightButtons`, `decorationTheme`, `borderPack`, `shadowPack`, `surfacePackPaths`, `packParameters` | `server`, `phosphor` preset: 36 px title bar (30 px compact), 1 px floating / 2 px active tiled border, 14 px floating / 10 px tiled / 0 px maximized radii, floating shadows on |
 | `input` | `focusPolicy`, `raiseOnClick`, `raiseOnFocus`, `xkbLayout`, `xkbVariant`, `xkbOptions`, `repeatRate`, `repeatDelayMs` | `click`, `us`, 25 keys/s, 600 ms delay |
 | `binds` | Array of `{ "id", "combo", "command" }` objects | Empty (CLI `--bind` entries stay active across reloads) |
 | `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`, `unscaled`) | `true`, `app` |
@@ -79,14 +79,26 @@ reapplying the active configuration.
 Phosphor answers `SERVER_SIDE` to `xdg-decoration-unstable-v1` by default. Clients that do not bind
 `zxdg_toplevel_decoration_v1` keep client-side decorations.
 
-At startup and on reload, `SurfacePackTheme` queries `PhosphorSurface::SurfaceShaderRegistry` for the configured
-`border` and `shadow` surface packs and reads their parameter defaults and overrides into `DecorationStyle`.
+The built-in `phosphor` chrome preset matches the Phosphor Window Chrome specification:
 
-Each decorated view owns title bar, border, button, and drop shadow scene nodes:
+- Title bars default to 36 px in comfortable density and 30 px in compact density.
+- Window corners default to 14 px when floating, 10 px when tiled, and 0 px when maximized or fullscreen.
+- Outer borders default to a 1 px hairline on floating and unfocused windows, and a 2 px accent focus ring on active
+  tiled panes.
+- Floating windows cast drop shadows by default. Tiled and maximized windows disable shadows so gutters stay clean.
+- Title bar buttons stay quiet at rest and use a neutral hover fill. Only the close button uses the danger tint on hover
+  or press. Maximized windows switch the maximize glyph to a restore glyph.
+- Urgent windows show a calm danger title bar wash, a danger hairline rim, and a 6 px danger status dot with no text
+  badges.
+- Tabbed SSD windows render an integrated tab strip inside the single title bar. Each tab supports active accents, inline
+  close buttons, urgent dots, and overflow chips.
+
+When `decorations.borderPack`, `decorations.shadowPack`, `decorations.surfacePackPaths`, or
+`decorations.packParameters` are set, `SurfacePackTheme` resolves those surface packs over the `phosphor` preset.
+Explicit `decorations` fields override both the preset and surface pack defaults, and `decorations.decorationTheme`
+loads an optional SVG decoration theme pack.
 
 - Per-corner radii (`uint16_t[4]`, clockwise from top-left) subtract corner squares from opaque regions.
-- Drop shadows use an inner rounded-rectangle cutout (`cutoutLocalGeometry` and `cutoutCornerRadii`) with CPU interior
-  scissor subtraction and fragment shader discard so shadows never tint translucent windows.
 - Maximized views inset content below the title bar and drop rounded corners and shadows. Fullscreen and borderless
   views hide all decoration nodes.
 - Clicking title bar buttons closes, maximizes, or minimizes the view. Dragging the title bar starts an interactive
@@ -97,7 +109,7 @@ Each decorated view owns title bar, border, button, and drop shadow scene nodes:
 | Limit | Value | Behavior at the limit |
 | --- | --- | --- |
 | `titleBarHeight` | 0 to 128 px | Clamped to the range on config load |
-| `borderWidth` | 0 to 32 px | Clamped to the range on config load |
+| `borderWidth` / `inactiveBorderWidth` | 0 to 32 px | Clamped to the range on config load |
 | `cornerRadius` / `cornerRadii` | 0 to 64 px | Clamped to the range on config load |
 | `shadowRadius` | 0 to 128 px | Clamped to the range on config load |
 | `shadowOffsetX` / `shadowOffsetY` | -64 to 64 px | Clamped to the range on config load |
