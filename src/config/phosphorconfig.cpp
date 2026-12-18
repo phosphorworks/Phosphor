@@ -228,10 +228,8 @@ bool PhosphorConfigManager::reload()
 
     QFile file(m_configPath);
     if (!file.exists()) {
-        const auto packRes = resolveDecorationStyleFromSurfacePacks(next.surfacePackPaths, next.borderPackId,
-                                                                    next.shadowPackId, next.packParameterOverrides);
-        next.decorationStyle = packRes.style;
-        m_loadedSurfacePacks = packRes.loadedPacks;
+        next.decorationStyle = DecorationStyle::phosphorPreset();
+        m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         m_usingDefaults = true;
         return true;
@@ -244,9 +242,8 @@ bool PhosphorConfigManager::reload()
             return false;
         }
         qCWarning(lcPhosphorConfig) << m_lastError << "- falling back to defaults";
-        const auto packRes = resolveDecorationStyleFromSurfacePacks();
-        next.decorationStyle = packRes.style;
-        m_loadedSurfacePacks = packRes.loadedPacks;
+        next.decorationStyle = DecorationStyle::phosphorPreset();
+        m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         m_usingDefaults = true;
         return false;
@@ -263,9 +260,8 @@ bool PhosphorConfigManager::reload()
             return false;
         }
         qCWarning(lcPhosphorConfig) << m_lastError << "- falling back to defaults";
-        const auto packRes = resolveDecorationStyleFromSurfacePacks();
-        next.decorationStyle = packRes.style;
-        m_loadedSurfacePacks = packRes.loadedPacks;
+        next.decorationStyle = DecorationStyle::phosphorPreset();
+        m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         m_usingDefaults = true;
         return false;
@@ -273,13 +269,33 @@ bool PhosphorConfigManager::reload()
 
     const QJsonObject root = doc.object();
 
-    // 1. Decorations & surface packs.
+    auto parseClampedInt = [](const QJsonValue& val, std::int32_t minVal, std::int32_t maxVal,
+                              std::int32_t& outVal) -> bool {
+        if (!val.isDouble()) {
+            return false;
+        }
+        const double d = val.toDouble(std::numeric_limits<double>::quiet_NaN());
+        if (!std::isfinite(d)) {
+            return false;
+        }
+        const double clamped = std::clamp(d, static_cast<double>(minVal), static_cast<double>(maxVal));
+        outVal = static_cast<std::int32_t>(std::lround(clamped));
+        return true;
+    };
+
+    // 1. Decorations & surface packs (formal "phosphor" default preset underneath optional surface pack overrides).
     const QJsonObject decObj = root.value(QLatin1String("decorations")).toObject();
-    if (decObj.contains(QLatin1String("borderPack"))) {
-        next.borderPackId = decObj.value(QLatin1String("borderPack")).toString();
+    bool hasExplicitBorderPack = false;
+    bool hasExplicitShadowPack = false;
+    if (decObj.value(QLatin1String("borderPack")).isString()) {
+        const QString bp = decObj.value(QLatin1String("borderPack")).toString().trimmed();
+        next.borderPackId = bp;
+        hasExplicitBorderPack = !bp.isEmpty();
     }
-    if (decObj.contains(QLatin1String("shadowPack"))) {
-        next.shadowPackId = decObj.value(QLatin1String("shadowPack")).toString();
+    if (decObj.value(QLatin1String("shadowPack")).isString()) {
+        const QString sp = decObj.value(QLatin1String("shadowPack")).toString().trimmed();
+        next.shadowPackId = sp;
+        hasExplicitShadowPack = !sp.isEmpty();
     }
     if (decObj.value(QLatin1String("surfacePackPaths")).isArray()) {
         for (const QJsonValue& v : decObj.value(QLatin1String("surfacePackPaths")).toArray()) {
@@ -293,10 +309,19 @@ bool PhosphorConfigManager::reload()
         next.packParameterOverrides = decObj.value(QLatin1String("packParameters")).toObject().toVariantMap();
     }
 
-    const auto packRes = resolveDecorationStyleFromSurfacePacks(next.surfacePackPaths, next.borderPackId,
-                                                                next.shadowPackId, next.packParameterOverrides);
-    next.decorationStyle = packRes.style;
-    m_loadedSurfacePacks = packRes.loadedPacks;
+    const bool hasPathsOrParams = !next.surfacePackPaths.isEmpty() || !next.packParameterOverrides.isEmpty();
+    const bool hasExplicitSurfacePackTheme = hasExplicitBorderPack || hasExplicitShadowPack || hasPathsOrParams;
+    if (hasExplicitSurfacePackTheme) {
+        const QString resolvedBorderPack = (hasExplicitBorderPack || hasPathsOrParams) ? next.borderPackId : QString();
+        const QString resolvedShadowPack = (hasExplicitShadowPack || hasPathsOrParams) ? next.shadowPackId : QString();
+        const auto packRes = resolveDecorationStyleFromSurfacePacks(next.surfacePackPaths, resolvedBorderPack,
+                                                                    resolvedShadowPack, next.packParameterOverrides);
+        next.decorationStyle = packRes.style;
+        m_loadedSurfacePacks = packRes.loadedPacks;
+    } else {
+        next.decorationStyle = DecorationStyle::phosphorPreset();
+        m_loadedSurfacePacks.clear();
+    }
 
     if (decObj.contains(QLatin1String("mode"))) {
         DecorationMode parsed = DecorationMode::ServerSide;
@@ -312,28 +337,32 @@ bool PhosphorConfigManager::reload()
         next.decorationStyle.compact = decObj.value(QLatin1String("compact")).toBool(false);
     }
     if (decObj.contains(QLatin1String("titleBarHeight"))) {
-        next.decorationStyle.titleBarHeight =
-            std::clamp<std::int32_t>(decObj.value(QLatin1String("titleBarHeight")).toInt(42), 0, 128);
+        (void)parseClampedInt(decObj.value(QLatin1String("titleBarHeight")), 0, 128,
+                              next.decorationStyle.titleBarHeight);
     }
     if (decObj.contains(QLatin1String("borderWidth"))) {
-        next.decorationStyle.borderWidth =
-            std::clamp<std::int32_t>(decObj.value(QLatin1String("borderWidth")).toInt(2), 0, 32);
+        (void)parseClampedInt(decObj.value(QLatin1String("borderWidth")), 0, 32, next.decorationStyle.borderWidth);
     }
     if (decObj.contains(QLatin1String("inactiveBorderWidth"))) {
-        next.decorationStyle.inactiveBorderWidth =
-            std::clamp<std::int32_t>(decObj.value(QLatin1String("inactiveBorderWidth")).toInt(1), 0, 32);
+        (void)parseClampedInt(decObj.value(QLatin1String("inactiveBorderWidth")), 0, 32,
+                              next.decorationStyle.inactiveBorderWidth);
     }
     if (decObj.contains(QLatin1String("cornerRadius"))) {
-        const auto r =
-            static_cast<std::uint16_t>(std::clamp<int>(decObj.value(QLatin1String("cornerRadius")).toInt(10), 0, 64));
-        next.decorationStyle.cornerRadii = {r, r, r, r};
+        std::int32_t parsedRad = 0;
+        if (parseClampedInt(decObj.value(QLatin1String("cornerRadius")), 0, 64, parsedRad)) {
+            const auto r = static_cast<std::uint16_t>(parsedRad);
+            next.decorationStyle.cornerRadii = {r, r, r, r};
+        }
     }
     if (decObj.value(QLatin1String("cornerRadii")).isArray()) {
         const QJsonArray arr = decObj.value(QLatin1String("cornerRadii")).toArray();
         if (arr.size() == 4) {
             for (int i = 0; i < 4; ++i) {
-                next.decorationStyle.cornerRadii[static_cast<std::size_t>(i)] =
-                    static_cast<std::uint16_t>(std::clamp<int>(arr[i].toInt(0), 0, 64));
+                std::int32_t parsedCorner = 0;
+                if (parseClampedInt(arr[i], 0, 64, parsedCorner)) {
+                    next.decorationStyle.cornerRadii[static_cast<std::size_t>(i)] =
+                        static_cast<std::uint16_t>(parsedCorner);
+                }
             }
         }
     }
@@ -353,20 +382,19 @@ bool PhosphorConfigManager::reload()
         (void)parseColorString(decObj.value(QLatin1String("inactiveBorderColor")).toString(),
                                next.decorationStyle.inactiveBorderColor);
     }
-    if (decObj.contains(QLatin1String("shadowEnabled"))) {
-        next.decorationStyle.shadowEnabled = decObj.value(QLatin1String("shadowEnabled")).toBool(true);
+    if (decObj.value(QLatin1String("shadowEnabled")).isBool()) {
+        next.decorationStyle.shadowEnabled = decObj.value(QLatin1String("shadowEnabled")).toBool();
     }
     if (decObj.contains(QLatin1String("shadowRadius"))) {
-        next.decorationStyle.shadowRadius =
-            std::clamp<std::int32_t>(decObj.value(QLatin1String("shadowRadius")).toInt(16), 0, 128);
+        (void)parseClampedInt(decObj.value(QLatin1String("shadowRadius")), 0, 128, next.decorationStyle.shadowRadius);
     }
     if (decObj.contains(QLatin1String("shadowOffsetX"))) {
-        next.decorationStyle.shadowOffsetX =
-            std::clamp<std::int32_t>(decObj.value(QLatin1String("shadowOffsetX")).toInt(0), -64, 64);
+        (void)parseClampedInt(decObj.value(QLatin1String("shadowOffsetX")), -64, 64,
+                              next.decorationStyle.shadowOffsetX);
     }
     if (decObj.contains(QLatin1String("shadowOffsetY"))) {
-        next.decorationStyle.shadowOffsetY =
-            std::clamp<std::int32_t>(decObj.value(QLatin1String("shadowOffsetY")).toInt(4), -64, 64);
+        (void)parseClampedInt(decObj.value(QLatin1String("shadowOffsetY")), -64, 64,
+                              next.decorationStyle.shadowOffsetY);
     }
     if (decObj.contains(QLatin1String("shadowColor"))) {
         (void)parseColorString(decObj.value(QLatin1String("shadowColor")).toString(), next.decorationStyle.shadowColor);
@@ -463,20 +491,6 @@ bool PhosphorConfigManager::reload()
                 static_cast<std::uint16_t>(std::clamp<int>(tiObj.value(QLatin1String("chipRadiusPx")).toInt(6), 0, 64));
         }
     }
-
-    auto parseClampedInt = [](const QJsonValue& val, std::int32_t minVal, std::int32_t maxVal,
-                              std::int32_t& outVal) -> bool {
-        if (!val.isDouble()) {
-            return false;
-        }
-        const double d = val.toDouble(std::numeric_limits<double>::quiet_NaN());
-        if (!std::isfinite(d)) {
-            return false;
-        }
-        const double clamped = std::clamp(d, static_cast<double>(minVal), static_cast<double>(maxVal));
-        outVal = static_cast<std::int32_t>(std::lround(clamped));
-        return true;
-    };
 
     // 2. Input, keyboard, libinput devices & cursor.
     const QJsonObject inputObj = root.value(QLatin1String("input")).toObject();

@@ -2235,7 +2235,7 @@ void Phase12EffectsTest::tier2dWindowBehaviorAndSvgDecorationTheme()
     TestClient client;
     QVERIFY(client.connect(comp.display().socketName(), comp));
 
-    // Centered floating placement: newly mapped 200x160 SSD window (+ 42px titlebar) lands centered in 800x600.
+    // Centered floating placement: newly mapped 200x160 SSD window (+ 36px titlebar) lands centered in 800x600.
     TestToplevel w1;
     QVERIFY(w1.map(client, comp, 200, 160, 0xFF224488u, /*requestSsd=*/true));
     QCOMPARE(comp.views().size(), std::size_t{1});
@@ -2243,7 +2243,8 @@ void Phase12EffectsTest::tier2dWindowBehaviorAndSvgDecorationTheme()
     const ViewHot* vh1 = comp.views().hot(v1);
     QVERIFY(vh1 != nullptr);
     QCOMPARE(vh1->geometry.x, 300);
-    QCOMPARE(vh1->geometry.y, 199 + style.resolvedTitleBarHeight());
+    const std::int32_t expectedFrameTopY = (600 - (160 + style.resolvedTitleBarHeight())) / 2;
+    QCOMPARE(vh1->geometry.y, expectedFrameTopY + style.resolvedTitleBarHeight());
 
     // Hit-test custom left Pin button, right Shade button, and 12px outside resize border.
     const std::int32_t tbH = style.resolvedTitleBarHeight();

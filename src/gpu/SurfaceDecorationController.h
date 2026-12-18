@@ -271,6 +271,8 @@ private:
         std::uint8_t focusFadeByte = 0;
         std::uint8_t opacityByte = 255;
         bool isMaximized = false;
+        bool isTiled = false;
+        bool isUrgent = false;
         int prefixCount = 0;
 
         [[nodiscard]] bool operator==(const ChainCacheKey&) const noexcept = default;

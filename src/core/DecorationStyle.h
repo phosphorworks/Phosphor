@@ -482,16 +482,45 @@ struct AppearanceConfig
     [[nodiscard]] bool operator==(const AppearanceConfig&) const noexcept = default;
 };
 
+/// Canonical theme ID for the built-in formal Phosphor Window Chrome specification (design-language#22).
+inline constexpr std::string_view kPhosphorChromeThemeId = "phosphor";
+
+/// True when @p themeId selects the built-in formal Phosphor chrome preset (empty or "phosphor").
+[[nodiscard]] inline bool isBuiltinPhosphorTheme(std::string_view themeId) noexcept
+{
+    while (!themeId.empty() && (themeId.front() == ' ' || themeId.front() == '\t')) {
+        themeId.remove_prefix(1);
+    }
+    while (!themeId.empty() && (themeId.back() == ' ' || themeId.back() == '\t')) {
+        themeId.remove_suffix(1);
+    }
+    if (themeId.empty()) {
+        return true;
+    }
+    if (themeId.size() != kPhosphorChromeThemeId.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < themeId.size(); ++i) {
+        const char c =
+            (themeId[i] >= 'A' && themeId[i] <= 'Z') ? static_cast<char>(themeId[i] - 'A' + 'a') : themeId[i];
+        if (c != kPhosphorChromeThemeId[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Manifest-driven titlebar padding and button layout / hit-test geometry from an active SVG theme pack.
+/// Defaults match ChromeSpec.qml (design-language#22): 12 px content padding, 2 px button gap, 6 px edge margin.
 struct DecorationThemeLayoutMetrics
 {
-    std::int32_t paddingLeft = 16;
+    std::int32_t paddingLeft = 12;
     std::int32_t paddingTop = 0;
     std::int32_t paddingRight = 8;
     std::int32_t paddingBottom = 0;
-    std::int32_t buttonSize = 0; ///< 0 = auto clamp(titleHeight - 10, 12, 28)
+    std::int32_t buttonSize = 0; ///< 0 = auto (28 px comfortable at 36 px bar, 24 px compact at 30 px bar)
     std::int32_t buttonGap = 2;
-    std::int32_t buttonMargin = 8;
+    std::int32_t buttonMargin = 6;
     bool hasCustomButtonRects = false;
     /// Optional explicit hit-test rectangles indexed by static_cast<std::size_t>(SsdButton) (1..5).
     /// Empty RectI falls back to automatic placement for that button.
@@ -500,42 +529,60 @@ struct DecorationThemeLayoutMetrics
     [[nodiscard]] bool operator==(const DecorationThemeLayoutMetrics&) const noexcept = default;
 };
 
-/// Visual geometry and palette for server-side decorations matching WindowFrame.qml.
+/// Visual geometry and palette for server-side decorations matching the formal Phosphor Window Chrome spec
+/// (ChromeSpec.qml / WindowFrame.qml / TitleBar.qml / TabStrip.qml in design-language#22).
 /// Qt-free POD for Phosphor's DOD core.
 struct DecorationStyle
 {
+    static constexpr std::int32_t kDefaultTitleBarHeight = 36; ///< ChromeSpec.titleBarComfortable
+    static constexpr std::int32_t kCompactTitleBarHeight = 30; ///< ChromeSpec.titleBarCompact
+    static constexpr std::int32_t kDefaultFloatingBorderWidth = 1; ///< ChromeSpec.floatingBorderWidth
+    static constexpr std::int32_t kDefaultTiledBorderWidth = 2; ///< ChromeSpec.tiledFocusedBorderWidth
+    static constexpr std::int32_t kDefaultInactiveBorderWidth = 1; ///< ChromeSpec.unfocusedBorderWidth
+    static constexpr std::uint16_t kDefaultFloatingCornerRadius = 14; ///< ChromeSpec.floatingRadius
+    static constexpr std::uint16_t kDefaultTiledCornerRadius = 10; ///< ChromeSpec.tiledRadius
+    static constexpr std::uint16_t kDefaultMaximizedCornerRadius = 0; ///< ChromeSpec.maximizedRadius
+    static constexpr float kUnfocusedTitleOpacity = 0.65f; ///< ChromeSpec.unfocusedTitleOpacity
+    static constexpr float kUnfocusedButtonOpacity = 0.58f; ///< ChromeSpec.unfocusedButtonOpacity
+
     bool enabled = true;
-    bool compact = false; ///< Switches default title bar height between 42 px and 38 px
-    std::int32_t titleBarHeight = 42;
-    std::int32_t borderWidth = 2; ///< Focused border width in logical px (Metrics.focusWidth)
-    std::int32_t inactiveBorderWidth = 1; ///< Unfocused border width in logical px (Metrics.lineWidth)
-    std::uint32_t focusFadeMs = 160; ///< Focus tint transition duration in ms
-    /// Per-corner radii in logical px, clockwise: TL, TR, BR, BL.
-    std::array<std::uint16_t, 4> cornerRadii{14, 14, 14, 14};
+    bool compact = false; ///< Switches default title bar height between 36 px comfortable and 30 px compact
+    std::int32_t titleBarHeight = kDefaultTitleBarHeight;
+    std::int32_t borderWidth = kDefaultFloatingBorderWidth; ///< Focused floating border width in logical px (1 px)
+    std::int32_t inactiveBorderWidth = kDefaultInactiveBorderWidth; ///< Unfocused border width in logical px (1 px)
+    std::uint32_t focusFadeMs = 160; ///< Focus tint transition duration in ms (ChromeSpec.focusFadeMs)
+    /// Per-corner radii in logical px, clockwise: TL, TR, BR, BL (14 px floating default; 10 px tiled; 0 px maximized).
+    std::array<std::uint16_t, 4> cornerRadii{kDefaultFloatingCornerRadius, kDefaultFloatingCornerRadius,
+                                             kDefaultFloatingCornerRadius, kDefaultFloatingCornerRadius};
 
     /// Straight (non-premultiplied) RGBA colors matching Phosphor Design Theme dark defaults.
     /// Compositor premultiplies RGB by alpha when writing premultiplied Scene and QuadDrawItem colors.
-    std::array<float, 4> activeTitleColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f, 1.0f}; // #0B1730
-    std::array<float, 4> inactiveTitleColor{7.0f / 255.0f, 15.0f / 255.0f, 34.0f / 255.0f, 1.0f}; // #070F22
-    std::array<float, 4> activeBorderColor{34.0f / 255.0f, 211.0f / 255.0f, 238.0f / 255.0f, 1.0f}; // #22D3EE
+    std::array<float, 4> activeTitleColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f, 1.0f}; // #0B1730 (Theme.card)
+    std::array<float, 4> inactiveTitleColor{7.0f / 255.0f, 15.0f / 255.0f, 34.0f / 255.0f,
+                                            1.0f}; // #070F22 (Theme.surface)
+    std::array<float, 4> activeBorderColor{59.0f / 255.0f, 130.0f / 255.0f, 246.0f / 255.0f,
+                                           1.0f}; // #3B82F6 (Theme.accent)
     std::array<float, 4> inactiveBorderColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f,
-                                             36.0f / 255.0f}; // #2494A3B8
-    std::array<float, 4> textColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 1.0f}; // #E6EDFF
-    std::array<float, 4> mutedTextColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8
-    std::array<float, 4> hoverFillColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 18.0f / 255.0f}; // #12E6EDFF
-    std::array<float, 4> accentColor{59.0f / 255.0f, 130.0f / 255.0f, 246.0f / 255.0f, 1.0f}; // #3B82F6
-    std::array<float, 4> dangerColor{244.0f / 255.0f, 63.0f / 255.0f, 94.0f / 255.0f, 1.0f}; // #F43F5E
-    std::array<float, 4> inkColor{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; // #050916
-    std::array<float, 4> shellSurfaceColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f, 1.0f}; // #0B1730
-    std::array<float, 4> closeButtonColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 1.0f};
-    std::array<float, 4> maximizeButtonColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 1.0f};
-    std::array<float, 4> minimizeButtonColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 1.0f};
+                                             36.0f / 255.0f}; // #2494A3B8 (Theme.line)
+    std::array<float, 4> textColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 1.0f}; // #E6EDFF (Theme.text)
+    std::array<float, 4> mutedTextColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f,
+                                        1.0f}; // #94A3B8 (Theme.muted)
+    std::array<float, 4> hoverFillColor{230.0f / 255.0f, 237.0f / 255.0f, 1.0f,
+                                        18.0f / 255.0f}; // #12E6EDFF (Theme.hover)
+    std::array<float, 4> accentColor{59.0f / 255.0f, 130.0f / 255.0f, 246.0f / 255.0f, 1.0f}; // #3B82F6 (Theme.accent)
+    std::array<float, 4> dangerColor{244.0f / 255.0f, 63.0f / 255.0f, 94.0f / 255.0f, 1.0f}; // #F43F5E (Theme.danger)
+    std::array<float, 4> inkColor{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; // #050916 (Theme.ink)
+    std::array<float, 4> shellSurfaceColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f,
+                                           1.0f}; // #0B1730 (Theme.card)
+    std::array<float, 4> closeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
+    std::array<float, 4> maximizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
+    std::array<float, 4> minimizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
 
-    bool shadowEnabled = false; ///< Default-off shadow per WindowFrame.qml design language
+    bool shadowEnabled = true; ///< Enabled for floating windows, and suppressed on tiled and maximized frames
     std::int32_t shadowRadius = 16;
     std::int32_t shadowOffsetX = 0;
     std::int32_t shadowOffsetY = 4;
-    std::array<float, 4> shadowColor{0.0f, 0.0f, 0.0f, 0.45f};
+    std::array<float, 4> shadowColor{0.0f, 0.0f, 0.0f, 0.42f};
     /// Titlebar button layout (up to 5 buttons per side).
     std::array<SsdButton, 5> leftButtons{SsdButton::None, SsdButton::None, SsdButton::None, SsdButton::None,
                                          SsdButton::None};
@@ -543,7 +590,7 @@ struct DecorationStyle
     std::array<SsdButton, 5> rightButtons{SsdButton::Minimize, SsdButton::Maximize, SsdButton::Close, SsdButton::None,
                                           SsdButton::None};
     std::uint8_t rightButtonCount = 3;
-    /// Optional SVG decoration theme pack ID (empty = built-in design-language chrome).
+    /// Optional SVG decoration theme pack ID (empty or "phosphor" = built-in formal Phosphor chrome).
     std::string decorationTheme;
     bool themeFollowsPalette = true;
     std::vector<std::string> themeSearchPaths;
@@ -552,15 +599,65 @@ struct DecorationStyle
     std::string themeSurfaceShaderPack;
     std::uint64_t themeRevision = 1; ///< Monotonic token bumped whenever palette, buttons, or theme changes
 
+    [[nodiscard]] static DecorationStyle phosphorPreset(bool compactMode = false) noexcept
+    {
+        DecorationStyle s{};
+        s.compact = compactMode;
+        return s;
+    }
+
     [[nodiscard]] constexpr std::int32_t resolvedTitleBarHeight() const noexcept
     {
         if (titleBarHeight <= 0) {
             return 0;
         }
-        if (compact && titleBarHeight == 42) {
-            return 38;
+        if (compact && titleBarHeight == kDefaultTitleBarHeight) {
+            return kCompactTitleBarHeight;
         }
         return std::clamp<std::int32_t>(titleBarHeight, 0, 128);
+    }
+
+    /// Resolved outer border width for floating, tiled, maximized, and urgent states (ChromeSpec.borderWidth).
+    /// Honors explicit custom borderWidth overrides when customized away from the 1 px floating default.
+    [[nodiscard]] constexpr std::int32_t resolvedBorderWidth(bool tiled, bool active, bool maximized,
+                                                             bool urgent = false) const noexcept
+    {
+        if (maximized) {
+            return 0;
+        }
+        const std::int32_t activeFloatingBw = std::clamp<std::int32_t>(borderWidth, 0, 32);
+        const std::int32_t inactiveBw = std::clamp<std::int32_t>(inactiveBorderWidth, 0, 32);
+        if (active || urgent) {
+            if (tiled && activeFloatingBw == kDefaultFloatingBorderWidth) {
+                return kDefaultTiledBorderWidth;
+            }
+            return activeFloatingBw;
+        }
+        return inactiveBw;
+    }
+
+    /// Resolved per-corner radii [TL, TR, BR, BL] for floating, tiled, and maximized modes (ChromeSpec.windowRadius).
+    /// Uses 14 px floating, 10 px tiled, and 0 px maximized by default. Respects explicit custom radii.
+    [[nodiscard]] constexpr std::array<std::uint16_t, 4> resolvedCornerRadii(bool tiled, bool maximized) const noexcept
+    {
+        if (maximized) {
+            return {kDefaultMaximizedCornerRadius, kDefaultMaximizedCornerRadius, kDefaultMaximizedCornerRadius,
+                    kDefaultMaximizedCornerRadius};
+        }
+        if (tiled
+            && cornerRadii
+                == std::array<std::uint16_t, 4>{kDefaultFloatingCornerRadius, kDefaultFloatingCornerRadius,
+                                                kDefaultFloatingCornerRadius, kDefaultFloatingCornerRadius}) {
+            return {kDefaultTiledCornerRadius, kDefaultTiledCornerRadius, kDefaultTiledCornerRadius,
+                    kDefaultTiledCornerRadius};
+        }
+        return cornerRadii;
+    }
+
+    /// Floating elevation shadows render on floating windows only, never on tiled or maximized frames (ChromeSpec).
+    [[nodiscard]] constexpr bool resolvedShadowEnabled(bool tiled, bool maximized) const noexcept
+    {
+        return shadowEnabled && !tiled && !maximized && shadowRadius > 0 && shadowColor[3] > 0.001f;
     }
 
     [[nodiscard]] constexpr std::uint32_t totalButtonCount() const noexcept
@@ -568,6 +665,12 @@ struct DecorationStyle
         return static_cast<std::uint32_t>(leftButtonCount) + static_cast<std::uint32_t>(rightButtonCount);
     }
 };
+
+/// Button target corner radius from ChromeSpec.buttonRadius(compact): 8 px comfortable, 6 px compact.
+[[nodiscard]] constexpr std::uint16_t ssdButtonCornerRadius(bool compact) noexcept
+{
+    return compact ? std::uint16_t{6} : std::uint16_t{8};
+}
 
 /// Computed titlebar button slot in titlebar-local coordinates (origin at top-left of titlebar).
 struct SsdButtonSlot
@@ -581,6 +684,7 @@ struct SsdButtonLayout
 {
     std::array<SsdButtonSlot, 10> slots{};
     std::uint8_t count = 0;
+    std::uint8_t leftSlotCount = 0;
 
     [[nodiscard]] constexpr const SsdButtonSlot* begin() const noexcept
     {
@@ -611,7 +715,9 @@ struct SsdButtonLayout
 {
     SsdButtonLayout layout{};
     const DecorationThemeLayoutMetrics& m = style.themeLayout;
-    const std::int32_t padLeft = std::clamp<std::int32_t>(m.paddingLeft, 0, 128);
+    const bool isCompactBar = (titleHeight <= DecorationStyle::kCompactTitleBarHeight) || style.compact;
+    const std::int32_t rawPadLeft = (isCompactBar && m.paddingLeft == 12) ? 10 : m.paddingLeft;
+    const std::int32_t padLeft = std::clamp<std::int32_t>(rawPadLeft, 0, 128);
     const std::int32_t padRight = std::clamp<std::int32_t>(m.paddingRight, 0, 128);
     const std::int32_t padTop = std::clamp<std::int32_t>(m.paddingTop, 0, 64);
     const std::int32_t padBottom = std::clamp<std::int32_t>(m.paddingBottom, 0, 64);
@@ -622,10 +728,13 @@ struct SsdButtonLayout
     }
 
     const std::int32_t innerHeight = std::max<std::int32_t>(8, titleHeight - padTop - padBottom);
-    const std::int32_t autoBtnSize = std::clamp<std::int32_t>(innerHeight - 10, 12, 28);
+    // ChromeSpec.qml: 28 px target inside 36 px bar (4 px inset), 24 px target inside 30 px compact bar (3 px inset).
+    const std::int32_t autoBtnSize = (innerHeight <= DecorationStyle::kCompactTitleBarHeight)
+        ? std::clamp<std::int32_t>(innerHeight - 6, 12, 24)
+        : std::clamp<std::int32_t>(innerHeight - 8, 12, 28);
     const std::int32_t btnSize = (m.buttonSize > 0)
         ? std::clamp<std::int32_t>(m.buttonSize, 8, std::max<std::int32_t>(8, titleHeight))
-        : autoBtnSize;
+        : std::min<std::int32_t>(innerHeight, autoBtnSize);
     const std::int32_t btnGap = std::clamp<std::int32_t>(m.buttonGap, 0, 32);
     const std::int32_t edgeMargin = std::clamp<std::int32_t>(m.buttonMargin, 0, 64);
     const std::int32_t btnY = std::clamp<std::int32_t>(padTop + (innerHeight - btnSize) / 2, 0,
@@ -677,7 +786,7 @@ struct SsdButtonLayout
             if (customRectFor(btn, rect)) {
                 layout.slots[layout.count++] = SsdButtonSlot{btn, rect};
                 x = std::max<std::int32_t>(x, rect.x + rect.width + btnGap);
-                outTitleLeft = std::max<std::int32_t>(outTitleLeft, rect.x + rect.width + 6);
+                outTitleLeft = std::max<std::int32_t>(outTitleLeft, rect.x + rect.width + 10);
             } else if (allowAuto) {
                 // Skip past any custom-placed left button that would overlap the next auto slot.
                 for (std::uint8_t j = 0; j < leftCount; ++j) {
@@ -690,10 +799,11 @@ struct SsdButtonLayout
                 }
                 layout.slots[layout.count++] = SsdButtonSlot{btn, RectI{x, btnY, btnSize, btnSize}};
                 x += btnSize + btnGap;
-                outTitleLeft = std::max<std::int32_t>(outTitleLeft, x + 6);
+                outTitleLeft = std::max<std::int32_t>(outTitleLeft, x + 8);
             }
         }
     }
+    layout.leftSlotCount = layout.count;
     if (rightCount > 0) {
         // Place rightButtons left-to-right ending at (titleWidth - edgeMargin), avoiding custom-placed right buttons.
         std::int32_t autoRightCount = 0;
@@ -735,6 +845,133 @@ struct SsdButtonLayout
     }
     outTitleRight = std::max<std::int32_t>(outTitleLeft, outTitleRight);
     return layout;
+}
+
+/// Computed tab slot in titlebar-local coordinates for an integrated SSD titlebar tab strip (TabStrip.qml).
+struct SsdTabSlot
+{
+    std::size_t tabIndex = 0; ///< Index into the tab group's view list
+    RectI tabRect;
+    RectI closeButtonRect; ///< Empty when the tab is too narrow for an inline close button
+};
+
+/// Computed integrated SSD titlebar tab strip geometry shared between Compositor hit-testing and SsdChromeCache.
+struct SsdTitlebarTabStripLayout
+{
+    RectI stripRect;
+    std::vector<SsdTabSlot> tabs;
+    RectI overflowChipRect;
+    std::int32_t overflowCount = 0;
+    std::size_t firstVisibleIndex = 0;
+};
+
+/// Compute exact integrated tab strip rectangles inside an SSD titlebar, matching TitleBar.qml & TabStrip.qml.
+[[nodiscard]] inline SsdTitlebarTabStripLayout computeSsdTitlebarTabStripLayout(std::int32_t titleWidth,
+                                                                                std::int32_t titleHeight,
+                                                                                std::size_t tabCount, int currentIndex,
+                                                                                const DecorationStyle& style)
+{
+    SsdTitlebarTabStripLayout result{};
+    if (titleWidth <= 0 || titleHeight <= 0 || tabCount < 2) {
+        return result;
+    }
+
+    std::int32_t titleLeft = 0;
+    std::int32_t titleRight = 0;
+    const SsdButtonLayout btnSlots = computeSsdButtonLayout(titleWidth, titleHeight, style, titleLeft, titleRight);
+    const std::int32_t edgeMargin = std::clamp<std::int32_t>(style.themeLayout.buttonMargin, 0, 64);
+
+    // TitleBar.qml: left margin is buttonRow.right + 8 when left buttons exist, else ChromeSpec.buttonMargin (6).
+    const bool hasLeftBtns = (btnSlots.leftSlotCount > 0);
+    const bool hasRightBtns = (btnSlots.count > btnSlots.leftSlotCount);
+    std::int32_t stripLeft = edgeMargin;
+    std::int32_t stripRight = std::max<std::int32_t>(stripLeft, titleWidth - 8);
+    if (hasLeftBtns) {
+        std::int32_t leftBtnsRight = edgeMargin;
+        for (std::uint8_t i = 0; i < btnSlots.leftSlotCount; ++i) {
+            leftBtnsRight = std::max<std::int32_t>(leftBtnsRight, btnSlots[i].localRect.right());
+        }
+        stripLeft = std::clamp<std::int32_t>(leftBtnsRight + 8, 0, titleWidth);
+    }
+    if (hasRightBtns) {
+        stripRight = std::clamp<std::int32_t>(titleRight, stripLeft, titleWidth);
+    }
+
+    const std::int32_t stripWidth = std::max<std::int32_t>(0, stripRight - stripLeft);
+    const std::int32_t stripHeight = std::max<std::int32_t>(14, titleHeight - 6);
+    const std::int32_t stripY = (titleHeight - stripHeight) / 2;
+    if (stripWidth < 24) {
+        return result;
+    }
+
+    constexpr std::int32_t kGap = 4; // Metrics.space4
+    constexpr std::int32_t kMinTabWidth = 44; // Readable pill width before overflowing
+    constexpr std::int32_t kFloorTabWidth = 24; // TabStrip.qml absolute floor
+    constexpr std::int32_t kMaxTabWidth = 188; // TabStrip.qml max tab width
+    constexpr std::int32_t kOverflowChipW = 30; // TabStrip.qml overflow chip width
+
+    const auto totalCount = static_cast<std::int32_t>(tabCount);
+    std::int32_t visibleCount = totalCount;
+    std::int32_t overflowCount = 0;
+    std::int32_t availW = stripWidth;
+
+    const std::int32_t neededAll = totalCount * kMinTabWidth + (totalCount - 1) * kGap;
+    if (totalCount == 2 && stripWidth < 2 * kFloorTabWidth + kGap) {
+        availW = std::max<std::int32_t>(kFloorTabWidth, stripWidth - (kOverflowChipW + kGap));
+        visibleCount = 1;
+        overflowCount = 1;
+    } else if (neededAll > stripWidth && totalCount > 2) {
+        availW = std::max<std::int32_t>(kFloorTabWidth, stripWidth - (kOverflowChipW + kGap));
+        visibleCount = std::clamp<std::int32_t>((availW + kGap) / (kMinTabWidth + kGap), 1, totalCount - 1);
+        overflowCount = totalCount - visibleCount;
+    }
+
+    const std::int32_t tabW = std::clamp<std::int32_t>((availW - std::max<std::int32_t>(0, visibleCount - 1) * kGap)
+                                                           / std::max<std::int32_t>(1, visibleCount),
+                                                       kFloorTabWidth, kMaxTabWidth);
+    const bool isCompactBar = (titleHeight <= DecorationStyle::kCompactTitleBarHeight) || style.compact;
+    const std::int32_t closeSize = isCompactBar ? 16 : 18;
+
+    const std::size_t clampedCurrent = (currentIndex >= 0 && static_cast<std::size_t>(currentIndex) < tabCount)
+        ? static_cast<std::size_t>(currentIndex)
+        : std::size_t{0};
+    std::size_t firstVis = 0;
+    if (clampedCurrent >= static_cast<std::size_t>(visibleCount)) {
+        firstVis = clampedCurrent - static_cast<std::size_t>(visibleCount) + 1;
+    }
+
+    result.stripRect = RectI{stripLeft, stripY, stripWidth, stripHeight};
+    result.overflowCount = overflowCount;
+    result.firstVisibleIndex = firstVis;
+    result.tabs.reserve(static_cast<std::size_t>(visibleCount));
+
+    std::int32_t curX = stripLeft;
+    for (std::int32_t i = 0; i < visibleCount; ++i) {
+        const std::int32_t clippedW = std::min<std::int32_t>(tabW, std::max<std::int32_t>(0, stripRight - curX));
+        if (clippedW <= 0) {
+            break;
+        }
+        SsdTabSlot slot;
+        slot.tabIndex = firstVis + static_cast<std::size_t>(i);
+        slot.tabRect = RectI{curX, stripY, clippedW, stripHeight};
+        if (clippedW >= closeSize + 24 && stripHeight >= closeSize) {
+            slot.closeButtonRect =
+                RectI{curX + clippedW - 4 - closeSize, stripY + (stripHeight - closeSize) / 2, closeSize, closeSize};
+        }
+        result.tabs.push_back(slot);
+        curX += clippedW + kGap;
+    }
+
+    if (overflowCount > 0 && curX < stripRight) {
+        const std::int32_t chipW = std::min<std::int32_t>(kOverflowChipW, stripRight - curX);
+        const std::int32_t chipH = std::max<std::int32_t>(12, stripHeight - 4);
+        const std::int32_t chipY = stripY + (stripHeight - chipH) / 2;
+        if (chipW > 0) {
+            result.overflowChipRect = RectI{curX, chipY, chipW, chipH};
+        }
+    }
+
+    return result;
 }
 
 /// Interactive hit-test region of a server-side window decoration.

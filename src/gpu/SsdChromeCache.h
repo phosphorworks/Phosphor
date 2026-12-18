@@ -26,16 +26,40 @@ namespace Phosphor {
 class Compositor;
 class Renderer;
 
+/// One tab entry rendered inside an integrated SSD titlebar tab strip (TabStrip.qml).
+struct SsdTitlebarTabItem
+{
+    QString title;
+    QImage icon;
+    bool urgent = false;
+    bool closable = true;
+};
+
+/// Dynamic per-window visual state passed to SsdChromeCache::rasterizeTitlebar.
+struct SsdTitlebarState
+{
+    bool urgent = false;
+    bool maximized = false;
+    bool pinned = false;
+    bool shaded = false;
+    std::uint16_t topRadius = DecorationStyle::kDefaultFloatingCornerRadius;
+    std::vector<SsdTitlebarTabItem> tabs;
+    int currentTabIndex = 0;
+    int hoveredTabIndex = -1;
+    bool hoveredTabClose = false;
+};
+
 /**
  * @brief Rasterizes and caches design-language SSD title bars and chips-mode tab indicators.
  *
- * Implements the WindowFrame.qml and TabIndicator.qml specifications using Qt6::Gui QPainter only.
- * Re-rasterizes a surface texture only when its state, icon, title, size, scale, or theme changes.
+ * Implements the formal Phosphor Window Chrome specification (ChromeSpec.qml, WindowFrame.qml,
+ * TitleBar.qml, WindowButton.qml, TabStrip.qml) using Qt6::Gui QPainter only.
+ * Re-rasterizes a surface texture only when its state, icon, title, tabs, size, scale, or theme changes.
  */
 class SsdChromeCache
 {
 public:
-    static constexpr double kPressScale = 0.94;
+    static constexpr double kPressScale = 0.90; ///< Metrics.pressScaleSmall
 
     SsdChromeCache();
     ~SsdChromeCache();
@@ -52,13 +76,12 @@ public:
     /// When @p deferDestroy is true and the renderer device is active, textures retire via DeferredDestroyQueue.
     void releaseGpuResources(Compositor* compositor, Renderer* renderer, bool deferDestroy = false);
 
-    /// Render one design-language (or active SVG theme pack) SSD title bar into an ARGB32 premultiplied QImage.
-    [[nodiscard]] static QImage rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t logicalHeight, double scale,
-                                                  const QString& title, const QImage& iconImage, float focusFade,
-                                                  SsdButton hoveredButton, SsdButton pressedButton, bool showButtons,
-                                                  const DecorationStyle& style,
-                                                  const DecorationThemePack* themePack = nullptr,
-                                                  const QString& preferredFontFamily = {});
+    /// Render one design-language (or active SVG theme pack) SSD title bar into an RGBA8888 premultiplied QImage.
+    [[nodiscard]] static QImage
+    rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t logicalHeight, double scale, const QString& title,
+                      const QImage& iconImage, float focusFade, SsdButton hoveredButton, SsdButton pressedButton,
+                      bool showButtons, const DecorationStyle& style, const DecorationThemePack* themePack = nullptr,
+                      const QString& preferredFontFamily = {}, const SsdTitlebarState* state = nullptr);
 
     /// Render an active SVG theme pack's 9-slice frame border and four corner ornaments with a transparent
     /// client-surface interior cutout into an RGBA8888 premultiplied QImage.
@@ -109,10 +132,18 @@ private:
         std::uint64_t titlebarRevision = 0;
         std::uint64_t iconRevision = 0;
         std::uint64_t themeRevision = 0;
+        std::uint64_t tabStripRevision = 0;
         std::uint8_t focusFadeByte = 0;
+        std::uint16_t topRadius = 0;
         SsdButton hovered = SsdButton::None;
         SsdButton pressed = SsdButton::None;
+        std::int16_t hoveredTabIndex = -1;
+        bool hoveredTabClose = false;
         bool showButtons = false;
+        bool urgent = false;
+        bool maximized = false;
+        bool pinned = false;
+        bool shaded = false;
 
         [[nodiscard]] bool operator==(const TitlebarKey&) const noexcept = default;
     };

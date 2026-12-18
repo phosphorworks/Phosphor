@@ -736,17 +736,28 @@ private Q_SLOTS:
         QVERIFY(vh->serverDecorations);
         QVERIFY(vh->ssdTitleBarNode.isValid());
         QVERIFY(isNodeEnabled(comp.scene(), vh->ssdTitleBarNode));
-        // Shadows are off by default (WindowFrame.qml spec) and expand ssdBounds when enabled via DecorationStyle.
-        const RectI boundsWithoutShadow = vh->ssdBounds;
+        // Formal Phosphor Window Chrome defaults: floating windows enable elevation shadows by default
+        // and shrink ssdBounds when shadowEnabled is disabled or when tiled/maximized.
+        const RectI boundsWithDefaultShadow = vh->ssdBounds;
         {
-            DecorationStyle withShadow = comp.decorationStyle();
-            withShadow.shadowEnabled = true;
-            comp.setDecorationStyle(withShadow);
-            QVERIFY(comp.views().hot(vid)->ssdBounds.width > boundsWithoutShadow.width);
-            QVERIFY(comp.views().hot(vid)->ssdBounds.height > boundsWithoutShadow.height);
-            withShadow.shadowEnabled = false;
-            comp.setDecorationStyle(withShadow);
-            QCOMPARE(comp.views().hot(vid)->ssdBounds, boundsWithoutShadow);
+            DecorationStyle noShadow = comp.decorationStyle();
+            QVERIFY(noShadow.shadowEnabled);
+            noShadow.shadowEnabled = false;
+            comp.setDecorationStyle(noShadow);
+            const RectI boundsWithoutShadow = comp.views().hot(vid)->ssdBounds;
+            QVERIFY(boundsWithDefaultShadow.width > boundsWithoutShadow.width);
+            QVERIFY(boundsWithDefaultShadow.height > boundsWithoutShadow.height);
+            noShadow.shadowEnabled = true;
+            comp.setDecorationStyle(noShadow);
+            QCOMPARE(comp.views().hot(vid)->ssdBounds, boundsWithDefaultShadow);
+            // Switching workspace to Autotile disables floating shadows on non-floating tiled panes.
+            QVERIFY(comp.setWorkspaceLayoutMode(vh->workspace, WorkspaceLayoutMode::Autotile));
+            QCOMPARE(comp.views().hot(vid)->ssdBounds.width, vh->geometry.width + 2 * 2);
+            QVERIFY(comp.setWorkspaceLayoutMode(vh->workspace, WorkspaceLayoutMode::Default));
+            QCOMPARE(comp.views().hot(vid)->ssdBounds, boundsWithDefaultShadow);
+            // Keep shadows off for subsequent geometry assertions in this test.
+            noShadow.shadowEnabled = false;
+            comp.setDecorationStyle(noShadow);
         }
 
         // Verify client surface containerNode sits LAST (topmost) inside viewRootNode so xdg_popups draw above SSDs.
@@ -993,6 +1004,125 @@ private Q_SLOTS:
         QCOMPARE(res.style.shadowOffsetY, 8);
         // shadowStrength=1.0 -> strength=0.5; shadowColor alpha=128/255 (~0.502) -> combined alpha ~0.251.
         QVERIFY(std::abs(res.style.shadowColor[3] - 0.251f) < 0.02f);
+
+        // Verify PhosphorConfigManager precedence:
+        // "phosphor" default preset < surface pack theme < explicit decorations.* config overrides.
+        const QString cfgPath = packRoot.filePath(QStringLiteral("precedence.json"));
+        const QByteArray packWithOverrides = QStringLiteral(R"json({
+            "decorations": {
+                "decorationTheme": "phosphor",
+                "surfacePackPaths": ["%1"],
+                "packParameters": { "border": { "borderWidth": 5 } },
+                "borderWidth": 3,
+                "titleBarHeight": 34
+            }
+        })json")
+                                                 .arg(userDir)
+                                                 .toUtf8();
+        QVERIFY(writeTextFile(cfgPath, packWithOverrides));
+        PhosphorConfigManager cfgMgr(cfgPath);
+        QVERIFY(cfgMgr.reload());
+        QVERIFY(cfgMgr.loadedSurfacePacks().contains(QStringLiteral("border")));
+        // Explicit decorations.borderWidth (3) wins over packParameters borderWidth (5).
+        QCOMPARE(cfgMgr.data().decorationStyle.borderWidth, 3);
+        // Surface pack cornerRadii ({14, 14, 0, 0}) still applies because cornerRadius was not explicitly overridden.
+        QCOMPARE(cfgMgr.data().decorationStyle.cornerRadii, (std::array<std::uint16_t, 4>{14, 14, 0, 0}));
+        // Explicit titleBarHeight (34) wins over "phosphor" preset (36).
+        QCOMPARE(cfgMgr.data().decorationStyle.titleBarHeight, 34);
+        QCOMPARE(QString::fromStdString(cfgMgr.data().decorationStyle.decorationTheme), QStringLiteral("phosphor"));
+
+        // Empty or mistyped borderPack/shadowPack values must NOT trigger surface pack overrides,
+        // and mistyped numeric fields must NOT clobber preset values.
+        const QString badTypesPath = packRoot.filePath(QStringLiteral("bad-types.json"));
+        QVERIFY(writeTextFile(badTypesPath, QByteArrayLiteral(R"json({
+            "decorations": {
+                "borderPack": "",
+                "shadowPack": 123,
+                "titleBarHeight": "invalid",
+                "borderWidth": null,
+                "inactiveBorderWidth": false,
+                "cornerRadius": "wide",
+                "shadowRadius": "big",
+                "shadowOffsetX": "left",
+                "shadowOffsetY": null
+            }
+        })json")));
+        PhosphorConfigManager badMgr(badTypesPath);
+        QVERIFY(badMgr.reload());
+        QVERIFY(badMgr.loadedSurfacePacks().isEmpty());
+        QCOMPARE(badMgr.data().decorationStyle.titleBarHeight, 36);
+        QCOMPARE(badMgr.data().decorationStyle.borderWidth, 1);
+        QCOMPARE(badMgr.data().decorationStyle.inactiveBorderWidth, 1);
+        QCOMPARE(badMgr.data().decorationStyle.cornerRadii, (std::array<std::uint16_t, 4>{14, 14, 14, 14}));
+        QCOMPARE(badMgr.data().decorationStyle.shadowRadius, 16);
+        QCOMPARE(badMgr.data().decorationStyle.shadowOffsetX, 0);
+        QCOMPARE(badMgr.data().decorationStyle.shadowOffsetY, 4);
+
+        // Single-side borderPack-only config (with XDG_DATA_HOME packs) preserves "phosphor" shadows,
+        // and shadowPack-only config preserves "phosphor" borders and radii.
+        const QString xdgRoot = packRoot.filePath(QStringLiteral("xdg-data"));
+        const QString xdgSurf = xdgRoot + QStringLiteral("/phosphor-works/shaders/surface");
+        QVERIFY(QDir().mkpath(xdgSurf + QStringLiteral("/border")));
+        QVERIFY(QDir().mkpath(xdgSurf + QStringLiteral("/shadow")));
+        QVERIFY(writeTextFile(xdgSurf + QStringLiteral("/border/metadata.json"), userBorderMeta));
+        QVERIFY(writeTextFile(xdgSurf + QStringLiteral("/border/effect.frag"), QByteArrayLiteral("// stub\n")));
+        QVERIFY(writeTextFile(xdgSurf + QStringLiteral("/shadow/metadata.json"), shadowMeta));
+        QVERIFY(writeTextFile(xdgSurf + QStringLiteral("/shadow/effect.frag"), QByteArrayLiteral("// stub\n")));
+
+        const QByteArray prevXdgDataHome = qgetenv("XDG_DATA_HOME");
+        qputenv("XDG_DATA_HOME", xdgRoot.toUtf8());
+        auto restoreXdg = qScopeGuard([&]() {
+            if (prevXdgDataHome.isEmpty()) {
+                qunsetenv("XDG_DATA_HOME");
+            } else {
+                qputenv("XDG_DATA_HOME", prevXdgDataHome);
+            }
+        });
+
+        const QString borderOnlyPath = packRoot.filePath(QStringLiteral("border-only.json"));
+        QVERIFY(writeTextFile(borderOnlyPath, QByteArrayLiteral(R"json({
+            "decorations": { "borderPack": "border", "borderWidth": "not-a-number" }
+        })json")));
+        PhosphorConfigManager borderOnlyMgr(borderOnlyPath);
+        QVERIFY(borderOnlyMgr.reload());
+        QCOMPARE(borderOnlyMgr.loadedSurfacePacks(), QStringList{QStringLiteral("border")});
+        // Mistyped borderWidth must not clobber the border pack's default borderWidth (4).
+        QCOMPARE(borderOnlyMgr.data().decorationStyle.borderWidth, 4);
+        // Unconfigured shadow side keeps "phosphor" preset shadow defaults (16, offsetY 4), not shadowMeta (22, 8).
+        QCOMPARE(borderOnlyMgr.data().decorationStyle.shadowRadius, 16);
+        QCOMPARE(borderOnlyMgr.data().decorationStyle.shadowOffsetY, 4);
+
+        const QString shadowOnlyPath = packRoot.filePath(QStringLiteral("shadow-only.json"));
+        QVERIFY(writeTextFile(shadowOnlyPath, QByteArrayLiteral(R"json({
+            "decorations": { "shadowPack": "shadow" }
+        })json")));
+        PhosphorConfigManager shadowOnlyMgr(shadowOnlyPath);
+        QVERIFY(shadowOnlyMgr.reload());
+        QCOMPARE(shadowOnlyMgr.loadedSurfacePacks(), QStringList{QStringLiteral("shadow")});
+        QCOMPARE(shadowOnlyMgr.data().decorationStyle.shadowRadius, 22);
+        QCOMPARE(shadowOnlyMgr.data().decorationStyle.shadowOffsetY, 8);
+        // Unconfigured border side keeps "phosphor" preset borders and radii (1 px, 14 px all around).
+        QCOMPARE(shadowOnlyMgr.data().decorationStyle.borderWidth, 1);
+        QCOMPARE(shadowOnlyMgr.data().decorationStyle.cornerRadii, (std::array<std::uint16_t, 4>{14, 14, 14, 14}));
+
+        // Explicit empty borderPack alongside surfacePackPaths opts out of border pack loading while loading shadow.
+        const QString optOutPath = packRoot.filePath(QStringLiteral("border-opt-out.json"));
+        QVERIFY(writeTextFile(optOutPath,
+                              QStringLiteral(R"json({
+            "decorations": {
+                "borderPack": "",
+                "surfacePackPaths": ["%1"]
+            }
+        })json")
+                                  .arg(xdgSurf)
+                                  .toUtf8()));
+        PhosphorConfigManager optOutMgr(optOutPath);
+        QVERIFY(optOutMgr.reload());
+        QCOMPARE(optOutMgr.loadedSurfacePacks(), QStringList{QStringLiteral("shadow")});
+        QCOMPARE(optOutMgr.data().decorationStyle.borderWidth, 1);
+        QCOMPARE(optOutMgr.data().decorationStyle.cornerRadii, (std::array<std::uint16_t, 4>{14, 14, 14, 14}));
+        QCOMPARE(optOutMgr.data().decorationStyle.shadowRadius, 22);
+        QCOMPARE(optOutMgr.data().decorationStyle.shadowOffsetY, 8);
     }
 
     void testConfigReloadAndIpcTargets()
@@ -1016,9 +1146,18 @@ private Q_SLOTS:
         cliBind.command = {"foot"};
         cfgMgr.setCliBinds({cliBind});
 
-        // 1. Missing file falls back cleanly to defaults.
+        // 1. Missing file falls back cleanly to formal "phosphor" chrome defaults.
         QVERIFY(cfgMgr.reload());
         QVERIFY(cfgMgr.usingDefaults());
+        QCOMPARE(cfgMgr.data().decorationStyle.titleBarHeight, 36);
+        QCOMPARE(cfgMgr.data().decorationStyle.borderWidth, 1);
+        QCOMPARE(cfgMgr.data().decorationStyle.inactiveBorderWidth, 1);
+        QCOMPARE(cfgMgr.data().decorationStyle.cornerRadii, (std::array<std::uint16_t, 4>{14, 14, 14, 14}));
+        QVERIFY(cfgMgr.data().decorationStyle.shadowEnabled);
+        QVERIFY(isBuiltinPhosphorTheme(cfgMgr.data().decorationStyle.decorationTheme));
+        QVERIFY(isBuiltinPhosphorTheme("phosphor"));
+        QVERIFY(isBuiltinPhosphorTheme("Phosphor"));
+        QVERIFY(!isBuiltinPhosphorTheme("aurora-svg"));
 
         // 2. Corrupt JSON on initial load fails reload() and keeps safe defaults active.
         QVERIFY(writeTextFile(cfgPath, QByteArrayLiteral("{ not valid json")));

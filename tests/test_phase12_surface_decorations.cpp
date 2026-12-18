@@ -368,6 +368,7 @@ class Phase12SurfaceDecorationsTest : public QObject
 private Q_SLOTS:
     void bakeAllBundledSurfacePacksOffMainThread();
     void designLanguageSsdTitlebarChromeAndInteractions();
+    void phosphorWindowChromeUrgentButtonsAndIntegratedTabs();
     void singlePackAndPaddedOuterCanvasAndFrozenCloseGhost();
     void dualKawaseBackdropBlurTiledStaticAndFloatingLive();
     void multiPackChainAndLeadingStaticPrefixCacheAndPausedTime();
@@ -415,18 +416,28 @@ void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractio
     TestRig rig;
     QVERIFY(rig.init(640, 480));
 
-    // Verify WindowFrame.qml design-language defaults on DecorationStyle.
+    // Verify formal Phosphor Window Chrome defaults (design-language#22) on DecorationStyle.
     DecorationStyle style = rig.comp.decorationStyle();
-    QCOMPARE(style.titleBarHeight, 42);
-    QCOMPARE(style.resolvedTitleBarHeight(), 42);
-    QCOMPARE(style.borderWidth, 2);
+    QCOMPARE(style.titleBarHeight, 36);
+    QCOMPARE(style.resolvedTitleBarHeight(), 36);
+    QCOMPARE(style.borderWidth, 1);
     QCOMPARE(style.inactiveBorderWidth, 1);
+    QCOMPARE(style.resolvedBorderWidth(/*tiled=*/false, /*active=*/true, /*maximized=*/false), 1);
+    QCOMPARE(style.resolvedBorderWidth(/*tiled=*/true, /*active=*/true, /*maximized=*/false), 2);
+    QCOMPARE(style.resolvedBorderWidth(/*tiled=*/true, /*active=*/false, /*maximized=*/false), 1);
+    QCOMPARE(style.resolvedBorderWidth(/*tiled=*/false, /*active=*/true, /*maximized=*/true), 0);
     QCOMPARE(style.cornerRadii[0], std::uint16_t{14});
+    QCOMPARE(style.resolvedCornerRadii(/*tiled=*/false, /*maximized=*/false)[0], std::uint16_t{14});
+    QCOMPARE(style.resolvedCornerRadii(/*tiled=*/true, /*maximized=*/false)[0], std::uint16_t{10});
+    QCOMPARE(style.resolvedCornerRadii(/*tiled=*/false, /*maximized=*/true)[0], std::uint16_t{0});
     QCOMPARE(style.focusFadeMs, std::uint32_t{160});
-    QVERIFY(!style.shadowEnabled);
+    QVERIFY(style.shadowEnabled);
+    QVERIFY(style.resolvedShadowEnabled(/*tiled=*/false, /*maximized=*/false));
+    QVERIFY(!style.resolvedShadowEnabled(/*tiled=*/true, /*maximized=*/false));
+    QVERIFY(!style.resolvedShadowEnabled(/*tiled=*/false, /*maximized=*/true));
 
     style.compact = true;
-    QCOMPARE(style.resolvedTitleBarHeight(), 38);
+    QCOMPARE(style.resolvedTitleBarHeight(), 30);
     style.compact = false;
     style.enabled = true;
     rig.comp.setDecorationStyle(style);
@@ -478,10 +489,10 @@ void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractio
     QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, frame1));
     QCOMPARE(frame1.size(), QSize(640, 480));
 
-    // Verify magenta icon pixels appear inside the 42 px title bar (y in [58, 100), x around 120 + 14..30).
+    // Verify magenta icon pixels appear inside the 36 px title bar (y in [64, 100), x around 120 + 12..28).
     int magentaIconPixels = 0;
-    for (int y = 58; y < 100; ++y) {
-        for (int x = 128; x < 156; ++x) {
+    for (int y = 64; y < 100; ++y) {
+        for (int x = 126; x < 154; ++x) {
             const QColor c = frame1.pixelColor(x, y);
             if (c.red() > 200 && c.blue() > 180 && c.green() < 80) {
                 ++magentaIconPixels;
@@ -493,8 +504,8 @@ void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractio
 
     // Verify bright elided title text pixels appear to the right of the icon.
     int titleTextPixels = 0;
-    for (int y = 62; y < 96; ++y) {
-        for (int x = 158; x < 310; ++x) {
+    for (int y = 66; y < 98; ++y) {
+        for (int x = 154; x < 310; ++x) {
             const QColor c = frame1.pixelColor(x, y);
             if (c.red() > 100 && c.green() > 120 && c.blue() > 140) {
                 ++titleTextPixels;
@@ -566,6 +577,306 @@ void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractio
     rig.comp.injectPointerButton(90, 0x110 /* BTN_LEFT */, false);
     client.pump(rig.comp);
     QCOMPARE(win.closeCount, 1);
+}
+
+void Phase12SurfaceDecorationsTest::phosphorWindowChromeUrgentButtonsAndIntegratedTabs()
+{
+    TestRig rig;
+    QVERIFY(rig.init(800, 520));
+
+    const DecorationStyle defaultStyle = DecorationStyle::phosphorPreset();
+    QCOMPARE(defaultStyle.resolvedTitleBarHeight(), 36);
+    QCOMPARE(DecorationStyle::phosphorPreset(/*compactMode=*/true).resolvedTitleBarHeight(), 30);
+
+    // 1. Quiet buttons at rest vs neutral hover on Minimize vs danger hover/press on Close only.
+    {
+        std::int32_t titleL = 0;
+        std::int32_t titleR = 0;
+        const SsdButtonLayout layout = computeSsdButtonLayout(360, 36, defaultStyle, titleL, titleR);
+        QCOMPARE(layout.size(), std::size_t{3});
+        QCOMPARE(layout[0].button, SsdButton::Minimize);
+        QCOMPARE(layout[1].button, SsdButton::Maximize);
+        QCOMPARE(layout[2].button, SsdButton::Close);
+        QCOMPARE(layout[2].localRect.width, 28);
+        QCOMPARE(layout[2].localRect.height, 28);
+        QCOMPARE(layout[2].localRect.x + layout[2].localRect.width, 360 - 6);
+
+        // Compact 30 px titlebar produces 24 px button targets.
+        const DecorationStyle compactStyle = DecorationStyle::phosphorPreset(/*compactMode=*/true);
+        const SsdButtonLayout compactLayout = computeSsdButtonLayout(360, 30, compactStyle, titleL, titleR);
+        QCOMPARE(compactLayout.size(), std::size_t{3});
+        QCOMPARE(compactLayout[2].localRect.width, 24);
+        QCOMPARE(compactLayout[2].localRect.height, 24);
+
+        const QImage restImg = SsdChromeCache::rasterizeTitlebar(360, 36, 1.0, QStringLiteral("Editor"), {}, 1.0f,
+                                                                 SsdButton::None, SsdButton::None, true, defaultStyle);
+        const QImage hoverMinImg = SsdChromeCache::rasterizeTitlebar(
+            360, 36, 1.0, QStringLiteral("Editor"), {}, 1.0f, SsdButton::Minimize, SsdButton::None, true, defaultStyle);
+        const QImage hoverCloseImg = SsdChromeCache::rasterizeTitlebar(
+            360, 36, 1.0, QStringLiteral("Editor"), {}, 1.0f, SsdButton::Close, SsdButton::None, true, defaultStyle);
+        const QImage pressCloseImg = SsdChromeCache::rasterizeTitlebar(
+            360, 36, 1.0, QStringLiteral("Editor"), {}, 1.0f, SsdButton::Close, SsdButton::Close, true, defaultStyle);
+
+        const RectI& minRect = layout[0].localRect;
+        const RectI& closeRect = layout[2].localRect;
+        // Sample inside the rounded 0.90-scaled button pill away from the centered 14 px glyph.
+        const QColor restCloseCorner = restImg.pixelColor(closeRect.x + 6, closeRect.y + 6);
+        const QColor hoverCloseCorner = hoverCloseImg.pixelColor(closeRect.x + 6, closeRect.y + 6);
+        const QColor pressCloseCorner = pressCloseImg.pixelColor(closeRect.x + 6, closeRect.y + 6);
+        const QColor hoverMinCorner = hoverMinImg.pixelColor(minRect.x + 6, minRect.y + 6);
+
+        // Close is quiet at rest (no red disc), shows subtle danger tint on hover, solid danger on press.
+        QVERIFY(restCloseCorner.red() < 40);
+        QVERIFY(hoverCloseCorner.red() > restCloseCorner.red() + 25);
+        QVERIFY(pressCloseCorner.red() > 210 && pressCloseCorner.green() < 90);
+        // Minimize hover is neutral (no danger red spike).
+        QVERIFY(hoverMinCorner.blue() >= hoverMinCorner.red());
+
+        // Maximized titlebar switches Maximize glyph to Restore glyph inside the Maximize button rect.
+        SsdTitlebarState maxState;
+        maxState.maximized = true;
+        maxState.topRadius = 0;
+        const QImage maxImg =
+            SsdChromeCache::rasterizeTitlebar(360, 36, 1.0, QStringLiteral("Editor"), {}, 1.0f, SsdButton::None,
+                                              SsdButton::None, true, defaultStyle, nullptr, {}, &maxState);
+        const RectI& maxRect = layout[1].localRect;
+        QVERIFY(maxImg.copy(maxRect.x, maxRect.y, maxRect.width, maxRect.height)
+                != restImg.copy(maxRect.x, maxRect.y, maxRect.width, maxRect.height));
+
+        // Skipped SsdButton::None left button must not read right-side button rects into stripLeft.
+        DecorationStyle skippedLeftStyle = defaultStyle;
+        skippedLeftStyle.leftButtons = {SsdButton::None, SsdButton::None, SsdButton::None, SsdButton::None,
+                                        SsdButton::None};
+        skippedLeftStyle.leftButtonCount = 1;
+        const SsdButtonLayout skippedBtns = computeSsdButtonLayout(360, 36, skippedLeftStyle, titleL, titleR);
+        QCOMPARE(skippedBtns.leftSlotCount, std::uint8_t{0});
+        QCOMPARE(skippedBtns.size(), std::size_t{3});
+        const SsdTitlebarTabStripLayout skippedStrip =
+            computeSsdTitlebarTabStripLayout(360, 36, 2, 0, skippedLeftStyle);
+        QVERIFY(skippedStrip.stripRect.width > 180);
+        QCOMPARE(skippedStrip.tabs.size(), std::size_t{2});
+
+        // Narrow 2-tab strip (stripWidth < 2 * 24 + 4) overflows cleanly and keeps the active tab visible.
+        DecorationStyle noBtnStyle = defaultStyle;
+        noBtnStyle.rightButtonCount = 0;
+        const SsdTitlebarTabStripLayout narrowTwoStrip = computeSsdTitlebarTabStripLayout(56, 36, 2, 1, noBtnStyle);
+        QCOMPARE(narrowTwoStrip.tabs.size(), std::size_t{1});
+        QCOMPARE(narrowTwoStrip.overflowCount, 1);
+        QCOMPARE(narrowTwoStrip.tabs[0].tabIndex, std::size_t{1});
+    }
+
+    // 2. Urgent titlebar renders calm danger wash, danger hairline rim, and 6 px danger dot (no text badges).
+    {
+        SsdTitlebarState normalState;
+        normalState.urgent = false;
+        SsdTitlebarState urgentState;
+        urgentState.urgent = true;
+
+        const QImage normalImg =
+            SsdChromeCache::rasterizeTitlebar(320, 36, 1.0, QStringLiteral("Build"), {}, 0.0f, SsdButton::None,
+                                              SsdButton::None, true, defaultStyle, nullptr, {}, &normalState);
+        const QImage urgentImg =
+            SsdChromeCache::rasterizeTitlebar(320, 36, 1.0, QStringLiteral("Build"), {}, 0.0f, SsdButton::None,
+                                              SsdButton::None, true, defaultStyle, nullptr, {}, &urgentState);
+
+        // 6 px circular danger status dot centered at x = 12 + 3 = 15, y = 18.
+        const QColor dotPx = urgentImg.pixelColor(15, 18);
+        QVERIFY2(dotPx.red() > 210 && dotPx.green() < 90 && dotPx.blue() < 120,
+                 qPrintable(QStringLiteral("Expected danger 6 px dot, got rgba(%1,%2,%3,%4)")
+                                .arg(dotPx.red())
+                                .arg(dotPx.green())
+                                .arg(dotPx.blue())
+                                .arg(dotPx.alpha())));
+        // Top hairline rim shifts to danger tint.
+        const QColor normalTop = normalImg.pixelColor(160, 0);
+        const QColor urgentTop = urgentImg.pixelColor(160, 0);
+        QVERIFY(urgentTop.red() > normalTop.red() + 60);
+        // Background wash stays calm (subtle danger tint, not loud neon red).
+        const QColor washPx = urgentImg.pixelColor(200, 18);
+        QVERIFY(washPx.red() > normalImg.pixelColor(200, 18).red() + 10);
+        QVERIFY(washPx.red() < 110);
+    }
+
+    // 3. Integrated tabbed SSD titlebar: rendering, exact hit-test alignment, tab switching, inline close, and drag.
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+
+    ShmClient::Window w1, w2, w3;
+    QVERIFY(client.createWindow(rig.comp, w1, 460, 240, 0xFF102030u, "Style.h"));
+    QVERIFY(client.createWindow(rig.comp, w2, 460, 240, 0xFF182838u, "Theme.qml"));
+    QVERIFY(client.createWindow(rig.comp, w3, 460, 240, 0xFF203040u, "Alert"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(w3);
+        client.destroyWindow(w2);
+        client.destroyWindow(w1);
+    });
+
+    const auto ids = rig.comp.views().ids();
+    QCOMPARE(ids.size(), std::size_t{3});
+    const ViewId v1 = ids[0];
+    const ViewId v2 = ids[1];
+    const ViewId v3 = ids[2];
+
+    const RectI geom{140, 120, 460, 240};
+    for (const ViewId vid : {v1, v2, v3}) {
+        rig.comp.setViewGeometry(vid, geom);
+        rig.comp.setViewServerDecorations(vid, true);
+    }
+    const TabGroupId gid = rig.comp.createTabGroup(v1);
+    QVERIFY(gid.isValid());
+    QVERIFY(rig.comp.addViewToTabGroup(gid, v2));
+    QVERIFY(rig.comp.addViewToTabGroup(gid, v3));
+    QVERIFY(rig.comp.activateTabInGroup(gid, v1));
+    QVERIFY(rig.comp.setViewUrgent(v3, true));
+    QVERIFY(rig.comp.hasIntegratedSsdTabStrip(v1));
+
+    // Verify computeTabIndicatorLayout returns the integrated titlebar strip inside y=[84..120), NOT stacked below.
+    RectI barRect;
+    std::vector<RectI> segments;
+    QVERIFY(rig.comp.computeTabIndicatorLayout(gid, barRect, segments));
+    QCOMPARE(segments.size(), std::size_t{3});
+    QVERIFY(barRect.y >= geom.y - 36 && barRect.bottom() <= geom.y);
+
+    // Render and verify integrated tab strip rasterizes inside titlebar with zero duplicate tabChip textures.
+    QVERIFY(rig.renderer.renderFrame(rig.comp, 16, /*forceRenderAll=*/true) >= 1u);
+    QCOMPARE(rig.surfaceCtrl.chromeCache().cachedTabChipCount(), std::size_t{0});
+    QImage tabbedFrame;
+    QVERIFY(rig.renderer.captureOutput(rig.comp, rig.outId, tabbedFrame));
+
+    // Active tab 0 has a 2 px blue accent bottom indicator bar inside the titlebar.
+    const QColor activeBarPx = tabbedFrame.pixelColor(segments[0].x + segments[0].width / 2, segments[0].bottom() - 1);
+    QVERIFY2(activeBarPx.blue() > 160 && activeBarPx.red() < 120,
+             qPrintable(QStringLiteral("Expected active tab accent bar, got rgba(%1,%2,%3,%4)")
+                            .arg(activeBarPx.red())
+                            .arg(activeBarPx.green())
+                            .arg(activeBarPx.blue())
+                            .arg(activeBarPx.alpha())));
+
+    // Urgent tab 2 shows a 6 px danger dot at its leading edge inside the titlebar.
+    const QColor urgentDotPx = tabbedFrame.pixelColor(segments[2].x + 11, segments[2].y + segments[2].height / 2);
+    QVERIFY2(urgentDotPx.red() > 180 && urgentDotPx.green() < 100,
+             qPrintable(QStringLiteral("Expected urgent tab dot, got rgba(%1,%2,%3,%4)")
+                            .arg(urgentDotPx.red())
+                            .arg(urgentDotPx.green())
+                            .arg(urgentDotPx.blue())
+                            .arg(urgentDotPx.alpha())));
+
+    // Hovering inactive tab 1 inline close button reports hoveredTabIndex/hoveredTabClose immediately (no 1-event lag)
+    // and triggers a single titlebar re-rasterization.
+    {
+        const SsdTitlebarTabStripLayout stripForV1 =
+            computeSsdTitlebarTabStripLayout(geom.width, 36, 3, 0, rig.comp.decorationStyle());
+        QCOMPARE(stripForV1.tabs.size(), std::size_t{3});
+        QVERIFY(!stripForV1.tabs[1].closeButtonRect.isEmpty());
+        const double hoverCloseX = static_cast<double>(geom.x + stripForV1.tabs[1].closeButtonRect.x
+                                                       + stripForV1.tabs[1].closeButtonRect.width / 2);
+        const double hoverCloseY = static_cast<double>(geom.y - 36 + stripForV1.tabs[1].closeButtonRect.y
+                                                       + stripForV1.tabs[1].closeButtonRect.height / 2);
+        const std::uint64_t beforeTabHover = rig.surfaceCtrl.chromeCache().titlebarRasterizeCount();
+        rig.comp.injectPointerMotionAbsolute(35, hoverCloseX, hoverCloseY);
+        const ViewHot* const vh1AfterHover = rig.comp.views().hot(v1);
+        QVERIFY(vh1AfterHover != nullptr);
+        QCOMPARE(vh1AfterHover->hoveredTabIndex, std::int16_t{1});
+        QVERIFY(vh1AfterHover->hoveredTabClose);
+        QVERIFY(rig.renderer.renderFrame(rig.comp, 36, /*forceRenderAll=*/true) >= 1u);
+        QCOMPARE(rig.surfaceCtrl.chromeCache().titlebarRasterizeCount(), beforeTabHover + 1);
+    }
+
+    // Clicking tab 1 activates v2 without detaching.
+    const double tab1X = static_cast<double>(segments[1].x + segments[1].width / 3);
+    const double tab1Y = static_cast<double>(segments[1].y + segments[1].height / 2);
+    rig.comp.injectPointerMotionAbsolute(40, tab1X, tab1Y);
+    rig.comp.injectPointerButton(44, 0x110 /* BTN_LEFT */, true);
+    rig.comp.injectPointerButton(48, 0x110 /* BTN_LEFT */, false);
+    QCOMPARE(rig.comp.tabGroups().hot(gid)->activeView, v2);
+
+    // Overlapping higher window B over lower tabbed window A: clicking & hovering B's titlebar must NOT click through
+    // or misattribute A's tab strip onto B.
+    ShmClient::Window wTop;
+    QVERIFY(client.createWindow(rig.comp, wTop, 260, 160, 0xFF283848u, "TopWindow"));
+    auto topGuard = qScopeGuard([&]() {
+        client.destroyWindow(wTop);
+    });
+    const ViewId vTop = rig.comp.views().ids().back();
+    QVERIFY(vTop != v1 && vTop != v2 && vTop != v3);
+    // Position vTop so its SSD titlebar directly overlaps the lower tabbed window's tab 0 & tab 1 strip.
+    rig.comp.setViewGeometry(vTop, RectI{geom.x, geom.y, 260, 160});
+    rig.comp.setViewServerDecorations(vTop, true);
+    rig.comp.raiseView(vTop);
+    rig.comp.focusView(vTop);
+    {
+        const double overlapX = static_cast<double>(segments[0].x + segments[0].width / 2);
+        const double overlapY = static_cast<double>(segments[0].y + segments[0].height / 2);
+        TabGroupId occGid;
+        ViewId occVid;
+        int occIdx = -1;
+        bool occClose = false;
+        QVERIFY(!rig.comp.hitTestIntegratedTabStrip(overlapX, overlapY, occGid, occVid, occIdx, occClose));
+        rig.comp.injectPointerMotionAbsolute(52, overlapX, overlapY);
+        QCOMPARE(rig.comp.views().hot(vTop)->hoveredTabIndex, std::int16_t{-1});
+        rig.comp.injectPointerButton(54, 0x110 /* BTN_LEFT */, true);
+        // Must start moving vTop (NOT switching or tearing off lower group's tab 0).
+        QCOMPARE(rig.comp.interactiveGrab().kind, InteractiveGrabKind::Move);
+        QCOMPARE(rig.comp.interactiveGrab().view, vTop);
+        QCOMPARE(rig.comp.tabGroups().hot(gid)->activeView, v2);
+        rig.comp.injectPointerButton(56, 0x110 /* BTN_LEFT */, false);
+    }
+
+    // Move vTop aside so lower tabbed window is exposed again, keep vTop focused, and click active tab 1 of unfocused
+    // group -> must raise and focus v2!
+    rig.comp.setViewGeometry(vTop, RectI{520, 320, 220, 140});
+    rig.comp.focusView(vTop);
+    QCOMPARE(rig.comp.activeView(), vTop);
+    rig.comp.injectPointerMotionAbsolute(57, tab1X, tab1Y);
+    rig.comp.injectPointerButton(58, 0x110 /* BTN_LEFT */, true);
+    rig.comp.injectPointerButton(59, 0x110 /* BTN_LEFT */, false);
+    QCOMPARE(rig.comp.activeView(), v2);
+    QCOMPARE(rig.comp.tabGroups().hot(gid)->activeView, v2);
+
+    // Clicking inline close button on active tab 1 sends xdg_toplevel.close to w2!
+    const SsdTitlebarTabStripLayout localStrip =
+        computeSsdTitlebarTabStripLayout(geom.width, 36, 3, 1, rig.comp.decorationStyle());
+    QCOMPARE(localStrip.tabs.size(), std::size_t{3});
+    QVERIFY(!localStrip.tabs[1].closeButtonRect.isEmpty());
+    const double tabCloseX = static_cast<double>(geom.x + localStrip.tabs[1].closeButtonRect.x
+                                                 + localStrip.tabs[1].closeButtonRect.width / 2);
+    const double tabCloseY = static_cast<double>(geom.y - 36 + localStrip.tabs[1].closeButtonRect.y
+                                                 + localStrip.tabs[1].closeButtonRect.height / 2);
+    TabGroupId hitGid;
+    ViewId hitVid;
+    int hitIdx = -1;
+    bool hitOnClose = false;
+    QVERIFY(rig.comp.hitTestIntegratedTabStrip(tabCloseX, tabCloseY, hitGid, hitVid, hitIdx, hitOnClose));
+    QCOMPARE(hitVid, v2);
+    QCOMPARE(hitIdx, 1);
+    QVERIFY(hitOnClose);
+    rig.comp.injectPointerMotionAbsolute(60, tabCloseX, tabCloseY);
+    rig.comp.injectPointerButton(64, 0x110 /* BTN_LEFT */, true);
+    rig.comp.injectPointerButton(68, 0x110 /* BTN_LEFT */, false);
+    client.pump(rig.comp);
+    QCOMPARE(w2.closeCount, 1);
+
+    // Integrated-strip TabTearOff drag past threshold detaches v3 into Move with titlebar vertical offset.
+    const double tab2X = static_cast<double>(segments[2].x + segments[2].width / 3);
+    const double tab2Y = static_cast<double>(segments[2].y + segments[2].height / 2);
+    rig.comp.injectPointerMotionAbsolute(70, tab2X, tab2Y);
+    rig.comp.injectPointerButton(72, 0x110 /* BTN_LEFT */, true);
+    QCOMPARE(rig.comp.interactiveGrab().kind, InteractiveGrabKind::TabTearOff);
+    const double dragEndY = tab2Y + 40.0;
+    rig.comp.injectPointerMotionAbsolute(74, tab2X + 10.0, dragEndY);
+    QCOMPARE(rig.comp.interactiveGrab().kind, InteractiveGrabKind::Move);
+    QCOMPARE(rig.comp.interactiveGrab().view, v3);
+    QCOMPARE(rig.comp.views().hot(v3)->geometry.y, static_cast<std::int32_t>(std::lround(dragEndY)) + 18);
+    rig.comp.injectPointerButton(76, 0x110 /* BTN_LEFT */, false);
+
+    // Overflow layout: narrow titlebar with 8 tabs reserves a "+N" overflow chip and keeps active tab visible.
+    const SsdTitlebarTabStripLayout overflowStrip = computeSsdTitlebarTabStripLayout(320, 36, 8, 7, defaultStyle);
+    QVERIFY(overflowStrip.overflowCount > 0);
+    QVERIFY(!overflowStrip.overflowChipRect.isEmpty());
+    QCOMPARE(overflowStrip.tabs.back().tabIndex, std::size_t{7});
 }
 
 void Phase12SurfaceDecorationsTest::singlePackAndPaddedOuterCanvasAndFrozenCloseGhost()

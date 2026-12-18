@@ -352,19 +352,20 @@ private Q_SLOTS:
         DecorationsPageController deco(QStringLiteral("phosphor:decorations"), &store);
         QVERIFY(!deco.isDirty());
         QCOMPARE(deco.decorationMode(), QStringLiteral("server"));
-        QCOMPARE(deco.titleBarHeight(), 42);
+        QCOMPARE(deco.titleBarHeight(), 36);
+        QCOMPARE(deco.borderWidth(), 1);
         QCOMPARE(deco.cornerRadius(), 14);
-        QCOMPARE(deco.shadowEnabled(), false);
+        QCOMPARE(deco.shadowEnabled(), true);
 
         deco.setDecorationMode(QStringLiteral("client-side"));
         QCOMPARE(deco.decorationMode(), QStringLiteral("client"));
         deco.setDecorationMode(QStringLiteral("auto"));
         QCOMPARE(deco.decorationMode(), QStringLiteral("auto"));
         deco.setDecorationMode(QStringLiteral("client"));
-        deco.setTitleBarHeight(36);
+        deco.setTitleBarHeight(32);
         deco.setBorderWidth(4);
         deco.setCornerRadius(10);
-        deco.setShadowEnabled(true);
+        deco.setShadowEnabled(false);
         deco.setBorderPack(QStringLiteral("border-rgb"));
         QVERIFY(deco.isDirty());
         QSignalSpy decoApplySpy(&deco, &DecorationsPageController::applyResult);
@@ -375,10 +376,10 @@ private Q_SLOTS:
 
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().decorationMode, DecorationMode::ClientSide);
-        QCOMPARE(mgr.data().decorationStyle.titleBarHeight, 36);
+        QCOMPARE(mgr.data().decorationStyle.titleBarHeight, 32);
         QCOMPARE(mgr.data().decorationStyle.borderWidth, 4);
         QCOMPARE(mgr.data().decorationStyle.cornerRadii[0], std::uint16_t{10});
-        QCOMPARE(mgr.data().decorationStyle.shadowEnabled, true);
+        QCOMPARE(mgr.data().decorationStyle.shadowEnabled, false);
         QCOMPARE(mgr.data().borderPackId, QStringLiteral("border-rgb"));
 
         // Per-corner cornerRadii in config.json is read and cleared once cornerRadius is edited.
@@ -1316,6 +1317,110 @@ private Q_SLOTS:
             QCOMPARE(decReloaded.decorationTheme(), QString());
             QCOMPARE(decReloaded.titlebarDoubleClick(), QStringLiteral("shade"));
             QCOMPARE(decReloaded.floatingPlacement(), QStringLiteral("cascade"));
+
+            // Sparse surface-pack persistence & "phosphor" theme normalization:
+            // Unrelated edits (setCompact) and resetToDefaults()+apply() must NOT emit borderPack/shadowPack/
+            // surfacePackPaths into config.json, keeping the "phosphor" preset active even when packs are installed.
+            const QString packXdg = dir.filePath(QStringLiteral("sparse-xdg"));
+            const QString packSurf = packXdg + QStringLiteral("/phosphor-works/shaders/surface/border");
+            QVERIFY(QDir().mkpath(packSurf));
+            {
+                QFile pf(packSurf + QStringLiteral("/metadata.json"));
+                QVERIFY(pf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                pf.write(R"json({
+                    "id": "border",
+                    "name": "Border",
+                    "fragmentShader": "effect.frag",
+                    "parameters": [
+                        { "id": "borderWidth", "type": "int", "default": 5 },
+                        { "id": "cornerRadius", "type": "int", "default": 4 }
+                    ]
+                })json");
+                QFile sf(packSurf + QStringLiteral("/effect.frag"));
+                QVERIFY(sf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                sf.write("// stub\n");
+            }
+            const QByteArray prevXdg = qgetenv("XDG_DATA_HOME");
+            qputenv("XDG_DATA_HOME", packXdg.toUtf8());
+            auto restoreSparseXdg = qScopeGuard([&]() {
+                if (prevXdg.isEmpty()) {
+                    qunsetenv("XDG_DATA_HOME");
+                } else {
+                    qputenv("XDG_DATA_HOME", prevXdg);
+                }
+            });
+
+            const QString sparseCfgPath = dir.filePath(QStringLiteral("sparse-phosphor.json"));
+            PhosphorConfigStore sparseStore(sparseCfgPath, nullptr);
+            DecorationsPageController sparseDeco(QStringLiteral("phosphor:decorations"), &sparseStore);
+            sparseDeco.setCompact(true);
+            sparseDeco.apply();
+            QJsonObject sparseRoot;
+            QString sparseErr;
+            QVERIFY(sparseStore.readRoot(sparseRoot, sparseErr));
+            const QJsonObject sparseDecObj = sparseRoot.value(QLatin1String("decorations")).toObject();
+            QVERIFY(!sparseDecObj.contains(QLatin1String("borderPack")));
+            QVERIFY(!sparseDecObj.contains(QLatin1String("shadowPack")));
+            QVERIFY(!sparseDecObj.contains(QLatin1String("surfacePackPaths")));
+
+            PhosphorConfigManager sparseMgr(sparseCfgPath);
+            QVERIFY(sparseMgr.reload());
+            QVERIFY(sparseMgr.loadedSurfacePacks().isEmpty());
+            QCOMPARE(sparseMgr.data().decorationStyle.borderWidth, 1);
+            QCOMPARE(sparseMgr.data().decorationStyle.cornerRadii[0], std::uint16_t{14});
+            QCOMPARE(sparseMgr.data().decorationStyle.resolvedTitleBarHeight(), 30);
+
+            // Setting a custom borderPack and then resetting to defaults + apply removes surface-pack keys cleanly.
+            sparseDeco.setBorderPack(QStringLiteral("border-rgb"));
+            sparseDeco.addSurfacePackPath(packXdg);
+            sparseDeco.apply();
+            sparseDeco.resetToDefaults();
+            sparseDeco.apply();
+            QVERIFY(sparseStore.readRoot(sparseRoot, sparseErr));
+            const QJsonObject resetDecObj = sparseRoot.value(QLatin1String("decorations")).toObject();
+            QVERIFY(!resetDecObj.contains(QLatin1String("borderPack")));
+            QVERIFY(!resetDecObj.contains(QLatin1String("shadowPack")));
+            QVERIFY(!resetDecObj.contains(QLatin1String("surfacePackPaths")));
+            QVERIFY(sparseMgr.reload());
+            QVERIFY(sparseMgr.loadedSurfacePacks().isEmpty());
+            QCOMPARE(sparseMgr.data().decorationStyle.borderWidth, 1);
+            QCOMPARE(sparseMgr.data().decorationStyle.cornerRadii[0], std::uint16_t{14});
+
+            // Explicit "borderPack": "border" in config.json survives an unrelated edit.
+            const QString explicitBorderCfgPath = dir.filePath(QStringLiteral("explicit-border-pack.json"));
+            {
+                QFile ef(explicitBorderCfgPath);
+                QVERIFY(ef.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                ef.write(R"json({ "decorations": { "borderPack": "border" } })json");
+            }
+            PhosphorConfigStore explicitBorderStore(explicitBorderCfgPath, nullptr);
+            DecorationsPageController explicitBorderDeco(QStringLiteral("phosphor:decorations"), &explicitBorderStore);
+            explicitBorderDeco.setCompact(true);
+            explicitBorderDeco.apply();
+            QJsonObject explicitBorderRoot;
+            QVERIFY(explicitBorderStore.readRoot(explicitBorderRoot, sparseErr));
+            QCOMPARE(explicitBorderRoot.value(QLatin1String("decorations"))
+                         .toObject()
+                         .value(QLatin1String("borderPack"))
+                         .toString(),
+                     QStringLiteral("border"));
+
+            // Loading "decorationTheme": "phosphor" normalizes to built-in empty ID without dirtying state.
+            const QString normCfgPath = dir.filePath(QStringLiteral("norm-phosphor.json"));
+            {
+                QFile nf(normCfgPath);
+                QVERIFY(nf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                nf.write(R"json({ "decorations": { "decorationTheme": "Phosphor" } })json");
+            }
+            PhosphorConfigStore normStore(normCfgPath, nullptr);
+            DecorationsPageController normDeco(QStringLiteral("phosphor:decorations"), &normStore);
+            QCOMPARE(normDeco.decorationTheme(), QString());
+            QVERIFY(!normDeco.isDirty());
+            normDeco.setDecorationTheme(QStringLiteral("phosphor"));
+            QCOMPARE(normDeco.decorationTheme(), QString());
+            QVERIFY(!normDeco.isDirty());
+            normDeco.resetToDefaults();
+            QCOMPARE(normDeco.decorationTheme(), QString());
         }
 
         // 3. Offline CompatibilityPageController validation accepts Tier 2D top-level keys with zero warnings,
