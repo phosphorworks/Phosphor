@@ -220,7 +220,13 @@ void pushUniquePath(std::vector<std::string>& roots, std::string p)
             }
             pos = sep + 1;
         }
+    } else {
+        pushUniquePath(roots, "/usr/local/share/icons");
+        pushUniquePath(roots, "/usr/share/icons");
     }
+#ifdef PHOSPHOR_INSTALL_ICONDIR
+    pushUniquePath(roots, PHOSPHOR_INSTALL_ICONDIR);
+#endif
     pushUniquePath(roots, "/usr/local/share/icons");
     pushUniquePath(roots, "/usr/share/icons");
     pushUniquePath(roots, "/usr/share/pixmaps");
@@ -528,6 +534,21 @@ enum class FallbackGlyph : std::uint8_t {
 }
 
 } // namespace
+
+std::string resolveEffectiveCursorTheme(std::string_view configuredTheme)
+{
+    const std::string_view trimmed = trimAscii(configuredTheme);
+    if (!trimmed.empty() && isSafePathComponent(trimmed)) {
+        return std::string(trimmed);
+    }
+    if (const char* envTheme = std::getenv("XCURSOR_THEME"); envTheme && envTheme[0] != '\0') {
+        const std::string_view envTrimmed = trimAscii(envTheme);
+        if (isSafePathComponent(envTrimmed)) {
+            return std::string(envTrimmed);
+        }
+    }
+    return std::string(kDefaultCursorTheme);
+}
 
 std::uint32_t normalizeCursorShape(std::uint32_t wpShape) noexcept
 {
@@ -975,18 +996,10 @@ CursorBitmap CursorThemeCache::loadFromDisk(std::string_view theme, std::int32_t
         return {};
     }
 
-    std::string requestedTheme(trimAscii(theme));
-    if (requestedTheme.empty()) {
-        if (const char* envTheme = std::getenv("XCURSOR_THEME"); envTheme && envTheme[0] != '\0') {
-            const std::string_view envTrimmed = trimAscii(envTheme);
-            if (isSafePathComponent(envTrimmed)) {
-                requestedTheme = std::string(envTrimmed);
-            }
-        }
-    }
+    const std::string requestedTheme = resolveEffectiveCursorTheme(theme);
 
     // Build ordered list of themes: requested theme + its Inherits= chain first,
-    // then global fallbacks ("default" + its Inherits=, "breeze_cursors", "Adwaita").
+    // then global fallbacks ("Phosphor", "default" + its Inherits=, "breeze_cursors", "Adwaita").
     std::vector<std::string> orderedThemes;
     std::unordered_set<std::string> visited;
     std::deque<std::pair<std::string, std::size_t>> queue;
@@ -1024,7 +1037,8 @@ CursorBitmap CursorThemeCache::loadFromDisk(std::string_view theme, std::int32_t
     if (!requestedTheme.empty()) {
         expandRoot(requestedTheme);
     }
-    static constexpr std::array<std::string_view, 3> kGlobalFallbacks{"default", "breeze_cursors", "Adwaita"};
+    static constexpr std::array<std::string_view, 4> kGlobalFallbacks{kDefaultCursorTheme, "default", "breeze_cursors",
+                                                                      "Adwaita"};
     for (const std::string_view fb : kGlobalFallbacks) {
         expandRoot(fb);
     }
@@ -1069,7 +1083,7 @@ const CursorBitmap* CursorThemeCache::resolve(std::string_view theme, std::int32
 {
     const std::int32_t clampedSize = std::clamp(nominalSize, kMinCursorSize, kMaxCursorSize);
     const std::uint32_t normShape = normalizeCursorShape(wpShape);
-    CacheKey key{std::string(trimAscii(theme)), clampedSize, normShape};
+    CacheKey key{resolveEffectiveCursorTheme(theme), clampedSize, normShape};
     if (const auto it = m_xcursorCache.find(key); it != m_xcursorCache.end()) {
         it->second.lastUsedTick = ++m_lruTick;
         return it->second.bitmap.isValid() ? &it->second.bitmap : nullptr;

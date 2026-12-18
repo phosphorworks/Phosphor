@@ -12,6 +12,7 @@
 
 namespace Phosphor {
 
+inline constexpr std::string_view kDefaultCursorTheme = "Phosphor";
 inline constexpr std::int32_t kDefaultCursorSize = 24;
 inline constexpr std::int32_t kMinCursorSize = 8;
 inline constexpr std::int32_t kMaxCursorSize = 256;
@@ -37,6 +38,11 @@ struct CursorBitmap
             && rgbaPixels.size() == static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
     }
 };
+
+/// Resolve the effective cursor theme name using the precedence:
+/// explicit @p configuredTheme > `$XCURSOR_THEME` environment variable > `kDefaultCursorTheme` ("Phosphor").
+/// Rejects path traversal components (`/`, `\`, `.`, `..`).
+[[nodiscard]] std::string resolveEffectiveCursorTheme(std::string_view configuredTheme);
 
 /// Clamp an arbitrary cursor shape integer into the valid wp_cursor_shape_device_v1 range (1..34).
 /// Unknown shapes map to shape 1 (default).

@@ -570,6 +570,12 @@ target_link_libraries(test_phase9_scanout_input
         PkgConfig::LIBDRM
         Qt6::Test
 )
+if(DEFINED PHOSPHOR_BRAND_CURSORS_DIR AND IS_DIRECTORY "${PHOSPHOR_BRAND_CURSORS_DIR}")
+    target_compile_definitions(test_phase9_scanout_input
+        PRIVATE
+            "PHOSPHOR_BRAND_CURSORS_DIR=\"${PHOSPHOR_BRAND_CURSORS_DIR}\""
+    )
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_phase9_scanout_input PRIVATE
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
