@@ -68,6 +68,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <linux/input-event-codes.h>
 #include <mutex>
 #include <vector>
 
@@ -2536,6 +2537,54 @@ std::uint64_t PlacementController::applyAtomicLayout(const QVector<PhosphorEngin
 
 // ── IPlacementDragObserver ───────────────────────────────────────────────────
 
+int PlacementController::activeQtModifiers() const noexcept
+{
+    if (!m_compositor) {
+        return 0;
+    }
+    const std::uint32_t mask = m_compositor->input().keymap().activeModifiers();
+    int mods = 0;
+    if ((mask & ModShift) != 0) {
+        mods |= static_cast<int>(Qt::ShiftModifier);
+    }
+    if ((mask & ModCtrl) != 0) {
+        mods |= static_cast<int>(Qt::ControlModifier);
+    }
+    if ((mask & ModAlt) != 0) {
+        mods |= static_cast<int>(Qt::AltModifier);
+    }
+    if ((mask & ModSuper) != 0) {
+        mods |= static_cast<int>(Qt::MetaModifier);
+    }
+    return mods;
+}
+
+int PlacementController::activeQtMouseButtons() const noexcept
+{
+    if (!m_compositor) {
+        return 0;
+    }
+    const auto& pressed = m_compositor->input().pressedButtons();
+    if (pressed.empty()) {
+        return 0;
+    }
+    int buttons = 0;
+    for (const std::uint32_t code : pressed) {
+        if (code == BTN_LEFT) {
+            buttons |= static_cast<int>(Qt::LeftButton);
+        } else if (code == BTN_RIGHT) {
+            buttons |= static_cast<int>(Qt::RightButton);
+        } else if (code == BTN_MIDDLE) {
+            buttons |= static_cast<int>(Qt::MiddleButton);
+        } else if (code == BTN_SIDE) {
+            buttons |= static_cast<int>(Qt::BackButton);
+        } else if (code == BTN_EXTRA) {
+            buttons |= static_cast<int>(Qt::ForwardButton);
+        }
+    }
+    return buttons;
+}
+
 void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, const QString& stableId,
                                         const QRectF& frameGeometry)
 {
@@ -2551,8 +2600,7 @@ void PlacementController::onDragStarted(PhosphorCompositor::WindowId window, con
         m_snapHandler->storePreSnapGeometry(window, frameGeometry);
     }
     const QString startScreenId = vid.isValid() ? screenIdForView(vid) : QString();
-    const int mouseButtons =
-        (m_compositor && !m_compositor->input().pressedButtons().empty()) ? static_cast<int>(Qt::LeftButton) : 0;
+    const int mouseButtons = activeQtMouseButtons();
     m_transport->callFireAndForget(this, QString(PhosphorProtocol::Service::Interface::WindowDrag),
                                    QStringLiteral("beginDrag"),
                                    QVariantList{
@@ -2577,15 +2625,15 @@ void PlacementController::onDragMoved(const QString& stableId, const QPointF& cu
     if (dragId.isEmpty()) {
         dragId = stableId;
     }
-    const int mouseButtons =
-        (m_compositor && !m_compositor->input().pressedButtons().empty()) ? static_cast<int>(Qt::LeftButton) : 0;
+    const int modifiers = activeQtModifiers();
+    const int mouseButtons = activeQtMouseButtons();
     m_transport->sendOneWay(QString(PhosphorProtocol::Service::Interface::WindowDrag),
                             QStringLiteral("updateDragCursor"),
                             QVariantList{
                                 dragId,
                                 static_cast<int>(std::lround(cursorPos.x())),
                                 static_cast<int>(std::lround(cursorPos.y())),
-                                0,
+                                modifiers,
                                 mouseButtons,
                             });
 }
@@ -2602,11 +2650,13 @@ void PlacementController::onDragStopped(PhosphorCompositor::WindowId window, con
     }
     const int cursorX = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerX())) : 0;
     const int cursorY = m_compositor ? static_cast<int>(std::lround(m_compositor->input().pointerY())) : 0;
+    const int modifiers = activeQtModifiers();
+    const int mouseButtons = activeQtMouseButtons();
     const bool effectiveCancelled = cancelled || m_moveEndCancelled;
 
     m_transport->callAsync(
         this, QString(PhosphorProtocol::Service::Interface::WindowDrag), QStringLiteral("endDrag"),
-        QVariantList{dragId, cursorX, cursorY, 0, 0, effectiveCancelled},
+        QVariantList{dragId, cursorX, cursorY, modifiers, mouseButtons, effectiveCancelled},
         [this, fallbackVid = vid, fallbackDragId = dragId](const PhosphorCompositor::TransportReply& reply) {
             if (!reply.ok || !m_compositor || reply.count() < 1) {
                 return;
