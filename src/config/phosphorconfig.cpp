@@ -203,6 +203,80 @@ namespace {
 PhosphorConfigManager::PhosphorConfigManager(QString configPath)
     : m_configPath(configPath.isEmpty() ? defaultConfigPath() : std::move(configPath))
 {
+    m_data.binds = defaultSessionBinds();
+}
+
+std::vector<ConfigBindEntry> PhosphorConfigManager::defaultSessionBinds()
+{
+    std::vector<ConfigBindEntry> defaults;
+    defaults.reserve(13);
+
+    auto addDefault = [&](std::string id, std::string combo, std::string action, std::vector<std::string> command,
+                          std::uint32_t flags = BindFlagNone) {
+        ConfigBindEntry entry;
+        entry.id = std::move(id);
+        entry.combo = std::move(combo);
+        if (!parseBindTrigger(entry.combo, entry.trigger, entry.mods, entry.keysym, entry.mouseButton,
+                              entry.wheelDirection, entry.switchEvent)) {
+            return;
+        }
+        entry.flags = flags;
+        if (entry.trigger == BindTriggerKind::ModifierTap) {
+            entry.flags &= ~BindFlagRepeat;
+            entry.flags |= BindFlagOnRelease;
+        }
+        entry.action = std::move(action);
+        entry.command = std::move(command);
+        defaults.push_back(std::move(entry));
+    };
+
+    // Native compositor overview on lone Super tap.
+    addDefault("default-overview", "Super", "overview", {});
+
+    // Lambent shell triggers over lambentctl IPC.
+    addDefault("default-launcher", "Super+space", {}, {"lambentctl", "call", "launcher.toggle"});
+    addDefault("default-dashboard", "Super+d", {}, {"lambentctl", "call", "dashboard.toggle"});
+    addDefault("default-lock", "Super+l", {}, {"lambentctl", "call", "lock.lock"});
+    addDefault("default-control-center", "Super+c", {}, {"lambentctl", "call", "control-center.toggle"});
+    addDefault("default-power", "Super+Shift+e", {}, {"lambentctl", "call", "power.toggle"});
+    addDefault("default-cheatsheet", "Super+slash", {}, {"lambentctl", "call", "cheatsheet.toggle"});
+
+    // Media and brightness keys -> PipeWire/backlight update + Lambent OSD.
+    addDefault("default-volume-up", "XF86AudioRaiseVolume", {},
+               {"sh", "-c",
+                "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk "
+                "'{print int($2*100+0.5)}') && lambentctl call osd.show --arg kind=volume --arg value=\"$v\""},
+               BindFlagAllowWhenLocked | BindFlagRepeat);
+    addDefault("default-volume-down", "XF86AudioLowerVolume", {},
+               {"sh", "-c",
+                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk "
+                "'{print int($2*100+0.5)}') && lambentctl call osd.show --arg kind=volume --arg value=\"$v\""},
+               BindFlagAllowWhenLocked | BindFlagRepeat);
+    addDefault("default-volume-mute", "XF86AudioMute", {},
+               {"sh", "-c",
+                "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk "
+                "'/MUTED/{print 0; next}{print int($2*100+0.5)}') && lambentctl call osd.show --arg kind=volume --arg "
+                "value=\"$v\""},
+               BindFlagAllowWhenLocked);
+    addDefault("default-mic-mute", "XF86AudioMicMute", {},
+               {"sh", "-c",
+                "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && v=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ | awk "
+                "'/MUTED/{print 0; next}{print 1}') && lambentctl call osd.show --arg kind=mic --arg value=\"$v\""},
+               BindFlagAllowWhenLocked);
+    addDefault(
+        "default-brightness-up", "XF86MonBrightnessUp", {},
+        {"sh", "-c",
+         "brightnessctl set +5% -q && v=$(brightnessctl -m | awk -F, '{gsub(/%/,\"\",$4); print $4}') && lambentctl "
+         "call osd.show --arg kind=brightness --arg value=\"$v\""},
+        BindFlagAllowWhenLocked | BindFlagRepeat);
+    addDefault(
+        "default-brightness-down", "XF86MonBrightnessDown", {},
+        {"sh", "-c",
+         "brightnessctl set 5%- -q && v=$(brightnessctl -m | awk -F, '{gsub(/%/,\"\",$4); print $4}') && lambentctl "
+         "call osd.show --arg kind=brightness --arg value=\"$v\""},
+        BindFlagAllowWhenLocked | BindFlagRepeat);
+
+    return defaults;
 }
 
 QString PhosphorConfigManager::defaultConfigPath()
@@ -229,6 +303,7 @@ bool PhosphorConfigManager::reload()
     QFile file(m_configPath);
     if (!file.exists()) {
         next.decorationStyle = DecorationStyle::phosphorPreset();
+        next.binds = defaultSessionBinds();
         m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         m_usingDefaults = true;
@@ -243,6 +318,7 @@ bool PhosphorConfigManager::reload()
         }
         qCWarning(lcPhosphorConfig) << m_lastError << "- falling back to defaults";
         next.decorationStyle = DecorationStyle::phosphorPreset();
+        next.binds = defaultSessionBinds();
         m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         m_usingDefaults = true;
@@ -261,6 +337,7 @@ bool PhosphorConfigManager::reload()
         }
         qCWarning(lcPhosphorConfig) << m_lastError << "- falling back to defaults";
         next.decorationStyle = DecorationStyle::phosphorPreset();
+        next.binds = defaultSessionBinds();
         m_loadedSurfacePacks.clear();
         m_data = std::move(next);
         m_usingDefaults = true;
@@ -1087,7 +1164,29 @@ bool PhosphorConfigManager::reload()
         return !outAction.empty() || !outCmd.empty();
     };
 
-    if (root.value(QLatin1String("binds")).isArray()) {
+    const bool hasBindsArray = root.value(QLatin1String("binds")).isArray();
+    bool explicitUseDefaults = false;
+    if (root.contains(QLatin1String("useDefaultBinds"))) {
+        if (root.value(QLatin1String("useDefaultBinds")).isBool()) {
+            explicitUseDefaults = true;
+        } else {
+            qCWarning(lcPhosphorConfig) << "Ignoring non-boolean useDefaultBinds value";
+        }
+    }
+    next.useDefaultBinds = explicitUseDefaults ? root.value(QLatin1String("useDefaultBinds")).toBool() : !hasBindsArray;
+    if (next.useDefaultBinds) {
+        next.binds = defaultSessionBinds();
+    }
+
+    auto sameTriggerOrId = [](const ConfigBindEntry& a, const ConfigBindEntry& b) noexcept -> bool {
+        if (!a.id.empty() && a.id == b.id) {
+            return true;
+        }
+        return a.trigger == b.trigger && a.mods == b.mods && a.keysym == b.keysym && a.mouseButton == b.mouseButton
+            && a.wheelDirection == b.wheelDirection && a.switchEvent == b.switchEvent && a.submap == b.submap;
+    };
+
+    if (hasBindsArray) {
         const QJsonArray arr = root.value(QLatin1String("binds")).toArray();
         int idx = 0;
         for (const QJsonValue& val : arr) {
@@ -1095,6 +1194,9 @@ bool PhosphorConfigManager::reload()
                 continue;
             }
             const QJsonObject obj = val.toObject();
+            const bool disabled =
+                obj.value(QLatin1String("disabled")).isBool() && obj.value(QLatin1String("disabled")).toBool();
+            const std::string rawId = obj.value(QLatin1String("id")).toString().trimmed().toStdString();
             const std::string combo = obj.value(QLatin1String("combo")).toString().trimmed().toStdString();
             BindTriggerKind trigger = BindTriggerKind::Key;
             std::uint32_t mods = 0;
@@ -1102,8 +1204,14 @@ bool PhosphorConfigManager::reload()
             std::uint32_t mouseBtn = 0;
             WheelDirection wheel = WheelDirection::None;
             SwitchEventKind swEv = SwitchEventKind::None;
-            if (!parseBindTrigger(combo, trigger, mods, keysym, mouseBtn, wheel, swEv)) {
-                qCWarning(lcPhosphorConfig) << "Skipping invalid bind combo:" << QString::fromStdString(combo);
+            const bool hasCombo = !combo.empty();
+            if (hasCombo) {
+                if (!parseBindTrigger(combo, trigger, mods, keysym, mouseBtn, wheel, swEv)) {
+                    qCWarning(lcPhosphorConfig) << "Skipping invalid bind combo:" << QString::fromStdString(combo);
+                    continue;
+                }
+            } else if (!disabled || rawId.empty()) {
+                qCWarning(lcPhosphorConfig) << "Skipping bind without valid combo:" << QString::fromStdString(combo);
                 continue;
             }
             std::string submap;
@@ -1121,13 +1229,30 @@ bool PhosphorConfigManager::reload()
                 }
                 submap = smStr;
             }
+            if (disabled) {
+                if (next.useDefaultBinds) {
+                    for (auto it = next.binds.begin(); it != next.binds.end();) {
+                        const bool idMatch = !rawId.empty() && it->id == rawId;
+                        const bool triggerMatch = hasCombo && it->trigger == trigger && it->mods == mods
+                            && it->keysym == keysym && it->mouseButton == mouseBtn && it->wheelDirection == wheel
+                            && it->switchEvent == swEv && it->submap == submap;
+                        if (idMatch || triggerMatch) {
+                            it = next.binds.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                ++idx;
+                continue;
+            }
             std::string action;
             std::vector<std::string> cmd;
             if (!parseBindPayload(obj, action, cmd)) {
                 continue;
             }
             ConfigBindEntry entry;
-            entry.id = obj.value(QLatin1String("id")).toString().trimmed().toStdString();
+            entry.id = rawId;
             if (entry.id.empty()) {
                 entry.id = "config-bind-" + std::to_string(idx);
             }
@@ -1139,10 +1264,35 @@ bool PhosphorConfigManager::reload()
             entry.wheelDirection = wheel;
             entry.switchEvent = swEv;
             entry.flags = parseBindFlags(obj, /*defaultAllowWhenLocked=*/false);
+            if (entry.trigger == BindTriggerKind::ModifierTap) {
+                entry.flags &= ~BindFlagRepeat;
+                entry.flags |= BindFlagOnRelease;
+            }
             entry.submap = std::move(submap);
             entry.action = std::move(action);
             entry.command = std::move(cmd);
-            next.binds.push_back(std::move(entry));
+            if (next.useDefaultBinds) {
+                std::size_t firstMatchIdx = std::string::npos;
+                for (std::size_t i = 0; i < next.binds.size();) {
+                    if (sameTriggerOrId(next.binds[i], entry)) {
+                        if (firstMatchIdx == std::string::npos) {
+                            firstMatchIdx = i;
+                            ++i;
+                        } else {
+                            next.binds.erase(next.binds.begin() + static_cast<std::ptrdiff_t>(i));
+                        }
+                    } else {
+                        ++i;
+                    }
+                }
+                if (firstMatchIdx != std::string::npos) {
+                    next.binds[firstMatchIdx] = std::move(entry);
+                } else {
+                    next.binds.push_back(std::move(entry));
+                }
+            } else {
+                next.binds.push_back(std::move(entry));
+            }
             ++idx;
         }
     }
@@ -1829,11 +1979,53 @@ bool PhosphorConfigManager::reload()
                 (void)parseClampedInt(gObj.value(QLatin1String("swipeDistancePx")), 40, 400,
                                       next.gestures.swipeDistancePx);
             }
+            if (gObj.contains(QLatin1String("pinchThreshold"))) {
+                const QJsonValue pv = gObj.value(QLatin1String("pinchThreshold"));
+                if (pv.isDouble() && std::isfinite(pv.toDouble())) {
+                    next.gestures.pinchThreshold = std::clamp(pv.toDouble(), 0.05, 0.80);
+                }
+            }
             if (gObj.value(QLatin1String("invertHorizontal")).isBool()) {
                 next.gestures.invertHorizontal = gObj.value(QLatin1String("invertHorizontal")).toBool();
             }
             if (gObj.value(QLatin1String("invertVertical")).isBool()) {
                 next.gestures.invertVertical = gObj.value(QLatin1String("invertVertical")).toBool();
+            }
+            if (gObj.value(QLatin1String("bindings")).isArray()) {
+                const QJsonArray barr = gObj.value(QLatin1String("bindings")).toArray();
+                int bIdx = 0;
+                for (const QJsonValue& bv : barr) {
+                    if (!bv.isObject()) {
+                        continue;
+                    }
+                    const QJsonObject bObj = bv.toObject();
+                    const std::string specStr = bObj.value(QLatin1String("gesture")).toString().trimmed().toStdString();
+                    GestureKind gk = GestureKind::Swipe;
+                    std::uint32_t fingers = 0;
+                    GestureDirection gdir = GestureDirection::None;
+                    if (!parseGestureSpec(specStr, gk, fingers, gdir)) {
+                        qCWarning(lcPhosphorConfig)
+                            << "Skipping invalid gestures.bindings entry:" << QString::fromStdString(specStr);
+                        continue;
+                    }
+                    std::string act;
+                    std::vector<std::string> cmd;
+                    if (!parseBindPayload(bObj, act, cmd)) {
+                        continue;
+                    }
+                    CompositorGestureBind gb;
+                    gb.id = bObj.value(QLatin1String("id")).toString().trimmed().toStdString();
+                    if (gb.id.empty()) {
+                        gb.id = "gesture-bind-" + std::to_string(bIdx);
+                    }
+                    gb.kind = gk;
+                    gb.fingers = fingers;
+                    gb.direction = gdir;
+                    gb.action = std::move(act);
+                    gb.command = std::move(cmd);
+                    next.gestures.bindings.push_back(std::move(gb));
+                    ++bIdx;
+                }
             }
             if (gObj.value(QLatin1String("dndEdgeWorkspaceSwitch")).isBool()) {
                 next.gestures.dndEdgeWorkspaceSwitch = gObj.value(QLatin1String("dndEdgeWorkspaceSwitch")).toBool();
@@ -1868,6 +2060,12 @@ bool PhosphorConfigManager::reload()
                 std::int32_t d = 150;
                 if (parseClampedInt(gObj.value(QLatin1String("hotCornerDelayMs")), 0, 2000, d)) {
                     next.gestures.hotCornerDelayMs = static_cast<std::uint32_t>(d);
+                }
+            }
+            if (gObj.contains(QLatin1String("hotCornerCooldownMs"))) {
+                std::int32_t c = 0;
+                if (parseClampedInt(gObj.value(QLatin1String("hotCornerCooldownMs")), 0, 5000, c)) {
+                    next.gestures.hotCornerCooldownMs = static_cast<std::uint32_t>(c);
                 }
             }
             if (gObj.contains(QLatin1String("hotCornerBarrierPx"))) {
@@ -2910,8 +3108,30 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     gest.insert(QStringLiteral("swipe4Vertical"),
                 QString::fromLatin1(swipeGestureActionName(m_data.gestures.swipe4Vertical)));
     gest.insert(QStringLiteral("swipeDistancePx"), m_data.gestures.swipeDistancePx);
+    gest.insert(QStringLiteral("pinchThreshold"), m_data.gestures.pinchThreshold);
     gest.insert(QStringLiteral("invertHorizontal"), m_data.gestures.invertHorizontal);
     gest.insert(QStringLiteral("invertVertical"), m_data.gestures.invertVertical);
+    {
+        QVariantList gBinds;
+        for (const CompositorGestureBind& gb : m_data.gestures.bindings) {
+            QVariantMap gm;
+            gm.insert(QStringLiteral("id"), QString::fromStdString(gb.id));
+            gm.insert(QStringLiteral("gesture"),
+                      QString::fromStdString(formatGestureSpec(gb.kind, gb.fingers, gb.direction)));
+            if (!gb.action.empty()) {
+                gm.insert(QStringLiteral("action"), QString::fromStdString(gb.action));
+            }
+            if (!gb.command.empty()) {
+                QStringList cmd;
+                for (const std::string& tok : gb.command) {
+                    cmd.append(QString::fromStdString(tok));
+                }
+                gm.insert(QStringLiteral("command"), cmd);
+            }
+            gBinds.append(gm);
+        }
+        gest.insert(QStringLiteral("bindings"), gBinds);
+    }
     gest.insert(QStringLiteral("dndEdgeWorkspaceSwitch"), m_data.gestures.dndEdgeWorkspaceSwitch);
     gest.insert(QStringLiteral("dndEdgeDelayMs"), static_cast<int>(m_data.gestures.dndEdgeDelayMs));
     {
@@ -2931,6 +3151,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         gest.insert(QStringLiteral("screenEdges"), se);
     }
     gest.insert(QStringLiteral("hotCornerDelayMs"), static_cast<int>(m_data.gestures.hotCornerDelayMs));
+    gest.insert(QStringLiteral("hotCornerCooldownMs"), static_cast<int>(m_data.gestures.hotCornerCooldownMs));
     gest.insert(QStringLiteral("hotCornerBarrierPx"), m_data.gestures.hotCornerBarrierPx);
 
     QVariantMap startMap;
@@ -3010,6 +3231,7 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     root.insert(QStringLiteral("workspaces"), wsMap);
     root.insert(QStringLiteral("xwayland"), xw);
     root.insert(QStringLiteral("session"), sess);
+    root.insert(QStringLiteral("useDefaultBinds"), m_data.useDefaultBinds);
     root.insert(QStringLiteral("bindCount"), static_cast<int>(m_data.binds.size() + m_cliBinds.size()));
     return root;
 }
@@ -3042,29 +3264,18 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
 
     const QJsonObject root = doc.object();
     const QStringList knownKeys{
-        QStringLiteral("appearance"),
-        QStringLiteral("decorations"),
-        QStringLiteral("windows"),
-        QStringLiteral("input"),
-        QStringLiteral("cursor"),
-        QStringLiteral("binds"),
-        QStringLiteral("switches"),
-        QStringLiteral("gestures"),
-        QStringLiteral("xwayland"),
-        QStringLiteral("session"),
-        QStringLiteral("startup"),
-        QStringLiteral("privacy"),
-        QStringLiteral("render"),
-        QStringLiteral("effects"),
-        QStringLiteral("layerRules"),
-        QStringLiteral("display"),
-        QStringLiteral("outputs"),
-        QStringLiteral("displayProfiles"),
-        QStringLiteral("activeDisplayProfile"),
-        QStringLiteral("accessibility"),
-        QStringLiteral("plugins"),
-        QStringLiteral("workspaces"),
-        QStringLiteral("configWatchReload"),
+        QStringLiteral("appearance"),      QStringLiteral("decorations"),
+        QStringLiteral("windows"),         QStringLiteral("input"),
+        QStringLiteral("cursor"),          QStringLiteral("binds"),
+        QStringLiteral("useDefaultBinds"), QStringLiteral("switches"),
+        QStringLiteral("gestures"),        QStringLiteral("xwayland"),
+        QStringLiteral("session"),         QStringLiteral("startup"),
+        QStringLiteral("privacy"),         QStringLiteral("render"),
+        QStringLiteral("effects"),         QStringLiteral("layerRules"),
+        QStringLiteral("display"),         QStringLiteral("outputs"),
+        QStringLiteral("displayProfiles"), QStringLiteral("activeDisplayProfile"),
+        QStringLiteral("accessibility"),   QStringLiteral("plugins"),
+        QStringLiteral("workspaces"),      QStringLiteral("configWatchReload"),
     };
     for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
         if (!knownKeys.contains(it.key())) {
@@ -3100,6 +3311,10 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
     }
     if (root.contains(QLatin1String("configWatchReload")) && !root.value(QLatin1String("configWatchReload")).isBool()) {
         addDiag(errors, QStringLiteral("configWatchReload"), QStringLiteral("error"),
+                QStringLiteral("Expected a boolean value."));
+    }
+    if (root.contains(QLatin1String("useDefaultBinds")) && !root.value(QLatin1String("useDefaultBinds")).isBool()) {
+        addDiag(errors, QStringLiteral("useDefaultBinds"), QStringLiteral("error"),
                 QStringLiteral("Expected a boolean value."));
     }
 
@@ -3205,6 +3420,17 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
                 continue;
             }
             const QJsonObject obj = arr.at(i).toObject();
+            bool disabled = false;
+            if (obj.contains(QLatin1String("disabled"))) {
+                const QJsonValue dv = obj.value(QLatin1String("disabled"));
+                if (!dv.isBool()) {
+                    addDiag(errors, pfx + QStringLiteral(".disabled"), QStringLiteral("error"),
+                            QStringLiteral("Expected a boolean value."));
+                } else {
+                    disabled = dv.toBool();
+                }
+            }
+            const std::string rawId = obj.value(QLatin1String("id")).toString().trimmed().toStdString();
             const std::string combo = obj.value(QLatin1String("combo")).toString().trimmed().toStdString();
             BindTriggerKind tr = BindTriggerKind::Key;
             std::uint32_t m = 0;
@@ -3212,9 +3438,17 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
             std::uint32_t btn = 0;
             WheelDirection wh = WheelDirection::None;
             SwitchEventKind sw = SwitchEventKind::None;
-            if (!parseBindTrigger(combo, tr, m, sym, btn, wh, sw)) {
+            if (!combo.empty()) {
+                if (!parseBindTrigger(combo, tr, m, sym, btn, wh, sw)) {
+                    addDiag(errors, pfx + QStringLiteral(".combo"), QStringLiteral("error"),
+                            QStringLiteral("Invalid bind trigger combination."));
+                }
+            } else if (!disabled) {
                 addDiag(errors, pfx + QStringLiteral(".combo"), QStringLiteral("error"),
                         QStringLiteral("Invalid bind trigger combination."));
+            } else if (rawId.empty()) {
+                addDiag(errors, pfx, QStringLiteral("error"),
+                        QStringLiteral("Disabled bind must specify a valid combo or id."));
             }
             if (obj.contains(QLatin1String("submap"))) {
                 const QJsonValue smv = obj.value(QLatin1String("submap"));
@@ -3223,7 +3457,9 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
                             QStringLiteral("Invalid submap name."));
                 }
             }
-            validateBindPayload(obj, pfx);
+            if (!disabled) {
+                validateBindPayload(obj, pfx);
+            }
         }
     }
 
@@ -3258,13 +3494,41 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
                 }
             }
         }
-        for (const QLatin1String key : {QLatin1String("swipeDistancePx"), QLatin1String("dndEdgeDelayMs"),
-                                        QLatin1String("hotCornerDelayMs"), QLatin1String("hotCornerBarrierPx")}) {
+        for (const QLatin1String key : {QLatin1String("swipeDistancePx"), QLatin1String("pinchThreshold"),
+                                        QLatin1String("dndEdgeDelayMs"), QLatin1String("hotCornerDelayMs"),
+                                        QLatin1String("hotCornerCooldownMs"), QLatin1String("hotCornerBarrierPx")}) {
             if (gObj.contains(key)) {
                 const QJsonValue v = gObj.value(key);
                 if (!v.isDouble() || !std::isfinite(v.toDouble())) {
                     addDiag(errors, QStringLiteral("gestures.") + key, QStringLiteral("error"),
                             QStringLiteral("Expected a finite number."));
+                }
+            }
+        }
+        if (gObj.contains(QLatin1String("bindings"))) {
+            const QJsonValue bVal = gObj.value(QLatin1String("bindings"));
+            if (!bVal.isArray()) {
+                addDiag(errors, QStringLiteral("gestures.bindings"), QStringLiteral("error"),
+                        QStringLiteral("Expected a JSON array."));
+            } else {
+                const QJsonArray bArr = bVal.toArray();
+                for (int i = 0; i < bArr.size(); ++i) {
+                    const QString pfx = QStringLiteral("gestures.bindings[%1]").arg(i);
+                    if (!bArr.at(i).isObject()) {
+                        addDiag(errors, pfx, QStringLiteral("error"),
+                                QStringLiteral("Expected a gesture bind object."));
+                        continue;
+                    }
+                    const QJsonObject bObj = bArr.at(i).toObject();
+                    GestureKind gk = GestureKind::Swipe;
+                    std::uint32_t fingers = 0;
+                    GestureDirection gdir = GestureDirection::None;
+                    const std::string specStr = bObj.value(QLatin1String("gesture")).toString().trimmed().toStdString();
+                    if (!parseGestureSpec(specStr, gk, fingers, gdir)) {
+                        addDiag(errors, pfx + QStringLiteral(".gesture"), QStringLiteral("error"),
+                                QStringLiteral("Invalid gesture trigger specification."));
+                    }
+                    validateBindPayload(bObj, pfx);
                 }
             }
         }
@@ -3772,14 +4036,18 @@ QVariantMap PhosphorConfigManager::configSchema()
     props.insert(QStringLiteral("cursor"),
                  prop(QStringLiteral("object"),
                       QStringLiteral("XCursor theme, size, auto-hide, hardware policy, and shake-to-find.")));
-    props.insert(QStringLiteral("binds"),
-                 prop(QStringLiteral("array"),
-                      QStringLiteral("Key, mouse, wheel, and switch bindings with actions, flags, and submaps.")));
+    props.insert(
+        QStringLiteral("binds"),
+        prop(QStringLiteral("array"),
+             QStringLiteral("Key, modifier-tap, mouse, wheel, and switch bindings with actions, flags, and submaps.")));
+    props.insert(QStringLiteral("useDefaultBinds"),
+                 prop(QStringLiteral("boolean"),
+                      QStringLiteral("Include built-in session keybinds alongside configured binds.")));
     props.insert(QStringLiteral("switches"),
                  prop(QStringLiteral("array"), QStringLiteral("Hardware lid and tablet-mode switch bindings.")));
     props.insert(QStringLiteral("gestures"),
                  prop(QStringLiteral("object"),
-                      QStringLiteral("3-finger and 4-finger touchpad swipes, DnD edge switching, and hot corners.")));
+                      QStringLiteral("Touchpad swipe and pinch bindings, DnD edge switching, and hot corners.")));
     props.insert(QStringLiteral("xwayland"),
                  prop(QStringLiteral("object"), QStringLiteral("Rootless XWayland enablement and scaling mode.")));
     props.insert(

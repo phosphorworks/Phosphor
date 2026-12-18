@@ -668,6 +668,7 @@ struct WorkspaceStreamState
     std::uint64_t overviewStartTimeNs = 0; ///< Fallback leg start timestamp
     std::uint64_t overviewDurationNs = 0; ///< Fallback leg duration
     bool overviewAnimating = false; ///< True while overview zoom enter/exit animation is in flight
+    bool overviewInteractive = false; ///< True while a touchpad gesture interactively scrubs overviewProgress
 
     float cubeYawDeg = 0.0f;
     float cubePitchDeg = 0.0f;

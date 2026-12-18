@@ -1461,6 +1461,44 @@ set_property(TEST test_native_overview APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_input_triggers
+    test_input_triggers.cpp
+    "${TEST_POINTER_GESTURES_CLIENT_HDR}"
+    "${TEST_SHORTCUTS_INHIBIT_CLIENT_HDR}"
+)
+add_dependencies(test_input_triggers phosphor_wayland_backend)
+target_include_directories(test_input_triggers
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_input_triggers
+    PRIVATE
+        phosphor_core
+        phosphor_session
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Core
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_input_triggers PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_input_triggers COMMAND test_input_triggers)
+phosphor_configure_test_properties(test_input_triggers)
+set_property(TEST test_input_triggers APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_input_triggers/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_input_triggers APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 add_executable(test_placement_drop_proxy
     test_placement_drop_proxy.cpp
 )

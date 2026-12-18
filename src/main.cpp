@@ -517,8 +517,12 @@ int main(int argc, char* argv[])
 
     struct ParsedBind
     {
+        Phosphor::BindTriggerKind trigger = Phosphor::BindTriggerKind::Key;
         std::uint32_t mods = Phosphor::ModNone;
         std::uint32_t keysym = 0;
+        std::uint32_t mouseButton = 0;
+        Phosphor::WheelDirection wheelDirection = Phosphor::WheelDirection::None;
+        Phosphor::SwitchEventKind switchEvent = Phosphor::SwitchEventKind::None;
         std::vector<std::string> command;
     };
     std::vector<ParsedBind> userBinds;
@@ -532,9 +536,9 @@ int main(int argc, char* argv[])
         const QStringList parts = QProcess::splitCommand(rawBind.mid(eq + 1));
         ParsedBind pb;
         if (parts.isEmpty() || parts.first().isEmpty()
-            || !Phosphor::parseKeyCombo(
-                std::string_view(comboUtf8.constData(), static_cast<std::size_t>(comboUtf8.size())), pb.mods,
-                pb.keysym)) {
+            || !Phosphor::parseBindTrigger(
+                std::string_view(comboUtf8.constData(), static_cast<std::size_t>(comboUtf8.size())), pb.trigger,
+                pb.mods, pb.keysym, pb.mouseButton, pb.wheelDirection, pb.switchEvent)) {
             QTextStream(stderr) << "Invalid --bind specification: " << rawBind << "\n";
             return 2;
         }
@@ -556,8 +560,12 @@ int main(int argc, char* argv[])
         for (std::size_t i = 0; i < userBinds.size(); ++i) {
             Phosphor::ConfigBindEntry entry;
             entry.id = "cli-bind-" + std::to_string(i);
+            entry.trigger = userBinds[i].trigger;
             entry.mods = userBinds[i].mods;
             entry.keysym = userBinds[i].keysym;
+            entry.mouseButton = userBinds[i].mouseButton;
+            entry.wheelDirection = userBinds[i].wheelDirection;
+            entry.switchEvent = userBinds[i].switchEvent;
             entry.command = userBinds[i].command;
             cliBinds.push_back(std::move(entry));
         }

@@ -144,6 +144,7 @@ struct PhosphorConfigData
     InputDeviceConfigs inputDevices{};
     CursorConfig cursor{};
     GestureConfig gestures{};
+    bool useDefaultBinds = true;
     std::vector<ConfigBindEntry> binds;
 
     XwaylandScaleMode xwaylandScaleMode = XwaylandScaleMode::AppScale;
@@ -191,6 +192,9 @@ public:
     explicit PhosphorConfigManager(QString configPath = {});
 
     [[nodiscard]] static QString defaultConfigPath();
+
+    /// Built-in default Phosphor session keybinds (native overview, Lambent shell, media/brightness OSD).
+    [[nodiscard]] static std::vector<ConfigBindEntry> defaultSessionBinds();
 
     void setConfigPath(const QString& path);
     [[nodiscard]] QString configPath() const

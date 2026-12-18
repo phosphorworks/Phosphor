@@ -496,6 +496,8 @@ void WaylandBackend::releaseHostPressedKeys()
         return;
     }
     if (!m_stopping && m_compositor) {
+        m_compositor->input().clearKeybindRepeat();
+        m_compositor->input().clearPendingReleaseBinds();
         for (const std::uint32_t key : m_hostPressedKeys) {
             m_compositor->injectKey(0, key, false);
         }
@@ -510,6 +512,7 @@ void WaylandBackend::releaseHostPressedButtons()
         return;
     }
     if (!m_stopping && m_compositor) {
+        m_compositor->input().clearPendingReleaseBinds();
         for (const std::uint32_t btn : m_hostPressedButtons) {
             m_compositor->injectPointerButton(0, btn, false);
         }

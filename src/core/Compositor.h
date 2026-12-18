@@ -1210,9 +1210,11 @@ public:
     /// True while an enabled output has damage that no frame has shown yet. The frame clock must not
     /// step down then, also when the last tick rendered nothing (an output that was not due).
     [[nodiscard]] bool hasPendingOutputDamage() const noexcept;
+    /// True while any timed input state (hot-corner dwell, DnD edge switch, keybind repeat, or FFM delay) is armed.
+    [[nodiscard]] bool hasPendingInputTimers() const noexcept;
     /// Whether the frame clock may step down to its idle rate after a tick that rendered
-    /// @p renderedOutputs outputs (render.vfrIdle, no pending damage, no effect, no capture, and no
-    /// frame callback that waits for a tick of its own output).
+    /// @p renderedOutputs outputs (render.vfrIdle, no pending damage, no effect, no capture, no
+    /// armed input timer, and no frame callback that waits for a tick of its own output).
     [[nodiscard]] bool frameClockMayStepDown(std::uint32_t renderedOutputs) const noexcept;
     /// True inside a tick of the frame clock that is a tick of other outputs only.
     [[nodiscard]] bool isOutputSkippedThisTick(OutputId outputId) const noexcept;
@@ -1939,6 +1941,9 @@ public:
 
     /// Workspace streams: overview wall, 3D cube, 3D overview wall, and switch slide.
     void setWorkspaceOverview(bool active);
+    void beginOverviewInteractiveZoom();
+    void updateOverviewInteractiveZoom(float progress);
+    void endOverviewInteractiveZoom(bool commitOpen);
     [[nodiscard]] bool isWorkspaceOverview() const noexcept
     {
         return m_workspaceStream.overviewActive;
@@ -1950,6 +1955,10 @@ public:
     [[nodiscard]] bool isOverviewAnimating() const noexcept
     {
         return m_workspaceStream.overviewAnimating;
+    }
+    [[nodiscard]] bool isOverviewInteractiveZoom() const noexcept
+    {
+        return m_workspaceStream.overviewInteractive;
     }
     [[nodiscard]] WorkspaceId overviewSelectedWorkspace() const noexcept
     {
@@ -2889,8 +2898,28 @@ private:
         EdgeRight = 8,
     };
 
+    struct BufferedSwipeEvent
+    {
+        std::uint32_t timeMs = 0;
+        double dx = 0.0;
+        double dy = 0.0;
+    };
+
+    struct BufferedPinchEvent
+    {
+        std::uint32_t timeMs = 0;
+        double dx = 0.0;
+        double dy = 0.0;
+        double scale = 1.0;
+        double rotation = 0.0;
+    };
+
     void updateHotCornersAndDndEdge(double globalX, double globalY, std::uint64_t nowNs);
     void executeHotCornerAction(HotCornerAction action);
+    void clearPendingCornerAndEdgeDwell() noexcept;
+    void navigateOverviewSelection(WorkspaceDirection dir);
+    void replayBufferedSwipeToClient() noexcept;
+    void replayBufferedPinchToClient() noexcept;
     void resetGestureAndEdgeState() noexcept;
 
     std::vector<std::string> m_screencastBlockAppIds;
@@ -2901,13 +2930,32 @@ private:
     bool m_swipeGestureActive = false;
     bool m_swipeFired = false;
     bool m_swipeConsumedByPlacement = false;
+    bool m_swipeOverviewInteractive = false;
+    bool m_swipeOverviewStartOpen = false;
     std::uint8_t m_swipeLockedAxis = 0; // 0 = none, 1 = horizontal, 2 = vertical
+    GestureDirection m_swipeDirection = GestureDirection::None;
     std::uint32_t m_swipeFingers = 0;
+    std::uint32_t m_swipeBeginTimeMs = 0;
     double m_swipeAccumX = 0.0;
     double m_swipeAccumY = 0.0;
+    std::vector<BufferedSwipeEvent> m_swipeBufferedUpdates;
+    bool m_pinchGestureActive = false;
+    bool m_pinchFired = false;
+    bool m_pinchConsumedByPlacement = false;
+    bool m_pinchOverviewInteractive = false;
+    bool m_pinchOverviewStartOpen = false;
+    std::uint32_t m_pinchFingers = 0;
+    std::uint32_t m_pinchBeginTimeMs = 0;
+    double m_pinchScale = 1.0;
+    GestureDirection m_pinchDirection = GestureDirection::None;
+    std::vector<BufferedPinchEvent> m_pinchBufferedUpdates;
     HotCornerSlot m_pendingHotCorner = HotCornerSlot::None;
     HotCornerSlot m_latchedHotCorner = HotCornerSlot::None;
+    OutputId m_pendingHotCornerOutput;
+    OutputId m_latchedHotCornerOutput;
     std::uint64_t m_pendingHotCornerDeadlineNs = 0;
+    std::uint64_t m_lastHotCornerFireNs = 0;
+    bool m_hasLastHotCornerFire = false;
     bool m_pendingDndEdgeActive = false;
     bool m_dndEdgeLatched = false;
     WorkspaceDirection m_pendingDndEdgeDir = WorkspaceDirection::Right;
