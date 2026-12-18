@@ -1435,3 +1435,49 @@ set_property(TEST test_native_overview APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+add_executable(test_placement_drop_proxy
+    test_placement_drop_proxy.cpp
+)
+add_dependencies(test_placement_drop_proxy phosphor_wayland_backend)
+target_link_libraries(test_placement_drop_proxy
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_placement
+        PhosphorCompositor::PhosphorCompositor
+        PhosphorEngine::PhosphorEngine
+        PhosphorEngineRuntime::PhosphorEngineRuntime
+        PhosphorProtocol::PhosphorProtocol
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::DBus
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_placement_drop_proxy PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+find_program(PHOSPHOR_DBUS_RUN_SESSION dbus-run-session)
+if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
+    add_test(NAME test_placement_drop_proxy
+        COMMAND "${PHOSPHOR_DBUS_RUN_SESSION}"
+                "--config-file=${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf"
+                "--"
+                "$<TARGET_FILE:test_placement_drop_proxy>"
+    )
+else()
+    add_test(NAME test_placement_drop_proxy COMMAND test_placement_drop_proxy)
+endif()
+phosphor_configure_test_properties(test_placement_drop_proxy)
+set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_placement_drop_proxy/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

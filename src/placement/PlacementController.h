@@ -164,6 +164,11 @@ public:
         return m_tilingHandler.get();
     }
 
+    [[nodiscard]] PhosphorPlacementDBus::PlacementDBusHost* dbusHost() const noexcept
+    {
+        return m_dbusHost.get();
+    }
+
     [[nodiscard]] InProcessOverlayManager* overlayManager() const noexcept
     {
         return m_overlayManager.get();
@@ -367,6 +372,8 @@ private:
     void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
     void syncLiveViewScreens();
     [[nodiscard]] static PhosphorEngine::ResizeEdges toResizeEdges(std::uint32_t xdgEdges) noexcept;
+    [[nodiscard]] int activeQtModifiers() const noexcept;
+    [[nodiscard]] int activeQtMouseButtons() const noexcept;
 
     Compositor* m_compositor = nullptr;
     PlacementControllerOptions m_options;
