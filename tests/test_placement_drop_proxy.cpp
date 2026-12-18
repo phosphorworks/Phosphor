@@ -24,6 +24,7 @@
 #include <QDBusPendingCall>
 #include <QDBusReply>
 #include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -61,6 +62,7 @@ struct ScopedTestEnv
 
     QTemporaryDir dir;
     std::vector<SavedVar> saved;
+    bool algorithmsStaged = false;
 
     void setVar(const char* name, const QByteArray& value)
     {
@@ -84,19 +86,35 @@ struct ScopedTestEnv
             const QString config = base + QStringLiteral("/config");
             const QString cache = base + QStringLiteral("/cache");
             const QString data = base + QStringLiteral("/data");
+            const QString sysData = base + QStringLiteral("/sys-data");
+            const QString algoDir = sysData + QStringLiteral("/phosphor-works/algorithms");
             const QString state = base + QStringLiteral("/state");
             QDir().mkpath(runtime);
             QDir().mkpath(home);
             QDir().mkpath(config);
             QDir().mkpath(cache);
             QDir().mkpath(data);
+            QDir().mkpath(algoDir);
             QDir().mkpath(state);
             ::chmod(runtime.toUtf8().constData(), 0700);
+            if (QDir(QStringLiteral("/usr/share/vulkan")).exists()) {
+                (void)QFile::link(QStringLiteral("/usr/share/vulkan"), sysData + QStringLiteral("/vulkan"));
+            }
+#ifndef PHOSPHOR_ENGINE_DATA_DIR
+#error "PHOSPHOR_ENGINE_DATA_DIR must be defined"
+#endif
+            const bool copiedBsp = QFile::copy(QStringLiteral(PHOSPHOR_ENGINE_DATA_DIR "/algorithms/bsp.luau"),
+                                               algoDir + QStringLiteral("/bsp.luau"));
+            const bool copiedMaster =
+                QFile::copy(QStringLiteral(PHOSPHOR_ENGINE_DATA_DIR "/algorithms/master-stack.luau"),
+                            algoDir + QStringLiteral("/master-stack.luau"));
+            algorithmsStaged = copiedBsp && copiedMaster;
             setVar("XDG_RUNTIME_DIR", runtime.toUtf8());
             setVar("HOME", home.toUtf8());
             setVar("XDG_CONFIG_HOME", config.toUtf8());
             setVar("XDG_CACHE_HOME", cache.toUtf8());
             setVar("XDG_DATA_HOME", data.toUtf8());
+            setVar("XDG_DATA_DIRS", sysData.toUtf8());
             setVar("XDG_STATE_HOME", state.toUtf8());
         }
     }
@@ -363,6 +381,7 @@ private Q_SLOTS:
 
         ScopedTestEnv env;
         QVERIFY(env.dir.isValid());
+        QVERIFY(env.algorithmsStaged);
 
         Compositor comp;
         std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
@@ -452,6 +471,7 @@ private Q_SLOTS:
 
         ScopedTestEnv env;
         QVERIFY(env.dir.isValid());
+        QVERIFY(env.algorithmsStaged);
 
         Compositor comp;
         std::vector<OutputSpec> specs{

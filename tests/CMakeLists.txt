@@ -1466,6 +1466,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
+if(NOT PHOSPHOR_ENGINE_LIBS_DATA_DIR OR NOT EXISTS "${PHOSPHOR_ENGINE_LIBS_DATA_DIR}/algorithms")
+    message(FATAL_ERROR
+        "PHOSPHOR_ENGINE_LIBS_DATA_DIR is not set or lacks algorithms/: "
+        "the phosphor-engine-libs tree this build adds must export its data/ directory.")
+endif()
+target_compile_definitions(test_placement_drop_proxy
+    PRIVATE "PHOSPHOR_ENGINE_DATA_DIR=\"${PHOSPHOR_ENGINE_LIBS_DATA_DIR}\""
+)
 find_program(PHOSPHOR_DBUS_RUN_SESSION dbus-run-session)
 if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
     add_test(NAME test_placement_drop_proxy
