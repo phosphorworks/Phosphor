@@ -185,6 +185,9 @@ void handleUserCommandBind(void* userData, const std::vector<std::string>& comma
             if (env.value(QStringLiteral("QT_QPA_PLATFORM")) == QLatin1String("phosphor")) {
                 env.remove(QStringLiteral("QT_QPA_PLATFORM"));
             }
+            if (env.value(QStringLiteral("QT_QPA_PLATFORMTHEME")).isEmpty()) {
+                env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QStringLiteral("xdgdesktopportal"));
+            }
             if (!ctx->waylandDisplay.isEmpty()) {
                 env.insert(QStringLiteral("WAYLAND_DISPLAY"), ctx->waylandDisplay);
             }

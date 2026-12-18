@@ -23,7 +23,7 @@ Pass `--session` to enable full desktop session integration. The native `drm` ba
 
 When session integration is active, Phosphor performs these steps at startup:
 
-1. Export `WAYLAND_DISPLAY`, `PHOSPHOR_SOCKET`, `XDG_CURRENT_DESKTOP`, and `XDG_SESSION_TYPE` to D-Bus and `systemd --user`.
+1. Export `WAYLAND_DISPLAY`, `PHOSPHOR_SOCKET`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, and `QT_QPA_PLATFORMTHEME` to D-Bus and `systemd --user`.
 2. Start `phosphor-session.target` after the environment export finishes.
 3. Re-export `DISPLAY` and `XAUTHORITY` after rootless XWayland binds its socket.
 4. Register `org.freedesktop.ScreenSaver` (`Inhibit` and `UnInhibit`) on the session D-Bus and forward active inhibits to `ExtIdleGlobal`.
@@ -31,13 +31,16 @@ When session integration is active, Phosphor performs these steps at startup:
 6. Read the session's logind `LockedHint` property asynchronously and launch the lock client when it is `true`.
 7. Discover and launch XDG autostart entries from `$XDG_CONFIG_HOME/autostart` and `$XDG_CONFIG_DIRS/autostart`.
 
+When `QT_QPA_PLATFORMTHEME` is unset, Phosphor defaults it to `xdgdesktopportal` so Qt applications route file dialogs to
+Lambent. Any host or `startup.environment` value overrides this default.
+
 Before system suspend, `PrepareForSleep(true)` launches `session.lockCommand` when `session.lockBeforeSleep` is `true`.
 Phosphor holds the sleep delay inhibitor until `ext_session_lock_v1.locked` latches on all outputs or the 2000 ms
 timeout expires. On `PrepareForSleep(false)`, Phosphor turns all outputs back on, notifies user activity, and
 re-acquires the delay inhibitor.
 
-On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`, and
-`PHOSPHOR_SOCKET` from the `systemd --user` environment.
+On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
+`PHOSPHOR_SOCKET`, and any Phosphor-defaulted `QT_QPA_PLATFORMTHEME` from the `systemd --user` environment.
 
 ## Configuration
 

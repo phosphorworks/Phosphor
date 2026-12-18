@@ -2202,6 +2202,117 @@ private Q_SLOTS:
         comp.shutdown();
     }
 
+    void sessionDefaultsQtPlatformThemeAndPreservesOverride()
+    {
+        // 1. When QT_QPA_PLATFORMTHEME is unset, SessionManager defaults it to xdgdesktopportal,
+        //    exports it to D-Bus/systemd activation env, and unsets it cleanly on stop().
+        {
+            ScopedEnvVar unsetTheme("QT_QPA_PLATFORMTHEME", QByteArray{}, /*unset=*/true);
+            QList<QStringList> helperCalls;
+            QString exportedThemeValue;
+            SessionManagerOptions opts;
+            opts.waylandDisplay = QStringLiteral("wayland-p11-theme");
+            opts.exportEnvironment = true;
+            opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment& env,
+                                       const QString&) -> bool {
+                if (args.contains(QStringLiteral("dbus-update-activation-environment"))) {
+                    exportedThemeValue = env.value(QStringLiteral("QT_QPA_PLATFORMTHEME"));
+                }
+                helperCalls.append(args);
+                return true;
+            };
+            SessionManager mgr(nullptr, std::move(opts));
+            const QProcessEnvironment childEnv = mgr.childProcessEnvironment();
+            QCOMPARE(childEnv.value(QStringLiteral("QT_QPA_PLATFORMTHEME")), QStringLiteral("xdgdesktopportal"));
+
+            QVERIFY(mgr.start());
+            QCOMPARE(exportedThemeValue, QStringLiteral("xdgdesktopportal"));
+            bool exportedTheme = false;
+            for (const QStringList& call : helperCalls) {
+                if (call.contains(QStringLiteral("dbus-update-activation-environment"))
+                    && call.contains(QStringLiteral("QT_QPA_PLATFORMTHEME"))) {
+                    exportedTheme = true;
+                }
+            }
+            QVERIFY(exportedTheme);
+
+            helperCalls.clear();
+            mgr.stop();
+            bool unsetThemeCalled = false;
+            for (const QStringList& call : helperCalls) {
+                if (call.contains(QStringLiteral("unset-environment"))
+                    && call.contains(QStringLiteral("QT_QPA_PLATFORMTHEME"))) {
+                    unsetThemeCalled = true;
+                }
+            }
+            QVERIFY(unsetThemeCalled);
+        }
+
+        // 2. When the user already set QT_QPA_PLATFORMTHEME in the host environment, preserve it
+        //    and do not unset it on stop().
+        {
+            ScopedEnvVar presetTheme("QT_QPA_PLATFORMTHEME", QByteArrayLiteral("kde"));
+            QList<QStringList> helperCalls;
+            SessionManagerOptions opts;
+            opts.waylandDisplay = QStringLiteral("wayland-p11-theme-override");
+            opts.exportEnvironment = true;
+            opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+                helperCalls.append(args);
+                return true;
+            };
+            SessionManager mgr(nullptr, std::move(opts));
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("QT_QPA_PLATFORMTHEME")),
+                     QStringLiteral("kde"));
+
+            QVERIFY(mgr.start());
+            helperCalls.clear();
+            mgr.stop();
+            bool sawUnset = false;
+            for (const QStringList& call : helperCalls) {
+                if (call.contains(QStringLiteral("unset-environment"))) {
+                    sawUnset = true;
+                    QVERIFY(!call.contains(QStringLiteral("QT_QPA_PLATFORMTHEME")));
+                }
+            }
+            QVERIFY(sawUnset);
+        }
+
+        // 3. Config startup.environment override takes precedence, and removing it on live reload
+        //    restores the Phosphor-injected default and unsets QT_QPA_PLATFORMTHEME on stop().
+        {
+            ScopedEnvVar unsetTheme("QT_QPA_PLATFORMTHEME", QByteArray{}, /*unset=*/true);
+            QList<QStringList> helperCalls;
+            SessionManagerOptions opts;
+            opts.waylandDisplay = QStringLiteral("wayland-p11-theme-reload");
+            opts.exportEnvironment = true;
+            opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+                helperCalls.append(args);
+                return true;
+            };
+            SessionManager mgr(nullptr, std::move(opts));
+            mgr.setExtraEnvironment({{QStringLiteral("QT_QPA_PLATFORMTHEME"), QStringLiteral("gtk3")}});
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("QT_QPA_PLATFORMTHEME")),
+                     QStringLiteral("gtk3"));
+            QVERIFY(mgr.start());
+
+            // Live reload removes the user override; Phosphor re-exports xdgdesktopportal and must unset it on stop().
+            mgr.setExtraEnvironment({});
+            QCOMPARE(mgr.childProcessEnvironment().value(QStringLiteral("QT_QPA_PLATFORMTHEME")),
+                     QStringLiteral("xdgdesktopportal"));
+
+            helperCalls.clear();
+            mgr.stop();
+            bool sawUnsetTheme = false;
+            for (const QStringList& call : helperCalls) {
+                if (call.contains(QStringLiteral("unset-environment"))
+                    && call.contains(QStringLiteral("QT_QPA_PLATFORMTHEME"))) {
+                    sawUnsetTheme = true;
+                }
+            }
+            QVERIFY(sawUnsetTheme);
+        }
+    }
+
 private:
     std::unique_ptr<ScopedTestEnv> m_env;
 };
