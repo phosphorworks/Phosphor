@@ -420,6 +420,7 @@ struct DecoWindow
     std::uint32_t configuredDecoMode = 0;
     int decoConfigureCount = 0;
     int closeCount = 0;
+    bool autoAckConfigure = true;
 
     bool create(DecoTestClient& client, Compositor& comp, std::int32_t w, std::int32_t h)
     {
@@ -429,7 +430,9 @@ struct DecoWindow
             [](void* data, xdg_surface* xs, std::uint32_t serial) {
                 auto* self = static_cast<DecoWindow*>(data);
                 self->lastConfigureSerial = serial;
-                xdg_surface_ack_configure(xs, serial);
+                if (self->autoAckConfigure) {
+                    xdg_surface_ack_configure(xs, serial);
+                }
             },
         };
         xdg_surface_add_listener(xdgSurf, &xdgSurfListener, this);
@@ -2344,6 +2347,502 @@ private Q_SLOTS:
             }
             QVERIFY(sawUnsetTheme);
         }
+    }
+
+    void testSsdPlacementAndClampingWithTopExclusiveZone()
+    {
+        Compositor comp;
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 1600;
+        spec.height = 900;
+        spec.scale = 1.0;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        DecorationStyle style = comp.decorationStyle();
+        style.enabled = true;
+        style.titleBarHeight = 42;
+        style.borderWidth = 2;
+        comp.setDecorationStyle(style);
+        comp.setDecorationMode(DecorationMode::ServerSide);
+
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.compositor && client.shm && client.wmBase && client.layerShell && client.decoMgr);
+
+        const OutputId outId = comp.outputs().ids().front();
+        QVERIFY(outId.isValid());
+
+        // 1. Map an SSD toplevel BEFORE the top bar arrives (reproduces startup race).
+        DecoWindow earlyWin;
+        QVERIFY(earlyWin.create(client, comp, 712, 492));
+        QCOMPARE(comp.views().ids().size(), std::size_t{1});
+        const ViewId earlyVid = comp.views().ids().front();
+        QVERIFY(comp.views().hot(earlyVid)->serverDecorations);
+        const ExclusiveInsets floatInsets = comp.viewDecorationInsets(earlyVid);
+        QCOMPARE(floatInsets.top, 44);
+        QVERIFY(comp.viewFrameGeometry(earlyVid).y >= 0);
+
+        // 2. Map a 76 px top bar with exclusiveZone = 76. usableArea becomes (0, 76, 1600, 824).
+        wl_surface* barSurf = wl_compositor_create_surface(client.compositor);
+        zwlr_layer_surface_v1* barLayer = zwlr_layer_shell_v1_get_layer_surface(
+            client.layerShell, barSurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "top-bar");
+        auto cleanupBar = qScopeGuard([&]() {
+            if (barLayer) {
+                zwlr_layer_surface_v1_destroy(barLayer);
+            }
+            if (barSurf) {
+                wl_surface_destroy(barSurf);
+            }
+        });
+        zwlr_layer_surface_v1_set_size(barLayer, 0, 76);
+        zwlr_layer_surface_v1_set_anchor(barLayer,
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                             | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(barLayer, 76);
+        static constexpr zwlr_layer_surface_v1_listener barListener{
+            [](void*, zwlr_layer_surface_v1* ls, std::uint32_t serial, std::uint32_t, std::uint32_t) {
+                zwlr_layer_surface_v1_ack_configure(ls, serial);
+            },
+            [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(barLayer, &barListener, nullptr);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+
+        ClientShmBuf barBuf;
+        QVERIFY(barBuf.create(client.shm, 1600, 76, 0xFF0B1730u));
+        wl_surface_attach(barSurf, barBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(barSurf, 0, 0, 1600, 76);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+
+        const RectI usable = comp.outputs().hot(outId)->usableArea;
+        QCOMPARE(usable, (RectI{0, 76, 1600, 824}));
+
+        // Existing SSD window must be pushed below the top bar so its outer frame stays inside usableArea.
+        const RectI earlyFrame = comp.viewFrameGeometry(earlyVid);
+        QVERIFY2(earlyFrame.y >= usable.y,
+                 qPrintable(QStringLiteral("earlyFrame.y=%1 < usable.y=%2").arg(earlyFrame.y).arg(usable.y)));
+        QVERIFY(comp.views().hot(earlyVid)->geometry.y >= usable.y + floatInsets.top);
+        QVERIFY(earlyFrame.bottom() <= usable.bottom());
+
+        // 3. Newly mapped SSD window with top bar already active lands cleanly below the top bar.
+        DecoWindow normalWin;
+        QVERIFY(normalWin.create(client, comp, 640, 420));
+        QCOMPARE(comp.views().ids().size(), std::size_t{2});
+        const ViewId normalVid = comp.views().ids().back();
+        const RectI normalFrame = comp.viewFrameGeometry(normalVid);
+        QVERIFY(normalFrame.x >= usable.x);
+        QVERIFY(normalFrame.y >= usable.y);
+        QVERIFY(normalFrame.right() <= usable.right());
+        QVERIFY(normalFrame.bottom() <= usable.bottom());
+
+        // 4. Oversized SSD window whose outer frame exceeds usableArea.height is clamped to fit inside usableArea.
+        DecoWindow tallWin;
+        QVERIFY(tallWin.create(client, comp, 700, 860));
+        QCOMPARE(comp.views().ids().size(), std::size_t{3});
+        const ViewId tallVid = comp.views().ids().back();
+        const RectI tallFrame = comp.viewFrameGeometry(tallVid);
+        QCOMPARE(tallFrame.y, usable.y);
+        QVERIFY(tallFrame.height <= usable.height);
+        QCOMPARE(comp.views().hot(tallVid)->geometry.y, usable.y + floatInsets.top);
+        QCOMPARE(comp.views().hot(tallVid)->geometry.height, usable.height - floatInsets.top - floatInsets.bottom);
+
+        // 5. Maximizing an SSD window places its outer frame exactly on usableArea and adapts to work-area growth.
+        QVERIFY(comp.setViewMaximized(normalVid, true));
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.views().hot(normalVid)->geometry.y, usable.y + style.resolvedTitleBarHeight());
+        QCOMPARE(comp.views().hot(normalVid)->geometry.height, usable.height - style.resolvedTitleBarHeight());
+        QCOMPARE(comp.viewFrameGeometry(normalVid), usable);
+
+        // Grow exclusive zone from 76 to 96 while maximized -> maximized window re-clamps automatically.
+        zwlr_layer_surface_v1_set_exclusive_zone(barLayer, 96);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+        const RectI grownUsable = comp.outputs().hot(outId)->usableArea;
+        QCOMPARE(grownUsable, (RectI{0, 96, 1600, 804}));
+        QCOMPARE(comp.viewFrameGeometry(normalVid), grownUsable);
+        QCOMPARE(comp.views().hot(normalVid)->geometry.y, grownUsable.y + style.resolvedTitleBarHeight());
+        QVERIFY(comp.viewFrameGeometry(earlyVid).y >= grownUsable.y);
+
+        // Unmaximizing restores the window clamped inside the grown usableArea.
+        QVERIFY(comp.setViewMaximized(normalVid, false));
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(comp.viewFrameGeometry(normalVid).y >= grownUsable.y);
+        QVERIFY(comp.viewFrameGeometry(normalVid).bottom() <= grownUsable.bottom());
+
+        // 6. Dragging an SSD titlebar upward cannot tuck the titlebar behind the top exclusive zone.
+        comp.focusView(earlyVid);
+        const ViewHot* earlyVh = comp.views().hot(earlyVid);
+        const double titleX = static_cast<double>(earlyVh->geometry.x + 80);
+        const double titleY = static_cast<double>(earlyVh->geometry.y - style.resolvedTitleBarHeight() / 2);
+        comp.injectPointerMotionAbsolute(200, titleX, titleY);
+        comp.injectPointerButton(201, BTN_LEFT, true);
+        QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::Move);
+        comp.injectPointerMotionAbsolute(202, titleX, titleY - 300.0);
+        comp.injectPointerButton(203, BTN_LEFT, false);
+        QVERIFY(comp.viewFrameGeometry(earlyVid).y >= grownUsable.y);
+        QVERIFY(comp.views().hot(earlyVid)->geometry.y >= grownUsable.y + floatInsets.top);
+    }
+
+    void testSsdDecorationDisableNoBorderFullscreenAndCropClamping()
+    {
+        Compositor comp;
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 1600;
+        spec.height = 900;
+        spec.scale = 1.0;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        DecorationStyle style = comp.decorationStyle();
+        style.enabled = true;
+        style.titleBarHeight = 42;
+        style.borderWidth = 2;
+        comp.setDecorationStyle(style);
+        comp.setDecorationMode(DecorationMode::ServerSide);
+
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        const OutputId outId = comp.outputs().ids().front();
+        QVERIFY(outId.isValid());
+
+        // Map a 76 px top exclusive zone so usableArea is (0, 76, 1600, 824).
+        wl_surface* barSurf = wl_compositor_create_surface(client.compositor);
+        zwlr_layer_surface_v1* barLayer = zwlr_layer_shell_v1_get_layer_surface(
+            client.layerShell, barSurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "top-bar");
+        auto cleanupBar = qScopeGuard([&]() {
+            if (barLayer) {
+                zwlr_layer_surface_v1_destroy(barLayer);
+            }
+            if (barSurf) {
+                wl_surface_destroy(barSurf);
+            }
+        });
+        zwlr_layer_surface_v1_set_size(barLayer, 0, 76);
+        zwlr_layer_surface_v1_set_anchor(barLayer,
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                             | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(barLayer, 76);
+        static constexpr zwlr_layer_surface_v1_listener barListener{
+            [](void*, zwlr_layer_surface_v1* ls, std::uint32_t serial, std::uint32_t, std::uint32_t) {
+                zwlr_layer_surface_v1_ack_configure(ls, serial);
+            },
+            [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(barLayer, &barListener, nullptr);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+
+        ClientShmBuf barBuf;
+        QVERIFY(barBuf.create(client.shm, 1600, 76, 0xFF0B1730u));
+        wl_surface_attach(barSurf, barBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(barSurf, 0, 0, 1600, 76);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+
+        const RectI usable = comp.outputs().hot(outId)->usableArea;
+        QCOMPARE(usable, (RectI{0, 76, 1600, 824}));
+
+        // 1. Maximized SSD view expands to full usableArea when DecorationStyle.enabled becomes false.
+        DecoWindow maxWin;
+        QVERIFY(maxWin.create(client, comp, 640, 420));
+        const ViewId maxVid = comp.views().ids().back();
+        QVERIFY(comp.setViewMaximized(maxVid, true));
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.viewFrameGeometry(maxVid), usable);
+        QCOMPARE(comp.views().hot(maxVid)->geometry.y, usable.y + style.resolvedTitleBarHeight());
+
+        DecorationStyle disabledStyle = style;
+        disabledStyle.enabled = false;
+        comp.setDecorationStyle(disabledStyle);
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.views().hot(maxVid)->geometry, usable);
+        QCOMPARE(comp.viewFrameGeometry(maxVid), usable);
+
+        comp.setDecorationStyle(style);
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.views().hot(maxVid)->geometry.y, usable.y + style.resolvedTitleBarHeight());
+        QCOMPARE(comp.viewFrameGeometry(maxVid), usable);
+
+        // 2. Toggling setViewNoBorder re-clamps maximized and floating SSD views.
+        QVERIFY(comp.setViewNoBorder(maxVid, true));
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.views().hot(maxVid)->geometry, usable);
+        QCOMPARE(comp.viewFrameGeometry(maxVid), usable);
+        QVERIFY(comp.setViewNoBorder(maxVid, false));
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.views().hot(maxVid)->geometry.y, usable.y + style.resolvedTitleBarHeight());
+        QCOMPARE(comp.viewFrameGeometry(maxVid), usable);
+
+        DecoWindow floatWin;
+        QVERIFY(floatWin.create(client, comp, 500, 320));
+        const ViewId floatVid = comp.views().ids().back();
+        const ExclusiveInsets floatInsets = comp.viewDecorationInsets(floatVid);
+        QCOMPARE(floatInsets.top, 44);
+        QVERIFY(comp.setViewNoBorder(floatVid, true));
+        QVERIFY(comp.setViewGeometry(floatVid, RectI{100, usable.y, 500, 320}, /*interactive=*/false));
+        QCOMPARE(comp.views().hot(floatVid)->geometry.y, usable.y);
+        QVERIFY(comp.setViewNoBorder(floatVid, false));
+        QVERIFY(comp.viewFrameGeometry(floatVid).y >= usable.y);
+        QVERIFY(comp.views().hot(floatVid)->geometry.y >= usable.y + floatInsets.top);
+
+        // 3. Exiting fullscreen clamps floating and maximized views against grown exclusive zone.
+        QVERIFY(comp.setViewGeometry(floatVid, RectI{120, usable.y + floatInsets.top, 500, 320}, false));
+        QVERIFY(comp.setViewFullscreen(floatVid, true));
+        QVERIFY(comp.setViewFullscreen(maxVid, true));
+        pumpWayland(client.display, comp, 6);
+
+        zwlr_layer_surface_v1_set_exclusive_zone(barLayer, 120);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+        const RectI grownUsable = comp.outputs().hot(outId)->usableArea;
+        QCOMPARE(grownUsable, (RectI{0, 120, 1600, 780}));
+
+        QVERIFY(comp.setViewFullscreen(floatVid, false));
+        QVERIFY(comp.setViewFullscreen(maxVid, false));
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(comp.viewFrameGeometry(floatVid).y >= grownUsable.y);
+        QVERIFY(comp.views().hot(floatVid)->geometry.y >= grownUsable.y + floatInsets.top);
+        QCOMPARE(comp.viewFrameGeometry(maxVid), grownUsable);
+        QCOMPARE(comp.views().hot(maxVid)->geometry.y, grownUsable.y + style.resolvedTitleBarHeight());
+
+        // 4. Oversized initial map sets croppedLateClient until the client acks the clamp configure.
+        DecoWindow cropWin;
+        cropWin.surface = wl_compositor_create_surface(client.compositor);
+        cropWin.xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, cropWin.surface);
+        cropWin.autoAckConfigure = true;
+        static constexpr xdg_surface_listener cropXdgListener{
+            [](void* data, xdg_surface* xs, std::uint32_t serial) {
+                auto* self = static_cast<DecoWindow*>(data);
+                self->lastConfigureSerial = serial;
+                if (self->autoAckConfigure) {
+                    xdg_surface_ack_configure(xs, serial);
+                }
+            },
+        };
+        xdg_surface_add_listener(cropWin.xdgSurf, &cropXdgListener, &cropWin);
+        cropWin.toplevel = xdg_surface_get_toplevel(cropWin.xdgSurf);
+        static constexpr xdg_toplevel_listener cropTlListener{
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            [](void*, xdg_toplevel*) { },
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            [](void*, xdg_toplevel*, wl_array*) { },
+        };
+        xdg_toplevel_add_listener(cropWin.toplevel, &cropTlListener, &cropWin);
+        cropWin.decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(client.decoMgr, cropWin.toplevel);
+        wl_surface_commit(cropWin.surface);
+        pumpWayland(client.display, comp, 10);
+
+        // Stop auto-acking so the post-map clamp configure stays unacked on the next commit.
+        cropWin.autoAckConfigure = false;
+        const std::int32_t expectedClampedH = grownUsable.height - floatInsets.top - floatInsets.bottom;
+        QVERIFY(cropWin.shmBuf.create(client.shm, 600, 860, 0xFF224466u));
+        wl_surface_attach(cropWin.surface, cropWin.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(cropWin.surface, 0, 0, 600, 860);
+        wl_surface_commit(cropWin.surface);
+        pumpWayland(client.display, comp, 10);
+
+        const ViewId cropVid = comp.views().ids().back();
+        QVERIFY(comp.views().hot(cropVid)->croppedLateClient);
+        QVERIFY(comp.views().hot(cropVid)->cropExpectedSerial != 0);
+        QCOMPARE(comp.views().hot(cropVid)->geometry.height, expectedClampedH);
+
+        // An unacked commit with oversized buffer must not undo the clamp.
+        wl_surface_attach(cropWin.surface, cropWin.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(cropWin.surface, 0, 0, 600, 860);
+        wl_surface_commit(cropWin.surface);
+        pumpWayland(client.display, comp, 10);
+        QVERIFY(comp.views().hot(cropVid)->croppedLateClient);
+        QCOMPARE(comp.views().hot(cropVid)->geometry.height, expectedClampedH);
+
+        // Acking the clamp configure and committing the clamped size clears croppedLateClient.
+        ClientShmBuf ackBuf;
+        QVERIFY(ackBuf.create(client.shm, 600, expectedClampedH, 0xFF335577u));
+        xdg_surface_ack_configure(cropWin.xdgSurf, cropWin.lastConfigureSerial);
+        wl_surface_attach(cropWin.surface, ackBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(cropWin.surface, 0, 0, 600, expectedClampedH);
+        wl_surface_commit(cropWin.surface);
+        pumpWayland(client.display, comp, 10);
+        QVERIFY(!comp.views().hot(cropVid)->croppedLateClient);
+        QCOMPARE(comp.views().hot(cropVid)->geometry.height, expectedClampedH);
+
+        // 5. Explicit geometry set before initial map is preserved instead of replaced by placement.
+        DecoWindow explicitWin;
+        explicitWin.surface = wl_compositor_create_surface(client.compositor);
+        explicitWin.xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, explicitWin.surface);
+        xdg_surface_add_listener(explicitWin.xdgSurf, &cropXdgListener, &explicitWin);
+        explicitWin.toplevel = xdg_surface_get_toplevel(explicitWin.xdgSurf);
+        xdg_toplevel_add_listener(explicitWin.toplevel, &cropTlListener, &explicitWin);
+        explicitWin.decoration =
+            zxdg_decoration_manager_v1_get_toplevel_decoration(client.decoMgr, explicitWin.toplevel);
+        wl_surface_commit(explicitWin.surface);
+        pumpWayland(client.display, comp, 10);
+        const ViewId explicitVid = comp.views().ids().back();
+        QVERIFY(comp.setViewGeometry(explicitVid, RectI{240, 260, 400, 300}, false));
+        QVERIFY(explicitWin.shmBuf.create(client.shm, 400, 300, 0xFF446688u));
+        wl_surface_attach(explicitWin.surface, explicitWin.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(explicitWin.surface, 0, 0, 400, 300);
+        wl_surface_commit(explicitWin.surface);
+        pumpWayland(client.display, comp, 10);
+        QCOMPARE(comp.views().hot(explicitVid)->geometry.x, 240);
+        QCOMPARE(comp.views().hot(explicitVid)->geometry.y, 260);
+
+        // 6. Off-screen scrolling columns are skipped by usable-area clamping.
+        const WorkspaceId ws = comp.activeWorkspace();
+        QVERIFY(comp.setWorkspaceLayoutMode(ws, WorkspaceLayoutMode::Scroll));
+        DecoWindow scrollWin;
+        QVERIFY(scrollWin.create(client, comp, 700, 400));
+        const ViewId scrollVid = comp.views().ids().back();
+        QVERIFY(comp.setViewGeometry(scrollVid, RectI{1900, 180, 700, 400}, false));
+        zwlr_layer_surface_v1_set_exclusive_zone(barLayer, 140);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+        QCOMPARE(comp.views().hot(scrollVid)->geometry.x, 1900);
+
+        DecorationStyle tallerStyle = style;
+        tallerStyle.titleBarHeight = 50;
+        comp.setDecorationStyle(tallerStyle);
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.views().hot(scrollVid)->geometry.x, 1900);
+    }
+
+    void testSsdEdgeClampResizeAndMultiOutputMove()
+    {
+        Compositor comp;
+        OutputSpec spec1;
+        spec1.name = "HEADLESS-1";
+        spec1.width = 1600;
+        spec1.height = 900;
+        spec1.x = 0;
+        spec1.y = 0;
+        spec1.scale = 1.0;
+
+        OutputSpec spec2;
+        spec2.name = "HEADLESS-2";
+        spec2.width = 1600;
+        spec2.height = 900;
+        spec2.x = 1600;
+        spec2.y = 0;
+        spec2.scale = 1.0;
+
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec1, spec2})));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        DecorationStyle style = comp.decorationStyle();
+        style.enabled = true;
+        style.titleBarHeight = 42;
+        style.borderWidth = 2;
+        comp.setDecorationStyle(style);
+        comp.setDecorationMode(DecorationMode::ServerSide);
+
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QCOMPARE(comp.outputs().ids().size(), std::size_t{2});
+        const OutputId out1 = comp.outputs().ids()[0];
+        const OutputId out2 = comp.outputs().ids()[1];
+
+        // Map a 76 px top exclusive zone on out1 so out1 usableArea is (0, 76, 1600, 824).
+        wl_surface* barSurf = wl_compositor_create_surface(client.compositor);
+        zwlr_layer_surface_v1* barLayer = zwlr_layer_shell_v1_get_layer_surface(
+            client.layerShell, barSurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "top-bar");
+        auto cleanupBar = qScopeGuard([&]() {
+            if (barLayer) {
+                zwlr_layer_surface_v1_destroy(barLayer);
+            }
+            if (barSurf) {
+                wl_surface_destroy(barSurf);
+            }
+        });
+        zwlr_layer_surface_v1_set_size(barLayer, 0, 76);
+        zwlr_layer_surface_v1_set_anchor(barLayer,
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                             | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(barLayer, 76);
+        static constexpr zwlr_layer_surface_v1_listener barListener{
+            [](void*, zwlr_layer_surface_v1* ls, std::uint32_t serial, std::uint32_t, std::uint32_t) {
+                zwlr_layer_surface_v1_ack_configure(ls, serial);
+            },
+            [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(barLayer, &barListener, nullptr);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+
+        ClientShmBuf barBuf;
+        QVERIFY(barBuf.create(client.shm, 1600, 76, 0xFF0B1730u));
+        wl_surface_attach(barSurf, barBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(barSurf, 0, 0, 1600, 76);
+        wl_surface_commit(barSurf);
+        pumpWayland(client.display, comp, 10);
+
+        const RectI usable1 = comp.outputs().hot(out1)->usableArea;
+        QCOMPARE(usable1, (RectI{0, 76, 1600, 824}));
+
+        DecoWindow win;
+        QVERIFY(win.create(client, comp, 600, 400));
+        const ViewId vid = comp.views().ids().back();
+        const ExclusiveInsets insets = comp.viewDecorationInsets(vid);
+        QCOMPARE(insets.top, 44);
+
+        // 1. clampContentGeometryToUsableArea edge cases.
+        const RectI sample{100, 50, 600, 400};
+        QCOMPARE(comp.clampContentGeometryToUsableArea(vid, sample, RectI{0, 0, 0, 0}), sample);
+        QCOMPARE(comp.clampContentGeometryToUsableArea(vid, sample, RectI{0, 0, -100, -50}), sample);
+
+        // Usable area smaller than decoration insets must clamp content size to 1x1 cleanly.
+        const RectI tinyClamped = comp.clampContentGeometryToUsableArea(vid, sample, RectI{0, 76, 3, 20});
+        QCOMPARE(tinyClamped.width, 1);
+        QCOMPARE(tinyClamped.height, 1);
+        QCOMPARE(tinyClamped.x, 0 + insets.left);
+        QCOMPARE(tinyClamped.y, 76 + insets.top);
+
+        // Negative multi-monitor origin clamps cleanly into [-1600, 0).
+        const RectI negUsable{-1600, 76, 1600, 824};
+        const RectI negClamped = comp.clampContentGeometryToUsableArea(vid, RectI{-1700, 20, 600, 400}, negUsable);
+        QCOMPARE(negClamped.x, -1600 + insets.left);
+        QCOMPARE(negClamped.y, 76 + insets.top);
+
+        // Oversized width clamps to usableArea.width - left - right.
+        const RectI wideClamped = comp.clampContentGeometryToUsableArea(vid, RectI{50, 120, 2000, 400}, usable1);
+        QCOMPARE(wideClamped.width, usable1.width - insets.left - insets.right);
+        QCOMPARE(wideClamped.x, usable1.x + insets.left);
+
+        // CSD / noBorder clamps with zero decoration insets.
+        QVERIFY(comp.setViewNoBorder(vid, true));
+        const RectI csdClamped = comp.clampContentGeometryToUsableArea(vid, RectI{50, 10, 600, 400}, usable1);
+        QCOMPARE(csdClamped.y, usable1.y);
+        QVERIFY(comp.setViewNoBorder(vid, false));
+
+        // 2. Interactive top-edge resize cannot drag an SSD titlebar behind the top exclusive zone.
+        QVERIFY(comp.setViewGeometry(vid, RectI{200, 220, 600, 400}, false));
+        comp.focusView(vid);
+        comp.injectPointerMotionAbsolute(300, 400.0, 220.0);
+        QVERIFY(comp.beginInteractiveResize(vid, XDG_TOPLEVEL_RESIZE_EDGE_TOP, BTN_LEFT));
+        comp.injectPointerMotionAbsolute(301, 400.0, -200.0);
+        comp.injectPointerButton(302, BTN_LEFT, false);
+        QVERIFY(comp.viewFrameGeometry(vid).y >= usable1.y);
+        QVERIFY(comp.views().hot(vid)->geometry.y >= usable1.y + insets.top);
+
+        // 3. Moving a view from out2 into out1 (with top exclusive zone) keeps its outer SSD frame inside usable1.
+        QVERIFY(comp.moveViewToOutput(vid, out2));
+        QCOMPARE(comp.views().hot(vid)->output, out2);
+        QVERIFY(comp.moveViewToOutput(vid, out1));
+        QCOMPARE(comp.views().hot(vid)->output, out1);
+        const RectI movedFrame = comp.viewFrameGeometry(vid);
+        QVERIFY(movedFrame.x >= usable1.x);
+        QVERIFY(movedFrame.y >= usable1.y);
+        QVERIFY(movedFrame.right() <= usable1.right());
+        QVERIFY(movedFrame.bottom() <= usable1.bottom());
     }
 
 private:

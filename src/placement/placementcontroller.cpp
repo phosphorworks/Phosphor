@@ -863,6 +863,7 @@ bool PlacementController::start()
         .onViewFocusChanged = &PlacementController::cbViewFocusChanged,
         .onViewMetadataChanged = &PlacementController::cbViewMetadataChanged,
         .onViewStateChanged = &PlacementController::cbViewStateChanged,
+        .isViewManagedByPlacement = &PlacementController::cbIsViewManagedByPlacement,
         .onViewMoveResizeStarted = &PlacementController::cbViewMoveResizeStarted,
         .onViewMoveResizeUpdated = &PlacementController::cbViewMoveResizeUpdated,
         .onViewMoveResizeFinished = &PlacementController::cbViewMoveResizeFinished,
@@ -2253,6 +2254,28 @@ bool PlacementController::isManagedScreen(const QString& screenId) const
     return false;
 }
 
+bool PlacementController::isViewManagedByPlacement(ViewId id) const
+{
+    if (!m_compositor || !id.isValid()) {
+        return false;
+    }
+    const ViewHot* const vh = m_compositor->views().hot(id);
+    const ViewCold* const vc = m_compositor->views().cold(id);
+    if (!vh || !vc || vh->floating) {
+        return false;
+    }
+    const QString canonicalId = canonicalIdForView(*vc);
+    if (m_tilingHandler && !canonicalId.isEmpty() && m_tilingHandler->isWindowTiled(canonicalId)) {
+        return true;
+    }
+    if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(vh->workspace)) {
+        if (wh->layoutMode == WorkspaceLayoutMode::Scroll || wh->layoutMode == WorkspaceLayoutMode::Autotile) {
+            return true;
+        }
+    }
+    return isManagedScreen(screenIdForView(id));
+}
+
 bool PlacementController::scrollAxisVerticalForScreen(const QString& screenId) const
 {
     if (!m_runtime || !m_runtime->scrollingService() || screenId.isEmpty()) {
@@ -2770,6 +2793,11 @@ void PlacementController::cbViewMetadataChanged(void* userData, ViewId id)
 void PlacementController::cbViewStateChanged(void* userData, ViewId id)
 {
     static_cast<PlacementController*>(userData)->handleViewStateChanged(id);
+}
+
+bool PlacementController::cbIsViewManagedByPlacement(void* userData, ViewId id)
+{
+    return static_cast<PlacementController*>(userData)->isViewManagedByPlacement(id);
 }
 
 bool PlacementController::cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,

@@ -684,7 +684,6 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     oh->fractionalScale = fractionalScale;
     oh->wlScale = wlScale;
     oh->logicalGeometry = newLogical;
-    oh->usableArea = newLogical;
 
     if (oh->sceneNode.isValid()) {
         m_scene.setGeometry(oh->sceneNode, newLogical);
@@ -699,10 +698,10 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
     m_extImageCopyCapture.onOutputUpdated(id);
+    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     if (m_xwaylandHooks.onOutputsChanged) {
         m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
     }
-    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
     for (const SurfaceId sid : m_surfaces.ids()) {
@@ -802,7 +801,6 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     }
     oh->logicalGeometry.width = logicalW;
     oh->logicalGeometry.height = logicalH;
-    oh->usableArea = oh->logicalGeometry;
     if (oh->sceneNode.isValid()) {
         m_scene.setGeometry(oh->sceneNode, oh->logicalGeometry);
     }
@@ -815,10 +813,10 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
     m_extImageCopyCapture.onOutputUpdated(id);
+    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     if (m_xwaylandHooks.onOutputsChanged) {
         m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
     }
-    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
     for (const SurfaceId sid : m_surfaces.ids()) {
@@ -844,7 +842,6 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     }
     oh->logicalGeometry.x = x;
     oh->logicalGeometry.y = y;
-    oh->usableArea = oh->logicalGeometry;
     if (oh->sceneNode.isValid()) {
         m_scene.setGeometry(oh->sceneNode, oh->logicalGeometry);
     }
@@ -857,10 +854,10 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     m_outputManager.notifyOutputUpdated(id);
     m_wlrOutputManagement.notifyOutputsChanged();
     m_extImageCopyCapture.onOutputUpdated(id);
+    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     if (m_xwaylandHooks.onOutputsChanged) {
         m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
     }
-    recomputeOutputLayers(id, /*notifyWorkArea=*/false);
     for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
         const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid);
         if (lh && lh->active && lh->output == id) {
@@ -2869,13 +2866,12 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
                 syncViewVisibility(tl->view);
                 if (contentVisible && !viewWasMapped) {
-                    // Place newly mapped unplaced floating windows according to m_windowBehavior.floatingPlacement
-                    // inside usableArea below titleBarHeight so their server-side title bar is never clipped above y =
-                    // 0.
-                    if (vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder
-                        && !isViewFullscreen(tl->view) && !isViewMaximized(tl->view) && vh->geometry.x == 0
-                        && vh->geometry.y == 0) {
-                        if (m_windowBehavior.floatingPlacement == FloatingPlacementPolicy::UnderCursor) {
+                    // Place newly mapped unplaced floating windows using m_windowBehavior.floatingPlacement.
+                    // Keep the outer SSD frame inside usableArea so it never clips behind an exclusive zone.
+                    if (!vh->hasExplicitGeometry && !isViewFullscreen(tl->view) && !isViewMaximized(tl->view)
+                        && vh->geometry.x == 0 && vh->geometry.y == 0) {
+                        const bool hasSsd = vh->serverDecorations && m_decorationStyle.enabled && !vh->noBorder;
+                        if (hasSsd && m_windowBehavior.floatingPlacement == FloatingPlacementPolicy::UnderCursor) {
                             const std::int32_t ptrX = static_cast<std::int32_t>(std::lround(m_input.pointerX()));
                             const std::int32_t ptrY = static_cast<std::int32_t>(std::lround(m_input.pointerY()));
                             for (const OutputId oid : m_outputs.ids()) {
@@ -2897,19 +2893,26 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         const OutputHot* const oh = m_outputs.hot(vh->output);
                         const RectI area =
                             oh ? (!oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry) : RectI{};
-                        const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
-                        if (!area.isEmpty() && area.width >= 640 && area.height >= 480
-                            && area.width >= vh->geometry.width + 64 && area.height >= vh->geometry.height + tbH + 48) {
-                            const std::int32_t minX = area.x + 16;
-                            const std::int32_t minY = area.y + tbH + 12;
-                            const std::int32_t maxX = std::max(minX, area.x + area.width - vh->geometry.width - 16);
-                            const std::int32_t maxY = std::max(minY, area.y + area.height - vh->geometry.height - 16);
+                        const ExclusiveInsets insets = viewDecorationInsets(tl->view);
+                        const std::int32_t insetW = insets.left + insets.right;
+                        const std::int32_t insetH = insets.top + insets.bottom;
+                        if (hasSsd && !area.isEmpty() && area.width >= 640 && area.height >= 480
+                            && area.width >= vh->geometry.width + std::max<std::int32_t>(64, insetW)
+                            && area.height >= vh->geometry.height + insetH + 48) {
+                            const std::int32_t minX = area.x + std::max<std::int32_t>(16, insets.left);
+                            const std::int32_t minY = area.y + insets.top + 12;
+                            const std::int32_t maxX = std::max(minX,
+                                                               area.x + area.width - vh->geometry.width
+                                                                   - std::max<std::int32_t>(16, insets.right));
+                            const std::int32_t maxY = std::max(minY,
+                                                               area.y + area.height - vh->geometry.height
+                                                                   - std::max<std::int32_t>(16, insets.bottom));
                             std::int32_t placedX = minX;
                             std::int32_t placedY = minY;
                             switch (m_windowBehavior.floatingPlacement) {
                             case FloatingPlacementPolicy::Centered:
-                                placedX = area.x + (area.width - vh->geometry.width) / 2;
-                                placedY = area.y + tbH + (area.height - tbH - vh->geometry.height) / 2;
+                                placedX = area.x + insets.left + (area.width - insetW - vh->geometry.width) / 2;
+                                placedY = area.y + insets.top + (area.height - insetH - vh->geometry.height) / 2;
                                 break;
                             case FloatingPlacementPolicy::UnderCursor:
                                 placedX =
@@ -2930,7 +2933,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                     }
                                 }
                                 auto overlapArea = [&](std::int32_t cx, std::int32_t cy) -> std::int64_t {
-                                    const RectI cand{cx, cy - tbH, vh->geometry.width, vh->geometry.height + tbH};
+                                    const RectI cand = contentToFrameGeometry(
+                                        tl->view, RectI{cx, cy, vh->geometry.width, vh->geometry.height});
                                     std::int64_t total = 0;
                                     for (const RectI& ob : obstacles) {
                                         const RectI inter = cand.intersected(ob);
@@ -2941,15 +2945,19 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                     }
                                     return total;
                                 };
-                                const std::int32_t midX = area.x + (area.width - vh->geometry.width) / 2;
-                                const std::int32_t midY = area.y + tbH + (area.height - tbH - vh->geometry.height) / 2;
+                                const std::int32_t midX =
+                                    area.x + insets.left + (area.width - insetW - vh->geometry.width) / 2;
+                                const std::int32_t midY =
+                                    area.y + insets.top + (area.height - insetH - vh->geometry.height) / 2;
                                 std::vector<std::pair<std::int32_t, std::int32_t>> candidates{
                                     {minX, minY}, {maxX, minY}, {minX, maxY}, {maxX, maxY}, {midX, midY},
                                 };
                                 for (const RectI& ob : obstacles) {
-                                    candidates.emplace_back(ob.right() + 12, std::max(minY, ob.y + tbH));
-                                    candidates.emplace_back(ob.x - vh->geometry.width - 12, std::max(minY, ob.y + tbH));
-                                    candidates.emplace_back(ob.x, ob.bottom() + tbH + 12);
+                                    candidates.emplace_back(ob.right() + insets.left + 12,
+                                                            std::max(minY, ob.y + insets.top));
+                                    candidates.emplace_back(ob.x - vh->geometry.width - insets.right - 12,
+                                                            std::max(minY, ob.y + insets.top));
+                                    candidates.emplace_back(ob.x + insets.left, ob.bottom() + insets.top + 12);
                                 }
                                 std::int64_t bestOverlap = std::numeric_limits<std::int64_t>::max();
                                 for (const auto& [rawX, rawY] : candidates) {
@@ -2971,8 +2979,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             default: {
                                 const std::uint64_t seq = (m_nextStableViewId > 1) ? (m_nextStableViewId - 2) : 0;
                                 const std::int32_t step = static_cast<std::int32_t>(seq % 6) * 40;
-                                placedX = area.x + 48 + step;
-                                placedY = area.y + tbH + 36 + step;
+                                placedX = area.x + std::max<std::int32_t>(48, insets.left) + step;
+                                placedY = area.y + insets.top + 36 + step;
                                 break;
                             }
                             }
@@ -2981,12 +2989,25 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             vh->pendingGeometry = vh->geometry;
                             m_scene.setGeometry(vh->viewRootNode, vh->geometry);
                             syncViewDecorations(tl->view);
-                        } else if (!area.isEmpty() && tbH > 0 && area.height >= vh->geometry.height + tbH) {
-                            vh->geometry.x = area.x;
-                            vh->geometry.y = area.y + tbH;
-                            vh->pendingGeometry = vh->geometry;
-                            m_scene.setGeometry(vh->viewRootNode, vh->geometry);
-                            syncViewDecorations(tl->view);
+                        } else if (!area.isEmpty() && (hasSsd || (oh && area != oh->logicalGeometry))) {
+                            const RectI clamped = clampContentGeometryToUsableArea(tl->view, vh->geometry, area);
+                            if (clamped != vh->geometry) {
+                                const bool sizeChanged =
+                                    (clamped.width != vh->geometry.width || clamped.height != vh->geometry.height);
+                                vh->geometry = clamped;
+                                vh->pendingGeometry = clamped;
+                                m_scene.setGeometry(vh->viewRootNode, vh->geometry);
+                                syncViewDecorations(tl->view);
+                                if (sizeChanged && xdg->initialConfigureSent) {
+                                    const std::uint32_t serial =
+                                        m_xdgShell.sendToplevelConfigure(xdg->toplevel, clamped.width, clamped.height);
+                                    if (serial != 0) {
+                                        vh->croppedLateClient = true;
+                                        vh->cropExpectedSerial = serial;
+                                        setViewContentClipped(*vh, true);
+                                    }
+                                }
+                            }
                         }
                     }
                     if (!m_input.activeView().isValid()) {
@@ -9802,6 +9823,7 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
 
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
+    vh->hasExplicitGeometry = true;
     if (vh->tabGroup.isValid()) {
         if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
             tgh->geometry = geometry;
@@ -9929,17 +9951,15 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     if (maximized) {
         vh->preMaximizedGeometry = vh->geometry;
         if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
-            target = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
-        }
-        if (m_decorationStyle.enabled && vh->serverDecorations && !vh->noBorder) {
-            const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
-            if (tbH > 0 && target.height > tbH) {
-                target.y += tbH;
-                target.height -= tbH;
-            }
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            target = frameToContentGeometry(viewId, area);
         }
     } else if (!vh->preMaximizedGeometry.isEmpty()) {
         target = vh->preMaximizedGeometry;
+        if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            target = clampContentGeometryToUsableArea(viewId, target, area);
+        }
     }
 
     if (!target.isEmpty() && target != vh->geometry) {
@@ -9997,8 +10017,31 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
         if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
             target = oh->logicalGeometry;
         }
+    } else if (isViewMaximized(viewId)) {
+        if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            if (!area.isEmpty()) {
+                target = frameToContentGeometry(viewId, area);
+            }
+        }
     } else if (!vh->preFullscreenGeometry.isEmpty()) {
         target = vh->preFullscreenGeometry;
+        OutputId clampOutput = vh->output;
+        const std::int32_t cx = target.x + target.width / 2;
+        const std::int32_t cy = target.y + target.height / 2;
+        for (const OutputId oid : m_outputs.ids()) {
+            const OutputHot* const cand = m_outputs.hot(oid);
+            if (cand && cand->enabled && cand->logicalGeometry.contains(cx, cy)) {
+                clampOutput = oid;
+                break;
+            }
+        }
+        if (const OutputHot* const oh = m_outputs.hot(clampOutput)) {
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            if (!area.isEmpty()) {
+                target = clampContentGeometryToUsableArea(viewId, target, area);
+            }
+        }
     }
 
     if (!target.isEmpty() && target != vh->geometry) {
@@ -10309,8 +10352,14 @@ bool Compositor::setViewNoBorder(ViewId viewId, bool noBorder)
     const ExclusiveInsets prevInsets = viewDecorationInsets(viewId);
     vh->noBorder = noBorder;
     syncViewDecorations(viewId);
-    if (vh->mapped && prevInsets != viewDecorationInsets(viewId) && m_placementObserver.onViewGeometryChanged) {
-        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, vh->geometry);
+    if (vh->mapped && prevInsets != viewDecorationInsets(viewId)) {
+        const bool clamped = clampMappedViewToOutputUsableArea(viewId);
+        if (!clamped) {
+            if (const ViewHot* const afterVh = m_views.hot(viewId);
+                afterVh && m_placementObserver.onViewGeometryChanged) {
+                m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, afterVh->geometry);
+            }
+        }
     }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
@@ -10523,12 +10572,25 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
     if (prevOutput != outputId) {
         wsChanged = reconcileViewWorkspacesForOutput(viewId, outputId);
     }
-    const RectI outRect = oh->logicalGeometry;
-    const std::int32_t w = std::min(vh->geometry.width > 0 ? vh->geometry.width : outRect.width / 2, outRect.width);
-    const std::int32_t h = std::min(vh->geometry.height > 0 ? vh->geometry.height : outRect.height / 2, outRect.height);
-    const std::int32_t nx = outRect.x + std::max<std::int32_t>(0, (outRect.width - w) / 2);
-    const std::int32_t ny = outRect.y + std::max<std::int32_t>(0, (outRect.height - h) / 2);
-    const bool ok = setViewGeometry(viewId, RectI{nx, ny, w, h}, /*interactive=*/false);
+    const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    RectI target;
+    if (isViewFullscreen(viewId)) {
+        target = oh->logicalGeometry;
+    } else if (isViewMaximized(viewId)) {
+        target = frameToContentGeometry(viewId, area);
+    } else {
+        const ExclusiveInsets insets = viewDecorationInsets(viewId);
+        const std::int32_t availW = std::max<std::int32_t>(1, area.width - insets.left - insets.right);
+        const std::int32_t availH = std::max<std::int32_t>(1, area.height - insets.top - insets.bottom);
+        const std::int32_t w =
+            std::min(vh->geometry.width > 0 ? vh->geometry.width : std::max<std::int32_t>(1, availW / 2), availW);
+        const std::int32_t h =
+            std::min(vh->geometry.height > 0 ? vh->geometry.height : std::max<std::int32_t>(1, availH / 2), availH);
+        const std::int32_t nx = area.x + insets.left + std::max<std::int32_t>(0, (availW - w) / 2);
+        const std::int32_t ny = area.y + insets.top + std::max<std::int32_t>(0, (availH - h) / 2);
+        target = RectI{nx, ny, w, h};
+    }
+    const bool ok = setViewGeometry(viewId, target, /*interactive=*/false);
     if (ok && prevOutput != outputId) {
         syncViewVisibility(viewId);
         if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->output == outputId) {
@@ -10561,13 +10623,21 @@ void Compositor::setDecorationMode(DecorationMode mode)
     }
     m_decorationMode = mode;
     m_xdgDecoration.reconfigureAll();
-    for (const ViewId vid : m_views.ids()) {
+    const std::vector<ViewId> viewIds = m_views.ids();
+    for (const ViewId vid : viewIds) {
         if (ViewHot* const vh = m_views.hot(vid); vh && vh->isXwayland) {
             const ExclusiveInsets prevInsets = viewDecorationInsets(vid);
             vh->serverDecorations = (mode != DecorationMode::ClientSide);
             syncViewDecorations(vid);
-            if (vh->mapped && prevInsets != viewDecorationInsets(vid) && m_placementObserver.onViewGeometryChanged) {
-                m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, vid, vh->geometry);
+            const bool insetsChanged = (prevInsets != viewDecorationInsets(vid));
+            if (vh->mapped && insetsChanged) {
+                const bool clamped = clampMappedViewToOutputUsableArea(vid);
+                if (!clamped) {
+                    if (const ViewHot* const afterVh = m_views.hot(vid);
+                        afterVh && m_placementObserver.onViewGeometryChanged) {
+                        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, vid, afterVh->geometry);
+                    }
+                }
             }
         }
     }
@@ -10580,6 +10650,24 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
     const std::int32_t prevTbH = m_decorationStyle.resolvedTitleBarHeight();
     const std::int32_t prevBw = m_decorationStyle.borderWidth;
     const std::uint64_t nextThemeRev = m_decorationStyle.themeRevision + 1;
+    const std::vector<ViewId> viewIds = m_views.ids();
+    struct ViewDecorationSnapshot
+    {
+        ViewId id;
+        ExclusiveInsets insets;
+        bool serverDecorations = false;
+    };
+    std::vector<ViewDecorationSnapshot> prevSnapshots;
+    prevSnapshots.reserve(viewIds.size());
+    for (const ViewId vid : viewIds) {
+        const ViewHot* const vh = m_views.hot(vid);
+        prevSnapshots.push_back(ViewDecorationSnapshot{
+            .id = vid,
+            .insets = viewDecorationInsets(vid),
+            .serverDecorations = vh ? vh->serverDecorations : false,
+        });
+    }
+
     m_decorationStyle = style;
     m_decorationStyle.titleBarHeight = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
     m_decorationStyle.borderWidth = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
@@ -10593,14 +10681,25 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
     if (enabledChanged) {
         m_xdgDecoration.reconfigureAll();
     }
-    for (const ViewId vid : m_views.ids()) {
-        if (ViewHot* const vh = m_views.hot(vid)) {
+    for (const ViewDecorationSnapshot& snap : prevSnapshots) {
+        if (ViewHot* const vh = m_views.hot(snap.id)) {
             ++vh->titlebarCacheRevision;
         }
-        syncViewDecorations(vid);
-        if (insetsMayHaveChanged && m_placementObserver.onViewGeometryChanged) {
-            if (const ViewHot* const vh = m_views.hot(vid); vh && vh->mapped && vh->serverDecorations) {
-                m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, vid, vh->geometry);
+        syncViewDecorations(snap.id);
+        if (insetsMayHaveChanged) {
+            if (const ViewHot* const vh = m_views.hot(snap.id); vh && vh->mapped) {
+                const bool handledByReconfigure =
+                    m_decorationStyle.enabled && (vh->serverDecorations != snap.serverDecorations);
+                if (!handledByReconfigure && snap.insets != viewDecorationInsets(snap.id)) {
+                    const bool clamped = clampMappedViewToOutputUsableArea(snap.id);
+                    if (!clamped) {
+                        if (const ViewHot* const afterVh = m_views.hot(snap.id);
+                            afterVh && m_placementObserver.onViewGeometryChanged) {
+                            m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, snap.id,
+                                                                      afterVh->geometry);
+                        }
+                    }
+                }
             }
         }
     }
@@ -10710,8 +10809,14 @@ void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
     const ExclusiveInsets prevInsets = viewDecorationInsets(viewId);
     vh->serverDecorations = enabled;
     syncViewDecorations(viewId);
-    if (vh->mapped && prevInsets != viewDecorationInsets(viewId) && m_placementObserver.onViewGeometryChanged) {
-        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, vh->geometry);
+    if (vh->mapped && prevInsets != viewDecorationInsets(viewId)) {
+        const bool clamped = clampMappedViewToOutputUsableArea(viewId);
+        if (!clamped) {
+            if (const ViewHot* const afterVh = m_views.hot(viewId);
+                afterVh && m_placementObserver.onViewGeometryChanged) {
+                m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, afterVh->geometry);
+            }
+        }
     }
 }
 
@@ -10767,6 +10872,141 @@ RectI Compositor::viewFrameGeometry(ViewId viewId) const noexcept
         return {};
     }
     return contentToFrameGeometry(viewId, vh->geometry);
+}
+
+RectI Compositor::clampContentGeometryToUsableArea(ViewId viewId, const RectI& contentGeometry,
+                                                   const RectI& usableArea) const noexcept
+{
+    if (contentGeometry.isEmpty() || usableArea.isEmpty()) {
+        return contentGeometry;
+    }
+    const ExclusiveInsets insets = viewDecorationInsets(viewId);
+    const std::int64_t insetL = insets.left;
+    const std::int64_t insetR = insets.right;
+    const std::int64_t insetT = insets.top;
+    const std::int64_t insetB = insets.bottom;
+    const std::int64_t maxContentW =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(usableArea.width) - insetL - insetR);
+    const std::int64_t maxContentH =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(usableArea.height) - insetT - insetB);
+    const std::int64_t clampedW = std::min<std::int64_t>(contentGeometry.width, maxContentW);
+    const std::int64_t clampedH = std::min<std::int64_t>(contentGeometry.height, maxContentH);
+    const std::int64_t frameW = clampedW + insetL + insetR;
+    const std::int64_t frameH = clampedH + insetT + insetB;
+    const std::int64_t frameX = static_cast<std::int64_t>(contentGeometry.x) - insetL;
+    const std::int64_t frameY = static_cast<std::int64_t>(contentGeometry.y) - insetT;
+    const std::int64_t usableX = usableArea.x;
+    const std::int64_t usableY = usableArea.y;
+    const std::int64_t maxFrameX = std::max(usableX, usableArea.right64() - frameW);
+    const std::int64_t maxFrameY = std::max(usableY, usableArea.bottom64() - frameH);
+    const std::int64_t clampedFrameX = std::clamp(frameX, usableX, maxFrameX);
+    const std::int64_t clampedFrameY = std::clamp(frameY, usableY, maxFrameY);
+    return RectI{
+        RectI::clampInt32(clampedFrameX + insetL),
+        RectI::clampInt32(clampedFrameY + insetT),
+        RectI::clampInt32(clampedW),
+        RectI::clampInt32(clampedH),
+    };
+}
+
+bool Compositor::hasAdjacentOutput(OutputId outputId, std::uint32_t edge) const noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled) {
+        return false;
+    }
+    for (const OutputId oid : m_outputs.ids()) {
+        if (oid == outputId) {
+            continue;
+        }
+        const OutputHot* const other = m_outputs.hot(oid);
+        if (!other || !other->enabled) {
+            continue;
+        }
+        if (edge == XDG_TOPLEVEL_RESIZE_EDGE_TOP) {
+            if (other->logicalGeometry.bottom64() <= oh->logicalGeometry.y
+                && other->logicalGeometry.right64() > oh->logicalGeometry.x
+                && other->logicalGeometry.x < oh->logicalGeometry.right64()) {
+                return true;
+            }
+        } else if (edge == XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) {
+            if (other->logicalGeometry.y >= oh->logicalGeometry.bottom64()
+                && other->logicalGeometry.right64() > oh->logicalGeometry.x
+                && other->logicalGeometry.x < oh->logicalGeometry.right64()) {
+                return true;
+            }
+        } else if (edge == XDG_TOPLEVEL_RESIZE_EDGE_LEFT) {
+            if (other->logicalGeometry.right64() <= oh->logicalGeometry.x
+                && other->logicalGeometry.bottom64() > oh->logicalGeometry.y
+                && other->logicalGeometry.y < oh->logicalGeometry.bottom64()) {
+                return true;
+            }
+        } else if (edge == XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) {
+            if (other->logicalGeometry.x >= oh->logicalGeometry.right64()
+                && other->logicalGeometry.bottom64() > oh->logicalGeometry.y
+                && other->logicalGeometry.y < oh->logicalGeometry.bottom64()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Compositor::hasOutputAbove(OutputId outputId) const noexcept
+{
+    return hasAdjacentOutput(outputId, XDG_TOPLEVEL_RESIZE_EDGE_TOP);
+}
+
+bool Compositor::clampMappedViewToOutputUsableArea(ViewId viewId)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped || vh->interactiveMoving || vh->interactiveResizing || isViewFullscreen(viewId)) {
+        return false;
+    }
+    const OutputHot* const oh = m_outputs.hot(vh->output);
+    if (!oh) {
+        return false;
+    }
+    const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    if (area.isEmpty()) {
+        return false;
+    }
+    if (isViewMaximized(viewId)) {
+        const RectI target = frameToContentGeometry(viewId, area);
+        if (!target.isEmpty() && target != vh->geometry) {
+            return setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true,
+                                   /*skipAnimation=*/true);
+        }
+        return false;
+    }
+    if (m_placementObserver.isViewManagedByPlacement) {
+        if (m_placementObserver.isViewManagedByPlacement(m_placementObserver.userData, viewId)) {
+            return false;
+        }
+    } else if (!vh->floating) {
+        if (const WorkspaceHot* const wh = m_workspaces.hot(vh->workspace)) {
+            if (wh->layoutMode == WorkspaceLayoutMode::Scroll || wh->layoutMode == WorkspaceLayoutMode::Autotile) {
+                return false;
+            }
+        }
+    }
+    const RectI clamped = clampContentGeometryToUsableArea(viewId, vh->geometry, area);
+    if (!clamped.isEmpty() && clamped != vh->geometry) {
+        const bool sizeChanged = (clamped.width != vh->geometry.width || clamped.height != vh->geometry.height);
+        return setViewGeometry(viewId, clamped, /*interactive=*/false, /*forceConfigure=*/sizeChanged,
+                               /*skipAnimation=*/true);
+    }
+    return false;
+}
+
+void Compositor::clampMappedViewsToOutputUsableArea(OutputId outputId)
+{
+    const std::vector<ViewId> viewIds = m_views.ids();
+    for (const ViewId vid : viewIds) {
+        if (const ViewHot* const vh = m_views.hot(vid); vh && vh->mapped && vh->output == outputId) {
+            clampMappedViewToOutputUsableArea(vid);
+        }
+    }
 }
 
 void Compositor::syncViewDecorations(ViewId viewId)
@@ -11289,6 +11529,7 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     const RectI oldGeom = vh->geometry;
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
+    vh->hasExplicitGeometry = true;
     if (vh->tabGroup.isValid()) {
         if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
             tgh->geometry = geometry;
@@ -11641,6 +11882,7 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     const RectI oldGeom = vh->geometry;
     vh->geometry = targetRect;
     vh->pendingGeometry = targetRect;
+    vh->hasExplicitGeometry = true;
     if (vh->tabGroup.isValid()) {
         if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup)) {
             tgh->geometry = targetRect;
@@ -11850,8 +12092,9 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     return true;
 }
 
-RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& startGeom, std::uint32_t edges,
-                                               std::int32_t dxTotal, std::int32_t dyTotal) const noexcept
+RectI Compositor::computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh, const RectI& startGeom,
+                                               std::uint32_t edges, std::int32_t dxTotal,
+                                               std::int32_t dyTotal) const noexcept
 {
     std::int64_t left = startGeom.x;
     std::int64_t top = startGeom.y;
@@ -11893,6 +12136,17 @@ RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& s
 
     if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) != 0) {
         left += dxTotal;
+        if (const OutputHot* const oh = m_outputs.hot(vh.output);
+            oh && oh->exclusiveInsets.left > 0 && !hasAdjacentOutput(vh.output, XDG_TOPLEVEL_RESIZE_EDGE_LEFT)) {
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            if (!area.isEmpty()) {
+                const ExclusiveInsets insets = viewDecorationInsets(viewId);
+                const std::int64_t minLeft = static_cast<std::int64_t>(area.x) + static_cast<std::int64_t>(insets.left);
+                if (left < minLeft) {
+                    left = minLeft;
+                }
+            }
+        }
         if (right - left < minW) {
             left = right - minW;
         }
@@ -11901,6 +12155,17 @@ RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& s
         }
     } else if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) != 0) {
         right += dxTotal;
+        if (const OutputHot* const oh = m_outputs.hot(vh.output);
+            oh && oh->exclusiveInsets.right > 0 && !hasAdjacentOutput(vh.output, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT)) {
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            if (!area.isEmpty()) {
+                const ExclusiveInsets insets = viewDecorationInsets(viewId);
+                const std::int64_t maxRight = area.right64() - static_cast<std::int64_t>(insets.right);
+                if (right > maxRight) {
+                    right = maxRight;
+                }
+            }
+        }
         if (right - left < minW) {
             right = left + minW;
         }
@@ -11911,6 +12176,16 @@ RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& s
 
     if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) != 0) {
         top += dyTotal;
+        if (const OutputHot* const oh = m_outputs.hot(vh.output); oh && !hasOutputAbove(vh.output)) {
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            if (!area.isEmpty()) {
+                const ExclusiveInsets insets = viewDecorationInsets(viewId);
+                const std::int64_t minTop = static_cast<std::int64_t>(area.y) + static_cast<std::int64_t>(insets.top);
+                if (top < minTop) {
+                    top = minTop;
+                }
+            }
+        }
         if (bottom - top < minH) {
             top = bottom - minH;
         }
@@ -11919,6 +12194,17 @@ RectI Compositor::computeInteractiveResizeRect(const ViewHot& vh, const RectI& s
         }
     } else if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) != 0) {
         bottom += dyTotal;
+        if (const OutputHot* const oh = m_outputs.hot(vh.output);
+            oh && oh->exclusiveInsets.bottom > 0 && !hasAdjacentOutput(vh.output, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM)) {
+            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            if (!area.isEmpty()) {
+                const ExclusiveInsets insets = viewDecorationInsets(viewId);
+                const std::int64_t maxBottom = area.bottom64() - static_cast<std::int64_t>(insets.bottom);
+                if (bottom > maxBottom) {
+                    bottom = maxBottom;
+                }
+            }
+        }
         if (bottom - top < minH) {
             bottom = top + minH;
         }
@@ -12077,6 +12363,28 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 targetY += bestDy;
             }
         }
+        {
+            OutputId clampOut = vh->output;
+            const std::int32_t ptrX = static_cast<std::int32_t>(std::lround(globalX));
+            const std::int32_t ptrY = static_cast<std::int32_t>(std::lround(globalY));
+            for (const OutputId oid : m_outputs.ids()) {
+                if (const OutputHot* const candOh = m_outputs.hot(oid);
+                    candOh && candOh->enabled && candOh->logicalGeometry.contains(ptrX, ptrY)) {
+                    clampOut = oid;
+                    break;
+                }
+            }
+            if (const OutputHot* const oh = m_outputs.hot(clampOut); oh && !hasOutputAbove(clampOut)) {
+                const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+                if (!area.isEmpty()) {
+                    const ExclusiveInsets ins = viewDecorationInsets(m_interactiveGrab.view);
+                    const std::int32_t minY = area.y + ins.top;
+                    if (targetY < minY) {
+                        targetY = minY;
+                    }
+                }
+            }
+        }
         const RectI moved{targetX, targetY, vh->geometry.width, vh->geometry.height};
         if (moved != vh->geometry) {
             const RectI oldGeom = vh->geometry;
@@ -12147,8 +12455,9 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                                                             globalY, dxTotal, dyTotal);
             }
         } else {
-            const RectI nextRect = computeInteractiveResizeRect(*vh, m_interactiveGrab.startGeometry,
-                                                                m_interactiveGrab.edges, dxTotal, dyTotal);
+            const RectI nextRect =
+                computeInteractiveResizeRect(m_interactiveGrab.view, *vh, m_interactiveGrab.startGeometry,
+                                             m_interactiveGrab.edges, dxTotal, dyTotal);
             if (nextRect != m_interactiveGrab.lastRequestedGeometry) {
                 m_interactiveGrab.lastRequestedGeometry = nextRect;
                 const bool resizeTxInFlight = m_interactiveGrab.inFlightResizeTxId != 0
@@ -12760,8 +13069,13 @@ void Compositor::recomputeOutputLayers(OutputId outputId, bool notifyWorkArea)
     if (oh->usableArea != usable || oh->exclusiveInsets != insets) {
         oh->usableArea = usable;
         oh->exclusiveInsets = insets;
+        clampMappedViewsToOutputUsableArea(outputId);
         if (notifyWorkArea && m_placementObserver.onOutputWorkAreaChanged) {
-            m_placementObserver.onOutputWorkAreaChanged(m_placementObserver.userData, outputId, *oh, *oc);
+            if (const OutputHot* const curOh = m_outputs.hot(outputId)) {
+                if (const OutputCold* const curOc = m_outputs.cold(outputId)) {
+                    m_placementObserver.onOutputWorkAreaChanged(m_placementObserver.userData, outputId, *curOh, *curOc);
+                }
+            }
         }
     }
 }

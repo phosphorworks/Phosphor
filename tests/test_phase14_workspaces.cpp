@@ -208,6 +208,7 @@ private Q_SLOTS:
     void smartDropdownScratchpads();
     void directionalFocusNavigation();
     void liveSnapshotIpc();
+    void scrollingOffscreenColumnsNotClampedOnDecorationOrWorkAreaChange();
 };
 
 void TestPhase14Workspaces::perOutputIndependentWorkspacesAndHotplugMigration()
@@ -2440,6 +2441,73 @@ void TestPhase14Workspaces::liveSnapshotIpc()
     QCOMPARE(spMap.value(QStringLiteral("name")).toString(), QStringLiteral("drop"));
     QCOMPARE(spMap.value(QStringLiteral("scope")).toString(), QStringLiteral("global"));
     QCOMPARE(spMap.value(QStringLiteral("windowId")).toString(), id2);
+}
+
+void TestPhase14Workspaces::scrollingOffscreenColumnsNotClampedOnDecorationOrWorkAreaChange()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{
+        OutputSpec{"DP-1", 1600, 900, 60000, 0, 0, 1.0},
+    };
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    DecorationStyle style = comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 36;
+    style.borderWidth = 2;
+    comp.setDecorationStyle(style);
+    comp.setDecorationMode(DecorationMode::ServerSide);
+
+    PlacementControllerOptions pOpts;
+    pOpts.registerOnSessionBus = false;
+    pOpts.enableInProcessOverlays = false;
+    pOpts.enableEffectsRuntime = false;
+    pOpts.discoverSystemEffectPacks = false;
+    PlacementController placement(&comp, pOpts);
+    QVERIFY(placement.start());
+    const auto stopPlacement = qScopeGuard([&]() {
+        placement.stop();
+    });
+
+    const OutputId dp1 = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    QVERIFY(comp.setWorkspaceLayoutMode(ws1, WorkspaceLayoutMode::Scroll));
+
+    // Create 3 scrolling SSD columns, with col3 positioned off-screen beyond usableArea.right().
+    const ViewId col1 = createMappedTestView(comp, dp1, ws1, RectI{16, 80, 760, 780}, "Col1");
+    const ViewId col2 = createMappedTestView(comp, dp1, ws1, RectI{800, 80, 760, 780}, "Col2");
+    const ViewId col3 = createMappedTestView(comp, dp1, ws1, RectI{1680, 80, 760, 780}, "Col3");
+    const ViewId floater = createMappedTestView(comp, dp1, ws1, RectI{100, 10, 500, 300}, "Float");
+    QVERIFY(col1.isValid() && col2.isValid() && col3.isValid() && floater.isValid());
+
+    for (const ViewId vid : {col1, col2, col3, floater}) {
+        comp.setViewServerDecorations(vid, true);
+    }
+    comp.views().hot(floater)->floating = true;
+    // Restore exact off-screen coordinate for col3 after enabling SSD.
+    QVERIFY(comp.setViewGeometry(col3, RectI{1680, 80, 760, 780}, false));
+    QVERIFY(comp.setViewGeometry(floater, RectI{100, 10, 500, 300}, false));
+
+    QVERIFY(placement.isViewManagedByPlacement(col1));
+    QVERIFY(placement.isViewManagedByPlacement(col2));
+    QVERIFY(placement.isViewManagedByPlacement(col3));
+    QVERIFY(!placement.isViewManagedByPlacement(floater));
+
+    // Changing DecorationStyle must not pull the off-screen scrolling column into usableArea,
+    // while the floating SSD view is clamped so its titlebar stays visible.
+    DecorationStyle tallerStyle = style;
+    tallerStyle.titleBarHeight = 48;
+    comp.setDecorationStyle(tallerStyle);
+
+    QCOMPARE(comp.views().hot(col3)->geometry.x, 1680);
+    QVERIFY(comp.viewFrameGeometry(floater).y >= 0);
+    QVERIFY(comp.views().hot(floater)->geometry.y >= tallerStyle.resolvedTitleBarHeight() + tallerStyle.borderWidth);
 }
 
 int main(int argc, char** argv)

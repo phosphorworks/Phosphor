@@ -641,6 +641,7 @@ struct ViewHot
     bool interactiveMoving = false;
     bool interactiveResizing = false;
     bool croppedLateClient = false;
+    bool hasExplicitGeometry = false;
     bool keepPlacement = false;
     bool animationsExcluded = false;
     bool decorationsExcluded = false;
@@ -734,6 +735,8 @@ struct PlacementObserver
     void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
     void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
     void (*onViewStateChanged)(void* userData, ViewId id) = nullptr;
+    /// Returns true if the placement controller owns the view's geometry (tiled or scrolling).
+    bool (*isViewManagedByPlacement)(void* userData, ViewId id) = nullptr;
     /// Returns true if the placement controller takes ownership of the resize session.
     bool (*onViewMoveResizeStarted)(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                     const RectI& startGeometry) = nullptr;
@@ -1718,6 +1721,8 @@ public:
     [[nodiscard]] RectI contentToFrameGeometry(ViewId viewId, const RectI& contentGeometry) const noexcept;
     [[nodiscard]] RectI frameToContentGeometry(ViewId viewId, const RectI& frameGeometry) const noexcept;
     [[nodiscard]] RectI viewFrameGeometry(ViewId viewId) const noexcept;
+    [[nodiscard]] RectI clampContentGeometryToUsableArea(ViewId viewId, const RectI& contentGeometry,
+                                                         const RectI& usableArea) const noexcept;
     [[nodiscard]] DecorationHitPart hitTestDecoration(double globalX, double globalY, ViewId& outView) const noexcept;
 
     // ── Effects, Transformers, Shading, Tab Groups & Workspace Streams (Phase 12) ──
@@ -2457,8 +2462,13 @@ private:
     void focusLockSurface();
     void updateInteractiveGrabMotion(double globalX, double globalY);
     bool tryCompleteLayoutTransaction(std::uint64_t nowNs);
-    [[nodiscard]] RectI computeInteractiveResizeRect(const ViewHot& vh, const RectI& startGeom, std::uint32_t edges,
-                                                     std::int32_t dxTotal, std::int32_t dyTotal) const noexcept;
+    [[nodiscard]] bool hasAdjacentOutput(OutputId outputId, std::uint32_t edge) const noexcept;
+    [[nodiscard]] bool hasOutputAbove(OutputId outputId) const noexcept;
+    bool clampMappedViewToOutputUsableArea(ViewId viewId);
+    void clampMappedViewsToOutputUsableArea(OutputId outputId);
+    [[nodiscard]] RectI computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh, const RectI& startGeom,
+                                                     std::uint32_t edges, std::int32_t dxTotal,
+                                                     std::int32_t dyTotal) const noexcept;
 
     Display m_display;
     Scene m_scene;
