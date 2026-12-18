@@ -739,14 +739,18 @@ private Q_SLOTS:
 
         QElapsedTimer deadline;
         deadline.start();
-        while (!server.canReadLine() && server.state() != QProcess::NotRunning && deadline.elapsed() < 5000) {
+        // Software Vulkan (lavapipe) renders an initial frame on both large
+        // headless outputs before printing the Wayland socket, so allow extra
+        // startup time under parallel CI test load.
+        while (!server.canReadLine() && server.state() != QProcess::NotRunning && deadline.elapsed() < 20000) {
             server.waitForReadyRead(200);
         }
         const QByteArray serverStderr = server.readAllStandardError();
-        QVERIFY2(
-            server.canReadLine(),
-            qPrintable(
-                QStringLiteral("phosphor did not print socket name; stderr: %1").arg(QString::fromUtf8(serverStderr))));
+        QVERIFY2(server.canReadLine(),
+                 qPrintable(QStringLiteral("phosphor did not print socket name (state=%1, elapsed=%2 ms, stderr=%3)")
+                                .arg(static_cast<int>(server.state()))
+                                .arg(deadline.elapsed())
+                                .arg(QString::fromUtf8(serverStderr))));
         const QString socketName = QString::fromUtf8(server.readLine()).trimmed();
         QVERIFY(!socketName.isEmpty());
 
@@ -756,7 +760,7 @@ private Q_SLOTS:
         infoEnv.insert(QStringLiteral("WAYLAND_DISPLAY"), socketName);
         info.setProcessEnvironment(infoEnv);
         info.start(waylandInfoBin);
-        QVERIFY2(info.waitForFinished(5000), "wayland-info timed out");
+        QVERIFY2(info.waitForFinished(10000), "wayland-info timed out");
         const QString output = QString::fromUtf8(info.readAllStandardOutput());
         QCOMPARE(info.exitStatus(), QProcess::NormalExit);
         QCOMPARE(info.exitCode(), 0);
