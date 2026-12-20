@@ -6,6 +6,7 @@
 #include <core/Compositor.h>
 #include <core/Trace.h>
 #include <gpu/Renderer.h>
+#include <gpu/ShaderParamDecode.h>
 
 #include <PhosphorPointer/PointerShaderContract.h>
 #include <PhosphorShaders/BaseUniforms.h>
@@ -325,6 +326,7 @@ void PointerTrailController::setPerformancePolicy(const PerformancePolicy& polic
 void PointerTrailController::invalidateChainCache() noexcept
 {
     m_chainDirty = true;
+    m_cachedTextureHandles.clear();
 }
 
 void PointerTrailController::damageAllLiveOutputs()
@@ -478,71 +480,27 @@ void PointerTrailController::resetAllHistories()
     }
 }
 
-void PointerTrailController::applyTranslatedParams(const PhosphorPointerShaders::PointerShaderEffect& effect,
-                                                   const QVariantMap& friendlyParams, CustomShaderDrawData& outData)
+void PointerTrailController::bindPackUserTextures(const ResolvedStage& stage, CustomShaderDrawData& outData)
 {
-    const QVariantMap translated =
-        PhosphorPointerShaders::PointerShaderRegistry::translatePointerParams(effect, friendlyParams);
-    if (translated.isEmpty()) {
+    if (!m_renderer || stage.effect.textures.isEmpty()) {
         return;
     }
-
-    static constexpr std::array<QLatin1StringView, 4> kSwizzles{
-        QLatin1StringView("x"),
-        QLatin1StringView("y"),
-        QLatin1StringView("z"),
-        QLatin1StringView("w"),
-    };
-    for (int vecIdx = 0; vecIdx < 8; ++vecIdx) {
-        for (int comp = 0; comp < 4; ++comp) {
-            const QString key = QStringLiteral("customParams%1_%2").arg(vecIdx + 1).arg(kSwizzles[comp]);
-            const auto it = translated.constFind(key);
-            if (it != translated.constEnd()) {
-                bool ok = false;
-                const float v = it.value().toFloat(&ok);
-                if (ok && std::isfinite(v)) {
-                    outData.customParams[static_cast<std::size_t>(vecIdx)][static_cast<std::size_t>(comp)] = v;
-                }
-            }
-        }
-    }
-    for (int colorIdx = 0; colorIdx < 16; ++colorIdx) {
-        const QString key = QStringLiteral("customColor%1").arg(colorIdx + 1);
-        const auto it = translated.constFind(key);
-        if (it != translated.constEnd()) {
-            const QColor c = it.value().value<QColor>();
-            if (c.isValid()) {
-                outData.customColors[static_cast<std::size_t>(colorIdx)] = {
-                    static_cast<float>(c.redF()),
-                    static_cast<float>(c.greenF()),
-                    static_cast<float>(c.blueF()),
-                    static_cast<float>(c.alphaF()),
-                };
-            }
-        }
-    }
-}
-
-void PointerTrailController::bindPackUserTextures(const PhosphorPointerShaders::PointerShaderEffect& effect,
-                                                  const QVariantMap& friendlyParams, CustomShaderDrawData& outData)
-{
-    if (!m_renderer || effect.textures.isEmpty()) {
-        return;
-    }
-    const QVariantMap translated =
-        PhosphorPointerShaders::PointerShaderRegistry::translatePointerParams(effect, friendlyParams);
     // Binding 11 (slot 0) holds uCursorSprite. User textures occupy bindings 12..14 (slots 1..3).
-    for (int slot = 1; slot <= PhosphorPointerShaders::PointerShaderContract::kMaxUserTextureSlots; ++slot) {
-        const QString texKey = QStringLiteral("uTexture%1").arg(slot);
-        const QString path = translated.value(texKey).toString();
-        if (path.isEmpty() || !QFileInfo::exists(path)) {
+    for (std::size_t i = 0; i < stage.textures.size(); ++i) {
+        const PackTextureRef& ref = stage.textures[i];
+        if (ref.path.isEmpty()) {
             continue;
         }
-        const QString wrap = translated.value(texKey + QStringLiteral("_wrap")).toString();
-        const std::uint64_t handle = m_renderer->userTextureCache().acquireFromFile(path, wrap);
+        // A frame of a live trail takes the handle from the cache. Only a file that is not loaded yet
+        // (it can appear later) costs a look at the disk.
+        UserTextureCache& cache = m_renderer->userTextureCache();
+        std::uint64_t handle = cachedPackTexture(cache, m_cachedTextureHandles, ref.cacheKey);
+        if (handle == 0 && QFileInfo::exists(ref.path)) {
+            handle = acquirePackTexture(cache, m_cachedTextureHandles, ref.cacheKey, ref.path, ref.wrap);
+        }
         if (handle != 0) {
-            outData.userTextureHandles[static_cast<std::size_t>(slot)] = handle;
-            outData.userTextureIsCached[static_cast<std::size_t>(slot)] = true;
+            outData.userTextureHandles[i + 1] = handle;
+            outData.userTextureIsCached[i + 1] = true;
         }
     }
 }
@@ -630,6 +588,18 @@ const PointerTrailController::ResolvedChain& PointerTrailController::ensureResol
         ResolvedStage stage;
         stage.effect = eff;
         stage.friendlyParams = friendly;
+        {
+            const QVariantMap translated =
+                PhosphorPointerShaders::PointerShaderRegistry::translatePointerParams(stage.effect, friendly);
+            stage.params = decodeShaderParamBlock(translated);
+            if (!stage.effect.textures.isEmpty()) {
+                for (std::size_t i = 0; i < stage.textures.size(); ++i) {
+                    const QString texKey = QStringLiteral("uTexture%1").arg(i + 1);
+                    stage.textures[i].set(translated.value(texKey).toString(),
+                                          translated.value(texKey + QStringLiteral("_wrap")).toString());
+                }
+            }
+        }
         stage.reachLogicalPx = eff.resolvedReach(friendly);
         stage.programId = progId;
         if (progId != 0) {
@@ -1156,8 +1126,8 @@ void PointerTrailController::augmentOutputPlan(const Compositor& compositor, Out
             }
         }
 
-        applyTranslatedParams(stage.effect, stage.friendlyParams, drawData);
-        bindPackUserTextures(stage.effect, stage.friendlyParams, drawData);
+        stage.params.applyTo(drawData);
+        bindPackUserTextures(stage, drawData);
 
         const std::int32_t customIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
         plan.customShaderDraws.push_back(drawData);

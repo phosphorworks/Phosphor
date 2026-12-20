@@ -212,6 +212,8 @@ constexpr float kUnitQuadVertices[8] = {
 };
 
 constexpr int kWobblyGridDivs = 12;
+/// A pooled target that no frame used for this long is retired on a tick that renders nothing.
+constexpr std::uint32_t kPoolIdleExpireMs = 2000;
 
 [[nodiscard]] std::vector<float> buildWobblyGridVertices()
 {
@@ -1088,6 +1090,44 @@ bool Renderer::handleQueueDmabufRelease(void* userData, BufferId bufferId, SyncT
     return self && self->m_dmabufPool.queueRelease(bufferId, releaseTimeline, releasePoint, releaseOwnership);
 }
 
+GpuMemoryStats Renderer::gpuMemoryStats() const
+{
+    GpuMemoryStats out;
+    const auto add = [](GpuMemoryStats::Bucket& bucket, const QRhiTexture* texture) {
+        if (texture) {
+            ++bucket.count;
+            bucket.bytes += estimatedTextureBytes(texture->pixelSize(), texture->format());
+        }
+    };
+    out.renderTargetPool.count = static_cast<std::uint32_t>(m_rtPool.size());
+    out.renderTargetPool.bytes = m_rtPool.estimatedBytes();
+    for (const auto& [outputId, cache] : m_staticBlurCaches) {
+        add(out.staticBlurCaches, cache.noBlurTex.get());
+        add(out.staticBlurCaches, cache.blurTex.get());
+    }
+    for (const auto& [id, texture] : m_ownedSnapshots) {
+        add(out.snapshots, texture.get());
+    }
+    for (const auto& [surfaceId, entry] : m_surfaceTextures) {
+        add(out.surfaceTextures, entry.texture.get());
+    }
+    for (const auto& [outputId, swapchain] : m_swapchains) {
+        if (swapchain) {
+            // The color images. The depth buffer is lazy, and this count leaves it out.
+            out.headlessSwapchains.count += static_cast<std::uint32_t>(HeadlessSwapchain::BufferCount);
+            out.headlessSwapchains.bytes +=
+                estimatedTextureBytes(swapchain->pixelSize(), QRhiTexture::RGBA8) * HeadlessSwapchain::BufferCount;
+        }
+    }
+    for (const auto& [id, entry] : m_externalTextures) {
+        add(out.externalTextures, entry.texture);
+    }
+    out.multipassSlots = static_cast<std::uint32_t>(m_customShaders.multipassSlotCount());
+    out.clientDmabufImports = static_cast<std::uint32_t>(m_dmabufPool.importedBufferCount());
+    out.deferredDestroyPending = m_device ? static_cast<std::uint32_t>(m_device->deferredDestroy().pendingCount()) : 0;
+    return out;
+}
+
 void Renderer::shutdown()
 {
     if (m_device) {
@@ -1283,6 +1323,9 @@ void Renderer::onOutputRemoved(OutputId id)
         m_staticBlurCaches.erase(bit);
     }
     m_dmabufFailedSizes.erase(id);
+    std::erase_if(m_lastSceneFrames, [id](const RenderTargetPool::OutputSceneFrame& scene) {
+        return scene.output == id;
+    });
     m_lastPresentedWasDirectScanout.erase(id);
     m_lastPresentedUsedOverlay.erase(id);
     m_lastPresentedHadPointerTrail.erase(id);
@@ -4411,6 +4454,8 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     m_device->deferredDestroy().collectCompleted(preCompletedSerial);
     m_dmabufPool.collectCompleted(preCompletedSerial);
 
+    m_rtPool.setNowMs(timestampMs);
+
     // 1. Apply ready Wayland commits.
     compositor.applyCommits();
 
@@ -5075,6 +5120,22 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 }
             }
         }
+        // Record which scene frame each output rendered last, for the idle trim of the target pool.
+        for (const std::size_t passIdx : m_presentedPassIndicesScratch) {
+            if (passIdx >= plan.outputPasses.size()) {
+                continue;
+            }
+            const OutputId presented = plan.outputPasses[passIdx].output;
+            const auto known = std::find_if(m_lastSceneFrames.begin(), m_lastSceneFrames.end(),
+                                            [presented](const RenderTargetPool::OutputSceneFrame& scene) {
+                                                return scene.output == presented;
+                                            });
+            if (known != m_lastSceneFrames.end()) {
+                known->frameSerial = m_frameSerial;
+            } else {
+                m_lastSceneFrames.push_back({presented, m_frameSerial});
+            }
+        }
         if (renderedOutputs > 0) {
             for (const std::size_t passIdx : m_presentedPassIndicesScratch) {
                 if (passIdx >= plan.outputPasses.size()) {
@@ -5201,6 +5262,16 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         if (m_dmabufPool.hasPendingReleases()) {
             m_dmabufPool.flushPendingReleases(compositor);
         }
+        // endFrame() trims the pool by rendered frames, and this tick rendered none. Trim by time here,
+        // or the targets of the last effect stay on the GPU for as long as the scene is still.
+        (void)m_rtPool.expireIdle(
+            timestampMs, kPoolIdleExpireMs, m_frameSerial, m_lastSceneFrames, &m_device->deferredDestroy(),
+            [](void* ud, QRhiTexture* tex) {
+                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                    cs->invalidateExternalTexture(tex);
+                }
+            },
+            &m_customShaders);
         const std::uint64_t idleCompletedSerial = m_device->pollCompletedFrameSerial();
         if (m_device->consumeDeviceLost()) {
             m_pendingDeviceLost = true;

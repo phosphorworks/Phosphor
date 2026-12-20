@@ -36,6 +36,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace Phosphor {
 
@@ -79,6 +82,19 @@ struct PlacementControllerOptions
     QStringList extraSurfacePackPaths;
     QStringList extraPointerPackPaths;
     QStringList extraCurvePaths;
+};
+
+/// "appId|stableId" (or the stable id alone when there is no app id), built once for a pair of ids.
+/// The cache holds the two ids that it was built from and compares them at each call, so no caller
+/// has to tell it that an id changed. A call with the same ids allocates nothing.
+struct CompositeIdCache
+{
+    QString stableId;
+    QString appId;
+    QString composite;
+    bool valid = false;
+
+    [[nodiscard]] const QString& get(const QString& stable, const QString& app);
 };
 
 /**
@@ -219,6 +235,17 @@ public:
 
     /// Build the canonical WindowTracker / engine ID for @p id (lowercase appId|stableId).
     [[nodiscard]] QString canonicalIdForView(ViewId id) const;
+    /// How many UTF-8 ids isViewManagedByPlacement() converted to QString. A frame with the same views
+    /// and outputs converts none (for tests and diagnostics).
+    [[nodiscard]] std::uint64_t idTextConversionCount() const noexcept
+    {
+        return m_idTextConversions;
+    }
+    /// How many views and outputs hold cached id strings. A destroyed view and a removed output hold none.
+    [[nodiscard]] std::size_t idTextCacheSize() const noexcept
+    {
+        return m_viewIdTexts.size() + m_outputNameTexts.size();
+    }
 
     /// Apply a list of (windowId, QRect) updates in one atomic compositor LayoutTransaction.
     std::uint64_t applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames, bool resizing);
@@ -346,7 +373,23 @@ private:
     void syncShaderAndMotionTreesFromSettings();
     void syncDecorationTreeFromSettings();
     [[nodiscard]] QString canonicalIdForView(const ViewCold& vc) const;
+    [[nodiscard]] QString canonicalIdFromTexts(const QString& stableId, const QString& appId,
+                                               CompositeIdCache* compositeCache = nullptr) const;
     [[nodiscard]] QString screenIdForView(ViewId id) const;
+    /// The QString form of a UTF-8 id of the core, converted once and again only when the bytes change.
+    struct IdText
+    {
+        std::string utf8;
+        QString text;
+    };
+    struct ViewIdTexts
+    {
+        IdText stableId;
+        IdText appId;
+        /// For a view that the window tracker does not know.
+        CompositeIdCache composite;
+    };
+    [[nodiscard]] const QString& idText(IdText& cache, std::string_view utf8) const;
     [[nodiscard]] QString screenIdAtRect(const RectI& rect) const;
     [[nodiscard]] bool isManagedScreen(const QString& screenId) const;
     [[nodiscard]] bool scrollAxisVerticalForScreen(const QString& screenId) const;
@@ -465,6 +508,11 @@ private:
     std::uint32_t m_pendingSwipeBeginTimeMs = 0;
     std::uint32_t m_pendingSwipeFingers = 0;
     std::vector<BufferedSwipeUpdate> m_bufferedSwipeUpdates;
+    /// isViewManagedByPlacement() runs for each mapped view in each frame. These hold its strings, so a
+    /// frame with the same ids allocates none. handleViewDestroyed() and handleOutputRemoved() erase them.
+    mutable std::unordered_map<ViewId, ViewIdTexts> m_viewIdTexts;
+    mutable std::unordered_map<OutputId, IdText> m_outputNameTexts;
+    mutable std::uint64_t m_idTextConversions = 0;
 };
 
 } // namespace Phosphor

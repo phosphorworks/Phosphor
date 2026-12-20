@@ -32,7 +32,9 @@ thread_local bool g_countAllocations = false;
 thread_local std::size_t g_allocCount = 0;
 } // namespace
 
-void* operator new(std::size_t size)
+// The replaced operators are not inline: an inlined pair lets the compiler see free() on a pointer
+// from operator new and report -Wmismatched-new-delete in an optimized build.
+[[gnu::noinline]] void* operator new(std::size_t size)
 {
     if (g_countAllocations) {
         ++g_allocCount;
@@ -44,17 +46,17 @@ void* operator new(std::size_t size)
     return p;
 }
 
-void operator delete(void* p) noexcept
+[[gnu::noinline]] void operator delete(void* p) noexcept
 {
     std::free(p);
 }
 
-void operator delete(void* p, std::size_t) noexcept
+[[gnu::noinline]] void operator delete(void* p, std::size_t) noexcept
 {
     std::free(p);
 }
 
-void* operator new(std::size_t size, std::align_val_t al)
+[[gnu::noinline]] void* operator new(std::size_t size, std::align_val_t al)
 {
     if (g_countAllocations) {
         ++g_allocCount;
@@ -68,12 +70,12 @@ void* operator new(std::size_t size, std::align_val_t al)
     return p;
 }
 
-void operator delete(void* p, std::align_val_t) noexcept
+[[gnu::noinline]] void operator delete(void* p, std::align_val_t) noexcept
 {
     std::free(p);
 }
 
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept
+[[gnu::noinline]] void operator delete(void* p, std::size_t, std::align_val_t) noexcept
 {
     std::free(p);
 }

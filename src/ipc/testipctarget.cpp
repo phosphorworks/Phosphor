@@ -197,7 +197,28 @@ QVariantMap TestIpcTarget::dump()
         statsMap.insert(QStringLiteral("shmUploads"), static_cast<qulonglong>(s.shmUploads));
     }
 
+    QVariantMap gpuMemoryMap;
+    if (m_renderer) {
+        const GpuMemoryStats mem = m_renderer->gpuMemoryStats();
+        const auto bucket = [](const GpuMemoryStats::Bucket& b) {
+            return QVariantMap{
+                {QStringLiteral("count"), b.count},
+                {QStringLiteral("bytes"), static_cast<qulonglong>(b.bytes)},
+            };
+        };
+        gpuMemoryMap.insert(QStringLiteral("renderTargetPool"), bucket(mem.renderTargetPool));
+        gpuMemoryMap.insert(QStringLiteral("staticBlurCaches"), bucket(mem.staticBlurCaches));
+        gpuMemoryMap.insert(QStringLiteral("snapshots"), bucket(mem.snapshots));
+        gpuMemoryMap.insert(QStringLiteral("surfaceTextures"), bucket(mem.surfaceTextures));
+        gpuMemoryMap.insert(QStringLiteral("headlessSwapchains"), bucket(mem.headlessSwapchains));
+        gpuMemoryMap.insert(QStringLiteral("externalTextures"), bucket(mem.externalTextures));
+        gpuMemoryMap.insert(QStringLiteral("multipassSlots"), mem.multipassSlots);
+        gpuMemoryMap.insert(QStringLiteral("clientDmabufImports"), mem.clientDmabufImports);
+        gpuMemoryMap.insert(QStringLiteral("deferredDestroyPending"), mem.deferredDestroyPending);
+    }
+
     QVariantMap result;
+    result.insert(QStringLiteral("gpuMemory"), gpuMemoryMap);
     result.insert(QStringLiteral("socket"), QString::fromStdString(m_compositor->display().socketName()));
     result.insert(QStringLiteral("debugMode"), formatDebugModeString(m_compositor->debugRenderMode()));
     result.insert(QStringLiteral("outputs"), outputsList);

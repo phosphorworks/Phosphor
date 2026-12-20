@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <core/ShaderParamBlock.h>
 #include <core/Effects.h>
 #include <core/FramePlan.h>
 #include <core/Handle.h>
+#include <gpu/ShaderParamDecode.h>
 #include <gpu/AsyncShaderBaker.h>
 
 #include <PhosphorAnimation/AnimationShaderEffect.h>
@@ -98,15 +100,23 @@ public:
     /// Augment @p plan with custom shader draws for any active animations whose packs are ready.
     void augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan);
 
+    /// How many times the controller translated the friendly parameters of a pack for its shader. The
+    /// frames of one running animation translate once (for tests and diagnostics).
+    [[nodiscard]] std::uint64_t paramTranslationCount() const noexcept
+    {
+        return m_paramTranslationCount;
+    }
+
     /// Total custom shader draws emitted across augmented frame plans (for diagnostics and tests).
     [[nodiscard]] std::uint64_t augmentedDrawCount() const noexcept
     {
         return m_augmentedDrawCount;
     }
 
-    /// Translate friendly parameter overrides into CustomShaderDrawData customParams/customColors slots.
-    static void applyTranslatedParams(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
-                                      const QVariantMap& friendlyParams, CustomShaderDrawData& outData);
+    /// Translate friendly parameter overrides into the customParams and customColors slots of a pack.
+    /// It builds a map and allocates. The frame path takes its blocks from a cache (cachedParams).
+    [[nodiscard]] static ShaderParamBlock translateParams(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
+                                                          const QVariantMap& friendlyParams);
 
     /// True if @p effect's appliesTo metadata allows it on @p eventClass
     /// ("appearance", "geometry", "move", "desktop", "strip", "tab").
@@ -128,6 +138,8 @@ private:
     {
         PhosphorAnimationShaders::AnimationShaderEffect effect;
         QVariantMap friendlyParams;
+        /// friendlyParams translated for the shader, decoded when the pack resolves.
+        ShaderParamBlock params;
         std::uint64_t programId = 0;
         std::uint64_t programGeneration = 0;
     };
@@ -163,6 +175,22 @@ private:
     std::unordered_map<ViewId, ViewRuleOverrides> m_viewRuleOverrides;
     std::unordered_map<ViewId, ViewRuleOverrides> m_closingRuleOverrides;
     std::uint64_t m_augmentedDrawCount = 0;
+
+    /// One translated parameter set. The pack of an animated draw resolves again in each frame, with
+    /// the same effect, parameters and program, so a few entries serve every running animation.
+    struct ParamCacheEntry
+    {
+        QString effectId;
+        QVariantMap friendlyParams;
+        std::uint64_t generation = 0;
+        ShaderParamBlock block;
+    };
+    static constexpr std::size_t kParamCacheCapacity = 16;
+    [[nodiscard]] ShaderParamBlock cachedParams(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
+                                                const QVariantMap& friendlyParams, std::uint64_t generation);
+    std::vector<ParamCacheEntry> m_paramCache;
+    std::size_t m_paramCacheNext = 0;
+    std::uint64_t m_paramTranslationCount = 0;
 };
 
 } // namespace Phosphor

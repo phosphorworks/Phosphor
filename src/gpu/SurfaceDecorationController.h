@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <core/ShaderParamBlock.h>
 #include <core/FramePlan.h>
 #include <core/Handle.h>
+#include <gpu/ShaderParamDecode.h>
 #include <gpu/AsyncShaderBaker.h>
 #include <gpu/SsdChromeCache.h>
 
@@ -178,6 +180,13 @@ public:
         return m_chainResolveCount;
     }
 
+    /// How many times the controller translated the friendly parameters of a stage for its shader.
+    /// It does so when a chain resolves. A frame with no change translates none (for tests and diagnostics).
+    [[nodiscard]] std::uint64_t paramTranslationCount() const noexcept
+    {
+        return m_paramTranslationCount;
+    }
+
     /// Record user or surface activity at @p nowNs to reset the pause-when-idle timer.
     void notifyActivity(std::uint64_t nowNs) noexcept;
 
@@ -191,9 +200,10 @@ public:
     [[nodiscard]] bool captureDecoratedComposite(Compositor& compositor, ViewId viewId, SnapshotCaptureFlags flags,
                                                  SnapshotCaptureResult& outResult);
 
-    /// Translate friendly parameter overrides into CustomShaderDrawData customParams/customColors slots.
-    static void applyTranslatedParams(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
-                                      const QVariantMap& friendlyParams, CustomShaderDrawData& outData);
+    /// Translate friendly parameter overrides into the customParams and customColors slots of a stage.
+    /// It builds a map and allocates, so call it when a stage resolves, never per frame.
+    [[nodiscard]] static ShaderParamBlock translateParams(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
+                                                          const QVariantMap& friendlyParams);
 
     /// Diagnostic counters for tests and telemetry.
     [[nodiscard]] std::uint64_t augmentedChainCount() const noexcept
@@ -234,6 +244,10 @@ private:
     {
         PhosphorSurfaceShaders::SurfaceShaderEffect effect;
         QVariantMap friendlyParams;
+        /// friendlyParams translated for the shader, decoded once when the stage resolves.
+        ShaderParamBlock params;
+        /// The textures that the pack metadata declares, for uTexture1..3.
+        std::array<PackTextureRef, 3> textures;
         std::uint64_t programId = 0;
         std::uint64_t programGeneration = 0;
         std::uint64_t sharedBackdropProgramId = 0;
@@ -354,7 +368,7 @@ private:
     [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept;
     [[nodiscard]] std::uint64_t computeViewContentFingerprint(const Compositor& compositor,
                                                               ViewId viewId) const noexcept;
-    void bindPackUserTextures(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect, CustomShaderDrawData& outData);
+    void bindPackUserTextures(const ResolvedStage& stage, CustomShaderDrawData& outData);
     void populateStageCustomDraw(const Compositor& compositor, ViewId viewId, const ResolvedStage& stage,
                                  std::size_t stageIndex, const RectI& canvasPx, const RectI& framePx,
                                  const OutputFramePlan& outputPlan, double timeSec, float timeDeltaSec,
@@ -409,6 +423,7 @@ private:
     std::unordered_map<ViewId, ShaderLiftTier> m_lastViewLiftTier;
     std::unordered_map<ViewId, ResolvedChainCacheEntry> m_resolvedChains;
     std::uint64_t m_chainResolveCount = 0;
+    std::uint64_t m_paramTranslationCount = 0;
     std::unordered_map<ViewId, bool> m_tickTiled; ///< Compositor::isViewTiled() of each mapped view, per tick
 
     double m_lastPointerX = 0.0;

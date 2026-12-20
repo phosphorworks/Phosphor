@@ -3,7 +3,38 @@
 
 #include <gpu/RenderTargetPool.h>
 
+#include <algorithm>
+
 namespace Phosphor {
+
+std::uint64_t estimatedTextureBytes(const QSize& size, QRhiTexture::Format format) noexcept
+{
+    if (size.width() <= 0 || size.height() <= 0) {
+        return 0;
+    }
+    std::uint64_t bytesPerPixel = 4;
+    switch (format) {
+    case QRhiTexture::R8:
+    case QRhiTexture::RED_OR_ALPHA8:
+        bytesPerPixel = 1;
+        break;
+    case QRhiTexture::RG8:
+    case QRhiTexture::R16:
+    case QRhiTexture::R16F:
+    case QRhiTexture::D16:
+        bytesPerPixel = 2;
+        break;
+    case QRhiTexture::RGBA16F:
+        bytesPerPixel = 8;
+        break;
+    case QRhiTexture::RGBA32F:
+        bytesPerPixel = 16;
+        break;
+    default:
+        break;
+    }
+    return static_cast<std::uint64_t>(size.width()) * static_cast<std::uint64_t>(size.height()) * bytesPerPixel;
+}
 
 void RenderTargetPool::retireEntryResources(PooledRenderTarget& entry, std::uint64_t frameSerial,
                                             DeferredDestroyQueue* deferredDestroy, RetireTextureCallback retireCb,
@@ -127,6 +158,7 @@ PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhi
             && entry->preserveContents == preserveContents && entry->withDepth == withDepth) {
             entry->inUse = true;
             entry->lastUsedFrame = frameSerial;
+            entry->lastUsedMs = m_nowMs;
             return entry.get();
         }
     }
@@ -140,6 +172,7 @@ PooledRenderTarget* RenderTargetPool::acquire(QRhi* rhi, const QSize& size, QRhi
 
     entry->inUse = true;
     entry->lastUsedFrame = frameSerial;
+    entry->lastUsedMs = m_nowMs;
     PooledRenderTarget* const ptr = entry.get();
     m_targets.push_back(std::move(entry));
     return ptr;
@@ -163,6 +196,7 @@ PooledRenderTarget* RenderTargetPool::acquireKeyed(QRhi* rhi, OffscreenCacheKey 
             && entry->preserveContents == preserveContents && entry->withDepth == withDepth) {
             entry->inUse = true;
             entry->lastUsedFrame = frameSerial;
+            entry->lastUsedMs = m_nowMs;
             return entry.get();
         }
     }
@@ -176,6 +210,7 @@ PooledRenderTarget* RenderTargetPool::acquireKeyed(QRhi* rhi, OffscreenCacheKey 
             }
             entry->inUse = true;
             entry->lastUsedFrame = frameSerial;
+            entry->lastUsedMs = m_nowMs;
             return entry.get();
         }
     }
@@ -190,6 +225,7 @@ PooledRenderTarget* RenderTargetPool::acquireKeyed(QRhi* rhi, OffscreenCacheKey 
 
     entry->inUse = true;
     entry->lastUsedFrame = frameSerial;
+    entry->lastUsedMs = m_nowMs;
     PooledRenderTarget* const ptr = entry.get();
     m_targets.push_back(std::move(entry));
     return ptr;
@@ -215,6 +251,47 @@ void RenderTargetPool::endFrame(std::uint64_t frameSerial, std::uint64_t maxIdle
         }
     }
     m_targets.resize(write);
+}
+
+std::size_t RenderTargetPool::expireIdle(std::uint32_t nowMs, std::uint32_t maxIdleMs, std::uint64_t frameSerial,
+                                         std::span<const OutputSceneFrame> lastSceneFrames,
+                                         DeferredDestroyQueue* deferredDestroy, RetireTextureCallback retireCb,
+                                         void* retireUserData)
+{
+    // A target of the last scene frame of an output is still current: the next frame of that output
+    // can sample it again. With no scene frame on record, only the idle time counts.
+    const auto isCurrent = [&](const PooledRenderTarget& entry) {
+        return std::any_of(lastSceneFrames.begin(), lastSceneFrames.end(), [&](const OutputSceneFrame& scene) {
+            // A keyed target is the cache of one node on one output. It is current when the last
+            // scene frame of its output used it, and also when a later frame did (">="): the only
+            // later user is a capture of the same output, which draws the same scene, so the next
+            // scene frame takes the target back as it is. "==" would retire it and make the next
+            // frame render the node again for nothing.
+            // An unkeyed target is current only for the exact frame that used it: a target of a
+            // frame between two scene frames, or of a capture after them, has no user left.
+            return entry.cacheKey.isValid()
+                ? scene.output == entry.cacheKey.output && entry.lastUsedFrame >= scene.frameSerial
+                : entry.lastUsedFrame == scene.frameSerial;
+        });
+    };
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < m_targets.size(); ++i) {
+        PooledRenderTarget& entry = *m_targets[i];
+        const bool usedByLastFrame = isCurrent(entry);
+        const bool idleTooLong = static_cast<std::uint32_t>(nowMs - entry.lastUsedMs) > maxIdleMs;
+        if (!entry.inUse && !usedByLastFrame && idleTooLong) {
+            retireEntryResources(entry, frameSerial, deferredDestroy, retireCb, retireUserData);
+            m_targets[i].reset();
+        } else {
+            if (write != i) {
+                m_targets[write] = std::move(m_targets[i]);
+            }
+            ++write;
+        }
+    }
+    const std::size_t retired = m_targets.size() - write;
+    m_targets.resize(write);
+    return retired;
 }
 
 void RenderTargetPool::evictUnusedDepthTargets(std::uint64_t frameSerial, DeferredDestroyQueue* deferredDestroy,
@@ -245,6 +322,21 @@ void RenderTargetPool::clear(RetireTextureCallback retireCb, void* retireUserDat
         }
     }
     m_targets.clear();
+}
+
+std::uint64_t RenderTargetPool::estimatedBytes() const noexcept
+{
+    std::uint64_t bytes = 0;
+    for (const auto& entry : m_targets) {
+        if (!entry || !entry->texture) {
+            continue;
+        }
+        bytes += estimatedTextureBytes(entry->pixelSize, entry->format);
+        if (entry->depthStencil) {
+            bytes += estimatedTextureBytes(entry->pixelSize, QRhiTexture::D24S8);
+        }
+    }
+    return bytes;
 }
 
 std::size_t RenderTargetPool::depthAttachmentCount() const noexcept

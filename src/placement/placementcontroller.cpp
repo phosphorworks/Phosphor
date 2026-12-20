@@ -943,6 +943,9 @@ void PlacementController::stop()
         }
     }
     m_liveViews.clear();
+    // No observer erases these rows after stop(), so they go now.
+    m_viewIdTexts.clear();
+    m_outputNameTexts.clear();
     m_viewLastScreen.clear();
     m_pendingEngineScreen.clear();
     m_floatingViews.clear();
@@ -2182,15 +2185,43 @@ ViewId PlacementController::resolveViewByWindowId(const QString& windowId) const
 
 QString PlacementController::canonicalIdForView(const ViewCold& vc) const
 {
-    const QString stableId = utf8ToQString(vc.stableId);
+    return canonicalIdFromTexts(utf8ToQString(vc.stableId), utf8ToQString(vc.appId));
+}
+
+const QString& PlacementController::idText(IdText& cache, std::string_view utf8) const
+{
+    if (cache.utf8 != utf8 || (cache.text.isNull() && !utf8.empty())) {
+        cache.utf8.assign(utf8);
+        cache.text = utf8ToQString(utf8);
+        ++m_idTextConversions;
+    }
+    return cache.text;
+}
+
+QString PlacementController::canonicalIdFromTexts(const QString& stableId, const QString& appId,
+                                                  CompositeIdCache* compositeCache) const
+{
     if (m_runtime && m_runtime->windowTracker()) {
         const QString shadow = m_runtime->windowTracker()->shadowWindowId(stableId);
         if (shadow.contains(QLatin1Char('|'))) {
             return shadow;
         }
     }
-    const QString appId = utf8ToQString(vc.appId);
+    if (compositeCache) {
+        return compositeCache->get(stableId, appId);
+    }
     return appId.isEmpty() ? stableId : PhosphorIdentity::WindowId::buildCompositeId(appId, stableId);
+}
+
+const QString& CompositeIdCache::get(const QString& stable, const QString& app)
+{
+    if (!valid || stableId != stable || appId != app) {
+        stableId = stable;
+        appId = app;
+        composite = app.isEmpty() ? stable : PhosphorIdentity::WindowId::buildCompositeId(app, stable);
+        valid = true;
+    }
+    return composite;
 }
 
 QString PlacementController::canonicalIdForView(ViewId id) const
@@ -2265,7 +2296,15 @@ bool PlacementController::isViewManagedByPlacement(ViewId id) const
     if (!vh || !vc || vh->floating) {
         return false;
     }
-    const QString canonicalId = canonicalIdForView(*vc);
+    // The frame path asks this for each mapped view, so it takes the QString ids from the caches.
+    // Only a view that the controller tracks as live gets a cache row: handleViewDestroyed() erases
+    // the row, and a query for a view on its way out (a script hook can make one) must not add it
+    // again.
+    ViewIdTexts scratch;
+    ViewIdTexts& texts = m_liveViews.contains(id.raw) ? m_viewIdTexts[id] : scratch;
+    const QString& stableId = idText(texts.stableId, vc->stableId);
+    const QString& appId = idText(texts.appId, vc->appId);
+    const QString canonicalId = canonicalIdFromTexts(stableId, appId, &texts.composite);
     if (m_tilingHandler && !canonicalId.isEmpty() && m_tilingHandler->isWindowTiled(canonicalId)) {
         return true;
     }
@@ -2274,7 +2313,11 @@ bool PlacementController::isViewManagedByPlacement(ViewId id) const
             return true;
         }
     }
-    return isManagedScreen(screenIdForView(id));
+    const OutputCold* const oc = m_compositor->outputs().cold(vh->output);
+    if (!oc) {
+        return isManagedScreen(QString());
+    }
+    return isManagedScreen(PhosphorScreens::ScreenIdentity::idForName(idText(m_outputNameTexts[vh->output], oc->name)));
 }
 
 bool PlacementController::scrollAxisVerticalForScreen(const QString& screenId) const
@@ -3066,6 +3109,7 @@ void PlacementController::handleOutputRemoved(OutputId id)
         m_overlayManager->onOutputRemoved(id);
     }
     m_host.notifyOutputRemoved(id);
+    m_outputNameTexts.erase(id);
     Q_EMIT outputRemoved(id);
 }
 
@@ -3161,6 +3205,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
 void PlacementController::handleViewDestroyed(ViewId id)
 {
     handleViewUnmapped(id);
+    m_viewIdTexts.erase(id);
 }
 
 void PlacementController::handleViewGeometryChanged(ViewId id, const RectI& geometry)

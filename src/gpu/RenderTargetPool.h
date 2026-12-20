@@ -12,9 +12,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace Phosphor {
+
+/// Estimated bytes of one mip level of a @p size texture in @p format. An unknown format counts 4 bytes a pixel.
+[[nodiscard]] std::uint64_t estimatedTextureBytes(const QSize& size, QRhiTexture::Format format) noexcept;
 
 /// Per-(node, output) cache key for mixed-DPI multi-monitor offscreen transformer targets (workspace#116).
 struct OffscreenCacheKey
@@ -51,6 +55,8 @@ struct PooledRenderTarget
     bool preserveContents = false;
     bool withDepth = false;
     std::uint64_t lastUsedFrame = 0;
+    /// The pool clock (setNowMs) at the last acquire. It wraps, so compare by unsigned difference.
+    std::uint32_t lastUsedMs = 0;
 };
 
 class RenderTargetPool
@@ -88,6 +94,34 @@ public:
                   DeferredDestroyQueue* deferredDestroy = nullptr, RetireTextureCallback retireCb = nullptr,
                   void* retireUserData = nullptr);
 
+    /// Tell the pool the time of the tick that is about to acquire targets (a wrapping millisecond clock).
+    void setNowMs(std::uint32_t nowMs) noexcept
+    {
+        m_nowMs = nowMs;
+    }
+
+    /// The serial of the last scene frame that an output rendered. A capture also moves the frame
+    /// serial of the renderer, so the serial alone does not say which targets the scene still uses.
+    struct OutputSceneFrame
+    {
+        OutputId output;
+        std::uint64_t frameSerial = 0;
+    };
+
+    /// Retire the targets that no output still uses and that are unused for more than @p maxIdleMs.
+    /// endFrame() counts rendered frames, so it trims nothing while no frame renders: an idle
+    /// compositor calls this from the ticks that render nothing. Returns how many it retired.
+    ///
+    /// A target is still in use when the last scene frame of an output used it, because the next
+    /// frame of that output samples it again. A keyed target answers to the last scene frame of its
+    /// own output. An unkeyed target is in use only when the last scene frame of some output is the
+    /// frame that used it.
+    /// @p frameSerial stamps the retired resources for the deferred destroy.
+    std::size_t expireIdle(std::uint32_t nowMs, std::uint32_t maxIdleMs, std::uint64_t frameSerial,
+                           std::span<const OutputSceneFrame> lastSceneFrames,
+                           DeferredDestroyQueue* deferredDestroy = nullptr, RetireTextureCallback retireCb = nullptr,
+                           void* retireUserData = nullptr);
+
     /// Retire all idle depth-attached pooled targets immediately (for direct scanout or idle transitions).
     void evictUnusedDepthTargets(std::uint64_t frameSerial, DeferredDestroyQueue* deferredDestroy = nullptr,
                                  RetireTextureCallback retireCb = nullptr, void* retireUserData = nullptr);
@@ -99,6 +133,8 @@ public:
         return m_targets.size();
     }
 
+    /// Estimated bytes of the color textures and depth buffers of every entry.
+    [[nodiscard]] std::uint64_t estimatedBytes() const noexcept;
     [[nodiscard]] std::size_t depthAttachmentCount() const noexcept;
     [[nodiscard]] std::size_t keyedCount() const noexcept;
     [[nodiscard]] bool hasKeyedTarget(OffscreenCacheKey key) const noexcept;
@@ -118,6 +154,7 @@ private:
 
     std::vector<std::unique_ptr<PooledRenderTarget>> m_targets;
     std::uint32_t m_nextId = 1;
+    std::uint32_t m_nowMs = 0;
     std::uint64_t m_allocationCount = 0;
 };
 

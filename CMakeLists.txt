@@ -174,6 +174,7 @@ add_library(phosphor_core STATIC
     src/core/Visibility.h
     src/core/visibility.cpp
     src/core/FramePlan.h
+    src/core/ShaderParamBlock.h
     src/core/frameplan.cpp
     src/core/Input.h
     src/core/CursorTheme.h
@@ -510,6 +511,8 @@ endif()
 add_library(phosphor_gpu STATIC
     src/gpu/AsyncShaderBaker.h
     src/gpu/asyncshaderbaker.cpp
+    src/gpu/ShaderParamDecode.h
+    src/gpu/shaderparamdecode.cpp
     src/gpu/CustomShaderRenderer.h
     src/gpu/customshaderrenderer.cpp
     src/gpu/GpuDevice.h

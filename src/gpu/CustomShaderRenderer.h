@@ -184,6 +184,12 @@ public:
         return m_pipelineCacheMisses;
     }
 
+    /// How many multipass shader instances hold buffers now (for diagnostics and tests).
+    [[nodiscard]] std::size_t multipassSlotCount() const noexcept
+    {
+        return m_multipassSlots.size();
+    }
+
 private:
     struct GridMesh
     {

@@ -30,6 +30,26 @@ namespace Phosphor {
 
 class Compositor;
 
+/// What the renderer holds on the GPU, by owner. The bytes are an estimate from size and format, so they
+/// leave out row padding and mip levels. Client buffers belong to the clients and count as imports only.
+struct GpuMemoryStats
+{
+    struct Bucket
+    {
+        std::uint32_t count = 0;
+        std::uint64_t bytes = 0;
+    };
+    Bucket renderTargetPool; ///< Pooled offscreen targets with their depth buffers
+    Bucket staticBlurCaches; ///< The unblurred and blurred backdrop of each output
+    Bucket snapshots; ///< Frozen textures of closing and animated views
+    Bucket surfaceTextures; ///< Uploaded wl_shm client content
+    Bucket headlessSwapchains; ///< Images and depth buffers of headless outputs
+    Bucket externalTextures; ///< Textures that other owners registered (decoration chain caches among them)
+    std::uint32_t multipassSlots = 0; ///< Live multipass shader instances (their buffers are not counted)
+    std::uint32_t clientDmabufImports = 0;
+    std::uint32_t deferredDestroyPending = 0;
+};
+
 struct RendererStats
 {
     std::uint64_t framesRendered = 0;
@@ -324,6 +344,9 @@ public:
     {
         return m_stats;
     }
+
+    /// Count what the renderer holds on the GPU now (for the test dump and for memory profiles).
+    [[nodiscard]] GpuMemoryStats gpuMemoryStats() const;
 
     void resetStats() noexcept
     {
@@ -696,6 +719,9 @@ private:
     std::vector<BufferId> m_frameDmabufScratch;
     std::vector<AcquiredTarget> m_acquiredTargetsScratch;
     std::vector<std::size_t> m_presentedPassIndicesScratch;
+    /// The serial of the last scene frame of each output. A capture moves m_frameSerial too, so this
+    /// is what tells the idle trim which pooled targets the scene still uses.
+    std::vector<RenderTargetPool::OutputSceneFrame> m_lastSceneFrames;
 
     QShader m_quadVert;
     QShader m_quadFrag;

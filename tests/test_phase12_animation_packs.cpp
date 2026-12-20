@@ -489,6 +489,17 @@ private Q_SLOTS:
         const QColor focusPx = focusImg.pixelColor(100, 70);
         QVERIFY2(focusPx.red() > 80,
                  qPrintable(QStringLiteral("Expected orange focus reveal pixel, got r=%1").arg(focusPx.red())));
+        // The next frames of the same animation draw the pack again and translate its parameters no
+        // more: the translation builds a QVariantMap, and it ran for each animated draw of each frame.
+        const std::uint64_t translations = controller.paramTranslationCount();
+        QVERIFY(translations >= 1);
+        const std::uint64_t drawsMidFocus = controller.augmentedDrawCount();
+        for (std::uint32_t frame = 0; frame < 3; ++frame) {
+            advanceSim(comp, simNs, 16);
+            QCOMPARE(renderer.renderFrame(comp, 17 + frame, true), std::uint32_t{1});
+        }
+        QVERIFY(controller.augmentedDrawCount() >= drawsMidFocus + 3);
+        QCOMPARE(controller.paramTranslationCount(), translations);
         advanceSim(comp, simNs, 400);
 
         // 2. Minimize with genie (40x40 geometryGrid + iIconRect + unclipped funnel on partial-damage frames).
