@@ -26,6 +26,7 @@
 #include <qpa/PhosphorPlatformIntegration.h>
 #include <scripting/PluginHost.h>
 #include <session/SessionManager.h>
+#include <session/TestSessionBus.h>
 #include <xwayland/XwaylandManager.h>
 
 #include <PhosphorIpc/IpcRouter.h>
@@ -258,6 +259,30 @@ int main(int argc, char* argv[])
         qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("phosphor"));
     }
 
+    // Refuse a bus before QGuiApplication exists, so that no Qt plugin connects to it first.
+    if (Phosphor::argumentsRequestTestSessionBus(argc, argv)) {
+        const QString busAddress = qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+        switch (Phosphor::classifyTestSessionBus(busAddress, Phosphor::userSessionBusPaths(),
+                                                 qEnvironmentVariable(Phosphor::kPrivateSessionBusEnv))) {
+        case Phosphor::TestSessionBusVerdict::Private:
+            break;
+        case Phosphor::TestSessionBusVerdict::Unset:
+            QTextStream(stderr) << "--test-mode --session-bus needs a private session bus, but "
+                                   "DBUS_SESSION_BUS_ADDRESS is unset\n";
+            return 1;
+        case Phosphor::TestSessionBusVerdict::UserBus:
+            QTextStream(stderr) << "--test-mode --session-bus refuses the user's own session bus (" << busAddress
+                                << "). Start a private bus, for example with dbus-run-session, and set "
+                                << Phosphor::kPrivateSessionBusEnv << " to its address\n";
+            return 1;
+        case Phosphor::TestSessionBusVerdict::Unconfirmed:
+            QTextStream(stderr) << "--test-mode --session-bus cannot tell that " << busAddress
+                                << " is a private bus. Set " << Phosphor::kPrivateSessionBusEnv
+                                << " to the same address to confirm it\n";
+            return 1;
+        }
+    }
+
     QGuiApplication app(argc, argv);
     if (injectedPhosphorQpa) {
         qunsetenv("QT_QPA_PLATFORM");
@@ -288,8 +313,21 @@ int main(int argc, char* argv[])
                                          QStringLiteral("Print the bound Wayland socket name to stdout once ready."));
     QCommandLineOption printIpcSocketOption(QStringLiteral("print-ipc-socket"),
                                             QStringLiteral("Print the bound IPC socket path to stdout once ready."));
-    QCommandLineOption testModeOption(QStringLiteral("test-mode"),
-                                      QStringLiteral("Register the test-only IPC target (test.capture, test.dump)."));
+    QCommandLineOption testModeOption(
+        QStringLiteral("test-mode"),
+        QStringLiteral("Register the test-only IPC target (test.capture, test.dump). Without a config file, test "
+                       "mode also turns window animations off (see --animations). By default, test mode does not "
+                       "publish the placement D-Bus API (see --session-bus)."));
+    QCommandLineOption sessionBusOption(
+        QStringLiteral("session-bus"),
+        QStringLiteral("With --test-mode, publish the placement D-Bus API (org.phosphor_works.Placement) on the "
+                       "session bus. Phosphor refuses it when DBUS_SESSION_BUS_ADDRESS is unset or names the "
+                       "user's own bus ($XDG_RUNTIME_DIR/bus or /run/user/UID/bus). An abstract, tcp or "
+                       "/tmp/dbus-* address also needs PHOSPHOR_PRIVATE_SESSION_BUS set to the same address. "
+                       "Normal sessions always publish the API."));
+    QCommandLineOption animationsOption(
+        QStringLiteral("animations"),
+        QStringLiteral("With --test-mode and no config file, keep window animations on."));
     QCommandLineOption vulkanValidationOption(
         QStringLiteral("vulkan-validation"),
         QStringLiteral("Load the Vulkan validation layers (default: off; PHOSPHOR_VULKAN_VALIDATION=1 also "
@@ -346,6 +384,8 @@ int main(int argc, char* argv[])
     parser.addOption(printSocketOption);
     parser.addOption(printIpcSocketOption);
     parser.addOption(testModeOption);
+    parser.addOption(sessionBusOption);
+    parser.addOption(animationsOption);
     parser.addOption(vulkanValidationOption);
     parser.addOption(debugModeOption);
     parser.addOption(nullRhiOption);
@@ -364,11 +404,17 @@ int main(int argc, char* argv[])
     parser.addOption(decorationModeOption);
     parser.process(app);
 
+    const bool testMode = parser.isSet(testModeOption);
+    if (!testMode && (parser.isSet(sessionBusOption) || parser.isSet(animationsOption))) {
+        QTextStream(stderr) << "Warning: --session-bus and --animations work only with --test-mode, so Phosphor "
+                               "ignores them\n";
+    }
+
     QString backendName = parser.value(backendOption).trimmed().toLower();
     if (backendName.isEmpty()) {
         if (!qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
             backendName = QStringLiteral("wayland");
-        } else if (!parser.isSet(testModeOption) && parser.values(outputOption).isEmpty()
+        } else if (!testMode && parser.values(outputOption).isEmpty()
                    && (!qEnvironmentVariableIsEmpty("XDG_VTNR") || !qEnvironmentVariableIsEmpty("SEATD_SOCK"))) {
             backendName = QStringLiteral("drm");
         } else {
@@ -545,7 +591,7 @@ int main(int argc, char* argv[])
         &handleOutputRemoved,
         &handleSurfaceDestroyed,
     });
-    compositor.setTestMode(parser.isSet(testModeOption));
+    compositor.setTestMode(testMode);
     compositor.setDebugRenderMode(initialDebugMode);
     compositor.setFocusPolicy(focusPolicy);
     compositor.setRenderCompatibilityConfig(configManager.data().render);
@@ -592,8 +638,7 @@ int main(int argc, char* argv[])
     const QString waylandDisplayName = QString::fromUtf8(compositor.display().socketName().c_str());
     const QString ipcSocketPath = resolveIpcSocketPath(waylandDisplayName);
 
-    const bool fullSession =
-        parser.isSet(sessionOption) || (backendName == QLatin1String("drm") && !parser.isSet(testModeOption));
+    const bool fullSession = parser.isSet(sessionOption) || (backendName == QLatin1String("drm") && !testMode);
     Phosphor::SessionManagerOptions sessionOpts;
     sessionOpts.waylandDisplay = waylandDisplayName;
     sessionOpts.ipcSocketPath = ipcSocketPath;
@@ -629,11 +674,9 @@ int main(int argc, char* argv[])
 
     // Apply loaded JSON config, then re-apply explicit CLI flags so CLI wins at startup.
     configManager.applyTo(compositor, startXwayland ? &xwaylandManager : nullptr, &sessionManager);
-    if (parser.isSet(testModeOption) && configManager.usingDefaults()) {
-        Phosphor::EffectsConfig fx = compositor.effectsConfig();
-        fx.animationsEnabled = false;
-        compositor.setEffectsConfig(fx);
-    }
+    // Test mode with no config file turns animations off, so that a test sees each window at its final geometry.
+    // Every later effects config (config.reload, the placement engine's settings) keeps them off.
+    compositor.setAnimationsForcedOff(testMode && configManager.usingDefaults() && !parser.isSet(animationsOption));
     if (hasDecorationModeOverride) {
         compositor.setDecorationMode(cliDecorationMode);
     }
@@ -675,7 +718,7 @@ int main(int argc, char* argv[])
     };
 
     Phosphor::PlacementControllerOptions placementOpts;
-    placementOpts.registerOnSessionBus = !parser.isSet(testModeOption);
+    placementOpts.registerOnSessionBus = !testMode || parser.isSet(sessionBusOption);
     placementOpts.gpuDevice = &gpuDevice;
     placementOpts.renderer = &renderer;
     Phosphor::PlacementController placementController(&compositor, placementOpts);
@@ -684,11 +727,6 @@ int main(int argc, char* argv[])
     }
     if (configManager.data().hasTabIndicatorConfig) {
         compositor.setTabIndicatorConfig(configManager.data().tabIndicator);
-    }
-    if (parser.isSet(testModeOption) && configManager.usingDefaults()) {
-        Phosphor::EffectsConfig fx = compositor.effectsConfig();
-        fx.animationsEnabled = false;
-        compositor.setEffectsConfig(fx);
     }
 
     Phosphor::PluginHost pluginHost(&compositor);
@@ -721,6 +759,7 @@ int main(int argc, char* argv[])
                                             &sessionManager, &ipcRouter);
     Phosphor::EffectsIpcTarget effectsIpcTarget(&compositor, &ipcRouter);
     effectsIpcTarget.setPlacementController(&placementController);
+    configIpcTarget.setPlacementController(&placementController);
     Phosphor::AccessibilityIpcTarget accessibilityIpcTarget(&compositor, &ipcRouter);
     Phosphor::InputIpcTarget inputIpcTarget(&compositor, &ipcRouter);
     Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
@@ -824,7 +863,7 @@ int main(int argc, char* argv[])
     (void)ipcRouter.registerTarget(QStringLiteral("input"), &inputIpcTarget);
 
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
-    if (parser.isSet(testModeOption)) {
+    if (testMode) {
         testIpcTarget = std::make_unique<Phosphor::TestIpcTarget>(&compositor, &gpuDevice, &renderer, monotonicNowMs);
         (void)ipcRouter.registerTarget(QStringLiteral("test"), testIpcTarget.get());
     }

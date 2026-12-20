@@ -61,6 +61,25 @@ Explicit CLI flags override loaded configuration values at startup. `SessionMana
 and `idleDpmsTimeoutSec` through internal `ExtIdleGlobal` watchers (0 disables a timer), and `config.list` and
 `session.status` expose both values.
 
+## Placement engine settings
+
+The placement engine keeps its settings in a second file, `$XDG_CONFIG_HOME/phosphor-works/phosphor/config.json`. These
+settings control snapping, tiling, scrolling, gaps and layouts. While the engine runs, `config.list` and
+`config.diagnostics` give the path of this file as `engineConfigPath`.
+
+Snapping takes precedence over tiling. A screen with no layout assignment of its own uses snapping while
+`Snapping.Enabled` is `true`, which is the default. To tile every screen by default, turn snapping off and turn tiling
+on:
+
+```json
+{
+  "Snapping": { "Enabled": false },
+  "Tiling": { "Enabled": true }
+}
+```
+
+To tile some screens only, keep snapping on and assign a tiling layout to those screens.
+
 ## IPC targets
 
 Phosphor registers three session and configuration targets on `IpcRouter` alongside `outputs`, `windows`, `workspaces`,
@@ -73,7 +92,34 @@ and `placement`.
 | `binds` | `list`, `reload` | `reloaded` |
 
 Call `config.reload` or `binds.reload` to reload the JSON file live. Both targets broadcast their `reloaded` event after
-reapplying the active configuration.
+reapplying the active configuration. `config.reload` also reloads the placement engine settings file. An engine setting
+that changed in the last 500 ms and is not saved yet keeps its new value.
+
+## Test mode
+
+`--test-mode` registers the `test` IPC target for test harnesses: `test.capture`, `test.dump`, `test.setDebugMode`,
+and `test.renderNow`. Test mode also changes two defaults, so that a test does not depend on animation timing or
+touch the user's desktop:
+
+- Without a config file, test mode keeps window animations off, also after `config.reload` and placement setting
+  changes. Pass `--animations` to keep them on.
+- By default, test mode does not publish the placement D-Bus API (`org.phosphor_works.Placement`). A desktop daemon
+  can already own that name on the user's session bus. Pass `--session-bus` to publish the API on a private session
+  bus, such as the bus of a nested test session. Shells such as Lambent read placement state only over this API.
+
+With `--session-bus`, Phosphor checks `DBUS_SESSION_BUS_ADDRESS` before it connects to any bus. It exits when it
+refuses the address:
+
+| `DBUS_SESSION_BUS_ADDRESS` | Result |
+| --- | --- |
+| Unset | Refused |
+| A path that is the same socket as `$XDG_RUNTIME_DIR/bus` or `/run/user/UID/bus`, also through a symbolic link | Refused |
+| `unix:abstract=`, `tcp:`, another transport, or a path under `/tmp/dbus-` | Refused, unless `PHOSPHOR_PRIVATE_SESSION_BUS` has the same address |
+| Another `unix:path=` socket | Accepted |
+
+A bus of `dbus-launch` can have any address of the third row, so a harness confirms its own bus in
+`PHOSPHOR_PRIVATE_SESSION_BUS`. Without `--test-mode`, Phosphor ignores `--session-bus` and `--animations` and prints a
+warning.
 
 ## Server-side decorations
 

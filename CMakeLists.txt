@@ -708,6 +708,8 @@ add_library(phosphor_session STATIC
     src/config/phosphorconfig.cpp
     src/session/SessionManager.h
     src/session/sessionmanager.cpp
+    src/session/TestSessionBus.h
+    src/session/testsessionbus.cpp
 )
 
 target_link_libraries(phosphor_session

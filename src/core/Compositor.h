@@ -1812,6 +1812,12 @@ public:
     {
         return m_effectsConfig;
     }
+    /// Keep window animations off whatever an effects config asks for (test mode without --animations).
+    void setAnimationsForcedOff(bool forcedOff);
+    [[nodiscard]] bool animationsForcedOff() const noexcept
+    {
+        return m_animationsForcedOff;
+    }
 
     /// Per-namespace layer-shell rules (overview backdrop placement and hide-in-overview).
     void setLayerRules(std::vector<LayerRule> rules);
@@ -2783,6 +2789,7 @@ private:
     std::uint64_t m_legSeedCounter = 1;
     bool m_focusAnimationEnabled = false;
     bool m_heldMoveAnimationEnabled = false;
+    bool m_animationsForcedOff = false;
     [[nodiscard]] float nextLegSeed() noexcept;
     std::uint64_t m_staticBackdropRevision = 1;
     std::array<std::uint32_t, 8> m_ssdConsumedButtons{};
