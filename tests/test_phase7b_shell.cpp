@@ -107,7 +107,7 @@ struct ScopedTestEnv
         setOrUnset("DBUS_SESSION_BUS_ADDRESS", nullptr);
         setOrUnset("DISPLAY", nullptr);
         setOrUnset("PHOSPHOR_SOCKET", nullptr);
-        setOrUnset("PHOSPHOR_VK_VALIDATION", nullptr);
+        setOrUnset("PHOSPHOR_VULKAN_VALIDATION", nullptr);
     }
 
     ~ScopedTestEnv()

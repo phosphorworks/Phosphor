@@ -11,6 +11,7 @@
 
 #include "cursor-shape-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <fcntl.h>
@@ -392,6 +393,7 @@ private Q_SLOTS:
     void outputSpecFlagsAndResizeOutputRegressions();
     void nestedPhosphorInsideHostPhosphorEndToEnd();
     void nestedHarnessScriptsCaptureAndDump();
+    void headlessFrameClockRunsAtTheOutputRefreshRate();
     void nestedWaylandCursorShapeAndHardwareCursor();
     void nestedShortcutsInhibitPointerConstraintsRelativeAndClipboard();
 
@@ -533,8 +535,8 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     nestedProc.setProcessEnvironment(env);
     nestedProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
                      {QStringLiteral("--backend=wayland"), QStringLiteral("--output"), QStringLiteral("200x160"),
-                      QStringLiteral("--test-mode"), QStringLiteral("--print-socket"),
-                      QStringLiteral("--print-ipc-socket")});
+                      QStringLiteral("--test-mode"), QStringLiteral("--vulkan-validation"),
+                      QStringLiteral("--print-socket"), QStringLiteral("--print-ipc-socket")});
     QVERIFY2(nestedProc.waitForStarted(5000), qPrintable(nestedProc.errorString()));
 
     QByteArray stdoutBuf;
@@ -721,8 +723,8 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     compositorProc.setProcessEnvironment(env);
     compositorProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
                          {QStringLiteral("--backend=headless"), QStringLiteral("--test-mode"),
-                          QStringLiteral("--output"), QStringLiteral("144x96"), QStringLiteral("--print-socket"),
-                          QStringLiteral("--print-ipc-socket")});
+                          QStringLiteral("--vulkan-validation"), QStringLiteral("--output"), QStringLiteral("144x96"),
+                          QStringLiteral("--print-socket"), QStringLiteral("--print-ipc-socket")});
     QVERIFY2(compositorProc.waitForStarted(5000), qPrintable(compositorProc.errorString()));
 
     const QStringList lines = readCompleteStdoutLines(compositorProc, 2, 10000);
@@ -768,6 +770,241 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     QImage img(pngPath);
     QVERIFY(!img.isNull());
     QCOMPARE(img.size(), QSize(144, 96));
+}
+
+namespace {
+
+/// A client of a compositor in another process: one toplevel that draws a frame for each frame callback
+/// and records the presentation feedback of each frame.
+struct PacedClient
+{
+    struct Presented
+    {
+        std::uint64_t timeNs = 0;
+        std::uint64_t seq = 0;
+        std::uint32_t refreshNs = 0;
+    };
+
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+    wp_presentation* presentation = nullptr;
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurface = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    wl_buffer* buffers[2] = {nullptr, nullptr};
+    bool configured = false;
+    int frameCallbacks = 0;
+    int nextBuffer = 0;
+    std::vector<Presented> presented;
+
+    static void onFrameDone(void* data, wl_callback* cb, std::uint32_t)
+    {
+        wl_callback_destroy(cb);
+        auto* self = static_cast<PacedClient*>(data);
+        ++self->frameCallbacks;
+        self->drawFrame();
+    }
+
+    void drawFrame()
+    {
+        static constexpr wl_callback_listener kFrameListener{&PacedClient::onFrameDone};
+        static constexpr struct wp_presentation_feedback_listener kFeedbackListener = {
+            .sync_output = [](void*, struct wp_presentation_feedback*, wl_output*) { },
+            .presented =
+                [](void* d, struct wp_presentation_feedback* fb, std::uint32_t tvSecHi, std::uint32_t tvSecLo,
+                   std::uint32_t tvNsec, std::uint32_t refresh, std::uint32_t seqHi, std::uint32_t seqLo,
+                   std::uint32_t) {
+                    static_cast<PacedClient*>(d)->presented.push_back(
+                        Presented{(((static_cast<std::uint64_t>(tvSecHi) << 32) | tvSecLo) * 1'000'000'000ULL) + tvNsec,
+                                  (static_cast<std::uint64_t>(seqHi) << 32) | seqLo, refresh});
+                    wp_presentation_feedback_destroy(fb);
+                },
+            .discarded =
+                [](void*, struct wp_presentation_feedback* fb) {
+                    wp_presentation_feedback_destroy(fb);
+                },
+        };
+        wl_callback_add_listener(wl_surface_frame(surface), &kFrameListener, this);
+        wp_presentation_feedback_add_listener(wp_presentation_feedback(presentation, surface), &kFeedbackListener,
+                                              this);
+        wl_surface_attach(surface, buffers[nextBuffer], 0, 0);
+        nextBuffer ^= 1;
+        wl_surface_damage_buffer(surface, 0, 0, 64, 64);
+        wl_surface_commit(surface);
+    }
+
+    /// Dispatch events for up to @p timeoutMs, or until @p done returns true.
+    template<typename Done>
+    bool pumpUntil(int timeoutMs, Done done)
+    {
+        QElapsedTimer t;
+        t.start();
+        while (!done()) {
+            if (t.elapsed() > timeoutMs) {
+                return false;
+            }
+            while (wl_display_prepare_read(display) != 0) {
+                wl_display_dispatch_pending(display);
+            }
+            wl_display_flush(display);
+            pollfd pfd{wl_display_get_fd(display), POLLIN, 0};
+            if (::poll(&pfd, 1, 20) > 0) {
+                wl_display_read_events(display);
+            } else {
+                wl_display_cancel_read(display);
+            }
+            if (wl_display_dispatch_pending(display) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool start(const QByteArray& socketPath)
+    {
+        display = wl_display_connect(socketPath.constData());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        static constexpr wl_registry_listener kRegistry{
+            [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t) {
+                auto* self = static_cast<PacedClient*>(data);
+                if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                    self->compositor =
+                        static_cast<wl_compositor*>(wl_registry_bind(reg, name, &wl_compositor_interface, 4));
+                } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                    self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+                } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                    self->wmBase = static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, 1));
+                    static constexpr xdg_wm_base_listener kWmBase{
+                        [](void*, xdg_wm_base* base, std::uint32_t serial) {
+                            xdg_wm_base_pong(base, serial);
+                        },
+                    };
+                    xdg_wm_base_add_listener(self->wmBase, &kWmBase, self);
+                } else if (std::strcmp(iface, wp_presentation_interface.name) == 0) {
+                    self->presentation =
+                        static_cast<wp_presentation*>(wl_registry_bind(reg, name, &wp_presentation_interface, 1));
+                }
+            },
+            [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(registry, &kRegistry, this);
+        if (!pumpUntil(5000, [this]() {
+                return compositor && shm && wmBase && presentation;
+            })) {
+            return false;
+        }
+
+        const std::size_t size = 64 * 64 * 4;
+        for (int i = 0; i < 2; ++i) {
+            const int fd = createShmFile(size);
+            if (fd < 0) {
+                return false;
+            }
+            void* const data = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (data == MAP_FAILED) {
+                ::close(fd);
+                return false;
+            }
+            std::memset(data, i == 0 ? 0x40 : 0xC0, size);
+            ::munmap(data, size);
+            wl_shm_pool* const pool = wl_shm_create_pool(shm, fd, static_cast<std::int32_t>(size));
+            buffers[i] = wl_shm_pool_create_buffer(pool, 0, 64, 64, 64 * 4, WL_SHM_FORMAT_XRGB8888);
+            wl_shm_pool_destroy(pool);
+            ::close(fd);
+        }
+
+        surface = wl_compositor_create_surface(compositor);
+        xdgSurface = xdg_wm_base_get_xdg_surface(wmBase, surface);
+        static constexpr xdg_surface_listener kXdgSurface{
+            [](void* data, xdg_surface* xs, std::uint32_t serial) {
+                xdg_surface_ack_configure(xs, serial);
+                static_cast<PacedClient*>(data)->configured = true;
+            },
+        };
+        xdg_surface_add_listener(xdgSurface, &kXdgSurface, this);
+        toplevel = xdg_surface_get_toplevel(xdgSurface);
+        static constexpr xdg_toplevel_listener kToplevel{
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            [](void*, xdg_toplevel*) { },
+            [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            [](void*, xdg_toplevel*, wl_array*) { },
+        };
+        xdg_toplevel_add_listener(toplevel, &kToplevel, this);
+        wl_surface_commit(surface);
+        if (!pumpUntil(5000, [this]() {
+                return configured;
+            })) {
+            return false;
+        }
+        drawFrame();
+        return true;
+    }
+
+    ~PacedClient()
+    {
+        // The disconnect destroys every proxy of the connection on the compositor side.
+        if (display) {
+            wl_display_disconnect(display);
+        }
+    }
+};
+
+} // namespace
+
+void TestPhase3Nested::headlessFrameClockRunsAtTheOutputRefreshRate()
+{
+    QProcess compositorProc;
+    const auto procGuard = qScopeGuard([&]() {
+        stopProcess(compositorProc);
+    });
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
+    env.remove(QStringLiteral("WAYLAND_DISPLAY"));
+    env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+    compositorProc.setProcessEnvironment(env);
+    compositorProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH),
+                         {QStringLiteral("--backend=headless"), QStringLiteral("--no-xwayland"),
+                          QStringLiteral("--output"), QStringLiteral("320x240"), QStringLiteral("--print-socket")});
+    QVERIFY2(compositorProc.waitForStarted(5000), qPrintable(compositorProc.errorString()));
+    const QStringList lines = readCompleteStdoutLines(compositorProc, 1, 10000);
+    QVERIFY2(lines.size() >= 1,
+             qPrintable(QStringLiteral("stderr: ") + QString::fromUtf8(compositorProc.readAllStandardError())));
+
+    PacedClient client;
+    QVERIFY(client.start((m_runtimeDir->path() + QLatin1Char('/') + lines[0]).toUtf8()));
+
+    // 150 frames at 60 Hz take 2.5 s. The old 16 ms interval timer ran them in 2.4 s, off the vblank grid.
+    constexpr std::size_t kFrames = 150;
+    QVERIFY2(client.pumpUntil(15000,
+                              [&client]() {
+                                  return client.presented.size() >= kFrames;
+                              }),
+             qPrintable(QStringLiteral("presented %1 frames").arg(client.presented.size())));
+
+    // Skip the first frames: the window maps and the first commit is outside the steady state.
+    const std::size_t first = 20;
+    const std::uint64_t period = client.presented[first].refreshNs;
+    QCOMPARE(period, std::uint64_t{16'666'666});
+    for (std::size_t i = first; i < kFrames; ++i) {
+        const PacedClient::Presented& cur = client.presented[i];
+        QVERIFY2(
+            cur.timeNs % period == 0,
+            qPrintable(QStringLiteral("frame %1 presented %2 ns off the vblank grid").arg(i).arg(cur.timeNs % period)));
+        if (i > first) {
+            const PacedClient::Presented& prev = client.presented[i - 1];
+            QVERIFY(cur.timeNs > prev.timeNs);
+            // The sequence is the refresh counter: its step is the number of periods between two frames.
+            QCOMPARE(cur.seq - prev.seq, (cur.timeNs - prev.timeNs) / period);
+        }
+    }
+    QVERIFY(client.frameCallbacks >= static_cast<int>(kFrames) - 2);
 }
 
 void TestPhase3Nested::nestedWaylandCursorShapeAndHardwareCursor()

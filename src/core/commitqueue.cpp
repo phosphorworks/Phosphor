@@ -117,6 +117,16 @@ bool CommitQueueManager::isQueued(CommitId commitId) const noexcept
     return m_index.find(commitId) != m_index.end();
 }
 
+bool CommitQueueManager::isHead(CommitId commitId) const noexcept
+{
+    const auto loc = m_index.find(commitId);
+    if (loc == m_index.end()) {
+        return false;
+    }
+    const auto it = m_queues.find(loc->second.surface);
+    return it != m_queues.end() && !it->second.empty() && it->second.front().id == commitId;
+}
+
 std::size_t CommitQueueManager::pendingCount(SurfaceId surface) const noexcept
 {
     const auto it = m_queues.find(surface);

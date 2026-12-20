@@ -1977,6 +1977,7 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
     env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtimeDir->path());
     env.remove(QStringLiteral("WAYLAND_DISPLAY"));
     env.remove(QStringLiteral("PHOSPHOR_SOCKET"));
+    env.remove(QStringLiteral("PHOSPHOR_VULKAN_VALIDATION"));
 
     auto runCtl = [&](const QStringList& args, QByteArray& outStdout) -> int {
         QProcess ctl;
@@ -2019,6 +2020,10 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
         const QJsonDocument dumpDoc = QJsonDocument::fromJson(dumpOut);
         QVERIFY2(dumpDoc.isObject(), dumpOut.constData());
         QCOMPARE(dumpDoc.object().value(QStringLiteral("validationErrors")).toInt(-1), 0);
+        // --test-mode gives capture and dump only. It must not load the Vulkan validation layers.
+        QVERIFY(dumpDoc.object().contains(QStringLiteral("validationRequested")));
+        QCOMPARE(dumpDoc.object().value(QStringLiteral("validationRequested")).toBool(true), false);
+        QCOMPARE(dumpDoc.object().value(QStringLiteral("validation")).toBool(true), false);
 
         const QString pngPath = m_runtimeDir->path() + QStringLiteral("/capture.png");
         QByteArray capOut;
@@ -2036,6 +2041,36 @@ void TestPhase2Gpu::ipcTestModeAndPhosphorctl()
         QImage capturedPng(pngPath);
         QVERIFY2(!capturedPng.isNull(), qPrintable(QStringLiteral("Failed to load PNG: ") + QString::fromUtf8(capOut)));
         QCOMPARE(capturedPng.size(), QSize(160, 120));
+    }
+
+    // 1b. --vulkan-validation and PHOSPHOR_VULKAN_VALIDATION=1 each load the validation layers.
+    for (const bool useFlag : {true, false}) {
+        QProcess validatedProc;
+        const auto procGuard = qScopeGuard([&]() {
+            stopProcess(validatedProc);
+        });
+        QProcessEnvironment validatedEnv = env;
+        QStringList validatedArgs{QStringLiteral("--test-mode"), QStringLiteral("--output"), QStringLiteral("64x64"),
+                                  QStringLiteral("--print-socket"), QStringLiteral("--print-ipc-socket")};
+        if (useFlag) {
+            validatedArgs.append(QStringLiteral("--vulkan-validation"));
+        } else {
+            validatedEnv.insert(QStringLiteral("PHOSPHOR_VULKAN_VALIDATION"), QStringLiteral("1"));
+        }
+        validatedProc.setProcessEnvironment(validatedEnv);
+        validatedProc.start(QStringLiteral(PHOSPHOR_BINARY_PATH), validatedArgs);
+        QVERIFY2(validatedProc.waitForStarted(5000), qPrintable(validatedProc.errorString()));
+        const QStringList lines = readCompleteStdoutLines(validatedProc, 2, 10000);
+        QVERIFY2(lines.size() >= 2,
+                 qPrintable(QStringLiteral("stderr: ") + QString::fromUtf8(validatedProc.readAllStandardError())));
+        QByteArray dumpOut;
+        QCOMPARE(runCtl({QStringLiteral("--socket"), lines[1], QStringLiteral("call"), QStringLiteral("test.dump")},
+                        dumpOut),
+                 0);
+        const QJsonObject dumpObj = QJsonDocument::fromJson(dumpOut).object();
+        // The request is what the switch controls. The layers load only on a machine that has them.
+        QCOMPARE(dumpObj.value(QStringLiteral("validationRequested")).toBool(false), true);
+        QCOMPARE(dumpObj.value(QStringLiteral("validationErrors")).toInt(-1), 0);
     }
 
     // 2. Start phosphor WITHOUT --test-mode and verify "test" target is NOT registered.

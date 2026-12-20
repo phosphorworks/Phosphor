@@ -6,6 +6,8 @@
 #include <backend/drm/DrmBackend.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <core/FrameTimer.h>
+#include <core/VulkanValidationPolicy.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <ipc/AccessibilityIpcTarget.h>
@@ -288,6 +290,10 @@ int main(int argc, char* argv[])
                                             QStringLiteral("Print the bound IPC socket path to stdout once ready."));
     QCommandLineOption testModeOption(QStringLiteral("test-mode"),
                                       QStringLiteral("Register the test-only IPC target (test.capture, test.dump)."));
+    QCommandLineOption vulkanValidationOption(
+        QStringLiteral("vulkan-validation"),
+        QStringLiteral("Load the Vulkan validation layers (default: off; PHOSPHOR_VULKAN_VALIDATION=1 also "
+                       "turns them on)."));
     QCommandLineOption debugModeOption(
         QStringLiteral("debug-mode"),
         QStringLiteral("Debug render modes: none, damage=rerender, damage=highlight, highlight-transparent."),
@@ -340,6 +346,7 @@ int main(int argc, char* argv[])
     parser.addOption(printSocketOption);
     parser.addOption(printIpcSocketOption);
     parser.addOption(testModeOption);
+    parser.addOption(vulkanValidationOption);
     parser.addOption(debugModeOption);
     parser.addOption(nullRhiOption);
     parser.addOption(focusPolicyOption);
@@ -549,11 +556,9 @@ int main(int argc, char* argv[])
     }
 
     const bool useNullRhi = parser.isSet(nullRhiOption);
-#ifdef NDEBUG
-    const bool enableValidation = parser.isSet(testModeOption);
-#else
-    const bool enableValidation = true;
-#endif
+    const QByteArray validationEnv = qgetenv(Phosphor::kVulkanValidationEnvVar.data());
+    const bool enableValidation = Phosphor::resolveVulkanValidation(
+        parser.isSet(vulkanValidationOption), std::string_view(validationEnv.constData(), validationEnv.size()));
     const dev_t requiredDrmDev = compositor.backend() ? compositor.backend()->drmDeviceId() : 0;
     const bool gpuReady = useNullRhi ? gpuDevice.initNull()
                                      : gpuDevice.initVulkan(enableValidation, /*preferSoftware=*/false, requiredDrmDev);
@@ -566,6 +571,15 @@ int main(int argc, char* argv[])
     if (!renderer.init(&gpuDevice)) {
         QTextStream(stderr) << "Failed to initialize Phosphor renderer\n";
         compositor.shutdown();
+        gpuDevice.shutdown();
+        return 1;
+    }
+
+    Phosphor::FrameTimer frameTimer;
+    if (!frameTimer.isValid()) {
+        QTextStream(stderr) << "Failed to create the Phosphor frame timer\n";
+        compositor.shutdown();
+        renderer.shutdown();
         gpuDevice.shutdown();
         return 1;
     }
@@ -882,20 +896,37 @@ int main(int argc, char* argv[])
     wl_event_source* sigTermSource =
         wl_event_loop_add_signal(compositor.display().eventLoop(), SIGTERM, &onTerminationSignal, nullptr);
 
-    // Periodic 60 Hz frame tick executing the full render pipeline, stepping down
-    // to 10 Hz when render.vfrIdle is enabled and the scene is completely idle.
-    QTimer frameTimer;
-    frameTimer.setInterval(16);
-    auto setFrameInterval = [&frameTimer](int intervalMs) {
-        if (frameTimer.interval() != intervalMs) {
-            frameTimer.setInterval(intervalMs);
+    // The frame clock: one tick at each vblank of the output grid, at absolute CLOCK_MONOTONIC deadlines.
+    // A tick runs the full render pipeline. When render.vfrIdle is on and the scene is idle, the clock
+    // steps down to about 10 ticks per second until a client, a device or the backend has an event.
+    bool frameClockIdle = false;
+    const auto armFrameClock = [&frameTimer, &frameClockIdle, &compositor, &app](bool idle) {
+        constexpr std::uint64_t kIdleTickNs = 100'000'000ULL;
+        const std::uint64_t nowNs = compositor.currentMonotonicNs();
+        if (!frameTimer.armAt(compositor.nextFrameTickNs(idle ? nowNs + kIdleTickNs : nowNs))) {
+            // Without the timer no frame renders again. Stop with an error, not with a frozen screen.
+            // The exit is queued, so that it also works for the first arm, before the event loop runs.
+            QTextStream(stderr) << "Failed to arm the Phosphor frame timer\n";
+            QMetaObject::invokeMethod(
+                &app,
+                []() {
+                    QCoreApplication::exit(1);
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        frameClockIdle = idle;
+    };
+    const auto wakeFrameClock = [&frameClockIdle, &armFrameClock]() {
+        if (frameClockIdle) {
+            armFrameClock(false);
         }
     };
 
     // Integrate libwayland-server's wl_event_loop into Qt's main event loop.
     QSocketNotifier wlNotifier(compositor.display().eventLoopFd(), QSocketNotifier::Read);
-    QObject::connect(&wlNotifier, &QSocketNotifier::activated, &app, [&compositor, &setFrameInterval]() {
-        setFrameInterval(16);
+    QObject::connect(&wlNotifier, &QSocketNotifier::activated, &app, [&compositor, &wakeFrameClock]() {
+        wakeFrameClock();
         compositor.display().dispatchPending(0);
     });
 
@@ -903,8 +934,8 @@ int main(int argc, char* argv[])
     QTimer hostWakeTimer;
     hostWakeTimer.setSingleShot(true);
     QObject::connect(&hostWakeTimer, &QTimer::timeout, &app,
-                     [&compositor, &renderer, &monotonicNowMs, &setFrameInterval]() {
-                         setFrameInterval(16);
+                     [&compositor, &renderer, &monotonicNowMs, &wakeFrameClock]() {
+                         wakeFrameClock();
                          compositor.display().dispatchPending(0);
                          if (Phosphor::IBackend* b = compositor.backend()) {
                              if (!b->dispatchEvents()) {
@@ -924,8 +955,8 @@ int main(int argc, char* argv[])
             backendNotifier = std::make_unique<QSocketNotifier>(b->eventFd(), QSocketNotifier::Read);
             QSocketNotifier* notifierPtr = backendNotifier.get();
             QObject::connect(notifierPtr, &QSocketNotifier::activated, &app,
-                             [&compositor, notifierPtr, &setFrameInterval]() {
-                                 setFrameInterval(16);
+                             [&compositor, notifierPtr, &wakeFrameClock]() {
+                                 wakeFrameClock();
                                  if (Phosphor::IBackend* bk = compositor.backend()) {
                                      if (!bk->dispatchEvents()) {
                                          notifierPtr->setEnabled(false);
@@ -936,24 +967,28 @@ int main(int argc, char* argv[])
         }
     }
 
-    QObject::connect(&frameTimer, &QTimer::timeout, &app,
-                     [&compositor, &renderer, &monotonicNowMs, &setFrameInterval]() {
+    QSocketNotifier frameNotifier(frameTimer.fd(), QSocketNotifier::Read);
+    QObject::connect(&frameNotifier, &QSocketNotifier::activated, &app,
+                     [&compositor, &renderer, &monotonicNowMs, &frameTimer, &armFrameClock]() {
+                         if (frameTimer.drain() == 0) {
+                             return;
+                         }
+                         // Start the tick before the client requests are read. A timed commit that is
+                         // read now is then checked against the vblank that this tick presents at.
+                         compositor.beginFrameTick(compositor.currentMonotonicNs());
                          compositor.display().dispatchPending(0);
                          if (Phosphor::IBackend* b = compositor.backend()) {
                              if (!b->dispatchEvents()) {
+                                 compositor.endFrameTick();
                                  QCoreApplication::quit();
                                  return;
                              }
                          }
                          const std::uint32_t rendered = renderer.renderFrame(compositor, monotonicNowMs());
-                         if (compositor.isIdleVfrAllowed() && rendered == 0 && !compositor.hasActiveEffects()
-                             && !compositor.hasPendingCaptures()) {
-                             setFrameInterval(100);
-                         } else {
-                             setFrameInterval(16);
-                         }
+                         compositor.endFrameTick();
+                         armFrameClock(compositor.frameClockMayStepDown(rendered));
                      });
-    frameTimer.start();
+    armFrameClock(false);
 
     // Render initial background frame so captureOutput() and host windows show immediately.
     (void)renderer.renderFrame(compositor, monotonicNowMs(), /*forceRenderAll=*/true);
@@ -978,7 +1013,8 @@ int main(int argc, char* argv[])
     configReloadDebounce.stop();
     configIpcTarget.setOnReloadedCallback({});
     bindsIpcTarget.setOnReloadedCallback({});
-    frameTimer.stop();
+    frameNotifier.setEnabled(false);
+    frameTimer.disarm();
     hostWakeTimer.stop();
     wlNotifier.setEnabled(false);
     if (backendNotifier) {

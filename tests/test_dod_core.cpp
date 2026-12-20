@@ -3,12 +3,17 @@
 
 #include <backend/IBackend.h>
 #include <core/FrameArena.h>
+#include <core/FrameScheduler.h>
+#include <core/FrameTimer.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 #include <core/Scene.h>
 #include <core/SlotMap.h>
+#include <core/VulkanValidationPolicy.h>
 
 #include <QTest>
+
+#include <poll.h>
 
 #include <cstddef>
 #include <limits>
@@ -49,6 +54,254 @@ class TestDodCore : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void frameClockTicksOnTheVblankGridWithoutDrift()
+    {
+        OutputFrameScheduler sched;
+        sched.configure(OutputId::pack(1, 1), 60000);
+        QCOMPARE(sched.refreshPeriodNs, std::uint64_t{16'666'666});
+        const std::uint64_t period = sched.refreshPeriodNs;
+
+        // One second of ticks from an arbitrary start: 60 ticks, each one period after the last.
+        // A 16 ms interval timer gives 62.5 ticks in the same second.
+        const std::uint64_t start = 176'651'000'123'456ULL;
+        std::uint64_t now = start;
+        std::uint64_t ticks = 0;
+        std::uint64_t prev = 0;
+        while (true) {
+            // Each wake-up is a little late, as a real timer is. The lateness must not accumulate.
+            const std::uint64_t tick = sched.nextTickNs(now);
+            if (tick > start + 1'000'000'000ULL) {
+                break;
+            }
+            QVERIFY(tick > now);
+            QCOMPARE(tick % period, std::uint64_t{0});
+            if (prev != 0) {
+                QCOMPARE(tick - prev, period);
+            }
+            prev = tick;
+            now = tick + 300'000 + (ticks % 7) * 100'000;
+            ++ticks;
+        }
+        QCOMPARE(ticks, std::uint64_t{60});
+
+        // A wake-up that is later than one period skips the vblanks that it missed.
+        const std::uint64_t late = prev + 3 * period + 5;
+        QCOMPARE(sched.nextTickNs(late), prev + 4 * period);
+        QCOMPARE(sched.vblankAtOrBefore(late), prev + 3 * period);
+        QCOMPARE(sched.vblankAtOrBefore(prev), prev);
+        QCOMPARE(sched.vblankAfter(prev), prev + period);
+    }
+
+    void frameClockOtherRefreshRatesAndKmsPhase()
+    {
+        OutputFrameScheduler sched;
+        sched.configure(OutputId::pack(1, 1), 144000);
+        const std::uint64_t period = sched.refreshPeriodNs;
+        QCOMPARE(period, std::uint64_t{6'944'444});
+        QCOMPARE(sched.nextTickNs(10 * period + 1), 11 * period);
+
+        // KMS: the grid follows the last page flip, and the tick is half a period before each vblank.
+        sched.pacing = FramePacing::PageFlip;
+        const std::uint64_t flip = 5'000'000'123ULL;
+        sched.onVblank(flip);
+        QCOMPARE(sched.vblankAfter(flip), flip + period);
+        QCOMPARE(sched.vblankAfter(flip + period - 1), flip + period);
+        QCOMPARE(sched.nextTickNs(flip), flip + period / 2);
+        QCOMPARE(sched.nextTickNs(flip + period / 2), flip + period + period / 2);
+        sched.onVblank(0); // an event without a hardware time keeps the grid
+        QCOMPARE(sched.vblankAnchorNs, flip);
+
+        // Content that is applied now reaches the screen at the next vblank, or at once with adaptive sync.
+        QCOMPARE(sched.predictedPresentNs(flip + 1000), flip + period);
+        QCOMPARE(sched.predictedPresentNs(flip + 1000, /*adaptiveSync=*/true), flip + 1000);
+        // After a long idle time the phase of the grid is unknown: the answer is the current time.
+        const std::uint64_t stale = flip + 2 * OutputFrameScheduler::kVblankAnchorFreshNs;
+        QCOMPARE(sched.predictedPresentNs(stale), stale);
+        sched.beginTick(flip + 1000);
+        QCOMPARE(sched.tickPresentNs, std::uint64_t{0}); // the kernel reports the present time of a KMS frame
+        QCOMPARE(sched.framePresentTimeNs(flip + 1000), flip + 1000);
+        sched.endTick();
+    }
+
+    void frameClockServesEachOutputAtItsOwnTicks()
+    {
+        // Two virtual outputs, 60 Hz and 30 Hz. The clock ticks at 60 Hz, and the 30 Hz output is due
+        // at each second tick only.
+        OutputFrameScheduler fast;
+        OutputFrameScheduler slow;
+        fast.configure(OutputId::pack(1, 1), 60000);
+        slow.configure(OutputId::pack(2, 1), 30000);
+        const std::uint64_t period = fast.refreshPeriodNs;
+        QCOMPARE(slow.refreshPeriodNs, 2 * period + 1); // 33'333'333 ns
+        const std::uint64_t base = 3000 * slow.refreshPeriodNs;
+        int fastFrames = 0;
+        int slowFrames = 0;
+        std::uint64_t now = base + 1;
+        for (int i = 0; i < 60; ++i) {
+            now = std::min(fast.nextTickNs(now), slow.nextTickNs(now)) + 200'000;
+            fast.beginTick(now);
+            slow.beginTick(now);
+            QVERIFY(fast.isDueThisTick() || slow.isDueThisTick());
+            QCOMPARE(fast.isSkippedThisTick(), !fast.isDueThisTick());
+            if (fast.isDueThisTick()) {
+                fast.onFramePresented(fast.framePresentTimeNs(now));
+                ++fastFrames;
+            }
+            if (slow.isDueThisTick()) {
+                slow.onFramePresented(slow.framePresentTimeNs(now));
+                ++slowFrames;
+            }
+            fast.endTick();
+            slow.endTick();
+        }
+        QVERIFY2(slowFrames * 2 <= fastFrames + 2 && slowFrames * 2 >= fastFrames - 2,
+                 qPrintable(QStringLiteral("fast %1 slow %2").arg(fastFrames).arg(slowFrames)));
+        QVERIFY(fastFrames >= 38);
+
+        // KMS: two outputs with the same rate and different flip times. A tick of one output is not
+        // a tick of the other, and a page flip wake-up (no tick) is due for both.
+        OutputFrameScheduler a;
+        OutputFrameScheduler b;
+        a.configure(OutputId::pack(1, 1), 60000);
+        b.configure(OutputId::pack(2, 1), 60000);
+        a.pacing = FramePacing::PageFlip;
+        b.pacing = FramePacing::PageFlip;
+        a.onVblank(base + 1'000'000);
+        b.onVblank(base + 7'000'000);
+        QVERIFY(a.isDueThisTick() && b.isDueThisTick());
+        std::uint64_t t = base + 8'000'000;
+        a.beginTick(t);
+        b.beginTick(t);
+        a.endTick();
+        b.endTick();
+        const std::uint64_t tickA = a.nextTickNs(t);
+        const std::uint64_t tickB = b.nextTickNs(t);
+        QCOMPARE(tickA, base + 1'000'000 + period / 2);
+        QCOMPARE(tickB, base + 7'000'000 + period / 2);
+        t = tickA + 100'000;
+        a.beginTick(t);
+        b.beginTick(t);
+        QVERIFY(a.isDueThisTick());
+        QVERIFY2(b.isSkippedThisTick(), "an output rendered at the tick of another output");
+        a.endTick();
+        b.endTick();
+        t = tickB + 100'000;
+        a.beginTick(t);
+        b.beginTick(t);
+        QVERIFY(a.isSkippedThisTick());
+        QVERIFY(b.isDueThisTick());
+        a.endTick();
+        b.endTick();
+        // A wake-up after the tick times of both outputs serves both.
+        t = tickB + period + 100'000;
+        a.beginTick(t);
+        b.beginTick(t);
+        QVERIFY(a.isDueThisTick() && b.isDueThisTick());
+        a.endTick();
+        b.endTick();
+
+        // A late tick of a virtual output: the vblank passed, so content for a later target is not ready.
+        OutputFrameScheduler v;
+        v.configure(OutputId::pack(3, 1), 60000);
+        v.beginTick(base);
+        v.endTick();
+        const std::uint64_t vb = v.vblankAfter(base);
+        QCOMPARE(v.predictedPresentNs(vb - 1000), vb - 1000);
+        QCOMPARE(v.predictedPresentNs(vb + 700'000), vb);
+    }
+
+    void frameClockVirtualVblankPresentTimeAndRefreshCounter()
+    {
+        OutputFrameScheduler sched;
+        sched.configure(OutputId::pack(1, 1), 60000);
+        const std::uint64_t period = sched.refreshPeriodNs;
+        const std::uint64_t t0 = 1000 * period;
+
+        // Outside a tick, a frame presents at the time of its render.
+        QCOMPARE(sched.framePresentTimeNs(t0 + 123), t0 + 123);
+        QCOMPARE(sched.predictedPresentNs(t0 + 123), t0 + 123);
+        QVERIFY(sched.isDueThisTick());
+
+        // Inside a tick, the frame presents at the vblank of the tick, however late the wake-up was.
+        sched.beginTick(t0 + 700'000);
+        QCOMPARE(sched.framePresentTimeNs(t0 + 900'000), t0);
+        QCOMPARE(sched.predictedPresentNs(t0 + 900'000), t0);
+        QVERIFY(sched.isDueThisTick());
+        sched.onFramePresented(sched.framePresentTimeNs(t0 + 900'000));
+        QCOMPARE(sched.msc, std::uint64_t{1});
+        QVERIFY2(!sched.isDueThisTick(), "one vblank must show one frame only");
+        sched.endTick();
+
+        // The counter counts refreshes: a frame two refreshes later is two higher, not one.
+        sched.beginTick(t0 + 2 * period + 400'000);
+        QVERIFY(sched.isDueThisTick());
+        sched.onFramePresented(sched.framePresentTimeNs(t0 + 2 * period + 400'000));
+        sched.endTick();
+        QCOMPARE(sched.lastFrameTimeNs, t0 + 2 * period);
+        QCOMPARE(sched.msc, std::uint64_t{3});
+        sched.beginTick(t0 + 5 * period);
+        sched.onFramePresented(sched.framePresentTimeNs(t0 + 5 * period));
+        sched.endTick();
+        QCOMPARE(sched.msc, std::uint64_t{6});
+
+        // It never repeats or goes back, also for a forced frame inside the same refresh.
+        sched.onFramePresented(t0 + 5 * period + 2'000'000);
+        QCOMPARE(sched.msc, std::uint64_t{7});
+        sched.onFramePresented(t0 + 5 * period + 2'000'000);
+        QCOMPARE(sched.msc, std::uint64_t{8});
+        // Time jitter of a host-paced output rounds to the nearest refresh.
+        sched.onFramePresented(t0 + 6 * period + 2'000'000 + 900'000);
+        QCOMPARE(sched.msc, std::uint64_t{9});
+    }
+
+    void frameTimerFiresAtAbsoluteDeadlines()
+    {
+        FrameTimer timer;
+        QVERIFY(timer.isValid());
+        QCOMPARE(timer.drain(), std::uint64_t{0});
+        const auto nowNs = []() {
+            timespec ts{};
+            ::clock_gettime(CLOCK_MONOTONIC, &ts);
+            return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<std::uint64_t>(ts.tv_nsec);
+        };
+        // Deadlines with sub-millisecond parts. No tick fires before its deadline.
+        const std::uint64_t start = nowNs();
+        const std::uint64_t step = 2'500'000ULL;
+        for (std::uint64_t i = 1; i <= 20; ++i) {
+            const std::uint64_t deadline = start + i * step;
+            QVERIFY(timer.armAt(deadline));
+            QCOMPARE(timer.deadlineNs(), deadline);
+            pollfd pfd{timer.fd(), POLLIN, 0};
+            QCOMPARE(::poll(&pfd, 1, 1000), 1);
+            QVERIFY2(nowNs() >= deadline, "the timer fired before its deadline");
+            QCOMPARE(timer.drain(), std::uint64_t{1});
+            QCOMPARE(timer.deadlineNs(), std::uint64_t{0});
+        }
+        QVERIFY(nowNs() - start >= 20 * step);
+
+        // A deadline in the past fires at once, and a disarmed timer does not fire.
+        QVERIFY(timer.armAt(start));
+        pollfd pfd{timer.fd(), POLLIN, 0};
+        QCOMPARE(::poll(&pfd, 1, 1000), 1);
+        QCOMPARE(timer.drain(), std::uint64_t{1});
+        QVERIFY(timer.armAt(nowNs() + 5'000'000ULL));
+        timer.disarm();
+        QCOMPARE(::poll(&pfd, 1, 30), 0);
+    }
+
+    void vulkanValidationHasItsOwnSwitch()
+    {
+        // Off by default: test mode and the build type do not turn it on.
+        QVERIFY(!resolveVulkanValidation(false, ""));
+        QVERIFY(!resolveVulkanValidation(false, "0"));
+        QVERIFY(!resolveVulkanValidation(false, "garbage"));
+        QVERIFY(resolveVulkanValidation(true, ""));
+        QVERIFY(resolveVulkanValidation(true, "0"));
+        QVERIFY(resolveVulkanValidation(false, "1"));
+        QVERIFY(resolveVulkanValidation(false, "true"));
+        QVERIFY(resolveVulkanValidation(false, "on"));
+    }
+
     void generationalSlotMapInvalidatesStaleHandles()
     {
         // A packed handle with generation 0 must be considered invalid.

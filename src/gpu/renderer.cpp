@@ -4353,7 +4353,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
                 po.target.headlessSwapchain->markPresented(po.target.headlessSlot->index);
             }
             m_lastPresentedWasDirectScanout.erase(po.plan->output);
-            compositor.commitOutputFrame(po.plan->output, po.target.bufferKey(), presentTimeNs);
+            compositor.commitOutputFrame(po.plan->output, po.target.bufferKey(),
+                                         compositor.framePresentTimeNs(po.plan->output, presentTimeNs));
             if (presentedPassIndices) {
                 presentedPassIndices->push_back(po.passIndex);
             }
@@ -4498,6 +4499,11 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             if (!forceRenderAll || backend->deliversAsyncPresentation()) {
                 return;
             }
+        }
+        // Inside a tick of the frame clock, render the outputs that the tick is for. Each output keeps
+        // its own rate and phase, and a virtual vblank shows one frame.
+        if (!forceRenderAll && !compositor.isOutputDueThisTick(outId)) {
+            return;
         }
 
         const OutputDamageRing* ring = compositor.outputDamageRing(outId);

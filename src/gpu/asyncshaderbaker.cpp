@@ -379,6 +379,7 @@ std::uint64_t AsyncShaderBaker::requestCompile(const ShaderProgramSpec& spec)
 
     m_specKeyToId.emplace(key, id);
     m_programs.emplace(id, std::move(entry));
+    m_revision.fetch_add(1, std::memory_order_release);
     m_queue.emplace_back(id, std::uint64_t{1});
     m_cv.notify_one();
     return id;
@@ -445,6 +446,7 @@ std::size_t AsyncShaderBaker::notifyPathChanged(const QString& changedPath)
             ++entry.generation;
             entry.state = ShaderBakeState::Pending;
             entry.error.clear();
+            m_revision.fetch_add(1, std::memory_order_release);
             m_queue.emplace_back(id, entry.generation);
         }
     }
@@ -475,6 +477,7 @@ std::size_t AsyncShaderBaker::invalidatePack(const QString& packId)
             ++entry.generation;
             entry.state = ShaderBakeState::Pending;
             entry.error.clear();
+            m_revision.fetch_add(1, std::memory_order_release);
             m_queue.emplace_back(id, entry.generation);
         }
     }
@@ -498,6 +501,7 @@ std::size_t AsyncShaderBaker::invalidateAll()
             ++entry.generation;
             entry.state = ShaderBakeState::Pending;
             entry.error.clear();
+            m_revision.fetch_add(1, std::memory_order_release);
             m_queue.emplace_back(id, entry.generation);
         }
     }
@@ -697,6 +701,7 @@ void AsyncShaderBaker::workerLoop()
                     entry.state = ShaderBakeState::Failed;
                     finalState = ShaderBakeState::Failed;
                 }
+                m_revision.fetch_add(1, std::memory_order_release);
                 watched = entry.watchedPaths;
                 cb = m_callback;
             }

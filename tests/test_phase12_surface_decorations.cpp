@@ -373,7 +373,115 @@ private Q_SLOTS:
     void dualKawaseBackdropBlurTiledStaticAndFloatingLive();
     void multiPackChainAndLeadingStaticPrefixCacheAndPausedTime();
     void scrollTabIndicatorsBarAndChipsModesAndClickHitTest();
+    void unchangedFrameResolvesNoDecorationChain();
 };
+
+void Phase12SurfaceDecorationsTest::unchangedFrameResolvesNoDecorationChain()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    rig.comp.setDecorationStyle(style);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window winA;
+    ShmClient::Window winB;
+    QVERIFY(client.createWindow(rig.comp, winA, 200, 140, 0xFF102030u, "A"));
+    QVERIFY(client.createWindow(rig.comp, winB, 200, 140, 0xFF302010u, "B"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(winA);
+        client.destroyWindow(winB);
+    });
+    QCOMPARE(rig.comp.views().size(), std::size_t{2});
+    const ViewId vidA = rig.comp.views().ids()[0];
+    const ViewId vidB = rig.comp.views().ids()[1];
+    rig.comp.setViewGeometry(vidA, RectI{40, 80, 200, 140});
+    rig.comp.setViewGeometry(vidB, RectI{320, 80, 200, 140});
+    rig.comp.setViewServerDecorations(vidA, true);
+    rig.comp.setViewServerDecorations(vidB, true);
+    rig.comp.focusView(vidA);
+
+    // Bake every program, then let the frames settle.
+    QVERIFY(rig.renderer.shaderBaker().waitForIdle());
+    std::uint32_t timeMs = 16;
+    const auto frame = [&](bool force = false) {
+        timeMs += 16;
+        (void)rig.renderer.renderFrame(rig.comp, timeMs, force);
+    };
+    frame(true);
+    QVERIFY(rig.renderer.shaderBaker().waitForIdle());
+    frame(true);
+    frame();
+
+    // Frames with no change, with and without a render: the controller resolves no chain.
+    const std::uint64_t settled = rig.surfaceCtrl.chainResolveCount();
+    QVERIFY(settled >= 2); // both views have a border and shadow chain
+    for (int i = 0; i < 20; ++i) {
+        frame(i % 5 == 0);
+    }
+    QVERIFY2(rig.surfaceCtrl.chainResolveCount() == settled,
+             qPrintable(QStringLiteral("%1 chain resolves in 20 frames with no change")
+                            .arg(rig.surfaceCtrl.chainResolveCount() - settled)));
+
+    // A client commit with new content changes no chain input either.
+    std::fill_n(static_cast<std::uint32_t*>(winA.shmMem), 200 * 140, 0xFF405060u);
+    wl_surface_attach(winA.surface, winA.buffer, 0, 0);
+    wl_surface_damage_buffer(winA.surface, 0, 0, 200, 140);
+    wl_surface_commit(winA.surface);
+    client.pump(rig.comp);
+    frame();
+    frame();
+    QCOMPARE(rig.surfaceCtrl.chainResolveCount(), settled);
+
+    // Each change of an input resolves the chain again, for the views that it touches.
+    std::uint64_t count = settled;
+    const auto expectResolves = [&](const char* what, std::uint64_t atLeast) {
+        frame(true);
+        frame();
+        const std::uint64_t now = rig.surfaceCtrl.chainResolveCount();
+        QVERIFY2(now >= count + atLeast,
+                 qPrintable(QStringLiteral("no chain resolve after: %1").arg(QLatin1String(what))));
+        count = now;
+        // And the cache holds again afterwards.
+        frame();
+        frame();
+        QVERIFY2(rig.surfaceCtrl.chainResolveCount() == count,
+                 qPrintable(QStringLiteral("chain resolves did not settle after: %1").arg(QLatin1String(what))));
+    };
+    rig.comp.focusView(vidB);
+    expectResolves("focus change", 2); // the active border color of both views
+    QVERIFY(rig.comp.setViewUrgent(vidA, true));
+    expectResolves("urgent", 1);
+    QVERIFY(rig.comp.setViewMaximized(vidA, true));
+    expectResolves("maximize", 1);
+    QVERIFY(rig.comp.setViewMaximized(vidA, false));
+    expectResolves("unmaximize", 1);
+    rig.comp.setViewFloating(vidA, !rig.comp.views().hot(vidA)->floating);
+    expectResolves("floating toggle", 1);
+    style.borderWidth = style.borderWidth + 2;
+    rig.comp.setDecorationStyle(style);
+    expectResolves("decoration style", 2);
+    PhosphorSurfaceShaders::SurfaceThemeColors colors = rig.surfaceCtrl.themeColors();
+    colors.accent = QColor(0x10, 0xE0, 0x40, 0xFF);
+    rig.surfaceCtrl.setThemeColors(colors);
+    expectResolves("theme colors", 2);
+    SurfaceDecorationController::ViewRuleOverrides overrides;
+    overrides.borderVisible = false;
+    rig.surfaceCtrl.setViewRuleOverrides(vidB, overrides);
+    expectResolves("rule override", 1);
+    rig.surfaceCtrl.clearViewRuleOverrides(vidB);
+    expectResolves("rule override cleared", 1);
+    QCOMPARE(rig.renderer.shaderBaker().invalidateAll() > 0, true);
+    QVERIFY(rig.renderer.shaderBaker().waitForIdle());
+    expectResolves("shader re-bake", 2);
+    rig.comp.setViewServerDecorations(vidB, false);
+    expectResolves("decorations off", 1);
+}
 
 void Phase12SurfaceDecorationsTest::bakeAllBundledSurfacePacksOffMainThread()
 {

@@ -37,6 +37,10 @@ public:
 
     /// Send an xdg_toplevel.configure + xdg_surface.configure pair and return the serial.
     std::uint32_t sendToplevelConfigure(XdgToplevelId toplevelId, std::int32_t width, std::int32_t height);
+    /// Send a configure that changes the states only. While the client has a resize pending, it
+    /// repeats the size of the last configure, because the view geometry still holds the old size.
+    /// Otherwise it sends the size that the client committed.
+    std::uint32_t sendToplevelStateConfigure(XdgToplevelId toplevelId);
 
     /// Send an xdg_popup.configure + xdg_surface.configure pair and return the serial.
     std::uint32_t sendPopupConfigure(XdgPopupId popupId, std::int32_t x, std::int32_t y, std::int32_t width,

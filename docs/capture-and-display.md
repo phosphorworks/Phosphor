@@ -3,7 +3,7 @@
 
 # Screen capture, VRR, and tearing control
 
-This page explains how Phosphor exposes Wayland screen capture, variable refresh rate (VRR) policy, and asynchronous tearing page flips. It is for users and developers who configure displays or build capture clients.
+This page explains how Phosphor exposes Wayland screen capture, variable refresh rate (VRR) policy, frame pacing, and asynchronous tearing page flips. It is for users and developers who configure displays or build capture clients.
 
 ## Screen capture protocols
 
@@ -46,6 +46,21 @@ Asynchronous page flips require three conditions:
 3. The fullscreen window or direct-scanout surface commits `WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC`.
 
 Before submitting an asynchronous flip, the KMS backend builds a minimal atomic request that updates only primary-plane `FB_ID`, optional `IN_FENCE_FD`, and optional `FB_DAMAGE_CLIPS`. It validates the request with `DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_PAGE_FLIP_ASYNC` and retries without `FB_DAMAGE_CLIPS` if needed. If the test commit fails, the backend falls back to a normal synchronous flip for that frame. It also uses a synchronous flip when a modeset, VRR change, format change, or hardware cursor update is pending. When an asynchronous flip completes, `wp_presentation` omits `WP_PRESENTATION_FEEDBACK_KIND_VSYNC`.
+
+## Frame pacing
+
+Each output has a frame clock that ticks once for each refresh, at absolute `CLOCK_MONOTONIC` deadlines. A 60 Hz output gets 60 ticks per second, with no drift.
+
+| Backend | What paces a frame | Present time in `wp_presentation` feedback |
+| --- | --- | --- |
+| Headless | A virtual vblank at each multiple of the refresh period | The vblank of the tick |
+| Nested Wayland | The frame callback of the host compositor | The time of the render |
+| DRM/KMS | The page flip of the kernel, and a tick half a period before each vblank | The hardware time of the page flip |
+
+- The `seq` value of `wp_presentation_feedback.presented` counts refreshes. Its step between two frames is the number of refresh periods between their present times.
+- `wp_commit_timing_v1`: a commit with a target time is ready when the next frame presents at or after the target. A frame never shows the commit before the target.
+- A commit that changes nothing causes no render. A `wp_fifo_v1` client that sends a second, empty commit for each frame renders one frame.
+- A fullscreen window draws above the top layer of `wlr-layer-shell` on its output. The overlay layer and a top-layer surface with exclusive keyboard interactivity still draw.
 
 ## Configuration and IPC
 

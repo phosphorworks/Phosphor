@@ -514,6 +514,7 @@ const DecorationThemePack* SsdChromeCache::resolveActiveThemePack(const Decorati
         m_loadedThemeId.clear();
         m_loadedThemeRevision = style.themeRevision;
         m_loadedThemePack.reset();
+        m_loadedThemeSurfacePack.clear();
         return nullptr;
     }
     if (m_loadedThemeId == style.decorationTheme && m_loadedThemeRevision == style.themeRevision) {
@@ -527,6 +528,7 @@ const DecorationThemePack* SsdChromeCache::resolveActiveThemePack(const Decorati
         extraPaths.append(QString::fromStdString(p));
     }
     m_loadedThemePack = loadDecorationThemePack(QString::fromStdString(style.decorationTheme), extraPaths);
+    m_loadedThemeSurfacePack = m_loadedThemePack ? m_loadedThemePack->surfaceShaderPack.toStdString() : std::string();
     return m_loadedThemePack ? &(*m_loadedThemePack) : nullptr;
 }
 
@@ -890,8 +892,17 @@ bool SsdChromeCache::prepareEntryTexture(Renderer& renderer, CachedTextureEntry&
     return true;
 }
 
-void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
+void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer,
+                          const std::unordered_map<ViewId, bool>* tiledByView)
 {
+    const auto viewTiled = [&](ViewId vid) {
+        if (tiledByView) {
+            if (const auto it = tiledByView->find(vid); it != tiledByView->end()) {
+                return it->second;
+            }
+        }
+        return compositor.isViewTiled(vid);
+    };
     if (!renderer.isInitialized() || !renderer.device() || !renderer.device()->rhi()) {
         return;
     }
@@ -908,17 +919,27 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
     const DecorationStyle& initialStyle = compositor.decorationStyle();
     const DecorationThemePack* const activeThemePack = resolveActiveThemePack(initialStyle);
     if (activeThemePack) {
-        compositor.setActiveDecorationThemeRuntime(activeThemePack->layoutMetrics,
-                                                   activeThemePack->surfaceShaderPack.toStdString());
+        compositor.setActiveDecorationThemeRuntime(activeThemePack->layoutMetrics, m_loadedThemeSurfacePack);
     } else {
         compositor.setActiveDecorationThemeRuntime(DecorationThemeLayoutMetrics{}, {});
     }
+    // The call above moves themeRevision when the runtime values change. The pack is the one that
+    // was just loaded, so do not load it from disk again for the new revision.
+    m_loadedThemeRevision = compositor.decorationStyle().themeRevision;
     const DecorationStyle& style = compositor.decorationStyle();
-    const QString uiFontFamily = QString::fromStdString(compositor.appearanceConfig().interfaceFont);
-    const QString iconTheme = QString::fromStdString(compositor.appearanceConfig().iconTheme).trimmed();
-    if (!iconTheme.isEmpty() && QIcon::themeName() != iconTheme) {
-        QIcon::setThemeName(iconTheme);
+    const AppearanceConfig& appearance = compositor.appearanceConfig();
+    if (m_interfaceFontSource != appearance.interfaceFont) {
+        m_interfaceFontSource = appearance.interfaceFont;
+        m_uiFontFamily = QString::fromStdString(appearance.interfaceFont);
     }
+    if (m_iconThemeSource != appearance.iconTheme) {
+        m_iconThemeSource = appearance.iconTheme;
+        m_iconTheme = QString::fromStdString(appearance.iconTheme).trimmed();
+        if (!m_iconTheme.isEmpty() && QIcon::themeName() != m_iconTheme) {
+            QIcon::setThemeName(m_iconTheme);
+        }
+    }
+    const QString& uiFontFamily = m_uiFontFamily;
     const std::int32_t tbH = style.resolvedTitleBarHeight();
 
     // 1. Synchronize cached SSD title bars for all mapped SSD views.
@@ -959,7 +980,7 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
             const std::int32_t pxH = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(tbH * scale)));
             const bool isActive = (compositor.activeView() == vid);
             const bool isMaximized = compositor.isViewMaximized(vid);
-            const bool isTiled = compositor.isViewTiled(vid);
+            const bool isTiled = viewTiled(vid);
             const bool isPinned = vh->sticky || vh->keepAbove;
             const std::array<std::uint16_t, 4> resolvedRadii = style.resolvedCornerRadii(isTiled, isMaximized);
             const std::uint16_t topRad = std::max(resolvedRadii[0], resolvedRadii[1]);
@@ -1093,7 +1114,7 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer)
                 continue;
             }
             const bool isActive = (compositor.activeView() == vid);
-            const bool isTiled = compositor.isViewTiled(vid);
+            const bool isTiled = viewTiled(vid);
             const std::int32_t bw = std::clamp<std::int32_t>(
                 style.resolvedBorderWidth(isTiled, isActive, /*maximized=*/false, vh->urgent), 0, 20);
             const std::int32_t bodyH = vh->shaded ? 0 : vh->geometry.height;

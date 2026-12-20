@@ -171,6 +171,13 @@ public:
     /// True if @p packId is a non-distorting single-stage pack eligible for Tier 1 main-pass lifting.
     [[nodiscard]] static bool isMainPassLiftablePackId(const QString& packId) noexcept;
 
+    /// How many times the controller resolved a decoration chain from the profile tree, the rules and
+    /// the style. A frame with no change resolves none (for tests and diagnostics).
+    [[nodiscard]] std::uint64_t chainResolveCount() const noexcept
+    {
+        return m_chainResolveCount;
+    }
+
     /// Record user or surface activity at @p nowNs to reset the pause-when-idle timer.
     void notifyActivity(std::uint64_t nowNs) noexcept;
 
@@ -318,7 +325,32 @@ private:
     [[nodiscard]] ShaderProgramSpec
     buildSharedBackdropProgramSpec(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect) const;
     [[nodiscard]] bool canLiftDirectSurface(const Compositor& compositor, ViewId viewId) const noexcept;
-    [[nodiscard]] bool resolveViewChain(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain);
+    /// Every input of resolveViewChainUncached() that can change. The cached chain of a view is valid
+    /// while this key is the same.
+    struct ChainInputsKey
+    {
+        std::uint64_t configRevision = 0; ///< Profile tree, presets, pack registry, theme colors, rules, policy
+        std::uint64_t bakerRevision = 0; ///< Bake state and generation of every shader program
+        std::uint64_t themeRevision = 0; ///< DecorationStyle of the compositor
+        std::uint32_t viewBits = 0; ///< The state of the view that the chain reads (ChainViewBit)
+
+        [[nodiscard]] bool operator==(const ChainInputsKey&) const noexcept = default;
+    };
+    struct ResolvedChainCacheEntry
+    {
+        ChainInputsKey inputs;
+        ResolvedChain chain;
+        bool resolved = false; ///< resolveViewChainUncached() returned true
+    };
+
+    [[nodiscard]] ChainInputsKey buildChainInputsKey(const Compositor& compositor, ViewId viewId) const noexcept;
+    /// The decoration chain of @p viewId, or nullptr when the view has none. It resolves the chain
+    /// again only when an input changed. The pointer is valid until the next call for the same view,
+    /// or until the cache is cleared.
+    [[nodiscard]] const ResolvedChain* cachedViewChain(const Compositor& compositor, ViewId viewId);
+    /// Whether @p viewId is tiled, from the column that preFrameSync() fills once for each tick.
+    [[nodiscard]] bool viewTiled(const Compositor& compositor, ViewId viewId) const noexcept;
+    [[nodiscard]] bool resolveViewChainUncached(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain);
     [[nodiscard]] RectI viewFrameLogical(const Compositor& compositor, ViewId viewId) const noexcept;
     [[nodiscard]] std::uint64_t computeViewContentFingerprint(const Compositor& compositor,
                                                               ViewId viewId) const noexcept;
@@ -375,6 +407,9 @@ private:
     std::unordered_map<ViewId, std::uint64_t> m_lastSeenContentSerials;
     std::unordered_map<ViewId, ViewRuleOverrides> m_viewRuleOverrides;
     std::unordered_map<ViewId, ShaderLiftTier> m_lastViewLiftTier;
+    std::unordered_map<ViewId, ResolvedChainCacheEntry> m_resolvedChains;
+    std::uint64_t m_chainResolveCount = 0;
+    std::unordered_map<ViewId, bool> m_tickTiled; ///< Compositor::isViewTiled() of each mapped view, per tick
 
     double m_lastPointerX = 0.0;
     double m_lastPointerY = 0.0;

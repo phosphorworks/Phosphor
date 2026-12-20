@@ -93,6 +93,10 @@ public:
     bool dispatchEvents() override;
 
     [[nodiscard]] bool canPresentOutput(OutputId outputId) const noexcept override;
+    [[nodiscard]] FramePacing framePacing() const noexcept override
+    {
+        return FramePacing::HostCallback;
+    }
     [[nodiscard]] bool supportsDmabufPresent() const noexcept override;
     [[nodiscard]] std::vector<DrmFormatModifier> preferredDmabufFormats(OutputId outputId) const override;
     [[nodiscard]] bool isDmabufBufferBusy(OutputId outputId, std::uint64_t bufferKey) const noexcept override;

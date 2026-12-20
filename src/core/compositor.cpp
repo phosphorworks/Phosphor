@@ -620,6 +620,7 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     m_outputDamageRings[bitIndex].setBounds(hot.logicalGeometry);
     m_outputSchedulers[bitIndex] = OutputFrameScheduler{};
     m_outputSchedulers[bitIndex].configure(id, hot.refreshMilliHz);
+    m_outputSchedulers[bitIndex].pacing = m_backend ? m_backend->framePacing() : FramePacing::VirtualVblank;
     m_outputSchedulers[bitIndex].markDamage();
 
     if (!m_outputManager.publishOutput(id)) {
@@ -2159,6 +2160,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             discardUnsignaledRelease();
             destroyFrameCallbackList(snapshot.frameCallbacks);
             m_wlPresentation.sendDiscarded(snapshot.presentationFeedbacks);
+            // The commit left the queue. A commit that waits behind it must not keep its locks.
+            unlockSynchronizedChildren(surfaceId);
+            m_wlFifo.unlockNextBlockedIfBarrierClear(surfaceId);
             return;
         }
         if (snapshot.lockState.hasAckedSerial) {
@@ -2814,7 +2818,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         staticBackdropTouched = true;
     }
     const bool contentVisible = sh->committed.mapped && hasLiveMappableRole && (!xdg || xdg->configured);
-    const bool sceneVisible = contentVisible && !isCursorRole && !isShadedView;
+    const bool hiddenTopLayer = layerSurf != nullptr && layerSurf->hiddenByFullscreen;
+    const bool sceneVisible = contentVisible && !isCursorRole && !isShadedView && !hiddenTopLayer;
     m_scene.setEnabled(sh->containerNode, sceneVisible);
     m_scene.setEnabled(sh->contentNode, sceneVisible);
 
@@ -3096,6 +3101,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 damageGlobalRect(RectI{m_cursor.logicalX - m_cursor.hotspotX, m_cursor.logicalY - m_cursor.hotspotY,
                                        m_cursor.width, m_cursor.height});
             }
+        } else if (hiddenTopLayer) {
+            // A top-layer surface under a fullscreen view is not on screen. Its commits damage nothing.
+            // The scene change that shows it again damages every output.
+            sc->committedRegions.accumulatedDamage.clear();
         } else {
             const RectI newGlobalRect = m_scene.globalGeometry(sh->contentNode);
             if (!wasMapped || oldGlobalRect != newGlobalRect || snapshot.scaleChanged || snapshot.transformChanged
@@ -3518,6 +3527,105 @@ const OutputFrameScheduler* Compositor::outputScheduler(OutputId outputId) const
         return nullptr;
     }
     return &m_outputSchedulers[oh->bitIndex];
+}
+
+void Compositor::beginFrameTick(std::uint64_t nowNs) noexcept
+{
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (oh.bitIndex < 64) {
+            m_outputSchedulers[oh.bitIndex].beginTick(nowNs);
+        }
+    });
+}
+
+void Compositor::endFrameTick() noexcept
+{
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (oh.bitIndex < 64) {
+            m_outputSchedulers[oh.bitIndex].endTick();
+        }
+    });
+}
+
+std::uint64_t Compositor::nextFrameTickNs(std::uint64_t nowNs) const noexcept
+{
+    std::uint64_t next = 0;
+    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        if (!oh.enabled || oh.bitIndex >= 64) {
+            return;
+        }
+        const std::uint64_t tick = m_outputSchedulers[oh.bitIndex].nextTickNs(nowNs);
+        if (next == 0 || tick < next) {
+            next = tick;
+        }
+    });
+    // With no enabled output the clock still ticks, at 60 Hz, for commits, frame callbacks and timers.
+    return next != 0 ? next : OutputFrameScheduler{}.nextTickNs(nowNs);
+}
+
+bool Compositor::hasPendingOutputDamage() const noexcept
+{
+    bool pending = false;
+    m_outputs.forEach([&](OutputId id, const OutputHot& oh, const OutputCold&) {
+        if (oh.enabled && oh.powerOn && oh.bitIndex < 64 && m_outputDamageRings[oh.bitIndex].hasCurrentDamage()
+            && (!m_backend || m_backend->canPresentOutput(id) || m_backend->hasPendingPageFlip(id))) {
+            pending = true;
+        }
+    });
+    return pending;
+}
+
+bool Compositor::frameClockMayStepDown(std::uint32_t renderedOutputs) const noexcept
+{
+    // A frame callback that waits for a tick of its own output needs that tick at once: nothing else
+    // wakes the clock for it.
+    return isIdleVfrAllowed() && renderedOutputs == 0 && !m_frameCallbacksDeferredForTick && !hasPendingOutputDamage()
+        && !hasActiveEffects() && !hasPendingCaptures();
+}
+
+bool Compositor::isOutputSkippedThisTick(OutputId outputId) const noexcept
+{
+    const OutputFrameScheduler* const sched = outputId.isValid() ? outputScheduler(outputId) : nullptr;
+    return sched && sched->isSkippedThisTick();
+}
+
+bool Compositor::isOutputDueThisTick(OutputId outputId) const noexcept
+{
+    const OutputFrameScheduler* const sched = outputScheduler(outputId);
+    return !sched || sched->isDueThisTick();
+}
+
+std::uint64_t Compositor::framePresentTimeNs(OutputId outputId, std::uint64_t nowNs) const noexcept
+{
+    const OutputFrameScheduler* const sched = outputScheduler(outputId);
+    return sched ? sched->framePresentTimeNs(nowNs) : nowNs;
+}
+
+std::uint64_t Compositor::predictedPresentNs(SurfaceId surfaceId, std::uint64_t nowNs) const noexcept
+{
+    OutputId outputId;
+    if (const SurfaceHot* const sh = m_surfaces.hot(surfaceId); sh && sh->committed.primaryOutput.isValid()) {
+        outputId = sh->committed.primaryOutput;
+    }
+    const OutputHot* oh = outputId.isValid() ? m_outputs.hot(outputId) : nullptr;
+    if (!oh || !oh->enabled || oh->bitIndex >= 64) {
+        // A surface that is on no output yet presents with the first frame of any enabled output.
+        std::uint64_t earliest = 0;
+        m_outputs.forEach([&](OutputId candId, const OutputHot& cand, const OutputCold&) {
+            if (!cand.enabled || cand.bitIndex >= 64) {
+                return;
+            }
+            const std::uint64_t t = m_outputSchedulers[cand.bitIndex].predictedPresentNs(
+                nowNs, cand.adaptiveSync || shouldAllowAsyncFlip(candId));
+            if (earliest == 0 || t < earliest) {
+                earliest = t;
+            }
+        });
+        return earliest != 0 ? earliest : nowNs;
+    }
+    // An output with adaptive sync or a tearing flip can show a frame between two vblanks of the grid.
+    return m_outputSchedulers[oh->bitIndex].predictedPresentNs(nowNs,
+                                                               oh->adaptiveSync || shouldAllowAsyncFlip(outputId));
 }
 
 RectI Compositor::scaledCursorLogicalRect(const SoftwareCursorState& cursor) const noexcept
@@ -4273,6 +4381,9 @@ void Compositor::lowerView(ViewId id)
 
 void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput)
 {
+    if (!onlyOutput.isValid()) {
+        m_frameCallbacksDeferredForTick = false;
+    }
     if (m_pendingFrameCallbacks.empty()) {
         return;
     }
@@ -4305,6 +4416,11 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOut
                         || (!sh->committed.primaryOutput.isValid() && onlyOutputBit != 0
                             && (sh->committed.activeOutputsMask & onlyOutputBit) != 0);
                     deliver = onThisOutput;
+                } else if (deliver && !mirroredByPortal && isOutputSkippedThisTick(sh->committed.primaryOutput)) {
+                    // This tick of the frame clock is for other outputs. The callback waits for a tick
+                    // of the output of the surface, so a client draws at the rate of its own output.
+                    deliver = false;
+                    m_frameCallbacksDeferredForTick = true;
                 } else if (deliver && !onlyOutput.isValid() && asyncBackend) {
                     // Defer callbacks while every enabled+powered output displaying this surface
                     // (directly or via a visible portal) has a pending page flip or cannot present.
@@ -4362,6 +4478,7 @@ void Compositor::applyCommits()
     (void)m_wlCommitTiming.advanceTime(nowNs);
     (void)tryCompleteLayoutTransaction(nowNs);
     drainCommits();
+    syncTopLayerFullscreenVisibility();
     if (m_scene.isDirty()) {
         damageAllOutputs();
     }
@@ -4455,7 +4572,9 @@ void Compositor::commitOutputFrame(OutputId outputId, std::uint64_t bufferKey, s
     const std::uint64_t effectiveTimeNs = presentTimeNs != 0 ? presentTimeNs : currentMonotonicNs();
     const std::uint32_t refreshNs =
         oh->refreshMilliHz > 0 ? static_cast<std::uint32_t>(1'000'000'000'000ULL / oh->refreshMilliHz) : 16'666'667u;
-    const std::uint64_t seq = m_outputSchedulers[oh->bitIndex].frameCount;
+    // The refresh counter of the output, not the count of rendered frames: a client reads the
+    // number of refreshes between two frames from it.
+    const std::uint64_t seq = m_outputSchedulers[oh->bitIndex].msc;
     const std::uint64_t outBit = std::uint64_t{1} << oh->bitIndex;
 
     m_presentedFeedbacksScratch.clear();
@@ -4516,6 +4635,8 @@ void Compositor::onBackendPageFlipped(OutputId outputId, std::uint64_t presentTi
             unpinDirectScanoutBuffer(prevOverlay);
         }
     }
+
+    m_outputSchedulers[oh->bitIndex].onVblank(presentTimeNs);
 
     std::uint32_t effectiveFlags = flags;
     std::uint64_t effectiveTimeNs = presentTimeNs;
@@ -4598,7 +4719,7 @@ void Compositor::requestAllViewsReconfigure()
         if (!vh || !vh->mapped || !vh->toplevel.isValid()) {
             continue;
         }
-        (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+        (void)m_xdgShell.sendToplevelStateConfigure(vh->toplevel);
     }
     m_display.flushClients();
 }
@@ -5915,16 +6036,18 @@ void Compositor::sendToplevelActivation(XdgToplevelId toplevelId, bool activated
     if (!xdg || !xdg->configured || !vh || !vh->mapped) {
         return;
     }
-    RectI cfgGeom = vh->geometry;
     if (m_layoutTransactions.hasActiveTransaction()) {
         for (const LayoutTransactionEntry& entry : m_layoutTransactions.activeEntries()) {
             if (entry.view == tl->view && !entry.targetGeometry.isEmpty()) {
-                cfgGeom = entry.targetGeometry;
-                break;
+                (void)m_xdgShell.sendToplevelConfigure(toplevelId, entry.targetGeometry.width,
+                                                       entry.targetGeometry.height);
+                return;
             }
         }
     }
-    (void)m_xdgShell.sendToplevelConfigure(toplevelId, cfgGeom.width, cfgGeom.height);
+    // Only the activated state changes. vh->geometry follows the committed size, which is the old
+    // size while a resize (for example to fullscreen) is pending, so it must not go into this configure.
+    (void)m_xdgShell.sendToplevelStateConfigure(toplevelId);
 }
 
 void Compositor::focusView(ViewId viewId)
@@ -10480,7 +10603,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     const bool prevMax = tl ? tl->maximized : vh->xwaylandMaximized;
     if (prevMax == maximized) {
         if (forceConfigure && tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
-            (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+            (void)m_xdgShell.sendToplevelStateConfigure(vh->toplevel);
         }
         return true;
     }
@@ -10539,7 +10662,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     const bool prevFs = tl ? tl->fullscreen : vh->xwaylandFullscreen;
     if (prevFs == fullscreen && !outputChanged) {
         if (forceConfigure && tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
-            (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+            (void)m_xdgShell.sendToplevelStateConfigure(vh->toplevel);
         }
         return true;
     }
@@ -11294,6 +11417,7 @@ void Compositor::setActiveDecorationThemeRuntime(const DecorationThemeLayoutMetr
     }
     m_decorationStyle.themeLayout = layoutMetrics;
     m_decorationStyle.themeSurfaceShaderPack = std::string(surfaceShaderPack);
+    ++m_decorationStyle.themeRevision;
     for (const ViewId vid : m_views.ids()) {
         if (ViewHot* const vh = m_views.hot(vid)) {
             ++vh->titlebarCacheRevision;
@@ -11683,6 +11807,7 @@ void Compositor::syncViewDecorations(ViewId viewId)
             m_scene.setCornerRadii(vh->blurNode, {0, 0, 0, 0});
         }
         vh->ssdBounds = RectI{};
+        vh->ssdDamageKey = SsdDamageKey{};
         syncViewInactiveDim(viewId);
         if (!prevSsdBounds.isEmpty()) {
             damageGlobalRect(prevSsdBounds);
@@ -11734,7 +11859,15 @@ void Compositor::syncViewDecorations(ViewId viewId)
     if (vh->surface.isValid()) {
         if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
             if (const NodeHot* const ch = m_scene.hot(sh->containerNode); ch && ch->parent == vh->viewRootNode) {
-                m_scene.raiseToTop(sh->containerNode);
+                // The dim overlay of an unfocused view stays above the content. Leave that order alone:
+                // a raise here and a raise of the overlay after it mark the scene dirty on every call.
+                const NodeHot* const dim =
+                    vh->ssdDimOverlayNode.isValid() ? m_scene.hot(vh->ssdDimOverlayNode) : nullptr;
+                const bool dimRightAbove = dim && dim->parent == vh->viewRootNode && !dim->nextSibling.isValid()
+                    && dim->prevSibling == sh->containerNode;
+                if (!dimRightAbove) {
+                    m_scene.raiseToTop(sh->containerNode);
+                }
             }
             const std::array<std::uint16_t, 4> contentRadii =
                 (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]} : radii;
@@ -11799,9 +11932,11 @@ void Compositor::syncViewDecorations(ViewId viewId)
         const SsdButtonLayout btnSlots = computeSsdButtonLayout(w, tbH, m_decorationStyle, unusedTitleL, unusedTitleR);
         const bool showButtons = !btnSlots.empty();
         vh->ssdButtonsVisible = showButtons;
-        m_scene.setEnabled(vh->ssdBtnCloseNode, false);
-        m_scene.setEnabled(vh->ssdBtnMaxNode, false);
-        m_scene.setEnabled(vh->ssdBtnMinNode, false);
+        // Set each button node once. A disable followed by an enable marks the scene dirty on every
+        // call, and a dirty scene damages every output.
+        bool showClose = false;
+        bool showMax = false;
+        bool showMin = false;
         for (const SsdButtonSlot& slot : btnSlots) {
             const RectI localInView{slot.localRect.x, slot.localRect.y - tbH, slot.localRect.width,
                                     slot.localRect.height};
@@ -11810,21 +11945,24 @@ void Compositor::syncViewDecorations(ViewId viewId)
                 m_scene.setColor(vh->ssdBtnCloseNode, premulRgba(m_decorationStyle.closeButtonColor));
                 m_scene.setCornerRadii(vh->ssdBtnCloseNode, btnRadii);
                 m_scene.setOpaque(vh->ssdBtnCloseNode, false);
-                m_scene.setEnabled(vh->ssdBtnCloseNode, !hasCachedChrome);
+                showClose = !hasCachedChrome;
             } else if (slot.button == SsdButton::Maximize) {
                 m_scene.setGeometry(vh->ssdBtnMaxNode, localInView);
                 m_scene.setColor(vh->ssdBtnMaxNode, premulRgba(m_decorationStyle.maximizeButtonColor));
                 m_scene.setCornerRadii(vh->ssdBtnMaxNode, btnRadii);
                 m_scene.setOpaque(vh->ssdBtnMaxNode, false);
-                m_scene.setEnabled(vh->ssdBtnMaxNode, !hasCachedChrome);
+                showMax = !hasCachedChrome;
             } else if (slot.button == SsdButton::Minimize) {
                 m_scene.setGeometry(vh->ssdBtnMinNode, localInView);
                 m_scene.setColor(vh->ssdBtnMinNode, premulRgba(m_decorationStyle.minimizeButtonColor));
                 m_scene.setCornerRadii(vh->ssdBtnMinNode, btnRadii);
                 m_scene.setOpaque(vh->ssdBtnMinNode, false);
-                m_scene.setEnabled(vh->ssdBtnMinNode, !hasCachedChrome);
+                showMin = !hasCachedChrome;
             }
         }
+        m_scene.setEnabled(vh->ssdBtnCloseNode, showClose);
+        m_scene.setEnabled(vh->ssdBtnMaxNode, showMax);
+        m_scene.setEnabled(vh->ssdBtnMinNode, showMin);
     } else {
         vh->ssdButtonsVisible = false;
         m_scene.setEnabled(vh->ssdTitleBarNode, false);
@@ -11846,7 +11984,29 @@ void Compositor::syncViewDecorations(ViewId viewId)
     }
     vh->ssdBounds = newSsdBounds;
     syncViewInactiveDim(viewId);
+    // Damage the decoration only when something that it draws changed. This function runs on
+    // every commit of the toplevel, and a commit that changes nothing must not cause a render.
+    const SsdDamageKey damageKey{
+        .bounds = newSsdBounds,
+        .titlebarTextureId = vh->titlebarTextureId,
+        .frameTextureId = vh->frameTextureId,
+        .titlebarCacheRevision = vh->titlebarCacheRevision,
+        .themeRevision = m_decorationStyle.themeRevision,
+        .radii = radii,
+        .borderWidth = bw,
+        .titleBarHeight = tbH,
+        .active = isActive,
+        .tiled = tiled,
+        .maximized = maximized,
+        .urgent = vh->urgent,
+        .shaded = vh->shaded,
+        .shadow = showShadow,
+    };
+    if (damageKey == vh->ssdDamageKey) {
+        return;
+    }
     if (visible || isWorkspaceStreamActive()) {
+        vh->ssdDamageKey = damageKey;
         if (!prevSsdBounds.isEmpty() && prevSsdBounds != newSsdBounds) {
             damageGlobalRect(prevSsdBounds);
         }
@@ -13908,6 +14068,86 @@ void Compositor::focusLockSurface()
     m_wlSeat.setKeyboardFocus(SurfaceId{});
 }
 
+void Compositor::syncTopLayerFullscreenVisibility()
+{
+    // wlr-layer-shell order: a fullscreen view draws above the top layer and below the overlay layer.
+    // A top-layer surface with exclusive keyboard interactivity (a launcher) stays visible, because
+    // it holds the keyboard. The workspace stream shows every window small, so it keeps the top layer.
+    const bool canHide = !m_sessionLocked && !isWorkspaceStreamActive();
+    // One scan of the stacking order for each output, not for each layer surface.
+    std::uint64_t scannedOutputs = 0;
+    std::uint64_t fullscreenOutputs = 0;
+    const auto outputIsFullscreen = [&](OutputId outputId) {
+        const OutputHot* const oh = m_outputs.hot(outputId);
+        if (!oh || oh->bitIndex >= 64) {
+            return false;
+        }
+        const std::uint64_t bit = std::uint64_t{1} << oh->bitIndex;
+        if ((scannedOutputs & bit) == 0) {
+            scannedOutputs |= bit;
+            if (outputHasFullscreenView(outputId)) {
+                fullscreenOutputs |= bit;
+            }
+        }
+        return (fullscreenOutputs & bit) != 0;
+    };
+    bool changed = false;
+    for (const LayerSurfaceId lsid : m_layerSurfaces.ids()) {
+        LayerSurfaceHot* const lh = m_layerSurfaces.hot(lsid);
+        if (!lh || lh->closed) {
+            continue;
+        }
+        const bool hide = canHide && lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP
+            && lh->keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+            && lh->output.isValid() && outputIsFullscreen(lh->output);
+        if (hide == lh->hiddenByFullscreen) {
+            continue;
+        }
+        lh->hiddenByFullscreen = hide;
+        changed = true;
+        const SurfaceHot* const sh = m_surfaces.hot(lh->surface);
+        if (!sh) {
+            continue;
+        }
+        const bool show = !hide && sh->committed.mapped && lh->configured;
+        m_scene.setEnabled(sh->containerNode, show);
+        m_scene.setEnabled(sh->contentNode, show);
+        if (!hide) {
+            continue;
+        }
+        // The popups of the surface hide with it. Dismiss them, so that none keeps a grab while it
+        // is not on screen.
+        for (const XdgPopupId popId : m_xdgPopups.ids()) {
+            if (const XdgPopupHot* const pop = m_xdgPopups.hot(popId); pop && pop->parentLayerSurface == lsid) {
+                m_xdgShell.sendPopupDone(popId);
+                m_wlSeat.onSurfaceUnmapped(pop->surface);
+            }
+        }
+        // Focus on the surface, or on a subsurface or popup under it, goes with it.
+        const NodeId hiddenRoot = sh->containerNode;
+        const auto isUnderHidden = [&](SurfaceId focus) {
+            const SurfaceHot* const fh = focus.isValid() ? m_surfaces.hot(focus) : nullptr;
+            return fh && (fh->containerNode == hiddenRoot || m_scene.isAncestor(hiddenRoot, fh->containerNode));
+        };
+        // The seat treats each of them as unmapped: it cancels a pointer gesture, ends a pointer
+        // constraint and a tablet focus, and clears the pointer and keyboard focus.
+        m_wlSeat.onSurfaceUnmapped(lh->surface);
+        if (const SurfaceId kbd = m_input.keyboardFocus(); isUnderHidden(kbd)) {
+            m_wlSeat.onSurfaceUnmapped(kbd);
+        }
+        if (const SurfaceId ptr = m_input.pointerFocus(); isUnderHidden(ptr)) {
+            m_wlSeat.onSurfaceUnmapped(ptr);
+        }
+    }
+    if (changed && !m_sessionLocked) {
+        updateLayerKeyboardFocus();
+        // The surface under a pointer that does not move changed. Pick it again.
+        if (m_interactiveGrab.kind == InteractiveGrabKind::None) {
+            updatePointerAfterGrabOrUnlock(0);
+        }
+    }
+}
+
 SurfaceId Compositor::exclusiveLayerKeyboardTarget() const noexcept
 {
     // Prefer OVERLAY then TOP mapped layer surfaces with EXCLUSIVE keyboard interactivity.
@@ -15462,10 +15702,13 @@ void Compositor::syncViewInactiveDim(ViewId viewId)
     const float alpha = (1.0f - focusVal) * m_windowBehavior.inactiveDimStrength;
     const bool showDim = vh->mapped && !vh->shaded && !isViewFullscreen(viewId) && alpha > 0.001f
         && vh->geometry.width > 0 && vh->geometry.height > 0;
+    // This function runs on every commit of the toplevel. Damage the view only when the dim changes.
     if (!showDim) {
+        const bool wasShown = vh->inactiveDimKey.shown;
+        vh->inactiveDimKey = InactiveDimKey{};
         if (vh->ssdDimOverlayNode.isValid() && m_scene.isAlive(vh->ssdDimOverlayNode)) {
             m_scene.setEnabled(vh->ssdDimOverlayNode, false);
-            if (!vh->geometry.isEmpty()) {
+            if (wasShown && !vh->geometry.isEmpty()) {
                 damageGlobalRect(vh->geometry);
             }
         }
@@ -15489,7 +15732,11 @@ void Compositor::syncViewInactiveDim(ViewId viewId)
     m_scene.setColor(vh->ssdDimOverlayNode, {0.0f, 0.0f, 0.0f, alpha});
     m_scene.setOpaque(vh->ssdDimOverlayNode, false);
     m_scene.setEnabled(vh->ssdDimOverlayNode, true);
-    damageGlobalRect(vh->geometry);
+    const InactiveDimKey dimKey{.geometry = vh->geometry, .radii = dimRadii, .alpha = alpha, .shown = true};
+    if (dimKey != vh->inactiveDimKey) {
+        vh->inactiveDimKey = dimKey;
+        damageGlobalRect(vh->geometry);
+    }
 }
 
 bool Compositor::shouldAllowAsyncFlip(OutputId outputId, SurfaceId directScanoutSurface) const noexcept

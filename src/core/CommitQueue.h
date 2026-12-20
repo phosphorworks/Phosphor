@@ -46,6 +46,8 @@ public:
 
     [[nodiscard]] std::uint32_t lockCount(CommitId commitId) const noexcept;
     [[nodiscard]] bool isQueued(CommitId commitId) const noexcept;
+    /// True when @p commitId is queued and no earlier commit of its surface is queued ahead of it.
+    [[nodiscard]] bool isHead(CommitId commitId) const noexcept;
     [[nodiscard]] std::size_t pendingCount(SurfaceId surface) const noexcept;
 
     /// Apply every head-of-queue commit whose cachedStateLocks == 0, in FIFO order per surface.

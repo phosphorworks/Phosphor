@@ -33,7 +33,7 @@ Plans live in workspace issues:
 
 | Path | What |
 | --- | --- |
-| `src/core/` | Qt-free data-oriented core: `AccessibilityState`, `Handle`, `SlotMap`, `RectRegion`, `ColorState`, `FrameArena`, `DamageRing`, `DecorationStyle`, `Effects`, `FrameScheduler`, `Visibility`, `FramePlan`, `Input`, index-array `Scene`, `CommitQueueManager`, and `Compositor` |
+| `src/core/` | Qt-free data-oriented core: `AccessibilityState`, `Handle`, `SlotMap`, `RectRegion`, `ColorState`, `FrameArena`, `DamageRing`, `DecorationStyle`, `Effects`, `FrameScheduler`, `FrameTimer`, `VulkanValidationPolicy`, `Visibility`, `FramePlan`, `Input`, index-array `Scene`, `CommitQueueManager`, and `Compositor` |
 | `src/backend/` | `IBackend`, `DmabufTypes`, `--output` spec parser, `HeadlessBackend`, nested `WaylandBackend`, and native `drm/` (`KmsDevice`, `SeatSession`, `UdevMonitor`, `LibinputManager`, `DrmBackend`) |
 | `src/wayland/` | `Display`, `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4, `zxdg_output_manager_v1` v3, `xdg_wm_base` v6, `xwayland_shell_v1` v1, `wl_seat` v9, `zwp_text_input_manager_v3` v1, `zwp_input_method_manager_v2` v1, `zwp_pointer_gestures_v1` v3, `zwp_tablet_manager_v2` v1, input extensions, `zwp_linux_dmabuf_v1` v5, `wp_linux_drm_syncobj_manager_v1` v1, `wp_fifo_manager_v1` v1, `wp_commit_timing_manager_v1` v1, `wp_presentation` v2, `wp_alpha_modifier_v1` v1, `wp_color_manager_v1` v1, `wp_color_representation_manager_v1` v1, `wp_tearing_control_manager_v1` v1, and privileged `ext_image_copy_capture_v1` |
 | `src/xwayland/` | Qt-free rootless XWayland integration over `libxcb`: `XwaylandServer`, `XwaylandWm` (ICCCM, EWMH, `_NET_WM_SYNC_REQUEST`, `WM_NORMAL_HINTS`, HiDPI/mixed scaling), `XwaylandSelection` (`CLIPBOARD`, `PRIMARY`, XDND v5, `INCR`), and `XwaylandManager` |
@@ -45,7 +45,7 @@ Plans live in workspace issues:
 | `src/gpu/` | `GpuDevice` (`VkDevice` wrapped into `QRhi::Vulkan`), `DeferredDestroyQueue`, `ClientDmabufPool`, `RenderTargetPool`, `HeadlessSwapchain`, `DmabufSwapchain`, `AsyncShaderBaker`, `UserTextureCache`, `CustomShaderRenderer`, `MotionRuntime`, `AnimationPackController`, `SsdChromeCache`, `SurfaceDecorationController`, `PointerTrailController`, `Renderer`, and GLSL 450 shaders (`shaders/`) |
 | `src/ipc/` | IPC targets on `IpcRouter`: `accessibility`, `outputs`, `windows`, `workspaces`, `placement`, `plugins`, `session`, `config`, `binds`, `effects`, and `--test-mode` `test` |
 | `src/ctl/` | `phosphorctl` command-line client built on `PhosphorIpc::PhosphorIpcCli` |
-| `src/main.cpp` | CLI entry point wiring `--backend=headless|wayland|drm`, `--drm-card`, `--config`, `--session`, `--decoration-mode`, focus/XKB/bind options, `QGuiApplication` (`phosphor` QPA), `GpuDevice`, `Renderer`, `SessionManager`, `IpcRouter`, and `wl_event_loop` |
+| `src/main.cpp` | CLI entry point wiring `--backend=headless|wayland|drm`, `--drm-card`, `--config`, `--session`, `--decoration-mode`, `--vulkan-validation`, focus/XKB/bind options, the frame clock, `QGuiApplication` (`phosphor` QPA), `GpuDevice`, `Renderer`, `SessionManager`, `IpcRouter`, and `wl_event_loop` |
 | `data/session/` | Installed desktop session files (`phosphor.desktop`, `phosphor-session.target`, `phosphor-portals.conf`) |
 | `types/` | Luau plugin type declarations (`phosphor.d.luau`) |
 | `examples/` | Standalone example plugins (`plugins/window_logger.luau`) |

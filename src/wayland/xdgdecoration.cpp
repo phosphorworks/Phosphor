@@ -103,10 +103,7 @@ void XdgDecorationGlobal::applyConfiguredMode(wl_resource* resource, DecorationB
         if (sendToplevelConfigure) {
             if (const XdgSurfaceHot* const xdg = m_compositor->xdgSurfaces().hot(tl->xdgSurface);
                 xdg && xdg->initialConfigureSent) {
-                const ViewHot* const vh = m_compositor->views().hot(tl->view);
-                const std::int32_t w = vh ? vh->geometry.width : 0;
-                const std::int32_t h = vh ? vh->geometry.height : 0;
-                (void)m_compositor->xdgShell().sendToplevelConfigure(binding.toplevel, w, h);
+                (void)m_compositor->xdgShell().sendToplevelStateConfigure(binding.toplevel);
             }
         }
     }
