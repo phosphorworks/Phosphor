@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <gpu/SecondaryGpuBlitter.h>
+#include <gpu/PixelReadback.h>
 
 #include <QLoggingCategory>
 #include <QScopeGuard>
@@ -19,11 +20,6 @@ namespace Phosphor {
 namespace {
 
 Q_LOGGING_CATEGORY(lcPhosphorMultiGpu, "phosphor.gpu.multigpu")
-
-[[nodiscard]] bool isSwizzled10BitDrmFormat(std::uint32_t drmFormat) noexcept
-{
-    return drmFormat == DRM_FORMAT_XRGB2101010 || drmFormat == DRM_FORMAT_ARGB2101010;
-}
 
 [[nodiscard]] VkFormat drmFormatToVkFormat(std::uint32_t drmFormat) noexcept
 {

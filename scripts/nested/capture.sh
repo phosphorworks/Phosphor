@@ -14,7 +14,7 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
-PHOSPHORCTL_BIN="${PHOSPHORCTL_BIN:-${REPO_ROOT}/build/phosphorctl}"
+PHOSPHORCTL_BIN="${PHOSPHORCTL_BIN:-${PHOSPHOR_BUILD_DIR:-${REPO_ROOT}/build}/bin/phosphorctl}"
 
 PNG_PATH="$1"
 if [[ "${PNG_PATH}" != /* ]]; then

@@ -543,6 +543,10 @@ add_library(phosphor_gpu STATIC
     src/gpu/secondarygpublitter.cpp
     src/gpu/UserTextureCache.h
     src/gpu/usertexturecache.cpp
+    src/gpu/OutputRecorder.h
+    src/gpu/outputrecorder.cpp
+    src/gpu/PixelReadback.h
+    src/gpu/pixelreadback.cpp
     src/gpu/Renderer.h
     src/gpu/renderer.cpp
 )

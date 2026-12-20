@@ -5,6 +5,7 @@
 #include <backend/HeadlessBackend.h>
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
+#include <gpu/PixelReadback.h>
 #include <gpu/Renderer.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
@@ -27,6 +28,7 @@
 #include <wayland-client.h>
 #include <xf86drm.h>
 
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
@@ -46,6 +48,7 @@
 #include <limits>
 #include <linux/udmabuf.h>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/ioctl.h>
@@ -711,6 +714,11 @@ private Q_SLOTS:
     void fifoSwapchainWithTimedCommitsPresentsEachFrame();
     void alphaModifierBlendsSurfaceAndResetsOnDestroy();
     void directScanoutReleaseReacquireAndSwapchainReadback();
+    void recordedOutputComposesWithoutPlanes_data();
+    void recordedOutputComposesWithoutPlanes();
+    void readbackConvertsTheSwapchainFormats();
+    void recordedHdrOutputKeepsItsFrames_data();
+    void recordedHdrOutputKeepsItsFrames();
     void vkcubeWaylandClientRendersOnHeadlessVulkan();
 };
 
@@ -1912,6 +1920,441 @@ void TestPhase5DmabufSync::alphaModifierBlendsSurfaceAndResetsOnDestroy()
     QCOMPARE(qBlue(fullPx), 255);
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 #endif
+}
+
+namespace {
+
+/// Headless outputs whose primary plane, and optionally an overlay plane, take any linear client dma-buf. It counts
+/// the frames that put a client buffer on a plane. With overlay planes, it also takes the composed frames as dma-bufs,
+/// as a KMS device does, because the renderer stages overlays only on that path.
+class ScanoutTestBackend final : public IBackend
+{
+public:
+    ScanoutTestBackend(std::vector<OutputSpec> specs, bool overlayPlanes)
+        : m_specs(std::move(specs))
+        , m_overlayPlanes(overlayPlanes)
+    {
+    }
+
+    [[nodiscard]] std::string_view name() const noexcept override
+    {
+        return "scanout-test";
+    }
+
+    [[nodiscard]] bool start(Compositor& compositor) override
+    {
+        for (const OutputSpec& spec : m_specs) {
+            const OutputId id = compositor.addOutput(spec);
+            if (!id.isValid()) {
+                return false;
+            }
+            m_outputIds.push_back(id);
+        }
+        return true;
+    }
+
+    void stop(Compositor& compositor) override
+    {
+        for (const OutputId id : m_outputIds) {
+            compositor.removeOutput(id);
+        }
+        m_outputIds.clear();
+    }
+
+    [[nodiscard]] bool supportsDirectScanout(OutputId) const noexcept override
+    {
+        return true;
+    }
+
+    [[nodiscard]] std::vector<DrmFormatModifier> scanoutDmabufFormats(OutputId) const override
+    {
+        return {DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR},
+                DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR}};
+    }
+
+    [[nodiscard]] bool testDirectScanout(OutputId, const DirectScanoutBuffer&) override
+    {
+        return true;
+    }
+
+    bool presentDirectScanout(OutputId, const DirectScanoutBuffer&, int acquireSyncFd,
+                              const OutputDamageRing::DamageList&, bool) override
+    {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+        }
+        ++planeFrames;
+        return true;
+    }
+
+    [[nodiscard]] bool supportsOverlayPlanes(OutputId) const noexcept override
+    {
+        return m_overlayPlanes;
+    }
+
+    [[nodiscard]] bool supportsDmabufPresent() const noexcept override
+    {
+        return m_overlayPlanes;
+    }
+
+    [[nodiscard]] std::vector<DrmFormatModifier> preferredDmabufFormats(OutputId outputId) const override
+    {
+        return m_overlayPlanes ? scanoutDmabufFormats(outputId) : std::vector<DrmFormatModifier>{};
+    }
+
+    bool presentDmabufFrame(OutputId, const DmabufExportInfo&, int renderDoneSyncFd,
+                            const OutputDamageRing::DamageList&, bool) override
+    {
+        if (renderDoneSyncFd >= 0) {
+            ::close(renderDoneSyncFd);
+        }
+        return true;
+    }
+
+    [[nodiscard]] std::vector<DrmFormatModifier> overlayPlaneFormats(OutputId outputId) const override
+    {
+        return scanoutDmabufFormats(outputId);
+    }
+
+    [[nodiscard]] bool testOverlayPlane(OutputId, const OverlayPlaneBuffer&) override
+    {
+        return true;
+    }
+
+    bool stageOverlayPlane(OutputId, const OverlayPlaneBuffer&, int acquireSyncFd) override
+    {
+        if (acquireSyncFd >= 0) {
+            ::close(acquireSyncFd);
+        }
+        ++planeFrames;
+        return true;
+    }
+
+    int planeFrames = 0;
+
+private:
+    std::vector<OutputSpec> m_specs;
+    std::vector<OutputId> m_outputIds;
+    bool m_overlayPlanes = false;
+};
+
+} // namespace
+
+namespace {
+
+/// A backend that presents dma-buf frames of one 10-bit format and supports HDR on its outputs.
+class HdrPresentTestBackend final : public IBackend
+{
+public:
+    HdrPresentTestBackend(OutputSpec spec, std::uint32_t drmFormat)
+        : m_spec(std::move(spec))
+        , m_drmFormat(drmFormat)
+    {
+    }
+
+    [[nodiscard]] std::string_view name() const noexcept override
+    {
+        return "hdr-present-test";
+    }
+
+    [[nodiscard]] bool start(Compositor& compositor) override
+    {
+        m_outputId = compositor.addOutput(m_spec);
+        return m_outputId.isValid();
+    }
+
+    void stop(Compositor& compositor) override
+    {
+        compositor.removeOutput(m_outputId);
+    }
+
+    [[nodiscard]] bool supportsDmabufPresent() const noexcept override
+    {
+        return true;
+    }
+
+    [[nodiscard]] std::vector<DrmFormatModifier> preferredDmabufFormats(OutputId) const override
+    {
+        return {DrmFormatModifier{m_drmFormat, DRM_FORMAT_MOD_LINEAR},
+                DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR}};
+    }
+
+    bool presentDmabufFrame(OutputId, const DmabufExportInfo& info, int renderDoneSyncFd,
+                            const OutputDamageRing::DamageList&, bool) override
+    {
+        if (renderDoneSyncFd >= 0) {
+            ::close(renderDoneSyncFd);
+        }
+        lastPresentedFormat = info.drmFormat;
+        return true;
+    }
+
+    [[nodiscard]] bool supportsHdr(OutputId) const noexcept override
+    {
+        return true;
+    }
+
+    bool setOutputHdr(OutputId, bool, const ColorImageDescription&) override
+    {
+        return true;
+    }
+
+    std::uint32_t lastPresentedFormat = 0;
+
+private:
+    OutputSpec m_spec;
+    std::uint32_t m_drmFormat = 0;
+    OutputId m_outputId;
+};
+
+} // namespace
+
+void TestPhase5DmabufSync::readbackConvertsTheSwapchainFormats()
+{
+    // The conversion runs without a GPU, so it runs also where no 10-bit dma-buf can be exported.
+    QVERIFY(isSwizzled10BitDrmFormat(DRM_FORMAT_XRGB2101010));
+    QVERIFY(isSwizzled10BitDrmFormat(DRM_FORMAT_ARGB2101010));
+    QVERIFY(!isSwizzled10BitDrmFormat(DRM_FORMAT_XBGR2101010));
+    QVERIFY(!isSwizzled10BitDrmFormat(DRM_FORMAT_XRGB8888));
+
+    // One column of two rows. The top source row is 1, 2, 3, 4 and the bottom one is 5, 6, 7, 8.
+    const std::uint8_t rows8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::uint8_t out[8] = {};
+    QVERIFY(convertReadbackToRgba(rows8, sizeof(rows8), QRhiTexture::RGBA8, false, false, 1, 2, out, 4));
+    QCOMPARE(QByteArray(reinterpret_cast<const char*>(out), 8), QByteArray("\x01\x02\x03\x04\x05\x06\x07\x08", 8));
+    QVERIFY(convertReadbackToRgba(rows8, sizeof(rows8), QRhiTexture::RGBA8, false, true, 1, 2, out, 4));
+    QCOMPARE(QByteArray(reinterpret_cast<const char*>(out), 8), QByteArray("\x05\x06\x07\x08\x01\x02\x03\x04", 8));
+    QVERIFY(convertReadbackToRgba(rows8, sizeof(rows8), QRhiTexture::BGRA8, false, false, 1, 2, out, 4));
+    QCOMPARE(QByteArray(reinterpret_cast<const char*>(out), 8), QByteArray("\x03\x02\x01\x04\x07\x06\x05\x08", 8));
+
+    // RGB10A2 keeps the top 8 bits of each channel and makes the pixel opaque. The swizzle swaps red and blue.
+    const std::uint32_t packed = 0x3FFu | (0x200u << 10) | (0x004u << 20);
+    std::uint8_t rows10[4];
+    std::memcpy(rows10, &packed, 4);
+    QVERIFY(convertReadbackToRgba(rows10, sizeof(rows10), QRhiTexture::RGB10A2, false, false, 1, 1, out, 4));
+    QCOMPARE(QByteArray(reinterpret_cast<const char*>(out), 4), QByteArray("\xFF\x80\x01\xFF", 4));
+    QVERIFY(convertReadbackToRgba(rows10, sizeof(rows10), QRhiTexture::RGB10A2, true, false, 1, 1, out, 4));
+    QCOMPARE(QByteArray(reinterpret_cast<const char*>(out), 4), QByteArray("\x01\x80\xFF\xFF", 4));
+
+    // Other formats, too few bytes and a short destination row fail.
+    QVERIFY(!convertReadbackToRgba(rows8, sizeof(rows8), QRhiTexture::RGBA16F, false, false, 1, 1, out, 4));
+    QVERIFY(!convertReadbackToRgba(rows8, 4, QRhiTexture::RGBA8, false, false, 1, 2, out, 4));
+    QVERIFY(!convertReadbackToRgba(rows8, sizeof(rows8), QRhiTexture::RGBA8, false, false, 2, 1, out, 4));
+}
+
+void TestPhase5DmabufSync::recordedHdrOutputKeepsItsFrames_data()
+{
+    // The swapchain texture of both formats is RGB10A2. XRGB2101010 keeps red and blue in the other order.
+    QTest::addColumn<std::uint32_t>("drmFormat");
+    QTest::newRow("XBGR2101010") << std::uint32_t{DRM_FORMAT_XBGR2101010};
+    QTest::newRow("XRGB2101010") << std::uint32_t{DRM_FORMAT_XRGB2101010};
+}
+
+void TestPhase5DmabufSync::recordedHdrOutputKeepsItsFrames()
+{
+    QFETCH(const std::uint32_t, drmFormat);
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP("Vulkan device unavailable for Phase 5 dma-buf test");
+    }
+    const auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+    if (!gpu.canExportDmabuf()) {
+        QSKIP("Vulkan device lacks dma-buf export support");
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    const auto renGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+    OutputSpec spec{"HDR-1", 64, 48, 60000, 0, 0, 1.0};
+    spec.hdrCapable = true;
+    spec.hdrMaxLuminanceNits = 1000.0f;
+    spec.hdrMaxFallNits = 500.0f;
+    auto backendOwner = std::make_unique<HdrPresentTestBackend>(spec, drmFormat);
+    HdrPresentTestBackend* const backend = backendOwner.get();
+    Compositor comp;
+    QVERIFY(comp.init(std::move(backendOwner)));
+    renderer.attachCompositor(comp);
+    const auto compGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+    });
+    // Red and blue differ, so a swapped pair shows.
+    comp.setBackgroundColor({0.8f, 0.3f, 0.1f, 1.0f});
+    const OutputId outId = comp.outputs().ids().front();
+    renderer.onOutputAdded(outId, 64, 48);
+    QVERIFY(comp.setOutputHdr(outId, true));
+    std::uint32_t ts = 16;
+    QVERIFY(renderer.renderFrame(comp, ts += 16, /*forceRenderAll=*/true) >= 1u);
+    if (backend->lastPresentedFormat != drmFormat) {
+        QSKIP("The Vulkan device cannot export this 10-bit format");
+    }
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("hdr.rgba"));
+    const Renderer::RecordingInfo info = renderer.startRecording(comp, outId, path);
+    QVERIFY2(info.ok, qPrintable(info.error));
+    constexpr int kFrames = 3;
+    for (int i = 0; i < kFrames; ++i) {
+        // More than one refresh period between frames, so each frame has a slot of its own in the stream.
+        QTest::qWait(25);
+        QVERIFY(renderer.renderFrame(comp, ts += 16, /*forceRenderAll=*/true) >= 1u);
+        if (i == 1) {
+            // A capture of an HDR output renders offscreen and tone-maps to SDR. The recording keeps the presented
+            // frame.
+            std::vector<std::uint8_t> captured(std::size_t{64} * 48 * 4);
+            QVERIFY(comp.imageCaptureHooks().captureOutputRgba(comp.imageCaptureHooks().userData, outId,
+                                                               /*paintCursors=*/false, captured.data(), 64, 48,
+                                                               64 * 4));
+        }
+    }
+    QImage presented;
+    QVERIFY(renderer.captureOutput(comp, outId, presented));
+    QCOMPARE(presented.size(), QSize(64, 48));
+    const std::optional<Renderer::StoppedRecording> stopped = renderer.stopRecording(comp, "HDR-1");
+    QVERIFY(stopped.has_value());
+    QVERIFY2(stopped->stats.error.isEmpty(), qPrintable(stopped->stats.error));
+    QCOMPARE(stopped->stats.framesPresented, std::uint64_t{kFrames});
+
+    // Every frame of the stream is the presented frame, which captureOutput() reads from the swapchain.
+    QFile stream(path);
+    QVERIFY(stream.open(QIODevice::ReadOnly));
+    const QByteArray all = stream.readAll();
+    const qsizetype frameBytes = qsizetype{64} * 48 * 4;
+    QVERIFY(all.size() >= frameBytes);
+    QCOMPARE(all.size() % frameBytes, 0);
+    const QImage expected = presented.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    for (qsizetype offset = 0; offset < all.size(); offset += frameBytes) {
+        for (int y = 0; y < 48; ++y) {
+            QVERIFY2(std::memcmp(all.constData() + offset + qsizetype{y} * 64 * 4, expected.constScanLine(y), 64 * 4)
+                         == 0,
+                     qPrintable(QStringLiteral("frame %1 row %2 differs from the presented frame")
+                                    .arg(offset / frameBytes)
+                                    .arg(y)));
+        }
+    }
+    const auto* const center = reinterpret_cast<const uchar*>(all.constData()) + (24 * 64 + 32) * 4;
+    QVERIFY2(center[0] > center[2], qPrintable(QStringLiteral("red %1, blue %2").arg(center[0]).arg(center[2])));
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes_data()
+{
+    // A client buffer that covers the output goes to the primary plane. One that covers a part of a grey output
+    // goes to an overlay plane.
+    QTest::addColumn<bool>("overlay");
+    QTest::newRow("direct scanout") << false;
+    QTest::newRow("overlay plane") << true;
+}
+
+void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
+{
+    QFETCH(const bool, overlay);
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP("Vulkan device unavailable for Phase 5 dma-buf test");
+    }
+    const auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+    if (!gpu.canImportDmabuf() || (overlay && !gpu.canExportDmabuf())) {
+        QSKIP("Vulkan device lacks dma-buf import/export support");
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    const auto renGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+    Compositor comp;
+    const std::int32_t outputSize = overlay ? 128 : 64;
+    auto backendOwner = std::make_unique<ScanoutTestBackend>(
+        std::vector<OutputSpec>{OutputSpec{"SCANOUT-1", outputSize, outputSize, 60000, 0, 0, 1.0}}, overlay);
+    ScanoutTestBackend* const backend = backendOwner.get();
+    QVERIFY(comp.init(std::move(backendOwner)));
+    renderer.attachCompositor(comp);
+    const auto compGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+    });
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    comp.setBackgroundColor({0.2f, 0.2f, 0.2f, 1.0f});
+    const OutputId outId = comp.outputs().ids().front();
+    renderer.onOutputAdded(outId, outputSize, outputSize);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.dmabuf != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+    ExportedTestDmabuf pixels;
+    if (!createTestDmabuf(gpu, 64, 64, 0xFF3050E0u, pixels)) {
+        QSKIP("Could not allocate exportable linear dma-buf on this Vulkan driver");
+    }
+    DmabufWlBufferHandle buffer;
+    {
+        zwp_linux_buffer_params_v1* p = zwp_linux_dmabuf_v1_create_params(client.dmabuf);
+        zwp_linux_buffer_params_v1_add(p, pixels.fd, 0, pixels.offset, pixels.stride,
+                                       static_cast<std::uint32_t>(pixels.modifier >> 32),
+                                       static_cast<std::uint32_t>(pixels.modifier & 0xFFFFFFFFu));
+        buffer.buffer = zwp_linux_buffer_params_v1_create_immed(p, pixels.width, pixels.height, pixels.drmFormat, 0);
+        zwp_linux_buffer_params_v1_destroy(p);
+        buffer.attachListener();
+    }
+    wl_region* const opaque = wl_compositor_create_region(client.compositor);
+    wl_region_add(opaque, 0, 0, 64, 64);
+    wl_surface_set_opaque_region(client.surface, opaque);
+    wl_region_destroy(opaque);
+    const auto commitFrame = [&]() {
+        wl_surface_attach(client.surface, buffer.buffer, 0, 0);
+        wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+        wl_surface_commit(client.surface);
+        client.pump(comp);
+    };
+    commitFrame();
+    QCOMPARE(comp.views().size(), std::size_t{1});
+    QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{0, 0, 64, 64}));
+
+    // Without a recording, the opaque dma-buf goes to a plane.
+    std::uint32_t ts = 16;
+    for (int i = 0; i < 3 && backend->planeFrames == 0; ++i) {
+        commitFrame();
+        (void)renderer.renderFrame(comp, ts += 16);
+    }
+    QVERIFY(backend->planeFrames > 0);
+
+    // A recording reads the swapchain, so each frame composes and the stream shows the client.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("scanout.rgba"));
+    const Renderer::RecordingInfo info = renderer.startRecording(comp, outId, path);
+    QVERIFY2(info.ok, qPrintable(info.error));
+    const int planeFramesBefore = backend->planeFrames;
+    constexpr int kFrames = 3;
+    for (int i = 0; i < kFrames; ++i) {
+        commitFrame();
+        QVERIFY(renderer.renderFrame(comp, ts += 16) >= 1u);
+    }
+    QCOMPARE(backend->planeFrames, planeFramesBefore);
+    const std::optional<Renderer::StoppedRecording> stopped = renderer.stopRecording(comp, "SCANOUT-1");
+    QVERIFY(stopped.has_value());
+    QVERIFY2(stopped->stats.error.isEmpty(), qPrintable(stopped->stats.error));
+    QCOMPARE(stopped->stats.framesPresented, std::uint64_t{kFrames});
+    QFile stream(path);
+    QVERIFY(stream.open(QIODevice::ReadOnly));
+    const qsizetype frameBytes = qsizetype{outputSize} * outputSize * 4;
+    const QByteArray frame = stream.read(frameBytes);
+    QCOMPARE(frame.size(), frameBytes);
+    const auto* const center = reinterpret_cast<const uchar*>(frame.constData()) + (32 * outputSize + 32) * 4;
+    QCOMPARE(int(center[0]), 0x30);
+    QCOMPARE(int(center[1]), 0x50);
+    QCOMPARE(int(center[2]), 0xE0);
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 }
 
 void TestPhase5DmabufSync::directScanoutReleaseReacquireAndSwapchainReadback()

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <gpu/DmabufSwapchain.h>
+#include <gpu/PixelReadback.h>
 
 #include <QLoggingCategory>
 
@@ -1078,49 +1079,14 @@ bool DmabufSwapchain::readbackLastPresented(GpuDevice& device, QImage& outImage)
         return false;
     }
 
-    const int width = result.pixelSize.width();
-    const int height = result.pixelSize.height();
-    const qsizetype rowBytes = static_cast<qsizetype>(width) * 4;
-    if (result.data.size() < rowBytes * height) {
+    QImage img(result.pixelSize, QImage::Format_RGBA8888_Premultiplied);
+    if (img.isNull()
+        || !convertReadbackToRgba(reinterpret_cast<const std::uint8_t*>(result.data.constData()),
+                                  static_cast<std::size_t>(result.data.size()), m_qrhiFormat,
+                                  isSwizzled10BitDrmFormat(m_drmFormat), rhi->isYUpInFramebuffer(), img.width(),
+                                  img.height(), img.bits(), static_cast<std::int32_t>(img.bytesPerLine()))) {
         return false;
     }
-
-    QImage img(width, height, QImage::Format_RGBA8888_Premultiplied);
-    const auto* src = reinterpret_cast<const std::uint8_t*>(result.data.constData());
-    const bool flipY = rhi->isYUpInFramebuffer();
-    const bool isBgra = (m_qrhiFormat == QRhiTexture::BGRA8);
-    const bool isRgb10A2 = (m_qrhiFormat == QRhiTexture::RGB10A2);
-    const bool swizzle10Rb = (m_drmFormat == DRM_FORMAT_XRGB2101010 || m_drmFormat == DRM_FORMAT_ARGB2101010);
-    for (int y = 0; y < height; ++y) {
-        const int srcRow = flipY ? (height - 1 - y) : y;
-        const std::uint8_t* srcLine = src + static_cast<qsizetype>(srcRow) * rowBytes;
-        std::uint8_t* dstLine = img.scanLine(y);
-        if (isRgb10A2) {
-            for (int x = 0; x < width; ++x) {
-                std::uint32_t packed = 0;
-                std::memcpy(&packed, srcLine + static_cast<std::size_t>(x) * 4, 4);
-                const std::uint32_t c0 = (packed & 0x3FFu) >> 2;
-                const std::uint32_t c1 = ((packed >> 10) & 0x3FFu) >> 2;
-                const std::uint32_t c2 = ((packed >> 20) & 0x3FFu) >> 2;
-                const std::size_t off = static_cast<std::size_t>(x) * 4;
-                dstLine[off + 0] = static_cast<std::uint8_t>(swizzle10Rb ? c2 : c0);
-                dstLine[off + 1] = static_cast<std::uint8_t>(c1);
-                dstLine[off + 2] = static_cast<std::uint8_t>(swizzle10Rb ? c0 : c2);
-                dstLine[off + 3] = 255u;
-            }
-        } else if (!isBgra) {
-            std::memcpy(dstLine, srcLine, static_cast<std::size_t>(rowBytes));
-        } else {
-            for (int x = 0; x < width; ++x) {
-                const std::size_t off = static_cast<std::size_t>(x) * 4;
-                dstLine[off + 0] = srcLine[off + 2]; // R
-                dstLine[off + 1] = srcLine[off + 1]; // G
-                dstLine[off + 2] = srcLine[off + 0]; // B
-                dstLine[off + 3] = srcLine[off + 3]; // A
-            }
-        }
-    }
-
     outImage = std::move(img);
     return true;
 }

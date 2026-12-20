@@ -11,8 +11,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
-PHOSPHOR_BIN="${PHOSPHOR_BIN:-${REPO_ROOT}/build/phosphor}"
-PHOSPHORCTL_BIN="${PHOSPHORCTL_BIN:-${REPO_ROOT}/build/phosphorctl}"
+PHOSPHOR_BIN="${PHOSPHOR_BIN:-${PHOSPHOR_BUILD_DIR:-${REPO_ROOT}/build}/bin/phosphor}"
+PHOSPHORCTL_BIN="${PHOSPHORCTL_BIN:-${PHOSPHOR_BUILD_DIR:-${REPO_ROOT}/build}/bin/phosphorctl}"
 
 if [[ ! -x "${PHOSPHOR_BIN}" ]]; then
     echo "error: phosphor binary not found at ${PHOSPHOR_BIN}" >&2

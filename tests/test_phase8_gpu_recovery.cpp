@@ -138,6 +138,7 @@ class Phase8GpuRecoveryTest : public QObject
 private Q_SLOTS:
     void testDrmDeviceMatching();
     void testDeviceLossRecoveryWithOverlay();
+    void testRecordingEndsWithTheDeviceLoss();
 };
 
 void Phase8GpuRecoveryTest::testDrmDeviceMatching()
@@ -385,6 +386,63 @@ void Phase8GpuRecoveryTest::testDeviceLossRecoveryWithOverlay()
     QCOMPARE(after.pixelColor(140, 100), QColor(0, 255, 0, 255));
     QCOMPARE(after.pixelColor(10, 10), QColor(0, 0, 255, 255));
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase8GpuRecoveryTest::testRecordingEndsWithTheDeviceLoss()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    GpuDevice gpu;
+    QVERIFY2(gpu.initVulkan(/*enableValidation=*/true), qPrintable(gpu.lastError()));
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{OutputSpec{"REC-1", 64, 48}})));
+    const OutputId oid = comp.outputs().ids().front();
+    renderer.onOutputAdded(oid, 64, 48);
+    renderer.attachCompositor(comp);
+    const auto guard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+        renderer.shutdown();
+        gpu.shutdown();
+    });
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("lost.rgba"));
+    const Renderer::RecordingInfo info = renderer.startRecording(comp, oid, path);
+    QVERIFY2(info.ok, qPrintable(info.error));
+    constexpr int kFrames = 3;
+    for (int i = 0; i < kFrames; ++i) {
+        QVERIFY(renderer.renderFrame(comp, static_cast<std::uint32_t>(16 * (i + 1)), /*forceRenderAll=*/true) >= 1u);
+    }
+    // Less than OutputRecorder::kLiveDelayNs, so the writer does not repeat the last frame by itself yet.
+    QTest::qWait(50);
+
+    // The recording ends at the loss with the true reason. The last frame fills the slots until the loss, so the
+    // stream keeps the real duration.
+    QVERIFY(renderer.recoverFromDeviceLoss(comp));
+    const std::optional<Renderer::StoppedRecording> stopped = renderer.stopRecording(comp, "REC-1");
+    QVERIFY(stopped.has_value());
+    QVERIFY2(stopped->stats.error.contains(QLatin1String("GPU device was lost")), qPrintable(stopped->stats.error));
+    QVERIFY(stopped->stats.framesPresented >= std::uint64_t{kFrames - 1});
+    QVERIFY2(stopped->stats.framesWritten > stopped->stats.framesPresented,
+             qPrintable(QStringLiteral("%1 written, %2 presented")
+                            .arg(stopped->stats.framesWritten)
+                            .arg(stopped->stats.framesPresented)));
+
+    // A loss that a subsystem reports before the next read-back also ends the recording with the true reason, also
+    // when the output changed its mode in the same frame.
+    const QString secondPath = dir.filePath(QStringLiteral("lost-pending.rgba"));
+    const Renderer::RecordingInfo second = renderer.startRecording(comp, oid, secondPath);
+    QVERIFY2(second.ok, qPrintable(second.error));
+    QVERIFY(renderer.renderFrame(comp, 100, /*forceRenderAll=*/true) >= 1u);
+    QVERIFY(comp.setOutputMode(oid, 64, 48, 30000));
+    renderer.markDeviceLost();
+    const std::optional<Renderer::StoppedRecording> pending = renderer.stopRecording(comp, "REC-1");
+    QVERIFY(pending.has_value());
+    QVERIFY2(pending->stats.error.contains(QLatin1String("GPU device was lost")), qPrintable(pending->stats.error));
 }
 
 int main(int argc, char** argv)

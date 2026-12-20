@@ -40,6 +40,8 @@ vulkan-validation-layers
 mesa
 # dbus-run-session gives the D-Bus tests a private session bus.
 dbus
+# scripts/nested/record.sh encodes H.264 with it in test_phase3_nested.
+ffmpeg
 # Wayland protocol inspection tool for test_wayland_protocols.
 wayland-utils
 # Font family for QML overlay tests.

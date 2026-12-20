@@ -5,8 +5,11 @@
 // config.reload of the placement engine's settings file, and the raw frame recording of test.recordStart. The
 // process cases start the phosphor binary.
 
+#include <gpu/OutputRecorder.h>
 #include <session/TestSessionBus.h>
 
+#include <QColor>
+#include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusInterface>
@@ -16,6 +19,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -24,8 +28,16 @@
 #include <QTest>
 #include <QUrl>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <csignal>
+#include <fcntl.h>
+#include <limits>
+#include <poll.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -218,6 +230,94 @@ private:
     QString m_ipcSocket;
 };
 
+QImage solidImage(int width, int height, QRgb color)
+{
+    QImage image(width, height, QImage::Format_RGBA8888_Premultiplied);
+    image.fill(QColor(color)); // fill(uint) would write the raw value in the image's byte order
+    return image;
+}
+
+/// Split a raw RGBA8888 stream into frames and name each frame by its first pixel's red value.
+QList<int> frameReds(const QByteArray& stream, int width, int height)
+{
+    const qsizetype frameBytes = static_cast<qsizetype>(width) * height * 4;
+    QList<int> reds;
+    for (qsizetype offset = 0; offset + frameBytes <= stream.size(); offset += frameBytes) {
+        reds.append(static_cast<unsigned char>(stream.at(offset)));
+    }
+    return reds;
+}
+
+QByteArray readFile(const QString& path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+/// The read end of a FIFO, opened without blocking, so that no case waits for a writer that never comes.
+class FifoReader
+{
+public:
+    explicit FifoReader(const QString& fifo)
+        : m_fd(::open(QFile::encodeName(fifo).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC))
+    {
+    }
+    ~FifoReader()
+    {
+        close();
+    }
+    FifoReader(const FifoReader&) = delete;
+    FifoReader& operator=(const FifoReader&) = delete;
+
+    [[nodiscard]] bool isOpen() const
+    {
+        return m_fd >= 0;
+    }
+
+    void close()
+    {
+        if (m_fd >= 0) {
+            ::close(m_fd);
+            m_fd = -1;
+        }
+    }
+
+    /// Read until the writer closes the FIFO, @p limit bytes arrive, or @p timeoutMs passes. A FIFO reads as empty
+    /// also before its writer opens it, so the end counts only after the first byte.
+    QByteArray read(qsizetype limit, int timeoutMs)
+    {
+        QByteArray data;
+        QElapsedTimer timer;
+        timer.start();
+        std::vector<char> buf(65536);
+        while (m_fd >= 0 && data.size() < limit && timer.elapsed() < timeoutMs) {
+            const std::size_t want = static_cast<std::size_t>(std::min<qsizetype>(65536, limit - data.size()));
+            const ssize_t n = ::read(m_fd, buf.data(), want);
+            if (n > 0) {
+                data.append(buf.data(), n);
+            } else if (n == 0 && !data.isEmpty()) {
+                break;
+            } else if (n == 0) {
+                // No writer yet.
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            } else {
+                struct pollfd pfd{m_fd, POLLIN, 0};
+                (void)::poll(&pfd, 1, 20);
+            }
+        }
+        return data;
+    }
+
+private:
+    int m_fd = -1;
+};
+
+std::uint64_t zeroClock()
+{
+    // A clock that stays at 0 keeps the writer from repeating the last frame as real time passes.
+    return 0;
+}
+
 bool placementServiceRegistered()
 {
     const QDBusConnection bus = QDBusConnection::sessionBus();
@@ -238,6 +338,14 @@ private Q_SLOTS:
     void animationsStayOnWithTheSwitch();
     void configReloadReloadsTheEngineSettings();
     void configReloadKeepsUnsavedEngineEdits();
+    void recorderRepeatsFramesOnTheGrid();
+    void recorderKeepsTheDurationOffTheGrid();
+    void recorderKeepsTheDurationWhenTheReaderIsSlow();
+    void recorderRepeatsTheLastFrameLive();
+    void recorderStopsWithoutAReader();
+    void recorderGivesUpOnAStalledReader();
+    void recordStartStreamsTheOutput();
+    void recordingEndsOnErrorsAndModeChanges();
 };
 
 void TestTestMode::classifiesSessionBusAddresses()
@@ -464,8 +572,317 @@ void TestTestMode::configReloadKeepsUnsavedEngineEdits()
     QCOMPARE(snappingEnabled(), false);
 }
 
+void TestTestMode::recorderRepeatsFramesOnTheGrid()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("frames.rgba"));
+    constexpr std::uint64_t kPeriod = 10'000'000; // 100 Hz
+    OutputRecorder recorder(path, 4, 2, kPeriod, 8, &zeroClock);
+    recorder.start();
+    recorder.pushFrame(solidImage(4, 2, qRgb(10, 0, 0)), 0);
+    recorder.pushFrame(solidImage(4, 2, qRgb(20, 0, 0)), 30'000'000); // Slot 3
+    recorder.pushFrame(solidImage(4, 2, qRgb(30, 0, 0)), 34'000'000); // Slot 3 too: it replaces the one before
+    recorder.pushFrame(solidImage(8, 8, qRgb(99, 0, 0)), 40'000'000); // Another size: ignored
+    const OutputRecorder::Stats stats = recorder.finish(64'000'000); // Slot 6
+    QVERIFY2(stats.error.isEmpty(), qPrintable(stats.error));
+    QCOMPARE(stats.framesPresented, std::uint64_t{3});
+    QCOMPARE(stats.framesWritten, std::uint64_t{6});
+    QCOMPARE(stats.framesDropped, std::uint64_t{0});
+    QCOMPARE(stats.bytesWritten, std::uint64_t{6 * 4 * 2 * 4});
+    QCOMPARE(frameReds(readFile(path), 4, 2), (QList<int>{10, 10, 10, 30, 30, 30}));
+}
+
+void TestTestMode::recorderKeepsTheDurationOffTheGrid()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("frames.rgba"));
+    constexpr std::uint64_t kPeriod = 10'000'000;
+    OutputRecorder recorder(path, 2, 2, kPeriod, 64, &zeroClock);
+    recorder.start();
+    // A frame every 1.5 periods, and some closer than half a period. Rounding each interval on its own would give
+    // 2 periods for each 1.5 and none for each short one.
+    std::uint64_t t = 0;
+    for (int i = 0; i < 20; ++i) {
+        recorder.pushFrame(solidImage(2, 2, qRgb(i, 0, 0)), t);
+        t += (i % 4 == 3) ? 4'000'000 : 15'000'000;
+    }
+    const std::uint64_t endNs = t;
+    const OutputRecorder::Stats stats = recorder.finish(endNs);
+    QVERIFY2(stats.error.isEmpty(), qPrintable(stats.error));
+    QCOMPARE(stats.framesWritten, (endNs + kPeriod / 2) / kPeriod);
+}
+
+void TestTestMode::recorderKeepsTheDurationWhenTheReaderIsSlow()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString fifo = dir.filePath(QStringLiteral("frames.fifo"));
+    QVERIFY(::mkfifo(QFile::encodeName(fifo).constData(), 0600) == 0);
+    FifoReader reader(fifo);
+    QVERIFY(reader.isOpen());
+    // One frame (256 KiB) is more than the pipe holds, so the writer waits for the reader.
+    constexpr int kSide = 256;
+    constexpr std::uint64_t kPeriod = 1'000'000;
+    OutputRecorder recorder(fifo, kSide, kSide, kPeriod, /*maxQueuedFrames=*/2, &zeroClock);
+    recorder.start();
+    for (int i = 0; i < 20; ++i) {
+        recorder.pushFrame(solidImage(kSide, kSide, qRgb(i, 0, 0)), static_cast<std::uint64_t>(i) * kPeriod);
+    }
+    QByteArray stream;
+    std::thread readerThread([&stream, &reader]() {
+        stream = reader.read(std::numeric_limits<qsizetype>::max(), 20000);
+    });
+    const OutputRecorder::Stats stats = recorder.finish(20 * kPeriod, std::chrono::milliseconds(20000));
+    readerThread.join();
+    QVERIFY2(stats.error.isEmpty(), qPrintable(stats.error));
+    QVERIFY(stats.framesDropped > 0);
+    // 20 periods from the first frame to the end: the frames before dropped ones fill their slots.
+    QCOMPARE(stats.framesWritten, std::uint64_t{20});
+    const QList<int> reds = frameReds(stream, kSide, kSide);
+    QCOMPARE(reds.size(), 20);
+    QCOMPARE(reds.first(), 0);
+}
+
+void TestTestMode::recorderRepeatsTheLastFrameLive()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("frames.rgba"));
+    constexpr std::uint64_t kPeriod = 10'000'000;
+    OutputRecorder recorder(path, 2, 2, kPeriod);
+    const auto nowNs = []() {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<std::uint64_t>(ts.tv_nsec);
+    };
+    recorder.start();
+    const std::uint64_t startNs = nowNs();
+    recorder.pushFrame(solidImage(2, 2, qRgb(1, 0, 0)), startNs);
+    // With no new frame, the writer keeps up with real time, OutputRecorder::kLiveDelayNs behind it. So the tail
+    // that finish() writes stays short, however long the screen stays the same.
+    QTest::qWait(700);
+    const qint64 sizeBeforeStop = QFileInfo(path).size();
+    const std::uint64_t endNs = nowNs();
+    const OutputRecorder::Stats stats = recorder.finish(endNs);
+    QVERIFY2(stats.error.isEmpty(), qPrintable(stats.error));
+    QVERIFY2(sizeBeforeStop >= 2 * 2 * 4 * 30,
+             qPrintable(QStringLiteral("%1 bytes before the stop").arg(sizeBeforeStop)));
+    const std::uint64_t expected = (endNs - startNs + kPeriod / 2) / kPeriod;
+    QVERIFY2(stats.framesWritten + 1 >= expected && stats.framesWritten <= expected + 1,
+             qPrintable(QStringLiteral("%1 frames, expected %2").arg(stats.framesWritten).arg(expected)));
+}
+
+void TestTestMode::recorderStopsWithoutAReader()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString fifo = dir.filePath(QStringLiteral("frames.fifo"));
+    QVERIFY(::mkfifo(QFile::encodeName(fifo).constData(), 0600) == 0);
+    {
+        OutputRecorder recorder(fifo, 4, 4, 1'000'000);
+        recorder.start();
+        recorder.pushFrame(solidImage(4, 4, qRgb(1, 2, 3)), 0);
+        QElapsedTimer timer;
+        timer.start();
+        const OutputRecorder::Stats stats = recorder.finish(5'000'000);
+        QVERIFY(timer.elapsed() < 5000);
+        QVERIFY2(stats.error.contains(QLatin1String("no reader")), qPrintable(stats.error));
+        QCOMPARE(stats.framesWritten, std::uint64_t{0});
+        QVERIFY(recorder.failed());
+    }
+
+    // A reader that goes away ends the stream with an error, not with SIGPIPE.
+    FifoReader reader(fifo);
+    QVERIFY(reader.isOpen());
+    OutputRecorder gone(fifo, 64, 64, 1'000'000, 8, &zeroClock);
+    gone.start();
+    gone.pushFrame(solidImage(64, 64, qRgb(0, 0, 0)), 0);
+    gone.pushFrame(solidImage(64, 64, qRgb(1, 0, 0)), 1'000'000);
+    // The first frame arrives, so the writer has the FIFO open.
+    QCOMPARE(reader.read(64 * 64 * 4, 10000).size(), 64 * 64 * 4);
+    reader.close();
+    for (int i = 2; i < 6; ++i) {
+        gone.pushFrame(solidImage(64, 64, qRgb(i, 0, 0)), static_cast<std::uint64_t>(i) * 1'000'000);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(gone.failed(), 10000);
+    const OutputRecorder::Stats goneStats = gone.finish(10'000'000);
+    QVERIFY2(goneStats.error.contains(QLatin1String("cannot write")), qPrintable(goneStats.error));
+}
+
+void TestTestMode::recorderGivesUpOnAStalledReader()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString fifo = dir.filePath(QStringLiteral("frames.fifo"));
+    QVERIFY(::mkfifo(QFile::encodeName(fifo).constData(), 0600) == 0);
+    // The reader keeps the FIFO open but reads nothing.
+    FifoReader reader(fifo);
+    QVERIFY(reader.isOpen());
+    constexpr int kSide = 256;
+    OutputRecorder recorder(fifo, kSide, kSide, 1'000'000, 8, &zeroClock);
+    recorder.start();
+    for (int i = 0; i < 3; ++i) {
+        recorder.pushFrame(solidImage(kSide, kSide, qRgb(i, 0, 0)), static_cast<std::uint64_t>(i) * 1'000'000);
+    }
+    std::atomic<bool> finished{false};
+    OutputRecorder::Stats stats;
+    QElapsedTimer timer;
+    timer.start();
+    std::thread stopper([&]() {
+        stats = recorder.finish(1'000'000'000, std::chrono::milliseconds(300));
+        finished = true;
+    });
+    while (!finished && timer.elapsed() < 10000) {
+        QTest::qWait(20);
+    }
+    const bool finishedInTime = finished;
+    if (!finishedInTime) {
+        reader.close(); // The writer gets EPIPE, so the thread ends and the case fails cleanly.
+    }
+    stopper.join();
+    QVERIFY2(finishedInTime, "finish() waited for a reader that reads nothing");
+    QVERIFY2(stats.error.contains(QLatin1String("stop deadline")), qPrintable(stats.error));
+}
+
+void TestTestMode::recordStartStreamsTheOutput()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("out.rgba"));
+
+    // The background fades in after the start. Wait until the screen stays the same.
+    const auto captureHash = [&phosphor]() {
+        return phosphor.call(QStringLiteral("test.capture")).object.value(QStringLiteral("sha256")).toString();
+    };
+    QString settledHash = captureHash();
+    QElapsedTimer settle;
+    settle.start();
+    for (;;) {
+        QTest::qWait(200);
+        const QString hash = captureHash();
+        if (hash == settledHash || settle.elapsed() > 10000) {
+            break;
+        }
+        settledHash = hash;
+    }
+    QVERIFY(!settledHash.isEmpty());
+
+    const CallResult relative = phosphor.call(QStringLiteral("test.recordStart"),
+                                              {QStringLiteral("outputName="), QStringLiteral("path=out.rgba")});
+    QVERIFY(relative.exitCode != 0);
+    QVERIFY2(relative.stderrText.contains("must be absolute"), relative.stderrText.constData());
+
+    const QStringList startArgs{QStringLiteral("outputName="), QStringLiteral("path=") + path};
+    const QJsonObject started = phosphor.call(QStringLiteral("test.recordStart"), startArgs).object;
+    QVERIFY2(started.value(QStringLiteral("ok")).toBool(), QJsonDocument(started).toJson().constData());
+    const int width = started.value(QStringLiteral("width")).toInt();
+    const int height = started.value(QStringLiteral("height")).toInt();
+    QCOMPARE(QSize(width, height), QSize(160, 120));
+    QCOMPARE(started.value(QStringLiteral("pixelFormat")).toString(), QStringLiteral("rgba"));
+    const double frameRate = started.value(QStringLiteral("frameRate")).toDouble();
+    QVERIFY(frameRate > 0.0);
+
+    // A second recording of the same output is refused.
+    const CallResult again = phosphor.call(QStringLiteral("test.recordStart"), startArgs);
+    QVERIFY(again.exitCode != 0);
+    QVERIFY2(again.stderrText.contains("recording already"), again.stderrText.constData());
+
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTest::qWait(500);
+    const QJsonObject stopped = phosphor.call(QStringLiteral("test.recordStop")).object;
+    const double seconds = static_cast<double>(elapsed.elapsed()) / 1000.0;
+    QVERIFY2(stopped.value(QStringLiteral("ok")).toBool(), QJsonDocument(stopped).toJson().constData());
+    QCOMPARE(stopped.value(QStringLiteral("output")).toString(), QStringLiteral("HEADLESS-1"));
+
+    // The stream has one frame for each refresh period, also while nothing changes on the screen.
+    const auto written = static_cast<qint64>(stopped.value(QStringLiteral("framesWritten")).toDouble());
+    const double expected = seconds * frameRate;
+    QVERIFY2(written >= static_cast<qint64>(expected * 0.7) && written <= static_cast<qint64>(expected * 1.3) + 1,
+             qPrintable(QStringLiteral("frames %1, expected about %2").arg(written).arg(expected)));
+    const QByteArray stream = readFile(path);
+    QCOMPARE(stream.size(), written * width * height * 4);
+    QCOMPARE(static_cast<qint64>(stopped.value(QStringLiteral("bytesWritten")).toDouble()), stream.size());
+
+    // The screen did not change, so the first and the last frame are the picture that test.capture reads.
+    const QString capturedHash = captureHash();
+    QCOMPARE(capturedHash, settledHash);
+    const qsizetype frameBytes = static_cast<qsizetype>(width) * height * 4;
+    QCOMPARE(
+        QString::fromLatin1(QCryptographicHash::hash(stream.first(frameBytes), QCryptographicHash::Sha256).toHex()),
+        capturedHash);
+    QCOMPARE(QString::fromLatin1(QCryptographicHash::hash(stream.last(frameBytes), QCryptographicHash::Sha256).toHex()),
+             capturedHash);
+
+    // Nothing records any more.
+    const CallResult none = phosphor.call(QStringLiteral("test.recordStop"));
+    QVERIFY(none.exitCode != 0);
+    QVERIFY2(none.stderrText.contains("No single recording"), none.stderrText.constData());
+}
+
+void TestTestMode::recordingEndsOnErrorsAndModeChanges()
+{
+    PhosphorProcess phosphor;
+    QVERIFY(phosphor.isValid());
+    QVERIFY2(phosphor.start({}), phosphor.readStderr().constData());
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    // A stream that cannot open ends at once. Its totals wait for recordStop, and the output can record again.
+    const QString badPath = dir.filePath(QStringLiteral("no-such-dir/out.rgba"));
+    QVERIFY(phosphor
+                .call(QStringLiteral("test.recordStart"),
+                      {QStringLiteral("outputName=HEADLESS-1"), QStringLiteral("path=") + badPath})
+                .object.value(QStringLiteral("ok"))
+                .toBool());
+    QTest::qWait(300);
+    const QJsonObject failed =
+        phosphor.call(QStringLiteral("test.recordStop"), {QStringLiteral("outputName=HEADLESS-1")}).object;
+    QCOMPARE(failed.value(QStringLiteral("ok")).toBool(true), false);
+    QVERIFY2(failed.value(QStringLiteral("error")).toString().contains(QLatin1String("cannot open")),
+             QJsonDocument(failed).toJson().constData());
+
+    // A failed stream stops at once, so the output can record again before recordStop collects the totals.
+    QVERIFY(phosphor
+                .call(QStringLiteral("test.recordStart"),
+                      {QStringLiteral("outputName=HEADLESS-1"), QStringLiteral("path=") + badPath})
+                .object.value(QStringLiteral("ok"))
+                .toBool());
+    QTest::qWait(300);
+
+    // A mode change ends the stream, because a raw stream has one frame size.
+    const QString path = dir.filePath(QStringLiteral("out.rgba"));
+    const QJsonObject started = phosphor
+                                    .call(QStringLiteral("test.recordStart"),
+                                          {QStringLiteral("outputName=HEADLESS-1"), QStringLiteral("path=") + path})
+                                    .object;
+    QVERIFY2(started.value(QStringLiteral("ok")).toBool(), QJsonDocument(started).toJson().constData());
+    QTest::qWait(200);
+    QCOMPARE(phosphor
+                 .call(QStringLiteral("outputs.setMode"),
+                       {QStringLiteral("name=HEADLESS-1"), QStringLiteral("width=200"), QStringLiteral("height=150"),
+                        QStringLiteral("refreshMilliHz=60000")})
+                 .exitCode,
+             0);
+    QTest::qWait(300);
+    const QJsonObject ended = phosphor.call(QStringLiteral("test.recordStop")).object;
+    QCOMPARE(ended.value(QStringLiteral("ok")).toBool(true), false);
+    QVERIFY2(ended.value(QStringLiteral("error")).toString().contains(QLatin1String("changed its mode")),
+             QJsonDocument(ended).toJson().constData());
+    const qint64 size = QFileInfo(path).size();
+    QVERIFY(size > 0);
+    QCOMPARE(size % (160 * 120 * 4), 0);
+}
+
 int main(int argc, char** argv)
 {
+    // A FIFO whose reader went away must end a recording with EPIPE, as in phosphor, which ignores SIGPIPE.
+    std::signal(SIGPIPE, SIG_IGN);
     QCoreApplication app(argc, argv);
     TestTestMode tc;
     return QTest::qExec(&tc, argc, argv);

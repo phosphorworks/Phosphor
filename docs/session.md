@@ -98,8 +98,9 @@ that changed in the last 500 ms and is not saved yet keeps its new value.
 ## Test mode
 
 `--test-mode` registers the `test` IPC target for test harnesses: `test.capture`, `test.dump`, `test.setDebugMode`,
-and `test.renderNow`. Test mode also changes two defaults, so that a test does not depend on animation timing or
-touch the user's desktop:
+`test.renderNow`, and the recording calls `test.recordStart` and `test.recordStop` (see
+[capture-and-display.md](capture-and-display.md#test-recording)). Test mode also changes two defaults, so that a test
+does not depend on animation timing or touch the user's desktop:
 
 - Without a config file, test mode keeps window animations off, also after `config.reload` and placement setting
   changes. Pass `--animations` to keep them on.

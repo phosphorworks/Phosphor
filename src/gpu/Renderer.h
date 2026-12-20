@@ -11,6 +11,7 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/GpuTrace.h>
 #include <gpu/HeadlessSwapchain.h>
+#include <gpu/OutputRecorder.h>
 #include <gpu/RenderTargetPool.h>
 #include <gpu/SecondaryGpuBlitter.h>
 
@@ -22,8 +23,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 #include <vector>
 
 namespace Phosphor {
@@ -197,6 +200,33 @@ public:
     /// Capture the last presented framebuffer of @p outputId into @p outImage.
     /// If the output has not been rendered yet, forces one frame first.
     [[nodiscard]] bool captureOutput(Compositor& compositor, OutputId outputId, QImage& outImage);
+
+    /// Result of startRecording().
+    struct RecordingInfo
+    {
+        bool ok = false;
+        QString error;
+        std::int32_t width = 0;
+        std::int32_t height = 0;
+        std::uint32_t refreshMilliHz = 0;
+    };
+
+    /// Test mode: stream each presented frame of @p outputId to @p path as raw RGBA8888 at the output's refresh
+    /// rate (see OutputRecorder). The command buffer of each recorded frame also copies the frame into a staging
+    /// texture, and the read-back of that copy runs at the start of the next renderFrame(). So it waits neither for
+    /// the rendering of the frame nor for the release of the presented buffer. A recorded output uses neither direct
+    /// scanout nor overlay planes, so that every frame goes through a swapchain buffer.
+    [[nodiscard]] RecordingInfo startRecording(Compositor& compositor, OutputId outputId, const QString& path);
+
+    /// Result of stopRecording().
+    struct StoppedRecording
+    {
+        std::string output;
+        OutputRecorder::Stats stats;
+    };
+    /// Stop the recording of the output named @p outputName, or of the only recording when the name is empty. A
+    /// recording that ended by itself (an error, a mode change, a removed output) still answers with its totals.
+    [[nodiscard]] std::optional<StoppedRecording> stopRecording(Compositor& compositor, const std::string& outputName);
 
     using PlanAugmentCallback = void (*)(void* userData, const Compositor& compositor, OutputFramePlan& plan);
     using FramePlanAugmentCallback = void (*)(void* userData, const Compositor& compositor, FramePlan& framePlan,
@@ -623,8 +653,10 @@ private:
                                       std::int32_t height, std::int32_t dstStride);
     static bool handleCaptureCursorRgba(void* userData, std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
                                         std::int32_t dstStride);
+    /// Read @p texture (RGBA8, BGRA8 or RGB10A2) back into RGBA8888 at @p dstRgba, top row first. @p swizzle10Rb
+    /// swaps red and blue of an RGB10A2 texture that holds an XRGB2101010 or ARGB2101010 buffer.
     [[nodiscard]] bool readbackTextureToRgba(QRhiTexture* texture, std::uint8_t* dstRgba, std::int32_t width,
-                                             std::int32_t height, std::int32_t dstStride);
+                                             std::int32_t height, std::int32_t dstStride, bool swizzle10Rb = false);
     [[nodiscard]] bool tryReadbackSwapchainToRgba(Compositor& compositor, OutputId outputId, std::uint8_t* dstRgba,
                                                   std::int32_t width, std::int32_t height, std::int32_t dstStride);
     [[nodiscard]] bool renderOutputOffscreenCapture(Compositor& compositor, OutputId outputId, bool paintCursors,
@@ -667,6 +699,44 @@ private:
     std::unordered_map<OutputId, QSize> m_dmabufFailedSizes;
     std::unordered_set<OutputId> m_lastPresentedWasDirectScanout;
     std::unordered_set<OutputId> m_lastPresentedUsedOverlay;
+
+    struct OutputRecording
+    {
+        std::unique_ptr<OutputRecorder> recorder;
+        std::string output;
+        std::uint32_t refreshMilliHz = 0; ///< 0 while the output does not know its refresh rate
+        bool hdrEnabled = false;
+        /// A copy of the last rendered frame. The swapchain buffer itself can belong to a host compositor or a
+        /// display controller until a newer frame replaces it, so the read-back reads this copy instead.
+        std::unique_ptr<QRhiTexture> staging;
+        bool swizzle10Rb = false; ///< The staging holds an XRGB2101010 or ARGB2101010 buffer
+        bool staged = false; ///< The frame of this renderFrame() went into staging
+        bool stageFailed = false; ///< A frame could not go into staging, so the stream would miss it
+        bool pending = false; ///< A presented frame waits for its read-back
+        std::uint64_t pendingPresentNs = 0;
+    };
+    /// Record a copy of @p source into the staging texture of @p rec. False when the texture cannot be made.
+    [[nodiscard]] bool stageRecordedFrame(QRhiCommandBuffer* cb, QRhiTexture* source, bool swizzle10Rb,
+                                          OutputRecording& rec);
+    /// Read @p texture back into an RGBA8888 premultiplied image, top row first.
+    [[nodiscard]] bool readBackTexture(QRhiTexture* texture, bool swizzle10Rb, QImage& outImage);
+    /// Read back the frames that the last renderFrame() presented on recorded outputs, and end the recordings
+    /// whose stream failed or whose output changed its mode.
+    void readBackPendingRecordings(Compositor& compositor);
+    /// Read back the pending frame of one recording from its staging texture. False when a pending frame could not
+    /// be read.
+    [[nodiscard]] bool readBackPendingRecording(OutputRecording& rec);
+    /// End the recording of @p outputId at @p endNs. @p reason becomes the error when the stream had none.
+    void endRecording(OutputId outputId, std::uint64_t endNs, const QString& reason);
+    [[nodiscard]] bool isRecording(OutputId outputId) const noexcept
+    {
+        return m_recordings.contains(outputId);
+    }
+    /// Read back the swapchain buffer that @p outputId presented last (test.capture). False for overlay frames.
+    [[nodiscard]] bool readbackLastPresented(Compositor& compositor, OutputId outputId, QImage& outImage);
+    std::unordered_map<OutputId, OutputRecording> m_recordings;
+    /// Recordings that ended before test.recordStop asked for them.
+    std::vector<StoppedRecording> m_endedRecordings;
     std::unordered_set<OutputId> m_lastPresentedHadPointerTrail;
     std::unordered_map<OutputId, RectI> m_lastOverlayRectPx;
     std::unordered_map<SurfaceId, SurfaceTextureEntry> m_surfaceTextures;

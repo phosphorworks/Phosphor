@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <gpu/SurfaceDecorationController.h>
+#include <gpu/PixelReadback.h>
 
 #include <core/Compositor.h>
 #include <core/Trace.h>
@@ -287,8 +288,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
                             item.opaque =
                                 (item.opacity >= 0.999f && scaledRadii == std::array<std::uint16_t, 4>{0, 0, 0, 0});
                         }
-                        if (sh->committed.drmFormat == DRM_FORMAT_XRGB2101010
-                            || sh->committed.drmFormat == DRM_FORMAT_ARGB2101010) {
+                        if (isSwizzled10BitDrmFormat(sh->committed.drmFormat)) {
                             item.formatFlags = item.formatFlags | QuadFormatFlags::SwizzleRB;
                         }
                         if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
@@ -744,7 +744,7 @@ bool SurfaceDecorationController::canLiftDirectSurface(const Compositor& composi
         if (isDrmFormatOpaque(sh->committed.drmFormat)) {
             return false;
         }
-        if (sh->committed.drmFormat == DRM_FORMAT_XRGB2101010 || sh->committed.drmFormat == DRM_FORMAT_ARGB2101010) {
+        if (isSwizzled10BitDrmFormat(sh->committed.drmFormat)) {
             return false;
         }
         if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {

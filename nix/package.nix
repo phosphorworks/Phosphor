@@ -36,6 +36,8 @@
   vulkan-headers,
   vulkan-loader,
   dbus,
+  ffmpeg-headless,
+  util-linux,
   mesa,
   wayland-utils,
   xwayland,
@@ -157,6 +159,10 @@ stdenv.mkDerivation {
 
   nativeCheckInputs = [
     dbus
+    # scripts/nested/record.sh encodes H.264 with it in test_phase3_nested.
+    ffmpeg-headless
+    # scripts/nested/record.sh starts ffmpeg with setsid and setpriv.
+    util-linux
     mesa
     wayland-utils
     xwayland

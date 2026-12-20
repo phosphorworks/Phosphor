@@ -8,9 +8,11 @@
 #include <gpu/Renderer.h>
 
 #include <QCryptographicHash>
+#include <QDir>
 #include <QImage>
 #include <QVariantList>
 
+#include <optional>
 #include <utility>
 
 namespace Phosphor {
@@ -72,15 +74,9 @@ QString TestIpcTarget::formatDebugModeString(DebugRenderMode mode)
     return parts.join(QLatin1Char(','));
 }
 
-QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& pngPath)
+OutputId TestIpcTarget::findOutput(const QString& outputName, QString* resolvedName) const
 {
-    if (!m_compositor || !m_renderer) {
-        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
-        return {};
-    }
-
     OutputId targetId;
-    QString resolvedName;
     m_compositor->outputs().forEach([&](OutputId id, const OutputHot& oh, const OutputCold& oc) {
         if (targetId.isValid() || !oh.enabled) {
             return;
@@ -88,10 +84,86 @@ QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& png
         const QString name = QString::fromStdString(oc.name);
         if (outputName.isEmpty() || name == outputName) {
             targetId = id;
-            resolvedName = name;
+            if (resolvedName) {
+                *resolvedName = name;
+            }
         }
     });
+    return targetId;
+}
 
+QVariantMap TestIpcTarget::recordStart(const QString& outputName, const QString& path)
+{
+    if (!m_compositor || !m_renderer) {
+        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        return {};
+    }
+    if (!QDir::isAbsolutePath(path)) {
+        sendErrorReply(QStringLiteral("The recording path must be absolute: %1").arg(path));
+        return {};
+    }
+    QString resolvedName;
+    const OutputId targetId = findOutput(outputName, &resolvedName);
+    if (!targetId.isValid()) {
+        sendErrorReply(QStringLiteral("Output not found: %1").arg(outputName));
+        return {};
+    }
+    const Renderer::RecordingInfo info = m_renderer->startRecording(*m_compositor, targetId, path);
+    if (!info.ok) {
+        sendErrorReply(QStringLiteral("Cannot record %1: %2").arg(resolvedName, info.error));
+        return {};
+    }
+    QVariantMap out;
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("output"), resolvedName);
+    out.insert(QStringLiteral("path"), path);
+    out.insert(QStringLiteral("width"), info.width);
+    out.insert(QStringLiteral("height"), info.height);
+    out.insert(QStringLiteral("pixelFormat"), QStringLiteral("rgba"));
+    out.insert(QStringLiteral("refreshMilliHz"), static_cast<qulonglong>(info.refreshMilliHz));
+    out.insert(QStringLiteral("frameRate"), static_cast<double>(info.refreshMilliHz) / 1000.0);
+    return out;
+}
+
+QVariantMap TestIpcTarget::recordStop(const QString& outputName)
+{
+    if (!m_compositor || !m_renderer) {
+        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        return {};
+    }
+    const std::optional<Renderer::StoppedRecording> stopped =
+        m_renderer->stopRecording(*m_compositor, outputName.toStdString());
+    if (!stopped) {
+        sendErrorReply(outputName.isEmpty() ? QStringLiteral("No single recording to stop")
+                                            : QStringLiteral("No recording on output: %1").arg(outputName));
+        return {};
+    }
+    const OutputRecorder::Stats& stats = stopped->stats;
+    QVariantMap out;
+    out.insert(QStringLiteral("ok"), stats.error.isEmpty());
+    out.insert(QStringLiteral("output"), QString::fromStdString(stopped->output));
+    out.insert(QStringLiteral("framesPresented"), static_cast<qulonglong>(stats.framesPresented));
+    out.insert(QStringLiteral("framesWritten"), static_cast<qulonglong>(stats.framesWritten));
+    out.insert(QStringLiteral("framesDropped"), static_cast<qulonglong>(stats.framesDropped));
+    out.insert(QStringLiteral("bytesWritten"), static_cast<qulonglong>(stats.bytesWritten));
+    out.insert(QStringLiteral("readbacks"), static_cast<qulonglong>(stats.readbacks));
+    out.insert(QStringLiteral("readbackMsAverage"),
+               stats.readbacks > 0
+                   ? static_cast<double>(stats.readbackNsTotal) / 1e6 / static_cast<double>(stats.readbacks)
+                   : 0.0);
+    out.insert(QStringLiteral("error"), stats.error);
+    return out;
+}
+
+QVariantMap TestIpcTarget::capture(const QString& outputName, const QString& pngPath)
+{
+    if (!m_compositor || !m_renderer) {
+        sendErrorReply(QStringLiteral("Compositor or renderer is not available"));
+        return {};
+    }
+
+    QString resolvedName;
+    const OutputId targetId = findOutput(outputName, &resolvedName);
     if (!targetId.isValid()) {
         sendErrorReply(QStringLiteral("Output not found: %1").arg(outputName));
         return {};

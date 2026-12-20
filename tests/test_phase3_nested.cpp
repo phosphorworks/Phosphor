@@ -20,13 +20,16 @@
 
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QFile>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QScopeGuard>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QtPlugin>
@@ -34,9 +37,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -391,9 +396,12 @@ private Q_SLOTS:
     void cleanupTestCase();
 
     void outputSpecFlagsAndResizeOutputRegressions();
+    void nestedPhosphorInsideHostPhosphorEndToEnd_data();
     void nestedPhosphorInsideHostPhosphorEndToEnd();
     void nestedHarnessScriptsCaptureAndDump();
     void headlessFrameClockRunsAtTheOutputRefreshRate();
+    void recordingEndsWhenItsOutputGoesAway();
+    void recordingKeepsAnUnknownRefreshRateAndEndsOnHdr();
     void nestedWaylandCursorShapeAndHardwareCursor();
     void nestedShortcutsInhibitPointerConstraintsRelativeAndClipboard();
 
@@ -475,8 +483,21 @@ void TestPhase3Nested::outputSpecFlagsAndResizeOutputRegressions()
     QCOMPARE(acquired.extents(), (RectI{0, 0, 200, 100}));
 }
 
+void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd_data()
+{
+    // With dma-buf, the nested Phosphor presents its own buffers, which the host holds until it releases them.
+    QTest::addColumn<bool>("dmabufHost");
+    QTest::newRow("shm host") << false;
+    QTest::newRow("dma-buf host") << true;
+}
+
 void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
 {
+    QFETCH(const bool, dmabufHost);
+    if (dmabufHost && (!m_device.canImportDmabuf() || !m_device.canExportDmabuf())) {
+        QSKIP("Vulkan device lacks dma-buf import/export support");
+    }
+
     // 1. Start in-process HOST headless Phosphor compositor (320x240, black background).
     Renderer hostRenderer;
     QVERIFY(hostRenderer.init(&m_device));
@@ -487,6 +508,9 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     ObserverWiring hostWiring{&hostRenderer};
     Compositor hostComp;
     const auto compGuard = qScopeGuard([&]() {
+        if (dmabufHost) {
+            hostRenderer.detachCompositor(hostComp);
+        }
         hostComp.shutdown();
     });
     hostComp.setObserver(CompositorObserver{
@@ -501,6 +525,9 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     std::vector<OutputSpec> hostSpecs;
     hostSpecs.push_back(OutputSpec{"HOST-1", 320, 240, 60000, 0, 0, 1.0});
     QVERIFY(hostComp.init(std::make_unique<HeadlessBackend>(std::move(hostSpecs))));
+    if (dmabufHost) {
+        hostRenderer.attachCompositor(hostComp);
+    }
 
     OutputId hostOutId;
     hostComp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold&) {
@@ -627,6 +654,62 @@ void TestPhase3Nested::nestedPhosphorInsideHostPhosphorEndToEnd()
     // Outside nested 200x160 window on host 320x240 output: host black background.
     verifyPixelNear(hostImg, 280, 200, 0, 0, 0, 255);
 
+    // A recording of the nested output keeps up with the frame clock. The host owns each presented buffer until it
+    // releases it, so the recording must not read back the presented buffer itself.
+    {
+        QByteArray debugOut;
+        QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                         QStringLiteral("test.setDebugMode"), QStringLiteral("--arg"),
+                         QStringLiteral("mode=damage=rerender")},
+                        debugOut),
+                 0);
+        const QString recordPath = m_runtimeDir->path() + QStringLiteral("/nested-record.rgba");
+        QByteArray startOut;
+        QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                         QStringLiteral("test.recordStart"), QStringLiteral("--arg"), QStringLiteral("outputName="),
+                         QStringLiteral("--arg"), QStringLiteral("path=") + recordPath},
+                        startOut),
+                 0);
+        pumpHost(1000);
+        QByteArray stopOut;
+        QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                         QStringLiteral("test.recordStop")},
+                        stopOut),
+                 0);
+        const QJsonObject stats = QJsonDocument::fromJson(stopOut).object();
+        QVERIFY2(stats.value(QStringLiteral("ok")).toBool(), stopOut.constData());
+        QVERIFY2(stats.value(QStringLiteral("framesPresented")).toInt() >= 20, stopOut.constData());
+        QVERIFY2(stats.value(QStringLiteral("readbackMsAverage")).toDouble() < 100.0, stopOut.constData());
+
+        // The last recorded frame shows what test.capture shows, in the same channel order.
+        const QString capturePath = m_runtimeDir->path() + QStringLiteral("/nested-capture.png");
+        QByteArray captureOut;
+        QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                         QStringLiteral("test.capture"), QStringLiteral("--arg"), QStringLiteral("outputName="),
+                         QStringLiteral("--arg"), QStringLiteral("pngPath=") + capturePath},
+                        captureOut),
+                 0);
+        const QImage captured = QImage(capturePath).convertToFormat(QImage::Format_RGBA8888);
+        QCOMPARE(captured.size(), QSize(200, 160));
+        const qint64 frameBytes = 200 * 160 * 4;
+        QFile recording(recordPath);
+        QVERIFY(recording.open(QIODevice::ReadOnly));
+        QVERIFY(recording.size() >= frameBytes);
+        QCOMPARE(recording.size() % frameBytes, 0);
+        QVERIFY(recording.seek(recording.size() - frameBytes));
+        const QByteArray lastFrame = recording.read(frameBytes);
+        recording.close();
+        const QImage recordedFrame(reinterpret_cast<const uchar*>(lastFrame.constData()), 200, 160, 200 * 4,
+                                   QImage::Format_RGBA8888);
+        QCOMPARE(recordedFrame, captured);
+        QFile::remove(recordPath);
+        QFile::remove(capturePath);
+        QCOMPARE(runCtl({QStringLiteral("--socket"), nestedIpcSock, QStringLiteral("call"),
+                         QStringLiteral("test.setDebugMode"), QStringLiteral("--arg"), QStringLiteral("mode=none")},
+                        debugOut),
+                 0);
+    }
+
     // 4. Send a same-size configure(200, 160) and verify nested Phosphor commits the ack cleanly.
     QVERIFY2(!hostComp.stackingOrder().empty(),
              qPrintable(QStringLiteral("nestedState=%1 exitCode=%2 stderr=%3")
@@ -733,7 +816,11 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
 
     QProcessEnvironment scriptEnv = env;
     scriptEnv.insert(QStringLiteral("PHOSPHOR_SOCKET"), lines[1]);
-    scriptEnv.insert(QStringLiteral("PHOSPHORCTL_BIN"), QStringLiteral(PHOSPHORCTL_BINARY_PATH));
+    // The scripts find phosphorctl in <build>/bin, as the build lays it out.
+    scriptEnv.remove(QStringLiteral("PHOSPHORCTL_BIN"));
+    scriptEnv.insert(
+        QStringLiteral("PHOSPHOR_BUILD_DIR"),
+        QFileInfo(QStringLiteral(PHOSPHORCTL_BINARY_PATH)).absoluteDir().absoluteFilePath(QStringLiteral("..")));
 
     // Verify scripts/nested/dump-windows.sh
     QProcess dumpProc;
@@ -770,6 +857,393 @@ void TestPhase3Nested::nestedHarnessScriptsCaptureAndDump()
     QImage img(pngPath);
     QVERIFY(!img.isNull());
     QCOMPARE(img.size(), QSize(144, 96));
+
+    // Verify scripts/nested/record.sh. Each run has a process group of its own. A run must leave no process in its
+    // group, and the guard kills every group when a check fails.
+    std::vector<pid_t> recordGroups;
+    const auto recordGroupsGuard = qScopeGuard([&recordGroups]() {
+        for (const pid_t group : recordGroups) {
+            ::kill(-group, SIGKILL);
+        }
+    });
+    const auto startRecord = [&](QProcess& proc, const QStringList& args,
+                                 const QProcessEnvironment& env = QProcessEnvironment()) {
+        proc.setProcessEnvironment(env.isEmpty() ? scriptEnv : env);
+        proc.setWorkingDirectory(m_runtimeDir->path());
+        proc.setChildProcessModifier([]() {
+            ::setpgid(0, 0);
+        });
+        proc.start(QStringLiteral(PHOSPHOR_NESTED_SCRIPTS_DIR "/record.sh"), args);
+        if (proc.waitForStarted(5000)) {
+            recordGroups.push_back(static_cast<pid_t>(proc.processId()));
+        }
+    };
+    // Take the group id before the process ends: processId() is 0 after the end, and kill(0, 0) tests the own group.
+    const auto groupLeft = [](pid_t group) {
+        return group <= 0 || ::kill(-group, 0) == 0;
+    };
+    const auto runRecord = [&](const QStringList& args, int timeoutMs) {
+        QProcess proc;
+        startRecord(proc, args);
+        const pid_t group = static_cast<pid_t>(proc.processId());
+        const bool finished = proc.waitForFinished(timeoutMs);
+        if (!finished) {
+            stopProcess(proc);
+        }
+        const bool clean = group > 0 && !groupLeft(group);
+        return finished && clean && proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -1;
+    };
+    // After each run of record.sh, no recording is left.
+    const auto recordingLeft = [&scriptEnv]() {
+        QProcess ctl;
+        ctl.setProcessEnvironment(scriptEnv);
+        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH),
+                  {QStringLiteral("--socket"), scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
+                   QStringLiteral("call"), QStringLiteral("test.recordStop")});
+        ctl.waitForFinished(10000);
+        return ctl.exitStatus() == QProcess::NormalExit && ctl.exitCode() == 0;
+    };
+
+    // A descriptor that the caller passes on, such as the lock of a run-slot slot, must not reach a child that can
+    // outlive the script. The marker is a named file, opened without O_CLOEXEC, so that /proc shows its path in each
+    // process that holds it.
+    const QString markerPath = m_runtimeDir->path() + QStringLiteral("/inherited-marker");
+    const int inherited = ::open(QFile::encodeName(markerPath).constData(), O_CREAT | O_RDWR, 0600);
+    QVERIFY(inherited >= 0);
+    const QString markerTarget = QFileInfo(markerPath).canonicalFilePath();
+    const auto closeInherited = qScopeGuard([inherited, markerPath]() {
+        ::close(inherited);
+        QFile::remove(markerPath);
+    });
+    // Whether the process holds the marker, or nothing when its descriptors could not be read, for example because
+    // it ended already. Each process has at least stdin, stdout and stderr.
+    const auto holdsMarker = [&markerTarget](qint64 pid) -> std::optional<bool> {
+        // Each entry is a link. QDir lists a link to a regular file among the files, and one to a socket or a pipe
+        // among the system entries.
+        const QDir fdDir(QStringLiteral("/proc/%1/fd").arg(pid));
+        const QStringList fds = fdDir.entryList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot);
+        if (fds.size() < 3) {
+            return std::nullopt;
+        }
+        return std::any_of(fds.cbegin(), fds.cend(), [&](const QString& fd) {
+            return QFile::symLinkTarget(fdDir.filePath(fd)) == markerTarget;
+        });
+    };
+    // Stop a process only while its name still shows that it is the ffmpeg of the test, never a reused pid.
+    const auto stopFfmpeg = [](qint64 pid) {
+        QFile comm(QStringLiteral("/proc/%1/comm").arg(pid));
+        if (pid > 0 && comm.open(QIODevice::ReadOnly) && comm.readAll().trimmed() == "ffmpeg") {
+            ::kill(static_cast<pid_t>(pid), SIGKILL);
+        }
+    };
+    const auto findChild = [](qint64 parentPid, const QByteArray& name) -> qint64 {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 10000) {
+            QFile children(QStringLiteral("/proc/%1/task/%1/children").arg(parentPid));
+            if (children.open(QIODevice::ReadOnly)) {
+                for (const QByteArray& child : children.readAll().split(' ')) {
+                    QFile comm(QStringLiteral("/proc/%1/comm").arg(QString::fromLatin1(child.trimmed())));
+                    if (!child.trimmed().isEmpty() && comm.open(QIODevice::ReadOnly)
+                        && comm.readAll().trimmed() == name) {
+                        return child.trimmed().toLongLong();
+                    }
+                }
+            }
+            QTest::qWait(20);
+        }
+        return 0;
+    };
+
+    // A raw stream needs no encoder.
+    {
+        QProcess rawProc;
+        startRecord(rawProc, {QStringLiteral("harness-record.rgba"), QStringLiteral("1")});
+        const auto scriptPid = static_cast<qint64>(rawProc.processId());
+        const qint64 sleepPid = findChild(scriptPid, "sleep");
+        QVERIFY2(sleepPid > 0, "record.sh started no sleep");
+        QVERIFY2(holdsMarker(scriptPid) == true, "record.sh did not inherit the marker, so the check tests nothing");
+        QVERIFY2(holdsMarker(sleepPid) == false, "the sleep of record.sh inherited a descriptor of the caller");
+        QVERIFY2(rawProc.waitForFinished(10000), "record.sh did not finish");
+        QCOMPARE(rawProc.exitCode(), 0);
+        QVERIFY(!groupLeft(static_cast<pid_t>(scriptPid)));
+    }
+    const QFileInfo recorded(m_runtimeDir->path() + QStringLiteral("/harness-record.rgba"));
+    const qint64 frameBytes = 144 * 96 * 4;
+    QVERIFY(recorded.size() >= frameBytes);
+    QCOMPARE(recorded.size() % frameBytes, 0);
+    QVERIFY(!recordingLeft());
+
+    // A duration that is not a number fails before the recording starts.
+    QCOMPARE(runRecord({QStringLiteral("harness-bad.rgba"), QStringLiteral("abc")}, 10000), 2);
+    QVERIFY(!recordingLeft());
+
+    // A signal stops the recording at once.
+    {
+        QProcess termProc;
+        startRecord(termProc, {QStringLiteral("harness-term.rgba"), QStringLiteral("30")});
+        const auto termGroup = static_cast<pid_t>(termProc.processId());
+        const QString termPath = m_runtimeDir->path() + QStringLiteral("/harness-term.rgba");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(termPath).size() > 0, 10000);
+        termProc.terminate();
+        QVERIFY2(termProc.waitForFinished(10000), "record.sh did not stop after SIGTERM");
+        QCOMPARE(termProc.exitCode(), 143);
+        QVERIFY(!groupLeft(termGroup));
+        QVERIFY(!recordingLeft());
+    }
+
+    // record.sh keeps its work folder in TMPDIR, so the test can check that each run removes it.
+    const QString workParent = m_runtimeDir->path() + QStringLiteral("/record-tmp");
+    QVERIFY(QDir().mkpath(workParent));
+    QProcessEnvironment workEnv = scriptEnv;
+    workEnv.insert(QStringLiteral("TMPDIR"), workParent);
+    const auto workLeft = [&workParent]() {
+        return !QDir(workParent).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty();
+    };
+
+    // A Ctrl-C during the start call also stops the recording. A slow phosphorctl keeps the call running, and the
+    // signal goes to the whole process group, as from a terminal.
+    {
+        const QString slowCtl = m_runtimeDir->path() + QStringLiteral("/slow-phosphorctl");
+        const QString slowStarted = m_runtimeDir->path() + QStringLiteral("/slow-started");
+        QFile script(slowCtl);
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        // The compositor starts the recording, and the call returns one second later. The signal comes in between.
+        const QByteArray ctl = QByteArrayLiteral("\"" PHOSPHORCTL_BINARY_PATH "\"");
+        script.write(QByteArrayLiteral("#!/bin/sh\n") + "case \"$*\" in\n" + "*test.recordStart*)\n" + "    out=$("
+                     + ctl + " \"$@\")\n" + "    rc=$?\n" + "    : >\"" + QFile::encodeName(slowStarted) + "\"\n"
+                     + "    sleep 1\n" + "    printf '%s\\n' \"$out\"\n" + "    exit \"$rc\" ;;\n" + "esac\n" + "exec "
+                     + ctl + " \"$@\"\n");
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        QProcessEnvironment slowEnv = workEnv;
+        slowEnv.insert(QStringLiteral("PHOSPHORCTL_BIN"), slowCtl);
+        QProcess intProc;
+        startRecord(intProc, {QStringLiteral("harness-int.rgba"), QStringLiteral("30")}, slowEnv);
+        const auto intGroup = static_cast<pid_t>(intProc.processId());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(slowStarted), 10000);
+        ::kill(-intGroup, SIGINT);
+        QVERIFY2(intProc.waitForFinished(10000), "record.sh did not stop after SIGINT");
+        QCOMPARE(intProc.exitCode(), 130);
+        QVERIFY(!groupLeft(intGroup));
+        QVERIFY2(!recordingLeft(), "a SIGINT during test.recordStart left the recording running");
+        QVERIFY(!workLeft());
+    }
+
+    // CMake sets PHOSPHOR_TEST_REQUIRE_FFMPEG when it finds the tools at configure time. Then a missing tool fails
+    // the test, so a CI job cannot skip these cases without a trace.
+    const bool toolsFound = !QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()
+        && !QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()
+        && !QStandardPaths::findExecutable(QStringLiteral("setpriv")).isEmpty();
+    if (!toolsFound) {
+        if (qEnvironmentVariable("PHOSPHOR_TEST_REQUIRE_FFMPEG") == QLatin1String("1")) {
+            QFAIL("CMake found ffmpeg, setsid and setpriv, but the test does not find them in PATH");
+        }
+        QSKIP("ffmpeg, setsid or setpriv is not in PATH, so the record.sh cases with ffmpeg do not run");
+    }
+    QProcess ffProc;
+    startRecord(ffProc, {QStringLiteral("harness-ffmpeg.mp4"), QStringLiteral("2")});
+    const auto scriptPid = static_cast<qint64>(ffProc.processId());
+    const qint64 ffmpegPid = findChild(scriptPid, "ffmpeg");
+    QVERIFY2(ffmpegPid > 0, "record.sh started no ffmpeg");
+    // ffmpeg has a session of its own, so the guard of the process groups does not reach it.
+    const auto killFfmpeg = qScopeGuard([&stopFfmpeg, ffmpegPid]() {
+        stopFfmpeg(ffmpegPid);
+    });
+    QVERIFY2(holdsMarker(scriptPid) == true, "record.sh did not inherit the marker, so the check tests nothing");
+    QVERIFY2(holdsMarker(ffmpegPid) == false, "ffmpeg inherited a descriptor of the caller");
+    QVERIFY2(ffProc.waitForFinished(40000), "record.sh with ffmpeg did not finish");
+    QCOMPARE(ffProc.exitCode(), 0);
+    QVERIFY(!groupLeft(static_cast<pid_t>(scriptPid)));
+    QVERIFY(::kill(static_cast<pid_t>(ffmpegPid), 0) != 0);
+    QVERIFY(QFileInfo(m_runtimeDir->path() + QStringLiteral("/harness-ffmpeg.mp4")).size() > 0);
+    QVERIFY(!recordingLeft());
+
+    // A Ctrl-C to the process group, and a second one during the cleanup, stop the recording. ffmpeg runs in a session
+    // of its own, so it reads the end of the stream and finishes its file. The script then exits with 130, not 1.
+    {
+        QProcess intProc;
+        startRecord(intProc, {QStringLiteral("harness-int.mp4"), QStringLiteral("30")}, workEnv);
+        const auto intGroup = static_cast<pid_t>(intProc.processId());
+        const qint64 intFfmpeg = findChild(intGroup, "ffmpeg");
+        QVERIFY2(intFfmpeg > 0, "record.sh started no ffmpeg");
+        const auto killFfmpeg = qScopeGuard([&stopFfmpeg, intFfmpeg]() {
+            stopFfmpeg(intFfmpeg);
+        });
+        // The FIFO is in the work folder, so the later check of its removal tests something.
+        QVERIFY2(workLeft(), "record.sh made no work folder in TMPDIR");
+        QTest::qWait(500);
+        ::kill(-intGroup, SIGINT);
+        QTest::qWait(50);
+        ::kill(-intGroup, SIGINT);
+        QVERIFY2(intProc.waitForFinished(40000), "record.sh did not stop after SIGINT");
+        QVERIFY2(intProc.exitCode() == 130, intProc.readAllStandardError().constData());
+        QVERIFY(!groupLeft(intGroup));
+        QVERIFY(::kill(static_cast<pid_t>(intFfmpeg), 0) != 0);
+        QVERIFY(QFileInfo(m_runtimeDir->path() + QStringLiteral("/harness-int.mp4")).size() > 0);
+        QVERIFY(!recordingLeft());
+        QVERIFY(!workLeft());
+    }
+
+    // A run of 0 seconds ends soon, also when ffmpeg did not open the FIFO before the stop. Without the release of
+    // the FIFO, the script would wait 30 s and then kill ffmpeg.
+    QElapsedTimer zeroTimer;
+    zeroTimer.start();
+    QVERIFY(runRecord({QStringLiteral("harness-zero.mp4"), QStringLiteral("0")}, 40000) >= 0);
+    QVERIFY2(zeroTimer.elapsed() < 10000, "record.sh waited for the ffmpeg kill");
+    QVERIFY(!recordingLeft());
+
+    // A SIGKILL to the process group skips the cleanup. ffmpeg is in a session of its own, but it gets SIGTERM when
+    // the script dies. It then closes the FIFO, and the compositor ends the recording by itself.
+    {
+        const QString killParent = m_runtimeDir->path() + QStringLiteral("/record-kill-tmp");
+        QVERIFY(QDir().mkpath(killParent));
+        QProcessEnvironment killEnv = scriptEnv;
+        killEnv.insert(QStringLiteral("TMPDIR"), killParent);
+        QProcess killProc;
+        startRecord(killProc, {QStringLiteral("harness-kill.mp4"), QStringLiteral("30")}, killEnv);
+        const auto killGroup = static_cast<pid_t>(killProc.processId());
+        const qint64 killFfmpeg = findChild(killGroup, "ffmpeg");
+        QVERIFY2(killFfmpeg > 0, "record.sh started no ffmpeg");
+        // The process that adopts ffmpeg may not reap it, for example the PID 1 of a CI container. A zombie has
+        // ended too.
+        const auto processEnded = [](qint64 pid) {
+            QFile stat(QStringLiteral("/proc/%1/stat").arg(pid));
+            if (!stat.open(QIODevice::ReadOnly)) {
+                return true;
+            }
+            const QByteArray line = stat.readAll();
+            const qsizetype nameEnd = line.lastIndexOf(')');
+            return nameEnd >= 0 && line.mid(nameEnd + 1).trimmed().startsWith('Z');
+        };
+        const auto stopKillFfmpeg = qScopeGuard([&stopFfmpeg, killFfmpeg]() {
+            stopFfmpeg(killFfmpeg);
+        });
+        QTest::qWait(500);
+        ::kill(-killGroup, SIGKILL);
+        QVERIFY(killProc.waitForFinished(10000));
+        QTRY_VERIFY2_WITH_TIMEOUT(processEnded(killFfmpeg), "ffmpeg outlived the script that started it", 10000);
+        QProcess ctl;
+        ctl.setProcessEnvironment(scriptEnv);
+        ctl.start(QStringLiteral(PHOSPHORCTL_BINARY_PATH),
+                  {QStringLiteral("--socket"), scriptEnv.value(QStringLiteral("PHOSPHOR_SOCKET")),
+                   QStringLiteral("call"), QStringLiteral("test.recordStop")});
+        QVERIFY(ctl.waitForFinished(10000));
+        const QJsonObject stopped = QJsonDocument::fromJson(ctl.readAllStandardOutput()).object();
+        QVERIFY2(!stopped.value(QStringLiteral("error")).toString().isEmpty(),
+                 QJsonDocument(stopped).toJson().constData());
+        QVERIFY(!recordingLeft());
+    }
+}
+
+void TestPhase3Nested::recordingEndsWhenItsOutputGoesAway()
+{
+    Renderer renderer;
+    QVERIFY(renderer.init(&m_device));
+    const auto rendererGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+    ObserverWiring wiring{&renderer};
+    Compositor comp;
+    const auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    comp.setObserver(CompositorObserver{
+        &wiring,
+        &wireOutputAdded,
+        &wireOutputUpdated,
+        &wireOutputRemoved,
+        &wireSurfaceDestroyed,
+    });
+    std::vector<OutputSpec> specs;
+    specs.push_back(OutputSpec{"REC-1", 64, 48, 60000, 0, 0, 1.0});
+    specs.push_back(OutputSpec{"KEEP-1", 64, 48, 60000, 64, 0, 1.0});
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    OutputId recordedId;
+    comp.outputs().forEach([&](OutputId id, const OutputHot&, const OutputCold& cold) {
+        if (cold.name == "REC-1") {
+            recordedId = id;
+        }
+    });
+    QVERIFY(recordedId.isValid());
+
+    const QString path = m_runtimeDir->path() + QStringLiteral("/removed-output.rgba");
+    const auto removeFile = qScopeGuard([&path]() {
+        QFile::remove(path);
+    });
+    const Renderer::RecordingInfo info = renderer.startRecording(comp, recordedId, path);
+    QVERIFY2(info.ok, qPrintable(info.error));
+    constexpr int kFrames = 3;
+    for (int i = 0; i < kFrames; ++i) {
+        QVERIFY(renderer.renderFrame(comp, static_cast<std::uint32_t>(16 * (i + 1)), /*forceRenderAll=*/true) >= 1u);
+    }
+
+    // The last frame waits for its read-back when the output goes away. The stream keeps it, and recordStop still
+    // gets the totals and the reason.
+    comp.removeOutput(recordedId);
+    const std::optional<Renderer::StoppedRecording> stopped = renderer.stopRecording(comp, "REC-1");
+    QVERIFY(stopped.has_value());
+    QCOMPARE(stopped->output, std::string("REC-1"));
+    QCOMPARE(stopped->stats.framesPresented, std::uint64_t{kFrames});
+    QVERIFY2(stopped->stats.error.contains(QLatin1String("went away")), qPrintable(stopped->stats.error));
+    const qint64 frameBytes = 64 * 48 * 4;
+    QVERIFY(QFileInfo(path).size() >= frameBytes);
+    QCOMPARE(QFileInfo(path).size() % frameBytes, 0);
+    QVERIFY(!renderer.stopRecording(comp, "REC-1").has_value());
+}
+
+void TestPhase3Nested::recordingKeepsAnUnknownRefreshRateAndEndsOnHdr()
+{
+    Renderer renderer;
+    QVERIFY(renderer.init(&m_device));
+    const auto rendererGuard = qScopeGuard([&]() {
+        renderer.shutdown();
+    });
+    ObserverWiring wiring{&renderer};
+    Compositor comp;
+    const auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    comp.setObserver(CompositorObserver{
+        &wiring,
+        &wireOutputAdded,
+        &wireOutputUpdated,
+        &wireOutputRemoved,
+        &wireSurfaceDestroyed,
+    });
+    // The output does not know its refresh rate at first.
+    OutputSpec spec{"REC-1", 64, 48, 0, 0, 0, 1.0};
+    spec.hdrCapable = true;
+    spec.hdrMaxLuminanceNits = 1000.0f;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+    const OutputId outId = comp.outputs().ids().front();
+    QCOMPARE(comp.outputs().hot(outId)->refreshMilliHz, 0);
+
+    const QString path = m_runtimeDir->path() + QStringLiteral("/unknown-rate-hdr.rgba");
+    const auto removeFile = qScopeGuard([&path]() {
+        QFile::remove(path);
+    });
+    const Renderer::RecordingInfo info = renderer.startRecording(comp, outId, path);
+    QVERIFY2(info.ok, qPrintable(info.error));
+    QCOMPARE(info.refreshMilliHz, 60000u);
+    std::uint32_t ts = 0;
+    for (int i = 0; i < 2; ++i) {
+        QVERIFY(renderer.renderFrame(comp, ts += 16, /*forceRenderAll=*/true) >= 1u);
+    }
+
+    // The rate becomes known. The stream keeps the rate that it started with, and the recording goes on.
+    QVERIFY(comp.setOutputMode(outId, 64, 48, 59940));
+    for (int i = 0; i < 2; ++i) {
+        QVERIFY(renderer.renderFrame(comp, ts += 16, /*forceRenderAll=*/true) >= 1u);
+    }
+
+    // HDR changes what the swapchain holds, so the recording ends with the frames that it has.
+    QVERIFY(comp.setOutputHdr(outId, true));
+    QVERIFY(renderer.renderFrame(comp, ts += 16, /*forceRenderAll=*/true) >= 1u);
+    const std::optional<Renderer::StoppedRecording> stopped = renderer.stopRecording(comp, "REC-1");
+    QVERIFY(stopped.has_value());
+    QCOMPARE(stopped->stats.framesPresented, std::uint64_t{4});
+    QVERIFY2(stopped->stats.error.contains(QLatin1String("changed its mode")), qPrintable(stopped->stats.error));
 }
 
 namespace {
