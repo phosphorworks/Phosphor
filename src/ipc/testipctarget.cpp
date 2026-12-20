@@ -205,6 +205,8 @@ QVariantMap TestIpcTarget::dump()
     result.insert(QStringLiteral("surfaces"), surfacesList);
     result.insert(QStringLiteral("stats"), statsMap);
     result.insert(QStringLiteral("vulkan"), m_device && m_device->isVulkan());
+    result.insert(QStringLiteral("validation"), m_device && m_device->capabilities().validationEnabled);
+    result.insert(QStringLiteral("validationRequested"), m_device && m_device->capabilities().validationRequested);
     result.insert(QStringLiteral("validationErrors"),
                   m_device ? static_cast<qulonglong>(m_device->validationErrorCount()) : 0ULL);
     return result;

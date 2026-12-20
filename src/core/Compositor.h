@@ -360,6 +360,7 @@ struct LayerSurfaceHot
     bool initialConfigureSent = false;
     bool configured = false;
     bool closed = false;
+    bool hiddenByFullscreen = false; ///< Top layer under a fullscreen view (syncTopLayerFullscreenVisibility())
 };
 
 struct LayerSurfaceCold
@@ -586,6 +587,45 @@ struct ViewSizeHints
 /// Clamp @p target geometry to @p hints (min/max, base + resize increment, aspect ratio).
 [[nodiscard]] RectI clampRectToSizeHints(const RectI& target, const ViewSizeHints& hints) noexcept;
 
+/**
+ * @brief Every input that changes how the server-side decoration of a view looks.
+ *
+ * syncViewDecorations() runs on each commit of a toplevel. It damages the
+ * decoration bounds only when this key changes, so a commit that changes
+ * nothing (for example the empty second commit of a FIFO swapchain) causes
+ * no render.
+ */
+struct SsdDamageKey
+{
+    RectI bounds;
+    std::uint64_t titlebarTextureId = 0;
+    std::uint64_t frameTextureId = 0;
+    std::uint64_t titlebarCacheRevision = 0;
+    std::uint64_t themeRevision = 0;
+    std::array<std::uint16_t, 4> radii{};
+    std::int32_t borderWidth = 0;
+    std::int32_t titleBarHeight = 0;
+    bool active = false;
+    bool tiled = false;
+    bool maximized = false;
+    bool urgent = false;
+    bool shaded = false;
+    bool shadow = false;
+
+    [[nodiscard]] bool operator==(const SsdDamageKey&) const noexcept = default;
+};
+
+/// What syncViewInactiveDim() last damaged the view for (the dim overlay of an unfocused view).
+struct InactiveDimKey
+{
+    RectI geometry;
+    std::array<std::uint16_t, 4> radii{};
+    float alpha = 0.0f;
+    bool shown = false;
+
+    [[nodiscard]] bool operator==(const InactiveDimKey&) const noexcept = default;
+};
+
 /// Stacking-order window entry in the compositor's flat view table.
 struct ViewHot
 {
@@ -609,6 +649,8 @@ struct ViewHot
     RectI preMaximizedGeometry;
     RectI preFullscreenGeometry;
     RectI ssdBounds;
+    SsdDamageKey ssdDamageKey; ///< What syncViewDecorations() last damaged ssdBounds for
+    InactiveDimKey inactiveDimKey;
     RectI iconGeometry; ///< Optional panel/taskbar icon rect for minimize/unminimize animations (iIconRect)
     ViewSizeHints sizeHints{};
     std::uint64_t lastTitleBarClickMs = 0;
@@ -1157,6 +1199,29 @@ public:
     [[nodiscard]] const OutputDamageRing* outputDamageRing(OutputId outputId) const noexcept;
     [[nodiscard]] OutputFrameScheduler* outputScheduler(OutputId outputId) noexcept;
     [[nodiscard]] const OutputFrameScheduler* outputScheduler(OutputId outputId) const noexcept;
+
+    /// Start one tick of the frame clock at @p nowNs. On each output that the compositor paces itself
+    /// (FramePacing::VirtualVblank), the frame of this tick presents at the vblank at or before @p nowNs.
+    /// Frames outside a tick (forced renders, tests) present at the time of their render.
+    void beginFrameTick(std::uint64_t nowNs) noexcept;
+    void endFrameTick() noexcept;
+    /// The absolute time of the next tick of the frame clock: the earliest next tick of any enabled output.
+    [[nodiscard]] std::uint64_t nextFrameTickNs(std::uint64_t nowNs) const noexcept;
+    /// True while an enabled output has damage that no frame has shown yet. The frame clock must not
+    /// step down then, also when the last tick rendered nothing (an output that was not due).
+    [[nodiscard]] bool hasPendingOutputDamage() const noexcept;
+    /// Whether the frame clock may step down to its idle rate after a tick that rendered
+    /// @p renderedOutputs outputs (render.vfrIdle, no pending damage, no effect, no capture, and no
+    /// frame callback that waits for a tick of its own output).
+    [[nodiscard]] bool frameClockMayStepDown(std::uint32_t renderedOutputs) const noexcept;
+    /// True inside a tick of the frame clock that is a tick of other outputs only.
+    [[nodiscard]] bool isOutputSkippedThisTick(OutputId outputId) const noexcept;
+    /// False when the running tick is not for @p outputId, or already presented a frame for its vblank.
+    [[nodiscard]] bool isOutputDueThisTick(OutputId outputId) const noexcept;
+    /// The present time of a frame of @p outputId that renders at @p nowNs.
+    [[nodiscard]] std::uint64_t framePresentTimeNs(OutputId outputId, std::uint64_t nowNs) const noexcept;
+    /// The earliest time at which content of @p surfaceId that is applied at @p nowNs can reach the screen.
+    [[nodiscard]] std::uint64_t predictedPresentNs(SurfaceId surfaceId, std::uint64_t nowNs) const noexcept;
 
     void setSoftwareCursor(const SoftwareCursorState& cursor) noexcept;
     [[nodiscard]] const SoftwareCursorState& softwareCursor() const noexcept
@@ -2508,6 +2573,8 @@ private:
     [[nodiscard]] NodeId layerRootNode(std::uint32_t layer) const noexcept;
     [[nodiscard]] SurfaceId exclusiveLayerKeyboardTarget() const noexcept;
     void updateLayerKeyboardFocus();
+    /// Hide each top-layer surface on an output that a fullscreen view covers, and show it again after.
+    void syncTopLayerFullscreenVisibility();
     void focusLockSurface();
     void updateInteractiveGrabMotion(double globalX, double globalY);
     bool tryCompleteLayoutTransaction(std::uint64_t nowNs);
@@ -2646,6 +2713,7 @@ private:
     std::vector<ViewId> m_stackingOrder;
     std::vector<WorkspaceId> m_workspaceOrder;
     std::vector<FrameCallbackId> m_pendingFrameCallbacks;
+    bool m_frameCallbacksDeferredForTick = false; ///< The last full flush kept a callback for a tick of its output
     std::vector<FrameCallbackId> m_flushCallbacksScratch;
     std::vector<PresentationFeedbackId> m_presentedFeedbacksScratch;
     std::array<std::vector<PresentationFeedbackId>, 64> m_pendingFlipFeedbacks{};

@@ -412,15 +412,17 @@ struct BackgroundLayerSurface
     ClientShmBuf shmBuf;
     std::uint32_t configureSerial = 0;
 
-    bool create(DecoTestClient& client, Compositor& comp, std::int32_t w, std::int32_t h)
+    bool create(DecoTestClient& client, Compositor& comp, std::int32_t w, std::int32_t h,
+                std::uint32_t layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
+                std::uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                    | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                std::uint32_t keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE)
     {
         surface = wl_compositor_create_surface(client.compositor);
-        layerSurf = zwlr_layer_shell_v1_get_layer_surface(client.layerShell, surface, nullptr,
-                                                          ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "wallpaper");
+        layerSurf = zwlr_layer_shell_v1_get_layer_surface(client.layerShell, surface, nullptr, layer, "wallpaper");
         zwlr_layer_surface_v1_set_size(layerSurf, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
-        zwlr_layer_surface_v1_set_anchor(layerSurf,
-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
-                                             | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_anchor(layerSurf, anchor);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(layerSurf, keyboard);
         static constexpr zwlr_layer_surface_v1_listener listener{
             [](void* data, zwlr_layer_surface_v1* ls, std::uint32_t serial, std::uint32_t, std::uint32_t) {
                 auto* self = static_cast<BackgroundLayerSurface*>(data);
@@ -466,6 +468,12 @@ struct DecoWindow
     int decoConfigureCount = 0;
     int closeCount = 0;
     bool autoAckConfigure = true;
+    std::int32_t cfgWidth = -1; ///< Size and states of the last xdg_toplevel.configure
+    std::int32_t cfgHeight = -1;
+    bool cfgFullscreen = false;
+    bool cfgMaximized = false;
+    bool cfgActivated = false;
+    int toplevelConfigureCount = 0;
 
     bool create(DecoTestClient& client, Compositor& comp, std::int32_t w, std::int32_t h)
     {
@@ -484,7 +492,21 @@ struct DecoWindow
 
         toplevel = xdg_surface_get_toplevel(xdgSurf);
         static constexpr xdg_toplevel_listener tlListener{
-            [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            [](void* data, xdg_toplevel*, std::int32_t w, std::int32_t h, wl_array* states) {
+                auto* self = static_cast<DecoWindow*>(data);
+                self->cfgWidth = w;
+                self->cfgHeight = h;
+                self->cfgFullscreen = false;
+                self->cfgMaximized = false;
+                self->cfgActivated = false;
+                const auto* const first = static_cast<const std::uint32_t*>(states->data);
+                for (std::size_t i = 0; i < states->size / sizeof(std::uint32_t); ++i) {
+                    self->cfgFullscreen = self->cfgFullscreen || first[i] == XDG_TOPLEVEL_STATE_FULLSCREEN;
+                    self->cfgMaximized = self->cfgMaximized || first[i] == XDG_TOPLEVEL_STATE_MAXIMIZED;
+                    self->cfgActivated = self->cfgActivated || first[i] == XDG_TOPLEVEL_STATE_ACTIVATED;
+                }
+                self->toplevelConfigureCount++;
+            },
             [](void* data, xdg_toplevel*) {
                 static_cast<DecoWindow*>(data)->closeCount++;
             },
@@ -970,6 +992,372 @@ private Q_SLOTS:
         pumpWayland(client.display, comp, 8);
         QVERIFY(!comp.views().hot(vid)->serverDecorations);
         QVERIFY(!isNodeEnabled(comp.scene(), comp.views().hot(vid)->ssdTitleBarNode));
+    }
+
+    void testCommitWithoutChangeCausesNoDecorationDamage()
+    {
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(1280, 720)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        DecoWindow win;
+        QVERIFY(win.create(client, comp, 400, 300));
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{200, 150, 400, 300}));
+        comp.focusView(vid);
+        const ViewHot* const vh = comp.views().hot(vid);
+        QVERIFY(vh && vh->serverDecorations && !vh->ssdBounds.isEmpty());
+
+        const OutputId outId = comp.outputs().ids().front();
+        OutputDamageRing* const ring = comp.outputDamageRing(outId);
+        QVERIFY(ring != nullptr);
+        const auto settle = [&]() {
+            pumpWayland(client.display, comp, 6);
+            comp.tickFrame(16);
+            comp.commitOutputFrame(outId, 7, 1000);
+        };
+        settle();
+        QVERIFY(!ring->hasCurrentDamage());
+
+        // A commit that changes nothing: the second, empty commit that a FIFO swapchain sends for each frame.
+        for (int i = 0; i < 3; ++i) {
+            wl_surface_commit(win.surface);
+            pumpWayland(client.display, comp, 6);
+            comp.applyCommits();
+            comp.runVisibilityAndDamage();
+            QVERIFY2(!ring->hasCurrentDamage(), "an empty commit damaged the decoration");
+        }
+
+        // The same with the dim of unfocused windows on, for an unfocused view.
+        {
+            WindowBehaviorConfig behavior = comp.windowBehaviorConfig();
+            behavior.inactiveDimStrength = 0.4f;
+            comp.setWindowBehaviorConfig(behavior);
+            comp.focusView(ViewId{});
+            for (int i = 0; i < 12; ++i) { // let the focus fade end
+                comp.setClockOverrideNs(comp.currentMonotonicNs() + 100'000'000ULL);
+                (void)comp.advanceEffects(comp.currentMonotonicNs());
+            }
+            settle();
+            const NodeId dimNode = comp.views().hot(vid)->ssdDimOverlayNode;
+            QVERIFY(dimNode.isValid() && isNodeEnabled(comp.scene(), dimNode));
+            QVERIFY(!ring->hasCurrentDamage());
+            for (int i = 0; i < 3; ++i) {
+                wl_surface_commit(win.surface);
+                pumpWayland(client.display, comp, 6);
+                comp.applyCommits();
+                comp.runVisibilityAndDamage();
+                QVERIFY2(!ring->hasCurrentDamage(), "an empty commit damaged a dimmed view");
+            }
+            comp.focusView(vid);
+            for (int i = 0; i < 12; ++i) {
+                comp.setClockOverrideNs(comp.currentMonotonicNs() + 100'000'000ULL);
+                (void)comp.advanceEffects(comp.currentMonotonicNs());
+            }
+            settle();
+            for (int i = 0; i < 3; ++i) { // the dim node exists and is off
+                wl_surface_commit(win.surface);
+                pumpWayland(client.display, comp, 6);
+                comp.applyCommits();
+                comp.runVisibilityAndDamage();
+                QVERIFY2(!ring->hasCurrentDamage(), "an empty commit damaged a view after its dim ended");
+            }
+            behavior.inactiveDimStrength = 0.0f;
+            comp.setWindowBehaviorConfig(behavior);
+            comp.setClockOverrideNs(std::nullopt);
+            settle();
+        }
+
+        // A change of what the decoration draws still damages its bounds.
+        comp.focusView(ViewId{});
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        QVERIFY(ring->hasCurrentDamage());
+        settle();
+        QVERIFY(!ring->hasCurrentDamage());
+
+        QVERIFY(comp.setViewUrgent(vid, true));
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        QVERIFY(ring->hasCurrentDamage());
+        settle();
+
+        // A commit with new content damages the surface only, not the title bar above it.
+        wl_surface_attach(win.surface, win.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(win.surface, 10, 10, 20, 20);
+        wl_surface_commit(win.surface);
+        pumpWayland(client.display, comp, 6);
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        QVERIFY(ring->hasCurrentDamage());
+        OutputDamageRing::DamageList acquired;
+        ring->acquireBufferDamage(7, acquired);
+        QVERIFY(!acquired.isEmpty());
+        for (const RectI& r : acquired) {
+            QVERIFY2(r.y >= 150, "content damage reached the title bar");
+            QVERIFY2(r.width <= 400 && r.height <= 300, "content damage covered the whole decoration");
+        }
+    }
+
+    void testTopLayerHidesUnderFullscreenView()
+    {
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(1280, 720), makeOutputSpec(1280, 720, 1.0, 1280, 0)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        constexpr std::uint32_t kTopEdge = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+        BackgroundLayerSurface wallpaper;
+        QVERIFY(wallpaper.create(client, comp, 1280, 720));
+        BackgroundLayerSurface bar;
+        QVERIFY(bar.create(client, comp, 1280, 40, ZWLR_LAYER_SHELL_V1_LAYER_TOP, kTopEdge));
+        BackgroundLayerSurface launcher;
+        QVERIFY(launcher.create(client, comp, 300, 200, ZWLR_LAYER_SHELL_V1_LAYER_TOP, kTopEdge,
+                                ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE));
+        BackgroundLayerSurface osd;
+        QVERIFY(osd.create(client, comp, 200, 60, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, kTopEdge));
+
+        // The four layer surfaces in creation order, all on the first output.
+        const std::vector<LayerSurfaceId> layerIds = comp.layerSurfaces().ids();
+        QCOMPARE(layerIds.size(), std::size_t{4});
+        const OutputId firstOut = comp.layerSurfaces().hot(layerIds[0])->output;
+        OutputId secondOut;
+        for (const OutputId oid : comp.outputs().ids()) {
+            if (oid != firstOut) {
+                secondOut = oid;
+            }
+        }
+        QVERIFY(secondOut.isValid());
+        const auto shown = [&](std::size_t index) {
+            const LayerSurfaceHot* const lh = comp.layerSurfaces().hot(layerIds[index]);
+            const SurfaceHot* const sh = lh ? comp.surfaces().hot(lh->surface) : nullptr;
+            return sh && isNodeEnabled(comp.scene(), sh->containerNode);
+        };
+        const auto visibleToClient = [&](std::size_t index) {
+            const LayerSurfaceHot* const lh = comp.layerSurfaces().hot(layerIds[index]);
+            const SurfaceHot* const sh = lh ? comp.surfaces().hot(lh->surface) : nullptr;
+            return sh && sh->committed.visible;
+        };
+        for (std::size_t i = 0; i < 4; ++i) {
+            QCOMPARE(comp.layerSurfaces().hot(layerIds[i])->output, firstOut);
+            QVERIFY(shown(i));
+        }
+
+        DecoWindow win;
+        QVERIFY(win.create(client, comp, 400, 300));
+        const ViewId vid = comp.views().ids().front();
+
+        // A popup of the bar, and the pointer on the bar.
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(client.wmBase);
+        xdg_positioner_set_size(positioner, 80, 60);
+        xdg_positioner_set_anchor_rect(positioner, 900, 0, 10, 40);
+        wl_surface* const popupSurface = wl_compositor_create_surface(client.compositor);
+        xdg_surface* const popupXdg = xdg_wm_base_get_xdg_surface(client.wmBase, popupSurface);
+        static constexpr xdg_surface_listener popupXdgListener{
+            [](void*, xdg_surface* xs, std::uint32_t serial) {
+                xdg_surface_ack_configure(xs, serial);
+            },
+        };
+        xdg_surface_add_listener(popupXdg, &popupXdgListener, nullptr);
+        xdg_popup* const popup = xdg_surface_get_popup(popupXdg, nullptr, positioner);
+        int popupDoneCount = 0;
+        static constexpr xdg_popup_listener popupListener{
+            [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { },
+            [](void* data, xdg_popup*) {
+                ++*static_cast<int*>(data);
+            },
+            [](void*, xdg_popup*, std::uint32_t) { },
+        };
+        xdg_popup_add_listener(popup, &popupListener, &popupDoneCount);
+        zwlr_layer_surface_v1_get_popup(bar.layerSurf, popup);
+        wl_surface_commit(popupSurface);
+        const auto popupGuard = qScopeGuard([&]() {
+            xdg_popup_destroy(popup);
+            xdg_surface_destroy(popupXdg);
+            wl_surface_destroy(popupSurface);
+            xdg_positioner_destroy(positioner);
+        });
+        pumpWayland(client.display, comp, 8);
+        const SurfaceId barSurface = comp.layerSurfaces().hot(layerIds[1])->surface;
+        comp.injectPointerMotionAbsolute(50, 1200.0, 20.0);
+        QCOMPARE(comp.input().pointerFocus(), barSurface);
+        QCOMPARE(popupDoneCount, 0);
+
+        QVERIFY(comp.setViewFullscreen(vid, true, /*forceConfigure=*/false, firstOut));
+        pumpWayland(client.display, comp, 6);
+        comp.tickFrame(32);
+        pumpWayland(client.display, comp, 6);
+
+        // The popup of the hidden bar is dismissed, and the pointer is on what shows under it now.
+        QVERIFY2(popupDoneCount >= 1, "the popup of a hidden top-layer surface was not dismissed");
+        QVERIFY2(comp.input().pointerFocus() != barSurface, "the pointer focus stayed on a hidden top-layer surface");
+        QVERIFY(comp.input().pointerFocus().isValid()); // picked again with no pointer motion
+
+        QVERIFY(shown(0)); // background
+        QVERIFY2(!shown(1), "the top-layer bar draws over a fullscreen view");
+        QVERIFY(!visibleToClient(1)); // so the bar gets no frame callbacks and stops its render loop
+        QVERIFY2(shown(2), "a top-layer surface that holds the keyboard must stay visible");
+        QVERIFY2(shown(3), "the overlay layer draws over a fullscreen view");
+
+        // A commit of the hidden bar does not show it again.
+        wl_surface_attach(bar.surface, bar.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(bar.surface, 0, 0, 1280, 40);
+        wl_surface_commit(bar.surface);
+        pumpWayland(client.display, comp, 6);
+        comp.tickFrame(48);
+        QVERIFY(!shown(1));
+
+        // And it damages nothing: a bar that updates its clock must not render the output.
+        OutputDamageRing* const ring = comp.outputDamageRing(firstOut);
+        QVERIFY(ring != nullptr);
+        comp.commitOutputFrame(firstOut, 9, 1000);
+        QVERIFY(!ring->hasCurrentDamage());
+        wl_surface_attach(bar.surface, bar.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(bar.surface, 0, 0, 1280, 40);
+        wl_surface_commit(bar.surface);
+        pumpWayland(client.display, comp, 6);
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        QVERIFY2(!ring->hasCurrentDamage(), "a commit of a hidden top-layer surface damaged the output");
+
+        // The view moves to the other output: the bar of the first output shows again.
+        QVERIFY(comp.setViewFullscreen(vid, true, /*forceConfigure=*/false, secondOut));
+        pumpWayland(client.display, comp, 6);
+        comp.tickFrame(64);
+        QVERIFY2(shown(1), "a fullscreen view on another output hid the bar");
+        QVERIFY(comp.setViewFullscreen(vid, true, /*forceConfigure=*/false, firstOut));
+        pumpWayland(client.display, comp, 6);
+        comp.tickFrame(80);
+        QVERIFY(!shown(1));
+
+        QVERIFY(comp.setViewFullscreen(vid, false));
+        pumpWayland(client.display, comp, 6);
+        comp.tickFrame(96);
+        QVERIFY2(shown(1), "the bar stayed hidden after the view left fullscreen");
+        QVERIFY(visibleToClient(1));
+    }
+
+    void testStateOnlyConfigureKeepsPendingSize()
+    {
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(1600, 900)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        DecoTestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        DecoWindow win;
+        QVERIFY(win.create(client, comp, 640, 420));
+        const ViewId vid = comp.views().ids().back();
+        DecoWindow other;
+        QVERIFY(other.create(client, comp, 320, 200));
+        const ViewId otherVid = comp.views().ids().back();
+        QVERIFY(vid != otherVid);
+
+        // The client commits one more frame of the old size after each resize request, as a video
+        // player does. The view geometry then holds the old size while the resize is pending.
+        win.autoAckConfigure = false;
+        const auto commitOldSize = [&]() {
+            wl_surface_attach(win.surface, win.shmBuf.buffer, 0, 0);
+            wl_surface_damage_buffer(win.surface, 0, 0, 640, 420);
+            wl_surface_commit(win.surface);
+            pumpWayland(client.display, comp, 6);
+            comp.tickFrame(16);
+            pumpWayland(client.display, comp, 6);
+        };
+
+        // Fullscreen, then activation.
+        comp.focusView(otherVid);
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(comp.setViewFullscreen(vid, true));
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(win.cfgFullscreen);
+        QCOMPARE(win.cfgWidth, 1600);
+        QCOMPARE(win.cfgHeight, 900);
+        commitOldSize();
+        QCOMPARE(comp.views().hot(vid)->geometry.width, 640);
+        const int beforeActivation = win.toplevelConfigureCount;
+        comp.focusView(vid);
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(win.toplevelConfigureCount > beforeActivation);
+        QVERIFY(win.cfgFullscreen);
+        QVERIFY(win.cfgActivated);
+        QCOMPARE(win.cfgWidth, 1600);
+        QCOMPARE(win.cfgHeight, 900);
+
+        // Deactivation while the fullscreen size is still pending.
+        comp.focusView(otherVid);
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(win.cfgFullscreen && !win.cfgActivated);
+        QCOMPARE(win.cfgWidth, 1600);
+        QCOMPARE(win.cfgHeight, 900);
+
+        // Back to the windowed size, then maximize with the same late client.
+        QVERIFY(comp.setViewFullscreen(vid, false));
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(!win.cfgFullscreen);
+        QVERIFY(comp.setViewMaximized(vid, true));
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(win.cfgMaximized);
+        const std::int32_t maxW = win.cfgWidth;
+        const std::int32_t maxH = win.cfgHeight;
+        QVERIFY(maxW > 640 && maxH > 420);
+        commitOldSize();
+        comp.focusView(vid);
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(win.cfgMaximized && win.cfgActivated);
+        QCOMPARE(win.cfgWidth, maxW);
+        QCOMPARE(win.cfgHeight, maxH);
+
+        // A forced configure with no state change repeats the pending size too.
+        QVERIFY(comp.setViewMaximized(vid, true, /*forceConfigure=*/true));
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(win.cfgWidth, maxW);
+        QCOMPARE(win.cfgHeight, maxH);
+
+        // No resize is pending: the client matched the last configure, and later set a size of its own.
+        // A state-only configure then carries the size that the client has, so the client keeps it.
+        QVERIFY(comp.setViewMaximized(vid, false));
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(!win.cfgMaximized);
+        QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 500, 300}, /*interactive=*/false, /*forceConfigure=*/true));
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(win.cfgWidth, 500);
+        std::uint32_t ackedSerial = 0;
+        const auto commitSize = [&](ClientShmBuf& buf, std::int32_t w, std::int32_t h) {
+            if (win.lastConfigureSerial != ackedSerial) {
+                ackedSerial = win.lastConfigureSerial;
+                xdg_surface_ack_configure(win.xdgSurf, ackedSerial);
+            }
+            wl_surface_attach(win.surface, buf.buffer, 0, 0);
+            wl_surface_damage_buffer(win.surface, 0, 0, w, h);
+            wl_surface_commit(win.surface);
+            pumpWayland(client.display, comp, 6);
+            comp.tickFrame(16);
+            pumpWayland(client.display, comp, 6);
+        };
+        ClientShmBuf matched;
+        ClientShmBuf own;
+        QVERIFY(matched.create(client.shm, 500, 300, 0xFF445566u));
+        QVERIFY(own.create(client.shm, 560, 340, 0xFF665544u));
+        commitSize(matched, 500, 300);
+        commitSize(own, 560, 340);
+        QCOMPARE(comp.views().hot(vid)->geometry.width, 560);
+        comp.focusView(otherVid);
+        pumpWayland(client.display, comp, 6);
+        QVERIFY(!win.cfgActivated);
+        QVERIFY2(win.cfgWidth == 560 && win.cfgHeight == 340, "a focus change sent a client back to an old size");
     }
 
     void testSurfacePackThemeLoading()

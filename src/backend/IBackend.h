@@ -6,6 +6,7 @@
 #include <backend/DmabufTypes.h>
 #include <core/ColorState.h>
 #include <core/DamageRing.h>
+#include <core/FrameScheduler.h>
 #include <core/Handle.h>
 #include <core/Input.h>
 #include <core/RectRegion.h>
@@ -424,6 +425,13 @@ public:
     [[nodiscard]] virtual bool deliversAsyncPresentation() const noexcept
     {
         return false;
+    }
+
+    /// What paces the frames of the outputs of this backend. The compositor owns the refresh clock
+    /// (a virtual vblank) unless the backend reports page flips or a host compositor paces it.
+    [[nodiscard]] virtual FramePacing framePacing() const noexcept
+    {
+        return deliversAsyncPresentation() ? FramePacing::PageFlip : FramePacing::VirtualVblank;
     }
 
     /// Whether an asynchronous page flip is currently in flight for @p outputId.

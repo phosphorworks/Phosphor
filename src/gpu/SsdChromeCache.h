@@ -70,7 +70,9 @@ public:
     SsdChromeCache& operator=(SsdChromeCache&&) = delete;
 
     /// Synchronize cached title bar and chips-mode tab indicator textures for all visible entries.
-    void sync(Compositor& compositor, Renderer& renderer);
+    /// @p tiledByView holds Compositor::isViewTiled() of the mapped views when the caller has it.
+    void sync(Compositor& compositor, Renderer& renderer,
+              const std::unordered_map<ViewId, bool>* tiledByView = nullptr);
 
     /// Release all GPU textures (call before GPU device reset, detach, or renderer shutdown).
     /// When @p deferDestroy is true and the renderer device is active, textures retire via DeferredDestroyQueue.
@@ -198,7 +200,14 @@ private:
     std::unordered_map<ViewId, CachedTextureEntry> m_titlebars;
     std::unordered_map<ViewId, CachedTextureEntry> m_frames;
     std::unordered_map<TabGroupId, CachedTextureEntry> m_tabChips;
+    // The appearance strings as QString, converted again only when their source changes: sync() runs
+    // on every frame tick.
+    std::optional<std::string> m_interfaceFontSource;
+    std::optional<std::string> m_iconThemeSource;
+    QString m_uiFontFamily;
+    QString m_iconTheme;
     std::string m_loadedThemeId;
+    std::string m_loadedThemeSurfacePack; ///< surfaceShaderPack of m_loadedThemePack, converted once
     std::uint64_t m_loadedThemeRevision = 0;
     std::optional<DecorationThemePack> m_loadedThemePack;
     std::uint64_t m_titlebarRasterizeCount = 0;

@@ -109,7 +109,9 @@ void WlFifoGlobal::unlockNextBlockedIfBarrierClear(SurfaceId surfaceId)
     auto it = std::find_if(m_blockedCommits.begin(), m_blockedCommits.end(), [surfaceId](const BlockedCommit& b) {
         return b.surface == surfaceId;
     });
-    if (it != m_blockedCommits.end()) {
+    // Only the commit at the head of the queue can pass. A commit behind a queued set_barrier must
+    // keep its lock, or it applies in the same frame as that barrier and replaces its content.
+    if (it != m_blockedCommits.end() && m_compositor->commitQueues().isHead(it->commitId)) {
         const CommitId cid = it->commitId;
         m_blockedCommits.erase(it);
         (void)m_compositor->commitQueues().unlock(cid);
@@ -137,6 +139,11 @@ void WlFifoGlobal::releaseBarrierForSurface(SurfaceId surfaceId)
             break;
         }
         const CommitId cid = it->commitId;
+        if (m_compositor->commitQueues().isQueued(cid) && !m_compositor->commitQueues().isHead(cid)) {
+            // An earlier commit of the surface is still queued. This one waits for it, and for the
+            // barrier that it may set.
+            break;
+        }
         m_blockedCommits.erase(it);
         if (m_compositor->commitQueues().unlock(cid)) {
             m_compositor->applyCommits();

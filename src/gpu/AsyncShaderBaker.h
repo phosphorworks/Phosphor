@@ -134,6 +134,13 @@ public:
     }
     [[nodiscard]] std::size_t programCount() const;
 
+    /// Counter that goes up each time the state or the generation of any program changes. A cache
+    /// of lookup() results is valid while this value is the same.
+    [[nodiscard]] std::uint64_t revision() const noexcept
+    {
+        return m_revision.load(std::memory_order_acquire);
+    }
+
 private:
     struct ProgramEntry
     {
@@ -183,6 +190,7 @@ private:
 
     std::atomic<std::uint64_t> m_workerBakeCount{0};
     std::atomic<std::uint64_t> m_mainThreadBakeCount{0};
+    std::atomic<std::uint64_t> m_revision{1}; ///< Bumped under m_mutex, after the change that it reports
 
     std::unique_ptr<WatcherBridge> m_watcherBridge;
     std::unordered_set<QString> m_watchedFiles;

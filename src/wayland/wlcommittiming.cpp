@@ -111,7 +111,10 @@ void WlCommitTimingGlobal::gateCommit(SurfaceId surfaceId, CommitId commitId, st
     if (!m_compositor || !surfaceId.isValid() || !commitId.isValid()) {
         return;
     }
-    if (targetTimeNs <= nowNs) {
+    // "As closely as possible to, but not before" the target: the commit is ready as soon as the
+    // frame that it can reach presents at or after the target. A check against the current time
+    // holds a commit for one more frame on an output that presents at the next vblank.
+    if (targetTimeNs <= m_compositor->predictedPresentNs(surfaceId, nowNs)) {
         return;
     }
     if (m_compositor->commitQueues().lock(commitId)) {
@@ -129,7 +132,8 @@ std::size_t WlCommitTimingGlobal::advanceTime(std::uint64_t nowNs)
     std::vector<CommitId> due;
     m_timedCommits.erase(std::remove_if(m_timedCommits.begin(), m_timedCommits.end(),
                                         [&](const TimedCommit& tc) {
-                                            if (tc.targetTimeNs <= nowNs) {
+                                            if (tc.targetTimeNs
+                                                <= m_compositor->predictedPresentNs(tc.surface, nowNs)) {
                                                 due.push_back(tc.commitId);
                                                 return true;
                                             }

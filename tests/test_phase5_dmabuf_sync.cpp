@@ -705,6 +705,10 @@ private Q_SLOTS:
     void fifoBarrierBlocksUntilPresentAndUnblocksOccluded();
     void commitTimingDelaysUntilMonotonicDeadline();
     void presentationFeedbackPresentedAndDiscarded();
+    void frameTickPresentsOnVblankGridWithRefreshCounter();
+    void commitTimingReleasesForThePredictedPresentTime();
+    void frameCallbackWaitsForATickOfItsOutputAndKeepsTheClockAwake();
+    void fifoSwapchainWithTimedCommitsPresentsEachFrame();
     void alphaModifierBlendsSurfaceAndResetsOnDestroy();
     void directScanoutReleaseReacquireAndSwapchainReadback();
     void vkcubeWaylandClientRendersOnHeadlessVulkan();
@@ -1414,6 +1418,422 @@ void TestPhase5DmabufSync::presentationFeedbackPresentedAndDiscarded()
     QVERIFY(r2.refreshNs >= 16'000'000u && r2.refreshNs <= 17'000'000u);
     QCOMPARE(r2.seq, std::uint64_t{1});
     QVERIFY((r2.flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC) != 0);
+}
+
+namespace {
+
+struct PacingFeedback
+{
+    bool presented = false;
+    std::uint64_t timeNs = 0;
+    std::uint32_t refreshNs = 0;
+    std::uint64_t seq = 0;
+};
+
+constexpr struct wp_presentation_feedback_listener kPacingFeedbackListener = {
+    .sync_output = [](void*, struct wp_presentation_feedback*, wl_output*) { },
+    .presented =
+        [](void* d, struct wp_presentation_feedback* fb, std::uint32_t tvSecHi, std::uint32_t tvSecLo,
+           std::uint32_t tvNsec, std::uint32_t refresh, std::uint32_t seqHi, std::uint32_t seqLo, std::uint32_t) {
+            auto* r = static_cast<PacingFeedback*>(d);
+            r->presented = true;
+            r->timeNs = (((static_cast<std::uint64_t>(tvSecHi) << 32) | tvSecLo) * 1'000'000'000ULL) + tvNsec;
+            r->refreshNs = refresh;
+            r->seq = (static_cast<std::uint64_t>(seqHi) << 32) | seqLo;
+            wp_presentation_feedback_destroy(fb);
+        },
+    .discarded =
+        [](void*, struct wp_presentation_feedback* fb) {
+            wp_presentation_feedback_destroy(fb);
+        },
+};
+
+} // namespace
+
+void TestPhase5DmabufSync::frameTickPresentsOnVblankGridWithRefreshCounter()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    const OutputId outId = comp.outputs().ids().front();
+    const std::uint64_t period = comp.outputScheduler(outId)->refreshPeriodNs;
+    QCOMPARE(period, std::uint64_t{16'666'666});
+    QCOMPARE(comp.outputScheduler(outId)->pacing, FramePacing::VirtualVblank);
+
+    // The frame clock arms at the next vblank of the grid, whatever the current time is.
+    const std::uint64_t base = 600'000 * period;
+    comp.setClockOverrideNs(base + 5'000'000ULL);
+    QCOMPARE(comp.nextFrameTickNs(comp.currentMonotonicNs()), base + period);
+    QCOMPARE(comp.nextFrameTickNs(base + period), base + 2 * period);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.createConfiguredToplevel(comp));
+    TestShmBuffer buffers[2];
+    QVERIFY(buffers[0].create(client.shm, 64, 64, 0xFFFF0000u));
+    QVERIFY(buffers[1].create(client.shm, 64, 64, 0xFF00FF00u));
+
+    // One frame of the client at each of these vblanks. Each tick wakes a little late.
+    const std::uint64_t vblanks[] = {1, 2, 4, 7, 8};
+    const std::uint64_t lateness[] = {150'000, 900'000, 20'000, 2'400'000, 600'000};
+    PacingFeedback results[5];
+    for (int i = 0; i < 5; ++i) {
+        struct wp_presentation_feedback* fb = wp_presentation_feedback(client.presentation, client.surface);
+        wp_presentation_feedback_add_listener(fb, &kPacingFeedbackListener, &results[i]);
+        wl_surface_attach(client.surface, buffers[i % 2].buffer, 0, 0);
+        wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+        wl_surface_commit(client.surface);
+        client.pump(comp);
+
+        const std::uint64_t vblank = base + vblanks[i] * period;
+        const std::uint64_t now = vblank + lateness[i];
+        comp.setClockOverrideNs(now);
+        comp.beginFrameTick(now);
+        QVERIFY(comp.isOutputDueThisTick(outId));
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        comp.commitOutputFrame(outId, 1, comp.framePresentTimeNs(outId, now));
+        QVERIFY2(!comp.isOutputDueThisTick(outId), "one vblank must show one frame only");
+        comp.finishFrame(static_cast<std::uint32_t>(now / 1'000'000ULL));
+        comp.endFrameTick();
+        client.pump(comp);
+
+        QVERIFY(results[i].presented);
+        QVERIFY2(results[i].timeNs == vblank, "the present time is not the vblank of the tick");
+        QCOMPARE(results[i].refreshNs, static_cast<std::uint32_t>(period));
+    }
+    // The sequence counts refreshes: it advances by the number of vblanks between two frames.
+    for (int i = 1; i < 5; ++i) {
+        QCOMPARE(results[i].seq - results[i - 1].seq, vblanks[i] - vblanks[i - 1]);
+        QCOMPARE(results[i].timeNs - results[i - 1].timeNs, (vblanks[i] - vblanks[i - 1]) * period);
+    }
+}
+
+void TestPhase5DmabufSync::fifoSwapchainWithTimedCommitsPresentsEachFrame()
+{
+#if !defined(PHOSPHOR_HAVE_COMMIT_TIMING_V1) || !defined(PHOSPHOR_HAVE_FIFO_V1)
+    QSKIP("wayland-protocols lacks commit-timing-v1 or fifo-v1");
+#else
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    const OutputId outId = comp.outputs().ids().front();
+    const std::uint64_t period = comp.outputScheduler(outId)->refreshPeriodNs;
+    const std::uint64_t base = 600'000 * period;
+    comp.setClockOverrideNs(base + 1'000'000ULL);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.commitTimingMgr != nullptr && client.fifoMgr != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+    wp_commit_timer_v1* const timer = wp_commit_timing_manager_v1_get_timer(client.commitTimingMgr, client.surface);
+    wp_fifo_v1* const fifo = wp_fifo_manager_v1_get_fifo(client.fifoMgr, client.surface);
+    const auto protoGuard = qScopeGuard([&]() {
+        wp_fifo_v1_destroy(fifo);
+        wp_commit_timer_v1_destroy(timer);
+    });
+    TestShmBuffer bufs[3];
+    for (TestShmBuffer& b : bufs) {
+        QVERIFY(b.create(client.shm, 64, 64, 0xFF336699u));
+    }
+
+    struct Frame
+    {
+        bool presented = false;
+        bool discarded = false;
+        std::uint64_t timeNs = 0;
+        std::uint64_t targetNs = 0;
+    };
+    static constexpr struct wp_presentation_feedback_listener kListener = {
+        .sync_output = [](void*, struct wp_presentation_feedback*, wl_output*) { },
+        .presented =
+            [](void* d, struct wp_presentation_feedback* fb, std::uint32_t tvSecHi, std::uint32_t tvSecLo,
+               std::uint32_t tvNsec, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+                auto* f = static_cast<Frame*>(d);
+                f->presented = true;
+                f->timeNs = (((static_cast<std::uint64_t>(tvSecHi) << 32) | tvSecLo) * 1'000'000'000ULL) + tvNsec;
+                wp_presentation_feedback_destroy(fb);
+            },
+        .discarded =
+            [](void* d, struct wp_presentation_feedback* fb) {
+                static_cast<Frame*>(d)->discarded = true;
+                wp_presentation_feedback_destroy(fb);
+            },
+    };
+    // What a Mesa FIFO swapchain sends for one image: the content commit with a barrier and a target
+    // time, then an empty commit that waits for the barrier.
+    constexpr int kFrames = 24;
+    Frame frames[kFrames];
+    const auto present = [&](int index, std::uint64_t targetNs) {
+        frames[index].targetNs = targetNs;
+        const std::uint64_t sec = targetNs / 1'000'000'000ULL;
+        wl_surface_attach(client.surface, bufs[index % 3].buffer, 0, 0);
+        wl_surface_damage_buffer(client.surface, 0, 0, 64, 64);
+        if (targetNs != 0) {
+            wp_commit_timer_v1_set_timestamp(timer, static_cast<std::uint32_t>(sec >> 32),
+                                             static_cast<std::uint32_t>(sec & 0xFFFFFFFFu),
+                                             static_cast<std::uint32_t>(targetNs % 1'000'000'000ULL));
+        }
+        wp_presentation_feedback_add_listener(wp_presentation_feedback(client.presentation, client.surface), &kListener,
+                                              &frames[index]);
+        wp_fifo_v1_set_barrier(fifo);
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(client.surface);
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(client.surface);
+        client.pump(comp);
+    };
+    const auto tick = [&](std::uint64_t vblank) {
+        const std::uint64_t nowNs = vblank + 200'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        comp.beginFrameTick(nowNs);
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        comp.commitOutputFrame(outId, 1, comp.framePresentTimeNs(outId, nowNs));
+        comp.finishFrame(static_cast<std::uint32_t>(nowNs / 1'000'000ULL));
+        comp.endFrameTick();
+        client.pump(comp);
+    };
+
+    // The client keeps two images in flight. Each image targets the second vblank after its commit,
+    // less 0.5 ms, as the swapchain does for a client that draws one image for each refresh.
+    present(0, 0);
+    for (int k = 1; k < kFrames; ++k) {
+        present(k, base + static_cast<std::uint64_t>(k + 1) * period - 500'000ULL);
+        tick(base + static_cast<std::uint64_t>(k) * period);
+    }
+    tick(base + static_cast<std::uint64_t>(kFrames) * period);
+    tick(base + static_cast<std::uint64_t>(kFrames + 1) * period);
+
+    // FIFO: no image is dropped, and each one shows at the first vblank at or after its target.
+    for (int k = 1; k < kFrames; ++k) {
+        QVERIFY2(!frames[k].discarded, qPrintable(QStringLiteral("image %1 was dropped").arg(k)));
+        QVERIFY2(frames[k].presented, qPrintable(QStringLiteral("image %1 was not presented").arg(k)));
+        QVERIFY(frames[k].timeNs >= frames[k].targetNs);
+        QCOMPARE(frames[k].timeNs, base + static_cast<std::uint64_t>(k + 1) * period);
+    }
+#endif
+}
+
+void TestPhase5DmabufSync::frameCallbackWaitsForATickOfItsOutputAndKeepsTheClockAwake()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    // A 60 Hz output and a 30 Hz output. The frame clock ticks for each of them.
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0},
+                                  OutputSpec{"HEADLESS-2", 320, 240, 30000, 320, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    RenderCompatibilityConfig render = comp.renderCompatibilityConfig();
+    render.vfrIdle = true;
+    comp.setRenderCompatibilityConfig(render);
+    OutputId fastOut;
+    OutputId slowOut;
+    comp.outputs().forEach([&](OutputId id, const OutputHot& oh, const OutputCold&) {
+        (oh.refreshMilliHz == 30000 ? slowOut : fastOut) = id;
+    });
+    QVERIFY(fastOut.isValid() && slowOut.isValid());
+    const std::uint64_t slowPeriod = comp.outputScheduler(slowOut)->refreshPeriodNs;
+    const std::uint64_t base = 300'000 * slowPeriod;
+    comp.setClockOverrideNs(base + 1'000'000ULL);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.createConfiguredToplevel(comp));
+    TestShmBuffer buf;
+    QVERIFY(buf.create(client.shm, 64, 64, 0xFFFF0000u));
+    wl_surface_attach(client.surface, buf.buffer, 0, 0);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    const ViewId vid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(vid, RectI{400, 40, 64, 64})); // on the 30 Hz output
+    const SurfaceId sid = comp.surfaces().ids().front();
+
+    int callbacksDone = 0;
+    static constexpr wl_callback_listener kFrameListener{
+        [](void* data, wl_callback* cb, std::uint32_t) {
+            ++*static_cast<int*>(data);
+            wl_callback_destroy(cb);
+        },
+    };
+    const auto tick = [&](std::uint64_t nowNs) {
+        comp.setClockOverrideNs(nowNs);
+        comp.beginFrameTick(nowNs);
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        for (const OutputId oid : {fastOut, slowOut}) {
+            if (comp.isOutputDueThisTick(oid)) {
+                comp.commitOutputFrame(oid, 1, comp.framePresentTimeNs(oid, nowNs));
+            }
+        }
+        comp.finishFrame(static_cast<std::uint32_t>(nowNs / 1'000'000ULL));
+        const bool mayStepDown = comp.frameClockMayStepDown(0);
+        comp.endFrameTick();
+        client.pump(comp);
+        return mayStepDown;
+    };
+    // Settle: one tick that serves both outputs.
+    (void)tick(base + 2 * slowPeriod + 100'000ULL);
+    QCOMPARE(comp.surfaces().hot(sid)->committed.primaryOutput, slowOut);
+
+    // The client asks for a frame callback, with no new content.
+    wl_callback_add_listener(wl_surface_frame(client.surface), &kFrameListener, &callbacksDone);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+
+    // A tick of the 60 Hz output only: the callback waits, and the clock must not step down.
+    const std::uint64_t fastOnly = comp.outputScheduler(fastOut)->vblankAfter(base + 2 * slowPeriod + 100'000ULL);
+    QVERIFY(fastOnly < comp.outputScheduler(slowOut)->vblankAfter(base + 2 * slowPeriod + 100'000ULL));
+    const bool steppedDownEarly = tick(fastOnly + 100'000ULL);
+    QCOMPARE(callbacksDone, 0);
+    QVERIFY2(!steppedDownEarly, "the frame clock stepped down while a frame callback waited for its output");
+
+    // The tick of the 30 Hz output delivers it. Then the clock may step down.
+    const bool mayStepDown = tick(base + 3 * slowPeriod + 100'000ULL);
+    QCOMPARE(callbacksDone, 1);
+    QVERIFY(mayStepDown);
+
+    // A page flip of the output delivers a waiting callback too (the per-output flush of KMS).
+    // The clock may step down after the next tick, also when no callback is pending then.
+    wl_callback_add_listener(wl_surface_frame(client.surface), &kFrameListener, &callbacksDone);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    const std::uint64_t after = base + 3 * slowPeriod + 100'000ULL;
+    const std::uint64_t fastOnly2 = comp.outputScheduler(fastOut)->vblankAfter(after);
+    QVERIFY(fastOnly2 < comp.outputScheduler(slowOut)->vblankAfter(after));
+    QVERIFY(!tick(fastOnly2 + 100'000ULL));
+    QCOMPARE(callbacksDone, 1);
+    comp.onBackendPageFlipped(slowOut, fastOnly2 + 2'000'000ULL, 1, 0, /*primaryPlaneFlipped=*/true);
+    client.pump(comp);
+    QCOMPARE(callbacksDone, 2);
+    const std::uint64_t fastOnly3 = comp.outputScheduler(fastOut)->vblankAfter(fastOnly2 + 2'000'000ULL);
+    if (fastOnly3 < comp.outputScheduler(slowOut)->vblankAfter(fastOnly2 + 2'000'000ULL)) {
+        QVERIFY2(tick(fastOnly3 + 100'000ULL), "the frame clock stayed awake with no frame callback pending");
+    }
+}
+
+void TestPhase5DmabufSync::commitTimingReleasesForThePredictedPresentTime()
+{
+#ifndef PHOSPHOR_HAVE_COMMIT_TIMING_V1
+    QSKIP("wayland-protocols lacks commit-timing-v1");
+#else
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"HEADLESS-1", 320, 240, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    const OutputId outId = comp.outputs().ids().front();
+    OutputFrameScheduler* const sched = comp.outputScheduler(outId);
+    QVERIFY(sched != nullptr);
+    const std::uint64_t period = sched->refreshPeriodNs;
+    const std::uint64_t base = 600'000 * period;
+    comp.setClockOverrideNs(base + 1'000'000ULL);
+
+    Phase5Client client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    QVERIFY(client.commitTimingMgr != nullptr);
+    QVERIFY(client.createConfiguredToplevel(comp));
+    wp_commit_timer_v1* timer = wp_commit_timing_manager_v1_get_timer(client.commitTimingMgr, client.surface);
+    const auto timerGuard = qScopeGuard([timer]() {
+        wp_commit_timer_v1_destroy(timer);
+    });
+
+    TestShmBuffer bufs[5];
+    const std::int32_t widths[5] = {64, 72, 80, 88, 96};
+    for (int i = 0; i < 5; ++i) {
+        QVERIFY(bufs[i].create(client.shm, widths[i], 64, 0xFF000000u | static_cast<std::uint32_t>(i * 40)));
+    }
+    const auto commitAt = [&](int index, std::uint64_t targetNs) {
+        const std::uint64_t sec = targetNs / 1'000'000'000ULL;
+        wl_surface_attach(client.surface, bufs[index].buffer, 0, 0);
+        wp_commit_timer_v1_set_timestamp(timer, static_cast<std::uint32_t>(sec >> 32),
+                                         static_cast<std::uint32_t>(sec & 0xFFFFFFFFu),
+                                         static_cast<std::uint32_t>(targetNs % 1'000'000'000ULL));
+        wl_surface_commit(client.surface);
+        client.pump(comp);
+    };
+    const SurfaceId sid = [&]() {
+        wl_surface_attach(client.surface, bufs[0].buffer, 0, 0);
+        wl_surface_commit(client.surface);
+        client.pump(comp);
+        return comp.surfaces().ids().front();
+    }();
+    const auto width = [&]() {
+        return comp.surfaces().hot(sid)->committed.surfaceWidth;
+    };
+    // One frame tick. Returns the width of the surface in the frame that the tick presents.
+    const auto tick = [&](std::uint64_t nowNs) {
+        comp.setClockOverrideNs(nowNs);
+        comp.beginFrameTick(nowNs);
+        comp.applyCommits();
+        comp.runVisibilityAndDamage();
+        const std::int32_t presentedWidth = width();
+        comp.commitOutputFrame(outId, 1, comp.framePresentTimeNs(outId, nowNs));
+        comp.finishFrame(static_cast<std::uint32_t>(nowNs / 1'000'000ULL));
+        comp.endFrameTick();
+        client.pump(comp);
+        return presentedWidth;
+    };
+    QCOMPARE(tick(base + period), 64);
+
+    // 1. Virtual vblank. A FIFO Vulkan swapchain targets the vblank after the last present, less
+    //    0.5 ms. The tick of that vblank applies the commit, and it presents the commit at the vblank.
+    commitAt(1, base + 2 * period - 500'000ULL);
+    QCOMPARE(width(), 64);
+    QCOMPARE(comp.commitTiming().pendingTimerCount(), std::size_t{1});
+    QCOMPARE(tick(base + 2 * period + 300'000ULL), 72);
+    QCOMPARE(sched->lastFrameTimeNs, base + 2 * period);
+
+    // 2. Not before the target: a tick that wakes late does not take a commit whose target is after
+    //    the vblank of the tick. The next tick takes it.
+    commitAt(2, base + 3 * period + 200'000ULL);
+    QVERIFY2(tick(base + 3 * period + 900'000ULL) == 72,
+             "the frame of a vblank took a commit whose target is after that vblank");
+    QCOMPARE(tick(base + 4 * period + 100'000ULL), 80);
+    QCOMPARE(comp.commitTiming().pendingTimerCount(), std::size_t{0});
+
+    // 3. KMS pacing: a frame that starts now presents at the next vblank. A commit whose target is
+    //    at or before that vblank is ready at once. A wait for the target time itself loses one frame.
+    sched->pacing = FramePacing::PageFlip;
+    const std::uint64_t flip = base + 10 * period + 123'456ULL;
+    sched->onVblank(flip);
+    comp.setClockOverrideNs(flip + 2'000'000ULL);
+    QCOMPARE(comp.predictedPresentNs(sid, flip + 2'000'000ULL), flip + period);
+    commitAt(3, flip + period - 500'000ULL);
+    QVERIFY2(width() == 88, "a commit for the next vblank waited for its target time");
+    QCOMPARE(comp.commitTiming().pendingTimerCount(), std::size_t{0});
+
+    // A target after the next vblank waits, until a frame can present at or after it.
+    commitAt(4, flip + period + 500'000ULL);
+    QCOMPARE(width(), 88);
+    QCOMPARE(comp.commitTiming().pendingTimerCount(), std::size_t{1});
+    comp.setClockOverrideNs(flip + period / 2);
+    comp.applyCommits();
+    QCOMPARE(width(), 88);
+    comp.setClockOverrideNs(flip + period + 1'000'000ULL);
+    comp.applyCommits();
+    QCOMPARE(width(), 96);
+#endif
 }
 
 void TestPhase5DmabufSync::alphaModifierBlendsSurfaceAndResetsOnDestroy()

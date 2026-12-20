@@ -18,7 +18,8 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
   rounded-corner shaders, software cursor, and debug modes.
 - Headless, nested Wayland, and native DRM/KMS backends (`--backend=headless|wayland|drm`) with repeatable
   `--output WxH[@scale][+x,y]` definitions, `--test-mode` IPC (`test.capture`, `test.dump`), `phosphorctl`, and
-  `scripts/nested/`.
+  `scripts/nested/`. The Vulkan validation layers load only with `--vulkan-validation` or
+  `PHOSPHOR_VULKAN_VALIDATION=1`.
 - Core shell and output protocols: `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4,
   `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6.
 - Seat and input protocols: `wl_seat` v9, relative pointer, pointer constraints, pointer gestures

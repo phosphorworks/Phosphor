@@ -103,6 +103,7 @@ struct GpuDeviceCapabilities
     bool hasAcquireUnmodified = false;
     bool hasPhysicalDeviceDrm = false;
     bool validationEnabled = false;
+    bool validationRequested = false; ///< The caller asked for the layers (they load only when installed)
     dev_t drmPrimaryNodeDev = 0;
     dev_t drmRenderNodeDev = 0;
     QString drmRenderNodePath;

@@ -91,11 +91,10 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware, dev_t req
     m_vkInstance = std::make_unique<QVulkanInstance>();
     m_vkInstance->setApiVersion(QVersionNumber(1, 2, 0));
 
-    const bool wantValidation = enableValidation || qEnvironmentVariableIntValue("PHOSPHOR_VK_VALIDATION") != 0;
     bool validationLayerAvailable = false;
     bool debugUtilsAvailable = false;
 
-    if (wantValidation) {
+    if (enableValidation) {
         for (const QVulkanLayer& layer : m_vkInstance->supportedLayers()) {
             if (layer.name == QByteArrayLiteral("VK_LAYER_KHRONOS_validation")) {
                 validationLayerAvailable = true;
@@ -128,6 +127,7 @@ bool GpuDevice::initVulkan(bool enableValidation, bool preferSoftware, dev_t req
         return m_vkInstance->getInstanceProcAddr(name);
     };
 
+    m_caps.validationRequested = enableValidation;
     if (validationLayerAvailable && debugUtilsAvailable) {
         auto createMessenger =
             reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(getProc("vkCreateDebugUtilsMessengerEXT"));

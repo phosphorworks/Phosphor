@@ -423,6 +423,8 @@ void SurfaceDecorationController::detach()
     m_renderer = nullptr;
     m_packProgramIds.clear();
     m_sharedBackdropProgramIds.clear();
+    m_resolvedChains.clear();
+    m_tickTiled.clear();
     m_cachedTextureHandles.clear();
     m_lastPaddedCanvasByView.clear();
     m_viewClocks.clear();
@@ -542,6 +544,8 @@ void SurfaceDecorationController::onRegistryEffectsChanged()
                                      m_registry.availableEffects());
     m_packProgramIds.clear();
     m_sharedBackdropProgramIds.clear();
+    m_resolvedChains.clear();
+    m_tickTiled.clear();
     m_cachedTextureHandles.clear();
     ++m_configRevision;
     invalidateChainCaches();
@@ -924,7 +928,85 @@ std::uint64_t SurfaceDecorationController::computeViewContentFingerprint(const C
     return h;
 }
 
-bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor, ViewId viewId, ResolvedChain& outChain)
+namespace {
+
+/// The state of a view that resolveViewChainUncached() reads, as bits of ChainInputsKey::viewBits.
+enum ChainViewBit : std::uint32_t {
+    ChainViewMapped = 1u << 0,
+    ChainViewHasGeometry = 1u << 1,
+    ChainViewDecorationsExcluded = 1u << 2,
+    ChainViewOutputFullscreen = 1u << 3,
+    ChainViewRuleShielded = 1u << 4,
+    ChainViewFullscreen = 1u << 5,
+    ChainViewMaximized = 1u << 6,
+    ChainViewFloating = 1u << 7,
+    ChainViewServerDecorations = 1u << 8,
+    ChainViewNoBorder = 1u << 9,
+    ChainViewUrgent = 1u << 10,
+    ChainViewActive = 1u << 11,
+    ChainViewTiled = 1u << 12,
+};
+
+} // namespace
+
+bool SurfaceDecorationController::viewTiled(const Compositor& compositor, ViewId viewId) const noexcept
+{
+    if (const auto it = m_tickTiled.find(viewId); it != m_tickTiled.end()) {
+        return it->second;
+    }
+    return compositor.isViewTiled(viewId);
+}
+
+SurfaceDecorationController::ChainInputsKey
+SurfaceDecorationController::buildChainInputsKey(const Compositor& compositor, ViewId viewId) const noexcept
+{
+    ChainInputsKey key;
+    key.configRevision = m_configRevision;
+    key.bakerRevision = m_renderer ? m_renderer->shaderBaker().revision() : 0;
+    key.themeRevision = compositor.decorationStyle().themeRevision;
+    const ViewHot* const vh = compositor.views().hot(viewId);
+    if (!vh) {
+        return key;
+    }
+    const auto bit = [&key](bool on, ChainViewBit b) noexcept {
+        if (on) {
+            key.viewBits |= b;
+        }
+    };
+    bit(vh->mapped, ChainViewMapped);
+    bit(!vh->geometry.isEmpty(), ChainViewHasGeometry);
+    bit(vh->decorationsExcluded, ChainViewDecorationsExcluded);
+    bit(m_policy.suppressWhileFullscreen && vh->output.isValid() && compositor.outputHasFullscreenView(vh->output),
+        ChainViewOutputFullscreen);
+    bit(compositor.isRuleShieldedView(viewId), ChainViewRuleShielded);
+    bit(compositor.isViewFullscreen(viewId), ChainViewFullscreen);
+    bit(compositor.isViewMaximized(viewId), ChainViewMaximized);
+    bit(vh->floating, ChainViewFloating);
+    bit(vh->serverDecorations, ChainViewServerDecorations);
+    bit(vh->noBorder, ChainViewNoBorder);
+    bit(vh->urgent, ChainViewUrgent);
+    bit(compositor.activeView() == viewId, ChainViewActive);
+    bit(viewTiled(compositor, viewId), ChainViewTiled);
+    return key;
+}
+
+const SurfaceDecorationController::ResolvedChain*
+SurfaceDecorationController::cachedViewChain(const Compositor& compositor, ViewId viewId)
+{
+    const ChainInputsKey inputs = buildChainInputsKey(compositor, viewId);
+    ResolvedChainCacheEntry& entry = m_resolvedChains[viewId];
+    if (entry.inputs != inputs) {
+        ++m_chainResolveCount;
+        entry.resolved = resolveViewChainUncached(compositor, viewId, entry.chain);
+        // Store the key from before the resolve. A bake that ends during the resolve moves the baker
+        // revision, and the next call then resolves once more with the new bake state.
+        entry.inputs = inputs;
+    }
+    return entry.resolved ? &entry.chain : nullptr;
+}
+
+bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& compositor, ViewId viewId,
+                                                           ResolvedChain& outChain)
 {
     outChain = ResolvedChain{};
     if (!m_renderer) {
@@ -1129,7 +1211,7 @@ bool SurfaceDecorationController::resolveViewChain(const Compositor& compositor,
                 }
             }
             const bool isActive = (compositor.activeView() == viewId);
-            const bool isTiled = compositor.isViewTiled(viewId);
+            const bool isTiled = viewTiled(compositor, viewId);
             const bool isUrgent = vh->urgent;
             const std::int32_t effBw =
                 std::clamp<std::int32_t>(style.resolvedBorderWidth(isTiled, isActive, isMaximized, isUrgent), 0, 20);
@@ -1385,7 +1467,7 @@ SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, Vi
     key.focusFadeByte = static_cast<std::uint8_t>(std::lround(focusVal * 255.0f));
     key.opacityByte = static_cast<std::uint8_t>(std::lround(std::clamp(vh ? vh->opacity : 1.0f, 0.0f, 1.0f) * 255.0f));
     key.isMaximized = compositor.isViewMaximized(viewId) || compositor.isViewFullscreen(viewId);
-    key.isTiled = compositor.isViewTiled(viewId);
+    key.isTiled = viewTiled(compositor, viewId);
     key.isUrgent = vh && vh->urgent;
     key.prefixCount = leadingStatic;
     return key;
@@ -1663,11 +1745,15 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         m_lastActiveView = m_compositor->activeView();
         notifyActivity(nowNs);
     }
+    // Ask the placement engine once for each view in this tick. The answer costs string work there,
+    // and the chrome cache and both cache keys read it several times for each frame.
+    m_tickTiled.clear();
     for (const ViewId vid : m_compositor->views().ids()) {
         const ViewHot* const vh = m_compositor->views().hot(vid);
         if (!vh || !vh->mapped) {
             continue;
         }
+        m_tickTiled.emplace(vid, m_compositor->isViewTiled(vid));
         const std::uint64_t fp = computeViewContentFingerprint(*m_compositor, vid);
         auto [sit, inserted] = m_lastSeenContentSerials.emplace(vid, fp);
         if (!inserted && sit->second != fp) {
@@ -1724,9 +1810,16 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
             ++it;
         }
     }
+    for (auto it = m_resolvedChains.begin(); it != m_resolvedChains.end();) {
+        if (!m_compositor->views().alive(it->first)) {
+            it = m_resolvedChains.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     // 1. Synchronize cached SSD titlebar & chips-mode tab indicator textures before visibility/damage planning.
-    m_chromeCache.sync(*m_compositor, *m_renderer);
+    m_chromeCache.sync(*m_compositor, *m_renderer, &m_tickTiled);
 
     // 2. Schedule damage for active, unpaused animated surface packs (evaluated AFTER content-serial wake check).
     const bool reducedMotionPaused = m_policy.reducedMotion || m_compositor->isReducedMotion();
@@ -1738,10 +1831,11 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         if (!vh || !vh->mapped) {
             continue;
         }
-        ResolvedChain chain;
-        if (!resolveViewChain(*m_compositor, vid, chain) || !chain.anyAnimated) {
+        const ResolvedChain* const chainPtr = cachedViewChain(*m_compositor, vid);
+        if (!chainPtr || !chainPtr->anyAnimated) {
             continue;
         }
+        const ResolvedChain& chain = *chainPtr;
         const SurfaceHot* const sh = vh->surface.isValid() ? m_compositor->surfaces().hot(vh->surface) : nullptr;
         const bool surfaceVisible = (!sh || sh->committed.visible);
         const bool isOccludedOrHidden = m_policy.pauseWhenOccluded
@@ -1818,7 +1912,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         std::size_t firstDrawIdx = 0;
         std::size_t lastDrawIdx = 0;
         std::vector<std::size_t> drawIndices;
-        ResolvedChain chain;
+        const ResolvedChain* chain = nullptr; ///< Owned by m_resolvedChains
         RectI frameLogical;
         RectI canvasLogical;
         RectI framePx;
@@ -1850,13 +1944,15 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         if (surfaceIsViewDrivenByAnimation(compositor, vid)) {
             continue;
         }
-        ResolvedChain chain;
-        if (!resolveViewChain(compositor, vid, chain)) {
+        // The cache owns the chain. The pointer holds for this call: nothing below resolves this view again.
+        const ResolvedChain* const chainPtr = cachedViewChain(compositor, vid);
+        if (!chainPtr) {
             if (std::find(tier0Views.begin(), tier0Views.end(), vid) == tier0Views.end()) {
                 tier0Views.push_back(vid);
             }
             continue;
         }
+        const ResolvedChain& chain = *chainPtr;
         const RectI baseFrameLogical = viewFrameLogical(compositor, vid);
         if (baseFrameLogical.isEmpty()) {
             continue;
@@ -1883,7 +1979,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         grp.firstDrawIdx = i;
         grp.lastDrawIdx = i;
         grp.drawIndices.push_back(i);
-        grp.chain = std::move(chain);
+        grp.chain = chainPtr;
         grp.frameLogical = frameLogical;
         grp.canvasLogical = canvasLogical;
         grp.framePx = framePx;
@@ -1917,7 +2013,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             if (!vh) {
                 continue;
             }
-            if (vh->floating && grp.chain.anyNeedsBackdrop) {
+            if (vh->floating && grp.chain->anyNeedsBackdrop) {
                 needFullRebuild = true;
                 break;
             }
@@ -1931,7 +2027,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     break;
                 }
             }
-            if (grp.chain.paddingLogical > 0 || grp.chain.builtinSsdBorderWidth > 0) {
+            if (grp.chain->paddingLogical > 0 || grp.chain->builtinSsdBorderWidth > 0) {
                 const RectI clampedCanvas =
                     grp.canvasPx.intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
                 if (!clampedCanvas.isEmpty()
@@ -2014,13 +2110,13 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
 
-        const int stageCount = static_cast<int>(grp.chain.stages.size());
+        const int stageCount = static_cast<int>(grp.chain->stages.size());
 
         // Tick per-view animation clock for animated stages.
         double timeSec = 0.0;
         float timeDeltaSec = 0.0f;
         std::int32_t frameNum = 0;
-        if (grp.chain.anyAnimated) {
+        if (grp.chain->anyAnimated) {
             const SurfaceHot* const sh = vh->surface.isValid() ? compositor.surfaces().hot(vh->surface) : nullptr;
             const bool surfaceVisible = (!sh || sh->committed.visible);
             const bool reducedMotionPaused = m_policy.reducedMotion || compositor.isReducedMotion();
@@ -2045,13 +2141,13 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         const bool hasActive3D = (tr3d != nullptr && !tr3d->isIdentity());
 
         // Lift a single non-distorting stage or tiled shared Dual-Kawase glass directly onto the main pass.
-        if (!hasActive3D && stageCount == 1 && !grp.chain.fromBuiltinSsd && grp.chain.paddingLogical == 0
+        if (!hasActive3D && stageCount == 1 && !grp.chain->fromBuiltinSsd && grp.chain->paddingLogical == 0
             && grp.drawIndices.size() == 1 && canLiftDirectSurface(compositor, grp.viewId)) {
             const QuadDrawItem& rawItem = outputPlan.draws[grp.drawIndices[0]];
             const bool identityUv = std::abs(rawItem.srcUv[0]) <= 1e-4f && std::abs(rawItem.srcUv[1]) <= 1e-4f
                 && std::abs(rawItem.srcUv[2] - 1.0f) <= 1e-4f && std::abs(rawItem.srcUv[3] - 1.0f) <= 1e-4f;
             if (rawItem.op == DrawOpKind::TexturedSurface && rawItem.dstPixels == grp.canvasPx && identityUv) {
-                const ResolvedStage& stage = grp.chain.stages[0];
+                const ResolvedStage& stage = grp.chain->stages[0];
                 const bool directNonDistort = (stage.effect.id == QLatin1StringView("border")
                                                || stage.effect.id == QLatin1StringView("border-rgb")
                                                || stage.effect.id == QLatin1StringView("opacity-tint"))
@@ -2116,16 +2212,16 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         bool emitNonSsdBorderOverlay = true;
         if (hasActive3D) {
             canLiftMainPassLayers = false;
-        } else if (grp.chain.fromBuiltinSsd) {
+        } else if (grp.chain->fromBuiltinSsd) {
             canLiftMainPassLayers = (viewOpacity >= 0.999f);
-            for (const ResolvedStage& st : grp.chain.stages) {
+            for (const ResolvedStage& st : grp.chain->stages) {
                 if (!isUnderlayHaloStage(st) && st.effect.id != QLatin1StringView("border")) {
                     canLiftMainPassLayers = false;
                     break;
                 }
             }
         } else if (stageCount == 1) {
-            const ResolvedStage& st = grp.chain.stages[0];
+            const ResolvedStage& st = grp.chain->stages[0];
             if (isUnderlayHaloStage(st)) {
                 canLiftMainPassLayers = (viewOpacity >= 0.999f);
             } else if (isOpaqueBorderStage(st)) {
@@ -2156,7 +2252,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         if (canLiftMainPassLayers) {
             // 1. Emit underlay halo passes (shadow, glow) behind the view's native main-pass draws.
             for (int s = 0; s < stageCount; ++s) {
-                const ResolvedStage& stage = grp.chain.stages[static_cast<std::size_t>(s)];
+                const ResolvedStage& stage = grp.chain->stages[static_cast<std::size_t>(s)];
                 if (!isUnderlayHaloStage(stage)) {
                     continue;
                 }
@@ -2181,8 +2277,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             float extraOpacity = 1.0f;
             bool applyMinOuterCornerRadii = false;
             std::array<std::uint16_t, 4> minOuterRadiiPx{0, 0, 0, 0};
-            if (!grp.chain.fromBuiltinSsd && stageCount == 1) {
-                const ResolvedStage& stage = grp.chain.stages[0];
+            if (!grp.chain->fromBuiltinSsd && stageCount == 1) {
+                const ResolvedStage& stage = grp.chain->stages[0];
                 if (stage.effect.id == QLatin1StringView("opacity-tint")) {
                     extraOpacity = static_cast<float>(
                         std::clamp(stage.friendlyParams.value(QStringLiteral("opacity"), 1.0).toDouble(), 0.0, 1.0));
@@ -2221,11 +2317,11 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
             // 3. Emit main-pass border overlay pass on top of the frame.
             for (int s = 0; s < stageCount; ++s) {
-                const ResolvedStage& stage = grp.chain.stages[static_cast<std::size_t>(s)];
+                const ResolvedStage& stage = grp.chain->stages[static_cast<std::size_t>(s)];
                 if (stage.effect.id != QLatin1StringView("border")) {
                     continue;
                 }
-                if (!grp.chain.fromBuiltinSsd && !emitNonSsdBorderOverlay) {
+                if (!grp.chain->fromBuiltinSsd && !emitNonSsdBorderOverlay) {
                     continue;
                 }
                 CustomShaderDrawData cd;
@@ -2256,8 +2352,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         m_lastViewLiftTier[grp.viewId] = ShaderLiftTier::OffscreenChain;
         ++m_tier2OffscreenViewCount;
 
-        const int leadingStatic = grp.chain.leadingStaticCount;
-        const ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, grp.chain, grp.canvasPx, grp.framePx,
+        const int leadingStatic = grp.chain->leadingStaticCount;
+        const ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, *grp.chain, grp.canvasPx, grp.framePx,
                                                           effScale, liveStaticBackdropRev);
 
         const ChainCacheMapKey mapKey{grp.viewId, outputPlan.output};
@@ -2320,7 +2416,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         bool remainingNeedsBackdrop = false;
         double maxSharedBlurRadiusLogical = 0.0;
         for (int s = startStage; s < stageCount; ++s) {
-            const ResolvedStage& st = grp.chain.stages[static_cast<std::size_t>(s)];
+            const ResolvedStage& st = grp.chain->stages[static_cast<std::size_t>(s)];
             if (st.effect.needsBackdrop) {
                 remainingNeedsBackdrop = true;
                 if (st.useSharedBlurredBackdrop) {
@@ -2387,7 +2483,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
         // Emit stages [startStage .. stageCount - 1].
         for (int s = startStage; s < stageCount; ++s) {
-            const ResolvedStage& stage = grp.chain.stages[static_cast<std::size_t>(s)];
+            const ResolvedStage& stage = grp.chain->stages[static_cast<std::size_t>(s)];
             const bool isFinalStage = (s + 1 == stageCount);
             const bool isCacheCopyStage = willCachePrefix && (s + 1 == leadingStatic) && (cacheCopyExtId != 0);
             const bool renderIntoOffscreen = !isFinalStage || isCacheCopyStage || hasActive3D;
@@ -2519,10 +2615,13 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
         return false;
     }
 
-    ResolvedChain chain;
-    if (!resolveViewChain(compositor, viewId, chain) || chain.stages.empty()) {
+    // A capture can run between two ticks. Ask for the tiled state of this view again.
+    m_tickTiled.erase(viewId);
+    const ResolvedChain* const chainPtr = cachedViewChain(compositor, viewId);
+    if (!chainPtr || chainPtr->stages.empty()) {
         return false;
     }
+    const ResolvedChain& chain = *chainPtr;
 
     double scale = 1.0;
     OutputId outputId = vh->output;
@@ -2732,6 +2831,8 @@ void SurfaceDecorationController::onBeforeDeviceReset()
     m_chromeCache.releaseGpuResources(m_compositor, m_renderer, /*deferDestroy=*/false);
     m_packProgramIds.clear();
     m_sharedBackdropProgramIds.clear();
+    m_resolvedChains.clear();
+    m_tickTiled.clear();
     m_cachedTextureHandles.clear();
 }
 

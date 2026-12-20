@@ -763,6 +763,27 @@ void XdgShellGlobal::clearBindings()
     m_wmBaseBindings.clear();
 }
 
+std::uint32_t XdgShellGlobal::sendToplevelStateConfigure(XdgToplevelId toplevelId)
+{
+    if (!m_compositor) {
+        return 0;
+    }
+    const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(toplevelId);
+    const XdgSurfaceHot* const xdg = tl ? m_compositor->xdgSurfaces().hot(tl->xdgSurface) : nullptr;
+    if (!tl || !xdg) {
+        return 0;
+    }
+    // While the client has not committed for the last configure, the view geometry still holds the
+    // size before that configure. Repeat the configured size then. After that commit the view
+    // geometry is the size that the client has, which it may have set itself.
+    const bool configurePending = static_cast<std::int32_t>(xdg->lastAckedSerial - xdg->lastSentSerial) < 0;
+    const ViewHot* const vh = m_compositor->views().hot(tl->view);
+    if (configurePending || !vh) {
+        return sendToplevelConfigure(toplevelId, tl->lastConfiguredWidth, tl->lastConfiguredHeight);
+    }
+    return sendToplevelConfigure(toplevelId, vh->geometry.width, vh->geometry.height);
+}
+
 std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, std::int32_t width, std::int32_t height)
 {
     if (!m_compositor) {
