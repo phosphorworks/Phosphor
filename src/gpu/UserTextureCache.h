@@ -84,6 +84,12 @@ public:
     {
         return m_entries.size();
     }
+    /// True while @p handle names an entry. The cache evicts its least recently used entries, so a
+    /// holder of a handle asks this before it trusts the handle, and acquires again on false.
+    [[nodiscard]] bool contains(std::uint64_t handle) const noexcept
+    {
+        return m_entries.find(handle) != m_entries.end();
+    }
     [[nodiscard]] std::size_t residentGpuBytes() const noexcept
     {
         return m_residentGpuBytes;

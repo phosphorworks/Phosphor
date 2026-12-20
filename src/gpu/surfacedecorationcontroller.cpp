@@ -7,6 +7,7 @@
 #include <core/Trace.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <gpu/ShaderParamDecode.h>
 
 #include <PhosphorSurface/DecorationSurfaceRegistry.h>
 #include <PhosphorSurface/SurfaceChainCompose.h>
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory_resource>
 #include <mutex>
 
 namespace Phosphor {
@@ -571,50 +573,11 @@ void SurfaceDecorationController::onPresetsChanged()
     }
 }
 
-void SurfaceDecorationController::applyTranslatedParams(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
-                                                        const QVariantMap& friendlyParams,
-                                                        CustomShaderDrawData& outData)
+ShaderParamBlock SurfaceDecorationController::translateParams(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
+                                                              const QVariantMap& friendlyParams)
 {
-    const QVariantMap translated =
-        PhosphorSurfaceShaders::SurfaceShaderRegistry::translateSurfaceParams(effect, friendlyParams);
-    if (translated.isEmpty()) {
-        return;
-    }
-
-    static constexpr std::array<QLatin1StringView, 4> kSwizzles{
-        QLatin1StringView("x"),
-        QLatin1StringView("y"),
-        QLatin1StringView("z"),
-        QLatin1StringView("w"),
-    };
-    for (int vecIdx = 0; vecIdx < 8; ++vecIdx) {
-        for (int comp = 0; comp < 4; ++comp) {
-            const QString key = QStringLiteral("customParams%1_%2").arg(vecIdx + 1).arg(kSwizzles[comp]);
-            const auto it = translated.constFind(key);
-            if (it != translated.constEnd()) {
-                bool ok = false;
-                const float v = it.value().toFloat(&ok);
-                if (ok && std::isfinite(v)) {
-                    outData.customParams[static_cast<std::size_t>(vecIdx)][static_cast<std::size_t>(comp)] = v;
-                }
-            }
-        }
-    }
-    for (int colorIdx = 0; colorIdx < 16; ++colorIdx) {
-        const QString key = QStringLiteral("customColor%1").arg(colorIdx + 1);
-        const auto it = translated.constFind(key);
-        if (it != translated.constEnd()) {
-            const QColor c = it.value().value<QColor>();
-            if (c.isValid()) {
-                outData.customColors[static_cast<std::size_t>(colorIdx)] = {
-                    static_cast<float>(c.redF()),
-                    static_cast<float>(c.greenF()),
-                    static_cast<float>(c.blueF()),
-                    static_cast<float>(c.alphaF()),
-                };
-            }
-        }
-    }
+    return decodeShaderParamBlock(
+        PhosphorSurfaceShaders::SurfaceShaderRegistry::translateSurfaceParams(effect, friendlyParams));
 }
 
 ShaderProgramSpec
@@ -1358,6 +1321,20 @@ bool SurfaceDecorationController::resolveViewChainUncached(const Compositor& com
         ResolvedStage stage;
         stage.effect = eff;
         stage.friendlyParams = std::move(friendly);
+        stage.params = translateParams(stage.effect, stage.friendlyParams);
+        ++m_paramTranslationCount;
+        if (!stage.effect.textures.isEmpty()) {
+            const QDir effectDir(stage.effect.sourceDir);
+            const std::size_t limit =
+                std::min<std::size_t>(static_cast<std::size_t>(stage.effect.textures.size()), stage.textures.size());
+            for (std::size_t i = 0; i < limit; ++i) {
+                const auto& slot = stage.effect.textures[static_cast<qsizetype>(i)];
+                if (!slot.path.isEmpty()) {
+                    stage.textures[i].set(effectDir.filePath(slot.path),
+                                          slot.wrap.isEmpty() ? QStringLiteral("clamp") : slot.wrap);
+                }
+            }
+        }
         stage.programId = progId;
         stage.programGeneration = baked->generation;
         if (!vh->floating && isSharedKawaseBackdropPack(eff)) {
@@ -1473,34 +1450,22 @@ SurfaceDecorationController::buildChainCacheKey(const Compositor& compositor, Vi
     return key;
 }
 
-void SurfaceDecorationController::bindPackUserTextures(const PhosphorSurfaceShaders::SurfaceShaderEffect& effect,
-                                                       CustomShaderDrawData& outData)
+void SurfaceDecorationController::bindPackUserTextures(const ResolvedStage& stage, CustomShaderDrawData& outData)
 {
-    if (!m_renderer || effect.textures.isEmpty()) {
+    if (!m_renderer) {
         return;
     }
-    const QDir effectDir(effect.sourceDir);
-    const int limit = std::min<int>(static_cast<int>(effect.textures.size()), 3);
-    for (int i = 0; i < limit; ++i) {
-        const auto& slot = effect.textures[i];
-        if (slot.path.isEmpty()) {
+    for (std::size_t i = 0; i < stage.textures.size(); ++i) {
+        const PackTextureRef& ref = stage.textures[i];
+        if (ref.path.isEmpty()) {
             continue;
         }
-        const QString absPath = effectDir.filePath(slot.path);
-        const QString wrapMode = slot.wrap.isEmpty() ? QStringLiteral("clamp") : slot.wrap;
-        const QString cacheKey = absPath + QLatin1Char('|') + wrapMode;
-        std::uint64_t handle = m_cachedTextureHandles.value(cacheKey, 0);
-        if (handle == 0) {
-            handle = m_renderer->userTextureCache().acquireFromFile(absPath, wrapMode);
-            if (handle != 0) {
-                m_cachedTextureHandles.insert(cacheKey, handle);
-            }
-        }
+        const std::uint64_t handle = acquirePackTexture(m_renderer->userTextureCache(), m_cachedTextureHandles,
+                                                        ref.cacheKey, ref.path, ref.wrap);
         if (handle != 0) {
             // Slot 0 is uTexture0 (the captured surface); pack metadata textures bind to uTexture1..3 (slots 1..3).
-            const std::size_t dstSlot = static_cast<std::size_t>(i + 1);
-            outData.userTextureHandles[dstSlot] = handle;
-            outData.userTextureIsCached[dstSlot] = true;
+            outData.userTextureHandles[i + 1] = handle;
+            outData.userTextureIsCached[i + 1] = true;
         }
     }
 }
@@ -1582,8 +1547,8 @@ void SurfaceDecorationController::populateStageCustomDraw(const Compositor& comp
         }
     }
 
-    applyTranslatedParams(stage.effect, stage.friendlyParams, outData);
-    bindPackUserTextures(stage.effect, outData);
+    stage.params.applyTo(outData);
+    bindPackUserTextures(stage, outData);
 }
 
 bool SurfaceDecorationController::ensureChainCacheTexture(CachedChainEntry& entry, const QSize& pixelSize)
@@ -1747,15 +1712,19 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
     }
     // Ask the placement engine once for each view in this tick. The answer costs string work there,
     // and the chrome cache and both cache keys read it several times for each frame.
-    m_tickTiled.clear();
+    // Update the entries in place, so a tick with the same views allocates no map node.
+    std::erase_if(m_tickTiled, [this](const auto& entry) {
+        const ViewHot* const vh = m_compositor->views().hot(entry.first);
+        return !vh || !vh->mapped;
+    });
     for (const ViewId vid : m_compositor->views().ids()) {
         const ViewHot* const vh = m_compositor->views().hot(vid);
         if (!vh || !vh->mapped) {
             continue;
         }
-        m_tickTiled.emplace(vid, m_compositor->isViewTiled(vid));
+        m_tickTiled.insert_or_assign(vid, m_compositor->isViewTiled(vid));
         const std::uint64_t fp = computeViewContentFingerprint(*m_compositor, vid);
-        auto [sit, inserted] = m_lastSeenContentSerials.emplace(vid, fp);
+        auto [sit, inserted] = m_lastSeenContentSerials.try_emplace(vid, fp);
         if (!inserted && sit->second != fp) {
             sit->second = fp;
             notifyActivity(nowNs);
@@ -1875,7 +1844,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     }
 
     // Build fast NodeId -> ViewId lookup for all view root nodes.
-    std::unordered_map<NodeId, ViewId> rootNodeToView;
+    // The containers of this call live in the frame arena of the plan, so a frame takes no heap memory for them.
+    std::pmr::memory_resource* const frameMemory = outputPlan.draws.get_allocator().resource();
+    std::pmr::unordered_map<NodeId, ViewId> rootNodeToView(frameMemory);
     const auto viewIds = compositor.views().ids();
     rootNodeToView.reserve(viewIds.size());
     for (const ViewId vid : viewIds) {
@@ -1908,10 +1879,15 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     // Group output draws by owning view (preserving exact back-to-front draw indices).
     struct ViewDrawGroup
     {
+        explicit ViewDrawGroup(std::pmr::memory_resource* memory)
+            : drawIndices(memory)
+        {
+        }
+
         ViewId viewId;
         std::size_t firstDrawIdx = 0;
         std::size_t lastDrawIdx = 0;
-        std::vector<std::size_t> drawIndices;
+        std::pmr::vector<std::size_t> drawIndices;
         const ResolvedChain* chain = nullptr; ///< Owned by m_resolvedChains
         RectI frameLogical;
         RectI canvasLogical;
@@ -1919,9 +1895,12 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         RectI canvasPx;
     };
 
-    std::unordered_map<ViewId, std::size_t> viewToGroupIdx;
-    std::vector<ViewDrawGroup> groups;
-    std::vector<ViewId> tier0Views;
+    std::pmr::unordered_map<ViewId, std::size_t> viewToGroupIdx(frameMemory);
+    std::pmr::vector<ViewDrawGroup> groups(frameMemory);
+    // The arena only grows, so a container that regrows leaves its old block behind. Size them once.
+    viewToGroupIdx.reserve(viewIds.size());
+    groups.reserve(viewIds.size());
+    std::pmr::vector<ViewId> tier0Views(frameMemory);
     const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
     const double effScale = (std::isfinite(outputPlan.scale) && outputPlan.scale > 0.01) ? outputPlan.scale : 1.0;
 
@@ -1974,7 +1953,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             m_lastPaddedCanvasByView.erase(vid);
         }
 
-        ViewDrawGroup grp;
+        ViewDrawGroup grp(frameMemory);
         grp.viewId = vid;
         grp.firstDrawIdx = i;
         grp.lastDrawIdx = i;
@@ -2051,7 +2030,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     }
 
     // Build lookup for draw index -> group index so we can replace each view's draws in exact Z-order.
-    std::vector<std::int32_t> drawToGroup(outputPlan.draws.size(), -1);
+    std::pmr::vector<std::int32_t> drawToGroup(outputPlan.draws.size(), -1, frameMemory);
     for (std::size_t g = 0; g < groups.size(); ++g) {
         for (const std::size_t idx : groups[g].drawIndices) {
             drawToGroup[idx] = static_cast<std::int32_t>(g);
@@ -2089,7 +2068,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
     std::pmr::vector<QuadDrawItem> rebuiltDraws(outputPlan.draws.get_allocator());
     rebuiltDraws.reserve(outputPlan.draws.size() + groups.size() * 2u);
-    std::vector<bool> groupEmitted(groups.size(), false);
+    std::pmr::vector<bool> groupEmitted(groups.size(), false, frameMemory);
 
     for (std::size_t drawIdx = 0; drawIdx < outputPlan.draws.size(); ++drawIdx) {
         const std::int32_t gIdx = drawToGroup[drawIdx];

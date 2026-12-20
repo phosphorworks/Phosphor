@@ -7,6 +7,7 @@
 #include <core/Trace.h>
 #include <gpu/MotionRuntime.h>
 #include <gpu/Renderer.h>
+#include <gpu/ShaderParamDecode.h>
 
 #include <PhosphorAnimation/ProfilePaths.h>
 #include <PhosphorShaders/ShaderPreset.h>
@@ -162,6 +163,8 @@ void AnimationPackController::onRegistryEffectsChanged()
 {
     m_packProgramIds.clear();
     m_cachedTextureHandles.clear();
+    m_paramCache.clear();
+    m_paramCacheNext = 0;
     seedAnimationPresets();
     syncCompositorFlags();
     if (m_renderer && m_registry.hasEffect(defaultOpenClosePackId())) {
@@ -199,6 +202,8 @@ void AnimationPackController::detach()
     m_motion = nullptr;
     m_packProgramIds.clear();
     m_cachedTextureHandles.clear();
+    m_paramCache.clear();
+    m_paramCacheNext = 0;
     m_outputsWithSurfaceExtentDraw.clear();
     m_viewRuleOverrides.clear();
     m_closingRuleOverrides.clear();
@@ -290,49 +295,34 @@ bool AnimationPackController::effectAppliesToClass(const PhosphorAnimationShader
     return effect.appliesTo.contains(eventClass);
 }
 
-void AnimationPackController::applyTranslatedParams(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
-                                                    const QVariantMap& friendlyParams, CustomShaderDrawData& outData)
+ShaderParamBlock AnimationPackController::translateParams(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
+                                                          const QVariantMap& friendlyParams)
 {
-    const QVariantMap translated =
-        PhosphorAnimationShaders::AnimationShaderRegistry::translateAnimationParams(effect, friendlyParams);
-    if (translated.isEmpty()) {
-        return;
-    }
+    return decodeShaderParamBlock(
+        PhosphorAnimationShaders::AnimationShaderRegistry::translateAnimationParams(effect, friendlyParams));
+}
 
-    static constexpr std::array<QLatin1StringView, 4> kSwizzles{
-        QLatin1StringView("x"),
-        QLatin1StringView("y"),
-        QLatin1StringView("z"),
-        QLatin1StringView("w"),
-    };
-    for (int vecIdx = 0; vecIdx < 8; ++vecIdx) {
-        for (int comp = 0; comp < 4; ++comp) {
-            const QString key = QStringLiteral("customParams%1_%2").arg(vecIdx + 1).arg(kSwizzles[comp]);
-            const auto it = translated.constFind(key);
-            if (it != translated.constEnd()) {
-                bool ok = false;
-                const float v = it.value().toFloat(&ok);
-                if (ok && std::isfinite(v)) {
-                    outData.customParams[static_cast<std::size_t>(vecIdx)][static_cast<std::size_t>(comp)] = v;
-                }
-            }
+ShaderParamBlock AnimationPackController::cachedParams(const PhosphorAnimationShaders::AnimationShaderEffect& effect,
+                                                       const QVariantMap& friendlyParams, std::uint64_t generation)
+{
+    // The frame path resolves the pack of each animated draw in each frame. The parameters of a
+    // running animation do not change, so the translation of one frame serves the next.
+    for (const ParamCacheEntry& entry : m_paramCache) {
+        if (entry.generation == generation && entry.effectId == effect.id && entry.friendlyParams == friendlyParams) {
+            return entry.block;
         }
     }
-    for (int colorIdx = 0; colorIdx < 16; ++colorIdx) {
-        const QString key = QStringLiteral("customColor%1").arg(colorIdx + 1);
-        const auto it = translated.constFind(key);
-        if (it != translated.constEnd()) {
-            const QColor c = it.value().value<QColor>();
-            if (c.isValid()) {
-                outData.customColors[static_cast<std::size_t>(colorIdx)] = {
-                    static_cast<float>(c.redF()),
-                    static_cast<float>(c.greenF()),
-                    static_cast<float>(c.blueF()),
-                    static_cast<float>(c.alphaF()),
-                };
-            }
-        }
+    ++m_paramTranslationCount;
+    ParamCacheEntry entry{effect.id, friendlyParams, generation, translateParams(effect, friendlyParams)};
+    const ShaderParamBlock block = entry.block;
+    if (m_paramCache.size() < kParamCacheCapacity) {
+        m_paramCache.push_back(std::move(entry));
+    } else {
+        // Full: replace the oldest entry.
+        m_paramCache[m_paramCacheNext] = std::move(entry);
+        m_paramCacheNext = (m_paramCacheNext + 1) % kParamCacheCapacity;
     }
+    return block;
 }
 
 ShaderProgramSpec
@@ -579,6 +569,7 @@ bool AnimationPackController::resolveReadyPack(const QString& eventPath, QLatin1
 
     outPack.effect = effect;
     outPack.friendlyParams = std::move(friendlyParams);
+    outPack.params = cachedParams(outPack.effect, outPack.friendlyParams, baked->generation);
     outPack.programId = progId;
     outPack.programGeneration = baked->generation;
     return true;
@@ -597,13 +588,8 @@ void AnimationPackController::bindPackUserTextures(const PhosphorAnimationShader
         const auto& slot = effect.textures[i];
         const QString absPath = effectDir.filePath(slot.path);
         const QString cacheKey = absPath + QLatin1Char('|') + slot.wrap;
-        std::uint64_t handle = m_cachedTextureHandles.value(cacheKey, 0);
-        if (handle == 0) {
-            handle = m_renderer->userTextureCache().acquireFromFile(absPath, slot.wrap);
-            if (handle != 0) {
-                m_cachedTextureHandles.insert(cacheKey, handle);
-            }
-        }
+        const std::uint64_t handle =
+            acquirePackTexture(m_renderer->userTextureCache(), m_cachedTextureHandles, cacheKey, absPath, slot.wrap);
         if (handle != 0) {
             // Declared pack textures occupy slots 1..3 (uTexture1..uTexture3).
             const std::size_t texSlot = static_cast<std::size_t>(i + 1);
@@ -644,7 +630,7 @@ void AnimationPackController::augmentDesktopSwitchPass(const Compositor& composi
     cd.userTextureOffscreenTargets[1] = fromTargetId;
     cd.userTextureOffscreenTargets[2] = toTargetId;
     cd.needsAudio = pack.effect.useAudio;
-    applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+    pack.params.applyTo(cd);
 
     const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
     plan.customShaderDraws.push_back(cd);
@@ -709,7 +695,7 @@ void AnimationPackController::augmentDesktopPeekPass(const Compositor& composito
     cd.userTextureOffscreenTargets[1] = windowsTargetId; // uFromDesktop
     cd.userTextureOffscreenTargets[2] = bareTargetId; // uToDesktop
     cd.needsAudio = pack.effect.useAudio;
-    applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+    pack.params.applyTo(cd);
 
     const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
     plan.customShaderDraws.push_back(cd);
@@ -803,7 +789,7 @@ void AnimationPackController::augmentStripScrollPass(const Compositor& composito
     cd.userTextureOffscreenTargets[1] = stripTargetId; // uStrip
     cd.userTextureOffscreenTargets[2] = belowTargetId; // uBelow
     cd.needsAudio = pack.effect.useAudio;
-    applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+    pack.params.applyTo(cd);
 
     const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
     plan.customShaderDraws.push_back(cd);
@@ -906,7 +892,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
             const RectI dstPx = cd.populateExtentGeometry(ghostAnchor, outLogical, plan.pixelWidth, plan.pixelHeight,
                                                           plan.scale, gh->canvasRect);
             bindPackUserTextures(pack.effect, cd);
-            applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+            pack.params.applyTo(cd);
 
             const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
             plan.customShaderDraws.push_back(cd);
@@ -964,7 +950,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 const RectI dstPx =
                     cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
                 bindPackUserTextures(pack.effect, cd);
-                applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+                pack.params.applyTo(cd);
 
                 const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
                 plan.customShaderDraws.push_back(cd);
@@ -1015,7 +1001,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 }
                 const RectI dstPx =
                     cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
-                applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+                pack.params.applyTo(cd);
 
                 const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
                 plan.customShaderDraws.push_back(cd);
@@ -1068,7 +1054,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 }
                 const RectI dstPx =
                     cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
-                applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+                pack.params.applyTo(cd);
 
                 const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
                 plan.customShaderDraws.push_back(cd);
@@ -1118,7 +1104,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 const RectI dstPx =
                     cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
                 bindPackUserTextures(pack.effect, cd);
-                applyTranslatedParams(pack.effect, pack.friendlyParams, cd);
+                pack.params.applyTo(cd);
 
                 const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
                 plan.customShaderDraws.push_back(cd);

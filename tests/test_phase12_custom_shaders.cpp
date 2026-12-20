@@ -11,11 +11,13 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/MotionRuntime.h>
 #include <gpu/Renderer.h>
+#include <gpu/ShaderParamDecode.h>
 #include <gpu/UserTextureCache.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorAnimation/AnimationShaderRegistry.h>
 
+#include <QHash>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
@@ -428,6 +430,45 @@ private Q_SLOTS:
         QVERIFY(smallCache.resolve(hc, 4).texture != nullptr);
         QVERIFY(smallCache.resolve(hb, 4).texture == nullptr);
         smallCache.clear();
+
+        // The three pack controllers keep the handle of each pack texture. The cache evicts its
+        // least recently used entry, and a kept handle of that entry binds nothing: the lookup must
+        // drop it and load the file again. One entry of room, two files, and the real eviction.
+        QTemporaryDir texDir;
+        QVERIFY(texDir.isValid());
+        const QString fileA = texDir.filePath(QStringLiteral("a.png"));
+        const QString fileB = texDir.filePath(QStringLiteral("b.png"));
+        QVERIFY(aImg.save(fileA));
+        QVERIFY(bImg.save(fileB));
+        UserTextureCache oneEntry(/*maxBytes=*/1024u * 1024u, /*maxEntries=*/1u);
+        QHash<QString, std::uint64_t> handles;
+        const QString wrap = QStringLiteral("clamp");
+        const auto uploadFrame = [&](std::uint64_t serial) {
+            QRhiCommandBuffer* frameCb = nullptr;
+            if (gpu.rhi()->beginOffscreenFrame(&frameCb) != QRhi::FrameOpSuccess) {
+                return false;
+            }
+            QRhiResourceUpdateBatch* frameBatch = gpu.rhi()->nextResourceUpdateBatch();
+            const bool ok = oneEntry.uploadDirty(gpu.rhi(), frameBatch, serial);
+            frameCb->resourceUpdate(frameBatch);
+            const bool ended = gpu.rhi()->endOffscreenFrame() == QRhi::FrameOpSuccess;
+            gpu.rhi()->finish();
+            return ok && ended;
+        };
+        const std::uint64_t firstA = acquirePackTexture(oneEntry, handles, QStringLiteral("a"), fileA, wrap);
+        QVERIFY(firstA != 0);
+        QVERIFY(uploadFrame(10));
+        QCOMPARE(acquirePackTexture(oneEntry, handles, QStringLiteral("a"), fileA, wrap), firstA);
+        const std::uint64_t firstB = acquirePackTexture(oneEntry, handles, QStringLiteral("b"), fileB, wrap);
+        QVERIFY(firstB != 0);
+        QVERIFY(uploadFrame(12));
+        QVERIFY(!oneEntry.contains(firstA));
+        QCOMPARE(cachedPackTexture(oneEntry, handles, QStringLiteral("a")), std::uint64_t{0});
+        const std::uint64_t secondA = acquirePackTexture(oneEntry, handles, QStringLiteral("a"), fileA, wrap);
+        QVERIFY(secondA != 0);
+        QVERIFY(secondA != firstA);
+        QVERIFY(oneEntry.contains(secondA));
+        oneEntry.clear();
     }
 
     void multipassShaderPassOpsAndDeviceLossRecovery()

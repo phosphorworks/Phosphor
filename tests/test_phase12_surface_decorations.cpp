@@ -7,6 +7,7 @@
 #include <core/Effects.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <gpu/ShaderParamDecode.h>
 #include <gpu/SurfaceDecorationController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
@@ -18,6 +19,7 @@
 #include <QImage>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QVariantMap>
 #include <QtPlugin>
 #include <QtTest>
 
@@ -31,6 +33,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -374,7 +377,104 @@ private Q_SLOTS:
     void multiPackChainAndLeadingStaticPrefixCacheAndPausedTime();
     void scrollTabIndicatorsBarAndChipsModesAndClickHitTest();
     void unchangedFrameResolvesNoDecorationChain();
+    void unchangedFrameTranslatesNoStageParams();
+    void shaderParamBlockDecodesTranslatedMapOnce();
 };
+
+void Phase12SurfaceDecorationsTest::unchangedFrameTranslatesNoStageParams()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480));
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    rig.comp.setDecorationStyle(style);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 200, 140, 0xFF102030u, "A"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId vid = rig.comp.views().ids()[0];
+    rig.comp.setViewGeometry(vid, RectI{40, 80, 200, 140});
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.focusView(vid);
+
+    QVERIFY(rig.renderer.shaderBaker().waitForIdle());
+    std::uint32_t timeMs = 16;
+    const auto frame = [&] {
+        timeMs += 16;
+        QVERIFY(rig.renderer.renderFrame(rig.comp, timeMs, /*forceRenderAll=*/true) >= 1u);
+    };
+    frame();
+    QVERIFY(rig.renderer.shaderBaker().waitForIdle());
+    frame();
+    frame();
+
+    // The chain of the view has stages, and each stage translated its parameters when the chain resolved.
+    const std::uint64_t settled = rig.surfaceCtrl.paramTranslationCount();
+    QVERIFY(settled >= 1);
+    const std::uint64_t drawsBefore = rig.surfaceCtrl.augmentedChainCount();
+
+    // Rendered frames with no change draw the chain again and translate nothing: the translation builds
+    // a QVariantMap and its keys, which was more than 1000 heap allocations in each frame of a session.
+    for (int i = 0; i < 20; ++i) {
+        frame();
+    }
+    QVERIFY(rig.surfaceCtrl.augmentedChainCount() > drawsBefore);
+    QCOMPARE(rig.surfaceCtrl.paramTranslationCount(), settled);
+
+    // A change of a chain input translates again.
+    style.borderWidth = style.borderWidth + 2;
+    rig.comp.setDecorationStyle(style);
+    frame();
+    frame();
+    QVERIFY(rig.surfaceCtrl.paramTranslationCount() > settled);
+}
+
+void Phase12SurfaceDecorationsTest::shaderParamBlockDecodesTranslatedMapOnce()
+{
+    QVariantMap translated;
+    translated.insert(QStringLiteral("customParams1_x"), 0.5);
+    translated.insert(QStringLiteral("customParams3_w"), 7);
+    translated.insert(QStringLiteral("customParams8_z"), QStringLiteral("2.25"));
+    translated.insert(QStringLiteral("customParams2_y"), QStringLiteral("not a number"));
+    translated.insert(QStringLiteral("customParams9_x"), 1.0); // outside the 8 vectors
+    translated.insert(QStringLiteral("customColor1"), QColor(255, 0, 0, 255));
+    translated.insert(QStringLiteral("customColor16"), QColor(0, 0, 255, 51));
+    translated.insert(QStringLiteral("customColor2"), QStringLiteral("no color"));
+    translated.insert(QStringLiteral("uTexture1"), QStringLiteral("/tmp/x.png"));
+
+    const ShaderParamBlock block = decodeShaderParamBlock(translated);
+    QCOMPARE(block.paramMask, (1u << 0) | (1u << 11) | (1u << 30));
+    QCOMPARE(block.colorMask, std::uint16_t{(1u << 0) | (1u << 15)});
+    QVERIFY(!block.isEmpty());
+    QVERIFY(decodeShaderParamBlock(QVariantMap{}).isEmpty());
+
+    // applyTo writes the given slots only. The other slots keep the value that the caller set.
+    CustomShaderDrawData data;
+    for (auto& vec : data.customParams) {
+        vec = {9.0f, 9.0f, 9.0f, 9.0f};
+    }
+    for (auto& color : data.customColors) {
+        color = {0.25f, 0.25f, 0.25f, 0.25f};
+    }
+    block.applyTo(data);
+    QCOMPARE(data.customParams[0][0], 0.5f);
+    QCOMPARE(data.customParams[0][1], 9.0f);
+    QCOMPARE(data.customParams[1][1], 9.0f);
+    QCOMPARE(data.customParams[2][3], 7.0f);
+    QCOMPARE(data.customParams[7][2], 2.25f);
+    QCOMPARE(data.customColors[0], (std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f}));
+    QCOMPARE(data.customColors[1], (std::array<float, 4>{0.25f, 0.25f, 0.25f, 0.25f}));
+    QCOMPARE(data.customColors[15][2], 1.0f);
+    QCOMPARE(data.customColors[15][3], 0.2f);
+}
 
 void Phase12SurfaceDecorationsTest::unchangedFrameResolvesNoDecorationChain()
 {

@@ -178,6 +178,7 @@ private Q_SLOTS:
     void zeroCopyTransformerFastPath();
     void framePlanDependencyGraphTopologicalSortAndCycleDetection();
     void mixedDpiPerNodeOutputOffscreenCacheAndOutOfOrderGpuExecution();
+    void renderTargetPoolExpiresIdleTargetsByTime();
 };
 
 void TestPhase14RenderGraph::orderedViewTransformerStack()
@@ -573,6 +574,102 @@ void TestPhase14RenderGraph::framePlanDependencyGraphTopologicalSortAndCycleDete
     dupB.targetId = 9;
     QVERIFY(!resolveFramePlanPassOrder(duplicateTarget, arena, order));
     QVERIFY(order.empty());
+}
+
+void TestPhase14RenderGraph::renderTargetPoolExpiresIdleTargetsByTime()
+{
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan GPU device unavailable: %1").arg(gpu.lastError())));
+    }
+    auto gpuGuard = qScopeGuard([&]() {
+        gpu.shutdown();
+    });
+    QRhi* const rhi = gpu.rhi();
+    QVERIFY(rhi);
+
+    RenderTargetPool pool;
+    // Frame 1 at 1000 ms uses a blur target. Frame 2 at 1016 ms uses another target and not the first.
+    pool.setNowMs(1000);
+    QVERIFY(pool.acquire(rhi, QSize(64, 64), QRhiTexture::RGBA8, /*frameSerial=*/1));
+    pool.endFrame(1);
+    pool.setNowMs(1016);
+    QVERIFY(pool.acquire(rhi, QSize(32, 32), QRhiTexture::RGBA8, /*frameSerial=*/2));
+    pool.endFrame(2);
+    QCOMPARE(pool.size(), std::size_t{2});
+    QCOMPARE(pool.estimatedBytes(), std::uint64_t{64 * 64 * 4 + 32 * 32 * 4});
+
+    // The one output rendered its last scene frame with serial 2.
+    const OutputId outA = OutputId::pack(1, 1);
+    const OutputId outB = OutputId::pack(2, 1);
+    std::vector<RenderTargetPool::OutputSceneFrame> scene{{outA, 2}};
+
+    // The scene goes still: no frame renders, so endFrame() and its count of 60 frames never run.
+    // A tick soon after keeps both targets.
+    QCOMPARE(pool.expireIdle(/*nowMs=*/1500, /*maxIdleMs=*/2000, /*frameSerial=*/2, scene), std::size_t{0});
+    QCOMPARE(pool.size(), std::size_t{2});
+
+    // A capture moves the frame serial of the renderer to 3. The target of the last scene frame is
+    // still current, so the trim measures against the scene frame and not against the serial.
+    // A later tick retires the target that the last scene frame did not use, and only that one.
+    QCOMPARE(pool.expireIdle(/*nowMs=*/4000, /*maxIdleMs=*/2000, /*frameSerial=*/3, scene), std::size_t{1});
+    QCOMPARE(pool.size(), std::size_t{1});
+    QCOMPARE(pool.estimatedBytes(), std::uint64_t{32 * 32 * 4});
+    QCOMPARE(pool.expireIdle(/*nowMs=*/60000, /*maxIdleMs=*/2000, /*frameSerial=*/3, scene), std::size_t{0});
+
+    // Two outputs. Output B rendered frame 2 and then went still, and output A rendered up to
+    // frame 9. The unkeyed target of frame 2 can be the one B samples next, so it stays.
+    scene = {{outA, 9}, {outB, 2}};
+    QCOMPARE(pool.expireIdle(/*nowMs=*/60000, /*maxIdleMs=*/2000, /*frameSerial=*/9, scene), std::size_t{0});
+    // An unkeyed target of a frame between the two scene frames (5) has no user left, and neither
+    // has the target of a capture after them (10). A still output must not keep them for ever.
+    pool.setNowMs(1016);
+    QVERIFY(pool.acquire(rhi, QSize(24, 24), QRhiTexture::RGBA8, /*frameSerial=*/5));
+    QVERIFY(pool.acquire(rhi, QSize(48, 48), QRhiTexture::RGBA8, /*frameSerial=*/10));
+    pool.endFrame(10);
+    QCOMPARE(pool.size(), std::size_t{3});
+    QCOMPARE(pool.expireIdle(/*nowMs=*/60000, /*maxIdleMs=*/2000, /*frameSerial=*/10, scene), std::size_t{2});
+    QCOMPARE(pool.size(), std::size_t{1});
+    // A keyed target answers to its own output: the one of A was last used in frame 5, before
+    // the last scene frame of A, and the one of B in frame 2, which is the last scene frame of B.
+    const NodeId node = NodeId::pack(7, 1);
+    pool.setNowMs(1016);
+    QVERIFY(pool.acquireKeyed(rhi, OffscreenCacheKey{node, outA}, QSize(8, 8), QRhiTexture::RGBA8, 5));
+    QVERIFY(pool.acquireKeyed(rhi, OffscreenCacheKey{node, outB}, QSize(8, 8), QRhiTexture::RGBA8, 2));
+    pool.endFrame(5);
+    QCOMPARE(pool.size(), std::size_t{3});
+    QCOMPARE(pool.expireIdle(/*nowMs=*/60000, /*maxIdleMs=*/2000, /*frameSerial=*/9, scene), std::size_t{1});
+    QVERIFY(!pool.hasKeyedTarget(OffscreenCacheKey{node, outA}));
+    QVERIFY(pool.hasKeyedTarget(OffscreenCacheKey{node, outB}));
+    // A capture of output A (serial 12) used the cache of another node after the last scene frame
+    // of A (9). The next scene frame of A takes that target back, so it stays.
+    const NodeId captured = NodeId::pack(8, 1);
+    QVERIFY(pool.acquireKeyed(rhi, OffscreenCacheKey{captured, outA}, QSize(8, 8), QRhiTexture::RGBA8, 12));
+    pool.endFrame(12);
+    QCOMPARE(pool.expireIdle(/*nowMs=*/60000, /*maxIdleMs=*/2000, /*frameSerial=*/12, scene), std::size_t{0});
+    QVERIFY(pool.hasKeyedTarget(OffscreenCacheKey{captured, outA}));
+    // Output A renders scene frame 13 without that node: now the target is behind, and it goes.
+    scene = {{outA, 13}, {outB, 2}};
+    QCOMPARE(pool.expireIdle(/*nowMs=*/60000, /*maxIdleMs=*/2000, /*frameSerial=*/13, scene), std::size_t{1});
+    QVERIFY(!pool.hasKeyedTarget(OffscreenCacheKey{captured, outA}));
+    // Output B goes away: its keyed target and the old unkeyed target have no user left.
+    scene = {{outA, 9}};
+    QCOMPARE(pool.expireIdle(/*nowMs=*/60000, /*maxIdleMs=*/2000, /*frameSerial=*/9, scene), std::size_t{2});
+    QCOMPARE(pool.size(), std::size_t{0});
+
+    // The clock wraps after 49 days. The difference still counts.
+    pool.setNowMs(0xFFFFFF00u);
+    QVERIFY(pool.acquire(rhi, QSize(16, 16), QRhiTexture::RGBA8, /*frameSerial=*/3));
+    pool.endFrame(3);
+    pool.setNowMs(0xFFFFFF10u);
+    QVERIFY(pool.acquire(rhi, QSize(32, 32), QRhiTexture::RGBA8, /*frameSerial=*/4));
+    pool.endFrame(4);
+    scene = {{outA, 4}};
+    QCOMPARE(pool.expireIdle(/*nowMs=*/0x00000100u, /*maxIdleMs=*/2000, /*frameSerial=*/4, scene), std::size_t{0});
+    QCOMPARE(pool.expireIdle(/*nowMs=*/0x00001000u, /*maxIdleMs=*/2000, /*frameSerial=*/4, scene), std::size_t{1});
+    QCOMPARE(pool.size(), std::size_t{1});
+
+    pool.clear();
 }
 
 void TestPhase14RenderGraph::mixedDpiPerNodeOutputOffscreenCacheAndOutOfOrderGpuExecution()

@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <core/ShaderParamBlock.h>
 #include <core/FramePlan.h>
 #include <core/Handle.h>
+#include <gpu/ShaderParamDecode.h>
 #include <gpu/AsyncShaderBaker.h>
 
 #include <PhosphorPointer/PointerFrameState.h>
@@ -117,10 +119,6 @@ public:
     /// Augment @p plan with pointer trail passes around the cursor draw item when live.
     void augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan);
 
-    /// Translate friendly parameter overrides into CustomShaderDrawData customParams/customColors slots.
-    static void applyTranslatedParams(const PhosphorPointerShaders::PointerShaderEffect& effect,
-                                      const QVariantMap& friendlyParams, CustomShaderDrawData& outData);
-
     /// Diagnostic queries and counters for tests and telemetry.
     [[nodiscard]] bool isLiveOnOutput(OutputId outputId) const noexcept;
     [[nodiscard]] bool isSuppressedOnOutput(OutputId outputId) const noexcept;
@@ -139,6 +137,10 @@ private:
     {
         PhosphorPointerShaders::PointerShaderEffect effect;
         QVariantMap friendlyParams;
+        /// friendlyParams translated for the shader, decoded once when the chain resolves.
+        ShaderParamBlock params;
+        /// uTexture1..3 from the translated parameters.
+        std::array<PackTextureRef, PhosphorPointerShaders::PointerShaderContract::kMaxUserTextureSlots> textures;
         double reachLogicalPx = 64.0;
         std::uint64_t programId = 0;
         std::uint64_t programGeneration = 0;
@@ -177,8 +179,7 @@ private:
     [[nodiscard]] std::uint64_t ensurePackBaked(const QString& packId);
     [[nodiscard]] const ResolvedChain& ensureResolvedChain();
     void invalidateChainCache() noexcept;
-    void bindPackUserTextures(const PhosphorPointerShaders::PointerShaderEffect& effect,
-                              const QVariantMap& friendlyParams, CustomShaderDrawData& outData);
+    void bindPackUserTextures(const ResolvedStage& stage, CustomShaderDrawData& outData);
     [[nodiscard]] qint64 unwrapFrameTimeMs(std::uint32_t timestampMs) noexcept;
     [[nodiscard]] qint64 resolveInputTimeMs(std::uint32_t rawTimeMs) noexcept;
     void onPointerMotion(std::uint32_t timeMs, double globalX, double globalY);
@@ -214,6 +215,8 @@ private:
     QHash<QString, std::uint64_t> m_packProgramIds;
     ResolvedChain m_cachedChain;
     bool m_chainDirty = true;
+    /// UserTextureCache handles of the stage textures, by PackTextureRef::cacheKey. A new chain starts empty.
+    QHash<QString, std::uint64_t> m_cachedTextureHandles;
     std::unordered_map<OutputId, OutputPointerState> m_outputStates;
 
     Qt::MouseButtons m_pressedButtons = Qt::NoButton;

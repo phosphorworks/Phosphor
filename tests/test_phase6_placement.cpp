@@ -2852,6 +2852,89 @@ private Q_SLOTS:
         QVERIFY(!placement.tilingHandler()->isWindowTiled(canon));
     }
 
+    void testCompositeIdCacheFollowsItsIds()
+    {
+        // The frame path keeps the composite id of a view that the window tracker does not know.
+        CompositeIdCache cache;
+        const QString stable = QStringLiteral("phosphor-view-7");
+        const QString first = cache.get(stable, QStringLiteral("app.a"));
+        QCOMPARE(first, QStringLiteral("app.a|phosphor-view-7"));
+        // The same ids give the same string, with no new allocation.
+        const QString& again = cache.get(stable, QStringLiteral("app.a"));
+        QCOMPARE(again.constData(), first.constData());
+        // A changed app id gives a new composite at the next call, whenever that call comes. A
+        // cache that waited to be told kept the old app id when the change came unseen.
+        QCOMPARE(cache.get(stable, QStringLiteral("app.b")), QStringLiteral("app.b|phosphor-view-7"));
+        QCOMPARE(cache.get(QStringLiteral("phosphor-view-8"), QStringLiteral("app.b")),
+                 QStringLiteral("app.b|phosphor-view-8"));
+        // No app id: the stable id alone.
+        QCOMPARE(cache.get(stable, QString()), stable);
+        QCOMPARE(cache.get(stable, QStringLiteral("app.a")), first);
+    }
+
+    void testManagedQueryConvertsViewIdsOnce()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        const auto settle = [&] {
+            for (int i = 0; i < 4; ++i) {
+                client.pump(comp);
+                comp.applyCommits();
+                QCoreApplication::processEvents();
+            }
+        };
+        TestToplevel winA;
+        TestToplevel winB;
+        QVERIFY(winA.create(client, comp, "app.a", "Window A", 400, 300));
+        QVERIFY(winB.create(client, comp, "app.b", "Window B", 400, 300));
+        settle();
+        QCOMPARE(comp.views().size(), std::size_t{2});
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const ViewId viewB = comp.stackingOrder().at(1);
+
+        // The decoration controller asks this for each mapped view in each frame. The first answer
+        // converts the stable id, the app id and the output name. The same ids convert no more.
+        const bool managedA = placement.isViewManagedByPlacement(viewA);
+        const bool managedB = placement.isViewManagedByPlacement(viewB);
+        const std::uint64_t settled = placement.idTextConversionCount();
+        QVERIFY(settled >= 3);
+        for (int frame = 0; frame < 100; ++frame) {
+            QCOMPARE(placement.isViewManagedByPlacement(viewA), managedA);
+            QCOMPARE(placement.isViewManagedByPlacement(viewB), managedB);
+        }
+        QCOMPARE(placement.idTextConversionCount(), settled);
+
+        // A changed app id converts once more.
+        xdg_toplevel_set_app_id(winA.toplevel, "app.renamed");
+        wl_surface_commit(winA.surface);
+        settle();
+        QCOMPARE(comp.views().cold(viewA)->appId, std::string("app.renamed"));
+        (void)placement.isViewManagedByPlacement(viewA);
+        QCOMPARE(placement.idTextConversionCount(), settled + 1);
+
+        // A destroyed view leaves no cached strings behind.
+        const std::size_t cachedWithBoth = placement.idTextCacheSize();
+        winB.destroy();
+        settle();
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        QCOMPARE(placement.idTextCacheSize(), cachedWithBoth - 1);
+        winA.destroy();
+        settle();
+    }
+
     void testOverflowMoveNextScreenAndNextDesktop()
     {
         ScopedTestEnv runtimeDir;
