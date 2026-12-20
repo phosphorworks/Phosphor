@@ -315,9 +315,10 @@ int main(int argc, char* argv[])
                                             QStringLiteral("Print the bound IPC socket path to stdout once ready."));
     QCommandLineOption testModeOption(
         QStringLiteral("test-mode"),
-        QStringLiteral("Register the test-only IPC target (test.capture, test.dump). Without a config file, test "
-                       "mode also turns window animations off (see --animations). By default, test mode does not "
-                       "publish the placement D-Bus API (see --session-bus)."));
+        QStringLiteral("Register the test-only IPC target (test.capture, test.dump, test.recordStart, "
+                       "test.recordStop). Without a config file, test mode also turns window animations off (see "
+                       "--animations). By default, test mode does not publish the placement D-Bus API (see "
+                       "--session-bus)."));
     QCommandLineOption sessionBusOption(
         QStringLiteral("session-bus"),
         QStringLiteral("With --test-mode, publish the placement D-Bus API (org.phosphor_works.Placement) on the "

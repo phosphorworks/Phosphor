@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
-PHOSPHORCTL_BIN="${PHOSPHORCTL_BIN:-${REPO_ROOT}/build/phosphorctl}"
+PHOSPHORCTL_BIN="${PHOSPHORCTL_BIN:-${PHOSPHOR_BUILD_DIR:-${REPO_ROOT}/build}/bin/phosphorctl}"
 
 if [[ ! -x "${PHOSPHORCTL_BIN}" ]]; then
     echo "error: phosphorctl binary not found at ${PHOSPHORCTL_BIN}" >&2

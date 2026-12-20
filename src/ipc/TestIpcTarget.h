@@ -4,6 +4,7 @@
 #pragma once
 
 #include <core/FramePlan.h>
+#include <core/Handle.h>
 
 #include <PhosphorIpc/IpcCallContext.h>
 
@@ -29,6 +30,9 @@ class Renderer;
  *   - test.dump(): structured snapshot of outputs, views, surfaces, stats, debug mode
  *   - test.setDebugMode(mode): switch debug render mode flags at runtime
  *   - test.renderNow(): force one synchronous compositor + GPU render frame
+ *   - test.recordStart(outputName, path): stream every frame of an output to a file or FIFO as raw RGBA8888 at
+ *     the output's refresh rate, for video capture (see OutputRecorder)
+ *   - test.recordStop(outputName): end the stream and return its totals. An empty name stops the only recording
  */
 class TestIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -43,6 +47,8 @@ public:
     Q_INVOKABLE QVariantMap dump();
     Q_INVOKABLE QVariantMap setDebugMode(const QString& mode);
     Q_INVOKABLE QVariantMap renderNow();
+    Q_INVOKABLE QVariantMap recordStart(const QString& outputName, const QString& path);
+    Q_INVOKABLE QVariantMap recordStop(const QString& outputName = {});
 
     /// Parse comma-separated debug mode tokens ("none", "damage=rerender",
     /// "damage=highlight", "highlight-transparent").
@@ -50,6 +56,9 @@ public:
     [[nodiscard]] static QString formatDebugModeString(DebugRenderMode mode);
 
 private:
+    /// The enabled output named @p outputName, or the first enabled output when the name is empty.
+    [[nodiscard]] OutputId findOutput(const QString& outputName, QString* resolvedName) const;
+
     Compositor* m_compositor = nullptr;
     GpuDevice* m_device = nullptr;
     Renderer* m_renderer = nullptr;

@@ -127,6 +127,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase3_nested COMMAND test_phase3_nested)
 phosphor_configure_test_properties(test_phase3_nested)
+# scripts/nested/record.sh encodes with ffmpeg and starts it with setsid and setpriv (util-linux). When CMake finds
+# them, the test fails without them, so that a CI job cannot skip the record.sh cases without a trace.
+find_program(PHOSPHOR_TEST_FFMPEG ffmpeg)
+find_program(PHOSPHOR_TEST_SETSID setsid)
+find_program(PHOSPHOR_TEST_SETPRIV setpriv)
+if(PHOSPHOR_TEST_FFMPEG AND PHOSPHOR_TEST_SETSID AND PHOSPHOR_TEST_SETPRIV)
+    message(STATUS "test_phase3_nested runs the record.sh cases with ${PHOSPHOR_TEST_FFMPEG}")
+    set_property(TEST test_phase3_nested APPEND PROPERTY ENVIRONMENT "PHOSPHOR_TEST_REQUIRE_FFMPEG=1")
+else()
+    message(STATUS "test_phase3_nested skips the record.sh cases with ffmpeg, because ffmpeg, setsid or setpriv "
+                   "is missing")
+endif()
 
 add_executable(test_phase3_dmabuf
     test_phase3_dmabuf.cpp
@@ -1503,12 +1515,14 @@ set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT_MODIFICA
     "XDG_SESSION_ID=unset:"
 )
 
-# The switches of a --test-mode Phosphor (--session-bus, --animations, config.reload of the engine settings).
+# The switches of a --test-mode Phosphor (--session-bus, --animations, config.reload of the engine settings) and the
+# test recording.
 # The test starts the phosphor binary on a private session bus of its own.
 add_executable(test_test_mode test_test_mode.cpp)
 add_dependencies(test_test_mode phosphor phosphorctl)
 target_link_libraries(test_test_mode
     PRIVATE
+        phosphor_gpu
         phosphor_session
         Qt6::Core
         Qt6::DBus

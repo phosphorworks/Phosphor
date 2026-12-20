@@ -85,6 +85,44 @@ phosphorctl call outputs.setAllowTearing --arg allow=true
 
 Each entry returned by `outputs.list` includes `vrrCapable`, `adaptiveSync`, `vrrMode`, `allowTearing`, and `asyncPageFlip`.
 
+## Test recording
+
+`test.capture` reads one frame and writes a PNG. At 1920x1080 this takes tens of milliseconds, which is too slow for
+video. In `--test-mode`, `test.recordStart` streams every frame of an output to a file or a FIFO instead.
+
+The stream is raw RGBA8888 with premultiplied alpha, top row first, and no header. It has one frame for each refresh
+period of the output, also while the screen does not change. So a player reads it at the output's refresh rate.
+
+| Call | Arguments | Answer |
+| --- | --- | --- |
+| `test.recordStart` | `outputName` (empty: the first enabled output), `path` (absolute) | `ok`, `output`, `path`, `width`, `height`, `pixelFormat` (`rgba`), `refreshMilliHz`, `frameRate` |
+| `test.recordStop` | `outputName` (empty: the only recording) | `ok` (`false` when the stream ended with an error), `output`, `framesPresented`, `framesWritten`, `framesDropped`, `bytesWritten`, `readbacks`, `readbackMsAverage`, `error` |
+
+- Phosphor copies each frame into a texture of its own before it presents the frame, and reads the copy back at the
+  start of the next frame. So the read-back does not wait for a host compositor or the display to release the
+  presented buffer. A writer thread writes the stream.
+- The stream starts with the first frame after `test.recordStart`. Phosphor renders that frame at once.
+- A recorded output uses neither direct scanout nor overlay planes, so that each frame goes through the compositor.
+- An HDR output records the PQ-encoded BT.2020 frames that it presents, at 8 bits for each channel. A 10-bit buffer
+  loses its 2 low bits. The stream does not tone-map them to SDR.
+- A capture of a recorded output (`test.capture`, screencopy or the portal) does not change the recorded frames.
+- The frames form a grid of refresh periods from the first frame. When no new frame comes, the writer repeats the last
+  one as real time passes, 200 ms behind it.
+- The path can be a FIFO. Phosphor opens it when the reader opens it.
+- The stream ends with an error when it cannot open or write the path, when a frame cannot be copied or read back,
+  when the output changes its mode or turns HDR on or off, when the output goes away, or when the GPU device is lost.
+  `test.recordStop` then returns the totals and the error. The output can record again.
+
+`scripts/nested/record.sh` records with `ffmpeg` (H.264), or keeps the raw stream for a path that ends in `.rgba`. The
+H.264 path also needs `setsid` and `setpriv` from util-linux. The script stops the recording when it exits, also after
+an error or a signal. When a SIGKILL ends the script, ffmpeg stops too, and the compositor ends the recording.
+
+To record 10 s of `HEADLESS-1`:
+
+```sh
+scripts/nested/record.sh demo.mp4 10 HEADLESS-1
+```
+
 ## Limits
 
 | Item | Limit | Behavior at limit |
@@ -94,6 +132,8 @@ Each entry returned by `outputs.list` includes `vrrCapable`, `adaptiveSync`, `vr
 | Child sessions per cursor session | 1 `get_capture_session` call | Calling `get_capture_session` again disconnects the client with `DUPLICATE_SESSION`. |
 | Tearing control objects per surface | 1 `wp_tearing_control_v1` | Calling `get_tearing_control` again disconnects the client with `TEARING_CONTROL_EXISTS`. |
 | Asynchronous page flips | Native DRM/KMS backend only | Unsupported backends omit `wp_tearing_control_manager_v1` and commit synchronously. |
+| Frames that wait for the writer of a test recording | 8 frames (about 66 MB at 1920x1080) | Phosphor drops the new frame, and the frame before it fills its periods. `framesDropped` counts the drops. |
+| Stop of a test recording | 2 s for the reader to take the rest of the stream | The stream ends with an error, and the compositor goes on. |
 
 ## Troubleshooting
 
