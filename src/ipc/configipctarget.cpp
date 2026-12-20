@@ -5,10 +5,13 @@
 
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <placement/PlacementController.h>
 #include <scripting/PluginHost.h>
 #include <session/SessionManager.h>
 #include <xwayland/XwaylandManager.h>
 
+#include <PhosphorEngineRuntime/EngineRuntime.h>
+#include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QJsonArray>
@@ -37,13 +40,34 @@ void ConfigIpcTarget::setPluginHost(PluginHost* pluginHost)
     m_pluginHost = pluginHost;
 }
 
+void ConfigIpcTarget::setPlacementController(PlacementController* placement) noexcept
+{
+    m_placement = placement;
+}
+
+QString ConfigIpcTarget::engineConfigPath() const
+{
+    const PhosphorEngineRuntime::Settings* const settings =
+        m_placement && m_placement->runtime() ? m_placement->runtime()->settings() : nullptr;
+    return settings ? settings->configFilePath() : QString();
+}
+
+QVariantMap ConfigIpcTarget::stateMap() const
+{
+    QVariantMap state = m_config->toVariantMap();
+    if (const QString enginePath = engineConfigPath(); !enginePath.isEmpty()) {
+        state.insert(QStringLiteral("engineConfigPath"), enginePath);
+    }
+    return state;
+}
+
 QVariantMap ConfigIpcTarget::list()
 {
     if (!m_config) {
         sendErrorReply(QStringLiteral("Configuration manager is unavailable"));
         return {};
     }
-    return m_config->toVariantMap();
+    return stateMap();
 }
 
 void ConfigIpcTarget::emitReloaded(bool ok)
@@ -51,7 +75,7 @@ void ConfigIpcTarget::emitReloaded(bool ok)
     if (!m_config) {
         return;
     }
-    QVariantMap payload = m_config->toVariantMap();
+    QVariantMap payload = stateMap();
     payload.insert(QStringLiteral("ok"), ok);
     Q_EMIT reloaded(payload);
     if (m_router) {
@@ -74,11 +98,18 @@ QVariantMap ConfigIpcTarget::reload()
     if (ok && m_session) {
         m_session->runReloadCommands();
     }
+    // The placement engine keeps its settings (tiling, snapping, gaps) in a file of its own.
+    // Unsaved edits (a setter within the save delay) stay.
+    if (m_placement && m_placement->runtime()) {
+        if (PhosphorEngineRuntime::Settings* const settings = m_placement->runtime()->settings()) {
+            settings->reloadPreservingLocalEdits();
+        }
+    }
     emitReloaded(ok);
     if (m_onReloaded) {
         m_onReloaded();
     }
-    QVariantMap result = m_config->toVariantMap();
+    QVariantMap result = stateMap();
     result.insert(QStringLiteral("ok"), ok);
     return result;
 }
@@ -105,6 +136,9 @@ QVariantMap ConfigIpcTarget::diagnostics()
         out.insert(QStringLiteral("usingDefaults"), m_config->usingDefaults());
         out.insert(QStringLiteral("lastError"), m_config->lastError());
         out.insert(QStringLiteral("configWatchReload"), m_config->data().configWatchReload);
+    }
+    if (const QString enginePath = engineConfigPath(); !enginePath.isEmpty()) {
+        out.insert(QStringLiteral("engineConfigPath"), enginePath);
     }
     if (m_compositor) {
         const RenderCompatibilityConfig& rc = m_compositor->renderCompatibilityConfig();

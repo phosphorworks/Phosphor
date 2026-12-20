@@ -151,6 +151,17 @@ void appendDrawEntryScaled(const Compositor& compositor, const DrawListEntry& e,
 
 } // namespace
 
+void Compositor::setAnimationsForcedOff(bool forcedOff)
+{
+    if (m_animationsForcedOff == forcedOff) {
+        return;
+    }
+    m_animationsForcedOff = forcedOff;
+    if (forcedOff) {
+        setEffectsConfig(m_effectsConfig);
+    }
+}
+
 void Compositor::setEffectsConfig(const EffectsConfig& config)
 {
     EffectsConfig clamped = config;
@@ -165,6 +176,9 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
     clamped.layoutTransitionMs = std::clamp<std::uint32_t>(clamped.layoutTransitionMs, 0, 2000);
     clamped.workspaceSwitchMs = std::clamp<std::uint32_t>(clamped.workspaceSwitchMs, 0, 2000);
     clamped.windowAnimMs = std::clamp<std::uint32_t>(clamped.windowAnimMs, 0, 2000);
+    if (m_animationsForcedOff) {
+        clamped.animationsEnabled = false;
+    }
 
     if (m_effectsConfig == clamped) {
         return;

@@ -38,6 +38,8 @@ vulkan-swrast
 vulkan-tools
 vulkan-validation-layers
 mesa
+# dbus-run-session gives the D-Bus tests a private session bus.
+dbus
 # Wayland protocol inspection tool for test_wayland_protocols.
 wayland-utils
 # Font family for QML overlay tests.

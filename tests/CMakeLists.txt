@@ -1502,3 +1502,53 @@ set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT_MODIFICA
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+# The switches of a --test-mode Phosphor (--session-bus, --animations, config.reload of the engine settings).
+# The test starts the phosphor binary on a private session bus of its own.
+add_executable(test_test_mode test_test_mode.cpp)
+add_dependencies(test_test_mode phosphor phosphorctl)
+target_link_libraries(test_test_mode
+    PRIVATE
+        phosphor_session
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Test
+)
+target_compile_definitions(test_test_mode
+    PRIVATE
+        PHOSPHOR_BINARY_PATH="$<TARGET_FILE:phosphor>"
+        PHOSPHORCTL_BINARY_PATH="$<TARGET_FILE:phosphorctl>"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_test_mode PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+set(test_test_mode_private_bus OFF)
+if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
+    add_test(NAME test_test_mode
+        COMMAND "${PHOSPHOR_DBUS_RUN_SESSION}"
+                "--config-file=${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf"
+                "--"
+                "$<TARGET_FILE:test_test_mode>"
+    )
+    set(test_test_mode_private_bus ON)
+else()
+    # The session bus cases then fail with a message that names the missing dbus-run-session.
+    message(WARNING "test_test_mode cannot start a private bus, because dbus-run-session or "
+                    "test-session-bus.conf is missing")
+    add_test(NAME test_test_mode COMMAND test_test_mode)
+endif()
+phosphor_configure_test_properties(test_test_mode)
+set_tests_properties(test_test_mode PROPERTIES TIMEOUT 180)
+set_property(TEST test_test_mode APPEND PROPERTY ENVIRONMENT "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1")
+if(test_test_mode_private_bus)
+    # The test trusts DBUS_SESSION_BUS_ADDRESS only with this mark. Outside ctest, the bus may be the user's own.
+    set_property(TEST test_test_mode APPEND PROPERTY ENVIRONMENT "PHOSPHOR_TEST_PRIVATE_BUS=1")
+endif()
+# No Qt plugin of the child processes may reach a bus or a display of the user's desktop.
+set_property(TEST test_test_mode APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)

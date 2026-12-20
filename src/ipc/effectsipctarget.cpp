@@ -305,6 +305,11 @@ bool EffectsIpcTarget::setAnimations(bool enabled)
         sendErrorReply(QStringLiteral("Compositor is unavailable"));
         return false;
     }
+    if (enabled && m_compositor->animationsForcedOff()) {
+        sendErrorReply(
+            QStringLiteral("Test mode keeps animations off. Start Phosphor with --animations to allow them"));
+        return false;
+    }
     EffectsConfig cfg = m_compositor->effectsConfig();
     cfg.animationsEnabled = enabled;
     m_compositor->setEffectsConfig(cfg);
