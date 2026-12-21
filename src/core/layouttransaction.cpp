@@ -12,13 +12,42 @@
 
 namespace Phosphor {
 
-void LayoutTransactionManager::cancel(Compositor& compositor)
+void LayoutTransactionManager::endEntry(Compositor& compositor, const LayoutTransactionEntry& entry, bool keepPending)
+{
+    if (entry.isXwayland && entry.xwaylandSyncSerial != 0 && !entry.xwaylandSyncAcked) {
+        compositor.endXwaylandTransactionConfigure(entry.view, entry.xwaylandSyncSerial);
+    }
+    if (!keepPending) {
+        if (ViewHot* const vh = compositor.views().hot(entry.view)) {
+            vh->pendingGeometry = vh->geometry;
+        }
+    }
+}
+
+void LayoutTransactionManager::cancel(Compositor& compositor, std::span<const LayoutTransactionTarget> nextTargets)
 {
     if (!m_active) {
         return;
     }
+    // The same targets that beginTransaction() keeps: the last target of each view, and only one
+    // with a size. A target it skips sends its view nothing.
+    const auto targetedNext = [nextTargets](ViewId view) {
+        if (!view.isValid()) {
+            return false;
+        }
+        const auto last =
+            std::find_if(nextTargets.rbegin(), nextTargets.rend(), [view](const LayoutTransactionTarget& target) {
+                return target.view == view;
+            });
+        return last != nextTargets.rend() && last->targetGeometry.width > 0 && last->targetGeometry.height > 0;
+    };
     CommitQueueManager& queues = compositor.commitQueues();
     for (LayoutTransactionEntry& entry : m_entries) {
+        // A released commit applies later, when the queue drains, and can show a size that is
+        // larger than the view. The crop holds until a commit fits or a layout applies.
+        if (entry.isXwayland) {
+            compositor.cropViewUntilLayoutCompletes(entry.view);
+        }
         if (entry.lockedCommit.isValid()) {
             (void)queues.unlock(entry.lockedCommit);
             entry.lockedCommit = {};
@@ -28,8 +57,9 @@ void LayoutTransactionManager::cancel(Compositor& compositor)
                 tl->resizing = false;
             }
         }
-        if (ViewHot* const vh = compositor.views().hot(entry.view)) {
-            vh->pendingGeometry = vh->geometry;
+        endEntry(compositor, entry, /*keepPending=*/false);
+        if (entry.isXwayland && !targetedNext(entry.view)) {
+            compositor.restoreXwaylandViewAfterCancelledLayout(entry.view);
         }
     }
     m_entries.clear();
@@ -44,7 +74,7 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
                                                          std::uint64_t nowNs, std::uint64_t timeoutNs)
 {
     if (m_active) {
-        cancel(compositor);
+        cancel(compositor, targets);
     }
 
     // Deduplicate targets by ViewId (last target wins) before sending any configure.
@@ -132,8 +162,8 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
     m_active = true;
     m_activeId = m_nextId++;
     m_startNs = nowNs;
-    const std::uint64_t maxU64 = std::numeric_limits<std::uint64_t>::max();
-    m_deadlineNs = (timeoutNs > maxU64 - nowNs) ? maxU64 : (nowNs + timeoutNs);
+    m_timeoutNs = timeoutNs;
+    m_deadlineNs = deadlineFrom(nowNs, timeoutNs);
     return m_activeId;
 }
 
@@ -199,7 +229,51 @@ bool LayoutTransactionManager::onXwaylandSurfaceCommitQueued(SurfaceId surface, 
     return false;
 }
 
-void LayoutTransactionManager::onViewDestroyed(ViewId view, CommitQueueManager& queues)
+bool LayoutTransactionManager::retarget(Compositor& compositor, ViewId view, const RectI& targetGeometry,
+                                        std::uint64_t nowNs)
+{
+    if (!m_active || !view.isValid() || targetGeometry.width <= 0 || targetGeometry.height <= 0) {
+        return false;
+    }
+    for (LayoutTransactionEntry& entry : m_entries) {
+        if (entry.view != view) {
+            continue;
+        }
+        ViewHot* const vh = compositor.views().hot(view);
+        if (!vh || !entry.isXwayland) {
+            return false;
+        }
+        // A commit held for the old target shows the old size: it is no answer to the new one.
+        // Released, it must not block the commit after it. The client can still commit the old
+        // size, and no entry holds that commit: the sync alarm waits for the new request, so a
+        // late ack of the old one raises none. Until a commit fits or the transaction completes,
+        // the view crops the old size to its current geometry.
+        if (entry.lockedCommit.isValid()) {
+            (void)compositor.commitQueues().unlock(entry.lockedCommit);
+            entry.lockedCommit = {};
+        }
+        compositor.cropViewUntilLayoutCompletes(view);
+        entry.targetGeometry = targetGeometry;
+        vh->pendingGeometry = targetGeometry;
+        std::uint64_t syncSerial = 0;
+        const bool waitingSync =
+            compositor.beginXwaylandTransactionConfigure(view, targetGeometry, entry.resizing, syncSerial);
+        entry.xwaylandSyncSerial = syncSerial;
+        entry.xwaylandSyncAcked = false;
+        entry.committed = !(waitingSync && syncSerial != 0);
+        // The client gets the full timeout to answer the new request.
+        m_deadlineNs = std::max(m_deadlineNs, deadlineFrom(nowNs, m_timeoutNs));
+        return true;
+    }
+    return false;
+}
+
+void LayoutTransactionManager::onViewDestroyed(Compositor& compositor, ViewId view)
+{
+    removeView(compositor, view);
+}
+
+void LayoutTransactionManager::removeView(Compositor& compositor, ViewId view)
 {
     if (!m_active || !view.isValid()) {
         return;
@@ -207,8 +281,10 @@ void LayoutTransactionManager::onViewDestroyed(ViewId view, CommitQueueManager& 
     for (auto it = m_entries.begin(); it != m_entries.end();) {
         if (it->view == view) {
             if (it->lockedCommit.isValid()) {
-                (void)queues.unlock(it->lockedCommit);
+                (void)compositor.commitQueues().unlock(it->lockedCommit);
             }
+            // An unmapped view stays, and keeps no target of a layout that left it.
+            endEntry(compositor, *it, /*keepPending=*/false);
             it = m_entries.erase(it);
         } else {
             ++it;
@@ -233,6 +309,7 @@ bool LayoutTransactionManager::tryComplete(Compositor& compositor, std::uint64_t
             if (it->lockedCommit.isValid()) {
                 (void)compositor.commitQueues().unlock(it->lockedCommit);
             }
+            endEntry(compositor, *it, /*keepPending=*/false);
             it = m_entries.erase(it);
         } else {
             ++it;
@@ -285,6 +362,7 @@ bool LayoutTransactionManager::tryComplete(Compositor& compositor, std::uint64_t
         const bool cropLateClient = timedOut && (!entry.committed || stillExternallyLocked);
         compositor.applyTransactionViewGeometry(entry.view, entry.targetGeometry, cropLateClient,
                                                 entry.configureSerial);
+        endEntry(compositor, entry, /*keepPending=*/true);
     }
 
     // Drain the newly unlocked commits into the scene in the exact same frame.

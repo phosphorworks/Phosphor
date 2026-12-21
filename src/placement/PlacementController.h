@@ -246,6 +246,12 @@ public:
     {
         return m_viewIdTexts.size() + m_outputNameTexts.size();
     }
+    /// How many views hold the minimum size the engines last heard of (for tests). stop() and an
+    /// unmap drop the rows.
+    [[nodiscard]] qsizetype reportedMinSizeCount() const noexcept
+    {
+        return m_reportedMinSizes.size();
+    }
 
     /// Apply a list of (windowId, QRect) updates in one atomic compositor LayoutTransaction.
     std::uint64_t applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames, bool resizing);
@@ -293,6 +299,7 @@ private:
     static void cbViewFocusChanged(void* userData, ViewId id);
     static void cbViewMetadataChanged(void* userData, ViewId id);
     static void cbViewStateChanged(void* userData, ViewId id);
+    static void cbViewSizeHintsChanged(void* userData, ViewId id);
     static bool cbIsViewManagedByPlacement(void* userData, ViewId id);
     static bool cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                         const RectI& startGeometry);
@@ -409,6 +416,13 @@ private:
     void replayBufferedSwipeToClients();
     void finishAndDispatchGestureOutcome(const PhosphorEngine::TouchpadGestures::GestureOutcome& outcome);
     [[nodiscard]] QSize effectiveMinSizeForView(ViewId id) const;
+    /// Give the placement engines the view's effective minimum size when it differs from
+    /// the one they were last given: a client size-hint change, or a decoration inset change.
+    void reportMinSizeIfChanged(ViewId id);
+    /// The view's effective minimum size, recorded as the one the engines were last given.
+    /// Every open and screen-crossing path takes the minimum it sends from here, at the
+    /// point it sends it.
+    [[nodiscard]] QSize minSizeForEngines(ViewId id);
     void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
     void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, bool reapplyOnly = false);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
@@ -467,6 +481,9 @@ private:
     QHash<QString, QRect> m_lastProposedResizeFrames;
     QSet<std::uint64_t> m_liveViews;
     QHash<std::uint64_t, QString> m_viewLastScreen;
+    /// The effective minimum size (hints plus decoration insets) each live view had when the
+    /// engines last heard of it, so reportMinSizeIfChanged sends only a real change.
+    QHash<std::uint64_t, QSize> m_reportedMinSizes;
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
     QSet<std::uint64_t> m_floatingViews;
     QSet<std::uint64_t> m_fullscreenViews;

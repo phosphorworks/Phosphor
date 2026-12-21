@@ -2319,6 +2319,8 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     if (!outputId.isValid()) {
         return false;
     }
+    // The enable, the mode and the scale of one entry are one configuration.
+    const OutputChangeScope changes(compositor);
     const OutputHot* const oh = compositor.outputs().hot(outputId);
     const OutputCold* const oc = compositor.outputs().cold(outputId);
     if (!oh || !oc) {
@@ -2545,42 +2547,49 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
             }
         }
     }
-    std::vector<std::pair<OutputId, const OutputConfigEntry*>> matchedOutputs;
-    std::vector<OutputId> unmatchedOutputs;
-    for (const OutputId oid : compositor.outputs().ids()) {
-        const OutputCold* const oc = compositor.outputs().cold(oid);
-        if (!oc) {
-            continue;
+    {
+        // Every output of the configuration and the XWayland scale mode apply as one change.
+        const OutputChangeScope outputChanges(compositor);
+        if (xwayland) {
+            xwayland->setScaleMode(m_data.xwaylandScaleMode);
         }
-        const OutputConfigEntry* const entry =
-            findMatchingOutputEntry(*sourceEntries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
-                                    QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
-        if (entry) {
-            matchedOutputs.emplace_back(oid, entry);
-            (void)compositor.setOutputMirror(oid, OutputId{});
-        } else {
-            unmatchedOutputs.push_back(oid);
-        }
-    }
-    // 2. Apply matched outputs (mode, position, primary, color, VRR, direct scanout) without applying mirrors yet.
-    for (const auto& [oid, _entry] : matchedOutputs) {
-        (void)applyOutputConfigInternal(compositor, oid, /*applyMirror=*/false);
-    }
-    // 3. Apply mirrorOf links on enabled matched outputs now that all source positions are finalized.
-    for (const auto& [oid, entry] : matchedOutputs) {
-        if (!entry || (entry->enabled.has_value() && !*entry->enabled)) {
-            continue;
-        }
-        if (!entry->mirrorOf.isEmpty()) {
-            const OutputId mirrorSrc = compositor.outputByName(entry->mirrorOf.toStdString());
-            if (mirrorSrc.isValid()) {
-                (void)compositor.setOutputMirror(oid, mirrorSrc);
+        std::vector<std::pair<OutputId, const OutputConfigEntry*>> matchedOutputs;
+        std::vector<OutputId> unmatchedOutputs;
+        for (const OutputId oid : compositor.outputs().ids()) {
+            const OutputCold* const oc = compositor.outputs().cold(oid);
+            if (!oc) {
+                continue;
+            }
+            const OutputConfigEntry* const entry = findMatchingOutputEntry(
+                *sourceEntries, QString::fromStdString(oc->name), QString::fromStdString(oc->make),
+                QString::fromStdString(oc->model), QString::fromStdString(oc->serial));
+            if (entry) {
+                matchedOutputs.emplace_back(oid, entry);
+                (void)compositor.setOutputMirror(oid, OutputId{});
+            } else {
+                unmatchedOutputs.push_back(oid);
             }
         }
-    }
-    // 4. Apply new-output fallback to unmatched outputs after matched outputs & primary are configured.
-    for (const OutputId oid : unmatchedOutputs) {
-        (void)applyOutputConfig(compositor, oid);
+        // 2. Apply matched outputs (mode, position, primary, color, VRR, direct scanout) without applying mirrors yet.
+        for (const auto& [oid, _entry] : matchedOutputs) {
+            (void)applyOutputConfigInternal(compositor, oid, /*applyMirror=*/false);
+        }
+        // 3. Apply mirrorOf links on enabled matched outputs now that all source positions are finalized.
+        for (const auto& [oid, entry] : matchedOutputs) {
+            if (!entry || (entry->enabled.has_value() && !*entry->enabled)) {
+                continue;
+            }
+            if (!entry->mirrorOf.isEmpty()) {
+                const OutputId mirrorSrc = compositor.outputByName(entry->mirrorOf.toStdString());
+                if (mirrorSrc.isValid()) {
+                    (void)compositor.setOutputMirror(oid, mirrorSrc);
+                }
+            }
+        }
+        // 4. Apply new-output fallback to unmatched outputs after matched outputs & primary are configured.
+        for (const OutputId oid : unmatchedOutputs) {
+            (void)applyOutputConfig(compositor, oid);
+        }
     }
     AccessibilityState nextAccessibility = m_data.accessibility;
     nextAccessibility.centerX = compositor.accessibilityState().centerX;
@@ -2645,7 +2654,6 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     }
 
     if (xwayland) {
-        xwayland->setScaleMode(m_data.xwaylandScaleMode);
         xwayland->refreshRootProperties();
     }
     if (session) {

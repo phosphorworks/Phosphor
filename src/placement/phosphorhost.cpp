@@ -288,7 +288,10 @@ std::optional<WindowSnapshot> PhosphorHost::windowSnapshot(WindowId id) const
     }
 
     const ViewSizeHints hints = m_compositor->effectiveViewSizeHints(vid);
-    const ExclusiveInsets insets = m_compositor->viewDecorationInsets(vid);
+    // The tile insets, as PlacementController::effectiveMinSizeForView gives the engines, so a
+    // window has one minimum wherever placement reads it. The engines read both limits to lay
+    // out a window that they manage, which draws the tile insets, also a window that floats now.
+    const ExclusiveInsets insets = m_compositor->viewTileDecorationInsets(vid);
     const auto addClamped = [](std::int32_t base, std::int64_t inset) noexcept -> double {
         if (base <= 0) {
             return 0.0;

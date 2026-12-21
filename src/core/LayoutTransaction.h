@@ -7,6 +7,7 @@
 #include <core/RectRegion.h>
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -77,8 +78,21 @@ public:
     /// counter was already acknowledged.
     bool onXwaylandSurfaceCommitQueued(SurfaceId surface, CommitId commitId, CommitQueueManager& queues);
 
+    /// Give the XWayland view @p view a new target inside the active transaction (an XWayland
+    /// scale change). The entry sends a new configure with a new _NET_WM_SYNC_REQUEST and waits
+    /// for the client again, and the client gets the full timeout from @p nowNs. A commit held
+    /// for the old target is released. The view crops its content to the current geometry until
+    /// a commit fits or the transaction completes.
+    /// The caller clamps @p targetGeometry to the size hints. Returns false when no transaction
+    /// is active, when it has no entry for @p view, when the entry is not an XWayland window,
+    /// when the view is gone, or when @p targetGeometry is empty.
+    bool retarget(Compositor& compositor, ViewId view, const RectI& targetGeometry, std::uint64_t nowNs);
+
     /// Remove a view from the active transaction when it closes or unmaps.
-    void onViewDestroyed(ViewId view, CommitQueueManager& queues);
+    void onViewDestroyed(Compositor& compositor, ViewId view);
+    /// Remove @p view from the active transaction: its held commit is released, and the
+    /// transaction applies no target to it. The caller gives the view its geometry.
+    void removeView(Compositor& compositor, ViewId view);
 
     /// Complete the active transaction if all live entries committed or nowNs >= deadline.
     /// Atomically applies view geometry + crop flags and unlocks all held commits.
@@ -86,7 +100,13 @@ public:
     bool tryComplete(Compositor& compositor, std::uint64_t nowNs);
 
     /// Cancel any in-flight transaction, reset resizing flags, and unlock all held commits.
-    void cancel(Compositor& compositor);
+    /// An X11 window of a cancelled entry already holds the cancelled target, and the window
+    /// manager ignored the X server's report of it while it waited for the sync ack. So each
+    /// XWayland entry gets the view's geometry again, except a view in @p nextTargets: the
+    /// transaction that cancels this one sends that view a new target. Each XWayland entry is
+    /// cropped to its view until a commit fits, because a commit that the cancel releases can
+    /// show a larger size.
+    void cancel(Compositor& compositor, std::span<const LayoutTransactionTarget> nextTargets = {});
 
     [[nodiscard]] bool hasActiveTransaction() const noexcept
     {
@@ -114,6 +134,16 @@ public:
     }
 
 private:
+    /// The entry ends: an XWayland client that has not acked the sync request is no longer
+    /// awaited, and a view that stays keeps no stale pending target.
+    static void endEntry(Compositor& compositor, const LayoutTransactionEntry& entry, bool keepPending);
+
+    static std::uint64_t deadlineFrom(std::uint64_t nowNs, std::uint64_t timeoutNs) noexcept
+    {
+        const std::uint64_t maxU64 = std::numeric_limits<std::uint64_t>::max();
+        return (timeoutNs > maxU64 - nowNs) ? maxU64 : (nowNs + timeoutNs);
+    }
+
     static bool serialReached(std::uint32_t acked, std::uint32_t expected) noexcept
     {
         return static_cast<std::int32_t>(acked - expected) >= 0;
@@ -123,6 +153,7 @@ private:
     std::uint64_t m_activeId = 0;
     std::uint64_t m_startNs = 0;
     std::uint64_t m_deadlineNs = 0;
+    std::uint64_t m_timeoutNs = 0;
     std::uint64_t m_completedCount = 0;
     std::uint64_t m_timedOutCount = 0;
     bool m_active = false;

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <optional>
 
 namespace Phosphor {
 namespace {
@@ -600,6 +601,7 @@ void DrmBackend::detachSecondaryCard(std::size_t index)
         card.drmFd = -1;
     }
     if (m_compositor) {
+        const OutputChangeScope changes(*m_compositor);
         for (const OutputId oid : removedOutputs) {
             if (m_compositor->outputs().alive(oid)) {
                 (void)m_compositor->removeOutput(oid);
@@ -729,6 +731,12 @@ bool DrmBackend::handleHotplugForKms(KmsDevice& kms, std::string_view cardLabel,
 
 bool DrmBackend::handleHotplug()
 {
+    // One hotplug can remove an output and add it back (a dock that enumerates again). XWayland
+    // hears of the result once, so its scale does not pass through the state between.
+    std::optional<OutputChangeScope> changes;
+    if (m_compositor) {
+        changes.emplace(*m_compositor);
+    }
     bool anyTopologyChanged = false;
     bool ok = handleHotplugForKms(m_kms, {}, anyTopologyChanged);
     for (SecondaryGpuCard& card : m_secondaryCards) {

@@ -85,7 +85,10 @@ public:
 private:
     void installCompositorHooks();
     void removeCompositorHooks();
-    [[nodiscard]] double computeMaxOutputScale() const noexcept;
+    /// The largest scale of the enabled outputs. With no enabled output it is the last value it
+    /// gave: a configuration that applies one output at a time can pass through a state with no
+    /// enabled output, and a scale that bounces would resize the X11 windows for nothing.
+    [[nodiscard]] double computeMaxOutputScale() noexcept;
 
     static void handleServerClientCreated(void* userData, wl_client* client);
     static void handleServerReady(void* userData, int wmFd, std::int32_t displayNumber);
@@ -98,6 +101,7 @@ private:
     XwaylandWm m_wm;
     XwaylandSelection m_selection;
     double m_effectiveScale = 1.0;
+    double m_lastMaxOutputScale = 1.0;
 };
 
 } // namespace Phosphor

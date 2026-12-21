@@ -301,8 +301,10 @@ target_link_libraries(test_phase6_placement
         phosphor_ipc_targets
         PhosphorCompositor::PhosphorCompositor
         PhosphorEngine::PhosphorEngine
+        PhosphorEngineRules::PhosphorEngineRules
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIpc::PhosphorIpc
+        PhosphorRules::PhosphorRules
         PhosphorScrollEngine::PhosphorScrollEngine
         PhosphorTileEngine::PhosphorTileEngine
         PhosphorTiles::PhosphorTiles
@@ -614,6 +616,7 @@ target_include_directories(test_phase10_xwayland
 target_link_libraries(test_phase10_xwayland
     PRIVATE
         phosphor_core
+        phosphor_session
         phosphor_xwayland
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT

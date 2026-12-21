@@ -582,6 +582,8 @@ struct ViewSizeHints
     std::int32_t maxAspectNum = 0;
     std::int32_t maxAspectDen = 0;
     bool fixedSize = false;
+
+    bool operator==(const ViewSizeHints&) const = default;
 };
 
 /// Clamp @p target geometry to @p hints (min/max, base + resize increment, aspect ratio).
@@ -780,6 +782,12 @@ struct PlacementObserver
     void (*onViewFocusChanged)(void* userData, ViewId id) = nullptr;
     void (*onViewMetadataChanged)(void* userData, ViewId id) = nullptr;
     void (*onViewStateChanged)(void* userData, ViewId id) = nullptr;
+    /// Fired when the minimum a view tiles at can change: the client changes its size hints (an
+    /// xdg_toplevel min or max size in a commit, or X11 WM_NORMAL_HINTS, also after an XWayland
+    /// scale change converts them again), or a change of the decoration style, the decoration
+    /// mode (setDecorationMode) or the view's server-side decoration (setViewServerDecorations)
+    /// moves its tile insets.
+    void (*onViewSizeHintsChanged)(void* userData, ViewId id) = nullptr;
     /// Returns true if the placement controller owns the view's geometry (tiled or scrolling).
     bool (*isViewManagedByPlacement)(void* userData, ViewId id) = nullptr;
     /// Returns true if the placement controller takes ownership of the resize session.
@@ -859,6 +867,10 @@ struct XwaylandHooks
                                bool minimized) = nullptr;
     void (*onViewClose)(void* userData, ViewId viewId) = nullptr;
     void (*onOutputsChanged)(void* userData) = nullptr;
+    /// A layout entry of @p viewId ended before the client acked the _NET_WM_SYNC_REQUEST of
+    /// @p syncSerial (a timeout, a cancel, an unmap). Unless a newer request waits, the client's
+    /// own geometry counts again.
+    void (*onEndTransactionConfigure)(void* userData, ViewId viewId, std::uint64_t syncSerial) = nullptr;
 };
 
 enum class CaptureDmabufResult : std::uint8_t {
@@ -1332,6 +1344,14 @@ public:
     bool setOutputTransform(OutputId id, std::int32_t transform);
     bool setOutputPosition(OutputId id, std::int32_t x, std::int32_t y);
     bool setOutputEnabled(OutputId id, bool enabled);
+    /// Hold the XWayland report of output changes while several changes apply as one
+    /// configuration. The report goes once, when the last scope ends, so the X11 scale never
+    /// takes a value that only a half-applied configuration gives. Scopes nest. Use
+    /// OutputChangeScope. endOutputChanges() is noexcept on purpose: the scope's destructor calls
+    /// it, and an exception from the XWayland reaction must end the process there, as it would in
+    /// any destructor.
+    void beginOutputChanges() noexcept;
+    void endOutputChanges() noexcept;
     bool setOutputPowerMode(OutputId id, bool powerOn);
     bool setOutputAdaptiveSync(OutputId id, bool enabled);
     bool setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, std::vector<std::uint16_t> green,
@@ -1768,6 +1788,7 @@ public:
     bool moveViewToOutput(ViewId viewId, OutputId outputId);
     void closeView(ViewId viewId);
     void notifyViewMetadataChanged(ViewId viewId);
+    void notifyViewSizeHintsChanged(ViewId viewId);
 
     // ── Server-side decorations (Phase 11) ───────────────────────────────
     void setDecorationMode(DecorationMode mode);
@@ -1808,6 +1829,11 @@ public:
     [[nodiscard]] std::uint32_t effectiveFocusFadeMs() const noexcept;
     [[nodiscard]] bool tryHandleTitlebarWheel(double vertValue);
     void notifyOutputStateChanged(OutputId id);
+    /// Tell XWayland that the outputs changed. A change that can move the scale or the geometry
+    /// of an output calls it after the placement observer heard of the change, so the new
+    /// minimum of an X11 window is judged against the outputs as they are now. Inside an
+    /// OutputChangeScope, the report waits for the end of the scope.
+    void notifyXwaylandOutputsChanged();
 
     /// Bind or clear the GPU-rasterized design-language title bar texture for @p viewId.
     void setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId);
@@ -1850,6 +1876,10 @@ public:
     void setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
     [[nodiscard]] ExclusiveInsets viewDecorationInsets(ViewId viewId) const noexcept;
+    /// The insets the server-side decoration of @p viewId has as a tile (tiled, not maximized,
+    /// not fullscreen), whatever its state now. A layout of tiles sizes each slot with them, so
+    /// the minimum it plans for does not change when the view floats or tiles.
+    [[nodiscard]] ExclusiveInsets viewTileDecorationInsets(ViewId viewId) const noexcept;
     [[nodiscard]] RectI contentToFrameGeometry(ViewId viewId, const RectI& contentGeometry) const noexcept;
     [[nodiscard]] RectI frameToContentGeometry(ViewId viewId, const RectI& frameGeometry) const noexcept;
     [[nodiscard]] RectI viewFrameGeometry(ViewId viewId) const noexcept;
@@ -2215,6 +2245,13 @@ public:
     void detachXwaylandViewSurface(ViewId viewId);
     void updateXwaylandViewMetadata(ViewId viewId, std::string_view title, std::string_view appId,
                                     const ViewSizeHints& hints);
+    /// Store new size hints of an X11 view and report nothing. Returns whether they changed. A caller
+    /// that changes the hints of many views stores them all first, then calls
+    /// notifyViewSizeHintsChanged() for each changed view, so every report sees the new hints.
+    /// It does not check that the view is an X11 view: the hints are the view's own limits, and
+    /// effectiveViewSizeHints() joins them with the xdg_toplevel limits. Tests use that to stand
+    /// in for an XWayland scale change on a Wayland view.
+    [[nodiscard]] bool setXwaylandViewSizeHints(ViewId viewId, const ViewSizeHints& hints);
     void updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI& geometry);
     void setXwaylandViewMapped(ViewId viewId, bool mapped);
     void destroyXwaylandView(ViewId viewId);
@@ -2223,6 +2260,7 @@ public:
     void unmapXwaylandOverrideRedirect(SurfaceId surfaceId);
     [[nodiscard]] bool beginXwaylandTransactionConfigure(ViewId viewId, const RectI& targetRect, bool resizing,
                                                          std::uint64_t& outSyncSerial);
+    void endXwaylandTransactionConfigure(ViewId viewId, std::uint64_t syncSerial);
     void onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial);
 
     /// Start an atomic multi-window layout transaction. Returns 0 if no live views were targeted.
@@ -2230,6 +2268,17 @@ public:
                                          std::uint64_t timeoutNs = LayoutTransactionManager::kDefaultTimeoutNs);
     void applyTransactionViewGeometry(ViewId viewId, const RectI& targetRect, bool cropLateClient,
                                       std::uint32_t expectedSerial = 0);
+    /// Crop the content of @p viewId to its current geometry until a layout transaction applies
+    /// its target (a commit of an old target was released early).
+    void cropViewUntilLayoutCompletes(ViewId viewId);
+    /// Send an X11 window its view's geometry again after a layout that configured it was
+    /// cancelled, and end the view's crop when the committed content fits that geometry.
+    void restoreXwaylandViewAfterCancelledLayout(ViewId viewId);
+    /// Take @p viewId out of the active layout transaction, so that it applies no target to it,
+    /// and give the view @p geometry with a configure. A commit that the transaction held shows
+    /// the old target, which can be larger than @p geometry. An XWayland view then crops its
+    /// content to @p geometry until a commit fits. Returns what setViewGeometry() returns.
+    bool releaseViewFromLayoutTransaction(ViewId viewId, const RectI& geometry);
     void drainUnlockedCommits();
 
     [[nodiscard]] LayoutTransactionManager& layoutTransactions() noexcept
@@ -2627,6 +2676,9 @@ private:
     void prepareViewStableIdForMap(ViewId viewId);
     bool syncToplevelDialogFloating(XdgToplevelId toplevelId);
     void setViewContentClipped(ViewHot& vh, bool clipped);
+    /// End the crop of @p vh when no commit of its surface is queued and the committed content
+    /// fits its geometry. Otherwise the crop stays and clips to the geometry as it is now.
+    void endCropIfContentFits(ViewHot& vh);
     void dispatchInteractiveResizeGeometry(const RectI& geometry);
     [[nodiscard]] bool isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept;
     void startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom);
@@ -2647,6 +2699,7 @@ private:
     [[nodiscard]] bool hasOutputAbove(OutputId outputId) const noexcept;
     bool clampMappedViewToOutputUsableArea(ViewId viewId);
     void clampMappedViewsToOutputUsableArea(OutputId outputId);
+    [[nodiscard]] ExclusiveInsets decorationInsetsFor(const ViewHot& vh, bool tiled, bool maximized) const noexcept;
     [[nodiscard]] RectI computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh, const RectI& startGeom,
                                                      std::uint32_t edges, std::int32_t dxTotal,
                                                      std::int32_t dyTotal) const noexcept;
@@ -2815,6 +2868,8 @@ private:
     static void onXwaylandClientDestroyed(wl_listener* listener, void* data);
 
     XwaylandHooks m_xwaylandHooks{};
+    int m_outputChangeDepth = 0;
+    bool m_xwaylandOutputsPending = false;
     wl_client* m_xwaylandClient = nullptr;
     XwaylandClientDestroyNode m_xwaylandClientDestroyNode{};
     bool m_xwaylandClientDestroyHooked = false;
@@ -3024,6 +3079,26 @@ private:
     std::uint64_t m_presentedFrameSequence = 0;
     bool m_testMode = false;
     bool m_initialized = false;
+};
+
+/// Applies several output changes as one configuration (Compositor::beginOutputChanges()).
+class OutputChangeScope
+{
+public:
+    explicit OutputChangeScope(Compositor& compositor) noexcept
+        : m_compositor(compositor)
+    {
+        m_compositor.beginOutputChanges();
+    }
+    ~OutputChangeScope()
+    {
+        m_compositor.endOutputChanges();
+    }
+    OutputChangeScope(const OutputChangeScope&) = delete;
+    OutputChangeScope& operator=(const OutputChangeScope&) = delete;
+
+private:
+    Compositor& m_compositor;
 };
 
 } // namespace Phosphor
