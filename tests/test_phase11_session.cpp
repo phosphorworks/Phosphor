@@ -3838,6 +3838,16 @@ private Q_SLOTS:
         QVERIFY(targetContent.contains(QLatin1String("Before=graphical-session.target")));
         QVERIFY(targetContent.contains(QLatin1String("Wants=lambent.service")));
         QVERIFY(targetContent.contains(QLatin1String("Before=lambent.service")));
+
+        // 6. Verify data/session/phosphor-portals.conf routes FileChooser and Inhibit to Lambent.
+        const QString portalsPath = QStringLiteral(PHOSPHOR_SESSION_DATA_DIR "/phosphor-portals.conf");
+        QFile portalsFile(portalsPath);
+        QVERIFY2(portalsFile.open(QIODevice::ReadOnly | QIODevice::Text),
+                 qPrintable(QStringLiteral("Unable to open ") + portalsPath));
+        const QString portalsContent = QString::fromUtf8(portalsFile.readAll());
+        const QStringList portalLines = portalsContent.split(QLatin1Char('\n'));
+        QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.FileChooser=lambent;gtk;kde")));
+        QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.Inhibit=lambent")));
     }
 
 private:
