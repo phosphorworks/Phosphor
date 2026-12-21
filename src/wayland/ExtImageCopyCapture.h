@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <backend/DmabufTypes.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 
@@ -10,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <sys/types.h>
 #include <unordered_map>
 #include <vector>
 
@@ -24,9 +26,9 @@ class Compositor;
  *        ext_image_copy_capture_v1 (version 1, privileged).
  *
  * Allows trusted capture clients (portals, grim, OBS) to capture live outputs,
- * foreign toplevel windows, and pointer cursor streams into wl_shm buffers
- * through Compositor::imageCaptureHooks(). Denied to sandboxed clients via
- * Compositor::filterGlobal().
+ * foreign toplevel windows, and pointer cursor streams into wl_shm or
+ * zwp_linux_dmabuf_v1 buffers through Compositor::imageCaptureHooks(). Denied
+ * to sandboxed clients via Compositor::filterGlobal().
  */
 class ExtImageCopyCaptureGlobal
 {
@@ -57,6 +59,19 @@ public:
     void onCursorUpdated();
     void onSessionLockChanged(bool locked);
     void onScreencastPolicyChanged();
+
+    void setDmabufConfig(dev_t deviceId, std::vector<DrmFormatModifier> formats);
+    void onCaptureHooksChanged();
+
+    [[nodiscard]] dev_t dmabufDevice() const noexcept
+    {
+        return m_dmabufDevice;
+    }
+
+    [[nodiscard]] const std::vector<DrmFormatModifier>& dmabufFormats() const noexcept
+    {
+        return m_dmabufFormats;
+    }
 
     [[nodiscard]] bool hasPendingCaptures() const noexcept;
     void fulfillPendingFrames(std::uint64_t presentTimeNs);
@@ -93,6 +108,7 @@ private:
         bool stopped = false;
         bool firstFramePending = true;
         bool dirty = true;
+        bool advertisedDmabuf = false;
         std::int32_t width = 0;
         std::int32_t height = 0;
         std::int32_t lastTransform = 0;
@@ -139,6 +155,11 @@ private:
         RectRegion clientBufferDamage;
     };
 
+    [[nodiscard]] bool isDmabufSupportedForSession(SourceKind kind) const noexcept;
+    [[nodiscard]] bool isDmabufFormatAdvertised(std::uint32_t drmFormat, std::uint64_t modifier) const noexcept;
+    [[nodiscard]] bool validateDmabufCaptureBuffer(const CaptureSession& session, wl_resource* bufferRes,
+                                                   BufferId& outBufId, const ClientDmabufDesc*& outDesc) const noexcept;
+    void failInvalidPendingDmabufFrames(bool deviceChanged);
     bool resolveSourceSize(SourceKind kind, OutputId output, ViewId view, std::int32_t& outW,
                            std::int32_t& outH) const noexcept;
     void sendSessionConstraints(CaptureSession& session);
@@ -181,8 +202,11 @@ private:
     std::unordered_map<wl_resource*, std::shared_ptr<CaptureSession>> m_sessions;
     std::unordered_map<wl_resource*, std::unique_ptr<CursorSession>> m_cursorSessions;
     std::unordered_map<wl_resource*, std::unique_ptr<CaptureFrame>> m_frames;
+    dev_t m_dmabufDevice = 0;
+    std::vector<DrmFormatModifier> m_dmabufFormats;
     std::vector<std::uint8_t> m_pixelStaging;
     std::vector<std::uint8_t> m_blurScratch;
+    std::vector<RectI> m_redactionRectsScratch;
 };
 
 } // namespace Phosphor

@@ -161,6 +161,12 @@ public:
     void markPresented(std::size_t slotIndex) noexcept;
     [[nodiscard]] const Slot* lastPresented() const noexcept;
 
+    /// Acquire the most recently presented slot's QRhiTexture for GPU-side sampling
+    /// (such as zero-readback dma-buf screen capture), restoring foreign queue
+    /// ownership afterwards with releaseLastPresentedAfterSample().
+    [[nodiscard]] QRhiTexture* acquireLastPresentedForSample(GpuDevice& device, bool& outWasForeign);
+    void releaseLastPresentedAfterSample(GpuDevice& device, bool wasForeign);
+
     /// Read the most recently presented slot back into a CPU QImage
     /// (Format_RGBA8888_Premultiplied, top-left origin).
     [[nodiscard]] bool readbackLastPresented(GpuDevice& device, QImage& outImage);

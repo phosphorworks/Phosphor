@@ -34,6 +34,7 @@
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #endif
 #include "ext-session-lock-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "security-context-v1-client-protocol.h"
 #ifdef PHOSPHOR_HAVE_TEARING_CONTROL
@@ -49,8 +50,10 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -240,6 +243,7 @@ struct TestClient
     wl_registry* registry = nullptr;
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
+    zwp_linux_dmabuf_v1* dmabuf = nullptr;
     wl_output* output = nullptr;
     wl_seat* seat = nullptr;
     wl_pointer* pointer = nullptr;
@@ -328,6 +332,10 @@ struct TestClient
         if (shm) {
             wl_shm_destroy(shm);
             shm = nullptr;
+        }
+        if (dmabuf) {
+            zwp_linux_dmabuf_v1_destroy(dmabuf);
+            dmabuf = nullptr;
         }
         if (compositor) {
             wl_compositor_destroy(compositor);
@@ -421,6 +429,9 @@ struct TestClient
                     } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
                         self->shm =
                             static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, std::min(ver, 2u)));
+                    } else if (std::strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0 && !self->dmabuf) {
+                        self->dmabuf = static_cast<zwp_linux_dmabuf_v1*>(
+                            wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, std::min(ver, 5u)));
                     } else if (std::strcmp(iface, wl_output_interface.name) == 0 && !self->output) {
                         self->output = static_cast<wl_output*>(
                             wl_registry_bind(reg, name, &wl_output_interface, std::min(ver, 4u)));
@@ -597,8 +608,19 @@ struct CaptureSessionState
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::vector<std::uint32_t> shmFormats;
+    bool hasDmabufDevice = false;
+    dev_t dmabufDevice = 0;
+    std::unordered_map<std::uint32_t, std::vector<std::uint64_t>> dmabufFormats;
     int doneCount = 0;
     bool stopped = false;
+
+    void clearPendingConstraints()
+    {
+        shmFormats.clear();
+        hasDmabufDevice = false;
+        dmabufDevice = 0;
+        dmabufFormats.clear();
+    }
 
     void attach(ext_image_copy_capture_session_v1* s)
     {
@@ -614,8 +636,24 @@ struct CaptureSessionState
                 [](void* d, ext_image_copy_capture_session_v1*, std::uint32_t fmt) {
                     static_cast<CaptureSessionState*>(d)->shmFormats.push_back(fmt);
                 },
-            .dmabuf_device = [](void*, ext_image_copy_capture_session_v1*, wl_array*) { },
-            .dmabuf_format = [](void*, ext_image_copy_capture_session_v1*, std::uint32_t, wl_array*) { },
+            .dmabuf_device =
+                [](void* d, ext_image_copy_capture_session_v1*, wl_array* device) {
+                    auto* st = static_cast<CaptureSessionState*>(d);
+                    if (device && device->size == sizeof(dev_t)) {
+                        std::memcpy(&st->dmabufDevice, device->data, sizeof(dev_t));
+                        st->hasDmabufDevice = true;
+                    }
+                },
+            .dmabuf_format =
+                [](void* d, ext_image_copy_capture_session_v1*, std::uint32_t format, wl_array* modifiers) {
+                    auto* st = static_cast<CaptureSessionState*>(d);
+                    auto& vec = st->dmabufFormats[format];
+                    if (modifiers && modifiers->size >= sizeof(std::uint64_t)) {
+                        const std::size_t count = modifiers->size / sizeof(std::uint64_t);
+                        const auto* mods = static_cast<const std::uint64_t*>(modifiers->data);
+                        vec.insert(vec.end(), mods, mods + count);
+                    }
+                },
             .done =
                 [](void* d, ext_image_copy_capture_session_v1*) {
                     ++static_cast<CaptureSessionState*>(d)->doneCount;
@@ -633,6 +671,244 @@ struct CaptureSessionState
         if (session) {
             ext_image_copy_capture_session_v1_destroy(session);
         }
+    }
+};
+
+struct VulkanCaptureDmabuf
+{
+    int fd = -1;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t drmFormat = DRM_FORMAT_ARGB8888;
+    std::uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+    VkDevice vkDevice = VK_NULL_HANDLE;
+    VkImage vkImage = VK_NULL_HANDLE;
+    VkDeviceMemory vkMem = VK_NULL_HANDLE;
+    VkDeviceSize memSize = 0;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+    PFN_vkMapMemory mapMemory = nullptr;
+    PFN_vkUnmapMemory unmapMemory = nullptr;
+    wl_buffer* wlBuffer = nullptr;
+
+    ~VulkanCaptureDmabuf()
+    {
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        if (wlBuffer) {
+            wl_buffer_destroy(wlBuffer);
+            wlBuffer = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        if (vkDevice != VK_NULL_HANDLE) {
+            if (vkImage != VK_NULL_HANDLE && destroyImage) {
+                destroyImage(vkDevice, vkImage, nullptr);
+            }
+            if (vkMem != VK_NULL_HANDLE && freeMemory) {
+                freeMemory(vkDevice, vkMem, nullptr);
+            }
+        }
+        vkDevice = VK_NULL_HANDLE;
+        vkImage = VK_NULL_HANDLE;
+        vkMem = VK_NULL_HANDLE;
+        memSize = 0;
+    }
+
+    bool create(GpuDevice& device, std::int32_t w, std::int32_t h, std::uint32_t fmt, std::uint32_t fillPixel)
+    {
+        reset();
+        if (!device.canExportDmabuf() || w <= 0 || h <= 0) {
+            return false;
+        }
+        const VkFormat vkFmt = (fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888) ? VK_FORMAT_R8G8B8A8_UNORM
+                                                                                          : VK_FORMAT_B8G8R8A8_UNORM;
+        auto devProc = [&](const char* name) {
+            return device.getDeviceProcAddr(name);
+        };
+        auto instProc = [&](const char* name) {
+            return device.getInstanceProcAddr(name);
+        };
+        auto vkCreateImg = reinterpret_cast<PFN_vkCreateImage>(devProc("vkCreateImage"));
+        auto vkDestroyImg = reinterpret_cast<PFN_vkDestroyImage>(devProc("vkDestroyImage"));
+        auto vkGetMemReqs = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(devProc("vkGetImageMemoryRequirements"));
+        auto vkGetPhysMem =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(instProc("vkGetPhysicalDeviceMemoryProperties"));
+        auto vkAllocMem = reinterpret_cast<PFN_vkAllocateMemory>(devProc("vkAllocateMemory"));
+        auto vkFreeMem = reinterpret_cast<PFN_vkFreeMemory>(devProc("vkFreeMemory"));
+        auto vkBindImg = reinterpret_cast<PFN_vkBindImageMemory>(devProc("vkBindImageMemory"));
+        auto vkMapMem = reinterpret_cast<PFN_vkMapMemory>(devProc("vkMapMemory"));
+        auto vkUnmapMem = reinterpret_cast<PFN_vkUnmapMemory>(devProc("vkUnmapMemory"));
+        auto vkGetSubres = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(devProc("vkGetImageSubresourceLayout"));
+        auto vkGetMemFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(devProc("vkGetMemoryFdKHR"));
+        if (!vkCreateImg || !vkDestroyImg || !vkGetMemReqs || !vkGetPhysMem || !vkAllocMem || !vkFreeMem || !vkBindImg
+            || !vkMapMem || !vkUnmapMem || !vkGetSubres || !vkGetMemFd) {
+            return false;
+        }
+
+        const std::uint64_t linearMod = DRM_FORMAT_MOD_LINEAR;
+        VkImageDrmFormatModifierListCreateInfoEXT modList{};
+        modList.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
+        modList.drmFormatModifierCount = 1;
+        modList.pDrmFormatModifiers = &linearMod;
+
+        VkExternalMemoryImageCreateInfo extImg{};
+        extImg.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        extImg.pNext = &modList;
+        extImg.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkImageCreateInfo imgCi{};
+        imgCi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imgCi.pNext = &extImg;
+        imgCi.imageType = VK_IMAGE_TYPE_2D;
+        imgCi.format = vkFmt;
+        imgCi.extent = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 1};
+        imgCi.mipLevels = 1;
+        imgCi.arrayLayers = 1;
+        imgCi.samples = VK_SAMPLE_COUNT_1_BIT;
+        imgCi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        imgCi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        imgCi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        imgCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkImage img = VK_NULL_HANDLE;
+        if (vkCreateImg(device.vkDevice(), &imgCi, nullptr, &img) != VK_SUCCESS) {
+            return false;
+        }
+
+        VkMemoryRequirements memReqs{};
+        vkGetMemReqs(device.vkDevice(), img, &memReqs);
+        VkPhysicalDeviceMemoryProperties memProps{};
+        vkGetPhysMem(device.physicalDevice(), &memProps);
+
+        std::uint32_t memType = UINT32_MAX;
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (std::uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((memReqs.memoryTypeBits & (1u << i)) != 0 && (memProps.memoryTypes[i].propertyFlags & want) == want) {
+                memType = i;
+                break;
+            }
+        }
+        if (memType == UINT32_MAX) {
+            vkDestroyImg(device.vkDevice(), img, nullptr);
+            return false;
+        }
+
+        VkMemoryDedicatedAllocateInfo dedAlloc{};
+        dedAlloc.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedAlloc.image = img;
+        VkExportMemoryAllocateInfo exportAlloc{};
+        exportAlloc.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exportAlloc.pNext = &dedAlloc;
+        exportAlloc.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkMemoryAllocateInfo allocCi{};
+        allocCi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocCi.pNext = &exportAlloc;
+        allocCi.allocationSize = memReqs.size;
+        allocCi.memoryTypeIndex = memType;
+
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocMem(device.vkDevice(), &allocCi, nullptr, &mem) != VK_SUCCESS) {
+            vkDestroyImg(device.vkDevice(), img, nullptr);
+            return false;
+        }
+        if (vkBindImg(device.vkDevice(), img, mem, 0) != VK_SUCCESS) {
+            vkFreeMem(device.vkDevice(), mem, nullptr);
+            vkDestroyImg(device.vkDevice(), img, nullptr);
+            return false;
+        }
+
+        VkImageSubresource sub{};
+        sub.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT;
+        VkSubresourceLayout layout{};
+        vkGetSubres(device.vkDevice(), img, &sub, &layout);
+
+        void* ptr = nullptr;
+        if (vkMapMem(device.vkDevice(), mem, 0, memReqs.size, 0, &ptr) != VK_SUCCESS || !ptr) {
+            vkFreeMem(device.vkDevice(), mem, nullptr);
+            vkDestroyImg(device.vkDevice(), img, nullptr);
+            return false;
+        }
+        auto* base = static_cast<std::uint8_t*>(ptr) + layout.offset;
+        for (std::int32_t y = 0; y < h; ++y) {
+            auto* row = reinterpret_cast<std::uint32_t*>(base + static_cast<std::size_t>(y) * layout.rowPitch);
+            std::fill(row, row + w, fillPixel);
+        }
+        vkUnmapMem(device.vkDevice(), mem);
+
+        VkMemoryGetFdInfoKHR fdInfo{};
+        fdInfo.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+        fdInfo.memory = mem;
+        fdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        int dmabufFd = -1;
+        if (vkGetMemFd(device.vkDevice(), &fdInfo, &dmabufFd) != VK_SUCCESS || dmabufFd < 0) {
+            vkFreeMem(device.vkDevice(), mem, nullptr);
+            vkDestroyImg(device.vkDevice(), img, nullptr);
+            return false;
+        }
+
+        fd = dmabufFd;
+        width = w;
+        height = h;
+        stride = static_cast<std::uint32_t>(layout.rowPitch);
+        offset = static_cast<std::uint32_t>(layout.offset);
+        drmFormat = fmt;
+        modifier = DRM_FORMAT_MOD_LINEAR;
+        vkDevice = device.vkDevice();
+        vkImage = img;
+        vkMem = mem;
+        memSize = memReqs.size;
+        destroyImage = vkDestroyImg;
+        freeMemory = vkFreeMem;
+        mapMemory = vkMapMem;
+        unmapMemory = vkUnmapMem;
+        return true;
+    }
+
+    bool importToWayland(zwp_linux_dmabuf_v1* dmabufGlobal, std::uint32_t flags = 0)
+    {
+        if (!dmabufGlobal || fd < 0) {
+            return false;
+        }
+        if (wlBuffer) {
+            wl_buffer_destroy(wlBuffer);
+            wlBuffer = nullptr;
+        }
+        zwp_linux_buffer_params_v1* const params = zwp_linux_dmabuf_v1_create_params(dmabufGlobal);
+        if (!params) {
+            return false;
+        }
+        zwp_linux_buffer_params_v1_add(params, fd, 0, offset, stride, static_cast<std::uint32_t>(modifier >> 32),
+                                       static_cast<std::uint32_t>(modifier & 0xFFFFFFFFu));
+        wlBuffer = zwp_linux_buffer_params_v1_create_immed(params, width, height, drmFormat, flags);
+        zwp_linux_buffer_params_v1_destroy(params);
+        return wlBuffer != nullptr;
+    }
+
+    [[nodiscard]] std::uint32_t readPixel(std::int32_t x, std::int32_t y) const noexcept
+    {
+        if (vkDevice == VK_NULL_HANDLE || vkMem == VK_NULL_HANDLE || !mapMemory || !unmapMemory || x < 0 || y < 0
+            || x >= width || y >= height) {
+            return 0u;
+        }
+        void* ptr = nullptr;
+        if (mapMemory(vkDevice, vkMem, 0, memSize, 0, &ptr) != VK_SUCCESS || !ptr) {
+            return 0u;
+        }
+        std::uint32_t px = 0;
+        const auto* const addr = static_cast<const std::uint8_t*>(ptr) + offset
+            + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride) + static_cast<std::size_t>(x) * 4u;
+        std::memcpy(&px, addr, sizeof(px));
+        unmapMemory(vkDevice, vkMem);
+        return px;
     }
 };
 
@@ -1080,6 +1356,8 @@ private Q_SLOTS:
     void extImageCopyCaptureProtocolErrorsAndSandboxDenied();
     void extImageCopyCaptureSessionLockPrivacy();
     void extImageCopyCapturePerWindowAndPerTagRedaction();
+    void extImageCopyCaptureDmabufConstraintsAndMockDispatch();
+    void extImageCopyCaptureDmabufVulkanEndToEnd();
     void wpTearingControlAndDrmAsyncVrr();
     void displayConfigAndOutputsIpcVrrTearing();
 };
@@ -2445,6 +2723,1024 @@ void Phase13aCaptureVrrTearingTest::extImageCopyCapturePerWindowAndPerTagRedacti
     QCOMPARE(tlLockBuf.pixelAt(80, 60), 0xFF000000u);
     comp.setSessionLocked(false);
 
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+#endif
+}
+
+void Phase13aCaptureVrrTearingTest::extImageCopyCaptureDmabufConstraintsAndMockDispatch()
+{
+#ifndef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    QSKIP("ext-image-copy-capture-v1 XML not available in wayland-protocols");
+#else
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    struct MockCaptureState
+    {
+        int outputRgbaCalls = 0;
+        int outputDmabufCalls = 0;
+        int viewDmabufCalls = 0;
+        int cursorDmabufCalls = 0;
+        bool lastPaintCursors = false;
+        std::uint32_t lastDrmFormat = 0;
+        std::uint64_t lastModifier = 0;
+        std::int32_t lastWidth = 0;
+        std::int32_t lastHeight = 0;
+        bool lastFullBlackout = false;
+        bool lastBlur = false;
+        std::size_t lastRedactionRectCount = 0;
+        CaptureDmabufResult nextResult = CaptureDmabufResult::Ok;
+    } mock;
+
+    Compositor comp;
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)})));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    const dev_t fakeDev = makedev(226, 128);
+    constexpr std::uint64_t kExtraMod = 0x0100000000000001ULL;
+    constexpr std::uint64_t kUnsupportedMod = 0x0100000000009999ULL;
+
+    // Publish a superset of formats on zwp_linux_dmabuf_v1 so the client creates both
+    // supported and unsupported capture buffers without a protocol error.
+    const std::vector<DrmFormatModifier> wlDmabufFormats = {
+        DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR},
+        DrmFormatModifier{DRM_FORMAT_ARGB8888, kExtraMod},
+        DrmFormatModifier{DRM_FORMAT_ARGB8888, kUnsupportedMod},
+        DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR},
+        DrmFormatModifier{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR},
+    };
+    comp.setDmabufConfig(fakeDev, {}, wlDmabufFormats, DmabufBackendHooks{});
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName()));
+    pump(comp, {&client});
+    QVERIFY(client.outputCaptureMgr != nullptr);
+    QVERIFY(client.toplevelCaptureMgr != nullptr);
+    QVERIFY(client.copyCaptureMgr != nullptr);
+    QVERIFY(client.dmabuf != nullptr);
+    QVERIFY(client.output != nullptr);
+    QVERIFY(client.pointer != nullptr);
+
+    ext_image_capture_source_v1* outSrc =
+        ext_output_image_capture_source_manager_v1_create_source(client.outputCaptureMgr, client.output);
+    auto outSrcGuard = qScopeGuard([&]() {
+        if (outSrc) {
+            ext_image_capture_source_v1_destroy(outSrc);
+        }
+    });
+    QVERIFY(outSrc != nullptr);
+
+    // 1. Without capture DMA-BUF config or hooks, session omits dmabuf_device and dmabuf_format.
+    CaptureSessionState sess;
+    sess.attach(ext_image_copy_capture_manager_v1_create_session(
+        client.copyCaptureMgr, outSrc, EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS));
+    pump(comp, {&client});
+    QCOMPARE(sess.doneCount, 1);
+    QCOMPARE(sess.width, 320u);
+    QCOMPARE(sess.height, 240u);
+    QVERIFY(!sess.hasDmabufDevice);
+    QVERIFY(sess.dmabufFormats.empty());
+    QVERIFY(std::find(sess.shmFormats.begin(), sess.shmFormats.end(), WL_SHM_FORMAT_ARGB8888) != sess.shmFormats.end());
+    QVERIFY(std::find(sess.shmFormats.begin(), sess.shmFormats.end(), WL_SHM_FORMAT_XRGB8888) != sess.shmFormats.end());
+
+    // 2. Configuring capture DMA-BUF formats without DMA-BUF hooks must still omit dmabuf events.
+    const std::vector<DrmFormatModifier> captureDmabufFormats = {
+        DrmFormatModifier{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR},
+        DrmFormatModifier{DRM_FORMAT_ARGB8888, kExtraMod},
+        DrmFormatModifier{DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR},
+    };
+    sess.clearPendingConstraints();
+    comp.setImageCaptureDmabufConfig(fakeDev, captureDmabufFormats);
+    pump(comp, {&client});
+    QVERIFY(!sess.hasDmabufDevice);
+    QVERIFY(sess.dmabufFormats.empty());
+
+    // 3. Attaching DMA-BUF hooks re-emits constraints with dmabuf_device, dmabuf_format, and shm_format.
+    ImageCaptureHooks hooks;
+    hooks.userData = &mock;
+    hooks.captureOutputRgba = [](void* ud, OutputId, bool, std::uint8_t* dst, std::int32_t w, std::int32_t h,
+                                 std::int32_t stride) -> bool {
+        auto* st = static_cast<MockCaptureState*>(ud);
+        ++st->outputRgbaCalls;
+        for (std::int32_t y = 0; y < h; ++y) {
+            std::memset(dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride), 0x80,
+                        static_cast<std::size_t>(w) * 4u);
+        }
+        return true;
+    };
+    hooks.captureOutputDmabuf = [](void* ud, OutputId, bool paintCursors, BufferId, const ClientDmabufDesc& desc,
+                                   const ImageCaptureDmabufRedaction& redaction) -> CaptureDmabufResult {
+        auto* st = static_cast<MockCaptureState*>(ud);
+        ++st->outputDmabufCalls;
+        st->lastPaintCursors = paintCursors;
+        st->lastDrmFormat = desc.drmFormat;
+        st->lastModifier = desc.modifier;
+        st->lastWidth = desc.width;
+        st->lastHeight = desc.height;
+        st->lastFullBlackout = redaction.fullBlackout;
+        st->lastBlur = redaction.blur;
+        st->lastRedactionRectCount = redaction.rectCount;
+        return st->nextResult;
+    };
+    hooks.captureViewDmabuf = [](void* ud, ViewId, BufferId, const ClientDmabufDesc& desc,
+                                 const ImageCaptureDmabufRedaction& redaction) -> CaptureDmabufResult {
+        auto* st = static_cast<MockCaptureState*>(ud);
+        ++st->viewDmabufCalls;
+        st->lastDrmFormat = desc.drmFormat;
+        st->lastModifier = desc.modifier;
+        st->lastWidth = desc.width;
+        st->lastHeight = desc.height;
+        st->lastFullBlackout = redaction.fullBlackout;
+        st->lastBlur = redaction.blur;
+        st->lastRedactionRectCount = redaction.rectCount;
+        return st->nextResult;
+    };
+    hooks.captureCursorDmabuf = [](void* ud, BufferId, const ClientDmabufDesc& desc) -> CaptureDmabufResult {
+        auto* st = static_cast<MockCaptureState*>(ud);
+        ++st->cursorDmabufCalls;
+        st->lastDrmFormat = desc.drmFormat;
+        st->lastWidth = desc.width;
+        st->lastHeight = desc.height;
+        return st->nextResult;
+    };
+
+    const int doneBeforeHooks = sess.doneCount;
+    sess.clearPendingConstraints();
+    comp.setImageCaptureHooks(hooks);
+    auto hooksGuard = qScopeGuard([&]() {
+        comp.setImageCaptureHooks(ImageCaptureHooks{});
+    });
+    pump(comp, {&client});
+    QVERIFY(sess.doneCount > doneBeforeHooks);
+    QVERIFY(sess.hasDmabufDevice);
+    QCOMPARE(sess.dmabufDevice, fakeDev);
+    QCOMPARE(sess.dmabufFormats.size(), std::size_t{2});
+    QVERIFY(sess.dmabufFormats.contains(DRM_FORMAT_ARGB8888));
+    QCOMPARE(sess.dmabufFormats[DRM_FORMAT_ARGB8888].size(), std::size_t{2});
+    QCOMPARE(sess.dmabufFormats[DRM_FORMAT_ARGB8888][0], static_cast<std::uint64_t>(DRM_FORMAT_MOD_LINEAR));
+    QCOMPARE(sess.dmabufFormats[DRM_FORMAT_ARGB8888][1], kExtraMod);
+    QVERIFY(sess.dmabufFormats.contains(DRM_FORMAT_XRGB8888));
+    QCOMPARE(sess.dmabufFormats[DRM_FORMAT_XRGB8888].size(), std::size_t{1});
+    QCOMPARE(sess.dmabufFormats[DRM_FORMAT_XRGB8888][0], static_cast<std::uint64_t>(DRM_FORMAT_MOD_LINEAR));
+    QVERIFY(std::find(sess.shmFormats.begin(), sess.shmFormats.end(), WL_SHM_FORMAT_ARGB8888) != sess.shmFormats.end());
+
+    // Helper to create a mock zwp_linux_dmabuf_v1 wl_buffer backed by a memfd.
+    auto makeMockDmabuf = [&](std::int32_t w, std::int32_t h, std::uint32_t stride, std::uint32_t drmFmt,
+                              std::uint64_t mod, std::uint32_t flags = 0) -> wl_buffer* {
+        const std::size_t byteSize = std::max<std::size_t>(4096, static_cast<std::size_t>(stride) * h);
+        const int fd = ::memfd_create("phosphor-mock-cap-dmabuf", MFD_CLOEXEC);
+        if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(byteSize)) != 0) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            return nullptr;
+        }
+        zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(client.dmabuf);
+        zwp_linux_buffer_params_v1_add(params, fd, 0, 0, stride, static_cast<std::uint32_t>(mod >> 32),
+                                       static_cast<std::uint32_t>(mod & 0xFFFFFFFFu));
+        wl_buffer* buf = zwp_linux_buffer_params_v1_create_immed(params, w, h, drmFmt, flags);
+        zwp_linux_buffer_params_v1_destroy(params);
+        ::close(fd);
+        return buf;
+    };
+
+    struct DmabufFailOutcome
+    {
+        bool hadBuffer = false;
+        bool failed = false;
+        bool ready = false;
+        std::uint32_t reason = 0;
+    };
+    auto runDmabufFailCapture = [&](wl_buffer* buf) -> DmabufFailOutcome {
+        DmabufFailOutcome out;
+        if (!buf) {
+            return out;
+        }
+        out.hadBuffer = true;
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, buf);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        comp.fulfillPendingImageCaptures(1'000'000'000ULL);
+        pump(comp, {&client});
+        out.failed = f.failed;
+        out.ready = f.ready;
+        out.reason = f.failReason;
+        f.destroy();
+        wl_buffer_destroy(buf);
+        pump(comp, {&client});
+        return out;
+    };
+
+    // 4. Constraint validation errors return BUFFER_CONSTRAINTS without disconnecting client.
+    // 4a. Wrong dimensions.
+    {
+        const DmabufFailOutcome out =
+            runDmabufFailCapture(makeMockDmabuf(160, 120, 160 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR));
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+    }
+    // 4b. Format not advertised for capture (ABGR8888 is in wl_dmabuf but not in capture formats).
+    {
+        const DmabufFailOutcome out =
+            runDmabufFailCapture(makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR));
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+    }
+    // 4c. Modifier not advertised for capture.
+    {
+        const DmabufFailOutcome out =
+            runDmabufFailCapture(makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ARGB8888, kUnsupportedMod));
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+    }
+    // 4d. Unsupported Y_INVERT flag.
+    {
+        const DmabufFailOutcome out = runDmabufFailCapture(makeMockDmabuf(
+            320, 240, 320 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT));
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+    }
+    // 4e. Stride smaller than width * 4 for linear 32bpp format.
+    {
+        const DmabufFailOutcome out =
+            runDmabufFailCapture(makeMockDmabuf(320, 240, 320 * 2, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR));
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+    }
+    // 4f. Closed/invalid plane fd on an already-created buffer returns BUFFER_CONSTRAINTS.
+    {
+        wl_buffer* closedFdBuf = makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+        QVERIFY(closedFdBuf != nullptr);
+        pump(comp, {&client});
+        bool invalidatedFd = false;
+        for (const BufferId bid : comp.buffers().ids()) {
+            if (BufferCold* const bc = comp.buffers().cold(bid);
+                bc && bc->dmabuf.planeCount == 1 && bc->dmabuf.planes[0].fd >= 0) {
+                ::close(bc->dmabuf.planes[0].fd);
+                bc->dmabuf.planes[0].fd = -1;
+                invalidatedFd = true;
+                break;
+            }
+        }
+        QVERIFY(invalidatedFd);
+        const DmabufFailOutcome out = runDmabufFailCapture(closedFdBuf);
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+    }
+    QCOMPARE(mock.outputDmabufCalls, 0);
+    QCOMPARE(wl_display_get_error(client.display), 0);
+
+    // 5. Hook-reported BufferConstraints and Failed error reasons propagate cleanly.
+    mock.nextResult = CaptureDmabufResult::BufferConstraints;
+    {
+        const DmabufFailOutcome out =
+            runDmabufFailCapture(makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR));
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+    }
+    QCOMPARE(mock.outputDmabufCalls, 1);
+
+    mock.nextResult = CaptureDmabufResult::Failed;
+    {
+        const DmabufFailOutcome out =
+            runDmabufFailCapture(makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR));
+        QVERIFY(out.hadBuffer);
+        QVERIFY(out.failed);
+        QVERIFY(!out.ready);
+        QCOMPARE(out.reason, std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN});
+    }
+    QCOMPARE(mock.outputDmabufCalls, 2);
+    mock.nextResult = CaptureDmabufResult::Ok;
+
+    // 6. Valid Output DMA-BUF capture succeeds without invoking SHM readback hook.
+    {
+        wl_buffer* okBuf = makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR);
+        QVERIFY(okBuf != nullptr);
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, okBuf);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        comp.fulfillPendingImageCaptures(2'500'000'000ULL);
+        pump(comp, {&client});
+        QVERIFY(!f.failed);
+        QVERIFY(f.ready);
+        QVERIFY(f.hasTransform);
+        QVERIFY(f.hasPresentationTime);
+        QCOMPARE(f.presentSec, std::uint64_t{2});
+        QCOMPARE(f.presentNsec, std::uint32_t{500'000'000});
+        QCOMPARE(mock.outputDmabufCalls, 3);
+        QCOMPARE(mock.outputRgbaCalls, 0);
+        QVERIFY(mock.lastPaintCursors);
+        QCOMPARE(mock.lastDrmFormat, static_cast<std::uint32_t>(DRM_FORMAT_XRGB8888));
+        QCOMPARE(mock.lastModifier, static_cast<std::uint64_t>(DRM_FORMAT_MOD_LINEAR));
+        QCOMPARE(mock.lastWidth, 320);
+        QCOMPARE(mock.lastHeight, 240);
+        f.destroy();
+        wl_buffer_destroy(okBuf);
+        pump(comp, {&client});
+    }
+
+    // 7. SHM capture still works on the same session alongside DMA-BUF.
+    {
+        ShmBuffer shmBuf;
+        QVERIFY(shmBuf.create(client.shm, 320, 240, 0x00000000u, WL_SHM_FORMAT_ARGB8888));
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, shmBuf.buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        QVERIFY(outId.isValid());
+        comp.damageAllOutputs();
+        comp.fulfillPendingImageCaptures(3'000'000'000ULL);
+        pump(comp, {&client});
+        QVERIFY(!f.failed);
+        QVERIFY(f.ready);
+        QCOMPARE(mock.outputRgbaCalls, 1);
+        QCOMPARE(mock.outputDmabufCalls, 3);
+        f.destroy();
+    }
+
+    // 8. Toplevel DMA-BUF capture dispatches normal, private blur, and locked redaction flags.
+    ToplevelWindow win;
+    QVERIFY(win.mapSolid(client, comp, 128, 96, 0xFF336699u, "MockDmaWin", "org.example.MockDma"));
+    pump(comp, {&client});
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId winVid = comp.views().ids().front();
+    QVERIFY(!client.foreignHandles.empty());
+    ext_image_capture_source_v1* tlSrc = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
+        client.toplevelCaptureMgr, client.foreignHandles.front()->handle);
+    auto tlSrcGuard = qScopeGuard([&]() {
+        if (tlSrc) {
+            ext_image_capture_source_v1_destroy(tlSrc);
+        }
+    });
+    QVERIFY(tlSrc != nullptr);
+    CaptureSessionState tlSess;
+    tlSess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, tlSrc, 0));
+    pump(comp, {&client});
+    QCOMPARE(tlSess.doneCount, 1);
+    QVERIFY(tlSess.hasDmabufDevice);
+    QCOMPARE(tlSess.dmabufDevice, fakeDev);
+
+    {
+        wl_buffer* tlBuf = makeMockDmabuf(128, 96, 128 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+        QVERIFY(tlBuf != nullptr);
+        auto tlBufGuard = qScopeGuard([&]() {
+            wl_buffer_destroy(tlBuf);
+            pump(comp, {&client});
+        });
+
+        // 8a. Normal toplevel capture passes no redaction flags.
+        {
+            CaptureFrameState f;
+            f.attach(ext_image_copy_capture_session_v1_create_frame(tlSess.session));
+            ext_image_copy_capture_frame_v1_attach_buffer(f.frame, tlBuf);
+            ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 128, 96);
+            ext_image_copy_capture_frame_v1_capture(f.frame);
+            pump(comp, {&client});
+            comp.fulfillPendingImageCaptures(4'000'000'000ULL);
+            pump(comp, {&client});
+            QVERIFY(!f.failed);
+            QVERIFY(f.ready);
+            QCOMPARE(mock.viewDmabufCalls, 1);
+            QVERIFY(!mock.lastFullBlackout);
+            QVERIFY(!mock.lastBlur);
+            QCOMPARE(mock.lastRedactionRectCount, std::size_t{0});
+            f.destroy();
+        }
+
+        // 8b. Private toplevel in Blur mode passes blur flag and one redaction rect.
+        QVERIFY(comp.setViewPrivate(winVid, true));
+        comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blur);
+        wl_surface_damage_buffer(win.surface, 0, 0, 128, 96);
+        wl_surface_commit(win.surface);
+        pump(comp, {&client});
+        {
+            CaptureFrameState f;
+            f.attach(ext_image_copy_capture_session_v1_create_frame(tlSess.session));
+            ext_image_copy_capture_frame_v1_attach_buffer(f.frame, tlBuf);
+            ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 128, 96);
+            ext_image_copy_capture_frame_v1_capture(f.frame);
+            pump(comp, {&client});
+            comp.fulfillPendingImageCaptures(4'500'000'000ULL);
+            pump(comp, {&client});
+            QVERIFY(!f.failed);
+            QVERIFY(f.ready);
+            QCOMPARE(mock.viewDmabufCalls, 2);
+            QVERIFY(!mock.lastFullBlackout);
+            QVERIFY(mock.lastBlur);
+            QCOMPARE(mock.lastRedactionRectCount, std::size_t{1});
+            f.destroy();
+        }
+
+        // 8c. Session lock overrides Blur to fullBlackout.
+        comp.setSessionLocked(true);
+        wl_surface_damage_buffer(win.surface, 0, 0, 128, 96);
+        wl_surface_commit(win.surface);
+        pump(comp, {&client});
+        {
+            CaptureFrameState f;
+            f.attach(ext_image_copy_capture_session_v1_create_frame(tlSess.session));
+            ext_image_copy_capture_frame_v1_attach_buffer(f.frame, tlBuf);
+            ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 128, 96);
+            ext_image_copy_capture_frame_v1_capture(f.frame);
+            pump(comp, {&client});
+            comp.fulfillPendingImageCaptures(4'800'000'000ULL);
+            pump(comp, {&client});
+            QVERIFY(!f.failed);
+            QVERIFY(f.ready);
+            QCOMPARE(mock.viewDmabufCalls, 3);
+            QVERIFY(mock.lastFullBlackout);
+            QVERIFY(!mock.lastBlur);
+            QCOMPARE(mock.lastRedactionRectCount, std::size_t{0});
+            f.destroy();
+        }
+        comp.setSessionLocked(false);
+        QVERIFY(comp.setViewPrivate(winVid, false));
+    }
+
+    // 9. Cursor DMA-BUF capture dispatches to captureCursorDmabuf.
+    CursorSessionState curCs;
+    curCs.attach(
+        ext_image_copy_capture_manager_v1_create_pointer_cursor_session(client.copyCaptureMgr, outSrc, client.pointer));
+    CaptureSessionState curSess;
+    curSess.attach(ext_image_copy_capture_cursor_session_v1_get_capture_session(curCs.cursorSession));
+    pump(comp, {&client});
+    QCOMPARE(curSess.doneCount, 1);
+    QVERIFY(curSess.hasDmabufDevice);
+    {
+        wl_buffer* curBuf =
+            makeMockDmabuf(static_cast<std::int32_t>(curSess.width), static_cast<std::int32_t>(curSess.height),
+                           curSess.width * 4u, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+        QVERIFY(curBuf != nullptr);
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(curSess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, curBuf);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, static_cast<std::int32_t>(curSess.width),
+                                                      static_cast<std::int32_t>(curSess.height));
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        comp.fulfillPendingImageCaptures(5'000'000'000ULL);
+        pump(comp, {&client});
+        QVERIFY(!f.failed);
+        QVERIFY(f.ready);
+        QCOMPARE(mock.cursorDmabufCalls, 1);
+        f.destroy();
+        wl_buffer_destroy(curBuf);
+        pump(comp, {&client});
+    }
+
+    // 10. Clearing capture DMA-BUF config drops constraints and fails idle pending DMA-BUF frames immediately.
+    {
+        wl_buffer* idleBuf = makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+        QVERIFY(idleBuf != nullptr);
+        CaptureFrameState idleFrame;
+        idleFrame.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(idleFrame.frame, idleBuf);
+        ext_image_copy_capture_frame_v1_damage_buffer(idleFrame.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(idleFrame.frame);
+        pump(comp, {&client});
+        QVERIFY(!idleFrame.failed);
+        QVERIFY(!idleFrame.ready);
+
+        const int doneBeforeClear = sess.doneCount;
+        sess.clearPendingConstraints();
+        comp.setImageCaptureDmabufConfig(0, {});
+        pump(comp, {&client});
+        QVERIFY(sess.doneCount > doneBeforeClear);
+        QVERIFY(!sess.hasDmabufDevice);
+        QVERIFY(sess.dmabufFormats.empty());
+        QVERIFY(idleFrame.failed);
+        QVERIFY(!idleFrame.ready);
+        QCOMPARE(idleFrame.failReason,
+                 std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+
+        idleFrame.destroy();
+        wl_buffer_destroy(idleBuf);
+        pump(comp, {&client});
+    }
+
+    // 11. Changing the DMA-BUF device or clearing captureOutputDmabuf fails idle pending frames immediately.
+    {
+        sess.clearPendingConstraints();
+        comp.setImageCaptureDmabufConfig(fakeDev, captureDmabufFormats);
+        pump(comp, {&client});
+        QVERIFY(sess.hasDmabufDevice);
+        QCOMPARE(sess.dmabufDevice, fakeDev);
+
+        wl_buffer* devIdleBuf = makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+        QVERIFY(devIdleBuf != nullptr);
+        CaptureFrameState devIdleFrame;
+        devIdleFrame.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(devIdleFrame.frame, devIdleBuf);
+        ext_image_copy_capture_frame_v1_damage_buffer(devIdleFrame.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(devIdleFrame.frame);
+        pump(comp, {&client});
+        QVERIFY(!devIdleFrame.failed);
+        QVERIFY(!devIdleFrame.ready);
+
+        const dev_t nextDev = makedev(226, 129);
+        const int doneBeforeDevChange = sess.doneCount;
+        sess.clearPendingConstraints();
+        comp.setImageCaptureDmabufConfig(nextDev, captureDmabufFormats);
+        pump(comp, {&client});
+        QVERIFY(sess.doneCount > doneBeforeDevChange);
+        QVERIFY(sess.hasDmabufDevice);
+        QCOMPARE(sess.dmabufDevice, nextDev);
+        QVERIFY(devIdleFrame.failed);
+        QVERIFY(!devIdleFrame.ready);
+        QCOMPARE(devIdleFrame.failReason,
+                 std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+        devIdleFrame.destroy();
+        wl_buffer_destroy(devIdleBuf);
+        pump(comp, {&client});
+
+        wl_buffer* hookIdleBuf = makeMockDmabuf(320, 240, 320 * 4, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+        QVERIFY(hookIdleBuf != nullptr);
+        CaptureFrameState hookIdleFrame;
+        hookIdleFrame.attach(ext_image_copy_capture_session_v1_create_frame(sess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(hookIdleFrame.frame, hookIdleBuf);
+        ext_image_copy_capture_frame_v1_damage_buffer(hookIdleFrame.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(hookIdleFrame.frame);
+        pump(comp, {&client});
+        QVERIFY(!hookIdleFrame.failed);
+        QVERIFY(!hookIdleFrame.ready);
+
+        const int doneBeforeHookClear = sess.doneCount;
+        sess.clearPendingConstraints();
+        hooks.captureOutputDmabuf = nullptr;
+        comp.setImageCaptureHooks(hooks);
+        pump(comp, {&client});
+        QVERIFY(sess.doneCount > doneBeforeHookClear);
+        QVERIFY(!sess.hasDmabufDevice);
+        QVERIFY(sess.dmabufFormats.empty());
+        QVERIFY(hookIdleFrame.failed);
+        QVERIFY(!hookIdleFrame.ready);
+        QCOMPARE(hookIdleFrame.failReason,
+                 std::uint32_t{EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS});
+        hookIdleFrame.destroy();
+        wl_buffer_destroy(hookIdleBuf);
+        pump(comp, {&client});
+    }
+#endif
+}
+
+void Phase13aCaptureVrrTearingTest::extImageCopyCaptureDmabufVulkanEndToEnd()
+{
+#ifndef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    QSKIP("ext-image-copy-capture-v1 XML not available in wayland-protocols");
+#else
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    // 1. Verify QRhi::Null and software/headless Vulkan without DRM node omit dmabuf_device / dmabuf_format cleanly.
+    {
+        Compositor nullComp;
+        nullComp.setDecorationMode(DecorationMode::ClientSide);
+        QVERIFY(nullComp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(160, 120)})));
+        GpuDevice nullGpu;
+        QVERIFY(nullGpu.initNull());
+        Renderer nullRenderer;
+        QVERIFY(nullRenderer.init(&nullGpu));
+        nullRenderer.attachCompositor(nullComp);
+        auto nullDetach = qScopeGuard([&]() {
+            nullRenderer.detachCompositor(nullComp);
+        });
+        QCOMPARE(nullComp.imageCaptureDmabufDevice(), dev_t{0});
+        QVERIFY(nullComp.imageCaptureDmabufFormats().empty());
+
+        TestClient nullClient;
+        QVERIFY(nullClient.connect(nullComp.display().socketName()));
+        pump(nullComp, {&nullClient});
+        QVERIFY(nullClient.outputCaptureMgr != nullptr);
+        QVERIFY(nullClient.output != nullptr);
+        QVERIFY(nullClient.copyCaptureMgr != nullptr);
+        ext_image_capture_source_v1* nullSrc =
+            ext_output_image_capture_source_manager_v1_create_source(nullClient.outputCaptureMgr, nullClient.output);
+        auto nullSrcGuard = qScopeGuard([&]() {
+            if (nullSrc) {
+                ext_image_capture_source_v1_destroy(nullSrc);
+            }
+        });
+        QVERIFY(nullSrc != nullptr);
+        CaptureSessionState nullSess;
+        nullSess.attach(ext_image_copy_capture_manager_v1_create_session(nullClient.copyCaptureMgr, nullSrc, 0));
+        pump(nullComp, {&nullClient});
+        QCOMPARE(nullSess.doneCount, 1);
+        QVERIFY(!nullSess.hasDmabufDevice);
+        QVERIFY(nullSess.dmabufFormats.empty());
+    }
+    {
+        Compositor swComp;
+        swComp.setDecorationMode(DecorationMode::ClientSide);
+        QVERIFY(swComp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(160, 120)})));
+        GpuDevice swGpu;
+        if (swGpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)
+            && swGpu.capabilities().drmRenderNodeDev == 0 && swGpu.capabilities().drmPrimaryNodeDev == 0) {
+            Renderer swRenderer;
+            QVERIFY(swRenderer.init(&swGpu));
+            swRenderer.attachCompositor(swComp);
+            auto swDetach = qScopeGuard([&]() {
+                swRenderer.detachCompositor(swComp);
+            });
+            QCOMPARE(swComp.imageCaptureDmabufDevice(), dev_t{0});
+            QVERIFY(swComp.imageCaptureDmabufFormats().empty());
+
+            TestClient swClient;
+            QVERIFY(swClient.connect(swComp.display().socketName()));
+            pump(swComp, {&swClient});
+            QVERIFY(swClient.outputCaptureMgr != nullptr);
+            QVERIFY(swClient.output != nullptr);
+            QVERIFY(swClient.copyCaptureMgr != nullptr);
+            QVERIFY(swClient.shm != nullptr);
+            ext_image_capture_source_v1* swSrc =
+                ext_output_image_capture_source_manager_v1_create_source(swClient.outputCaptureMgr, swClient.output);
+            auto swSrcGuard = qScopeGuard([&]() {
+                if (swSrc) {
+                    ext_image_capture_source_v1_destroy(swSrc);
+                }
+            });
+            QVERIFY(swSrc != nullptr);
+            CaptureSessionState swSess;
+            swSess.attach(ext_image_copy_capture_manager_v1_create_session(swClient.copyCaptureMgr, swSrc, 0));
+            pump(swComp, {&swClient});
+            QCOMPARE(swSess.doneCount, 1);
+            QVERIFY(!swSess.hasDmabufDevice);
+            QVERIFY(swSess.dmabufFormats.empty());
+            QVERIFY(swRenderer.renderFrame(swComp, 16, true) >= 1u);
+            ShmBuffer swShm;
+            QVERIFY(swShm.create(swClient.shm, 160, 120, 0x00000000u, WL_SHM_FORMAT_ARGB8888));
+            CaptureFrameState swFrame;
+            swFrame.attach(ext_image_copy_capture_session_v1_create_frame(swSess.session));
+            ext_image_copy_capture_frame_v1_attach_buffer(swFrame.frame, swShm.buffer);
+            ext_image_copy_capture_frame_v1_damage_buffer(swFrame.frame, 0, 0, 160, 120);
+            ext_image_copy_capture_frame_v1_capture(swFrame.frame);
+            pump(swComp, {&swClient});
+            QVERIFY(swRenderer.renderFrame(swComp, 32, true) >= 1u);
+            pump(swComp, {&swClient});
+            QVERIFY(!swFrame.failed);
+            QVERIFY(swFrame.ready);
+            QCOMPARE(swGpu.validationErrorCount(), std::uint64_t{0});
+        }
+    }
+
+    // 2. Full GPU-side Vulkan DMA-BUF capture (prefer hardware GPU, fall back to software Vulkan).
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/false)) {
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP("No Vulkan device available for DMA-BUF capture end-to-end test");
+        }
+    }
+    if (!gpu.canImportDmabuf() || !gpu.canExportDmabuf()) {
+        QSKIP("Vulkan device lacks DMA-BUF import/export extensions");
+    }
+
+    Compositor comp;
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    comp.setBackgroundColor({0.05f, 0.08f, 0.12f, 1.0f});
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)})));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto detachGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+    });
+
+    const auto destFormats = renderer.dmabufPool().queryCaptureDestinationFormats();
+    if (destFormats.empty()) {
+        QSKIP("Vulkan device reports no importable DMA-BUF capture destination formats");
+    }
+    const dev_t hwDev = gpu.capabilities().drmRenderNodeDev != 0 ? gpu.capabilities().drmRenderNodeDev
+                                                                 : gpu.capabilities().drmPrimaryNodeDev;
+    if (hwDev != 0) {
+        QCOMPARE(comp.imageCaptureDmabufDevice(), hwDev);
+        QVERIFY(!comp.imageCaptureDmabufFormats().empty());
+    } else {
+        // Supply a synthetic DRM device ID on software Vulkan runners without
+        // VK_EXT_physical_device_drm so this test exercises the Vulkan DMA-BUF capture path.
+        comp.setImageCaptureDmabufConfig(makedev(226, 128), destFormats);
+    }
+
+    const auto hasLinearFormat = [&](std::uint32_t fmt) {
+        return std::any_of(destFormats.begin(), destFormats.end(), [fmt](const DrmFormatModifier& fm) {
+            return fm.drmFormat == fmt && fm.modifier == DRM_FORMAT_MOD_LINEAR;
+        });
+    };
+    QVERIFY(hasLinearFormat(DRM_FORMAT_ARGB8888));
+    QVERIFY(hasLinearFormat(DRM_FORMAT_XRGB8888));
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName()));
+    pump(comp, {&client});
+    QVERIFY(client.dmabuf != nullptr);
+    QVERIFY(client.output != nullptr);
+    QVERIFY(client.outputCaptureMgr != nullptr);
+    QVERIFY(client.toplevelCaptureMgr != nullptr);
+    QVERIFY(client.copyCaptureMgr != nullptr);
+
+    // Map a solid green window at (80, 60, 160, 120).
+    ToplevelWindow greenWin;
+    QVERIFY(greenWin.mapSolid(client, comp, 160, 120, 0xFF20E040u, "GreenDma", "org.example.GreenDma"));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId greenVid = comp.views().ids().front();
+    QVERIFY(comp.setViewGeometry(greenVid, RectI{80, 60, 160, 120}));
+    QVERIFY(renderer.renderFrame(comp, 16, true) >= 1u);
+
+    ext_image_capture_source_v1* outSrc =
+        ext_output_image_capture_source_manager_v1_create_source(client.outputCaptureMgr, client.output);
+    auto outSrcGuard = qScopeGuard([&]() {
+        if (outSrc) {
+            ext_image_capture_source_v1_destroy(outSrc);
+        }
+    });
+    QVERIFY(outSrc != nullptr);
+    CaptureSessionState outSess;
+    outSess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, outSrc, 0));
+    pump(comp, {&client});
+    QCOMPARE(outSess.doneCount, 1);
+    QVERIFY(outSess.hasDmabufDevice);
+    QCOMPARE(outSess.dmabufDevice, comp.imageCaptureDmabufDevice());
+    QVERIFY(outSess.dmabufFormats.contains(DRM_FORMAT_ARGB8888));
+    QVERIFY(outSess.dmabufFormats.contains(DRM_FORMAT_XRGB8888));
+
+    // Allocate real client DMA-BUF via Vulkan linear export and import over zwp_linux_dmabuf_v1.
+    VulkanCaptureDmabuf outCapBuf;
+    if (!outCapBuf.create(gpu, 320, 240, DRM_FORMAT_ARGB8888, 0xDEADBEEFu)) {
+        QSKIP("Vulkan device cannot allocate host-visible linear exportable DMA-BUF for test readback");
+    }
+    QVERIFY(outCapBuf.importToWayland(client.dmabuf));
+    pump(comp, {&client});
+    QCOMPARE(wl_display_get_error(client.display), 0);
+
+    auto captureOutputDmabufFrame = [&](wl_buffer* buf, std::uint32_t tsMs) -> bool {
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(outSess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, buf);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 320, 240);
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        comp.damageAllOutputs();
+        if (renderer.renderFrame(comp, tsMs, true) < 1u) {
+            return false;
+        }
+        pump(comp, {&client});
+        const bool ok = !f.failed && f.ready;
+        f.destroy();
+        return ok;
+    };
+
+    // Capture the green window into an ARGB8888 DMA-BUF.
+    QVERIFY(captureOutputDmabufFrame(outCapBuf.wlBuffer, 32));
+    QCOMPARE(renderer.stats().dmabufCaptures, std::uint64_t{1});
+    QCOMPARE(renderer.dmabufPool().stats().captureTargetsImported, std::uint64_t{1});
+    QCOMPARE(renderer.dmabufPool().stats().captureTargetBlits, std::uint64_t{1});
+
+    const std::uint32_t centerPx = outCapBuf.readPixel(160, 120);
+    const std::uint8_t cB = static_cast<std::uint8_t>(centerPx & 0xFFu);
+    const std::uint8_t cG = static_cast<std::uint8_t>((centerPx >> 8) & 0xFFu);
+    const std::uint8_t cR = static_cast<std::uint8_t>((centerPx >> 16) & 0xFFu);
+    const std::uint8_t cA = static_cast<std::uint8_t>((centerPx >> 24) & 0xFFu);
+    QVERIFY2(cR < 60 && cG > 190 && cB < 90 && cA == 0xFFu,
+             qPrintable(QStringLiteral("Expected green ARGB8888 DMA-BUF center, got BGRA(%1,%2,%3,%4)")
+                            .arg(cB)
+                            .arg(cG)
+                            .arg(cR)
+                            .arg(cA)));
+
+    const std::uint32_t bgPx = outCapBuf.readPixel(10, 10);
+    const std::uint8_t bgG = static_cast<std::uint8_t>((bgPx >> 8) & 0xFFu);
+    QVERIFY2(bgG < 50, qPrintable(QStringLiteral("Expected dark background corner, got G=%1").arg(bgG)));
+
+    // Update the window to red and reuse the same DMA-BUF buffer without re-importing it.
+    {
+        auto* px = reinterpret_cast<std::uint32_t*>(greenWin.shmBuf.data);
+        std::fill_n(px, static_cast<std::size_t>(greenWin.shmBuf.width) * greenWin.shmBuf.height, 0xFFE02020u);
+        wl_surface_attach(greenWin.surface, greenWin.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(greenWin.surface, 0, 0, greenWin.shmBuf.width, greenWin.shmBuf.height);
+        wl_surface_commit(greenWin.surface);
+        pump(comp, {&client});
+    }
+    QVERIFY(captureOutputDmabufFrame(outCapBuf.wlBuffer, 48));
+    QCOMPARE(renderer.stats().dmabufCaptures, std::uint64_t{2});
+    QCOMPARE(renderer.dmabufPool().stats().captureTargetsImported, std::uint64_t{1});
+    QCOMPARE(renderer.dmabufPool().stats().captureTargetBlits, std::uint64_t{2});
+    const std::uint32_t redCenter = outCapBuf.readPixel(160, 120);
+    QVERIFY(static_cast<std::uint8_t>((redCenter >> 16) & 0xFFu) > 190);
+    QVERIFY(static_cast<std::uint8_t>((redCenter >> 8) & 0xFFu) < 60);
+
+    // Verify GPU privacy redaction in Blackout and Omit modes.
+    QVERIFY(comp.setViewPrivate(greenVid, true));
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blackout);
+    QVERIFY(captureOutputDmabufFrame(outCapBuf.wlBuffer, 64));
+    QCOMPARE(outCapBuf.readPixel(160, 120), 0xFF000000u);
+
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Omit);
+    QVERIFY(captureOutputDmabufFrame(outCapBuf.wlBuffer, 80));
+    const std::uint32_t omitPx = outCapBuf.readPixel(160, 120);
+    QVERIFY(static_cast<std::uint8_t>((omitPx >> 16) & 0xFFu) < 50);
+
+    // Verify GPU Kawase blur redaction blends alternating red and green stripes into mid-range R and G.
+    {
+        auto* px = reinterpret_cast<std::uint32_t*>(greenWin.shmBuf.data);
+        for (std::int32_t y = 0; y < greenWin.shmBuf.height; ++y) {
+            for (std::int32_t x = 0; x < greenWin.shmBuf.width; ++x) {
+                px[static_cast<std::size_t>(y) * static_cast<std::size_t>(greenWin.shmBuf.width)
+                   + static_cast<std::size_t>(x)] = ((x / 4) % 2 == 0) ? 0xFFE02020u : 0xFF20E020u;
+            }
+        }
+        wl_surface_attach(greenWin.surface, greenWin.shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(greenWin.surface, 0, 0, greenWin.shmBuf.width, greenWin.shmBuf.height);
+        wl_surface_commit(greenWin.surface);
+        pump(comp, {&client});
+    }
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blur);
+    QVERIFY(captureOutputDmabufFrame(outCapBuf.wlBuffer, 88));
+    const std::uint32_t blurPx = outCapBuf.readPixel(160, 120);
+    const std::uint8_t blR = static_cast<std::uint8_t>((blurPx >> 16) & 0xFFu);
+    const std::uint8_t blG = static_cast<std::uint8_t>((blurPx >> 8) & 0xFFu);
+    const std::uint8_t blB = static_cast<std::uint8_t>(blurPx & 0xFFu);
+    QVERIFY2(blR > 70 && blR < 180 && blG > 70 && blG < 180 && blB < 80,
+             qPrintable(QStringLiteral("Expected GPU blurred red/green mix in DMA-BUF, got RGB(%1,%2,%3)")
+                            .arg(blR)
+                            .arg(blG)
+                            .arg(blB)));
+    QVERIFY(comp.setViewPrivate(greenVid, false));
+
+    // 3. Verify ARGB8888 preserves toplevel alpha and XRGB8888 forces opaque alpha.
+    ToplevelWindow alphaWin;
+    QVERIFY(alphaWin.mapSolid(client, comp, 128, 96, 0x802060A0u, "AlphaDma", "org.example.AlphaDma"));
+    pump(comp, {&client});
+    QVERIFY(renderer.renderFrame(comp, 96, true) >= 1u);
+
+    ext_foreign_toplevel_handle_v1* alphaForeign = nullptr;
+    for (const auto& rec : client.foreignHandles) {
+        if (rec->appId == "org.example.AlphaDma") {
+            alphaForeign = rec->handle;
+            break;
+        }
+    }
+    QVERIFY(alphaForeign != nullptr);
+    ext_image_capture_source_v1* tlSrc =
+        ext_foreign_toplevel_image_capture_source_manager_v1_create_source(client.toplevelCaptureMgr, alphaForeign);
+    auto tlSrcGuard = qScopeGuard([&]() {
+        if (tlSrc) {
+            ext_image_capture_source_v1_destroy(tlSrc);
+        }
+    });
+    QVERIFY(tlSrc != nullptr);
+    CaptureSessionState tlSess;
+    tlSess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, tlSrc, 0));
+    pump(comp, {&client});
+    QCOMPARE(tlSess.doneCount, 1);
+    QVERIFY(tlSess.hasDmabufDevice);
+
+    VulkanCaptureDmabuf tlArgbBuf;
+    QVERIFY(tlArgbBuf.create(gpu, 128, 96, DRM_FORMAT_ARGB8888, 0x11223344u));
+    QVERIFY(tlArgbBuf.importToWayland(client.dmabuf));
+    VulkanCaptureDmabuf tlXrgbBuf;
+    QVERIFY(tlXrgbBuf.create(gpu, 128, 96, DRM_FORMAT_XRGB8888, 0x11223344u));
+    QVERIFY(tlXrgbBuf.importToWayland(client.dmabuf));
+    pump(comp, {&client});
+
+    auto captureToplevelDmabuf = [&](wl_buffer* buf, std::uint32_t tsMs) -> bool {
+        CaptureFrameState f;
+        f.attach(ext_image_copy_capture_session_v1_create_frame(tlSess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(f.frame, buf);
+        ext_image_copy_capture_frame_v1_damage_buffer(f.frame, 0, 0, 128, 96);
+        ext_image_copy_capture_frame_v1_capture(f.frame);
+        pump(comp, {&client});
+        comp.damageAllOutputs();
+        if (renderer.renderFrame(comp, tsMs, true) < 1u) {
+            return false;
+        }
+        pump(comp, {&client});
+        const bool ok = !f.failed && f.ready;
+        f.destroy();
+        return ok;
+    };
+
+    QVERIFY(captureToplevelDmabuf(tlArgbBuf.wlBuffer, 112));
+    const std::uint32_t argbPx = tlArgbBuf.readPixel(64, 48);
+    const std::uint8_t argbA = static_cast<std::uint8_t>((argbPx >> 24) & 0xFFu);
+    const std::uint8_t argbR = static_cast<std::uint8_t>((argbPx >> 16) & 0xFFu);
+    const std::uint8_t argbG = static_cast<std::uint8_t>((argbPx >> 8) & 0xFFu);
+    const std::uint8_t argbB = static_cast<std::uint8_t>(argbPx & 0xFFu);
+    QVERIFY2(argbA >= 0x78u && argbA <= 0x88u && argbR < 50 && argbG > 70 && argbG < 120 && argbB > 130,
+             qPrintable(QStringLiteral("Expected ARGB8888 toplevel pixel ~(A=128,R=32,G=96,B=160), got (%1,%2,%3,%4)")
+                            .arg(argbA)
+                            .arg(argbR)
+                            .arg(argbG)
+                            .arg(argbB)));
+
+    // Commit new buffer damage on the toplevel so the second capture frame sees fresh damage.
+    wl_surface_damage_buffer(alphaWin.surface, 0, 0, 128, 96);
+    wl_surface_commit(alphaWin.surface);
+    pump(comp, {&client});
+    QVERIFY(captureToplevelDmabuf(tlXrgbBuf.wlBuffer, 128));
+    const std::uint32_t xrgbPx = tlXrgbBuf.readPixel(64, 48);
+    const std::uint8_t xrgbA = static_cast<std::uint8_t>((xrgbPx >> 24) & 0xFFu);
+    const std::uint8_t xrgbR = static_cast<std::uint8_t>((xrgbPx >> 16) & 0xFFu);
+    const std::uint8_t xrgbG = static_cast<std::uint8_t>((xrgbPx >> 8) & 0xFFu);
+    const std::uint8_t xrgbB = static_cast<std::uint8_t>(xrgbPx & 0xFFu);
+    QCOMPARE(xrgbA, std::uint8_t{0xFFu});
+    QVERIFY2(xrgbR < 50 && xrgbG > 70 && xrgbG < 120 && xrgbB > 130,
+             qPrintable(QStringLiteral("Expected XRGB8888 toplevel pixel ~(A=255,R=32,G=96,B=160), got (%1,%2,%3,%4)")
+                            .arg(xrgbA)
+                            .arg(xrgbR)
+                            .arg(xrgbG)
+                            .arg(xrgbB)));
+
+    // Session lock fills DMA-BUF toplevel capture with solid black.
+    comp.setSessionLocked(true);
+    QVERIFY(captureToplevelDmabuf(tlArgbBuf.wlBuffer, 144));
+    QCOMPARE(tlArgbBuf.readPixel(64, 48), 0xFF000000u);
+    comp.setSessionLocked(false);
+
+    // 4. Cursor capture into DMA-BUF renders fallback cursor swatch on GPU without CPU readback.
+    QVERIFY(client.pointer != nullptr);
+    SoftwareCursorState curState = comp.softwareCursor();
+    curState.visible = true;
+    curState.width = 24;
+    curState.height = 24;
+    curState.shape = 0;
+    curState.surface = SurfaceId{};
+    curState.fallbackColor = {0.2f, 0.8f, 0.4f, 1.0f};
+    comp.setSoftwareCursor(curState);
+
+    CursorSessionState curCs;
+    curCs.attach(
+        ext_image_copy_capture_manager_v1_create_pointer_cursor_session(client.copyCaptureMgr, outSrc, client.pointer));
+    CaptureSessionState curSess;
+    curSess.attach(ext_image_copy_capture_cursor_session_v1_get_capture_session(curCs.cursorSession));
+    pump(comp, {&client});
+    QCOMPARE(curSess.doneCount, 1);
+    QVERIFY(curSess.hasDmabufDevice);
+
+    VulkanCaptureDmabuf curCapBuf;
+    QVERIFY(curCapBuf.create(gpu, static_cast<std::int32_t>(curSess.width), static_cast<std::int32_t>(curSess.height),
+                             DRM_FORMAT_ARGB8888, 0x00000000u));
+    QVERIFY(curCapBuf.importToWayland(client.dmabuf));
+    pump(comp, {&client});
+    {
+        CaptureFrameState curFrame;
+        curFrame.attach(ext_image_copy_capture_session_v1_create_frame(curSess.session));
+        ext_image_copy_capture_frame_v1_attach_buffer(curFrame.frame, curCapBuf.wlBuffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(curFrame.frame, 0, 0, static_cast<std::int32_t>(curSess.width),
+                                                      static_cast<std::int32_t>(curSess.height));
+        ext_image_copy_capture_frame_v1_capture(curFrame.frame);
+        pump(comp, {&client});
+        comp.damageAllOutputs();
+        QVERIFY(renderer.renderFrame(comp, 152, true) >= 1u);
+        pump(comp, {&client});
+        QVERIFY(!curFrame.failed);
+        QVERIFY(curFrame.ready);
+        const std::uint32_t curPx = curCapBuf.readPixel(12, 12);
+        const std::uint8_t curA = static_cast<std::uint8_t>((curPx >> 24) & 0xFFu);
+        const std::uint8_t curR = static_cast<std::uint8_t>((curPx >> 16) & 0xFFu);
+        const std::uint8_t curG = static_cast<std::uint8_t>((curPx >> 8) & 0xFFu);
+        const std::uint8_t curB = static_cast<std::uint8_t>(curPx & 0xFFu);
+        QCOMPARE(curA, std::uint8_t{0xFFu});
+        QVERIFY2(curR > 35 && curR < 70 && curG > 185 && curG < 225 && curB > 80 && curB < 125,
+                 qPrintable(QStringLiteral("Expected cursor DMA-BUF swatch ~(51,204,102), got (%1,%2,%3)")
+                                .arg(curR)
+                                .arg(curG)
+                                .arg(curB)));
+    }
+
+    // Destroy client DMA-BUF buffers and render two frames to verify deferred GPU teardown.
+    curCapBuf.reset();
+    outCapBuf.reset();
+    tlArgbBuf.reset();
+    tlXrgbBuf.reset();
+    pump(comp, {&client});
+    QVERIFY(renderer.renderFrame(comp, 160, true) >= 1u);
+    QVERIFY(renderer.renderFrame(comp, 176, true) >= 1u);
+    QVERIFY(outId.isValid());
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 #endif
 }

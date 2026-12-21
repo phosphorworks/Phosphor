@@ -17,7 +17,7 @@ Phosphor implements the `ext-image-capture-source-v1` and `ext-image-copy-captur
 
 All three capture globals are privileged. Phosphor hides them from clients that connect through `wp_security_context_v1` sandboxes.
 
-Each capture session advertises the source buffer dimensions and supported `wl_shm` formats (`ARGB8888` and `XRGB8888`). The first frame captures the full source immediately. Each subsequent frame waits until the captured output or toplevel accumulates new damage.
+Each capture session advertises the source buffer dimensions and supported `wl_shm` formats (`ARGB8888` and `XRGB8888`). When the active Vulkan device exposes a DRM node and importable capture formats, the session also advertises `dmabuf_device` and `dmabuf_format` events. Clients then capture frames on the GPU into `zwp_linux_dmabuf_v1` buffers. Null and software Vulkan renderers without a DRM device omit the DMA-BUF events and capture through `wl_shm`. The first frame captures the full source immediately. Each subsequent frame waits until the captured output or toplevel accumulates new damage.
 
 Passing `EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS` composites the cursor onto captured output frames. Omitting the option renders the output without the cursor so a client can track the cursor separately through `create_pointer_cursor_session`.
 
@@ -127,7 +127,7 @@ scripts/nested/record.sh demo.mp4 10 HEADLESS-1
 
 | Item | Limit | Behavior at limit |
 | --- | --- | --- |
-| Capture buffer transport | `wl_shm` (`ARGB8888`, `XRGB8888`) | Buffers with other formats or wrong dimensions fail with `BUFFER_CONSTRAINTS`. |
+| Capture buffer transport | `wl_shm` (`ARGB8888`, `XRGB8888`) and `zwp_linux_dmabuf_v1` (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888` when a Vulkan DRM device is active) | Buffers with other formats, unsupported modifiers, or wrong dimensions fail with `BUFFER_CONSTRAINTS`. |
 | Active frames per capture session | 1 `ext_image_copy_capture_frame_v1` | Calling `create_frame` again disconnects the client with `DUPLICATE_FRAME`. |
 | Child sessions per cursor session | 1 `get_capture_session` call | Calling `get_capture_session` again disconnects the client with `DUPLICATE_SESSION`. |
 | Tearing control objects per surface | 1 `wp_tearing_control_v1` | Calling `get_tearing_control` again disconnects the client with `TEARING_CONTROL_EXISTS`. |

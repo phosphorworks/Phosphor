@@ -938,7 +938,6 @@ add_executable(test_phase13a_capture_vrr_tearing
     test_phase13a_capture_vrr_tearing.cpp
     ${TEST_PHASE13A_EXTRA_HEADERS}
 )
-add_dependencies(test_phase13a_capture_vrr_tearing phosphor_wayland_backend)
 target_include_directories(test_phase13a_capture_vrr_tearing
     PRIVATE
         "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
@@ -946,6 +945,7 @@ target_include_directories(test_phase13a_capture_vrr_tearing
 target_link_libraries(test_phase13a_capture_vrr_tearing
     PRIVATE
         phosphor_core
+        phosphor_wayland_backend
         phosphor_drm_backend
         phosphor_qpa
         phosphor_gpu
@@ -955,6 +955,7 @@ target_link_libraries(test_phase13a_capture_vrr_tearing
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT
         PkgConfig::LIBDRM
+        Vulkan::Headers
         Qt6::Gui
         Qt6::Network
         Qt6::Test
