@@ -7,9 +7,11 @@
 
 #include <wayland-server-core.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -46,12 +48,16 @@ public:
     void onViewMapped(ViewId viewId);
     void onViewUpdated(ViewId viewId);
     void onViewClosed(ViewId viewId);
+    void onViewDestroyed(ViewId viewId);
     void onOutputsChanged();
     void onWlOutputResourceDestroyed(wl_resource* outputRes);
     [[nodiscard]] ViewId viewIdFromExtHandle(wl_resource* handleRes) const noexcept;
+    [[nodiscard]] std::string_view identifierForView(ViewId viewId) const noexcept;
+    [[nodiscard]] ViewId viewIdFromIdentifier(std::string_view identifier) const noexcept;
 
     static constexpr std::uint32_t ExtVersion = 1;
     static constexpr std::uint32_t WlrVersion = 3;
+    static constexpr std::size_t kMaxProtocolIdentifierBytes = 32;
 
 private:
     struct ExtListBinding
@@ -89,6 +95,10 @@ private:
         std::vector<wl_resource*> enteredOutputs;
     };
 
+    [[nodiscard]] static bool isValidProtocolIdentifier(std::string_view candidate) noexcept;
+    [[nodiscard]] bool isIdentifierInUse(std::string_view candidate) const noexcept;
+    [[nodiscard]] const std::string& ensureIdentifierForView(ViewId viewId);
+
     void sendExtHandleCreateAndUpdate(ExtListBinding& list, ViewId viewId);
     void sendExtHandleUpdate(wl_resource* handleRes, ViewId viewId, bool isInitial);
     void sendWlrHandleCreateAndUpdate(WlrManagerBinding& mgr, ViewId viewId);
@@ -121,6 +131,7 @@ private:
     std::unordered_map<wl_resource*, std::unique_ptr<WlrManagerBinding>> m_wlrManagers;
     std::unordered_map<wl_resource*, std::unique_ptr<WlrHandleBinding>> m_wlrHandles;
     std::unordered_map<ViewId, std::string> m_activeIdentifiers;
+    std::unordered_map<ViewId, std::vector<std::string>> m_retiredStableIds;
     std::uint64_t m_nextIdentifier = 0;
 };
 

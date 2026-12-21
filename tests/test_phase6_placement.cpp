@@ -15,6 +15,7 @@
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
+#include <PhosphorIdentity/WindowId.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorTileEngine/AutotileEngine.h>
@@ -39,9 +40,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QRect>
 #include <QScopeGuard>
+#include <QSignalSpy>
+#include <QString>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QVariantList>
+#include <QVariantMap>
 #include <QtPlugin>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -3087,6 +3093,315 @@ private Q_SLOTS:
         w2.destroy();
         w1.destroy();
         pumpAll();
+    }
+
+    void testWindowCorrelationIconsAndInactiveDesktopGeometry()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs = {
+            OutputSpec{.name = "OUT-1", .width = 1920, .height = 1080, .x = 0, .y = 0, .scale = 1.0},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p6-corr"));
+        DecorationStyle style = comp.decorationStyle();
+        style.enabled = true;
+        style.titleBarHeight = 28;
+        style.borderWidth = 2;
+        comp.setDecorationStyle(style);
+        const WorkspaceId ws1 = comp.activeWorkspace();
+        const WorkspaceId ws2 = comp.createWorkspace("Work");
+        QVERIFY(ws1.isValid() && ws2.isValid());
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-p6-corr-test");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopPlacement = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        PhosphorIpc::IpcRouter router;
+        WindowsIpcTarget windowsTarget(&comp, &placement, &router);
+        WorkspacesIpcTarget workspacesTarget(&comp, &placement, &router);
+        QVERIFY(router.registerTarget(QStringLiteral("windows"), &windowsTarget));
+        QVERIFY(router.registerTarget(QStringLiteral("workspaces"), &workspacesTarget));
+        auto unreg = qScopeGuard([&]() {
+            router.unregisterTarget(QStringLiteral("workspaces"));
+            router.unregisterTarget(QStringLiteral("windows"));
+        });
+
+        QSignalSpy metaSpy(&windowsTarget, &WindowsIpcTarget::windowMetadataChanged);
+        QSignalSpy focusSpy(&windowsTarget, &WindowsIpcTarget::windowFocused);
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.iconManager != nullptr);
+
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "org.example.corr", "Correlated Window", 640, 480));
+        QCOMPARE(comp.views().ids().size(), std::size_t{1});
+        const ViewId vid = comp.views().ids().front();
+        comp.setViewServerDecorations(vid, true);
+        QCoreApplication::processEvents();
+        client.pump(comp);
+
+        // 1. Window ID correlation: foreignToplevelId == stableId == WindowTracker instance ID.
+        const QString expectedStable = QString::fromStdString(comp.views().cold(vid)->stableId);
+        const QString expectedForeign = QString::fromStdString(std::string(comp.foreignToplevelIdForView(vid)));
+        const QString canonicalId = placement.canonicalIdForView(vid);
+        QVERIFY(!expectedStable.isEmpty());
+        QCOMPARE(expectedForeign, expectedStable);
+        QCOMPARE(PhosphorIdentity::WindowId::extractInstanceId(canonicalId), expectedForeign);
+
+        const QVariantList winList = router.invoke(QStringLiteral("windows"), QStringLiteral("list"), {}).toList();
+        QCOMPARE(winList.size(), 1);
+        const QVariantMap listed = winList.first().toMap();
+        QCOMPARE(listed.value(QStringLiteral("stableId")).toString(), expectedStable);
+        QCOMPARE(listed.value(QStringLiteral("foreignToplevelId")).toString(), expectedForeign);
+        QCOMPARE(listed.value(QStringLiteral("iconName")).toString(), QString());
+        QCOMPARE(listed.value(QStringLiteral("hasIconBuffer")).toBool(), false);
+
+        // windows.get resolves by stableId, foreignToplevelId, and canonicalId; unknown and empty fail with CallFailed.
+        PhosphorIpc::IpcRouter::InvokeOutcome outcome = PhosphorIpc::IpcRouter::InvokeOutcome::Ok;
+        QString errMsg;
+        const QVariantMap gotByStable =
+            router.invoke(QStringLiteral("windows"), QStringLiteral("get"), {expectedStable}, &outcome, &errMsg)
+                .toMap();
+        QCOMPARE(outcome, PhosphorIpc::IpcRouter::InvokeOutcome::Ok);
+        QVERIFY(errMsg.isEmpty());
+        const QVariantMap gotByCanonical =
+            router.invoke(QStringLiteral("windows"), QStringLiteral("get"), {canonicalId}, &outcome, &errMsg).toMap();
+        QCOMPARE(outcome, PhosphorIpc::IpcRouter::InvokeOutcome::Ok);
+        QCOMPARE(gotByStable.value(QStringLiteral("stableId")).toString(), expectedStable);
+        QCOMPARE(gotByStable.value(QStringLiteral("foreignToplevelId")).toString(), expectedForeign);
+        QCOMPARE(gotByCanonical.value(QStringLiteral("stableId")).toString(), expectedStable);
+
+        outcome = PhosphorIpc::IpcRouter::InvokeOutcome::Ok;
+        errMsg.clear();
+        QVERIFY(router
+                    .invoke(QStringLiteral("windows"), QStringLiteral("get"), {QStringLiteral("no-such-window")},
+                            &outcome, &errMsg)
+                    .toMap()
+                    .isEmpty());
+        QCOMPARE(outcome, PhosphorIpc::IpcRouter::InvokeOutcome::CallFailed);
+        QVERIFY(errMsg.contains(QStringLiteral("no-such-window")));
+
+        outcome = PhosphorIpc::IpcRouter::InvokeOutcome::Ok;
+        errMsg.clear();
+        QVERIFY(router.invoke(QStringLiteral("windows"), QStringLiteral("get"), {QString()}, &outcome, &errMsg)
+                    .toMap()
+                    .isEmpty());
+        QCOMPARE(outcome, PhosphorIpc::IpcRouter::InvokeOutcome::CallFailed);
+        QVERIFY(!errMsg.isEmpty());
+
+        // Fallback foreignToplevelId distinct from stableId resolves via windows.get (both bare and appId|id),
+        // and via WindowsIpcTarget / WorkspacesIpcTarget with placement == nullptr.
+        const ViewId fallbackView = comp.createXwaylandView(SurfaceId{}, RectI{40, 40, 300, 200}, "Fallback",
+                                                            "org.example.fb", ViewSizeHints{});
+        QVERIFY(fallbackView.isValid());
+        const QString oversizedStable = QString(40, QLatin1Char('z'));
+        comp.views().cold(fallbackView)->stableId = oversizedStable.toStdString();
+        comp.setXwaylandViewMapped(fallbackView, true);
+        QCoreApplication::processEvents();
+        const QString fallbackForeign =
+            QString::fromStdString(std::string(comp.foreignToplevelIdForView(fallbackView)));
+        QVERIFY(!fallbackForeign.isEmpty());
+        QVERIFY(fallbackForeign != oversizedStable);
+        QVERIFY(fallbackForeign.startsWith(QStringLiteral("phosphor-")));
+
+        const QVariantMap gotFallbackBare =
+            router.invoke(QStringLiteral("windows"), QStringLiteral("get"), {fallbackForeign}, &outcome, &errMsg)
+                .toMap();
+        QCOMPARE(outcome, PhosphorIpc::IpcRouter::InvokeOutcome::Ok);
+        QCOMPARE(gotFallbackBare.value(QStringLiteral("stableId")).toString(), oversizedStable);
+        QCOMPARE(gotFallbackBare.value(QStringLiteral("foreignToplevelId")).toString(), fallbackForeign);
+
+        const QString compositeFallback = QStringLiteral("org.example.fb|") + fallbackForeign;
+        const QVariantMap gotFallbackComp =
+            router.invoke(QStringLiteral("windows"), QStringLiteral("get"), {compositeFallback}, &outcome, &errMsg)
+                .toMap();
+        QCOMPARE(outcome, PhosphorIpc::IpcRouter::InvokeOutcome::Ok);
+        QCOMPARE(gotFallbackComp.value(QStringLiteral("foreignToplevelId")).toString(), fallbackForeign);
+
+        WindowsIpcTarget bareWinTarget(&comp, nullptr, nullptr);
+        QCOMPARE(bareWinTarget.get(fallbackForeign).value(QStringLiteral("foreignToplevelId")).toString(),
+                 fallbackForeign);
+        QCOMPARE(bareWinTarget.get(compositeFallback).value(QStringLiteral("foreignToplevelId")).toString(),
+                 fallbackForeign);
+        WorkspacesIpcTarget bareWsTarget(&comp, nullptr, nullptr);
+        QVERIFY(bareWsTarget.moveWindow(fallbackForeign, QStringLiteral("2")));
+        QCOMPARE(comp.views().hot(fallbackView)->workspace, ws2);
+        QVERIFY(bareWsTarget.moveWindow(compositeFallback, QStringLiteral("1")));
+        QCOMPARE(comp.views().hot(fallbackView)->workspace, ws1);
+
+        comp.destroyXwaylandView(fallbackView);
+        QCoreApplication::processEvents();
+
+        // 2. xdg_toplevel_icon_manager_v1 updates propagate through Compositor -> WindowsIpcTarget.
+        metaSpy.clear();
+        TestShmBuffer iconBuf;
+        QVERIFY(iconBuf.create(client.shm, 32, 32));
+        xdg_toplevel_icon_v1* iconA = xdg_toplevel_icon_manager_v1_create_icon(client.iconManager);
+        xdg_toplevel_icon_v1_set_name(iconA, "utilities-terminal");
+        xdg_toplevel_icon_v1_add_buffer(iconA, iconBuf.buffer, 1);
+        xdg_toplevel_icon_manager_v1_set_icon(client.iconManager, win.toplevel, iconA);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        xdg_toplevel_icon_v1_destroy(iconA);
+
+        QCOMPARE(metaSpy.count(), 1);
+        const QVariantMap iconEventA = metaSpy.last().at(0).toMap();
+        QCOMPARE(iconEventA.value(QStringLiteral("stableId")).toString(), expectedStable);
+        QCOMPARE(iconEventA.value(QStringLiteral("iconName")).toString(), QStringLiteral("utilities-terminal"));
+        QCOMPARE(iconEventA.value(QStringLiteral("hasIconBuffer")).toBool(), true);
+        const qulonglong revA = iconEventA.value(QStringLiteral("iconRevision")).toULongLong();
+        QVERIFY(revA >= 1);
+
+        const QVariantMap gotAfterIconA =
+            router.invoke(QStringLiteral("windows"), QStringLiteral("get"), {expectedStable}).toMap();
+        QCOMPARE(gotAfterIconA.value(QStringLiteral("iconName")).toString(), QStringLiteral("utilities-terminal"));
+        QCOMPARE(gotAfterIconA.value(QStringLiteral("hasIconBuffer")).toBool(), true);
+
+        // Update to name-only icon (no SHM buffer).
+        xdg_toplevel_icon_v1* iconB = xdg_toplevel_icon_manager_v1_create_icon(client.iconManager);
+        xdg_toplevel_icon_v1_set_name(iconB, "org.kde.konsole");
+        xdg_toplevel_icon_manager_v1_set_icon(client.iconManager, win.toplevel, iconB);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        xdg_toplevel_icon_v1_destroy(iconB);
+
+        QCOMPARE(metaSpy.count(), 2);
+        const QVariantMap iconEventB = metaSpy.last().at(0).toMap();
+        QCOMPARE(iconEventB.value(QStringLiteral("iconName")).toString(), QStringLiteral("org.kde.konsole"));
+        QCOMPARE(iconEventB.value(QStringLiteral("hasIconBuffer")).toBool(), false);
+        QVERIFY(iconEventB.value(QStringLiteral("iconRevision")).toULongLong() > revA);
+
+        // Clear icon via null xdg_toplevel_icon_v1.
+        xdg_toplevel_icon_manager_v1_set_icon(client.iconManager, win.toplevel, nullptr);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCOMPARE(metaSpy.count(), 3);
+        const QVariantMap iconEventCleared = metaSpy.last().at(0).toMap();
+        QCOMPARE(iconEventCleared.value(QStringLiteral("iconName")).toString(), QString());
+        QCOMPARE(iconEventCleared.value(QStringLiteral("hasIconBuffer")).toBool(), false);
+
+        // 3. Inactive-desktop geometry retention across workspace switches (with SSD chrome insets).
+        const RectI targetContent{140, 90, 720, 510};
+        QVERIFY(comp.setViewGeometry(vid, targetContent, /*interactive=*/false, /*forceConfigure=*/false,
+                                     /*skipAnimation=*/true));
+        client.pump(comp);
+        QCoreApplication::processEvents();
+        const RectI expectedContent = comp.views().hot(vid)->geometry;
+        const RectI expectedFrame = comp.viewFrameGeometry(vid);
+        QCOMPARE(expectedContent.width, targetContent.width);
+        QCOMPARE(expectedContent.height, targetContent.height);
+        QVERIFY(expectedFrame.width > expectedContent.width);
+        QVERIFY(expectedFrame.height > expectedContent.height);
+
+        auto* wt = placement.runtime()->windowTracker();
+        QVERIFY(wt != nullptr);
+        QCOMPARE(wt->frameGeometry(canonicalId),
+                 QRect(expectedFrame.x, expectedFrame.y, expectedFrame.width, expectedFrame.height));
+
+        // Switch to workspace 2 -> window on workspace 1 becomes inactive, geometry must remain intact.
+        QVERIFY(comp.activateWorkspace(ws2));
+        QCoreApplication::processEvents();
+        QCOMPARE(comp.activeWorkspace(), ws2);
+        QVERIFY(!comp.isViewVisibleOnActiveWorkspace(vid));
+        QCOMPARE(comp.viewFrameGeometry(vid), expectedFrame);
+        QCOMPARE(wt->frameGeometry(canonicalId),
+                 QRect(expectedFrame.x, expectedFrame.y, expectedFrame.width, expectedFrame.height));
+
+        const QVariantMap inactiveGet =
+            router.invoke(QStringLiteral("windows"), QStringLiteral("get"), {expectedStable}).toMap();
+        QCOMPARE(inactiveGet.value(QStringLiteral("workspace")).toInt(), 1);
+        QCOMPARE(inactiveGet.value(QStringLiteral("width")).toInt(), expectedContent.width);
+        QCOMPARE(inactiveGet.value(QStringLiteral("height")).toInt(), expectedContent.height);
+        QCOMPARE(inactiveGet.value(QStringLiteral("frameX")).toInt(), expectedFrame.x);
+        QCOMPARE(inactiveGet.value(QStringLiteral("frameY")).toInt(), expectedFrame.y);
+        QCOMPARE(inactiveGet.value(QStringLiteral("frameWidth")).toInt(), expectedFrame.width);
+        QCOMPARE(inactiveGet.value(QStringLiteral("frameHeight")).toInt(), expectedFrame.height);
+        QVERIFY(inactiveGet.value(QStringLiteral("frameWidth")).toInt()
+                > inactiveGet.value(QStringLiteral("width")).toInt());
+        QVERIFY(inactiveGet.value(QStringLiteral("frameHeight")).toInt()
+                > inactiveGet.value(QStringLiteral("height")).toInt());
+
+        // workspaces.liveSnapshot also exposes foreignToplevelId, iconName, and SSD frame geometry for inactive
+        // windows.
+        const QVariantMap snap =
+            router.invoke(QStringLiteral("workspaces"), QStringLiteral("liveSnapshot"), {}).toMap();
+        const QVariantList snapWins = snap.value(QStringLiteral("windows")).toList();
+        QCOMPARE(snapWins.size(), 1);
+        const QVariantMap snapWin = snapWins.first().toMap();
+        QCOMPARE(snapWin.value(QStringLiteral("foreignToplevelId")).toString(), expectedForeign);
+        QCOMPARE(snapWin.value(QStringLiteral("frameX")).toInt(), expectedFrame.x);
+        QCOMPARE(snapWin.value(QStringLiteral("frameY")).toInt(), expectedFrame.y);
+        QCOMPARE(snapWin.value(QStringLiteral("frameWidth")).toInt(), expectedFrame.width);
+        QCOMPARE(snapWin.value(QStringLiteral("frameHeight")).toInt(), expectedFrame.height);
+        QVERIFY(snapWin.value(QStringLiteral("frameWidth")).toInt() > snapWin.value(QStringLiteral("width")).toInt());
+        QVERIFY(snapWin.value(QStringLiteral("frameHeight")).toInt() > snapWin.value(QStringLiteral("height")).toInt());
+
+        // Multi-workspace pin publishes VirtualDesktops; unpin and sticky clear it.
+        QVERIFY(comp.pinViewToWorkspace(vid, ws2));
+        QCoreApplication::processEvents();
+        auto meta = placement.runtime()->windowRegistry()->metadata(expectedStable);
+        QVERIFY(meta.has_value());
+        QCOMPARE(meta->virtualDesktop, 1);
+        QCOMPARE(meta->virtualDesktops, QList<int>({1, 2}));
+
+        QVERIFY(comp.setViewSticky(vid, true));
+        QCoreApplication::processEvents();
+        meta = placement.runtime()->windowRegistry()->metadata(expectedStable);
+        QVERIFY(meta.has_value());
+        QVERIFY(meta->virtualDesktops.isEmpty());
+
+        QVERIFY(comp.setViewSticky(vid, false));
+        QCoreApplication::processEvents();
+        meta = placement.runtime()->windowRegistry()->metadata(expectedStable);
+        QVERIFY(meta.has_value());
+        QCOMPARE(meta->virtualDesktops, QList<int>({1, 2}));
+
+        QVERIFY(comp.unpinViewFromWorkspace(vid, ws2));
+        QCoreApplication::processEvents();
+        meta = placement.runtime()->windowRegistry()->metadata(expectedStable);
+        QVERIFY(meta.has_value());
+        QVERIFY(meta->virtualDesktops.isEmpty());
+
+        // 4. Sole-window unmap+remap rotates stableId BEFORE focusView runs so windowFocused and WindowTracker
+        //    both observe the new correlated stableId.
+        QVERIFY(comp.activateWorkspace(ws1));
+        QCoreApplication::processEvents();
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCoreApplication::processEvents();
+        QVERIFY(!comp.views().hot(vid)->mapped);
+        QVERIFY(!comp.activeView().isValid());
+
+        focusSpy.clear();
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        xdg_surface_ack_configure(win.xdgSurf, win.lastConfigureSerial);
+        wl_surface_attach(win.surface, win.shmBuf.buffer, 0, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCoreApplication::processEvents();
+
+        const QString remappedStable = QString::fromStdString(comp.views().cold(vid)->stableId);
+        const QString remappedForeign = QString::fromStdString(std::string(comp.foreignToplevelIdForView(vid)));
+        QVERIFY(!remappedStable.isEmpty());
+        QVERIFY(remappedStable != expectedStable);
+        QCOMPARE(remappedForeign, remappedStable);
+        QVERIFY(focusSpy.count() >= 1);
+        QCOMPARE(focusSpy.last().at(0).toString(), remappedStable);
+        QCOMPARE(PhosphorIdentity::WindowId::extractInstanceId(wt->lastActiveWindowId()), remappedStable);
+        QCOMPARE(PhosphorIdentity::WindowId::extractInstanceId(placement.canonicalIdForView(vid)), remappedStable);
+
+        win.destroy();
+        client.pump(comp);
     }
 };
 

@@ -48,10 +48,90 @@ void ForeignToplevelGlobal::destroy()
 void ForeignToplevelGlobal::clearBindings()
 {
     m_activeIdentifiers.clear();
+    m_retiredStableIds.clear();
     m_wlrHandles.clear();
     m_wlrManagers.clear();
     m_extHandles.clear();
     m_extLists.clear();
+}
+
+bool ForeignToplevelGlobal::isValidProtocolIdentifier(std::string_view candidate) noexcept
+{
+    if (candidate.empty() || candidate.size() > kMaxProtocolIdentifierBytes) {
+        return false;
+    }
+    for (const char ch : candidate) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc < 0x20u || uc > 0x7Eu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ForeignToplevelGlobal::isIdentifierInUse(std::string_view candidate) const noexcept
+{
+    for (const auto& [vid, id] : m_activeIdentifiers) {
+        if (id == candidate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const std::string& ForeignToplevelGlobal::ensureIdentifierForView(ViewId viewId)
+{
+    if (const auto it = m_activeIdentifiers.find(viewId); it != m_activeIdentifiers.end()) {
+        return it->second;
+    }
+
+    const auto retiredIt = m_retiredStableIds.find(viewId);
+    const auto isRetiredForView = [&retiredIt, this](std::string_view candidate) noexcept -> bool {
+        if (retiredIt == m_retiredStableIds.end()) {
+            return false;
+        }
+        const auto& retired = retiredIt->second;
+        return std::find(retired.begin(), retired.end(), candidate) != retired.end();
+    };
+
+    std::string chosen;
+    bool usedStableId = false;
+    if (m_compositor) {
+        if (const ViewCold* const vc = m_compositor->views().cold(viewId)) {
+            const std::string_view candidate(vc->stableId);
+            if (isValidProtocolIdentifier(candidate) && !isRetiredForView(candidate) && !isIdentifierInUse(candidate)) {
+                chosen.assign(candidate);
+                usedStableId = true;
+            }
+        }
+    }
+    while (chosen.empty() || isRetiredForView(chosen) || isIdentifierInUse(chosen)) {
+        chosen = "phosphor-" + std::to_string(++m_nextIdentifier);
+        usedStableId = false;
+    }
+    if (usedStableId) {
+        m_retiredStableIds[viewId].push_back(chosen);
+    }
+    return m_activeIdentifiers.emplace(viewId, std::move(chosen)).first->second;
+}
+
+std::string_view ForeignToplevelGlobal::identifierForView(ViewId viewId) const noexcept
+{
+    const auto it = m_activeIdentifiers.find(viewId);
+    return it != m_activeIdentifiers.end() ? std::string_view(it->second) : std::string_view{};
+}
+
+ViewId ForeignToplevelGlobal::viewIdFromIdentifier(std::string_view identifier) const noexcept
+{
+    if (identifier.empty()) {
+        return {};
+    }
+    for (const auto& [vid, id] : m_activeIdentifiers) {
+        if (id == identifier) {
+            return vid;
+        }
+    }
+    return {};
 }
 
 ViewId ForeignToplevelGlobal::viewIdFromExtHandle(wl_resource* handleRes) const noexcept
@@ -75,11 +155,9 @@ void ForeignToplevelGlobal::onViewMapped(ViewId viewId)
     if (!vh || !vh->mapped || (!vh->toplevel.isValid() && !vh->isXwayland)) {
         return;
     }
-    // Per ext-foreign-toplevel-list-v1, allocate a fresh identifier for each mapped session
-    // so an identifier is never reused across unmap/remap.
-    if (m_activeIdentifiers.find(viewId) == m_activeIdentifiers.end()) {
-        m_activeIdentifiers.emplace(viewId, "phosphor-" + std::to_string(++m_nextIdentifier));
-    }
+    // Per ext-foreign-toplevel-list-v1, use the view's unique stableId when valid and unused,
+    // and never reuse a previous identifier across unmap/remap.
+    (void)ensureIdentifierForView(viewId);
     for (auto& [res, list] : m_extLists) {
         if (list && !list->stopped && list->handlesByView.find(viewId) == list->handlesByView.end()) {
             sendExtHandleCreateAndUpdate(*list, viewId);
@@ -126,38 +204,40 @@ void ForeignToplevelGlobal::onViewUpdated(ViewId viewId)
 void ForeignToplevelGlobal::onViewClosed(ViewId viewId)
 {
     m_activeIdentifiers.erase(viewId);
-    for (auto& [res, list] : m_extLists) {
-        if (!list) {
+    for (auto& [hres, hb] : m_extHandles) {
+        if (!hb || hb->closed || hb->view != viewId) {
             continue;
         }
-        const auto it = list->handlesByView.find(viewId);
-        if (it != list->handlesByView.end()) {
-            wl_resource* const hres = it->second;
-            list->handlesByView.erase(it);
-            if (const auto hit = m_extHandles.find(hres);
-                hit != m_extHandles.end() && hit->second && !hit->second->closed) {
-                hit->second->closed = true;
-                hit->second->view = ViewId{};
-                ext_foreign_toplevel_handle_v1_send_closed(hres);
+        if (const auto lit = m_extLists.find(hb->listResource); lit != m_extLists.end() && lit->second) {
+            const auto vit = lit->second->handlesByView.find(viewId);
+            if (vit != lit->second->handlesByView.end() && vit->second == hres) {
+                lit->second->handlesByView.erase(vit);
             }
         }
+        hb->closed = true;
+        hb->view = ViewId{};
+        ext_foreign_toplevel_handle_v1_send_closed(hres);
     }
-    for (auto& [res, mgr] : m_wlrManagers) {
-        if (!mgr) {
+    for (auto& [hres, hb] : m_wlrHandles) {
+        if (!hb || hb->closed || hb->view != viewId) {
             continue;
         }
-        const auto it = mgr->handlesByView.find(viewId);
-        if (it != mgr->handlesByView.end()) {
-            wl_resource* const hres = it->second;
-            mgr->handlesByView.erase(it);
-            if (const auto hit = m_wlrHandles.find(hres);
-                hit != m_wlrHandles.end() && hit->second && !hit->second->closed) {
-                hit->second->closed = true;
-                hit->second->view = ViewId{};
-                zwlr_foreign_toplevel_handle_v1_send_closed(hres);
+        if (const auto mit = m_wlrManagers.find(hb->managerResource); mit != m_wlrManagers.end() && mit->second) {
+            const auto vit = mit->second->handlesByView.find(viewId);
+            if (vit != mit->second->handlesByView.end() && vit->second == hres) {
+                mit->second->handlesByView.erase(vit);
             }
         }
+        hb->closed = true;
+        hb->view = ViewId{};
+        zwlr_foreign_toplevel_handle_v1_send_closed(hres);
     }
+}
+
+void ForeignToplevelGlobal::onViewDestroyed(ViewId viewId)
+{
+    onViewClosed(viewId);
+    m_retiredStableIds.erase(viewId);
 }
 
 void ForeignToplevelGlobal::onOutputsChanged()
@@ -232,11 +312,8 @@ void ForeignToplevelGlobal::sendExtHandleUpdate(wl_resource* handleRes, ViewId v
         return;
     }
     if (isInitial) {
-        auto idIt = m_activeIdentifiers.find(viewId);
-        if (idIt == m_activeIdentifiers.end()) {
-            idIt = m_activeIdentifiers.emplace(viewId, "phosphor-" + std::to_string(++m_nextIdentifier)).first;
-        }
-        ext_foreign_toplevel_handle_v1_send_identifier(handleRes, idIt->second.c_str());
+        const std::string& identifier = ensureIdentifierForView(viewId);
+        ext_foreign_toplevel_handle_v1_send_identifier(handleRes, identifier.c_str());
     }
     ext_foreign_toplevel_handle_v1_send_title(handleRes, vc->title.c_str());
     ext_foreign_toplevel_handle_v1_send_app_id(handleRes, vc->appId.c_str());

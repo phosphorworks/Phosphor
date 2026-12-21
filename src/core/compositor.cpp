@@ -3043,6 +3043,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             }
                         }
                     }
+                    prepareViewStableIdForMap(tl->view);
                     if (!m_input.activeView().isValid()) {
                         focusView(tl->view);
                     }
@@ -4275,7 +4276,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
             }
         }
     }
-    m_foreignToplevel.onViewClosed(viewId);
+    m_foreignToplevel.onViewDestroyed(viewId);
     m_extImageCopyCapture.onViewClosed(viewId);
     if (m_placementObserver.onViewDestroyed) {
         m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
@@ -9716,6 +9717,19 @@ bool Compositor::isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept
     return isViewOnWorkspace(viewId, activeWs);
 }
 
+void Compositor::prepareViewStableIdForMap(ViewId viewId)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    ViewCold* const vc = m_views.cold(viewId);
+    if (!vh || !vc) {
+        return;
+    }
+    if (vc->mapGeneration > 0 || vc->stableId.empty()) {
+        vc->stableId = (vh->isXwayland ? "x11-" : "phosphor-view-") + std::to_string(m_nextStableViewId++);
+    }
+    ++vc->mapGeneration;
+}
+
 void Compositor::syncViewVisibility(ViewId viewId)
 {
     const ViewHot* const vh = m_views.hot(viewId);
@@ -12608,6 +12622,7 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
     }
 
     if (mapped && !wasMapped) {
+        prepareViewStableIdForMap(viewId);
         if (!m_input.activeView().isValid()) {
             focusView(viewId);
         }
@@ -12652,6 +12667,7 @@ void Compositor::destroyXwaylandView(ViewId viewId)
     }
     detachXwaylandViewSurface(viewId);
     clearViewEffects(viewId);
+    m_foreignToplevel.onViewDestroyed(viewId);
     if (m_placementObserver.onViewDestroyed) {
         m_placementObserver.onViewDestroyed(m_placementObserver.userData, viewId);
     }

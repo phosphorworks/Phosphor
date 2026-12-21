@@ -2157,19 +2157,27 @@ ViewId PlacementController::resolveViewByWindowId(const QString& windowId) const
         return {};
     }
     const QByteArray utf8 = windowId.toUtf8();
-    const ViewId direct =
-        m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    const std::string_view utf8View(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    const ViewId direct = m_compositor->viewIdFromStableId(utf8View);
     if (direct.isValid()) {
         return direct;
+    }
+    const ViewId directForeign = m_compositor->viewIdFromForeignIdentifier(utf8View);
+    if (directForeign.isValid()) {
+        return directForeign;
     }
     // Also tolerate composite "appId|stableId" keys emitted by WindowTracker.
     const qsizetype pipe = windowId.lastIndexOf(QLatin1Char('|'));
     if (pipe >= 0 && pipe + 1 < windowId.size()) {
         const QByteArray suffix = windowId.mid(pipe + 1).toUtf8();
-        const ViewId bySuffix = m_compositor->viewIdFromStableId(
-            std::string_view(suffix.constData(), static_cast<std::size_t>(suffix.size())));
+        const std::string_view suffixView(suffix.constData(), static_cast<std::size_t>(suffix.size()));
+        const ViewId bySuffix = m_compositor->viewIdFromStableId(suffixView);
         if (bySuffix.isValid()) {
             return bySuffix;
+        }
+        const ViewId bySuffixForeign = m_compositor->viewIdFromForeignIdentifier(suffixView);
+        if (bySuffixForeign.isValid()) {
+            return bySuffixForeign;
         }
     }
     bool ok = false;
@@ -2539,6 +2547,23 @@ void PlacementController::publishViewMetadata(ViewId id)
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Height), frame.height);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionX), frame.x);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionY), frame.y);
+        const std::vector<WorkspaceId> viewWs = m_compositor->viewWorkspaces(id);
+        if (!vh->sticky && wsPos > 0 && viewWs.size() >= 2) {
+            QVariantList desktopPositions;
+            desktopPositions.reserve(static_cast<qsizetype>(viewWs.size()));
+            desktopPositions.append(desktopNumber);
+            for (const WorkspaceId wid : viewWs) {
+                const std::uint32_t pos = m_compositor->workspacePosition(wid);
+                const int num = pos > 0 ? static_cast<int>(pos) : 0;
+                if (num > 0 && !desktopPositions.contains(num)) {
+                    desktopPositions.append(num);
+                }
+            }
+            if (desktopPositions.size() >= 2) {
+                extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::VirtualDesktops),
+                                desktopPositions);
+            }
+        }
         const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
         wt->setWindowMetadata(stableId, appId, appId, title, QString(), 0, desktopNumber, QString(),
                               isEffectiveDialog ? 1 : 0, extended);
