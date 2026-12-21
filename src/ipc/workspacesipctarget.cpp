@@ -82,16 +82,30 @@ ViewId WorkspacesIpcTarget::resolveView(const QString& windowId) const noexcept
         return {};
     }
     if (m_placement) {
-        const ViewId vid = m_placement->resolveViewByWindowId(windowId);
-        if (vid.isValid()) {
-            return vid;
-        }
+        return m_placement->resolveViewByWindowId(windowId);
     }
     const QByteArray utf8 = windowId.toUtf8();
-    const ViewId byStable =
-        m_compositor->viewIdFromStableId(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    const std::string_view utf8View(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    const ViewId byStable = m_compositor->viewIdFromStableId(utf8View);
     if (byStable.isValid()) {
         return byStable;
+    }
+    const ViewId byForeign = m_compositor->viewIdFromForeignIdentifier(utf8View);
+    if (byForeign.isValid()) {
+        return byForeign;
+    }
+    const qsizetype pipe = windowId.lastIndexOf(QLatin1Char('|'));
+    if (pipe >= 0 && pipe + 1 < windowId.size()) {
+        const QByteArray suffix = windowId.mid(pipe + 1).toUtf8();
+        const std::string_view suffixView(suffix.constData(), static_cast<std::size_t>(suffix.size()));
+        const ViewId bySuffix = m_compositor->viewIdFromStableId(suffixView);
+        if (bySuffix.isValid()) {
+            return bySuffix;
+        }
+        const ViewId bySuffixForeign = m_compositor->viewIdFromForeignIdentifier(suffixView);
+        if (bySuffixForeign.isValid()) {
+            return bySuffixForeign;
+        }
     }
     bool ok = false;
     const quint64 raw = windowId.toULongLong(&ok);
@@ -651,11 +665,17 @@ QVariantMap WorkspacesIpcTarget::liveSnapshot()
                 }
             }
         }
+        const XdgToplevelCold* const tlc = m_compositor->xdgToplevels().cold(vh->toplevel);
+        const RectI frame = m_compositor->viewFrameGeometry(vid);
         windowsList.append(QVariantMap{
             {QStringLiteral("id"), QString::number(vid.raw)},
             {QStringLiteral("stableId"), toQString(vc->stableId)},
+            {QStringLiteral("foreignToplevelId"), toQString(m_compositor->foreignToplevelIdForView(vid))},
             {QStringLiteral("appId"), toQString(vc->appId)},
             {QStringLiteral("title"), toQString(vc->title)},
+            {QStringLiteral("iconName"), tlc ? toQString(tlc->icon.name) : QString()},
+            {QStringLiteral("hasIconBuffer"), tlc ? !tlc->icon.buffers.empty() : false},
+            {QStringLiteral("iconRevision"), static_cast<qulonglong>(vh->iconRevision)},
             {QStringLiteral("output"), outName},
             {QStringLiteral("workspace"), wsNum},
             {QStringLiteral("focused"), m_compositor->activeView() == vid},
@@ -671,6 +691,10 @@ QVariantMap WorkspacesIpcTarget::liveSnapshot()
             {QStringLiteral("y"), vh->geometry.y},
             {QStringLiteral("width"), vh->geometry.width},
             {QStringLiteral("height"), vh->geometry.height},
+            {QStringLiteral("frameX"), frame.x},
+            {QStringLiteral("frameY"), frame.y},
+            {QStringLiteral("frameWidth"), frame.width},
+            {QStringLiteral("frameHeight"), frame.height},
         });
     }
 

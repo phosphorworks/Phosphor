@@ -39,6 +39,7 @@ public:
     ~WindowsIpcTarget() override = default;
 
     Q_INVOKABLE QVariantList list();
+    Q_INVOKABLE QVariantMap get(const QString& windowId);
     Q_INVOKABLE bool focus(const QString& windowId);
     Q_INVOKABLE bool focusDirection(const QString& direction);
     Q_INVOKABLE bool close(const QString& windowId);

@@ -17,6 +17,7 @@
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
 #include <wayland-client.h>
+#include <wayland-server-core.h>
 
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "primary-selection-unstable-v1-client-protocol.h"
@@ -43,10 +44,12 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace Phosphor;
@@ -1408,6 +1411,11 @@ private Q_SLOTS:
         QVERIFY(tr.extHandle != nullptr);
         QVERIFY(tr.wlrHandle != nullptr);
         QVERIFY(!tr.extId.empty());
+        QCOMPARE(comp.views().ids().size(), std::size_t{1});
+        const ViewId mappedView = comp.views().ids().front();
+        QCOMPARE(tr.extId, comp.views().cold(mappedView)->stableId);
+        QCOMPARE(comp.foreignToplevelIdForView(mappedView), std::string_view(tr.extId));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(tr.extId), mappedView);
         QCOMPARE(tr.extTitle, std::string("Terminal"));
         QCOMPARE(tr.extAppId, std::string("org.phosphor.afterglow"));
         QCOMPARE(tr.wlrTitle, std::string("Terminal"));
@@ -1466,6 +1474,9 @@ private Q_SLOTS:
         QVERIFY(tr.extHandle != nullptr);
         QVERIFY(!tr.extId.empty());
         QVERIFY(tr.extId != firstExtId);
+        QCOMPARE(tr.extId, comp.views().cold(mappedView)->stableId);
+        QCOMPARE(comp.foreignToplevelIdForView(mappedView), std::string_view(tr.extId));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(tr.extId), mappedView);
 
         // Stop both managers cleanly.
         ext_foreign_toplevel_list_v1_stop(rb.extList);
@@ -2122,6 +2133,330 @@ private Q_SLOTS:
         QVERIFY(renderer.captureOutput(comp, outId, img));
         const QRgb restoredPx = img.pixel(50, 50);
         QVERIFY(qRed(restoredPx) > 240 && qGreen(restoredPx) > 240 && qBlue(restoredPx) > 240);
+    }
+
+    void testForeignToplevelIdentifierCorrelationAndFallback()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs = {OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p7b-idcorr"));
+        auto cleanupComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        ClientConn app;
+        ClientConn observerA;
+        ClientConn observerB;
+        QVERIFY(app.connect(comp.display().socketName()));
+        QVERIFY(observerA.connect(comp.display().socketName()));
+        QVERIFY(observerB.connect(comp.display().socketName()));
+        pump(comp, {&app, &observerA, &observerB});
+
+        struct HandleRecord
+        {
+            ext_foreign_toplevel_handle_v1* handle = nullptr;
+            std::string identifier;
+            std::string title;
+            std::string appId;
+            int identifierEvents = 0;
+            bool closed = false;
+        };
+        struct ObserverState
+        {
+            ext_foreign_toplevel_list_v1* list = nullptr;
+            std::vector<std::unique_ptr<HandleRecord>> records;
+        };
+
+        static const ext_foreign_toplevel_handle_v1_listener kHandleL = {
+            .closed =
+                [](void* d, ext_foreign_toplevel_handle_v1*) {
+                    static_cast<HandleRecord*>(d)->closed = true;
+                },
+            .done = [](void*, ext_foreign_toplevel_handle_v1*) { },
+            .title =
+                [](void* d, ext_foreign_toplevel_handle_v1*, const char* t) {
+                    static_cast<HandleRecord*>(d)->title = t ? t : "";
+                },
+            .app_id =
+                [](void* d, ext_foreign_toplevel_handle_v1*, const char* a) {
+                    static_cast<HandleRecord*>(d)->appId = a ? a : "";
+                },
+            .identifier =
+                [](void* d, ext_foreign_toplevel_handle_v1*, const char* i) {
+                    auto* rec = static_cast<HandleRecord*>(d);
+                    rec->identifier = i ? i : "";
+                    ++rec->identifierEvents;
+                },
+        };
+        static const ext_foreign_toplevel_list_v1_listener kListL = {
+            .toplevel =
+                [](void* d, ext_foreign_toplevel_list_v1*, ext_foreign_toplevel_handle_v1* h) {
+                    auto* st = static_cast<ObserverState*>(d);
+                    auto rec = std::make_unique<HandleRecord>();
+                    rec->handle = h;
+                    HandleRecord* raw = rec.get();
+                    st->records.push_back(std::move(rec));
+                    ext_foreign_toplevel_handle_v1_add_listener(h, &kHandleL, raw);
+                },
+            .finished = [](void*, ext_foreign_toplevel_list_v1*) { },
+        };
+
+        auto bindExtList = [&](ClientConn& client, ObserverState& st) -> wl_registry* {
+            wl_registry* reg = wl_display_get_registry(client.dpy);
+            static const wl_registry_listener kRegL = {
+                .global =
+                    [](void* d, wl_registry* r, std::uint32_t name, const char* iface, std::uint32_t) {
+                        if (std::string_view(iface) == ext_foreign_toplevel_list_v1_interface.name) {
+                            auto* obs = static_cast<ObserverState*>(d);
+                            obs->list = static_cast<ext_foreign_toplevel_list_v1*>(
+                                wl_registry_bind(r, name, &ext_foreign_toplevel_list_v1_interface, 1));
+                            ext_foreign_toplevel_list_v1_add_listener(obs->list, &kListL, obs);
+                        }
+                    },
+                .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+            };
+            wl_registry_add_listener(reg, &kRegL, &st);
+            return reg;
+        };
+
+        ObserverState obsA;
+        ObserverState obsB;
+        wl_registry* regA = bindExtList(observerA, obsA);
+        wl_registry* regB = nullptr;
+        auto cleanupObservers = qScopeGuard([&]() {
+            for (auto& rec : obsA.records) {
+                if (rec && rec->handle) {
+                    ext_foreign_toplevel_handle_v1_destroy(rec->handle);
+                }
+            }
+            for (auto& rec : obsB.records) {
+                if (rec && rec->handle) {
+                    ext_foreign_toplevel_handle_v1_destroy(rec->handle);
+                }
+            }
+            if (obsA.list) {
+                ext_foreign_toplevel_list_v1_destroy(obsA.list);
+            }
+            if (obsB.list) {
+                ext_foreign_toplevel_list_v1_destroy(obsB.list);
+            }
+            if (regA) {
+                wl_registry_destroy(regA);
+            }
+            if (regB) {
+                wl_registry_destroy(regB);
+            }
+        });
+        pump(comp, {&app, &observerA, &observerB});
+        QVERIFY(obsA.list != nullptr);
+
+        // 1. Wayland toplevel gets its exact stableId ("phosphor-view-N"), immutable across updates.
+        ToplevelClient wlWin;
+        wlWin.create(app);
+        xdg_toplevel_set_title(wlWin.toplevel, "Wayland App");
+        xdg_toplevel_set_app_id(wlWin.toplevel, "org.example.wl");
+        wl_surface_commit(wlWin.surface);
+        pump(comp, {&app, &observerA, &observerB});
+
+        ShmBuf buf;
+        QVERIFY(buf.create(app.shm, 320, 240));
+        xdg_surface_ack_configure(wlWin.xdgSurf, wlWin.configuredSerial);
+        wl_surface_attach(wlWin.surface, buf.buffer, 0, 0);
+        wl_surface_commit(wlWin.surface);
+        pump(comp, {&app, &observerA, &observerB});
+
+        QCOMPARE(obsA.records.size(), std::size_t{1});
+        const ViewId wlView = comp.views().ids().front();
+        const std::string wlStableId = comp.views().cold(wlView)->stableId;
+        QVERIFY(wlStableId.starts_with("phosphor-view-"));
+        QCOMPARE(obsA.records[0]->identifier, wlStableId);
+        QCOMPARE(obsA.records[0]->identifierEvents, 1);
+        QCOMPARE(comp.foreignToplevelIdForView(wlView), std::string_view(wlStableId));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(wlStableId), wlView);
+
+        // Metadata update must not re-emit identifier or change it.
+        xdg_toplevel_set_title(wlWin.toplevel, "Wayland App Updated");
+        wl_surface_commit(wlWin.surface);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(obsA.records[0]->title, std::string("Wayland App Updated"));
+        QCOMPARE(obsA.records[0]->identifier, wlStableId);
+        QCOMPARE(obsA.records[0]->identifierEvents, 1);
+
+        // 2. XWayland view gets its exact stableId ("x11-N"), and remapping rotates both stableId and identifier.
+        const ViewId x11View =
+            comp.createXwaylandView(SurfaceId{}, RectI{40, 40, 300, 200}, "X11 App", "x11.app", ViewSizeHints{});
+        QVERIFY(x11View.isValid());
+        const std::string x11InitialStable = comp.views().cold(x11View)->stableId;
+        QVERIFY(x11InitialStable.starts_with("x11-"));
+        comp.setXwaylandViewMapped(x11View, true);
+        pump(comp, {&app, &observerA, &observerB});
+
+        QCOMPARE(obsA.records.size(), std::size_t{2});
+        QCOMPARE(obsA.records[1]->identifier, x11InitialStable);
+        QCOMPARE(comp.foreignToplevelIdForView(x11View), std::string_view(x11InitialStable));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(x11InitialStable), x11View);
+
+        // Late-binding observerB receives the exact same identifiers for both mapped views.
+        regB = bindExtList(observerB, obsB);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(obsB.records.size(), std::size_t{2});
+        std::vector<std::string> obsBIds = {obsB.records[0]->identifier, obsB.records[1]->identifier};
+        QVERIFY(std::find(obsBIds.begin(), obsBIds.end(), wlStableId) != obsBIds.end());
+        QVERIFY(std::find(obsBIds.begin(), obsBIds.end(), x11InitialStable) != obsBIds.end());
+
+        // Unmap and remap XWayland view -> rotated stableId and distinct identifier.
+        comp.setXwaylandViewMapped(x11View, false);
+        pump(comp, {&app, &observerA, &observerB});
+        QVERIFY(obsA.records[1]->closed);
+        QVERIFY(comp.foreignToplevelIdForView(x11View).empty());
+        QVERIFY(!comp.viewIdFromForeignIdentifier(x11InitialStable).isValid());
+
+        comp.setXwaylandViewMapped(x11View, true);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(obsA.records.size(), std::size_t{3});
+        const std::string x11RemappedStable = comp.views().cold(x11View)->stableId;
+        QVERIFY(x11RemappedStable != x11InitialStable);
+        QVERIFY(x11RemappedStable.starts_with("x11-"));
+        QCOMPARE(obsA.records[2]->identifier, x11RemappedStable);
+        QCOMPARE(comp.foreignToplevelIdForView(x11View), std::string_view(x11RemappedStable));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(x11RemappedStable), x11View);
+        QVERIFY(!comp.viewIdFromForeignIdentifier(x11InitialStable).isValid());
+
+        // 3. Fallback when stableId violates protocol constraints (> 32 bytes, non-ASCII/control, or colliding).
+        const ViewId badView =
+            comp.createXwaylandView(SurfaceId{}, RectI{80, 80, 200, 150}, "Bad ID", "bad.id", ViewSizeHints{});
+        QVERIFY(badView.isValid());
+        comp.views().cold(badView)->stableId = std::string(40, 'a'); // Exceeds 32-byte protocol limit.
+        comp.setXwaylandViewMapped(badView, true);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(obsA.records.size(), std::size_t{4});
+        const std::string fallbackLong = obsA.records[3]->identifier;
+        QVERIFY(!fallbackLong.empty());
+        QVERIFY(fallbackLong.size() <= ForeignToplevelGlobal::kMaxProtocolIdentifierBytes);
+        QVERIFY(fallbackLong.starts_with("phosphor-"));
+        QCOMPARE(comp.foreignToplevelIdForView(badView), std::string_view(fallbackLong));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(fallbackLong), badView);
+
+        // Non-ASCII and control-byte stableIds also fall back cleanly.
+        const ViewId nonAsciiView =
+            comp.createXwaylandView(SurfaceId{}, RectI{90, 90, 200, 150}, "NonAscii", "nonascii.id", ViewSizeHints{});
+        QVERIFY(nonAsciiView.isValid());
+        comp.views().cold(nonAsciiView)->stableId = "bad-\xC3\xA9";
+        comp.setXwaylandViewMapped(nonAsciiView, true);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(obsA.records.size(), std::size_t{5});
+        const std::string fallbackNonAscii = obsA.records[4]->identifier;
+        QVERIFY(!fallbackNonAscii.empty());
+        QVERIFY(fallbackNonAscii.starts_with("phosphor-"));
+        QCOMPARE(comp.foreignToplevelIdForView(nonAsciiView), std::string_view(fallbackNonAscii));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(fallbackNonAscii), nonAsciiView);
+
+        const ViewId ctrlByteView =
+            comp.createXwaylandView(SurfaceId{}, RectI{100, 100, 200, 150}, "CtrlByte", "ctrl.id", ViewSizeHints{});
+        QVERIFY(ctrlByteView.isValid());
+        comp.views().cold(ctrlByteView)->stableId = std::string("bad\x01id", 6);
+        comp.setXwaylandViewMapped(ctrlByteView, true);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(obsA.records.size(), std::size_t{6});
+        const std::string fallbackCtrl = obsA.records[5]->identifier;
+        QVERIFY(!fallbackCtrl.empty());
+        QVERIFY(fallbackCtrl.starts_with("phosphor-"));
+        QCOMPARE(comp.foreignToplevelIdForView(ctrlByteView), std::string_view(fallbackCtrl));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(fallbackCtrl), ctrlByteView);
+
+        // Colliding stableId with an already-active view also falls back cleanly to a unique identifier.
+        const ViewId collideView =
+            comp.createXwaylandView(SurfaceId{}, RectI{120, 120, 200, 150}, "Collide", "collide.id", ViewSizeHints{});
+        QVERIFY(collideView.isValid());
+        comp.views().cold(collideView)->stableId = wlStableId;
+        comp.setXwaylandViewMapped(collideView, true);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(obsA.records.size(), std::size_t{7});
+        const std::string fallbackCollide = obsA.records[6]->identifier;
+        QVERIFY(!fallbackCollide.empty());
+        QVERIFY(fallbackCollide != wlStableId);
+        QVERIFY(fallbackCollide != fallbackLong);
+        QVERIFY(fallbackCollide != fallbackNonAscii);
+        QVERIFY(fallbackCollide != fallbackCtrl);
+        QVERIFY(fallbackCollide.starts_with("phosphor-"));
+        QCOMPARE(comp.foreignToplevelIdForView(collideView), std::string_view(fallbackCollide));
+        QCOMPARE(comp.viewIdFromForeignIdentifier(fallbackCollide), collideView);
+        QCOMPARE(comp.viewIdFromForeignIdentifier(wlStableId), wlView);
+
+        // 4. Unrotated custom stableId across 2+ remaps never reuses the retired stableId.
+        const ViewId repeatView =
+            comp.createXwaylandView(SurfaceId{}, RectI{140, 140, 200, 150}, "Repeat", "repeat.id", ViewSizeHints{});
+        QVERIFY(repeatView.isValid());
+        comp.views().cold(repeatView)->stableId = "custom-repeat-id";
+        comp.setXwaylandViewMapped(repeatView, true);
+        pump(comp, {&app, &observerA, &observerB});
+        QCOMPARE(comp.foreignToplevelIdForView(repeatView), std::string_view("custom-repeat-id"));
+
+        comp.foreignToplevel().onViewClosed(repeatView);
+        comp.foreignToplevel().onViewMapped(repeatView);
+        const std::string repeatMap2(comp.foreignToplevelIdForView(repeatView));
+        QVERIFY(repeatMap2 != "custom-repeat-id");
+        QVERIFY(repeatMap2.starts_with("phosphor-"));
+
+        comp.foreignToplevel().onViewClosed(repeatView);
+        comp.foreignToplevel().onViewMapped(repeatView);
+        const std::string repeatMap3(comp.foreignToplevelIdForView(repeatView));
+        QVERIFY(repeatMap3 != "custom-repeat-id");
+        QVERIFY(repeatMap3 != repeatMap2);
+        QVERIFY(repeatMap3.starts_with("phosphor-"));
+
+        // 5. Detached ext_foreign_toplevel_handle_v1 (parent ext_foreign_toplevel_list_v1 destroyed) still
+        //    receives closed and stops resolving when the view unmaps/destroys.
+        HandleRecord* detachedRec = nullptr;
+        for (auto& rec : obsB.records) {
+            if (rec && rec->identifier == wlStableId) {
+                detachedRec = rec.get();
+                break;
+            }
+        }
+        QVERIFY(detachedRec != nullptr);
+        QVERIFY(!detachedRec->closed);
+        ext_foreign_toplevel_list_v1_destroy(obsB.list);
+        obsB.list = nullptr;
+        pump(comp, {&app, &observerA, &observerB});
+        QVERIFY(!detachedRec->closed);
+
+        // Locate the server-side wl_resource for the detached handle and verify it resolves while mapped.
+        wl_resource* detachedServerRes = nullptr;
+        const std::uint32_t detachedObjId = wl_proxy_get_id(reinterpret_cast<wl_proxy*>(detachedRec->handle));
+        wl_list* clientList = wl_display_get_client_list(comp.display().wlDisplay());
+        wl_client* clientIter = nullptr;
+        wl_client_for_each(clientIter, clientList)
+        {
+            if (wl_resource* const candidate = wl_client_get_object(clientIter, detachedObjId)) {
+                if (comp.foreignToplevel().viewIdFromExtHandle(candidate) == wlView) {
+                    detachedServerRes = candidate;
+                    break;
+                }
+            }
+        }
+        QVERIFY(detachedServerRes != nullptr);
+        QCOMPARE(comp.foreignToplevel().viewIdFromExtHandle(detachedServerRes), wlView);
+
+        // Unmap the Wayland view -> detached handle must receive closed and stop resolving in viewIdFromExtHandle.
+        wl_surface_attach(wlWin.surface, nullptr, 0, 0);
+        wl_surface_commit(wlWin.surface);
+        pump(comp, {&app, &observerA, &observerB});
+        QVERIFY(detachedRec->closed);
+        QVERIFY(!comp.foreignToplevel().viewIdFromExtHandle(detachedServerRes).isValid());
+        QVERIFY(comp.foreignToplevelIdForView(wlView).empty());
+        QVERIFY(!comp.viewIdFromForeignIdentifier(wlStableId).isValid());
+
+        comp.destroyXwaylandView(repeatView);
+        comp.destroyXwaylandView(collideView);
+        comp.destroyXwaylandView(ctrlByteView);
+        comp.destroyXwaylandView(nonAsciiView);
+        comp.destroyXwaylandView(badView);
+        comp.destroyXwaylandView(x11View);
+        pump(comp, {&app, &observerA, &observerB});
     }
 };
 

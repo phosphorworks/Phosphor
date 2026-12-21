@@ -703,6 +703,7 @@ struct ViewCold
     std::string stableId;
     std::string title;
     std::string appId;
+    std::uint32_t mapGeneration = 0; ///< Incremented on each map transition so remaps rotate stableId
     std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
     std::vector<std::string> tags; ///< Sorted normalized multi-tag labels assigned to this view (workspace#106)
 };
@@ -1023,6 +1024,16 @@ public:
     [[nodiscard]] ViewId viewIdFromForeignToplevelHandle(wl_resource* handleRes) const noexcept
     {
         return m_foreignToplevel.viewIdFromExtHandle(handleRes);
+    }
+
+    [[nodiscard]] std::string_view foreignToplevelIdForView(ViewId id) const noexcept
+    {
+        return m_foreignToplevel.identifierForView(id);
+    }
+
+    [[nodiscard]] ViewId viewIdFromForeignIdentifier(std::string_view identifier) const noexcept
+    {
+        return m_foreignToplevel.viewIdFromIdentifier(identifier);
     }
 
     void setSurfacePendingTearingHint(SurfaceId surfaceId, TearingHint hint);
@@ -2613,6 +2624,7 @@ private:
     void flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput = {});
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
+    void prepareViewStableIdForMap(ViewId viewId);
     bool syncToplevelDialogFloating(XdgToplevelId toplevelId);
     void setViewContentClipped(ViewHot& vh, bool clipped);
     void dispatchInteractiveResizeGeometry(const RectI& geometry);
