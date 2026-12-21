@@ -860,6 +860,20 @@ struct XwaylandHooks
     void (*onOutputsChanged)(void* userData) = nullptr;
 };
 
+enum class CaptureDmabufResult : std::uint8_t {
+    Ok = 0,
+    BufferConstraints = 1,
+    Failed = 2,
+};
+
+struct ImageCaptureDmabufRedaction
+{
+    bool fullBlackout = false;
+    bool blur = false;
+    const RectI* rects = nullptr;
+    std::size_t rectCount = 0;
+};
+
 struct ImageCaptureHooks
 {
     void* userData = nullptr;
@@ -869,6 +883,14 @@ struct ImageCaptureHooks
                             std::int32_t height, std::int32_t dstStride) = nullptr;
     bool (*captureCursorRgba)(void* userData, std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
                               std::int32_t dstStride) = nullptr;
+    CaptureDmabufResult (*captureOutputDmabuf)(void* userData, OutputId outputId, bool paintCursors, BufferId dstBuffer,
+                                               const ClientDmabufDesc& dstDesc,
+                                               const ImageCaptureDmabufRedaction& redaction) = nullptr;
+    CaptureDmabufResult (*captureViewDmabuf)(void* userData, ViewId viewId, BufferId dstBuffer,
+                                             const ClientDmabufDesc& dstDesc,
+                                             const ImageCaptureDmabufRedaction& redaction) = nullptr;
+    CaptureDmabufResult (*captureCursorDmabuf)(void* userData, BufferId dstBuffer,
+                                               const ClientDmabufDesc& dstDesc) = nullptr;
 };
 
 struct DisplayPolicyObserver
@@ -957,14 +979,30 @@ public:
         m_displayPolicyObserver = observer;
     }
 
-    void setImageCaptureHooks(const ImageCaptureHooks& hooks) noexcept
+    void setImageCaptureHooks(const ImageCaptureHooks& hooks)
     {
         m_imageCaptureHooks = hooks;
+        m_extImageCopyCapture.onCaptureHooksChanged();
     }
 
     [[nodiscard]] const ImageCaptureHooks& imageCaptureHooks() const noexcept
     {
         return m_imageCaptureHooks;
+    }
+
+    void setImageCaptureDmabufConfig(dev_t deviceId, std::vector<DrmFormatModifier> formats)
+    {
+        m_extImageCopyCapture.setDmabufConfig(deviceId, std::move(formats));
+    }
+
+    [[nodiscard]] dev_t imageCaptureDmabufDevice() const noexcept
+    {
+        return m_extImageCopyCapture.dmabufDevice();
+    }
+
+    [[nodiscard]] const std::vector<DrmFormatModifier>& imageCaptureDmabufFormats() const noexcept
+    {
+        return m_extImageCopyCapture.dmabufFormats();
     }
 
     [[nodiscard]] bool hasPendingImageCaptures() const noexcept

@@ -32,6 +32,8 @@
 namespace Phosphor {
 
 class Compositor;
+enum class CaptureDmabufResult : std::uint8_t;
+struct ImageCaptureDmabufRedaction;
 
 /// What the renderer holds on the GPU, by owner. The bytes are an estimate from size and format, so they
 /// leave out row padding and mip levels. Client buffers belong to the clients and count as imports only.
@@ -77,6 +79,7 @@ struct RendererStats
     std::uint64_t overlayPlaneFrames = 0;
     std::uint64_t secondaryGpuBlitFrames = 0;
     std::uint64_t framesDeferredGpuBusy = 0;
+    std::uint64_t dmabufCaptures = 0;
 };
 
 /**
@@ -653,6 +656,25 @@ private:
                                       std::int32_t height, std::int32_t dstStride);
     static bool handleCaptureCursorRgba(void* userData, std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
                                         std::int32_t dstStride);
+    static CaptureDmabufResult handleCaptureOutputDmabuf(void* userData, OutputId outputId, bool paintCursors,
+                                                         BufferId dstBuffer, const ClientDmabufDesc& dstDesc,
+                                                         const ImageCaptureDmabufRedaction& redaction);
+    static CaptureDmabufResult handleCaptureViewDmabuf(void* userData, ViewId viewId, BufferId dstBuffer,
+                                                       const ClientDmabufDesc& dstDesc,
+                                                       const ImageCaptureDmabufRedaction& redaction);
+    static CaptureDmabufResult handleCaptureCursorDmabuf(void* userData, BufferId dstBuffer,
+                                                         const ClientDmabufDesc& dstDesc);
+    [[nodiscard]] CaptureDmabufResult blitTextureToCaptureDmabuf(
+        QRhiTexture* srcTex, bool swizzleSrcRb, BufferId dstBuffer, const ClientDmabufDesc& dstDesc,
+        const ImageCaptureDmabufRedaction& redaction, QuadFormatFlags extraFormatFlags = QuadFormatFlags::None,
+        std::int32_t bufferTransform = 0, const QColor* solidClearOverride = nullptr, bool srcIsFramebuffer = true);
+    [[nodiscard]] PooledRenderTarget* renderOutputOffscreenToTarget(Compositor& compositor, OutputId outputId,
+                                                                    bool paintCursors, std::int32_t width,
+                                                                    std::int32_t height,
+                                                                    QRhiReadbackResult* optionalReadback);
+    [[nodiscard]] PooledRenderTarget* renderViewOffscreenToTarget(Compositor& compositor, ViewId viewId,
+                                                                  std::int32_t width, std::int32_t height,
+                                                                  QRhiReadbackResult* optionalReadback);
     /// Read @p texture (RGBA8, BGRA8 or RGB10A2) back into RGBA8888 at @p dstRgba, top row first. @p swizzle10Rb
     /// swaps red and blue of an RGB10A2 texture that holds an XRGB2101010 or ARGB2101010 buffer.
     [[nodiscard]] bool readbackTextureToRgba(QRhiTexture* texture, std::uint8_t* dstRgba, std::int32_t width,

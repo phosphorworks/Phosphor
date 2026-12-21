@@ -851,7 +851,7 @@ bool DmabufSwapchain::prepareSlotForRender(GpuDevice& device, Slot& slot)
 #endif
         barrier.srcAccessMask = 0;
         barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-            | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
@@ -860,8 +860,9 @@ bool DmabufSwapchain::prepareSlotForRender(GpuDevice& device, Slot& slot)
         barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
         m_vk.cmdPipelineBarrier(slot.acquireCmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                                nullptr, 0, nullptr, 1, &barrier);
+                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+                                    | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                0, 0, nullptr, 0, nullptr, 1, &barrier);
         if (m_vk.endCmdBuf(slot.acquireCmdBuf) != VK_SUCCESS) {
             return false;
         }
@@ -937,7 +938,8 @@ bool DmabufSwapchain::exportSlotAfterRender(GpuDevice& device, Slot& slot, int& 
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     m_vk.cmdPipelineBarrier(slot.exportCmdBuf,
-                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+                                | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     if (m_vk.endCmdBuf(slot.exportCmdBuf) != VK_SUCCESS) {
         return false;
@@ -1024,6 +1026,40 @@ const DmabufSwapchain::Slot* DmabufSwapchain::lastPresented() const noexcept
         return nullptr;
     }
     return &m_slots[m_lastPresented];
+}
+
+QRhiTexture* DmabufSwapchain::acquireLastPresentedForSample(GpuDevice& device, bool& outWasForeign)
+{
+    outWasForeign = false;
+    if (!isValid() || !m_hasPresented || !device.rhi()) {
+        return nullptr;
+    }
+    Slot& slot = m_slots[m_lastPresented];
+    if (!slot.texture) {
+        return nullptr;
+    }
+    const bool wasForeign = slot.exportedToForeign;
+    if (!waitForSlotReadyBlocking(slot)) {
+        return nullptr;
+    }
+    if (wasForeign && !prepareSlotForRender(device, slot)) {
+        return nullptr;
+    }
+    outWasForeign = wasForeign;
+    return slot.texture.get();
+}
+
+void DmabufSwapchain::releaseLastPresentedAfterSample(GpuDevice& device, bool wasForeign)
+{
+    if (!wasForeign || !isValid() || !m_hasPresented) {
+        return;
+    }
+    Slot& slot = m_slots[m_lastPresented];
+    int syncFd = -1;
+    if (exportSlotAfterRender(device, slot, syncFd) && syncFd >= 0) {
+        (void)waitSyncFile(syncFd, 1000);
+        ::close(syncFd);
+    }
 }
 
 bool DmabufSwapchain::readbackLastPresented(GpuDevice& device, QImage& outImage)

@@ -458,10 +458,14 @@ void Renderer::attachCompositor(Compositor& compositor)
         &Renderer::handleCaptureOutputRgba,
         &Renderer::handleCaptureViewRgba,
         &Renderer::handleCaptureCursorRgba,
+        &Renderer::handleCaptureOutputDmabuf,
+        &Renderer::handleCaptureViewDmabuf,
+        &Renderer::handleCaptureCursorDmabuf,
     };
     compositor.setImageCaptureHooks(captureHooks);
 
     if (!m_dmabufPool.isInitialized()) {
+        compositor.setImageCaptureDmabufConfig(0, {});
         return;
     }
     const auto formats = m_dmabufPool.queryImportableFormats();
@@ -474,11 +478,21 @@ void Renderer::attachCompositor(Compositor& compositor)
         &Renderer::handleQueueDmabufRelease,
     };
     compositor.setDmabufConfig(m_device->capabilities().drmRenderNodeDev, renderPath, formats, hooks);
+
+    const dev_t captureDev = m_device->capabilities().drmRenderNodeDev != 0
+        ? m_device->capabilities().drmRenderNodeDev
+        : m_device->capabilities().drmPrimaryNodeDev;
+    if (captureDev != 0) {
+        compositor.setImageCaptureDmabufConfig(captureDev, m_dmabufPool.queryCaptureDestinationFormats());
+    } else {
+        compositor.setImageCaptureDmabufConfig(0, {});
+    }
 }
 
 void Renderer::detachCompositor(Compositor& compositor) noexcept
 {
     compositor.setSnapshotHooks(SnapshotHooks{});
+    compositor.setImageCaptureDmabufConfig(0, {});
     compositor.setImageCaptureHooks(ImageCaptureHooks{});
     compositor.clearDmabufHooks();
     if (m_attachedCompositor == &compositor) {
@@ -5841,17 +5855,16 @@ bool Renderer::tryReadbackSwapchainToRgba(Compositor& compositor, OutputId outpu
     return true;
 }
 
-bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId outputId, bool paintCursors,
-                                            std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
-                                            std::int32_t dstStride)
+PooledRenderTarget* Renderer::renderOutputOffscreenToTarget(Compositor& compositor, OutputId outputId,
+                                                            bool paintCursors, std::int32_t width, std::int32_t height,
+                                                            QRhiReadbackResult* optionalReadback)
 {
-    if (!m_initialized || !m_device || !m_device->rhi() || !dstRgba || width <= 0 || height <= 0
-        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
-        return false;
+    if (!m_initialized || !m_device || !m_device->rhi() || width <= 0 || height <= 0) {
+        return nullptr;
     }
     const OutputHot* const oh = compositor.outputs().hot(outputId);
     if (!oh || !oh->enabled || !oh->powerOn || oh->pixelWidth != width || oh->pixelHeight != height) {
-        return false;
+        return nullptr;
     }
 
     QRhi* const rhi = m_device->rhi();
@@ -5950,8 +5963,29 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
     PooledRenderTarget* const targetRt = m_rtPool.acquire(rhi, QSize(width, height), QRhiTexture::RGBA8,
                                                           m_frameSerial + 1, /*preserveContents=*/true, capNeedsDepth);
     if (!targetRt || !targetRt->renderTarget || !targetRt->renderPassDesc || !targetRt->texture) {
+        return nullptr;
+    }
+
+    AcquiredTarget acq;
+    acq.captureTarget = targetRt;
+    acq.captureReadback = optionalReadback;
+    const std::vector<AcquiredTarget> preAcquired{acq};
+
+    if (submitFramePlan(compositor, capturePlan, preAcquired, /*presentTimeNs=*/0) == 0) {
+        return nullptr;
+    }
+    return targetRt;
+}
+
+bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId outputId, bool paintCursors,
+                                            std::uint8_t* dstRgba, std::int32_t width, std::int32_t height,
+                                            std::int32_t dstStride)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
         return false;
     }
+
     auto releasePoolGuard = qScopeGuard([this]() {
         const auto retireCb = [](void* ud, QRhiTexture* tex) {
             if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
@@ -5970,12 +6004,7 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
         rbCompleted = true;
     };
 
-    AcquiredTarget acq;
-    acq.captureTarget = targetRt;
-    acq.captureReadback = &rbResult;
-    const std::vector<AcquiredTarget> preAcquired{acq};
-
-    if (submitFramePlan(compositor, capturePlan, preAcquired, /*presentTimeNs=*/0) == 0) {
+    if (!renderOutputOffscreenToTarget(compositor, outputId, paintCursors, width, height, &rbResult)) {
         return false;
     }
     if (!rbCompleted || rbResult.pixelSize.width() != width || rbResult.pixelSize.height() != height) {
@@ -5986,7 +6015,7 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
         return false;
     }
     const auto* const src = reinterpret_cast<const std::uint8_t*>(rbResult.data.constData());
-    const bool flipY = rhi->isYUpInFramebuffer();
+    const bool flipY = m_device->rhi()->isYUpInFramebuffer();
     for (std::int32_t y = 0; y < height; ++y) {
         const std::int32_t srcY = flipY ? (height - 1 - y) : y;
         const std::uint8_t* const sRow = src + static_cast<std::size_t>(srcY) * static_cast<std::size_t>(rowBytes);
@@ -5996,20 +6025,19 @@ bool Renderer::renderOutputOffscreenCapture(Compositor& compositor, OutputId out
     return true;
 }
 
-bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId, std::uint8_t* dstRgba,
-                                          std::int32_t width, std::int32_t height, std::int32_t dstStride)
+PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor, ViewId viewId, std::int32_t width,
+                                                          std::int32_t height, QRhiReadbackResult* optionalReadback)
 {
-    if (!m_initialized || !m_device || !m_device->rhi() || !dstRgba || width <= 0 || height <= 0
-        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
-        return false;
+    if (!m_initialized || !m_device || !m_device->rhi() || width <= 0 || height <= 0) {
+        return nullptr;
     }
     const ViewHot* const vh = compositor.views().hot(viewId);
     if (!vh || !vh->mapped || !vh->surface.isValid()) {
-        return false;
+        return nullptr;
     }
     const SurfaceHot* const rootSh = compositor.surfaces().hot(vh->surface);
     if (!rootSh || !rootSh->committed.mapped || !rootSh->containerNode.isValid()) {
-        return false;
+        return nullptr;
     }
 
     const NodeHot* const containerHot = compositor.scene().hot(rootSh->containerNode);
@@ -6132,7 +6160,7 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
     QRhi* const rhi = m_device->rhi();
     ++m_frameSerial;
     if (!ensureUboCapacity(std::max<std::size_t>(1, items.size()))) {
-        return false;
+        return nullptr;
     }
 
     if (m_dmabufPool.isInitialized()) {
@@ -6149,18 +6177,8 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
 
     PooledRenderTarget* const targetRt = m_rtPool.acquire(rhi, QSize(width, height), QRhiTexture::RGBA8, m_frameSerial);
     if (!targetRt || !targetRt->renderTarget || !targetRt->renderPassDesc || !targetRt->texture) {
-        return false;
+        return nullptr;
     }
-    auto releasePoolGuard = qScopeGuard([this]() {
-        m_rtPool.endFrame(
-            m_frameSerial, 60, m_device ? &m_device->deferredDestroy() : nullptr,
-            [](void* ud, QRhiTexture* tex) {
-                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
-                    cs->invalidateExternalTexture(tex);
-                }
-            },
-            &m_customShaders);
-    });
 
     QRhiCommandBuffer* cb = nullptr;
     const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
@@ -6169,7 +6187,7 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
             m_pendingDeviceLost = true;
             ++m_stats.deviceLostCount;
         }
-        return false;
+        return nullptr;
     }
 
     if (!m_staticUploaded) {
@@ -6273,14 +6291,11 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
     }
     cb->endPass();
 
-    QRhiReadbackResult rbResult;
-    bool rbCompleted = false;
-    rbResult.completed = [&rbCompleted]() {
-        rbCompleted = true;
-    };
-    QRhiResourceUpdateBatch* rbBatch = rhi->nextResourceUpdateBatch();
-    rbBatch->readBackTexture(QRhiReadbackDescription(targetRt->texture.get()), &rbResult);
-    cb->resourceUpdate(rbBatch);
+    if (optionalReadback) {
+        QRhiResourceUpdateBatch* rbBatch = rhi->nextResourceUpdateBatch();
+        rbBatch->readBackTexture(QRhiReadbackDescription(targetRt->texture.get()), optionalReadback);
+        cb->resourceUpdate(rbBatch);
+    }
 
     m_gpuTrace.collect(cb);
 
@@ -6290,10 +6305,53 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
             m_pendingDeviceLost = true;
             ++m_stats.deviceLostCount;
         }
+        return nullptr;
+    }
+    if (optionalReadback) {
+        rhi->finish();
+        m_device->markGpuCompletedUpTo(m_frameSerial);
+    } else {
+        if (!m_device->submitFrameDoneFence(m_frameSerial)) {
+            if (m_device->consumeDeviceLost()) {
+                m_pendingDeviceLost = true;
+                ++m_stats.deviceLostCount;
+            } else {
+                rhi->finish();
+                m_device->markGpuCompletedUpTo(m_frameSerial);
+            }
+        }
+    }
+    return targetRt;
+}
+
+bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId, std::uint8_t* dstRgba,
+                                          std::int32_t width, std::int32_t height, std::int32_t dstStride)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !dstRgba || width <= 0 || height <= 0
+        || static_cast<std::int64_t>(dstStride) < static_cast<std::int64_t>(width) * 4) {
         return false;
     }
-    rhi->finish();
-    m_device->markGpuCompletedUpTo(m_frameSerial);
+
+    auto releasePoolGuard = qScopeGuard([this]() {
+        m_rtPool.endFrame(
+            m_frameSerial, 60, m_device ? &m_device->deferredDestroy() : nullptr,
+            [](void* ud, QRhiTexture* tex) {
+                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                    cs->invalidateExternalTexture(tex);
+                }
+            },
+            &m_customShaders);
+    });
+
+    QRhiReadbackResult rbResult;
+    bool rbCompleted = false;
+    rbResult.completed = [&rbCompleted]() {
+        rbCompleted = true;
+    };
+
+    if (!renderViewOffscreenToTarget(compositor, viewId, width, height, &rbResult)) {
+        return false;
+    }
     if (!rbCompleted || rbResult.pixelSize.width() != width || rbResult.pixelSize.height() != height) {
         return false;
     }
@@ -6302,7 +6360,7 @@ bool Renderer::renderViewOffscreenCapture(Compositor& compositor, ViewId viewId,
         return false;
     }
     const auto* const src = reinterpret_cast<const std::uint8_t*>(rbResult.data.constData());
-    const bool flipY = rhi->isYUpInFramebuffer();
+    const bool flipY = m_device->rhi()->isYUpInFramebuffer();
     for (std::int32_t y = 0; y < height; ++y) {
         const std::int32_t srcY = flipY ? (height - 1 - y) : y;
         const std::uint8_t* const sRow = src + static_cast<std::size_t>(srcY) * static_cast<std::size_t>(rowBytes);
@@ -6612,6 +6670,536 @@ bool Renderer::handleCaptureCursorRgba(void* userData, std::uint8_t* dstRgba, st
         }
     }
     return true;
+}
+
+CaptureDmabufResult Renderer::blitTextureToCaptureDmabuf(QRhiTexture* srcTex, bool swizzleSrcRb, BufferId dstBuffer,
+                                                         const ClientDmabufDesc& dstDesc,
+                                                         const ImageCaptureDmabufRedaction& redaction,
+                                                         QuadFormatFlags extraFormatFlags, std::int32_t bufferTransform,
+                                                         const QColor* solidClearOverride, bool srcIsFramebuffer)
+{
+    if (!m_initialized || !m_device || !m_device->rhi() || !m_dmabufPool.isInitialized()) {
+        return CaptureDmabufResult::Failed;
+    }
+    QRhi* const rhi = m_device->rhi();
+    if (rhi->isRecordingFrame()) {
+        return CaptureDmabufResult::Failed;
+    }
+    const std::int32_t width = dstDesc.width;
+    const std::int32_t height = dstDesc.height;
+    if (width <= 0 || height <= 0) {
+        return CaptureDmabufResult::BufferConstraints;
+    }
+    const bool solidOnly = redaction.fullBlackout || solidClearOverride != nullptr;
+    if (!solidOnly && !srcTex) {
+        return CaptureDmabufResult::Failed;
+    }
+
+    ClientDmabufPool::CaptureTargetEntry* const target = m_dmabufPool.ensureCaptureTarget(dstBuffer, dstDesc);
+    if (!target || !target->renderTarget || !target->renderPassDesc || !target->texture) {
+        return CaptureDmabufResult::BufferConstraints;
+    }
+
+    if (!m_dmabufPool.acquireCaptureTarget(*target, dstDesc)) {
+        return CaptureDmabufResult::Failed;
+    }
+
+    ++m_frameSerial;
+
+    const bool opaqueDst = isDrmFormatOpaque(dstDesc.drmFormat);
+    const bool hasRedactionRects = !solidOnly && redaction.rects != nullptr && redaction.rectCount > 0;
+    const bool useBlurRedaction = hasRedactionRects && redaction.blur;
+    constexpr std::uint32_t kBlurPasses = 3;
+
+    // Reserve 1 slot for srcTex, +1 fullscreen opaque black SolidRect slot whenever
+    // redaction rects exist (used for Blackout and fail-closed Blur fallback),
+    // plus Kawase passes + blur quad when Blur is requested.
+    std::size_t requiredUboSlots = 1;
+    if (hasRedactionRects) {
+        requiredUboSlots += 1u;
+    }
+    if (useBlurRedaction) {
+        requiredUboSlots += static_cast<std::size_t>(kBlurPasses) * 2u + 1u;
+    }
+    if (!solidOnly && !ensureUboCapacity(requiredUboSlots)) {
+        (void)m_dmabufPool.releaseCaptureTargetAndWait(*target, /*countBlit=*/false);
+        return CaptureDmabufResult::Failed;
+    }
+
+    PooledRenderTarget* blurredRt = nullptr;
+    if (useBlurRedaction) {
+        blurredRt = m_rtPool.acquire(rhi, QSize(width, height), QRhiTexture::RGBA8, m_frameSerial);
+    }
+
+    auto releasePoolAndSrbsGuard = qScopeGuard([this, useBlurRedaction]() {
+        if (!m_transientOffscreenSrbs.empty()) {
+            if (m_device) {
+                for (auto& srb : m_transientOffscreenSrbs) {
+                    m_device->deferredDestroy().enqueue(std::move(srb), m_frameSerial);
+                }
+            }
+            m_transientOffscreenSrbs.clear();
+        }
+        if (!useBlurRedaction) {
+            return;
+        }
+        m_rtPool.endFrame(
+            m_frameSerial, 60, m_device ? &m_device->deferredDestroy() : nullptr,
+            [](void* ud, QRhiTexture* tex) {
+                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                    cs->invalidateExternalTexture(tex);
+                }
+            },
+            &m_customShaders);
+    });
+
+    std::unique_ptr<QRhiShaderResourceBindings> srcSrb;
+    std::unique_ptr<QRhiShaderResourceBindings> blurSrb;
+    if (!solidOnly) {
+        QRhiSampler* const sampler = (srcTex->pixelSize() == QSize(width, height) && bufferTransform == 0)
+            ? m_nearestSampler.get()
+            : m_sampler.get();
+        const QRhiShaderResourceBinding::StageFlags uboStages =
+            QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
+        srcSrb.reset(rhi->newShaderResourceBindings());
+        srcSrb->setBindings({
+            QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
+                                                                      sizeof(QuadParamsStd140)),
+            QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage, srcTex, sampler),
+        });
+        if (!srcSrb->create()) {
+            (void)m_dmabufPool.releaseCaptureTargetAndWait(*target, /*countBlit=*/false);
+            return CaptureDmabufResult::Failed;
+        }
+        if (blurredRt && blurredRt->texture) {
+            blurSrb.reset(rhi->newShaderResourceBindings());
+            blurSrb->setBindings({
+                QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, uboStages, m_ubo.get(),
+                                                                          sizeof(QuadParamsStd140)),
+                QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage,
+                                                          blurredRt->texture.get(), m_nearestSampler.get()),
+            });
+            if (!blurSrb->create()) {
+                blurSrb.reset();
+                blurredRt = nullptr;
+            }
+        }
+    }
+
+    QRhiCommandBuffer* cb = nullptr;
+    const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+    if (beginRes != QRhi::FrameOpSuccess || !cb) {
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        (void)m_dmabufPool.releaseCaptureTargetAndWait(*target, /*countBlit=*/false);
+        return CaptureDmabufResult::Failed;
+    }
+
+    if (!m_staticUploaded) {
+        QRhiResourceUpdateBatch* initBatch = rhi->nextResourceUpdateBatch();
+        initBatch->uploadStaticBuffer(m_quadVbo.get(), kUnitQuadVertices);
+        const std::vector<float> wobblyVerts = buildWobblyGridVertices();
+        initBatch->uploadStaticBuffer(m_wobblyVbo.get(), wobblyVerts.data());
+        constexpr std::uint8_t kWhitePixel[4] = {255, 255, 255, 255};
+        QRhiTextureSubresourceUploadDescription whiteSub(kWhitePixel, sizeof(kWhitePixel));
+        whiteSub.setSourceSize(QSize(1, 1));
+        initBatch->uploadTexture(m_whiteFallbackTex.get(),
+                                 QRhiTextureUploadDescription({QRhiTextureUploadEntry(0, 0, whiteSub)}));
+        cb->resourceUpdate(initBatch);
+        m_staticUploaded = true;
+    }
+
+    if (solidOnly) {
+        QColor clearColor(0, 0, 0, 255);
+        if (!redaction.fullBlackout && solidClearOverride) {
+            clearColor = *solidClearOverride;
+            if (opaqueDst) {
+                clearColor.setAlpha(255);
+            }
+        }
+        cb->beginPass(target->renderTarget.get(), clearColor, {1.0f, 0});
+        cb->endPass();
+    } else {
+        std::uint32_t nextUboSlot = 0;
+
+        QuadDrawItem srcItem;
+        srcItem.op = DrawOpKind::TexturedSurface;
+        srcItem.dstPixels = RectI{0, 0, width, height};
+        srcItem.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+        srcItem.opacity = 1.0f;
+        srcItem.opaque = opaqueDst;
+        srcItem.bufferTransform = bufferTransform;
+        srcItem.formatFlags = extraFormatFlags;
+        if (opaqueDst) {
+            srcItem.formatFlags = srcItem.formatFlags | QuadFormatFlags::IgnoreAlpha;
+        }
+        if (swizzleSrcRb) {
+            srcItem.formatFlags = srcItem.formatFlags | QuadFormatFlags::SwizzleRB;
+        }
+        if (srcIsFramebuffer && rhi->isYUpInFramebuffer()) {
+            srcItem.formatFlags = static_cast<QuadFormatFlags>(static_cast<std::uint32_t>(srcItem.formatFlags)
+                                                               ^ static_cast<std::uint32_t>(QuadFormatFlags::YInvert));
+        }
+        const std::uint32_t srcUboSlot = nextUboSlot++;
+        QuadParamsStd140 srcParams{};
+        fillQuadParams(srcItem, width, height, srcParams);
+        std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(srcUboSlot) * m_uboStride, &srcParams,
+                    sizeof(srcParams));
+
+        QuadDrawItem blackItem;
+        std::uint32_t blackUboSlot = 0;
+        if (hasRedactionRects) {
+            blackItem.op = DrawOpKind::SolidRect;
+            blackItem.dstPixels = RectI{0, 0, width, height};
+            blackItem.colorRgba = {0.0f, 0.0f, 0.0f, 1.0f};
+            blackItem.opacity = 1.0f;
+            blackItem.opaque = true;
+            blackUboSlot = nextUboSlot++;
+            QuadParamsStd140 blkParams{};
+            fillQuadParams(blackItem, width, height, blkParams);
+            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(blackUboSlot) * m_uboStride, &blkParams,
+                        sizeof(blkParams));
+        }
+
+        std::uint32_t kawaseFirstSlot = 0;
+        std::uint32_t blurQuadSlot = 0;
+        QuadDrawItem blurItem;
+        if (blurredRt && blurSrb) {
+            kawaseFirstSlot = nextUboSlot;
+            fillKawaseUboSlots(QSize(width, height), /*radiusPx=*/16, kBlurPasses, nextUboSlot);
+
+            blurItem.op = DrawOpKind::TexturedSurface;
+            blurItem.dstPixels = RectI{0, 0, width, height};
+            blurItem.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+            blurItem.opacity = 1.0f;
+            blurItem.opaque = opaqueDst;
+            if (opaqueDst || hasQuadFormatFlag(extraFormatFlags, QuadFormatFlags::IgnoreAlpha)) {
+                blurItem.formatFlags = blurItem.formatFlags | QuadFormatFlags::IgnoreAlpha;
+            }
+            if (swizzleSrcRb) {
+                blurItem.formatFlags = blurItem.formatFlags | QuadFormatFlags::SwizzleRB;
+            }
+            if (rhi->isYUpInFramebuffer()) {
+                blurItem.formatFlags = blurItem.formatFlags | QuadFormatFlags::YInvert;
+            }
+            blurQuadSlot = nextUboSlot++;
+            QuadParamsStd140 blurParams{};
+            fillQuadParams(blurItem, width, height, blurParams);
+            std::memcpy(m_uboStaging.data() + static_cast<std::size_t>(blurQuadSlot) * m_uboStride, &blurParams,
+                        sizeof(blurParams));
+        }
+
+        QRhiResourceUpdateBatch* uboBatch = rhi->nextResourceUpdateBatch();
+        uboBatch->updateDynamicBuffer(m_ubo.get(), 0, static_cast<quint32>(nextUboSlot * m_uboStride),
+                                      m_uboStaging.data());
+        cb->resourceUpdate(uboBatch);
+
+        bool blurReady = false;
+        if (blurredRt && blurSrb) {
+            blurReady = encodeKawaseChain(cb, srcTex, blurredRt->renderTarget.get(), blurredRt->renderPassDesc.get(),
+                                          QSize(width, height), kBlurPasses, kawaseFirstSlot);
+        }
+
+        const RectI fullScissor{0, 0, width, height};
+        cb->beginPass(target->renderTarget.get(), QColor(0, 0, 0, opaqueDst ? 255 : 0), {1.0f, 0});
+
+        PreparedDraw srcDraw;
+        srcDraw.item = &srcItem;
+        srcDraw.uboSlot = srcUboSlot;
+        srcDraw.blendEnabled = false;
+        emitDraw(cb, target->renderPassDesc.get(), width, height, srcDraw, srcSrb.get(), fullScissor);
+
+        if (blurReady) {
+            PreparedDraw blurDraw;
+            blurDraw.item = &blurItem;
+            blurDraw.uboSlot = blurQuadSlot;
+            blurDraw.blendEnabled = false;
+            for (std::size_t i = 0; i < redaction.rectCount; ++i) {
+                if (!redaction.rects[i].isEmpty()) {
+                    emitDraw(cb, target->renderPassDesc.get(), width, height, blurDraw, blurSrb.get(),
+                             redaction.rects[i]);
+                }
+            }
+        } else if (hasRedactionRects) {
+            // Fail closed to opaque black for both Blackout mode and any Blur-pass allocation failure.
+            PreparedDraw blkDraw;
+            blkDraw.item = &blackItem;
+            blkDraw.uboSlot = blackUboSlot;
+            blkDraw.blendEnabled = false;
+            for (std::size_t i = 0; i < redaction.rectCount; ++i) {
+                if (!redaction.rects[i].isEmpty()) {
+                    emitDraw(cb, target->renderPassDesc.get(), width, height, blkDraw, nullptr, redaction.rects[i]);
+                }
+            }
+        }
+
+        cb->endPass();
+    }
+
+    m_gpuTrace.collect(cb);
+
+    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+    if (endRes != QRhi::FrameOpSuccess) {
+        if (endRes == QRhi::FrameOpDeviceLost) {
+            m_pendingDeviceLost = true;
+            ++m_stats.deviceLostCount;
+        }
+        (void)m_dmabufPool.releaseCaptureTargetAndWait(*target, /*countBlit=*/false);
+        rhi->finish();
+        return CaptureDmabufResult::Failed;
+    }
+
+    const bool releaseOk = m_dmabufPool.releaseCaptureTargetAndWait(*target, /*countBlit=*/true);
+    rhi->finish();
+    m_device->markGpuCompletedUpTo(m_frameSerial);
+    if (!releaseOk) {
+        return CaptureDmabufResult::Failed;
+    }
+    ++m_stats.dmabufCaptures;
+    return CaptureDmabufResult::Ok;
+}
+
+CaptureDmabufResult Renderer::handleCaptureOutputDmabuf(void* userData, OutputId outputId, bool paintCursors,
+                                                        BufferId dstBuffer, const ClientDmabufDesc& dstDesc,
+                                                        const ImageCaptureDmabufRedaction& redaction)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    if (!self || !self->m_initialized || !self->m_attachedCompositor || !self->m_device || !self->m_device->rhi()) {
+        return CaptureDmabufResult::Failed;
+    }
+    Compositor& comp = *self->m_attachedCompositor;
+    const OutputHot* const oh = comp.outputs().hot(outputId);
+    if (!oh || !oh->enabled || !oh->powerOn) {
+        return CaptureDmabufResult::Failed;
+    }
+    if (oh->pixelWidth != dstDesc.width || oh->pixelHeight != dstDesc.height) {
+        return CaptureDmabufResult::BufferConstraints;
+    }
+
+    if (redaction.fullBlackout) {
+        return self->blitTextureToCaptureDmabuf(nullptr, false, dstBuffer, dstDesc, redaction);
+    }
+
+    const SoftwareCursorState& cur = comp.softwareCursor();
+    const bool cursorOnOutput = cur.visible && cur.width > 0 && cur.height > 0
+        && comp.scaledCursorLogicalRect(cur).intersects(oh->logicalGeometry);
+    const bool hwCursor = !comp.isCursorEffectivelySoftwareForced(outputId) && comp.backend()
+        && comp.backend()->usesHardwareCursor(outputId);
+    const bool swapchainHasCursor = cursorOnOutput && !hwCursor;
+    const bool swapchainMatchesTrails = paintCursors || !self->m_lastPresentedHadPointerTrail.contains(outputId);
+    const bool omitPrivate = comp.isCapturingWithoutPrivateViews();
+    const bool canReuseSwapchain = !omitPrivate && !oh->hdrEnabled && swapchainMatchesTrails
+        && (!cursorOnOutput || swapchainHasCursor == paintCursors)
+        && !self->m_lastPresentedWasDirectScanout.contains(outputId)
+        && !self->m_lastPresentedUsedOverlay.contains(outputId) && !self->m_secondaryGpuOutputs.contains(outputId);
+
+    if (canReuseSwapchain) {
+        if (const auto dit = self->m_dmabufSwapchains.find(outputId);
+            dit != self->m_dmabufSwapchains.end() && dit->second && dit->second->lastPresented()) {
+            const DmabufSwapchain::Slot* const lastSlot = dit->second->lastPresented();
+            IBackend* const backend = comp.backend();
+            if (lastSlot->texture && lastSlot->texture->pixelSize() == QSize(dstDesc.width, dstDesc.height)
+                && (!backend || !backend->isDmabufBufferBusy(outputId, lastSlot->bufferKey))) {
+                bool wasForeign = false;
+                QRhiTexture* const srcTex = dit->second->acquireLastPresentedForSample(*self->m_device, wasForeign);
+                if (dit->second->consumeDeviceLost()) {
+                    self->m_pendingDeviceLost = true;
+                    ++self->m_stats.deviceLostCount;
+                }
+                if (srcTex) {
+                    const auto restoreGuard = qScopeGuard([&]() {
+                        dit->second->releaseLastPresentedAfterSample(*self->m_device, wasForeign);
+                        if (dit->second->consumeDeviceLost()) {
+                            self->m_pendingDeviceLost = true;
+                            ++self->m_stats.deviceLostCount;
+                        }
+                    });
+                    const QuadFormatFlags srcFlags = isDrmFormatOpaque(dit->second->drmFormat())
+                        ? QuadFormatFlags::IgnoreAlpha
+                        : QuadFormatFlags::None;
+                    return self->blitTextureToCaptureDmabuf(srcTex, isSwizzled10BitDrmFormat(dit->second->drmFormat()),
+                                                            dstBuffer, dstDesc, redaction, srcFlags, 0, nullptr,
+                                                            /*srcIsFramebuffer=*/true);
+                }
+            }
+        } else if (const auto it = self->m_swapchains.find(outputId);
+                   it != self->m_swapchains.end() && it->second && it->second->lastPresented()) {
+            const HeadlessSwapchain::Slot* const lastSlot = it->second->lastPresented();
+            if (lastSlot->texture && lastSlot->texture->pixelSize() == QSize(dstDesc.width, dstDesc.height)) {
+                return self->blitTextureToCaptureDmabuf(lastSlot->texture.get(), false, dstBuffer, dstDesc, redaction,
+                                                        QuadFormatFlags::None, 0, nullptr, /*srcIsFramebuffer=*/true);
+            }
+        }
+    }
+
+    auto releasePoolGuard = qScopeGuard([self]() {
+        const auto retireCb = [](void* ud, QRhiTexture* tex) {
+            if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                cs->invalidateExternalTexture(tex);
+            }
+        };
+        self->m_rtPool.endFrame(self->m_frameSerial, 60, self->m_device ? &self->m_device->deferredDestroy() : nullptr,
+                                retireCb, &self->m_customShaders);
+        self->m_rtPool.evictUnusedDepthTargets(self->m_frameSerial,
+                                               self->m_device ? &self->m_device->deferredDestroy() : nullptr, retireCb,
+                                               &self->m_customShaders);
+    });
+
+    PooledRenderTarget* const targetRt =
+        self->renderOutputOffscreenToTarget(comp, outputId, paintCursors, dstDesc.width, dstDesc.height, nullptr);
+    if (!targetRt || !targetRt->texture) {
+        return CaptureDmabufResult::Failed;
+    }
+    return self->blitTextureToCaptureDmabuf(targetRt->texture.get(), false, dstBuffer, dstDesc, redaction,
+                                            QuadFormatFlags::None, 0, nullptr, /*srcIsFramebuffer=*/true);
+}
+
+CaptureDmabufResult Renderer::handleCaptureViewDmabuf(void* userData, ViewId viewId, BufferId dstBuffer,
+                                                      const ClientDmabufDesc& dstDesc,
+                                                      const ImageCaptureDmabufRedaction& redaction)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    if (!self || !self->m_initialized || !self->m_attachedCompositor || !self->m_device || !self->m_device->rhi()) {
+        return CaptureDmabufResult::Failed;
+    }
+    if (redaction.fullBlackout) {
+        return self->blitTextureToCaptureDmabuf(nullptr, false, dstBuffer, dstDesc, redaction);
+    }
+
+    auto releasePoolGuard = qScopeGuard([self]() {
+        self->m_rtPool.endFrame(
+            self->m_frameSerial, 60, self->m_device ? &self->m_device->deferredDestroy() : nullptr,
+            [](void* ud, QRhiTexture* tex) {
+                if (auto* cs = static_cast<CustomShaderRenderer*>(ud)) {
+                    cs->invalidateExternalTexture(tex);
+                }
+            },
+            &self->m_customShaders);
+    });
+
+    PooledRenderTarget* const targetRt =
+        self->renderViewOffscreenToTarget(*self->m_attachedCompositor, viewId, dstDesc.width, dstDesc.height, nullptr);
+    if (!targetRt || !targetRt->texture) {
+        if (redaction.blur && redaction.rects != nullptr && redaction.rectCount > 0) {
+            // Fail closed to solid black when offscreen capture fails for a blocked Blur toplevel.
+            ImageCaptureDmabufRedaction fallbackBlackout{};
+            fallbackBlackout.fullBlackout = true;
+            return self->blitTextureToCaptureDmabuf(nullptr, false, dstBuffer, dstDesc, fallbackBlackout);
+        }
+        return CaptureDmabufResult::Failed;
+    }
+    return self->blitTextureToCaptureDmabuf(targetRt->texture.get(), false, dstBuffer, dstDesc, redaction,
+                                            QuadFormatFlags::None, 0, nullptr, /*srcIsFramebuffer=*/true);
+}
+
+CaptureDmabufResult Renderer::handleCaptureCursorDmabuf(void* userData, BufferId dstBuffer,
+                                                        const ClientDmabufDesc& dstDesc)
+{
+    auto* self = static_cast<Renderer*>(userData);
+    if (!self || !self->m_initialized || !self->m_attachedCompositor || !self->m_device || !self->m_device->rhi()) {
+        return CaptureDmabufResult::Failed;
+    }
+    Compositor& comp = *self->m_attachedCompositor;
+    const SoftwareCursorState& cur = comp.softwareCursor();
+    const ImageCaptureDmabufRedaction noRedaction{};
+
+    if (cur.surface.isValid()) {
+        if (const SurfaceHot* const sh = comp.surfaces().hot(cur.surface); sh && sh->committed.mapped) {
+            if (sh->committed.isDmabuf && sh->committed.buffer.isValid() && self->m_dmabufPool.isInitialized()) {
+                if (auto* const dm = self->m_dmabufPool.entry(sh->committed.buffer); dm && dm->texture && !dm->isYuv) {
+                    self->m_frameDmabufScratch.clear();
+                    self->m_frameDmabufScratch.push_back(sh->committed.buffer);
+                    (void)self->m_dmabufPool.acquireBuffersForFrame(self->m_frameDmabufScratch);
+                    if (dm->acquired) {
+                        QuadFormatFlags fmtFlags = QuadFormatFlags::None;
+                        if (isDrmFormatOpaque(dm->drmFormat)) {
+                            fmtFlags = fmtFlags | QuadFormatFlags::IgnoreAlpha;
+                        }
+                        if ((sh->committed.dmabufFlags & kDmabufFlagYInvert) != 0) {
+                            fmtFlags = fmtFlags | QuadFormatFlags::YInvert;
+                        }
+                        return self->blitTextureToCaptureDmabuf(
+                            dm->texture.get(), isSwizzled10BitDrmFormat(dm->drmFormat), dstBuffer, dstDesc, noRedaction,
+                            fmtFlags, sh->committed.bufferTransform, nullptr, /*srcIsFramebuffer=*/false);
+                    }
+                }
+            } else if (sh->committed.isShm && sh->committed.buffer.isValid()) {
+                QRhi* const rhi = self->m_device->rhi();
+                if (rhi->isRecordingFrame()) {
+                    return CaptureDmabufResult::Failed;
+                }
+                QRhiCommandBuffer* cb = nullptr;
+                SurfaceTextureEntry* uploaded = nullptr;
+                const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+                if (beginRes == QRhi::FrameOpDeviceLost) {
+                    self->m_pendingDeviceLost = true;
+                    ++self->m_stats.deviceLostCount;
+                    return CaptureDmabufResult::Failed;
+                }
+                if (beginRes == QRhi::FrameOpSuccess && cb) {
+                    uploaded = self->uploadSurfaceShm(comp, cur.surface, cb);
+                    const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+                    if (endRes != QRhi::FrameOpSuccess) {
+                        if (endRes == QRhi::FrameOpDeviceLost) {
+                            self->m_pendingDeviceLost = true;
+                            ++self->m_stats.deviceLostCount;
+                        }
+                        return CaptureDmabufResult::Failed;
+                    }
+                }
+                if (uploaded && uploaded->texture) {
+                    QuadFormatFlags fmtFlags = QuadFormatFlags::None;
+                    if (sh->committed.shmFormat == WL_SHM_FORMAT_XRGB8888
+                        || sh->committed.shmFormat == WL_SHM_FORMAT_XBGR8888) {
+                        fmtFlags = QuadFormatFlags::IgnoreAlpha;
+                    }
+                    return self->blitTextureToCaptureDmabuf(uploaded->texture.get(), false, dstBuffer, dstDesc,
+                                                            noRedaction, fmtFlags, sh->committed.bufferTransform,
+                                                            nullptr, /*srcIsFramebuffer=*/false);
+                }
+            }
+        }
+    }
+
+    if (!cur.surface.isValid() && cur.shape != 0) {
+        const double scale =
+            (cur.width > 0) ? (static_cast<double>(dstDesc.width) / static_cast<double>(cur.width)) : 1.0;
+        QRhi* const rhi = self->m_device->rhi();
+        if (rhi->isRecordingFrame()) {
+            return CaptureDmabufResult::Failed;
+        }
+        QRhiCommandBuffer* cb = nullptr;
+        SurfaceTextureEntry* sprite = nullptr;
+        const QRhi::FrameOpResult beginRes = rhi->beginOffscreenFrame(&cb);
+        if (beginRes == QRhi::FrameOpDeviceLost) {
+            self->m_pendingDeviceLost = true;
+            ++self->m_stats.deviceLostCount;
+            return CaptureDmabufResult::Failed;
+        }
+        if (beginRes == QRhi::FrameOpSuccess && cb) {
+            sprite = self->uploadCursorSprite(comp, cur.shape, scale, cb);
+            const QRhi::FrameOpResult endRes = rhi->endOffscreenFrame();
+            if (endRes != QRhi::FrameOpSuccess) {
+                if (endRes == QRhi::FrameOpDeviceLost) {
+                    self->m_pendingDeviceLost = true;
+                    ++self->m_stats.deviceLostCount;
+                }
+                return CaptureDmabufResult::Failed;
+            }
+        }
+        if (sprite && sprite->texture) {
+            return self->blitTextureToCaptureDmabuf(sprite->texture.get(), false, dstBuffer, dstDesc, noRedaction,
+                                                    QuadFormatFlags::None, 0, nullptr, /*srcIsFramebuffer=*/false);
+        }
+    }
+
+    const QColor fallbackColor =
+        QColor::fromRgbF(std::clamp(cur.fallbackColor[0], 0.0f, 1.0f), std::clamp(cur.fallbackColor[1], 0.0f, 1.0f),
+                         std::clamp(cur.fallbackColor[2], 0.0f, 1.0f), std::clamp(cur.fallbackColor[3], 0.0f, 1.0f));
+    return self->blitTextureToCaptureDmabuf(nullptr, false, dstBuffer, dstDesc, noRedaction, QuadFormatFlags::None, 0,
+                                            &fallbackColor, /*srcIsFramebuffer=*/false);
 }
 
 } // namespace Phosphor

@@ -15,6 +15,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#include <limits>
+#include <unistd.h>
 
 namespace Phosphor {
 
@@ -23,6 +27,26 @@ namespace {
 [[nodiscard]] bool isSupportedCaptureShmFormat(std::uint32_t fmt) noexcept
 {
     return fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888;
+}
+
+[[nodiscard]] std::int64_t minPlane0BytesPerPixel(std::uint32_t drmFormat) noexcept
+{
+    switch (drmFormat) {
+    case DRM_FORMAT_ABGR16161616F:
+    case DRM_FORMAT_XBGR16161616F:
+    case DRM_FORMAT_ARGB16161616F:
+    case DRM_FORMAT_XRGB16161616F:
+        return 8;
+    case DRM_FORMAT_RGB565:
+    case DRM_FORMAT_BGR565:
+    case DRM_FORMAT_ARGB1555:
+    case DRM_FORMAT_XRGB1555:
+    case DRM_FORMAT_RGBA4444:
+    case DRM_FORMAT_ARGB4444:
+        return 2;
+    default:
+        return 4;
+    }
 }
 
 [[nodiscard]] bool isTransformAxesSwapped(std::int32_t transform) noexcept
@@ -139,6 +163,228 @@ void convertRgbaPremulToShmFormat(const std::uint8_t* srcRgba, std::uint8_t* dst
     }
 }
 
+struct ScopedOmitPrivateViews
+{
+    Compositor* comp = nullptr;
+    bool prev = false;
+
+    ScopedOmitPrivateViews(Compositor* c, bool enable) noexcept
+        : comp(c)
+        , prev(c ? c->isCapturingWithoutPrivateViews() : false)
+    {
+        if (comp && enable) {
+            comp->setCapturingWithoutPrivateViews(true);
+        }
+    }
+
+    ~ScopedOmitPrivateViews() noexcept
+    {
+        if (comp) {
+            comp->setCapturingWithoutPrivateViews(prev);
+        }
+    }
+};
+
+[[nodiscard]] bool hasBlockedPrivacyTargetOnOutput(Compositor& comp, OutputId outputId, const OutputHot* oh,
+                                                   bool streamActive)
+{
+    if (comp.isSessionLocked() || !comp.hasAnyScreencastPrivacyTargets() || !oh || oh->logicalGeometry.isEmpty()) {
+        return false;
+    }
+    for (const ViewId vid : comp.views().ids()) {
+        const ViewHot* const vh = comp.views().hot(vid);
+        if (!vh || !vh->mapped || !comp.isViewBlockedFromScreencast(vid)) {
+            continue;
+        }
+        if (streamActive || comp.isViewVisibleOnActiveWorkspace(vid) || comp.hasActiveMinimizeTransform(vid)) {
+            return true;
+        }
+    }
+    for (const PortalMirror& pm : comp.portalMirrors()) {
+        if (pm.geometry.intersects(oh->logicalGeometry) && comp.isViewBlockedFromScreencast(pm.sourceView)) {
+            return true;
+        }
+    }
+    for (const GhostId gid : comp.ghosts().ids()) {
+        const GhostHot* const gh = comp.ghosts().hot(gid);
+        if (gh && gh->active && gh->blockedFromScreencast
+            && (gh->output == outputId || gh->canvasRect.intersects(oh->logicalGeometry)
+                || gh->frameRect.intersects(oh->logicalGeometry))) {
+            return true;
+        }
+    }
+    if (comp.hasBlockedTabSwitch()) {
+        return true;
+    }
+    std::vector<RectI> tabSegments;
+    for (const TabGroupId gid : comp.tabGroups().ids()) {
+        const TabGroupCold* const gc = comp.tabGroups().cold(gid);
+        if (!gc || gc->views.size() < 2) {
+            continue;
+        }
+        bool groupHasPrivate = false;
+        for (const ViewId tabVid : gc->views) {
+            if (comp.isViewBlockedFromScreencast(tabVid)) {
+                groupHasPrivate = true;
+                break;
+            }
+        }
+        if (!groupHasPrivate) {
+            continue;
+        }
+        RectI barRect;
+        if (comp.computeTabIndicatorLayout(gid, barRect, tabSegments) && barRect.intersects(oh->logicalGeometry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void collectRedactedPhysicalRectsForOutput(Compositor& comp, const OutputHot& oh, std::int32_t bw, std::int32_t bh,
+                                           std::vector<RectI>& outRects)
+{
+    outRects.clear();
+    if (oh.logicalGeometry.isEmpty() || bw <= 0 || bh <= 0) {
+        return;
+    }
+    const double scale = oh.fractionalScale > 0.0 ? oh.fractionalScale : 1.0;
+    const bool swapped = isTransformAxesSwapped(oh.transform);
+    const std::int32_t logicalPixelW = swapped ? bh : bw;
+    const std::int32_t logicalPixelH = swapped ? bw : bh;
+
+    auto addLogicalRect = [&](const RectI& rect) {
+        if (rect.isEmpty() || !rect.intersects(oh.logicalGeometry)) {
+            return;
+        }
+        const RectI clipped = rect.intersected(oh.logicalGeometry);
+        const std::int32_t lx0 = std::clamp(
+            static_cast<std::int32_t>(std::floor(static_cast<double>(clipped.x - oh.logicalGeometry.x) * scale)), 0,
+            logicalPixelW);
+        const std::int32_t ly0 = std::clamp(
+            static_cast<std::int32_t>(std::floor(static_cast<double>(clipped.y - oh.logicalGeometry.y) * scale)), 0,
+            logicalPixelH);
+        const std::int32_t lx1 = std::clamp(
+            static_cast<std::int32_t>(std::ceil(static_cast<double>(clipped.right64() - oh.logicalGeometry.x) * scale)),
+            0, logicalPixelW);
+        const std::int32_t ly1 =
+            std::clamp(static_cast<std::int32_t>(
+                           std::ceil(static_cast<double>(clipped.bottom64() - oh.logicalGeometry.y) * scale)),
+                       0, logicalPixelH);
+        const RectI phys = transformLogicalPixelsToPhysical(RectI::fromEdges(lx0, ly0, lx1, ly1), logicalPixelW,
+                                                            logicalPixelH, oh.transform);
+        const std::int32_t x0 = std::clamp(phys.x, 0, bw);
+        const std::int32_t y0 = std::clamp(phys.y, 0, bh);
+        const std::int32_t x1 = std::clamp(static_cast<std::int32_t>(phys.right64()), 0, bw);
+        const std::int32_t y1 = std::clamp(static_cast<std::int32_t>(phys.bottom64()), 0, bh);
+        if (x1 > x0 && y1 > y0) {
+            outRects.push_back(RectI::fromEdges(x0, y0, x1, y1));
+        }
+    };
+
+    for (const ViewId vid : comp.views().ids()) {
+        const ViewHot* const vh = comp.views().hot(vid);
+        if (!vh || !vh->mapped || !comp.isViewVisibleOnActiveWorkspace(vid) || !comp.isViewBlockedFromScreencast(vid)) {
+            continue;
+        }
+        addLogicalRect(comp.viewFrameGeometry(vid));
+    }
+    for (const PortalMirror& pm : comp.portalMirrors()) {
+        if (comp.isViewBlockedFromScreencast(pm.sourceView)) {
+            addLogicalRect(pm.geometry);
+        }
+    }
+    for (const GhostId gid : comp.ghosts().ids()) {
+        const GhostHot* const gh = comp.ghosts().hot(gid);
+        if (gh && gh->active && gh->blockedFromScreencast) {
+            addLogicalRect(!gh->canvasRect.isEmpty() ? gh->canvasRect : gh->frameRect);
+        }
+    }
+    auto isNodeEffectivelyEnabled = [&](NodeId node) noexcept -> bool {
+        NodeId cur = node;
+        for (int depth = 0; depth < 128 && cur.isValid(); ++depth) {
+            const NodeHot* const nh = comp.scene().hot(cur);
+            if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled)) {
+                return false;
+            }
+            if (cur == comp.scene().root()) {
+                return true;
+            }
+            cur = nh->parent;
+        }
+        return false;
+    };
+    {
+        std::vector<RectI> tabSegments;
+        for (const TabGroupId gid : comp.tabGroups().ids()) {
+            const TabGroupCold* const gc = comp.tabGroups().cold(gid);
+            if (!gc || gc->views.size() < 2) {
+                continue;
+            }
+            bool groupHasPrivate = false;
+            for (const ViewId tabVid : gc->views) {
+                if (comp.isViewBlockedFromScreencast(tabVid)) {
+                    groupHasPrivate = true;
+                    break;
+                }
+            }
+            if (!groupHasPrivate) {
+                continue;
+            }
+            RectI barRect;
+            if (comp.computeTabIndicatorLayout(gid, barRect, tabSegments)) {
+                addLogicalRect(barRect);
+            }
+        }
+    }
+    for (const SubsurfaceId subId : comp.subsurfaces().ids()) {
+        const SubsurfaceHot* const subH = comp.subsurfaces().hot(subId);
+        if (!subH || !subH->surface.isValid()) {
+            continue;
+        }
+        const SurfaceHot* const sh = comp.surfaces().hot(subH->surface);
+        if (!sh || !sh->committed.mapped || !isNodeEffectivelyEnabled(sh->contentNode)) {
+            continue;
+        }
+        if (comp.isDrawEntryBlockedFromScreencast(ViewId{}, subH->surface)) {
+            addLogicalRect(comp.scene().globalGeometry(sh->contentNode));
+        }
+    }
+    for (const XdgPopupId pid : comp.xdgPopups().ids()) {
+        const XdgPopupHot* const ph = comp.xdgPopups().hot(pid);
+        if (!ph) {
+            continue;
+        }
+        const SurfaceHot* const sh = comp.surfaces().hot(ph->surface);
+        if (!sh || !sh->committed.mapped || !isNodeEffectivelyEnabled(sh->contentNode)) {
+            continue;
+        }
+        XdgSurfaceId ancXdg = ph->parentXdgSurface;
+        bool blockedOwner = false;
+        for (int depth = 0; depth < 8 && ancXdg.isValid(); ++depth) {
+            const XdgSurfaceHot* const xsh = comp.xdgSurfaces().hot(ancXdg);
+            if (!xsh) {
+                break;
+            }
+            if (xsh->toplevel.isValid()) {
+                if (const XdgToplevelHot* const tl = comp.xdgToplevels().hot(xsh->toplevel)) {
+                    blockedOwner = comp.isViewBlockedFromScreencast(tl->view);
+                }
+                break;
+            }
+            if (xsh->popup.isValid()) {
+                if (const XdgPopupHot* const pph = comp.xdgPopups().hot(xsh->popup)) {
+                    ancXdg = pph->parentXdgSurface;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (blockedOwner) {
+            addLogicalRect(comp.scene().globalGeometry(sh->contentNode));
+        }
+    }
+}
+
 } // namespace
 
 ExtImageCopyCaptureGlobal::~ExtImageCopyCaptureGlobal()
@@ -148,8 +394,12 @@ ExtImageCopyCaptureGlobal::~ExtImageCopyCaptureGlobal()
 
 bool ExtImageCopyCaptureGlobal::init(Compositor& compositor, wl_display* display)
 {
+    const dev_t savedDevice = m_dmabufDevice;
+    std::vector<DrmFormatModifier> savedFormats = std::move(m_dmabufFormats);
     destroy();
     m_compositor = &compositor;
+    m_dmabufDevice = savedDevice;
+    m_dmabufFormats = std::move(savedFormats);
 #ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
     if (!display) {
         return false;
@@ -212,7 +462,167 @@ void ExtImageCopyCaptureGlobal::destroy()
         m_outputSourceGlobal = nullptr;
     }
     clearBindings();
+    m_dmabufDevice = 0;
+    m_dmabufFormats.clear();
+    m_redactionRectsScratch.clear();
     m_compositor = nullptr;
+}
+
+void ExtImageCopyCaptureGlobal::setDmabufConfig(dev_t deviceId, std::vector<DrmFormatModifier> formats)
+{
+    std::vector<DrmFormatModifier> uniqueFormats;
+    if (deviceId != 0) {
+        uniqueFormats.reserve(formats.size());
+        for (const DrmFormatModifier& fm : formats) {
+            if (fm.drmFormat == 0) {
+                continue;
+            }
+            if (std::find(uniqueFormats.begin(), uniqueFormats.end(), fm) == uniqueFormats.end()) {
+                uniqueFormats.push_back(fm);
+            }
+        }
+    }
+    const dev_t effectiveDevice = uniqueFormats.empty() ? 0 : deviceId;
+    if (m_dmabufDevice == effectiveDevice && m_dmabufFormats == uniqueFormats) {
+        return;
+    }
+    const bool deviceChanged = (m_dmabufDevice != effectiveDevice);
+    m_dmabufDevice = effectiveDevice;
+    m_dmabufFormats = std::move(uniqueFormats);
+
+    for (auto& [res, s] : m_sessions) {
+        if (!s || s->stopped || !s->resource || s->width <= 0 || s->height <= 0) {
+            continue;
+        }
+        if (s->advertisedDmabuf || isDmabufSupportedForSession(s->kind)) {
+            sendSessionConstraints(*s);
+        }
+    }
+    failInvalidPendingDmabufFrames(deviceChanged);
+}
+
+void ExtImageCopyCaptureGlobal::onCaptureHooksChanged()
+{
+    for (auto& [res, s] : m_sessions) {
+        if (!s || s->stopped || !s->resource || s->width <= 0 || s->height <= 0) {
+            continue;
+        }
+        if (isDmabufSupportedForSession(s->kind) != s->advertisedDmabuf) {
+            sendSessionConstraints(*s);
+        }
+    }
+    failInvalidPendingDmabufFrames(/*deviceChanged=*/false);
+}
+
+void ExtImageCopyCaptureGlobal::failInvalidPendingDmabufFrames(bool deviceChanged)
+{
+#ifdef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    for (auto& [res, f] : m_frames) {
+        if (!f || !f->captured || f->finished || !f->session || f->session->stopped || !f->bufferRes
+            || wl_shm_buffer_get(f->bufferRes) != nullptr) {
+            continue;
+        }
+        BufferId bufId;
+        const ClientDmabufDesc* desc = nullptr;
+        if (deviceChanged || !validateDmabufCaptureBuffer(*f->session, f->bufferRes, bufId, desc)) {
+            f->finished = true;
+            detachFrameBuffer(*f);
+            ext_image_copy_capture_frame_v1_send_failed(
+                f->resource, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
+        }
+    }
+#else
+    (void)deviceChanged;
+#endif
+}
+
+bool ExtImageCopyCaptureGlobal::isDmabufSupportedForSession(SourceKind kind) const noexcept
+{
+    if (!m_compositor || m_dmabufDevice == 0 || m_dmabufFormats.empty()) {
+        return false;
+    }
+    const ImageCaptureHooks& hooks = m_compositor->imageCaptureHooks();
+    switch (kind) {
+    case SourceKind::Output:
+        return hooks.captureOutputDmabuf != nullptr;
+    case SourceKind::Toplevel:
+        return hooks.captureViewDmabuf != nullptr;
+    case SourceKind::Cursor:
+        return hooks.captureCursorDmabuf != nullptr;
+    }
+    return false;
+}
+
+bool ExtImageCopyCaptureGlobal::isDmabufFormatAdvertised(std::uint32_t drmFormat, std::uint64_t modifier) const noexcept
+{
+    const DrmFormatModifier target{drmFormat, modifier};
+    return std::find(m_dmabufFormats.begin(), m_dmabufFormats.end(), target) != m_dmabufFormats.end();
+}
+
+bool ExtImageCopyCaptureGlobal::validateDmabufCaptureBuffer(const CaptureSession& session, wl_resource* bufferRes,
+                                                            BufferId& outBufId,
+                                                            const ClientDmabufDesc*& outDesc) const noexcept
+{
+    outBufId = BufferId{};
+    outDesc = nullptr;
+    if (!m_compositor || !bufferRes || !isDmabufSupportedForSession(session.kind)) {
+        return false;
+    }
+    const BufferId bufId = m_compositor->dmabuf().bufferIdFromResource(bufferRes);
+    if (!bufId.isValid()) {
+        return false;
+    }
+    const BufferHot* const bh = m_compositor->buffers().hot(bufId);
+    const BufferCold* const bc = m_compositor->buffers().cold(bufId);
+    if (!bh || !bc || !bh->isDmabuf) {
+        return false;
+    }
+    const ClientDmabufDesc& desc = bc->dmabuf;
+    if (desc.width <= 0 || desc.height <= 0 || desc.width != session.width || desc.height != session.height
+        || desc.flags != 0 || desc.planeCount == 0 || desc.planeCount > 4) {
+        return false;
+    }
+    if (!isDmabufFormatAdvertised(desc.drmFormat, desc.modifier)) {
+        return false;
+    }
+    const bool isLinear =
+        (desc.modifier == DRM_FORMAT_MOD_LINEAR || (desc.modifier == kDrmFormatModInvalid && desc.planeCount == 1));
+    for (std::uint32_t i = 0; i < desc.planeCount; ++i) {
+        const DmabufPlane& p = desc.planes[i];
+        if (p.fd < 0 || p.stride == 0 || ::fcntl(p.fd, F_GETFD) < 0) {
+            return false;
+        }
+        std::uint64_t requiredBytes = 0;
+        if (isLinear && i == 0) {
+            const std::int64_t minRowBytes =
+                static_cast<std::int64_t>(desc.width) * minPlane0BytesPerPixel(desc.drmFormat);
+            if (static_cast<std::int64_t>(p.stride) < minRowBytes) {
+                return false;
+            }
+            const std::uint64_t planeBytes =
+                static_cast<std::uint64_t>(p.stride) * static_cast<std::uint64_t>(desc.height);
+            if (planeBytes > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(p.offset)) {
+                return false;
+            }
+            requiredBytes = static_cast<std::uint64_t>(p.offset) + planeBytes;
+        } else {
+            if (static_cast<std::uint64_t>(p.stride)
+                > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(p.offset)) {
+                return false;
+            }
+            requiredBytes = static_cast<std::uint64_t>(p.offset) + static_cast<std::uint64_t>(p.stride);
+        }
+        const off_t fdSize = ::lseek(p.fd, 0, SEEK_END);
+        if (fdSize >= 0) {
+            (void)::lseek(p.fd, 0, SEEK_SET);
+            if (static_cast<std::uint64_t>(fdSize) < requiredBytes) {
+                return false;
+            }
+        }
+    }
+    outBufId = bufId;
+    outDesc = &desc;
+    return true;
 }
 
 void ExtImageCopyCaptureGlobal::detachFrameBuffer(CaptureFrame& frame) noexcept
@@ -288,6 +698,46 @@ void ExtImageCopyCaptureGlobal::sendSessionConstraints(CaptureSession& session)
                                                        static_cast<std::uint32_t>(session.height));
     ext_image_copy_capture_session_v1_send_shm_format(session.resource, WL_SHM_FORMAT_ARGB8888);
     ext_image_copy_capture_session_v1_send_shm_format(session.resource, WL_SHM_FORMAT_XRGB8888);
+
+    const bool advertiseDmabuf = isDmabufSupportedForSession(session.kind);
+    bool sentDevice = false;
+    if (advertiseDmabuf) {
+        wl_array devArr;
+        wl_array_init(&devArr);
+        if (void* const ptr = wl_array_add(&devArr, sizeof(dev_t))) {
+            std::memcpy(ptr, &m_dmabufDevice, sizeof(dev_t));
+            ext_image_copy_capture_session_v1_send_dmabuf_device(session.resource, &devArr);
+            sentDevice = true;
+        }
+        wl_array_release(&devArr);
+
+        if (sentDevice) {
+            std::vector<std::uint32_t> emittedFormats;
+            emittedFormats.reserve(m_dmabufFormats.size());
+            for (const DrmFormatModifier& fm : m_dmabufFormats) {
+                if (std::find(emittedFormats.begin(), emittedFormats.end(), fm.drmFormat) != emittedFormats.end()) {
+                    continue;
+                }
+                emittedFormats.push_back(fm.drmFormat);
+                wl_array modArr;
+                wl_array_init(&modArr);
+                for (const DrmFormatModifier& entry : m_dmabufFormats) {
+                    if (entry.drmFormat != fm.drmFormat) {
+                        continue;
+                    }
+                    if (void* const ptr = wl_array_add(&modArr, sizeof(std::uint64_t))) {
+                        std::memcpy(ptr, &entry.modifier, sizeof(std::uint64_t));
+                    }
+                }
+                if (modArr.size > 0) {
+                    ext_image_copy_capture_session_v1_send_dmabuf_format(session.resource, fm.drmFormat, &modArr);
+                }
+                wl_array_release(&modArr);
+            }
+        }
+    }
+    session.advertisedDmabuf = sentDevice;
+
     ext_image_copy_capture_session_v1_send_done(session.resource);
 #else
     (void)session;
@@ -810,505 +1260,366 @@ void ExtImageCopyCaptureGlobal::fulfillPendingFrames(std::uint64_t presentTimeNs
             continue;
         }
         wl_shm_buffer* const shmBuf = wl_shm_buffer_get(frame.bufferRes);
+        std::int32_t bw = 0;
+        std::int32_t bh = 0;
         if (!shmBuf) {
-            frame.finished = true;
-            detachFrameBuffer(frame);
-            ext_image_copy_capture_frame_v1_send_failed(
-                frameRes, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
-            continue;
-        }
-        const std::int32_t bw = wl_shm_buffer_get_width(shmBuf);
-        const std::int32_t bh = wl_shm_buffer_get_height(shmBuf);
-        const std::int32_t bStride = wl_shm_buffer_get_stride(shmBuf);
-        const std::uint32_t bFormat = wl_shm_buffer_get_format(shmBuf);
-        if (bw != session.width || bh != session.height
-            || static_cast<std::int64_t>(bStride) < static_cast<std::int64_t>(bw) * 4
-            || !isSupportedCaptureShmFormat(bFormat)) {
-            frame.finished = true;
-            detachFrameBuffer(frame);
-            ext_image_copy_capture_frame_v1_send_failed(
-                frameRes, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
-            continue;
-        }
+            BufferId dmabufId;
+            const ClientDmabufDesc* dmabufDesc = nullptr;
+            if (!validateDmabufCaptureBuffer(session, frame.bufferRes, dmabufId, dmabufDesc)) {
+                frame.finished = true;
+                detachFrameBuffer(frame);
+                ext_image_copy_capture_frame_v1_send_failed(
+                    frameRes, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
+                continue;
+            }
+            bw = dmabufDesc->width;
+            bh = dmabufDesc->height;
 
-        const std::size_t neededBytes = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh) * 4u;
-        m_pixelStaging.assign(neededBytes, 0u);
-        bool capturedOk = false;
+            CaptureDmabufResult dmabufRes = CaptureDmabufResult::Failed;
+            if (session.kind == SourceKind::Output) {
+                if (hooks.captureOutputDmabuf) {
+                    const OutputHot* const oh = m_compositor->outputs().hot(session.output);
+                    const bool streamActive = m_compositor->isWorkspaceStreamActiveForOutput(session.output);
+                    const bool anyBlockedPresent =
+                        hasBlockedPrivacyTargetOnOutput(*m_compositor, session.output, oh, streamActive);
+                    const PrivacyRedactionMode redactionMode = m_compositor->privacyRedactionMode();
+                    const bool useOmitPass =
+                        (anyBlockedPresent && !streamActive && redactionMode == PrivacyRedactionMode::Omit);
 
-        auto blurStagingRect = [&](std::int32_t rawX0, std::int32_t rawY0, std::int32_t rawX1, std::int32_t rawY1,
-                                   std::int32_t radius, int passes) {
-            const std::int32_t x0 = std::clamp(rawX0, 0, bw);
-            const std::int32_t y0 = std::clamp(rawY0, 0, bh);
-            const std::int32_t x1 = std::clamp(rawX1, 0, bw);
-            const std::int32_t y1 = std::clamp(rawY1, 0, bh);
-            const std::int32_t rw = x1 - x0;
-            const std::int32_t rh = y1 - y0;
-            if (rw <= 0 || rh <= 0 || radius <= 0 || passes <= 0) {
-                return;
-            }
-            if (rw == 1 && rh == 1) {
-                const std::size_t off =
-                    (static_cast<std::size_t>(y0) * static_cast<std::size_t>(bw) + static_cast<std::size_t>(x0)) * 4u;
-                m_pixelStaging[off + 0u] = 0u;
-                m_pixelStaging[off + 1u] = 0u;
-                m_pixelStaging[off + 2u] = 0u;
-                return;
-            }
-            const std::int32_t effRx = (rw > 1) ? std::min(radius, rw - 1) : 0;
-            const std::int32_t effRy = (rh > 1) ? std::min(radius, rh - 1) : 0;
-            const std::size_t scratchBytes = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 4u;
-            if (m_blurScratch.size() < scratchBytes) {
-                m_blurScratch.resize(scratchBytes);
-            }
-            const std::size_t dstStride = static_cast<std::size_t>(bw) * 4u;
-            const std::size_t scrStride = static_cast<std::size_t>(rw) * 4u;
-            for (int pass = 0; pass < passes; ++pass) {
-                // O(1) sliding-window horizontal pass: m_pixelStaging -> m_blurScratch (4 premultiplied channels).
-                for (std::int32_t py = 0; py < rh; ++py) {
-                    const std::uint8_t* const srcRow = m_pixelStaging.data()
-                        + static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0) * 4u;
-                    std::uint8_t* const dstRow = m_blurScratch.data() + static_cast<std::size_t>(py) * scrStride;
-                    if (effRx == 0) {
-                        std::memcpy(dstRow, srcRow, scrStride);
-                        continue;
-                    }
-                    std::uint32_t sumR = 0;
-                    std::uint32_t sumG = 0;
-                    std::uint32_t sumB = 0;
-                    std::uint32_t sumA = 0;
-                    const std::int32_t initEnd = std::min(rw - 1, effRx);
-                    for (std::int32_t kx = 0; kx <= initEnd; ++kx) {
-                        const std::size_t off = static_cast<std::size_t>(kx) * 4u;
-                        sumR += srcRow[off + 0u];
-                        sumG += srcRow[off + 1u];
-                        sumB += srcRow[off + 2u];
-                        sumA += srcRow[off + 3u];
-                    }
-                    for (std::int32_t px = 0; px < rw; ++px) {
-                        if (px > 0) {
-                            const std::int32_t addX = px + effRx;
-                            if (addX < rw) {
-                                const std::size_t off = static_cast<std::size_t>(addX) * 4u;
-                                sumR += srcRow[off + 0u];
-                                sumG += srcRow[off + 1u];
-                                sumB += srcRow[off + 2u];
-                                sumA += srcRow[off + 3u];
-                            }
-                            const std::int32_t remX = px - effRx - 1;
-                            if (remX >= 0) {
-                                const std::size_t off = static_cast<std::size_t>(remX) * 4u;
-                                sumR -= srcRow[off + 0u];
-                                sumG -= srcRow[off + 1u];
-                                sumB -= srcRow[off + 2u];
-                                sumA -= srcRow[off + 3u];
-                            }
+                    ImageCaptureDmabufRedaction redaction{};
+                    if (anyBlockedPresent && oh && !oh->logicalGeometry.isEmpty() && !useOmitPass) {
+                        const bool zoomedOrAnimated =
+                            m_compositor->accessibilityState().zoomFactor > 1.0f || m_compositor->hasActiveEffects();
+                        if (streamActive || zoomedOrAnimated) {
+                            redaction.fullBlackout = true;
+                        } else {
+                            collectRedactedPhysicalRectsForOutput(*m_compositor, *oh, bw, bh, m_redactionRectsScratch);
+                            redaction.blur = (redactionMode == PrivacyRedactionMode::Blur);
+                            redaction.rects = m_redactionRectsScratch.data();
+                            redaction.rectCount = m_redactionRectsScratch.size();
                         }
-                        const std::int32_t sx0 = std::max<std::int32_t>(0, px - effRx);
-                        const std::int32_t sx1 = std::min<std::int32_t>(rw - 1, px + effRx);
-                        const std::uint32_t count = static_cast<std::uint32_t>(sx1 - sx0 + 1);
-                        const std::size_t dOff = static_cast<std::size_t>(px) * 4u;
-                        dstRow[dOff + 0u] = static_cast<std::uint8_t>(sumR / count);
-                        dstRow[dOff + 1u] = static_cast<std::uint8_t>(sumG / count);
-                        dstRow[dOff + 2u] = static_cast<std::uint8_t>(sumB / count);
-                        dstRow[dOff + 3u] = static_cast<std::uint8_t>(sumA / count);
                     }
+
+                    ScopedOmitPrivateViews omitGuard(m_compositor, useOmitPass);
+                    dmabufRes = hooks.captureOutputDmabuf(hooks.userData, session.output, session.paintCursors,
+                                                          dmabufId, *dmabufDesc, redaction);
                 }
-                // O(1) sliding-window vertical pass: m_blurScratch -> m_pixelStaging (4 premultiplied channels).
-                if (effRy == 0) {
+            } else if (session.kind == SourceKind::Toplevel) {
+                if (hooks.captureViewDmabuf) {
+                    ImageCaptureDmabufRedaction redaction{};
+                    const RectI fullViewRect{0, 0, bw, bh};
+                    if (m_compositor->isSessionLocked()) {
+                        redaction.fullBlackout = true;
+                    } else if (m_compositor->isViewBlockedFromScreencast(session.view)) {
+                        if (m_compositor->privacyRedactionMode() == PrivacyRedactionMode::Blur) {
+                            redaction.blur = true;
+                            redaction.rects = &fullViewRect;
+                            redaction.rectCount = 1;
+                        } else {
+                            redaction.fullBlackout = true;
+                        }
+                    }
+                    dmabufRes = hooks.captureViewDmabuf(hooks.userData, session.view, dmabufId, *dmabufDesc, redaction);
+                }
+            } else if (session.kind == SourceKind::Cursor) {
+                if (hooks.captureCursorDmabuf) {
+                    dmabufRes = hooks.captureCursorDmabuf(hooks.userData, dmabufId, *dmabufDesc);
+                }
+            }
+
+            if (dmabufRes != CaptureDmabufResult::Ok) {
+                frame.finished = true;
+                detachFrameBuffer(frame);
+                const std::uint32_t reason = (dmabufRes == CaptureDmabufResult::BufferConstraints)
+                    ? EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+                    : EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN;
+                ext_image_copy_capture_frame_v1_send_failed(frameRes, reason);
+                continue;
+            }
+        } else {
+            bw = wl_shm_buffer_get_width(shmBuf);
+            bh = wl_shm_buffer_get_height(shmBuf);
+            const std::int32_t bStride = wl_shm_buffer_get_stride(shmBuf);
+            const std::uint32_t bFormat = wl_shm_buffer_get_format(shmBuf);
+            if (bw != session.width || bh != session.height
+                || static_cast<std::int64_t>(bStride) < static_cast<std::int64_t>(bw) * 4
+                || !isSupportedCaptureShmFormat(bFormat)) {
+                frame.finished = true;
+                detachFrameBuffer(frame);
+                ext_image_copy_capture_frame_v1_send_failed(
+                    frameRes, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
+                continue;
+            }
+
+            const std::size_t neededBytes = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh) * 4u;
+            m_pixelStaging.assign(neededBytes, 0u);
+            bool capturedOk = false;
+
+            auto blurStagingRect = [&](std::int32_t rawX0, std::int32_t rawY0, std::int32_t rawX1, std::int32_t rawY1,
+                                       std::int32_t radius, int passes) {
+                const std::int32_t x0 = std::clamp(rawX0, 0, bw);
+                const std::int32_t y0 = std::clamp(rawY0, 0, bh);
+                const std::int32_t x1 = std::clamp(rawX1, 0, bw);
+                const std::int32_t y1 = std::clamp(rawY1, 0, bh);
+                const std::int32_t rw = x1 - x0;
+                const std::int32_t rh = y1 - y0;
+                if (rw <= 0 || rh <= 0 || radius <= 0 || passes <= 0) {
+                    return;
+                }
+                if (rw == 1 && rh == 1) {
+                    const std::size_t off =
+                        (static_cast<std::size_t>(y0) * static_cast<std::size_t>(bw) + static_cast<std::size_t>(x0))
+                        * 4u;
+                    m_pixelStaging[off + 0u] = 0u;
+                    m_pixelStaging[off + 1u] = 0u;
+                    m_pixelStaging[off + 2u] = 0u;
+                    return;
+                }
+                const std::int32_t effRx = (rw > 1) ? std::min(radius, rw - 1) : 0;
+                const std::int32_t effRy = (rh > 1) ? std::min(radius, rh - 1) : 0;
+                const std::size_t scratchBytes = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh) * 4u;
+                if (m_blurScratch.size() < scratchBytes) {
+                    m_blurScratch.resize(scratchBytes);
+                }
+                const std::size_t dstStride = static_cast<std::size_t>(bw) * 4u;
+                const std::size_t scrStride = static_cast<std::size_t>(rw) * 4u;
+                for (int pass = 0; pass < passes; ++pass) {
+                    // O(1) sliding-window horizontal pass: m_pixelStaging -> m_blurScratch (4 premultiplied channels).
                     for (std::int32_t py = 0; py < rh; ++py) {
-                        const std::uint8_t* const srcRow =
-                            m_blurScratch.data() + static_cast<std::size_t>(py) * scrStride;
-                        std::uint8_t* const dstRow = m_pixelStaging.data()
+                        const std::uint8_t* const srcRow = m_pixelStaging.data()
                             + static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0) * 4u;
-                        std::memcpy(dstRow, srcRow, scrStride);
-                    }
-                    continue;
-                }
-                for (std::int32_t px = 0; px < rw; ++px) {
-                    std::uint32_t sumR = 0;
-                    std::uint32_t sumG = 0;
-                    std::uint32_t sumB = 0;
-                    std::uint32_t sumA = 0;
-                    const std::int32_t initEnd = std::min(rh - 1, effRy);
-                    for (std::int32_t ky = 0; ky <= initEnd; ++ky) {
-                        const std::size_t off =
-                            static_cast<std::size_t>(ky) * scrStride + static_cast<std::size_t>(px) * 4u;
-                        sumR += m_blurScratch[off + 0u];
-                        sumG += m_blurScratch[off + 1u];
-                        sumB += m_blurScratch[off + 2u];
-                        sumA += m_blurScratch[off + 3u];
-                    }
-                    for (std::int32_t py = 0; py < rh; ++py) {
-                        if (py > 0) {
-                            const std::int32_t addY = py + effRy;
-                            if (addY < rh) {
-                                const std::size_t off =
-                                    static_cast<std::size_t>(addY) * scrStride + static_cast<std::size_t>(px) * 4u;
-                                sumR += m_blurScratch[off + 0u];
-                                sumG += m_blurScratch[off + 1u];
-                                sumB += m_blurScratch[off + 2u];
-                                sumA += m_blurScratch[off + 3u];
-                            }
-                            const std::int32_t remY = py - effRy - 1;
-                            if (remY >= 0) {
-                                const std::size_t off =
-                                    static_cast<std::size_t>(remY) * scrStride + static_cast<std::size_t>(px) * 4u;
-                                sumR -= m_blurScratch[off + 0u];
-                                sumG -= m_blurScratch[off + 1u];
-                                sumB -= m_blurScratch[off + 2u];
-                                sumA -= m_blurScratch[off + 3u];
-                            }
-                        }
-                        const std::int32_t sy0 = std::max<std::int32_t>(0, py - effRy);
-                        const std::int32_t sy1 = std::min<std::int32_t>(rh - 1, py + effRy);
-                        const std::uint32_t count = static_cast<std::uint32_t>(sy1 - sy0 + 1);
-                        const std::size_t dOff =
-                            static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0 + px) * 4u;
-                        m_pixelStaging[dOff + 0u] = static_cast<std::uint8_t>(sumR / count);
-                        m_pixelStaging[dOff + 1u] = static_cast<std::uint8_t>(sumG / count);
-                        m_pixelStaging[dOff + 2u] = static_cast<std::uint8_t>(sumB / count);
-                        m_pixelStaging[dOff + 3u] = static_cast<std::uint8_t>(sumA / count);
-                    }
-                }
-            }
-        };
-
-        struct ScopedOmitPrivateViews
-        {
-            Compositor* comp = nullptr;
-            bool prev = false;
-            ScopedOmitPrivateViews(Compositor* c, bool enable) noexcept
-                : comp(c)
-                , prev(c ? c->isCapturingWithoutPrivateViews() : false)
-            {
-                if (comp && enable) {
-                    comp->setCapturingWithoutPrivateViews(true);
-                }
-            }
-            ~ScopedOmitPrivateViews() noexcept
-            {
-                if (comp) {
-                    comp->setCapturingWithoutPrivateViews(prev);
-                }
-            }
-        };
-
-        if (session.kind == SourceKind::Output) {
-            if (hooks.captureOutputRgba) {
-                const bool hasPrivacyTargets =
-                    !m_compositor->isSessionLocked() && m_compositor->hasAnyScreencastPrivacyTargets();
-                const OutputHot* const oh = m_compositor->outputs().hot(session.output);
-                const bool streamActive = m_compositor->isWorkspaceStreamActiveForOutput(session.output);
-                bool anyBlockedPresent = false;
-                if (hasPrivacyTargets && oh && !oh->logicalGeometry.isEmpty()) {
-                    for (const ViewId vid : m_compositor->views().ids()) {
-                        const ViewHot* const vh = m_compositor->views().hot(vid);
-                        if (!vh || !vh->mapped || !m_compositor->isViewBlockedFromScreencast(vid)) {
+                        std::uint8_t* const dstRow = m_blurScratch.data() + static_cast<std::size_t>(py) * scrStride;
+                        if (effRx == 0) {
+                            std::memcpy(dstRow, srcRow, scrStride);
                             continue;
                         }
-                        if (streamActive || m_compositor->isViewVisibleOnActiveWorkspace(vid)
-                            || m_compositor->hasActiveMinimizeTransform(vid)) {
-                            anyBlockedPresent = true;
-                            break;
+                        std::uint32_t sumR = 0;
+                        std::uint32_t sumG = 0;
+                        std::uint32_t sumB = 0;
+                        std::uint32_t sumA = 0;
+                        const std::int32_t initEnd = std::min(rw - 1, effRx);
+                        for (std::int32_t kx = 0; kx <= initEnd; ++kx) {
+                            const std::size_t off = static_cast<std::size_t>(kx) * 4u;
+                            sumR += srcRow[off + 0u];
+                            sumG += srcRow[off + 1u];
+                            sumB += srcRow[off + 2u];
+                            sumA += srcRow[off + 3u];
                         }
-                    }
-                    if (!anyBlockedPresent) {
-                        for (const PortalMirror& pm : m_compositor->portalMirrors()) {
-                            if (pm.geometry.intersects(oh->logicalGeometry)
-                                && m_compositor->isViewBlockedFromScreencast(pm.sourceView)) {
-                                anyBlockedPresent = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!anyBlockedPresent) {
-                        for (const GhostId gid : m_compositor->ghosts().ids()) {
-                            const GhostHot* const gh = m_compositor->ghosts().hot(gid);
-                            if (gh && gh->active && gh->blockedFromScreencast
-                                && (gh->output == session.output || gh->canvasRect.intersects(oh->logicalGeometry)
-                                    || gh->frameRect.intersects(oh->logicalGeometry))) {
-                                anyBlockedPresent = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!anyBlockedPresent && m_compositor->hasBlockedTabSwitch()) {
-                        anyBlockedPresent = true;
-                    }
-                    if (!anyBlockedPresent) {
-                        std::vector<RectI> tabSegments;
-                        for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
-                            const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
-                            if (!gc || gc->views.size() < 2) {
-                                continue;
-                            }
-                            bool groupHasPrivate = false;
-                            for (const ViewId tabVid : gc->views) {
-                                if (m_compositor->isViewBlockedFromScreencast(tabVid)) {
-                                    groupHasPrivate = true;
-                                    break;
+                        for (std::int32_t px = 0; px < rw; ++px) {
+                            if (px > 0) {
+                                const std::int32_t addX = px + effRx;
+                                if (addX < rw) {
+                                    const std::size_t off = static_cast<std::size_t>(addX) * 4u;
+                                    sumR += srcRow[off + 0u];
+                                    sumG += srcRow[off + 1u];
+                                    sumB += srcRow[off + 2u];
+                                    sumA += srcRow[off + 3u];
+                                }
+                                const std::int32_t remX = px - effRx - 1;
+                                if (remX >= 0) {
+                                    const std::size_t off = static_cast<std::size_t>(remX) * 4u;
+                                    sumR -= srcRow[off + 0u];
+                                    sumG -= srcRow[off + 1u];
+                                    sumB -= srcRow[off + 2u];
+                                    sumA -= srcRow[off + 3u];
                                 }
                             }
-                            if (!groupHasPrivate) {
-                                continue;
+                            const std::int32_t sx0 = std::max<std::int32_t>(0, px - effRx);
+                            const std::int32_t sx1 = std::min<std::int32_t>(rw - 1, px + effRx);
+                            const std::uint32_t count = static_cast<std::uint32_t>(sx1 - sx0 + 1);
+                            const std::size_t dOff = static_cast<std::size_t>(px) * 4u;
+                            dstRow[dOff + 0u] = static_cast<std::uint8_t>(sumR / count);
+                            dstRow[dOff + 1u] = static_cast<std::uint8_t>(sumG / count);
+                            dstRow[dOff + 2u] = static_cast<std::uint8_t>(sumB / count);
+                            dstRow[dOff + 3u] = static_cast<std::uint8_t>(sumA / count);
+                        }
+                    }
+                    // O(1) sliding-window vertical pass: m_blurScratch -> m_pixelStaging (4 premultiplied channels).
+                    if (effRy == 0) {
+                        for (std::int32_t py = 0; py < rh; ++py) {
+                            const std::uint8_t* const srcRow =
+                                m_blurScratch.data() + static_cast<std::size_t>(py) * scrStride;
+                            std::uint8_t* const dstRow = m_pixelStaging.data()
+                                + static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0) * 4u;
+                            std::memcpy(dstRow, srcRow, scrStride);
+                        }
+                        continue;
+                    }
+                    for (std::int32_t px = 0; px < rw; ++px) {
+                        std::uint32_t sumR = 0;
+                        std::uint32_t sumG = 0;
+                        std::uint32_t sumB = 0;
+                        std::uint32_t sumA = 0;
+                        const std::int32_t initEnd = std::min(rh - 1, effRy);
+                        for (std::int32_t ky = 0; ky <= initEnd; ++ky) {
+                            const std::size_t off =
+                                static_cast<std::size_t>(ky) * scrStride + static_cast<std::size_t>(px) * 4u;
+                            sumR += m_blurScratch[off + 0u];
+                            sumG += m_blurScratch[off + 1u];
+                            sumB += m_blurScratch[off + 2u];
+                            sumA += m_blurScratch[off + 3u];
+                        }
+                        for (std::int32_t py = 0; py < rh; ++py) {
+                            if (py > 0) {
+                                const std::int32_t addY = py + effRy;
+                                if (addY < rh) {
+                                    const std::size_t off =
+                                        static_cast<std::size_t>(addY) * scrStride + static_cast<std::size_t>(px) * 4u;
+                                    sumR += m_blurScratch[off + 0u];
+                                    sumG += m_blurScratch[off + 1u];
+                                    sumB += m_blurScratch[off + 2u];
+                                    sumA += m_blurScratch[off + 3u];
+                                }
+                                const std::int32_t remY = py - effRy - 1;
+                                if (remY >= 0) {
+                                    const std::size_t off =
+                                        static_cast<std::size_t>(remY) * scrStride + static_cast<std::size_t>(px) * 4u;
+                                    sumR -= m_blurScratch[off + 0u];
+                                    sumG -= m_blurScratch[off + 1u];
+                                    sumB -= m_blurScratch[off + 2u];
+                                    sumA -= m_blurScratch[off + 3u];
+                                }
                             }
-                            RectI barRect;
-                            if (m_compositor->computeTabIndicatorLayout(gid, barRect, tabSegments)
-                                && barRect.intersects(oh->logicalGeometry)) {
-                                anyBlockedPresent = true;
-                                break;
-                            }
+                            const std::int32_t sy0 = std::max<std::int32_t>(0, py - effRy);
+                            const std::int32_t sy1 = std::min<std::int32_t>(rh - 1, py + effRy);
+                            const std::uint32_t count = static_cast<std::uint32_t>(sy1 - sy0 + 1);
+                            const std::size_t dOff =
+                                static_cast<std::size_t>(y0 + py) * dstStride + static_cast<std::size_t>(x0 + px) * 4u;
+                            m_pixelStaging[dOff + 0u] = static_cast<std::uint8_t>(sumR / count);
+                            m_pixelStaging[dOff + 1u] = static_cast<std::uint8_t>(sumG / count);
+                            m_pixelStaging[dOff + 2u] = static_cast<std::uint8_t>(sumB / count);
+                            m_pixelStaging[dOff + 3u] = static_cast<std::uint8_t>(sumA / count);
                         }
                     }
                 }
+            };
 
-                const PrivacyRedactionMode redactionMode = m_compositor->privacyRedactionMode();
-                const bool useOmitPass =
-                    (anyBlockedPresent && !streamActive && redactionMode == PrivacyRedactionMode::Omit);
-                {
-                    ScopedOmitPrivateViews omitGuard(m_compositor, useOmitPass);
-                    capturedOk = hooks.captureOutputRgba(hooks.userData, session.output, session.paintCursors,
-                                                         m_pixelStaging.data(), bw, bh, bw * 4);
-                }
+            if (session.kind == SourceKind::Output) {
+                if (hooks.captureOutputRgba) {
+                    const OutputHot* const oh = m_compositor->outputs().hot(session.output);
+                    const bool streamActive = m_compositor->isWorkspaceStreamActiveForOutput(session.output);
+                    const bool anyBlockedPresent =
+                        hasBlockedPrivacyTargetOnOutput(*m_compositor, session.output, oh, streamActive);
+                    const PrivacyRedactionMode redactionMode = m_compositor->privacyRedactionMode();
+                    const bool useOmitPass =
+                        (anyBlockedPresent && !streamActive && redactionMode == PrivacyRedactionMode::Omit);
+                    {
+                        ScopedOmitPrivateViews omitGuard(m_compositor, useOmitPass);
+                        capturedOk = hooks.captureOutputRgba(hooks.userData, session.output, session.paintCursors,
+                                                             m_pixelStaging.data(), bw, bh, bw * 4);
+                    }
 
-                if (capturedOk && anyBlockedPresent && oh && !oh->logicalGeometry.isEmpty() && !useOmitPass) {
-                    const bool zoomedOrAnimated =
-                        m_compositor->accessibilityState().zoomFactor > 1.0f || m_compositor->hasActiveEffects();
-                    if (streamActive || zoomedOrAnimated) {
-                        std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
-                        for (std::size_t i = 3; i < neededBytes; i += 4) {
-                            m_pixelStaging[i] = 0xFFu;
-                        }
-                    } else {
-                        const double scale = oh->fractionalScale > 0.0 ? oh->fractionalScale : 1.0;
-                        const bool swapped = isTransformAxesSwapped(oh->transform);
-                        const std::int32_t logicalPixelW = swapped ? bh : bw;
-                        const std::int32_t logicalPixelH = swapped ? bw : bh;
-                        auto redactLogicalRect = [&](const RectI& rect) {
-                            if (rect.isEmpty() || !rect.intersects(oh->logicalGeometry)) {
-                                return;
+                    if (capturedOk && anyBlockedPresent && oh && !oh->logicalGeometry.isEmpty() && !useOmitPass) {
+                        const bool zoomedOrAnimated =
+                            m_compositor->accessibilityState().zoomFactor > 1.0f || m_compositor->hasActiveEffects();
+                        if (streamActive || zoomedOrAnimated) {
+                            std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
+                            for (std::size_t i = 3; i < neededBytes; i += 4) {
+                                m_pixelStaging[i] = 0xFFu;
                             }
-                            const RectI clipped = rect.intersected(oh->logicalGeometry);
-                            const std::int32_t lx0 =
-                                std::clamp(static_cast<std::int32_t>(std::floor(
-                                               static_cast<double>(clipped.x - oh->logicalGeometry.x) * scale)),
-                                           0, logicalPixelW);
-                            const std::int32_t ly0 =
-                                std::clamp(static_cast<std::int32_t>(std::floor(
-                                               static_cast<double>(clipped.y - oh->logicalGeometry.y) * scale)),
-                                           0, logicalPixelH);
-                            const std::int32_t lx1 =
-                                std::clamp(static_cast<std::int32_t>(std::ceil(
-                                               static_cast<double>(clipped.right64() - oh->logicalGeometry.x) * scale)),
-                                           0, logicalPixelW);
-                            const std::int32_t ly1 = std::clamp(
-                                static_cast<std::int32_t>(
-                                    std::ceil(static_cast<double>(clipped.bottom64() - oh->logicalGeometry.y) * scale)),
-                                0, logicalPixelH);
-                            const RectI phys = transformLogicalPixelsToPhysical(
-                                RectI::fromEdges(lx0, ly0, lx1, ly1), logicalPixelW, logicalPixelH, oh->transform);
-                            const std::int32_t x0 = std::clamp(phys.x, 0, bw);
-                            const std::int32_t y0 = std::clamp(phys.y, 0, bh);
-                            const std::int32_t x1 = std::clamp(static_cast<std::int32_t>(phys.right64()), 0, bw);
-                            const std::int32_t y1 = std::clamp(static_cast<std::int32_t>(phys.bottom64()), 0, bh);
-                            if (redactionMode == PrivacyRedactionMode::Blur) {
-                                blurStagingRect(x0, y0, x1, y1, /*radius=*/12, /*passes=*/2);
-                                return;
-                            }
-                            for (std::int32_t py = y0; py < y1; ++py) {
-                                std::uint8_t* const row = m_pixelStaging.data()
-                                    + static_cast<std::size_t>(py) * static_cast<std::size_t>(bw) * 4u;
-                                for (std::int32_t px = x0; px < x1; ++px) {
-                                    row[static_cast<std::size_t>(px) * 4u + 0u] = 0u;
-                                    row[static_cast<std::size_t>(px) * 4u + 1u] = 0u;
-                                    row[static_cast<std::size_t>(px) * 4u + 2u] = 0u;
-                                    row[static_cast<std::size_t>(px) * 4u + 3u] = 0xFFu;
-                                }
-                            }
-                        };
-                        for (const ViewId vid : m_compositor->views().ids()) {
-                            const ViewHot* const vh = m_compositor->views().hot(vid);
-                            if (!vh || !vh->mapped || !m_compositor->isViewVisibleOnActiveWorkspace(vid)
-                                || !m_compositor->isViewBlockedFromScreencast(vid)) {
-                                continue;
-                            }
-                            redactLogicalRect(m_compositor->viewFrameGeometry(vid));
-                        }
-                        for (const PortalMirror& pm : m_compositor->portalMirrors()) {
-                            if (m_compositor->isViewBlockedFromScreencast(pm.sourceView)) {
-                                redactLogicalRect(pm.geometry);
-                            }
-                        }
-                        for (const GhostId gid : m_compositor->ghosts().ids()) {
-                            const GhostHot* const gh = m_compositor->ghosts().hot(gid);
-                            if (gh && gh->active && gh->blockedFromScreencast) {
-                                redactLogicalRect(!gh->canvasRect.isEmpty() ? gh->canvasRect : gh->frameRect);
-                            }
-                        }
-                        auto isNodeEffectivelyEnabled = [&](NodeId node) noexcept -> bool {
-                            NodeId cur = node;
-                            for (int depth = 0; depth < 128 && cur.isValid(); ++depth) {
-                                const NodeHot* const nh = m_compositor->scene().hot(cur);
-                                if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled)) {
-                                    return false;
-                                }
-                                if (cur == m_compositor->scene().root()) {
-                                    return true;
-                                }
-                                cur = nh->parent;
-                            }
-                            return false;
-                        };
-                        {
-                            std::vector<RectI> tabSegments;
-                            for (const TabGroupId gid : m_compositor->tabGroups().ids()) {
-                                const TabGroupCold* const gc = m_compositor->tabGroups().cold(gid);
-                                if (!gc || gc->views.size() < 2) {
-                                    continue;
-                                }
-                                bool groupHasPrivate = false;
-                                for (const ViewId tabVid : gc->views) {
-                                    if (m_compositor->isViewBlockedFromScreencast(tabVid)) {
-                                        groupHasPrivate = true;
-                                        break;
+                        } else {
+                            collectRedactedPhysicalRectsForOutput(*m_compositor, *oh, bw, bh, m_redactionRectsScratch);
+                            for (const RectI& phys : m_redactionRectsScratch) {
+                                const std::int32_t x0 = phys.x;
+                                const std::int32_t y0 = phys.y;
+                                const std::int32_t x1 = static_cast<std::int32_t>(phys.right64());
+                                const std::int32_t y1 = static_cast<std::int32_t>(phys.bottom64());
+                                if (redactionMode == PrivacyRedactionMode::Blur) {
+                                    blurStagingRect(x0, y0, x1, y1, /*radius=*/12, /*passes=*/2);
+                                } else {
+                                    for (std::int32_t py = y0; py < y1; ++py) {
+                                        std::uint8_t* const row = m_pixelStaging.data()
+                                            + static_cast<std::size_t>(py) * static_cast<std::size_t>(bw) * 4u;
+                                        for (std::int32_t px = x0; px < x1; ++px) {
+                                            row[static_cast<std::size_t>(px) * 4u + 0u] = 0u;
+                                            row[static_cast<std::size_t>(px) * 4u + 1u] = 0u;
+                                            row[static_cast<std::size_t>(px) * 4u + 2u] = 0u;
+                                            row[static_cast<std::size_t>(px) * 4u + 3u] = 0xFFu;
+                                        }
                                     }
                                 }
-                                if (!groupHasPrivate) {
-                                    continue;
-                                }
-                                RectI barRect;
-                                if (m_compositor->computeTabIndicatorLayout(gid, barRect, tabSegments)) {
-                                    redactLogicalRect(barRect);
-                                }
-                            }
-                        }
-                        for (const SubsurfaceId subId : m_compositor->subsurfaces().ids()) {
-                            const SubsurfaceHot* const subH = m_compositor->subsurfaces().hot(subId);
-                            if (!subH || !subH->surface.isValid()) {
-                                continue;
-                            }
-                            const SurfaceHot* const sh = m_compositor->surfaces().hot(subH->surface);
-                            if (!sh || !sh->committed.mapped || !isNodeEffectivelyEnabled(sh->contentNode)) {
-                                continue;
-                            }
-                            if (m_compositor->isDrawEntryBlockedFromScreencast(ViewId{}, subH->surface)) {
-                                redactLogicalRect(m_compositor->scene().globalGeometry(sh->contentNode));
-                            }
-                        }
-                        for (const XdgPopupId pid : m_compositor->xdgPopups().ids()) {
-                            const XdgPopupHot* const ph = m_compositor->xdgPopups().hot(pid);
-                            if (!ph) {
-                                continue;
-                            }
-                            const SurfaceHot* const sh = m_compositor->surfaces().hot(ph->surface);
-                            if (!sh || !sh->committed.mapped || !isNodeEffectivelyEnabled(sh->contentNode)) {
-                                continue;
-                            }
-                            XdgSurfaceId ancXdg = ph->parentXdgSurface;
-                            bool blockedOwner = false;
-                            for (int depth = 0; depth < 8 && ancXdg.isValid(); ++depth) {
-                                const XdgSurfaceHot* const xsh = m_compositor->xdgSurfaces().hot(ancXdg);
-                                if (!xsh) {
-                                    break;
-                                }
-                                if (xsh->toplevel.isValid()) {
-                                    if (const XdgToplevelHot* const tl =
-                                            m_compositor->xdgToplevels().hot(xsh->toplevel)) {
-                                        blockedOwner = m_compositor->isViewBlockedFromScreencast(tl->view);
-                                    }
-                                    break;
-                                }
-                                if (xsh->popup.isValid()) {
-                                    if (const XdgPopupHot* const pph = m_compositor->xdgPopups().hot(xsh->popup)) {
-                                        ancXdg = pph->parentXdgSurface;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                            if (blockedOwner) {
-                                redactLogicalRect(m_compositor->scene().globalGeometry(sh->contentNode));
                             }
                         }
                     }
                 }
-            }
-        } else if (session.kind == SourceKind::Toplevel) {
-            if (m_compositor->isSessionLocked()) {
-                std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
-                for (std::size_t i = 3; i < neededBytes; i += 4) {
-                    m_pixelStaging[i] = 0xFFu;
-                }
-                capturedOk = true;
-            } else if (m_compositor->isViewBlockedFromScreencast(session.view)) {
-                if (m_compositor->privacyRedactionMode() == PrivacyRedactionMode::Blur && hooks.captureViewRgba
-                    && hooks.captureViewRgba(hooks.userData, session.view, m_pixelStaging.data(), bw, bh, bw * 4)) {
-                    blurStagingRect(0, 0, bw, bh, /*radius=*/20, /*passes=*/3);
-                    capturedOk = true;
-                } else {
+            } else if (session.kind == SourceKind::Toplevel) {
+                if (m_compositor->isSessionLocked()) {
                     std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
                     for (std::size_t i = 3; i < neededBytes; i += 4) {
                         m_pixelStaging[i] = 0xFFu;
                     }
                     capturedOk = true;
+                } else if (m_compositor->isViewBlockedFromScreencast(session.view)) {
+                    if (m_compositor->privacyRedactionMode() == PrivacyRedactionMode::Blur && hooks.captureViewRgba
+                        && hooks.captureViewRgba(hooks.userData, session.view, m_pixelStaging.data(), bw, bh, bw * 4)) {
+                        blurStagingRect(0, 0, bw, bh, /*radius=*/20, /*passes=*/3);
+                        capturedOk = true;
+                    } else {
+                        std::fill(m_pixelStaging.begin(), m_pixelStaging.end(), std::uint8_t{0});
+                        for (std::size_t i = 3; i < neededBytes; i += 4) {
+                            m_pixelStaging[i] = 0xFFu;
+                        }
+                        capturedOk = true;
+                    }
+                } else if (hooks.captureViewRgba) {
+                    capturedOk =
+                        hooks.captureViewRgba(hooks.userData, session.view, m_pixelStaging.data(), bw, bh, bw * 4);
                 }
-            } else if (hooks.captureViewRgba) {
-                capturedOk = hooks.captureViewRgba(hooks.userData, session.view, m_pixelStaging.data(), bw, bh, bw * 4);
-            }
-        } else if (session.kind == SourceKind::Cursor) {
-            if (hooks.captureCursorRgba) {
-                capturedOk = hooks.captureCursorRgba(hooks.userData, m_pixelStaging.data(), bw, bh, bw * 4);
-            } else {
-                const SoftwareCursorState& cur = m_compositor->softwareCursor();
-                if (!cur.surface.isValid() && cur.shape != 0) {
-                    const double scale =
-                        (cur.width > 0) ? (static_cast<double>(bw) / static_cast<double>(cur.width)) : 1.0;
-                    const CursorBitmap& bmp = m_compositor->resolveCursorSprite(cur.shape, scale);
-                    if (bmp.isValid()) {
-                        copyOrScaleRgbaPremul(bmp.rgbaPixels.data(), bmp.width, bmp.height, m_pixelStaging.data(), bw,
-                                              bh, bw * 4);
+            } else if (session.kind == SourceKind::Cursor) {
+                if (hooks.captureCursorRgba) {
+                    capturedOk = hooks.captureCursorRgba(hooks.userData, m_pixelStaging.data(), bw, bh, bw * 4);
+                } else {
+                    const SoftwareCursorState& cur = m_compositor->softwareCursor();
+                    if (!cur.surface.isValid() && cur.shape != 0) {
+                        const double scale =
+                            (cur.width > 0) ? (static_cast<double>(bw) / static_cast<double>(cur.width)) : 1.0;
+                        const CursorBitmap& bmp = m_compositor->resolveCursorSprite(cur.shape, scale);
+                        if (bmp.isValid()) {
+                            copyOrScaleRgbaPremul(bmp.rgbaPixels.data(), bmp.width, bmp.height, m_pixelStaging.data(),
+                                                  bw, bh, bw * 4);
+                            capturedOk = true;
+                        }
+                    }
+                    if (!capturedOk) {
+                        // Fallback cursor swatch when renderer hooks are not attached.
+                        const auto& col = cur.fallbackColor;
+                        const auto r = static_cast<std::uint8_t>(std::clamp(col[0], 0.0f, 1.0f) * 255.0f);
+                        const auto g = static_cast<std::uint8_t>(std::clamp(col[1], 0.0f, 1.0f) * 255.0f);
+                        const auto b = static_cast<std::uint8_t>(std::clamp(col[2], 0.0f, 1.0f) * 255.0f);
+                        const auto a = static_cast<std::uint8_t>(std::clamp(col[3], 0.0f, 1.0f) * 255.0f);
+                        for (std::size_t i = 0; i < neededBytes; i += 4) {
+                            m_pixelStaging[i + 0] = r;
+                            m_pixelStaging[i + 1] = g;
+                            m_pixelStaging[i + 2] = b;
+                            m_pixelStaging[i + 3] = a;
+                        }
                         capturedOk = true;
                     }
                 }
-                if (!capturedOk) {
-                    // Fallback cursor swatch when renderer hooks are not attached.
-                    const auto& col = cur.fallbackColor;
-                    const auto r = static_cast<std::uint8_t>(std::clamp(col[0], 0.0f, 1.0f) * 255.0f);
-                    const auto g = static_cast<std::uint8_t>(std::clamp(col[1], 0.0f, 1.0f) * 255.0f);
-                    const auto b = static_cast<std::uint8_t>(std::clamp(col[2], 0.0f, 1.0f) * 255.0f);
-                    const auto a = static_cast<std::uint8_t>(std::clamp(col[3], 0.0f, 1.0f) * 255.0f);
-                    for (std::size_t i = 0; i < neededBytes; i += 4) {
-                        m_pixelStaging[i + 0] = r;
-                        m_pixelStaging[i + 1] = g;
-                        m_pixelStaging[i + 2] = b;
-                        m_pixelStaging[i + 3] = a;
-                    }
-                    capturedOk = true;
-                }
             }
-        }
 
-        if (!capturedOk) {
-            frame.finished = true;
-            detachFrameBuffer(frame);
-            ext_image_copy_capture_frame_v1_send_failed(frameRes,
-                                                        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
-            continue;
-        }
+            if (!capturedOk) {
+                frame.finished = true;
+                detachFrameBuffer(frame);
+                ext_image_copy_capture_frame_v1_send_failed(frameRes,
+                                                            EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+                continue;
+            }
 
-        wl_shm_buffer_begin_access(shmBuf);
-        auto* const dstPtr = static_cast<std::uint8_t*>(wl_shm_buffer_get_data(shmBuf));
-        if (dstPtr) {
-            convertRgbaPremulToShmFormat(m_pixelStaging.data(), dstPtr, bw, bh, bStride, bFormat);
-        }
-        wl_shm_buffer_end_access(shmBuf);
+            wl_shm_buffer_begin_access(shmBuf);
+            auto* const dstPtr = static_cast<std::uint8_t*>(wl_shm_buffer_get_data(shmBuf));
+            if (dstPtr) {
+                convertRgbaPremulToShmFormat(m_pixelStaging.data(), dstPtr, bw, bh, bStride, bFormat);
+            }
+            wl_shm_buffer_end_access(shmBuf);
 
-        if (!dstPtr) {
-            frame.finished = true;
-            detachFrameBuffer(frame);
-            ext_image_copy_capture_frame_v1_send_failed(frameRes,
-                                                        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
-            continue;
+            if (!dstPtr) {
+                frame.finished = true;
+                detachFrameBuffer(frame);
+                ext_image_copy_capture_frame_v1_send_failed(frameRes,
+                                                            EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+                continue;
+            }
         }
 
         std::uint32_t outTransform = WL_OUTPUT_TRANSFORM_NORMAL;
@@ -1793,9 +2104,17 @@ void ExtImageCopyCaptureGlobal::frameCapture(wl_client*, wl_resource* resource)
     CaptureSession& sess = *f->session;
 
     wl_shm_buffer* const shmBuf = wl_shm_buffer_get(f->bufferRes);
-    if (!shmBuf || wl_shm_buffer_get_width(shmBuf) != sess.width || wl_shm_buffer_get_height(shmBuf) != sess.height
-        || static_cast<std::int64_t>(wl_shm_buffer_get_stride(shmBuf)) < static_cast<std::int64_t>(sess.width) * 4
-        || !isSupportedCaptureShmFormat(wl_shm_buffer_get_format(shmBuf))) {
+    bool bufferValid = false;
+    if (shmBuf) {
+        bufferValid = wl_shm_buffer_get_width(shmBuf) == sess.width && wl_shm_buffer_get_height(shmBuf) == sess.height
+            && static_cast<std::int64_t>(wl_shm_buffer_get_stride(shmBuf)) >= static_cast<std::int64_t>(sess.width) * 4
+            && isSupportedCaptureShmFormat(wl_shm_buffer_get_format(shmBuf));
+    } else {
+        BufferId dmabufId;
+        const ClientDmabufDesc* dmabufDesc = nullptr;
+        bufferValid = self->validateDmabufCaptureBuffer(sess, f->bufferRes, dmabufId, dmabufDesc);
+    }
+    if (!bufferValid) {
         f->finished = true;
         self->detachFrameBuffer(*f);
         ext_image_copy_capture_frame_v1_send_failed(resource,

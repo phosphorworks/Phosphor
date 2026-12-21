@@ -63,6 +63,20 @@ public:
         bool unmodifiedOnNextAcquire = false;
     };
 
+    struct CaptureTargetEntry
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        std::unique_ptr<QRhiRenderPassDescriptor> renderPassDesc;
+        std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
+        VkImage image = VK_NULL_HANDLE;
+        std::array<VkDeviceMemory, 4> memories{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        std::uint32_t memoryCount = 0;
+        std::int32_t width = 0;
+        std::int32_t height = 0;
+        std::uint32_t drmFormat = 0;
+        std::uint64_t modifier = kDrmFormatModInvalid;
+    };
+
     struct Stats
     {
         std::uint64_t importedCount = 0;
@@ -72,6 +86,8 @@ public:
         std::uint64_t releaseBarriersSubmitted = 0;
         std::uint64_t directScanoutReleasesSubmitted = 0;
         std::uint64_t cpuImmediateReleases = 0;
+        std::uint64_t captureTargetsImported = 0;
+        std::uint64_t captureTargetBlits = 0;
     };
 
     ClientDmabufPool() = default;
@@ -90,6 +106,22 @@ public:
 
     /// Query all QRhi-wrappable (drmFormat, modifier) pairs importable on this Vulkan device.
     [[nodiscard]] std::vector<DrmFormatModifier> queryImportableFormats() const;
+
+    /// Query all (drmFormat, modifier) pairs usable as GPU capture destinations
+    /// for ext_image_copy_capture_v1 (color attachment + transfer dst + zwp_linux_dmabuf_v1 importable).
+    [[nodiscard]] std::vector<DrmFormatModifier> queryCaptureDestinationFormats() const;
+
+    /// Import (or reuse cached) a client dma-buf as a writable QRhi render target for
+    /// ext_image_copy_capture_v1. Does not take ownership of the fds in @p desc.
+    [[nodiscard]] CaptureTargetEntry* ensureCaptureTarget(BufferId bufferId, const ClientDmabufDesc& desc);
+
+    /// Wait on implicit kernel fences and acquire queue ownership into the graphics queue
+    /// before writing captured pixels into @p target.
+    [[nodiscard]] bool acquireCaptureTarget(CaptureTargetEntry& target, const ClientDmabufDesc& desc);
+
+    /// Release queue ownership of @p target back to the external/foreign queue after GPU
+    /// capture rendering and wait for completion so external readers see finished pixels.
+    [[nodiscard]] bool releaseCaptureTargetAndWait(CaptureTargetEntry& target, bool countBlit = true);
 
     /// Import a client dma-buf and cache it on @p bufferId.
     /// Does not take ownership of the fds in @p desc.
@@ -226,6 +258,7 @@ private:
     bool m_canExportSyncFd = false;
 
     std::unordered_map<BufferId, ImportedEntry> m_entries;
+    std::unordered_map<BufferId, CaptureTargetEntry> m_captureTargets;
     std::vector<PendingRelease> m_pendingReleases;
     std::vector<PendingRelease> m_releaseBatchScratch;
     std::vector<ImportedEntry*> m_toAcquireScratch;
