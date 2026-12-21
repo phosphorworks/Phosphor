@@ -42,6 +42,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -131,11 +132,17 @@ struct ScopedTestEnv
             QDir().mkpath(data);
             QDir().mkpath(state);
             ::chmod(runtime.toUtf8().constData(), 0700);
+            // Keep Vulkan ICD discovery, and keep the installed phosphor-works data (such as the
+            // scripted tiling algorithms) out: a CI runner has none of it.
+            if (QDir(QStringLiteral("/usr/share/vulkan")).exists()) {
+                (void)QFile::link(QStringLiteral("/usr/share/vulkan"), data + QStringLiteral("/vulkan"));
+            }
             setVar("XDG_RUNTIME_DIR", runtime.toUtf8());
             setVar("HOME", home.toUtf8());
             setVar("XDG_CONFIG_HOME", config.toUtf8());
             setVar("XDG_CACHE_HOME", cache.toUtf8());
             setVar("XDG_DATA_HOME", data.toUtf8());
+            setVar("XDG_DATA_DIRS", data.toUtf8());
             setVar("XDG_STATE_HOME", state.toUtf8());
             unsetVar("DBUS_SESSION_BUS_ADDRESS");
         }
@@ -556,7 +563,16 @@ public:
                          params.screenGeometry.y() + params.outerGaps.top,
                          params.screenGeometry.width() - params.outerGaps.left - params.outerGaps.right,
                          params.screenGeometry.height() - params.outerGaps.top - params.outerGaps.bottom);
-        return params.state->splitTree()->applyGeometry(area, params.innerGap);
+        const PhosphorTiles::SplitTree* const tree = params.state->splitTree();
+        if (params.windowCount >= tree->leafCount()) {
+            return tree->applyGeometry(area, params.innerGap);
+        }
+        // The engine probes with fewer windows than the state tiles (the minimum sizes do not all
+        // fit). Lay out the first windowCount of them, as an algorithm gives one zone per window.
+        PhosphorTiles::SplitTree probe;
+        (void)probe.rebuildFromOrder(params.state->tiledWindows().first(params.windowCount),
+                                     params.state->splitRatio());
+        return probe.applyGeometry(area, params.innerGap);
     }
 
 private:
@@ -3629,9 +3645,14 @@ private Q_SLOTS:
         QVERIFY(rt != nullptr);
         auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
         QVERIFY(autotile != nullptr);
-        // The built-in BSP algorithm: the engine probes it with fewer windows to find a count that fits.
+        // An algorithm built into the test: the scripted ones come from installed data that a
+        // build tree need not have. The engine probes it with fewer windows to find a count that fits.
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-overflow-split"), new DeterministicSplitAlgorithm(algoReg));
         rt->settings()->setAutotileEnabled(true);
-        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("autotile:bsp"));
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                              QStringLiteral("autotile:p6-overflow-split"));
         QCoreApplication::processEvents();
         QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
 
