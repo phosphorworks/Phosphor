@@ -133,6 +133,10 @@ struct X11WindowRecord
 
     /// Geometry in X11 coordinate space.
     RectI x11Geometry{0, 0, 1, 1};
+    /// The sequence number of the last ConfigureWindow request that the WM sent for this window.
+    /// A ConfigureNotify of an older request uses the X11 pixels of the scale it was sent at.
+    std::uint16_t lastConfigureSequence = 0;
+    bool hasConfigureSequence = false;
     /// Size hints converted to Phosphor logical space.
     ViewSizeHints logicalSizeHints{};
     /// Raw X11 size hints before scale conversion (re-converted when scale changes).
@@ -215,6 +219,7 @@ public:
     void onViewConfigure(ViewId viewId, const RectI& logicalGeom, bool interactive);
     [[nodiscard]] bool onBeginTransactionConfigure(ViewId viewId, const RectI& logicalGeom, bool resizing,
                                                    std::uint64_t& outSyncSerial);
+    void onEndTransactionConfigure(ViewId viewId, std::uint64_t syncSerial);
     void onViewStateChanged(ViewId viewId, bool maximized, bool fullscreen, bool minimized);
     void onViewClose(ViewId viewId);
 

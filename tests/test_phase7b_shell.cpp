@@ -50,6 +50,7 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 using namespace Phosphor;
@@ -175,6 +176,64 @@ struct ShmBuf
         buffer = wl_shm_pool_create_buffer(pool, 0, w, h, static_cast<std::int32_t>(stride), WL_SHM_FORMAT_ARGB8888);
         return buffer != nullptr;
     }
+};
+
+// Each offer that the compositor creates in a test client, freed before the client disconnects.
+// libwayland-client creates a proxy for each new offer, also for a device without a listener, and
+// frees none of them at the disconnect. A test opens a jar after its clients. A block with a client
+// of its own opens a nested jar after that client.
+class ScopedOfferJar
+{
+public:
+    ScopedOfferJar()
+        : m_previous(s_current)
+    {
+        s_current = this;
+    }
+    ~ScopedOfferJar()
+    {
+        for (wl_proxy* const offer : m_offers) {
+            wl_proxy_destroy(offer);
+        }
+        s_current = m_previous;
+    }
+    ScopedOfferJar(const ScopedOfferJar&) = delete;
+    ScopedOfferJar& operator=(const ScopedOfferJar&) = delete;
+
+    static void add(void* offer)
+    {
+        if (offer && s_current) {
+            s_current->m_offers.insert(static_cast<wl_proxy*>(offer));
+        }
+    }
+    /// Remove @p offer from the jar that holds it. True when a jar held it: the caller destroys it.
+    [[nodiscard]] static bool take(void* offer)
+    {
+        for (ScopedOfferJar* jar = s_current; offer && jar; jar = jar->m_previous) {
+            if (jar->m_offers.erase(static_cast<wl_proxy*>(offer)) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    static inline ScopedOfferJar* s_current = nullptr;
+    ScopedOfferJar* m_previous = nullptr;
+    std::unordered_set<wl_proxy*> m_offers;
+};
+
+// A data device listener that only keeps the offers, for a device whose events a test does not read.
+const wl_data_device_listener kKeepOffersDataDeviceListener = {
+    .data_offer =
+        [](void*, wl_data_device*, wl_data_offer* o) {
+            ScopedOfferJar::add(o);
+        },
+    .enter = [](void*, wl_data_device*, std::uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer*) { },
+    .leave = [](void*, wl_data_device*) { },
+    .motion = [](void*, wl_data_device*, std::uint32_t, wl_fixed_t, wl_fixed_t) { },
+    .drop = [](void*, wl_data_device*) { },
+    .selection = [](void*, wl_data_device*, wl_data_offer*) { },
 };
 
 struct ClientConn
@@ -561,6 +620,7 @@ private Q_SLOTS:
         ClientConn c1;
         ClientConn c2;
         ClientConn ctrl;
+        const ScopedOfferJar offers;
         QVERIFY(c1.connect(comp.display().socketName()));
         QVERIFY(c2.connect(comp.display().socketName()));
         QVERIFY(ctrl.connect(comp.display().socketName()));
@@ -626,19 +686,19 @@ private Q_SLOTS:
         zwlr_data_control_offer_v1* ctrlPrimOffer = nullptr;
 
         auto cleanupData = qScopeGuard([&]() {
-            if (ctrlClipOffer) {
+            if (ScopedOfferJar::take(ctrlClipOffer)) {
                 zwlr_data_control_offer_v1_destroy(ctrlClipOffer);
             }
-            if (ctrlPrimOffer) {
+            if (ScopedOfferJar::take(ctrlPrimOffer)) {
                 zwlr_data_control_offer_v1_destroy(ctrlPrimOffer);
             }
             if (ctrlSrc) {
                 zwlr_data_control_source_v1_destroy(ctrlSrc);
             }
-            if (t2.clipOffer) {
+            if (ScopedOfferJar::take(t2.clipOffer)) {
                 wl_data_offer_destroy(t2.clipOffer);
             }
-            if (t2.primOffer) {
+            if (ScopedOfferJar::take(t2.primOffer)) {
                 zwp_primary_selection_offer_v1_destroy(t2.primOffer);
             }
             wl_data_source_destroy(clipSrc);
@@ -661,6 +721,7 @@ private Q_SLOTS:
         static const wl_data_device_listener kDevL = {
             .data_offer =
                 [](void* d, wl_data_device*, wl_data_offer* o) {
+                    ScopedOfferJar::add(o);
                     wl_data_offer_add_listener(o, &kOfferL, d);
                 },
             .enter = [](void*, wl_data_device*, std::uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer*) { },
@@ -670,13 +731,15 @@ private Q_SLOTS:
             .selection =
                 [](void* d, wl_data_device*, wl_data_offer* o) {
                     auto* tr = static_cast<OfferTrack*>(d);
-                    if (tr->clipOffer && tr->clipOffer != o && !tr->keepPreviousClipOffer) {
+                    if (tr->clipOffer && tr->clipOffer != o && !tr->keepPreviousClipOffer
+                        && ScopedOfferJar::take(tr->clipOffer)) {
                         wl_data_offer_destroy(tr->clipOffer);
                     }
                     tr->clipOffer = o;
                 },
         };
         wl_data_device_add_listener(dev2, &kDevL, &t2);
+        wl_data_device_add_listener(dev1, &kKeepOffersDataDeviceListener, nullptr);
 
         static const zwp_primary_selection_offer_v1_listener kPOfferL = {
             .offer =
@@ -687,18 +750,27 @@ private Q_SLOTS:
         static const zwp_primary_selection_device_v1_listener kPDevL = {
             .data_offer =
                 [](void* d, zwp_primary_selection_device_v1*, zwp_primary_selection_offer_v1* o) {
+                    ScopedOfferJar::add(o);
                     zwp_primary_selection_offer_v1_add_listener(o, &kPOfferL, d);
                 },
             .selection =
                 [](void* d, zwp_primary_selection_device_v1*, zwp_primary_selection_offer_v1* o) {
                     auto* tr = static_cast<OfferTrack*>(d);
-                    if (tr->primOffer && tr->primOffer != o) {
+                    if (tr->primOffer && tr->primOffer != o && ScopedOfferJar::take(tr->primOffer)) {
                         zwp_primary_selection_offer_v1_destroy(tr->primOffer);
                     }
                     tr->primOffer = o;
                 },
         };
         zwp_primary_selection_device_v1_add_listener(pdev2, &kPDevL, &t2);
+        static const zwp_primary_selection_device_v1_listener kKeepPOffersL = {
+            .data_offer =
+                [](void*, zwp_primary_selection_device_v1*, zwp_primary_selection_offer_v1* o) {
+                    ScopedOfferJar::add(o);
+                },
+            .selection = [](void*, zwp_primary_selection_device_v1*, zwp_primary_selection_offer_v1*) { },
+        };
+        zwp_primary_selection_device_v1_add_listener(pdev1, &kKeepPOffersL, nullptr);
 
         struct CtrlTrack
         {
@@ -706,11 +778,14 @@ private Q_SLOTS:
             zwlr_data_control_offer_v1** primOffer = nullptr;
         } ctrlTr{&ctrlClipOffer, &ctrlPrimOffer};
         static const zwlr_data_control_device_v1_listener kCtrlDevL = {
-            .data_offer = [](void*, zwlr_data_control_device_v1*, zwlr_data_control_offer_v1*) { },
+            .data_offer =
+                [](void*, zwlr_data_control_device_v1*, zwlr_data_control_offer_v1* o) {
+                    ScopedOfferJar::add(o);
+                },
             .selection =
                 [](void* d, zwlr_data_control_device_v1*, zwlr_data_control_offer_v1* o) {
                     auto* tr = static_cast<CtrlTrack*>(d);
-                    if (*tr->clipOffer && *tr->clipOffer != o) {
+                    if (*tr->clipOffer && *tr->clipOffer != o && ScopedOfferJar::take(*tr->clipOffer)) {
                         zwlr_data_control_offer_v1_destroy(*tr->clipOffer);
                     }
                     *tr->clipOffer = o;
@@ -719,7 +794,7 @@ private Q_SLOTS:
             .primary_selection =
                 [](void* d, zwlr_data_control_device_v1*, zwlr_data_control_offer_v1* o) {
                     auto* tr = static_cast<CtrlTrack*>(d);
-                    if (*tr->primOffer && *tr->primOffer != o) {
+                    if (*tr->primOffer && *tr->primOffer != o && ScopedOfferJar::take(*tr->primOffer)) {
                         zwlr_data_control_offer_v1_destroy(*tr->primOffer);
                     }
                     *tr->primOffer = o;
@@ -844,7 +919,7 @@ private Q_SLOTS:
         t2.keepPreviousClipOffer = true;
         auto destroyStaleOffer = qScopeGuard([&]() {
             t2.keepPreviousClipOffer = false;
-            if (staleOffer && staleOffer != t2.clipOffer) {
+            if (staleOffer && staleOffer != t2.clipOffer && ScopedOfferJar::take(staleOffer)) {
                 wl_data_offer_destroy(staleOffer);
             }
         });
@@ -870,7 +945,7 @@ private Q_SLOTS:
         }
         destroyStaleOffer.dismiss();
         t2.keepPreviousClipOffer = false;
-        if (staleOffer && staleOffer != t2.clipOffer) {
+        if (staleOffer && staleOffer != t2.clipOffer && ScopedOfferJar::take(staleOffer)) {
             wl_data_offer_destroy(staleOffer);
         }
         staleOffer = nullptr;
@@ -885,18 +960,21 @@ private Q_SLOTS:
                 ext_data_control_manager_v1_get_data_device(ctrl.extDataCtrlMgr, ctrl.seat);
             ext_data_control_source_v1* extSrc = ext_data_control_manager_v1_create_data_source(ctrl.extDataCtrlMgr);
             auto cleanupExt = qScopeGuard([&]() {
-                if (extClipOffer) {
+                if (ScopedOfferJar::take(extClipOffer)) {
                     ext_data_control_offer_v1_destroy(extClipOffer);
                 }
                 ext_data_control_source_v1_destroy(extSrc);
                 ext_data_control_device_v1_destroy(extDev);
             });
             static const ext_data_control_device_v1_listener kExtDevL = {
-                .data_offer = [](void*, ext_data_control_device_v1*, ext_data_control_offer_v1*){},
+                .data_offer =
+                    [](void*, ext_data_control_device_v1*, ext_data_control_offer_v1* o) {
+                        ScopedOfferJar::add(o);
+                    },
                 .selection =
                     [](void* d, ext_data_control_device_v1*, ext_data_control_offer_v1* o) {
                         auto** slot = static_cast<ext_data_control_offer_v1**>(d);
-                        if (*slot && *slot != o) {
+                        if (*slot && *slot != o && ScopedOfferJar::take(*slot)) {
                             ext_data_control_offer_v1_destroy(*slot);
                         }
                         *slot = o;
@@ -904,7 +982,7 @@ private Q_SLOTS:
                 .finished = [](void*, ext_data_control_device_v1*){},
                 .primary_selection =
                     [](void*, ext_data_control_device_v1*, ext_data_control_offer_v1* o) {
-                        if (o) {
+                        if (ScopedOfferJar::take(o)) {
                             ext_data_control_offer_v1_destroy(o);
                         }
                     },
@@ -945,18 +1023,34 @@ private Q_SLOTS:
             QCOMPARE(readPipeString(pipeExt[0]), std::string("from-ext-data-control"));
 
             ClientConn badExt;
+            const ScopedOfferJar badExtOffers;
             QVERIFY(badExt.connect(comp.display().socketName()));
             pump(comp, {&badExt});
             QVERIFY(badExt.extDataCtrlMgr != nullptr);
             ext_data_control_device_v1* bDev =
                 ext_data_control_manager_v1_get_data_device(badExt.extDataCtrlMgr, badExt.seat);
+            static const ext_data_control_device_v1_listener kKeepExtOffersL = {
+                .data_offer =
+                    [](void*, ext_data_control_device_v1*, ext_data_control_offer_v1* o) {
+                        ScopedOfferJar::add(o);
+                    },
+                .selection = [](void*, ext_data_control_device_v1*, ext_data_control_offer_v1*){},
+                .finished = [](void*, ext_data_control_device_v1*){},
+                .primary_selection = [](void*, ext_data_control_device_v1*, ext_data_control_offer_v1*){},
+            };
+            ext_data_control_device_v1_add_listener(bDev, &kKeepExtOffersL, nullptr);
             ext_data_control_source_v1* bSrc = ext_data_control_manager_v1_create_data_source(badExt.extDataCtrlMgr);
             auto cleanupBadExt = qScopeGuard([&]() {
                 ext_data_control_source_v1_destroy(bSrc);
                 ext_data_control_device_v1_destroy(bDev);
             });
+            // Each offer reaches the client before the protocol error: a client with an error
+            // dispatches no more events, so the jar would not get an offer that came with it.
+            pump(comp, {&badExt});
             ext_data_control_source_v1_offer(bSrc, "text/plain");
             ext_data_control_device_v1_set_selection(bDev, bSrc);
+            pump(comp, {&badExt});
+            QCOMPARE(wl_display_get_error(badExt.dpy), 0);
             ext_data_control_source_v1_offer(bSrc, "text/html");
             pump(comp, {&badExt});
             QCOMPARE(wl_display_get_error(badExt.dpy), EPROTO);
@@ -972,18 +1066,33 @@ private Q_SLOTS:
         // Protocol error: offering on an already-used data-control source raises INVALID_OFFER.
         {
             ClientConn bad;
+            const ScopedOfferJar badOffers;
             QVERIFY(bad.connect(comp.display().socketName()));
             pump(comp, {&bad});
             QVERIFY(bad.wlrDataCtrlMgr != nullptr);
             zwlr_data_control_device_v1* bDev =
                 zwlr_data_control_manager_v1_get_data_device(bad.wlrDataCtrlMgr, bad.seat);
+            static const zwlr_data_control_device_v1_listener kKeepWlrOffersL = {
+                .data_offer =
+                    [](void*, zwlr_data_control_device_v1*, zwlr_data_control_offer_v1* o) {
+                        ScopedOfferJar::add(o);
+                    },
+                .selection = [](void*, zwlr_data_control_device_v1*, zwlr_data_control_offer_v1*) { },
+                .finished = [](void*, zwlr_data_control_device_v1*) { },
+                .primary_selection = [](void*, zwlr_data_control_device_v1*, zwlr_data_control_offer_v1*) { },
+            };
+            zwlr_data_control_device_v1_add_listener(bDev, &kKeepWlrOffersL, nullptr);
             zwlr_data_control_source_v1* bSrc = zwlr_data_control_manager_v1_create_data_source(bad.wlrDataCtrlMgr);
             auto cleanupBad = qScopeGuard([&]() {
                 zwlr_data_control_source_v1_destroy(bSrc);
                 zwlr_data_control_device_v1_destroy(bDev);
             });
+            // Each offer reaches the client before the protocol error.
+            pump(comp, {&bad});
             zwlr_data_control_source_v1_offer(bSrc, "text/plain");
             zwlr_data_control_device_v1_set_selection(bDev, bSrc);
+            pump(comp, {&bad});
+            QCOMPARE(wl_display_get_error(bad.dpy), 0);
             zwlr_data_control_source_v1_offer(bSrc, "text/html");
             pump(comp, {&bad});
             QCOMPARE(wl_display_get_error(bad.dpy), EPROTO);
@@ -1014,6 +1123,7 @@ private Q_SLOTS:
 
         ClientConn c1;
         ClientConn c2;
+        const ScopedOfferJar offers;
         QVERIFY(c1.connect(comp.display().socketName()));
         QVERIFY(c2.connect(comp.display().socketName()));
         pump(comp, {&c1, &c2});
@@ -1077,7 +1187,7 @@ private Q_SLOTS:
         xdg_toplevel_drag_v1* tlDrag = xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(c1.toplevelDragMgr, src);
 
         auto cleanupDnd = qScopeGuard([&]() {
-            if (dst.dndOffer) {
+            if (ScopedOfferJar::take(dst.dndOffer)) {
                 wl_data_offer_destroy(dst.dndOffer);
             }
             xdg_toplevel_drag_v1_destroy(tlDrag);
@@ -1129,6 +1239,7 @@ private Q_SLOTS:
         static const wl_data_device_listener kDstDevL = {
             .data_offer =
                 [](void* d, wl_data_device*, wl_data_offer* o) {
+                    ScopedOfferJar::add(o);
                     wl_data_offer_add_listener(o, &kDndOfferL, d);
                 },
             .enter =
@@ -1152,6 +1263,7 @@ private Q_SLOTS:
             .selection = [](void*, wl_data_device*, wl_data_offer*) { },
         };
         wl_data_device_add_listener(dev2, &kDstDevL, &dst);
+        wl_data_device_add_listener(dev1, &kKeepOffersDataDeviceListener, nullptr);
 
         // Press mouse button over v1 to obtain a valid button press serial.
         comp.injectPointerMotionAbsolute(10, 100.0, 100.0);
@@ -1721,6 +1833,7 @@ private Q_SLOTS:
         hdmi1.width = 1280;
         hdmi1.height = 720;
         hdmi1.x = 1920;
+        hdmi1.scale = 1.5;
         hdmi1.make = "Acme";
         hdmi1.model = "MonitorB";
         hdmi1.serial = "SN-002";
@@ -1894,6 +2007,32 @@ private Q_SLOTS:
                 QVERIFY(hh != nullptr && hh->enabled);
             }
 
+            // XWayland hears of the outputs once per apply, and only of the applied state. The
+            // apply below moves the 1.5 scale from HDMI-A-1 to DP-1: a report between its steps
+            // would see a scale of 1 and resize every X11 window for nothing.
+            struct OutputReports
+            {
+                Compositor* comp = nullptr;
+                std::vector<double> maxScales;
+            } reports;
+            reports.comp = &comp;
+            XwaylandHooks hooks{};
+            hooks.userData = &reports;
+            hooks.onOutputsChanged = [](void* d) {
+                auto* const self = static_cast<OutputReports*>(d);
+                double maxScale = 0.0;
+                self->comp->outputs().forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+                    if (oh.enabled) {
+                        maxScale = std::max(maxScale, oh.fractionalScale);
+                    }
+                });
+                self->maxScales.push_back(maxScale);
+            };
+            comp.setXwaylandHooks(hooks);
+            auto clearHooks = qScopeGuard([&]() {
+                comp.setXwaylandHooks(XwaylandHooks{});
+            });
+
             // 2. Valid atomic apply commits DP-1 changes + disables HDMI-A-1 + saves profile.
             const std::uint32_t oldSerial = mt.serial;
             {
@@ -1928,6 +2067,7 @@ private Q_SLOTS:
                 QCOMPARE(dh->logicalGeometry.y, 50);
                 QVERIFY(dh->adaptiveSync);
                 QVERIFY(!hh->enabled);
+                QCOMPARE(reports.maxScales, (std::vector<double>{1.5}));
             }
 
             // 3. Stale serial configuration is cancelled.
@@ -1953,7 +2093,19 @@ private Q_SLOTS:
                 comp2.shutdown();
             });
 
+            // The stored profile applies as one change too: XWayland hears of it once.
+            int outputReports = 0;
+            XwaylandHooks hooks2{};
+            hooks2.userData = &outputReports;
+            hooks2.onOutputsChanged = [](void* d) {
+                ++*static_cast<int*>(d);
+            };
+            comp2.setXwaylandHooks(hooks2);
+            auto clearHooks2 = qScopeGuard([&]() {
+                comp2.setXwaylandHooks(XwaylandHooks{});
+            });
             QVERIFY(comp2.applyStoredOutputConfigForCurrentSet());
+            QCOMPARE(outputReports, 1);
             const OutputHot* const dh = comp2.outputs().hot(comp2.outputByName("DP-1"));
             const OutputHot* const hh = comp2.outputs().hot(comp2.outputByName("HDMI-A-1"));
             QVERIFY(dh != nullptr && hh != nullptr);

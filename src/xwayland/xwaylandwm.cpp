@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 #include <unistd.h>
 
 namespace Phosphor {
@@ -392,6 +393,9 @@ void XwaylandWm::updateOutputsAndRootProperties()
     }
     updateRootResourceManager();
 
+    // The desktop geometry is the size of the X root window, and Xwayland still has every output
+    // that keeps its wl_output, a disabled one too. A disabled output shows nothing, so it is no
+    // part of the work area.
     RectI totalBounds;
     RectI workBounds;
     m_compositor->outputs().forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
@@ -399,6 +403,9 @@ void XwaylandWm::updateOutputsAndRootProperties()
             totalBounds = oh.logicalGeometry;
         } else {
             totalBounds = totalBounds.united(oh.logicalGeometry);
+        }
+        if (!oh.enabled) {
+            return;
         }
         const RectI usable = !oh.usableArea.isEmpty() ? oh.usableArea : oh.logicalGeometry;
         if (workBounds.isEmpty()) {
@@ -408,6 +415,8 @@ void XwaylandWm::updateOutputsAndRootProperties()
         }
     });
 
+    // With no enabled output, the work area keeps its last bounds, as the XWayland scale keeps its
+    // last value (XwaylandManager::computeMaxOutputScale()).
     if (!totalBounds.isEmpty()) {
         const RectI x11Desktop = logicalToX11(totalBounds);
         const std::uint32_t geom[2] = {static_cast<std::uint32_t>(std::max<std::int32_t>(1, x11Desktop.width)),
@@ -441,14 +450,61 @@ void XwaylandWm::setXwaylandScale(double scale, XwaylandScaleMode scaleMode)
     m_scaleMode = scaleMode;
     updateOutputsAndRootProperties();
 
-    // Re-convert existing windows' raw X11 size hints to the new logical scale.
+    // Re-convert existing windows' raw X11 size hints to the new logical scale. Store the hints of
+    // every window first, so each report below sees the new hints of all of them.
+    std::vector<ViewId> hintsChanged;
     for (auto& [win, rec] : m_windows) {
         rec.logicalSizeHints = convertHintsToLogical(rec.rawX11SizeHints);
-        if (m_compositor && rec.view.isValid()) {
-            m_compositor->updateXwaylandViewMetadata(rec.view, rec.title, rec.appId, rec.logicalSizeHints);
-            if (const ViewHot* const vh = m_compositor->views().hot(rec.view); vh && !vh->geometry.isEmpty()) {
-                sendConfigureWindow(rec, logicalToX11(vh->geometry), /*sendSyntheticNotify=*/true);
-            }
+        if (m_compositor && rec.view.isValid()
+            && m_compositor->setXwaylandViewSizeHints(rec.view, rec.logicalSizeHints)) {
+            hintsChanged.push_back(rec.view);
+        }
+    }
+    // Each window gets its size again in the new X11 pixels, before the reports. A report can
+    // start a layout that configures a window, and that configure must be the last one it gets.
+    //
+    // The size keeps to the new limits: a lower scale can put a size below the minimum. The X
+    // server applies the configure and reports it back (onConfigureNotify), so the compositor
+    // takes the same size now. A fullscreen or maximized window keeps the size of its output, as
+    // setViewFullscreen() and setViewMaximized() give it, so it gets no clamp.
+    //
+    // A layout that is still open gets the target at the new scale and waits for the client
+    // again: its old target can be outside the new limits, and the window must end where the
+    // client ends.
+    for (auto& [win, rec] : m_windows) {
+        if (!m_compositor || !rec.view.isValid()) {
+            continue;
+        }
+        const ViewHot* const vh = m_compositor->views().hot(rec.view);
+        if (!vh || vh->geometry.isEmpty()) {
+            continue;
+        }
+        const bool keepsOutputSize =
+            m_compositor->isViewFullscreen(rec.view) || m_compositor->isViewMaximized(rec.view);
+        // The same limits as LayoutTransactionManager::beginTransaction() keeps to.
+        const ViewSizeHints hints = m_compositor->effectiveViewSizeHints(rec.view);
+        const auto keepToLimits = [&](const RectI& rect) {
+            return keepsOutputSize ? rect : clampRectToSizeHints(rect, hints);
+        };
+        LayoutTransactionManager& layouts = m_compositor->layoutTransactions();
+        const auto& entries = layouts.activeEntries();
+        const auto open = std::find_if(entries.cbegin(), entries.cend(), [&rec](const LayoutTransactionEntry& e) {
+            return e.view == rec.view;
+        });
+        if (open != entries.cend()) {
+            (void)layouts.retarget(*m_compositor, rec.view, keepToLimits(open->targetGeometry),
+                                   m_compositor->currentMonotonicNs());
+            continue;
+        }
+        const RectI target = keepToLimits(vh->geometry);
+        sendConfigureWindow(rec, logicalToX11(target), /*sendSyntheticNotify=*/true);
+        if (target != vh->geometry) {
+            m_compositor->updateXwaylandViewGeometryFromClient(rec.view, target);
+        }
+    }
+    if (m_compositor) {
+        for (const ViewId view : hintsChanged) {
+            m_compositor->notifyViewSizeHintsChanged(view);
         }
     }
     if (m_conn) {
@@ -509,19 +565,42 @@ ViewSizeHints XwaylandWm::convertHintsToLogical(const ViewSizeHints& x11Hints) c
     if (m_xwaylandScale <= 1.0001) {
         return out;
     }
-    const double inv = 1.0 / m_xwaylandScale;
-    auto scaleDim = [inv](std::int32_t v) -> std::int32_t {
-        return (v > 0) ? std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(static_cast<double>(v) * inv)))
-                       : 0;
+    const double scale = m_xwaylandScale;
+    // A minimum or base size rounds up and a maximum rounds down, so the logical size maps back to
+    // X11 pixels inside the client's limits. The slack absorbs the error of an exact quotient.
+    // When the limits are less than one logical pixel apart, no logical size maps inside them.
+    // The maximum then rises to the minimum, so the minimum wins, and a fixed size stays fixed.
+    constexpr double kSlack = 1e-6;
+    auto scaleDim = [](std::int32_t v, double rounded) -> std::int32_t {
+        return (v > 0) ? std::max<std::int32_t>(1, static_cast<std::int32_t>(rounded)) : 0;
     };
-    out.minWidth = scaleDim(x11Hints.minWidth);
-    out.minHeight = scaleDim(x11Hints.minHeight);
-    out.maxWidth = scaleDim(x11Hints.maxWidth);
-    out.maxHeight = scaleDim(x11Hints.maxHeight);
-    out.baseWidth = scaleDim(x11Hints.baseWidth);
-    out.baseHeight = scaleDim(x11Hints.baseHeight);
-    out.widthInc = scaleDim(x11Hints.widthInc);
-    out.heightInc = scaleDim(x11Hints.heightInc);
+    auto up = [&](std::int32_t v) {
+        return scaleDim(v, std::ceil(static_cast<double>(v) / scale - kSlack));
+    };
+    auto down = [&](std::int32_t v) {
+        return scaleDim(v, std::floor(static_cast<double>(v) / scale + kSlack));
+    };
+    auto nearest = [&](std::int32_t v) {
+        return scaleDim(v, static_cast<double>(std::lround(static_cast<double>(v) / scale)));
+    };
+    out.minWidth = up(x11Hints.minWidth);
+    out.minHeight = up(x11Hints.minHeight);
+    out.maxWidth = down(x11Hints.maxWidth);
+    out.maxHeight = down(x11Hints.maxHeight);
+    out.baseWidth = up(x11Hints.baseWidth);
+    out.baseHeight = up(x11Hints.baseHeight);
+    out.widthInc = nearest(x11Hints.widthInc);
+    out.heightInc = nearest(x11Hints.heightInc);
+    if (out.maxWidth > 0 && out.minWidth > out.maxWidth) {
+        out.maxWidth = out.minWidth;
+    }
+    if (out.maxHeight > 0 && out.minHeight > out.maxHeight) {
+        out.maxHeight = out.minHeight;
+    }
+    // The rounding can make the limits meet, so the fixed size follows the logical limits, by
+    // the same rule as for the X11 limits.
+    out.fixedSize =
+        (out.minWidth > 0 && out.minHeight > 0 && out.minWidth == out.maxWidth && out.minHeight == out.maxHeight);
     return out;
 }
 
@@ -783,6 +862,13 @@ void XwaylandWm::onConfigureNotify(const xcb_configure_notify_event_t& ev)
         return;
     }
     handleOverrideRedirectChange(*rec, ev.override_redirect != 0);
+    // Only the WM configures a managed window, and each ConfigureNotify carries the sequence of
+    // the request that caused it. An older one than the last configure sent may be at the X11
+    // pixels of a scale that changed since then: the last configure already set the geometry.
+    if (!rec->overrideRedirect && rec->hasConfigureSequence
+        && static_cast<std::int16_t>(static_cast<std::uint16_t>(ev.sequence - rec->lastConfigureSequence)) < 0) {
+        return;
+    }
     rec->x11Geometry = RectI{ev.x, ev.y, std::max<std::int32_t>(1, ev.width), std::max<std::int32_t>(1, ev.height)};
     const RectI logical = x11ToLogical(rec->x11Geometry);
     if (m_compositor) {
@@ -1100,10 +1186,15 @@ void XwaylandWm::readNormalHintsProperty(X11WindowRecord& rec)
     xcb_size_hints_t sh{};
     if (xcb_icccm_get_wm_normal_hints_reply(m_conn, xcb_icccm_get_wm_normal_hints(m_conn, rec.window), &sh, nullptr)
         == 0) {
+        // No WM_NORMAL_HINTS (never set, or deleted): the window asks for no size limits.
+        rec.rawX11SizeHints = {};
+        rec.logicalSizeHints = convertHintsToLogical(rec.rawX11SizeHints);
         return;
     }
     ViewSizeHints hints{};
-    if ((sh.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) != 0) {
+    const bool hasMin = (sh.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) != 0;
+    const bool hasBase = (sh.flags & XCB_ICCCM_SIZE_HINT_BASE_SIZE) != 0;
+    if (hasMin) {
         hints.minWidth = std::max<std::int32_t>(0, sh.min_width);
         hints.minHeight = std::max<std::int32_t>(0, sh.min_height);
     }
@@ -1111,9 +1202,17 @@ void XwaylandWm::readNormalHintsProperty(X11WindowRecord& rec)
         hints.maxWidth = std::max<std::int32_t>(0, sh.max_width);
         hints.maxHeight = std::max<std::int32_t>(0, sh.max_height);
     }
-    if ((sh.flags & XCB_ICCCM_SIZE_HINT_BASE_SIZE) != 0) {
+    if (hasBase) {
         hints.baseWidth = std::max<std::int32_t>(0, sh.base_width);
         hints.baseHeight = std::max<std::int32_t>(0, sh.base_height);
+    }
+    // ICCCM 4.1.2.3: without a minimum size the base size takes its place, and the other way.
+    if (hasBase && !hasMin) {
+        hints.minWidth = hints.baseWidth;
+        hints.minHeight = hints.baseHeight;
+    } else if (hasMin && !hasBase) {
+        hints.baseWidth = hints.minWidth;
+        hints.baseHeight = hints.minHeight;
     }
     if ((sh.flags & XCB_ICCCM_SIZE_HINT_P_RESIZE_INC) != 0) {
         hints.widthInc = std::max<std::int32_t>(0, sh.width_inc);
@@ -1352,15 +1451,20 @@ void XwaylandWm::sendConfigureWindow(X11WindowRecord& rec, const RectI& x11Rect,
         return;
     }
     rec.x11Geometry = x11Rect;
-    const std::uint32_t vals[4] = {
+    // A managed window has no X border (ICCCM 4.1.5: the synthetic ConfigureNotify below then
+    // tells the truth), and the compositor draws no pixels outside the surface.
+    const std::uint32_t vals[5] = {
         static_cast<std::uint32_t>(x11Rect.x),
         static_cast<std::uint32_t>(x11Rect.y),
         static_cast<std::uint32_t>(std::max<std::int32_t>(1, x11Rect.width)),
         static_cast<std::uint32_t>(std::max<std::int32_t>(1, x11Rect.height)),
+        0,
     };
-    const std::uint16_t mask =
-        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-    xcb_configure_window(m_conn, rec.window, mask, vals);
+    const std::uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH
+        | XCB_CONFIG_WINDOW_HEIGHT | XCB_CONFIG_WINDOW_BORDER_WIDTH;
+    const xcb_void_cookie_t cookie = xcb_configure_window(m_conn, rec.window, mask, vals);
+    rec.lastConfigureSequence = static_cast<std::uint16_t>(cookie.sequence);
+    rec.hasConfigureSequence = true;
 
     if (sendSyntheticNotify) {
         xcb_configure_notify_event_t notify{};
@@ -1678,6 +1782,18 @@ bool XwaylandWm::onBeginTransactionConfigure(ViewId viewId, const RectI& logical
     sendConfigureWindow(*rec, logicalToX11(logicalGeom), /*sendSyntheticNotify=*/true);
     xcb_flush(m_conn);
     return waitingSync;
+}
+
+void XwaylandWm::onEndTransactionConfigure(ViewId viewId, std::uint64_t syncSerial)
+{
+    // The layout no longer waits for the ack. A client that never acks would else keep its
+    // ConfigureNotify ignored (onConfigureNotify) for good. A late ack finds nothing to wait for.
+    // A newer layout can have sent a newer request already (an observer of the old layout's
+    // geometry can start one), and that request still waits.
+    X11WindowRecord* const rec = findByView(viewId);
+    if (rec && rec->syncValue == syncSerial) {
+        rec->awaitingSyncAck = false;
+    }
 }
 
 void XwaylandWm::onViewStateChanged(ViewId viewId, bool maximized, bool fullscreen, bool minimized)

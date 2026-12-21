@@ -2009,6 +2009,24 @@ private Q_SLOTS:
         SessionManager mgr(&comp, std::move(opts));
         QVERIFY(mgr.start());
 
+        // XWayland hears of the outputs once per apply, with the applied scale.
+        struct OutputReports
+        {
+            Compositor* comp = nullptr;
+            std::vector<double> scales;
+        } reports;
+        reports.comp = &comp;
+        XwaylandHooks hooks{};
+        hooks.userData = &reports;
+        hooks.onOutputsChanged = [](void* d) {
+            auto* const self = static_cast<OutputReports*>(d);
+            self->scales.push_back(self->comp->outputs().hot(self->comp->outputs().ids().front())->fractionalScale);
+        };
+        comp.setXwaylandHooks(hooks);
+        auto clearHooks = qScopeGuard([&]() {
+            comp.setXwaylandHooks(XwaylandHooks{});
+        });
+
         PhosphorConfigManager cfg(cfgPath);
         QVERIFY(cfg.reload());
         cfg.applyTo(comp, nullptr, &mgr);
@@ -2018,6 +2036,17 @@ private Q_SLOTS:
         QCOMPARE(comp.outputs().hot(oid)->transform, 1);
         QCOMPARE(comp.outputs().hot(oid)->logicalGeometry.x, 100);
         QCOMPARE(comp.outputs().hot(oid)->logicalGeometry.y, 50);
+        QCOMPARE(reports.scales.size(), std::size_t{1});
+        QVERIFY(std::abs(reports.scales.front() - 1.75) < 1e-3);
+
+        // The entry of one output (a hotplug) applies as one change too.
+        QVERIFY(comp.setOutputScale(oid, 1.0));
+        QVERIFY(comp.setOutputPosition(oid, 0, 0));
+        reports.scales.clear();
+        QVERIFY(cfg.applyOutputConfig(comp, oid));
+        QCOMPARE(reports.scales.size(), std::size_t{1});
+        QVERIFY(std::abs(reports.scales.front() - 1.75) < 1e-3);
+        QCOMPARE(comp.outputs().hot(oid)->logicalGeometry.x, 100);
 
         // Idle lock triggers after 2 seconds and idle DPMS triggers after 4 seconds.
         const std::uint64_t t0 = comp.currentMonotonicNs();
@@ -2557,9 +2586,54 @@ private Q_SLOTS:
             }
         })json"));
 
+        // XWayland hears of the whole configuration once, after both outputs took their entries.
+        int outputReports = 0;
+        XwaylandHooks hooks{};
+        hooks.userData = &outputReports;
+        hooks.onOutputsChanged = [](void* d) {
+            ++*static_cast<int*>(d);
+        };
+        comp.setXwaylandHooks(hooks);
+        auto clearHooks = qScopeGuard([&]() {
+            comp.setXwaylandHooks(XwaylandHooks{});
+        });
+
         PhosphorConfigManager cfg(cfgPath);
         QVERIFY(cfg.reload());
         cfg.applyTo(comp);
+        QCOMPARE(outputReports, 1);
+
+        // A hotplugged output takes its configuration from the host's answer to the placement
+        // notice (the outputAdded handler of main.cpp). XWayland hears of it once, configured.
+        struct HotplugAnswer
+        {
+            Compositor* comp = nullptr;
+            const PhosphorConfigManager* cfg = nullptr;
+        } answer{&comp, &cfg};
+        comp.setPlacementObserver(PlacementObserver{
+            .userData = &answer,
+            .onOutputAdded =
+                [](void* d, OutputId id, const OutputHot&, const OutputCold&) {
+                    const auto* const self = static_cast<HotplugAnswer*>(d);
+                    (void)self->cfg->applyOutputConfig(*self->comp, id);
+                },
+        });
+        OutputSpec s3{};
+        s3.name = "DP-3";
+        s3.width = 1920;
+        s3.height = 1080;
+        s3.scale = 1.0;
+        s3.x = 6000;
+        s3.y = 0;
+        s3.hasExplicitPosition = true;
+        outputReports = 0;
+        const OutputId out3 = comp.addOutput(s3);
+        comp.setPlacementObserver(PlacementObserver{});
+        QVERIFY(out3.isValid());
+        QVERIFY(std::abs(comp.outputs().hot(out3)->fractionalScale - 1.25) < 1e-3);
+        QCOMPARE(outputReports, 1);
+        QVERIFY(comp.removeOutput(out3));
+        QCOMPARE(outputReports, 2);
 
         QCOMPARE(comp.vrrMode(), VrrMode::OnDemand);
         QCOMPARE(comp.primaryOutput(), out1);

@@ -729,6 +729,8 @@ bool PlacementController::start()
     platform.panels = std::move(panelSource);
     platform.physicalScreens = std::move(screenSource);
     platform.useGeometrySensors = false;
+    // reportMinSizeIfChanged() reports each change of a view's minimum at once, floating or tiled.
+    platform.liveMinSizeReports = true;
     platform.desktops = std::move(desktopBackend);
     Compositor* const comp = m_compositor;
     platform.shortcutBackends = [comp]() -> std::unique_ptr<PhosphorShortcuts::IBackend> {
@@ -864,6 +866,7 @@ bool PlacementController::start()
         .onViewFocusChanged = &PlacementController::cbViewFocusChanged,
         .onViewMetadataChanged = &PlacementController::cbViewMetadataChanged,
         .onViewStateChanged = &PlacementController::cbViewStateChanged,
+        .onViewSizeHintsChanged = &PlacementController::cbViewSizeHintsChanged,
         .isViewManagedByPlacement = &PlacementController::cbIsViewManagedByPlacement,
         .onViewMoveResizeStarted = &PlacementController::cbViewMoveResizeStarted,
         .onViewMoveResizeUpdated = &PlacementController::cbViewMoveResizeUpdated,
@@ -947,6 +950,7 @@ void PlacementController::stop()
     m_viewIdTexts.clear();
     m_outputNameTexts.clear();
     m_viewLastScreen.clear();
+    m_reportedMinSizes.clear();
     m_pendingEngineScreen.clear();
     m_floatingViews.clear();
     m_fullscreenViews.clear();
@@ -1182,7 +1186,7 @@ void PlacementController::connectRuntimeSignals()
                             || (wt && wt->isWindowFloating(canonicalId))) {
                             continue;
                         }
-                        const QSize minSz = effectiveMinSizeForView(vid);
+                        const QSize minSz = minSizeForEngines(vid);
                         (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz,
                                                                   /*focusEligible=*/false);
                     }
@@ -1495,6 +1499,7 @@ void PlacementController::syncInitialOutputsAndViews()
     for (const ViewId vid : m_compositor->views().ids()) {
         if (const ViewHot* const vh = m_compositor->views().hot(vid); vh && vh->mapped) {
             m_liveViews.insert(vid.raw);
+            m_reportedMinSizes.insert(vid.raw, effectiveMinSizeForView(vid));
             if (vh->floating) {
                 m_floatingViews.insert(vid.raw);
             }
@@ -2374,7 +2379,10 @@ QSize PlacementController::effectiveMinSizeForView(ViewId id) const
         return {};
     }
     const ViewSizeHints hints = m_compositor->effectiveViewSizeHints(id);
-    const ExclusiveInsets insets = m_compositor->viewDecorationInsets(id);
+    // The tile insets, not the current ones: the engines lay the window out as a tile, and a
+    // minimum that changed with the float state could float and tile a window that sits at
+    // the edge of fitting over and over.
+    const ExclusiveInsets insets = m_compositor->viewTileDecorationInsets(id);
     const auto addClamped = [](std::int32_t base, std::int64_t inset) noexcept -> int {
         if (base <= 0) {
             return 0;
@@ -2386,6 +2394,33 @@ QSize PlacementController::effectiveMinSizeForView(ViewId id) const
     return QSize(
         addClamped(hints.minWidth, static_cast<std::int64_t>(insets.left) + static_cast<std::int64_t>(insets.right)),
         addClamped(hints.minHeight, static_cast<std::int64_t>(insets.top) + static_cast<std::int64_t>(insets.bottom)));
+}
+
+QSize PlacementController::minSizeForEngines(ViewId id)
+{
+    const QSize minSize = effectiveMinSizeForView(id);
+    m_reportedMinSizes.insert(id.raw, minSize);
+    return minSize;
+}
+
+void PlacementController::reportMinSizeIfChanged(ViewId id)
+{
+    if (!m_compositor || !m_runtime || !m_liveViews.contains(id.raw)) {
+        return;
+    }
+    const QSize minSize = effectiveMinSizeForView(id);
+    if (const auto it = m_reportedMinSizes.constFind(id.raw); it != m_reportedMinSizes.constEnd() && *it == minSize) {
+        return;
+    }
+    auto* const tiling = m_runtime->tilingService();
+    const QString canonicalId = canonicalIdForView(id);
+    if (!tiling || canonicalId.isEmpty()) {
+        return;
+    }
+    m_reportedMinSizes.insert(id.raw, minSize);
+    // Every engine that tracks the window takes it (a tiled or scrolling slot, or a float
+    // that keeps the minimum for its return) and relayouts only when its own value changed.
+    tiling->windowMinSizeUpdated(canonicalId, minSize.width(), minSize.height());
 }
 
 void PlacementController::recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets)
@@ -2471,6 +2506,31 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
         return;
     }
     (void)m_compositor->setViewFloating(vid, isFloating);
+    if (!isFloating) {
+        return;
+    }
+    // A window that floats keeps the size of its tile, and a tile can be below the client's
+    // minimum: the engine floats a window whose minimum does not fit (overflow). A Wayland
+    // client draws its minimum on its own, but an X11 window keeps the size that the window
+    // manager gives it. So the float fits its size to the client's limits (min, max, increments),
+    // and moves only x/y: the tile's position can put the larger frame past the output's usable
+    // area, so the window moves back into it where its size lets it.
+    const ViewHot* const floated = m_compositor->views().hot(vid);
+    if (floated && floated->floating && !m_compositor->isViewFullscreen(vid) && !m_compositor->isViewMaximized(vid)) {
+        const RectI limited = clampRectToSizeHints(floated->geometry, m_compositor->effectiveViewSizeHints(vid));
+        if (limited != floated->geometry) {
+            RectI placed = limited;
+            if (const OutputHot* const oh = m_compositor->outputs().hot(floated->output)) {
+                const RectI workRect = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+                const RectI inside = m_compositor->clampContentGeometryToUsableArea(vid, limited, workRect);
+                placed.x = inside.x;
+                placed.y = inside.y;
+            }
+            // An open layout would apply its target over this rect when it completes, and it sends
+            // nothing to an X11 window then.
+            (void)m_compositor->releaseViewFromLayoutTransaction(vid, placed);
+        }
+    }
 }
 
 void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen)
@@ -2485,7 +2545,7 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
         const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
         if (!isEffectiveDialog) {
             const QString canonicalId = canonicalIdForView(*vc);
-            const QSize minSz = effectiveMinSizeForView(id);
+            const QSize minSz = minSizeForEngines(id);
             (void)m_tilingHandler->handleWindowScreenCrossing(canonicalId, prevScreen, currentScreen, minSz,
                                                               /*eligibleForTiling=*/true);
         }
@@ -2913,6 +2973,11 @@ void PlacementController::cbViewStateChanged(void* userData, ViewId id)
     static_cast<PlacementController*>(userData)->handleViewStateChanged(id);
 }
 
+void PlacementController::cbViewSizeHintsChanged(void* userData, ViewId id)
+{
+    static_cast<PlacementController*>(userData)->reportMinSizeIfChanged(id);
+}
+
 bool PlacementController::cbIsViewManagedByPlacement(void* userData, ViewId id)
 {
     return static_cast<PlacementController*>(userData)->isViewManagedByPlacement(id);
@@ -3141,6 +3206,9 @@ void PlacementController::handleOutputRemoved(OutputId id)
 void PlacementController::handleViewMapped(ViewId id)
 {
     m_liveViews.insert(id.raw);
+    // Recorded for a view that never opens in an engine (a floating one). The open path below
+    // takes the minimum again after the window rules, which can change the decorations.
+    (void)minSizeForEngines(id);
     if (const ViewHot* const vh = m_compositor ? m_compositor->views().hot(id) : nullptr; vh && vh->floating) {
         m_floatingViews.insert(id.raw);
     }
@@ -3160,7 +3228,7 @@ void PlacementController::handleViewMapped(ViewId id)
             const QString canonicalId = canonicalIdForView(*vc);
             const QString screenId = screenIdForView(id);
             if (!screenId.isEmpty() && !isEffectiveDialog) {
-                const QSize minSz = effectiveMinSizeForView(id);
+                const QSize minSz = minSizeForEngines(id);
                 if (m_tilingHandler && m_tilingHandler->isManagedScreen(screenId)) {
                     (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz, /*focusEligible=*/true);
                 } else {
@@ -3186,6 +3254,7 @@ void PlacementController::handleViewUnmapped(ViewId id)
         return;
     }
     m_viewLastScreen.remove(id.raw);
+    m_reportedMinSizes.remove(id.raw);
     m_pendingEngineScreen.remove(id.raw);
     m_floatingViews.remove(id.raw);
     m_fullscreenViews.remove(id.raw);
@@ -3354,7 +3423,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
                             && !m_compositor->isEffectiveDialog(liveVh->toplevel)) {
                             const QString screenId = screenIdForView(id);
                             if (isManagedScreen(screenId)) {
-                                const QSize minSz = effectiveMinSizeForView(id);
+                                const QSize minSz = minSizeForEngines(id);
                                 (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz,
                                                                           /*focusEligible=*/false);
                             }
@@ -3404,6 +3473,10 @@ void PlacementController::handleViewStateChanged(ViewId id)
         id,
         PhosphorCompositor::WindowChangeFlags::Maximized | PhosphorCompositor::WindowChangeFlags::Fullscreen
             | PhosphorCompositor::WindowChangeFlags::Minimized | PhosphorCompositor::WindowChangeFlags::Desktop);
+    // A no-border change is a state change, and it changes the tile insets, so the minimum the
+    // engines lay out. Last: an engine can relayout or float the view at once, and its nested
+    // changes must not run before the writes above.
+    reportMinSizeIfChanged(id);
     Q_EMIT viewStateChanged(id);
 }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <backend/HeadlessBackend.h>
+#include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
 #include <xwayland/XwaylandManager.h>
 
@@ -10,6 +11,7 @@
 #include "xdg-shell-client-protocol.h"
 #include "xwayland-shell-v1-client-protocol.h"
 
+#include <QFile>
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -34,7 +36,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -661,6 +666,9 @@ private Q_SLOTS:
     void sizeHintsClampingAndBackoffPolicy();
     void realXwaylandWindowLifecycleEwmhAndOverrideRedirect();
     void netWmSyncRequestAndSizeHintsInLayoutTransaction();
+    void normalHintsChangeAfterMapNotifiesPlacement();
+    void layoutRetargetAndCancelOfSyncWindows();
+    void configureEchoesAndScaleModeAtAnOutputChange();
     void clipboardAndPrimaryBridgeWithIncrBothDirections();
     void xdndV5DragAndDropBridgeBothDirections();
     void mixedScaleAppScaleAndCompositorScale();
@@ -1130,6 +1138,477 @@ void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
     xcb_flush(xconn);
 }
 
+// workspace#159: a WM_NORMAL_HINTS change after the window maps reaches the placement observer,
+// so the tiling engines get the new minimum. A property change that leaves the hints as they
+// were does not.
+void TestPhase10Xwayland::normalHintsChangeAfterMapNotifiesPlacement()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    // A second output at scale 3 lets the test switch the XWayland scale from 1 to 3 below.
+    OutputSpec spec;
+    spec.name = "DP-1";
+    spec.width = 1280;
+    spec.height = 720;
+    spec.scale = 1.0;
+    spec.x = 0;
+    spec.y = 0;
+    spec.hasExplicitPosition = true;
+    OutputSpec hiDpi;
+    hiDpi.name = "DP-2";
+    hiDpi.width = 3840;
+    hiDpi.height = 2160;
+    hiDpi.scale = 3.0;
+    hiDpi.x = 1280;
+    hiDpi.y = 0;
+    hiDpi.hasExplicitPosition = true;
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec, hiDpi}), "phosphor-p10-hints"));
+
+    // Each report records the minimum width of every watched view, as the report sees it.
+    struct HintsSpy
+    {
+        Compositor* comp = nullptr;
+        std::vector<ViewId> views;
+        std::vector<ViewId> watched;
+        std::vector<std::vector<std::int32_t>> seenMinWidths;
+        std::function<void(ViewId)> onReport;
+    } spy;
+    spy.comp = &comp;
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &spy,
+        .onViewSizeHintsChanged =
+            [](void* userData, ViewId id) {
+                auto* const self = static_cast<HintsSpy*>(userData);
+                self->views.push_back(id);
+                std::vector<std::int32_t> seen;
+                for (const ViewId watched : self->watched) {
+                    seen.push_back(self->comp->effectiveViewSizeHints(watched).minWidth);
+                }
+                self->seenMinWidths.push_back(std::move(seen));
+                if (self->onReport) {
+                    self->onReport(id);
+                }
+            },
+    });
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::CompositorScale;
+    opts.displayNumberStart = 80;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    // The first window answers _NET_WM_SYNC_REQUEST, so a layout of it stays open until the
+    // client acks, as for a real toolkit.
+    const xcb_atom_t aWmProtocols = internXAtom(comp, nullptr, xconn, "WM_PROTOCOLS");
+    const xcb_atom_t aSyncReq = internXAtom(comp, nullptr, xconn, "_NET_WM_SYNC_REQUEST");
+    const xcb_atom_t aSyncCounter = internXAtom(comp, nullptr, xconn, "_NET_WM_SYNC_REQUEST_COUNTER");
+    const xcb_sync_initialize_cookie_t syncInit = xcb_sync_initialize(xconn, 3, 1);
+    xcb_sync_initialize_reply_t* syncReply =
+        pollXcbReply<xcb_sync_initialize_reply_t>(comp, nullptr, xconn, syncInit.sequence);
+    QVERIFY(syncReply != nullptr);
+    std::free(syncReply);
+    const xcb_sync_counter_t counter = xcb_generate_id(xconn);
+    xcb_sync_create_counter(xconn, counter, xcb_sync_int64_t{0, 0});
+
+    const xcb_window_t win = xcb_generate_id(xconn);
+    const std::uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, win, screen->root, 0, 0, 300, 200, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                      screen->root_visual, mask, vals);
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, aWmProtocols, XCB_ATOM_ATOM, 32, 1, &aSyncReq);
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, aSyncCounter, XCB_ATOM_CARDINAL, 32, 1, &counter);
+    xcb_size_hints_t sh{};
+    xcb_icccm_size_hints_set_min_size(&sh, 200, 150);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
+    xcb_map_window(xconn, win);
+    drawSolidX11Window(xconn, win, 300, 200, 0xFF228844u);
+
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            if (comp.views().ids().empty()) {
+                return false;
+            }
+            const ViewHot* vh = comp.views().hot(comp.views().ids().front());
+            return vh && vh->mapped;
+        },
+        4000));
+    const ViewId vid = comp.views().ids().front();
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 200);
+    spy.views.clear();
+
+    // The client raises its minimum while mapped.
+    xcb_icccm_size_hints_set_min_size(&sh, 640, 480);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !spy.views.empty();
+        },
+        3000));
+    QCOMPARE(spy.views.size(), std::size_t{1});
+    QCOMPARE(spy.views.front(), vid);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 640);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minHeight, 480);
+    // ICCCM 4.1.2.3: a minimum size without a base size is the base size.
+    QCOMPARE(comp.effectiveViewSizeHints(vid).baseWidth, 640);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).baseHeight, 480);
+
+    // The engines lay out the minimum with the tile insets. A change of the decoration mode moves
+    // the tile insets of an X11 view, and each change reports the view once.
+    const ExclusiveInsets serverTileInsets = comp.viewTileDecorationInsets(vid);
+    QVERIFY(serverTileInsets.left + serverTileInsets.right > 0);
+    spy.views.clear();
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    QCOMPARE(comp.viewTileDecorationInsets(vid), ExclusiveInsets{});
+    QCOMPARE(spy.views, std::vector<ViewId>{vid});
+    spy.views.clear();
+    comp.setDecorationMode(DecorationMode::ServerSide);
+    QCOMPARE(comp.viewTileDecorationInsets(vid), serverTileInsets);
+    QCOMPARE(spy.views, std::vector<ViewId>{vid});
+
+    // The same hints again change nothing, so no notification.
+    spy.views.clear();
+    xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, 4, "done");
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            const ViewCold* vc = comp.views().cold(vid);
+            return vc && vc->title == "done";
+        },
+        3000));
+    QVERIFY(spy.views.empty());
+
+    const auto waitForOneNotification = [&]() {
+        return pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return !spy.views.empty();
+            },
+            3000);
+    };
+
+    // ICCCM 4.1.2.3: a base size without a minimum size is the minimum.
+    spy.views.clear();
+    xcb_size_hints_t baseOnly{};
+    xcb_icccm_size_hints_set_base_size(&baseOnly, 320, 240);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &baseOnly);
+    xcb_flush(xconn);
+    QVERIFY(waitForOneNotification());
+    QCOMPARE(spy.views.size(), std::size_t{1});
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 320);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minHeight, 240);
+
+    // A deleted WM_NORMAL_HINTS asks for no limits.
+    spy.views.clear();
+    xcb_delete_property(xconn, win, XCB_ATOM_WM_NORMAL_HINTS);
+    xcb_flush(xconn);
+    QVERIFY(waitForOneNotification());
+    QCOMPARE(spy.views.size(), std::size_t{1});
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 0);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minHeight, 0);
+
+    // A second window with a minimum, for the scale change below.
+    const xcb_window_t win2 = xcb_generate_id(xconn);
+    xcb_create_window(xconn, XCB_COPY_FROM_PARENT, win2, screen->root, 400, 0, 700, 500, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
+    xcb_size_hints_t sh2{};
+    xcb_icccm_size_hints_set_min_size(&sh2, 600, 450);
+    xcb_icccm_set_wm_normal_hints(xconn, win2, &sh2);
+    xcb_map_window(xconn, win2);
+    drawSolidX11Window(xconn, win2, 700, 500, 0xFF884422u);
+    ViewId vid2;
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            for (const ViewId id : comp.views().ids()) {
+                const ViewHot* vh = comp.views().hot(id);
+                if (id != vid && vh && vh->mapped) {
+                    vid2 = id;
+                    return true;
+                }
+            }
+            return false;
+        },
+        4000));
+    QCOMPARE(comp.effectiveViewSizeHints(vid2).minWidth, 600);
+
+    spy.views.clear();
+    xcb_size_hints_t scaled{};
+    xcb_icccm_size_hints_set_min_size(&scaled, 301, 301);
+    xcb_icccm_size_hints_set_max_size(&scaled, 1202, 1202);
+    xcb_icccm_size_hints_set_base_size(&scaled, 301, 301);
+    xcb_icccm_size_hints_set_resize_inc(&scaled, 7, 7);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &scaled);
+    xcb_flush(xconn);
+    QVERIFY(waitForOneNotification());
+    QCOMPARE(spy.views.size(), std::size_t{1});
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 301);
+
+    // The client reads its events: the last ConfigureNotify of each window, in X11 pixels, and the
+    // last _NET_WM_SYNC_REQUEST of the first window.
+    std::map<xcb_window_t, QSize> lastConfigure;
+    std::optional<xcb_sync_int64_t> syncRequest;
+    const auto readEvents = [&]() {
+        for (int round = 0; round < 20; ++round) {
+            pumpOnce(comp, nullptr);
+            xcb_flush(xconn);
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+                const std::uint8_t type = ev->response_type & ~0x80u;
+                if (type == XCB_CONFIGURE_NOTIFY) {
+                    const auto* cn = reinterpret_cast<const xcb_configure_notify_event_t*>(ev);
+                    lastConfigure[cn->window] = QSize(cn->width, cn->height);
+                } else if (type == XCB_CLIENT_MESSAGE) {
+                    const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                    if (cm->window == win && cm->type == aWmProtocols && cm->data.data32[0] == aSyncReq) {
+                        syncRequest =
+                            xcb_sync_int64_t{static_cast<std::int32_t>(cm->data.data32[3]), cm->data.data32[2]};
+                    }
+                }
+                std::free(ev);
+            }
+        }
+    };
+    // The last ConfigureNotify of @p window that the client reads in this call.
+    const auto lastConfigureOf = [&](xcb_window_t window) {
+        lastConfigure.erase(window);
+        readEvents();
+        const auto it = lastConfigure.find(window);
+        return it != lastConfigure.end() ? it->second : QSize();
+    };
+    const auto lastConfigureOfWin = [&]() {
+        return lastConfigureOf(win);
+    };
+    (void)lastConfigureOfWin();
+
+    // An XWayland scale change converts the hints of every window again, one report each. Each
+    // report already sees the new hints of both windows. A minimum or base size rounds up, a
+    // maximum rounds down and an increment rounds to the nearest, so the logical limits map
+    // back inside the client's limits. A report that starts a layout of the first window
+    // sends the last configure: the configures of the scale change go out before the reports.
+    spy.views.clear();
+    spy.seenMinWidths.clear();
+    spy.watched = {vid, vid2};
+    spy.onReport = [&](ViewId id) {
+        if (id == vid) {
+            const LayoutTransactionTarget target{vid, RectI{0, 0, 200, 150}, true};
+            (void)comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+        }
+    };
+    xwMgr.setScaleMode(XwaylandScaleMode::AppScale);
+    spy.onReport = {};
+    QCOMPARE(xwMgr.effectiveScale(), 3.0);
+    QCOMPARE(spy.views.size(), std::size_t{2});
+    QVERIFY(std::find(spy.views.begin(), spy.views.end(), vid) != spy.views.end());
+    QVERIFY(std::find(spy.views.begin(), spy.views.end(), vid2) != spy.views.end());
+    for (const std::vector<std::int32_t>& seen : spy.seenMinWidths) {
+        QCOMPARE(seen, (std::vector<std::int32_t>{101, 200}));
+    }
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minHeight, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).maxWidth, 400);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).maxHeight, 400);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).baseWidth, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).baseHeight, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).widthInc, 2);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).heightInc, 2);
+    QCOMPARE(comp.effectiveViewSizeHints(vid2).minWidth, 200);
+    QCOMPARE(comp.effectiveViewSizeHints(vid2).minHeight, 150);
+    spy.watched.clear();
+    // The base size and the increments clamp the 200x150 target to 199x149.
+    QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+    QCOMPARE(lastConfigureOfWin(), QSize(597, 447));
+    // The client acks the last sync request, and the layout ends on the ack, not on its timeout.
+    // The window then has the size of the last configure.
+    const auto ackAndFinishLayout = [&]() {
+        if (!syncRequest) {
+            return false;
+        }
+        const std::uint64_t timedOut = comp.layoutTransactions().timedOutCount();
+        xcb_sync_set_counter(xconn, counter, *syncRequest);
+        xcb_flush(xconn);
+        syncRequest.reset();
+        const bool ended = pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return !comp.layoutTransactions().hasActiveTransaction();
+            },
+            3000);
+        return ended && comp.layoutTransactions().timedOutCount() == timedOut;
+    };
+    QVERIFY(ackAndFinishLayout());
+    QCOMPARE(comp.views().hot(vid)->geometry, (RectI{0, 0, 199, 149}));
+
+    // Back to scale 1: the window, 199 logical pixels wide, is now below its 301 px minimum. The
+    // configure of the scale change keeps to the new limits.
+    xwMgr.setScaleMode(XwaylandScaleMode::CompositorScale);
+    QCOMPARE(xwMgr.effectiveScale(), 1.0);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 301);
+    const QSize afterDrop = lastConfigureOfWin();
+    QVERIFY2(afterDrop.width() >= 301 && afterDrop.height() >= 301,
+             qPrintable(QStringLiteral("%1x%2").arg(afterDrop.width()).arg(afterDrop.height())));
+    QCOMPARE(comp.views().hot(vid)->geometry.width, afterDrop.width());
+
+    // A layout that waits for the client's sync ack holds its target. A scale change in that
+    // time sends the target, at the new scale and in the new limits, and not the size from
+    // before the layout. The layout takes that target and waits for the client again: the
+    // window ends at the size that the client got last.
+    const LayoutTransactionTarget openTarget{vid, RectI{0, 0, 400, 350}, true};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&openTarget, 1)) != 0);
+    QCOMPARE(lastConfigureOfWin(), QSize(399, 350));
+    QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+    xwMgr.setScaleMode(XwaylandScaleMode::AppScale);
+    QCOMPARE(xwMgr.effectiveScale(), 3.0);
+    QCOMPARE(lastConfigureOfWin(), QSize(1197, 1047));
+    QVERIFY(ackAndFinishLayout());
+    QCOMPARE(comp.views().hot(vid)->geometry, (RectI{0, 0, 399, 349}));
+
+    // A fixed size that the scale does not divide has no logical size inside its limits. The
+    // minimum wins: the size stays fixed, one logical pixel past the client's maximum.
+    spy.views.clear();
+    xcb_size_hints_t fixed{};
+    xcb_icccm_size_hints_set_min_size(&fixed, 301, 301);
+    xcb_icccm_size_hints_set_max_size(&fixed, 301, 301);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &fixed);
+    xcb_flush(xconn);
+    QVERIFY(waitForOneNotification());
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).maxWidth, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minHeight, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).maxHeight, 101);
+    QVERIFY(comp.effectiveViewSizeHints(vid).fixedSize);
+    const LayoutTransactionTarget fixedTarget{vid, RectI{0, 0, 150, 150}, true};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&fixedTarget, 1)) != 0);
+    QCOMPARE(lastConfigureOfWin(), QSize(303, 303));
+    QVERIFY(ackAndFinishLayout());
+    QCOMPARE(comp.views().hot(vid)->geometry, (RectI{0, 0, 101, 101}));
+
+    // Limits that differ in X11 pixels can meet in logical pixels. The size is fixed then, as
+    // for limits that meet in X11 pixels.
+    spy.views.clear();
+    xcb_size_hints_t nearlyFixed{};
+    xcb_icccm_size_hints_set_min_size(&nearlyFixed, 301, 301);
+    xcb_icccm_size_hints_set_max_size(&nearlyFixed, 302, 302);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &nearlyFixed);
+    xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, 5, "fixed");
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            const ViewCold* vc = comp.views().cold(vid);
+            return vc && vc->title == "fixed";
+        },
+        3000));
+    QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 101);
+    QCOMPARE(comp.effectiveViewSizeHints(vid).maxWidth, 101);
+    QVERIFY(comp.effectiveViewSizeHints(vid).fixedSize);
+
+    // A disabled output shows no window, so its scale no longer counts.
+    const OutputId hiDpiOutput = comp.outputByName("DP-2");
+    QVERIFY(hiDpiOutput.isValid());
+    // The work area leaves it out too. The desktop geometry stays the size of the X root
+    // window, which Xwayland gives every output that keeps its wl_output.
+    const xcb_atom_t desktopGeometry = internXAtom(comp, nullptr, xconn, "_NET_DESKTOP_GEOMETRY");
+    QVERIFY(desktopGeometry != XCB_ATOM_NONE);
+    const xcb_atom_t workArea = internXAtom(comp, nullptr, xconn, "_NET_WORKAREA");
+    QVERIFY(workArea != XCB_ATOM_NONE);
+    // The window manager writes the properties on its own X connection, so the X server can
+    // answer a read of this connection before it runs that write. The read waits for the value,
+    // and a second read after more events confirms that no later write changes it.
+    const auto rootPropertyIs = [&](xcb_atom_t property, std::vector<std::uint32_t> expected) {
+        const bool reached = pumpUntil(
+            comp, nullptr,
+            [&]() {
+                return readXU32ListProp(comp, nullptr, xconn, screen->root, property) == expected;
+            },
+            3000);
+        readEvents();
+        return reached && readXU32ListProp(comp, nullptr, xconn, screen->root, property) == expected;
+    };
+    QVERIFY(comp.setOutputEnabled(hiDpiOutput, false));
+    QCOMPARE(xwMgr.effectiveScale(), 1.0);
+    QVERIFY(rootPropertyIs(workArea, {0, 0, 1280, 720}));
+    QVERIFY(rootPropertyIs(desktopGeometry, {2560, 720}));
+    QVERIFY(comp.setOutputEnabled(hiDpiOutput, true));
+    QCOMPARE(xwMgr.effectiveScale(), 3.0);
+    QVERIFY(rootPropertyIs(workArea, {0, 0, 7680, 2160}));
+    QVERIFY(rootPropertyIs(desktopGeometry, {7680, 2160}));
+
+    // With no output enabled, no scale is shown, so the XWayland scale and the work area keep
+    // their last values. A floating window that a scale of 1 would grow to its minimum keeps its
+    // size: 300 logical pixels are 900 X11 pixels at scale 3, above its 600 px minimum.
+    const OutputId lowDpiOutput = comp.outputByName("DP-1");
+    QVERIFY(lowDpiOutput.isValid());
+    QVERIFY(comp.setViewGeometry(vid2, RectI{1400, 100, 300, 300}, /*interactive=*/false, /*forceConfigure=*/true));
+    QCOMPARE(lastConfigureOf(win2), QSize(900, 900));
+    const RectI floatingBefore = comp.views().hot(vid2)->geometry;
+    QCOMPARE(floatingBefore.width, 300);
+    QVERIFY(comp.setOutputEnabled(lowDpiOutput, false));
+    QVERIFY(comp.setOutputEnabled(hiDpiOutput, false));
+    QCOMPARE(xwMgr.effectiveScale(), 3.0);
+    QVERIFY(rootPropertyIs(workArea, {3840, 0, 3840, 2160}));
+    QVERIFY(rootPropertyIs(desktopGeometry, {7680, 2160}));
+    QVERIFY(comp.setOutputEnabled(hiDpiOutput, true));
+    QVERIFY(comp.setOutputEnabled(lowDpiOutput, true));
+    QCOMPARE(xwMgr.effectiveScale(), 3.0);
+    readEvents();
+    QCOMPARE(comp.views().hot(vid2)->geometry.width, floatingBefore.width);
+    QCOMPARE(comp.views().hot(vid2)->geometry.height, floatingBefore.height);
+
+    // A fullscreen window keeps the size of its output when the scale changes, also past the
+    // client's maximum, as setViewFullscreen() gives it.
+    xcb_icccm_size_hints_set_max_size(&sh2, 900, 900);
+    xcb_icccm_set_wm_normal_hints(xconn, win2, &sh2);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return comp.effectiveViewSizeHints(vid2).maxWidth == 300;
+        },
+        3000));
+    QVERIFY(comp.setViewFullscreen(vid2, true, /*forceConfigure=*/false, lowDpiOutput));
+    QCOMPARE(comp.views().hot(vid2)->geometry, (RectI{0, 0, 1280, 720}));
+    readEvents();
+    xwMgr.setScaleMode(XwaylandScaleMode::CompositorScale);
+    QCOMPARE(xwMgr.effectiveScale(), 1.0);
+    QCOMPARE(lastConfigureOf(win2), QSize(1280, 720));
+    QCOMPARE(comp.views().hot(vid2)->geometry, (RectI{0, 0, 1280, 720}));
+    xcb_destroy_window(xconn, win2);
+
+    xcb_destroy_window(xconn, win);
+    xcb_sync_destroy_counter(xconn, counter);
+    xcb_flush(xconn);
+}
+
 void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
 {
     if (!hasXwaylandBinary()) {
@@ -1264,8 +1743,1037 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
     QVERIFY(vh != nullptr);
     QCOMPARE(vh->geometry, (RectI{10, 20, 300, 220}));
 
+    // A layout whose sync request the client never acks ends on its timeout. An observer of the
+    // geometry that this applies starts a second layout of the same window, which sends a newer
+    // sync request. The end of the first layout leaves that request waiting, so the second layout
+    // ends on the client's ack and not on its own timeout.
+    struct SecondLayout
+    {
+        Compositor* comp = nullptr;
+        ViewId view;
+        bool started = false;
+    } second{&comp, vid};
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &second,
+        .onViewGeometryChanged =
+            [](void* d, ViewId id, const RectI&) {
+                auto* const self = static_cast<SecondLayout*>(d);
+                if (self->started || id != self->view) {
+                    return;
+                }
+                self->started = true;
+                const LayoutTransactionTarget next{self->view, RectI{10, 20, 320, 230}, false};
+                (void)self->comp->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&next, 1));
+            },
+    });
+    auto clearObserver = qScopeGuard([&]() {
+        comp.setPlacementObserver(PlacementObserver{});
+    });
+    const LayoutTransactionTarget unacked{vid, RectI{10, 20, 340, 250}, false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&unacked, 1)) != 0);
+    // Each sync request in the order the client gets them. One read can return both requests.
+    std::vector<xcb_sync_int64_t> requests;
+    const auto readSyncRequests = [&]() {
+        while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+            if ((ev->response_type & ~0x80u) == XCB_CLIENT_MESSAGE) {
+                const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                if (cm->window == win && cm->type == aWmProtocols && cm->data.data32[0] == aSyncReq) {
+                    requests.push_back(
+                        xcb_sync_int64_t{static_cast<std::int32_t>(cm->data.data32[3]), cm->data.data32[2]});
+                }
+            }
+            std::free(ev);
+        }
+    };
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return second.started;
+        },
+        3000));
+    QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{1});
+    QVERIFY(comp.layoutTransactions().hasActiveTransaction());
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return requests.size() >= 2;
+        },
+        3000));
+    QCOMPARE(requests.size(), std::size_t{2});
+    QVERIFY(requests.back().lo != requests.front().lo || requests.back().hi != requests.front().hi);
+    xcb_sync_set_counter(xconn, counter, requests.back());
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.layoutTransactions().hasActiveTransaction();
+        },
+        3000));
+    QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{1});
+    QCOMPARE(comp.views().hot(vid)->geometry, (RectI{10, 20, 320, 230}));
+    comp.setPlacementObserver(PlacementObserver{});
+
+    // The client's own geometry counts again after the layouts: a resize that the client asks
+    // for reaches the view.
+    const std::uint32_t resize[2] = {400, 300};
+    xcb_configure_window(xconn, win, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, resize);
+    xcb_flush(xconn);
+    QVERIFY2(pumpUntil(
+                 comp, nullptr,
+                 [&]() {
+                     const RectI g = comp.views().hot(vid)->geometry;
+                     return g.width == 400 && g.height == 300;
+                 },
+                 3000),
+             qPrintable(QStringLiteral("%1x%2")
+                            .arg(comp.views().hot(vid)->geometry.width)
+                            .arg(comp.views().hot(vid)->geometry.height)));
+
+    // A window that unmaps during a layout leaves it, and keeps no target of it as its pending
+    // geometry: the placement snapshot of its next map reads that field.
+    const LayoutTransactionTarget leaving{vid, RectI{10, 20, 360, 270}, false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&leaving, 1)) != 0);
+    QCOMPARE(comp.views().hot(vid)->pendingGeometry, (RectI{10, 20, 360, 270}));
+    xcb_unmap_window(xconn, win);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.views().hot(vid)->mapped;
+        },
+        3000));
+    QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+    QCOMPARE(comp.views().hot(vid)->pendingGeometry, comp.views().hot(vid)->geometry);
+
+    // That layout no longer waits for the client's ack, so the X server's report of the window
+    // counts again. A window that maps again with a larger minimum grows to it: the map request
+    // configures it, and only the ConfigureNotify of that configure reaches the view.
+    xcb_icccm_size_hints_set_min_size(&sh, 500, 400);
+    xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
+    xcb_map_window(xconn, win);
+    drawSolidX11Window(xconn, win, 500, 400, 0xFF228844u);
+    xcb_flush(xconn);
+    QVERIFY2(pumpUntil(
+                 comp, nullptr,
+                 [&]() {
+                     const ViewHot* const remapped = comp.views().hot(vid);
+                     return remapped->mapped && remapped->geometry.width == 500 && remapped->geometry.height == 400;
+                 },
+                 3000),
+             qPrintable(QStringLiteral("%1x%2")
+                            .arg(comp.views().hot(vid)->geometry.width)
+                            .arg(comp.views().hot(vid)->geometry.height)));
+
     xcb_sync_destroy_counter(xconn, counter);
     xcb_destroy_window(xconn, win);
+    xcb_flush(xconn);
+}
+
+void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p10-retarget"));
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.displayNumberStart = 85;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    const xcb_atom_t aWmProtocols = internXAtom(comp, nullptr, xconn, "WM_PROTOCOLS");
+    const xcb_atom_t aSyncReq = internXAtom(comp, nullptr, xconn, "_NET_WM_SYNC_REQUEST");
+    const xcb_atom_t aSyncCounter = internXAtom(comp, nullptr, xconn, "_NET_WM_SYNC_REQUEST_COUNTER");
+    const xcb_sync_initialize_cookie_t sc = xcb_sync_initialize(xconn, 3, 1);
+    xcb_sync_initialize_reply_t* sr = pollXcbReply<xcb_sync_initialize_reply_t>(comp, nullptr, xconn, sc.sequence);
+    QVERIFY(sr != nullptr);
+    std::free(sr);
+
+    // Two windows that answer _NET_WM_SYNC_REQUEST only when the test says so.
+    struct SyncWindow
+    {
+        xcb_window_t win = XCB_NONE;
+        xcb_sync_counter_t counter = XCB_NONE;
+        ViewId view;
+        std::optional<xcb_sync_int64_t> request;
+    };
+    const auto createSyncWindow = [&](std::int16_t x) {
+        SyncWindow w;
+        w.counter = xcb_generate_id(xconn);
+        xcb_sync_create_counter(xconn, w.counter, xcb_sync_int64_t{0, 0});
+        w.win = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, w.win, screen->root, x, 0, 300, 200, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, w.win, aWmProtocols, XCB_ATOM_ATOM, 32, 1, &aSyncReq);
+        xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, w.win, aSyncCounter, XCB_ATOM_CARDINAL, 32, 1, &w.counter);
+        xcb_map_window(xconn, w.win);
+        drawSolidX11Window(xconn, w.win, 300, 200, 0xFF228844u);
+        return w;
+    };
+    SyncWindow a = createSyncWindow(0);
+    SyncWindow b = createSyncWindow(400);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            int mapped = 0;
+            for (const ViewId id : comp.views().ids()) {
+                const ViewHot* const vh = comp.views().hot(id);
+                mapped += (vh && vh->mapped) ? 1 : 0;
+            }
+            return mapped == 2;
+        },
+        4000));
+    for (const ViewId id : comp.views().ids()) {
+        (comp.views().hot(id)->geometry.x < 200 ? a : b).view = id;
+    }
+    QVERIFY(a.view.isValid() && b.view.isValid() && a.view != b.view);
+
+    std::vector<RectI> configuresOfA; // Every ConfigureNotify (real and synthetic) that A got.
+    std::vector<RectI> configuresOfB;
+    const auto readSyncRequests = [&]() {
+        while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+            if ((ev->response_type & ~0x80u) == XCB_CLIENT_MESSAGE) {
+                const auto* cm = reinterpret_cast<const xcb_client_message_event_t*>(ev);
+                if (cm->type == aWmProtocols && cm->data.data32[0] == aSyncReq) {
+                    const xcb_sync_int64_t value{static_cast<std::int32_t>(cm->data.data32[3]), cm->data.data32[2]};
+                    (cm->window == a.win ? a : b).request = value;
+                }
+            } else if ((ev->response_type & ~0x80u) == XCB_CONFIGURE_NOTIFY) {
+                const auto* cn = reinterpret_cast<const xcb_configure_notify_event_t*>(ev);
+                if (cn->window == a.win) {
+                    configuresOfA.push_back(RectI{cn->x, cn->y, cn->width, cn->height});
+                } else if (cn->window == b.win) {
+                    configuresOfB.push_back(RectI{cn->x, cn->y, cn->width, cn->height});
+                }
+            }
+            std::free(ev);
+        }
+    };
+    const auto entryOf = [&](ViewId view) -> const LayoutTransactionEntry* {
+        for (const LayoutTransactionEntry& e : comp.layoutTransactions().activeEntries()) {
+            if (e.view == view) {
+                return &e;
+            }
+        }
+        return nullptr;
+    };
+    // The client acks, then draws: the layout holds the commit that follows the ack.
+    const auto ack = [&](SyncWindow& w, std::uint16_t width, std::uint16_t height) {
+        xcb_sync_set_counter(xconn, w.counter, *w.request);
+        xcb_flush(xconn);
+        (void)pumpUntil(
+            comp, nullptr,
+            [&]() {
+                const LayoutTransactionEntry* const e = entryOf(w.view);
+                return !e || e->xwaylandSyncAcked;
+            },
+            1000);
+        drawSolidX11Window(xconn, w.win, width, height, 0xFF228844u);
+    };
+
+    // A acks a long layout and its commit is held. B does not ack, so the layout stays open.
+    std::uint32_t frameMs = 1000;
+    const std::uint64_t timeoutNs = 5'000'000'000ULL;
+    const std::uint64_t beganNs = comp.currentMonotonicNs();
+    const LayoutTransactionTarget first[2] = {{a.view, RectI{0, 0, 400, 300}, false},
+                                              {b.view, RectI{400, 0, 400, 300}, false}};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(first, 2), timeoutNs) != 0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return a.request.has_value() && b.request.has_value();
+        },
+        3000));
+    ack(a, 400, 300);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            // Xwayland commits a new frame after a frame callback.
+            comp.tickFrame(frameMs += 16);
+            const LayoutTransactionEntry* const e = entryOf(a.view);
+            return e && e->xwaylandSyncAcked && e->lockedCommit.isValid();
+        },
+        3000));
+    const CommitId heldCommit = entryOf(a.view)->lockedCommit;
+    const std::uint64_t ackedSerial = entryOf(a.view)->xwaylandSyncSerial;
+    QVERIFY(comp.commitQueues().lockCount(heldCommit) >= 1);
+    QCOMPARE(comp.views().hot(a.view)->geometry, (RectI{0, 0, 300, 200}));
+
+    // A new target near the end of the timeout releases the held commit, sends a new sync request,
+    // crops the old size and gives the client the full timeout again.
+    const std::uint64_t lateNs = beganNs + timeoutNs - 10'000'000ULL;
+    QVERIFY(comp.layoutTransactions().retarget(comp, a.view, RectI{0, 0, 420, 310}, lateNs));
+    const LayoutTransactionEntry* const retargeted = entryOf(a.view);
+    QVERIFY(retargeted != nullptr);
+    QVERIFY(!retargeted->lockedCommit.isValid());
+    QVERIFY(!retargeted->xwaylandSyncAcked);
+    QVERIFY(!retargeted->committed);
+    QVERIFY(retargeted->xwaylandSyncSerial > ackedSerial);
+    QCOMPARE(retargeted->targetGeometry, (RectI{0, 0, 420, 310}));
+    QCOMPARE(comp.commitQueues().lockCount(heldCommit), std::uint32_t{0});
+    QVERIFY(comp.views().hot(a.view)->croppedLateClient);
+    QVERIFY(!comp.layoutTransactions().tryComplete(comp, beganNs + timeoutNs + 40'000'000ULL));
+    QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
+    // The released commit shows the old size cropped to the old geometry.
+    a.request.reset();
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return a.request.has_value();
+        },
+        3000));
+    QVERIFY(comp.views().hot(a.view)->croppedLateClient);
+    QCOMPARE(comp.views().hot(a.view)->geometry, (RectI{0, 0, 300, 200}));
+
+    // B has not acked when it gets a new target. Its late ack of the old request raises no sync
+    // alarm, so nothing holds the commit at the old size: the crop keeps it inside the view.
+    const xcb_sync_int64_t oldRequestB = *b.request;
+    b.request.reset();
+    QVERIFY(!entryOf(b.view)->xwaylandSyncAcked);
+    QVERIFY(comp.layoutTransactions().retarget(comp, b.view, RectI{400, 0, 420, 310}, comp.currentMonotonicNs()));
+    QVERIFY(comp.views().hot(b.view)->croppedLateClient);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    xcb_sync_set_counter(xconn, b.counter, oldRequestB);
+    xcb_flush(xconn);
+    drawSolidX11Window(xconn, b.win, 400, 300, 0xFF228844u);
+    // The X window has the new size already, so Xwayland commits a buffer of that size. The
+    // commit at the size of the first layout can come before or after the retarget, so the wait
+    // is for the new size, which no ack holds.
+    const SurfaceId surfaceB = comp.views().hot(b.view)->surface;
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            const SurfaceHot* const sh = comp.surfaces().hot(surfaceB);
+            return sh && sh->committed.surfaceWidth == 420 && sh->committed.surfaceHeight == 310;
+        },
+        3000));
+    QVERIFY(comp.views().hot(b.view)->croppedLateClient);
+    QCOMPARE(comp.views().hot(b.view)->geometry, (RectI{400, 0, 300, 200}));
+
+    ack(a, 420, 310);
+    ack(b, 420, 310);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.layoutTransactions().hasActiveTransaction();
+        },
+        3000));
+    QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
+    QCOMPARE(comp.views().hot(a.view)->geometry, (RectI{0, 0, 420, 310}));
+    QVERIFY(!comp.views().hot(a.view)->croppedLateClient);
+    QCOMPARE(comp.views().hot(b.view)->geometry, (RectI{400, 0, 420, 310}));
+    QVERIFY(!comp.views().hot(b.view)->croppedLateClient);
+
+    // A layout that leaves A out cancels the layout that A has not acked. A keeps no pending
+    // target, the late ack of the old request completes nothing, and A's own geometry counts
+    // again.
+    // A layout that A is part of again cancels its first layout without a configure at A's
+    // geometry: the new target is A's next size.
+    a.request.reset();
+    b.request.reset();
+    const LayoutTransactionTarget firstA{a.view, RectI{0, 0, 360, 270}, false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&firstA, 1), timeoutNs) != 0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return a.request.has_value();
+        },
+        3000));
+    a.request.reset();
+    configuresOfA.clear();
+    const LayoutTransactionTarget onlyA{a.view, RectI{10, 20, 340, 250}, false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&onlyA, 1), timeoutNs) != 0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return a.request.has_value()
+                && std::count(configuresOfA.cbegin(), configuresOfA.cend(), RectI{10, 20, 340, 250}) >= 2;
+        },
+        3000));
+    QCOMPARE(std::count(configuresOfA.cbegin(), configuresOfA.cend(), RectI{0, 0, 420, 310}), std::ptrdiff_t{0});
+
+    // A new target for A crops it. When a layout without A cancels this one, the content of A
+    // fits A's geometry, so the crop ends with the cancel.
+    QVERIFY(comp.layoutTransactions().retarget(comp, a.view, RectI{10, 20, 360, 260}, comp.currentMonotonicNs()));
+    QVERIFY(comp.views().hot(a.view)->croppedLateClient);
+    const LayoutTransactionTarget onlyB{b.view, RectI{400, 0, 380, 280}, false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&onlyB, 1), timeoutNs) != 0);
+    QVERIFY(entryOf(a.view) == nullptr);
+    QCOMPARE(comp.views().hot(a.view)->pendingGeometry, comp.views().hot(a.view)->geometry);
+    QVERIFY(!comp.views().hot(a.view)->croppedLateClient);
+    // The X window already took the cancelled target, and the window manager ignored that report
+    // while it waited for the ack. The cancel sends the view's geometry again, so both agree.
+    const auto xGeometryOf = [&](xcb_window_t win) {
+        const xcb_get_geometry_cookie_t gc = xcb_get_geometry(xconn, win);
+        xcb_get_geometry_reply_t* const reply =
+            pollXcbReply<xcb_get_geometry_reply_t>(comp, nullptr, xconn, gc.sequence);
+        RectI rect;
+        if (reply) {
+            rect = RectI{reply->x, reply->y, reply->width, reply->height};
+            std::free(reply);
+        }
+        return rect;
+    };
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xGeometryOf(a.win) == comp.views().hot(a.view)->geometry;
+        },
+        2000));
+    QCOMPARE(xGeometryOf(a.win), (RectI{0, 0, 420, 310}));
+    QCOMPARE(comp.views().hot(a.view)->geometry, (RectI{0, 0, 420, 310}));
+    ack(a, 340, 250);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    QVERIFY(!pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.layoutTransactions().hasActiveTransaction();
+        },
+        300));
+
+    // A maps again with a larger minimum. Only the X server's report of the map configure gives
+    // the view that size.
+    xcb_unmap_window(xconn, a.win);
+    xcb_flush(xconn);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.views().hot(a.view)->mapped;
+        },
+        3000));
+    xcb_size_hints_t sh{};
+    xcb_icccm_size_hints_set_min_size(&sh, 450, 330);
+    xcb_icccm_set_wm_normal_hints(xconn, a.win, &sh);
+    xcb_map_window(xconn, a.win);
+    drawSolidX11Window(xconn, a.win, 450, 330, 0xFF228844u);
+    xcb_flush(xconn);
+    QVERIFY2(pumpUntil(
+                 comp, nullptr,
+                 [&]() {
+                     const ViewHot* const vh = comp.views().hot(a.view);
+                     return vh->mapped && vh->geometry.width == 450 && vh->geometry.height == 330;
+                 },
+                 3000),
+             qPrintable(QStringLiteral("%1x%2")
+                            .arg(comp.views().hot(a.view)->geometry.width)
+                            .arg(comp.views().hot(a.view)->geometry.height)));
+
+    ack(b, 380, 280);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return !comp.layoutTransactions().hasActiveTransaction();
+        },
+        3000));
+    QCOMPARE(comp.layoutTransactions().timedOutCount(), std::uint64_t{0});
+
+    // A cancel releases B's held commit before the queue draws it. The crop holds while that
+    // commit is larger than B.
+    const RectI geomA = comp.views().hot(a.view)->geometry;
+    const RectI geomB = comp.views().hot(b.view)->geometry;
+    // B commits now, so Xwayland waits for the next frame callback. The X resize and B's drawing
+    // after its ack then come in one commit, which the layout holds while B shows its old size.
+    comp.tickFrame(frameMs += 16);
+    drawSolidX11Window(xconn, b.win, static_cast<std::uint16_t>(geomB.width), static_cast<std::uint16_t>(geomB.height),
+                       0xFF228844u);
+    (void)pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return false;
+        },
+        150);
+    a.request.reset();
+    b.request.reset();
+    const LayoutTransactionTarget both[2] = {
+        {a.view, RectI{geomA.x, geomA.y, geomA.width + 10, geomA.height + 10}, false},
+        {b.view, RectI{geomB.x, geomB.y, 450, 330}, false}};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(both, 2), timeoutNs) != 0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return a.request.has_value() && b.request.has_value();
+        },
+        3000));
+    ack(b, 450, 330);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            const LayoutTransactionEntry* const e = entryOf(b.view);
+            return e && e->xwaylandSyncAcked && e->lockedCommit.isValid();
+        },
+        3000));
+    QCOMPARE(comp.surfaces().hot(surfaceB)->committed.surfaceWidth, geomB.width);
+    a.request.reset();
+    const LayoutTransactionTarget aAgain{a.view, RectI{geomA.x, geomA.y, geomA.width + 20, geomA.height + 20}, false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&aAgain, 1), timeoutNs) != 0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            const SurfaceHot* const sh = comp.surfaces().hot(surfaceB);
+            return sh && sh->committed.surfaceWidth == 450 && sh->committed.surfaceHeight == 330
+                && comp.commitQueues().pendingCount(surfaceB) == 0;
+        },
+        3000));
+    QVERIFY(comp.views().hot(b.view)->croppedLateClient);
+    QCOMPARE(comp.views().hot(b.view)->geometry, geomB);
+
+    // A target that beginTransaction() skips sends its view nothing, so the cancel gives that
+    // view its geometry again.
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return a.request.has_value();
+        },
+        3000));
+    QVERIFY(comp.layoutTransactions().retarget(
+        comp, a.view, RectI{geomA.x, geomA.y, geomA.width + 30, geomA.height + 30}, comp.currentMonotonicNs()));
+    QVERIFY(comp.views().hot(a.view)->croppedLateClient);
+    b.request.reset();
+    const LayoutTransactionTarget emptyA[2] = {{a.view, RectI{0, 0, 0, 0}, false}, {b.view, geomB, false}};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(emptyA, 2), timeoutNs) != 0);
+    QVERIFY(entryOf(a.view) == nullptr);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xGeometryOf(a.win) == geomA;
+        },
+        2000));
+    // Xwayland commits the X window's new size, and that commit fits A, so the crop ends.
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            return !comp.views().hot(a.view)->croppedLateClient;
+        },
+        3000));
+    QCOMPARE(comp.views().hot(a.view)->geometry, geomA);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    ack(b, static_cast<std::uint16_t>(geomB.width), static_cast<std::uint16_t>(geomB.height));
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            return !comp.layoutTransactions().hasActiveTransaction() && !comp.views().hot(b.view)->croppedLateClient;
+        },
+        3000));
+    QCOMPARE(comp.views().hot(b.view)->geometry, geomB);
+
+    // The release of a resize grab sends only its final size. The cancel of the motion's layout
+    // sends no configure at the start geometry first.
+    comp.injectPointerMotionAbsolute(frameMs += 16, geomB.x + geomB.width - 5, geomB.y + geomB.height - 5);
+    constexpr std::uint32_t kBottomRightEdges = 2 | 8; // XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM | _RIGHT
+    QVERIFY(comp.beginInteractiveResize(b.view, kBottomRightEdges));
+    b.request.reset();
+    comp.injectPointerMotionAbsolute(frameMs += 16, geomB.x + geomB.width + 25, geomB.y + geomB.height + 15);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    QVERIFY(entryOf(b.view) != nullptr);
+    comp.injectPointerMotionAbsolute(frameMs += 16, geomB.x + geomB.width + 55, geomB.y + geomB.height + 35);
+    readSyncRequests();
+    configuresOfB.clear();
+    comp.endInteractiveGrab(/*cancelled=*/false);
+    const RectI finalB = comp.views().hot(b.view)->geometry;
+    QVERIFY(finalB != geomB);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return std::count(configuresOfB.cbegin(), configuresOfB.cend(), finalB) >= 2;
+        },
+        3000));
+    QCOMPARE(std::count(configuresOfB.cbegin(), configuresOfB.cend(), geomB), std::ptrdiff_t{0});
+
+    // The client can draw the size of a resize before the compositor reads its ack. No commit
+    // follows the release then, so the release ends the crop that the cancel set.
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            readSyncRequests();
+            return !comp.views().hot(b.view)->croppedLateClient && comp.commitQueues().pendingCount(surfaceB) == 0;
+        },
+        3000));
+    const RectI startB = comp.views().hot(b.view)->geometry;
+    comp.injectPointerMotionAbsolute(frameMs += 16, startB.x + startB.width - 5, startB.y + startB.height - 5);
+    QVERIFY(comp.beginInteractiveResize(b.view, kBottomRightEdges));
+    b.request.reset();
+    comp.injectPointerMotionAbsolute(frameMs += 16, startB.x + startB.width + 35, startB.y + startB.height + 25);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    QVERIFY(entryOf(b.view) != nullptr);
+    const RectI grownB = entryOf(b.view)->targetGeometry;
+    QVERIFY(grownB.width > startB.width);
+    drawSolidX11Window(xconn, b.win, static_cast<std::uint16_t>(grownB.width),
+                       static_cast<std::uint16_t>(grownB.height), 0xFF228844u);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            readSyncRequests();
+            const SurfaceHot* const sh = comp.surfaces().hot(surfaceB);
+            return sh && sh->committed.surfaceWidth == grownB.width && sh->committed.surfaceHeight == grownB.height;
+        },
+        3000));
+    comp.endInteractiveGrab(/*cancelled=*/false);
+    QCOMPARE(comp.views().hot(b.view)->geometry, grownB);
+    QVERIFY(!comp.views().hot(b.view)->croppedLateClient);
+    (void)pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return false;
+        },
+        200);
+    QVERIFY(!comp.views().hot(b.view)->croppedLateClient);
+
+    // When the client drew a larger size than the release keeps, the crop stays, and it clips to
+    // the final geometry, not to the geometry before the release.
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            readSyncRequests();
+            return comp.commitQueues().pendingCount(surfaceB) == 0;
+        },
+        3000));
+    const RectI beforeShrink = comp.views().hot(b.view)->geometry;
+    comp.injectPointerMotionAbsolute(frameMs += 16, beforeShrink.x + beforeShrink.width - 5,
+                                     beforeShrink.y + beforeShrink.height - 5);
+    QVERIFY(comp.beginInteractiveResize(b.view, kBottomRightEdges));
+    b.request.reset();
+    comp.injectPointerMotionAbsolute(frameMs += 16, beforeShrink.x + beforeShrink.width + 65,
+                                     beforeShrink.y + beforeShrink.height + 45);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    QVERIFY(entryOf(b.view) != nullptr);
+    const RectI largestB = entryOf(b.view)->targetGeometry;
+    drawSolidX11Window(xconn, b.win, static_cast<std::uint16_t>(largestB.width),
+                       static_cast<std::uint16_t>(largestB.height), 0xFF228844u);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            readSyncRequests();
+            const SurfaceHot* const sh = comp.surfaces().hot(surfaceB);
+            return sh && sh->committed.surfaceWidth == largestB.width;
+        },
+        3000));
+    b.request.reset();
+    comp.injectPointerMotionAbsolute(frameMs += 16, beforeShrink.x + beforeShrink.width + 30,
+                                     beforeShrink.y + beforeShrink.height + 20);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    comp.endInteractiveGrab(/*cancelled=*/false);
+    const RectI shrunkB = comp.views().hot(b.view)->geometry;
+    QVERIFY(shrunkB.width > beforeShrink.width && shrunkB.width < largestB.width);
+    QVERIFY(comp.views().hot(b.view)->croppedLateClient);
+    const NodeId clipNode = comp.surfaces().hot(surfaceB)->containerNode;
+    QCOMPARE(comp.scene().hot(clipNode)->localGeometry.width, shrunkB.width);
+    QCOMPARE(comp.scene().hot(clipNode)->localGeometry.height, shrunkB.height);
+
+    // The last target of a view counts, as in beginTransaction(). An empty last target sends the
+    // view nothing, so the cancel gives it its geometry again.
+    b.request.reset();
+    const LayoutTransactionTarget growB{b.view, RectI{shrunkB.x, shrunkB.y, shrunkB.width + 20, shrunkB.height + 20},
+                                        false};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&growB, 1), timeoutNs) != 0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return b.request.has_value();
+        },
+        3000));
+    const LayoutTransactionTarget validThenEmpty[2] = {
+        {b.view, RectI{shrunkB.x, shrunkB.y, shrunkB.width + 40, shrunkB.height + 40}, false},
+        {b.view, RectI{0, 0, 0, 0}, false}};
+    QCOMPARE(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(validThenEmpty, 2), timeoutNs),
+             std::uint64_t{0});
+    QVERIFY(!comp.layoutTransactions().hasActiveTransaction());
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xGeometryOf(b.win) == shrunkB;
+        },
+        2000));
+
+    // A view that leaves an open layout (the engine floats it) releases the commit that the
+    // layout held. That commit shows the layout's target, which can be larger than the rect the
+    // view gets now, so the view crops its content to that rect until a commit fits.
+    const SurfaceId surfaceA = comp.views().hot(a.view)->surface;
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            readSyncRequests();
+            return comp.commitQueues().pendingCount(surfaceA) == 0;
+        },
+        3000));
+    const RectI beforeRelease = comp.views().hot(a.view)->geometry;
+    const RectI largeTarget{beforeRelease.x, beforeRelease.y, beforeRelease.width + 120, beforeRelease.height + 90};
+    a.request.reset();
+    b.request.reset();
+    const LayoutTransactionTarget releaseTargets[2] = {
+        {a.view, largeTarget, false},
+        {b.view, RectI{shrunkB.x, shrunkB.y, shrunkB.width + 10, shrunkB.height + 10}, false}};
+    QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(releaseTargets, 2), timeoutNs) != 0);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            readSyncRequests();
+            return a.request.has_value();
+        },
+        3000));
+    ack(a, static_cast<std::uint16_t>(largeTarget.width), static_cast<std::uint16_t>(largeTarget.height));
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            const LayoutTransactionEntry* const e = entryOf(a.view);
+            return e && e->lockedCommit.isValid();
+        },
+        3000));
+    const RectI floatRect{beforeRelease.x, beforeRelease.y, beforeRelease.width + 40, beforeRelease.height + 30};
+    (void)comp.releaseViewFromLayoutTransaction(a.view, floatRect);
+    QVERIFY(entryOf(a.view) == nullptr);
+    QCOMPARE(comp.views().hot(a.view)->geometry, floatRect);
+    QVERIFY(comp.views().hot(a.view)->croppedLateClient);
+    const NodeId clipNodeA = comp.surfaces().hot(surfaceA)->containerNode;
+    QCOMPARE(comp.scene().hot(clipNodeA)->localGeometry.width, floatRect.width);
+    QCOMPARE(comp.scene().hot(clipNodeA)->localGeometry.height, floatRect.height);
+    // The client draws the size it got, and that commit ends the crop.
+    drawSolidX11Window(xconn, a.win, static_cast<std::uint16_t>(floatRect.width),
+                       static_cast<std::uint16_t>(floatRect.height), 0xFF228844u);
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            comp.tickFrame(frameMs += 16);
+            readSyncRequests();
+            return !comp.views().hot(a.view)->croppedLateClient;
+        },
+        3000));
+
+    xcb_sync_destroy_counter(xconn, a.counter);
+    xcb_sync_destroy_counter(xconn, b.counter);
+}
+
+// The X server reports each configure in a ConfigureNotify that the window manager reads later.
+// A scale change between the two must not convert the old X11 pixels with the new scale. A
+// configuration that changes an output scale and the scale mode gives XWayland one scale.
+void TestPhase10Xwayland::configureEchoesAndScaleModeAtAnOutputChange()
+{
+    if (!hasXwaylandBinary()) {
+        QSKIP("Xwayland binary not installed");
+    }
+
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    OutputSpec lowDpi;
+    lowDpi.name = "DP-1";
+    lowDpi.width = 1280;
+    lowDpi.height = 720;
+    lowDpi.scale = 1.0;
+    lowDpi.x = 0;
+    lowDpi.y = 0;
+    lowDpi.hasExplicitPosition = true;
+    OutputSpec hiDpi;
+    hiDpi.name = "DP-2";
+    hiDpi.width = 3840;
+    hiDpi.height = 2160;
+    hiDpi.scale = 2.0;
+    hiDpi.x = 1280;
+    hiDpi.y = 0;
+    hiDpi.hasExplicitPosition = true;
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{lowDpi, hiDpi}), "phosphor-p10-echo"));
+
+    // Records every geometry of one view and every minimum width of another, as placement hears
+    // of them.
+    struct Spy
+    {
+        Compositor* comp = nullptr;
+        ViewId geometryView;
+        std::vector<RectI> geometries;
+        ViewId hintsView;
+        std::vector<std::int32_t> minWidths;
+    } spy;
+    spy.comp = &comp;
+    comp.setPlacementObserver(PlacementObserver{
+        .userData = &spy,
+        .onViewGeometryChanged =
+            [](void* d, ViewId id, const RectI& geometry) {
+                auto* const self = static_cast<Spy*>(d);
+                if (id == self->geometryView) {
+                    self->geometries.push_back(geometry);
+                }
+            },
+        .onViewSizeHintsChanged =
+            [](void* d, ViewId id) {
+                auto* const self = static_cast<Spy*>(d);
+                if (id == self->hintsView) {
+                    self->minWidths.push_back(self->comp->effectiveViewSizeHints(id).minWidth);
+                }
+            },
+    });
+
+    XwaylandManager xwMgr;
+    XwaylandOptions opts;
+    opts.scaleMode = XwaylandScaleMode::AppScale;
+    opts.displayNumberStart = 90;
+    QVERIFY(xwMgr.start(comp, opts));
+    auto cleanup = qScopeGuard([&]() {
+        comp.setPlacementObserver(PlacementObserver{});
+        xwMgr.stop();
+        comp.shutdown();
+    });
+    QVERIFY(pumpUntil(
+        comp, nullptr,
+        [&]() {
+            return xwMgr.isReady();
+        },
+        5000));
+    QCOMPARE(xwMgr.effectiveScale(), 2.0);
+    ScopedXauthEnv xauth(xwMgr.authFilePath());
+
+    xcb_connection_t* xconn = connectXcbWhilePumping(comp, nullptr, xwMgr.displayName());
+    QVERIFY(xconn != nullptr);
+    auto closeX = qScopeGuard([&]() {
+        xcb_disconnect(xconn);
+    });
+    QCOMPARE(xcb_connection_has_error(xconn), 0);
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(xconn)).data;
+    QVERIFY(screen != nullptr);
+
+    struct Notify
+    {
+        xcb_window_t window;
+        bool synthetic;
+        std::uint16_t borderWidth;
+    };
+    std::vector<Notify> notifies;
+    const auto readEvents = [&]() {
+        while (xcb_generic_event_t* ev = xcb_poll_for_event(xconn)) {
+            if ((ev->response_type & ~0x80u) == XCB_CONFIGURE_NOTIFY) {
+                const auto* cn = reinterpret_cast<const xcb_configure_notify_event_t*>(ev);
+                notifies.push_back(Notify{cn->window, (ev->response_type & 0x80u) != 0, cn->border_width});
+            }
+            std::free(ev);
+        }
+    };
+    const auto settle = [&]() {
+        (void)pumpUntil(
+            comp, nullptr,
+            [&]() {
+                readEvents();
+                return false;
+            },
+            300);
+    };
+    const auto createWindow = [&](std::int16_t x, std::int16_t y, std::uint16_t border) {
+        const xcb_window_t win = xcb_generate_id(xconn);
+        const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+        xcb_create_window(xconn, XCB_COPY_FROM_PARENT, win, screen->root, x, y, 600, 400, border,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
+                          vals);
+        return win;
+    };
+    const auto viewOf = [&](std::size_t mappedCount) {
+        (void)pumpUntil(
+            comp, nullptr,
+            [&]() {
+                std::size_t mapped = 0;
+                for (const ViewId id : comp.views().ids()) {
+                    const ViewHot* const vh = comp.views().hot(id);
+                    mapped += (vh && vh->mapped) ? 1 : 0;
+                }
+                return mapped == mappedCount;
+            },
+            4000);
+        return comp.views().ids().back();
+    };
+
+    // A window without _NET_WM_SYNC_REQUEST, maximized on the scale-2 output.
+    const xcb_window_t maximizedWin = createWindow(2800, 100, 0);
+    xcb_map_window(xconn, maximizedWin);
+    drawSolidX11Window(xconn, maximizedWin, 600, 400, 0xFF228844u);
+    const ViewId maximized = viewOf(1);
+    QVERIFY(comp.views().hot(maximized)->mapped);
+    QVERIFY(comp.setViewGeometry(maximized, RectI{1400, 100, 300, 200}, /*interactive=*/false,
+                                 /*forceConfigure=*/true));
+    QVERIFY(comp.setViewMaximized(maximized, true));
+    settle();
+
+    // A window with a 5 px X border and a 60 px minimum width.
+    const xcb_window_t borderWin = createWindow(100, 100, 5);
+    xcb_size_hints_t sh{};
+    xcb_icccm_size_hints_set_min_size(&sh, 60, 60);
+    xcb_icccm_set_wm_normal_hints(xconn, borderWin, &sh);
+    xcb_map_window(xconn, borderWin);
+    drawSolidX11Window(xconn, borderWin, 600, 400, 0xFF884422u);
+    const ViewId bordered = viewOf(2);
+    QVERIFY(bordered != maximized && comp.views().hot(bordered)->mapped);
+    QCOMPARE(comp.effectiveViewSizeHints(bordered).minWidth, 30);
+
+    // The window manager sets the border to 0, so the synthetic ConfigureNotify (ICCCM 4.1.5)
+    // and the X server agree.
+    const xcb_get_geometry_cookie_t gc = xcb_get_geometry(xconn, borderWin);
+    xcb_get_geometry_reply_t* const geometry =
+        pollXcbReply<xcb_get_geometry_reply_t>(comp, nullptr, xconn, gc.sequence);
+    QVERIFY(geometry != nullptr);
+    const std::uint16_t serverBorder = geometry->border_width;
+    std::free(geometry);
+    QCOMPARE(serverBorder, std::uint16_t{0});
+    notifies.clear();
+    QVERIFY(comp.setViewGeometry(bordered, RectI{60, 60, 200, 150}, /*interactive=*/false, /*forceConfigure=*/true));
+    settle();
+    bool sawSynthetic = false;
+    bool sawReal = false;
+    for (const Notify& n : notifies) {
+        if (n.window != borderWin) {
+            continue;
+        }
+        (n.synthetic ? sawSynthetic : sawReal) = true;
+        QCOMPARE(n.borderWidth, std::uint16_t{0});
+    }
+    QVERIFY(sawSynthetic && sawReal);
+
+    // The output turns scale 3. The maximized window is fit to the smaller logical output at
+    // scale 2 first, then sent its size at scale 3. Every geometry it takes stays on its output.
+    const OutputId hiDpiOutput = comp.outputByName("DP-2");
+    QVERIFY(hiDpiOutput.isValid());
+    spy.geometryView = maximized;
+    spy.geometries.clear();
+    QVERIFY(comp.setOutputScale(hiDpiOutput, 3.0));
+    QCOMPARE(xwMgr.effectiveScale(), 3.0);
+    settle();
+    const RectI hiDpiArea = comp.outputs().hot(hiDpiOutput)->logicalGeometry;
+    QVERIFY(!spy.geometries.empty());
+    for (const RectI& r : spy.geometries) {
+        QVERIFY2(r.x >= hiDpiArea.x && r.x + r.width <= hiDpiArea.x + hiDpiArea.width,
+                 qPrintable(QStringLiteral("%1,%2 %3x%4").arg(r.x).arg(r.y).arg(r.width).arg(r.height)));
+    }
+    QCOMPARE(comp.views().hot(maximized)->geometry, spy.geometries.back());
+
+    // One configuration turns the output to scale 2 and the scale mode to the compositor scale.
+    // XWayland goes from scale 3 to scale 1 at once. Scale 2 (an app scale with the new output
+    // scale) would give the window a 30 px minimum on the way.
+    QTemporaryDir cfgDir;
+    QVERIFY(cfgDir.isValid());
+    const QString cfgPath = cfgDir.filePath(QStringLiteral("config.json"));
+    {
+        QFile f(cfgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(R"({
+            "outputs": [{"name": "DP-2", "scale": 2.0, "x": 1280, "y": 0}],
+            "xwayland": {"scaleMode": "compositor"}
+        })");
+    }
+    PhosphorConfigManager cfg(cfgPath);
+    QVERIFY(cfg.reload());
+    spy.hintsView = bordered;
+    spy.minWidths.clear();
+    cfg.applyTo(comp, &xwMgr);
+    QCOMPARE(xwMgr.effectiveScale(), 1.0);
+    QCOMPARE(spy.minWidths, (std::vector<std::int32_t>{60}));
+
+    // And back: the output turns scale 3 and the mode the app scale. Scale 2 (the app scale with
+    // the old output scale) would give a 30 px minimum on the way.
+    {
+        QFile f(cfgPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(R"({
+            "outputs": [{"name": "DP-2", "scale": 3.0, "x": 1280, "y": 0}],
+            "xwayland": {"scaleMode": "app"}
+        })");
+    }
+    QVERIFY(cfg.reload());
+    spy.minWidths.clear();
+    cfg.applyTo(comp, &xwMgr);
+    QCOMPARE(xwMgr.effectiveScale(), 3.0);
+    QCOMPARE(spy.minWidths, (std::vector<std::int32_t>{20}));
+
+    xcb_destroy_window(xconn, borderWin);
+    xcb_destroy_window(xconn, maximizedWin);
     xcb_flush(xconn);
 }
 

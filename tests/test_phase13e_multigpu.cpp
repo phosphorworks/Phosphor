@@ -883,9 +883,24 @@ private Q_SLOTS:
         QVERIFY((secondaryState->atomicCalls.back().flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
 
         // Losing a secondary DRM card detaches that card without failing dispatchEvents() or primary outputs.
+        // XWayland hears once of both outputs that the card takes with it.
+        secondaryState->connectors[1].connected = true;
+        drm->handleHotplug();
+        QCOMPARE(comp.outputs().ids().size(), std::size_t{3});
+        int xwaylandReports = 0;
+        XwaylandHooks hooks{};
+        hooks.userData = &xwaylandReports;
+        hooks.onOutputsChanged = [](void* d) {
+            ++*static_cast<int*>(d);
+        };
+        comp.setXwaylandHooks(hooks);
+        auto clearHooks = qScopeGuard([&]() {
+            comp.setXwaylandHooks(XwaylandHooks{});
+        });
         secondaryState->failHandleEvents = true;
         QCOMPARE(::write(drm->secondaryKms(0)->drmFd(), &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
         QVERIFY(drm->dispatchEvents());
+        QCOMPARE(xwaylandReports, 1);
         QCOMPARE(drm->secondaryGpuCount(), std::size_t{0});
         QCOMPARE(comp.outputs().ids().size(), std::size_t{1});
         QVERIFY(comp.outputs().hot(primaryOut) != nullptr);

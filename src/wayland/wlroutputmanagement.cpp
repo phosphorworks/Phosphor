@@ -761,23 +761,26 @@ void WlrOutputManagementGlobal::executeConfig(ConfigBinding& cfg, bool commit)
     }
 
     m_inApply = true;
-    for (const auto& [oid, st] : cfg.configuredHeads) {
-        (void)m_compositor->setOutputEnabled(oid, st.enabled);
-        if (st.enabled) {
-            if (st.hasMode) {
-                (void)m_compositor->setOutputMode(oid, st.width, st.height, st.refreshMilliHz);
-            }
-            if (st.hasTransform) {
-                (void)m_compositor->setOutputTransform(oid, st.transform);
-            }
-            if (st.hasScale) {
-                (void)m_compositor->setOutputScale(oid, st.scale);
-            }
-            if (st.hasPosition) {
-                (void)m_compositor->setOutputPosition(oid, st.x, st.y);
-            }
-            if (st.hasAdaptiveSync) {
-                (void)m_compositor->setOutputAdaptiveSync(oid, st.adaptiveSync);
+    {
+        const OutputChangeScope changes(*m_compositor);
+        for (const auto& [oid, st] : cfg.configuredHeads) {
+            (void)m_compositor->setOutputEnabled(oid, st.enabled);
+            if (st.enabled) {
+                if (st.hasMode) {
+                    (void)m_compositor->setOutputMode(oid, st.width, st.height, st.refreshMilliHz);
+                }
+                if (st.hasTransform) {
+                    (void)m_compositor->setOutputTransform(oid, st.transform);
+                }
+                if (st.hasScale) {
+                    (void)m_compositor->setOutputScale(oid, st.scale);
+                }
+                if (st.hasPosition) {
+                    (void)m_compositor->setOutputPosition(oid, st.x, st.y);
+                }
+                if (st.hasAdaptiveSync) {
+                    (void)m_compositor->setOutputAdaptiveSync(oid, st.adaptiveSync);
+                }
             }
         }
     }

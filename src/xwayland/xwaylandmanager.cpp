@@ -14,18 +14,27 @@ XwaylandManager::~XwaylandManager()
     stop();
 }
 
-double XwaylandManager::computeMaxOutputScale() const noexcept
+double XwaylandManager::computeMaxOutputScale() noexcept
 {
     if (!m_compositor) {
         return 1.0;
     }
     double maxScale = 1.0;
+    bool anyEnabled = false;
     m_compositor->outputs().forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
+        // A disabled output shows no window, so its scale does not count.
+        if (!oh.enabled) {
+            return;
+        }
+        anyEnabled = true;
         if (std::isfinite(oh.fractionalScale) && oh.fractionalScale > maxScale) {
             maxScale = oh.fractionalScale;
         }
     });
-    return maxScale;
+    if (anyEnabled) {
+        m_lastMaxOutputScale = maxScale;
+    }
+    return m_lastMaxOutputScale;
 }
 
 void XwaylandManager::syncOutputScale()
@@ -48,7 +57,11 @@ void XwaylandManager::setScaleMode(XwaylandScaleMode mode)
         return;
     }
     m_options.scaleMode = mode;
-    syncOutputScale();
+    // Through the compositor, so that an output change scope holds it with the output changes
+    // of the same configuration.
+    if (m_compositor) {
+        m_compositor->notifyXwaylandOutputsChanged();
+    }
 }
 
 void XwaylandManager::refreshRootProperties()
@@ -98,6 +111,9 @@ void XwaylandManager::installCompositorHooks()
     };
     xwHooks.onOutputsChanged = [](void* ud) {
         static_cast<XwaylandManager*>(ud)->syncOutputScale();
+    };
+    xwHooks.onEndTransactionConfigure = [](void* ud, ViewId vid, std::uint64_t syncSerial) {
+        static_cast<XwaylandManager*>(ud)->m_wm.onEndTransactionConfigure(vid, syncSerial);
     };
     m_compositor->setXwaylandHooks(xwHooks);
 
@@ -185,6 +201,7 @@ void XwaylandManager::stop()
     m_callbacks = XwaylandManagerCallbacks{};
     m_compositor = nullptr;
     m_effectiveScale = 1.0;
+    m_lastMaxOutputScale = 1.0;
 }
 
 void XwaylandManager::handleServerClientCreated(void* userData, wl_client* client)

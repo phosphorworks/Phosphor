@@ -10,13 +10,19 @@
 #include <placement/PhosphorHost.h>
 #include <placement/PlacementController.h>
 
+#include <PhosphorEngineRules/ActionParams.h>
+#include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
+#include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIdentity/WindowId.h>
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorRules/MatchExpression.h>
+#include <PhosphorRules/Rule.h>
+#include <PhosphorRules/RuleSet.h>
 #include <PhosphorScrollEngine/ScrollEngine.h>
 #include <PhosphorTileEngine/AutotileEngine.h>
 #include <PhosphorTiles/AlgorithmRegistry.h>
@@ -26,6 +32,7 @@
 #include <PhosphorZones/LayoutRegistry.h>
 
 #include "xdg-activation-v1-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-dialog-v1-client-protocol.h"
 #include "xdg-foreign-unstable-v2-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -46,12 +53,15 @@
 #include <QString>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUuid>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QtPlugin>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
+#include <algorithm>
+#include <cerrno>
 #include <functional>
 #include <linux/input-event-codes.h>
 #include <memory>
@@ -205,6 +215,7 @@ struct TestClient
     xdg_toplevel_icon_manager_v1* iconManager = nullptr;
     zxdg_exporter_v2* exporter = nullptr;
     zxdg_importer_v2* importer = nullptr;
+    zxdg_decoration_manager_v1* decorationMgr = nullptr;
 
     std::vector<std::int32_t> advertisedIconSizes;
     bool iconSizesDone = false;
@@ -287,6 +298,9 @@ struct TestClient
                     } else if (sv == zxdg_importer_v2_interface.name) {
                         self->importer =
                             static_cast<zxdg_importer_v2*>(wl_registry_bind(reg, name, &zxdg_importer_v2_interface, 1));
+                    } else if (sv == zxdg_decoration_manager_v1_interface.name) {
+                        self->decorationMgr = static_cast<zxdg_decoration_manager_v1*>(
+                            wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1));
                     }
                 },
             .global_remove = [](void*, wl_registry*, std::uint32_t) { },
@@ -325,6 +339,9 @@ struct TestClient
 
     ~TestClient()
     {
+        if (decorationMgr) {
+            zxdg_decoration_manager_v1_destroy(decorationMgr);
+        }
         if (importer) {
             zxdg_importer_v2_destroy(importer);
         }
@@ -2939,6 +2956,797 @@ private Q_SLOTS:
         QCOMPARE(placement.idTextCacheSize(), cachedWithBoth - 1);
         winA.destroy();
         settle();
+    }
+
+    // workspace#159: a tiled window that raises its xdg_toplevel min size after it maps must reach
+    // the tiling engine and change the layout, and a lowered min must reach it too.
+    void testTiledMinSizeChangeAfterMapRelayouts()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-minsize");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-minsize-split"), new DeterministicSplitAlgorithm(algoReg));
+        rt->settings()->setAutotileEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                              QStringLiteral("autotile:p6-minsize-split"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        auto pumpAll = [&]() {
+            for (int i = 0; i < 6; ++i) {
+                client.pump(comp);
+                comp.applyCommits();
+                QCoreApplication::processEvents();
+            }
+        };
+
+        TestToplevel winA;
+        TestToplevel winB;
+        QVERIFY(winA.create(client, comp, "app.a", "Left", 600, 800));
+        QVERIFY(winB.create(client, comp, "app.b", "Right", 600, 800));
+        pumpAll();
+        QVERIFY(comp.stackingOrder().size() >= 2);
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const QString idA = placement.canonicalIdForView(viewA);
+        QCOMPARE(placement.tilingHandler()->tiledScreenForWindow(idA), QStringLiteral("OUT-1"));
+        QCOMPARE(autotile->windowMinimumSize(idA), QSize(0, 0));
+
+        const auto zoneWidthOfA = [&]() -> int {
+            PhosphorTiles::TilingState* state = autotile->tilingStateForScreen(QStringLiteral("OUT-1"));
+            if (!state) {
+                return -1;
+            }
+            const int index = state->tiledWindows().indexOf(idA);
+            const QVector<QRect> zones = state->calculatedZones();
+            return (index >= 0 && index < zones.size()) ? zones.at(index).width() : -1;
+        };
+        QVERIFY(zoneWidthOfA() > 0);
+        QVERIFY(zoneWidthOfA() < 800);
+
+        // Raise the minimum after the window is mapped and tiled.
+        xdg_toplevel_set_min_size(winA.toplevel, 800, 0);
+        wl_surface_commit(winA.surface);
+        pumpAll();
+        QTRY_VERIFY(autotile->windowMinimumSize(idA).width() >= 800);
+        QTRY_VERIFY(zoneWidthOfA() >= 800);
+        pumpAll();
+        QVERIFY(winA.lastConfigureWidth >= 800);
+
+        // Lower it again: the engine drops the constraint, and the layout returns.
+        xdg_toplevel_set_min_size(winA.toplevel, 0, 0);
+        wl_surface_commit(winA.surface);
+        pumpAll();
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), QSize(0, 0));
+        QTRY_VERIFY(zoneWidthOfA() > 0 && zoneWidthOfA() < 800);
+
+        // The engines lay out the minimum with the tile decoration insets. A no-border or
+        // server-side decoration change moves them, and the engine takes the new minimum.
+        comp.setViewServerDecorations(viewA, false);
+        xdg_toplevel_set_min_size(winA.toplevel, 300, 200);
+        wl_surface_commit(winA.surface);
+        pumpAll();
+        QCOMPARE(comp.viewTileDecorationInsets(viewA), ExclusiveInsets{});
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), QSize(300, 200));
+        comp.setViewServerDecorations(viewA, true);
+        pumpAll();
+        const ExclusiveInsets tileInsets = comp.viewTileDecorationInsets(viewA);
+        QVERIFY(tileInsets.left + tileInsets.right > 0);
+        const QSize decoratedMin(300 + tileInsets.left + tileInsets.right, 200 + tileInsets.top + tileInsets.bottom);
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), decoratedMin);
+
+        // A fullscreen view draws no decoration, so a server-side decoration change moves only
+        // its tile insets. The engine takes the new minimum before the view leaves fullscreen.
+        comp.setViewServerDecorations(viewA, false);
+        pumpAll();
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), QSize(300, 200));
+        QVERIFY(comp.setViewFullscreen(viewA, true));
+        pumpAll();
+        QVERIFY(comp.isViewFullscreen(viewA));
+        comp.setViewServerDecorations(viewA, true);
+        pumpAll();
+        QVERIFY(comp.isViewFullscreen(viewA));
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), decoratedMin);
+        QVERIFY(comp.setViewFullscreen(viewA, false));
+        pumpAll();
+        QTRY_VERIFY(placement.tilingHandler()->isWindowTiled(idA));
+
+        QVERIFY(comp.setViewNoBorder(viewA, true));
+        pumpAll();
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), QSize(300, 200));
+        QVERIFY(comp.setViewNoBorder(viewA, false));
+        pumpAll();
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), decoratedMin);
+
+        // A float and a return to the tiles keep the minimum. It counts the tile insets in both
+        // states, so the floating border does not change it.
+        QVERIFY(comp.setViewFloating(viewA, true));
+        pumpAll();
+        QCOMPARE(autotile->windowMinimumSize(idA), decoratedMin);
+        QVERIFY(comp.setViewFloating(viewA, false));
+        pumpAll();
+        QTRY_VERIFY(placement.tilingHandler()->isWindowTiled(idA));
+        QCOMPARE(autotile->windowMinimumSize(idA), decoratedMin);
+
+        // The same through the engine's own float toggle (the keyboard path). The compositor
+        // reports minimums live, so the engine keeps the minimum on the return, and the first
+        // layout after the return already gives the window its minimum.
+        xdg_toplevel_set_min_size(winA.toplevel, 800, 200);
+        wl_surface_commit(winA.surface);
+        pumpAll();
+        const QSize wideMin(800 + tileInsets.left + tileInsets.right, 200 + tileInsets.top + tileInsets.bottom);
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), wideMin);
+        QTRY_VERIFY(zoneWidthOfA() >= wideMin.width());
+        autotile->toggleWindowFloat(idA, QStringLiteral("OUT-1"));
+        pumpAll();
+        QTRY_VERIFY(!placement.tilingHandler()->isWindowTiled(idA));
+        autotile->toggleWindowFloat(idA, QStringLiteral("OUT-1"));
+        QVERIFY(placement.tilingHandler()->isWindowTiled(idA));
+        QCOMPARE(autotile->windowMinimumSize(idA), wideMin);
+        QVERIFY2(zoneWidthOfA() >= wideMin.width(), qPrintable(QString::number(zoneWidthOfA())));
+        pumpAll();
+        QCOMPARE(autotile->windowMinimumSize(idA), wideMin);
+        xdg_toplevel_set_min_size(winA.toplevel, 300, 200);
+        wl_surface_commit(winA.surface);
+        pumpAll();
+        QTRY_COMPARE(autotile->windowMinimumSize(idA), decoratedMin);
+
+        // A decoration style change moves the tile insets of every view. A floating view keeps
+        // its minimum for its return to the tiles, so the engine takes the new one too.
+        QVERIFY(comp.setViewFloating(viewA, true));
+        pumpAll();
+        DecorationStyle style = comp.decorationStyle();
+        style.borderWidth = 6;
+        comp.setDecorationStyle(style);
+        pumpAll();
+        const ExclusiveInsets wideInsets = comp.viewTileDecorationInsets(viewA);
+        QCOMPARE(wideInsets.left, 6);
+        QTRY_COMPARE(autotile->windowMinimumSize(idA),
+                     QSize(300 + wideInsets.left + wideInsets.right, 200 + wideInsets.top + wideInsets.bottom));
+
+        // A maximized view draws no border, so a border width change moves only its tile insets.
+        // The view keeps its geometry, and the style change alone sends the new minimum.
+        QVERIFY(comp.setViewMaximized(viewA, true));
+        pumpAll();
+        style.borderWidth = 9;
+        comp.setDecorationStyle(style);
+        pumpAll();
+        const ExclusiveInsets widerInsets = comp.viewTileDecorationInsets(viewA);
+        QCOMPARE(widerInsets.left, 9);
+        QTRY_COMPARE(autotile->windowMinimumSize(idA),
+                     QSize(300 + widerInsets.left + widerInsets.right, 200 + widerInsets.top + widerInsets.bottom));
+
+        // A minimum set before the first buffer reaches the engine with the map.
+        const std::vector<ViewId> beforeC = comp.stackingOrder();
+        TestToplevel winC;
+        QVERIFY(winC.create(client, comp, "app.c", "Third", 400, 300, [](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_min_size(toplevel, 250, 150);
+        }));
+        pumpAll();
+        ViewId viewC;
+        for (const ViewId id : comp.stackingOrder()) {
+            if (std::find(beforeC.begin(), beforeC.end(), id) == beforeC.end()) {
+                viewC = id;
+            }
+        }
+        QVERIFY(viewC.isValid());
+        const QString idC = placement.canonicalIdForView(viewC);
+        const ExclusiveInsets insetsC = comp.viewTileDecorationInsets(viewC);
+        QCOMPARE(autotile->windowMinimumSize(idC),
+                 QSize(250 + insetsC.left + insetsC.right, 150 + insetsC.top + insetsC.bottom));
+
+        // stop() drops the minimum of every view the engines heard of.
+        QVERIFY(placement.reportedMinSizeCount() > 0);
+        placement.stop();
+        QCOMPARE(placement.reportedMinSizeCount(), 0);
+
+        winC.destroy();
+        winB.destroy();
+        winA.destroy();
+        client.pump(comp);
+    }
+
+    // The compositor reports a size hints change once per real change of the committed values.
+    // A commit that posts the min > max protocol error reports nothing.
+    void testXdgSizeHintsNotifyOncePerCommittedChange()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        struct HintsSpy
+        {
+            std::vector<ViewId> views;
+        } spy;
+        comp.setPlacementObserver(PlacementObserver{
+            .userData = &spy,
+            .onViewSizeHintsChanged =
+                [](void* userData, ViewId id) {
+                    static_cast<HintsSpy*>(userData)->views.push_back(id);
+                },
+        });
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.hints", "Hints", 400, 300));
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        spy.views.clear();
+
+        xdg_toplevel_set_min_size(win.toplevel, 300, 200);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCOMPARE(spy.views.size(), std::size_t{1});
+        QCOMPARE(spy.views.front(), vid);
+
+        // The same minimum again changes nothing.
+        spy.views.clear();
+        xdg_toplevel_set_min_size(win.toplevel, 300, 200);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QVERIFY(spy.views.empty());
+
+        // A change of the maximum alone is a change.
+        xdg_toplevel_set_max_size(win.toplevel, 900, 700);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCOMPARE(spy.views.size(), std::size_t{1});
+
+        // min > max in one commit is a protocol error that ends the client, and the compositor
+        // reports no hints change for it.
+        spy.views.clear();
+        xdg_toplevel_set_min_size(win.toplevel, 500, 0);
+        xdg_toplevel_set_max_size(win.toplevel, 400, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCOMPARE(wl_display_get_error(client.display), EPROTO);
+        QVERIFY(spy.views.empty());
+    }
+
+    // A scrolling column whose client raises its minimum past the work area after it maps
+    // floats inside the commit that raised it, and a later commit still resizes the view.
+    void testScrollingMinPastWorkAreaFloatsInsideTheCommit()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-scroll-minsize");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        QVERIFY(scrollEngine != nullptr);
+        rt->settings()->setScrollingEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        std::uint32_t acked = 0;
+        const auto settle = [&]() {
+            for (int round = 0; round < 6; ++round) {
+                QCoreApplication::processEvents();
+                client.pump(comp);
+                if (win.lastConfigureSerial != 0 && win.lastConfigureSerial != acked && win.lastConfigureWidth > 0
+                    && win.lastConfigureHeight > 0) {
+                    acked = win.lastConfigureSerial;
+                    QVERIFY(win.commitSize(client, comp, win.lastConfigureWidth, win.lastConfigureHeight, acked));
+                }
+                comp.applyCommits();
+            }
+        };
+        QVERIFY(win.create(client, comp, "app.scrollmin", "ScrollMin", 500, 700));
+        settle();
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        const ViewHot* vh = comp.views().hot(vid);
+        QVERIFY(vh && vh->mapped);
+        QVERIFY(!vh->floating);
+
+        // A layout of the window is open: the client does not answer it.
+        const RectI column = comp.views().hot(vid)->geometry;
+        const LayoutTransactionTarget open{vid, RectI{column.x, column.y, 600, column.height}, false};
+        QVERIFY(comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&open, 1)) != 0);
+        client.pump(comp);
+
+        // Wider than the 1200 px work area. The view floats inside the commit that raised it, with
+        // no layout after it: the float is the only window.
+        xdg_toplevel_set_min_size(win.toplevel, 1300, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        comp.applyCommits();
+        QVERIFY(comp.views().hot(vid) && comp.views().hot(vid)->floating);
+
+        // The float grows to the client's minimum at the left of the work area. The open layout
+        // applies nothing over it when its time runs out.
+        const RectI grown = comp.views().hot(vid)->geometry;
+        QCOMPARE(grown.width, 1300);
+        QCOMPARE(comp.viewFrameGeometry(vid).x, 0);
+        (void)comp.layoutTransactions().tryComplete(comp, comp.currentMonotonicNs() + 60'000'000'000ULL);
+        QCOMPARE(comp.views().hot(vid)->geometry, grown);
+
+        // The client draws at its own minimum, and that commit applies.
+        settle();
+        QVERIFY(win.commitSize(client, comp, 1300, 700, /*ackSerial=*/0));
+        comp.applyCommits();
+        QCoreApplication::processEvents();
+        vh = comp.views().hot(vid);
+        QVERIFY(vh && vh->mapped);
+        QVERIFY(vh->floating);
+        QCOMPARE(vh->geometry.width, 1300);
+        QCOMPARE(wl_display_get_error(client.display), 0);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // A window rule can change the decorations while the window maps. The engines get the
+    // minimum with the tile insets that the rules leave, not the ones from before the rules.
+    void testMapSendsTheMinimumThatTheWindowRulesLeave_data()
+    {
+        QTest::addColumn<QString>("action");
+        QTest::addColumn<QJsonValue>("value");
+        QTest::addColumn<bool>("borderless");
+        QTest::newRow("hide title bar") << QString(PhosphorEngineRules::ActionType::SetHideTitleBar) << QJsonValue(true)
+                                        << true;
+        // No rule grows the tile insets of a window that maps: it maps with its full frame. A
+        // rule that keeps the frame is the control.
+        QTest::newRow("keep title bar") << QString(PhosphorEngineRules::ActionType::SetHideTitleBar)
+                                        << QJsonValue(false) << false;
+    }
+
+    void testMapSendsTheMinimumThatTheWindowRulesLeave()
+    {
+        QFETCH(QString, action);
+        QFETCH(QJsonValue, value);
+        QFETCH(bool, borderless);
+
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-rules-minsize");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        auto* algoReg = autotile->algorithmRegistry();
+        QVERIFY(algoReg != nullptr);
+        algoReg->registerAlgorithm(QStringLiteral("p6-rules-split"), new DeterministicSplitAlgorithm(algoReg));
+
+        PhosphorRules::Rule rule;
+        rule.id = QUuid::createUuid();
+        rule.name = QStringLiteral("MinSizeRule");
+        rule.enabled = true;
+        rule.priority = 100;
+        rule.match = PhosphorRules::MatchExpression::makeLeaf(
+            PhosphorRules::Field::AppId, PhosphorRules::Operator::Equals, QStringLiteral("app.rule"));
+        rule.actions = {
+            PhosphorRules::RuleAction{action, QJsonObject{{PhosphorEngineRules::ActionParam::Value, value}}}};
+        PhosphorRules::RuleSet ruleSet;
+        (void)ruleSet.setRules({rule});
+        QVERIFY(rt->ruleService()->setAllRules(
+            QString::fromUtf8(QJsonDocument(ruleSet.toJson()).toJson(QJsonDocument::Compact))));
+        QCoreApplication::processEvents();
+        rt->settings()->setAutotileEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                              QStringLiteral("autotile:p6-rules-split"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.decorationMgr != nullptr);
+        zxdg_toplevel_decoration_v1* decoration = nullptr;
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.rule", "Rule", 600, 400, [&](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_min_size(toplevel, 300, 200);
+            decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(client.decorationMgr, toplevel);
+            zxdg_toplevel_decoration_v1_set_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        }));
+        for (int round = 0; round < 6; ++round) {
+            client.pump(comp);
+            comp.applyCommits();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        const ViewHot* const vh = comp.views().hot(vid);
+        QVERIFY(vh && vh->mapped && vh->serverDecorations);
+        QCOMPARE(vh->noBorder, borderless);
+        const QString id = placement.canonicalIdForView(vid);
+        QTRY_COMPARE(placement.tilingHandler()->tiledScreenForWindow(id), QStringLiteral("OUT-1"));
+        const ExclusiveInsets insets = comp.viewTileDecorationInsets(vid);
+        QCOMPARE(autotile->windowMinimumSize(id),
+                 QSize(300 + insets.left + insets.right, 200 + insets.top + insets.bottom));
+
+        zxdg_toplevel_decoration_v1_destroy(decoration);
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // An output removal can change the XWayland scale, and with it the minimum of an X11 window.
+    // The minimum is judged on the output the window goes to, as for a window that opens there:
+    // the narrow output that goes away does not float a window that fits the wide one.
+    void testOutputRemovalJudgesTheNewMinimumOnTheRemainingOutput()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{
+            OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 0, .y = 0, .hasExplicitPosition = true},
+            OutputSpec{.name = "OUT-1", .width = 2560, .height = 1440, .x = 1280, .y = 0, .hasExplicitPosition = true},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-removal-minsize");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        QVERIFY(scrollEngine != nullptr);
+        rt->settings()->setScrollingEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-2"), 0, QString(), QStringLiteral("scrolling:"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
+        QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-2")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.removal", "Removal", 500, 400));
+        for (int round = 0; round < 4; ++round) {
+            QCoreApplication::processEvents();
+            client.pump(comp);
+            comp.applyCommits();
+        }
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        const OutputId narrow = comp.outputByName("OUT-2");
+        QVERIFY(narrow.isValid());
+        if (comp.views().hot(vid)->output != narrow) {
+            QVERIFY(comp.moveViewToOutput(vid, narrow));
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(!comp.views().hot(vid)->floating);
+
+        // Stands in for the XWayland scale change that the output removal sets off: the minimum
+        // grows past the narrow output, but it fits the wide one.
+        struct ScaleChange
+        {
+            Compositor* comp = nullptr;
+            ViewId view;
+        } scaleChange{&comp, vid};
+        comp.setXwaylandHooks(XwaylandHooks{
+            .userData = &scaleChange,
+            .onOutputsChanged =
+                [](void* userData) {
+                    auto* const self = static_cast<ScaleChange*>(userData);
+                    ViewSizeHints hints;
+                    hints.minWidth = 1500;
+                    if (self->comp->setXwaylandViewSizeHints(self->view, hints)) {
+                        self->comp->notifyViewSizeHintsChanged(self->view);
+                    }
+                },
+        });
+        QVERIFY(comp.removeOutput(narrow));
+        for (int round = 0; round < 4; ++round) {
+            QCoreApplication::processEvents();
+            client.pump(comp);
+            comp.applyCommits();
+        }
+        comp.setXwaylandHooks(XwaylandHooks{});
+        QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 1500);
+        QCOMPARE(comp.views().hot(vid)->output, comp.outputByName("OUT-1"));
+        // The engines park the window with the output that went away, and the
+        // park takes the new minimum (the engine tests cover that).
+        QVERIFY(scrollEngine->hasParked(placement.canonicalIdForView(vid), QStringLiteral("OUT-2")));
+        QVERIFY(!comp.views().hot(vid)->floating);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // An output scale change can change the XWayland scale too. The new minimum of an X11 window
+    // is judged on the output at its new logical size.
+    void testOutputScaleChangeJudgesTheNewMinimumOnTheNewSize()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 2560, .height = 1440, .scale = 2.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-scale-minsize");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        QVERIFY(scrollEngine != nullptr);
+        rt->settings()->setScrollingEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.rescale", "Rescale", 500, 400));
+        const auto settle = [&]() {
+            for (int round = 0; round < 4; ++round) {
+                QCoreApplication::processEvents();
+                client.pump(comp);
+                comp.applyCommits();
+            }
+        };
+        settle();
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        QVERIFY(!comp.views().hot(vid)->floating);
+        const OutputId out = comp.outputByName("OUT-1");
+        QCOMPARE(comp.outputs().hot(out)->logicalGeometry.width, 1280);
+
+        // Stands in for the XWayland scale change: the minimum grows past the old logical width
+        // of the output, but it fits the new one.
+        struct ScaleChange
+        {
+            Compositor* comp = nullptr;
+            ViewId view;
+        } scaleChange{&comp, vid};
+        comp.setXwaylandHooks(XwaylandHooks{
+            .userData = &scaleChange,
+            .onOutputsChanged =
+                [](void* userData) {
+                    auto* const self = static_cast<ScaleChange*>(userData);
+                    ViewSizeHints hints;
+                    hints.minWidth = 2000;
+                    if (self->comp->setXwaylandViewSizeHints(self->view, hints)) {
+                        self->comp->notifyViewSizeHintsChanged(self->view);
+                    }
+                },
+        });
+        QVERIFY(comp.resizeOutput(out, 2560, 1440, 1.0));
+        settle();
+        comp.setXwaylandHooks(XwaylandHooks{});
+        QCOMPARE(comp.outputs().hot(out)->logicalGeometry.width, 2560);
+        QCOMPARE(comp.effectiveViewSizeHints(vid).minWidth, 2000);
+        const QString id = placement.canonicalIdForView(vid);
+        const ExclusiveInsets insets = comp.viewTileDecorationInsets(vid);
+        QTRY_COMPARE(scrollEngine->windowMinimumSize(id).width(), 2000 + insets.left + insets.right);
+        QVERIFY(!comp.views().hot(vid)->floating);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // Floating interactive resize clamps to the client's own minimum, with a 1 px floor for a
+    // client that sets none, not a 32 px floor of the compositor's own.
+    // Two minimums that cannot fit side by side: the engine floats one (overflow). The floated
+    // window keeps no size below its client minimum, which an X11 client cannot leave on its own.
+    void testOverflowFloatGrowsToTheClientMinimum()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        // OUT-2 lies right of OUT-1: a float that grows past OUT-1 would cross to it.
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1",
+                                                 .width = 1200,
+                                                 .height = 800,
+                                                 .x = 0,
+                                                 .y = 0,
+                                                 .scale = 1.0,
+                                                 .hasExplicitPosition = true},
+                                      OutputSpec{.name = "OUT-2",
+                                                 .width = 800,
+                                                 .height = 800,
+                                                 .x = 1200,
+                                                 .y = 0,
+                                                 .scale = 1.0,
+                                                 .hasExplicitPosition = true}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-overflow-min");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        // The built-in BSP algorithm: the engine probes it with fewer windows to find a count that fits.
+        rt->settings()->setAutotileEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("autotile:bsp"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel winA;
+        TestToplevel winB;
+        std::uint32_t ackedA = 0;
+        std::uint32_t ackedB = 0;
+        // The clients answer each configure with a buffer of the configured size.
+        const auto answer = [&](TestToplevel& win, std::uint32_t& acked) {
+            if (win.toplevel && win.lastConfigureSerial != acked && win.lastConfigureWidth > 0
+                && win.lastConfigureHeight > 0) {
+                acked = win.lastConfigureSerial;
+                (void)win.commitSize(client, comp, win.lastConfigureWidth, win.lastConfigureHeight, acked);
+            }
+        };
+        auto pumpAll = [&]() {
+            for (int i = 0; i < 6; ++i) {
+                client.pump(comp);
+                answer(winA, ackedA);
+                answer(winB, ackedB);
+                comp.applyCommits();
+                QCoreApplication::processEvents();
+            }
+        };
+
+        QVERIFY(winA.create(client, comp, "app.a", "Left", 600, 800));
+        QVERIFY(winB.create(client, comp, "app.b", "Right", 600, 800));
+        pumpAll();
+        QVERIFY(comp.stackingOrder().size() >= 2);
+        const ViewId viewA = comp.stackingOrder().at(0);
+        const ViewId viewB = comp.stackingOrder().at(1);
+        QVERIFY(!comp.views().hot(viewA)->floating && !comp.views().hot(viewB)->floating);
+        pumpAll();
+        const OutputId out1 = comp.outputByName("OUT-1");
+        QVERIFY(out1.isValid());
+        QCOMPARE(comp.views().hot(viewA)->output, out1);
+        QCOMPARE(comp.views().hot(viewB)->output, out1);
+        QTRY_VERIFY2((pumpAll(), comp.views().hot(viewB)->geometry.x > 500),
+                     qPrintable(QStringLiteral("A x=%1 B x=%2")
+                                    .arg(comp.views().hot(viewA)->geometry.x)
+                                    .arg(comp.views().hot(viewB)->geometry.x)));
+
+        xdg_toplevel_set_min_size(winA.toplevel, 700, 0);
+        wl_surface_commit(winA.surface);
+        xdg_toplevel_set_min_size(winB.toplevel, 700, 0);
+        wl_surface_commit(winB.surface);
+        pumpAll();
+        QTRY_VERIFY((pumpAll(), comp.views().hot(viewA)->floating != comp.views().hot(viewB)->floating));
+        pumpAll();
+        pumpAll();
+        const bool aFloats = comp.views().hot(viewA)->floating;
+        const ViewId floated = aFloats ? viewA : viewB;
+        const TestToplevel& floatedWin = aFloats ? winA : winB;
+        QVERIFY2(comp.views().hot(floated)->pendingGeometry.width >= 700,
+                 qPrintable(QString::number(comp.views().hot(floated)->pendingGeometry.width)));
+        QVERIFY2(floatedWin.lastConfigureWidth >= 700, qPrintable(QString::number(floatedWin.lastConfigureWidth)));
+        // The tile's position put the grown frame past OUT-1. The float moves back inside it,
+        // keeps its minimum and stays on OUT-1.
+        const RectI frame = comp.viewFrameGeometry(floated);
+        QVERIFY2(frame.x >= 0 && frame.right64() <= 1200,
+                 qPrintable(QStringLiteral("%1..%2").arg(frame.x).arg(frame.right64())));
+        QCOMPARE(comp.views().hot(floated)->output, out1);
+    }
+
+    void testFloatingResizeFloorIsTheClientMinimum()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.floor", "Floor", 400, 300));
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+
+        const auto dragRightEdgeTo = [&](std::uint32_t time, double x) {
+            QVERIFY(comp.setViewGeometry(vid, RectI{100, 100, 400, 300}, /*interactive=*/false,
+                                         /*forceConfigure=*/true));
+            client.pump(comp);
+            QVERIFY(win.commitSize(client, comp, 400, 300, win.lastConfigureSerial));
+            comp.injectPointerMotionAbsolute(time, 500.0, 200.0);
+            comp.injectPointerButton(time + 1, BTN_LEFT, true);
+            QVERIFY(comp.beginInteractiveResize(vid, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
+            comp.injectPointerMotionAbsolute(time + 2, x, 200.0);
+            client.pump(comp);
+        };
+        const auto release = [&](std::uint32_t time) {
+            QVERIFY(win.commitSize(client, comp, win.lastConfigureWidth, 300, win.lastConfigureSerial));
+            comp.injectPointerButton(time, BTN_LEFT, false);
+            client.pump(comp);
+            QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        };
+
+        // No client minimum: the drag reaches 10 px.
+        dragRightEdgeTo(100, 110.0);
+        QCOMPARE(win.lastConfigureWidth, 10);
+        release(110);
+
+        // A client minimum holds the drag.
+        xdg_toplevel_set_min_size(win.toplevel, 150, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        dragRightEdgeTo(200, 110.0);
+        QCOMPARE(win.lastConfigureWidth, 150);
+        release(210);
+
+        win.destroy();
+        client.pump(comp);
     }
 
     void testOverflowMoveNextScreenAndNextDesktop()

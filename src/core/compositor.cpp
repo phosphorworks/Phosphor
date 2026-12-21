@@ -546,6 +546,9 @@ void Compositor::shutdown()
 
 OutputId Compositor::addOutput(const OutputSpec& spec)
 {
+    // A host that answers the new output with its configuration (the outputAdded handler of
+    // main.cpp) applies it inside this scope, so XWayland hears of the output once, configured.
+    const OutputChangeScope changes(*this);
     std::uint32_t bitIndex = 64;
     for (std::uint32_t i = 0; i < 64; ++i) {
         if ((m_usedOutputBits & (std::uint64_t{1} << i)) == 0) {
@@ -638,9 +641,6 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     }
     syncLockBackdrops();
     m_wlrOutputManagement.notifyOutputsChanged();
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
     m_foreignToplevel.onOutputsChanged();
     m_extWorkspace.notifyWorkspacesChanged();
     if (createdOrChangedWs && m_placementObserver.onWorkspacesUpdated) {
@@ -658,6 +658,7 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
             }
         }
     }
+    notifyXwaylandOutputsChanged();
     if (m_scriptingObserver.onOutputAdded && !m_shuttingDown) {
         m_scriptingObserver.onOutputAdded(m_scriptingObserver.userData, id);
     }
@@ -710,9 +711,6 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     m_wlrOutputManagement.notifyOutputsChanged();
     m_extImageCopyCapture.onOutputUpdated(id);
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
     for (const SurfaceId sid : m_surfaces.ids()) {
@@ -724,6 +722,7 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     relocatePortalsForOutputs();
     clearPendingCornerAndEdgeDwell();
     notifyOutputStateChanged(id);
+    notifyXwaylandOutputsChanged();
     return true;
 }
 
@@ -761,10 +760,8 @@ bool Compositor::setOutputMode(OutputId id, std::int32_t pixelWidth, std::int32_
     if (refreshChanged) {
         m_outputManager.notifyOutputUpdated(id);
         m_wlrOutputManagement.notifyOutputsChanged();
-        if (m_xwaylandHooks.onOutputsChanged) {
-            m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-        }
         notifyOutputStateChanged(id);
+        notifyXwaylandOutputsChanged();
     }
     return true;
 }
@@ -780,9 +777,7 @@ bool Compositor::setOutputModes(OutputId id, std::vector<OutputModeInfo> modes)
     }
     oc->modes = std::move(modes);
     m_wlrOutputManagement.notifyOutputsChanged();
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
+    notifyXwaylandOutputsChanged();
     return true;
 }
 bool Compositor::setOutputScale(OutputId id, double fractionalScale)
@@ -826,9 +821,6 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     m_wlrOutputManagement.notifyOutputsChanged();
     m_extImageCopyCapture.onOutputUpdated(id);
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
     m_extSessionLock.onOutputResized(id);
     syncLockBackdrops();
     for (const SurfaceId sid : m_surfaces.ids()) {
@@ -840,6 +832,7 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     relocatePortalsForOutputs();
     clearPendingCornerAndEdgeDwell();
     notifyOutputStateChanged(id);
+    notifyXwaylandOutputsChanged();
     return true;
 }
 
@@ -868,9 +861,6 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     m_wlrOutputManagement.notifyOutputsChanged();
     m_extImageCopyCapture.onOutputUpdated(id);
     recomputeOutputLayers(id, /*notifyWorkArea=*/false);
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
     for (const SessionLockSurfaceId lsid : m_sessionLockSurfaces.ids()) {
         const SessionLockSurfaceHot* const lh = m_sessionLockSurfaces.hot(lsid);
         if (lh && lh->active && lh->output == id) {
@@ -884,6 +874,7 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     relocatePortalsForOutputs();
     clearPendingCornerAndEdgeDwell();
     notifyOutputStateChanged(id);
+    notifyXwaylandOutputsChanged();
     // Keep mirroring outputs aligned with their source output's desktop position.
     std::vector<OutputId> mirrorDependents;
     for (const OutputId otherId : m_outputs.ids()) {
@@ -927,12 +918,10 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     syncLockBackdrops();
     m_extSessionLock.onOutputAvailabilityChanged();
     m_wlrOutputManagement.notifyOutputsChanged();
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
     m_foreignToplevel.onOutputsChanged();
     m_extWorkspace.notifyWorkspacesChanged();
     notifyOutputStateChanged(id);
+    notifyXwaylandOutputsChanged();
     return true;
 }
 
@@ -978,9 +967,7 @@ bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
         m_outputSchedulers[oh->bitIndex].markDamage();
     }
     m_wlrOutputManagement.notifyOutputsChanged();
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
+    notifyXwaylandOutputsChanged();
     if (m_displayPolicyObserver.onDisplayPolicyChanged) {
         m_displayPolicyObserver.onDisplayPolicyChanged(m_displayPolicyObserver.userData);
     }
@@ -1136,6 +1123,7 @@ bool Compositor::applyStoredOutputConfigForCurrentSet()
             return false;
         }
     }
+    const OutputChangeScope changes(*this);
     for (const StoredOutputEntry& e : prof->outputs) {
         const OutputId oid = outputByName(e.name);
         if (!oid.isValid()) {
@@ -1378,9 +1366,6 @@ bool Compositor::removeOutput(OutputId id)
     syncLockBackdrops();
     m_extSessionLock.onOutputAvailabilityChanged();
     m_wlrOutputManagement.notifyOutputsChanged();
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
     m_extWorkspace.notifyWorkspacesChanged();
     if (migratedWorkspaces && m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
@@ -1434,6 +1419,7 @@ bool Compositor::removeOutput(OutputId id)
     if (m_placementObserver.onOutputRemoved) {
         m_placementObserver.onOutputRemoved(m_placementObserver.userData, id);
     }
+    notifyXwaylandOutputsChanged();
     if (m_scriptingObserver.onOutputRemoved && !m_shuttingDown) {
         m_scriptingObserver.onOutputRemoved(m_scriptingObserver.userData, id, removedOutputName);
     }
@@ -1599,7 +1585,7 @@ void Compositor::destroySurface(SurfaceId id)
                     if (m_interactiveGrab.view == tl->view) {
                         endInteractiveGrab(/*cancelled=*/true);
                     }
-                    m_layoutTransactions.onViewDestroyed(tl->view, m_commitQueues);
+                    m_layoutTransactions.onViewDestroyed(*this, tl->view);
                 }
             }
         }
@@ -2664,6 +2650,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
     }
 
     // Apply synced xdg_surface / xdg_toplevel / xdg_popup extension state.
+    // A view whose committed xdg_toplevel min or max size changed. Notified after the map below.
+    ViewId sizeHintsChangedView;
     if (xdg) {
         if (snapshot.xdgState.hasWindowGeometry) {
             xdg->windowGeometry = snapshot.xdgState.windowGeometry;
@@ -2671,11 +2659,16 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
         if (xdg->toplevel.isValid()) {
             if (XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
+                bool sizeHintsChanged = false;
                 if (snapshot.xdgState.hasMinSize) {
+                    sizeHintsChanged = sizeHintsChanged || tl->minWidth != snapshot.xdgState.minWidth
+                        || tl->minHeight != snapshot.xdgState.minHeight;
                     tl->minWidth = snapshot.xdgState.minWidth;
                     tl->minHeight = snapshot.xdgState.minHeight;
                 }
                 if (snapshot.xdgState.hasMaxSize) {
+                    sizeHintsChanged = sizeHintsChanged || tl->maxWidth != snapshot.xdgState.maxWidth
+                        || tl->maxHeight != snapshot.xdgState.maxHeight;
                     tl->maxWidth = snapshot.xdgState.maxWidth;
                     tl->maxHeight = snapshot.xdgState.maxHeight;
                 }
@@ -2688,6 +2681,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             return;
                         }
                     }
+                }
+                if (sizeHintsChanged) {
+                    sizeHintsChangedView = tl->view;
                 }
                 if (snapshot.xdgState.hasIcon) {
                     setToplevelIcon(xdg->toplevel, std::move(snapshot.xdgState.icon));
@@ -2895,7 +2891,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (m_interactiveGrab.view == tl->view) {
                         endInteractiveGrab(/*cancelled=*/true);
                     }
-                    m_layoutTransactions.onViewDestroyed(tl->view, m_commitQueues);
+                    m_layoutTransactions.onViewDestroyed(*this, tl->view);
                 }
                 syncViewVisibility(tl->view);
                 if (contentVisible && !viewWasMapped) {
@@ -3080,6 +3076,17 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     }
                 }
             }
+        }
+    }
+    // After the map and geometry notifications above: the placement handler can float or
+    // relayout the view at once, and the code above holds slot pointers. On a map commit the
+    // map handler already took this minimum, so the report finds no change.
+    if (sizeHintsChangedView.isValid()) {
+        notifyViewSizeHintsChanged(sizeHintsChangedView);
+        sh = m_surfaces.hot(surfaceId);
+        sc = m_surfaces.cold(surfaceId);
+        if (!sh || !sc) {
+            return;
         }
     }
 
@@ -4242,7 +4249,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
         endInteractiveGrab(/*cancelled=*/true);
     }
     clearViewEffects(viewId);
-    m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+    m_layoutTransactions.onViewDestroyed(*this, viewId);
     m_wlDataDevice.onToplevelUnmappedOrDestroyed(id);
     m_xdgDecoration.onToplevelDestroyed(id);
     m_xdgDialog.onToplevelDestroyed(id);
@@ -11543,10 +11550,13 @@ void Compositor::setDecorationMode(DecorationMode mode)
     for (const ViewId vid : viewIds) {
         if (ViewHot* const vh = m_views.hot(vid); vh && vh->isXwayland) {
             const ExclusiveInsets prevInsets = viewDecorationInsets(vid);
+            const ExclusiveInsets prevTileInsets = viewTileDecorationInsets(vid);
             vh->serverDecorations = (mode != DecorationMode::ClientSide);
             syncViewDecorations(vid);
             const bool insetsChanged = (prevInsets != viewDecorationInsets(vid));
-            if (vh->mapped && insetsChanged) {
+            const bool tileInsetsChanged = (prevTileInsets != viewTileDecorationInsets(vid));
+            const bool mapped = vh->mapped;
+            if (mapped && insetsChanged) {
                 const bool clamped = clampMappedViewToOutputUsableArea(vid);
                 if (!clamped) {
                     if (const ViewHot* const afterVh = m_views.hot(vid);
@@ -11554,6 +11564,11 @@ void Compositor::setDecorationMode(DecorationMode mode)
                         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, vid, afterVh->geometry);
                     }
                 }
+            }
+            // The engines lay out the minimum with the tile insets. A fullscreen or maximized
+            // view keeps its current insets, so this is the only report of the change.
+            if (mapped && tileInsetsChanged) {
+                notifyViewSizeHintsChanged(vid);
             }
         }
     }
@@ -11571,6 +11586,7 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
     {
         ViewId id;
         ExclusiveInsets insets;
+        ExclusiveInsets tileInsets;
         bool serverDecorations = false;
     };
     std::vector<ViewDecorationSnapshot> prevSnapshots;
@@ -11580,6 +11596,7 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
         prevSnapshots.push_back(ViewDecorationSnapshot{
             .id = vid,
             .insets = viewDecorationInsets(vid),
+            .tileInsets = viewTileDecorationInsets(vid),
             .serverDecorations = vh ? vh->serverDecorations : false,
         });
     }
@@ -11617,6 +11634,15 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
                     }
                 }
             }
+        }
+    }
+    // The minimum a view tiles at counts the tile insets, which change with the style even
+    // where the current insets do not (a floating, maximized or fullscreen view), so no
+    // geometry change reports them.
+    for (const ViewDecorationSnapshot& snap : prevSnapshots) {
+        if (const ViewHot* const vh = m_views.hot(snap.id);
+            vh && vh->mapped && snap.tileInsets != viewTileDecorationInsets(snap.id)) {
+            notifyViewSizeHintsChanged(snap.id);
         }
     }
     for (const TabGroupId gid : m_tabGroups.ids()) {
@@ -11724,9 +11750,12 @@ void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
         return;
     }
     const ExclusiveInsets prevInsets = viewDecorationInsets(viewId);
+    const ExclusiveInsets prevTileInsets = viewTileDecorationInsets(viewId);
     vh->serverDecorations = enabled;
     syncViewDecorations(viewId);
-    if (vh->mapped && prevInsets != viewDecorationInsets(viewId)) {
+    const bool tileInsetsChanged = (prevTileInsets != viewTileDecorationInsets(viewId));
+    const bool mapped = vh->mapped;
+    if (mapped && prevInsets != viewDecorationInsets(viewId)) {
         const bool clamped = clampMappedViewToOutputUsableArea(viewId);
         if (!clamped) {
             if (const ViewHot* const afterVh = m_views.hot(viewId);
@@ -11734,6 +11763,11 @@ void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
                 m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, afterVh->geometry);
             }
         }
+    }
+    // The engines lay out the minimum with the tile insets. A fullscreen or maximized view keeps
+    // its current insets, so this is the only report of the change.
+    if (mapped && tileInsetsChanged && m_views.hot(viewId)) {
+        notifyViewSizeHintsChanged(viewId);
     }
 }
 
@@ -11796,14 +11830,11 @@ bool Compositor::setViewUrgent(ViewId viewId, bool urgent)
     return true;
 }
 
-ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
+ExclusiveInsets Compositor::decorationInsetsFor(const ViewHot& vh, bool tiled, bool maximized) const noexcept
 {
-    const ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || !m_decorationStyle.enabled || !vh->serverDecorations || vh->noBorder || isViewFullscreen(viewId)) {
+    if (!m_decorationStyle.enabled || !vh.serverDecorations || vh.noBorder) {
         return {};
     }
-    const bool maximized = isViewMaximized(viewId);
-    const bool tiled = isViewTiled(viewId);
     const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
     const std::int32_t bw = m_decorationStyle.resolvedBorderWidth(tiled, /*active=*/true, maximized);
     return ExclusiveInsets{
@@ -11812,6 +11843,24 @@ ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
         .left = bw,
         .right = bw,
     };
+}
+
+ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || isViewFullscreen(viewId)) {
+        return {};
+    }
+    return decorationInsetsFor(*vh, isViewTiled(viewId), isViewMaximized(viewId));
+}
+
+ExclusiveInsets Compositor::viewTileDecorationInsets(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    return decorationInsetsFor(*vh, /*tiled=*/true, /*maximized=*/false);
 }
 
 RectI Compositor::contentToFrameGeometry(ViewId viewId, const RectI& contentGeometry) const noexcept
@@ -12523,12 +12572,26 @@ void Compositor::updateXwaylandViewMetadata(ViewId viewId, std::string_view titl
         return;
     }
     const bool metaChanged = (vc->title != title || vc->appId != appId);
+    const bool sizeHintsChanged = (vh->sizeHints != hints);
     vh->sizeHints = hints;
     vc->title = std::string(title);
     vc->appId = std::string(appId);
     if (metaChanged) {
         notifyViewMetadataChanged(viewId);
     }
+    if (sizeHintsChanged) {
+        notifyViewSizeHintsChanged(viewId);
+    }
+}
+
+bool Compositor::setXwaylandViewSizeHints(ViewId viewId, const ViewSizeHints& hints)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->sizeHints == hints) {
+        return false;
+    }
+    vh->sizeHints = hints;
+    return true;
 }
 
 void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI& geometry)
@@ -12614,7 +12677,7 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
         if (m_interactiveGrab.view == viewId) {
             endInteractiveGrab(/*cancelled=*/true);
         }
-        m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+        m_layoutTransactions.onViewDestroyed(*this, viewId);
     }
     syncViewVisibility(viewId);
     if (wasMapped != mapped || surfaceShowChanged) {
@@ -12663,7 +12726,7 @@ void Compositor::destroyXwaylandView(ViewId viewId)
         if (m_interactiveGrab.view == viewId) {
             endInteractiveGrab(/*cancelled=*/true);
         }
-        m_layoutTransactions.onViewDestroyed(viewId, m_commitQueues);
+        m_layoutTransactions.onViewDestroyed(*this, viewId);
     }
     detachXwaylandViewSurface(viewId);
     clearViewEffects(viewId);
@@ -12778,10 +12841,24 @@ bool Compositor::beginXwaylandTransactionConfigure(ViewId viewId, const RectI& t
                                                        &outSyncSerial);
 }
 
+void Compositor::endXwaylandTransactionConfigure(ViewId viewId, std::uint64_t syncSerial)
+{
+    if (m_xwaylandHooks.onEndTransactionConfigure) {
+        m_xwaylandHooks.onEndTransactionConfigure(m_xwaylandHooks.userData, viewId, syncSerial);
+    }
+}
+
 void Compositor::onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial)
 {
     if (m_layoutTransactions.onXwaylandSyncAcked(viewId, syncSerial, m_commitQueues)) {
         (void)tryCompleteLayoutTransaction(currentMonotonicNs());
+    }
+}
+
+void Compositor::notifyViewSizeHintsChanged(ViewId viewId)
+{
+    if (m_placementObserver.onViewSizeHintsChanged && !m_shuttingDown) {
+        m_placementObserver.onViewSizeHintsChanged(m_placementObserver.userData, viewId);
     }
 }
 
@@ -12890,6 +12967,69 @@ void Compositor::setViewContentClipped(ViewHot& vh, bool clipped)
             m_scene.setSize(sh->containerNode, vh.geometry.width, vh.geometry.height);
         }
         m_scene.setClipChildren(sh->containerNode, clipped);
+    }
+}
+
+void Compositor::cropViewUntilLayoutCompletes(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    vh->croppedLateClient = true;
+    vh->cropExpectedSerial = 0;
+    setViewContentClipped(*vh, true);
+}
+
+bool Compositor::releaseViewFromLayoutTransaction(ViewId viewId, const RectI& geometry)
+{
+    const auto& entries = m_layoutTransactions.activeEntries();
+    const bool heldXwaylandCommit = std::any_of(entries.cbegin(), entries.cend(), [viewId](const auto& entry) {
+        return entry.view == viewId && entry.isXwayland && entry.lockedCommit.isValid();
+    });
+    if (heldXwaylandCommit) {
+        cropViewUntilLayoutCompletes(viewId);
+    }
+    m_layoutTransactions.removeView(*this, viewId);
+    const bool changed = setViewGeometry(viewId, geometry, /*interactive=*/false, /*forceConfigure=*/true);
+    // Observers of the geometry can change the view slots, so the view is read again. The crop
+    // clips to the new geometry, or ends when the committed content fits it.
+    if (ViewHot* const vh = m_views.hot(viewId)) {
+        endCropIfContentFits(*vh);
+    }
+    return changed;
+}
+
+void Compositor::restoreXwaylandViewAfterCancelledLayout(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->isXwayland || !vh->mapped) {
+        return;
+    }
+    if (m_xwaylandHooks.onViewConfigure) {
+        m_xwaylandHooks.onViewConfigure(m_xwaylandHooks.userData, viewId, vh->geometry, /*interactive=*/false);
+    }
+    // Content larger than the geometry stays cropped: the configure above asks the client for a
+    // commit that fits, and that commit ends the crop.
+    endCropIfContentFits(*vh);
+}
+
+void Compositor::endCropIfContentFits(ViewHot& vh)
+{
+    if (!vh.croppedLateClient) {
+        return;
+    }
+    // A commit still in the queue (one that a cancel released) is not drawn yet, so its fit is
+    // not known.
+    const SurfaceHot* const sh = vh.surface.isValid() ? m_surfaces.hot(vh.surface) : nullptr;
+    if (sh && m_commitQueues.pendingCount(vh.surface) == 0 && sh->committed.surfaceWidth <= vh.geometry.width
+        && sh->committed.surfaceHeight <= vh.geometry.height) {
+        vh.croppedLateClient = false;
+        vh.cropExpectedSerial = 0;
+        setViewContentClipped(vh, false);
+    } else {
+        // The crop stays: it clips to the view's geometry as it is now.
+        setViewContentClipped(vh, true);
     }
 }
 
@@ -13126,32 +13266,13 @@ RectI Compositor::computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh,
     std::int64_t right = startGeom.right64();
     std::int64_t bottom = startGeom.bottom64();
 
-    std::int64_t minW = 32;
-    std::int64_t minH = 32;
-    std::int64_t maxW = 0;
-    std::int64_t maxH = 0;
-    if (vh.sizeHints.minWidth > minW) {
-        minW = vh.sizeHints.minWidth;
-    }
-    if (vh.sizeHints.minHeight > minH) {
-        minH = vh.sizeHints.minHeight;
-    }
-    maxW = vh.sizeHints.maxWidth;
-    maxH = vh.sizeHints.maxHeight;
-    if (const XdgToplevelHot* const tl = vh.toplevel.isValid() ? m_xdgToplevels.hot(vh.toplevel) : nullptr) {
-        if (tl->minWidth > minW) {
-            minW = tl->minWidth;
-        }
-        if (tl->minHeight > minH) {
-            minH = tl->minHeight;
-        }
-        if (tl->maxWidth > 0 && (maxW == 0 || tl->maxWidth < maxW)) {
-            maxW = tl->maxWidth;
-        }
-        if (tl->maxHeight > 0 && (maxH == 0 || tl->maxHeight < maxH)) {
-            maxH = tl->maxHeight;
-        }
-    }
+    // The client's own minimum, with a 1 px floor for a client that sets none. The resize
+    // never invents a minimum the client did not ask for.
+    const ViewSizeHints hints = effectiveViewSizeHints(viewId);
+    std::int64_t minW = std::max<std::int64_t>(1, hints.minWidth);
+    std::int64_t minH = std::max<std::int64_t>(1, hints.minHeight);
+    const std::int64_t maxW = hints.maxWidth;
+    const std::int64_t maxH = hints.maxHeight;
     if (maxW > 0) {
         minW = std::max<std::int64_t>(1, std::min(minW, maxW));
     }
@@ -13587,9 +13708,17 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
         vh->resizeEdges = 0;
         if (isResize) {
             if (!grab.handledByPlacement) {
-                m_layoutTransactions.cancel(*this);
                 const RectI finalRect = cancelled ? grab.startGeometry : grab.lastRequestedGeometry;
+                // The view takes finalRect at once, so the cancel sends it nothing first.
+                const LayoutTransactionTarget next{grab.view, finalRect, /*resizing=*/false};
+                m_layoutTransactions.cancel(*this, std::span<const LayoutTransactionTarget>(&next, 1));
                 (void)setViewGeometry(grab.view, finalRect, /*interactive=*/false, /*forceConfigure=*/true);
+                // The cancel cropped the view at its old geometry. The client can have drawn
+                // finalRect already, and then no commit follows to end the crop. Observers of
+                // the geometry can change the view slots, so the view is read again.
+                if (ViewHot* const resized = m_views.hot(grab.view)) {
+                    endCropIfContentFits(*resized);
+                }
             } else if (XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
                 tl->resizing = false;
             }
@@ -16002,6 +16131,33 @@ bool Compositor::resolveOutputAdaptiveSync(OutputId outputId) const noexcept
     return false;
 }
 
+void Compositor::beginOutputChanges() noexcept
+{
+    ++m_outputChangeDepth;
+}
+
+void Compositor::endOutputChanges() noexcept
+{
+    if (m_outputChangeDepth <= 0 || --m_outputChangeDepth > 0) {
+        return;
+    }
+    if (m_xwaylandOutputsPending) {
+        m_xwaylandOutputsPending = false;
+        notifyXwaylandOutputsChanged();
+    }
+}
+
+void Compositor::notifyXwaylandOutputsChanged()
+{
+    if (m_outputChangeDepth > 0) {
+        m_xwaylandOutputsPending = true;
+        return;
+    }
+    if (m_xwaylandHooks.onOutputsChanged) {
+        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
+    }
+}
+
 void Compositor::notifyOutputStateChanged(OutputId id)
 {
     const OutputHot* const curHot = m_outputs.hot(id);
@@ -16264,10 +16420,8 @@ bool Compositor::addCustomOutputMode(OutputId id, std::int32_t width, std::int32
     }
     oc->modes.push_back(OutputModeInfo{width, height, refreshMilliHz, false});
     m_wlrOutputManagement.notifyOutputsChanged();
-    if (m_xwaylandHooks.onOutputsChanged) {
-        m_xwaylandHooks.onOutputsChanged(m_xwaylandHooks.userData);
-    }
     notifyOutputStateChanged(id);
+    notifyXwaylandOutputsChanged();
     return true;
 }
 

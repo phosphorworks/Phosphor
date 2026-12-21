@@ -1799,12 +1799,25 @@ void Phase8DrmTest::testVtSwitchKeyReleaseAndLinkStatusBadHotplug()
     QVERIFY(!afterResumeDmg.isEmpty());
     QCOMPARE(afterResumeDmg[0], RectI(0, 0, 1920, 1080));
 
+    // XWayland hears of each hotplug once, after every output of it changed.
+    int xwaylandReports = 0;
+    XwaylandHooks hooks{};
+    hooks.userData = &xwaylandReports;
+    hooks.onOutputsChanged = [](void* d) {
+        ++*static_cast<int*>(d);
+    };
+    comp.setXwaylandHooks(hooks);
+    auto clearHooks = qScopeGuard([&]() {
+        comp.setXwaylandHooks(XwaylandHooks{});
+    });
+
     // 3. Hotplug with link-status == BAD and a newly attached connector HDMI-A-1.
     kmsState->connectors[0].linkStatus = DRM_MODE_LINK_STATUS_BAD;
     kmsState->connectors[0].modes = {kmsModeFromRaw(makeRawMode(1280, 720, 74250, 1650, 750, true))};
     kmsState->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 1u << 1));
 
     QVERIFY(drm->handleHotplug());
+    QCOMPARE(xwaylandReports, 1);
     QCOMPARE(comp.outputs().size(), std::size_t{2});
     const OutputHot* const oh = comp.outputs().hot(oid);
     QVERIFY(oh != nullptr);
@@ -1819,7 +1832,9 @@ void Phase8DrmTest::testVtSwitchKeyReleaseAndLinkStatusBadHotplug()
     // 4. Hotplug removing HDMI-A-1 disables its CRTC in KMS and unpublishes it from Compositor.
     kmsState->atomicCalls.clear();
     kmsState->connectors.pop_back();
+    xwaylandReports = 0;
     QVERIFY(drm->handleHotplug());
+    QCOMPARE(xwaylandReports, 1);
     QCOMPARE(comp.outputs().size(), std::size_t{1});
     QVERIFY(!comp.outputByName("HDMI-A-1").isValid());
     bool disabledRemovedCrtc = false;
@@ -1834,6 +1849,17 @@ void Phase8DrmTest::testVtSwitchKeyReleaseAndLinkStatusBadHotplug()
         }
     }
     QVERIFY(disabledRemovedCrtc);
+
+    // 5. A dock that enumerates again: one hotplug removes an output and adds one in its place.
+    kmsState->connectors.push_back(makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 1u << 1));
+    QVERIFY(drm->handleHotplug());
+    QVERIFY(comp.outputByName("HDMI-A-1").isValid());
+    kmsState->connectors.back() = makeConnector(12, DRM_MODE_CONNECTOR_HDMIA, 2, true, 1u << 1);
+    xwaylandReports = 0;
+    QVERIFY(drm->handleHotplug());
+    QCOMPARE(xwaylandReports, 1);
+    QVERIFY(!comp.outputByName("HDMI-A-1").isValid());
+    QVERIFY(comp.outputByName("HDMI-A-2").isValid());
 }
 
 void Phase8DrmTest::testSessionHotkeys()
