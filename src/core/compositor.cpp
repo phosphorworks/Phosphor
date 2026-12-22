@@ -193,17 +193,17 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
         || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
         || !m_xdgDecoration.init(this, dpy) || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy)
         || !m_xdgToplevelTag.init(*this, dpy) || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy)
-        || !m_textInputMethod.init(this, dpy) || !m_wlPointerGestures.init(*this, dpy) || !m_wlTabletV2.init(*this, dpy)
-        || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy)
-        || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy)
-        || !m_wlViewporter.init(this, dpy) || !m_wlFractionalScale.init(this, dpy)
-        || !m_wlSinglePixelBuffer.init(this, dpy) || !m_wlContentType.init(this, dpy)
-        || !m_extBackgroundEffect.init(this, dpy) || !m_extImageCopyCapture.init(*this, dpy)
-        || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy) || !m_wlrLayerShell.init(this, dpy)
-        || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy) || !m_foreignToplevel.init(*this, dpy)
-        || !m_extWorkspace.init(*this, dpy) || !m_wlrOutputManagement.init(*this, dpy)
-        || !m_wlrOutputPower.init(*this, dpy) || !m_wlrGammaControl.init(*this, dpy)
-        || !m_xwaylandShell.init(*this, dpy)) {
+        || !m_wpPointerWarp.init(this, dpy) || !m_textInputMethod.init(this, dpy)
+        || !m_wlPointerGestures.init(*this, dpy) || !m_wlTabletV2.init(*this, dpy) || !m_wlDmabuf.init(this, dpy)
+        || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy)
+        || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy)
+        || !m_wlFractionalScale.init(this, dpy) || !m_wlSinglePixelBuffer.init(this, dpy)
+        || !m_wlContentType.init(this, dpy) || !m_extBackgroundEffect.init(this, dpy)
+        || !m_extImageCopyCapture.init(*this, dpy) || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy)
+        || !m_wlrLayerShell.init(this, dpy) || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy)
+        || !m_foreignToplevel.init(*this, dpy) || !m_extWorkspace.init(*this, dpy)
+        || !m_wlrOutputManagement.init(*this, dpy) || !m_wlrOutputPower.init(*this, dpy)
+        || !m_wlrGammaControl.init(*this, dpy) || !m_xwaylandShell.init(*this, dpy)) {
         shutdown();
         return false;
     }
@@ -335,6 +335,7 @@ void Compositor::shutdown()
     setXwaylandClient(nullptr);
     m_xwaylandShell.destroy();
     m_wpTearingControl.destroy();
+    m_wpPointerWarp.destroy();
     m_wpColorRepresentation.destroy();
     m_wpColorManagement.destroy();
     m_extImageCopyCapture.destroy();
@@ -400,6 +401,7 @@ void Compositor::shutdown()
     m_extIdle.clearBindings();
     m_wlSecurityContext.clearBindings();
     m_wpTearingControl.clearBindings();
+    m_wpPointerWarp.clearBindings();
     m_wpColorRepresentation.clearBindings();
     m_wpColorManagement.clearBindings();
     m_extImageCopyCapture.clearBindings();
@@ -7383,6 +7385,135 @@ void Compositor::syncSoftwareCursorPosition() noexcept
         resolveDefaultCursorMetrics(sw.shape, sw.width, sw.height, sw.hotspotX, sw.hotspotY, sw.spriteSerial);
     }
     setSoftwareCursor(sw);
+}
+
+bool Compositor::warpPointerForClient(wl_client* client, wl_resource* surfaceRes, wl_resource* pointerRes,
+                                      double surfaceX, double surfaceY, std::uint32_t serial)
+{
+    if (m_shuttingDown || !client || !surfaceRes || !pointerRes) {
+        return false;
+    }
+    if (!std::isfinite(surfaceX) || !std::isfinite(surfaceY)) {
+        return false;
+    }
+    if (wl_resource_get_client(surfaceRes) != client || wl_resource_get_client(pointerRes) != client) {
+        return false;
+    }
+    if (m_interactiveGrab.kind != InteractiveGrabKind::None || m_overviewDrag.active || m_wlDataDevice.isDragActive()
+        || isWorkspaceCubeActive() || isWorkspaceOverview3DActive() || m_workspaceStream.overviewInteractive
+        || m_pointerOverOverlay || m_wlSeat.isPointerLocked()) {
+        return false;
+    }
+
+    const SurfaceId surfId = surfaceIdFromResource(surfaceRes);
+    if (!surfId.isValid() || m_input.pointerFocus() != surfId) {
+        return false;
+    }
+    if (!m_wlSeat.matchesPointerWarpSerial(pointerRes, client, serial)) {
+        return false;
+    }
+
+    const SurfaceHot* const sh = m_surfaces.hot(surfId);
+    const SurfaceCold* const sc = m_surfaces.cold(surfId);
+    if (!sh || !sc || !sh->committed.mapped || !sh->contentNode.isValid() || sh->role == SurfaceRole::Cursor
+        || sh->role == SurfaceRole::DragIcon) {
+        return false;
+    }
+    const RectI surfRect = m_scene.globalGeometry(sh->contentNode);
+    if (surfRect.isEmpty()) {
+        return false;
+    }
+
+    const double scale = (sh->role == SurfaceRole::XwaylandSurface && sh->committed.xwaylandScale > 1.0001)
+        ? sh->committed.xwaylandScale
+        : 1.0;
+    const double localX = surfaceX / scale;
+    const double localY = surfaceY / scale;
+    if (localX < 0.0 || localY < 0.0 || localX >= static_cast<double>(surfRect.width)
+        || localY >= static_cast<double>(surfRect.height)) {
+        return false;
+    }
+
+    auto insideInputRegion = [&](double lx, double ly) noexcept -> bool {
+        if (!sh->committed.hasInputRegion) {
+            return true;
+        }
+        const std::int32_t ix = static_cast<std::int32_t>(std::floor(lx * scale));
+        const std::int32_t iy = static_cast<std::int32_t>(std::floor(ly * scale));
+        for (const RectI& r : sc->committedRegions.inputRegion.rects()) {
+            if (r.contains(ix, iy)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!insideInputRegion(localX, localY)) {
+        return false;
+    }
+
+    double globalX = static_cast<double>(surfRect.x) + localX;
+    double globalY = static_cast<double>(surfRect.y) + localY;
+    const bool confined = m_wlSeat.clampConfinedPointer(globalX, globalY);
+    clampPointerToOutputs(globalX, globalY);
+    if (confined) {
+        double checkX = globalX;
+        double checkY = globalY;
+        if (!m_wlSeat.clampConfinedPointer(checkX, checkY) || std::abs(checkX - globalX) > 1e-6
+            || std::abs(checkY - globalY) > 1e-6) {
+            return false;
+        }
+    }
+
+    const double finalLocalX = globalX - static_cast<double>(surfRect.x);
+    const double finalLocalY = globalY - static_cast<double>(surfRect.y);
+    if (finalLocalX < 0.0 || finalLocalY < 0.0 || finalLocalX >= static_cast<double>(surfRect.width)
+        || finalLocalY >= static_cast<double>(surfRect.height) || !insideInputRegion(finalLocalX, finalLocalY)) {
+        return false;
+    }
+
+    // Verify that the clamped target coordinate still resolves to surfId under current
+    // stacking, clipping, portal mirrors, decorations, transforms, and overview rules.
+    double hitLx = 0.0;
+    double hitLy = 0.0;
+    if (m_workspaceStream.overviewActive || m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
+        if (m_sessionLocked || topOrOverlayLayerSurfaceAt(globalX, globalY, hitLx, hitLy) != surfId) {
+            return false;
+        }
+    } else {
+        if (!m_sessionLocked) {
+            std::uint64_t hoveredPortalId = 0;
+            bool overPortalResize = false;
+            if (hitTestPortalMirror(globalX, globalY, hoveredPortalId, overPortalResize)) {
+                return false;
+            }
+        }
+        ViewId hitView;
+        if (surfaceAt(globalX, globalY, hitLx, hitLy, &hitView) != surfId) {
+            return false;
+        }
+        if (hitView.isValid() && (hasActiveViewTransformers(hitView) || activeWobblyForView(hitView) != nullptr)) {
+            return false;
+        }
+        if (!m_sessionLocked) {
+            ViewId decView;
+            const DecorationHitPart decPart = hitTestDecoration(globalX, globalY, decView);
+            if (decPart != DecorationHitPart::None && decView.isValid()
+                && !isSurfaceAboveViewDecoration(surfId, hitView, decView)) {
+                return false;
+            }
+        }
+    }
+
+    m_input.setPointerPosition(globalX, globalY);
+    syncSoftwareCursorPosition();
+    updateAccessibilityZoomForPointer(globalX, globalY);
+    syncBackendHardwareCursor();
+    if (m_pointerObserver.onPointerWarp) {
+        m_pointerObserver.onPointerWarp(m_pointerObserver.userData, globalX, globalY);
+    }
+    m_wlSeat.sendPointerWarp(finalLocalX, finalLocalY);
+    m_wlSeat.onPointerMoved(globalX, globalY);
+    return true;
 }
 
 bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept

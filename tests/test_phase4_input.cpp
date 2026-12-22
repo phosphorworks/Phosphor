@@ -10,6 +10,9 @@
 #include "cursor-shape-v1-client-protocol.h"
 #include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+#include "pointer-warp-v1-client-protocol.h"
+#endif
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
@@ -165,6 +168,9 @@ struct InputTestClient
     zwp_confined_pointer_v1* confinedPtr = nullptr;
     wp_cursor_shape_manager_v1* cursorShapeMgr = nullptr;
     wp_cursor_shape_device_v1* cursorShapeDev = nullptr;
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+    wp_pointer_warp_v1* warpMgr = nullptr;
+#endif
     zwp_keyboard_shortcuts_inhibit_manager_v1* inhibitMgr = nullptr;
     zwp_keyboard_shortcuts_inhibitor_v1* inhibitor = nullptr;
 
@@ -491,6 +497,11 @@ struct InputTestClient
         } else if (std::strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0) {
             c->cursorShapeMgr = static_cast<wp_cursor_shape_manager_v1*>(
                 wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1));
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+        } else if (std::strcmp(iface, wp_pointer_warp_v1_interface.name) == 0) {
+            c->warpMgr =
+                static_cast<wp_pointer_warp_v1*>(wl_registry_bind(reg, name, &wp_pointer_warp_v1_interface, 1));
+#endif
         } else if (std::strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0) {
             c->inhibitMgr = static_cast<zwp_keyboard_shortcuts_inhibit_manager_v1*>(
                 wl_registry_bind(reg, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1));
@@ -596,6 +607,11 @@ struct InputTestClient
         if (cursorShapeMgr) {
             wp_cursor_shape_manager_v1_destroy(cursorShapeMgr);
         }
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+        if (warpMgr) {
+            wp_pointer_warp_v1_destroy(warpMgr);
+        }
+#endif
         if (constraints) {
             zwp_pointer_constraints_v1_destroy(constraints);
         }
@@ -1369,6 +1385,18 @@ void TestPhase4Input::pointerConstraintsRelativePointerAndCursorShape()
     QCOMPARE(client.relDxSum, 15.0);
     QCOMPARE(client.relDySum, -7.0);
 
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+    // wp_pointer_warp_v1 is rejected cleanly while a zwp_locked_pointer_v1 lock is active.
+    QVERIFY(client.warpMgr != nullptr);
+    wp_pointer_warp_v1_warp_pointer(client.warpMgr, client.surface, client.pointer, wl_fixed_from_int(80),
+                                    wl_fixed_from_int(80), client.pointerEnterSerial);
+    client.pump(comp);
+    QCOMPARE(wl_display_get_error(client.display), 0);
+    QCOMPARE(comp.input().pointerX(), 50.0);
+    QCOMPARE(comp.input().pointerY(), 50.0);
+    QCOMPARE(client.unlockedCount, 0);
+#endif
+
     // Set double-buffered cursor position hint, commit surface, and destroy lock to warp to (42, 58).
     zwp_locked_pointer_v1_set_cursor_position_hint(client.lockedPtr, wl_fixed_from_int(42), wl_fixed_from_int(58));
     wl_surface_commit(client.surface);
@@ -1379,6 +1407,22 @@ void TestPhase4Input::pointerConstraintsRelativePointerAndCursorShape()
     QCOMPARE(comp.input().pointerX(), 42.0);
     QCOMPARE(comp.input().pointerY(), 58.0);
 
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+    // Unlocked wp_pointer_warp_v1 moves the pointer without emitting zwp_relative_pointer_v1 events.
+    client.relEvents = 0;
+    client.relDxSum = 0.0;
+    client.relDySum = 0.0;
+    wp_pointer_warp_v1_warp_pointer(client.warpMgr, client.surface, client.pointer, wl_fixed_from_int(35),
+                                    wl_fixed_from_int(45), client.pointerEnterSerial);
+    client.pump(comp);
+    QCOMPARE(wl_display_get_error(client.display), 0);
+    QCOMPARE(comp.input().pointerX(), 35.0);
+    QCOMPARE(comp.input().pointerY(), 45.0);
+    QCOMPARE(client.relEvents, 0);
+    QCOMPARE(client.relDxSum, 0.0);
+    QCOMPARE(client.relDySum, 0.0);
+#endif
+
     // Confine pointer to sub-region [10, 60) x [10, 60).
     wl_region* reg = wl_compositor_create_region(client.compositor);
     wl_region_add(reg, 10, 10, 50, 50);
@@ -1388,6 +1432,65 @@ void TestPhase4Input::pointerConstraintsRelativePointerAndCursorShape()
     zwp_confined_pointer_v1_add_listener(client.confinedPtr, &InputTestClient::kConfineListener, &client);
     client.pump(comp);
     QCOMPARE(client.confinedCount, 1);
+
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+    // Confined wp_pointer_warp_v1 clamps to the confined region without emitting relative_motion.
+    client.relEvents = 0;
+    client.relDxSum = 0.0;
+    client.relDySum = 0.0;
+    wp_pointer_warp_v1_warp_pointer(client.warpMgr, client.surface, client.pointer, wl_fixed_from_int(150),
+                                    wl_fixed_from_int(150), client.pointerEnterSerial);
+    client.pump(comp);
+    QCOMPARE(wl_display_get_error(client.display), 0);
+    QCOMPARE(comp.input().pointerX(), 59.0);
+    QCOMPARE(comp.input().pointerY(), 59.0);
+    QCOMPARE(client.relEvents, 0);
+
+    // Move view partially off-output to (-50, 0):
+    // 1) A confined region straddling the output edge ([30, 90) -> global [-20, 40)) clamps warps to the
+    //    intersection with output bounds ([0, 40)).
+    // 2) A confined region completely off-output ([0, 40) -> global [-50, -10)) rejects the warp cleanly.
+    const std::vector<ViewId> allViews = comp.views().ids();
+    QCOMPARE(allViews.size(), std::size_t{1});
+    const ViewId mainView = allViews[0];
+    comp.setViewGeometry(mainView, RectI{-50, 0, 200, 200});
+    wl_region* straddleConfine = wl_compositor_create_region(client.compositor);
+    wl_region_add(straddleConfine, 30, 10, 60, 50);
+    zwp_confined_pointer_v1_set_region(client.confinedPtr, straddleConfine);
+    wl_region_destroy(straddleConfine);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    wp_pointer_warp_v1_warp_pointer(client.warpMgr, client.surface, client.pointer, wl_fixed_from_int(35),
+                                    wl_fixed_from_int(30), client.pointerEnterSerial);
+    client.pump(comp);
+    QCOMPARE(wl_display_get_error(client.display), 0);
+    QCOMPARE(comp.input().pointerX(), 0.0);
+    QCOMPARE(comp.input().pointerY(), 30.0);
+
+    wl_region* offscreenConfine = wl_compositor_create_region(client.compositor);
+    wl_region_add(offscreenConfine, 0, 10, 40, 50);
+    zwp_confined_pointer_v1_set_region(client.confinedPtr, offscreenConfine);
+    wl_region_destroy(offscreenConfine);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+    const double preOffscreenX = comp.input().pointerX();
+    const double preOffscreenY = comp.input().pointerY();
+    wp_pointer_warp_v1_warp_pointer(client.warpMgr, client.surface, client.pointer, wl_fixed_from_int(20),
+                                    wl_fixed_from_int(30), client.pointerEnterSerial);
+    client.pump(comp);
+    QCOMPARE(wl_display_get_error(client.display), 0);
+    QCOMPARE(comp.input().pointerX(), preOffscreenX);
+    QCOMPARE(comp.input().pointerY(), preOffscreenY);
+
+    // Restore view position and [10, 60) x [10, 60) confinement for subsequent assertions.
+    comp.setViewGeometry(mainView, RectI{0, 0, 200, 200});
+    wl_region* restoreReg = wl_compositor_create_region(client.compositor);
+    wl_region_add(restoreReg, 10, 10, 50, 50);
+    zwp_confined_pointer_v1_set_region(client.confinedPtr, restoreReg);
+    wl_region_destroy(restoreReg);
+    wl_surface_commit(client.surface);
+    client.pump(comp);
+#endif
 
     comp.injectPointerMotionAbsolute(30, 500.0, 500.0);
     comp.injectPointerFrame();

@@ -9,6 +9,9 @@
 #ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
 #include "xdg-toplevel-tag-v1-client-protocol.h"
 #endif
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+#include "pointer-warp-v1-client-protocol.h"
+#endif
 #include <wayland-client.h>
 
 #include <QByteArray>
@@ -19,11 +22,15 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -389,6 +396,349 @@ struct RunningServer
         }
     }
 };
+
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+struct WarpWindow
+{
+    wl_surface* surface = nullptr;
+    xdg_surface* xdgSurface = nullptr;
+    xdg_toplevel* toplevel = nullptr;
+    wl_shm_pool* pool = nullptr;
+    wl_buffer* buffer = nullptr;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    bool configured = false;
+
+    static void onXdgConfigure(void* data, xdg_surface* xs, std::uint32_t serial)
+    {
+        auto* w = static_cast<WarpWindow*>(data);
+        xdg_surface_ack_configure(xs, serial);
+        w->configured = true;
+    }
+    static void onTlConfigure(void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*)
+    {
+    }
+    static void onTlClose(void*, xdg_toplevel*)
+    {
+    }
+    static void onTlConfigureBounds(void*, xdg_toplevel*, std::int32_t, std::int32_t)
+    {
+    }
+    static void onTlWmCapabilities(void*, xdg_toplevel*, wl_array*)
+    {
+    }
+    static constexpr xdg_surface_listener kXdgListener = {
+        .configure = onXdgConfigure,
+    };
+    static constexpr xdg_toplevel_listener kTlListener = {
+        .configure = onTlConfigure,
+        .close = onTlClose,
+        .configure_bounds = onTlConfigureBounds,
+        .wm_capabilities = onTlWmCapabilities,
+    };
+
+    void destroy()
+    {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+            buffer = nullptr;
+        }
+        if (pool) {
+            wl_shm_pool_destroy(pool);
+            pool = nullptr;
+        }
+        if (toplevel) {
+            xdg_toplevel_destroy(toplevel);
+            toplevel = nullptr;
+        }
+        if (xdgSurface) {
+            xdg_surface_destroy(xdgSurface);
+            xdgSurface = nullptr;
+        }
+        if (surface) {
+            wl_surface_destroy(surface);
+            surface = nullptr;
+        }
+    }
+};
+
+struct WarpClient
+{
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_compositor* compositor = nullptr;
+    wl_shm* shm = nullptr;
+    xdg_wm_base* wmBase = nullptr;
+    wl_seat* seat = nullptr;
+    wl_pointer* pointer = nullptr;
+    wp_pointer_warp_v1* warpMgr = nullptr;
+    std::uint32_t maxSeatBindVersion = 11;
+    std::uint32_t boundSeatVersion = 0;
+    std::uint32_t warpVersion = 0;
+
+    wl_surface* enteredSurface = nullptr;
+    std::uint32_t lastEnterSerial = 0;
+    int enterCount = 0;
+    int motionCount = 0;
+    std::uint32_t lastMotionTime = 0;
+    double lastMotionX = 0.0;
+    double lastMotionY = 0.0;
+    int warpCount = 0;
+    double lastWarpX = 0.0;
+    double lastWarpY = 0.0;
+    int frameCount = 0;
+    int buttonCount = 0;
+    std::vector<std::string> eventLog;
+
+    void resetEventCounters() noexcept
+    {
+        motionCount = 0;
+        lastMotionTime = 0;
+        warpCount = 0;
+        frameCount = 0;
+        eventLog.clear();
+    }
+
+    static void onWmPing(void*, xdg_wm_base* wm, std::uint32_t serial)
+    {
+        xdg_wm_base_pong(wm, serial);
+    }
+    static constexpr xdg_wm_base_listener kWmListener = {.ping = onWmPing};
+
+    static void onPtrEnter(void* data, wl_pointer*, std::uint32_t serial, wl_surface* surf, wl_fixed_t, wl_fixed_t)
+    {
+        auto* c = static_cast<WarpClient*>(data);
+        c->enteredSurface = surf;
+        c->lastEnterSerial = serial;
+        ++c->enterCount;
+    }
+    static void onPtrLeave(void* data, wl_pointer*, std::uint32_t, wl_surface*)
+    {
+        static_cast<WarpClient*>(data)->enteredSurface = nullptr;
+    }
+    static void onPtrMotion(void* data, wl_pointer*, std::uint32_t timeMs, wl_fixed_t sx, wl_fixed_t sy)
+    {
+        auto* c = static_cast<WarpClient*>(data);
+        c->lastMotionTime = timeMs;
+        c->lastMotionX = wl_fixed_to_double(sx);
+        c->lastMotionY = wl_fixed_to_double(sy);
+        ++c->motionCount;
+        c->eventLog.emplace_back("motion");
+    }
+    static void onPtrButton(void* data, wl_pointer*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t)
+    {
+        ++static_cast<WarpClient*>(data)->buttonCount;
+    }
+    static void onPtrAxis(void*, wl_pointer*, std::uint32_t, std::uint32_t, wl_fixed_t)
+    {
+    }
+    static void onPtrFrame(void* data, wl_pointer*)
+    {
+        auto* c = static_cast<WarpClient*>(data);
+        ++c->frameCount;
+        c->eventLog.emplace_back("frame");
+    }
+    static void onPtrAxisSource(void*, wl_pointer*, std::uint32_t)
+    {
+    }
+    static void onPtrAxisStop(void*, wl_pointer*, std::uint32_t, std::uint32_t)
+    {
+    }
+    static void onPtrAxisDiscrete(void*, wl_pointer*, std::uint32_t, std::int32_t)
+    {
+    }
+    static void onPtrAxisValue120(void*, wl_pointer*, std::uint32_t, std::int32_t)
+    {
+    }
+    static void onPtrAxisRelDir(void*, wl_pointer*, std::uint32_t, std::uint32_t)
+    {
+    }
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+    static void onPtrWarp(void* data, wl_pointer*, wl_fixed_t sx, wl_fixed_t sy)
+    {
+        auto* c = static_cast<WarpClient*>(data);
+        c->lastWarpX = wl_fixed_to_double(sx);
+        c->lastWarpY = wl_fixed_to_double(sy);
+        ++c->warpCount;
+        c->eventLog.emplace_back("warp");
+    }
+#endif
+    static const wl_pointer_listener& ptrListener() noexcept
+    {
+        static const wl_pointer_listener listener = []() {
+            wl_pointer_listener v{};
+            v.enter = onPtrEnter;
+            v.leave = onPtrLeave;
+            v.motion = onPtrMotion;
+            v.button = onPtrButton;
+            v.axis = onPtrAxis;
+            v.frame = onPtrFrame;
+            v.axis_source = onPtrAxisSource;
+            v.axis_stop = onPtrAxisStop;
+            v.axis_discrete = onPtrAxisDiscrete;
+            v.axis_value120 = onPtrAxisValue120;
+            v.axis_relative_direction = onPtrAxisRelDir;
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+            v.warp = onPtrWarp;
+#endif
+            return v;
+        }();
+        return listener;
+    }
+
+    static void onSeatCaps(void* data, wl_seat* s, std::uint32_t caps)
+    {
+        auto* c = static_cast<WarpClient*>(data);
+        if ((caps & WL_SEAT_CAPABILITY_POINTER) && !c->pointer) {
+            c->pointer = wl_seat_get_pointer(s);
+            wl_pointer_add_listener(c->pointer, &ptrListener(), c);
+        }
+    }
+    static void onSeatName(void*, wl_seat*, const char*)
+    {
+    }
+    static constexpr wl_seat_listener kSeatListener = {
+        .capabilities = onSeatCaps,
+        .name = onSeatName,
+    };
+
+    static void onGlobal(void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t ver)
+    {
+        auto* c = static_cast<WarpClient*>(data);
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            c->compositor =
+                static_cast<wl_compositor*>(wl_registry_bind(reg, name, &wl_compositor_interface, std::min(ver, 6u)));
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+            c->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+            c->wmBase =
+                static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(ver, 6u)));
+            xdg_wm_base_add_listener(c->wmBase, &kWmListener, c);
+        } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+            c->boundSeatVersion = std::min(ver, c->maxSeatBindVersion);
+            c->seat = static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, c->boundSeatVersion));
+            wl_seat_add_listener(c->seat, &kSeatListener, c);
+        } else if (std::strcmp(iface, wp_pointer_warp_v1_interface.name) == 0) {
+            c->warpVersion = ver;
+            c->warpMgr = static_cast<wp_pointer_warp_v1*>(
+                wl_registry_bind(reg, name, &wp_pointer_warp_v1_interface, std::min(ver, 1u)));
+        }
+    }
+    static void onGlobalRemove(void*, wl_registry*, std::uint32_t)
+    {
+    }
+    static constexpr wl_registry_listener kRegListener = {
+        .global = onGlobal,
+        .global_remove = onGlobalRemove,
+    };
+
+    void pump(Compositor& compositorRef)
+    {
+        if (!display) {
+            return;
+        }
+        wl_display_flush(display);
+        compositorRef.display().dispatchPending(5);
+        compositorRef.applyCommits();
+        compositorRef.display().flushClients();
+        wl_display_dispatch_pending(display);
+        if (wl_display_prepare_read(display) == 0) {
+            struct pollfd pfd{wl_display_get_fd(display), POLLIN, 0};
+            if (::poll(&pfd, 1, 20) > 0 && (pfd.revents & POLLIN) != 0) {
+                wl_display_read_events(display);
+            } else {
+                wl_display_cancel_read(display);
+            }
+            wl_display_dispatch_pending(display);
+        }
+    }
+
+    bool connect(const std::string& sockName, Compositor& compositorRef, std::uint32_t seatMaxVer)
+    {
+        maxSeatBindVersion = seatMaxVer;
+        display = wl_display_connect(sockName.c_str());
+        if (!display) {
+            return false;
+        }
+        registry = wl_display_get_registry(display);
+        wl_registry_add_listener(registry, &kRegListener, this);
+        for (int i = 0; i < 4; ++i) {
+            pump(compositorRef);
+        }
+        return compositor != nullptr && shm != nullptr && wmBase != nullptr && seat != nullptr && pointer != nullptr
+            && warpMgr != nullptr;
+    }
+
+    bool createToplevel(WarpWindow& win, Compositor& compositorRef, std::int32_t w, std::int32_t h)
+    {
+        win.width = w;
+        win.height = h;
+        win.surface = wl_compositor_create_surface(compositor);
+        win.xdgSurface = xdg_wm_base_get_xdg_surface(wmBase, win.surface);
+        xdg_surface_add_listener(win.xdgSurface, &WarpWindow::kXdgListener, &win);
+        win.toplevel = xdg_surface_get_toplevel(win.xdgSurface);
+        xdg_toplevel_add_listener(win.toplevel, &WarpWindow::kTlListener, &win);
+        wl_surface_commit(win.surface);
+        for (int i = 0; i < 4 && !win.configured; ++i) {
+            pump(compositorRef);
+        }
+        if (!win.configured) {
+            return false;
+        }
+        const std::int32_t stride = w * 4;
+        const int fd = createShmFile(static_cast<std::size_t>(stride * h));
+        if (fd < 0) {
+            return false;
+        }
+        win.pool = wl_shm_create_pool(shm, fd, stride * h);
+        win.buffer = wl_shm_pool_create_buffer(win.pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        close(fd);
+        wl_surface_attach(win.surface, win.buffer, 0, 0);
+        wl_surface_damage_buffer(win.surface, 0, 0, w, h);
+        wl_surface_commit(win.surface);
+        for (int i = 0; i < 3; ++i) {
+            pump(compositorRef);
+        }
+        return true;
+    }
+
+    void destroy()
+    {
+        if (warpMgr) {
+            wp_pointer_warp_v1_destroy(warpMgr);
+            warpMgr = nullptr;
+        }
+        if (pointer) {
+            wl_pointer_release(pointer);
+            pointer = nullptr;
+        }
+        if (seat) {
+            wl_seat_release(seat);
+            seat = nullptr;
+        }
+        if (wmBase) {
+            xdg_wm_base_destroy(wmBase);
+            wmBase = nullptr;
+        }
+        if (shm) {
+            wl_shm_destroy(shm);
+            shm = nullptr;
+        }
+        if (compositor) {
+            wl_compositor_destroy(compositor);
+            compositor = nullptr;
+        }
+        if (registry) {
+            wl_registry_destroy(registry);
+            registry = nullptr;
+        }
+        if (display) {
+            wl_display_disconnect(display);
+            display = nullptr;
+        }
+    }
+};
+#endif // PHOSPHOR_HAVE_WP_POINTER_WARP
 
 } // namespace
 
@@ -805,6 +1155,9 @@ private Q_SLOTS:
         QVERIFY(output.contains(QStringLiteral("xdg_toplevel_tag_manager_v1")));
 #endif
         QVERIFY(output.contains(QStringLiteral("zxdg_output_manager_v1")));
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+        QVERIFY(output.contains(QStringLiteral("wp_pointer_warp_v1")));
+#endif
         QVERIFY(output.contains(QStringLiteral("HEADLESS-1")));
         QVERIFY(output.contains(QStringLiteral("HEADLESS-2")));
         QVERIFY(output.contains(QStringLiteral("width: 1920 px, height: 1080 px")));
@@ -1079,6 +1432,432 @@ private Q_SLOTS:
 
             destroyClientGlobals(st3, reg3);
             wl_display_disconnect(dpy3);
+        }
+#endif
+    }
+
+    void pointerWarpProtocolHonorsValidWarpsAndRejectsInvalidRequests()
+    {
+#ifndef PHOSPHOR_HAVE_WP_POINTER_WARP
+        QSKIP("pointer-warp-v1 XML not available in wayland-protocols");
+#else
+        ScopedRuntimeDir runtimeDir;
+        QVERIFY(runtimeDir.isValid());
+
+        std::vector<OutputSpec> specs;
+        specs.push_back(*parseOutputSpec("1280x720@1+0,0"));
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(specs)));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        const std::string socket = comp.display().socketName();
+        QVERIFY(!socket.empty());
+
+        WarpClient clientA;
+        WarpClient clientB;
+        WarpWindow winA1;
+        WarpWindow winA2;
+        WarpWindow winB;
+        auto cleanupClients = qScopeGuard([&]() {
+            winA1.destroy();
+            winA2.destroy();
+            winB.destroy();
+            clientA.destroy();
+            clientB.destroy();
+        });
+
+        QVERIFY(clientA.connect(socket, comp, WlSeatGlobal::SeatVersion));
+        QCOMPARE(clientA.warpVersion, 1u);
+        QVERIFY(clientB.connect(socket, comp, 9u));
+        QCOMPARE(clientB.boundSeatVersion, 9u);
+        QCOMPARE(clientB.warpVersion, 1u);
+
+        QVERIFY(clientA.createToplevel(winA1, comp, 200, 150));
+        QVERIFY(clientA.createToplevel(winA2, comp, 200, 150));
+        QVERIFY(clientB.createToplevel(winB, comp, 200, 150));
+
+        // Position the three views cleanly without overlap.
+        const std::vector<ViewId> views = comp.views().ids();
+        QCOMPARE(views.size(), std::size_t{3});
+        const ViewId viewA1 = views[0];
+        const ViewId viewA2 = views[1];
+        const ViewId viewB = views[2];
+        comp.setViewGeometry(viewA1, RectI{100, 100, 200, 150});
+        comp.setViewGeometry(viewA2, RectI{350, 100, 200, 150});
+        comp.setViewGeometry(viewB, RectI{600, 100, 200, 150});
+
+        // 1. Valid warp on focused xdg_toplevel (v11 wl_pointer.warp + frame when available).
+        comp.injectPointerMotionAbsolute(1, 120.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        QCOMPARE(clientA.enteredSurface, winA1.surface);
+        const std::uint32_t serialA1 = clientA.lastEnterSerial;
+
+        clientA.resetEventCounters();
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(150.5),
+                                        wl_fixed_from_double(75.25), serialA1);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 250.5);
+        QCOMPARE(comp.input().pointerY(), 175.25);
+        QCOMPARE(comp.softwareCursor().logicalX, static_cast<std::int32_t>(std::lround(250.5)));
+        QCOMPARE(comp.softwareCursor().logicalY, static_cast<std::int32_t>(std::lround(175.25)));
+        QVERIFY(clientA.frameCount >= 1);
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+        if (clientA.boundSeatVersion >= WL_POINTER_WARP_SINCE_VERSION) {
+            QCOMPARE(clientA.warpCount, 1);
+            QCOMPARE(clientA.lastWarpX, 150.5);
+            QCOMPARE(clientA.lastWarpY, 75.25);
+            QCOMPARE(clientA.motionCount, 0);
+        } else {
+            QCOMPARE(clientA.motionCount, 1);
+            QCOMPARE(clientA.lastMotionX, 150.5);
+            QCOMPARE(clientA.lastMotionY, 75.25);
+        }
+#else
+        QCOMPARE(clientA.motionCount, 1);
+        QCOMPARE(clientA.lastMotionX, 150.5);
+        QCOMPARE(clientA.lastMotionY, 75.25);
+#endif
+
+        // 2. Valid warp on wl_seat v9 client emits wl_pointer.motion with monotonic timestamp + frame.
+        comp.injectPointerMotionAbsolute(2, 620.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        clientB.pump(comp);
+        QCOMPARE(clientB.enteredSurface, winB.surface);
+        const std::uint32_t serialB = clientB.lastEnterSerial;
+
+        comp.setClockOverrideNs(42'000'000'000ULL);
+        clientB.resetEventCounters();
+        wp_pointer_warp_v1_warp_pointer(clientB.warpMgr, winB.surface, clientB.pointer, wl_fixed_from_double(80.0),
+                                        wl_fixed_from_double(90.0), serialB);
+        clientB.pump(comp);
+        comp.setClockOverrideNs(std::nullopt);
+        QCOMPARE(wl_display_get_error(clientB.display), 0);
+        QCOMPARE(comp.input().pointerX(), 680.0);
+        QCOMPARE(comp.input().pointerY(), 190.0);
+        QCOMPARE(clientB.motionCount, 1);
+        QCOMPARE(clientB.lastMotionTime, 42000u);
+        QCOMPARE(clientB.lastMotionX, 80.0);
+        QCOMPARE(clientB.lastMotionY, 90.0);
+        QCOMPARE(clientB.warpCount, 0);
+        QVERIFY(clientB.frameCount >= 1);
+
+        // 2b. wl_pointer.warp frame isolation when m_pointerFrameDirty is true.
+        comp.injectPointerMotionAbsolute(20, 120.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        clientB.pump(comp);
+        const std::uint32_t serialFrameIso = clientA.lastEnterSerial;
+        clientA.resetEventCounters();
+        // Inject motion without flushing wl_pointer.frame so m_pointerFrameDirty is true.
+        comp.injectPointerMotionAbsolute(21, 130.0, 130.0);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(70.0),
+                                        wl_fixed_from_double(80.0), serialFrameIso);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 170.0);
+        QCOMPARE(comp.input().pointerY(), 180.0);
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+        if (clientA.boundSeatVersion >= WL_POINTER_WARP_SINCE_VERSION) {
+            const std::vector<std::string> expected{"motion", "frame", "warp", "frame"};
+            QCOMPARE(clientA.eventLog, expected);
+        }
+#endif
+
+        // 2c. Multiple wl_pointer resources on one client: releasing one keeps the other working.
+        wl_pointer* extraPointer = wl_seat_get_pointer(clientA.seat);
+        QVERIFY(extraPointer != nullptr);
+        clientA.pump(comp);
+        wl_pointer_release(extraPointer);
+        clientA.pump(comp);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(55.0),
+                                        wl_fixed_from_double(45.0), serialFrameIso);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 155.0);
+        QCOMPARE(comp.input().pointerY(), 145.0);
+
+        // 2d. Custom wl_surface.set_input_region: reject inside surface bounds but outside input region.
+        wl_region* customInput = wl_compositor_create_region(clientA.compositor);
+        wl_region_add(customInput, 0, 0, 100, 100);
+        wl_surface_set_input_region(winA1.surface, customInput);
+        wl_region_destroy(customInput);
+        wl_surface_commit(winA1.surface);
+        clientA.pump(comp);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(150.0),
+                                        wl_fixed_from_double(120.0), serialFrameIso);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 155.0);
+        QCOMPARE(comp.input().pointerY(), 145.0);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(50.0),
+                                        wl_fixed_from_double(50.0), serialFrameIso);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 150.0);
+        QCOMPARE(comp.input().pointerY(), 150.0);
+        // Restore full input region.
+        wl_surface_set_input_region(winA1.surface, nullptr);
+        wl_surface_commit(winA1.surface);
+        clientA.pump(comp);
+
+        // 2e. Occluded target coordinate rejection when another view overlaps the focused surface.
+        comp.setViewGeometry(viewB, RectI{200, 100, 200, 150});
+        comp.raiseView(viewB);
+        comp.injectPointerMotionAbsolute(22, 120.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        clientB.pump(comp);
+        QCOMPARE(clientA.enteredSurface, winA1.surface);
+        const std::uint32_t serialOccluded = clientA.lastEnterSerial;
+        // (150, 50) in winA1 maps to global (250, 150), which is covered by viewB.
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(150.0),
+                                        wl_fixed_from_double(50.0), serialOccluded);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 120.0);
+        QCOMPARE(comp.input().pointerY(), 120.0);
+        // Restore viewB position.
+        comp.setViewGeometry(viewB, RectI{600, 100, 200, 150});
+
+        // 3. Valid warp during an implicit pointer grab (mouse button held).
+        comp.injectPointerMotionAbsolute(3, 120.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        clientB.pump(comp);
+        QCOMPARE(clientA.enteredSurface, winA1.surface);
+        const std::uint32_t serialA1Grab = clientA.lastEnterSerial;
+
+        comp.injectPointerButton(4, 272 /* BTN_LEFT */, true);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        QVERIFY(!comp.input().pressedButtons().empty());
+
+        clientA.resetEventCounters();
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(40.0),
+                                        wl_fixed_from_double(60.0), serialA1Grab);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 140.0);
+        QCOMPARE(comp.input().pointerY(), 160.0);
+        QVERIFY(clientA.frameCount >= 1);
+
+        comp.injectPointerButton(5, 272 /* BTN_LEFT */, false);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        QVERIFY(comp.input().pressedButtons().empty());
+
+        // 4. Valid warp using an enter serial from another surface of the SAME client.
+        comp.injectPointerMotionAbsolute(6, 370.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        QCOMPARE(clientA.enteredSurface, winA2.surface);
+        const std::uint32_t serialA2 = clientA.lastEnterSerial;
+        QVERIFY(serialA2 != serialA1Grab);
+
+        clientA.resetEventCounters();
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(110.0),
+                                        wl_fixed_from_double(50.0), serialA1Grab);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 460.0);
+        QCOMPARE(comp.input().pointerY(), 150.0);
+        QVERIFY(clientA.frameCount >= 1);
+
+        // 5a. Reject warp targeting unfocused surface of same client or different client.
+        clientA.resetEventCounters();
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA1.surface, clientA.pointer, wl_fixed_from_double(20.0),
+                                        wl_fixed_from_double(20.0), serialA2);
+        wp_pointer_warp_v1_warp_pointer(clientB.warpMgr, winB.surface, clientB.pointer, wl_fixed_from_double(20.0),
+                                        wl_fixed_from_double(20.0), serialB);
+        clientA.pump(comp);
+        clientB.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(wl_display_get_error(clientB.display), 0);
+        QCOMPARE(comp.input().pointerX(), 460.0);
+        QCOMPARE(comp.input().pointerY(), 150.0);
+        QCOMPARE(clientA.warpCount, 0);
+        QCOMPARE(clientA.motionCount, 0);
+
+        // 5b. Reject wrong serial.
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(25.0),
+                                        wl_fixed_from_double(25.0), serialA2 + 999u);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(25.0),
+                                        wl_fixed_from_double(25.0), 0u);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 460.0);
+        QCOMPARE(comp.input().pointerY(), 150.0);
+
+        // 5c. Reject stale enter serial after focus left clientA and returned.
+        comp.injectPointerMotionAbsolute(7, 620.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        clientB.pump(comp);
+        comp.injectPointerMotionAbsolute(8, 370.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        clientB.pump(comp);
+        const std::uint32_t serialA2Fresh = clientA.lastEnterSerial;
+        QVERIFY(serialA2Fresh != serialA2);
+
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(30.0),
+                                        wl_fixed_from_double(30.0), serialA2);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(30.0),
+                                        wl_fixed_from_double(30.0), serialA1Grab);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 370.0);
+        QCOMPARE(comp.input().pointerY(), 120.0);
+
+        // 5d. Reject out-of-bounds coordinates (negative, == width/height, > width/height).
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(-1.0),
+                                        wl_fixed_from_double(10.0), serialA2Fresh);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(10.0),
+                                        wl_fixed_from_double(-0.5), serialA2Fresh);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(200.0),
+                                        wl_fixed_from_double(10.0), serialA2Fresh);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(10.0),
+                                        wl_fixed_from_double(150.0), serialA2Fresh);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(500.0),
+                                        wl_fixed_from_double(500.0), serialA2Fresh);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 370.0);
+        QCOMPARE(comp.input().pointerY(), 120.0);
+
+        // 5e. Reject warp when no surface has pointer focus.
+        comp.injectPointerMotionAbsolute(9, 10.0, 10.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        QVERIFY(!comp.input().pointerFocus().isValid());
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(10.0),
+                                        wl_fixed_from_double(10.0), serialA2Fresh);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 10.0);
+        QCOMPARE(comp.input().pointerY(), 10.0);
+
+        // 5f. Reject warp on unmapped surface and on mismatched client/pointer resources.
+        comp.injectPointerMotionAbsolute(10, 370.0, 120.0);
+        comp.injectPointerFrame();
+        clientA.pump(comp);
+        const std::uint32_t serialBeforeUnmap = clientA.lastEnterSerial;
+        const SurfaceId focusedA2 = comp.input().pointerFocus();
+        QVERIFY(focusedA2.isValid());
+        const ViewHot* const vhB = comp.views().hot(viewB);
+        QVERIFY(vhB != nullptr);
+        wl_resource* const surfA2Res = comp.surfaces().cold(focusedA2)->resource;
+        wl_resource* const surfBRes = comp.surfaces().cold(vhB->surface)->resource;
+        QVERIFY(surfA2Res != nullptr);
+        QVERIFY(surfBRes != nullptr);
+        wl_client* const cliA = wl_resource_get_client(surfA2Res);
+        wl_client* const cliB = wl_resource_get_client(surfBRes);
+        QVERIFY(cliA != cliB);
+        // Mismatched client, same-client non-pointer resource, and non-finite coordinates all reject cleanly.
+        QVERIFY(!comp.warpPointerForClient(cliB, surfA2Res, surfBRes, 50.0, 50.0, serialBeforeUnmap));
+        QVERIFY(!comp.warpPointerForClient(cliA, surfA2Res, surfBRes, 50.0, 50.0, serialBeforeUnmap));
+        QVERIFY(!comp.warpPointerForClient(cliA, surfA2Res, surfA2Res, 50.0, 50.0, serialBeforeUnmap));
+        QVERIFY(!comp.warpPointerForClient(cliA, surfA2Res, surfA2Res, std::numeric_limits<double>::quiet_NaN(), 50.0,
+                                           serialBeforeUnmap));
+        QCOMPARE(comp.input().pointerX(), 370.0);
+        QCOMPARE(comp.input().pointerY(), 120.0);
+
+        wl_surface_attach(winA2.surface, nullptr, 0, 0);
+        wl_surface_commit(winA2.surface);
+        clientA.pump(comp);
+        wp_pointer_warp_v1_warp_pointer(clientA.warpMgr, winA2.surface, clientA.pointer, wl_fixed_from_double(40.0),
+                                        wl_fixed_from_double(40.0), serialBeforeUnmap);
+        clientA.pump(comp);
+        QCOMPARE(wl_display_get_error(clientA.display), 0);
+        QCOMPARE(comp.input().pointerX(), 370.0);
+        QCOMPARE(comp.input().pointerY(), 120.0);
+
+        // 6. Abrupt client disconnect with bound wp_pointer_warp_v1 and Compositor::shutdown() with active binding.
+        // Shut down clientA's socket before proxy teardown so the server observes an abrupt disconnect
+        // with wp_pointer_warp_v1 still bound, while client-side proxies still free cleanly.
+        ::shutdown(wl_display_get_fd(clientA.display), SHUT_RDWR);
+        winA1.destroy();
+        winA2.destroy();
+        clientA.destroy();
+
+        comp.display().dispatchPending(5);
+        comp.injectPointerMotionAbsolute(11, 620.0, 120.0);
+        comp.injectPointerFrame();
+        clientB.pump(comp);
+        const std::uint32_t serialBAfterDisconnect = clientB.lastEnterSerial;
+        wp_pointer_warp_v1_warp_pointer(clientB.warpMgr, winB.surface, clientB.pointer, wl_fixed_from_double(55.0),
+                                        wl_fixed_from_double(65.0), serialBAfterDisconnect);
+        clientB.pump(comp);
+        QCOMPARE(wl_display_get_error(clientB.display), 0);
+        QCOMPARE(comp.input().pointerX(), 655.0);
+        QCOMPARE(comp.input().pointerY(), 165.0);
+
+        // Shut down compositor while clientB still holds a live bound wp_pointer_warp_v1 resource.
+        comp.shutdown();
+
+        // 7. Negative-origin multi-output warping and clamping consistency.
+        {
+            std::vector<OutputSpec> negSpecs;
+            negSpecs.push_back(*parseOutputSpec("1280x720@1+-1280,0"));
+            negSpecs.push_back(*parseOutputSpec("1280x720@1+0,0"));
+
+            Compositor negComp;
+            QVERIFY(negComp.init(std::make_unique<HeadlessBackend>(negSpecs)));
+            auto shutdownNeg = qScopeGuard([&]() {
+                negComp.shutdown();
+            });
+            const std::string negSock = negComp.display().socketName();
+            QVERIFY(!negSock.empty());
+
+            WarpClient negClient;
+            WarpWindow negWin;
+            auto cleanupNeg = qScopeGuard([&]() {
+                negWin.destroy();
+                negClient.destroy();
+            });
+            QVERIFY(negClient.connect(negSock, negComp, WlSeatGlobal::SeatVersion));
+            QVERIFY(negClient.createToplevel(negWin, negComp, 200, 150));
+
+            const std::vector<ViewId> negViews = negComp.views().ids();
+            QCOMPARE(negViews.size(), std::size_t{1});
+            negComp.setViewGeometry(negViews[0], RectI{-500, 100, 200, 150});
+
+            negComp.injectPointerMotionAbsolute(1, -480.0, 120.0);
+            negComp.injectPointerFrame();
+            negClient.pump(negComp);
+            QCOMPARE(negClient.enteredSurface, negWin.surface);
+            const std::uint32_t negSerial = negClient.lastEnterSerial;
+
+            negClient.resetEventCounters();
+            wp_pointer_warp_v1_warp_pointer(negClient.warpMgr, negWin.surface, negClient.pointer,
+                                            wl_fixed_from_double(50.0), wl_fixed_from_double(60.0), negSerial);
+            negClient.pump(negComp);
+            QCOMPARE(wl_display_get_error(negClient.display), 0);
+            QCOMPARE(negComp.input().pointerX(), -450.0);
+            QCOMPARE(negComp.input().pointerY(), 160.0);
+
+            // Position window straddling the left edge of the negative-origin output (-1330..-1130)
+            // so a requested local x=10 (global -1320) clamps to -1280 (local x=50).
+            negComp.setViewGeometry(negViews[0], RectI{-1330, 100, 200, 150});
+            negClient.resetEventCounters();
+            wp_pointer_warp_v1_warp_pointer(negClient.warpMgr, negWin.surface, negClient.pointer,
+                                            wl_fixed_from_double(10.0), wl_fixed_from_double(40.0), negSerial);
+            negClient.pump(negComp);
+            QCOMPARE(wl_display_get_error(negClient.display), 0);
+            QCOMPARE(negComp.input().pointerX(), -1280.0);
+            QCOMPARE(negComp.input().pointerY(), 140.0);
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+            if (negClient.boundSeatVersion >= WL_POINTER_WARP_SINCE_VERSION) {
+                QCOMPARE(negClient.warpCount, 1);
+                QCOMPARE(negClient.lastWarpX, 50.0);
+                QCOMPARE(negClient.lastWarpY, 40.0);
+            }
+#endif
         }
 #endif
     }

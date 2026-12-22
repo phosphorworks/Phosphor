@@ -152,6 +152,7 @@ void WlSeatGlobal::clearBindings()
     m_lastButtonClient = nullptr;
     m_lastButtonSurface = {};
     m_lastButtonCode = 0;
+    clearPointerFocusEnterSerials();
 }
 
 bool WlSeatGlobal::isPrivilegedGlobal(const wl_global* global) const noexcept
@@ -347,6 +348,31 @@ void WlSeatGlobal::sendModifiers(const XkbModifierWireState& mods)
     }
 }
 
+void WlSeatGlobal::recordPointerFocusEnterSerial(wl_client* client, std::uint32_t serial) noexcept
+{
+    if (!client) {
+        return;
+    }
+    if (m_pointerFocusSerialClient != client) {
+        m_pointerFocusSerialClient = client;
+        m_pointerFocusEnterSerialCount = 0;
+        m_pointerFocusEnterSerialNext = 0;
+    }
+    m_pointerFocusEnterSerials[m_pointerFocusEnterSerialNext] = serial;
+    m_pointerFocusEnterSerialNext =
+        static_cast<std::uint8_t>((m_pointerFocusEnterSerialNext + 1u) % MaxPointerFocusEnterSerials);
+    if (m_pointerFocusEnterSerialCount < MaxPointerFocusEnterSerials) {
+        ++m_pointerFocusEnterSerialCount;
+    }
+}
+
+void WlSeatGlobal::clearPointerFocusEnterSerials() noexcept
+{
+    m_pointerFocusSerialClient = nullptr;
+    m_pointerFocusEnterSerialCount = 0;
+    m_pointerFocusEnterSerialNext = 0;
+}
+
 void WlSeatGlobal::sendPointerEnterToClient(wl_client* client, wl_resource* surfaceRes, double localX, double localY,
                                             std::uint32_t serial)
 {
@@ -355,6 +381,7 @@ void WlSeatGlobal::sendPointerEnterToClient(wl_client* client, wl_resource* surf
     }
     const wl_fixed_t fx = wl_fixed_from_double(localX);
     const wl_fixed_t fy = wl_fixed_from_double(localY);
+    bool delivered = false;
     for (auto& [res, binding] : m_pointerBindings) {
         if (binding && binding->client == client) {
             binding->hasEnterSerial = true;
@@ -363,7 +390,11 @@ void WlSeatGlobal::sendPointerEnterToClient(wl_client* client, wl_resource* surf
             if (wl_resource_get_version(res) >= WL_POINTER_FRAME_SINCE_VERSION) {
                 wl_pointer_send_frame(res);
             }
+            delivered = true;
         }
+    }
+    if (delivered) {
+        recordPointerFocusEnterSerial(client, serial);
     }
 }
 
@@ -409,6 +440,10 @@ void WlSeatGlobal::setPointerFocus(SurfaceId surfaceId, double localX, double lo
     wl_client* newClient = nullptr;
     if (surfaceId.isValid()) {
         if (wl_resource* newRes = surfaceResource(surfaceId)) {
+            newClient = wl_resource_get_client(newRes);
+            if (newClient != m_pointerFocusSerialClient) {
+                clearPointerFocusEnterSerials();
+            }
             double wireX = localX;
             double wireY = localY;
             if (const SurfaceHot* const sh = m_compositor->surfaces().hot(surfaceId);
@@ -416,10 +451,13 @@ void WlSeatGlobal::setPointerFocus(SurfaceId surfaceId, double localX, double lo
                 wireX *= sh->committed.xwaylandScale;
                 wireY *= sh->committed.xwaylandScale;
             }
-            newClient = wl_resource_get_client(newRes);
             const std::uint32_t enterSerial = m_compositor->display().nextSerial();
             sendPointerEnterToClient(newClient, newRes, wireX, wireY, enterSerial);
+        } else {
+            clearPointerFocusEnterSerials();
         }
+    } else {
+        clearPointerFocusEnterSerials();
     }
 
     if (!surfaceId.isValid() || oldClient != newClient) {
@@ -480,6 +518,7 @@ void WlSeatGlobal::sendPointerWarp(double localX, double localY)
     }
     const wl_fixed_t fx = wl_fixed_from_double(wireX);
     const wl_fixed_t fy = wl_fixed_from_double(wireY);
+    const auto timeMs = static_cast<std::uint32_t>(m_compositor->currentMonotonicNs() / 1'000'000ULL);
     for (auto& [res, binding] : m_pointerBindings) {
         if (!binding || binding->client != client) {
             continue;
@@ -492,7 +531,7 @@ void WlSeatGlobal::sendPointerWarp(double localX, double localY)
             continue;
         }
 #endif
-        wl_pointer_send_motion(res, 0, fx, fy);
+        wl_pointer_send_motion(res, timeMs, fx, fy);
         if (ver >= WL_POINTER_FRAME_SINCE_VERSION) {
             wl_pointer_send_frame(res);
         }
@@ -581,6 +620,24 @@ bool WlSeatGlobal::matchesLastButtonPress(wl_client* client, std::uint32_t seria
         *outButton = m_lastButtonCode;
     }
     return true;
+}
+
+bool WlSeatGlobal::matchesPointerWarpSerial(wl_resource* pointerRes, wl_client* client,
+                                            std::uint32_t serial) const noexcept
+{
+    if (!pointerRes || !client || m_pointerFocusSerialClient != client) {
+        return false;
+    }
+    const auto it = m_pointerBindings.find(pointerRes);
+    if (it == m_pointerBindings.end() || !it->second || it->second->client != client) {
+        return false;
+    }
+    for (std::uint8_t i = 0; i < m_pointerFocusEnterSerialCount; ++i) {
+        if (m_pointerFocusEnterSerials[i] == serial) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void WlSeatGlobal::sendPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value)
@@ -1094,7 +1151,10 @@ void WlSeatGlobal::seatGetPointer(wl_client* client, wl_resource* resource, std:
                     csBind->pointerBinding = nullptr;
                 }
             }
-            if (bind->owner->m_hasLastButtonPress && bind->owner->m_lastButtonClient == bind->client) {
+            const bool trackButtonClient =
+                bind->owner->m_hasLastButtonPress && bind->owner->m_lastButtonClient == bind->client;
+            const bool trackFocusClient = bind->owner->m_pointerFocusSerialClient == bind->client;
+            if (trackButtonClient || trackFocusClient) {
                 bool otherPointerForClient = false;
                 for (const auto& [otherRes, otherBind] : bind->owner->m_pointerBindings) {
                     if (otherRes != r && otherBind && otherBind->client == bind->client) {
@@ -1103,11 +1163,16 @@ void WlSeatGlobal::seatGetPointer(wl_client* client, wl_resource* resource, std:
                     }
                 }
                 if (!otherPointerForClient) {
-                    bind->owner->m_hasLastButtonPress = false;
-                    bind->owner->m_lastButtonSerial = 0;
-                    bind->owner->m_lastButtonClient = nullptr;
-                    bind->owner->m_lastButtonSurface = {};
-                    bind->owner->m_lastButtonCode = 0;
+                    if (trackButtonClient) {
+                        bind->owner->m_hasLastButtonPress = false;
+                        bind->owner->m_lastButtonSerial = 0;
+                        bind->owner->m_lastButtonClient = nullptr;
+                        bind->owner->m_lastButtonSurface = {};
+                        bind->owner->m_lastButtonCode = 0;
+                    }
+                    if (trackFocusClient) {
+                        bind->owner->clearPointerFocusEnterSerials();
+                    }
                 }
             }
             bind->owner->m_pointerBindings.erase(r);
@@ -1132,6 +1197,7 @@ void WlSeatGlobal::seatGetPointer(wl_client* client, wl_resource* resource, std:
             if (wl_resource_get_version(ptrRes) >= WL_POINTER_FRAME_SINCE_VERSION) {
                 wl_pointer_send_frame(ptrRes);
             }
+            self->recordPointerFocusEnterSerial(client, serial);
         }
     }
 }

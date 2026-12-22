@@ -239,6 +239,8 @@ add_library(phosphor_core STATIC
     src/wayland/wpcolormanagement.cpp
     src/wayland/WpColorRepresentation.h
     src/wayland/wpcolorrepresentation.cpp
+    src/wayland/WpPointerWarp.h
+    src/wayland/wppointerwarp.cpp
     src/wayland/WpTearingControl.h
     src/wayland/wptearingcontrol.cpp
     src/wayland/WlSecurityContext.h
@@ -399,6 +401,12 @@ set(PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-t
 if(EXISTS "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}")
     phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml" "xdg-toplevel-tag-v1")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG=1)
+endif()
+
+set(PHOSPHOR_POINTER_WARP_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/pointer-warp/pointer-warp-v1.xml")
+if(EXISTS "${PHOSPHOR_POINTER_WARP_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/pointer-warp/pointer-warp-v1.xml" "pointer-warp-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_WP_POINTER_WARP=1)
 endif()
 
 target_include_directories(phosphor_core

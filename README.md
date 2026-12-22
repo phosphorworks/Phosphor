@@ -22,9 +22,10 @@ structure-of-arrays tables, index-array scene trees, and per-frame arena allocat
   `--vulkan-validation` or `PHOSPHOR_VULKAN_VALIDATION=1`.
 - Core shell and output protocols: `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, `wl_output` v4,
   `zxdg_output_manager_v1` v3, and `xdg_wm_base` v6.
-- Seat and input protocols: `wl_seat` v9, relative pointer, pointer constraints, pointer gestures
-  (`zwp_pointer_gestures_v1` v3), drawing tablets (`zwp_tablet_manager_v2` v1), cursor shape, keyboard shortcut
-  inhibit, and privileged virtual input (`zwp_virtual_keyboard_manager_v1` v1, `zwlr_virtual_pointer_manager_v1` v2).
+- Seat and input protocols: `wl_seat` v9, relative pointer, pointer constraints, pointer warp (`wp_pointer_warp_v1` v1),
+  pointer gestures (`zwp_pointer_gestures_v1` v3), drawing tablets (`zwp_tablet_manager_v2` v1), cursor shape, keyboard
+  shortcut inhibit, and privileged virtual input (`zwp_virtual_keyboard_manager_v1` v1,
+  `zwlr_virtual_pointer_manager_v1` v2).
 - Input and binds: `xkbcommon` keymaps and repeat configuration, touchpad and tablet device configuration,
   click/follow-mouse/sloppy focus policies, `PhosphorShortcuts::IBackend` integration, user command binds, and host
   seat forwarding in nested mode.

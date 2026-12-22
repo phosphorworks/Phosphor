@@ -9,6 +9,7 @@
 
 #include <wayland-server-core.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -70,6 +71,11 @@ public:
     /// Returns true if @p serial matches the last pointer button press sent to @p client.
     [[nodiscard]] bool matchesLastButtonPress(wl_client* client, std::uint32_t serial,
                                               std::uint32_t* outButton = nullptr) const noexcept;
+
+    /// Returns true if @p pointerRes belongs to this seat for @p client and @p serial matches
+    /// an enter serial delivered to @p client during its current pointer focus.
+    [[nodiscard]] bool matchesPointerWarpSerial(wl_resource* pointerRes, wl_client* client,
+                                                std::uint32_t serial) const noexcept;
 
     // ── Pointer constraints & shortcut inhibitors ────────────────────────
     [[nodiscard]] bool isPointerLocked() const noexcept;
@@ -158,6 +164,8 @@ private:
     void sendKeyboardEnterToClient(wl_client* client, wl_resource* surfaceRes, std::uint32_t serial);
     void sendPointerEnterToClient(wl_client* client, wl_resource* surfaceRes, double localX, double localY,
                                   std::uint32_t serial);
+    void recordPointerFocusEnterSerial(wl_client* client, std::uint32_t serial) noexcept;
+    void clearPointerFocusEnterSerials() noexcept;
     [[nodiscard]] bool constraintContainsPointer(const ConstraintBinding& c, double globalX,
                                                  double globalY) const noexcept;
     void activateConstraintForFocus(SurfaceId pointerFocus);
@@ -279,6 +287,12 @@ private:
     wl_client* m_lastButtonClient = nullptr;
     SurfaceId m_lastButtonSurface;
     std::uint32_t m_lastButtonCode = 0;
+
+    static constexpr std::size_t MaxPointerFocusEnterSerials = 16;
+    wl_client* m_pointerFocusSerialClient = nullptr;
+    std::array<std::uint32_t, MaxPointerFocusEnterSerials> m_pointerFocusEnterSerials{};
+    std::uint8_t m_pointerFocusEnterSerialCount = 0;
+    std::uint8_t m_pointerFocusEnterSerialNext = 0;
 };
 
 } // namespace Phosphor

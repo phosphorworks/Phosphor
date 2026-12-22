@@ -33,6 +33,7 @@
 #include <wayland/TextInputMethod.h>
 #include <wayland/WpColorManagement.h>
 #include <wayland/WpColorRepresentation.h>
+#include <wayland/WpPointerWarp.h>
 #include <wayland/WpTearingControl.h>
 #include <wayland/WlAlphaModifier.h>
 #include <wayland/WlCommitTiming.h>
@@ -877,11 +878,12 @@ struct OverlayInputHooks
                   std::uint32_t mods, std::string_view utf8Text, bool pressed) = nullptr;
 };
 
-/// Plain function-pointer observer for pointer motion, button, and output-removal events (no QObject in core).
+/// Plain function-pointer observer for pointer motion, warp, button, and output-removal events (no QObject in core).
 struct PointerObserver
 {
     void* userData = nullptr;
     void (*onPointerMotion)(void* userData, std::uint32_t timeMs, double globalX, double globalY) = nullptr;
+    void (*onPointerWarp)(void* userData, double globalX, double globalY) = nullptr;
     void (*onPointerButton)(void* userData, std::uint32_t timeMs, std::uint32_t button, bool pressed, double globalX,
                             double globalY) = nullptr;
     void (*onOutputRemoved)(void* userData, OutputId outputId) = nullptr;
@@ -1709,6 +1711,9 @@ public:
                                    std::uint32_t mode);
 
     void syncSoftwareCursorPosition() noexcept;
+    /// Warp the pointer to a surface-local coordinate requested by @p client via wp_pointer_warp_v1.
+    [[nodiscard]] bool warpPointerForClient(wl_client* client, wl_resource* surfaceRes, wl_resource* pointerRes,
+                                            double surfaceX, double surfaceY, std::uint32_t serial);
     /// Forward nested pointer lock/confine transitions to the active backend.
     void notifyHostPointerConstraint(HostPointerConstraint constraint);
     [[nodiscard]] PointerCursorState effectiveCursorState() const noexcept;
@@ -2947,6 +2952,7 @@ private:
     ExtImageCopyCaptureGlobal m_extImageCopyCapture;
     WpColorManagementGlobal m_wpColorManagement;
     WpColorRepresentationGlobal m_wpColorRepresentation;
+    WpPointerWarpGlobal m_wpPointerWarp;
     WpTearingControlGlobal m_wpTearingControl;
     WlSecurityContextGlobal m_wlSecurityContext;
     ExtIdleGlobal m_extIdle;
