@@ -63,6 +63,7 @@
 #include <wayland/XdgDialog.h>
 #include <wayland/XdgForeign.h>
 #include <wayland/XdgShell.h>
+#include <wayland/XdgSystemBell.h>
 #include <wayland/XdgToplevelIcon.h>
 #include <wayland/XdgToplevelTag.h>
 #include <wayland/XwaylandShell.h>
@@ -800,6 +801,24 @@ struct SessionObserver
     void (*onSessionLockedChanged)(void* userData, bool locked) = nullptr;
 };
 
+/// Accepted system bell request metadata (xdg_system_bell_v1, workspace#188).
+struct SystemBellEvent
+{
+    ViewId viewId;
+    std::string windowId;
+    std::string appId;
+    std::string title;
+    std::string outputName;
+    std::uint64_t timestampMs = 0;
+};
+
+/// Plain function-pointer observer for system bell notifications (no QObject in core).
+struct SystemBellObserver
+{
+    void* userData = nullptr;
+    void (*onSystemBell)(void* userData, const SystemBellEvent& event) = nullptr;
+};
+
 /// Plain function-pointer observer for placement, workspace, and IPC boundaries (no QObject in core).
 struct PlacementObserver
 {
@@ -1007,6 +1026,11 @@ public:
     void setSessionObserver(const SessionObserver& observer) noexcept
     {
         m_sessionObserver = observer;
+    }
+
+    void setSystemBellObserver(const SystemBellObserver& observer) noexcept
+    {
+        m_systemBellObserver = observer;
     }
 
     void setEffectsObserver(const EffectsObserver& observer) noexcept
@@ -2417,6 +2441,7 @@ public:
     void setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon);
     void setToplevelTag(XdgToplevelId toplevelId, std::string_view tag);
     void setToplevelDescription(XdgToplevelId toplevelId, std::string_view description);
+    void handleSystemBell(SurfaceId surfaceId);
     void setForeignParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel);
     void clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId expectedParent);
 
@@ -2435,6 +2460,14 @@ public:
     [[nodiscard]] XdgToplevelTagGlobal& xdgToplevelTag() noexcept
     {
         return m_xdgToplevelTag;
+    }
+    [[nodiscard]] XdgSystemBellGlobal& xdgSystemBell() noexcept
+    {
+        return m_xdgSystemBell;
+    }
+    [[nodiscard]] const XdgSystemBellGlobal& xdgSystemBell() const noexcept
+    {
+        return m_xdgSystemBell;
     }
     [[nodiscard]] XdgForeignGlobal& xdgForeign() noexcept
     {
@@ -2907,6 +2940,7 @@ private:
     XdgDialogGlobal m_xdgDialog;
     XdgToplevelIconGlobal m_xdgToplevelIcon;
     XdgToplevelTagGlobal m_xdgToplevelTag;
+    XdgSystemBellGlobal m_xdgSystemBell;
     XdgForeignGlobal m_xdgForeign;
     struct DeferredScanoutRelease
     {
@@ -3034,6 +3068,7 @@ private:
     std::unordered_map<std::uint32_t, std::uint32_t> m_padToTabletId;
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};
+    SystemBellObserver m_systemBellObserver{};
     EffectsObserver m_effectsObserver{};
     [[nodiscard]] float activePointerScrollFactor() const noexcept;
     std::uint64_t startMotionTrack(OutputId outputId, MotionEventKind kind, std::uint32_t durationMs,

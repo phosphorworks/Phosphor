@@ -192,8 +192,8 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
         || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
         || !m_xdgDecoration.init(this, dpy) || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy)
-        || !m_xdgToplevelTag.init(*this, dpy) || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy)
-        || !m_wpPointerWarp.init(this, dpy) || !m_textInputMethod.init(this, dpy)
+        || !m_xdgToplevelTag.init(*this, dpy) || !m_xdgSystemBell.init(*this, dpy) || !m_xdgForeign.init(*this, dpy)
+        || !m_wlSeat.init(*this, dpy) || !m_wpPointerWarp.init(this, dpy) || !m_textInputMethod.init(this, dpy)
         || !m_wlPointerGestures.init(*this, dpy) || !m_wlTabletV2.init(*this, dpy) || !m_wlDmabuf.init(this, dpy)
         || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy)
         || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy)
@@ -322,6 +322,7 @@ void Compositor::shutdown()
     m_imageCaptureHooks = ImageCaptureHooks{};
     m_displayPolicyObserver = DisplayPolicyObserver{};
     m_accessibilityObserver = AccessibilityObserver{};
+    m_systemBellObserver = SystemBellObserver{};
     m_scriptingObserver = ScriptingObserver{};
     m_bindActionHooks = BindActionHooks{};
     m_vrrMode = VrrMode::Off;
@@ -368,6 +369,7 @@ void Compositor::shutdown()
     m_textInputMethod.destroy();
     m_wlSeat.destroy();
     m_xdgForeign.destroy();
+    m_xdgSystemBell.destroy();
     m_xdgToplevelTag.destroy();
     m_xdgToplevelIcon.destroy();
     m_xdgDialog.destroy();
@@ -419,6 +421,7 @@ void Compositor::shutdown()
     m_bufferPendingReleaseCallbacks.clear();
     m_outputScanoutStates = {};
     m_xdgForeign.clearBindings();
+    m_xdgSystemBell.clearBindings();
     m_xdgToplevelTag.clearBindings();
     m_xdgToplevelIcon.clearBindings();
     m_xdgDialog.clearBindings();
@@ -15330,6 +15333,68 @@ void Compositor::setToplevelDescription(XdgToplevelId toplevelId, std::string_vi
     }
     if (changed) {
         notifyViewMetadataChanged(tl->view);
+    }
+}
+
+void Compositor::handleSystemBell(SurfaceId surfaceId)
+{
+    SystemBellEvent event;
+    event.timestampMs = currentMonotonicNs() / 1'000'000ULL;
+
+    if (surfaceId.isValid()) {
+        ViewId viewId;
+        SurfaceId cur = surfaceId;
+        for (int depth = 0; depth < 32 && cur.isValid(); ++depth) {
+            viewId = viewIdFromSurface(cur);
+            if (viewId.isValid()) {
+                break;
+            }
+            const SurfaceHot* const sh = m_surfaces.hot(cur);
+            if (!sh) {
+                break;
+            }
+            if (sh->subsurface.isValid()) {
+                const SubsurfaceHot* const sub = m_subsurfaces.hot(sh->subsurface);
+                cur = sub ? sub->parentSurface : SurfaceId{};
+            } else if (sh->xdgSurface.isValid()) {
+                const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(sh->xdgSurface);
+                if (!xdg || !xdg->popup.isValid()) {
+                    break;
+                }
+                const XdgPopupHot* const popup = m_xdgPopups.hot(xdg->popup);
+                if (!popup || !popup->parentXdgSurface.isValid()) {
+                    break;
+                }
+                const XdgSurfaceHot* const parentXdg = m_xdgSurfaces.hot(popup->parentXdgSurface);
+                cur = parentXdg ? parentXdg->surface : SurfaceId{};
+            } else {
+                break;
+            }
+        }
+
+        if (viewId.isValid()) {
+            event.viewId = viewId;
+            if (const ViewCold* const vc = m_views.cold(viewId)) {
+                event.windowId = vc->stableId.empty() ? std::to_string(viewId.raw) : vc->stableId;
+                event.appId = vc->appId;
+                event.title = vc->title;
+            }
+            if (const ViewHot* const vh = m_views.hot(viewId)) {
+                if (const OutputCold* const oc = m_outputs.cold(vh->output)) {
+                    event.outputName = oc->name;
+                }
+            }
+        }
+        if (event.outputName.empty()) {
+            const OutputId prefOut = preferredOutputForSurface(surfaceId);
+            if (const OutputCold* const oc = m_outputs.cold(prefOut)) {
+                event.outputName = oc->name;
+            }
+        }
+    }
+
+    if (m_systemBellObserver.onSystemBell) {
+        m_systemBellObserver.onSystemBell(m_systemBellObserver.userData, event);
     }
 }
 

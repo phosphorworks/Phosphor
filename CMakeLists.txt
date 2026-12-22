@@ -275,6 +275,8 @@ add_library(phosphor_core STATIC
     src/wayland/xdgtoplevelicon.cpp
     src/wayland/XdgToplevelTag.h
     src/wayland/xdgtopleveltag.cpp
+    src/wayland/XdgSystemBell.h
+    src/wayland/xdgsystembell.cpp
     src/wayland/XdgForeign.h
     src/wayland/xdgforeign.cpp
     src/wayland/XwaylandShell.h
@@ -407,6 +409,12 @@ set(PHOSPHOR_POINTER_WARP_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/pointer-w
 if(EXISTS "${PHOSPHOR_POINTER_WARP_V1_XML}")
     phosphor_add_wayland_server_protocol(phosphor_core "staging/pointer-warp/pointer-warp-v1.xml" "pointer-warp-v1")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_WP_POINTER_WARP=1)
+endif()
+
+set(PHOSPHOR_XDG_SYSTEM_BELL_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-system-bell/xdg-system-bell-v1.xml")
+if(EXISTS "${PHOSPHOR_XDG_SYSTEM_BELL_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-system-bell/xdg-system-bell-v1.xml" "xdg-system-bell-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_XDG_SYSTEM_BELL=1)
 endif()
 
 target_include_directories(phosphor_core
