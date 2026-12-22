@@ -407,7 +407,7 @@ void XwaylandWm::updateOutputsAndRootProperties()
         if (!oh.enabled) {
             return;
         }
-        const RectI usable = !oh.usableArea.isEmpty() ? oh.usableArea : oh.logicalGeometry;
+        const RectI usable = oh.workArea();
         if (workBounds.isEmpty()) {
             workBounds = usable;
         } else {

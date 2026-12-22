@@ -31,8 +31,22 @@
 #include <PhosphorTiles/TilingState.h>
 #include <PhosphorZones/LayoutRegistry.h>
 
+// The protocol names a parameter "namespace", a C++ keyword.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
+#define namespace namespace_
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 #include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+#include "fifo-v1-client-protocol.h"
+#endif
 #include "xdg-dialog-v1-client-protocol.h"
 #include "xdg-foreign-unstable-v2-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -208,6 +222,14 @@ struct TestShmBuffer
     }
 };
 
+/// A wl_output of the test client, with the position that its geometry event gives.
+struct TestOutput
+{
+    wl_output* output = nullptr;
+    std::int32_t x = -1;
+    std::int32_t y = -1;
+};
+
 struct TestClient
 {
     wl_display* display = nullptr;
@@ -223,6 +245,11 @@ struct TestClient
     zxdg_exporter_v2* exporter = nullptr;
     zxdg_importer_v2* importer = nullptr;
     zxdg_decoration_manager_v1* decorationMgr = nullptr;
+    zwlr_layer_shell_v1* layerShell = nullptr;
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+    wp_fifo_manager_v1* fifoMgr = nullptr;
+#endif
+    std::vector<std::unique_ptr<TestOutput>> outputs;
 
     std::vector<std::int32_t> advertisedIconSizes;
     bool iconSizesDone = false;
@@ -308,6 +335,33 @@ struct TestClient
                     } else if (sv == zxdg_decoration_manager_v1_interface.name) {
                         self->decorationMgr = static_cast<zxdg_decoration_manager_v1*>(
                             wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1));
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+                    } else if (sv == wp_fifo_manager_v1_interface.name) {
+                        self->fifoMgr = static_cast<wp_fifo_manager_v1*>(
+                            wl_registry_bind(reg, name, &wp_fifo_manager_v1_interface, 1));
+#endif
+                    } else if (sv == zwlr_layer_shell_v1_interface.name) {
+                        self->layerShell = static_cast<zwlr_layer_shell_v1*>(
+                            wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1));
+                    } else if (sv == wl_output_interface.name) {
+                        static const wl_output_listener kOutputListener = {
+                            .geometry =
+                                [](void* data, wl_output*, std::int32_t x, std::int32_t y, std::int32_t, std::int32_t,
+                                   std::int32_t, const char*, const char*, std::int32_t) {
+                                    auto* out = static_cast<TestOutput*>(data);
+                                    out->x = x;
+                                    out->y = y;
+                                },
+                            .mode = [](void*, wl_output*, std::uint32_t, std::int32_t, std::int32_t, std::int32_t) { },
+                            .done = [](void*, wl_output*) { },
+                            .scale = [](void*, wl_output*, std::int32_t) { },
+                            .name = [](void*, wl_output*, const char*) { },
+                            .description = [](void*, wl_output*, const char*) { },
+                        };
+                        auto out = std::make_unique<TestOutput>();
+                        out->output = static_cast<wl_output*>(wl_registry_bind(reg, name, &wl_output_interface, 1));
+                        wl_output_add_listener(out->output, &kOutputListener, out.get());
+                        self->outputs.push_back(std::move(out));
                     }
                 },
             .global_remove = [](void*, wl_registry*, std::uint32_t) { },
@@ -348,6 +402,17 @@ struct TestClient
     {
         if (decorationMgr) {
             zxdg_decoration_manager_v1_destroy(decorationMgr);
+        }
+        if (layerShell) {
+            zwlr_layer_shell_v1_destroy(layerShell);
+        }
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        if (fifoMgr) {
+            wp_fifo_manager_v1_destroy(fifoMgr);
+        }
+#endif
+        for (const std::unique_ptr<TestOutput>& out : outputs) {
+            wl_output_destroy(out->output);
         }
         if (importer) {
             zxdg_importer_v2_destroy(importer);
@@ -400,11 +465,27 @@ struct TestToplevel
     std::int32_t lastConfigureHeight = 0;
     bool lastConfigureResizing = false;
     bool lastConfigureActivated = false;
+    bool lastConfigureMaximized = false;
+    bool lastConfigureFullscreen = false;
+    std::int32_t initialConfigureWidth = -1;
+    std::int32_t initialConfigureHeight = -1;
     bool closeReceived = false;
     int configureCount = 0;
 
     bool create(TestClient& client, Compositor& comp, const char* appId, const char* title, std::int32_t w,
                 std::int32_t h, const std::function<void(xdg_toplevel*)>& beforeInitialCommit = {})
+    {
+        if (!createUnmapped(client, comp, appId, title, beforeInitialCommit)) {
+            return false;
+        }
+        // Ack + attach buffer + commit -> mapped!
+        return commitSize(client, comp, w, h, lastConfigureSerial);
+    }
+
+    /// Creates the toplevel and makes the initial commit, but maps no buffer: the client has the initial
+    /// configure and can map at its size, as a Qt window does.
+    bool createUnmapped(TestClient& client, Compositor& comp, const char* appId, const char* title,
+                        const std::function<void(xdg_toplevel*)>& beforeInitialCommit = {})
     {
         surface = wl_compositor_create_surface(client.compositor);
         xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
@@ -430,10 +511,16 @@ struct TestToplevel
             .configure =
                 [](void* data, xdg_toplevel*, std::int32_t width, std::int32_t height, wl_array* states) {
                     auto* self = static_cast<TestToplevel*>(data);
+                    if (self->configureCount == 0) {
+                        self->initialConfigureWidth = width;
+                        self->initialConfigureHeight = height;
+                    }
                     self->lastConfigureWidth = width;
                     self->lastConfigureHeight = height;
                     self->lastConfigureResizing = false;
                     self->lastConfigureActivated = false;
+                    self->lastConfigureMaximized = false;
+                    self->lastConfigureFullscreen = false;
                     if (states) {
                         const auto* begin = static_cast<const std::uint32_t*>(states->data);
                         const auto* end = begin + (states->size / sizeof(std::uint32_t));
@@ -442,6 +529,10 @@ struct TestToplevel
                                 self->lastConfigureResizing = true;
                             } else if (*it == XDG_TOPLEVEL_STATE_ACTIVATED) {
                                 self->lastConfigureActivated = true;
+                            } else if (*it == XDG_TOPLEVEL_STATE_MAXIMIZED) {
+                                self->lastConfigureMaximized = true;
+                            } else if (*it == XDG_TOPLEVEL_STATE_FULLSCREEN) {
+                                self->lastConfigureFullscreen = true;
                             }
                         }
                     }
@@ -459,12 +550,7 @@ struct TestToplevel
         // Initial empty commit triggers initial configure.
         wl_surface_commit(surface);
         client.pump(comp);
-        if (configureCount == 0) {
-            return false;
-        }
-
-        // Ack + attach buffer + commit -> mapped!
-        return commitSize(client, comp, w, h, lastConfigureSerial);
+        return configureCount > 0;
     }
 
     bool commitSize(TestClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t ackSerial)
@@ -605,6 +691,214 @@ public:
 } // namespace Phase6Test
 
 using namespace Phase6Test;
+
+/// Two outputs and one client, for the cases where a toplevel asks for maximized or fullscreen. Each case opens
+/// one window and destroys it before the next. The helpers return false on a failure, so that each call is in a
+/// QVERIFY and the case stops there.
+struct StateFixture
+{
+    ScopedTestEnv env;
+    Compositor comp;
+    TestClient client;
+    OutputId firstOutput;
+    OutputId secondOutputId;
+    RectI firstArea;
+    RectI usable;
+    wl_output* firstWlOutput = nullptr;
+    wl_output* secondWlOutput = nullptr;
+    // A top panel on the first output, so that its work area is not the whole output.
+    wl_surface* panelSurface = nullptr;
+    zwlr_layer_surface_v1* panelLayer = nullptr;
+    TestShmBuffer panelBuffer;
+    std::uint32_t panelSerial = 0;
+    static constexpr std::int32_t kPanelHeight = 40;
+
+    ~StateFixture()
+    {
+        if (panelLayer) {
+            zwlr_layer_surface_v1_destroy(panelLayer);
+        }
+        if (panelSurface) {
+            wl_surface_destroy(panelSurface);
+        }
+        panelBuffer.destroy();
+    }
+
+    bool addPanel()
+    {
+        if (!client.layerShell) {
+            return false;
+        }
+        panelSurface = wl_compositor_create_surface(client.compositor);
+        panelLayer = zwlr_layer_shell_v1_get_layer_surface(client.layerShell, panelSurface, firstWlOutput,
+                                                           ZWLR_LAYER_SHELL_V1_LAYER_TOP, "panel");
+        static const zwlr_layer_surface_v1_listener kPanelListener = {
+            .configure =
+                [](void* data, zwlr_layer_surface_v1*, std::uint32_t serial, std::uint32_t, std::uint32_t) {
+                    static_cast<StateFixture*>(data)->panelSerial = serial;
+                },
+            .closed = [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(panelLayer, &kPanelListener, this);
+        zwlr_layer_surface_v1_set_anchor(panelLayer,
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                             | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_size(panelLayer, 0, kPanelHeight);
+        zwlr_layer_surface_v1_set_exclusive_zone(panelLayer, kPanelHeight);
+        wl_surface_commit(panelSurface);
+        client.pump(comp);
+        if (panelSerial == 0 || !panelBuffer.create(client.shm, 1280, kPanelHeight)) {
+            return false;
+        }
+        zwlr_layer_surface_v1_ack_configure(panelLayer, panelSerial);
+        wl_surface_attach(panelSurface, panelBuffer.buffer, 0, 0);
+        wl_surface_commit(panelSurface);
+        client.pump(comp);
+        return true;
+    }
+
+    bool init()
+    {
+        std::vector<OutputSpec> specs{
+            OutputSpec{.name = "OUT-1", .width = 1280, .height = 650, .x = 0, .y = 0, .hasExplicitPosition = true},
+            OutputSpec{.name = "OUT-2",
+                       .width = 1920,
+                       .height = 1080,
+                       .x = 1280,
+                       .y = 0,
+                       .scale = 1.5,
+                       .hasExplicitPosition = true,
+                       .hasExplicitScale = true},
+        };
+        if (!env.dir.isValid() || !comp.init(std::make_unique<HeadlessBackend>(std::move(specs)))
+            || comp.outputs().size() != 2 || !client.connect(comp.display().socketName(), comp)
+            || client.outputs.size() != 2) {
+            return false;
+        }
+        firstOutput = comp.outputs().ids().front();
+        secondOutputId = comp.outputs().ids().back();
+        firstArea = comp.outputs().hot(firstOutput)->logicalGeometry;
+        for (const std::unique_ptr<TestOutput>& out : client.outputs) {
+            (out->x == 1280 ? secondWlOutput : firstWlOutput) = out->output;
+        }
+        if (!firstWlOutput || !addPanel()) {
+            return false;
+        }
+        usable = comp.outputs().hot(firstOutput)->workArea();
+        if (usable != RectI{0, kPanelHeight, 1280, 650 - kPanelHeight}) {
+            return false;
+        }
+        // 1920x1080 at scale 1.5 is 1280x720 logical.
+        return firstArea == RectI{0, 0, 1280, 650}
+        && comp.outputs().hot(secondOutputId)->logicalGeometry == RectI{1280, 0, 1280, 720} && firstWlOutput
+            && secondWlOutput;
+    }
+
+    ViewId onlyViewId() const
+    {
+        return comp.stackingOrder().size() == 1 ? comp.stackingOrder().front() : ViewId{};
+    }
+
+    const ViewHot* onlyView() const
+    {
+        return comp.views().hot(onlyViewId());
+    }
+
+    bool frameInsideOwnOutput() const
+    {
+        const ViewHot* const vh = onlyView();
+        const OutputHot* const oh = vh ? comp.outputs().hot(vh->output) : nullptr;
+        if (!oh) {
+            return false;
+        }
+        const RectI frame = comp.viewFrameGeometry(onlyViewId());
+        const RectI area = oh->workArea();
+        return frame.x >= area.x && frame.y >= area.y && frame.x + frame.width <= area.x + area.width
+            && frame.y + frame.height <= area.y + area.height;
+    }
+
+    bool onOwnOutputWorkspace() const
+    {
+        const ViewHot* const vh = onlyView();
+        const WorkspaceHot* const wh = vh ? comp.workspaces().hot(vh->workspace) : nullptr;
+        return wh && wh->output == vh->output;
+    }
+
+    bool onOutputAt(std::int32_t x) const
+    {
+        const ViewHot* const vh = onlyView();
+        const OutputHot* const oh = vh ? comp.outputs().hot(vh->output) : nullptr;
+        return oh && oh->logicalGeometry.x == x;
+    }
+
+    /// The client asks for a state before its initial commit, as Qt's showFullScreen() and showMaximized() do.
+    /// Server-side decorations come after the initial commit, as the protocol allows, and before the first buffer.
+    bool openUnmapped(TestToplevel& win, const std::function<void(xdg_toplevel*)>& setState, bool ssd = true)
+    {
+        if (!win.createUnmapped(client, comp, "app.state", "State", setState) || !onlyView()) {
+            return false;
+        }
+        if (ssd) {
+            comp.setViewServerDecorations(onlyViewId(), true);
+        }
+        client.pump(comp);
+        return true;
+    }
+
+    /// The client maps (or commits) a buffer at the configured size.
+    bool commitAtConfigure(TestToplevel& win)
+    {
+        return win.lastConfigureWidth > 0 && win.lastConfigureHeight > 0
+            && win.commitSize(client, comp, win.lastConfigureWidth, win.lastConfigureHeight, win.lastConfigureSerial)
+            && onlyView() && onlyView()->mapped;
+    }
+
+    bool openWithState(TestToplevel& win, const std::function<void(xdg_toplevel*)>& setState, bool ssd = true)
+    {
+        return openUnmapped(win, setState, ssd) && commitAtConfigure(win);
+    }
+
+    /// The client gets 0x0 and answers with a size of its own (912x500). The frame is then inside the work area
+    /// of its output, so the title bar is never above the top edge.
+    bool answerZeroWithOwnSize(TestToplevel& win)
+    {
+        return win.lastConfigureWidth == 0 && win.lastConfigureHeight == 0
+            && win.commitSize(client, comp, 912, 500, win.lastConfigureSerial) && onlyView() && onlyView()->mapped
+            && onlyView()->geometry.width == 912 && onlyView()->geometry.height == 500 && frameInsideOwnOutput();
+    }
+
+    /// A null-buffer unmap, then a new initial commit (setState runs before it).
+    bool unmapAndCommitAgain(TestToplevel& win, const std::function<void(xdg_toplevel*)>& setState = {})
+    {
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        if (!onlyView() || onlyView()->mapped) {
+            return false;
+        }
+        if (setState) {
+            setState(win.toplevel);
+        }
+        const int before = win.configureCount;
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        return win.configureCount > before;
+    }
+
+    /// Opens a normal window and gives it the geometry {100, 100, 400, 300}.
+    bool openNormal(TestToplevel& win)
+    {
+        if (!win.create(client, comp, "app.normal", "Normal", 400, 300) || !onlyView()) {
+            return false;
+        }
+        const bool placed = comp.setViewGeometry(onlyViewId(), kNormal);
+        client.pump(comp);
+        return placed && win.commitSize(client, comp, 400, 300, win.lastConfigureSerial)
+            && onlyView()->geometry == kNormal;
+    }
+
+    static constexpr RectI kNormal{100, 100, 400, 300};
+};
 
 class TestPhase6Placement final : public QObject
 {
@@ -1884,6 +2178,852 @@ private Q_SLOTS:
 
         win.destroy();
         client.pump(comp);
+    }
+
+    void testInitialFullscreenConfigureCarriesOutputSize()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openWithState(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_fullscreen(tl, nullptr);
+        }));
+        // The initial configure carries the state with its size (xdg-shell), not 0x0.
+        QCOMPARE(win.initialConfigureWidth, 1280);
+        QCOMPARE(win.initialConfigureHeight, 650);
+        QVERIFY(win.lastConfigureFullscreen);
+        QCOMPARE(f.onlyView()->geometry, f.firstArea);
+
+        // Leaving a state that the window had from its start lets the client choose its size again.
+        xdg_toplevel_unset_fullscreen(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(!win.lastConfigureFullscreen);
+        QVERIFY(f.answerZeroWithOwnSize(win));
+    }
+
+    void testInitialMaximizedConfigureCarriesUsableArea()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openWithState(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+        }));
+        // The initial configure is the whole usable area: the decoration came after it. The refit before the
+        // first buffer takes the decoration off.
+        QCOMPARE(win.initialConfigureWidth, f.usable.width);
+        QCOMPARE(win.initialConfigureHeight, f.usable.height);
+        QVERIFY(win.lastConfigureMaximized);
+        QCOMPARE(f.onlyView()->geometry, f.comp.frameToContentGeometry(f.onlyViewId(), f.usable));
+        QCOMPARE(f.comp.viewFrameGeometry(f.onlyViewId()), f.usable);
+
+        // The compositor (IPC, the title bar button) leaves the state.
+        QVERIFY(f.comp.setViewMaximized(f.onlyViewId(), false));
+        f.client.pump(f.comp);
+        QVERIFY(!win.lastConfigureMaximized);
+        QVERIFY(f.answerZeroWithOwnSize(win));
+    }
+
+    void testCompositorGeometryReplacesClientChosenSize()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openWithState(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+        }));
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(win.lastConfigureWidth, 0);
+        const std::uint32_t zeroSerial = win.lastConfigureSerial;
+        // A geometry that the compositor sets before the client answers is not fitted again.
+        const RectI partlyOff{-200, 300, 500, 400};
+        QVERIFY(f.comp.setViewGeometry(f.onlyViewId(), partlyOff));
+        f.client.pump(f.comp);
+        QVERIFY(win.lastConfigureSerial != zeroSerial);
+        QVERIFY(win.commitSize(f.client, f.comp, 500, 400, win.lastConfigureSerial));
+        QCOMPARE(f.onlyView()->geometry, partlyOff);
+    }
+
+    void testInitialFullscreenAndMaximizedTogether()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openWithState(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+            xdg_toplevel_set_fullscreen(tl, nullptr);
+        }));
+        // Fullscreen wins, leaving it gives the maximized size, and leaving that gives 0x0.
+        QCOMPARE(win.initialConfigureWidth, 1280);
+        QCOMPARE(win.initialConfigureHeight, 650);
+        QVERIFY(win.lastConfigureFullscreen);
+        QVERIFY(win.lastConfigureMaximized);
+
+        xdg_toplevel_unset_fullscreen(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(!win.lastConfigureFullscreen);
+        QVERIFY(win.lastConfigureMaximized);
+        const RectI maxGeometry = f.comp.frameToContentGeometry(f.onlyViewId(), f.usable);
+        QCOMPARE(win.lastConfigureWidth, maxGeometry.width);
+        QCOMPARE(win.lastConfigureHeight, maxGeometry.height);
+        QVERIFY(f.commitAtConfigure(win));
+
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(!win.lastConfigureMaximized);
+        QVERIFY(f.answerZeroWithOwnSize(win));
+    }
+
+    void testMaximizeWhileFullscreenKeepsOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        xdg_toplevel_set_fullscreen(win.toplevel, nullptr);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QCOMPARE(f.onlyView()->geometry, f.firstArea);
+
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(win.lastConfigureFullscreen);
+        QVERIFY(win.lastConfigureMaximized);
+        QCOMPARE(win.lastConfigureWidth, f.firstArea.width);
+        QCOMPARE(win.lastConfigureHeight, f.firstArea.height);
+        QCOMPARE(f.onlyView()->geometry, f.firstArea);
+
+        // Each state goes back to the one before it.
+        xdg_toplevel_unset_fullscreen(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(win.lastConfigureMaximized);
+        QVERIFY(f.commitAtConfigure(win));
+        QCOMPARE(f.onlyView()->geometry, f.comp.frameToContentGeometry(f.onlyViewId(), f.usable));
+
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(!win.lastConfigureMaximized);
+        QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+        QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+        QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+    }
+
+    void testNullBufferUnmapDiscardsState()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(win.lastConfigureMaximized);
+
+        // xdg-shell: the remap starts with no state, at 0x0, at the geometry from before the state.
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QVERIFY(!f.comp.isViewMaximized(f.onlyViewId()));
+        QVERIFY(!win.lastConfigureMaximized);
+        QCOMPARE(win.lastConfigureWidth, 0);
+        QCOMPARE(win.lastConfigureHeight, 0);
+        QVERIFY(win.commitSize(f.client, f.comp, 400, 300, win.lastConfigureSerial));
+        QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+
+        // A remap that asks for the state again goes back to that geometry when it leaves the state.
+        QVERIFY(f.unmapAndCommitAgain(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+        }));
+        QVERIFY(win.lastConfigureMaximized);
+        QVERIFY(f.commitAtConfigure(win));
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+        QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+        QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+    }
+
+    void testRemapAfterFullscreenOnAnotherOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        f.client.pump(f.comp);
+        for (const bool ssd : {true, false}) {
+            // Fullscreen from the start on the second output: the remap is placed inside its work area, with
+            // server-side decorations by the map placement, and without them by the fit.
+            TestToplevel win;
+            wl_output* const output = f.secondWlOutput;
+            QVERIFY(f.openWithState(
+                win,
+                [output](xdg_toplevel* tl) {
+                    xdg_toplevel_set_fullscreen(tl, output);
+                },
+                ssd));
+            QVERIFY(f.unmapAndCommitAgain(win));
+            QVERIFY(!win.lastConfigureFullscreen);
+            QVERIFY(f.answerZeroWithOwnSize(win));
+            QVERIFY(f.onOutputAt(1280));
+            QVERIFY(f.onOwnOutputWorkspace());
+        }
+        f.client.pump(f.comp);
+        {
+            // A normal window on the first output, fullscreen on the second, then unmapped: the remap goes
+            // back to the first output, its geometry and a workspace of that output.
+            TestToplevel win;
+            QVERIFY(f.openNormal(win));
+            QVERIFY(f.onOutputAt(0));
+            xdg_toplevel_set_fullscreen(win.toplevel, f.secondWlOutput);
+            f.client.pump(f.comp);
+            QVERIFY(f.commitAtConfigure(win));
+            QVERIFY(f.onOutputAt(1280));
+            QVERIFY(f.unmapAndCommitAgain(win));
+            QVERIFY(win.commitSize(f.client, f.comp, 400, 300, win.lastConfigureSerial));
+            QVERIFY(f.onOutputAt(0));
+            QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+            QVERIFY(f.onOwnOutputWorkspace());
+        }
+    }
+
+    void testUnmapObserversSeeStateBeforeDiscard()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        struct Seen
+        {
+            Compositor* comp = nullptr;
+            int unmaps = 0;
+            bool fullscreen = false;
+            std::int32_t outputX = -1;
+        } seen{&f.comp};
+        PlacementObserver obs{};
+        obs.userData = &seen;
+        obs.onViewUnmapped = [](void* data, ViewId id) {
+            auto* s = static_cast<Seen*>(data);
+            ++s->unmaps;
+            s->fullscreen = s->comp->isViewFullscreen(id);
+            const ViewHot* const vh = s->comp->views().hot(id);
+            const OutputHot* const oh = vh ? s->comp->outputs().hot(vh->output) : nullptr;
+            s->outputX = oh ? oh->logicalGeometry.x : -1;
+        };
+        f.comp.setPlacementObserver(obs);
+        const auto clearObs = qScopeGuard([&f]() {
+            f.comp.setPlacementObserver(PlacementObserver{});
+        });
+
+        // The unmap observers see the window as it was, fullscreen on the second output. The state is
+        // discarded after them.
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        xdg_toplevel_set_fullscreen(win.toplevel, f.secondWlOutput);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QCOMPARE(seen.unmaps, 1);
+        QVERIFY(seen.fullscreen);
+        QCOMPARE(seen.outputX, 1280);
+        QVERIFY(!f.comp.isViewFullscreen(f.onlyViewId()));
+        QVERIFY(f.onOutputAt(0));
+    }
+
+    void testFullscreenOverInitialMaximizeHasNoOwnGeometry()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // Maximized from the initial configure, then fullscreen: the window has no geometry of its own. A remap
+        // after a null-buffer unmap lets the client choose its size, and the placement at map chooses the position.
+        TestToplevel win;
+        QVERIFY(f.openWithState(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+        }));
+        xdg_toplevel_set_fullscreen(win.toplevel, nullptr);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QCOMPARE(win.lastConfigureWidth, 0);
+        QCOMPARE(win.lastConfigureHeight, 0);
+        QVERIFY(!f.onlyView()->hasExplicitGeometry);
+        QVERIFY(f.answerZeroWithOwnSize(win));
+        win.destroy();
+        f.client.pump(f.comp);
+
+        // The same without an unmap: leaving maximize and then fullscreen lets the client choose its size.
+        TestToplevel second;
+        QVERIFY(f.openWithState(second, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+        }));
+        xdg_toplevel_set_fullscreen(second.toplevel, nullptr);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(second));
+        xdg_toplevel_unset_maximized(second.toplevel);
+        f.client.pump(f.comp);
+        xdg_toplevel_unset_fullscreen(second.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(!second.lastConfigureFullscreen);
+        QVERIFY(f.answerZeroWithOwnSize(second));
+    }
+
+    void testFitAfterAckInEarlierCommit()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // A maximized window is unmapped and goes back to its own position. It acks the 0x0 of its remap in a
+        // commit with no buffer, and maps a large size of its own in the next commit with no ack. The frame is
+        // fitted at that map.
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QCOMPARE(win.lastConfigureWidth, 0);
+        xdg_surface_ack_configure(win.xdgSurf, win.lastConfigureSerial);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        QVERIFY(!f.onlyView()->mapped);
+        QVERIFY(win.commitSize(f.client, f.comp, 1200, 560, 0));
+        QVERIFY(f.onlyView()->mapped);
+        QVERIFY(f.frameInsideOwnOutput());
+    }
+
+    void testUnchangedGeometryFollowsState()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        {
+            // Before the initial commit the compositor maximizes, moves the view to its own geometry and ends
+            // maximize. That geometry is its own again, so a client fullscreen records it as the restore geometry.
+            TestToplevel win;
+            bool applied = false;
+            QVERIFY(win.createUnmapped(f.client, f.comp, "app.same", "Same", [&f, &applied](xdg_toplevel* tl) {
+                f.client.pump(f.comp);
+                const ViewId vid = f.onlyViewId();
+                applied = vid.isValid() && f.comp.setViewGeometry(vid, StateFixture::kNormal)
+                    && f.comp.setViewMaximized(vid, true) && f.comp.setViewGeometry(vid, StateFixture::kNormal)
+                    && f.comp.setViewMaximized(vid, false);
+                xdg_toplevel_set_fullscreen(tl, nullptr);
+            }));
+            QVERIFY(applied);
+            QVERIFY(win.lastConfigureFullscreen);
+            QVERIFY(f.commitAtConfigure(win));
+            QVERIFY(f.comp.setViewFullscreen(f.onlyViewId(), false));
+            f.client.pump(f.comp);
+            QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+            QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+        }
+        f.client.pump(f.comp);
+        {
+            // Before the initial commit the compositor maximizes and ends maximize, and a rule then moves the view.
+            // A client maximize goes back to where the rule put it, not to the geometry of the first maximize.
+            TestToplevel win;
+            constexpr RectI kMoved{200, 150, 500, 320};
+            bool applied = false;
+            QVERIFY(
+                win.createUnmapped(f.client, f.comp, "app.moved", "Moved", [&f, &applied, kMoved](xdg_toplevel* tl) {
+                    f.client.pump(f.comp);
+                    const ViewId vid = f.onlyViewId();
+                    applied = vid.isValid() && f.comp.setViewGeometry(vid, StateFixture::kNormal)
+                        && f.comp.setViewMaximized(vid, true) && f.comp.setViewMaximized(vid, false)
+                        && f.comp.setViewGeometry(vid, kMoved);
+                    xdg_toplevel_set_maximized(tl);
+                }));
+            QVERIFY(applied);
+            QVERIFY(win.lastConfigureMaximized);
+            QVERIFY(f.commitAtConfigure(win));
+            QVERIFY(f.comp.setViewMaximized(f.onlyViewId(), false));
+            f.client.pump(f.comp);
+            QCOMPARE(win.lastConfigureWidth, kMoved.width);
+            QCOMPARE(win.lastConfigureHeight, kMoved.height);
+        }
+        f.client.pump(f.comp);
+        {
+            // A rule places the view, the client asks for maximize, and the compositor ends it, all before the
+            // initial commit. The geometry that the rule gave stays.
+            TestToplevel win;
+            bool applied = false;
+            QVERIFY(win.createUnmapped(f.client, f.comp, "app.rule", "Rule", [&f, &applied](xdg_toplevel* tl) {
+                f.client.pump(f.comp);
+                const ViewId vid = f.onlyViewId();
+                applied = vid.isValid() && f.comp.setViewGeometry(vid, StateFixture::kNormal);
+                xdg_toplevel_set_maximized(tl);
+                f.client.pump(f.comp);
+                applied = applied && f.comp.isViewMaximized(vid) && f.comp.setViewMaximized(vid, false);
+            }));
+            QVERIFY(applied);
+            QVERIFY(!win.lastConfigureMaximized);
+            QVERIFY(f.onlyView()->hasExplicitGeometry);
+            QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+        }
+    }
+
+    void testStateBeforeRemapBufferKeepsOwnGeometry()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // The remap of a window that had a state gets 0x0. The client maximizes before its first buffer: leaving
+        // maximize goes back to the geometry that the window had before the first state.
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QCOMPARE(win.lastConfigureWidth, 0);
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(win.lastConfigureMaximized);
+        QVERIFY(f.commitAtConfigure(win));
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+        QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+    }
+
+    void testRemapFitsSizeThatClientKeeps()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // A window with a geometry of its own is maximized and unmapped. At the remap the client answers the
+        // 0x0 with its last size, the maximized one: the frame is fitted into the work area.
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        const std::int32_t keptWidth = win.lastConfigureWidth;
+        const std::int32_t keptHeight = win.lastConfigureHeight;
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QCOMPARE(win.lastConfigureWidth, 0);
+        QVERIFY(win.commitSize(f.client, f.comp, keptWidth, keptHeight, win.lastConfigureSerial));
+        QVERIFY(f.onlyView()->mapped);
+        QVERIFY(f.frameInsideOwnOutput());
+    }
+
+    void testStateToggleBeforeClientAnswers()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // The window leaves a state that it has had since its initial configure, and enters it again before it
+        // answers the 0x0. Its geometry is still that of the state, so leaving again sends 0x0, not that size.
+        for (const bool fullscreen : {false, true}) {
+            TestToplevel win;
+            QVERIFY(f.openWithState(win, [fullscreen](xdg_toplevel* tl) {
+                if (fullscreen) {
+                    xdg_toplevel_set_fullscreen(tl, nullptr);
+                } else {
+                    xdg_toplevel_set_maximized(tl);
+                }
+            }));
+            const ViewId vid = f.onlyViewId();
+            const auto setState = [&f, vid, fullscreen](bool on) {
+                return fullscreen ? f.comp.setViewFullscreen(vid, on) : f.comp.setViewMaximized(vid, on);
+            };
+            QVERIFY(setState(false));
+            QVERIFY(setState(true));
+            QVERIFY(setState(false));
+            f.client.pump(f.comp);
+            QCOMPARE(win.lastConfigureWidth, 0);
+            QCOMPARE(win.lastConfigureHeight, 0);
+            QVERIFY(f.answerZeroWithOwnSize(win));
+            win.destroy();
+            f.client.pump(f.comp);
+        }
+    }
+
+    void testClientUnmaximizeKeepsCompositorFullscreenGeometry()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // The compositor places the view and makes it fullscreen before the initial commit. The client sets and
+        // ends maximize in the same time. Leaving fullscreen goes back to the geometry from before fullscreen.
+        TestToplevel win;
+        bool applied = false;
+        QVERIFY(win.createUnmapped(f.client, f.comp, "app.ipcfs", "IpcFs", [&f, &applied](xdg_toplevel* tl) {
+            f.client.pump(f.comp);
+            const ViewId vid = f.onlyViewId();
+            applied = vid.isValid() && f.comp.setViewGeometry(vid, StateFixture::kNormal)
+                && f.comp.setViewFullscreen(vid, true);
+            xdg_toplevel_set_maximized(tl);
+            xdg_toplevel_unset_maximized(tl);
+        }));
+        QVERIFY(applied);
+        QVERIFY(win.lastConfigureFullscreen);
+        QVERIFY(!win.lastConfigureMaximized);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.comp.setViewFullscreen(f.onlyViewId(), false));
+        f.client.pump(f.comp);
+        QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+        QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+        QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+        win.destroy();
+        f.client.pump(f.comp);
+
+        // The client keeps maximize over that fullscreen. Leaving fullscreen and then maximize also goes back.
+        TestToplevel second;
+        bool secondApplied = false;
+        QVERIFY(second.createUnmapped(f.client, f.comp, "app.ipcfs2", "IpcFs2", [&f, &secondApplied](xdg_toplevel* tl) {
+            f.client.pump(f.comp);
+            const ViewId vid = f.onlyViewId();
+            secondApplied = vid.isValid() && f.comp.setViewGeometry(vid, StateFixture::kNormal)
+                && f.comp.setViewFullscreen(vid, true);
+            xdg_toplevel_set_maximized(tl);
+        }));
+        QVERIFY(secondApplied);
+        QVERIFY(second.lastConfigureFullscreen);
+        QVERIFY(f.commitAtConfigure(second));
+        xdg_toplevel_unset_fullscreen(second.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(second.lastConfigureMaximized);
+        QVERIFY(f.commitAtConfigure(second));
+        xdg_toplevel_unset_maximized(second.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(second.lastConfigureWidth, StateFixture::kNormal.width);
+        QCOMPARE(second.lastConfigureHeight, StateFixture::kNormal.height);
+    }
+
+    void testCompositorStateOverClientStateBeforeInitialCommit()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // A rule places the view and adds one state over the state that the client set before its initial
+        // commit. Leaving both states goes back to the geometry that the rule gave.
+        for (const bool clientFullscreen : {false, true}) {
+            TestToplevel win;
+            bool applied = false;
+            QVERIFY(win.createUnmapped(f.client, f.comp, "app.both", "Both",
+                                       [&f, &applied, clientFullscreen](xdg_toplevel* tl) {
+                                           if (clientFullscreen) {
+                                               xdg_toplevel_set_fullscreen(tl, nullptr);
+                                           } else {
+                                               xdg_toplevel_set_maximized(tl);
+                                           }
+                                           f.client.pump(f.comp);
+                                           const ViewId vid = f.onlyViewId();
+                                           applied = vid.isValid() && f.comp.setViewGeometry(vid, StateFixture::kNormal)
+                                               && (clientFullscreen ? f.comp.setViewMaximized(vid, true)
+                                                                    : f.comp.setViewFullscreen(vid, true));
+                                       }));
+            QVERIFY(applied);
+            QVERIFY(win.lastConfigureFullscreen);
+            QVERIFY(win.lastConfigureMaximized);
+            QVERIFY(f.commitAtConfigure(win));
+            xdg_toplevel_unset_fullscreen(win.toplevel);
+            f.client.pump(f.comp);
+            QVERIFY(f.commitAtConfigure(win));
+            xdg_toplevel_unset_maximized(win.toplevel);
+            f.client.pump(f.comp);
+            QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+            QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+            win.destroy();
+            f.client.pump(f.comp);
+        }
+    }
+
+    void testMoveToOutputBeforeInitialCommitKeepsRestoreGeometry()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // Before the initial commit the view is placed and maximized, by the client or by the compositor, and
+        // then moved to the second output. It maps maximized there, and leaving maximize goes back to the size
+        // of its own geometry on that output, not to the work area.
+        for (const bool byCompositor : {false, true}) {
+            TestToplevel win;
+            bool applied = false;
+            QVERIFY(win.createUnmapped(
+                f.client, f.comp, "app.move", "Move", [&f, &applied, byCompositor](xdg_toplevel* tl) {
+                    f.client.pump(f.comp);
+                    const ViewId vid = f.onlyViewId();
+                    applied = vid.isValid() && f.comp.setViewGeometry(vid, StateFixture::kNormal);
+                    if (byCompositor) {
+                        applied = applied && f.comp.setViewMaximized(vid, true);
+                    } else {
+                        xdg_toplevel_set_maximized(tl);
+                        f.client.pump(f.comp);
+                    }
+                    applied = applied && f.comp.moveViewToOutput(vid, f.secondOutputId);
+                }));
+            QVERIFY(applied);
+            QVERIFY(win.lastConfigureMaximized);
+            QVERIFY(f.onOutputAt(1280));
+            QVERIFY(f.commitAtConfigure(win));
+            QVERIFY(f.comp.setViewMaximized(f.onlyViewId(), false));
+            f.client.pump(f.comp);
+            QVERIFY(!win.lastConfigureMaximized);
+            QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+            QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+            QVERIFY(f.onOutputAt(1280));
+            win.destroy();
+            f.client.pump(f.comp);
+        }
+    }
+
+    void testStateRequestAfterQueuedUnmapIsForRemap()
+    {
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.client.fifoMgr);
+        // The null-buffer commit waits behind a fifo barrier. A set_maximized that comes after it is for the
+        // remap: the unmap must not discard it, and the new initial configure carries it.
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        wp_fifo_v1* const fifo = wp_fifo_manager_v1_get_fifo(f.client.fifoMgr, win.surface);
+        const auto fifoGuard = qScopeGuard([fifo]() {
+            wp_fifo_v1_destroy(fifo);
+        });
+        QVERIFY(win.commitSize(f.client, f.comp, 400, 300, 0));
+        wl_surface_attach(win.surface, win.shmBuf.buffer, 0, 0);
+        wp_fifo_v1_set_barrier(fifo);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        const SurfaceId sid = f.comp.views().hot(f.onlyViewId())->surface;
+        QVERIFY(f.comp.surfaces().hot(sid)->committed.fifoBarrierActive);
+
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(win.surface);
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.commitQueues().pendingCount(sid), std::size_t{1});
+        QVERIFY(f.onlyView()->mapped);
+
+        f.comp.commitOutputFrame(f.firstOutput, 1, 16'000'000ULL);
+        f.client.pump(f.comp);
+        QVERIFY(!f.onlyView()->mapped);
+        QVERIFY(f.comp.isViewMaximized(f.onlyViewId()));
+        const int before = win.configureCount;
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        QVERIFY(win.configureCount > before);
+        QVERIFY(win.lastConfigureMaximized);
+        QCOMPARE(win.lastConfigureWidth, f.usable.width);
+        QCOMPARE(win.lastConfigureHeight, f.usable.height);
+
+        // Two null-buffer commits wait in the queue. The second reset discards set_fullscreen, which came
+        // between them, and the remap applies only set_maximized, which came after both.
+        QVERIFY(f.commitAtConfigure(win));
+        wl_surface_attach(win.surface, win.shmBuf.buffer, 0, 0);
+        wp_fifo_v1_set_barrier(fifo);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.surfaces().hot(sid)->committed.fifoBarrierActive);
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(win.surface);
+        xdg_toplevel_set_fullscreen(win.toplevel, nullptr);
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wl_surface_commit(win.surface);
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.commitQueues().pendingCount(sid), std::size_t{2});
+
+        f.comp.commitOutputFrame(f.firstOutput, 2, 32'000'000ULL);
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.commitQueues().pendingCount(sid), std::size_t{0});
+        QVERIFY(f.comp.isViewMaximized(f.onlyViewId()));
+        QVERIFY(!f.comp.isViewFullscreen(f.onlyViewId()));
+        const int beforeSecond = win.configureCount;
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        QVERIFY(win.configureCount > beforeSecond);
+        QVERIFY(win.lastConfigureMaximized);
+        QVERIFY(!win.lastConfigureFullscreen);
+#else
+        QSKIP("fifo-v1 is not available");
+#endif
+    }
+
+    void testSetFullscreenHonorsOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        f.client.pump(f.comp);
+        // Before and after the initial configure: that output, at its logical size, and in PerOutput mode a
+        // workspace of that output.
+        for (const std::unique_ptr<TestOutput>& out : f.client.outputs) {
+            {
+                TestToplevel win;
+                wl_output* const output = out->output;
+                QVERIFY(f.openWithState(win, [output](xdg_toplevel* tl) {
+                    xdg_toplevel_set_fullscreen(tl, output);
+                }));
+                QVERIFY(f.onOutputAt(out->x));
+                QCOMPARE(f.onlyView()->geometry, f.comp.outputs().hot(f.onlyView()->output)->logicalGeometry);
+                QCOMPARE(win.initialConfigureWidth, f.onlyView()->geometry.width);
+                QCOMPARE(win.initialConfigureHeight, f.onlyView()->geometry.height);
+                QVERIFY(f.onOwnOutputWorkspace());
+            }
+            f.client.pump(f.comp);
+            {
+                TestToplevel win;
+                QVERIFY(win.create(f.client, f.comp, "app.later", "Later", 400, 300));
+                xdg_toplevel_set_fullscreen(win.toplevel, out->output);
+                f.client.pump(f.comp);
+                QVERIFY(win.lastConfigureFullscreen);
+                QVERIFY(f.commitAtConfigure(win));
+                QVERIFY(f.onOutputAt(out->x));
+                QCOMPARE(f.onlyView()->geometry, f.comp.outputs().hot(f.onlyView()->output)->logicalGeometry);
+                QVERIFY(f.onOwnOutputWorkspace());
+            }
+            f.client.pump(f.comp);
+        }
+    }
+
+    void testStateEndedBeforeFirstBuffer()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        for (const bool ssd : {true, false}) {
+            // The client ends the state after the initial configure: the window maps at its own size inside
+            // the work area of the output that it was to be fullscreen on.
+            TestToplevel win;
+            wl_output* const output = f.secondWlOutput;
+            QVERIFY(f.openUnmapped(
+                win,
+                [output](xdg_toplevel* tl) {
+                    xdg_toplevel_set_fullscreen(tl, output);
+                },
+                ssd));
+            QVERIFY(win.lastConfigureFullscreen);
+            xdg_toplevel_unset_fullscreen(win.toplevel);
+            f.client.pump(f.comp);
+            QVERIFY(!win.lastConfigureFullscreen);
+            QVERIFY(f.answerZeroWithOwnSize(win));
+            QVERIFY(f.onOutputAt(1280));
+        }
+        {
+            // The compositor sets and ends the state before the initial commit: the initial configure is 0x0.
+            TestToplevel win;
+            bool toggled = false;
+            QVERIFY(win.createUnmapped(f.client, f.comp, "app.ipc", "Ipc", [&f, &toggled](xdg_toplevel*) {
+                f.client.pump(f.comp);
+                toggled = f.onlyView() && f.comp.setViewMaximized(f.onlyViewId(), true)
+                    && f.comp.setViewMaximized(f.onlyViewId(), false);
+            }));
+            QVERIFY(toggled);
+            QVERIFY(f.onlyView());
+            QCOMPARE(win.initialConfigureWidth, 0);
+            QCOMPARE(win.initialConfigureHeight, 0);
+            QVERIFY(!win.lastConfigureMaximized);
+            // The geometry of the state is gone, so the placement at map chooses the position.
+            QVERIFY(!f.onlyView()->hasExplicitGeometry);
+            QVERIFY(f.answerZeroWithOwnSize(win));
+        }
+    }
+
+    void testCompositorStateBeforeInitialCommit()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        // The compositor (IPC, a script) maximizes the view before its initial commit, optionally after it gave
+        // the view a geometry. The client maps maximized. Leaving the state goes back to that geometry, or lets
+        // the client choose its size.
+        for (const bool placed : {false, true}) {
+            TestToplevel win;
+            QVERIFY(win.createUnmapped(f.client, f.comp, "app.ipcmax", "IpcMax", [&f, placed](xdg_toplevel*) {
+                f.client.pump(f.comp);
+                if (const ViewId vid = f.onlyViewId(); vid.isValid()) {
+                    if (placed) {
+                        (void)f.comp.setViewGeometry(vid, StateFixture::kNormal);
+                    }
+                    (void)f.comp.setViewMaximized(vid, true);
+                }
+            }));
+            QVERIFY(f.onlyView());
+            QVERIFY(win.lastConfigureMaximized);
+            QCOMPARE(win.initialConfigureWidth, f.usable.width);
+            QVERIFY(f.commitAtConfigure(win));
+            QVERIFY(f.comp.setViewMaximized(f.onlyViewId(), false));
+            f.client.pump(f.comp);
+            QVERIFY(!win.lastConfigureMaximized);
+            if (placed) {
+                QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+                QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+                QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+            } else {
+                QVERIFY(f.answerZeroWithOwnSize(win));
+            }
+        }
+        f.client.pump(f.comp);
+        {
+            // The client ends the state that the compositor applied before the initial commit: the initial
+            // configure is 0x0, and the placement at map chooses the position.
+            TestToplevel win;
+            QVERIFY(win.createUnmapped(f.client, f.comp, "app.ipcunset", "IpcUnset", [&f](xdg_toplevel* tl) {
+                f.client.pump(f.comp);
+                if (const ViewId vid = f.onlyViewId(); vid.isValid()) {
+                    (void)f.comp.setViewMaximized(vid, true);
+                }
+                xdg_toplevel_unset_maximized(tl);
+            }));
+            QVERIFY(f.onlyView());
+            QCOMPARE(win.initialConfigureWidth, 0);
+            QCOMPARE(win.initialConfigureHeight, 0);
+            QVERIFY(!win.lastConfigureMaximized);
+            QVERIFY(!f.onlyView()->hasExplicitGeometry);
+            QVERIFY(f.answerZeroWithOwnSize(win));
+        }
+    }
+
+    void testRemapWithBothStatesKeepsGeometry()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        QVERIFY(f.unmapAndCommitAgain(win, [](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+            xdg_toplevel_set_fullscreen(tl, nullptr);
+        }));
+        QVERIFY(win.lastConfigureFullscreen);
+        QVERIFY(f.commitAtConfigure(win));
+        xdg_toplevel_unset_fullscreen(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(win.lastConfigureMaximized);
+        QVERIFY(f.commitAtConfigure(win));
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(win.lastConfigureWidth, StateFixture::kNormal.width);
+        QCOMPARE(win.lastConfigureHeight, StateFixture::kNormal.height);
+        QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+
+        // A null-buffer unmap while maximized and fullscreen (maximized while fullscreen) also goes back.
+        xdg_toplevel_set_fullscreen(win.toplevel, nullptr);
+        f.client.pump(f.comp);
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QVERIFY(win.commitSize(f.client, f.comp, 400, 300, win.lastConfigureSerial));
+        QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+    }
+
+    void testUnsetFullscreenBeforeInitialCommitDropsOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        wl_output* const output = f.secondWlOutput;
+        QVERIFY(win.createUnmapped(f.client, f.comp, "app.undo", "Undo", [output](xdg_toplevel* tl) {
+            xdg_toplevel_set_fullscreen(tl, output);
+            xdg_toplevel_unset_fullscreen(tl);
+        }));
+        QCOMPARE(win.initialConfigureWidth, 0);
+        QCOMPARE(win.initialConfigureHeight, 0);
+        QVERIFY(!win.lastConfigureFullscreen);
+        QVERIFY(f.onOutputAt(0));
+    }
+
+    void testDisabledOutputIsNotUsedForFullscreen()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.comp.setOutputEnabled(f.secondOutputId, false));
+        f.client.pump(f.comp);
+        TestToplevel win;
+        wl_output* const output = f.secondWlOutput;
+        QVERIFY(f.openWithState(win, [output](xdg_toplevel* tl) {
+            xdg_toplevel_set_fullscreen(tl, output);
+        }));
+        QCOMPARE(f.onlyView()->geometry, f.firstArea);
     }
 
     void testIconNoBufferAndForeignToplevelDestroy()

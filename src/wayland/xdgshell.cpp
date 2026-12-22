@@ -527,14 +527,7 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                 if (!tb || !tb->compositor) {
                     return;
                 }
-                if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
-                    if (xdg && xdg->initialConfigureSent) {
-                        tb->compositor->setViewMaximized(h->view, true, /*forceConfigure=*/true);
-                    } else {
-                        h->maximized = true;
-                    }
-                }
+                tb->compositor->handleToplevelStateRequest(tb->id, /*fullscreen=*/false, /*enable=*/true, OutputId{});
             },
         .unset_maximized =
             [](wl_client* /*c*/, wl_resource* r) {
@@ -542,29 +535,17 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                 if (!tb || !tb->compositor) {
                     return;
                 }
-                if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
-                    if (xdg && xdg->initialConfigureSent) {
-                        tb->compositor->setViewMaximized(h->view, false, /*forceConfigure=*/true);
-                    } else {
-                        h->maximized = false;
-                    }
-                }
+                tb->compositor->handleToplevelStateRequest(tb->id, /*fullscreen=*/false, /*enable=*/false, OutputId{});
             },
         .set_fullscreen =
-            [](wl_client* /*c*/, wl_resource* r, wl_resource* /*output*/) {
+            [](wl_client* /*c*/, wl_resource* r, wl_resource* output) {
                 auto* tb = static_cast<ResourceBinding<XdgToplevelId>*>(wl_resource_get_user_data(r));
                 if (!tb || !tb->compositor) {
                     return;
                 }
-                if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
-                    if (xdg && xdg->initialConfigureSent) {
-                        tb->compositor->setViewFullscreen(h->view, true, /*forceConfigure=*/true);
-                    } else {
-                        h->fullscreen = true;
-                    }
-                }
+                // A null or stale output leaves the choice to the compositor: the output of the view.
+                const OutputId targetOutput = output ? tb->compositor->outputIdFromResource(output) : OutputId{};
+                tb->compositor->handleToplevelStateRequest(tb->id, /*fullscreen=*/true, /*enable=*/true, targetOutput);
             },
         .unset_fullscreen =
             [](wl_client* /*c*/, wl_resource* r) {
@@ -572,14 +553,7 @@ void XdgShellGlobal::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resou
                 if (!tb || !tb->compositor) {
                     return;
                 }
-                if (XdgToplevelHot* h = tb->compositor->xdgToplevels().hot(tb->id)) {
-                    const XdgSurfaceHot* const xdg = tb->compositor->xdgSurfaces().hot(h->xdgSurface);
-                    if (xdg && xdg->initialConfigureSent) {
-                        tb->compositor->setViewFullscreen(h->view, false, /*forceConfigure=*/true);
-                    } else {
-                        h->fullscreen = false;
-                    }
-                }
+                tb->compositor->handleToplevelStateRequest(tb->id, /*fullscreen=*/true, /*enable=*/false, OutputId{});
             },
         .set_minimized =
             [](wl_client* /*c*/, wl_resource* r) {

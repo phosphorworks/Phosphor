@@ -281,13 +281,20 @@ phosphor_add_test_client_header(TEST_XDG_FOREIGN_CLIENT_HDR
     "${WAYLAND_PROTOCOLS_DATADIR}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml"
     "xdg-foreign-unstable-v2")
 
+phosphor_add_test_client_header(TEST_WLR_LAYER_SHELL_CLIENT_HDR
+    "${PROJECT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml"
+    "wlr-layer-shell-unstable-v1")
 add_executable(test_phase6_placement
     test_phase6_placement.cpp
     "${TEST_XDG_ACTIVATION_CLIENT_HDR}"
     "${TEST_XDG_DIALOG_CLIENT_HDR}"
     "${TEST_XDG_TOPLEVEL_ICON_CLIENT_HDR}"
     "${TEST_XDG_FOREIGN_CLIENT_HDR}"
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
 )
+if(TEST_FIFO_CLIENT_HDR)
+    target_sources(test_phase6_placement PRIVATE "${TEST_FIFO_CLIENT_HDR}")
+endif()
 add_dependencies(test_phase6_placement phosphor_wayland_backend)
 target_include_directories(test_phase6_placement
     PRIVATE
@@ -322,9 +329,6 @@ endif()
 add_test(NAME test_phase6_placement COMMAND test_phase6_placement)
 phosphor_configure_test_properties(test_phase6_placement)
 
-phosphor_add_test_client_header(TEST_WLR_LAYER_SHELL_CLIENT_HDR
-    "${PROJECT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml"
-    "wlr-layer-shell-unstable-v1")
 phosphor_add_test_client_header(TEST_SESSION_LOCK_CLIENT_HDR
     "${WAYLAND_PROTOCOLS_DATADIR}/staging/ext-session-lock/ext-session-lock-v1.xml"
     "ext-session-lock-v1")

@@ -346,7 +346,7 @@ std::optional<OutputSnapshot> PhosphorHost::outputSnapshot(PhosphorCompositor::O
     snap.id = id;
     snap.geometry =
         QRectF(oh->logicalGeometry.x, oh->logicalGeometry.y, oh->logicalGeometry.width, oh->logicalGeometry.height);
-    const RectI workRect = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    const RectI workRect = oh->workArea();
     snap.workArea = QRectF(workRect.x, workRect.y, workRect.width, workRect.height);
     snap.scale = oh->fractionalScale;
     snap.pixelSize = QSize(oh->pixelWidth, oh->pixelHeight);

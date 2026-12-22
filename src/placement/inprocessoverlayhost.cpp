@@ -1190,7 +1190,7 @@ void InProcessOverlayManager::recomputeEntryGeometry(OverlayEntry& entry)
     }
 
     const RectI oldGeom = entry.globalGeometry;
-    const RectI bounds = (entry.exclusiveZone == -1 || oh->usableArea.isEmpty()) ? oh->logicalGeometry : oh->usableArea;
+    const RectI bounds = entry.exclusiveZone == -1 ? oh->logicalGeometry : oh->workArea();
     entry.dpr = (oh->fractionalScale > 0.0) ? oh->fractionalScale : 1.0;
 
     const bool left = entry.anchors.testFlag(PhosphorLayer::Anchor::Left);
