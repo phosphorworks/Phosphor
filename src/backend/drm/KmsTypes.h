@@ -233,6 +233,7 @@ struct KmsStagedOutputState
 
     bool fullModesetRequired = false;
     bool clearLinkStatus = false;
+    bool detachConnectorOnPowerOff = false;
     std::uint64_t maxBpc = 0;
     bool setMaxBpc = false;
 

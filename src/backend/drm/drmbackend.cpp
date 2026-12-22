@@ -623,6 +623,22 @@ bool DrmBackend::dispatchPageFlipsForKms(KmsDevice& kms)
     for (const KmsPageFlipEvent& ev : flips) {
         ++m_pageFlipsCompleted;
         if (const KmsOutput* const out = kms.findOutputByCrtc(ev.crtcId); out && out->outputId.isValid()) {
+            const OutputId outputId = out->outputId;
+            if (ev.poweredOff) {
+                if (m_compositor) {
+                    m_compositor->onBackendPageFlipDiscarded(outputId);
+                    m_compositor->releaseOutputDirectScanoutPins(outputId);
+                    m_compositor->onHardwareOutputPoweredOff(outputId);
+                }
+                continue;
+            }
+            if (ev.powerOffFailed) {
+                if (m_compositor) {
+                    m_compositor->syncBackendOutputPowerMode(outputId, true);
+                }
+            } else if (!out->powerOn) {
+                continue;
+            }
             if (m_compositor) {
                 const std::uint64_t tsNs = monotonicHwClock ? ev.presentTimeNs : 0;
                 std::uint32_t flipFlags = static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION)
@@ -631,11 +647,11 @@ bool DrmBackend::dispatchPageFlipsForKms(KmsDevice& kms)
                 if (!ev.wasAsyncFlip) {
                     flipFlags |= static_cast<std::uint32_t>(WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
                 }
-                m_compositor->onBackendPageFlipped(out->outputId, tsNs, ev.sequence, flipFlags,
+                m_compositor->onBackendPageFlipped(outputId, tsNs, ev.sequence, flipFlags,
                                                    /*primaryPlaneFlipped=*/!ev.wasCursorOnly);
             }
             if (m_frameReadyCallback) {
-                m_frameReadyCallback(m_frameReadyUserData, out->outputId);
+                m_frameReadyCallback(m_frameReadyUserData, outputId);
             }
         }
     }
@@ -698,8 +714,27 @@ bool DrmBackend::handleHotplugForKms(KmsDevice& kms, std::string_view cardLabel,
 
     for (const std::uint32_t reassignedConnId : diff.reassignedConnectors) {
         if (const KmsOutput* const out = kms.findOutputByConnector(reassignedConnId); out && out->outputId.isValid()) {
-            m_compositor->onBackendPageFlipDiscarded(out->outputId);
+            const OutputId outputId = out->outputId;
+            const bool poweredOn = out->powerOn;
+            m_compositor->onBackendPageFlipDiscarded(outputId);
+            m_compositor->releaseOutputDirectScanoutPins(outputId);
+            m_compositor->invalidateOutputBuffers(outputId);
+            if (!poweredOn) {
+                m_compositor->onHardwareOutputPoweredOff(outputId);
+            }
+        }
+    }
+
+    for (const std::uint32_t resetConnId : diff.powerResetConnectors) {
+        if (const KmsOutput* const out = kms.findOutputByConnector(resetConnId); out && out->outputId.isValid()) {
+            m_compositor->syncBackendOutputPowerMode(out->outputId, out->powerOn);
             m_compositor->invalidateOutputBuffers(out->outputId);
+            const bool alsoModeChanged =
+                std::find(diff.modeChangedConnectors.begin(), diff.modeChangedConnectors.end(), resetConnId)
+                != diff.modeChangedConnectors.end();
+            if (!alsoModeChanged && out->enabled && out->powerOn && m_frameReadyCallback) {
+                m_frameReadyCallback(m_frameReadyUserData, out->outputId);
+            }
         }
     }
 
@@ -718,7 +753,7 @@ bool DrmBackend::handleHotplugForKms(KmsDevice& kms, std::string_view cardLabel,
         (void)m_compositor->setOutputMode(out->outputId, out->currentMode.width, out->currentMode.height,
                                           out->currentMode.refreshMilliHz);
         m_compositor->invalidateOutputBuffers(out->outputId);
-        if (m_frameReadyCallback) {
+        if (out->enabled && out->powerOn && m_frameReadyCallback) {
             m_frameReadyCallback(m_frameReadyUserData, out->outputId);
         }
     }
@@ -870,10 +905,25 @@ bool DrmBackend::applyOutputConfiguration(const std::vector<OutputConfigProposal
     return ok;
 }
 
+bool DrmBackend::supportsHardwareOutputPower(OutputId outputId) const noexcept
+{
+    const KmsDevice* const kms = kmsForOutput(outputId);
+    return kms && kms->isInitialized() && kms->findOutputById(outputId) != nullptr;
+}
+
 bool DrmBackend::setOutputPowerMode(OutputId outputId, bool powerOn)
 {
     KmsDevice* const kms = kmsForOutput(outputId);
-    return kms && kms->setOutputPowerMode(outputId, powerOn);
+    if (!kms || !kms->setOutputPowerMode(outputId, powerOn)) {
+        return false;
+    }
+    if (powerOn && kms->isSessionActive()) {
+        const KmsOutput* const out = kms->findOutputById(outputId);
+        if (out && out->enabled && out->powerOn && !out->flipPending && m_frameReadyCallback) {
+            m_frameReadyCallback(m_frameReadyUserData, outputId);
+        }
+    }
+    return true;
 }
 
 bool DrmBackend::supportsHardwareGamma(OutputId outputId) const noexcept
@@ -1080,6 +1130,25 @@ void DrmBackend::onSeatDisabled(void* userData)
             card.kms->onSessionPaused();
         }
     }
+    if (self->m_compositor) {
+        std::vector<OutputId> sleepingOutputs;
+        auto collectSleeping = [&](const KmsDevice& kms) {
+            for (const KmsOutput& out : kms.outputs()) {
+                if (out.outputId.isValid() && !out.powerOn) {
+                    sleepingOutputs.push_back(out.outputId);
+                }
+            }
+        };
+        collectSleeping(self->m_kms);
+        for (const SecondaryGpuCard& card : self->m_secondaryCards) {
+            if (card.kms) {
+                collectSleeping(*card.kms);
+            }
+        }
+        for (const OutputId outputId : sleepingOutputs) {
+            self->m_compositor->onHardwareOutputPoweredOff(outputId);
+        }
+    }
     (void)self->m_seat.acknowledgeDisable();
 }
 
@@ -1097,20 +1166,33 @@ void DrmBackend::onSeatEnabled(void* userData)
     }
     (void)self->m_libinput.resume();
     if (self->m_compositor) {
-        auto resumeCardOutputs = [&](KmsDevice& kms) {
+        std::vector<OutputId> activeOutputs;
+        std::vector<OutputId> sleepingOutputs;
+        auto classifyCardOutputs = [&](const KmsDevice& kms) {
             for (const KmsOutput& out : kms.outputs()) {
-                if (out.outputId.isValid()) {
-                    self->m_compositor->invalidateOutputBuffers(out.outputId);
-                    if (self->m_frameReadyCallback) {
-                        self->m_frameReadyCallback(self->m_frameReadyUserData, out.outputId);
-                    }
+                if (!out.outputId.isValid()) {
+                    continue;
+                }
+                if (!out.powerOn) {
+                    sleepingOutputs.push_back(out.outputId);
+                } else if (out.enabled) {
+                    activeOutputs.push_back(out.outputId);
                 }
             }
         };
-        resumeCardOutputs(self->m_kms);
-        for (SecondaryGpuCard& card : self->m_secondaryCards) {
+        classifyCardOutputs(self->m_kms);
+        for (const SecondaryGpuCard& card : self->m_secondaryCards) {
             if (card.kms) {
-                resumeCardOutputs(*card.kms);
+                classifyCardOutputs(*card.kms);
+            }
+        }
+        for (const OutputId outputId : sleepingOutputs) {
+            self->m_compositor->onHardwareOutputPoweredOff(outputId);
+        }
+        for (const OutputId outputId : activeOutputs) {
+            self->m_compositor->invalidateOutputBuffers(outputId);
+            if (self->m_frameReadyCallback) {
+                self->m_frameReadyCallback(self->m_frameReadyUserData, outputId);
             }
         }
         self->m_compositor->damageAllOutputs();

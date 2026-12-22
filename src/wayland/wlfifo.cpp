@@ -188,11 +188,32 @@ void WlFifoGlobal::releaseOccludedBarriers()
     if (!m_compositor) {
         return;
     }
-    // Per fifo-v1.xml, occluded/off-screen surfaces must still clear barriers periodically
-    // so clients do not deadlock waiting for a presentation that will never occur.
+    // Clear barriers for occluded, off-screen, or hardware DPMS-off surfaces so clients never deadlock.
     std::vector<SurfaceId> surfacesToRelease;
     m_compositor->surfaces().forEach([&](SurfaceId sid, const SurfaceHot& sh, const SurfaceCold&) {
-        if (sh.committed.fifoBarrierActive && (!sh.committed.visible || sh.committed.activeOutputsMask == 0)) {
+        if (!sh.committed.fifoBarrierActive) {
+            return;
+        }
+        bool hasActivePresentableOutput = false;
+        if (sh.committed.visible) {
+            if (sh.committed.activeOutputsMask != 0) {
+                for (const OutputId oid : m_compositor->outputs().ids()) {
+                    const OutputHot* const oh = m_compositor->outputs().hot(oid);
+                    if (oh && oh->enabled && oh->bitIndex < 64
+                        && (sh.committed.activeOutputsMask & (std::uint64_t{1} << oh->bitIndex)) != 0
+                        && !m_compositor->isOutputHardwareSleeping(oid, *oh)) {
+                        hasActivePresentableOutput = true;
+                        break;
+                    }
+                }
+            } else if (sh.committed.primaryOutput.isValid()) {
+                const OutputHot* const oh = m_compositor->outputs().hot(sh.committed.primaryOutput);
+                if (oh && oh->enabled && !m_compositor->isOutputHardwareSleeping(sh.committed.primaryOutput, *oh)) {
+                    hasActivePresentableOutput = true;
+                }
+            }
+        }
+        if (!hasActivePresentableOutput) {
             surfacesToRelease.push_back(sid);
         }
     });

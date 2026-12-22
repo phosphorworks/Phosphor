@@ -714,7 +714,9 @@ bool Compositor::resizeOutput(OutputId id, std::int32_t pixelWidth, std::int32_t
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].setBounds(newLogical);
         m_outputDamageRings[oh->bitIndex].invalidateAll();
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     markStaticBackdropDirty();
 
@@ -825,7 +827,9 @@ bool Compositor::setOutputTransform(OutputId id, std::int32_t transform)
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].setBounds(oh->logicalGeometry);
         m_outputDamageRings[oh->bitIndex].invalidateAll();
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     markStaticBackdropDirty();
     m_outputManager.notifyOutputUpdated(id);
@@ -865,7 +869,9 @@ bool Compositor::setOutputPosition(OutputId id, std::int32_t x, std::int32_t y)
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].setBounds(oh->logicalGeometry);
         m_outputDamageRings[oh->bitIndex].invalidateAll();
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     markStaticBackdropDirty();
     m_outputManager.notifyOutputUpdated(id);
@@ -924,7 +930,9 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     }
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     syncLockBackdrops();
     m_extSessionLock.onOutputAvailabilityChanged();
@@ -936,30 +944,164 @@ bool Compositor::setOutputEnabled(OutputId id, bool enabled)
     return true;
 }
 
+void Compositor::onHardwareOutputPoweredOff(OutputId id)
+{
+    const OutputHot* const oh = m_outputs.hot(id);
+    if (!oh || oh->bitIndex >= 64) {
+        return;
+    }
+    const std::uint64_t outBit = std::uint64_t{1} << oh->bitIndex;
+    for (const SurfaceId sid : m_surfaces.ids()) {
+        const SurfaceHot* const sh = m_surfaces.hot(sid);
+        SurfaceCold* const sc = m_surfaces.cold(sid);
+        if (!sh || !sc || sc->latchedPresentationFeedbacks.empty()) {
+            continue;
+        }
+        bool targetsOnlySleeping = false;
+        if (sh->committed.primaryOutput == id) {
+            targetsOnlySleeping = true;
+        } else if (!sh->committed.primaryOutput.isValid() && (sh->committed.activeOutputsMask & outBit) != 0) {
+            bool hasAwakeOutput = false;
+            for (const OutputId oid : m_outputs.ids()) {
+                if (oid == id) {
+                    continue;
+                }
+                if (const OutputHot* const other = m_outputs.hot(oid); other && other->enabled && other->bitIndex < 64
+                    && (sh->committed.activeOutputsMask & (std::uint64_t{1} << other->bitIndex)) != 0
+                    && !isOutputHardwareSleeping(oid, *other)) {
+                    hasAwakeOutput = true;
+                    break;
+                }
+            }
+            targetsOnlySleeping = !hasAwakeOutput;
+        }
+        if (targetsOnlySleeping) {
+            m_wlPresentation.sendDiscarded(sc->latchedPresentationFeedbacks);
+            sc->latchedPresentationFeedbacks.clear();
+        }
+    }
+    m_extSessionLock.onOutputAvailabilityChanged();
+    m_display.flushClients();
+}
+
 bool Compositor::setOutputPowerMode(OutputId id, bool powerOn)
 {
-    OutputHot* const oh = m_outputs.hot(id);
+    OutputHot* oh = m_outputs.hot(id);
     if (!oh) {
         return false;
     }
     if (oh->powerOn == powerOn) {
         return true;
     }
+    const bool hwPower = m_backend && m_backend->supportsHardwareOutputPower(id);
+    const bool prevPowerOn = oh->powerOn;
+    const std::uint32_t savedBitIndex = oh->bitIndex;
+    std::uint64_t prevServedTickNs = 0;
+    std::uint64_t prevVblankAnchorNs = 0;
+    bool prevFrameInFlight = false;
+    bool prevDamagePending = false;
+    bool savedScheduler = false;
+    oh->powerOn = powerOn;
+    if (powerOn && savedBitIndex < 64) {
+        OutputFrameScheduler& sched = m_outputSchedulers[savedBitIndex];
+        prevServedTickNs = sched.servedTickNs;
+        prevVblankAnchorNs = sched.vblankAnchorNs;
+        prevFrameInFlight = sched.frameInFlight;
+        prevDamagePending = sched.damagePending;
+        savedScheduler = true;
+        m_outputDamageRings[savedBitIndex].invalidateAll();
+        sched.servedTickNs = 0;
+        sched.vblankAnchorNs = 0;
+        sched.frameInFlight = false;
+        sched.markDamage();
+    }
     if (m_backend && !m_backend->setOutputPowerMode(id, powerOn)) {
+        if (OutputHot* const rollbackOh = m_outputs.hot(id)) {
+            rollbackOh->powerOn = prevPowerOn;
+            if (savedScheduler && rollbackOh->bitIndex < 64) {
+                OutputFrameScheduler& sched = m_outputSchedulers[rollbackOh->bitIndex];
+                sched.servedTickNs = prevServedTickNs;
+                sched.vblankAnchorNs = prevVblankAnchorNs;
+                sched.frameInFlight = prevFrameInFlight;
+                sched.damagePending = prevDamagePending;
+            }
+        }
         return false;
     }
-    oh->powerOn = powerOn;
-    if (!powerOn) {
-        onBackendPageFlipDiscarded(id);
-        releaseOutputDirectScanoutPins(id);
-        m_extImageCopyCapture.onOutputDisabled(id);
+    oh = m_outputs.hot(id);
+    if (!oh) {
+        return false;
     }
-    if (oh->bitIndex < 64) {
-        m_outputDamageRings[oh->bitIndex].invalidateAll();
-        m_outputSchedulers[oh->bitIndex].markDamage();
+    if (!powerOn) {
+        const bool hasPendingFlip = m_backend && m_backend->hasPendingPageFlip(id);
+        if (!hasPendingFlip) {
+            onBackendPageFlipDiscarded(id);
+            releaseOutputDirectScanoutPins(id);
+        }
+        m_extImageCopyCapture.onOutputDisabled(id);
+        oh = m_outputs.hot(id);
+        if (!oh) {
+            return false;
+        }
+        if (oh->bitIndex < 64) {
+            m_outputDamageRings[oh->bitIndex].invalidateAll();
+            if (hwPower) {
+                m_outputSchedulers[oh->bitIndex].damagePending = false;
+                m_outputSchedulers[oh->bitIndex].frameCallbackPending = false;
+                m_outputSchedulers[oh->bitIndex].frameInFlight = false;
+                m_outputSchedulers[oh->bitIndex].vblankAnchorNs = 0;
+            } else {
+                m_outputSchedulers[oh->bitIndex].markDamage();
+            }
+        }
+        if (hwPower && !hasPendingFlip) {
+            onHardwareOutputPoweredOff(id);
+        }
     }
     m_wlrOutputPower.onOutputPowerChanged(id, powerOn);
     return true;
+}
+
+void Compositor::syncBackendOutputPowerMode(OutputId id, bool powerOn)
+{
+    OutputHot* oh = m_outputs.hot(id);
+    if (!oh || oh->powerOn == powerOn) {
+        return;
+    }
+    const bool hwPower = m_backend && m_backend->supportsHardwareOutputPower(id);
+    oh->powerOn = powerOn;
+    const bool hasPendingFlip = !powerOn && m_backend && m_backend->hasPendingPageFlip(id);
+    if (!powerOn) {
+        if (!hasPendingFlip) {
+            onBackendPageFlipDiscarded(id);
+            releaseOutputDirectScanoutPins(id);
+        }
+        m_extImageCopyCapture.onOutputDisabled(id);
+        oh = m_outputs.hot(id);
+        if (!oh) {
+            return;
+        }
+    }
+    if (oh->bitIndex < 64) {
+        m_outputDamageRings[oh->bitIndex].invalidateAll();
+        if (!powerOn && hwPower) {
+            m_outputSchedulers[oh->bitIndex].damagePending = false;
+            m_outputSchedulers[oh->bitIndex].frameCallbackPending = false;
+            m_outputSchedulers[oh->bitIndex].frameInFlight = false;
+            m_outputSchedulers[oh->bitIndex].vblankAnchorNs = 0;
+        } else {
+            if (powerOn) {
+                m_outputSchedulers[oh->bitIndex].servedTickNs = 0;
+                m_outputSchedulers[oh->bitIndex].vblankAnchorNs = 0;
+                m_outputSchedulers[oh->bitIndex].frameInFlight = false;
+            }
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
+    }
+    if (!powerOn && hwPower && !hasPendingFlip) {
+        onHardwareOutputPoweredOff(id);
+    }
+    m_wlrOutputPower.onOutputPowerChanged(id, powerOn);
 }
 
 bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
@@ -975,7 +1117,9 @@ bool Compositor::setOutputAdaptiveSync(OutputId id, bool enabled)
     syncOutputsAdaptiveSync();
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].addDamage(oh->logicalGeometry);
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     m_wlrOutputManagement.notifyOutputsChanged();
     notifyXwaylandOutputsChanged();
@@ -1016,7 +1160,9 @@ bool Compositor::setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, 
     }
     if (oh->nightLightEnabled && oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     return true;
 }
@@ -1043,7 +1189,9 @@ bool Compositor::clearOutputGammaLut(OutputId id)
     }
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].invalidateAll();
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     return true;
 }
@@ -3326,6 +3474,32 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             } else if (oldGlobalRect != newGlobalRect) {
                 updateSurfacePrimaryOutput(surfaceId);
             }
+            if (!sc->latchedPresentationFeedbacks.empty()) {
+                bool targetSleeping = false;
+                if (sh->committed.primaryOutput.isValid()) {
+                    const OutputHot* const poh = m_outputs.hot(sh->committed.primaryOutput);
+                    targetSleeping = poh && isOutputHardwareSleeping(sh->committed.primaryOutput, *poh);
+                } else if (sh->committed.activeOutputsMask != 0) {
+                    bool anySleeping = false;
+                    bool anyAwake = false;
+                    for (const OutputId oid : m_outputs.ids()) {
+                        if (const OutputHot* const aoh = m_outputs.hot(oid); aoh && aoh->enabled && aoh->bitIndex < 64
+                            && (sh->committed.activeOutputsMask & (std::uint64_t{1} << aoh->bitIndex)) != 0) {
+                            if (isOutputHardwareSleeping(oid, *aoh)) {
+                                anySleeping = true;
+                            } else {
+                                anyAwake = true;
+                                break;
+                            }
+                        }
+                    }
+                    targetSleeping = anySleeping && !anyAwake;
+                }
+                if (targetSleeping) {
+                    m_wlPresentation.sendDiscarded(sc->latchedPresentationFeedbacks);
+                    sc->latchedPresentationFeedbacks.clear();
+                }
+            }
         }
     } else {
         if (wasMapped) {
@@ -3782,8 +3956,10 @@ void Compositor::damageGlobalRect(const RectI& globalLogicalRect) noexcept
         const RectI hit = globalLogicalRect.intersected(oh->logicalGeometry);
         if (!hit.isEmpty()) {
             m_outputDamageRings[oh->bitIndex].addDamage(hit);
-            m_outputSchedulers[oh->bitIndex].markDamage();
-            m_extImageCopyCapture.onOutputDamaged(oid, hit);
+            if (!isOutputHardwareSleeping(oid, *oh)) {
+                m_outputSchedulers[oh->bitIndex].markDamage();
+                m_extImageCopyCapture.onOutputDamaged(oid, hit);
+            }
         }
     }
 }
@@ -3796,8 +3972,10 @@ void Compositor::damageAllOutputs() noexcept
             continue;
         }
         m_outputDamageRings[oh->bitIndex].addWhole();
-        m_outputSchedulers[oh->bitIndex].markDamage();
-        m_extImageCopyCapture.onOutputDamaged(oid, oh->logicalGeometry);
+        if (!isOutputHardwareSleeping(oid, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+            m_extImageCopyCapture.onOutputDamaged(oid, oh->logicalGeometry);
+        }
     }
 }
 
@@ -3808,7 +3986,9 @@ void Compositor::invalidateOutputBuffers(OutputId outputId) noexcept
         return;
     }
     m_outputDamageRings[oh->bitIndex].invalidateAll();
-    m_outputSchedulers[oh->bitIndex].markDamage();
+    if (!isOutputHardwareSleeping(outputId, *oh)) {
+        m_outputSchedulers[oh->bitIndex].markDamage();
+    }
 }
 
 OutputDamageRing* Compositor::outputDamageRing(OutputId outputId) noexcept
@@ -3849,8 +4029,8 @@ const OutputFrameScheduler* Compositor::outputScheduler(OutputId outputId) const
 
 void Compositor::beginFrameTick(std::uint64_t nowNs) noexcept
 {
-    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
-        if (oh.bitIndex < 64) {
+    m_outputs.forEach([&](OutputId oid, const OutputHot& oh, const OutputCold&) {
+        if (oh.bitIndex < 64 && oh.enabled && !isOutputHardwareSleeping(oid, oh)) {
             m_outputSchedulers[oh.bitIndex].beginTick(nowNs);
         }
     });
@@ -3868,8 +4048,8 @@ void Compositor::endFrameTick() noexcept
 std::uint64_t Compositor::nextFrameTickNs(std::uint64_t nowNs) const noexcept
 {
     std::uint64_t next = 0;
-    m_outputs.forEach([&](OutputId, const OutputHot& oh, const OutputCold&) {
-        if (!oh.enabled || oh.bitIndex >= 64) {
+    m_outputs.forEach([&](OutputId oid, const OutputHot& oh, const OutputCold&) {
+        if (!oh.enabled || oh.bitIndex >= 64 || isOutputHardwareSleeping(oid, oh)) {
             return;
         }
         const std::uint64_t tick = m_outputSchedulers[oh.bitIndex].nextTickNs(nowNs);
@@ -3934,11 +4114,11 @@ std::uint64_t Compositor::predictedPresentNs(SurfaceId surfaceId, std::uint64_t 
         outputId = sh->committed.primaryOutput;
     }
     const OutputHot* oh = outputId.isValid() ? m_outputs.hot(outputId) : nullptr;
-    if (!oh || !oh->enabled || oh->bitIndex >= 64) {
-        // A surface that is on no output yet presents with the first frame of any enabled output.
+    if (!oh || !oh->enabled || oh->bitIndex >= 64 || isOutputHardwareSleeping(outputId, *oh)) {
+        // A surface that is on no active output yet presents with the first frame of any active output.
         std::uint64_t earliest = 0;
         m_outputs.forEach([&](OutputId candId, const OutputHot& cand, const OutputCold&) {
-            if (!cand.enabled || cand.bitIndex >= 64) {
+            if (!cand.enabled || cand.bitIndex >= 64 || isOutputHardwareSleeping(candId, cand)) {
                 return;
             }
             const std::uint64_t t = m_outputSchedulers[cand.bitIndex].predictedPresentNs(
@@ -4794,23 +4974,38 @@ void Compositor::flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOut
                     deliver = false;
                     m_frameCallbacksDeferredForTick = true;
                 } else if (deliver && !onlyOutput.isValid() && asyncBackend) {
-                    // Defer callbacks while every enabled+powered output displaying this surface
-                    // (directly or via a visible portal) has a pending page flip or cannot present.
+                    // Defer callbacks while every enabled output hosting this surface is
+                    // hardware-sleeping, waiting on a page flip, or unable to present.
                     bool anyCheckedOutput = false;
                     bool allDeferred = true;
                     auto checkOutputDefer = [&](OutputId oid) {
                         if (!oid.isValid()) {
                             return;
                         }
-                        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->powerOn) {
+                        const OutputHot* const oh = m_outputs.hot(oid);
+                        if (!oh || !oh->enabled) {
+                            return;
+                        }
+                        if (oh->powerOn) {
                             anyCheckedOutput = true;
                             if (!m_backend->hasPendingPageFlip(oid) && m_backend->canPresentOutput(oid)) {
                                 allDeferred = false;
                             }
+                        } else if (m_backend->supportsHardwareOutputPower(oid)) {
+                            anyCheckedOutput = true;
                         }
                     };
-                    if (sh->committed.visible && sh->committed.primaryOutput.isValid()) {
-                        checkOutputDefer(sh->committed.primaryOutput);
+                    if (sh->committed.visible) {
+                        if (sh->committed.activeOutputsMask != 0) {
+                            for (const OutputId oid : m_outputs.ids()) {
+                                if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->bitIndex < 64
+                                    && (sh->committed.activeOutputsMask & (std::uint64_t{1} << oh->bitIndex)) != 0) {
+                                    checkOutputDefer(oid);
+                                }
+                            }
+                        } else if (sh->committed.primaryOutput.isValid()) {
+                            checkOutputDefer(sh->committed.primaryOutput);
+                        }
                     }
                     if (mirroredByPortal) {
                         for (const OutputId oid : m_outputs.ids()) {
@@ -4882,7 +5077,9 @@ void Compositor::runVisibilityAndDamage()
             continue;
         }
         if (sh->committed.visible && sh->committed.primaryOutput.isValid()) {
-            if (const OutputHot* const oh = m_outputs.hot(sh->committed.primaryOutput); oh && oh->bitIndex < 64) {
+            const OutputId primId = sh->committed.primaryOutput;
+            if (const OutputHot* const oh = m_outputs.hot(primId);
+                oh && oh->enabled && oh->bitIndex < 64 && !isOutputHardwareSleeping(primId, *oh)) {
                 m_outputSchedulers[oh->bitIndex].setFrameCallbackPending(true);
             }
         }
@@ -5331,7 +5528,8 @@ void Compositor::syncBackendHardwareCursor()
     SoftwareCursorState hiddenCursorState = activeHwCursorState;
     hiddenCursorState.visible = false;
 
-    bool allEnabledUseHwCursor = !forceSoftwareCursor && !m_outputs.empty();
+    bool anyPoweredEnabledOutput = false;
+    bool allPoweredUseHwCursor = !forceSoftwareCursor;
     for (const OutputId oid : m_outputs.ids()) {
         const bool outputForceSw = isCursorEffectivelySoftwareForced(oid);
         const SoftwareCursorState& hwCursorState = outputForceSw ? hiddenCursorState : activeHwCursorState;
@@ -5342,8 +5540,11 @@ void Compositor::syncBackendHardwareCursor()
         const bool hadHwCursor = m_backend->usesHardwareCursor(oid);
         const bool nowHwCursor =
             m_backend->updateHardwareCursor(oid, hwCursorState, pixelPtr, pW, pH, pStride, m_hwCursorContentSerial);
-        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && !nowHwCursor) {
-            allEnabledUseHwCursor = false;
+        if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->enabled && oh->powerOn) {
+            anyPoweredEnabledOutput = true;
+            if (!nowHwCursor) {
+                allPoweredUseHwCursor = false;
+            }
         }
         if (hadHwCursor != nowHwCursor) {
             if (const OutputHot* const oh = m_outputs.hot(oid)) {
@@ -5351,6 +5552,7 @@ void Compositor::syncBackendHardwareCursor()
             }
         }
     }
+    const bool allEnabledUseHwCursor = anyPoweredEnabledOutput && allPoweredUseHwCursor;
 
     // Release the client's SHM cursor wl_buffer once hardware cursor owns the copied pixels
     // on every active output (unless a live pointer shader pack needs the GPU cursor texture).
@@ -9150,8 +9352,10 @@ void Compositor::damageSingleOutput(OutputId outputId) noexcept
         return;
     }
     m_outputDamageRings[oh->bitIndex].addWhole();
-    m_outputSchedulers[oh->bitIndex].markDamage();
-    m_extImageCopyCapture.onOutputDamaged(outputId, oh->logicalGeometry);
+    if (!isOutputHardwareSleeping(outputId, *oh)) {
+        m_outputSchedulers[oh->bitIndex].markDamage();
+        m_extImageCopyCapture.onOutputDamaged(outputId, oh->logicalGeometry);
+    }
 }
 
 void Compositor::relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput)
@@ -17165,7 +17369,9 @@ void Compositor::setVrrMode(VrrMode mode)
             anyAdaptiveSyncChanged = true;
             if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->bitIndex < 64) {
                 m_outputDamageRings[oh->bitIndex].addDamage(oh->logicalGeometry);
-                m_outputSchedulers[oh->bitIndex].markDamage();
+                if (!isOutputHardwareSleeping(oid, *oh)) {
+                    m_outputSchedulers[oh->bitIndex].markDamage();
+                }
             }
         }
     }
@@ -17191,7 +17397,8 @@ void Compositor::setAllowTearing(bool allow)
 void Compositor::scheduleCaptureTick(OutputId onlyOutput) noexcept
 {
     if (onlyOutput.isValid()) {
-        if (const OutputHot* const oh = m_outputs.hot(onlyOutput); oh && oh->bitIndex < 64) {
+        if (const OutputHot* const oh = m_outputs.hot(onlyOutput);
+            oh && oh->enabled && oh->bitIndex < 64 && !isOutputHardwareSleeping(onlyOutput, *oh)) {
             m_outputSchedulers[oh->bitIndex].markDamage();
         }
         return;
@@ -17375,7 +17582,9 @@ bool Compositor::setOutputVrrMode(OutputId id, std::optional<VrrMode> mode)
     if (resolveOutputAdaptiveSync(id) != prevVrr) {
         if (oh->bitIndex < 64) {
             m_outputDamageRings[oh->bitIndex].addDamage(oh->logicalGeometry);
-            m_outputSchedulers[oh->bitIndex].markDamage();
+            if (!isOutputHardwareSleeping(id, *oh)) {
+                m_outputSchedulers[oh->bitIndex].markDamage();
+            }
         }
         m_wlrOutputManagement.notifyOutputsChanged();
     }
@@ -17400,7 +17609,9 @@ bool Compositor::setOutputDirectScanout(OutputId id, std::optional<bool> enabled
     oh->directScanoutOverride = enabled;
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].addDamage(oh->logicalGeometry);
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     notifyOutputStateChanged(id);
     return true;
@@ -17502,7 +17713,9 @@ bool Compositor::setOutputColorManagement(OutputId id, std::string_view iccProfi
     }
     if (oh->bitIndex < 64) {
         m_outputDamageRings[oh->bitIndex].addDamage(oh->logicalGeometry);
-        m_outputSchedulers[oh->bitIndex].markDamage();
+        if (!isOutputHardwareSleeping(id, *oh)) {
+            m_outputSchedulers[oh->bitIndex].markDamage();
+        }
     }
     notifyOutputStateChanged(id);
     return true;

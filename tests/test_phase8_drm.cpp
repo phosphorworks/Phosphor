@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <backend/HeadlessBackend.h>
 #include <backend/drm/DrmBackend.h>
 #include <backend/drm/KmsDevice.h>
 #include <backend/drm/KmsHelpers.h>
 #include <backend/drm/LibinputManager.h>
 #include <core/Compositor.h>
 
+#include "ext-session-lock-v1-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+#include "fifo-v1-client-protocol.h"
+#endif
 #include "presentation-time-client-protocol.h"
 #include "wlr-gamma-control-unstable-v1-client-protocol.h"
 #include "wlr-output-management-unstable-v1-client-protocol.h"
@@ -572,6 +577,9 @@ private Q_SLOTS:
     void testVtSwitchKeyReleaseAndLinkStatusBadHotplug();
     void testSessionHotkeys();
     void testWritebackConnectorExcludedAndCapturesScanout();
+    void testKmsDpmsPowerOffWakeAndDeferredPageFlip();
+    void testKmsDpmsVtSwitchHotplugAndHeadlessFallback();
+    void testKmsDpmsWaylandProtocolsAndFailureRollback();
     void testLiveVkmsAtomicScanoutAndWriteback();
 };
 
@@ -1409,6 +1417,23 @@ void Phase8DrmTest::testMultiOutputAtomicConfigPowerAndGammaProtocols()
     kmsState->rejectAllTestOnly = false;
 
     // 3. zwlr_gamma_control_v1 advertises hardware GAMMA_LUT_SIZE=256 and clears LUT on failure.
+    // Present one initial frame on out0 so the CRTC is active and live gamma commits run immediately.
+    auto* drmForGamma = static_cast<DrmBackend*>(comp.backend());
+    {
+        DmabufExportInfo initBuf;
+        initBuf.bufferKey = 9901;
+        initBuf.width = 1920;
+        initBuf.height = 1080;
+        initBuf.drmFormat = DRM_FORMAT_XRGB8888;
+        initBuf.modifier = DRM_FORMAT_MOD_LINEAR;
+        initBuf.planeCount = 1;
+        initBuf.planes[0] = DmabufPlane{901, 0, 1920 * 4};
+        OutputDamageRing::DamageList initDmg;
+        initDmg.add(RectI{0, 0, 1920, 1080});
+        QVERIFY(drmForGamma->presentDmabufFrame(out0, initBuf, -1, initDmg));
+        kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 50'000'000ULL, 1});
+        QVERIFY(drmForGamma->dispatchPageFlips());
+    }
     gammaObj = zwlr_gamma_control_manager_v1_get_gamma_control(c.gammaMgr, c.wlOutputs[0]);
     static const zwlr_gamma_control_v1_listener kGammaL = {
         .gamma_size =
@@ -2001,6 +2026,889 @@ void Phase8DrmTest::testWritebackConnectorExcludedAndCapturesScanout()
     }
     QVERIFY(sawAttach);
     QVERIFY(sawDetach);
+}
+
+void Phase8DrmTest::testKmsDpmsPowerOffWakeAndDeferredPageFlip()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+
+    auto kmsState = std::make_shared<MockKmsState>();
+    KmsConnectorInfo dpConn = makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 1u << 0);
+    // Give DP-1 a 144 Hz preferred mode so frame-pacing pause is distinguishable from 60 Hz HDMI-A-1.
+    drmModeModeInfo mode144 = makeRawMode(1920, 1080, 356400, 2200, 1125, true);
+    mode144.vrefresh = 144;
+    dpConn.modes = {kmsModeFromRaw(mode144)};
+    KmsConnectorInfo hdmiConn = makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 1u << 1);
+    kmsState->connectors = {dpConn, hdmiConn};
+    kmsState->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+    kmsState->planes = {
+        makePlane(30, 1u << 0, KmsPlaneType::Primary),
+        makePlane(31, 1u << 1, KmsPlaneType::Primary),
+        makePlane(40, 1u << 0, KmsPlaneType::Cursor),
+        makePlane(50, 1u << 0, KmsPlaneType::Overlay),
+    };
+    auto seatState = std::make_shared<MockSeatState>();
+
+    DrmBackendOptions opts;
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<MockSeatOps>(seatState);
+    opts.kmsOps = std::make_unique<MockKmsOps>(kmsState);
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+    auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    auto* drm = static_cast<DrmBackend*>(comp.backend());
+    const OutputId dp1 = comp.outputByName("DP-1");
+    const OutputId hdmi1 = comp.outputByName("HDMI-A-1");
+    QVERIFY(dp1.isValid() && hdmi1.isValid());
+    QVERIFY(drm->supportsHardwareOutputPower(dp1));
+    QVERIFY(drm->supportsHardwareOutputPower(hdmi1));
+
+    std::vector<OutputId> wokenOutputs;
+    drm->setFrameReadyCallback(
+        [](void* ud, OutputId id) {
+            static_cast<std::vector<OutputId>*>(ud)->push_back(id);
+        },
+        &wokenOutputs);
+
+    auto findProp = [](const RecordedAtomicCall& call, std::uint32_t objId, std::uint32_t propId,
+                       std::uint64_t& outVal) -> bool {
+        for (const AtomicPropUpdate& u : call.updates) {
+            if (u.objectId == objId && u.propId == propId) {
+                outVal = u.value;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Cold DPMS OFF before any modeset (activeModeBlobId == 0) detaches CRTC_ID/MODE_ID cleanly
+    //    so DRM atomic check never hits EINVAL ("enabled without mode").
+    kmsState->atomicCalls.clear();
+    QVERIFY(comp.setOutputPowerMode(hdmi1, false));
+    QVERIFY(!comp.outputs().hot(hdmi1)->powerOn);
+    QVERIFY(!drm->canPresentOutput(hdmi1));
+    QCOMPARE(kmsState->atomicCalls.size(), std::size_t{2}); // TEST_ONLY + commit
+    const RecordedAtomicCall& coldOff = kmsState->atomicCalls.back();
+    QVERIFY((coldOff.flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
+    QVERIFY((coldOff.flags & DRM_MODE_ATOMIC_NONBLOCK) == 0);
+    QVERIFY((coldOff.flags & DRM_MODE_PAGE_FLIP_EVENT) == 0);
+    std::uint64_t val = 999;
+    QVERIFY(findProp(coldOff, 21, 2001, val) && val == 0); // CRTC ACTIVE = 0
+    QVERIFY(findProp(coldOff, 11, 1001, val) && val == 0); // Connector CRTC_ID = 0 (no mode blob yet)
+    QVERIFY(findProp(coldOff, 21, 2002, val) && val == 0); // CRTC MODE_ID = 0
+    QVERIFY(findProp(coldOff, 31, 3002, val) && val == 0); // Primary FB_ID = 0
+    QVERIFY(findProp(coldOff, 31, 3003, val) && val == 0); // Primary CRTC_ID = 0
+
+    // Idempotent second power-off issues zero additional atomic calls.
+    const std::size_t callsAfterColdOff = kmsState->atomicCalls.size();
+    QVERIFY(drm->setOutputPowerMode(hdmi1, false));
+    QCOMPARE(kmsState->atomicCalls.size(), callsAfterColdOff);
+
+    // Wake HDMI-A-1 and present a frame to restore ACTIVE=1 with full atomic modeset.
+    wokenOutputs.clear();
+    kmsState->atomicCalls.clear();
+    QVERIFY(comp.setOutputPowerMode(hdmi1, true));
+    QVERIFY(comp.outputs().hot(hdmi1)->powerOn);
+    QVERIFY(drm->canPresentOutput(hdmi1));
+    QCOMPARE(wokenOutputs.size(), std::size_t{1});
+    QCOMPARE(wokenOutputs.front(), hdmi1);
+    // Wake defers ACTIVE=1 to the first rendered frame so drivers never see ACTIVE=1 with FB_ID=0.
+    QVERIFY(kmsState->atomicCalls.empty());
+
+    DmabufExportInfo hdmiBuf;
+    hdmiBuf.bufferKey = 1001;
+    hdmiBuf.width = 1920;
+    hdmiBuf.height = 1080;
+    hdmiBuf.drmFormat = DRM_FORMAT_XRGB8888;
+    hdmiBuf.modifier = DRM_FORMAT_MOD_LINEAR;
+    hdmiBuf.planeCount = 1;
+    hdmiBuf.planes[0] = DmabufPlane{401, 0, 1920 * 4};
+    OutputDamageRing::DamageList fullDmg;
+    fullDmg.add(RectI{0, 0, 1920, 1080});
+    QVERIFY(drm->presentDmabufFrame(hdmi1, hdmiBuf, -1, fullDmg));
+    QVERIFY(!kmsState->atomicCalls.empty());
+    const RecordedAtomicCall& hdmiWakeCommit = kmsState->atomicCalls.back();
+    QVERIFY((hdmiWakeCommit.flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
+    QVERIFY(findProp(hdmiWakeCommit, 21, 2001, val) && val == 1); // CRTC ACTIVE = 1
+    QVERIFY(findProp(hdmiWakeCommit, 21, 2002, val) && val != 0); // CRTC MODE_ID != 0
+    QVERIFY(findProp(hdmiWakeCommit, 11, 1001, val) && val == 21); // Connector CRTC_ID = 21
+    QVERIFY(findProp(hdmiWakeCommit, 31, 3002, val) && val != 0); // Primary FB_ID != 0
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{21, 100'000'000ULL, 1});
+    QVERIFY(drm->dispatchPageFlips());
+
+    // 2. DPMS OFF on active DP-1 keeps connector routing, sets ACTIVE=0, and disables planes.
+    //    It also unpins scanout FBs and pauses 144 Hz frame pacing.
+    DirectScanoutBuffer dsBuf;
+    dsBuf.dmabuf.bufferKey = 2001;
+    dsBuf.dmabuf.width = 1920;
+    dsBuf.dmabuf.height = 1080;
+    dsBuf.dmabuf.drmFormat = DRM_FORMAT_XRGB8888;
+    dsBuf.dmabuf.modifier = DRM_FORMAT_MOD_LINEAR;
+    dsBuf.dmabuf.planeCount = 1;
+    dsBuf.dmabuf.planes[0] = DmabufPlane{402, 0, 1920 * 4};
+    dsBuf.crtcW = 1920;
+    dsBuf.crtcH = 1080;
+    dsBuf.srcW16 = 1920u << 16;
+    dsBuf.srcH16 = 1080u << 16;
+
+    QVERIFY(drm->presentDirectScanout(dp1, dsBuf, -1, fullDmg));
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 200'000'000ULL, 1});
+    QVERIFY(drm->dispatchPageFlips());
+    KmsOutput* const dpOut = drm->kms().findOutputById(dp1);
+    QVERIFY(dpOut != nullptr);
+    QVERIFY(dpOut->activeModeBlobId != 0);
+    const std::uint32_t dsFbId = dpOut->currentFbId;
+    QVERIFY(dsFbId != 0);
+    QVERIFY(drm->isDmabufBufferBusy(dp1, 2001));
+    // Retire the scanout buffer while active so it stays live until DPMS OFF disables the plane.
+    drm->retireDmabufBuffer(dp1, 2001);
+    QCOMPARE(kmsState->liveFbs.count(dsFbId), std::size_t{1});
+
+    // Also verify active 144 Hz DP-1 dominates nextFrameTickNs (~6.94 ms) before DPMS OFF.
+    const std::uint64_t nowNs = 500'000'000ULL;
+    const std::uint64_t tickBeforeOff = comp.nextFrameTickNs(nowNs);
+    QVERIFY(tickBeforeOff - nowNs <= 7'500'000ULL);
+
+    kmsState->atomicCalls.clear();
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    QVERIFY(!comp.outputs().hot(dp1)->powerOn);
+    QVERIFY(!drm->canPresentOutput(dp1));
+    QVERIFY(!drm->isDmabufBufferBusy(dp1, 2001));
+    QCOMPARE(kmsState->liveFbs.count(dsFbId), std::size_t{0});
+    QCOMPARE(kmsState->atomicCalls.size(), std::size_t{2}); // TEST_ONLY + commit
+    const RecordedAtomicCall& activeOff = kmsState->atomicCalls.back();
+    QVERIFY((activeOff.flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
+    QVERIFY((activeOff.flags & DRM_MODE_ATOMIC_NONBLOCK) == 0);
+    QVERIFY(findProp(activeOff, 20, 2001, val) && val == 0); // CRTC ACTIVE = 0
+    QVERIFY(findProp(activeOff, 10, 1001, val) && val == 20); // Routing kept because MODE_ID is valid
+    QVERIFY(findProp(activeOff, 30, 3002, val) && val == 0); // Primary FB_ID = 0
+    QVERIFY(findProp(activeOff, 40, 3002, val) && val == 0); // Cursor FB_ID = 0
+    QVERIFY(findProp(activeOff, 50, 3002, val) && val == 0); // Overlay FB_ID = 0
+    QVERIFY(dpOut->fullModesetRequired);
+
+    // Sleeping 144 Hz DP-1 pauses frame scheduling, so nextFrameTickNs follows 60 Hz HDMI-A-1.
+    // Damage calls do not re-arm DP-1's scheduler while DP-1 sleeps.
+    comp.damageAllOutputs();
+    const OutputFrameScheduler* const dpSched = comp.outputScheduler(dp1);
+    QVERIFY(dpSched != nullptr);
+    QVERIFY(!dpSched->damagePending);
+    QVERIFY(!dpSched->needsRender());
+    // With DP-1 sleeping, next tick is paced only by 60 Hz HDMI-A-1 (period ~16.67 ms).
+    const std::uint64_t t1 = comp.nextFrameTickNs(nowNs);
+    const std::uint64_t t2 = comp.nextFrameTickNs(t1);
+    QVERIFY(t2 - t1 >= 15'000'000ULL);
+    // Reject frames while powered off.
+    QVERIFY(!drm->presentDmabufFrame(dp1, dsBuf.dmabuf, -1, fullDmg));
+
+    // 3. Deferred DPMS OFF while a page flip is in flight avoids -EBUSY and commits ACTIVE=0 on flip done.
+    // Also mark link-status BAD before wake to verify wake modeset resets link-status to GOOD.
+    dpOut->clearLinkStatus = true;
+    wokenOutputs.clear();
+    QVERIFY(comp.setOutputPowerMode(dp1, true));
+    QCOMPARE(wokenOutputs.size(), std::size_t{1});
+    QCOMPARE(wokenOutputs.front(), dp1);
+    QVERIFY(dpSched->damagePending);
+
+    kmsState->atomicCalls.clear();
+    dsBuf.dmabuf.bufferKey = 2002;
+    dsBuf.dmabuf.planes[0].fd = 403;
+    QVERIFY(drm->presentDmabufFrame(dp1, dsBuf.dmabuf, -1, fullDmg));
+    QVERIFY(findProp(kmsState->atomicCalls.back(), 10, 1002, val) && val == DRM_MODE_LINK_STATUS_GOOD);
+    QVERIFY(findProp(kmsState->atomicCalls.back(), 20, 2001, val) && val == 1);
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 600'000'000ULL, 2});
+    QVERIFY(drm->dispatchPageFlips());
+
+    // Submit a new flip and request DPMS OFF while flipPending == true.
+    dsBuf.dmabuf.bufferKey = 2003;
+    dsBuf.dmabuf.planes[0].fd = 404;
+    QVERIFY(drm->presentDmabufFrame(dp1, dsBuf.dmabuf, -1, fullDmg));
+    QVERIFY(drm->hasPendingPageFlip(dp1));
+    const std::uint32_t pendingFbId = dpOut->currentFbId;
+    QVERIFY(pendingFbId != 0);
+    drm->retireDmabufBuffer(dp1, 2003);
+    QCOMPARE(kmsState->liveFbs.count(pendingFbId), std::size_t{1});
+
+    kmsState->atomicCalls.clear();
+    wokenOutputs.clear();
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    // Only TEST_ONLY ran while flip was in flight (zero real commit -> no -EBUSY collision).
+    QCOMPARE(kmsState->atomicCalls.size(), std::size_t{1});
+    QVERIFY((kmsState->atomicCalls.back().flags & DRM_MODE_ATOMIC_TEST_ONLY) != 0);
+    QVERIFY(dpOut->flipPending);
+    QVERIFY(dpOut->pendingPowerOff);
+    QVERIFY(!drm->canPresentOutput(dp1));
+    QCOMPARE(kmsState->liveFbs.count(pendingFbId), std::size_t{1});
+    // Idempotent second call while pendingPowerOff does not emit extra calls.
+    QVERIFY(drm->setOutputPowerMode(dp1, false));
+    QCOMPARE(kmsState->atomicCalls.size(), std::size_t{1});
+
+    // When the in-flight page flip completes, drainPageFlips commits deferred ACTIVE=0.
+    // It also frees retired FBs and suppresses frameReadyCallback for the sleeping output.
+    kmsState->atomicCalls.clear();
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 616'000'000ULL, 3});
+    QVERIFY(drm->dispatchPageFlips());
+    QVERIFY(!dpOut->flipPending);
+    QVERIFY(!dpOut->pendingPowerOff);
+    QVERIFY(!dpOut->powerOn);
+    QCOMPARE(dpOut->currentFbId, 0u);
+    QVERIFY(!drm->isDmabufBufferBusy(dp1, 2003));
+    QCOMPARE(kmsState->liveFbs.count(pendingFbId), std::size_t{0});
+    QVERIFY(wokenOutputs.empty());
+    QCOMPARE(kmsState->atomicCalls.size(), std::size_t{2}); // TEST_ONLY + deferred ACTIVE=0 commit
+    QVERIFY((kmsState->atomicCalls.back().flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
+    QVERIFY(findProp(kmsState->atomicCalls.back(), 20, 2001, val) && val == 0);
+
+    // 4. Waking BEFORE an in-flight flip finishes cancels deferred power-off cleanly with no ACTIVE=0 commit.
+    QVERIFY(comp.setOutputPowerMode(dp1, true));
+    dsBuf.dmabuf.bufferKey = 2004;
+    dsBuf.dmabuf.planes[0].fd = 405;
+    QVERIFY(drm->presentDmabufFrame(dp1, dsBuf.dmabuf, -1, fullDmg));
+    QVERIFY(drm->hasPendingPageFlip(dp1));
+
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    QVERIFY(dpOut->pendingPowerOff);
+    QVERIFY(dpOut->flipPending);
+
+    kmsState->atomicCalls.clear();
+    wokenOutputs.clear();
+    QVERIFY(comp.setOutputPowerMode(dp1, true));
+    QVERIFY(!dpOut->pendingPowerOff);
+    QVERIFY(dpOut->powerOn);
+    QVERIFY(dpOut->flipPending);
+    // Flip finishes cleanly without powering down the CRTC, and wakes frameReadyCallback.
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 633'000'000ULL, 4});
+    QVERIFY(drm->dispatchPageFlips());
+    QVERIFY(kmsState->atomicCalls.empty());
+    QVERIFY(dpOut->powerOn);
+    QCOMPARE(wokenOutputs.size(), std::size_t{1});
+    QCOMPARE(wokenOutputs.front(), dp1);
+}
+
+void Phase8DrmTest::testKmsDpmsVtSwitchHotplugAndHeadlessFallback()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+
+    auto kmsState = std::make_shared<MockKmsState>();
+    kmsState->connectors = {
+        makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 1u << 0),
+        makeConnector(11, DRM_MODE_CONNECTOR_HDMIA, 1, true, 1u << 1),
+    };
+    kmsState->crtcs = {makeCrtc(20, 0), makeCrtc(21, 1)};
+    kmsState->planes = {
+        makePlane(30, 1u << 0, KmsPlaneType::Primary),
+        makePlane(31, 1u << 1, KmsPlaneType::Primary),
+    };
+    auto seatState = std::make_shared<MockSeatState>();
+
+    DrmBackendOptions opts;
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<MockSeatOps>(seatState);
+    opts.kmsOps = std::make_unique<MockKmsOps>(kmsState);
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+    auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    auto* drm = static_cast<DrmBackend*>(comp.backend());
+    const OutputId dp1 = comp.outputByName("DP-1");
+    const OutputId hdmi1 = comp.outputByName("HDMI-A-1");
+    QVERIFY(dp1.isValid() && hdmi1.isValid());
+
+    std::vector<OutputId> wokenOutputs;
+    drm->setFrameReadyCallback(
+        [](void* ud, OutputId id) {
+            static_cast<std::vector<OutputId>*>(ud)->push_back(id);
+        },
+        &wokenOutputs);
+
+    // 1. Power HDMI-A-1 off before VT switch, then switch VT away.
+    QVERIFY(comp.setOutputPowerMode(hdmi1, false));
+    seatState->triggerDisable();
+    QVERIFY(!drm->isSessionActive());
+
+    // While VT is inactive, powering DP-1 OFF and HDMI-A-1 ON records desired state with zero KMS commits.
+    kmsState->atomicCalls.clear();
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    QVERIFY(comp.setOutputPowerMode(hdmi1, true));
+    QVERIFY(kmsState->atomicCalls.empty());
+    QVERIFY(!comp.outputs().hot(dp1)->powerOn);
+    QVERIFY(comp.outputs().hot(hdmi1)->powerOn);
+    QVERIFY(!drm->kms().findOutputById(dp1)->powerOn);
+    QVERIFY(drm->kms().findOutputById(hdmi1)->powerOn);
+
+    // VT resume re-enforces ACTIVE=0 on DP-1 (sleeping) and wakes only HDMI-A-1 (powered on).
+    wokenOutputs.clear();
+    kmsState->atomicCalls.clear();
+    seatState->triggerEnable();
+    QVERIFY(drm->isSessionActive());
+    QVERIFY(!drm->canPresentOutput(dp1));
+    QVERIFY(drm->canPresentOutput(hdmi1));
+    QCOMPARE(wokenOutputs.size(), std::size_t{1});
+    QCOMPARE(wokenOutputs.front(), hdmi1);
+
+    bool enforcedDp1OffOnResume = false;
+    for (const RecordedAtomicCall& call : kmsState->atomicCalls) {
+        if ((call.flags & DRM_MODE_ATOMIC_TEST_ONLY) != 0) {
+            continue;
+        }
+        bool hasActiveZero = false;
+        bool hasDetachCrtc = false;
+        for (const AtomicPropUpdate& u : call.updates) {
+            if (u.objectId == 20 && u.propId == 2001 && u.value == 0) {
+                hasActiveZero = true;
+            }
+            if (u.objectId == 10 && u.propId == 1001 && u.value == 0) {
+                hasDetachCrtc = true;
+            }
+        }
+        if (hasActiveZero && hasDetachCrtc && (call.flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0) {
+            enforcedDp1OffOnResume = true;
+        }
+    }
+    QVERIFY(enforcedDp1OffOnResume);
+
+    // 2. Hotplugging a brand-new monitor (different EDID identity) on sleeping connector DP-1 resets DPMS
+    //    to ON, notifies zwlr_output_power_v1 clients, and wakes frameReadyCallback once.
+    wl_display* const cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+    struct PowerClient
+    {
+        zwlr_output_power_manager_v1* mgr = nullptr;
+        wl_output* dpWlOutput = nullptr;
+        std::vector<std::uint32_t> modes;
+    } pc;
+    wl_registry* const reg = wl_display_get_registry(cDisp);
+    zwlr_output_power_v1* dpPower = nullptr;
+    auto clientGuard = qScopeGuard([&]() {
+        if (dpPower) {
+            zwlr_output_power_v1_destroy(dpPower);
+        }
+        if (pc.dpWlOutput) {
+            wl_output_destroy(pc.dpWlOutput);
+        }
+        if (pc.mgr) {
+            zwlr_output_power_manager_v1_destroy(pc.mgr);
+        }
+        if (reg) {
+            wl_registry_destroy(reg);
+        }
+        wl_display_disconnect(cDisp);
+    });
+    static const wl_registry_listener kRegL = {
+        .global =
+            [](void* data, wl_registry* r, std::uint32_t name, const char* iface, std::uint32_t ver) {
+                auto* cli = static_cast<PowerClient*>(data);
+                if (std::strcmp(iface, zwlr_output_power_manager_v1_interface.name) == 0) {
+                    cli->mgr = static_cast<zwlr_output_power_manager_v1*>(
+                        wl_registry_bind(r, name, &zwlr_output_power_manager_v1_interface, 1));
+                } else if (std::strcmp(iface, wl_output_interface.name) == 0 && !cli->dpWlOutput) {
+                    cli->dpWlOutput = static_cast<wl_output*>(
+                        wl_registry_bind(r, name, &wl_output_interface, std::min<std::uint32_t>(ver, 4)));
+                }
+            },
+        .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+    };
+    wl_registry_add_listener(reg, &kRegL, &pc);
+    pumpWayland(comp, cDisp);
+    QVERIFY(pc.mgr && pc.dpWlOutput);
+
+    dpPower = zwlr_output_power_manager_v1_get_output_power(pc.mgr, pc.dpWlOutput);
+    static const zwlr_output_power_v1_listener kPowL = {
+        .mode =
+            [](void* d, zwlr_output_power_v1*, std::uint32_t mode) {
+                static_cast<PowerClient*>(d)->modes.push_back(mode);
+            },
+        .failed = [](void*, zwlr_output_power_v1*) { },
+    };
+    zwlr_output_power_v1_add_listener(dpPower, &kPowL, &pc);
+    pumpWayland(comp, cDisp);
+    QVERIFY(!pc.modes.empty());
+    QCOMPARE(pc.modes.back(), static_cast<std::uint32_t>(ZWLR_OUTPUT_POWER_V1_MODE_OFF));
+
+    wokenOutputs.clear();
+    kmsState->connectors[0].make = "LGD";
+    kmsState->connectors[0].model = "27GP950";
+    kmsState->connectors[0].serial = "SN-REPLACEMENT-99";
+    kmsState->connectors[0].modes = {kmsModeFromRaw(makeRawMode(2560, 1440, 241500, 2720, 1481, true))};
+    QVERIFY(drm->handleHotplug());
+    pumpWayland(comp, cDisp);
+
+    QVERIFY(comp.outputs().hot(dp1)->powerOn);
+    QVERIFY(drm->kms().findOutputById(dp1)->powerOn);
+    QVERIFY(drm->kms().findOutputById(dp1)->fullModesetRequired);
+    QVERIFY(drm->canPresentOutput(dp1));
+    QCOMPARE(comp.outputs().hot(dp1)->pixelWidth, 2560);
+    QCOMPARE(comp.outputs().hot(dp1)->pixelHeight, 1440);
+    QCOMPARE(pc.modes.back(), static_cast<std::uint32_t>(ZWLR_OUTPUT_POWER_V1_MODE_ON));
+    QCOMPARE(wokenOutputs.size(), std::size_t{1});
+    QCOMPARE(wokenOutputs.front(), dp1);
+
+    // 3. Disconnecting a monitor removes it cleanly so stale wake cannot resurrect it.
+    kmsState->connectors[0].connected = false;
+    QVERIFY(drm->handleHotplug());
+    QVERIFY(!comp.outputs().alive(dp1));
+    QVERIFY(!drm->setOutputPowerMode(dp1, true));
+
+    // 4. Headless backend (no KMS connector) preserves software black-blank fallback.
+    OutputSpec headlessSpec;
+    headlessSpec.name = "HEADLESS-1";
+    headlessSpec.width = 640;
+    headlessSpec.height = 480;
+    Compositor headlessComp;
+    QVERIFY(headlessComp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{headlessSpec})));
+    auto headlessGuard = qScopeGuard([&]() {
+        headlessComp.shutdown();
+    });
+    QVERIFY(!headlessComp.outputs().ids().empty());
+    const OutputId hOut = headlessComp.outputs().ids().front();
+    QVERIFY(!headlessComp.backend()->supportsHardwareOutputPower(hOut));
+    QVERIFY(headlessComp.setOutputPowerMode(hOut, false));
+    QVERIFY(!headlessComp.outputs().hot(hOut)->powerOn);
+    QVERIFY(headlessComp.outputScheduler(hOut)->damagePending);
+    QVERIFY(headlessComp.backend()->canPresentOutput(hOut));
+
+    OutputFramePlan blankPlan(headlessComp.frameArena().resource());
+    headlessComp.buildOutputPlan(hOut, 1, blankPlan);
+    QVERIFY(blankPlan.draws.empty());
+    QVERIFY(blankPlan.needsBackgroundClear);
+    QCOMPARE(blankPlan.backgroundColor[0], 0.0f);
+    QCOMPARE(blankPlan.backgroundColor[1], 0.0f);
+    QCOMPARE(blankPlan.backgroundColor[2], 0.0f);
+    QCOMPARE(blankPlan.backgroundColor[3], 1.0f);
+}
+
+void Phase8DrmTest::testKmsDpmsWaylandProtocolsAndFailureRollback()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+
+    auto kmsState = std::make_shared<MockKmsState>();
+    kmsState->connectors = {makeConnector(10, DRM_MODE_CONNECTOR_DisplayPort, 1, true, 1u << 0)};
+    kmsState->crtcs = {makeCrtc(20, 0, 0, /*gammaLutSize=*/256)};
+    kmsState->planes = {makePlane(30, 1u << 0, KmsPlaneType::Primary)};
+    auto seatState = std::make_shared<MockSeatState>();
+
+    DrmBackendOptions opts;
+    opts.enableUdev = false;
+    opts.enableLibinput = false;
+    opts.seatOps = std::make_unique<MockSeatOps>(seatState);
+    opts.kmsOps = std::make_unique<MockKmsOps>(kmsState);
+
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<DrmBackend>(std::move(opts))));
+    auto compGuard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    auto* drm = static_cast<DrmBackend*>(comp.backend());
+    const OutputId dp1 = comp.outputByName("DP-1");
+    QVERIFY(dp1.isValid());
+    KmsOutput* const dpOut = drm->kms().findOutputById(dp1);
+    QVERIFY(dpOut != nullptr);
+
+    wl_display* const cDisp = wl_display_connect(comp.display().socketName().c_str());
+    QVERIFY(cDisp != nullptr);
+
+    struct ProtoState
+    {
+        wl_compositor* compositor = nullptr;
+        wl_shm* shm = nullptr;
+        wl_output* wlOutput = nullptr;
+        wp_presentation* presentation = nullptr;
+        zwlr_output_power_manager_v1* powerMgr = nullptr;
+        ext_session_lock_manager_v1* lockMgr = nullptr;
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        wp_fifo_manager_v1* fifoMgr = nullptr;
+#endif
+        int presentedCount = 0;
+        int discardedCount = 0;
+        int frameCallbacksDone = 0;
+        int lockLockedCount = 0;
+        int lockFinishedCount = 0;
+        std::vector<std::uint32_t> powerModes;
+    } ps;
+
+    wl_registry* const reg = wl_display_get_registry(cDisp);
+    wl_surface* cSurf = nullptr;
+    wl_shm_pool* shmPool = nullptr;
+    wl_buffer* shmBuf = nullptr;
+    zwlr_output_power_v1* powerObj = nullptr;
+    ext_session_lock_v1* lockObj = nullptr;
+    std::vector<struct wp_presentation_feedback*> feedbacks;
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+    wp_fifo_v1* fifoObj = nullptr;
+#endif
+    int shmFd = -1;
+    auto clientGuard = qScopeGuard([&]() {
+        for (struct wp_presentation_feedback* fb : feedbacks) {
+            if (fb) {
+                wp_presentation_feedback_destroy(fb);
+            }
+        }
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        if (fifoObj) {
+            wp_fifo_v1_destroy(fifoObj);
+        }
+        if (ps.fifoMgr) {
+            wp_fifo_manager_v1_destroy(ps.fifoMgr);
+        }
+#endif
+        if (lockObj) {
+            ext_session_lock_v1_unlock_and_destroy(lockObj);
+        }
+        if (ps.lockMgr) {
+            ext_session_lock_manager_v1_destroy(ps.lockMgr);
+        }
+        if (powerObj) {
+            zwlr_output_power_v1_destroy(powerObj);
+        }
+        if (ps.powerMgr) {
+            zwlr_output_power_manager_v1_destroy(ps.powerMgr);
+        }
+        if (shmBuf) {
+            wl_buffer_destroy(shmBuf);
+        }
+        if (shmPool) {
+            wl_shm_pool_destroy(shmPool);
+        }
+        if (shmFd >= 0) {
+            ::close(shmFd);
+        }
+        if (cSurf) {
+            wl_surface_destroy(cSurf);
+        }
+        if (ps.presentation) {
+            wp_presentation_destroy(ps.presentation);
+        }
+        if (ps.wlOutput) {
+            wl_output_destroy(ps.wlOutput);
+        }
+        if (ps.shm) {
+            wl_shm_destroy(ps.shm);
+        }
+        if (ps.compositor) {
+            wl_compositor_destroy(ps.compositor);
+        }
+        if (reg) {
+            wl_registry_destroy(reg);
+        }
+        wl_display_disconnect(cDisp);
+    });
+
+    static const wl_registry_listener kRegL = {
+        .global =
+            [](void* data, wl_registry* r, std::uint32_t name, const char* iface, std::uint32_t ver) {
+                auto* s = static_cast<ProtoState*>(data);
+                if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                    s->compositor = static_cast<wl_compositor*>(
+                        wl_registry_bind(r, name, &wl_compositor_interface, std::min<std::uint32_t>(ver, 4)));
+                } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                    s->shm = static_cast<wl_shm*>(wl_registry_bind(r, name, &wl_shm_interface, 1));
+                } else if (std::strcmp(iface, wl_output_interface.name) == 0 && !s->wlOutput) {
+                    s->wlOutput = static_cast<wl_output*>(
+                        wl_registry_bind(r, name, &wl_output_interface, std::min<std::uint32_t>(ver, 4)));
+                } else if (std::strcmp(iface, wp_presentation_interface.name) == 0) {
+                    s->presentation = static_cast<wp_presentation*>(
+                        wl_registry_bind(r, name, &wp_presentation_interface, std::min<std::uint32_t>(ver, 1)));
+                } else if (std::strcmp(iface, zwlr_output_power_manager_v1_interface.name) == 0) {
+                    s->powerMgr = static_cast<zwlr_output_power_manager_v1*>(
+                        wl_registry_bind(r, name, &zwlr_output_power_manager_v1_interface, 1));
+                } else if (std::strcmp(iface, ext_session_lock_manager_v1_interface.name) == 0) {
+                    s->lockMgr = static_cast<ext_session_lock_manager_v1*>(
+                        wl_registry_bind(r, name, &ext_session_lock_manager_v1_interface, 1));
+                }
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+                else if (std::strcmp(iface, wp_fifo_manager_v1_interface.name) == 0) {
+                    s->fifoMgr =
+                        static_cast<wp_fifo_manager_v1*>(wl_registry_bind(r, name, &wp_fifo_manager_v1_interface, 1));
+                }
+#endif
+            },
+        .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+    };
+    wl_registry_add_listener(reg, &kRegL, &ps);
+    pumpWayland(comp, cDisp);
+    QVERIFY(ps.compositor && ps.shm && ps.wlOutput && ps.presentation && ps.powerMgr && ps.lockMgr);
+
+    powerObj = zwlr_output_power_manager_v1_get_output_power(ps.powerMgr, ps.wlOutput);
+    static const zwlr_output_power_v1_listener kPowL = {
+        .mode =
+            [](void* d, zwlr_output_power_v1*, std::uint32_t m) {
+                static_cast<ProtoState*>(d)->powerModes.push_back(m);
+            },
+        .failed = [](void*, zwlr_output_power_v1*) { },
+    };
+    zwlr_output_power_v1_add_listener(powerObj, &kPowL, &ps);
+
+    cSurf = wl_compositor_create_surface(ps.compositor);
+    pumpWayland(comp, cDisp);
+    QVERIFY(!comp.surfaces().ids().empty());
+    const SurfaceId sid = comp.surfaces().ids().front();
+    SurfaceHot* const sh = comp.surfaces().hot(sid);
+    QVERIFY(sh != nullptr);
+    sh->role = SurfaceRole::XdgToplevel;
+
+    shmFd = ::memfd_create("phosphor-dpms-proto", MFD_CLOEXEC);
+    QVERIFY(shmFd >= 0);
+    QVERIFY(::ftruncate(shmFd, 16 * 16 * 4) == 0);
+    shmPool = wl_shm_create_pool(ps.shm, shmFd, 16 * 16 * 4);
+    shmBuf = wl_shm_pool_create_buffer(shmPool, 0, 16, 16, 16 * 4, WL_SHM_FORMAT_XRGB8888);
+
+    static const wp_presentation_feedback_listener kFbL = {
+        .sync_output = [](void*, struct wp_presentation_feedback*, wl_output*) { },
+        .presented =
+            [](void* data, struct wp_presentation_feedback*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+               std::uint32_t, std::uint32_t, std::uint32_t) {
+                ++static_cast<ProtoState*>(data)->presentedCount;
+            },
+        .discarded =
+            [](void* data, struct wp_presentation_feedback*) {
+                ++static_cast<ProtoState*>(data)->discardedCount;
+            },
+    };
+    static const wl_callback_listener kFrameL = {
+        .done =
+            [](void* data, wl_callback* cb, std::uint32_t) {
+                ++static_cast<ProtoState*>(data)->frameCallbacksDone;
+                wl_callback_destroy(cb);
+            },
+    };
+    static const ext_session_lock_v1_listener kLockL = {
+        .locked =
+            [](void* data, ext_session_lock_v1*) {
+                ++static_cast<ProtoState*>(data)->lockLockedCount;
+            },
+        .finished =
+            [](void* data, ext_session_lock_v1*) {
+                ++static_cast<ProtoState*>(data)->lockFinishedCount;
+            },
+    };
+
+    wl_surface_attach(cSurf, shmBuf, 0, 0);
+    wl_surface_commit(cSurf);
+    pumpWayland(comp, cDisp);
+    comp.applyCommits();
+    sh->committed.primaryOutput = dp1;
+    sh->committed.activeOutputsMask = std::uint64_t{1} << comp.outputs().hot(dp1)->bitIndex;
+    sh->committed.visible = true;
+
+    OutputDamageRing::DamageList fullDmg;
+    fullDmg.add(RectI{0, 0, 1920, 1080});
+    DmabufExportInfo frameBuf;
+    frameBuf.bufferKey = 3001;
+    frameBuf.width = 1920;
+    frameBuf.height = 1080;
+    frameBuf.drmFormat = DRM_FORMAT_XRGB8888;
+    frameBuf.modifier = DRM_FORMAT_MOD_LINEAR;
+    frameBuf.planeCount = 1;
+    frameBuf.planes[0] = DmabufPlane{601, 0, 1920 * 4};
+
+    // Complete an initial frame so DP-1 has an active mode blob and no pending modeset.
+    QVERIFY(drm->presentDmabufFrame(dp1, frameBuf, -1, fullDmg));
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 100'000'000ULL, 1});
+    QVERIFY(drm->dispatchPageFlips());
+
+    // 1. Deferred DPMS OFF retains pending wp_presentation_feedback until ACTIVE=0 commits,
+    //    and canceling by waking before flip completion still delivers presented().
+    struct wp_presentation_feedback* fbCancel = wp_presentation_feedback(ps.presentation, cSurf);
+    wp_presentation_feedback_add_listener(fbCancel, &kFbL, &ps);
+    feedbacks.push_back(fbCancel);
+    wl_surface_commit(cSurf);
+    pumpWayland(comp, cDisp);
+    comp.applyCommits();
+
+    frameBuf.bufferKey = 3002;
+    frameBuf.planes[0].fd = 602;
+    comp.commitOutputFrame(dp1, 3002, 0);
+    QVERIFY(drm->presentDmabufFrame(dp1, frameBuf, -1, fullDmg));
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    pumpWayland(comp, cDisp);
+    // Flip is still in flight, so feedback must not be discarded yet.
+    QCOMPARE(ps.discardedCount, 0);
+    QCOMPARE(ps.presentedCount, 0);
+
+    // Wake before the flip finishes. Canceling deferred power-off lets the flip deliver presented().
+    QVERIFY(comp.setOutputPowerMode(dp1, true));
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 116'000'000ULL, 2});
+    QVERIFY(drm->dispatchPageFlips());
+    pumpWayland(comp, cDisp);
+    QCOMPARE(ps.presentedCount, 1);
+    QCOMPARE(ps.discardedCount, 0);
+
+    // 2. Failed deferred ACTIVE=0 commit rolls back powerOn to true, notifies MODE_ON, and
+    //    delivers presented() for the completed flip instead of stranding feedbacks.
+    struct wp_presentation_feedback* fbFail = wp_presentation_feedback(ps.presentation, cSurf);
+    wp_presentation_feedback_add_listener(fbFail, &kFbL, &ps);
+    feedbacks.push_back(fbFail);
+    wl_surface_commit(cSurf);
+    pumpWayland(comp, cDisp);
+    comp.applyCommits();
+
+    frameBuf.bufferKey = 3003;
+    frameBuf.planes[0].fd = 603;
+    comp.commitOutputFrame(dp1, 3003, 0);
+    QVERIFY(drm->presentDmabufFrame(dp1, frameBuf, -1, fullDmg));
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    pumpWayland(comp, cDisp);
+    QVERIFY(!ps.powerModes.empty());
+    QCOMPARE(ps.powerModes.back(), static_cast<std::uint32_t>(ZWLR_OUTPUT_POWER_V1_MODE_OFF));
+
+    kmsState->failCommit = true;
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 132'000'000ULL, 3});
+    QVERIFY(drm->dispatchPageFlips());
+    kmsState->failCommit = false;
+    pumpWayland(comp, cDisp);
+    QVERIFY(dpOut->powerOn);
+    QVERIFY(comp.outputs().hot(dp1)->powerOn);
+    QCOMPARE(ps.powerModes.back(), static_cast<std::uint32_t>(ZWLR_OUTPUT_POWER_V1_MODE_ON));
+    QCOMPARE(ps.presentedCount, 2);
+    QCOMPARE(ps.discardedCount, 0);
+
+    // 3. Successful deferred ACTIVE=0 discards pending flip feedback only when ACTIVE=0 commits.
+    struct wp_presentation_feedback* fbDeferredOff = wp_presentation_feedback(ps.presentation, cSurf);
+    wp_presentation_feedback_add_listener(fbDeferredOff, &kFbL, &ps);
+    feedbacks.push_back(fbDeferredOff);
+    wl_surface_commit(cSurf);
+    pumpWayland(comp, cDisp);
+    comp.applyCommits();
+
+    frameBuf.bufferKey = 3004;
+    frameBuf.planes[0].fd = 604;
+    comp.commitOutputFrame(dp1, 3004, 0);
+    QVERIFY(drm->presentDmabufFrame(dp1, frameBuf, -1, fullDmg));
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    pumpWayland(comp, cDisp);
+    QCOMPARE(ps.discardedCount, 0);
+
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 148'000'000ULL, 4});
+    QVERIFY(drm->dispatchPageFlips());
+    pumpWayland(comp, cDisp);
+    QVERIFY(!dpOut->powerOn);
+    QCOMPARE(ps.discardedCount, 1);
+
+    // 4. While DP-1 is hardware DPMS-off, verify session lock, feedback discard, and barriers.
+    //    A fresh ext_session_lock_surface_v1 committed while sleeping also discards feedback.
+    lockObj = ext_session_lock_manager_v1_lock(ps.lockMgr);
+    ext_session_lock_v1_add_listener(lockObj, &kLockL, &ps);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(ps.lockLockedCount, 1);
+    QCOMPARE(ps.lockFinishedCount, 0);
+
+    wl_surface* const lockSurf = wl_compositor_create_surface(ps.compositor);
+    QVERIFY(lockSurf != nullptr);
+    ext_session_lock_surface_v1* const lockSurface =
+        ext_session_lock_v1_get_lock_surface(lockObj, lockSurf, ps.wlOutput);
+    QVERIFY(lockSurface != nullptr);
+    struct LockSurfaceState
+    {
+        std::uint32_t serial = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    } ls;
+    static const ext_session_lock_surface_v1_listener kLockSurfL = {
+        .configure =
+            [](void* data, ext_session_lock_surface_v1*, std::uint32_t serial, std::uint32_t width,
+               std::uint32_t height) {
+                auto* st = static_cast<LockSurfaceState*>(data);
+                st->serial = serial;
+                st->width = width;
+                st->height = height;
+            },
+    };
+    ext_session_lock_surface_v1_add_listener(lockSurface, &kLockSurfL, &ls);
+    pumpWayland(comp, cDisp);
+    QVERIFY(ls.serial != 0);
+    QCOMPARE(ls.width, 1920u);
+    QCOMPARE(ls.height, 1080u);
+
+    const int lockShmFd = ::memfd_create("phosphor-lock-dpms", MFD_CLOEXEC);
+    QVERIFY(lockShmFd >= 0);
+    const std::size_t lockBytes = static_cast<std::size_t>(ls.width) * ls.height * 4u;
+    QVERIFY(::ftruncate(lockShmFd, static_cast<off_t>(lockBytes)) == 0);
+    wl_shm_pool* const lockPool = wl_shm_create_pool(ps.shm, lockShmFd, static_cast<std::int32_t>(lockBytes));
+    wl_buffer* const lockBuf = wl_shm_pool_create_buffer(
+        lockPool, 0, static_cast<std::int32_t>(ls.width), static_cast<std::int32_t>(ls.height),
+        static_cast<std::int32_t>(ls.width * 4u), WL_SHM_FORMAT_XRGB8888);
+    ext_session_lock_surface_v1_ack_configure(lockSurface, ls.serial);
+    struct wp_presentation_feedback* fbNewLockSurf = wp_presentation_feedback(ps.presentation, lockSurf);
+    wp_presentation_feedback_add_listener(fbNewLockSurf, &kFbL, &ps);
+    feedbacks.push_back(fbNewLockSurf);
+    wl_surface_attach(lockSurf, lockBuf, 0, 0);
+    wl_surface_commit(lockSurf);
+    pumpWayland(comp, cDisp);
+    comp.applyCommits();
+    pumpWayland(comp, cDisp);
+    QCOMPARE(ps.discardedCount, 2);
+
+    ext_session_lock_surface_v1_destroy(lockSurface);
+    wl_buffer_destroy(lockBuf);
+    wl_shm_pool_destroy(lockPool);
+    ::close(lockShmFd);
+    wl_surface_destroy(lockSurf);
+    ext_session_lock_v1_unlock_and_destroy(lockObj);
+    lockObj = nullptr;
+    pumpWayland(comp, cDisp);
+
+    wl_callback* throttledCb = wl_surface_frame(cSurf);
+    wl_callback_add_listener(throttledCb, &kFrameL, &ps);
+    struct wp_presentation_feedback* fbWhileOff = wp_presentation_feedback(ps.presentation, cSurf);
+    wp_presentation_feedback_add_listener(fbWhileOff, &kFbL, &ps);
+    feedbacks.push_back(fbWhileOff);
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+    QVERIFY(ps.fifoMgr != nullptr);
+    fifoObj = wp_fifo_manager_v1_get_fifo(ps.fifoMgr, cSurf);
+    QVERIFY(fifoObj != nullptr);
+    wp_fifo_v1_set_barrier(fifoObj);
+#endif
+    wl_surface_commit(cSurf);
+    pumpWayland(comp, cDisp);
+    comp.applyCommits();
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+    QVERIFY(sh->committed.fifoBarrierActive);
+#endif
+    comp.finishFrame(200);
+    pumpWayland(comp, cDisp);
+    QCOMPARE(ps.frameCallbacksDone, 0);
+    QCOMPARE(ps.discardedCount, 3);
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+    QVERIFY(!sh->committed.fifoBarrierActive);
+#endif
+
+    // 5. Gamma LUT set immediately after wake (before first wake frame) queues into
+    //    pendingGammaOnResume and applies atomically with the wake modeset frame.
+    QVERIFY(comp.setOutputPowerMode(dp1, true));
+    QVERIFY(dpOut->fullModesetRequired);
+    QCOMPARE(dpOut->currentFbId, 0u);
+    kmsState->atomicCalls.clear();
+    const std::vector<std::uint16_t> wakeLut(256, 40000u);
+    QVERIFY(comp.setOutputGammaLut(dp1, wakeLut, wakeLut, wakeLut));
+    QVERIFY(kmsState->atomicCalls.empty());
+    QVERIFY(dpOut->hasPendingGammaOnResume);
+
+    frameBuf.bufferKey = 3005;
+    frameBuf.planes[0].fd = 605;
+    QVERIFY(drm->presentDmabufFrame(dp1, frameBuf, -1, fullDmg));
+    bool sawGammaOnWakeModeset = false;
+    for (const AtomicPropUpdate& u : kmsState->atomicCalls.back().updates) {
+        if (u.objectId == 20 && u.propId == 2003 && u.value != 0) {
+            sawGammaOnWakeModeset = true;
+        }
+    }
+    QVERIFY(sawGammaOnWakeModeset);
+    QVERIFY(!dpOut->hasPendingGammaOnResume);
+
+    // Completing the wake flip releases the throttled wl_surface.frame callback.
+    kmsState->pendingFlips.push_back(KmsPageFlipEvent{20, 220'000'000ULL, 5});
+    QVERIFY(drm->dispatchPageFlips());
+    pumpWayland(comp, cDisp);
+    QCOMPARE(ps.frameCallbacksDone, 1);
 }
 
 void Phase8DrmTest::testLiveVkmsAtomicScanoutAndWriteback()
