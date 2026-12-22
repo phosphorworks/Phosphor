@@ -1088,6 +1088,7 @@ private Q_SLOTS:
     void inputOverridesPressureCurveAndXcursorParser();
     void defaultBrandingCursorThemesAndPrecedence();
     void focusKeyboardAndCursorPoliciesRuntime();
+    void inactivityHidesAPointerThatNeverMoved();
     void bindingsActionsFlagsSubmapsAndSwitches();
     void gesturesHotCornersScreencastPrivacyAndDirectScanoutToggle();
 };
@@ -2800,6 +2801,44 @@ void TestPhase9ScanoutInput::defaultBrandingCursorThemesAndPrecedence()
         comp.shutdown();
     }
 #endif
+}
+
+// The inactivity timeout also hides a pointer that has not moved since the
+// compositor started. Before, the timeout counted only from the first motion.
+void TestPhase9ScanoutInput::inactivityHidesAPointerThatNeverMoved()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.tempDir.isValid());
+
+    Compositor comp;
+    OutputSpec spec;
+    spec.width = 1280;
+    spec.height = 720;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-idle-cursor"));
+    comp.notifyCursorChanged(/*ensureVisible=*/true);
+    QVERIFY(comp.softwareCursor().visible);
+
+    CursorConfig cc;
+    cc.hideAfterInactiveMs = 500;
+    cc.hardwarePolicy = HardwareCursorPolicy::ForceSoftware;
+    comp.setCursorConfig(cc);
+
+    std::uint64_t t = 1'000'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QVERIFY(!comp.isCursorHiddenByInactivity());
+    t += 600'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.advanceInputTimers(t);
+    QVERIFY(comp.isCursorHiddenByInactivity());
+    QVERIFY(!comp.softwareCursor().visible);
+
+    // Motion shows it again.
+    t += 10'000'000ULL;
+    comp.setClockOverrideNs(t);
+    comp.injectPointerMotionRelative(30, 5.0, 0.0);
+    QVERIFY(!comp.isCursorHiddenByInactivity());
+    QVERIFY(comp.softwareCursor().visible);
 }
 
 void TestPhase9ScanoutInput::focusKeyboardAndCursorPoliciesRuntime()

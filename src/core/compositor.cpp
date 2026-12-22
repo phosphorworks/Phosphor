@@ -15727,7 +15727,12 @@ void Compositor::advanceInputTimers(std::uint64_t nowNs)
         applyDeferredFocusTarget(m_pendingFfmView, m_pendingFfmClearFocus);
     }
     const CursorConfig& cursorCfg = m_input.cursorConfig();
-    if (cursorCfg.hideAfterInactiveMs > 0 && !m_cursorHiddenByInactivity && m_lastPointerActivityNs > 0) {
+    if (cursorCfg.hideAfterInactiveMs > 0 && !m_cursorHiddenByInactivity) {
+        // A pointer that has not moved since the start or a state reset
+        // counts as idle from the first tick with the timeout on.
+        if (m_lastPointerActivityNs == 0) {
+            m_lastPointerActivityNs = nowNs;
+        }
         const std::uint64_t timeoutNs = static_cast<std::uint64_t>(cursorCfg.hideAfterInactiveMs) * 1'000'000ULL;
         if (nowNs >= m_lastPointerActivityNs && (nowNs - m_lastPointerActivityNs) >= timeoutNs) {
             m_cursorWasVisibleBeforeAutoHide = m_cursorWasVisibleBeforeAutoHide || m_cursor.visible;
