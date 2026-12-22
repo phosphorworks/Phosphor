@@ -318,7 +318,8 @@ int main(int argc, char* argv[])
         QStringLiteral("test-mode"),
         QStringLiteral("Register the test-only IPC target (test.capture, test.dump, test.recordStart, "
                        "test.recordStop). Without a config file, test mode also turns window animations off (see "
-                       "--animations). By default, test mode does not publish the placement D-Bus API (see "
+                       "--animations). Test mode turns the idle lock and idle DPMS timers off unless the config file "
+                       "sets them. By default, test mode does not publish the placement D-Bus API (see "
                        "--session-bus)."));
     QCommandLineOption sessionBusOption(
         QStringLiteral("session-bus"),
@@ -571,6 +572,7 @@ int main(int argc, char* argv[])
             cliBinds.push_back(std::move(entry));
         }
         configManager.setCliBinds(std::move(cliBinds));
+        configManager.setIdleTimersOffByDefault(testMode);
         (void)configManager.reload();
     }
 
