@@ -12,7 +12,11 @@
 #ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
 #include "pointer-warp-v1-client-protocol.h"
 #endif
+#ifdef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+#include "xdg-system-bell-v1-client-protocol.h"
+#endif
 #include <wayland-client.h>
+#include <wayland-server-core.h>
 
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -105,6 +109,11 @@ struct ClientState
 #ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
     xdg_toplevel_tag_manager_v1* xdgToplevelTagMgr = nullptr;
     std::uint32_t xdgToplevelTagVersion = 0;
+#endif
+#ifdef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+    xdg_system_bell_v1* xdgSystemBell = nullptr;
+    std::uint32_t xdgSystemBellVersion = 0;
+    std::uint32_t xdgSystemBellGlobalName = 0;
 #endif
     zxdg_output_manager_v1* xdgOutputMgr = nullptr;
     std::vector<wl_output*> outputs;
@@ -209,6 +218,13 @@ void handleRegistryGlobal(void* data, wl_registry* registry, std::uint32_t name,
         st->xdgToplevelTagVersion = version;
         st->xdgToplevelTagMgr = static_cast<xdg_toplevel_tag_manager_v1*>(
             wl_registry_bind(registry, name, &xdg_toplevel_tag_manager_v1_interface, std::min(version, 1u)));
+#endif
+#ifdef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+    } else if (std::strcmp(interface, xdg_system_bell_v1_interface.name) == 0) {
+        st->xdgSystemBellVersion = version;
+        st->xdgSystemBellGlobalName = name;
+        st->xdgSystemBell = static_cast<xdg_system_bell_v1*>(
+            wl_registry_bind(registry, name, &xdg_system_bell_v1_interface, std::min(version, 1u)));
 #endif
     } else if (std::strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
         st->xdgOutputMgr = static_cast<zxdg_output_manager_v1*>(
@@ -336,6 +352,12 @@ void destroyClientGlobals(ClientState& st, wl_registry* registry)
     if (st.xdgToplevelTagMgr) {
         xdg_toplevel_tag_manager_v1_destroy(st.xdgToplevelTagMgr);
         st.xdgToplevelTagMgr = nullptr;
+    }
+#endif
+#ifdef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+    if (st.xdgSystemBell) {
+        xdg_system_bell_v1_destroy(st.xdgSystemBell);
+        st.xdgSystemBell = nullptr;
     }
 #endif
     if (st.xdgWmBase) {
@@ -1154,6 +1176,9 @@ private Q_SLOTS:
 #ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
         QVERIFY(output.contains(QStringLiteral("xdg_toplevel_tag_manager_v1")));
 #endif
+#ifdef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+        QVERIFY(output.contains(QStringLiteral("xdg_system_bell_v1")));
+#endif
         QVERIFY(output.contains(QStringLiteral("zxdg_output_manager_v1")));
 #ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
         QVERIFY(output.contains(QStringLiteral("wp_pointer_warp_v1")));
@@ -1858,6 +1883,551 @@ private Q_SLOTS:
                 QCOMPARE(negClient.lastWarpY, 40.0);
             }
 #endif
+        }
+#endif
+    }
+
+    void xdgSystemBellLifecycleAndRateLimit()
+    {
+#ifndef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+        QSKIP("wayland-protocols does not ship xdg-system-bell-v1.xml");
+#else
+        ScopedRuntimeDir runtimeDir;
+        QVERIFY(runtimeDir.isValid());
+
+        std::vector<OutputSpec> specs;
+        specs.push_back(*parseOutputSpec("1280x720"));
+        auto backend = std::make_unique<HeadlessBackend>(std::move(specs));
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        QVERIFY(comp.xdgSystemBell().isActive());
+
+        std::uint64_t nowNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+
+        std::vector<SystemBellEvent> events;
+        SystemBellObserver bellObs;
+        bellObs.userData = &events;
+        bellObs.onSystemBell = [](void* ud, const SystemBellEvent& ev) {
+            static_cast<std::vector<SystemBellEvent>*>(ud)->push_back(ev);
+        };
+        comp.setSystemBellObserver(bellObs);
+        auto clearBellObserver = qScopeGuard([&]() {
+            comp.setSystemBellObserver(SystemBellObserver{});
+        });
+
+        auto pump = [&comp](wl_display* dpy) -> bool {
+            const int fd = wl_display_get_fd(dpy);
+            for (int iter = 0; iter < 6; ++iter) {
+                if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+                    return false;
+                }
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+                while (wl_display_prepare_read(dpy) != 0) {
+                    if (wl_display_dispatch_pending(dpy) < 0) {
+                        return false;
+                    }
+                }
+                if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+                    wl_display_cancel_read(dpy);
+                    return false;
+                }
+                pollfd pfd{fd, POLLIN, 0};
+                if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN) != 0) {
+                    if (wl_display_read_events(dpy) != 0) {
+                        return false;
+                    }
+                } else {
+                    wl_display_cancel_read(dpy);
+                }
+                if (wl_display_dispatch_pending(dpy) < 0) {
+                    return false;
+                }
+                if (wl_display_get_error(dpy) != 0) {
+                    return false;
+                }
+            }
+            return wl_display_get_error(dpy) == 0;
+        };
+
+        const std::string socket = comp.display().socketName();
+        wl_display* dpy1 = wl_display_connect(socket.c_str());
+        QVERIFY(dpy1 != nullptr);
+        auto disconnectDpy1 = qScopeGuard([&]() {
+            wl_display_disconnect(dpy1);
+        });
+
+        ClientState st1;
+        wl_registry* reg1 = wl_display_get_registry(dpy1);
+        wl_registry_add_listener(reg1, &kRegistryListener, &st1);
+        auto cleanupGlobals1 = qScopeGuard([&]() {
+            destroyClientGlobals(st1, reg1);
+        });
+        QVERIFY(pump(dpy1));
+        QCOMPARE(wl_display_get_error(dpy1), 0);
+        QVERIFY(st1.compositor != nullptr);
+        QVERIFY(st1.subcompositor != nullptr);
+        QVERIFY(st1.shm != nullptr);
+        QVERIFY(st1.xdgWmBase != nullptr);
+        QVERIFY(st1.xdgSystemBell != nullptr);
+        QCOMPARE(st1.xdgSystemBellVersion, 1u);
+
+        // 1. ring(null) delivers a bell event with empty window metadata and no protocol error.
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(wl_display_get_error(dpy1), 0);
+        QCOMPARE(events.size(), std::size_t{1});
+        QVERIFY(!events[0].viewId.isValid());
+        QVERIFY(events[0].windowId.empty());
+        QVERIFY(events[0].appId.empty());
+        QVERIFY(events[0].title.empty());
+        QVERIFY(events[0].outputName.empty());
+        QCOMPARE(events[0].timestampMs, nowNs / 1'000'000ULL);
+        QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{1});
+
+        // 2. Rapid burst from the same client is suppressed until per-client cooldown elapses.
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(events.size(), std::size_t{1});
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs - 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(events.size(), std::size_t{1});
+
+        nowNs += 1'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(events.size(), std::size_t{2});
+        QCOMPARE(events[1].timestampMs, nowNs / 1'000'000ULL);
+
+        // 2b. Destroying and rebinding xdg_system_bell_v1 on the same client preserves per-client cooldown.
+        QVERIFY(st1.xdgSystemBellGlobalName != 0);
+        xdg_system_bell_v1_destroy(st1.xdgSystemBell);
+        st1.xdgSystemBell = nullptr;
+        QVERIFY(pump(dpy1));
+        QCOMPARE(wl_display_get_error(dpy1), 0);
+        st1.xdgSystemBell = static_cast<xdg_system_bell_v1*>(
+            wl_registry_bind(reg1, st1.xdgSystemBellGlobalName, &xdg_system_bell_v1_interface, 1));
+        QVERIFY(st1.xdgSystemBell != nullptr);
+        QVERIFY(pump(dpy1));
+
+        nowNs += XdgSystemBellGlobal::kGlobalCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(events.size(), std::size_t{2});
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs - XdgSystemBellGlobal::kGlobalCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(events.size(), std::size_t{3});
+
+        // 3. Map a toplevel with app_id and title, plus a child subsurface.
+        wl_surface* surf = wl_compositor_create_surface(st1.compositor);
+        xdg_surface* xdgSurf = xdg_wm_base_get_xdg_surface(st1.xdgWmBase, surf);
+        xdg_surface_add_listener(xdgSurf, &kXdgSurfaceListener, &st1);
+        xdg_toplevel* toplevel = xdg_surface_get_toplevel(xdgSurf);
+        xdg_toplevel_add_listener(toplevel, &kToplevelListener, &st1);
+        xdg_toplevel_set_app_id(toplevel, "org.phosphor_works.Terminal");
+        xdg_toplevel_set_title(toplevel, "Build Console");
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy1));
+        QVERIFY(st1.configureReceived);
+
+        const int fd = createShmFile(64 * 64 * 4);
+        QVERIFY(fd >= 0);
+        wl_shm_pool* pool = wl_shm_create_pool(st1.shm, fd, 64 * 64 * 4);
+        wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, 64, 64, 64 * 4, WL_SHM_FORMAT_ARGB8888);
+        close(fd);
+        wl_surface_attach(surf, buf, 0, 0);
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy1));
+
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId viewId = comp.views().ids().front();
+        QVERIFY(comp.views().hot(viewId)->mapped);
+        const std::string expectedWindowId = comp.views().cold(viewId)->stableId;
+        QVERIFY(!expectedWindowId.empty());
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, surf);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(wl_display_get_error(dpy1), 0);
+        QCOMPARE(events.size(), std::size_t{4});
+        QCOMPARE(events[3].viewId, viewId);
+        QCOMPARE(events[3].windowId, expectedWindowId);
+        QCOMPARE(events[3].appId, std::string("org.phosphor_works.Terminal"));
+        QCOMPARE(events[3].title, std::string("Build Console"));
+        QCOMPARE(events[3].outputName, std::string("HEADLESS-1"));
+
+        // 4. Ringing on a child subsurface resolves to the parent toplevel view.
+        wl_surface* childSurf = wl_compositor_create_surface(st1.compositor);
+        wl_subsurface* sub = wl_subcompositor_get_subsurface(st1.subcompositor, childSurf, surf);
+        wl_surface_commit(childSurf);
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy1));
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, childSurf);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(events.size(), std::size_t{5});
+        QCOMPARE(events[4].viewId, viewId);
+        QCOMPARE(events[4].windowId, expectedWindowId);
+        QCOMPARE(events[4].appId, std::string("org.phosphor_works.Terminal"));
+        QCOMPARE(events[4].title, std::string("Build Console"));
+        QCOMPARE(events[4].outputName, std::string("HEADLESS-1"));
+
+        // 4b. Ringing on an xdg_popup resolves up to its parent toplevel view.
+        wl_surface* popupSurf = wl_compositor_create_surface(st1.compositor);
+        xdg_surface* popupXdgSurf = xdg_wm_base_get_xdg_surface(st1.xdgWmBase, popupSurf);
+        xdg_positioner* positioner = xdg_wm_base_create_positioner(st1.xdgWmBase);
+        xdg_positioner_set_size(positioner, 32, 32);
+        xdg_positioner_set_anchor_rect(positioner, 0, 0, 16, 16);
+        xdg_popup* popup = xdg_surface_get_popup(popupXdgSurf, xdgSurf, positioner);
+        xdg_popup_add_listener(popup, &kPopupListener, &st1);
+        xdg_positioner_destroy(positioner);
+        wl_surface_commit(popupSurf);
+        QVERIFY(pump(dpy1));
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, popupSurf);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(wl_display_get_error(dpy1), 0);
+        QCOMPARE(events.size(), std::size_t{6});
+        QCOMPARE(events[5].viewId, viewId);
+        QCOMPARE(events[5].windowId, expectedWindowId);
+        QCOMPARE(events[5].appId, std::string("org.phosphor_works.Terminal"));
+        QCOMPARE(events[5].title, std::string("Build Console"));
+        QCOMPARE(events[5].outputName, std::string("HEADLESS-1"));
+
+        xdg_popup_destroy(popup);
+        xdg_surface_destroy(popupXdgSurf);
+        wl_surface_destroy(popupSurf);
+        QVERIFY(pump(dpy1));
+
+        // 4c. Ringing on a bare roleless wl_surface succeeds with empty window metadata and zero errors.
+        wl_surface* bareSurf = wl_compositor_create_surface(st1.compositor);
+        wl_surface_commit(bareSurf);
+        QVERIFY(pump(dpy1));
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, bareSurf);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(wl_display_get_error(dpy1), 0);
+        QCOMPARE(events.size(), std::size_t{7});
+        QVERIFY(!events[6].viewId.isValid());
+        QVERIFY(events[6].windowId.empty());
+        QVERIFY(events[6].appId.empty());
+        QVERIFY(events[6].title.empty());
+
+        wl_surface_destroy(bareSurf);
+        QVERIFY(pump(dpy1));
+
+        // 5. Global cooldown suppresses rapid cross-client flood, then admits client 2 after 50 ms.
+        wl_display* dpy2 = wl_display_connect(socket.c_str());
+        QVERIFY(dpy2 != nullptr);
+        ClientState st2;
+        wl_registry* reg2 = wl_display_get_registry(dpy2);
+        wl_registry_add_listener(reg2, &kRegistryListener, &st2);
+        wl_surface* surf2 = nullptr;
+        auto cleanupDpy2 = qScopeGuard([&]() {
+            if (surf2) {
+                wl_surface_destroy(surf2);
+                surf2 = nullptr;
+            }
+            if (reg2) {
+                destroyClientGlobals(st2, reg2);
+                reg2 = nullptr;
+            }
+            if (dpy2) {
+                wl_display_disconnect(dpy2);
+                dpy2 = nullptr;
+            }
+        });
+        QVERIFY(pump(dpy2));
+        QVERIFY(st2.xdgSystemBell != nullptr);
+
+        // Immediately after client 1 rang (0 ms elapsed), client 2 is blocked by global cooldown.
+        xdg_system_bell_v1_ring(st2.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy2));
+        QCOMPARE(events.size(), std::size_t{7});
+
+        // Advance past global cooldown (50 ms) while client 1 is still inside its 100 ms cooldown.
+        nowNs += XdgSystemBellGlobal::kGlobalCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(st1.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(events.size(), std::size_t{7});
+
+        xdg_system_bell_v1_ring(st2.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy2));
+        QCOMPARE(events.size(), std::size_t{8});
+        QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{2});
+
+        // 6. Cross-client surface rejection and inert resource safety (no errors, no cooldown burn).
+        const SurfaceId surf1Id = comp.views().hot(viewId)->surface;
+        wl_resource* const surf1Res = comp.surfaces().cold(surf1Id)->resource;
+        QVERIFY(surf1Res != nullptr);
+        surf2 = wl_compositor_create_surface(st2.compositor);
+        QVERIFY(pump(dpy2));
+        wl_resource* surf2Res = nullptr;
+        for (const SurfaceId sid : comp.surfaces().ids()) {
+            wl_resource* const candidate = comp.surfaces().cold(sid)->resource;
+            if (candidate && wl_resource_get_client(candidate) != wl_resource_get_client(surf1Res)) {
+                surf2Res = candidate;
+                break;
+            }
+        }
+        QVERIFY(surf2Res != nullptr);
+        wl_client* const client1 = wl_resource_get_client(surf1Res);
+        wl_client* const client2 = wl_resource_get_client(surf2Res);
+        QVERIFY(client1 != nullptr && client2 != nullptr && client1 != client2);
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        QVERIFY(!comp.xdgSystemBell().handleRing(client2, surf1Res));
+        QCOMPARE(events.size(), std::size_t{8});
+
+        // Non-surface resource owned by client1 (xdg_toplevel resource) is ignored cleanly.
+        wl_resource* const toplevelRes = comp.xdgToplevels().cold(comp.xdgToplevels().ids().front())->resource;
+        QVERIFY(toplevelRes != nullptr);
+        QVERIFY(!comp.xdgSystemBell().handleRing(client1, toplevelRes));
+        QCOMPARE(events.size(), std::size_t{8});
+
+        // Because the invalid rings did not consume cooldown, client2's valid ring succeeds immediately.
+        xdg_system_bell_v1_ring(st2.xdgSystemBell, nullptr);
+        QVERIFY(pump(dpy2));
+        QCOMPARE(events.size(), std::size_t{9});
+
+        // 7. Abrupt disconnect of client 2 removes its cooldown tracking entry.
+        wl_surface_destroy(surf2);
+        surf2 = nullptr;
+        wl_proxy_destroy(reinterpret_cast<wl_proxy*>(st2.xdgSystemBell));
+        st2.xdgSystemBell = nullptr;
+        destroyClientGlobals(st2, reg2);
+        reg2 = nullptr;
+        wl_display_disconnect(dpy2);
+        dpy2 = nullptr;
+        comp.display().dispatchPending(0);
+        comp.display().flushClients();
+        QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{1});
+
+        // Clean up client 1 surfaces.
+        wl_subsurface_destroy(sub);
+        wl_surface_destroy(childSurf);
+        wl_buffer_destroy(buf);
+        wl_shm_pool_destroy(pool);
+        xdg_toplevel_destroy(toplevel);
+        xdg_surface_destroy(xdgSurf);
+        wl_surface_destroy(surf);
+        QVERIFY(pump(dpy1));
+        QCOMPARE(wl_display_get_error(dpy1), 0);
+
+        // 8. 129-client LRU eviction: trackedClientCount stays capped at 128, and disconnecting an
+        // evicted client leaves the 129th client's cooldown tracking intact.
+        {
+            struct LruClient
+            {
+                wl_display* dpy = nullptr;
+                wl_registry* reg = nullptr;
+                xdg_system_bell_v1* bell = nullptr;
+            };
+            static const wl_registry_listener kBellOnlyRegistryListener = {
+                .global =
+                    [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t) {
+                        if (std::strcmp(iface, xdg_system_bell_v1_interface.name) == 0) {
+                            auto* c = static_cast<LruClient*>(data);
+                            c->bell = static_cast<xdg_system_bell_v1*>(
+                                wl_registry_bind(reg, name, &xdg_system_bell_v1_interface, 1));
+                        }
+                    },
+                .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+            };
+
+            const std::size_t kTotalClients = XdgSystemBellGlobal::kMaxTrackedClients + 1;
+            std::vector<LruClient> lruClients(kTotalClients);
+            auto cleanupLru = qScopeGuard([&]() {
+                for (LruClient& c : lruClients) {
+                    if (c.bell) {
+                        xdg_system_bell_v1_destroy(c.bell);
+                        c.bell = nullptr;
+                    }
+                    if (c.reg) {
+                        wl_registry_destroy(c.reg);
+                        c.reg = nullptr;
+                    }
+                    if (c.dpy) {
+                        wl_display_disconnect(c.dpy);
+                        c.dpy = nullptr;
+                    }
+                }
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+            });
+
+            // Connect and bind all 129 clients, draining server accept() as we go so
+            // the Unix socket listen backlog never fills.
+            for (LruClient& c : lruClients) {
+                c.dpy = wl_display_connect(socket.c_str());
+                QVERIFY(c.dpy != nullptr);
+                c.reg = wl_display_get_registry(c.dpy);
+                wl_registry_add_listener(c.reg, &kBellOnlyRegistryListener, &c);
+                QVERIFY(wl_display_flush(c.dpy) >= 0 || errno == EAGAIN);
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+            }
+            for (int iter = 0; iter < 32; ++iter) {
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+                bool allBound = true;
+                for (LruClient& c : lruClients) {
+                    if (c.bell != nullptr) {
+                        continue;
+                    }
+                    allBound = false;
+                    while (wl_display_prepare_read(c.dpy) != 0) {
+                        QVERIFY(wl_display_dispatch_pending(c.dpy) >= 0);
+                    }
+                    QVERIFY(wl_display_flush(c.dpy) >= 0 || errno == EAGAIN);
+                    pollfd pfd{wl_display_get_fd(c.dpy), POLLIN, 0};
+                    if (poll(&pfd, 1, 2) > 0 && (pfd.revents & POLLIN) != 0) {
+                        QVERIFY(wl_display_read_events(c.dpy) == 0);
+                    } else {
+                        wl_display_cancel_read(c.dpy);
+                    }
+                    QVERIFY(wl_display_dispatch_pending(c.dpy) >= 0);
+                    QVERIFY(wl_display_flush(c.dpy) >= 0 || errno == EAGAIN);
+                }
+                if (allBound) {
+                    break;
+                }
+            }
+            for (int drain = 0; drain < 16; ++drain) {
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+            }
+            for (const LruClient& c : lruClients) {
+                QVERIFY(c.bell != nullptr);
+            }
+
+            // Ring all 129 clients: dpy1 already occupies 1 slot, so lruClients[0..126] fill 128,
+            // lruClients[127] evicts dpy1, and lruClients[128] evicts lruClients[0].
+            const std::size_t eventsBeforeLru = events.size();
+            for (std::size_t i = 0; i < kTotalClients; ++i) {
+                nowNs += XdgSystemBellGlobal::kGlobalCooldownNs;
+                comp.setClockOverrideNs(nowNs);
+                xdg_system_bell_v1_ring(lruClients[i].bell, nullptr);
+                QVERIFY(wl_display_flush(lruClients[i].dpy) >= 0 || errno == EAGAIN);
+                for (int tries = 0; tries < 8 && events.size() < eventsBeforeLru + i + 1; ++tries) {
+                    comp.display().dispatchPending(0);
+                    comp.display().flushClients();
+                }
+            }
+            QCOMPARE(events.size(), eventsBeforeLru + kTotalClients);
+            QCOMPARE(comp.xdgSystemBell().trackedClientCount(), XdgSystemBellGlobal::kMaxTrackedClients);
+
+            // Disconnect lruClients[0] (already evicted by lruClients[128]): tracked count must remain 128.
+            xdg_system_bell_v1_destroy(lruClients[0].bell);
+            lruClients[0].bell = nullptr;
+            wl_registry_destroy(lruClients[0].reg);
+            lruClients[0].reg = nullptr;
+            wl_display_disconnect(lruClients[0].dpy);
+            lruClients[0].dpy = nullptr;
+            for (int drain = 0; drain < 8; ++drain) {
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+            }
+            QCOMPARE(comp.xdgSystemBell().trackedClientCount(), XdgSystemBellGlobal::kMaxTrackedClients);
+
+            // The 129th client's per-client cooldown (100 ms) must still hold after 50 ms global cooldown.
+            nowNs += XdgSystemBellGlobal::kGlobalCooldownNs;
+            comp.setClockOverrideNs(nowNs);
+            xdg_system_bell_v1_ring(lruClients[kTotalClients - 1].bell, nullptr);
+            QVERIFY(wl_display_flush(lruClients[kTotalClients - 1].dpy) >= 0 || errno == EAGAIN);
+            for (int drain = 0; drain < 4; ++drain) {
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+            }
+            QCOMPARE(events.size(), eventsBeforeLru + kTotalClients);
+        }
+        // Drain server disconnect events for all 129 LRU clients (epoll_wait handles up to 32 per call).
+        for (int drain = 0; drain < 16 && comp.xdgSystemBell().trackedClientCount() > 0; ++drain) {
+            comp.display().dispatchPending(0);
+            comp.display().flushClients();
+        }
+        QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{0});
+
+        // 9. Live destroy() + clearBindings() while a client and resource remain connected before disconnect.
+        {
+            wl_display* dpyLive = wl_display_connect(socket.c_str());
+            QVERIFY(dpyLive != nullptr);
+            ClientState stLive;
+            wl_registry* regLive = wl_display_get_registry(dpyLive);
+            wl_registry_add_listener(regLive, &kRegistryListener, &stLive);
+            auto cleanupLive = qScopeGuard([&]() {
+                destroyClientGlobals(stLive, regLive);
+                wl_display_disconnect(dpyLive);
+            });
+            QVERIFY(pump(dpyLive));
+            QVERIFY(stLive.xdgSystemBell != nullptr);
+
+            // Record one accepted ring so dpyLive has an active client cooldown listener.
+            nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+            comp.setClockOverrideNs(nowNs);
+            const std::size_t beforeLive = events.size();
+            xdg_system_bell_v1_ring(stLive.xdgSystemBell, nullptr);
+            QVERIFY(pump(dpyLive));
+            QCOMPARE(events.size(), beforeLive + 1);
+            QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{1});
+
+            // Destroy global and clear bindings while dpyLive is still connected.
+            comp.xdgSystemBell().destroy();
+            QVERIFY(!comp.xdgSystemBell().isActive());
+            nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+            comp.setClockOverrideNs(nowNs);
+            xdg_system_bell_v1_ring(stLive.xdgSystemBell, nullptr);
+            QVERIFY(pump(dpyLive));
+            QCOMPARE(events.size(), beforeLive + 1);
+
+            comp.xdgSystemBell().clearBindings();
+            QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{0});
+            xdg_system_bell_v1_ring(stLive.xdgSystemBell, nullptr);
+            QVERIFY(pump(dpyLive));
+            QCOMPARE(events.size(), beforeLive + 1);
+            QCOMPARE(wl_display_get_error(dpyLive), 0);
+        }
+
+        // 10. Re-init global and shut down compositor while a client still holds a bound xdg_system_bell_v1.
+        QVERIFY(comp.xdgSystemBell().init(comp, comp.display().wlDisplay()));
+        QVERIFY(comp.xdgSystemBell().isActive());
+        {
+            wl_display* dpy3 = wl_display_connect(socket.c_str());
+            QVERIFY(dpy3 != nullptr);
+            ClientState st3;
+            wl_registry* reg3 = wl_display_get_registry(dpy3);
+            wl_registry_add_listener(reg3, &kRegistryListener, &st3);
+            auto cleanupDpy3 = qScopeGuard([&]() {
+                destroyClientGlobals(st3, reg3);
+                wl_display_disconnect(dpy3);
+            });
+            QVERIFY(pump(dpy3));
+            QVERIFY(st3.xdgSystemBell != nullptr);
+
+            comp.shutdown();
+            QVERIFY(!comp.xdgSystemBell().isActive());
+            QCOMPARE(comp.xdgSystemBell().trackedClientCount(), std::size_t{0});
         }
 #endif
     }

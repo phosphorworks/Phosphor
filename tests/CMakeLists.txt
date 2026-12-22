@@ -86,6 +86,21 @@ if(EXISTS "${PHOSPHOR_POINTER_WARP_V1_XML}")
     list(APPEND TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS phosphor_pointer_warp_client_protocol)
 endif()
 
+if(EXISTS "${PHOSPHOR_XDG_SYSTEM_BELL_V1_XML}")
+    set(XDG_SYSTEM_BELL_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-system-bell-v1-client-protocol.h")
+    add_custom_command(
+        OUTPUT "${XDG_SYSTEM_BELL_CLIENT_HEADER}"
+        COMMAND "${WAYLAND_SCANNER}" client-header
+                "${PHOSPHOR_XDG_SYSTEM_BELL_V1_XML}"
+                "${XDG_SYSTEM_BELL_CLIENT_HEADER}"
+        DEPENDS "${PHOSPHOR_XDG_SYSTEM_BELL_V1_XML}"
+        VERBATIM
+    )
+    add_custom_target(phosphor_test_xdg_system_bell_client_header
+        DEPENDS "${XDG_SYSTEM_BELL_CLIENT_HEADER}"
+    )
+endif()
+
 add_executable(test_wayland_protocols
     test_wayland_protocols.cpp
     "${XDG_OUTPUT_CLIENT_HEADER}"
@@ -94,9 +109,13 @@ add_dependencies(test_wayland_protocols phosphor phosphor_wayland_backend ${TEST
 if(TARGET phosphor_test_xdg_toplevel_tag_client_header)
     add_dependencies(test_wayland_protocols phosphor_test_xdg_toplevel_tag_client_header)
 endif()
+if(TARGET phosphor_test_xdg_system_bell_client_header)
+    add_dependencies(test_wayland_protocols phosphor_test_xdg_system_bell_client_header)
+endif()
 target_link_libraries(test_wayland_protocols
     PRIVATE
         phosphor_core
+        PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT
         Qt6::Test
 )
@@ -687,6 +706,9 @@ add_executable(test_phase11_session
     "${TEST_IDLE_INHIBIT_CLIENT_HDR}"
 )
 add_dependencies(test_phase11_session phosphor_wayland_backend)
+if(TARGET phosphor_test_xdg_system_bell_client_header)
+    add_dependencies(test_phase11_session phosphor_test_xdg_system_bell_client_header)
+endif()
 target_include_directories(test_phase11_session
     PRIVATE
         "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"

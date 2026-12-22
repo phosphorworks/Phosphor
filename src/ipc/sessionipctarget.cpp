@@ -11,6 +11,7 @@
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPointer>
 
 namespace Phosphor {
 
@@ -21,6 +22,12 @@ SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* sessi
     , m_session(session)
     , m_router(router)
 {
+    if (m_compositor) {
+        SystemBellObserver obs;
+        obs.userData = this;
+        obs.onSystemBell = &SessionIpcTarget::handleSystemBell;
+        m_compositor->setSystemBellObserver(obs);
+    }
     if (m_session) {
         QObject::connect(m_session, &SessionManager::lockedChanged, this, [this](bool locked) {
             Q_EMIT lockedChanged(locked);
@@ -29,6 +36,46 @@ SessionIpcTarget::SessionIpcTarget(Compositor* compositor, SessionManager* sessi
                                          QJsonArray{locked});
             }
         });
+    }
+}
+
+SessionIpcTarget::~SessionIpcTarget()
+{
+    if (m_compositor) {
+        m_compositor->setSystemBellObserver(SystemBellObserver{});
+    }
+}
+
+void SessionIpcTarget::handleSystemBell(void* userData, const SystemBellEvent& event)
+{
+    auto* self = static_cast<SessionIpcTarget*>(userData);
+    if (!self) {
+        return;
+    }
+    const QString windowId = QString::fromUtf8(event.windowId.data(), static_cast<qsizetype>(event.windowId.size()));
+    const QString appId = QString::fromUtf8(event.appId.data(), static_cast<qsizetype>(event.appId.size()));
+    const QString title = QString::fromUtf8(event.title.data(), static_cast<qsizetype>(event.title.size()));
+    const QString output = QString::fromUtf8(event.outputName.data(), static_cast<qsizetype>(event.outputName.size()));
+    const qint64 timestampMs = static_cast<qint64>(event.timestampMs);
+
+    const QVariantMap payload{
+        {QStringLiteral("windowId"), windowId},
+        {QStringLiteral("appId"), appId},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("output"), output},
+        {QStringLiteral("timestampMs"), timestampMs},
+    };
+    const QPointer<SessionIpcTarget> guard(self);
+    Q_EMIT self->systemBell(payload);
+    if (guard && guard->m_router) {
+        const QJsonObject obj{
+            {QStringLiteral("windowId"), windowId},
+            {QStringLiteral("appId"), appId},
+            {QStringLiteral("title"), title},
+            {QStringLiteral("output"), output},
+            {QStringLiteral("timestampMs"), timestampMs},
+        };
+        guard->m_router->broadcastEvent(QStringLiteral("session"), QStringLiteral("systemBell"), QJsonArray{obj});
     }
 }
 

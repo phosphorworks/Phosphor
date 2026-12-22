@@ -20,13 +20,15 @@ namespace Phosphor {
 
 class Compositor;
 class SessionManager;
+struct SystemBellEvent;
 
 /**
  * @brief IPC target registered under "session" (workspace#6 Phase 11, workspace#106).
  *
  * Exposes session.quit, session.lock, session.status, and atomic named project
  * session management (saveProjectSession, restoreProjectSession,
- * listProjectSessions, deleteProjectSession), and broadcasts session events.
+ * listProjectSessions, deleteProjectSession), and broadcasts session events
+ * including system bell notifications (workspace#188).
  */
 class SessionIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
 {
@@ -35,7 +37,7 @@ class SessionIpcTarget final : public QObject, protected PhosphorIpc::IpcCallCon
 public:
     SessionIpcTarget(Compositor* compositor, SessionManager* session, PhosphorIpc::IpcRouter* router,
                      QObject* parent = nullptr);
-    ~SessionIpcTarget() override = default;
+    ~SessionIpcTarget() override;
 
     void setProjectSessionDirectory(const QString& directory);
 
@@ -51,8 +53,11 @@ Q_SIGNALS:
     void lockedChanged(bool locked);
     void projectSessionSaved(const QVariantMap& summary);
     void projectSessionRestored(const QVariantMap& result);
+    void systemBell(const QVariantMap& event);
 
 private:
+    static void handleSystemBell(void* userData, const SystemBellEvent& event);
+
     Compositor* m_compositor = nullptr;
     SessionManager* m_session = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;

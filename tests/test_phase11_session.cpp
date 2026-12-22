@@ -17,6 +17,7 @@
 #include <qpa/PhosphorPlatformIntegration.h>
 #include <session/SessionManager.h>
 
+#include <PhosphorIpc/IpcClient.h>
 #include <PhosphorIpc/IpcRouter.h>
 
 #include <QColor>
@@ -53,6 +54,9 @@
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+#include "xdg-system-bell-v1-client-protocol.h"
+#endif
 
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
@@ -4178,6 +4182,220 @@ private Q_SLOTS:
         // Owner disconnect clears all throttles for that owner.
         mgr.removeScreenSaverThrottlesForOwner(QStringLiteral(":1.50"));
         QCOMPARE(mgr.screenSaverThrottleCount(), 0u);
+    }
+
+    void systemBellIpcBroadcast()
+    {
+#ifndef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
+        QSKIP("wayland-protocols does not ship xdg-system-bell-v1.xml");
+#else
+        std::vector<OutputSpec> specs;
+        specs.push_back(*parseOutputSpec("1280x720"));
+        auto backend = std::make_unique<HeadlessBackend>(std::move(specs));
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        QVERIFY(comp.xdgSystemBell().isActive());
+
+        std::uint64_t nowNs = 5'000'000'000ULL;
+        comp.setClockOverrideNs(nowNs);
+
+        PhosphorIpc::IpcRouter router;
+        SessionIpcTarget sessionTarget(&comp, nullptr, &router);
+        QVERIFY(router.registerTarget(QStringLiteral("session"), &sessionTarget));
+        const QString sockPath = m_env->runtimePath(QStringLiteral("p11-bell-ipc.sock"));
+        QVERIFY(router.start(sockPath));
+        auto routerGuard = qScopeGuard([&]() {
+            router.stop();
+            router.unregisterTarget(QStringLiteral("session"), &sessionTarget);
+        });
+
+        QList<QJsonArray> receivedEvents;
+        PhosphorIpc::IpcClient ipcClient;
+        QObject::connect(
+            &ipcClient, &PhosphorIpc::IpcClient::eventReceived, &ipcClient,
+            [&receivedEvents](qint64, const QString& target, const QString& signalName, const QJsonArray& args) {
+                if (target == QLatin1String("session") && signalName == QLatin1String("systemBell")) {
+                    receivedEvents.append(args);
+                }
+            });
+        QVERIFY(ipcClient.connectToServer(sockPath));
+        QTRY_COMPARE(ipcClient.state(), PhosphorIpc::IpcClient::State::Connected);
+        bool subscribed = false;
+        ipcClient.subscribe(QStringLiteral("session"), QStringLiteral("systemBell"),
+                            [&subscribed](const PhosphorIpc::IpcReply& reply) {
+                                subscribed = !reply.isError();
+                            });
+        QTRY_VERIFY(subscribed);
+        QTRY_VERIFY(router.hasSubscribers(QStringLiteral("session"), QStringLiteral("systemBell")));
+
+        struct BellClient
+        {
+            wl_compositor* compositor = nullptr;
+            wl_shm* shm = nullptr;
+            xdg_wm_base* wmBase = nullptr;
+            xdg_system_bell_v1* bell = nullptr;
+            bool configured = false;
+        };
+
+        BellClient cl;
+        static const xdg_wm_base_listener kWmListener = {
+            .ping =
+                [](void*, xdg_wm_base* wm, std::uint32_t serial) {
+                    xdg_wm_base_pong(wm, serial);
+                },
+        };
+        static const wl_registry_listener kRegListener = {
+            .global =
+                [](void* data, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t version) {
+                    auto* c = static_cast<BellClient*>(data);
+                    if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+                        c->compositor = static_cast<wl_compositor*>(
+                            wl_registry_bind(reg, name, &wl_compositor_interface, std::min(version, 6u)));
+                    } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+                        c->shm =
+                            static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, std::min(version, 2u)));
+                    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+                        c->wmBase = static_cast<xdg_wm_base*>(
+                            wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(version, 6u)));
+                        xdg_wm_base_add_listener(c->wmBase, &kWmListener, c);
+                    } else if (std::strcmp(iface, xdg_system_bell_v1_interface.name) == 0) {
+                        c->bell = static_cast<xdg_system_bell_v1*>(
+                            wl_registry_bind(reg, name, &xdg_system_bell_v1_interface, 1));
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        static const xdg_surface_listener kXdgSurfListener = {
+            .configure =
+                [](void* data, xdg_surface* xs, std::uint32_t serial) {
+                    static_cast<BellClient*>(data)->configured = true;
+                    xdg_surface_ack_configure(xs, serial);
+                },
+        };
+        static const xdg_toplevel_listener kTlListener = {
+            .configure = [](void*, xdg_toplevel*, std::int32_t, std::int32_t, wl_array*) { },
+            .close = [](void*, xdg_toplevel*) { },
+            .configure_bounds = [](void*, xdg_toplevel*, std::int32_t, std::int32_t) { },
+            .wm_capabilities = [](void*, xdg_toplevel*, wl_array*) { },
+        };
+
+        auto pump = [&comp](wl_display* dpy) -> bool {
+            const int fd = wl_display_get_fd(dpy);
+            for (int iter = 0; iter < 6; ++iter) {
+                if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+                    return false;
+                }
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+                while (wl_display_prepare_read(dpy) != 0) {
+                    if (wl_display_dispatch_pending(dpy) < 0) {
+                        return false;
+                    }
+                }
+                if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+                    wl_display_cancel_read(dpy);
+                    return false;
+                }
+                pollfd pfd{fd, POLLIN, 0};
+                if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN) != 0) {
+                    if (wl_display_read_events(dpy) != 0) {
+                        return false;
+                    }
+                } else {
+                    wl_display_cancel_read(dpy);
+                }
+                if (wl_display_dispatch_pending(dpy) < 0 || wl_display_get_error(dpy) != 0) {
+                    return false;
+                }
+            }
+            return wl_display_get_error(dpy) == 0;
+        };
+
+        wl_display* dpy = wl_display_connect(comp.display().socketName().c_str());
+        QVERIFY(dpy != nullptr);
+        wl_registry* reg = wl_display_get_registry(dpy);
+        wl_registry_add_listener(reg, &kRegListener, &cl);
+        auto cleanupClient = qScopeGuard([&]() {
+            if (cl.bell) {
+                xdg_system_bell_v1_destroy(cl.bell);
+            }
+            if (cl.wmBase) {
+                xdg_wm_base_destroy(cl.wmBase);
+            }
+            if (cl.shm) {
+                wl_shm_destroy(cl.shm);
+            }
+            if (cl.compositor) {
+                wl_compositor_destroy(cl.compositor);
+            }
+            wl_registry_destroy(reg);
+            wl_display_disconnect(dpy);
+        });
+        QVERIFY(pump(dpy));
+        QVERIFY(cl.compositor != nullptr && cl.shm != nullptr && cl.wmBase != nullptr && cl.bell != nullptr);
+
+        // 1. ring(null) broadcasts session.systemBell with empty metadata strings.
+        xdg_system_bell_v1_ring(cl.bell, nullptr);
+        QVERIFY(pump(dpy));
+        QTRY_COMPARE(receivedEvents.size(), 1);
+        const QJsonArray args0 = receivedEvents.at(0);
+        QCOMPARE(args0.size(), 1);
+        const QJsonObject payload0 = args0.at(0).toObject();
+        QCOMPARE(payload0.value(QStringLiteral("windowId")).toString(), QString());
+        QCOMPARE(payload0.value(QStringLiteral("appId")).toString(), QString());
+        QCOMPARE(payload0.value(QStringLiteral("title")).toString(), QString());
+        QCOMPARE(payload0.value(QStringLiteral("output")).toString(), QString());
+        QCOMPARE(payload0.value(QStringLiteral("timestampMs")).toInteger(), static_cast<qint64>(nowNs / 1'000'000ULL));
+
+        // 2. ring(surface) on a mapped toplevel broadcasts populated window metadata.
+        wl_surface* surf = wl_compositor_create_surface(cl.compositor);
+        xdg_surface* xdgSurf = xdg_wm_base_get_xdg_surface(cl.wmBase, surf);
+        xdg_surface_add_listener(xdgSurf, &kXdgSurfListener, &cl);
+        xdg_toplevel* toplevel = xdg_surface_get_toplevel(xdgSurf);
+        xdg_toplevel_add_listener(toplevel, &kTlListener, &cl);
+        xdg_toplevel_set_app_id(toplevel, "org.phosphor_works.Editor");
+        xdg_toplevel_set_title(toplevel, "README.md");
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy));
+        QVERIFY(cl.configured);
+
+        const int fd = memfd_create("phosphor-bell-ipc-shm", MFD_CLOEXEC);
+        QVERIFY(fd >= 0);
+        QCOMPARE(::ftruncate(fd, 64 * 64 * 4), 0);
+        wl_shm_pool* pool = wl_shm_create_pool(cl.shm, fd, 64 * 64 * 4);
+        wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, 64, 64, 64 * 4, WL_SHM_FORMAT_ARGB8888);
+        ::close(fd);
+        wl_surface_attach(surf, buf, 0, 0);
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy));
+
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId viewId = comp.views().ids().front();
+        const QString expectedWindowId = QString::fromStdString(comp.views().cold(viewId)->stableId);
+
+        nowNs += XdgSystemBellGlobal::kPerClientCooldownNs;
+        comp.setClockOverrideNs(nowNs);
+        xdg_system_bell_v1_ring(cl.bell, surf);
+        QVERIFY(pump(dpy));
+        QTRY_COMPARE(receivedEvents.size(), 2);
+        const QJsonArray args1 = receivedEvents.at(1);
+        QCOMPARE(args1.size(), 1);
+        const QJsonObject payload1 = args1.at(0).toObject();
+        QCOMPARE(payload1.value(QStringLiteral("windowId")).toString(), expectedWindowId);
+        QCOMPARE(payload1.value(QStringLiteral("appId")).toString(), QStringLiteral("org.phosphor_works.Editor"));
+        QCOMPARE(payload1.value(QStringLiteral("title")).toString(), QStringLiteral("README.md"));
+        QCOMPARE(payload1.value(QStringLiteral("output")).toString(), QStringLiteral("HEADLESS-1"));
+        QCOMPARE(payload1.value(QStringLiteral("timestampMs")).toInteger(), static_cast<qint64>(nowNs / 1'000'000ULL));
+
+        ipcClient.close();
+
+        wl_buffer_destroy(buf);
+        wl_shm_pool_destroy(pool);
+        xdg_toplevel_destroy(toplevel);
+        xdg_surface_destroy(xdgSurf);
+        wl_surface_destroy(surf);
+        QVERIFY(pump(dpy));
+#endif
     }
 
 private:

@@ -121,7 +121,7 @@ and `placement`.
 
 | Target | Verbs | Events |
 | --- | --- | --- |
-| `session` | `quit`, `lock`, `status` | `lockedChanged` |
+| `session` | `quit`, `lock`, `status` | `lockedChanged`, `systemBell` |
 | `config` | `list`, `reload` | `reloaded` |
 | `binds` | `list`, `reload` | `reloaded` |
 
@@ -210,6 +210,8 @@ loads an optional SVG decoration theme pack.
 | `idleLockTimeoutSec` / `idleDpmsTimeoutSec` | 0 to 86400 s | Clamped to the range on config load |
 | Sleep lock wait timeout | 2000 ms | Releases the logind delay inhibitor so suspend does not hang |
 | Active ScreenSaver inhibits | 256 total, 32 per D-Bus peer | Rejects further `Inhibit` calls with `LimitsExceeded` |
+| System bell cooldown (`xdg_system_bell_v1`) | 100 ms per client, 50 ms global | Drops excess `ring` requests without protocol errors |
+| Tracked system bell clients (`xdg_system_bell_v1`) | 128 clients | Evicts the oldest tracked client entry (LRU) on overflow |
 
 ## Troubleshooting
 
