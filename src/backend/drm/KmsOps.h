@@ -23,6 +23,8 @@ struct KmsPageFlipEvent
     bool wasDirectScanout = false;
     bool wasCursorOnly = false;
     bool wasAsyncFlip = false;
+    bool poweredOff = false;
+    bool powerOffFailed = false;
 };
 
 /// Abstract kernel KMS/DRM operations seam.

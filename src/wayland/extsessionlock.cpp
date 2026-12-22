@@ -116,7 +116,8 @@ void ExtSessionLockGlobal::onOutputAvailabilityChanged()
     }
     std::uint64_t liveEnabledMask = 0;
     for (const OutputId oid : m_compositor->outputs().ids()) {
-        if (const OutputHot* const oh = m_compositor->outputs().hot(oid); oh && oh->enabled && oh->bitIndex < 64) {
+        if (const OutputHot* const oh = m_compositor->outputs().hot(oid);
+            oh && oh->enabled && !m_compositor->isOutputHardwarePoweredOff(oid, *oh) && oh->bitIndex < 64) {
             liveEnabledMask |= (std::uint64_t{1} << oh->bitIndex);
         }
     }
@@ -231,7 +232,7 @@ void ExtSessionLockGlobal::mgrLock(wl_client* client, wl_resource* resource, std
     if (deferUntilPresent) {
         for (const OutputId oid : self->m_compositor->outputs().ids()) {
             if (const OutputHot* const oh = self->m_compositor->outputs().hot(oid);
-                oh && oh->enabled && oh->bitIndex < 64) {
+                oh && oh->enabled && !self->m_compositor->isOutputHardwarePoweredOff(oid, *oh) && oh->bitIndex < 64) {
                 enabledMask |= (std::uint64_t{1} << oh->bitIndex);
             }
         }

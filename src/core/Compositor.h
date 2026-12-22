@@ -1383,6 +1383,16 @@ public:
     void beginOutputChanges() noexcept;
     void endOutputChanges() noexcept;
     bool setOutputPowerMode(OutputId id, bool powerOn);
+    void syncBackendOutputPowerMode(OutputId id, bool powerOn);
+    void onHardwareOutputPoweredOff(OutputId id);
+    [[nodiscard]] bool isOutputHardwareSleeping(OutputId id, const OutputHot& oh) const noexcept
+    {
+        return !oh.powerOn && m_backend && m_backend->supportsHardwareOutputPower(id);
+    }
+    [[nodiscard]] bool isOutputHardwarePoweredOff(OutputId id, const OutputHot& oh) const noexcept
+    {
+        return isOutputHardwareSleeping(id, oh) && !m_backend->hasPendingPageFlip(id);
+    }
     bool setOutputAdaptiveSync(OutputId id, bool enabled);
     bool setOutputGammaLut(OutputId id, std::vector<std::uint16_t> red, std::vector<std::uint16_t> green,
                            std::vector<std::uint16_t> blue);

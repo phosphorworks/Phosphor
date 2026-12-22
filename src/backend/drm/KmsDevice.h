@@ -29,6 +29,7 @@ struct KmsHotplugResult
     std::vector<std::uint32_t> badLinkConnectors;
     std::vector<std::uint32_t> modeChangedConnectors;
     std::vector<std::uint32_t> reassignedConnectors;
+    std::vector<std::uint32_t> powerResetConnectors;
 };
 
 /// Kind of in-flight atomic flip on a KMS output.
@@ -53,6 +54,7 @@ struct KmsOutput
 
     bool enabled = true;
     bool powerOn = true;
+    bool pendingPowerOff = false;
     bool adaptiveSync = false;
     bool desiredAdaptiveSync = false;
     bool hdrEnabled = false;
@@ -474,6 +476,8 @@ private:
                                                            std::uint64_t modifier) const noexcept;
     void applyCurrentPrimaryRectToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept;
     void applyCurrentCursorToStaged(const KmsOutput& out, KmsStagedOutputState& st) const noexcept;
+    [[nodiscard]] KmsStagedOutputState buildPowerOffStagedState(const KmsOutput& out,
+                                                                bool detachConnector = false) const noexcept;
 
     std::unordered_set<std::uint32_t> m_inheritedModeBlobs;
     std::unordered_map<FbCacheKey, KmsFbRecord, FbCacheKeyHash> m_fbCache;

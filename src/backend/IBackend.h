@@ -454,6 +454,13 @@ public:
         return true;
     }
 
+    /// Whether the backend powers down @p outputId in hardware (for example KMS CRTC ACTIVE=0)
+    /// instead of relying on software black-frame blanking.
+    [[nodiscard]] virtual bool supportsHardwareOutputPower(OutputId /*outputId*/) const noexcept
+    {
+        return false;
+    }
+
     /// Apply output DPMS power mode on the backend (for example CRTC ACTIVE).
     virtual bool setOutputPowerMode(OutputId /*outputId*/, bool /*powerOn*/)
     {

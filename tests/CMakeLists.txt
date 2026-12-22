@@ -506,7 +506,11 @@ add_executable(test_phase8_drm
     "${TEST_WLR_OUTPUT_MGMT_CLIENT_HDR}"
     "${TEST_WLR_OUTPUT_POWER_CLIENT_HDR}"
     "${TEST_WLR_GAMMA_CONTROL_CLIENT_HDR}"
+    "${TEST_SESSION_LOCK_CLIENT_HDR}"
 )
+if(TEST_FIFO_CLIENT_HDR)
+    target_sources(test_phase8_drm PRIVATE "${TEST_FIFO_CLIENT_HDR}")
+endif()
 add_dependencies(test_phase8_drm phosphor_wayland_backend)
 target_include_directories(test_phase8_drm
     PRIVATE

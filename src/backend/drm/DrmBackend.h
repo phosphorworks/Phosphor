@@ -112,6 +112,7 @@ public:
 
     [[nodiscard]] bool applyOutputConfiguration(const std::vector<OutputConfigProposal>& proposals,
                                                 bool commit) override;
+    [[nodiscard]] bool supportsHardwareOutputPower(OutputId outputId) const noexcept override;
     bool setOutputPowerMode(OutputId outputId, bool powerOn) override;
     [[nodiscard]] bool supportsHardwareGamma(OutputId outputId) const noexcept override;
     [[nodiscard]] std::uint32_t hardwareGammaSize(OutputId outputId) const noexcept override;

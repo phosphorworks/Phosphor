@@ -183,6 +183,7 @@ void KmsDevice::destroyOutputResources(KmsOutput& out)
     out.cursorCommitPending = false;
     out.cursorFbId = 0;
     out.lastCursorContentSerial = 0;
+    out.pendingPowerOff = false;
     out.flipPending = false;
     out.pendingWasAsyncFlip = false;
     out.pendingFlipKind = KmsPendingFlipKind::None;
@@ -746,9 +747,12 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
 
         if (!wantActive) {
             needsModeset = true;
-            addProp(conn->connectorId, conn->props.crtcId, st.enabled ? crtc->crtcId : 0);
+            const KmsOutput* const existingOut = findOutputByConnector(st.connectorId);
+            const bool keepRouting = st.enabled && !st.detachConnectorOnPowerOff && existingOut
+                && existingOut->activeModeBlobId != 0 && !existingOut->fullModesetRequired;
+            addProp(conn->connectorId, conn->props.crtcId, keepRouting ? crtc->crtcId : 0);
             addProp(crtc->crtcId, crtc->props.active, 0);
-            if (!st.enabled) {
+            if (!keepRouting) {
                 addProp(crtc->crtcId, crtc->props.modeId, 0);
             }
             addProp(primary->planeId, primary->props.fbId, 0);
@@ -757,7 +761,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
                 addProp(cursorPlane->planeId, cursorPlane->props.fbId, 0);
                 addProp(cursorPlane->planeId, cursorPlane->props.crtcId, 0);
             }
-            if (const KmsOutput* const existingOut = findOutputByConnector(st.connectorId)) {
+            if (existingOut) {
                 for (const std::uint32_t ovId : existingOut->overlayPlaneIds) {
                     if (const KmsPlaneInfo* const ovPlane = findPlane(ovId)) {
                         addProp(ovPlane->planeId, ovPlane->props.fbId, 0);
@@ -1056,6 +1060,8 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             continue;
         }
         const bool wantActive = st.enabled && st.powerOn;
+        const bool keepRouting = !wantActive && st.enabled && !st.detachConnectorOnPowerOff
+            && out->activeModeBlobId != 0 && !out->fullModesetRequired;
         out->enabled = st.enabled;
         out->powerOn = st.powerOn;
         out->adaptiveSync = st.adaptiveSync;
@@ -1066,7 +1072,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
         if (rec.modeBlobId != 0) {
             destroyCompositorBlob(out->activeModeBlobId);
             out->activeModeBlobId = rec.modeBlobId;
-        } else if (!st.enabled) {
+        } else if (!wantActive && !keepRouting) {
             destroyCompositorBlob(out->activeModeBlobId);
             out->activeModeBlobId = 0;
         }
@@ -1089,6 +1095,7 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
         destroyCompositorBlob(rec.damageBlobId);
 
         if (!wantActive) {
+            out->pendingPowerOff = false;
             out->currentFbId = 0;
             out->currentFbKey = 0;
             out->pendingWasAsyncFlip = false;
@@ -1097,11 +1104,21 @@ bool KmsDevice::testOrCommitStaged(const std::vector<KmsStagedOutputState>& stag
             out->flipPending = false;
             out->currentHasCustomRect = false;
             out->pendingHasCustomRect = false;
+            out->hwCursorActive = false;
             out->hwCursorVisible = false;
             out->cursorCommitPending = false;
             out->cursorFbId = 0;
             out->cursorHotspotX = 0;
             out->cursorHotspotY = 0;
+            out->lastCursorContentSerial = 0;
+            if (out->stagedOverlayFenceFd >= 0) {
+                ::close(out->stagedOverlayFenceFd);
+                out->stagedOverlayFenceFd = -1;
+            }
+            out->overlayStaged = false;
+            out->stagedOverlayPlaneId = 0;
+            out->stagedOverlayFbId = 0;
+            out->stagedOverlayFbKey = 0;
             out->overlayActive = false;
             out->activeOverlayPlaneId = 0;
             out->activeOverlayFbId = 0;
@@ -1251,31 +1268,118 @@ bool KmsDevice::applyOutputConfiguration(const std::vector<OutputConfigProposal>
     return true;
 }
 
+KmsStagedOutputState KmsDevice::buildPowerOffStagedState(const KmsOutput& out, bool detachConnector) const noexcept
+{
+    KmsStagedOutputState st;
+    st.connectorId = out.connectorId;
+    st.crtcId = out.crtcId;
+    st.primaryPlaneId = out.primaryPlaneId;
+    st.cursorPlaneId = out.cursorPlaneId;
+    st.enabled = out.enabled;
+    st.powerOn = false;
+    st.adaptiveSync = out.desiredAdaptiveSync;
+    st.fullModesetRequired = true;
+    st.detachConnectorOnPowerOff = detachConnector;
+    return st;
+}
+
 bool KmsDevice::setOutputPowerMode(OutputId outputId, bool powerOn)
 {
-    const KmsOutput* const out = findOutputById(outputId);
+    KmsOutput* const out = findOutputById(outputId);
     if (!out) {
         return false;
     }
-    KmsStagedOutputState st;
-    st.connectorId = out->connectorId;
-    st.crtcId = out->crtcId;
-    st.primaryPlaneId = out->primaryPlaneId;
-    st.cursorPlaneId = out->cursorPlaneId;
-    st.enabled = out->enabled;
-    st.powerOn = powerOn;
-    st.adaptiveSync = out->desiredAdaptiveSync;
-    st.fullModesetRequired = true;
-    if (powerOn && out->enabled && out->currentMode.width > 0 && out->currentMode.height > 0) {
-        st.hasMode = true;
-        st.mode = out->currentMode;
-        if (out->currentFbId != 0) {
-            st.primaryFbId = out->currentFbId;
-            st.primaryFbWidth = out->currentMode.width;
-            st.primaryFbHeight = out->currentMode.height;
+
+    if (!powerOn) {
+        if (!out->powerOn) {
+            return true;
+        }
+        if (!m_sessionActive || !out->enabled) {
+            out->powerOn = false;
+            out->pendingPowerOff = false;
+            out->fullModesetRequired = true;
+            clearOverlayPlanes(outputId);
+            disableHardwareCursorPlane(*out);
+            out->currentFbId = 0;
+            out->currentFbKey = 0;
+            out->currentHasCustomRect = false;
+            m_scanoutConfigCache.clear();
+            releaseRetiredFramebuffers();
+            return true;
+        }
+        const bool canKeepRouting = (out->activeModeBlobId != 0 && !out->fullModesetRequired);
+        const KmsStagedOutputState st = buildPowerOffStagedState(*out, /*detachConnector=*/false);
+        if (out->flipPending) {
+            // Validate with TEST_ONLY without colliding (-EBUSY) with the in-flight page flip.
+            // Commit ACTIVE=0 as soon as drainPageFlips() completes the pending flip.
+            bool testOk = testOrCommitStaged({st}, /*commit=*/false, /*nonblockingPageFlip=*/false, nullptr);
+            if (!testOk && canKeepRouting) {
+                const KmsStagedOutputState detachSt = buildPowerOffStagedState(*out, /*detachConnector=*/true);
+                testOk = testOrCommitStaged({detachSt}, /*commit=*/false, /*nonblockingPageFlip=*/false, nullptr);
+            }
+            if (!testOk) {
+                return false;
+            }
+            out->powerOn = false;
+            out->pendingPowerOff = true;
+            clearOverlayPlanes(outputId);
+            disableHardwareCursorPlane(*out);
+            m_scanoutConfigCache.clear();
+            return true;
+        }
+        bool commitOk = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+        if (!commitOk && canKeepRouting) {
+            const KmsStagedOutputState detachSt = buildPowerOffStagedState(*out, /*detachConnector=*/true);
+            commitOk = testOrCommitStaged({detachSt}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+        }
+        if (!commitOk) {
+            return false;
+        }
+        clearOverlayPlanes(outputId);
+        return true;
+    }
+
+    if (out->pendingPowerOff) {
+        out->pendingPowerOff = false;
+        out->powerOn = true;
+        m_scanoutConfigCache.clear();
+        return true;
+    }
+    if (out->powerOn) {
+        return true;
+    }
+    if (!m_sessionActive || !out->enabled) {
+        out->powerOn = true;
+        out->pendingPowerOff = false;
+        out->fullModesetRequired = true;
+        m_scanoutConfigCache.clear();
+        return true;
+    }
+
+    const KmsConnectorInfo* const conn = findConnector(out->connectorId);
+    const KmsCrtcInfo* const crtc = findCrtc(out->crtcId);
+    const KmsPlaneInfo* const primary = findPlane(out->primaryPlaneId);
+    if (!conn || !conn->connected || !crtc || !primary) {
+        return false;
+    }
+    if (out->currentMode.width <= 0 || out->currentMode.height <= 0) {
+        if (const KmsMode* const pref = selectPreferredMode(*conn)) {
+            out->currentMode = *pref;
+        } else {
+            return false;
         }
     }
-    return testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+    if (conn->hasLinkStatus && conn->linkStatus == DRM_MODE_LINK_STATUS_BAD) {
+        out->clearLinkStatus = true;
+    }
+
+    // Defer the wake modeset until the next rendered frame supplies a primary FB.
+    // Real KMS drivers reject ACTIVE=1 when primary FB_ID is 0.
+    out->powerOn = true;
+    out->pendingPowerOff = false;
+    out->fullModesetRequired = true;
+    m_scanoutConfigCache.clear();
+    return true;
 }
 
 bool KmsDevice::setOutputGammaLut(OutputId outputId, std::span<const std::uint16_t> red,
@@ -1304,9 +1408,10 @@ bool KmsDevice::setOutputGammaLut(OutputId outputId, std::span<const std::uint16
         }
     }
 
-    // While VT-switched away or while the output is disabled/DPMS-off, queue the LUT
-    // update and apply it on the next active modeset instead of wiping activeGammaBlobId.
-    if (!m_sessionActive || !out->enabled || !out->powerOn) {
+    // Queue the LUT update when inactive, sleeping, flipping, or awaiting a modeset.
+    // The next active modeset applies the LUT atomically.
+    if (!m_sessionActive || !out->enabled || !out->powerOn || out->currentFbId == 0 || out->fullModesetRequired
+        || out->flipPending) {
         out->hasPendingGammaOnResume = true;
         out->pendingGammaOnResume = std::move(lut);
         return true;
@@ -2397,6 +2502,11 @@ bool KmsDevice::updateHardwareCursor(OutputId outputId, const RectI& outputLogic
     st.primaryFbWidth = out->currentMode.width;
     st.primaryFbHeight = out->currentMode.height;
     applyCurrentPrimaryRectToStaged(*out, st);
+    st.fullModesetRequired = out->fullModesetRequired;
+    if (out->fullModesetRequired && out->currentMode.width > 0 && out->currentMode.height > 0) {
+        st.hasMode = true;
+        st.mode = out->currentMode;
+    }
     st.updateCursor = true;
 
     std::uint32_t chosenFbId = out->cursorFbId;
@@ -2501,7 +2611,14 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
     if (!m_ops->handleDrmEvents(m_drmFd, outFlips)) {
         return false;
     }
-    for (KmsPageFlipEvent& ev : outFlips) {
+    struct DeferredPowerOff
+    {
+        std::size_t flipIndex = 0;
+        std::uint32_t connectorId = 0;
+    };
+    std::vector<DeferredPowerOff> deferredPowerOffs;
+    for (std::size_t i = 0; i < outFlips.size(); ++i) {
+        KmsPageFlipEvent& ev = outFlips[i];
         if (KmsOutput* const out = findOutputByCrtc(ev.crtcId)) {
             if (out->pendingFlipKind == KmsPendingFlipKind::DirectScanout) {
                 ev.wasDirectScanout = true;
@@ -2534,6 +2651,30 @@ bool KmsDevice::drainPageFlips(std::vector<KmsPageFlipEvent>& outFlips)
             out->pendingHasCustomRect = false;
             out->pendingFlipKind = KmsPendingFlipKind::None;
             out->flipPending = false;
+            if (out->pendingPowerOff) {
+                out->pendingPowerOff = false;
+                if (m_sessionActive && !out->powerOn) {
+                    deferredPowerOffs.push_back(DeferredPowerOff{i, out->connectorId});
+                }
+            }
+        }
+    }
+    for (const DeferredPowerOff& item : deferredPowerOffs) {
+        if (KmsOutput* const out = findOutputByConnector(item.connectorId); out && m_sessionActive && !out->powerOn) {
+            const KmsStagedOutputState st = buildPowerOffStagedState(*out, /*detachConnector=*/false);
+            bool ok = testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+            if (!ok) {
+                const KmsStagedOutputState detachSt = buildPowerOffStagedState(*out, /*detachConnector=*/true);
+                ok = testOrCommitStaged({detachSt}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+            }
+            if (ok) {
+                outFlips[item.flipIndex].poweredOff = true;
+            } else {
+                out->powerOn = true;
+                out->fullModesetRequired = true;
+                m_scanoutConfigCache.clear();
+                outFlips[item.flipIndex].powerOffFailed = true;
+            }
         }
     }
     releaseRetiredFramebuffers();
@@ -2600,6 +2741,22 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
         }
     }
 
+    // Snapshot connected monitor identities before replacing m_connectors so
+    // replacing a monitor on the same connector resets stale DPMS power state.
+    struct OldConnectorIdentity
+    {
+        std::string make;
+        std::string model;
+        std::string serial;
+    };
+    std::unordered_map<std::uint32_t, OldConnectorIdentity> oldIdentities;
+    oldIdentities.reserve(m_connectors.size());
+    for (const KmsConnectorInfo& c : m_connectors) {
+        if (c.connected) {
+            oldIdentities.emplace(c.connectorId, OldConnectorIdentity{c.make, c.model, c.serial});
+        }
+    }
+
     m_connectors = std::move(newConnectors);
     m_crtcs = std::move(newCrtcs);
     m_planes = std::move(newPlanes);
@@ -2611,7 +2768,21 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
         }
         const bool isBadLink = conn->hasLinkStatus && conn->linkStatus == DRM_MODE_LINK_STATUS_BAD;
         if (KmsOutput* const existing = findOutputByConnector(asgn.connectorId)) {
+            bool monitorReplaced = false;
+            if (const auto idIt = oldIdentities.find(asgn.connectorId); idIt != oldIdentities.end()) {
+                const OldConnectorIdentity& prev = idIt->second;
+                const bool hadId = !prev.make.empty() || !prev.model.empty() || !prev.serial.empty();
+                const bool hasId = !conn->make.empty() || !conn->model.empty() || !conn->serial.empty();
+                if ((hadId || hasId)
+                    && (prev.make != conn->make || prev.model != conn->model || prev.serial != conn->serial)) {
+                    monitorReplaced = true;
+                }
+            }
             if (existing->crtcId != asgn.crtcId || existing->primaryPlaneId != asgn.primaryPlaneId) {
+                if (existing->crtcId != asgn.crtcId) {
+                    destroyCompositorBlob(existing->activeModeBlobId);
+                    existing->activeModeBlobId = 0;
+                }
                 existing->crtcId = asgn.crtcId;
                 existing->pipeIndex = asgn.pipeIndex;
                 existing->primaryPlaneId = asgn.primaryPlaneId;
@@ -2635,6 +2806,26 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
                 existing->stagedOverlayFbId = 0;
                 existing->stagedOverlayFbKey = 0;
                 existing->pendingFlipKind = KmsPendingFlipKind::None;
+                if (existing->pendingPowerOff && !monitorReplaced) {
+                    existing->pendingPowerOff = false;
+                    if (m_sessionActive && !existing->powerOn) {
+                        const KmsStagedOutputState powerOffSt =
+                            buildPowerOffStagedState(*existing, /*detachConnector=*/false);
+                        bool offOk =
+                            testOrCommitStaged({powerOffSt}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+                        if (!offOk) {
+                            const KmsStagedOutputState detachSt =
+                                buildPowerOffStagedState(*existing, /*detachConnector=*/true);
+                            offOk =
+                                testOrCommitStaged({detachSt}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+                        }
+                        if (!offOk) {
+                            existing->powerOn = true;
+                            existing->fullModesetRequired = true;
+                            outResult.powerResetConnectors.push_back(asgn.connectorId);
+                        }
+                    }
+                }
                 outResult.reassignedConnectors.push_back(asgn.connectorId);
             } else {
                 const auto planeInNew = [&](std::uint32_t pid) {
@@ -2690,6 +2881,20 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
                 }
                 existing->overlayPlaneIds = asgn.overlayPlaneIds;
             }
+            bool modeChanged = false;
+            if (monitorReplaced) {
+                const bool wasPoweredOff = !existing->powerOn || existing->pendingPowerOff;
+                existing->powerOn = true;
+                existing->pendingPowerOff = false;
+                existing->fullModesetRequired = true;
+                if (const KmsMode* const pref = selectPreferredMode(*conn)) {
+                    existing->currentMode = *pref;
+                }
+                if (wasPoweredOff) {
+                    outResult.powerResetConnectors.push_back(asgn.connectorId);
+                }
+                modeChanged = true;
+            }
             if (isBadLink) {
                 // Reload modes and force full modeset with link-status reset to GOOD.
                 if (const KmsMode* const pref = selectPreferredMode(*conn)) {
@@ -2697,15 +2902,18 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
                 }
                 existing->clearLinkStatus = true;
                 existing->fullModesetRequired = true;
-                outResult.modeChangedConnectors.push_back(asgn.connectorId);
-            } else if (existing->currentMode.width > 0
+                modeChanged = true;
+            } else if (!modeChanged && existing->currentMode.width > 0
                        && !findMatchingMode(*conn, existing->currentMode.width, existing->currentMode.height,
                                             existing->currentMode.refreshMilliHz)) {
                 if (const KmsMode* const pref = selectPreferredMode(*conn)) {
                     existing->currentMode = *pref;
                     existing->fullModesetRequired = true;
-                    outResult.modeChangedConnectors.push_back(asgn.connectorId);
+                    modeChanged = true;
                 }
+            }
+            if (modeChanged) {
+                outResult.modeChangedConnectors.push_back(asgn.connectorId);
             }
         } else {
             KmsOutput added;
@@ -2717,6 +2925,7 @@ bool KmsDevice::reprobeConnectors(KmsHotplugResult& outResult)
             added.overlayPlaneIds = asgn.overlayPlaneIds;
             added.enabled = true;
             added.powerOn = true;
+            added.pendingPowerOff = false;
             added.fullModesetRequired = true;
             added.clearLinkStatus = isBadLink;
             if (const KmsMode* const pref = selectPreferredMode(*conn)) {
@@ -2739,6 +2948,7 @@ void KmsDevice::onSessionPaused()
     // Stop commits and drop pending flips while keeping cached imports alive.
     for (KmsOutput& out : m_outputs) {
         out.flipPending = false;
+        out.pendingPowerOff = false;
         out.pendingWasAsyncFlip = false;
         out.pendingFbKey = 0;
         out.pendingOverlayFbKey = 0;
@@ -2763,14 +2973,28 @@ void KmsDevice::onSessionPaused()
 void KmsDevice::onSessionResumed()
 {
     m_sessionActive = true;
-    // Force full modeset on every active output on resume (workspace#32 section 2).
+    std::vector<KmsStagedOutputState> powerOffStates;
+    // Force a full modeset on active outputs after VT resume (workspace#32 section 2).
+    // Commit ACTIVE=0 on disabled or DPMS-off outputs in case another VT enabled them.
     for (KmsOutput& out : m_outputs) {
         out.fullModesetRequired = true;
         out.flipPending = false;
+        out.pendingPowerOff = false;
         out.pendingWasAsyncFlip = false;
         out.pendingFbKey = 0;
         out.pendingFlipKind = KmsPendingFlipKind::None;
         out.lastCursorContentSerial = 0;
+        if (!out.enabled || !out.powerOn) {
+            powerOffStates.push_back(buildPowerOffStagedState(out, /*detachConnector=*/true));
+        }
+    }
+    if (!powerOffStates.empty()) {
+        if (!testOrCommitStaged(powerOffStates, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr)
+            && powerOffStates.size() > 1) {
+            for (const KmsStagedOutputState& st : powerOffStates) {
+                (void)testOrCommitStaged({st}, /*commit=*/true, /*nonblockingPageFlip=*/false, nullptr);
+            }
+        }
     }
 }
 
