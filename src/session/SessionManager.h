@@ -7,6 +7,7 @@
 #include <QList>
 #include <QMap>
 #include <QObject>
+#include <QPointer>
 #include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
@@ -74,7 +75,7 @@ struct SessionManagerOptions
 class SessionManager;
 
 /**
- * @brief D-Bus adaptor object exposing org.freedesktop.ScreenSaver Inhibit / UnInhibit.
+ * @brief D-Bus adaptor object exposing the standard org.freedesktop.ScreenSaver interface.
  */
 class ScreenSaverBridgeObject final : public QObject, protected QDBusContext
 {
@@ -88,9 +89,20 @@ public:
 public Q_SLOTS:
     Q_SCRIPTABLE quint32 Inhibit(const QString& applicationName, const QString& reasonForInhibit);
     Q_SCRIPTABLE void UnInhibit(quint32 cookie);
+    Q_SCRIPTABLE quint32 Throttle(const QString& applicationName, const QString& reasonForInhibit);
+    Q_SCRIPTABLE void UnThrottle(quint32 cookie);
+    Q_SCRIPTABLE void Lock();
+    Q_SCRIPTABLE void SimulateUserActivity();
+    Q_SCRIPTABLE bool GetActive();
+    Q_SCRIPTABLE quint32 GetActiveTime();
+    Q_SCRIPTABLE quint32 GetSessionIdleTime();
+    Q_SCRIPTABLE bool SetActive(bool active);
+
+Q_SIGNALS:
+    Q_SCRIPTABLE void ActiveChanged(bool newState);
 
 private:
-    SessionManager* m_owner = nullptr;
+    QPointer<SessionManager> m_owner;
 };
 
 /**
@@ -205,13 +217,28 @@ public:
 
     static constexpr std::size_t MaxScreenSaverInhibitsTotal = 256;
     static constexpr std::size_t MaxScreenSaverInhibitsPerOwner = 32;
+    static constexpr std::size_t MaxScreenSaverThrottlesTotal = 256;
+    static constexpr std::size_t MaxScreenSaverThrottlesPerOwner = 32;
     static constexpr qsizetype MaxScreenSaverStringLength = 256;
 
-    /// ScreenSaver inhibit table operations (called by D-Bus bridge and tests).
+    /// ScreenSaver inhibit and throttle table operations (called by D-Bus bridge and tests).
     /// Returns 0 if limits are exceeded or caller already vanished.
     quint32 inhibitScreenSaver(const QString& ownerService, const QString& applicationName, const QString& reason);
     bool uninhibitScreenSaver(quint32 cookie, const QString& callerService = {});
     void removeScreenSaverInhibitsForOwner(const QString& ownerService);
+
+    quint32 throttleScreenSaver(const QString& ownerService, const QString& applicationName, const QString& reason);
+    bool unthrottleScreenSaver(quint32 cookie, const QString& callerService = {});
+    void removeScreenSaverThrottlesForOwner(const QString& ownerService);
+
+    /// Simulate user activity (resets compositor idle timers and wakes idle DPMS without unlocking).
+    void simulateUserActivity();
+
+    /// ScreenSaver active/idle state queries and requests.
+    [[nodiscard]] bool isScreenSaverActive() const noexcept;
+    [[nodiscard]] quint32 screenSaverActiveTimeSec() const noexcept;
+    [[nodiscard]] quint32 sessionIdleTimeSec() const noexcept;
+    bool setScreenSaverActive(bool active);
 
     [[nodiscard]] bool isSleepInhibitorHeld() const noexcept
     {
@@ -224,6 +251,10 @@ public:
     [[nodiscard]] std::uint32_t screenSaverInhibitCount() const noexcept
     {
         return static_cast<std::uint32_t>(m_screenSaverInhibits.size());
+    }
+    [[nodiscard]] std::uint32_t screenSaverThrottleCount() const noexcept
+    {
+        return static_cast<std::uint32_t>(m_screenSaverThrottles.size());
     }
     [[nodiscard]] bool isSessionLocked() const noexcept;
     [[nodiscard]] QVariantMap statusMap() const;
@@ -241,7 +272,9 @@ public:
 
 Q_SIGNALS:
     void lockedChanged(bool locked);
+    void screenSaverActiveChanged(bool active);
     void screenSaverInhibitCountChanged(quint32 count);
+    void screenSaverThrottleCountChanged(quint32 count);
 
 private Q_SLOTS:
     void onDbusPrepareForSleep(bool goingToSleep);
@@ -278,6 +311,10 @@ private:
     void setupScreenSaverBridge();
     void teardownScreenSaverBridge();
     void syncExternalIdleInhibit();
+    void syncScreenSaverThrottleCount();
+    void emitScreenSaverActiveChanged(bool active);
+    [[nodiscard]] std::uint64_t currentMonotonicNs() const noexcept;
+    [[nodiscard]] bool hasWatchedScreenSaverEntries(const QString& ownerService) const noexcept;
     bool launchDetachedProcess(const QStringList& args, const QProcessEnvironment& env, const QString& workDir = {});
     void runHelperAsync(const QString& program, const QStringList& args, const QProcessEnvironment& env,
                         std::function<void()> onFinished = {});
@@ -293,7 +330,11 @@ private:
     bool m_waitingForSleepLock = false;
     int m_sleepInhibitorFd = -1;
     quint32 m_nextScreenSaverCookie = 1;
+    quint32 m_nextScreenSaverThrottleCookie = 1;
     std::uint32_t m_lastEmittedInhibitCount = 0;
+    std::uint32_t m_lastEmittedThrottleCount = 0;
+    bool m_sessionLockedActive = false;
+    std::uint64_t m_lockedSinceNs = 0;
     std::uint64_t m_sessionGeneration = 0;
     std::uint64_t m_sleepInhibitorGeneration = 0;
     std::uint64_t m_idleLockWatcherId = 0;
@@ -307,9 +348,11 @@ private:
     QList<QStringList> m_execOnceCommands;
     QList<QStringList> m_execOnReloadCommands;
     std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverInhibits;
+    std::unordered_map<quint32, ScreenSaverInhibitEntry> m_screenSaverThrottles;
 
     QTimer m_sleepLockTimer;
     std::unique_ptr<ScreenSaverBridgeObject> m_screenSaverBridge;
+    std::unique_ptr<ScreenSaverBridgeObject> m_screenSaverAliasBridge;
     std::unique_ptr<QDBusServiceWatcher> m_screenSaverWatcher;
 };
 

@@ -41,6 +41,12 @@ public:
     /// Reset idle timers on user input and emit resumed to any idled notifications.
     void notifyUserActivity(std::uint64_t nowNs);
 
+    /// Monotonic timestamp (nanoseconds) of the last recorded user activity, or 0 if uninitialized.
+    [[nodiscard]] std::uint64_t lastActivityNs() const noexcept
+    {
+        return m_lastActivityNs;
+    }
+
     /// Advance idle state against @p nowNs (called on timer fire, visibility update, and tests).
     void advanceTimers(std::uint64_t nowNs);
 

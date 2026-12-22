@@ -3928,6 +3928,167 @@ private Q_SLOTS:
         QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.Screenshot=lambent;wlr;gtk;kde")));
     }
 
+    void testScreenSaverMethodsThrottleIdleAndSecurity()
+    {
+        // 1. Null-compositor safety: idle/active queries return 0/false cleanly without crashing.
+        {
+            SessionManagerOptions opts;
+            opts.lockCommand = QStringList{QStringLiteral("mock-lock")};
+            int lockLaunches = 0;
+            opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+                if (!args.isEmpty() && args.first() == QLatin1String("mock-lock")) {
+                    ++lockLaunches;
+                }
+                return true;
+            };
+            SessionManager mgr(nullptr, std::move(opts));
+            QVERIFY(mgr.start());
+            QVERIFY(!mgr.isScreenSaverActive());
+            QCOMPARE(mgr.screenSaverActiveTimeSec(), quint32{0});
+            QCOMPARE(mgr.sessionIdleTimeSec(), quint32{0});
+            mgr.simulateUserActivity();
+            QCOMPARE(mgr.sessionIdleTimeSec(), quint32{0});
+            QVERIFY(mgr.setScreenSaverActive(false));
+            QVERIFY(mgr.setScreenSaverActive(true));
+            QCOMPARE(lockLaunches, 1);
+            mgr.stop();
+        }
+
+        // 2. Full SessionManager + Compositor integration: Throttle/UnThrottle, caps, owner cleanup,
+        //    GetActive, GetActiveTime, GetSessionIdleTime, SimulateUserActivity, SetActive security,
+        //    and ActiveChanged deduplication.
+        Compositor comp;
+        std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.setClockOverrideNs(std::nullopt);
+            comp.shutdown();
+        });
+        const OutputId outId = comp.outputs().ids().front();
+
+        const std::uint64_t baseNs = 10'000'000'000ULL;
+        comp.setClockOverrideNs(baseNs);
+        comp.notifyUserActivity();
+
+        int lockLaunches = 0;
+        bool lockLaunchShouldSucceed = true;
+        SessionManagerOptions opts;
+        opts.lockCommand = QStringList{QStringLiteral("mock-lock")};
+        opts.idleLockTimeoutSec = 0;
+        opts.idleDpmsTimeoutSec = 5;
+        opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+            if (!args.isEmpty() && args.first() == QLatin1String("mock-lock")) {
+                ++lockLaunches;
+                return lockLaunchShouldSucceed;
+            }
+            return true;
+        };
+
+        SessionManager mgr(&comp, std::move(opts));
+        QSignalSpy activeSpy(&mgr, &SessionManager::screenSaverActiveChanged);
+        QSignalSpy throttleSpy(&mgr, &SessionManager::screenSaverThrottleCountChanged);
+        QVERIFY(mgr.start());
+        auto sessGuard = qScopeGuard([&mgr]() {
+            mgr.stop();
+        });
+
+        // Initial state: inactive, 0 active time, 0 idle time.
+        QVERIFY(!mgr.isScreenSaverActive());
+        QCOMPARE(mgr.screenSaverActiveTimeSec(), quint32{0});
+        QCOMPARE(mgr.sessionIdleTimeSec(), quint32{0});
+
+        // Advance clock by 12.7s -> GetSessionIdleTime returns 12s, and idle DPMS turns output off.
+        comp.setClockOverrideNs(baseNs + 12'700'000'000ULL);
+        comp.idle().advanceTimers(baseNs + 12'700'000'000ULL);
+        QCOMPARE(mgr.sessionIdleTimeSec(), quint32{12});
+        QVERIFY(!comp.outputs().hot(outId)->powerOn);
+
+        // SimulateUserActivity resets idle time to 0 and wakes idle DPMS.
+        mgr.simulateUserActivity();
+        QCOMPARE(mgr.sessionIdleTimeSec(), quint32{0});
+        QVERIFY(comp.outputs().hot(outId)->powerOn);
+
+        // SetActive(true) launches the lock client. A failed launch returns false.
+        lockLaunchShouldSucceed = false;
+        QVERIFY(!mgr.setScreenSaverActive(true));
+        QCOMPARE(lockLaunches, 1);
+        lockLaunchShouldSucceed = true;
+        QVERIFY(mgr.setScreenSaverActive(true));
+        QCOMPARE(lockLaunches, 2);
+
+        // Locking activates screensaver, emits ActiveChanged(true) once, and starts GetActiveTime counter.
+        const std::uint64_t lockNs = baseNs + 20'000'000'000ULL;
+        comp.setClockOverrideNs(lockNs);
+        comp.setSessionLocked(true);
+        QVERIFY(mgr.isScreenSaverActive());
+        QCOMPARE(activeSpy.count(), 1);
+        QCOMPARE(activeSpy.at(0).at(0).toBool(), true);
+        QCOMPARE(mgr.screenSaverActiveTimeSec(), quint32{0});
+
+        // Duplicate handleSessionLockedChanged(true) must NOT re-emit ActiveChanged or reset active timer.
+        comp.setClockOverrideNs(lockNs + 7'500'000'000ULL);
+        mgr.handleSessionLockedChanged(true);
+        QCOMPARE(activeSpy.count(), 1);
+        QCOMPARE(mgr.screenSaverActiveTimeSec(), quint32{7});
+
+        // Security: SetActive(false) MUST NOT unlock an authenticated session lock and returns false.
+        QVERIFY(!mgr.setScreenSaverActive(false));
+        QVERIFY(mgr.isScreenSaverActive());
+        QVERIFY(comp.isSessionLocked());
+        QCOMPARE(activeSpy.count(), 1);
+
+        // SetActive(true) while already locked returns true without launching a duplicate lock client.
+        QVERIFY(mgr.setScreenSaverActive(true));
+        QCOMPARE(lockLaunches, 2);
+
+        // SimulateUserActivity while locked resets idle time without unlocking the session.
+        QCOMPARE(mgr.sessionIdleTimeSec(), quint32{14});
+        mgr.simulateUserActivity();
+        QCOMPARE(mgr.sessionIdleTimeSec(), quint32{0});
+        QVERIFY(mgr.isScreenSaverActive());
+
+        // Unlocking emits ActiveChanged(false) once and resets GetActiveTime to 0.
+        comp.setSessionLocked(false);
+        QVERIFY(!mgr.isScreenSaverActive());
+        QCOMPARE(mgr.screenSaverActiveTimeSec(), quint32{0});
+        QCOMPARE(activeSpy.count(), 2);
+        QCOMPARE(activeSpy.at(1).at(0).toBool(), false);
+        mgr.handleSessionLockedChanged(false);
+        QCOMPARE(activeSpy.count(), 2);
+
+        // SetActive(false) when unlocked returns true and resets idle time.
+        comp.setClockOverrideNs(lockNs + 15'000'000'000ULL);
+        QVERIFY(mgr.sessionIdleTimeSec() >= 7u);
+        QVERIFY(mgr.setScreenSaverActive(false));
+        QCOMPARE(mgr.sessionIdleTimeSec(), quint32{0});
+
+        // Throttle / UnThrottle table: separate from Inhibit, enforces ownership and caps, clears on owner vanish.
+        const quint32 throttleCookie =
+            mgr.throttleScreenSaver(QStringLiteral(":1.50"), QStringLiteral("indexer"), QStringLiteral("Indexing"));
+        QVERIFY(throttleCookie != 0);
+        QCOMPARE(mgr.screenSaverThrottleCount(), 1u);
+        QCOMPARE(throttleSpy.count(), 1);
+        QCOMPARE(mgr.statusMap().value(QStringLiteral("screenSaverThrottleCount")).toInt(), 1);
+        // Throttle must NOT inhibit idle lock/DPMS.
+        QVERIFY(!comp.idle().isInhibited());
+        // UnInhibit cannot remove a Throttle cookie, and wrong peer cannot UnThrottle it.
+        QVERIFY(!mgr.uninhibitScreenSaver(throttleCookie, QStringLiteral(":1.50")));
+        QVERIFY(!mgr.unthrottleScreenSaver(throttleCookie, QStringLiteral(":1.99")));
+        QCOMPARE(mgr.screenSaverThrottleCount(), 1u);
+
+        // Per-owner cap rejects throttle #33.
+        for (std::size_t i = 1; i < SessionManager::MaxScreenSaverThrottlesPerOwner; ++i) {
+            QVERIFY(mgr.throttleScreenSaver(QStringLiteral(":1.50"), QStringLiteral("indexer"), QStringLiteral("r"))
+                    != 0);
+        }
+        QCOMPARE(mgr.throttleScreenSaver(QStringLiteral(":1.50"), QStringLiteral("indexer"), QStringLiteral("cap")),
+                 quint32{0});
+
+        // Owner disconnect clears all throttles for that owner.
+        mgr.removeScreenSaverThrottlesForOwner(QStringLiteral(":1.50"));
+        QCOMPARE(mgr.screenSaverThrottleCount(), 0u);
+    }
+
 private:
     std::unique_ptr<ScopedTestEnv> m_env;
 };
