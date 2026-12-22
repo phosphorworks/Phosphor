@@ -716,11 +716,15 @@ struct WorkspaceStreamState
     static void computeOverviewGridDimensions(std::size_t count, std::uint32_t gridRows, std::uint32_t gridCols,
                                               std::size_t& outRows, std::size_t& outCols) noexcept;
 
-    /// Compute overview grid tiles and zoom scale for @p workspaces inside @p outputBounds.
-    /// When @p gridRows > 0 (or @p gridCols > 0), lays out tiles using those grid dimensions.
+    /// Compute overview grid tiles and zoom scale for @p workspaces. Each tile shows the whole of
+    /// @p outputBounds, and the grid fits inside @p layoutArea (the output's work area, so that a panel
+    /// with an exclusive zone covers no tile). An empty @p layoutArea, or one outside @p outputBounds,
+    /// uses @p outputBounds. When @p gridRows > 0 (or @p gridCols > 0), lays out tiles using those grid
+    /// dimensions.
     static void computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
-                                      const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles,
-                                      std::uint32_t gridRows = 0, std::uint32_t gridCols = 0);
+                                      const RectI& outputBounds, const RectI& layoutArea,
+                                      std::vector<WorkspaceStreamTile>& outTiles, std::uint32_t gridRows = 0,
+                                      std::uint32_t gridCols = 0);
 
     /// Interpolate overview grid tiles between full-screen @p anchorWorkspace (progress = 0) and grid (progress = 1).
     static void interpolateOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, WorkspaceId anchorWorkspace,

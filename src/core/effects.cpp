@@ -872,23 +872,25 @@ void WorkspaceStreamState::computeOverviewGridDimensions(std::size_t count, std:
 }
 
 void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
-                                                 const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles,
-                                                 std::uint32_t gridRows, std::uint32_t gridCols)
+                                                 const RectI& outputBounds, const RectI& layoutArea,
+                                                 std::vector<WorkspaceStreamTile>& outTiles, std::uint32_t gridRows,
+                                                 std::uint32_t gridCols)
 {
     outTiles.clear();
     if (workspaces.empty() || outputBounds.isEmpty()) {
         return;
     }
+    const RectI area =
+        (!layoutArea.isEmpty() && outputBounds.intersected(layoutArea) == layoutArea) ? layoutArea : outputBounds;
     const std::size_t count = workspaces.size();
     std::size_t cols = 1;
     std::size_t rows = 1;
     computeOverviewGridDimensions(count, gridRows, gridCols, rows, cols);
 
+    // The gap follows the output, so a panel that reserves space does not change it.
     const std::int32_t pad = std::clamp<std::int32_t>(std::min(outputBounds.width, outputBounds.height) / 30, 12, 48);
-    const std::int32_t availW =
-        std::max<std::int32_t>(1, outputBounds.width - pad * static_cast<std::int32_t>(cols + 1));
-    const std::int32_t availH =
-        std::max<std::int32_t>(1, outputBounds.height - pad * static_cast<std::int32_t>(rows + 1));
+    const std::int32_t availW = std::max<std::int32_t>(1, area.width - pad * static_cast<std::int32_t>(cols + 1));
+    const std::int32_t availH = std::max<std::int32_t>(1, area.height - pad * static_cast<std::int32_t>(rows + 1));
     const double scaleX =
         static_cast<double>(availW) / (static_cast<double>(cols) * static_cast<double>(outputBounds.width));
     const double scaleY =
@@ -901,8 +903,8 @@ void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> wo
         1, static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.height) * zoom)));
     const std::int32_t gridW = static_cast<std::int32_t>(cols) * tileW + static_cast<std::int32_t>(cols - 1) * pad;
     const std::int32_t gridH = static_cast<std::int32_t>(rows) * tileH + static_cast<std::int32_t>(rows - 1) * pad;
-    const std::int32_t startX = outputBounds.x + (outputBounds.width - gridW) / 2;
-    const std::int32_t startY = outputBounds.y + (outputBounds.height - gridH) / 2;
+    const std::int32_t startX = area.x + (area.width - gridW) / 2;
+    const std::int32_t startY = area.y + (area.height - gridH) / 2;
 
     outTiles.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {

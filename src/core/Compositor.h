@@ -2091,6 +2091,15 @@ public:
 
     /// Interactive overview drag-and-drop (workspace#106).
     [[nodiscard]] bool computeOverviewTagPills(OutputId outputId, std::vector<OverviewTagPill>& outPills) const;
+    /// The area of @p outputId that the overview grid fills: the work area, without the exclusive zones of
+    /// layer-shell panels, less the row of tag pills when @p hasPillRow.
+    [[nodiscard]] RectI overviewLayoutArea(OutputId outputId, bool hasPillRow) const;
+    /// The overview tiles of @p workspaces on @p outputId at the current overview progress, as the frame plan
+    /// draws them and as the pointer hits them. @p hasPillRow tells whether the output shows tag pills.
+    void computeOverviewTiles(OutputId outputId, std::span<const WorkspaceId> workspaces, bool hasPillRow,
+                              std::vector<WorkspaceStreamTile>& outTiles) const;
+    /// The same tiles for every workspace of @p outputId and its own tag pills.
+    void computeOverviewTiles(OutputId outputId, std::vector<WorkspaceStreamTile>& outTiles) const;
     [[nodiscard]] bool hitTestOverviewTarget(double globalX, double globalY, OutputId& outOutput,
                                              WorkspaceId& outWorkspace, ViewId& outView, std::string& outTag,
                                              ViewId excludeView = {}) const;
@@ -2154,6 +2163,13 @@ public:
     [[nodiscard]] bool isWorkspaceStreamActive() const noexcept
     {
         return !m_sessionLocked && m_workspaceStream.mode != WorkspaceStreamMode::None;
+    }
+    /// True while the overview or the 3D overview shows every workspace small.
+    [[nodiscard]] bool isWorkspaceOverviewShown() const noexcept
+    {
+        return isWorkspaceStreamActive()
+            && (m_workspaceStream.mode == WorkspaceStreamMode::Overview
+                || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D);
     }
     [[nodiscard]] bool isWorkspaceStreamActiveForOutput(OutputId outputId) const noexcept
     {

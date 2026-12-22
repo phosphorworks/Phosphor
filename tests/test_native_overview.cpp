@@ -497,7 +497,7 @@ struct TestLayerSurface
     std::uint32_t configuredH = 0;
 
     bool map(OverviewTestClient& c, Compositor& comp, std::uint32_t layer, const char* ns, std::uint32_t anchor,
-             std::uint32_t w, std::uint32_t h, std::int32_t exclusiveZone, std::uint32_t argb)
+             std::uint32_t w, std::uint32_t h, std::int32_t exclusiveZone, std::uint32_t argb, std::int32_t margin = 0)
     {
         if (!c.layerShell) {
             return false;
@@ -519,6 +519,9 @@ struct TestLayerSurface
         zwlr_layer_surface_v1_set_anchor(layerSurface, anchor);
         zwlr_layer_surface_v1_set_size(layerSurface, w, h);
         zwlr_layer_surface_v1_set_exclusive_zone(layerSurface, exclusiveZone);
+        if (margin != 0) {
+            zwlr_layer_surface_v1_set_margin(layerSurface, margin, margin, margin, margin);
+        }
         wl_surface_commit(surface);
         OverviewTestClient::pump(c.dpy, comp, 12);
         if (configuredSerial == 0) {
@@ -555,6 +558,35 @@ struct TestLayerSurface
     }
 };
 
+/// The surface of the layer surface with namespace @p ns.
+SurfaceId layerSurfaceByNamespace(const Compositor& comp, std::string_view ns)
+{
+    for (const LayerSurfaceId lsid : comp.layerSurfaces().ids()) {
+        const LayerSurfaceHot* const lh = comp.layerSurfaces().hot(lsid);
+        const LayerSurfaceCold* const lc = comp.layerSurfaces().cold(lsid);
+        if (lh && lc && lc->namespaceName == ns) {
+            return lh->surface;
+        }
+    }
+    return {};
+}
+
+/// True when the final pass of @p plan for @p outputId draws @p surface.
+bool outputPassDrawsSurface(const FramePlan& plan, OutputId outputId, SurfaceId surface)
+{
+    for (const OutputFramePlan& pass : plan.outputPasses) {
+        if (pass.output != outputId) {
+            continue;
+        }
+        for (const QuadDrawItem& draw : pass.draws) {
+            if (draw.surface == surface) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 class NativeOverviewTest : public QObject
@@ -570,6 +602,10 @@ private Q_SLOTS:
     void layerShellVisibilityBackdropAndRules();
     void layerRulesConfigValidationAndReload();
     void ipcToggleSetStateAndEvents();
+    void overviewTilesStayInsideWorkArea_data();
+    void overviewTilesStayInsideWorkArea();
+    void topAndOverlayLayersStayOverEveryStream();
+    void overviewGridStartsBelowTheTagPills();
 };
 
 void NativeOverviewTest::smoothZoomAnimationAndReducedMotion()
@@ -614,7 +650,8 @@ void NativeOverviewTest::smoothZoomAnimationAndReducedMotion()
         const OutputHot* const oh = comp.outputs().hot(outId);
         QVERIFY(oh != nullptr);
         std::vector<WorkspaceStreamTile> fullTiles;
-        WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry, fullTiles);
+        WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry,
+                                                    oh->logicalGeometry, fullTiles);
         QCOMPARE(fullTiles.size(), std::size_t{2});
         std::vector<WorkspaceStreamTile> midTiles = fullTiles;
         WorkspaceStreamState::interpolateOverviewTiles(midTiles, ws1, oh->logicalGeometry, midEnter);
@@ -1006,8 +1043,6 @@ void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()
     const OutputHot* const oh = comp.outputs().hot(outId);
     QVERIFY(oh != nullptr);
     std::vector<WorkspaceStreamTile> tiles;
-    WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry, tiles);
-    QCOMPARE(tiles.size(), std::size_t{2});
 
     auto viewCenterInTile = [&](const WorkspaceStreamTile& tile, ViewId vid) -> std::pair<double, double> {
         const RectI g = comp.viewFrameGeometry(vid);
@@ -1020,6 +1055,8 @@ void NativeOverviewTest::windowHoverClickDismissAndCrossWorkspaceDrag()
 
     // 1. Hovering a window card inside a tile updates hovered workspace and hovered view and emits card highlight.
     comp.setWorkspaceOverview(true);
+    comp.computeOverviewTiles(outId, tiles);
+    QCOMPARE(tiles.size(), std::size_t{2});
     const auto [v2X, v2Y] = viewCenterInTile(tiles[0], v2);
     comp.injectPointerMotionAbsolute(10, v2X, v2Y);
     QCOMPARE(comp.overviewHoveredWorkspace(), ws1);
@@ -1410,6 +1447,312 @@ void NativeOverviewTest::ipcToggleSetStateAndEvents()
         2000);
     QCOMPARE(receivedStates.at(0), true);
     QCOMPARE(receivedStates.at(1), false);
+}
+
+void NativeOverviewTest::overviewTilesStayInsideWorkArea_data()
+{
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<std::uint32_t>("edge");
+    QTest::addColumn<std::int32_t>("margin");
+
+    const std::pair<const char*, std::uint32_t> edges[] = {
+        {"top", ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP},
+        {"bottom", ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM},
+        {"left", ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT},
+        {"right", ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT},
+    };
+    for (const double scale : {1.0, 1.5}) {
+        for (const auto& [name, edge] : edges) {
+            for (const std::int32_t margin : {0, 12}) {
+                QTest::addRow("%s-scale%.1f-margin%d", name, scale, margin) << scale << edge << margin;
+            }
+        }
+    }
+}
+
+void NativeOverviewTest::overviewTilesStayInsideWorkArea()
+{
+    QFETCH(double, scale);
+    QFETCH(std::uint32_t, edge);
+    QFETCH(std::int32_t, margin);
+
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    OutputSpec spec = makeOutputSpec(1280, 720);
+    spec.scale = scale;
+    spec.hasExplicitScale = true;
+    std::vector<OutputSpec> specs{spec};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-workarea"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+
+    const OutputId outId = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    QVERIFY(comp.createWorkspace("WS2").isValid());
+    QVERIFY(comp.createWorkspace("WS3").isValid());
+    QVERIFY(ws1.isValid());
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+
+    // A floating panel on one edge: anchored to that edge and both perpendicular edges, 48 logical pixels
+    // thick, with an exclusive zone of its thickness and, when floating, a margin on every side.
+    const bool horizontal = edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP || edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+    const std::uint32_t anchor = edge
+        | (horizontal ? (ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT)
+                      : (ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM));
+    constexpr std::int32_t kThickness = 48;
+    TestLayerSurface panel;
+    QVERIFY(panel.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "test-panel", anchor, horizontal ? 0 : kThickness,
+                      horizontal ? kThickness : 0, kThickness, 0xFF20C0FFu, margin));
+
+    const OutputHot* const oh = comp.outputs().hot(outId);
+    QVERIFY(oh != nullptr);
+    const RectI out = oh->logicalGeometry;
+    const RectI work = oh->workArea();
+    const std::int32_t reserved = kThickness + margin;
+    if (edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) {
+        QCOMPARE(work.y, out.y + reserved);
+    } else if (edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) {
+        QCOMPARE(work.bottom(), out.bottom() - reserved);
+    } else if (edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) {
+        QCOMPARE(work.x, out.x + reserved);
+    } else {
+        QCOMPARE(work.right(), out.right() - reserved);
+    }
+
+    comp.setWorkspaceOverview(true);
+    QVERIFY(comp.isWorkspaceOverview());
+    QCOMPARE(comp.overviewProgress(), 1.0f);
+
+    // The tiles that the pointer hits lie inside the work area, so the panel covers none of them.
+    std::vector<WorkspaceStreamTile> tiles;
+    comp.computeOverviewTiles(outId, tiles);
+    QCOMPARE(tiles.size(), std::size_t{3});
+    for (const WorkspaceStreamTile& tile : tiles) {
+        QVERIFY2(work.intersected(tile.dstRect) == tile.dstRect,
+                 qPrintable(QStringLiteral("tile %1,%2 %3x%4 is outside the work area %5,%6 %7x%8")
+                                .arg(tile.dstRect.x)
+                                .arg(tile.dstRect.y)
+                                .arg(tile.dstRect.width)
+                                .arg(tile.dstRect.height)
+                                .arg(work.x)
+                                .arg(work.y)
+                                .arg(work.width)
+                                .arg(work.height)));
+        // Each tile still shows the whole output, to the nearest pixel.
+        QVERIFY(std::abs(tile.dstRect.width * out.height / out.width - tile.dstRect.height) <= 1);
+    }
+
+    // The frame plan draws the tiles, and the selection frame around the active one, inside the work area.
+    FrameArena arena;
+    FramePlan plan(arena.resource());
+    comp.buildWorkspaceStreamPlan(outId, arena, plan);
+    QCOMPARE(plan.outputPasses.size(), std::size_t{1});
+    const RectI workPx{static_cast<std::int32_t>(std::floor((work.x - out.x) * scale)),
+                       static_cast<std::int32_t>(std::floor((work.y - out.y) * scale)),
+                       static_cast<std::int32_t>(std::ceil(work.width * scale)),
+                       static_cast<std::int32_t>(std::ceil(work.height * scale))};
+    int tileDraws = 0;
+    bool panelDrawn = false;
+    const SurfaceId panelSurface = layerSurfaceByNamespace(comp, "test-panel");
+    QVERIFY(panelSurface.isValid());
+    for (const QuadDrawItem& draw : plan.outputPasses.front().draws) {
+        if (draw.surface == panelSurface) {
+            panelDrawn = true;
+            continue;
+        }
+        const bool isTile = draw.op == DrawOpKind::OffscreenTexture;
+        const bool isFrame = draw.op == DrawOpKind::SolidRect && !draw.cutoutPixels.isEmpty();
+        if (!isTile && !isFrame) {
+            continue;
+        }
+        tileDraws += isTile ? 1 : 0;
+        QVERIFY2(workPx.intersected(draw.dstPixels) == draw.dstPixels,
+                 qPrintable(QStringLiteral("draw %1,%2 %3x%4 is outside the work area %5,%6 %7x%8 in pixels")
+                                .arg(draw.dstPixels.x)
+                                .arg(draw.dstPixels.y)
+                                .arg(draw.dstPixels.width)
+                                .arg(draw.dstPixels.height)
+                                .arg(workPx.x)
+                                .arg(workPx.y)
+                                .arg(workPx.width)
+                                .arg(workPx.height)));
+    }
+    QCOMPARE(tileDraws, 3);
+    QVERIFY2(panelDrawn, "the panel stays on the screen above the overview");
+}
+
+void NativeOverviewTest::topAndOverlayLayersStayOverEveryStream()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(800, 600)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-streams"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.workspaceSwitchMs = 200;
+    comp.setEffectsConfig(fx);
+    comp.setClockOverrideNs(1'000'000'000ULL);
+
+    const OutputId outId = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("WS2");
+    QVERIFY(ws1.isValid() && ws2.isValid());
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestLayerSurface bar;
+    QVERIFY(bar.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "test-bar",
+                    ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                        | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                    0, 40, 40, 0xFFFFFF20u));
+    TestLayerSurface osd;
+    QVERIFY(osd.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "test-osd", 0, 200, 60, -1, 0xFFFF20FFu));
+    const SurfaceId barSurface = layerSurfaceByNamespace(comp, "test-bar");
+    const SurfaceId osdSurface = layerSurfaceByNamespace(comp, "test-osd");
+    QVERIFY(barSurface.isValid() && osdSurface.isValid());
+
+    TestToplevel window;
+    QVERIFY(window.map(client, comp, 400, 300, 0xFFE02020u));
+    const ViewId view = comp.views().ids().front();
+
+    const auto plan = [&](FramePlan& out, FrameArena& arena) {
+        comp.buildWorkspaceStreamPlan(outId, arena, out);
+    };
+
+    // 1. A workspace slide keeps the bar and the OSD fixed on the screen above both workspaces.
+    QVERIFY(comp.activateWorkspace(ws2));
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::SwitchSlide);
+    {
+        FrameArena arena;
+        FramePlan slide(arena.resource());
+        plan(slide, arena);
+        QVERIFY2(outputPassDrawsSurface(slide, outId, barSurface), "the bar stays on the screen during a slide");
+        QVERIFY2(outputPassDrawsSurface(slide, outId, osdSurface), "the OSD stays on the screen during a slide");
+    }
+    comp.setClockOverrideNs(2'000'000'000ULL);
+    comp.advanceEffects(2'000'000'000ULL);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::None);
+
+    // 2. The cube and the 3D overview keep them too.
+    comp.setWorkspaceCube(true);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::Cube);
+    {
+        FrameArena arena;
+        FramePlan cube(arena.resource());
+        plan(cube, arena);
+        QVERIFY2(outputPassDrawsSurface(cube, outId, barSurface), "the bar stays on the screen over the cube");
+        QVERIFY2(outputPassDrawsSurface(cube, outId, osdSurface), "the OSD stays on the screen over the cube");
+    }
+    comp.setWorkspaceCube(false);
+    comp.setClockOverrideNs(3'000'000'000ULL);
+    comp.advanceEffects(3'000'000'000ULL);
+    comp.setWorkspaceOverview3D(true);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::Overview3D);
+    {
+        FrameArena arena;
+        FramePlan wall(arena.resource());
+        plan(wall, arena);
+        QVERIFY2(outputPassDrawsSurface(wall, outId, barSurface), "the bar stays on the screen over the 3D overview");
+        QVERIFY2(outputPassDrawsSurface(wall, outId, osdSurface), "the OSD stays on the screen over the 3D overview");
+    }
+    comp.setWorkspaceOverview3D(false);
+    comp.setClockOverrideNs(4'000'000'000ULL);
+    comp.advanceEffects(4'000'000'000ULL);
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::None);
+
+    // 3. A fullscreen view covers the top layer, and the overlay layer stays above it. A slide shows the
+    // workspaces at full size, so it keeps that order. The overview shows every window small, so it shows
+    // the bar again.
+    QVERIFY(comp.moveViewToWorkspace(view, ws2));
+    QVERIFY(comp.setViewFullscreen(view, true, true));
+    OverviewTestClient::pump(client.dpy, comp, 12);
+    comp.applyCommits();
+    QVERIFY(comp.isViewFullscreen(view));
+    QVERIFY(comp.activateWorkspace(ws1));
+    QVERIFY(comp.activateWorkspace(ws2));
+    comp.applyCommits();
+    QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::SwitchSlide);
+    {
+        FrameArena arena;
+        FramePlan slide(arena.resource());
+        plan(slide, arena);
+        QVERIFY2(!outputPassDrawsSurface(slide, outId, barSurface),
+                 "a fullscreen view covers the bar during a slide to its workspace");
+        QVERIFY2(outputPassDrawsSurface(slide, outId, osdSurface), "the OSD stays above a fullscreen view");
+    }
+    comp.setClockOverrideNs(5'000'000'000ULL);
+    comp.advanceEffects(5'000'000'000ULL);
+    comp.setWorkspaceOverview(true);
+    comp.applyCommits();
+    {
+        FrameArena arena;
+        FramePlan overview(arena.resource());
+        plan(overview, arena);
+        QVERIFY2(outputPassDrawsSurface(overview, outId, barSurface), "the overview shows the bar");
+        QVERIFY2(outputPassDrawsSurface(overview, outId, osdSurface), "the overview shows the OSD");
+    }
+}
+
+void NativeOverviewTest::overviewGridStartsBelowTheTagPills()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(1280, 720)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-overview-pills"));
+    auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+    const OutputId outId = comp.outputs().ids().front();
+    QVERIFY(comp.createWorkspace("WS2").isValid());
+
+    OverviewTestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    TestLayerSurface bar;
+    QVERIFY(bar.map(client, comp, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "test-bar",
+                    ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                        | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                    0, 48, 48, 0xFFFFFF20u, 12));
+    TestToplevel window;
+    QVERIFY(window.map(client, comp, 400, 300, 0xFFE02020u));
+    QVERIFY(comp.addViewTag(comp.views().ids().front(), "code"));
+
+    comp.setWorkspaceOverview(true);
+    std::vector<OverviewTagPill> pills;
+    QVERIFY(comp.computeOverviewTagPills(outId, pills));
+    QCOMPARE(pills.size(), std::size_t{1});
+    const RectI work = comp.outputs().hot(outId)->workArea();
+    QCOMPARE(work.y, 60);
+    QVERIFY2(pills[0].rect.y >= work.y, "the pills sit below the bar");
+
+    std::vector<WorkspaceStreamTile> tiles;
+    comp.computeOverviewTiles(outId, tiles);
+    QCOMPARE(tiles.size(), std::size_t{2});
+    for (const WorkspaceStreamTile& tile : tiles) {
+        QVERIFY2(tile.dstRect.y >= pills[0].rect.bottom(),
+                 qPrintable(QStringLiteral("tile top %1 is above the bottom %2 of the pill row")
+                                .arg(tile.dstRect.y)
+                                .arg(pills[0].rect.bottom())));
+        QVERIFY(!tile.dstRect.intersects(pills[0].rect));
+        QVERIFY(work.intersected(tile.dstRect) == tile.dstRect);
+    }
 }
 
 int main(int argc, char** argv)
