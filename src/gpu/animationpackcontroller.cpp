@@ -1001,6 +1001,12 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                     // old_content.glsl aliases uOldWindow to uTexture3 (slot 3).
                     cd.userTextureHandles[3] = ts->oldSnapshotTextureId;
                     cd.userTextureIsCached[3] = false;
+                    // The outgoing tab's frame inside its own snapshot canvas.
+                    const RectI& f = ts->frameRect;
+                    const RectI& c = ts->canvasRect.isEmpty() ? ts->frameRect : ts->canvasRect;
+                    cd.setOldAnchorFromCanvas(f.width, f.height, f.x - c.x, f.y - c.y,
+                                              static_cast<std::int32_t>(c.right64() - f.right64()),
+                                              static_cast<std::int32_t>(c.bottom64() - f.bottom64()));
                 }
                 const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
                                                               plan.pixelHeight, plan.scale, surfaceCanvas);
@@ -1054,6 +1060,9 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 if (cf->snapshotTextureId != 0) {
                     cd.userTextureHandles[3] = cf->snapshotTextureId;
                     cd.userTextureIsCached[3] = false;
+                    // The old frame inside the canvas of its snapshot.
+                    cd.setOldAnchorFromCanvas(cf->fromRect.width, cf->fromRect.height, cf->canvasLeft, cf->canvasTop,
+                                              cf->canvasRight, cf->canvasBottom);
                 }
                 const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
                                                               plan.pixelHeight, plan.scale, surfaceCanvas);

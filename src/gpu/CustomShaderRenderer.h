@@ -231,8 +231,8 @@ private:
         std::uint64_t retireFrameSerial = 0;
     };
 
-    static constexpr std::size_t kCombinedUboBytes =
-        sizeof(PhosphorShaders::BaseUniforms) + 704u; // BaseUniforms (672) + AnimationUniformExtension (704) = 1376
+    static constexpr std::size_t kCombinedUboBytes = sizeof(PhosphorShaders::BaseUniforms)
+        + static_cast<std::size_t>(PhosphorAnimation::AnimationUniformExtension::kExtensionBytes); // 1392
     static_assert(sizeof(PhosphorShaders::BaseUniforms) + sizeof(PhosphorPointerShaders::PointerUniformsTail)
                   <= kCombinedUboBytes);
     static constexpr std::uint64_t kMultipassIdleRetireFrames = 120u;

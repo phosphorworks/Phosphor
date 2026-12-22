@@ -105,7 +105,7 @@ enum class CustomShaderFboExtent : std::uint8_t {
 
 /// UBO layout profile for custom shader draws.
 enum class CustomShaderUniformProfile : std::uint8_t {
-    Animation = 0, ///< BaseUniforms (672) + AnimationUniformExtension (704)
+    Animation = 0, ///< BaseUniforms (672) + AnimationUniformExtension (720)
     Surface = 1, ///< SurfaceUniforms (672) for packs/surface/* shaders
     Pointer = 2, ///< BaseUniforms (672) + PointerUniformsTail (608) for packs/pointer/* shaders
 };
@@ -177,6 +177,9 @@ struct CustomShaderDrawData
     std::array<float, 2> anchorPosInFbo{0.0f, 0.0f}; ///< iAnchorPosInFbo (logical card top-left in FBO)
     std::array<float, 4> anchorRectInTexture{0.0f, 0.0f, 1.0f, 1.0f}; ///< iAnchorRectInTexture UV rect
     std::array<float, 4> layerRectInTexture{0.0f, 0.0f, 1.0f, 1.0f}; ///< iLayerRectInTexture UV rect
+    /// iOldAnchorRectInTexture: the card's UV rect within the old-content snapshot (uOldWindow). A zero width makes
+    /// oldColor() use iAnchorRectInTexture.
+    std::array<float, 4> oldAnchorRectInTexture{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> backdropRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< uBackdropRect
     std::array<float, 4> iconRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iIconRect
     std::array<float, 4> fromRect{0.0f, 0.0f, 0.0f, 0.0f}; ///< iFromRect
@@ -211,6 +214,25 @@ struct CustomShaderDrawData
     std::uint32_t backdropOffscreenTargetId = 0;
     /// Optional index into OutputFramePlan::pointerTrailDraws when uniformProfile == Pointer.
     std::int32_t pointerTrailIndex = -1;
+
+    /// Sets oldAnchorRectInTexture to the rect of a card of @p cardW x @p cardH inside a snapshot whose canvas reaches
+    /// past the card by @p left, @p top, @p right and @p bottom (negative where the canvas ends inside the card).
+    void setOldAnchorFromCanvas(std::int32_t cardW, std::int32_t cardH, std::int32_t left, std::int32_t top,
+                                std::int32_t right, std::int32_t bottom) noexcept
+    {
+        const double canvasW = static_cast<double>(cardW) + left + right;
+        const double canvasH = static_cast<double>(cardH) + top + bottom;
+        if (cardW <= 0 || cardH <= 0 || canvasW <= 0.0 || canvasH <= 0.0) {
+            oldAnchorRectInTexture = {0.0f, 0.0f, 0.0f, 0.0f};
+            return;
+        }
+        oldAnchorRectInTexture = {
+            static_cast<float>(left / canvasW),
+            static_cast<float>(top / canvasH),
+            static_cast<float>(cardW / canvasW),
+            static_cast<float>(cardH / canvasH),
+        };
+    }
 
     /// Populate surface-extent or anchor-extent geometry uniforms for @p anchorLogical
     /// on an output with logical bounds @p outputLogical and pixel size (@p outputPixelW, @p outputPixelH).
