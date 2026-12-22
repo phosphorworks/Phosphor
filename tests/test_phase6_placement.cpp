@@ -3,6 +3,7 @@
 
 #include <backend/HeadlessBackend.h>
 #include <core/Compositor.h>
+#include <core/FramePlan.h>
 #include <core/LayoutTransaction.h>
 #include <ipc/PlacementIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
@@ -76,10 +77,12 @@
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <functional>
 #include <linux/input-event-codes.h>
 #include <memory>
+#include <memory_resource>
 #include <poll.h>
 #include <string>
 #include <sys/mman.h>
@@ -89,6 +92,15 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <vector>
 
 using namespace Phosphor;
+
+namespace Phosphor {
+/// Prints a RectI in a failed QCOMPARE.
+char* toString(const RectI& rect)
+{
+    return QTest::toString(
+        QStringLiteral("RectI{%1, %2, %3, %4}").arg(rect.x).arg(rect.y).arg(rect.width).arg(rect.height));
+}
+} // namespace Phosphor
 
 namespace Phase6Test {
 
@@ -235,10 +247,13 @@ struct TestClient
     wl_display* display = nullptr;
     wl_registry* registry = nullptr;
     wl_compositor* compositor = nullptr;
+    wl_subcompositor* subcompositor = nullptr;
     wl_shm* shm = nullptr;
     wl_seat* seat = nullptr;
     wl_pointer* pointer = nullptr;
     xdg_wm_base* wmBase = nullptr;
+    /// The highest xdg_wm_base version that the client binds.
+    std::uint32_t wmBaseVersion = 6;
     xdg_activation_v1* activation = nullptr;
     xdg_wm_dialog_v1* wmDialog = nullptr;
     xdg_toplevel_icon_manager_v1* iconManager = nullptr;
@@ -272,6 +287,9 @@ struct TestClient
                     if (sv == wl_compositor_interface.name) {
                         self->compositor = static_cast<wl_compositor*>(
                             wl_registry_bind(reg, name, &wl_compositor_interface, std::min<std::uint32_t>(version, 6)));
+                    } else if (sv == wl_subcompositor_interface.name) {
+                        self->subcompositor =
+                            static_cast<wl_subcompositor*>(wl_registry_bind(reg, name, &wl_subcompositor_interface, 1));
                     } else if (sv == wl_shm_interface.name) {
                         self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
                     } else if (sv == wl_seat_interface.name) {
@@ -304,8 +322,8 @@ struct TestClient
                         }();
                         wl_pointer_add_listener(self->pointer, &kPtrListener, self);
                     } else if (sv == xdg_wm_base_interface.name) {
-                        self->wmBase = static_cast<xdg_wm_base*>(
-                            wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(version, 6)));
+                        self->wmBase = static_cast<xdg_wm_base*>(wl_registry_bind(
+                            reg, name, &xdg_wm_base_interface, std::min(version, self->wmBaseVersion)));
                     } else if (sv == xdg_activation_v1_interface.name) {
                         self->activation = static_cast<xdg_activation_v1*>(
                             wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1));
@@ -441,6 +459,9 @@ struct TestClient
         if (shm) {
             wl_shm_destroy(shm);
         }
+        if (subcompositor) {
+            wl_subcompositor_destroy(subcompositor);
+        }
         if (compositor) {
             wl_compositor_destroy(compositor);
         }
@@ -467,6 +488,16 @@ struct TestToplevel
     bool lastConfigureActivated = false;
     bool lastConfigureMaximized = false;
     bool lastConfigureFullscreen = false;
+    /// The last configure had all four tiled states.
+    bool lastConfigureTiled = false;
+    /// Each configure: its size, and whether it had all four tiled states.
+    struct ConfigureRecord
+    {
+        std::int32_t width = 0;
+        std::int32_t height = 0;
+        bool tiled = false;
+    };
+    std::vector<ConfigureRecord> configureLog;
     std::int32_t initialConfigureWidth = -1;
     std::int32_t initialConfigureHeight = -1;
     bool closeReceived = false;
@@ -521,10 +552,16 @@ struct TestToplevel
                     self->lastConfigureActivated = false;
                     self->lastConfigureMaximized = false;
                     self->lastConfigureFullscreen = false;
+                    self->lastConfigureTiled = false;
                     if (states) {
                         const auto* begin = static_cast<const std::uint32_t*>(states->data);
                         const auto* end = begin + (states->size / sizeof(std::uint32_t));
+                        int tiledEdges = 0;
                         for (const std::uint32_t* it = begin; it != end; ++it) {
+                            if (*it == XDG_TOPLEVEL_STATE_TILED_LEFT || *it == XDG_TOPLEVEL_STATE_TILED_RIGHT
+                                || *it == XDG_TOPLEVEL_STATE_TILED_TOP || *it == XDG_TOPLEVEL_STATE_TILED_BOTTOM) {
+                                ++tiledEdges;
+                            }
                             if (*it == XDG_TOPLEVEL_STATE_RESIZING) {
                                 self->lastConfigureResizing = true;
                             } else if (*it == XDG_TOPLEVEL_STATE_ACTIVATED) {
@@ -535,7 +572,9 @@ struct TestToplevel
                                 self->lastConfigureFullscreen = true;
                             }
                         }
+                        self->lastConfigureTiled = tiledEdges == 4;
                     }
+                    self->configureLog.push_back({width, height, self->lastConfigureTiled});
                 },
             .close =
                 [](void* data, xdg_toplevel*) {
@@ -563,6 +602,28 @@ struct TestToplevel
         }
         wl_surface_attach(surface, shmBuf.buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        client.pump(comp);
+        return true;
+    }
+
+    /// Commits a frame of w x h with client-side shadows around it, as a GTK 4 window does: the buffer is larger
+    /// by the shadow on each side, and the window geometry is the frame inside it.
+    bool commitShadowed(TestClient& client, Compositor& comp, std::int32_t w, std::int32_t h, const RectI& shadow,
+                        std::uint32_t ackSerial)
+    {
+        // shadow holds the left, top, right and bottom sizes in x, y, width and height.
+        const std::int32_t bufW = shadow.x + w + shadow.width;
+        const std::int32_t bufH = shadow.y + h + shadow.height;
+        if (!shmBuf.create(client.shm, bufW, bufH)) {
+            return false;
+        }
+        if (ackSerial != 0) {
+            xdg_surface_ack_configure(xdgSurf, ackSerial);
+        }
+        xdg_surface_set_window_geometry(xdgSurf, shadow.x, shadow.y, w, h);
+        wl_surface_attach(surface, shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, bufW, bufH);
         wl_surface_commit(surface);
         client.pump(comp);
         return true;
@@ -2755,6 +2816,392 @@ private Q_SLOTS:
         }
     }
 
+    // In PerOutput mode a view moves from a tiling workspace of the first output to the second output, whose
+    // workspace does not tile. The one configure of the move has the new size and no tiled states.
+    void testTiledStatesFollowTheWorkspaceOfTheMove()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        f.client.pump(f.comp);
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId viewId = f.onlyViewId();
+        const WorkspaceId firstWorkspace = f.onlyView()->workspace;
+        QVERIFY(f.comp.setWorkspaceLayoutMode(firstWorkspace, WorkspaceLayoutMode::Autotile));
+        f.client.pump(f.comp);
+        QVERIFY(win.lastConfigureTiled);
+        QVERIFY(
+            win.commitSize(f.client, f.comp, win.lastConfigureWidth, win.lastConfigureHeight, win.lastConfigureSerial));
+        f.client.pump(f.comp);
+
+        const std::size_t logStart = win.configureLog.size();
+        QVERIFY(f.comp.setViewGeometry(viewId, RectI{1400, 100, 420, 320}));
+        f.client.pump(f.comp);
+        QVERIFY(f.onlyView()->workspace != firstWorkspace);
+        QVERIFY(!f.comp.isViewTiled(viewId));
+        QCOMPARE(win.configureLog.size(), logStart + 1);
+        QCOMPARE(win.configureLog.back().width, 420);
+        QVERIFY(!win.configureLog.back().tiled);
+    }
+
+    // A tiled view whose client commits a frame larger than its tile keeps the output of its tile, even when most of
+    // the larger frame is on the next output. A floating view follows its frame.
+    void testClientResizeKeepsTheOutputOfATile()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId viewId = f.onlyViewId();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.onlyView()->workspace, WorkspaceLayoutMode::Autotile));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.isViewTiled(viewId));
+        QVERIFY(f.comp.setViewGeometry(viewId, RectI{1100, 100, 150, 300}));
+        f.client.pump(f.comp);
+        QVERIFY(win.commitSize(f.client, f.comp, 150, 300, win.lastConfigureSerial));
+        f.client.pump(f.comp);
+        QCOMPARE(f.onlyView()->output, f.firstOutput);
+        // Placement hears of each new frame with the output that the view has after it.
+        struct Reports
+        {
+            Compositor* comp = nullptr;
+            int count = 0;
+            OutputId output;
+        } reports{&f.comp, 0, {}};
+        PlacementObserver observer;
+        observer.userData = &reports;
+        observer.onViewGeometryChanged = [](void* userData, ViewId view, const RectI&) {
+            auto* const r = static_cast<Reports*>(userData);
+            ++r->count;
+            r->output = r->comp->views().hot(view)->output;
+        };
+        f.comp.setPlacementObserver(observer);
+        QVERIFY(win.commitSize(f.client, f.comp, 900, 300, 0));
+        f.client.pump(f.comp);
+        QCOMPARE(f.onlyView()->geometry.width, 900);
+        QCOMPARE(f.onlyView()->output, f.firstOutput);
+        QCOMPARE(reports.count, 1);
+
+        // A subsurface grows the frame of a client without a window geometry. The tile keeps its output.
+        TestShmBuffer childBuffer;
+        QVERIFY(childBuffer.create(f.client.shm, 400, 100));
+        wl_surface* const childSurface = wl_compositor_create_surface(f.client.compositor);
+        wl_subsurface* const child = wl_subcompositor_get_subsurface(f.client.subcompositor, childSurface, win.surface);
+        wl_subsurface_set_desync(child);
+        wl_subsurface_set_position(child, 900, 0);
+        wl_surface_attach(childSurface, childBuffer.buffer, 0, 0);
+        // The position applies with the commit of the parent. The child maps with its own commit after it.
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        wl_surface_commit(childSurface);
+        f.client.pump(f.comp);
+        QCOMPARE(f.onlyView()->geometry.width, 1300);
+        QCOMPARE(f.onlyView()->output, f.firstOutput);
+        wl_subsurface_destroy(child);
+        wl_surface_destroy(childSurface);
+        f.client.pump(f.comp);
+
+        QVERIFY(f.comp.setViewFloating(viewId, true));
+        f.client.pump(f.comp);
+        QVERIFY(win.commitSize(f.client, f.comp, 950, 300, 0));
+        f.client.pump(f.comp);
+        QCOMPARE(f.onlyView()->output, f.secondOutputId);
+        QCOMPARE(reports.output, f.secondOutputId);
+        f.comp.setPlacementObserver(PlacementObserver{});
+    }
+
+    // A maximized or fullscreen view keeps the output of its state when a subsurface grows its frame mostly onto
+    // the next output.
+    void testClientFrameKeepsTheOutputOfAState()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId viewId = f.onlyViewId();
+        // The second output is 1280x720 logical, and the first is 1280x650: a frame as wide as both and taller than
+        // the first has most of its area on the second.
+        TestShmBuffer childBuffer;
+        QVERIFY(childBuffer.create(f.client.shm, 1500, 700));
+        for (const bool fullscreen : {false, true}) {
+            QVERIFY(fullscreen ? f.comp.setViewFullscreen(viewId, true, false, f.firstOutput)
+                               : f.comp.setViewMaximized(viewId, true));
+            f.client.pump(f.comp);
+            QVERIFY(win.commitSize(f.client, f.comp, win.lastConfigureWidth, win.lastConfigureHeight,
+                                   win.lastConfigureSerial));
+            f.client.pump(f.comp);
+            QCOMPARE(f.onlyView()->output, f.firstOutput);
+            wl_surface* const childSurface = wl_compositor_create_surface(f.client.compositor);
+            wl_subsurface* const child =
+                wl_subcompositor_get_subsurface(f.client.subcompositor, childSurface, win.surface);
+            wl_subsurface_set_desync(child);
+            wl_subsurface_set_position(child, f.onlyView()->geometry.width, 0);
+            wl_surface_commit(win.surface);
+            f.client.pump(f.comp);
+            wl_surface_attach(childSurface, childBuffer.buffer, 0, 0);
+            wl_surface_commit(childSurface);
+            f.client.pump(f.comp);
+            QVERIFY(f.onlyView()->geometry.width > 2 * 1280);
+            QCOMPARE(f.onlyView()->output, f.firstOutput);
+            wl_subsurface_destroy(child);
+            wl_surface_destroy(childSurface);
+            f.client.pump(f.comp);
+            QVERIFY(fullscreen ? f.comp.setViewFullscreen(viewId, false) : f.comp.setViewMaximized(viewId, false));
+            f.client.pump(f.comp);
+            QVERIFY(win.commitSize(f.client, f.comp, win.lastConfigureWidth > 0 ? win.lastConfigureWidth : 400,
+                                   win.lastConfigureHeight > 0 ? win.lastConfigureHeight : 300,
+                                   win.lastConfigureSerial));
+            f.client.pump(f.comp);
+        }
+    }
+
+    // A tiled X11 view keeps the output of its tile when its frame grows mostly onto the next output. A floating
+    // X11 view follows its frame.
+    void testXwaylandFrameKeepsTheOutputOfATile()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        wl_surface* const surface = wl_compositor_create_surface(f.client.compositor);
+        f.client.pump(f.comp);
+        SurfaceId surfaceId;
+        for (const SurfaceId id : f.comp.surfaces().ids()) {
+            surfaceId = id;
+        }
+        QVERIFY(surfaceId.isValid());
+        const ViewId viewId =
+            f.comp.createXwaylandView(surfaceId, RectI{1100, 100, 150, 300}, "X11", "org.test.x11", ViewSizeHints{});
+        QVERIFY(viewId.isValid());
+        f.comp.setXwaylandViewMapped(viewId, true);
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.comp.views().hot(viewId)->workspace, WorkspaceLayoutMode::Autotile));
+        QVERIFY(f.comp.isViewTiled(viewId));
+        QCOMPARE(f.comp.views().hot(viewId)->output, f.firstOutput);
+        f.comp.updateXwaylandViewGeometryFromClient(viewId, RectI{1100, 100, 900, 300});
+        QCOMPARE(f.comp.views().hot(viewId)->output, f.firstOutput);
+        // The client moves the tile wholly onto the next output: the view moves with it.
+        f.comp.updateXwaylandViewGeometryFromClient(viewId, RectI{1300, 100, 300, 300});
+        QCOMPARE(f.comp.views().hot(viewId)->output, f.secondOutputId);
+        f.comp.updateXwaylandViewGeometryFromClient(viewId, RectI{1100, 100, 150, 300});
+        QCOMPARE(f.comp.views().hot(viewId)->output, f.firstOutput);
+        // A fullscreen and a maximized client that move wholly onto the next output move the view too.
+        for (const bool fullscreen : {true, false}) {
+            QVERIFY(fullscreen ? f.comp.setViewFullscreen(viewId, true, false, f.firstOutput)
+                               : f.comp.setViewMaximized(viewId, true));
+            QCOMPARE(f.comp.views().hot(viewId)->output, f.firstOutput);
+            f.comp.updateXwaylandViewGeometryFromClient(viewId, RectI{1400, 0, 1280, 720});
+            QCOMPARE(f.comp.views().hot(viewId)->output, f.secondOutputId);
+            QCOMPARE(f.comp.views().hot(viewId)->workspace, f.comp.activeWorkspaceForOutput(f.secondOutputId));
+            QVERIFY(fullscreen ? f.comp.setViewFullscreen(viewId, false) : f.comp.setViewMaximized(viewId, false));
+            f.comp.updateXwaylandViewGeometryFromClient(viewId, RectI{1100, 100, 150, 300});
+            QCOMPARE(f.comp.views().hot(viewId)->output, f.firstOutput);
+        }
+        QVERIFY(f.comp.setViewFloating(viewId, true));
+        f.comp.updateXwaylandViewGeometryFromClient(viewId, RectI{1100, 100, 950, 300});
+        QCOMPARE(f.comp.views().hot(viewId)->output, f.secondOutputId);
+        f.comp.destroyXwaylandView(viewId);
+        wl_surface_destroy(surface);
+        f.client.pump(f.comp);
+    }
+
+    // The parent of a dialog closes. The dialog stops floating, and placement tiles it in the same call: its one
+    // configure has the tile size and the tiled states.
+    void testTiledStatesOfADialogWhoseParentCloses()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.client.wmDialog != nullptr);
+        TestToplevel parent;
+        QVERIFY(f.openNormal(parent));
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.onlyView()->workspace, WorkspaceLayoutMode::Autotile));
+        f.client.pump(f.comp);
+        QVERIFY(parent.commitSize(f.client, f.comp, parent.lastConfigureWidth, parent.lastConfigureHeight,
+                                  parent.lastConfigureSerial));
+        TestToplevel child;
+        QVERIFY(child.create(f.client, f.comp, "app.dialog", "Dialog", 300, 200));
+        const ViewId childView = f.comp.stackingOrder().back();
+        xdg_toplevel_set_parent(child.toplevel, parent.toplevel);
+        xdg_dialog_v1* const dialog = xdg_wm_dialog_v1_get_xdg_dialog(f.client.wmDialog, child.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.views().hot(childView)->floating);
+        QVERIFY(child.commitSize(f.client, f.comp, child.lastConfigureWidth > 0 ? child.lastConfigureWidth : 300,
+                                 child.lastConfigureHeight > 0 ? child.lastConfigureHeight : 200,
+                                 child.lastConfigureSerial));
+        f.client.pump(f.comp);
+        QVERIFY(!child.lastConfigureTiled);
+
+        struct Tiler
+        {
+            Compositor* comp = nullptr;
+            ViewId view;
+        } tiler{&f.comp, childView};
+        PlacementObserver observer;
+        observer.userData = &tiler;
+        observer.onViewStateChanged = [](void* userData, ViewId view) {
+            auto* const t = static_cast<Tiler*>(userData);
+            t->comp->syncAllViewTiledStates();
+            if (const ViewHot* const vh = t->comp->views().hot(view); vh && !vh->floating && view == t->view) {
+                (void)t->comp->setViewGeometry(view, RectI{0, 40, 640, 600});
+            }
+        };
+        f.comp.setPlacementObserver(observer);
+        const std::size_t logStart = child.configureLog.size();
+        parent.destroy();
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(childView)->floating);
+        QVERIFY(child.configureLog.size() > logStart);
+        for (std::size_t i = logStart; i < child.configureLog.size(); ++i) {
+            QCOMPARE(child.configureLog[i].width, 640);
+            QVERIFY(child.configureLog[i].tiled);
+        }
+        f.comp.setPlacementObserver(PlacementObserver{});
+        xdg_dialog_v1_destroy(dialog);
+        child.destroy();
+        f.client.pump(f.comp);
+    }
+
+    // A popup of a layer surface moves with the layer surface, and its outputs follow it.
+    void testLayerPopupOutputsFollowTheLayerSurface()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.client.layerShell);
+        wl_surface* const layerSurface = wl_compositor_create_surface(f.client.compositor);
+        zwlr_layer_surface_v1* const layer = zwlr_layer_shell_v1_get_layer_surface(
+            f.client.layerShell, layerSurface, f.firstWlOutput, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "edge");
+        std::uint32_t layerSerial = 0;
+        static const zwlr_layer_surface_v1_listener kLayerListener = {
+            .configure =
+                [](void* data, zwlr_layer_surface_v1*, std::uint32_t serial, std::uint32_t, std::uint32_t) {
+                    *static_cast<std::uint32_t*>(data) = serial;
+                },
+            .closed = [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(layer, &kLayerListener, &layerSerial);
+        zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_size(layer, 100, 40);
+        wl_surface_commit(layerSurface);
+        f.client.pump(f.comp);
+        QVERIFY(layerSerial != 0);
+        TestShmBuffer layerBuffer;
+        QVERIFY(layerBuffer.create(f.client.shm, 100, 40));
+        zwlr_layer_surface_v1_ack_configure(layer, layerSerial);
+        wl_surface_attach(layerSurface, layerBuffer.buffer, 0, 0);
+        wl_surface_commit(layerSurface);
+        f.client.pump(f.comp);
+
+        // The popup goes past the right edge of the first output into the second output.
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(f.client.wmBase);
+        xdg_positioner_set_size(positioner, 60, 30);
+        xdg_positioner_set_anchor_rect(positioner, 80, 10, 1, 1);
+        xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        wl_surface* const popupSurface = wl_compositor_create_surface(f.client.compositor);
+        int popupOutputEvents = 0;
+        static const wl_surface_listener kPopupSurfaceListener = {
+            .enter =
+                [](void* data, wl_surface*, wl_output*) {
+                    ++*static_cast<int*>(data);
+                },
+            .leave =
+                [](void* data, wl_surface*, wl_output*) {
+                    ++*static_cast<int*>(data);
+                },
+            .preferred_buffer_scale = [](void*, wl_surface*, std::int32_t) { },
+            .preferred_buffer_transform = [](void*, wl_surface*, std::uint32_t) { },
+        };
+        wl_surface_add_listener(popupSurface, &kPopupSurfaceListener, &popupOutputEvents);
+        xdg_surface* const popupXdg = xdg_wm_base_get_xdg_surface(f.client.wmBase, popupSurface);
+        xdg_popup* const popup = xdg_surface_get_popup(popupXdg, nullptr, positioner);
+        xdg_positioner_destroy(positioner);
+        zwlr_layer_surface_v1_get_popup(layer, popup);
+        std::uint32_t popupSerial = 0;
+        static const xdg_surface_listener kPopupXdgListener = {
+            .configure =
+                [](void* data, xdg_surface*, std::uint32_t serial) {
+                    *static_cast<std::uint32_t*>(data) = serial;
+                },
+        };
+        xdg_surface_add_listener(popupXdg, &kPopupXdgListener, &popupSerial);
+        wl_surface_commit(popupSurface);
+        f.client.pump(f.comp);
+        QVERIFY(popupSerial != 0);
+        TestShmBuffer popupBuffer;
+        QVERIFY(popupBuffer.create(f.client.shm, 60, 30));
+        xdg_surface_ack_configure(popupXdg, popupSerial);
+        wl_surface_attach(popupSurface, popupBuffer.buffer, 0, 0);
+        wl_surface_commit(popupSurface);
+        f.client.pump(f.comp);
+        QCOMPARE(popupOutputEvents, 2);
+
+        // The layer surface moves away from the edge: the popup leaves the second output.
+        zwlr_layer_surface_v1_set_margin(layer, 0, 200, 0, 0);
+        wl_surface_commit(layerSurface);
+        f.client.pump(f.comp);
+        if (layerSerial != 0) {
+            zwlr_layer_surface_v1_ack_configure(layer, layerSerial);
+            wl_surface_commit(layerSurface);
+            f.client.pump(f.comp);
+        }
+        QCOMPARE(popupOutputEvents, 3);
+
+        xdg_popup_destroy(popup);
+        xdg_surface_destroy(popupXdg);
+        wl_surface_destroy(popupSurface);
+        zwlr_layer_surface_v1_destroy(layer);
+        wl_surface_destroy(layerSurface);
+        f.client.pump(f.comp);
+    }
+
+    // A client whose null-buffer commit waits in the queue has unmapped. A change of its tiled state sends no
+    // configure then: the configure of its next map carries the tiled states.
+    void testTiledStatesWaitForAQueuedReset()
+    {
+#ifdef PHOSPHOR_HAVE_FIFO_V1
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.client.fifoMgr);
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        wp_fifo_v1* const fifo = wp_fifo_manager_v1_get_fifo(f.client.fifoMgr, win.surface);
+        const auto fifoGuard = qScopeGuard([fifo]() {
+            wp_fifo_v1_destroy(fifo);
+        });
+        QVERIFY(win.commitSize(f.client, f.comp, 400, 300, 0));
+        wl_surface_attach(win.surface, win.shmBuf.buffer, 0, 0);
+        wp_fifo_v1_set_barrier(fifo);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        const ViewId viewId = f.onlyViewId();
+        const SurfaceId sid = f.comp.views().hot(viewId)->surface;
+        QVERIFY(f.comp.surfaces().hot(sid)->committed.fifoBarrierActive);
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wp_fifo_v1_wait_barrier(fifo);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.commitQueues().pendingCount(sid), std::size_t{1});
+        QVERIFY(f.onlyView()->mapped);
+        QVERIFY(!win.lastConfigureTiled);
+
+        const int before = win.configureCount;
+        QVERIFY(f.comp.setWorkspaceLayoutMode(f.onlyView()->workspace, WorkspaceLayoutMode::Autotile));
+        f.comp.syncAllViewTiledStates();
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.isViewTiled(viewId));
+        QCOMPARE(win.configureCount, before);
+
+        f.comp.commitOutputFrame(f.firstOutput, 1, 16'000'000ULL);
+        f.client.pump(f.comp);
+        QVERIFY(!f.onlyView()->mapped);
+        QCOMPARE(win.configureCount, before);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        QVERIFY(win.configureCount > before);
+        QVERIFY(win.lastConfigureTiled);
+#else
+        QSKIP("fifo-v1 is not available");
+#endif
+    }
+
     void testStateRequestAfterQueuedUnmapIsForRemap()
     {
 #ifdef PHOSPHOR_HAVE_FIFO_V1
@@ -4320,6 +4767,1165 @@ private Q_SLOTS:
         winC.destroy();
         winB.destroy();
         winA.destroy();
+        client.pump(comp);
+    }
+
+    void testWindowGeometryIsTheTiledFrame_data()
+    {
+        QTest::addColumn<double>("scale");
+        QTest::newRow("scale 1") << 1.0;
+        QTest::newRow("scale 1.5") << 1.5;
+    }
+
+    // workspace#162: a window with client-side shadows tiles with its window geometry, not its surface. The frame
+    // fills the tile, the configure carries the frame size, and the shadows draw outside the tile.
+    void testWindowGeometryIsTheTiledFrame()
+    {
+        QFETCH(double, scale);
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        // 1200x800 logical at each scale.
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1",
+                                                 .width = static_cast<std::int32_t>(std::lround(1200 * scale)),
+                                                 .height = static_cast<std::int32_t>(std::lround(800 * scale)),
+                                                 .scale = scale,
+                                                 .hasExplicitScale = true}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        const OutputId outputId = comp.outputs().ids().front();
+        QCOMPARE(comp.outputs().hot(outputId)->logicalGeometry, (RectI{0, 0, 1200, 800}));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-window-geometry");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* autotile = qobject_cast<PhosphorTileEngine::AutotileEngine*>(rt->autotileEngine());
+        QVERIFY(autotile != nullptr);
+        autotile->algorithmRegistry()->registerAlgorithm(
+            QStringLiteral("p6-geometry-split"), new DeterministicSplitAlgorithm(autotile->algorithmRegistry()));
+        rt->settings()->setAutotileEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(),
+                                              QStringLiteral("autotile:p6-geometry-split"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(autotile->isAutotileScreen(QStringLiteral("OUT-1")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        // The left, top, right and bottom shadow sizes differ, so that a swapped side or axis shows.
+        const RectI shadow{14, 8, 18, 22};
+        TestToplevel shadowed;
+        TestToplevel plain;
+        std::uint32_t shadowedCommitted = 0;
+        std::uint32_t plainCommitted = 0;
+        // Each client answers each configure at its size, as a client does.
+        auto pumpAll = [&]() -> bool {
+            for (int i = 0; i < 8; ++i) {
+                client.pump(comp);
+                comp.applyCommits();
+                QCoreApplication::processEvents();
+                if (shadowed.lastConfigureSerial != shadowedCommitted && shadowed.lastConfigureWidth > 0) {
+                    shadowedCommitted = shadowed.lastConfigureSerial;
+                    if (!shadowed.commitShadowed(client, comp, shadowed.lastConfigureWidth,
+                                                 shadowed.lastConfigureHeight, shadow, shadowedCommitted)) {
+                        return false;
+                    }
+                }
+                if (plain.lastConfigureSerial != plainCommitted && plain.lastConfigureWidth > 0 && plain.surface) {
+                    plainCommitted = plain.lastConfigureSerial;
+                    if (!plain.commitSize(client, comp, plain.lastConfigureWidth, plain.lastConfigureHeight,
+                                          plainCommitted)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        QVERIFY(shadowed.createUnmapped(client, comp, "app.shadowed", "Shadowed"));
+        shadowedCommitted = shadowed.lastConfigureSerial;
+        QVERIFY(shadowed.commitShadowed(client, comp, 500, 400, shadow, shadowedCommitted));
+        QVERIFY(plain.create(client, comp, "app.plain", "Plain", 500, 400));
+        plainCommitted = plain.lastConfigureSerial;
+        QVERIFY(pumpAll());
+
+        QCOMPARE(comp.stackingOrder().size(), std::size_t{2});
+        const auto viewWithAppId = [&](std::string_view appId) {
+            for (const ViewId id : comp.stackingOrder()) {
+                if (const ViewCold* const vc = comp.views().cold(id); vc && vc->appId == appId) {
+                    return id;
+                }
+            }
+            return ViewId{};
+        };
+        const ViewId shadowedView = viewWithAppId("app.shadowed");
+        const ViewId plainView = viewWithAppId("app.plain");
+        QVERIFY(shadowedView.isValid());
+        QVERIFY(plainView.isValid());
+        const QString shadowedId = placement.canonicalIdForView(shadowedView);
+        const QString plainId = placement.canonicalIdForView(plainView);
+        PhosphorTiles::TilingState* const state = autotile->tilingStateForScreen(QStringLiteral("OUT-1"));
+        QVERIFY(state != nullptr);
+        const auto zoneOf = [&](const QString& id) -> RectI {
+            const int index = state->tiledWindows().indexOf(id);
+            const QVector<QRect> zones = state->calculatedZones();
+            if (index < 0 || index >= zones.size()) {
+                return {};
+            }
+            const QRect zone = zones.at(index);
+            return RectI{zone.x(), zone.y(), zone.width(), zone.height()};
+        };
+        const RectI shadowedZone = zoneOf(shadowedId);
+        const RectI plainZone = zoneOf(plainId);
+        QVERIFY(!shadowedZone.isEmpty());
+        QVERIFY(!plainZone.isEmpty());
+        // The layout applies on a timer, and each client then answers its configure.
+        const auto settledAt = [&](ViewId view, const RectI& zone) {
+            const ViewHot* const vh = comp.views().hot(view);
+            const RectI wg = comp.viewWindowGeometry(view);
+            return vh && vh->geometry == zone && !vh->croppedLateClient && wg.width == zone.width
+                && wg.height == zone.height;
+        };
+        QTRY_VERIFY(pumpAll() && settledAt(shadowedView, shadowedZone) && settledAt(plainView, plainZone));
+
+        // The frame is the tile, and the configure asks for the frame size.
+        const ViewHot* const svh = comp.views().hot(shadowedView);
+        QVERIFY(svh != nullptr);
+        QCOMPARE(svh->geometry, shadowedZone);
+        QCOMPARE(comp.viewFrameGeometry(shadowedView), shadowedZone);
+        QCOMPARE(shadowed.lastConfigureWidth, shadowedZone.width);
+        QCOMPARE(shadowed.lastConfigureHeight, shadowedZone.height);
+        // A tile has neighbors on its edges, so the clients drop their shadows there.
+        QVERIFY(shadowed.lastConfigureTiled);
+        QVERIFY(plain.lastConfigureTiled);
+        QCOMPARE(comp.viewWindowGeometry(shadowedView),
+                 (RectI{shadow.x, shadow.y, shadowedZone.width, shadowedZone.height}));
+
+        // The buffer is at the frame origin minus the shadow, so the shadows draw outside the tile.
+        const SurfaceHot* const ssh = comp.surfaces().hot(svh->surface);
+        QVERIFY(ssh != nullptr);
+        const RectI shadowedSurface{shadowedZone.x - shadow.x, shadowedZone.y - shadow.y,
+                                    shadow.x + shadowedZone.width + shadow.width,
+                                    shadow.y + shadowedZone.height + shadow.height};
+        QCOMPARE(comp.scene().globalGeometry(ssh->contentNode), shadowedSurface);
+        QCOMPARE(comp.viewVisualBounds(shadowedView, svh->geometry), shadowedSurface);
+
+        // Input in the frame goes to the surface at the frame position in the surface.
+        double localX = 0.0;
+        double localY = 0.0;
+        ViewId hitView;
+        QCOMPARE(comp.surfaceAt(shadowedZone.x + 3.0, shadowedZone.y + 5.0, localX, localY, &hitView), svh->surface);
+        QCOMPARE(hitView, shadowedView);
+        QCOMPARE(localX, static_cast<double>(shadow.x + 3));
+        QCOMPARE(localY, static_cast<double>(shadow.y + 5));
+
+        // The frames do not overlap, and the window without a geometry fills its tile with its surface.
+        const ViewHot* const pvh = comp.views().hot(plainView);
+        QVERIFY(pvh != nullptr);
+        QCOMPARE(pvh->geometry, plainZone);
+        QVERIFY(!shadowedZone.intersects(plainZone));
+        QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(pvh->surface)->contentNode), plainZone);
+        QCOMPARE(comp.viewVisualBounds(plainView, pvh->geometry), plainZone);
+
+        // Maximized, the frame is the work area, and the shadows stay outside it.
+        QVERIFY(comp.setViewMaximized(shadowedView, true));
+        const RectI workArea = comp.outputs().hot(outputId)->workArea();
+        QTRY_VERIFY(pumpAll() && settledAt(shadowedView, workArea));
+        const ViewHot* const maxVh = comp.views().hot(shadowedView);
+        QCOMPARE(shadowed.lastConfigureWidth, workArea.width);
+        QVERIFY(shadowed.lastConfigureMaximized);
+        QVERIFY(!shadowed.lastConfigureTiled);
+        QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(maxVh->surface)->contentNode).x,
+                 workArea.x - shadow.x);
+        QVERIFY(comp.setViewMaximized(shadowedView, false));
+        QTRY_VERIFY(pumpAll() && settledAt(shadowedView, zoneOf(shadowedId)));
+        QVERIFY(shadowed.lastConfigureTiled);
+
+        // Fullscreen covers the output with the frame.
+        QVERIFY(comp.setViewFullscreen(shadowedView, true));
+        QTRY_VERIFY(pumpAll() && settledAt(shadowedView, RectI{0, 0, 1200, 800}));
+        QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(comp.views().hot(shadowedView)->surface)->contentNode),
+                 (RectI{-shadow.x, -shadow.y, shadow.x + 1200 + shadow.width, shadow.y + 800 + shadow.height}));
+        QVERIFY(!shadowed.lastConfigureTiled);
+        QVERIFY(comp.setViewFullscreen(shadowedView, false));
+        QTRY_VERIFY(pumpAll() && settledAt(shadowedView, zoneOf(shadowedId)));
+        QVERIFY(shadowed.lastConfigureTiled);
+
+        // A floating window has no neighbors on its edges. Each configure has the floating size without the tiled
+        // states: no configure has the old size with the new states.
+        const RectI tile = zoneOf(shadowedId);
+        std::size_t logStart = shadowed.configureLog.size();
+        QVERIFY(comp.setViewFloating(shadowedView, true));
+        QTRY_VERIFY(pumpAll() && !shadowed.lastConfigureTiled);
+        QVERIFY(pumpAll());
+        const RectI floating = comp.views().hot(shadowedView)->geometry;
+        QVERIFY(shadowed.configureLog.size() > logStart);
+        for (std::size_t i = logStart; i < shadowed.configureLog.size(); ++i) {
+            QVERIFY(!shadowed.configureLog[i].tiled);
+            QCOMPARE(shadowed.configureLog[i].width, floating.width);
+        }
+
+        // Tiled again, each configure has the tile and the tiled states.
+        logStart = shadowed.configureLog.size();
+        QVERIFY(comp.setViewFloating(shadowedView, false));
+        QTRY_VERIFY(pumpAll() && shadowed.lastConfigureTiled && settledAt(shadowedView, zoneOf(shadowedId)));
+        QVERIFY(pumpAll());
+        QVERIFY(shadowed.configureLog.size() > logStart);
+        for (std::size_t i = logStart; i < shadowed.configureLog.size(); ++i) {
+            QVERIFY(shadowed.configureLog[i].tiled);
+            QCOMPARE(shadowed.configureLog[i].width, tile.width);
+        }
+
+        // Placement stops tiling the output. No frame runs here: placement itself sends the states.
+        rt->settings()->setAutotileEnabled(false);
+        QTRY_VERIFY(pumpAll() && !shadowed.lastConfigureTiled && !plain.lastConfigureTiled);
+        QVERIFY(!comp.isViewTiled(shadowedView));
+
+        plain.destroy();
+        shadowed.destroy();
+        client.pump(comp);
+    }
+
+    // xdg-shell: the window geometry is double-buffered, a commit applies it, and it is clamped to the bounds of
+    // the surface tree. A surface without one has those bounds, its subsurfaces too. A popup is placed relative to
+    // the window geometry of its parent, with its own window geometry at that position.
+    void testWindowGeometryDoubleBufferedClampedAndPopups()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.subcompositor != nullptr);
+
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.geometry", "Geometry", 400, 300));
+        const ViewId viewId = comp.stackingOrder().back();
+        const RectI frame{100, 80, 400, 300};
+        QVERIFY(comp.setViewGeometry(viewId, frame));
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(viewId), (RectI{0, 0, 400, 300}));
+        const SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(viewId)->surface);
+        QVERIFY(sh != nullptr);
+        QCOMPARE(comp.scene().globalGeometry(sh->contentNode), frame);
+
+        // Pending until the commit.
+        xdg_surface_set_window_geometry(win.xdgSurf, 10, 5, 300, 200);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(viewId), (RectI{0, 0, 400, 300}));
+        QCOMPARE(comp.views().hot(viewId)->geometry, frame);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(viewId), (RectI{10, 5, 300, 200}));
+        const RectI inset{frame.x, frame.y, 300, 200};
+        QCOMPARE(comp.views().hot(viewId)->geometry, inset);
+        QCOMPARE(comp.scene().globalGeometry(sh->contentNode), (RectI{frame.x - 10, frame.y - 5, 400, 300}));
+
+        // A crop clips to the frame on every side, and the shadows outside it take no input.
+        comp.cropViewUntilLayoutCompletes(viewId);
+        const SurfaceId winSurface = comp.views().hot(viewId)->surface;
+        double localX = 0.0;
+        double localY = 0.0;
+        QCOMPARE(comp.surfaceAt(inset.x + 5.0, inset.y + 5.0, localX, localY), winSurface);
+        QCOMPARE(localX, 15.0);
+        QCOMPARE(localY, 10.0);
+        QCOMPARE(comp.surfaceAt(inset.right64() - 1.0, inset.bottom64() - 1.0, localX, localY), winSurface);
+        QVERIFY(!comp.surfaceAt(inset.x - 5.0, inset.y + 50.0, localX, localY).isValid());
+        QVERIFY(!comp.surfaceAt(inset.x + 50.0, inset.y - 3.0, localX, localY).isValid());
+        QVERIFY(!comp.surfaceAt(inset.right64() + 5.0, inset.y + 50.0, localX, localY).isValid());
+        QVERIFY(!comp.surfaceAt(inset.x + 50.0, inset.bottom64() + 5.0, localX, localY).isValid());
+        // A commit that fits the frame ends the crop, and the shadows take input again.
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QVERIFY(!comp.views().hot(viewId)->croppedLateClient);
+        QCOMPARE(comp.surfaceAt(inset.x - 5.0, inset.y + 50.0, localX, localY), winSurface);
+
+        // Clamped to the surface.
+        xdg_surface_set_window_geometry(win.xdgSurf, -20, 100, 500, 500);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(viewId), (RectI{0, 100, 400, 200}));
+        QCOMPARE(comp.views().hot(viewId)->geometry, (RectI{frame.x, frame.y, 400, 200}));
+        QCOMPARE(comp.scene().globalGeometry(sh->contentNode), (RectI{frame.x, frame.y - 100, 400, 300}));
+
+        // A popup anchored at the top left of the parent frame, with a shadow of 4 around its own frame.
+        xdg_surface_set_window_geometry(win.xdgSurf, 10, 5, 300, 200);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QVERIFY(comp.setViewGeometry(viewId, RectI{frame.x, frame.y, 300, 200}));
+        client.pump(comp);
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(client.wmBase);
+        xdg_positioner_set_size(positioner, 50, 40);
+        xdg_positioner_set_anchor_rect(positioner, 20, 30, 1, 1);
+        xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        wl_surface* const popupSurface = wl_compositor_create_surface(client.compositor);
+        xdg_surface* const popupXdg = xdg_wm_base_get_xdg_surface(client.wmBase, popupSurface);
+        xdg_popup* const popup = xdg_surface_get_popup(popupXdg, win.xdgSurf, positioner);
+        xdg_positioner_destroy(positioner);
+        std::uint32_t popupSerial = 0;
+        static const xdg_surface_listener kPopupXdgListener = {
+            .configure =
+                [](void* data, xdg_surface*, std::uint32_t serial) {
+                    *static_cast<std::uint32_t*>(data) = serial;
+                },
+        };
+        static const xdg_popup_listener kPopupListener = {
+            .configure = [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { },
+            .popup_done = [](void*, xdg_popup*) { },
+            .repositioned = [](void*, xdg_popup*, std::uint32_t) { },
+        };
+        xdg_surface_add_listener(popupXdg, &kPopupXdgListener, &popupSerial);
+        xdg_popup_add_listener(popup, &kPopupListener, nullptr);
+        wl_surface_commit(popupSurface);
+        client.pump(comp);
+        QVERIFY(popupSerial != 0);
+        TestShmBuffer popupBuffer;
+        QVERIFY(popupBuffer.create(client.shm, 58, 48));
+        xdg_surface_ack_configure(popupXdg, popupSerial);
+        xdg_surface_set_window_geometry(popupXdg, 4, 4, 50, 40);
+        wl_surface_attach(popupSurface, popupBuffer.buffer, 0, 0);
+        wl_surface_commit(popupSurface);
+        client.pump(comp);
+        SurfaceId popupSurfaceId;
+        for (const XdgPopupId pid : comp.xdgPopups().ids()) {
+            popupSurfaceId = comp.xdgPopups().hot(pid)->surface;
+        }
+        const SurfaceHot* const popupSh = comp.surfaces().hot(popupSurfaceId);
+        QVERIFY(popupSh != nullptr);
+        // The popup frame is at the parent frame + (20, 30); its buffer starts 4 before it.
+        QCOMPARE(comp.scene().globalGeometry(popupSh->contentNode),
+                 (RectI{frame.x + 20 - 4, frame.y + 30 - 4, 58, 48}));
+        // A new parent window geometry moves the popup with the parent frame.
+        xdg_surface_set_window_geometry(win.xdgSurf, 0, 0, 400, 300);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QVERIFY(comp.setViewGeometry(viewId, frame));
+        client.pump(comp);
+        QCOMPARE(comp.scene().globalGeometry(popupSh->contentNode),
+                 (RectI{frame.x + 20 - 4, frame.y + 30 - 4, 58, 48}));
+        xdg_popup_destroy(popup);
+        xdg_surface_destroy(popupXdg);
+        wl_surface_destroy(popupSurface);
+        client.pump(comp);
+
+        // No window geometry: the bounds of the surface and its subsurfaces.
+        TestToplevel bare;
+        QVERIFY(bare.create(client, comp, "app.bare", "Bare", 200, 100));
+        const ViewId bareView = comp.stackingOrder().back();
+        QVERIFY(bareView != viewId);
+        wl_surface* const childSurface = wl_compositor_create_surface(client.compositor);
+        wl_subsurface* const child = wl_subcompositor_get_subsurface(client.subcompositor, childSurface, bare.surface);
+        wl_subsurface_set_position(child, -10, -6);
+        TestShmBuffer childBuffer;
+        QVERIFY(childBuffer.create(client.shm, 30, 20));
+        wl_surface_attach(childSurface, childBuffer.buffer, 0, 0);
+        wl_surface_commit(childSurface);
+        wl_surface_commit(bare.surface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{-10, -6, 210, 106}));
+        QCOMPARE(comp.views().hot(bareView)->geometry.width, 210);
+        QCOMPARE(comp.views().hot(bareView)->geometry.height, 106);
+        // The frame is larger than the main surface: a draw of the surface texture covers the surface rect only,
+        // so the texture does not stretch over the frame.
+        const RectI bareFrame = comp.views().hot(bareView)->geometry;
+        const RectI bareSurface{bareFrame.x + 10, bareFrame.y + 6, 200, 100};
+        QCOMPARE(comp.viewSurfaceTextureRect(bareView, bareFrame), bareSurface);
+        QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(comp.views().hot(bareView)->surface)->contentNode),
+                 bareSurface);
+        // A desynchronized subsurface that grows makes the tree larger on its own commit. A commit at the same size
+        // leaves the frame as it is.
+        wl_subsurface_set_desync(child);
+        TestShmBuffer wideChildBuffer;
+        QVERIFY(wideChildBuffer.create(client.shm, 300, 20));
+        wl_surface_attach(childSurface, wideChildBuffer.buffer, 0, 0);
+        wl_surface_commit(childSurface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{-10, -6, 300, 106}));
+        QCOMPARE(comp.views().hot(bareView)->geometry.width, 300);
+        wl_surface_attach(childSurface, wideChildBuffer.buffer, 0, 0);
+        wl_surface_damage_buffer(childSurface, 0, 0, 300, 20);
+        wl_surface_commit(childSurface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{-10, -6, 300, 106}));
+        wl_surface_attach(childSurface, childBuffer.buffer, 0, 0);
+        wl_surface_commit(childSurface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{-10, -6, 210, 106}));
+        // The subsurface leaves the tree when it is destroyed, with no commit of the parent.
+        wl_subsurface_destroy(child);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{0, 0, 200, 100}));
+        QCOMPARE(comp.views().hot(bareView)->geometry.width, 200);
+        QCOMPARE(comp.views().hot(bareView)->geometry.height, 100);
+        wl_surface_destroy(childSurface);
+
+        // The wl_surface of a subsurface can go first. It leaves the tree with its own subsurfaces.
+        wl_surface* const middleSurface = wl_compositor_create_surface(client.compositor);
+        wl_subsurface* const middle =
+            wl_subcompositor_get_subsurface(client.subcompositor, middleSurface, bare.surface);
+        wl_subsurface_set_position(middle, -20, -10);
+        wl_surface* const innerSurface = wl_compositor_create_surface(client.compositor);
+        wl_subsurface* const inner = wl_subcompositor_get_subsurface(client.subcompositor, innerSurface, middleSurface);
+        wl_subsurface_set_position(inner, -5, -5);
+        TestShmBuffer middleBuffer;
+        QVERIFY(middleBuffer.create(client.shm, 30, 20));
+        TestShmBuffer innerBuffer;
+        QVERIFY(innerBuffer.create(client.shm, 10, 10));
+        wl_surface_attach(innerSurface, innerBuffer.buffer, 0, 0);
+        wl_surface_commit(innerSurface);
+        wl_surface_attach(middleSurface, middleBuffer.buffer, 0, 0);
+        wl_surface_commit(middleSurface);
+        wl_surface_commit(bare.surface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{-25, -15, 225, 115}));
+        wl_surface_destroy(middleSurface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{0, 0, 200, 100}));
+        QCOMPARE(comp.views().hot(bareView)->geometry.width, 200);
+        QCOMPARE(comp.views().hot(bareView)->geometry.height, 100);
+        wl_subsurface_destroy(inner);
+        wl_surface_destroy(innerSurface);
+        wl_subsurface_destroy(middle);
+
+        // A window geometry on a subsurface beside the main surface: a mirror of the main surface has no frame
+        // part to show, and keeps the whole texture.
+        wl_surface* const sideSurface = wl_compositor_create_surface(client.compositor);
+        wl_subsurface* const side = wl_subcompositor_get_subsurface(client.subcompositor, sideSurface, bare.surface);
+        wl_subsurface_set_position(side, 200, 0);
+        TestShmBuffer sideBuffer;
+        QVERIFY(sideBuffer.create(client.shm, 30, 20));
+        wl_surface_attach(sideSurface, sideBuffer.buffer, 0, 0);
+        wl_surface_commit(sideSurface);
+        xdg_surface_set_window_geometry(bare.xdgSurf, 200, 0, 30, 20);
+        wl_surface_commit(bare.surface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{200, 0, 30, 20}));
+        const std::uint64_t portalId = comp.createPortalMirror(bareView, RectI{600, 400, 160, 120});
+        QVERIFY(portalId != 0);
+        {
+            const OutputHot* const oh = comp.outputs().hot(comp.outputs().ids().front());
+            QVERIFY(oh != nullptr);
+            std::pmr::vector<QuadDrawItem> mirrorDraws(std::pmr::get_default_resource());
+            comp.appendPortalMirrorDraws(comp.outputs().ids().front(), *oh, mirrorDraws);
+            const auto mirror = std::find_if(mirrorDraws.cbegin(), mirrorDraws.cend(), [](const QuadDrawItem& item) {
+                return item.op == DrawOpKind::TexturedSurface;
+            });
+            QVERIFY(mirror != mirrorDraws.cend());
+            QCOMPARE(mirror->srcUv, (std::array<float, 4>{0.0f, 0.0f, 1.0f, 1.0f}));
+        }
+        QVERIFY(comp.removePortalMirror(portalId));
+        wl_subsurface_destroy(side);
+        wl_surface_destroy(sideSurface);
+        bare.destroy();
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // The tiled states follow the view: a change of the tiled state alone sends one configure. A client that bound
+    // xdg_wm_base version 1 has no tiled states, so it never gets them and never gets a configure for them.
+    void testTiledStatesFollowTheViewOnce_data()
+    {
+        QTest::addColumn<std::uint32_t>("wmBaseVersion");
+        QTest::newRow("version 1") << std::uint32_t{1};
+        QTest::newRow("version 6") << std::uint32_t{6};
+    }
+
+    void testTiledStatesFollowTheViewOnce()
+    {
+        QFETCH(std::uint32_t, wmBaseVersion);
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        TestClient client;
+        client.wmBaseVersion = wmBaseVersion;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QCOMPARE(wl_proxy_get_version(reinterpret_cast<wl_proxy*>(client.wmBase)), wmBaseVersion);
+
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.tiledstates", "Tiled states", 400, 300));
+        const ViewId viewId = comp.stackingOrder().back();
+        QVERIFY(!win.lastConfigureTiled);
+        const bool hasTiledStates = wmBaseVersion >= XDG_TOPLEVEL_STATE_TILED_LEFT_SINCE_VERSION;
+
+        // The workspace tiles its views and the view gets a new size: one configure has the size and the states.
+        QVERIFY(comp.setWorkspaceLayoutMode(comp.views().hot(viewId)->workspace, WorkspaceLayoutMode::Autotile));
+        client.pump(comp);
+        QVERIFY(comp.isViewTiled(viewId));
+        QCOMPARE(win.lastConfigureTiled, hasTiledStates);
+        QVERIFY(win.commitSize(client, comp, win.lastConfigureWidth > 0 ? win.lastConfigureWidth : 400,
+                               win.lastConfigureHeight > 0 ? win.lastConfigureHeight : 300, win.lastConfigureSerial));
+        client.pump(comp);
+        const int beforeResize = win.configureCount;
+        QVERIFY(comp.setViewGeometry(viewId, RectI{20, 30, 500, 350}));
+        client.pump(comp);
+        QCOMPARE(win.configureCount, beforeResize + 1);
+        QCOMPARE(win.lastConfigureWidth, 500);
+        QCOMPARE(win.lastConfigureTiled, hasTiledStates);
+        QVERIFY(win.commitSize(client, comp, 500, 350, win.lastConfigureSerial));
+        client.pump(comp);
+        const int afterTile = win.configureCount;
+
+        // Each later sync of the decorations (a focus fade, a move) sends no configure.
+        for (int i = 0; i < 5; ++i) {
+            comp.syncViewDecorations(viewId);
+        }
+        client.pump(comp);
+        QCOMPARE(win.configureCount, afterTile);
+
+        // Placement stops managing the view, and its new size comes in the same call: one configure has the new
+        // size and the new states. No configure has the old size with the new states.
+        struct Managed
+        {
+            bool managed = true;
+        } managed;
+        PlacementObserver observer;
+        observer.userData = &managed;
+        observer.isViewManagedByPlacement = [](void* userData, ViewId) {
+            return static_cast<Managed*>(userData)->managed;
+        };
+        comp.setPlacementObserver(observer);
+        QVERIFY(comp.isViewTiled(viewId));
+        managed.managed = false;
+        // Placement untiles the view with no call into the compositor: the next frame sends the states. A client
+        // without tiled states gets no configure.
+        const auto tickAndAnswer = [&](std::uint32_t timeMs) -> bool {
+            const int before = win.configureCount;
+            comp.tickFrame(timeMs);
+            client.pump(comp);
+            if (win.configureCount != before + (hasTiledStates ? 1 : 0)) {
+                return false;
+            }
+            return !hasTiledStates || win.commitSize(client, comp, 500, 350, win.lastConfigureSerial);
+        };
+        QVERIFY(tickAndAnswer(16));
+        QVERIFY(!win.lastConfigureTiled);
+        client.pump(comp);
+        managed.managed = true;
+        QVERIFY(tickAndAnswer(32));
+        QCOMPARE(win.lastConfigureTiled, hasTiledStates);
+        client.pump(comp);
+        managed.managed = false;
+        const std::size_t logStart = win.configureLog.size();
+        QVERIFY(comp.setViewGeometry(viewId, RectI{20, 30, 420, 330}));
+        client.pump(comp);
+        if (hasTiledStates) {
+            QCOMPARE(win.configureLog.size(), logStart + 1);
+        }
+        for (std::size_t i = logStart; i < win.configureLog.size(); ++i) {
+            QCOMPARE(win.configureLog[i].width, 420);
+            QVERIFY(!win.configureLog[i].tiled);
+        }
+
+        // The view floats, then tiles again, and placement gives it its tile in the same call. Each configure has
+        // the tile size with the tiled states.
+        QVERIFY(win.commitSize(client, comp, 420, 330, win.lastConfigureSerial));
+        client.pump(comp);
+        QVERIFY(comp.setViewFloating(viewId, true));
+        client.pump(comp);
+        QVERIFY(!win.lastConfigureTiled);
+        struct Tiler
+        {
+            Compositor* comp = nullptr;
+            bool managed = false;
+        } tiler{&comp, false};
+        observer.userData = &tiler;
+        observer.isViewManagedByPlacement = [](void* userData, ViewId) {
+            return static_cast<Tiler*>(userData)->managed;
+        };
+        observer.onViewStateChanged = [](void* userData, ViewId view) {
+            auto* const t = static_cast<Tiler*>(userData);
+            const ViewHot* const vh = t->comp->views().hot(view);
+            t->managed = vh && !vh->floating;
+            // Placement syncs the tiled states after each change of its membership, before it places the view.
+            t->comp->syncAllViewTiledStates();
+            if (t->managed) {
+                (void)t->comp->setViewGeometry(view, RectI{0, 0, 600, 800});
+            }
+        };
+        comp.setPlacementObserver(observer);
+        tiler.managed = true;
+        const std::size_t tileLogStart = win.configureLog.size();
+        QVERIFY(comp.setViewFloating(viewId, false));
+        client.pump(comp);
+        QVERIFY(win.configureLog.size() > tileLogStart);
+        for (std::size_t i = tileLogStart; i < win.configureLog.size(); ++i) {
+            QCOMPARE(win.configureLog[i].width, 600);
+            QCOMPARE(win.configureLog[i].tiled, hasTiledStates);
+        }
+        QVERIFY(win.commitSize(client, comp, 600, 800, win.lastConfigureSerial));
+        client.pump(comp);
+
+        // The workspace stops tiling, and placement gives the view its floating size in the same call. Each
+        // configure has that size without the tiled states.
+        struct ModePlacer
+        {
+            Compositor* comp = nullptr;
+            ViewId view;
+        } modePlacer{&comp, viewId};
+        PlacementObserver modeObserver;
+        modeObserver.userData = &modePlacer;
+        modeObserver.isViewManagedByPlacement = [](void* userData, ViewId view) {
+            auto* const m = static_cast<ModePlacer*>(userData);
+            const ViewHot* const vh = m->comp->views().hot(view);
+            return vh && !vh->floating && m->comp->workspaceLayoutMode(vh->workspace) == WorkspaceLayoutMode::Autotile;
+        };
+        modeObserver.onWorkspaceLayoutModeChanged = [](void* userData, WorkspaceId, WorkspaceLayoutMode,
+                                                       std::string_view) {
+            auto* const m = static_cast<ModePlacer*>(userData);
+            m->comp->syncAllViewTiledStates();
+            (void)m->comp->setViewGeometry(m->view, RectI{30, 30, 640, 480});
+        };
+        comp.setPlacementObserver(modeObserver);
+        QVERIFY(comp.isViewTiled(viewId));
+        const std::size_t modeLogStart = win.configureLog.size();
+        QVERIFY(comp.setWorkspaceLayoutMode(comp.views().hot(viewId)->workspace, WorkspaceLayoutMode::Default));
+        client.pump(comp);
+        QVERIFY(win.configureLog.size() > modeLogStart);
+        for (std::size_t i = modeLogStart; i < win.configureLog.size(); ++i) {
+            QCOMPARE(win.configureLog[i].width, 640);
+            QVERIFY(!win.configureLog[i].tiled);
+        }
+        QVERIFY(win.commitSize(client, comp, 640, 480, win.lastConfigureSerial));
+        client.pump(comp);
+        const std::size_t retileLogStart = win.configureLog.size();
+        QVERIFY(comp.setWorkspaceLayoutMode(comp.views().hot(viewId)->workspace, WorkspaceLayoutMode::Autotile));
+        client.pump(comp);
+        if (win.configureLog.size() > retileLogStart) {
+            QVERIFY(
+                win.commitSize(client, comp, win.lastConfigureWidth, win.lastConfigureHeight, win.lastConfigureSerial));
+            client.pump(comp);
+        }
+        QVERIFY(comp.isViewTiled(viewId));
+
+        // The view becomes a dialog of another window, and placement gives it its floating size in the same call.
+        // Each configure has that size without the tiled states.
+        modeObserver.onWorkspaceLayoutModeChanged = nullptr;
+        modeObserver.onViewStateChanged = [](void* userData, ViewId view) {
+            auto* const m = static_cast<ModePlacer*>(userData);
+            m->comp->syncAllViewTiledStates();
+            if (const ViewHot* const vh = m->comp->views().hot(view); vh && vh->floating && view == m->view) {
+                (void)m->comp->setViewGeometry(view, RectI{40, 40, 300, 200});
+            }
+        };
+        comp.setPlacementObserver(modeObserver);
+        TestToplevel parent;
+        QVERIFY(parent.create(client, comp, "app.tiledstates.parent", "Parent", 400, 300));
+        client.pump(comp);
+        QVERIFY(comp.isViewTiled(viewId));
+        xdg_toplevel_set_parent(win.toplevel, parent.toplevel);
+        client.pump(comp);
+        QVERIFY(client.wmDialog != nullptr);
+        const std::size_t dialogLogStart = win.configureLog.size();
+        xdg_dialog_v1* const dialog = xdg_wm_dialog_v1_get_xdg_dialog(client.wmDialog, win.toplevel);
+        client.pump(comp);
+        QVERIFY(comp.views().hot(viewId)->floating);
+        QVERIFY(win.configureLog.size() > dialogLogStart);
+        for (std::size_t i = dialogLogStart; i < win.configureLog.size(); ++i) {
+            QCOMPARE(win.configureLog[i].width, 300);
+            QVERIFY(!win.configureLog[i].tiled);
+        }
+        comp.setPlacementObserver(PlacementObserver{});
+        xdg_dialog_v1_destroy(dialog);
+        parent.destroy();
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // Placement tiles the views of one output only. A view that moves to the other output gets one configure, and
+    // that configure has the tiled states of the new output.
+    void testTiledStatesFollowTheOutputOfTheMove()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{
+            OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0},
+            OutputSpec{.name = "OUT-2", .width = 1200, .height = 800, .x = 1200, .scale = 1.0},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        struct Screens
+        {
+            Compositor* comp = nullptr;
+            OutputId managed;
+        } screens{&comp, {}};
+        for (const OutputId id : comp.outputs().ids()) {
+            if (comp.outputs().hot(id)->logicalGeometry.x == 0) {
+                screens.managed = id;
+            }
+        }
+        QVERIFY(screens.managed.isValid());
+        PlacementObserver observer;
+        observer.userData = &screens;
+        observer.isViewManagedByPlacement = [](void* userData, ViewId view) {
+            auto* const s = static_cast<Screens*>(userData);
+            const ViewHot* const vh = s->comp->views().hot(view);
+            return vh && vh->output == s->managed;
+        };
+        comp.setPlacementObserver(observer);
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.tiledoutput", "Tiled output", 400, 300));
+        const ViewId viewId = comp.stackingOrder().back();
+        QVERIFY(comp.setViewGeometry(viewId, RectI{100, 100, 500, 400}));
+        client.pump(comp);
+        QVERIFY(win.lastConfigureTiled);
+        QVERIFY(win.commitSize(client, comp, 500, 400, win.lastConfigureSerial));
+        client.pump(comp);
+
+        const std::size_t logStart = win.configureLog.size();
+        QVERIFY(comp.setViewGeometry(viewId, RectI{1300, 100, 520, 400}));
+        comp.tickFrame(16);
+        client.pump(comp);
+        QCOMPARE(win.configureLog.size(), logStart + 1);
+        QCOMPARE(win.configureLog.back().width, 520);
+        QVERIFY(!win.configureLog.back().tiled);
+
+        comp.setPlacementObserver(PlacementObserver{});
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // Placement puts a window with shadows on the second output when it maps. Its surface enters that output only:
+    // it never enters the output of the place that the view has before placement.
+    void testWindowWithShadowsEntersOnlyItsPlacedOutput()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{
+            OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0},
+            OutputSpec{.name = "OUT-2", .width = 1200, .height = 800, .x = 1200, .scale = 1.0},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        PlacementObserver observer;
+        observer.userData = &comp;
+        observer.onViewMapped = [](void* userData, ViewId view) {
+            (void)static_cast<Compositor*>(userData)->setViewGeometry(view, RectI{1500, 200, 360, 260});
+        };
+        comp.setPlacementObserver(observer);
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.createUnmapped(client, comp, "app.shadowmap", "Shadow map"));
+        int outputEvents = 0;
+        static const wl_surface_listener kSurfaceListener = {
+            .enter =
+                [](void* data, wl_surface*, wl_output*) {
+                    ++*static_cast<int*>(data);
+                },
+            .leave =
+                [](void* data, wl_surface*, wl_output*) {
+                    ++*static_cast<int*>(data);
+                },
+            .preferred_buffer_scale = [](void*, wl_surface*, std::int32_t) { },
+            .preferred_buffer_transform = [](void*, wl_surface*, std::uint32_t) { },
+        };
+        wl_surface_add_listener(win.surface, &kSurfaceListener, &outputEvents);
+        xdg_surface_set_window_geometry(win.xdgSurf, 20, 20, 360, 260);
+        QVERIFY(win.commitSize(client, comp, 400, 300, win.lastConfigureSerial));
+        client.pump(comp);
+        const ViewId viewId = comp.stackingOrder().back();
+        QCOMPARE(comp.views().hot(viewId)->geometry, (RectI{1500, 200, 360, 260}));
+        QCOMPARE(outputEvents, 1);
+
+        comp.setPlacementObserver(PlacementObserver{});
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // A new window geometry origin moves the surface while the frame stays. The outputs of the surface follow it.
+    void testWindowGeometryOriginMoveUpdatesOutputs()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{
+            OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0},
+            OutputSpec{.name = "OUT-2", .width = 1200, .height = 800, .x = 1200, .scale = 1.0},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        OutputId left;
+        OutputId right;
+        for (const OutputId id : comp.outputs().ids()) {
+            (comp.outputs().hot(id)->logicalGeometry.x == 0 ? left : right) = id;
+        }
+        QVERIFY(left.isValid() && right.isValid());
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.origin", "Origin", 200, 150));
+        const ViewId viewId = comp.stackingOrder().back();
+        QVERIFY(comp.setViewFloating(viewId, true));
+        const RectI frame{1150, 100, 200, 150};
+        QVERIFY(comp.setViewGeometry(viewId, frame));
+        client.pump(comp);
+        const SurfaceHot* sh = comp.surfaces().hot(comp.views().hot(viewId)->surface);
+        QVERIFY(sh != nullptr);
+        // The surface is the frame: 50 on the left output and 150 on the right one.
+        QCOMPARE(sh->committed.primaryOutput, right);
+        // A subsurface over the surface is on the right output too.
+        QVERIFY(client.subcompositor != nullptr);
+        wl_surface* const childSurface = wl_compositor_create_surface(client.compositor);
+        wl_subsurface* const child = wl_subcompositor_get_subsurface(client.subcompositor, childSurface, win.surface);
+        TestShmBuffer childBuffer;
+        QVERIFY(childBuffer.create(client.shm, 200, 150));
+        wl_surface_attach(childSurface, childBuffer.buffer, 0, 0);
+        wl_surface_commit(childSurface);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        const SurfaceHot* childSh = nullptr;
+        for (const SurfaceId id : comp.surfaces().ids()) {
+            if (const SurfaceHot* const candidate = comp.surfaces().hot(id);
+                candidate && candidate->role == SurfaceRole::Subsurface && candidate->committed.mapped) {
+                childSh = candidate;
+            }
+        }
+        QVERIFY(childSh != nullptr);
+        QCOMPARE(childSh->committed.primaryOutput, right);
+
+        // A shadow of 300 on the left puts most of the surface on the left output.
+        QVERIFY(win.commitShadowed(client, comp, 200, 150, RectI{300, 0, 0, 0}, win.lastConfigureSerial));
+        client.pump(comp);
+        QCOMPARE(comp.views().hot(viewId)->geometry, frame);
+        sh = comp.surfaces().hot(comp.views().hot(viewId)->surface);
+        QCOMPARE(comp.scene().globalGeometry(sh->contentNode), (RectI{frame.x - 300, frame.y, 500, 150}));
+        QCOMPARE(sh->committed.primaryOutput, left);
+        // The subsurface moved with the surface, to the left output.
+        for (const SurfaceId id : comp.surfaces().ids()) {
+            if (const SurfaceHot* const candidate = comp.surfaces().hot(id);
+                candidate && candidate->role == SurfaceRole::Subsurface) {
+                QCOMPARE(comp.scene().globalGeometry(candidate->contentNode),
+                         (RectI{frame.x - 300, frame.y, 200, 150}));
+                QCOMPARE(candidate->committed.primaryOutput, left);
+            }
+        }
+        // A new position of the subsurface moves it to the right output, with no change of the window geometry.
+        wl_subsurface_set_position(child, 400, 0);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QCOMPARE(comp.viewWindowGeometry(viewId), (RectI{300, 0, 200, 150}));
+        for (const SurfaceId id : comp.surfaces().ids()) {
+            if (const SurfaceHot* const candidate = comp.surfaces().hot(id);
+                candidate && candidate->role == SurfaceRole::Subsurface) {
+                QCOMPARE(comp.scene().globalGeometry(candidate->contentNode).x, frame.x - 300 + 400);
+                QCOMPARE(candidate->committed.primaryOutput, right);
+            }
+        }
+
+        // The view is on the output with the most of its frame. The shadows do not count.
+        QVERIFY(comp.setViewGeometry(viewId, RectI{frame.x + 1, frame.y, frame.width, frame.height}));
+        client.pump(comp);
+        QCOMPARE(comp.surfaces().hot(comp.views().hot(viewId)->surface)->committed.primaryOutput, left);
+        QCOMPARE(comp.views().hot(viewId)->output, right);
+
+        // A popup moves with its view to the other output.
+        QVERIFY(comp.setViewGeometry(viewId, RectI{500, 100, 200, 150}));
+        client.pump(comp);
+        xdg_positioner* const positioner = xdg_wm_base_create_positioner(client.wmBase);
+        xdg_positioner_set_size(positioner, 50, 40);
+        xdg_positioner_set_anchor_rect(positioner, 20, 30, 1, 1);
+        xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        wl_surface* const popupSurface = wl_compositor_create_surface(client.compositor);
+        xdg_surface* const popupXdg = xdg_wm_base_get_xdg_surface(client.wmBase, popupSurface);
+        xdg_popup* const popup = xdg_surface_get_popup(popupXdg, win.xdgSurf, positioner);
+        xdg_positioner_destroy(positioner);
+        std::uint32_t popupSerial = 0;
+        static const xdg_surface_listener kPopupXdgListener = {
+            .configure =
+                [](void* data, xdg_surface*, std::uint32_t serial) {
+                    *static_cast<std::uint32_t*>(data) = serial;
+                },
+        };
+        static const xdg_popup_listener kPopupListener = {
+            .configure = [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { },
+            .popup_done = [](void*, xdg_popup*) { },
+            .repositioned = [](void*, xdg_popup*, std::uint32_t) { },
+        };
+        xdg_surface_add_listener(popupXdg, &kPopupXdgListener, &popupSerial);
+        xdg_popup_add_listener(popup, &kPopupListener, nullptr);
+        wl_surface_commit(popupSurface);
+        client.pump(comp);
+        QVERIFY(popupSerial != 0);
+        TestShmBuffer popupBuffer;
+        QVERIFY(popupBuffer.create(client.shm, 50, 40));
+        xdg_surface_ack_configure(popupXdg, popupSerial);
+        wl_surface_attach(popupSurface, popupBuffer.buffer, 0, 0);
+        wl_surface_commit(popupSurface);
+        client.pump(comp);
+        SurfaceId popupSurfaceId;
+        for (const XdgPopupId pid : comp.xdgPopups().ids()) {
+            popupSurfaceId = comp.xdgPopups().hot(pid)->surface;
+        }
+        QVERIFY(popupSurfaceId.isValid());
+        QCOMPARE(comp.surfaces().hot(popupSurfaceId)->committed.primaryOutput, left);
+        QVERIFY(comp.setViewGeometry(viewId, RectI{1700, 100, 200, 150}));
+        client.pump(comp);
+        QVERIFY(comp.scene().globalGeometry(comp.surfaces().hot(popupSurfaceId)->contentNode).x > 1200);
+        QCOMPARE(comp.surfaces().hot(popupSurfaceId)->committed.primaryOutput, right);
+        xdg_popup_destroy(popup);
+        xdg_surface_destroy(popupXdg);
+        wl_surface_destroy(popupSurface);
+        client.pump(comp);
+
+        // The client makes its frame narrower, so all of it is on the left output.
+        QVERIFY(comp.setViewGeometry(viewId, RectI{1150, 100, 200, 150}));
+        client.pump(comp);
+        QCOMPARE(comp.views().hot(viewId)->output, right);
+        QVERIFY(win.commitShadowed(client, comp, 40, 150, RectI{300, 0, 0, 0}, 0));
+        client.pump(comp);
+        QCOMPARE(comp.views().hot(viewId)->geometry, (RectI{1150, 100, 40, 150}));
+        QCOMPARE(comp.views().hot(viewId)->output, left);
+
+        // A popup across the output edge keeps its place and its outputs when the window geometry origin of its
+        // parent changes. It has a subsurface, and a reposition moves the popup and its subsurface to the right.
+        {
+            xdg_positioner* const edgePositioner = xdg_wm_base_create_positioner(client.wmBase);
+            xdg_positioner_set_size(edgePositioner, 50, 40);
+            xdg_positioner_set_anchor_rect(edgePositioner, 20, 30, 1, 1);
+            xdg_positioner_set_anchor(edgePositioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+            xdg_positioner_set_gravity(edgePositioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+            wl_surface* const edgeSurface = wl_compositor_create_surface(client.compositor);
+            // wl_surface.enter and leave events of the popup.
+            int edgeOutputEvents = 0;
+            static const wl_surface_listener kEdgeSurfaceListener = {
+                .enter =
+                    [](void* data, wl_surface*, wl_output*) {
+                        ++*static_cast<int*>(data);
+                    },
+                .leave =
+                    [](void* data, wl_surface*, wl_output*) {
+                        ++*static_cast<int*>(data);
+                    },
+                .preferred_buffer_scale = [](void*, wl_surface*, std::int32_t) { },
+                .preferred_buffer_transform = [](void*, wl_surface*, std::uint32_t) { },
+            };
+            wl_surface_add_listener(edgeSurface, &kEdgeSurfaceListener, &edgeOutputEvents);
+            xdg_surface* const edgeXdg = xdg_wm_base_get_xdg_surface(client.wmBase, edgeSurface);
+            xdg_popup* const edgePopup = xdg_surface_get_popup(edgeXdg, win.xdgSurf, edgePositioner);
+            std::uint32_t edgeSerial = 0;
+            static const xdg_surface_listener kEdgeXdgListener = {
+                .configure =
+                    [](void* data, xdg_surface*, std::uint32_t serial) {
+                        *static_cast<std::uint32_t*>(data) = serial;
+                    },
+            };
+            static const xdg_popup_listener kEdgeListener = {
+                .configure = [](void*, xdg_popup*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { },
+                .popup_done = [](void*, xdg_popup*) { },
+                .repositioned = [](void*, xdg_popup*, std::uint32_t) { },
+            };
+            xdg_surface_add_listener(edgeXdg, &kEdgeXdgListener, &edgeSerial);
+            xdg_popup_add_listener(edgePopup, &kEdgeListener, nullptr);
+            wl_surface_commit(edgeSurface);
+            client.pump(comp);
+            QVERIFY(edgeSerial != 0);
+            TestShmBuffer edgeBuffer;
+            QVERIFY(edgeBuffer.create(client.shm, 50, 40));
+            xdg_surface_ack_configure(edgeXdg, edgeSerial);
+            wl_surface_attach(edgeSurface, edgeBuffer.buffer, 0, 0);
+            wl_surface_commit(edgeSurface);
+            client.pump(comp);
+            SurfaceId edgeId;
+            for (const XdgPopupId pid : comp.xdgPopups().ids()) {
+                edgeId = comp.xdgPopups().hot(pid)->surface;
+            }
+            QVERIFY(edgeId.isValid());
+            // 30 on the left output and 20 on the right one.
+            const RectI edgeRect = comp.scene().globalGeometry(comp.surfaces().hot(edgeId)->contentNode);
+            QCOMPARE(edgeRect, (RectI{1170, 130, 50, 40}));
+            QCOMPARE(comp.surfaces().hot(edgeId)->committed.primaryOutput, left);
+            const std::uint64_t edgeMask = comp.surfaces().hot(edgeId)->committed.activeOutputsMask;
+            QVERIFY(edgeOutputEvents > 0);
+            const int edgeEventsBefore = edgeOutputEvents;
+
+            // The parent drops its shadow: its window geometry origin moves by 300, and its frame stays.
+            QVERIFY(win.commitShadowed(client, comp, 40, 150, RectI{0, 0, 0, 0}, 0));
+            client.pump(comp);
+            QCOMPARE(comp.viewWindowGeometry(viewId).x, 0);
+            QCOMPARE(comp.views().hot(viewId)->geometry, (RectI{1150, 100, 40, 150}));
+            QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(edgeId)->contentNode), edgeRect);
+            QCOMPARE(comp.surfaces().hot(edgeId)->committed.primaryOutput, left);
+            QCOMPARE(comp.surfaces().hot(edgeId)->committed.activeOutputsMask, edgeMask);
+            QCOMPARE(edgeOutputEvents, edgeEventsBefore);
+
+            // A subsurface of the popup, then a reposition far to the right.
+            wl_surface* const popupChildSurface = wl_compositor_create_surface(client.compositor);
+            wl_subsurface* const popupChild =
+                wl_subcompositor_get_subsurface(client.subcompositor, popupChildSurface, edgeSurface);
+            TestShmBuffer popupChildBuffer;
+            QVERIFY(popupChildBuffer.create(client.shm, 10, 10));
+            wl_surface_attach(popupChildSurface, popupChildBuffer.buffer, 0, 0);
+            wl_surface_commit(popupChildSurface);
+            wl_surface_commit(edgeSurface);
+            client.pump(comp);
+            SurfaceId popupChildId;
+            for (const SurfaceId id : comp.surfaces().ids()) {
+                const SurfaceHot* const candidate = comp.surfaces().hot(id);
+                if (candidate && candidate->role == SurfaceRole::Subsurface && candidate->committed.mapped
+                    && comp.scene().globalGeometry(candidate->contentNode).x == edgeRect.x) {
+                    popupChildId = id;
+                }
+            }
+            QVERIFY(popupChildId.isValid());
+            QCOMPARE(comp.surfaces().hot(popupChildId)->committed.primaryOutput, left);
+            xdg_positioner* const farPositioner = xdg_wm_base_create_positioner(client.wmBase);
+            xdg_positioner_set_size(farPositioner, 50, 40);
+            xdg_positioner_set_anchor_rect(farPositioner, 200, 30, 1, 1);
+            xdg_positioner_set_anchor(farPositioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+            xdg_positioner_set_gravity(farPositioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+            const std::uint32_t serialBefore = edgeSerial;
+            xdg_popup_reposition(edgePopup, farPositioner, 1);
+            xdg_positioner_destroy(farPositioner);
+            client.pump(comp);
+            QVERIFY(edgeSerial != serialBefore);
+            xdg_surface_ack_configure(edgeXdg, edgeSerial);
+            wl_surface_commit(edgeSurface);
+            client.pump(comp);
+            QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(edgeId)->contentNode).x, 1350);
+            QCOMPARE(comp.surfaces().hot(edgeId)->committed.primaryOutput, right);
+            QCOMPARE(comp.surfaces().hot(popupChildId)->committed.primaryOutput, right);
+
+            // A reposition back over the edge that also makes the popup wider: the popup enters the left output
+            // once. Its outputs come from its new size at its new place.
+            const int eventsBeforeResize = edgeOutputEvents;
+            xdg_positioner* const widePositioner = xdg_wm_base_create_positioner(client.wmBase);
+            xdg_positioner_set_size(widePositioner, 100, 40);
+            xdg_positioner_set_anchor_rect(widePositioner, 0, 30, 1, 1);
+            xdg_positioner_set_anchor(widePositioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+            xdg_positioner_set_gravity(widePositioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+            const std::uint32_t serialBeforeWide = edgeSerial;
+            xdg_popup_reposition(edgePopup, widePositioner, 2);
+            xdg_positioner_destroy(widePositioner);
+            client.pump(comp);
+            QVERIFY(edgeSerial != serialBeforeWide);
+            TestShmBuffer wideBuffer;
+            QVERIFY(wideBuffer.create(client.shm, 100, 40));
+            xdg_surface_ack_configure(edgeXdg, edgeSerial);
+            wl_surface_attach(edgeSurface, wideBuffer.buffer, 0, 0);
+            wl_surface_commit(edgeSurface);
+            client.pump(comp);
+            QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(edgeId)->contentNode),
+                     (RectI{1150, 130, 100, 40}));
+            QCOMPARE(edgeOutputEvents, eventsBeforeResize + 1);
+
+            // A popup of the popup keeps its place and its outputs when the window geometry origin of the first
+            // popup changes.
+            xdg_positioner* const nestedPositioner = xdg_wm_base_create_positioner(client.wmBase);
+            xdg_positioner_set_size(nestedPositioner, 30, 20);
+            xdg_positioner_set_anchor_rect(nestedPositioner, 40, 10, 1, 1);
+            xdg_positioner_set_anchor(nestedPositioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+            xdg_positioner_set_gravity(nestedPositioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+            wl_surface* const nestedSurface = wl_compositor_create_surface(client.compositor);
+            int nestedOutputEvents = 0;
+            wl_surface_add_listener(nestedSurface, &kEdgeSurfaceListener, &nestedOutputEvents);
+            xdg_surface* const nestedXdg = xdg_wm_base_get_xdg_surface(client.wmBase, nestedSurface);
+            xdg_popup* const nestedPopup = xdg_surface_get_popup(nestedXdg, edgeXdg, nestedPositioner);
+            xdg_positioner_destroy(nestedPositioner);
+            std::uint32_t nestedSerial = 0;
+            xdg_surface_add_listener(nestedXdg, &kEdgeXdgListener, &nestedSerial);
+            xdg_popup_add_listener(nestedPopup, &kEdgeListener, nullptr);
+            wl_surface_commit(nestedSurface);
+            client.pump(comp);
+            QVERIFY(nestedSerial != 0);
+            TestShmBuffer nestedBuffer;
+            QVERIFY(nestedBuffer.create(client.shm, 30, 20));
+            xdg_surface_ack_configure(nestedXdg, nestedSerial);
+            wl_surface_attach(nestedSurface, nestedBuffer.buffer, 0, 0);
+            wl_surface_commit(nestedSurface);
+            client.pump(comp);
+            SurfaceId nestedId;
+            for (const XdgPopupId pid : comp.xdgPopups().ids()) {
+                if (comp.xdgPopups().hot(pid)->surface != edgeId) {
+                    nestedId = comp.xdgPopups().hot(pid)->surface;
+                }
+            }
+            QVERIFY(nestedId.isValid());
+            const RectI nestedRect = comp.scene().globalGeometry(comp.surfaces().hot(nestedId)->contentNode);
+            QCOMPARE(nestedRect, (RectI{1190, 140, 30, 20}));
+            QCOMPARE(nestedOutputEvents, 2);
+            xdg_surface_set_window_geometry(edgeXdg, 30, 0, 70, 40);
+            wl_surface_commit(edgeSurface);
+            client.pump(comp);
+            QCOMPARE(comp.scene().globalGeometry(comp.surfaces().hot(nestedId)->contentNode), nestedRect);
+            QCOMPARE(nestedOutputEvents, 2);
+            xdg_popup_destroy(nestedPopup);
+            xdg_surface_destroy(nestedXdg);
+            wl_surface_destroy(nestedSurface);
+            client.pump(comp);
+
+            wl_subsurface_destroy(popupChild);
+            wl_surface_destroy(popupChildSurface);
+            xdg_popup_destroy(edgePopup);
+            xdg_surface_destroy(edgeXdg);
+            wl_surface_destroy(edgeSurface);
+            client.pump(comp);
+        }
+
+        wl_subsurface_destroy(child);
+        wl_surface_destroy(childSurface);
+        win.destroy();
+        client.pump(comp);
+    }
+
+    // Server-side decorations frame the window geometry. When the geometry is inset in the surface, the corners of
+    // the surface are not those of the frame, so the content keeps its own corners.
+    void testServerDecorationFramesTheWindowGeometry()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs{OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0}};
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.ssd", "Ssd", 400, 300));
+        const ViewId viewId = comp.stackingOrder().back();
+        comp.setViewServerDecorations(viewId, true);
+        const RectI frame{200, 150, 400, 300};
+        QVERIFY(comp.setViewGeometry(viewId, frame));
+        client.pump(comp);
+        const SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(viewId)->surface);
+        QVERIFY(sh != nullptr);
+        const auto contentRadii = [&]() {
+            return comp.scene().hot(sh->contentNode)->cornerRadii;
+        };
+        QVERIFY(contentRadii() != (std::array<std::uint16_t, 4>{0, 0, 0, 0}));
+
+        xdg_surface_set_window_geometry(win.xdgSurf, 10, 5, 380, 280);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        const ViewHot* const vh = comp.views().hot(viewId);
+        QCOMPARE(vh->geometry, (RectI{frame.x, frame.y, 380, 280}));
+        QCOMPARE(comp.viewFrameGeometry(viewId), comp.contentToFrameGeometry(viewId, vh->geometry));
+        QVERIFY(comp.viewFrameGeometry(viewId).y < vh->geometry.y);
+        QVERIFY(vh->ssdBounds.contains(vh->geometry.x, vh->geometry.y - 1));
+        QCOMPARE(contentRadii(), (std::array<std::uint16_t, 4>{0, 0, 0, 0}));
+
+        // A window geometry that is the whole surface gives the content the corners of the frame again.
+        xdg_surface_set_window_geometry(win.xdgSurf, 0, 0, 400, 300);
+        wl_surface_commit(win.surface);
+        client.pump(comp);
+        QVERIFY(contentRadii() != (std::array<std::uint16_t, 4>{0, 0, 0, 0}));
+        win.destroy();
         client.pump(comp);
     }
 

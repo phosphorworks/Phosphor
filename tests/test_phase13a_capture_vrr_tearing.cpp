@@ -7,6 +7,7 @@
 #include <backend/drm/KmsHelpers.h>
 #include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
+#include <core/FramePlan.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <ipc/OutputsIpcTarget.h>
@@ -58,11 +59,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -558,6 +562,19 @@ struct ToplevelWindow
     bool mapSolid(TestClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t argbColor,
                   const char* title, const char* appId)
     {
+        if (!createConfigured(client, comp, title, appId) || !shmBuf.create(client.shm, w, h, argbColor)) {
+            return false;
+        }
+        wl_surface_attach(surface, shmBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        pump(comp, {&client});
+        return true;
+    }
+
+    /// Creates the toplevel and makes the initial commit, which the initial configure answers.
+    bool createConfigured(TestClient& client, Compositor& comp, const char* title, const char* appId)
+    {
         surface = wl_compositor_create_surface(client.compositor);
         xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
         toplevel = xdg_surface_get_toplevel(xdgSurf);
@@ -587,12 +604,26 @@ struct ToplevelWindow
 
         wl_surface_commit(surface);
         pump(comp, {&client});
-        if (configureCount == 0) {
+        return configureCount > 0;
+    }
+
+    /// Maps a window that draws its own shadows, as a GTK 4 window does: the frame (frameArgb) is inset in the
+    /// buffer by the shadow sizes (shadowArgb), and set_window_geometry gives the frame.
+    bool mapWithShadow(TestClient& client, Compositor& comp, const RectI& frame, std::int32_t left, std::int32_t top,
+                       std::int32_t right, std::int32_t bottom, std::uint32_t frameArgb, std::uint32_t shadowArgb)
+    {
+        const std::int32_t w = left + frame.width + right;
+        const std::int32_t h = top + frame.height + bottom;
+        if (!createConfigured(client, comp, "Shadowed", "org.example.Shadowed")
+            || !shmBuf.create(client.shm, w, h, shadowArgb)) {
             return false;
         }
-        if (!shmBuf.create(client.shm, w, h, argbColor)) {
-            return false;
+        for (std::int32_t y = top; y < top + frame.height; ++y) {
+            auto* const row =
+                reinterpret_cast<std::uint32_t*>(shmBuf.data + static_cast<std::size_t>(y) * shmBuf.stride);
+            std::fill_n(row + left, frame.width, frameArgb);
         }
+        xdg_surface_set_window_geometry(xdgSurf, left, top, frame.width, frame.height);
         wl_surface_attach(surface, shmBuf.buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, w, h);
         wl_surface_commit(surface);
@@ -1353,6 +1384,8 @@ class Phase13aCaptureVrrTearingTest : public QObject
 private Q_SLOTS:
     void extImageCopyCaptureOutputWithAndWithoutCursor();
     void extImageCopyCaptureToplevelAndStopOnClose();
+    void windowGeometryPlacesAndCropsShadows_data();
+    void windowGeometryPlacesAndCropsShadows();
     void extImageCopyCaptureProtocolErrorsAndSandboxDenied();
     void extImageCopyCaptureSessionLockPrivacy();
     void extImageCopyCapturePerWindowAndPerTagRedaction();
@@ -1683,6 +1716,228 @@ void Phase13aCaptureVrrTearingTest::extImageCopyCaptureToplevelAndStopOnClose()
     QVERIFY(pendingFrame.failed);
     QCOMPARE(pendingFrame.failReason,
              static_cast<std::uint32_t>(EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED));
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+#endif
+}
+
+void Phase13aCaptureVrrTearingTest::windowGeometryPlacesAndCropsShadows_data()
+{
+    QTest::addColumn<double>("scale");
+    QTest::newRow("scale 1") << 1.0;
+    QTest::newRow("scale 1.5") << 1.5;
+}
+
+// A window with client-side shadows sets its window geometry inside its buffer. The frame of the view is that
+// geometry: the output draws the shadows outside it, and a toplevel capture holds the frame without them.
+void Phase13aCaptureVrrTearingTest::windowGeometryPlacesAndCropsShadows()
+{
+#ifndef PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE
+    QSKIP("ext-image-copy-capture-v1 XML not available in wayland-protocols");
+#else
+    QFETCH(double, scale);
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    constexpr std::int32_t kPixelW = 360;
+    constexpr std::int32_t kPixelH = 240;
+    Compositor comp;
+    comp.setDecorationMode(DecorationMode::ClientSide);
+    comp.setBackgroundColor({0.05f, 0.05f, 0.08f, 1.0f});
+    OutputSpec spec = makeOutputSpec(kPixelW, kPixelH);
+    spec.scale = scale;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        comp.shutdown();
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto renGuard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, kPixelW, kPixelH);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName()));
+    pump(comp, {&client});
+    QVERIFY(client.outputCaptureMgr != nullptr);
+    QVERIFY(client.toplevelCaptureMgr != nullptr);
+    QVERIFY(client.copyCaptureMgr != nullptr);
+
+    // Shadows of different sizes on each side, so that a swapped axis or side shows.
+    constexpr std::int32_t kLeft = 8;
+    constexpr std::int32_t kTop = 6;
+    constexpr std::int32_t kRight = 12;
+    constexpr std::int32_t kBottom = 16;
+    constexpr std::uint32_t kGreen = 0xFF20D040u;
+    constexpr std::uint32_t kRed = 0xFFD02020u;
+    const RectI frame{40, 30, 100, 60};
+    ToplevelWindow win;
+    QVERIFY(win.mapWithShadow(client, comp, frame, kLeft, kTop, kRight, kBottom, kGreen, kRed));
+    const ViewId vid = comp.views().ids().back();
+    QVERIFY(comp.setViewGeometry(vid, frame));
+    pump(comp, {&client});
+    QCOMPARE(comp.views().hot(vid)->geometry, frame);
+    QCOMPARE(comp.viewWindowGeometry(vid), (RectI{kLeft, kTop, frame.width, frame.height}));
+    const SurfaceHot* const sh = comp.surfaces().hot(comp.views().hot(vid)->surface);
+    QVERIFY(sh != nullptr);
+    QCOMPARE(comp.scene().globalGeometry(sh->contentNode),
+             (RectI{frame.x - kLeft, frame.y - kTop, kLeft + frame.width + kRight, kTop + frame.height + kBottom}));
+
+    const auto isColor = [](std::uint32_t px, std::uint32_t argb) {
+        const auto channel = [](std::uint32_t v, int shift) {
+            return static_cast<int>((v >> shift) & 0xFFu);
+        };
+        return std::abs(channel(px, 16) - channel(argb, 16)) < 40 && std::abs(channel(px, 8) - channel(argb, 8)) < 40
+            && std::abs(channel(px, 0) - channel(argb, 0)) < 40;
+    };
+    const auto describe = [](std::uint32_t px) {
+        return QStringLiteral("RGB(%1,%2,%3)").arg((px >> 16) & 0xFFu).arg((px >> 8) & 0xFFu).arg(px & 0xFFu);
+    };
+
+    // The output: the frame where the view is, and the shadows outside it.
+    ext_image_capture_source_v1* outSrc =
+        ext_output_image_capture_source_manager_v1_create_source(client.outputCaptureMgr, client.output);
+    auto outSrcGuard = qScopeGuard([&]() {
+        ext_image_capture_source_v1_destroy(outSrc);
+    });
+    CaptureSessionState outSess;
+    outSess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, outSrc, 0u));
+    pump(comp, {&client});
+    QCOMPARE(outSess.width, static_cast<std::uint32_t>(kPixelW));
+    ShmBuffer outBuf;
+    QVERIFY(outBuf.create(client.shm, kPixelW, kPixelH, 0x00000000u, WL_SHM_FORMAT_ARGB8888));
+    CaptureFrameState outFrame;
+    outFrame.attach(ext_image_copy_capture_session_v1_create_frame(outSess.session));
+    ext_image_copy_capture_frame_v1_attach_buffer(outFrame.frame, outBuf.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(outFrame.frame, 0, 0, kPixelW, kPixelH);
+    ext_image_copy_capture_frame_v1_capture(outFrame.frame);
+    pump(comp, {&client});
+    QVERIFY(renderer.renderFrame(comp, 100, true) >= 1u);
+    pump(comp, {&client});
+    QVERIFY(outFrame.ready);
+    const auto outputPixel = [&](std::int32_t logicalX, std::int32_t logicalY) {
+        return outBuf.pixelAt(static_cast<std::int32_t>(std::lround(logicalX * scale)),
+                              static_cast<std::int32_t>(std::lround(logicalY * scale)));
+    };
+    const std::int32_t midY = frame.y + frame.height / 2;
+    const std::int32_t midX = frame.x + frame.width / 2;
+    const struct
+    {
+        std::int32_t x;
+        std::int32_t y;
+        std::uint32_t argb;
+    } probes[] = {
+        {frame.x + 2, frame.y + 2, kGreen}, {frame.x + frame.width - 3, frame.y + frame.height - 3, kGreen},
+        {frame.x - kLeft / 2, midY, kRed},  {frame.x + frame.width + kRight / 2, midY, kRed},
+        {midX, frame.y - kTop / 2, kRed},   {midX, frame.y + frame.height + kBottom / 2, kRed},
+    };
+    for (const auto& probe : probes) {
+        const std::uint32_t px = outputPixel(probe.x, probe.y);
+        QVERIFY2(isColor(px, probe.argb),
+                 qPrintable(QStringLiteral("output pixel at logical (%1, %2) is %3, expected %4")
+                                .arg(probe.x)
+                                .arg(probe.y)
+                                .arg(describe(px), describe(probe.argb))));
+    }
+    outFrame.destroy();
+
+    // The toplevel capture: the frame, without the shadows.
+    ForeignHandleRec* handle = nullptr;
+    for (auto& fh : client.foreignHandles) {
+        if (fh && fh->title == "Shadowed") {
+            handle = fh.get();
+        }
+    }
+    QVERIFY(handle != nullptr);
+    ext_image_capture_source_v1* topSrc =
+        ext_foreign_toplevel_image_capture_source_manager_v1_create_source(client.toplevelCaptureMgr, handle->handle);
+    auto topSrcGuard = qScopeGuard([&]() {
+        ext_image_capture_source_v1_destroy(topSrc);
+    });
+    CaptureSessionState topSess;
+    topSess.attach(ext_image_copy_capture_manager_v1_create_session(client.copyCaptureMgr, topSrc, 0u));
+    pump(comp, {&client});
+    QCOMPARE(topSess.width, static_cast<std::uint32_t>(frame.width));
+    QCOMPARE(topSess.height, static_cast<std::uint32_t>(frame.height));
+    ShmBuffer topBuf;
+    QVERIFY(topBuf.create(client.shm, frame.width, frame.height, 0x00000000u, WL_SHM_FORMAT_ARGB8888));
+    CaptureFrameState topFrame;
+    topFrame.attach(ext_image_copy_capture_session_v1_create_frame(topSess.session));
+    ext_image_copy_capture_frame_v1_attach_buffer(topFrame.frame, topBuf.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(topFrame.frame, 0, 0, frame.width, frame.height);
+    ext_image_copy_capture_frame_v1_capture(topFrame.frame);
+    pump(comp, {&client});
+    QVERIFY(renderer.renderFrame(comp, 116, true) >= 1u);
+    pump(comp, {&client});
+    QVERIFY(topFrame.ready);
+    for (const auto& [x, y] : {std::pair{0, 0}, std::pair{frame.width - 1, 0}, std::pair{0, frame.height - 1},
+                               std::pair{frame.width - 1, frame.height - 1}}) {
+        const std::uint32_t px = topBuf.pixelAt(x, y);
+        QVERIFY2(isColor(px, kGreen),
+                 qPrintable(QStringLiteral("capture pixel (%1, %2) is %3").arg(x).arg(y).arg(describe(px))));
+    }
+    topFrame.destroy();
+
+    // A picture-in-picture mirror shows the frame without the shadows.
+    const std::uint64_t portalId = comp.createPortalMirror(vid, RectI{200, 120, 100, 60});
+    QVERIFY(portalId != 0);
+    {
+        const OutputHot* const oh = comp.outputs().hot(outId);
+        QVERIFY(oh != nullptr);
+        std::pmr::vector<QuadDrawItem> mirrorDraws(std::pmr::get_default_resource());
+        comp.appendPortalMirrorDraws(outId, *oh, mirrorDraws);
+        const auto mirror = std::find_if(mirrorDraws.cbegin(), mirrorDraws.cend(), [](const QuadDrawItem& item) {
+            return item.op == DrawOpKind::TexturedSurface;
+        });
+        QVERIFY(mirror != mirrorDraws.cend());
+        const float surfaceW = static_cast<float>(kLeft + frame.width + kRight);
+        const float surfaceH = static_cast<float>(kTop + frame.height + kBottom);
+        const std::array<float, 4> expectedUv{static_cast<float>(kLeft) / surfaceW, static_cast<float>(kTop) / surfaceH,
+                                              static_cast<float>(kLeft + frame.width) / surfaceW,
+                                              static_cast<float>(kTop + frame.height) / surfaceH};
+        for (std::size_t i = 0; i < expectedUv.size(); ++i) {
+            QVERIFY2(std::abs(mirror->srcUv[i] - expectedUv[i]) < 1e-5f,
+                     qPrintable(QStringLiteral("mirror srcUv[%1] is %2, expected %3")
+                                    .arg(i)
+                                    .arg(mirror->srcUv[i])
+                                    .arg(expectedUv[i])));
+        }
+    }
+    QVERIFY(comp.removePortalMirror(portalId));
+
+    // A private window is redacted in an output capture with its shadows: the client draws them too.
+    QVERIFY(comp.setViewPrivate(vid, true));
+    comp.setPrivacyRedactionMode(PrivacyRedactionMode::Blackout);
+    ShmBuffer redactedBuf;
+    QVERIFY(redactedBuf.create(client.shm, kPixelW, kPixelH, 0xFFFFFFFFu, WL_SHM_FORMAT_ARGB8888));
+    CaptureFrameState redactedFrame;
+    redactedFrame.attach(ext_image_copy_capture_session_v1_create_frame(outSess.session));
+    ext_image_copy_capture_frame_v1_attach_buffer(redactedFrame.frame, redactedBuf.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(redactedFrame.frame, 0, 0, kPixelW, kPixelH);
+    ext_image_copy_capture_frame_v1_capture(redactedFrame.frame);
+    pump(comp, {&client});
+    comp.damageAllOutputs();
+    QVERIFY(renderer.renderFrame(comp, 132, true) >= 1u);
+    pump(comp, {&client});
+    QVERIFY(redactedFrame.ready);
+    for (const auto& probe : probes) {
+        const std::uint32_t px = redactedBuf.pixelAt(static_cast<std::int32_t>(std::lround(probe.x * scale)),
+                                                     static_cast<std::int32_t>(std::lround(probe.y * scale)));
+        QVERIFY2(px == 0xFF000000u,
+                 qPrintable(QStringLiteral("redacted pixel at logical (%1, %2) is %3")
+                                .arg(probe.x)
+                                .arg(probe.y)
+                                .arg(describe(px))));
+    }
+    redactedFrame.destroy();
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 #endif
 }

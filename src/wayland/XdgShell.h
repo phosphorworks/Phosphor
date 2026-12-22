@@ -41,6 +41,9 @@ public:
     /// repeats the size of the last configure, because the view geometry still holds the old size.
     /// Otherwise it sends the size that the client committed.
     std::uint32_t sendToplevelStateConfigure(XdgToplevelId toplevelId);
+    /// True when a configure of the toplevel carries the tiled states: the view is tiled, not maximized or
+    /// fullscreen, and the client bound a version that has them.
+    [[nodiscard]] bool wantsTiledStates(XdgToplevelId toplevelId) const;
 
     /// Send an xdg_popup.configure + xdg_surface.configure pair and return the serial.
     std::uint32_t sendPopupConfigure(XdgPopupId popupId, std::int32_t x, std::int32_t y, std::int32_t width,

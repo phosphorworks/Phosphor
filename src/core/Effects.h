@@ -394,6 +394,13 @@ struct LayoutCrossfadeState
     ViewId view;
     RectI fromRect;
     RectI toRect;
+    /// How far the snapshot canvas reaches past the frame on each edge (client shadows, server decorations). An
+    /// edge is negative where the snapshot ends inside the frame: a snapshot of the main surface, with subsurfaces
+    /// that make the frame larger.
+    std::int32_t canvasLeft = 0;
+    std::int32_t canvasTop = 0;
+    std::int32_t canvasRight = 0;
+    std::int32_t canvasBottom = 0;
     std::uint64_t snapshotTextureId = 0; ///< Optional offscreen snapshot captured by Renderer
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
@@ -412,6 +419,9 @@ struct LayoutCrossfadeState
     bool applyProgress(float evaluatedProgress, bool stillActive) noexcept;
 
     [[nodiscard]] RectI interpolatedRect() const noexcept;
+
+    /// The interpolated frame grown by the canvas insets: where the snapshot texture is drawn.
+    [[nodiscard]] RectI interpolatedCanvasRect() const noexcept;
 };
 
 /**

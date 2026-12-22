@@ -898,6 +898,9 @@ bool PlacementController::start()
             applyWorkspaceLayoutMode(wid);
         }
     }
+    // The tiled states follow the answers of placement, which the observer gives from here. The configures of the
+    // layouts above carry them, and this sends them to the other views.
+    syncTiledStates();
     return true;
 }
 
@@ -1027,6 +1030,7 @@ void PlacementController::connectRuntimeSignals()
                              }
                              const PhosphorCompositor::TilingBatchPlan plan = m_tilingHandler->planTileBatch(requests);
                              (void)m_tilingHandler->commitPlannedMembership(plan);
+                             syncTiledStates();
                              const QPointer<PlacementController> self(this);
                              for (const auto& fl : plan.floats) {
                                  if (!self || !m_running || !m_compositor) {
@@ -1103,6 +1107,7 @@ void PlacementController::connectRuntimeSignals()
                          [this](const QString& screenId, const QStringList& windowIds) {
                              if (m_tilingHandler) {
                                  (void)m_tilingHandler->applyUntiledWindows(screenId, windowIds);
+                                 syncTiledStates();
                              }
                              for (const QString& wid : windowIds) {
                                  if (const ViewId vid = resolveViewByWindowId(wid); vid.isValid()) {
@@ -1122,6 +1127,7 @@ void PlacementController::connectRuntimeSignals()
                          [this](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
                              if (isFloating && m_tilingHandler) {
                                  m_tilingHandler->clearWindowTiledAllScreens(windowId);
+                                 syncTiledStates();
                              }
                              const ViewId vid = resolveViewByWindowId(windowId);
                              if (m_compositor && vid.isValid()) {
@@ -1144,6 +1150,7 @@ void PlacementController::connectRuntimeSignals()
                             if (!tiled.isEmpty()) {
                                 (void)m_tilingHandler->applyUntiledWindows(screen,
                                                                            QStringList(tiled.cbegin(), tiled.cend()));
+                                syncTiledStates();
                             }
                         }
                     }
@@ -1155,6 +1162,7 @@ void PlacementController::connectRuntimeSignals()
                     }
                 }
                 m_tilingHandler->setManagedScreens(screenIds);
+                syncTiledStates();
                 cancelActiveTouchpadGesture();
                 reevaluateAllWindowRules();
                 if ((isDesktopSwitch || !addedScreens.isEmpty()) && m_compositor && m_runtime) {
@@ -1187,6 +1195,7 @@ void PlacementController::connectRuntimeSignals()
                         const QSize minSz = minSizeForEngines(vid);
                         (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz,
                                                                   /*focusEligible=*/false);
+                        syncTiledStates();
                     }
                 }
             });
@@ -1322,6 +1331,7 @@ void PlacementController::connectRuntimeSignals()
                          [this](const QString& windowId, bool isFloating, const QString& /*screenId*/) {
                              if (isFloating && m_tilingHandler) {
                                  m_tilingHandler->clearWindowTiledAllScreens(windowId);
+                                 syncTiledStates();
                              }
                              const ViewId vid = resolveViewByWindowId(windowId);
                              if (m_compositor && vid.isValid()) {
@@ -2496,6 +2506,7 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
         m_floatingViews.insert(vid.raw);
         if (m_tilingHandler) {
             m_tilingHandler->clearWindowTiledAllScreens(canonicalIdForView(vid));
+            syncTiledStates();
         }
     } else {
         m_floatingViews.remove(vid.raw);
@@ -2531,6 +2542,13 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
     }
 }
 
+void PlacementController::syncTiledStates()
+{
+    if (m_compositor) {
+        m_compositor->syncAllViewTiledStates();
+    }
+}
+
 void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen)
 {
     if (!m_compositor || !id.isValid() || prevScreen.isEmpty() || currentScreen.isEmpty()
@@ -2546,6 +2564,7 @@ void PlacementController::handleWindowScreenCrossing(ViewId id, const QString& p
             const QSize minSz = minSizeForEngines(id);
             (void)m_tilingHandler->handleWindowScreenCrossing(canonicalId, prevScreen, currentScreen, minSz,
                                                               /*eligibleForTiling=*/true);
+            syncTiledStates();
         }
     }
     if (m_screenChangeHandler) {
@@ -3229,6 +3248,7 @@ void PlacementController::handleViewMapped(ViewId id)
                 const QSize minSz = minSizeForEngines(id);
                 if (m_tilingHandler && m_tilingHandler->isManagedScreen(screenId)) {
                     (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz, /*focusEligible=*/true);
+                    syncTiledStates();
                 } else {
                     m_runtime->tilingService()->windowOpened(canonicalId, screenId, minSz.width(), minSz.height());
                 }
@@ -3403,6 +3423,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
                     const QString canonicalId = canonicalIdForView(id);
                     if (nowFloating && m_tilingHandler && !canonicalId.isEmpty()) {
                         m_tilingHandler->clearWindowTiledAllScreens(canonicalId);
+                        syncTiledStates();
                     }
                     const QPointer<PlacementController> self(this);
                     if (auto* wt = m_runtime->windowTracker()) {
@@ -3424,6 +3445,7 @@ void PlacementController::handleViewStateChanged(ViewId id)
                                 const QSize minSz = minSizeForEngines(id);
                                 (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz,
                                                                           /*focusEligible=*/false);
+                                syncTiledStates();
                             }
                         }
                     }

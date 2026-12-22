@@ -922,6 +922,9 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
         if (!vh || vh->geometry.isEmpty() || (vh->surface.isValid() && item.surface != vh->surface)) {
             continue;
         }
+        // The draw holds the whole surface texture, so the quad covers the surface rect and the anchor is the frame.
+        // Client shadows make the surface larger than the frame. Subsurfaces outside it make the frame larger.
+        const RectI surfaceCanvas = compositor.viewSurfaceTextureRect(vid, vh->geometry);
 
         // 2a. Held interactive drag (window.movement.move: wobble, phosphor-vortex).
         if (const HeldMoveState* const hm = compositor.activeHeldMoveForView(vid)) {
@@ -947,8 +950,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                 cd.moveTrail = hm->moveTrail;
                 cd.moveMesh = hm->moveMesh;
                 cd.needsAudio = pack.effect.useAudio;
-                const RectI dstPx =
-                    cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
+                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
+                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
                 bindPackUserTextures(pack.effect, cd);
                 pack.params.applyTo(cd);
 
@@ -999,8 +1002,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                     cd.userTextureHandles[3] = ts->oldSnapshotTextureId;
                     cd.userTextureIsCached[3] = false;
                 }
-                const RectI dstPx =
-                    cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
+                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
+                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
                 pack.params.applyTo(cd);
 
                 const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
@@ -1052,8 +1055,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                     cd.userTextureHandles[3] = cf->snapshotTextureId;
                     cd.userTextureIsCached[3] = false;
                 }
-                const RectI dstPx =
-                    cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
+                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
+                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
                 pack.params.applyTo(cd);
 
                 const auto cdIdx = static_cast<std::int32_t>(plan.customShaderDraws.size());
@@ -1101,8 +1104,8 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
                     cd.iconRect = {static_cast<float>(tr->iconRect.x), static_cast<float>(tr->iconRect.y),
                                    static_cast<float>(tr->iconRect.width), static_cast<float>(tr->iconRect.height)};
                 }
-                const RectI dstPx =
-                    cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth, plan.pixelHeight, plan.scale);
+                const RectI dstPx = cd.populateExtentGeometry(vh->geometry, outLogical, plan.pixelWidth,
+                                                              plan.pixelHeight, plan.scale, surfaceCanvas);
                 bindPackUserTextures(pack.effect, cd);
                 pack.params.applyTo(cd);
 

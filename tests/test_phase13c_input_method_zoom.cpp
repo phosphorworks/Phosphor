@@ -180,6 +180,7 @@ struct TestWlClient
     wl_display* display = nullptr;
     wl_registry* registry = nullptr;
     wl_compositor* compositor = nullptr;
+    wl_subcompositor* subcompositor = nullptr;
     wl_shm* shm = nullptr;
     wl_seat* seat = nullptr;
     xdg_wm_base* wmBase = nullptr;
@@ -222,6 +223,10 @@ struct TestWlClient
             wl_shm_destroy(shm);
             shm = nullptr;
         }
+        if (subcompositor) {
+            wl_subcompositor_destroy(subcompositor);
+            subcompositor = nullptr;
+        }
         if (compositor) {
             wl_compositor_destroy(compositor);
             compositor = nullptr;
@@ -242,6 +247,9 @@ struct TestWlClient
         if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
             self->compositor = static_cast<wl_compositor*>(
                 wl_registry_bind(reg, name, &wl_compositor_interface, std::min(version, 4u)));
+        } else if (std::strcmp(iface, wl_subcompositor_interface.name) == 0) {
+            self->subcompositor =
+                static_cast<wl_subcompositor*>(wl_registry_bind(reg, name, &wl_subcompositor_interface, 1));
         } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
             self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
         } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
@@ -1000,6 +1008,33 @@ void Phase13cInputMethodZoomTest::testInputPopupPlacementRoleErrorAndSessionLock
     const RectI geomAbove = comp.scene().globalGeometry(popHot->containerNode);
     QCOMPARE(geomAbove.x, 50);
     QCOMPARE(geomAbove.y, 480);
+
+    // A subsurface that maps above and left of the surface moves the origin of the tree on its own commit: the
+    // surface moves inside the frame, and the popup follows the cursor in the surface.
+    QVERIFY(appClient.subcompositor != nullptr);
+    wl_surface* const sideSurf = wl_compositor_create_surface(appClient.compositor);
+    wl_subsurface* const side = wl_subcompositor_get_subsurface(appClient.subcompositor, sideSurf, appSurf);
+    wl_subsurface_set_position(side, -20, -10);
+    wl_subsurface_set_desync(side);
+    wl_surface_commit(appSurf);
+    pumpPair(comp, {&appClient, &imClient});
+    QCOMPARE(comp.scene().globalGeometry(popHot->containerNode), geomAbove);
+    ClientShmBuf sideBuf;
+    QVERIFY(sideBuf.createSolid(appClient.shm, 40, 30, 0xFF884422u));
+    wl_surface_attach(sideSurf, sideBuf.buffer, 0, 0);
+    wl_surface_commit(sideSurf);
+    pumpPair(comp, {&appClient, &imClient});
+    const RectI appSurfRect =
+        comp.scene().globalGeometry(comp.surfaces().hot(comp.views().hot(viewIds.front())->surface)->contentNode);
+    QCOMPARE(appSurfRect.x, comp.views().hot(viewIds.front())->geometry.x + 20);
+    QCOMPARE(appSurfRect.y, comp.views().hot(viewIds.front())->geometry.y + 10);
+    const RectI geomInset = comp.scene().globalGeometry(popHot->containerNode);
+    QCOMPARE(geomInset.x, appSurfRect.x + 50);
+    QCOMPARE(geomInset.y, appSurfRect.y + 480);
+    wl_subsurface_destroy(side);
+    wl_surface_destroy(sideSurf);
+    sideBuf.destroy();
+    pumpPair(comp, {&appClient, &imClient});
 
     // Session lock deactivates text input and hides input popup; after unlock,
     // popup stays hidden until the client re-enables text input after enter.

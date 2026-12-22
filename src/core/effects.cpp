@@ -253,6 +253,14 @@ RectI LayoutCrossfadeState::interpolatedRect() const noexcept
     return RectI{x, y, w, h};
 }
 
+RectI LayoutCrossfadeState::interpolatedCanvasRect() const noexcept
+{
+    const RectI frame = interpolatedRect();
+    return RectI::fromEdges(static_cast<std::int64_t>(frame.x) - canvasLeft,
+                            static_cast<std::int64_t>(frame.y) - canvasTop, frame.right64() + canvasRight,
+                            frame.bottom64() + canvasBottom);
+}
+
 void WobblyMesh::init(ViewId viewId, const RectI& geom, float stiff, float damp) noexcept
 {
     view = viewId;

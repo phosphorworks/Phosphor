@@ -758,6 +758,20 @@ std::uint32_t XdgShellGlobal::sendToplevelStateConfigure(XdgToplevelId toplevelI
     return sendToplevelConfigure(toplevelId, vh->geometry.width, vh->geometry.height);
 }
 
+bool XdgShellGlobal::wantsTiledStates(XdgToplevelId toplevelId) const
+{
+    if (!m_compositor) {
+        return false;
+    }
+    const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(toplevelId);
+    const XdgToplevelCold* const tlc = m_compositor->xdgToplevels().cold(toplevelId);
+    // A tiled window has neighbors on its edges: the client drops its shadows and resize margins there, so they
+    // do not draw over or take input from the next tile.
+    return tl && tlc && tlc->resource && !tl->maximized && !tl->fullscreen
+        && wl_resource_get_version(tlc->resource) >= XDG_TOPLEVEL_STATE_TILED_LEFT_SINCE_VERSION
+        && m_compositor->isViewTiled(tl->view);
+}
+
 std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, std::int32_t width, std::int32_t height)
 {
     if (!m_compositor) {
@@ -809,12 +823,20 @@ std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, st
     if (tl->activated) {
         pushState(XDG_TOPLEVEL_STATE_ACTIVATED);
     }
+    const bool tiled = wantsTiledStates(toplevelId);
+    if (tiled) {
+        pushState(XDG_TOPLEVEL_STATE_TILED_LEFT);
+        pushState(XDG_TOPLEVEL_STATE_TILED_RIGHT);
+        pushState(XDG_TOPLEVEL_STATE_TILED_TOP);
+        pushState(XDG_TOPLEVEL_STATE_TILED_BOTTOM);
+    }
     xdg_toplevel_send_configure(tlc->resource, width, height, &states);
     wl_array_release(&states);
 
     tl->lastConfiguredWidth = width;
     tl->lastConfiguredHeight = height;
     tl->lastConfiguredResizing = tl->resizing;
+    tl->lastConfiguredTiled = tiled;
 
     const std::uint32_t serial = m_compositor->display().nextSerial();
     xdg->lastSentSerial = serial;
