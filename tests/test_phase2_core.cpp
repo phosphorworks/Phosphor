@@ -132,6 +132,7 @@ private Q_SLOTS:
 
     void damageRingTripleBufferAndOutOfOrder();
     void damageRingCapCollapseAndDisjointInvariant();
+    void damageListCoversRectInPieces();
     void visibilityOcclusionAndCornerSubtraction();
     void occlusionUnderApproximationWith25PerimeterWindows();
     void backgroundClearCullingAndFractionalContraction();
@@ -229,6 +230,49 @@ void TestPhase2Core::damageRingCapCollapseAndDisjointInvariant()
     // y in [100,150): x in [25,150) -> 125*50 = 6250
     // Total = 20000.
     QCOMPARE(overlapping.totalArea(), std::int64_t{20000});
+}
+
+void TestPhase2Core::damageListCoversRectInPieces()
+{
+    // Add a small rect, then the whole output. The list keeps disjoint pieces that cover the output together.
+    const RectI output{0, 0, 640, 480};
+    OutputDamageRing::DamageList pieces;
+    pieces.add(RectI{250, 220, 10, 10});
+    pieces.add(output);
+    QVERIFY(pieces.size() > 1);
+    QVERIFY(!pieces.containsRect(output));
+    QVERIFY(pieces.coversRect(output));
+    QVERIFY(pieces.coversRect(RectI{100, 100, 300, 200}));
+
+    // Two halves cover the output. A gap of one column breaks the cover.
+    OutputDamageRing::DamageList halves;
+    halves.add(RectI{0, 0, 640, 240});
+    halves.add(RectI{0, 240, 640, 240});
+    QCOMPARE(halves.size(), std::size_t{2});
+    QVERIFY(!halves.containsRect(output));
+    QVERIFY(halves.coversRect(output));
+    OutputDamageRing::DamageList gap;
+    gap.add(RectI{0, 0, 320, 480});
+    gap.add(RectI{321, 0, 319, 480});
+    QVERIFY(!gap.coversRect(output));
+    QVERIFY(gap.coversRect(RectI{0, 0, 320, 480}));
+
+    // Rects outside the target do not count toward it, and an empty target or list covers nothing.
+    OutputDamageRing::DamageList outside;
+    outside.add(RectI{0, 0, 640, 240});
+    outside.add(RectI{700, 240, 640, 240});
+    QVERIFY(!outside.coversRect(output));
+    QVERIFY(!outside.coversRect(RectI{}));
+    QVERIFY(!OutputDamageRing::DamageList{}.coversRect(output));
+
+    // A frame plan is fully damaged when its pieces cover the output.
+    OutputFramePlan plan(std::pmr::get_default_resource());
+    plan.pixelWidth = 640;
+    plan.pixelHeight = 480;
+    plan.renderDamagePx = pieces;
+    QVERIFY(plan.hasFullDamage());
+    plan.renderDamagePx = gap;
+    QVERIFY(!plan.hasFullDamage());
 }
 
 void TestPhase2Core::visibilityOcclusionAndCornerSubtraction()

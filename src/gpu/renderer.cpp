@@ -4846,16 +4846,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 OutputFramePlan& outPlan = plan.outputPasses.back();
                 compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
                 if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
-                    const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
-                        if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
-                            return false;
-                        }
-                        const RectI& r = p.renderDamagePx[0];
-                        return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
-                    };
-                    const bool wasFullDamage = isFullDamage(outPlan);
+                    const bool wasFullDamage = outPlan.hasFullDamage();
                     runRegisteredPassStages(compositor, plan, outPlan);
-                    if (!wasFullDamage && isFullDamage(outPlan)) {
+                    if (!wasFullDamage && outPlan.hasFullDamage()) {
                         // A surface-extent shader expanded partial damage to full output.
                         // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
                         if (const OutputHot* const oh = compositor.outputs().hot(outId)) {
@@ -5065,16 +5058,9 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
             const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
             compositor.buildOutputPlan(outId, slot->bufferKey, outPlan);
             if (m_surfaceAugmentCb || m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
-                const auto isFullDamage = [](const OutputFramePlan& p) noexcept -> bool {
-                    if (p.renderDamagePx.size() != 1 || p.pixelWidth <= 0 || p.pixelHeight <= 0) {
-                        return false;
-                    }
-                    const RectI& r = p.renderDamagePx[0];
-                    return r.x <= 0 && r.y <= 0 && r.width >= p.pixelWidth && r.height >= p.pixelHeight;
-                };
-                const bool wasFullDamage = isFullDamage(outPlan);
+                const bool wasFullDamage = outPlan.hasFullDamage();
                 runRegisteredPassStages(compositor, plan, outPlan);
-                if (!wasFullDamage && isFullDamage(outPlan)) {
+                if (!wasFullDamage && outPlan.hasFullDamage()) {
                     // A surface-extent shader expanded partial damage to full output.
                     // Rebuild the plan with full output damage so undamaged windows and panels stay visible.
                     if (const OutputHot* const oh = compositor.outputs().hot(outId)) {

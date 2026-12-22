@@ -569,6 +569,12 @@ struct OutputFramePlan
         return flags;
     }
 
+    /// True when renderDamagePx covers the whole output, in one rect or in several.
+    [[nodiscard]] bool hasFullDamage() const noexcept
+    {
+        return pixelWidth > 0 && pixelHeight > 0 && renderDamagePx.coversRect(RectI{0, 0, pixelWidth, pixelHeight});
+    }
+
     /// Final output damage in framebuffer pixels (for scissor clipping).
     OutputDamageRing::DamageList renderDamagePx;
     /// Expanded damage pushed to KMS FB_DAMAGE_CLIPS (includes two-step live blur damage).

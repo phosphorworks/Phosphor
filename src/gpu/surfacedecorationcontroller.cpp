@@ -97,25 +97,6 @@ void ensurePhosphorDecorationSurfacesRegistered()
     return RectI::fromEdges(x0, y0, x1, y1);
 }
 
-[[nodiscard]] bool surfaceIsFullOutputDamage(const OutputFramePlan& plan) noexcept
-{
-    if (plan.renderDamagePx.size() != 1 || plan.pixelWidth <= 0 || plan.pixelHeight <= 0) {
-        return false;
-    }
-    const RectI& r = plan.renderDamagePx[0];
-    return r.x <= 0 && r.y <= 0 && r.width >= plan.pixelWidth && r.height >= plan.pixelHeight;
-}
-
-[[nodiscard]] bool surfaceDamageRegionCoversRect(const OutputDamageRing::DamageList& damage, const RectI& rect) noexcept
-{
-    for (const RectI& r : damage) {
-        if (r.x <= rect.x && r.y <= rect.y && r.right64() >= rect.right64() && r.bottom64() >= rect.bottom64()) {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool surfaceIsViewDrivenByAnimation(const Compositor& compositor, ViewId viewId) noexcept
 {
     return compositor.activeHeldMoveForView(viewId) != nullptr || compositor.activeTabSwitchForView(viewId) != nullptr
@@ -1993,7 +1974,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
     // Check whether any decorated view needs full-output damage expansion (outer padding outside
     // partial damage or floating live backdrop needing undamaged underlying windows).
-    const bool fullDamageAlready = surfaceIsFullOutputDamage(outputPlan);
+    const bool fullDamageAlready = outputPlan.hasFullDamage();
     if (!fullDamageAlready) {
         bool needFullRebuild = false;
         for (const ViewDrawGroup& grp : groups) {
@@ -2010,7 +1991,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 const RectI projLogical = tr3d->projectedBounds(vh->geometry, grp.canvasLogical);
                 const RectI clampedProj = surfaceLogicalRectToOutputPx(projLogical, outLogical, effScale)
                                               .intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
-                if (!clampedProj.isEmpty() && !surfaceDamageRegionCoversRect(outputPlan.renderDamagePx, clampedProj)) {
+                if (!clampedProj.isEmpty() && !outputPlan.renderDamagePx.coversRect(clampedProj)) {
                     needFullRebuild = true;
                     break;
                 }
@@ -2018,8 +1999,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             if (grp.chain->paddingLogical > 0 || grp.chain->builtinSsdBorderWidth > 0) {
                 const RectI clampedCanvas =
                     grp.canvasPx.intersected(RectI{0, 0, outputPlan.pixelWidth, outputPlan.pixelHeight});
-                if (!clampedCanvas.isEmpty()
-                    && !surfaceDamageRegionCoversRect(outputPlan.renderDamagePx, clampedCanvas)) {
+                if (!clampedCanvas.isEmpty() && !outputPlan.renderDamagePx.coversRect(clampedCanvas)) {
                     needFullRebuild = true;
                     break;
                 }
