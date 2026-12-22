@@ -7,8 +7,10 @@
 
 #include <PhosphorIpc/IpcCallContext.h>
 
+#include <QHash>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -53,6 +55,9 @@ Q_SIGNALS:
     void shortcutsChanged(const QVariantMap& event);
 
 private:
+    void handleConnectionClosed(quint64 connectionId);
+    void untrackSession(const QString& sessionId);
+
     static void handleActivated(void* userData, std::string_view sessionId, std::string_view shortcutId,
                                 std::uint64_t timestampMs);
     static void handleDeactivated(void* userData, std::string_view sessionId, std::string_view shortcutId,
@@ -62,6 +67,8 @@ private:
 
     Compositor* m_compositor = nullptr;
     QPointer<PhosphorIpc::IpcRouter> m_router;
+    QHash<QString, quint64> m_sessionOwnerConnection;
+    QHash<quint64, QSet<QString>> m_sessionsByConnection;
 };
 
 } // namespace Phosphor

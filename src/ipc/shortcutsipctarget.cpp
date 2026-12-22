@@ -88,12 +88,57 @@ ShortcutsIpcTarget::ShortcutsIpcTarget(Compositor* compositor, PhosphorIpc::IpcR
         observer.onShortcutsChanged = &ShortcutsIpcTarget::handleShortcutsChanged;
         m_compositor->globalShortcuts().setObserver(observer);
     }
+    if (m_router) {
+        QObject::connect(m_router, &PhosphorIpc::IpcRouter::connectionClosed, this,
+                         &ShortcutsIpcTarget::handleConnectionClosed);
+    }
 }
 
 ShortcutsIpcTarget::~ShortcutsIpcTarget()
 {
     if (m_compositor) {
         m_compositor->globalShortcuts().setObserver(GlobalShortcutObserver{});
+    }
+}
+
+void ShortcutsIpcTarget::untrackSession(const QString& sessionId)
+{
+    const auto ownerIt = m_sessionOwnerConnection.find(sessionId);
+    if (ownerIt == m_sessionOwnerConnection.end()) {
+        return;
+    }
+    const quint64 connId = ownerIt.value();
+    m_sessionOwnerConnection.erase(ownerIt);
+    const auto connIt = m_sessionsByConnection.find(connId);
+    if (connIt != m_sessionsByConnection.end()) {
+        connIt->remove(sessionId);
+        if (connIt->isEmpty()) {
+            m_sessionsByConnection.erase(connIt);
+        }
+    }
+}
+
+void ShortcutsIpcTarget::handleConnectionClosed(quint64 connectionId)
+{
+    const QSet<QString> owned = m_sessionsByConnection.take(connectionId);
+    if (owned.isEmpty()) {
+        return;
+    }
+    for (const QString& sessionId : owned) {
+        m_sessionOwnerConnection.remove(sessionId);
+    }
+    if (!m_compositor) {
+        return;
+    }
+    const QPointer<ShortcutsIpcTarget> guard(this);
+    for (const QString& sessionId : owned) {
+        if (!guard || !guard->m_compositor) {
+            return;
+        }
+        const std::uint64_t nowMs = guard->m_compositor->currentMonotonicNs() / 1'000'000ULL;
+        const QByteArray sidUtf8 = sessionId.toUtf8();
+        const std::string_view sidView(sidUtf8.constData(), static_cast<std::size_t>(sidUtf8.size()));
+        (void)guard->m_compositor->globalShortcuts().closeSession(sidView, nowMs);
     }
 }
 
@@ -185,6 +230,12 @@ bool ShortcutsIpcTarget::createSession(const QString& sessionId, const QString& 
         sendErrorReply(QStringLiteral("Failed to create shortcut session"));
         return false;
     }
+    untrackSession(sessionId);
+    const quint64 connId = connectionId();
+    if (connId != 0u) {
+        m_sessionOwnerConnection.insert(sessionId, connId);
+        m_sessionsByConnection[connId].insert(sessionId);
+    }
     return true;
 }
 
@@ -200,8 +251,14 @@ bool ShortcutsIpcTarget::closeSession(const QString& sessionId)
         sendErrorReply(QStringLiteral("Invalid shortcut session ID"));
         return false;
     }
+    auto& registry = m_compositor->globalShortcuts();
+    if (!registry.hasSession(sidView)) {
+        sendErrorReply(QStringLiteral("Unknown shortcut session"));
+        return false;
+    }
+    untrackSession(sessionId);
     const std::uint64_t nowMs = m_compositor->currentMonotonicNs() / 1'000'000ULL;
-    if (!m_compositor->globalShortcuts().closeSession(sidView, nowMs)) {
+    if (!registry.closeSession(sidView, nowMs)) {
         sendErrorReply(QStringLiteral("Unknown shortcut session"));
         return false;
     }
