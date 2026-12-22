@@ -284,6 +284,7 @@ struct TestClient
     wl_registry* registry = nullptr;
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
+    wl_subcompositor* subcompositor = nullptr;
     xdg_wm_base* xdgWmBase = nullptr;
     zxdg_decoration_manager_v1* decorationMgr = nullptr;
     ext_session_lock_manager_v1* sessionLockMgr = nullptr;
@@ -307,6 +308,9 @@ struct TestClient
                 wl_registry_bind(reg, name, &wl_compositor_interface, std::min<std::uint32_t>(version, 4)));
         } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
             self->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, wl_subcompositor_interface.name) == 0) {
+            self->subcompositor =
+                static_cast<wl_subcompositor*>(wl_registry_bind(reg, name, &wl_subcompositor_interface, 1));
         } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
             self->xdgWmBase = static_cast<xdg_wm_base*>(
                 wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<std::uint32_t>(version, 2)));
@@ -359,6 +363,10 @@ struct TestClient
             zwlr_layer_shell_v1_destroy(layerShell);
             layerShell = nullptr;
         }
+        if (subcompositor) {
+            wl_subcompositor_destroy(subcompositor);
+            subcompositor = nullptr;
+        }
         if (sessionLockMgr) {
             ext_session_lock_manager_v1_destroy(sessionLockMgr);
             sessionLockMgr = nullptr;
@@ -402,6 +410,8 @@ struct TestToplevel
     xdg_toplevel* toplevel = nullptr;
     zxdg_toplevel_decoration_v1* decoration = nullptr;
     ShmClientBuffer buf;
+    /// The window geometry that map() sets, when it is not empty (a window with client-side shadows).
+    RectI windowGeometry;
     bool configured = false;
     std::uint32_t configureSerial = 0;
 
@@ -441,6 +451,10 @@ struct TestToplevel
         }
         if (!buf.create(client.shm, w, h, argbPixel, shmFormat)) {
             return false;
+        }
+        if (!windowGeometry.isEmpty()) {
+            xdg_surface_set_window_geometry(xdgSurf, windowGeometry.x, windowGeometry.y, windowGeometry.width,
+                                            windowGeometry.height);
         }
         wl_surface_attach(surface, buf.buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, w, h);
@@ -488,6 +502,7 @@ private Q_SLOTS:
     void liveBlurTwoStepDamageAndAlphaMask();
     void wobblySpringPhysicsAndMeshRender();
     void layoutCrossfadeAndDragCancel();
+    void windowGeometryEffectsCoverTheShadows();
     void shadingDoubleClickAndSsdCascade();
     void tabGroupsVisibilityAndDissolve();
     void workspaceStreamsOverviewAndSlide();
@@ -951,6 +966,359 @@ void Phase12EffectsTest::layoutCrossfadeAndDragCancel()
     comp.endInteractiveGrab(false);
 
     win.destroy();
+    client.disconnect();
+}
+
+// A window with client-side shadows sets its window geometry inside its buffer, so its surface reaches past its
+// frame. The effects that draw or damage the surface use the surface, and the blur region stays surface-local.
+void Phase12EffectsTest::windowGeometryEffectsCoverTheShadows()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{makeOutputSpec(640, 480)};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-shadows"));
+    QVERIFY(!comp.outputs().ids().empty());
+    const OutputId outId = comp.outputs().ids().front();
+
+    GpuDevice gpu;
+    if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+        QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+    }
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    renderer.attachCompositor(comp);
+    auto cleanup = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        renderer.shutdown();
+        comp.shutdown();
+        gpu.shutdown();
+    });
+    renderer.onOutputAdded(outId, 640, 480);
+
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    fx.wobblyEnabled = true;
+    fx.blurEnabled = true;
+    fx.blurRadiusPx = 12;
+    fx.blurStrength = 1.0f;
+    comp.setEffectsConfig(fx);
+
+    TestClient client;
+    QVERIFY(client.connect(comp.display().socketName(), comp));
+    // Shadows of a different size on each side.
+    constexpr std::int32_t kLeft = 10;
+    constexpr std::int32_t kTop = 6;
+    constexpr std::int32_t kRight = 14;
+    constexpr std::int32_t kBottom = 20;
+    constexpr std::int32_t kFrameW = 160;
+    constexpr std::int32_t kFrameH = 100;
+    TestToplevel win;
+    win.windowGeometry = RectI{kLeft, kTop, kFrameW, kFrameH};
+    QVERIFY(win.map(client, comp, kLeft + kFrameW + kRight, kTop + kFrameH + kBottom, 0x30080808u,
+                    /*requestSsd=*/false, WL_SHM_FORMAT_ARGB8888));
+    QVERIFY(!comp.views().ids().empty());
+    const ViewId vid = comp.views().ids().front();
+    const RectI frame{100, 80, kFrameW, kFrameH};
+    QVERIFY(comp.setViewGeometry(vid, frame, /*interactive=*/false));
+    QVERIFY(comp.setViewFloating(vid, true));
+    pumpWayland(client.display, comp, 4);
+    QCOMPARE(comp.views().hot(vid)->geometry, frame);
+    const auto surfaceRectOf = [&](const RectI& f) {
+        return RectI{f.x - kLeft, f.y - kTop, kLeft + f.width + kRight, kTop + f.height + kBottom};
+    };
+    QCOMPARE(comp.viewSurfaceRect(vid, frame), surfaceRectOf(frame));
+    QCOMPARE(renderer.renderFrame(comp, 0, true), std::uint32_t{1});
+
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    // 1. The blur region is surface-local: a band at the top of the frame blurs exactly that band.
+    QVERIFY(client.bgEffectMgr != nullptr);
+    ext_background_effect_surface_v1* bg =
+        ext_background_effect_manager_v1_get_background_effect(client.bgEffectMgr, win.surface);
+    QVERIFY(bg != nullptr);
+    wl_region* const band = wl_compositor_create_region(client.compositor);
+    wl_region_add(band, kLeft, kTop, kFrameW, 20);
+    ext_background_effect_surface_v1_set_blur_region(bg, band);
+    wl_region_destroy(band);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+    {
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 640, 480});
+        OutputFramePlan plan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             comp.frameArena(), plan);
+        QCOMPARE(plan.blurClipRectsPx.size(), std::size_t{1});
+        QCOMPARE(plan.blurClipRectsPx[0], (RectI{frame.x, frame.y, kFrameW, 20}));
+    }
+    // A region over the whole surface blurs behind the shadows too, until a crop clips the window at its frame.
+    wl_region* const whole = wl_compositor_create_region(client.compositor);
+    wl_region_add(whole, 0, 0, kLeft + kFrameW + kRight, kTop + kFrameH + kBottom);
+    ext_background_effect_surface_v1_set_blur_region(bg, whole);
+    wl_region_destroy(whole);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+    const auto planBlurRect = [&]() {
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 640, 480});
+        OutputFramePlan plan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             comp.frameArena(), plan);
+        return plan.blurClipRectsPx.size() == 1 ? plan.blurClipRectsPx[0] : RectI{};
+    };
+    QCOMPARE(planBlurRect(), surfaceRectOf(frame));
+    comp.cropViewUntilLayoutCompletes(vid);
+    QCOMPARE(planBlurRect(), frame);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 6);
+    QVERIFY(!comp.views().hot(vid)->croppedLateClient);
+    QCOMPARE(planBlurRect(), surfaceRectOf(frame));
+    ext_background_effect_surface_v1_destroy(bg);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 4);
+#endif
+
+    // 2. A layout crossfade keeps the shadows of the snapshot around the frame while the frame morphs.
+    fx.animationsEnabled = true;
+    fx.layoutTransitionMs = 200;
+    comp.setEffectsConfig(fx);
+    QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+    comp.setClockOverrideNs(5'000'000'000ULL);
+    const RectI target{300, 200, 200, 140};
+    QVERIFY(comp.setViewGeometry(vid, target, /*interactive=*/false));
+    const LayoutCrossfadeState* cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QVERIFY(cf->snapshotTextureId != 0);
+    QCOMPARE(cf->canvasLeft, kLeft);
+    QCOMPARE(cf->canvasTop, kTop);
+    QCOMPARE(cf->canvasRight, kRight);
+    QCOMPARE(cf->canvasBottom, kBottom);
+    const ViewHot* vh = comp.views().hot(vid);
+    QVERIFY(vh != nullptr && vh->snapshotNode.isValid());
+    QCOMPARE(comp.scene().globalGeometry(vh->snapshotNode), surfaceRectOf(frame));
+    comp.setClockOverrideNs(5'100'000'000ULL);
+    QCOMPARE(renderer.renderFrame(comp, 100), std::uint32_t{1});
+    cf = comp.activeLayoutCrossfadeForView(vid);
+    QVERIFY(cf != nullptr);
+    QVERIFY(cf->progress > 0.1f && cf->progress < 0.95f);
+    QCOMPARE(cf->interpolatedCanvasRect(), surfaceRectOf(cf->interpolatedRect()));
+    QCOMPARE(comp.scene().globalGeometry(vh->snapshotNode), cf->interpolatedCanvasRect());
+    comp.cancelLayoutCrossfade(vid);
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+    QVERIFY(comp.setViewGeometry(vid, frame, /*interactive=*/false));
+    pumpWayland(client.display, comp, 4);
+
+    // 3. The wobbly mesh warps the whole surface, so it rests on the surface and follows it.
+    comp.setClockOverrideNs(6'000'000'000ULL);
+    comp.injectPointerMotionAbsolute(10, frame.x + 20.0, frame.y + 20.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    comp.injectPointerMotionAbsolute(26, frame.x + 60.0, frame.y + 40.0);
+    comp.setClockOverrideNs(6'016'000'000ULL);
+    const WobblyMesh* mesh = comp.activeWobblyForView(vid);
+    QVERIFY(mesh != nullptr);
+    vh = comp.views().hot(vid);
+    QVERIFY(vh->geometry != frame);
+    QCOMPARE(mesh->targetGeometry, surfaceRectOf(vh->geometry));
+    comp.endInteractiveGrab(false);
+    QVERIFY(comp.setViewGeometry(vid, frame, /*interactive=*/false));
+    pumpWayland(client.display, comp, 4);
+    // A crop draws only the frame, so the mesh of a grab during a crop rests on the frame.
+    comp.cropViewUntilLayoutCompletes(vid);
+    QVERIFY(comp.views().hot(vid)->croppedLateClient);
+    comp.setClockOverrideNs(7'000'000'000ULL);
+    comp.injectPointerMotionAbsolute(40, frame.x + 20.0, frame.y + 20.0);
+    QVERIFY(comp.beginInteractiveMove(vid, BTN_LEFT));
+    mesh = comp.activeWobblyForView(vid);
+    QVERIFY(mesh != nullptr);
+    QCOMPARE(mesh->targetGeometry, comp.views().hot(vid)->geometry);
+    comp.endInteractiveGrab(false);
+    wl_surface_commit(win.surface);
+    pumpWayland(client.display, comp, 4);
+    QVERIFY(!comp.views().hot(vid)->croppedLateClient);
+    QVERIFY(comp.setViewGeometry(vid, frame, /*interactive=*/false));
+    pumpWayland(client.display, comp, 4);
+
+    // 4. Shading damages the shadows that disappear, and unshading the shadows that appear.
+    OutputDamageRing* const ring = comp.outputDamageRing(outId);
+    QVERIFY(ring != nullptr);
+    const RectI surface = surfaceRectOf(frame);
+    const RectI shadowPoints[] = {
+        RectI{surface.x + 1, frame.y + 50, 1, 1},
+        RectI{static_cast<std::int32_t>(surface.right64()) - 2, frame.y + 50, 1, 1},
+        RectI{frame.x + 50, surface.y + 1, 1, 1},
+        RectI{frame.x + 50, static_cast<std::int32_t>(surface.bottom64()) - 2, 1, 1},
+    };
+    for (const bool shade : {true, false}) {
+        comp.runVisibilityAndDamage();
+        ring->commitFrame(7);
+        QVERIFY(!ring->hasCurrentDamage());
+        QVERIFY(comp.setViewShaded(vid, shade));
+        comp.runVisibilityAndDamage();
+        for (const RectI& point : shadowPoints) {
+            QVERIFY2(
+                ring->currentDamage().intersects(point),
+                qPrintable(QStringLiteral("shade %1: no damage at (%2, %3)").arg(shade).arg(point.x).arg(point.y)));
+        }
+    }
+
+    win.destroy();
+    pumpWayland(client.display, comp, 4);
+
+    // 5. A window geometry that the main surface moves moves the whole tree. The old place of a subsurface outside
+    // the main surface is damaged.
+    QVERIFY(client.subcompositor != nullptr);
+    TestToplevel tree;
+    tree.windowGeometry = RectI{20, 30, 110, 50};
+    wl_surface* const childSurface = wl_compositor_create_surface(client.compositor);
+    QVERIFY(tree.map(client, comp, 100, 80, 0xFF2040E0u, /*requestSsd=*/false, WL_SHM_FORMAT_ARGB8888));
+    wl_subsurface* const child = wl_subcompositor_get_subsurface(client.subcompositor, childSurface, tree.surface);
+    wl_subsurface_set_position(child, 100, 40);
+    ShmClientBuffer childBuf;
+    QVERIFY(childBuf.create(client.shm, 30, 20, 0xFFE02020u, WL_SHM_FORMAT_ARGB8888));
+    wl_surface_attach(childSurface, childBuf.buffer, 0, 0);
+    wl_surface_damage_buffer(childSurface, 0, 0, 30, 20);
+    wl_surface_commit(childSurface);
+    xdg_surface_set_window_geometry(tree.xdgSurf, 20, 30, 110, 50);
+    wl_surface_commit(tree.surface);
+    pumpWayland(client.display, comp, 6);
+    const ViewId treeView = comp.views().ids().back();
+    const RectI treeFrame{300, 200, 110, 50};
+    QVERIFY(comp.setViewGeometry(treeView, treeFrame, /*interactive=*/false));
+    pumpWayland(client.display, comp, 4);
+    QCOMPARE(comp.viewWindowGeometry(treeView), (RectI{20, 30, 110, 50}));
+    comp.runVisibilityAndDamage();
+    ring->commitFrame(7);
+    QVERIFY(!ring->hasCurrentDamage());
+    xdg_surface_set_window_geometry(tree.xdgSurf, 0, 0, 100, 80);
+    wl_surface_commit(tree.surface);
+    pumpWayland(client.display, comp, 6);
+    QCOMPARE(comp.viewWindowGeometry(treeView), (RectI{0, 0, 100, 80}));
+    comp.runVisibilityAndDamage();
+    // The subsurface was at the frame + (80, 10); it is now at the frame + (100, 40), outside that point.
+    const RectI oldChildPoint{treeFrame.x + 105, treeFrame.y + 20, 1, 1};
+    QVERIFY2(ring->currentDamage().intersects(oldChildPoint), "the old place of the subsurface is not damaged");
+    wl_subsurface_destroy(child);
+    wl_surface_destroy(childSurface);
+    childBuf.destroy();
+    tree.destroy();
+    pumpWayland(client.display, comp, 4);
+
+#ifdef PHOSPHOR_HAVE_EXT_BACKGROUND_EFFECT
+    // 6. A subsurface that moves the origin of the tree moves the blur of the main surface with it.
+    TestToplevel bare;
+    QVERIFY(bare.map(client, comp, 100, 80, 0x30080808u, /*requestSsd=*/false, WL_SHM_FORMAT_ARGB8888));
+    const ViewId bareView = comp.views().ids().back();
+    const RectI bareFrame{60, 300, 100, 80};
+    QVERIFY(comp.setViewGeometry(bareView, bareFrame, /*interactive=*/false));
+    QVERIFY(comp.setViewFloating(bareView, true));
+    ext_background_effect_surface_v1* bareBg =
+        ext_background_effect_manager_v1_get_background_effect(client.bgEffectMgr, bare.surface);
+    wl_region* const bareRegion = wl_compositor_create_region(client.compositor);
+    wl_region_add(bareRegion, 0, 0, 100, 80);
+    ext_background_effect_surface_v1_set_blur_region(bareBg, bareRegion);
+    wl_region_destroy(bareRegion);
+    wl_surface_commit(bare.surface);
+    pumpWayland(client.display, comp, 6);
+    QCOMPARE(planBlurRect(), bareFrame);
+    wl_surface* const leftSurface = wl_compositor_create_surface(client.compositor);
+    wl_subsurface* const left = wl_subcompositor_get_subsurface(client.subcompositor, leftSurface, bare.surface);
+    wl_subsurface_set_position(left, -10, -6);
+    ShmClientBuffer leftBuf;
+    QVERIFY(leftBuf.create(client.shm, 30, 20, 0xFFE02020u, WL_SHM_FORMAT_ARGB8888));
+    wl_surface_attach(leftSurface, leftBuf.buffer, 0, 0);
+    wl_surface_damage_buffer(leftSurface, 0, 0, 30, 20);
+    wl_surface_commit(leftSurface);
+    wl_surface_commit(bare.surface);
+    pumpWayland(client.display, comp, 6);
+    QCOMPARE(comp.viewWindowGeometry(bareView), (RectI{-10, -6, 110, 86}));
+    const RectI barePlaced = comp.views().hot(bareView)->geometry;
+    QCOMPARE(planBlurRect(), (RectI{barePlaced.x + 10, barePlaced.y + 6, 100, 80}));
+    wl_subsurface_destroy(left);
+    wl_surface_destroy(leftSurface);
+    leftBuf.destroy();
+    ext_background_effect_surface_v1_destroy(bareBg);
+    bare.destroy();
+    pumpWayland(client.display, comp, 4);
+#endif
+
+    // 7. A subsurface outside the main surface makes the frame larger than the surface texture. The draws of the
+    // texture cover the surface rect only, so they do not stretch it over the frame.
+    {
+        TestToplevel wide;
+        QVERIFY(wide.map(client, comp, 100, 80, 0x30080808u, /*requestSsd=*/false, WL_SHM_FORMAT_ARGB8888));
+        const ViewId wideView = comp.views().ids().back();
+        QVERIFY(comp.setViewGeometry(wideView, RectI{60, 300, 100, 80}, /*interactive=*/false));
+        QVERIFY(comp.setViewFloating(wideView, true));
+        wl_surface* const sideSurface = wl_compositor_create_surface(client.compositor);
+        wl_subsurface* const side = wl_subcompositor_get_subsurface(client.subcompositor, sideSurface, wide.surface);
+        wl_subsurface_set_position(side, -10, -6);
+        ShmClientBuffer sideBuf;
+        QVERIFY(sideBuf.create(client.shm, 30, 20, 0xFFE02020u, WL_SHM_FORMAT_ARGB8888));
+        wl_surface_attach(sideSurface, sideBuf.buffer, 0, 0);
+        wl_surface_damage_buffer(sideSurface, 0, 0, 30, 20);
+        wl_surface_commit(sideSurface);
+        wl_surface_commit(wide.surface);
+        pumpWayland(client.display, comp, 6);
+        QCOMPARE(comp.viewWindowGeometry(wideView), (RectI{-10, -6, 110, 86}));
+        const RectI wideFrame = comp.views().hot(wideView)->geometry;
+        const RectI wideSurface{wideFrame.x + 10, wideFrame.y + 6, 100, 80};
+
+        // The wobbly mesh rests on the surface.
+        comp.setClockOverrideNs(9'000'000'000ULL);
+        comp.injectPointerMotionAbsolute(10, wideSurface.x + 20.0, wideSurface.y + 20.0);
+        QVERIFY(comp.beginInteractiveMove(wideView, BTN_LEFT));
+        comp.injectPointerMotionAbsolute(26, wideSurface.x + 60.0, wideSurface.y + 40.0);
+        comp.setClockOverrideNs(9'016'000'000ULL);
+        const WobblyMesh* const wideMesh = comp.activeWobblyForView(wideView);
+        QVERIFY(wideMesh != nullptr);
+        const RectI movedFrame = comp.views().hot(wideView)->geometry;
+        QCOMPARE(wideMesh->targetGeometry, (RectI{movedFrame.x + 10, movedFrame.y + 6, 100, 80}));
+        comp.endInteractiveGrab(false);
+        QVERIFY(comp.setViewGeometry(wideView, wideFrame, /*interactive=*/false));
+
+        // A snapshot of the main surface alone covers the surface inside the frame while the frame morphs.
+        struct SurfaceSnapshots
+        {
+            std::uint64_t nextId = 7000;
+        } snaps;
+        renderer.detachCompositor(comp);
+        comp.setSnapshotHooks(SnapshotHooks{
+            &snaps,
+            [](void* ud, ViewId) -> std::uint64_t {
+                return static_cast<SurfaceSnapshots*>(ud)->nextId++;
+            },
+            [](void*, std::uint64_t) { },
+            nullptr,
+        });
+        EffectsConfig morphFx = comp.effectsConfig();
+        morphFx.animationsEnabled = true;
+        morphFx.layoutTransitionMs = 200;
+        comp.setEffectsConfig(morphFx);
+        comp.setClockOverrideNs(10'000'000'000ULL);
+        QVERIFY(comp.setViewGeometry(wideView, RectI{wideFrame.x + 40, wideFrame.y, 110, 86}, /*interactive=*/false));
+        const LayoutCrossfadeState* const wideCf = comp.activeLayoutCrossfadeForView(wideView);
+        QVERIFY(wideCf != nullptr);
+        QCOMPARE(wideCf->canvasLeft, -10);
+        QCOMPARE(wideCf->canvasTop, -6);
+        QCOMPARE(wideCf->canvasRight, 0);
+        QCOMPARE(wideCf->canvasBottom, 0);
+        QCOMPARE(comp.scene().globalGeometry(comp.views().hot(wideView)->snapshotNode), wideSurface);
+        comp.cancelLayoutCrossfade(wideView);
+        morphFx.animationsEnabled = false;
+        comp.setEffectsConfig(morphFx);
+        comp.setSnapshotHooks(SnapshotHooks{});
+        renderer.attachCompositor(comp);
+
+        wl_subsurface_destroy(side);
+        wl_surface_destroy(sideSurface);
+        sideBuf.destroy();
+        wide.destroy();
+        pumpWayland(client.display, comp, 4);
+    }
+
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     client.disconnect();
 }
 

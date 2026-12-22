@@ -613,16 +613,22 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         if (e.surface.isValid()) {
             if (const SurfaceCold* const sc = compositor.surfaces().cold(e.surface);
                 sc && !sc->committedRegions.blurRegion.isEmpty()) {
-                const NodeHot* const nh = compositor.scene().hot(e.node);
-                const RectI unclippedNodeGlobal = compositor.scene().globalGeometry(e.node);
-                const std::int64_t originX = nh ? (static_cast<std::int64_t>(unclippedNodeGlobal.x)
-                                                   - static_cast<std::int64_t>(nh->localGeometry.x))
-                                                : static_cast<std::int64_t>(unclippedNodeGlobal.x);
-                const std::int64_t originY = nh ? (static_cast<std::int64_t>(unclippedNodeGlobal.y)
-                                                   - static_cast<std::int64_t>(nh->localGeometry.y))
-                                                : static_cast<std::int64_t>(unclippedNodeGlobal.y);
+                // The blur region is in surface-local coordinates. A view blur node is in the view root, where the
+                // frame (the xdg window geometry) is at the origin, so the surface gives the origin and the clip.
+                const SurfaceHot* const sh = compositor.surfaces().hot(e.surface);
+                const RectI surfaceGlobal =
+                    sh ? compositor.scene().globalGeometry(sh->contentNode) : compositor.scene().globalGeometry(e.node);
+                const std::int64_t originX = surfaceGlobal.x;
+                const std::int64_t originY = surfaceGlobal.y;
+                // The blur node limits the region too (a crop clips it at the frame).
+                const RectI nodeGlobal = compositor.scene().globalGeometry(e.node);
+                const RectI nodeInSurface =
+                    RectI::fromEdges(nodeGlobal.x - originX, nodeGlobal.y - originY, nodeGlobal.right64() - originX,
+                                     nodeGlobal.bottom64() - originY);
+                const RectI surfaceLocal =
+                    RectI{0, 0, surfaceGlobal.width, surfaceGlobal.height}.intersected(nodeInSurface);
                 for (const RectI& r : sc->committedRegions.blurRegion.rects()) {
-                    const RectI localClipped = nh ? r.intersected(nh->localGeometry) : r;
+                    const RectI localClipped = r.intersected(surfaceLocal);
                     if (localClipped.isEmpty()) {
                         continue;
                     }

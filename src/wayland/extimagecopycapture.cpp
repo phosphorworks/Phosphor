@@ -286,7 +286,8 @@ void collectRedactedPhysicalRectsForOutput(Compositor& comp, const OutputHot& oh
         if (!vh || !vh->mapped || !comp.isViewVisibleOnActiveWorkspace(vid) || !comp.isViewBlockedFromScreencast(vid)) {
             continue;
         }
-        addLogicalRect(comp.viewFrameGeometry(vid));
+        // The client draws past its frame (shadows), so redact everything it shows.
+        addLogicalRect(comp.viewVisualBounds(vid, vh->geometry).united(comp.viewFrameGeometry(vid)));
     }
     for (const PortalMirror& pm : comp.portalMirrors()) {
         if (comp.isViewBlockedFromScreencast(pm.sourceView)) {

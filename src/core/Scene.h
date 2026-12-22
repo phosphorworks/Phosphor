@@ -70,6 +70,9 @@ struct NodeHot
 
     RectI localGeometry;
     RectI cutoutLocalGeometry;
+    /// The rect that ClipChildren clips the children to, in the coordinates of this node. Empty means the bounds
+    /// of the node.
+    RectI childClipLocalGeometry;
     std::array<float, 4> colorRgba{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
     float shadowSoftness = 0.0f;
@@ -149,7 +152,16 @@ public:
     bool setOpacity(NodeId id, float opacity);
     bool setColor(NodeId id, const std::array<float, 4>& colorRgba);
     bool setOpaque(NodeId id, bool opaque);
+    /// Turns the clip of the children on or off. The clip is the bounds of the node.
     bool setClipChildren(NodeId id, bool clip);
+    /// Clips the children to @p localClip, in the coordinates of the node.
+    bool setClipChildrenRect(NodeId id, const RectI& localClip);
+    /// The global rect that a node with ClipChildren clips its children to, for the node at (@p gx, @p gy).
+    [[nodiscard]] static RectI childClipRect(const NodeHot& h, std::int32_t gx, std::int32_t gy) noexcept
+    {
+        return h.childClipLocalGeometry.isEmpty() ? RectI{gx, gy, h.localGeometry.width, h.localGeometry.height}
+                                                  : h.childClipLocalGeometry.translated(gx, gy);
+    }
     bool setCornerRadii(NodeId id, const std::array<std::uint16_t, 4>& radii);
     bool setCutout(NodeId id, const RectI& localCutout, const std::array<std::uint16_t, 4>& cutoutRadii);
     bool setShadowSoftness(NodeId id, float softnessPx);

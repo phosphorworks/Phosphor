@@ -427,6 +427,8 @@ private:
     void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, bool reapplyOnly = false);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
     void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
+    /// Sends the tiled states to the clients whose views the tiling handler tiled or untiled.
+    void syncTiledStates();
     void syncLiveViewScreens();
     [[nodiscard]] static PhosphorEngine::ResizeEdges toResizeEdges(std::uint32_t xdgEdges) noexcept;
     [[nodiscard]] int activeQtModifiers() const noexcept;

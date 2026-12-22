@@ -736,6 +736,11 @@ bool SurfaceDecorationController::canLiftDirectSurface(const Compositor& composi
     if (!cnh || cnh->localGeometry.x != 0 || cnh->localGeometry.y != 0) {
         return false;
     }
+    // The lifted surface quad is the frame. A window geometry inset in the surface (client-side shadows) is not.
+    if (const RectI wg = compositor.viewWindowGeometry(viewId); !wg.isEmpty()
+        && (wg.x != 0 || wg.y != 0 || wg.width != cnh->localGeometry.width || wg.height != cnh->localGeometry.height)) {
+        return false;
+    }
     if (sh->committed.isShm) {
         const std::uint32_t fmt = sh->committed.shmFormat;
         return fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_ABGR8888;
@@ -852,11 +857,15 @@ RectI SurfaceDecorationController::viewFrameLogical(const Compositor& compositor
         bodyH = 0;
     } else if (vh->surface.isValid()) {
         if (const SurfaceHot* const sh = compositor.surfaces().hot(vh->surface); sh && sh->committed.mapped) {
+            // The committed frame is the xdg window geometry. A view without one fills its surface.
+            const RectI windowGeometry = compositor.viewWindowGeometry(viewId);
             const NodeHot* const cnh = sh->contentNode.isValid() ? compositor.scene().hot(sh->contentNode) : nullptr;
-            const std::int32_t contentW =
-                (cnh && cnh->localGeometry.width > 0) ? cnh->localGeometry.width : sh->committed.surfaceWidth;
-            const std::int32_t contentH =
-                (cnh && cnh->localGeometry.height > 0) ? cnh->localGeometry.height : sh->committed.surfaceHeight;
+            const std::int32_t contentW = !windowGeometry.isEmpty() ? windowGeometry.width
+                : (cnh && cnh->localGeometry.width > 0)             ? cnh->localGeometry.width
+                                                                    : sh->committed.surfaceWidth;
+            const std::int32_t contentH = !windowGeometry.isEmpty() ? windowGeometry.height
+                : (cnh && cnh->localGeometry.height > 0)            ? cnh->localGeometry.height
+                                                                    : sh->committed.surfaceHeight;
             if (contentW > 0 && contentH > 0) {
                 if (vh->croppedLateClient) {
                     bodyW = std::min(bodyW, contentW);

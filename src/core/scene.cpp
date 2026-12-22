@@ -489,6 +489,24 @@ bool Scene::setClipChildren(NodeId id, bool clip)
         }
         m_dirty = true;
     }
+    if (!h->childClipLocalGeometry.isEmpty()) {
+        h->childClipLocalGeometry = {};
+        m_dirty = true;
+    }
+    return true;
+}
+
+bool Scene::setClipChildrenRect(NodeId id, const RectI& localClip)
+{
+    NodeHot* const h = m_nodes.hot(id);
+    if (!h) {
+        return false;
+    }
+    if (!hasNodeFlag(h->flags, NodeFlags::ClipChildren) || h->childClipLocalGeometry != localClip) {
+        h->flags = h->flags | NodeFlags::ClipChildren;
+        h->childClipLocalGeometry = localClip;
+        m_dirty = true;
+    }
     return true;
 }
 
@@ -632,7 +650,8 @@ void Scene::flatten(NodeId subtreeRoot, const RectI& clipBounds, std::pmr::vecto
         bool childHasClip = frame.hasClip;
         RectI childClip = frame.clipRect;
         if (hasNodeFlag(h->flags, NodeFlags::ClipChildren)) {
-            childClip = childHasClip ? childClip.intersected(globalGeom) : globalGeom;
+            const RectI ownClip = childClipRect(*h, gx, gy);
+            childClip = childHasClip ? childClip.intersected(ownClip) : ownClip;
             childHasClip = true;
             if (childClip.isEmpty()) {
                 continue;
@@ -694,7 +713,8 @@ std::size_t Scene::countRenderableDraws(std::pmr::memory_resource* scratchResour
         bool childHasClip = frame.hasClip;
         RectI childClip = frame.clipRect;
         if (hasNodeFlag(h->flags, NodeFlags::ClipChildren)) {
-            childClip = childHasClip ? childClip.intersected(globalGeom) : globalGeom;
+            const RectI ownClip = childClipRect(*h, gx, gy);
+            childClip = childHasClip ? childClip.intersected(ownClip) : ownClip;
             childHasClip = true;
             if (childClip.isEmpty()) {
                 continue;

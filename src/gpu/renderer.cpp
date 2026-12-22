@@ -594,7 +594,10 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     }
     const bool hasDecorations = includeDecorations && !vh->ssdBounds.isEmpty();
     const RectI frameRect = vh->geometry;
-    const RectI canvasRect = hasDecorations ? vh->geometry.united(vh->ssdBounds) : vh->geometry;
+    // The canvas holds what the view draws: the frame (the xdg window geometry), the client-side shadows of the
+    // surface tree around it, and the server-side decoration when asked for.
+    const RectI visualRect = compositor.viewVisualBounds(viewId, frameRect);
+    const RectI canvasRect = hasDecorations ? visualRect.united(vh->ssdBounds) : visualRect;
     if (canvasRect.isEmpty()) {
         return false;
     }
@@ -690,7 +693,7 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
                         m_pendingSnapshotCopies.push_back(PendingSnapshotCopy{extId, vh->surface, plainSrcTex, dstRaw});
                     }
                     outResult.textureId = extId;
-                    outResult.canvasRect = frameRect;
+                    outResult.canvasRect = compositor.viewSurfaceRect(viewId, frameRect);
                     outResult.frameRect = frameRect;
                     outResult.bufferTransform = rootSh->committed.bufferTransform;
                     outResult.formatFlags = computeClientFormatFlags(*rootSh);
@@ -6040,13 +6043,11 @@ PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor
         return nullptr;
     }
 
-    const NodeHot* const containerHot = compositor.scene().hot(rootSh->containerNode);
-    const std::int32_t originX = containerHot ? containerHot->localGeometry.x : 0;
-    const std::int32_t originY = containerHot ? containerHot->localGeometry.y : 0;
-
+    // flatten() of the container gives view root coordinates. The frame of the view (its xdg window geometry)
+    // is at the view root origin, so the capture holds the frame and crops the client-side shadows around it.
     FrameArena captureArena;
     auto entries = captureArena.makeVector<DrawListEntry>(32);
-    const RectI sourceBounds{originX, originY, width, height};
+    const RectI sourceBounds{0, 0, width, height};
     compositor.scene().flatten(rootSh->containerNode, sourceBounds, entries);
 
     std::vector<QuadDrawItem> items;
@@ -6074,7 +6075,7 @@ PooledRenderTarget* Renderer::renderViewOffscreenToTarget(Compositor& compositor
             };
         }
         QuadDrawItem item;
-        item.dstPixels = clipped.translated(-originX, -originY);
+        item.dstPixels = clipped;
         item.srcUv = uv;
         item.opacity = e.opacity;
         item.opaque = hasNodeFlag(e.flags, NodeFlags::Opaque);

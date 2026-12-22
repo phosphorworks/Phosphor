@@ -34,6 +34,9 @@ namespace Phosphor {
 
 namespace {
 
+/// The deepest subsurface tree that the walks of a tree follow.
+constexpr int kMaxSubsurfaceDepth = 64;
+
 constexpr double kMinOutputScale = 0.1;
 constexpr double kMaxOutputScale = 16.0;
 constexpr std::int32_t kMaxOutputPixels = 16384;
@@ -1478,6 +1481,8 @@ void Compositor::destroySurface(SurfaceId id)
     const SubsurfaceId ownSubsurface = h->subsurface;
     const XdgSurfaceId ownXdgSurface = h->xdgSurface;
     const LayerSurfaceId ownLayerSurface = h->layerSurface;
+    // A subsurface surface leaves the tree of its root, with all of its own subsurfaces.
+    const SurfaceId treeRoot = rootSurfaceOf(id);
     const SessionLockSurfaceId ownLockSurface = h->lockSurface;
     const BufferId committedBuffer = h->committed.buffer;
     if (h->committed.mapped) {
@@ -1734,6 +1739,9 @@ void Compositor::destroySurface(SurfaceId id)
     }
     if (!lockedChildren.empty() || !orphanedSubsurfaces.empty()) {
         drainCommits();
+    }
+    if (treeRoot != id) {
+        refreshTreeWindowGeometry(treeRoot);
     }
 }
 
@@ -2038,6 +2046,16 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
     SurfaceHot* sh = m_surfaces.hot(surfaceId);
     SurfaceCold* sc = m_surfaces.cold(surfaceId);
+    // What a subsurface commit can change in the bounds of its tree: its size, its mapped state and the positions
+    // of its own subsurfaces.
+    const std::int32_t treeOldWidth = sh ? sh->committed.surfaceWidth : 0;
+    const std::int32_t treeOldHeight = sh ? sh->committed.surfaceHeight : 0;
+    const bool treeOldMapped = sh && sh->committed.mapped;
+    bool childPositionsChanged = false;
+    // Subsurfaces that this commit moved: their trees can enter or leave outputs.
+    std::vector<SurfaceId> movedChildren;
+    // The client acked a new position of its popup. Its outputs follow once its size and window geometry apply.
+    bool popupRepositioned = false;
     if (!sh || !sc) {
         discardUnsignaledRelease();
         destroyFrameCallbackList(snapshot.frameCallbacks);
@@ -2143,7 +2161,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     && static_cast<std::int32_t>(snapshot.xdgState.ackedSerial - pop->pendingGeometrySerial) >= 0) {
                     pop->geometry = pop->pendingGeometry;
                     pop->hasPendingGeometry = false;
-                    m_scene.setPosition(sh->containerNode, pop->geometry.x, pop->geometry.y);
+                    syncXdgPopupPosition(xdg->popup);
+                    popupRepositioned = true;
                 }
             }
         }
@@ -2666,6 +2685,10 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         if (!sub || sub->parentSurface != surfaceId) {
             continue;
         }
+        if (sub->x != op.x || sub->y != op.y) {
+            childPositionsChanged = true;
+            movedChildren.push_back(sub->surface);
+        }
         sub->x = op.x;
         sub->y = op.y;
         if (const SurfaceHot* const childSurf = m_surfaces.hot(sub->surface)) {
@@ -2680,6 +2703,24 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         if (snapshot.xdgState.hasWindowGeometry) {
             xdg->windowGeometry = snapshot.xdgState.windowGeometry;
             sh->committed.windowGeometry = snapshot.xdgState.windowGeometry;
+        }
+        if (sh->committed.mapped) {
+            // The surface and its subsurfaces have their sizes and positions of this commit. A new window geometry
+            // origin moves the whole tree, so the old and the new visual bounds are damaged.
+            const XdgToplevelHot* const wgTl = xdg->toplevel.isValid() ? m_xdgToplevels.hot(xdg->toplevel) : nullptr;
+            const ViewId wgView = wgTl ? wgTl->view : ViewId{};
+            const ViewHot* const wgVh = wgView.isValid() ? m_views.hot(wgView) : nullptr;
+            const RectI oldVisual = (wgVh && wgVh->mapped) ? viewVisualBounds(wgView, wgVh->geometry) : RectI{};
+            if (applyXdgWindowGeometry(sh->xdgSurface) && !oldVisual.isEmpty()) {
+                damageGlobalRect(oldVisual);
+                if (const ViewHot* const movedVh = m_views.hot(wgView)) {
+                    damageGlobalRect(viewVisualBounds(wgView, movedVh->geometry));
+                }
+            }
+        }
+        // The repositioned popup moved with its subsurfaces and child popups, at their final sizes.
+        if (popupRepositioned && sh->committed.mapped) {
+            syncSurfaceTreeMoved(surfaceId);
         }
         if (xdg->toplevel.isValid()) {
             if (XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
@@ -2909,20 +2950,22 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (vh->croppedLateClient) {
                         const bool ackReached = snapshot.xdgState.hasAckedSerial
                             && static_cast<std::int32_t>(snapshot.xdgState.ackedSerial - vh->cropExpectedSerial) >= 0;
-                        const bool syntheticFits = vh->cropExpectedSerial == 0
-                            && sh->committed.surfaceWidth <= vh->geometry.width
-                            && sh->committed.surfaceHeight <= vh->geometry.height;
+                        const bool syntheticFits = vh->cropExpectedSerial == 0 && committedFrameFits(*vh);
                         if (ackReached || syntheticFits) {
                             vh->croppedLateClient = false;
                             vh->cropExpectedSerial = 0;
                             setViewContentClipped(*vh, false);
-                            vh->geometry.width = sh->committed.surfaceWidth;
-                            vh->geometry.height = sh->committed.surfaceHeight;
+                            vh->geometry.width = xdg->effectiveGeometry.width;
+                            vh->geometry.height = xdg->effectiveGeometry.height;
                             m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
+                        } else {
+                            // The crop clips at the frame, and the window geometry of this commit moved it.
+                            setViewContentClipped(*vh, true);
                         }
                     } else {
-                        vh->geometry.width = sh->committed.surfaceWidth;
-                        vh->geometry.height = sh->committed.surfaceHeight;
+                        // The frame of the view is the window geometry, not the surface with its shadows.
+                        vh->geometry.width = xdg->effectiveGeometry.width;
+                        vh->geometry.height = xdg->effectiveGeometry.height;
                         m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
                     }
                 } else {
@@ -3058,6 +3101,8 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             vh->pendingGeometry = vh->geometry;
                             m_scene.setGeometry(vh->viewRootNode, vh->geometry);
                             syncViewDecorations(tl->view);
+                            // Subsurfaces that mapped before the view have outputs at the old place.
+                            syncSurfaceTreeMoved(vh->surface);
                         } else if (!area.isEmpty() && (hasSsd || (oh && area != oh->logicalGeometry))) {
                             const RectI clamped = clampContentGeometryToUsableArea(tl->view, vh->geometry, area);
                             if (clamped != vh->geometry) {
@@ -3066,8 +3111,17 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                 vh->geometry = clamped;
                                 vh->pendingGeometry = clamped;
                                 m_scene.setGeometry(vh->viewRootNode, vh->geometry);
+                                // A sized configure that carries the tiled states follows.
+                                const bool configureFollows = sizeChanged && xdg->initialConfigureSent;
+                                if (configureFollows) {
+                                    holdTiledStates(tl->view);
+                                }
                                 syncViewDecorations(tl->view);
-                                if (sizeChanged && xdg->initialConfigureSent) {
+                                if (configureFollows) {
+                                    releaseTiledStates(tl->view);
+                                }
+                                syncSurfaceTreeMoved(vh->surface);
+                                if (configureFollows) {
                                     const std::uint32_t serial =
                                         m_xdgShell.sendToplevelConfigure(xdg->toplevel, clamped.width, clamped.height);
                                     if (serial != 0) {
@@ -3111,8 +3165,15 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         m_scriptingObserver.onViewUnmapped(m_scriptingObserver.userData, tl->view);
                     }
                 } else if (contentVisible && vh->geometry != prevGeom) {
-                    if (m_placementObserver.onViewGeometryChanged) {
-                        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, tl->view, vh->geometry);
+                    // The client changed the size of its frame, which can move most of it to another output.
+                    // Placement hears of the change with the new output.
+                    if (vh->geometry.width != prevGeom.width || vh->geometry.height != prevGeom.height) {
+                        syncViewOutputToClientFrame(tl->view);
+                    }
+                    if (const ViewHot* const changed = m_views.hot(tl->view);
+                        changed && m_placementObserver.onViewGeometryChanged) {
+                        m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, tl->view,
+                                                                  changed->geometry);
                     }
                 }
                 // The client acked a 0x0 configure (in this commit or an earlier one) and shows a size of its own:
@@ -3155,25 +3216,26 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
         }
     }
 
+    if (sh->role == SurfaceRole::Subsurface
+        && (childPositionsChanged || sh->committed.mapped != treeOldMapped || sh->committed.surfaceWidth != treeOldWidth
+            || sh->committed.surfaceHeight != treeOldHeight)) {
+        // A synced subsurface applies after its parent, so the bounds of the tree change here. A commit that
+        // changes none of them (a new frame of a video) does not walk the tree.
+        refreshTreeWindowGeometry(surfaceId);
+        sh = m_surfaces.hot(surfaceId);
+        sc = m_surfaces.cold(surfaceId);
+        if (!sh || !sc) {
+            return;
+        }
+    }
+
     if (staticBackdropTouched) {
         markStaticBackdropDirty();
     }
     syncSurfaceBackgroundBlur(surfaceId);
 
     if (contentVisible) {
-        SurfaceId rootSurf = surfaceId;
-        for (int depth = 0; depth < 64; ++depth) {
-            const SurfaceHot* const curSh = m_surfaces.hot(rootSurf);
-            if (!curSh || !curSh->subsurface.isValid()) {
-                break;
-            }
-            const SubsurfaceHot* const subH = m_subsurfaces.hot(curSh->subsurface);
-            if (!subH || !subH->parentSurface.isValid() || subH->parentSurface == rootSurf) {
-                break;
-            }
-            rootSurf = subH->parentSurface;
-        }
-        if (const ViewId updatedView = viewIdFromSurface(rootSurf); updatedView.isValid()) {
+        if (const ViewId updatedView = viewIdFromSurface(rootSurfaceOf(surfaceId)); updatedView.isValid()) {
             m_extImageCopyCapture.onViewUpdated(updatedView);
             damagePortalsForView(updatedView);
         }
@@ -3209,7 +3271,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 }
                 sc->committedRegions.accumulatedDamage.clear();
             }
-            if (!wasMapped) {
+            // A surface that maps, moves or changes its size can enter or leave an output. When it moves, its
+            // subsurfaces and popups move with it.
+            if (!wasMapped || oldGlobalRect.x != newGlobalRect.x || oldGlobalRect.y != newGlobalRect.y) {
+                syncSurfaceTreeMoved(surfaceId);
+            } else if (oldGlobalRect != newGlobalRect) {
                 updateSurfacePrimaryOutput(surfaceId);
             }
         }
@@ -3233,6 +3299,12 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             sc->committedRegions.accumulatedDamage.clear();
         }
         clearSurfaceOutputs(surfaceId);
+    }
+
+    for (const SurfaceId child : movedChildren) {
+        if (const SurfaceHot* const childSh = m_surfaces.hot(child); childSh && childSh->committed.mapped) {
+            syncSurfaceTreeMoved(child);
+        }
     }
 
     // Apply double-buffered pointer constraint region/hint committed with this surface.
@@ -3302,6 +3374,85 @@ void Compositor::clearSurfaceOutputs(SurfaceId surfaceId)
             }
         }
     }
+}
+
+void Compositor::syncViewOutputToFrame(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    const OutputId prevOutput = vh->output;
+    if (const OutputId frameOutput = outputForFrame(vh->geometry); frameOutput.isValid()) {
+        vh->output = frameOutput;
+    }
+    finishViewOutputChange(viewId, prevOutput);
+}
+
+void Compositor::syncViewOutputToClientFrame(ViewId viewId)
+{
+    // Placement keeps a tile on the output of its tile, and a maximized or fullscreen view stays on the output of its
+    // state, while a part of the frame is on that output. A client that moves its frame off that output moves the view.
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    if (isViewTiled(viewId) || isViewMaximized(viewId) || isViewFullscreen(viewId)) {
+        const OutputHot* const oh = m_outputs.hot(vh->output);
+        if (oh && oh->enabled && !vh->geometry.intersected(oh->logicalGeometry).isEmpty()) {
+            return;
+        }
+    }
+    syncViewOutputToFrame(viewId);
+}
+
+void Compositor::finishViewOutputChange(ViewId viewId, OutputId prevOutput)
+{
+    notifyViewOutputChange(viewId, prevOutput, reconcileViewOutputWorkspaces(viewId, prevOutput));
+}
+
+bool Compositor::reconcileViewOutputWorkspaces(ViewId viewId, OutputId prevOutput)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->output == prevOutput || m_suppressWorkspaceReconcile) {
+        return false;
+    }
+    return reconcileViewWorkspacesForOutput(viewId, vh->output);
+}
+
+void Compositor::notifyViewOutputChange(ViewId viewId, OutputId prevOutput, bool wsChanged)
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || vh->output == prevOutput) {
+        return;
+    }
+    if (wsChanged) {
+        syncViewVisibility(viewId);
+    }
+    m_foreignToplevel.onViewUpdated(viewId);
+    if (wsChanged && m_placementObserver.onViewStateChanged) {
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+}
+
+OutputId Compositor::outputForFrame(const RectI& frame) const noexcept
+{
+    // The output of a view is the output with the most of its frame. Client shadows outside the frame do not count.
+    OutputId best;
+    std::int64_t bestArea = 0;
+    for (const OutputId outId : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(outId);
+        if (!oh || !oh->enabled) {
+            continue;
+        }
+        const RectI overlap = frame.intersected(oh->logicalGeometry);
+        const std::int64_t area = static_cast<std::int64_t>(overlap.width) * static_cast<std::int64_t>(overlap.height);
+        if (area > bestArea) {
+            bestArea = area;
+            best = outId;
+        }
+    }
+    return best;
 }
 
 void Compositor::updateSurfacePrimaryOutput(SurfaceId surfaceId)
@@ -3822,6 +3973,10 @@ void Compositor::destroySubsurface(SubsurfaceId id)
         clearSurfaceOutputs(surfId);
     }
     m_subsurfaces.erase(id);
+    // The tree of the parent lost this subsurface at once, so its bounds and window geometry change here.
+    if (parentId.isValid()) {
+        refreshTreeWindowGeometry(parentId);
+    }
 
     if (surfId.isValid()) {
         unlockDesyncedSubtree(surfId, parentId);
@@ -4329,6 +4484,10 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
             }
         }
     }
+    // Placement places each child for its new state, with configures that carry the tiled states.
+    for (const ViewId childView : affectedChildren) {
+        holdTiledStates(childView);
+    }
     for (const ViewId childView : affectedChildren) {
         if (m_views.alive(childView)) {
             m_foreignToplevel.onViewUpdated(childView);
@@ -4336,6 +4495,10 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
                 m_placementObserver.onViewStateChanged(m_placementObserver.userData, childView);
             }
         }
+    }
+    for (const ViewId childView : affectedChildren) {
+        releaseTiledStates(childView);
+        syncViewTiledStates(childView);
     }
     m_foreignToplevel.onViewDestroyed(viewId);
     m_extImageCopyCapture.onViewClosed(viewId);
@@ -4370,7 +4533,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
             vh->ssdBounds = RectI{};
         }
         if (!vh->geometry.isEmpty()) {
-            damageGlobalRect(vh->geometry);
+            damageGlobalRect(viewVisualBounds(viewId, vh->geometry));
         }
         if (vh->viewRootNode.isValid()) {
             m_scene.destroyNode(vh->viewRootNode);
@@ -4415,7 +4578,7 @@ XdgPopupId Compositor::createXdgPopup(XdgSurfaceId xdgSurface, XdgSurfaceId pare
 
     xdg->popup = id;
     sh->role = SurfaceRole::XdgPopup;
-    m_scene.setPosition(sh->containerNode, geometry.x, geometry.y);
+    syncXdgPopupPosition(id);
     return id;
 }
 
@@ -4578,6 +4741,9 @@ void Compositor::applyCommits()
 void Compositor::runVisibilityAndDamage()
 {
     PHOSPHOR_ZONE_SCOPED_N("Compositor::runVisibilityAndDamage");
+    // Placement tells the compositor when it changes the tiled views. Each frame also brings the tiled states of the
+    // clients up to date, as it does the decorations.
+    syncAllViewTiledStates();
     updateGlobalSurfaceVisibility(*this);
     advanceIdleTimers(currentMonotonicNs());
 
@@ -6146,9 +6312,9 @@ SurfaceId Compositor::hitTestNodeReverse(NodeId nodeId, std::int64_t originX, st
         }
     }
     if (hasNodeFlag(nh->flags, NodeFlags::ClipChildren)) {
-        if (testX < static_cast<double>(gx) || testY < static_cast<double>(gy)
-            || testX >= static_cast<double>(gx + nh->localGeometry.width)
-            || testY >= static_cast<double>(gy + nh->localGeometry.height)) {
+        const RectI clip = Scene::childClipRect(*nh, gx, gy);
+        if (testX < static_cast<double>(clip.x) || testY < static_cast<double>(clip.y)
+            || testX >= static_cast<double>(clip.right64()) || testY >= static_cast<double>(clip.bottom64())) {
             return {};
         }
     }
@@ -9968,8 +10134,17 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
     }
     wh->layoutMode = mode;
     wc->layoutScriptId = std::move(cleanedScript);
+    std::vector<ViewId> workspaceViews;
     for (const ViewId vid : m_views.ids()) {
-        if (ViewHot* const vh = m_views.hot(vid); vh && vh->workspace == id && vh->mapped && vh->serverDecorations) {
+        ViewHot* const vh = m_views.hot(vid);
+        if (!vh || vh->workspace != id || !vh->mapped) {
+            continue;
+        }
+        // Placement lays the views out for the new mode, with configures that carry the tiled states. The tiled
+        // states are sent after it.
+        workspaceViews.push_back(vid);
+        holdTiledStates(vid);
+        if (vh->serverDecorations) {
             ++vh->titlebarCacheRevision;
             syncViewDecorations(vid);
         }
@@ -9977,6 +10152,10 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
     if (m_placementObserver.onWorkspaceLayoutModeChanged) {
         m_placementObserver.onWorkspaceLayoutModeChanged(m_placementObserver.userData, id, wh->layoutMode,
                                                          wc->layoutScriptId);
+    }
+    for (const ViewId vid : workspaceViews) {
+        releaseTiledStates(vid);
+        syncViewTiledStates(vid);
     }
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
@@ -10804,13 +10983,35 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
         }
     }
     m_scene.setGeometry(vh->viewRootNode, geometry);
-    if (!oldGeom.isEmpty()) {
-        damageGlobalRect(oldGeom);
-    }
-    damageGlobalRect(geometry);
-    syncViewDecorations(viewId);
+    // The output and the workspaces of the view follow its frame before the configure, because the tiled states of
+    // the configure depend on them. The observers hear of the change after the configure.
+    const OutputId prevOutput = vh->output;
+    bool wsChanged = false;
     if (vh->surface.isValid()) {
-        m_textInputMethod.onSurfaceMoved(vh->surface);
+        if (const OutputId frameOutput = outputForFrame(geometry); frameOutput.isValid()) {
+            vh->output = frameOutput;
+        }
+        wsChanged = reconcileViewOutputWorkspaces(viewId, prevOutput);
+    }
+    if (!oldGeom.isEmpty()) {
+        damageGlobalRect(viewVisualBounds(viewId, oldGeom));
+    }
+    damageGlobalRect(viewVisualBounds(viewId, geometry));
+    {
+        // A size configure follows: it carries the tiled states, so the decorations send no configure before it.
+        bool configureFollows = false;
+        if (const XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr) {
+            const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(tl->xdgSurface);
+            configureFollows =
+                xdg && xdg->initialConfigureSent && (sizeChanged || interactive != tl->resizing || forceConfigure);
+        }
+        if (configureFollows) {
+            holdTiledStates(viewId);
+        }
+        syncViewDecorations(viewId);
+        if (configureFollows) {
+            releaseTiledStates(viewId);
+        }
     }
     if (vh->surface.isValid() && vh->blurNode.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
@@ -10834,22 +11035,8 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     }
 
     if (vh->surface.isValid()) {
-        const OutputId prevOutput = vh->output;
-        updateSurfacePrimaryOutput(vh->surface);
-        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
-            vh->output = sh->committed.primaryOutput;
-        }
-        if (vh->output != prevOutput) {
-            const bool wsChanged =
-                m_suppressWorkspaceReconcile ? false : reconcileViewWorkspacesForOutput(viewId, vh->output);
-            if (wsChanged) {
-                syncViewVisibility(viewId);
-            }
-            m_foreignToplevel.onViewUpdated(viewId);
-            if (wsChanged && m_placementObserver.onViewStateChanged) {
-                m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
-            }
-        }
+        syncSurfaceTreeMoved(vh->surface);
+        notifyViewOutputChange(viewId, prevOutput, wsChanged);
     }
 
     if (oldGeom != geometry && m_placementObserver.onViewGeometryChanged) {
@@ -10878,6 +11065,9 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
         affected.push_back(viewId);
     }
     for (const ViewId member : affected) {
+        // Placement can change the geometry of the view for its new state, with a configure that carries the
+        // tiled states. The tiled states are sent after it.
+        holdTiledStates(member);
         ViewHot* const mvh = m_views.hot(member);
         if (!mvh) {
             continue;
@@ -10898,6 +11088,10 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
                 m_placementObserver.onViewStateChanged(m_placementObserver.userData, member);
             }
         }
+    }
+    for (const ViewId member : affected) {
+        releaseTiledStates(member);
+        syncViewTiledStates(member);
     }
     return true;
 }
@@ -11675,7 +11869,7 @@ bool Compositor::setViewOpacity(ViewId viewId, float opacity)
         }
         m_scene.setOpacity(vh->viewRootNode, effective);
     }
-    const RectI dmg = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+    const RectI dmg = viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds);
     if (!dmg.isEmpty()) {
         damageGlobalRect(dmg);
     }
@@ -11758,7 +11952,7 @@ bool Compositor::setViewAnimationsExcluded(ViewId viewId, bool excluded)
             if (vh->viewRootNode.isValid()) {
                 m_scene.setOpacity(vh->viewRootNode, vh->opacity);
             }
-            const RectI dmg = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+            const RectI dmg = viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds);
             if (!dmg.isEmpty()) {
                 damageGlobalRect(dmg);
             }
@@ -11800,7 +11994,7 @@ bool Compositor::setViewDecorationsExcluded(ViewId viewId, bool excluded)
         return true;
     }
     vh->decorationsExcluded = excluded;
-    const RectI dmg = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+    const RectI dmg = viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds);
     if (!dmg.isEmpty()) {
         damageGlobalRect(dmg);
     }
@@ -12418,11 +12612,59 @@ void Compositor::clampMappedViewsToOutputUsableArea(OutputId outputId)
     }
 }
 
+void Compositor::holdTiledStates(ViewId viewId)
+{
+    m_tiledStatesHeld.push_back(viewId);
+}
+
+void Compositor::releaseTiledStates(ViewId viewId)
+{
+    if (const auto it = std::find(m_tiledStatesHeld.begin(), m_tiledStatesHeld.end(), viewId);
+        it != m_tiledStatesHeld.end()) {
+        m_tiledStatesHeld.erase(it);
+    }
+}
+
+bool Compositor::tiledStatesHeld(ViewId viewId) const noexcept
+{
+    return std::find(m_tiledStatesHeld.cbegin(), m_tiledStatesHeld.cend(), viewId) != m_tiledStatesHeld.cend();
+}
+
+void Compositor::syncAllViewTiledStates()
+{
+    for (const ViewId vid : m_views.ids()) {
+        const ViewHot* const vh = m_views.hot(vid);
+        if (vh && vh->mapped && vh->toplevel.isValid() && !tiledStatesHeld(vid)) {
+            syncViewTiledStates(vid);
+        }
+    }
+}
+
+void Compositor::syncViewTiledStates(ViewId viewId)
+{
+    // The tiled states of the client follow the view, as its decorations do. A change of the tiled state alone
+    // sends a configure of the states. A held view gets them with the configure that follows.
+    if (tiledStatesHeld(viewId)) {
+        return;
+    }
+    const ViewHot* const vh = m_views.hot(viewId);
+    const XdgToplevelHot* const tl = vh && vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    // A client with a queued reset has unmapped: the configure of its next map carries the states.
+    if (vh && vh->mapped && xdg && xdg->initialConfigureSent && xdg->queuedResets == 0
+        && m_xdgShell.wantsTiledStates(vh->toplevel) != tl->lastConfiguredTiled) {
+        (void)m_xdgShell.sendToplevelStateConfigure(vh->toplevel);
+    }
+}
+
 void Compositor::syncViewDecorations(ViewId viewId)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || !vh->viewRootNode.isValid()) {
         return;
+    }
+    if (!tiledStatesHeld(viewId)) {
+        syncViewTiledStates(viewId);
     }
 
     const RectI prevSsdBounds = vh->ssdBounds;
@@ -12521,8 +12763,15 @@ void Compositor::syncViewDecorations(ViewId viewId)
                     m_scene.raiseToTop(sh->containerNode);
                 }
             }
-            const std::array<std::uint16_t, 4> contentRadii =
-                (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]} : radii;
+            // The radii round the corners of the surface. When the window geometry is inset in the surface, the
+            // frame corners are not the surface corners, so the content keeps its own corners.
+            const RectI wg = viewWindowGeometry(*vh);
+            const bool frameIsSurface = wg.isEmpty()
+                || (wg.x == 0 && wg.y == 0 && wg.width == sh->committed.surfaceWidth
+                    && wg.height == sh->committed.surfaceHeight);
+            const std::array<std::uint16_t, 4> contentRadii = !frameIsSurface ? std::array<std::uint16_t, 4>{0, 0, 0, 0}
+                : (tbH > 0) ? std::array<std::uint16_t, 4>{0, 0, radii[2], radii[3]}
+                            : radii;
             m_scene.setCornerRadii(sh->contentNode, contentRadii);
             if (vh->blurNode.isValid()) {
                 m_scene.setCornerRadii(vh->blurNode, contentRadii);
@@ -12994,33 +13243,16 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     }
     m_scene.setGeometry(vh->viewRootNode, geometry);
     if (!oldGeom.isEmpty()) {
-        damageGlobalRect(oldGeom);
+        damageGlobalRect(viewVisualBounds(viewId, oldGeom));
     }
-    damageGlobalRect(geometry);
+    damageGlobalRect(viewVisualBounds(viewId, geometry));
     syncViewDecorations(viewId);
-    if (vh->surface.isValid()) {
-        m_textInputMethod.onSurfaceMoved(vh->surface);
-    }
     if (vh->surface.isValid() && vh->blurNode.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
     }
     if (vh->surface.isValid()) {
-        const OutputId prevOutput = vh->output;
-        updateSurfacePrimaryOutput(vh->surface);
-        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
-            vh->output = sh->committed.primaryOutput;
-        }
-        if (vh->output != prevOutput) {
-            const bool wsChanged =
-                m_suppressWorkspaceReconcile ? false : reconcileViewWorkspacesForOutput(viewId, vh->output);
-            if (wsChanged) {
-                syncViewVisibility(viewId);
-            }
-            m_foreignToplevel.onViewUpdated(viewId);
-            if (wsChanged && m_placementObserver.onViewStateChanged) {
-                m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
-            }
-        }
+        syncSurfaceTreeMoved(vh->surface);
+        syncViewOutputToClientFrame(viewId);
     }
     if (oldGeom != geometry && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, geometry);
@@ -13347,10 +13579,299 @@ void Compositor::setViewContentClipped(ViewHot& vh, bool clipped)
     }
     if (const SurfaceHot* const sh = m_surfaces.hot(vh.surface)) {
         if (clipped) {
+            // The container is at the window geometry position negated, so that the frame is at the view origin.
+            // The clip is the frame: at the window geometry position in the coordinates of the container.
+            const RectI wg = viewWindowGeometry(vh);
             m_scene.setSize(sh->containerNode, vh.geometry.width, vh.geometry.height);
+            m_scene.setClipChildrenRect(
+                sh->containerNode, RectI{wg.x, wg.y, std::max(0, vh.geometry.width), std::max(0, vh.geometry.height)});
+        } else {
+            m_scene.setClipChildren(sh->containerNode, false);
         }
-        m_scene.setClipChildren(sh->containerNode, clipped);
+        // The view blur is outside the container, so it follows the crop on its own.
+        syncSurfaceBackgroundBlur(vh.surface);
     }
+}
+
+RectI Compositor::viewWindowGeometry(const ViewHot& vh) const noexcept
+{
+    const XdgToplevelHot* const tl = vh.toplevel.isValid() ? m_xdgToplevels.hot(vh.toplevel) : nullptr;
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    return xdg ? xdg->effectiveGeometry : RectI{};
+}
+
+RectI Compositor::viewWindowGeometry(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh ? viewWindowGeometry(*vh) : RectI{};
+}
+
+RectI Compositor::viewSurfaceRect(ViewId viewId, const RectI& frame) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const SurfaceHot* const sh = (vh && vh->surface.isValid()) ? m_surfaces.hot(vh->surface) : nullptr;
+    if (!sh) {
+        return {};
+    }
+    const RectI wg = viewWindowGeometry(*vh);
+    return RectI{RectI::clampInt32(static_cast<std::int64_t>(frame.x) - wg.x),
+                 RectI::clampInt32(static_cast<std::int64_t>(frame.y) - wg.y), sh->committed.surfaceWidth,
+                 sh->committed.surfaceHeight};
+}
+
+RectI Compositor::viewVisualBounds(ViewId viewId, const RectI& frame) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return frame;
+    }
+    const XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
+    if (const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr) {
+        const RectI tree = xdg->treeBounds.translated(
+            RectI::clampInt32(static_cast<std::int64_t>(frame.x) - xdg->effectiveGeometry.x),
+            RectI::clampInt32(static_cast<std::int64_t>(frame.y) - xdg->effectiveGeometry.y));
+        return frame.united(tree);
+    }
+    return frame.united(viewSurfaceRect(viewId, frame));
+}
+
+template<typename Visit>
+void Compositor::forEachMappedSubsurface(SurfaceId surfaceId, Visit&& visit) const
+{
+    const SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    if (!sh) {
+        return;
+    }
+    // The container of a surface holds its content node and the containers of its subsurfaces and popups. A walk
+    // of the scene visits only this tree. A subsurface counts when it and every subsurface above it are mapped.
+    const auto addChildren = [&](const auto& self, SurfaceId parent, NodeId parentContainer, std::int64_t originX,
+                                 std::int64_t originY, int depth) -> void {
+        if (depth >= kMaxSubsurfaceDepth) {
+            return;
+        }
+        const NodeHot* const containerHot = m_scene.hot(parentContainer);
+        for (NodeId child = containerHot ? containerHot->firstChild : NodeId{}; child.isValid();) {
+            const NodeHot* const childHot = m_scene.hot(child);
+            if (!childHot) {
+                break;
+            }
+            const NodeId next = childHot->nextSibling;
+            if (childHot->kind == NodeKind::Layer) {
+                SurfaceId childSurface;
+                for (NodeId inner = childHot->firstChild; inner.isValid();) {
+                    const NodeHot* const innerHot = m_scene.hot(inner);
+                    if (!innerHot) {
+                        break;
+                    }
+                    if (innerHot->kind == NodeKind::Surface && innerHot->surface.isValid()) {
+                        childSurface = innerHot->surface;
+                        break;
+                    }
+                    inner = innerHot->nextSibling;
+                }
+                const SurfaceHot* const childSh = m_surfaces.hot(childSurface);
+                const SubsurfaceHot* const sub =
+                    (childSh && childSh->role == SurfaceRole::Subsurface && childSh->committed.mapped)
+                    ? m_subsurfaces.hot(childSh->subsurface)
+                    : nullptr;
+                if (sub && sub->parentSurface == parent && sub->surface == childSurface) {
+                    const std::int64_t childX = originX + sub->x;
+                    const std::int64_t childY = originY + sub->y;
+                    visit(childSurface, *childSh, childX, childY);
+                    self(self, childSurface, childSh->containerNode, childX, childY, depth + 1);
+                }
+            }
+            child = next;
+        }
+    };
+    addChildren(addChildren, surfaceId, sh->containerNode, 0, 0, 0);
+}
+
+RectI Compositor::surfaceTreeBounds(SurfaceId surfaceId) const noexcept
+{
+    const SurfaceHot* const sh = m_surfaces.hot(surfaceId);
+    if (!sh) {
+        return {};
+    }
+    RectI bounds{0, 0, sh->committed.surfaceWidth, sh->committed.surfaceHeight};
+    forEachMappedSubsurface(surfaceId, [&bounds](SurfaceId, const SurfaceHot& childSh, std::int64_t x, std::int64_t y) {
+        bounds = bounds.united(RectI{RectI::clampInt32(x), RectI::clampInt32(y), childSh.committed.surfaceWidth,
+                                     childSh.committed.surfaceHeight});
+    });
+    return bounds;
+}
+
+void Compositor::syncSurfaceTreeMoved(SurfaceId surfaceId)
+{
+    // A surface tree moved: each of its surfaces has new outputs, and a text input popup follows its surface. The
+    // xdg popups of a surface are in its scene tree, so they and their own trees moved too.
+    std::vector<SurfaceId> moved;
+    std::vector<SurfaceId> roots{surfaceId};
+    for (std::size_t i = 0; i < roots.size() && i < m_surfaces.ids().size(); ++i) {
+        const SurfaceId root = roots[i];
+        moved.push_back(root);
+        forEachMappedSubsurface(root, [&moved](SurfaceId child, const SurfaceHot&, std::int64_t, std::int64_t) {
+            moved.push_back(child);
+        });
+        for (const XdgPopupId popupId : m_xdgPopups.ids()) {
+            const XdgPopupHot* const pop = m_xdgPopups.hot(popupId);
+            const XdgSurfaceHot* const parent = pop ? m_xdgSurfaces.hot(pop->parentXdgSurface) : nullptr;
+            const LayerSurfaceHot* const parentLayer = pop ? m_layerSurfaces.hot(pop->parentLayerSurface) : nullptr;
+            const SurfaceHot* const popSh = pop ? m_surfaces.hot(pop->surface) : nullptr;
+            const bool childOfRoot =
+                (parent && parent->surface == root) || (parentLayer && parentLayer->surface == root);
+            if (childOfRoot && popSh && popSh->committed.mapped) {
+                roots.push_back(pop->surface);
+            }
+        }
+    }
+    for (const SurfaceId id : moved) {
+        updateSurfacePrimaryOutput(id);
+        m_textInputMethod.onSurfaceMoved(id);
+    }
+}
+
+bool Compositor::committedFrameFits(const ViewHot& vh) const noexcept
+{
+    const SurfaceHot* const sh = vh.surface.isValid() ? m_surfaces.hot(vh.surface) : nullptr;
+    if (!sh) {
+        return false;
+    }
+    const RectI wg = viewWindowGeometry(vh);
+    const std::int32_t frameW = wg.isEmpty() ? sh->committed.surfaceWidth : wg.width;
+    const std::int32_t frameH = wg.isEmpty() ? sh->committed.surfaceHeight : wg.height;
+    return frameW <= vh.geometry.width && frameH <= vh.geometry.height;
+}
+
+bool Compositor::applyXdgWindowGeometry(XdgSurfaceId xdgSurfaceId)
+{
+    XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(xdgSurfaceId);
+    const SurfaceHot* const sh = xdg ? m_surfaces.hot(xdg->surface) : nullptr;
+    if (!sh) {
+        return false;
+    }
+    // xdg-shell: the window geometry is clamped to the bounds of the surface tree, and a surface with no
+    // window geometry has those bounds as its window geometry.
+    const RectI tree = surfaceTreeBounds(xdg->surface);
+    RectI effective = xdg->windowGeometry ? xdg->windowGeometry->intersected(tree) : tree;
+    if (effective.isEmpty()) {
+        effective = tree;
+    }
+    const bool originChanged = effective.x != xdg->effectiveGeometry.x || effective.y != xdg->effectiveGeometry.y;
+    const bool changed = effective != xdg->effectiveGeometry || tree != xdg->treeBounds;
+    xdg->effectiveGeometry = effective;
+    xdg->treeBounds = tree;
+    if (xdg->toplevel.isValid()) {
+        // The frame is at the view origin, so the surface origin is at the window geometry position negated.
+        m_scene.setPosition(sh->containerNode, RectI::clampInt32(-static_cast<std::int64_t>(effective.x)),
+                            RectI::clampInt32(-static_cast<std::int64_t>(effective.y)));
+    } else if (xdg->popup.isValid()) {
+        syncXdgPopupPosition(xdg->popup);
+    }
+    if (originChanged) {
+        // The surface tree moved with the origin, though the frame stays. A child popup keeps its place in the
+        // parent frame: its position in the parent surface changes, and its place on the outputs does not. The
+        // popups get their positions first, so the outputs of the tree come from the final places. A toplevel that
+        // maps gets its outputs after placement places it.
+        for (const XdgPopupId popupId : m_xdgPopups.ids()) {
+            if (const XdgPopupHot* const pop = m_xdgPopups.hot(popupId); pop && pop->parentXdgSurface == xdgSurfaceId) {
+                syncXdgPopupPosition(popupId);
+            }
+        }
+        const XdgToplevelHot* const tl = xdg->toplevel.isValid() ? m_xdgToplevels.hot(xdg->toplevel) : nullptr;
+        const ViewHot* const vh = tl ? m_views.hot(tl->view) : nullptr;
+        if (!tl || (vh && vh->mapped)) {
+            syncSurfaceTreeMoved(xdg->surface);
+        }
+    }
+    return changed;
+}
+
+SurfaceId Compositor::rootSurfaceOf(SurfaceId surfaceId) const noexcept
+{
+    SurfaceId root = surfaceId;
+    for (int depth = 0; depth < kMaxSubsurfaceDepth; ++depth) {
+        const SurfaceHot* const cur = m_surfaces.hot(root);
+        const SubsurfaceHot* const sub =
+            (cur && cur->subsurface.isValid()) ? m_subsurfaces.hot(cur->subsurface) : nullptr;
+        if (!sub || !sub->parentSurface.isValid() || sub->parentSurface == root) {
+            break;
+        }
+        root = sub->parentSurface;
+    }
+    return root;
+}
+
+void Compositor::refreshTreeWindowGeometry(SurfaceId surfaceId)
+{
+    const SurfaceHot* const rootSh = m_surfaces.hot(rootSurfaceOf(surfaceId));
+    if (!rootSh || !rootSh->committed.mapped || !rootSh->xdgSurface.isValid()) {
+        return;
+    }
+    const XdgSurfaceId xdgId = rootSh->xdgSurface;
+    const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(xdgId);
+    const XdgToplevelHot* const tl = (xdg && xdg->toplevel.isValid()) ? m_xdgToplevels.hot(xdg->toplevel) : nullptr;
+    const ViewId viewId = tl ? tl->view : ViewId{};
+    const ViewHot* const oldVh = viewId.isValid() ? m_views.hot(viewId) : nullptr;
+    const RectI oldVisual = oldVh ? viewVisualBounds(viewId, oldVh->geometry) : RectI{};
+    if (!applyXdgWindowGeometry(xdgId) || !viewId.isValid()) {
+        return;
+    }
+    ViewHot* const vh = m_views.hot(viewId);
+    const XdgSurfaceHot* const applied = m_xdgSurfaces.hot(xdgId);
+    if (!vh || !applied || !vh->mapped) {
+        return;
+    }
+    damageGlobalRect(oldVisual);
+    const SurfaceId rootSurface = vh->surface;
+    if (vh->croppedLateClient) {
+        // The crop keeps the geometry of the layout, and clips at its frame, which moved.
+        setViewContentClipped(*vh, true);
+        damageGlobalRect(viewVisualBounds(viewId, vh->geometry));
+        m_extImageCopyCapture.onViewUpdated(viewId);
+        return;
+    }
+    const RectI oldGeometry = vh->geometry;
+    vh->geometry.width = applied->effectiveGeometry.width;
+    vh->geometry.height = applied->effectiveGeometry.height;
+    m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
+    damageGlobalRect(viewVisualBounds(viewId, vh->geometry));
+    const bool frameChanged = vh->geometry != oldGeometry;
+    if (frameChanged) {
+        syncViewDecorations(viewId);
+    }
+    // The blur node and a toplevel capture follow the frame, which the window geometry moved or resized.
+    syncSurfaceBackgroundBlur(rootSurface);
+    m_extImageCopyCapture.onViewUpdated(viewId);
+    // A subsurface can leave while its client disconnects or the compositor shuts down. Placement hears of the
+    // frame only from a live compositor.
+    if (frameChanged && !m_shuttingDown) {
+        syncViewOutputToClientFrame(viewId);
+    }
+    if (frameChanged && !m_shuttingDown && m_placementObserver.onViewGeometryChanged) {
+        if (const ViewHot* const changed = m_views.hot(viewId)) {
+            m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, changed->geometry);
+        }
+    }
+}
+
+void Compositor::syncXdgPopupPosition(XdgPopupId popupId)
+{
+    const XdgPopupHot* const pop = m_xdgPopups.hot(popupId);
+    const SurfaceHot* const sh = pop ? m_surfaces.hot(pop->surface) : nullptr;
+    if (!sh) {
+        return;
+    }
+    // The positioner places the window geometry of the popup relative to the window geometry of its parent.
+    // A layer surface parent has no window geometry.
+    const XdgSurfaceHot* const own = m_xdgSurfaces.hot(pop->xdgSurface);
+    const XdgSurfaceHot* const parent =
+        pop->parentXdgSurface.isValid() ? m_xdgSurfaces.hot(pop->parentXdgSurface) : nullptr;
+    const std::int64_t x = static_cast<std::int64_t>(pop->geometry.x) + (parent ? parent->effectiveGeometry.x : 0)
+        - (own ? own->effectiveGeometry.x : 0);
+    const std::int64_t y = static_cast<std::int64_t>(pop->geometry.y) + (parent ? parent->effectiveGeometry.y : 0)
+        - (own ? own->effectiveGeometry.y : 0);
+    m_scene.setPosition(sh->containerNode, RectI::clampInt32(x), RectI::clampInt32(y));
 }
 
 void Compositor::cropViewUntilLayoutCompletes(ViewId viewId)
@@ -13404,9 +13925,7 @@ void Compositor::endCropIfContentFits(ViewHot& vh)
     }
     // A commit still in the queue (one that a cancel released) is not drawn yet, so its fit is
     // not known.
-    const SurfaceHot* const sh = vh.surface.isValid() ? m_surfaces.hot(vh.surface) : nullptr;
-    if (sh && m_commitQueues.pendingCount(vh.surface) == 0 && sh->committed.surfaceWidth <= vh.geometry.width
-        && sh->committed.surfaceHeight <= vh.geometry.height) {
+    if (vh.surface.isValid() && m_commitQueues.pendingCount(vh.surface) == 0 && committedFrameFits(vh)) {
         vh.croppedLateClient = false;
         vh.cropExpectedSerial = 0;
         setViewContentClipped(vh, false);
@@ -13438,31 +13957,17 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     m_scene.setGeometry(vh->viewRootNode, targetRect);
     setViewContentClipped(*vh, cropLateClient);
     if (!oldGeom.isEmpty()) {
-        damageGlobalRect(oldGeom);
+        damageGlobalRect(viewVisualBounds(viewId, oldGeom));
     }
-    damageGlobalRect(targetRect);
+    damageGlobalRect(viewVisualBounds(viewId, targetRect));
     syncViewDecorations(viewId);
     if (vh->surface.isValid() && vh->blurNode.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
     }
 
     if (vh->surface.isValid()) {
-        const OutputId prevOutput = vh->output;
-        updateSurfacePrimaryOutput(vh->surface);
-        if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface); sh && sh->committed.primaryOutput.isValid()) {
-            vh->output = sh->committed.primaryOutput;
-        }
-        if (vh->output != prevOutput) {
-            const bool wsChanged =
-                m_suppressWorkspaceReconcile ? false : reconcileViewWorkspacesForOutput(viewId, vh->output);
-            if (wsChanged) {
-                syncViewVisibility(viewId);
-            }
-            m_foreignToplevel.onViewUpdated(viewId);
-            if (wsChanged && m_placementObserver.onViewStateChanged) {
-                m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
-            }
-        }
+        syncSurfaceTreeMoved(vh->surface);
+        syncViewOutputToFrame(viewId);
     }
     if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, targetRect);
@@ -13936,15 +14441,14 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 updateWobblyTargetIfActive(m_interactiveGrab.view, moved);
             }
             if (!oldGeom.isEmpty()) {
-                damageGlobalRect(oldGeom);
+                damageGlobalRect(viewVisualBounds(m_interactiveGrab.view, oldGeom));
             }
-            damageGlobalRect(moved);
+            damageGlobalRect(viewVisualBounds(m_interactiveGrab.view, moved));
             syncViewDecorations(m_interactiveGrab.view);
             if (vh->surface.isValid()) {
-                updateSurfacePrimaryOutput(vh->surface);
-                if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface);
-                    sh && sh->committed.primaryOutput.isValid()) {
-                    vh->output = sh->committed.primaryOutput;
+                syncSurfaceTreeMoved(vh->surface);
+                if (const OutputId frameOutput = outputForFrame(vh->geometry); frameOutput.isValid()) {
+                    vh->output = frameOutput;
                 }
             }
             if (m_placementObserver.onViewGeometryChanged) {
@@ -14184,7 +14688,11 @@ bool Compositor::syncToplevelDialogFloating(XdgToplevelId toplevelId)
                 syncSurfaceBackgroundBlur(vh->surface);
             }
             ++vh->titlebarCacheRevision;
+            // Placement places the view for its new state, with a configure that carries the tiled states. The
+            // next frame sends them when no configure does.
+            holdTiledStates(tl->view);
             syncViewDecorations(tl->view);
+            releaseTiledStates(tl->view);
             return true;
         }
         return false;
@@ -14197,7 +14705,11 @@ bool Compositor::syncToplevelDialogFloating(XdgToplevelId toplevelId)
                 syncSurfaceBackgroundBlur(vh->surface);
             }
             ++vh->titlebarCacheRevision;
+            // Placement places the view for its new state, with a configure that carries the tiled states. The
+            // next frame sends them when no configure does.
+            holdTiledStates(tl->view);
             syncViewDecorations(tl->view);
+            releaseTiledStates(tl->view);
             return true;
         }
     }
@@ -14215,13 +14727,18 @@ void Compositor::setToplevelParent(XdgToplevelId childToplevel, XdgToplevelId pa
     }
     tl->parent = parentToplevel;
     tl->foreignParent = {};
+    // Placement places the view for its new state, with a configure that carries the tiled states.
+    const ViewId view = tl->view;
+    holdTiledStates(view);
     (void)syncToplevelDialogFloating(childToplevel);
-    if (tl->view.isValid()) {
-        m_foreignToplevel.onViewUpdated(tl->view);
+    if (view.isValid()) {
+        m_foreignToplevel.onViewUpdated(view);
     }
     if (m_placementObserver.onViewStateChanged) {
-        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, view);
     }
+    releaseTiledStates(view);
+    syncViewTiledStates(view);
 }
 
 void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
@@ -14232,12 +14749,16 @@ void Compositor::setToplevelDialog(XdgToplevelId toplevelId, bool isDialog)
     }
     bool changed = (tl->isDialog != isDialog);
     tl->isDialog = isDialog;
+    const ViewId view = tl->view;
+    holdTiledStates(view);
     if (syncToplevelDialogFloating(toplevelId)) {
         changed = true;
     }
     if (changed && m_placementObserver.onViewStateChanged) {
-        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, view);
     }
+    releaseTiledStates(view);
+    syncViewTiledStates(view);
 }
 
 void Compositor::setToplevelModal(XdgToplevelId toplevelId, bool isModal)
@@ -14247,10 +14768,14 @@ void Compositor::setToplevelModal(XdgToplevelId toplevelId, bool isModal)
         return;
     }
     tl->isModal = isModal;
+    const ViewId view = tl->view;
+    holdTiledStates(view);
     (void)syncToplevelDialogFloating(toplevelId);
     if (m_placementObserver.onViewStateChanged) {
-        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, view);
     }
+    releaseTiledStates(view);
+    syncViewTiledStates(view);
 }
 
 void Compositor::setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon)
@@ -14278,13 +14803,18 @@ void Compositor::setForeignParent(XdgToplevelId childToplevel, XdgToplevelId par
     }
     tl->parent = {};
     tl->foreignParent = parentToplevel;
+    // Placement places the view for its new state, with a configure that carries the tiled states.
+    const ViewId view = tl->view;
+    holdTiledStates(view);
     (void)syncToplevelDialogFloating(childToplevel);
-    if (tl->view.isValid()) {
-        m_foreignToplevel.onViewUpdated(tl->view);
+    if (view.isValid()) {
+        m_foreignToplevel.onViewUpdated(view);
     }
     if (m_placementObserver.onViewStateChanged) {
-        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, view);
     }
+    releaseTiledStates(view);
+    syncViewTiledStates(view);
 }
 
 void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId expectedParent)
@@ -14294,13 +14824,18 @@ void Compositor::clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId e
         return;
     }
     tl->foreignParent = {};
+    // Placement places the view for its new state, with a configure that carries the tiled states.
+    const ViewId view = tl->view;
+    holdTiledStates(view);
     (void)syncToplevelDialogFloating(childToplevel);
-    if (tl->view.isValid()) {
-        m_foreignToplevel.onViewUpdated(tl->view);
+    if (view.isValid()) {
+        m_foreignToplevel.onViewUpdated(view);
     }
     if (m_placementObserver.onViewStateChanged) {
-        m_placementObserver.onViewStateChanged(m_placementObserver.userData, tl->view);
+        m_placementObserver.onViewStateChanged(m_placementObserver.userData, view);
     }
+    releaseTiledStates(view);
+    syncViewTiledStates(view);
 }
 
 // ── Phase 7a: Scene Layers, Layer Shell, Session Lock & Idle ─────────────────
@@ -14636,7 +15171,7 @@ bool Compositor::attachPopupToLayerSurface(XdgPopupId popupId, LayerSurfaceId la
         return false;
     }
     pop->parentLayerSurface = layerId;
-    m_scene.setPosition(popSurf->containerNode, pop->geometry.x, pop->geometry.y);
+    syncXdgPopupPosition(popupId);
     return true;
 }
 

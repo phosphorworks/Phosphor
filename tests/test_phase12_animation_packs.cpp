@@ -4,6 +4,7 @@
 #include <backend/HeadlessBackend.h>
 #include <core/Compositor.h>
 #include <core/Effects.h>
+#include <core/FramePlan.h>
 #include <gpu/AnimationPackController.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/MotionRuntime.h>
@@ -217,7 +218,8 @@ struct ShmWindow
     {
     }
 
-    bool createAndMap(ShmClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t argb)
+    bool createAndMap(ShmClient& client, Compositor& comp, std::int32_t w, std::int32_t h, std::uint32_t argb,
+                      const RectI& windowGeometry = RectI{})
     {
         surface = wl_compositor_create_surface(client.compositor);
         xdgSurface = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
@@ -250,6 +252,10 @@ struct ShmWindow
         pool = wl_shm_create_pool(client.shm, fd, static_cast<std::int32_t>(mappedBytes));
         ::close(fd);
         buffer = wl_shm_pool_create_buffer(pool, 0, w, h, static_cast<std::int32_t>(stride), WL_SHM_FORMAT_ARGB8888);
+        if (!windowGeometry.isEmpty()) {
+            xdg_surface_set_window_geometry(xdgSurface, windowGeometry.x, windowGeometry.y, windowGeometry.width,
+                                            windowGeometry.height);
+        }
         wl_surface_attach(surface, buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, w, h);
         wl_surface_commit(surface);
@@ -705,6 +711,99 @@ private Q_SLOTS:
         comp.startGeometryMorph(vid, RectI{30, 40, 100, 80}, RectI{30, 40, 160, 80}, LayoutCrossfadeKind::LayoutSwitch);
         QVERIFY(comp.activeLayoutCrossfadeForView(vid) == nullptr);
         comp.endInteractiveGrab(false);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    // A window with client-side shadows sets its window geometry inside its buffer. A pack that draws the surface
+    // covers the whole surface, and its anchor is the frame inside the surface texture.
+    void geometryMorphPackCoversClientShadows()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 240)}),
+                          "phosphor-p12-morph-shadows"));
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, 320, 240);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        // Shadows of a different size on each side.
+        constexpr std::int32_t kLeft = 8;
+        constexpr std::int32_t kTop = 4;
+        constexpr std::int32_t kRight = 12;
+        constexpr std::int32_t kBottom = 16;
+        constexpr std::int32_t kFrameW = 100;
+        constexpr std::int32_t kFrameH = 80;
+        constexpr std::int32_t kSurfaceW = kLeft + kFrameW + kRight;
+        constexpr std::int32_t kSurfaceH = kTop + kFrameH + kBottom;
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(
+            win.createAndMap(client, comp, kSurfaceW, kSurfaceH, 0xFF20D840u, RectI{kLeft, kTop, kFrameW, kFrameH}));
+        const ViewId vid = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{20, 80, kFrameW, kFrameH}, false, true, true));
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+
+        QVERIFY(controller.requestBakePack(QStringLiteral("window-morph")) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 240;
+        comp.setEffectsConfig(cfg);
+        clearPack(motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch);
+        QVERIFY(comp.setViewGeometry(vid, RectI{180, 80, kFrameW, kFrameH}, false, true, false));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        advanceSim(comp, simNs, 90);
+
+        OutputDamageRing::DamageList fullDmg;
+        fullDmg.add(RectI{0, 0, 320, 240});
+        OutputFramePlan plan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             comp.frameArena(), plan);
+        controller.augmentOutputPlan(comp, plan);
+        QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
+        const CustomShaderDrawData& cd = plan.customShaderDraws.front();
+        const std::array<float, 4> expected{static_cast<float>(kLeft) / kSurfaceW, static_cast<float>(kTop) / kSurfaceH,
+                                            static_cast<float>(kFrameW) / kSurfaceW,
+                                            static_cast<float>(kFrameH) / kSurfaceH};
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            QVERIFY2(std::abs(cd.anchorRectInTexture[i] - expected[i]) < 1e-5f,
+                     qPrintable(QStringLiteral("anchorRectInTexture[%1] is %2, expected %3")
+                                    .arg(i)
+                                    .arg(cd.anchorRectInTexture[i])
+                                    .arg(expected[i])));
+        }
+        QCOMPARE(cd.anchorSize[0], static_cast<float>(kFrameW));
+        QCOMPARE(cd.anchorSize[1], static_cast<float>(kFrameH));
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 

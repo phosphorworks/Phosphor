@@ -8,6 +8,7 @@
 #include <wayland-server-protocol.h>
 
 #include <algorithm>
+#include <limits>
 #include <cmath>
 
 namespace Phosphor {
@@ -393,7 +394,8 @@ bool Compositor::captureViewComposite(ViewId viewId, SnapshotCaptureFlags flags,
         }
         outResult.textureId = texId;
         outResult.frameRect = vh->geometry;
-        outResult.canvasRect = vh->geometry;
+        // The snapshot is the texture of the main surface, which holds the client-side shadows around the frame.
+        outResult.canvasRect = viewSurfaceRect(viewId, vh->geometry);
         outResult.isComposite = false;
         if (vh->surface.isValid()) {
             if (const SurfaceHot* const sh = m_surfaces.hot(vh->surface)) {
@@ -835,7 +837,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             syncBuiltInViewTransformers(deadView);
             continue;
         }
-        const RectI baseBounds = vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds);
+        const RectI baseBounds = viewVisualBounds(it->view, vh->geometry).united(vh->ssdBounds);
         const RectI prevBounds = transformViewBounds(baseBounds, vh->geometry, *it);
         float evalProgress = 0.0f;
         bool evalActive = false;
@@ -907,15 +909,16 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
             it = m_layoutCrossfades.erase(it);
             continue;
         }
-        const RectI prevRect = it->interpolatedRect();
+        const RectI prevRect = it->interpolatedCanvasRect();
         float evalProgress = 0.0f;
         bool evalActive = false;
         const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
             ? it->applyProgress(evalProgress, evalActive)
             : it->step(nowNs);
-        const RectI curRect = it->interpolatedRect();
+        const RectI curRect = it->interpolatedCanvasRect();
         damageGlobalRect(prevRect);
         damageGlobalRect(curRect);
+        damageGlobalRect(viewVisualBounds(it->view, vh->geometry));
         if (!vh->ssdBounds.isEmpty()) {
             damageGlobalRect(vh->ssdBounds);
         }
@@ -1017,7 +1020,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         const bool running = stepMotionTrack(it->motionTrackId, evalProgress, evalActive)
             ? it->applyProgress(evalProgress, evalActive)
             : it->step(nowNs);
-        damageGlobalRect(vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds));
+        damageGlobalRect(viewVisualBounds(it->incomingView, vh->geometry).united(vh->ssdBounds));
         if (!running) {
             destroyMotionTrack(it->motionTrackId);
             if (it->oldSnapshotTextureId != 0 && m_snapshotHooks.onReleaseSnapshot) {
@@ -1238,7 +1241,7 @@ void Compositor::startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs
     m_transform2Ds.push_back(tr);
     syncBuiltInViewTransformers(viewId);
     if (vh) {
-        damageGlobalRect(vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds));
+        damageGlobalRect(viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds));
     }
 }
 
@@ -1282,9 +1285,24 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         vh->snapshotNode = m_scene.createNode(NodeKind::Snapshot, vh->viewRootNode, "layout-snapshot");
         m_scene.setView(vh->snapshotNode, viewId);
     }
+    // The snapshot holds its whole canvas (client shadows, server decorations), so it keeps the same insets
+    // around the frame while the frame morphs. The texture covers the canvas only, so the node does too.
+    const RectI capFrame = cap.frameRect.isEmpty() ? oldGeom : cap.frameRect;
+    const RectI capCanvas = cap.canvasRect.isEmpty() ? capFrame : cap.canvasRect;
+    const auto inset = [](std::int64_t v) noexcept {
+        return static_cast<std::int32_t>(std::clamp<std::int64_t>(v, std::numeric_limits<std::int32_t>::min(),
+                                                                  std::numeric_limits<std::int32_t>::max()));
+    };
+    const std::int32_t canvasLeft = inset(static_cast<std::int64_t>(capFrame.x) - capCanvas.x);
+    const std::int32_t canvasTop = inset(static_cast<std::int64_t>(capFrame.y) - capCanvas.y);
+    const std::int32_t canvasRight = inset(capCanvas.right64() - capFrame.right64());
+    const std::int32_t canvasBottom = inset(capCanvas.bottom64() - capFrame.bottom64());
+    const std::int64_t snapX = static_cast<std::int64_t>(oldGeom.x) - newGeom.x;
+    const std::int64_t snapY = static_cast<std::int64_t>(oldGeom.y) - newGeom.y;
     m_scene.setExternalTextureId(vh->snapshotNode, snapTexId);
     m_scene.setGeometry(vh->snapshotNode,
-                        RectI{oldGeom.x - newGeom.x, oldGeom.y - newGeom.y, oldGeom.width, oldGeom.height});
+                        RectI::fromEdges(snapX - canvasLeft, snapY - canvasTop, snapX + oldGeom.width + canvasRight,
+                                         snapY + oldGeom.height + canvasBottom));
     m_scene.setOpacity(vh->snapshotNode, 1.0f);
     m_scene.setEnabled(vh->snapshotNode, true);
 
@@ -1303,6 +1321,10 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     cf.kind = kind;
     cf.fromRect = oldGeom;
     cf.toRect = newGeom;
+    cf.canvasLeft = canvasLeft;
+    cf.canvasTop = canvasTop;
+    cf.canvasRight = canvasRight;
+    cf.canvasBottom = canvasBottom;
     cf.snapshotTextureId = snapTexId;
     cf.oldWindowOpacity = 1.0f;
     cf.legSeed = nextLegSeed();
@@ -1333,7 +1355,7 @@ void Compositor::cancelLayoutCrossfade(ViewId viewId)
                     }
                 }
             }
-            damageGlobalRect(it->interpolatedRect());
+            damageGlobalRect(it->interpolatedCanvasRect());
             it = m_layoutCrossfades.erase(it);
         } else {
             ++it;
@@ -1362,16 +1384,42 @@ void Compositor::beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double
         if (mesh.view == viewId) {
             mesh.stiffness = m_effectsConfig.wobblyStiffness;
             mesh.drag = m_effectsConfig.wobblyDrag;
-            mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
+            mesh.beginGrab(wobblyMeshRect(viewId, vh->geometry), pointerX, pointerY, nowNs);
             syncBuiltInViewTransformers(viewId);
             return;
         }
     }
+    const RectI meshRect = wobblyMeshRect(viewId, vh->geometry);
     WobblyMesh mesh;
-    mesh.init(viewId, vh->geometry, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
-    mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
+    mesh.init(viewId, meshRect, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
+    mesh.beginGrab(meshRect, pointerX, pointerY, nowNs);
     m_wobblyMeshes.push_back(mesh);
     syncBuiltInViewTransformers(viewId);
+}
+
+RectI Compositor::viewSurfaceTextureRect(ViewId viewId, const RectI& frame) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const SurfaceHot* const sh = (vh && vh->surface.isValid()) ? m_surfaces.hot(vh->surface) : nullptr;
+    // A crop draws only the frame of the surface.
+    if (!sh || vh->croppedLateClient) {
+        return {};
+    }
+    const RectI wg = viewWindowGeometry(*vh);
+    const RectI surfaceLocal{0, 0, sh->committed.surfaceWidth, sh->committed.surfaceHeight};
+    // The surface texture covers the surface rect, which differs from the frame: client shadows make it larger,
+    // and subsurfaces that make the frame larger leave it smaller.
+    if (wg.isEmpty() || wg == surfaceLocal) {
+        return {};
+    }
+    return viewSurfaceRect(viewId, frame);
+}
+
+RectI Compositor::wobblyMeshRect(ViewId viewId, const RectI& frame) const noexcept
+{
+    // The mesh warps the whole surface texture, so it spans the surface rect when that differs from the frame.
+    const RectI surfaceRect = viewSurfaceTextureRect(viewId, frame);
+    return surfaceRect.isEmpty() ? frame : surfaceRect;
 }
 
 void Compositor::updateWobblyTargetIfActive(ViewId viewId, const RectI& newGeom)
@@ -1379,7 +1427,7 @@ void Compositor::updateWobblyTargetIfActive(ViewId viewId, const RectI& newGeom)
     for (WobblyMesh& mesh : m_wobblyMeshes) {
         if (mesh.view == viewId) {
             const RectI oldBounds = mesh.boundingBox();
-            mesh.updateTarget(newGeom);
+            mesh.updateTarget(wobblyMeshRect(viewId, newGeom));
             damageGlobalRect(oldBounds);
             damageGlobalRect(mesh.boundingBox());
             return;
@@ -1578,9 +1626,8 @@ void Compositor::setViewTransform3D(ViewId viewId, const Transform3DState& state
         return;
     }
     const ViewHot* const vh = m_views.hot(viewId);
-    const RectI baseBounds = (vh && !vh->geometry.isEmpty())
-        ? (vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds))
-        : RectI{};
+    const RectI baseBounds =
+        (vh && !vh->geometry.isEmpty()) ? (viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds)) : RectI{};
     const RectI oldBounds = [&]() noexcept -> RectI {
         if (!vh || baseBounds.isEmpty()) {
             return {};
@@ -1623,9 +1670,8 @@ void Compositor::clearViewTransform3D(ViewId viewId)
         return;
     }
     const ViewHot* const vh = m_views.hot(viewId);
-    const RectI baseBounds = (vh && !vh->geometry.isEmpty())
-        ? (vh->ssdBounds.isEmpty() ? vh->geometry : vh->geometry.united(vh->ssdBounds))
-        : RectI{};
+    const RectI baseBounds =
+        (vh && !vh->geometry.isEmpty()) ? (viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds)) : RectI{};
     for (const Transform3DState& tr : m_transform3Ds) {
         if (tr.view == viewId && vh && !baseBounds.isEmpty()) {
             damageGlobalRect(tr.projectedBounds(vh->geometry, baseBounds));
@@ -1922,15 +1968,16 @@ void Compositor::beginHeldMove(ViewId viewId, double pointerX, double pointerY)
         if (mesh.view == viewId) {
             mesh.stiffness = m_effectsConfig.wobblyStiffness;
             mesh.drag = m_effectsConfig.wobblyDrag;
-            mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
+            mesh.beginGrab(wobblyMeshRect(viewId, vh->geometry), pointerX, pointerY, nowNs);
             foundMesh = true;
             break;
         }
     }
     if (!foundMesh) {
+        const RectI meshRect = wobblyMeshRect(viewId, vh->geometry);
         WobblyMesh mesh;
-        mesh.init(viewId, vh->geometry, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
-        mesh.beginGrab(vh->geometry, pointerX, pointerY, nowNs);
+        mesh.init(viewId, meshRect, m_effectsConfig.wobblyStiffness, m_effectsConfig.wobblyDrag);
+        mesh.beginGrab(meshRect, pointerX, pointerY, nowNs);
         m_wobblyMeshes.push_back(mesh);
     }
     syncBuiltInViewTransformers(viewId);
@@ -2248,7 +2295,8 @@ bool Compositor::setViewShaded(ViewId viewId, bool shaded)
         return true;
     }
 
-    const RectI oldGeom = vh->geometry;
+    // The surface (with any client shadows outside the frame) appears or disappears.
+    const RectI oldGeom = viewVisualBounds(viewId, vh->geometry);
     const RectI oldSsd = vh->ssdBounds;
     vh->shaded = shaded;
     if (shaded) {
@@ -3327,8 +3375,25 @@ void Compositor::syncSurfaceBackgroundBlur(SurfaceId surfaceId)
         return;
     }
 
-    const RectI blurLocal =
-        (wantsBlur && !vh->shaded) ? computeBlurLocalRect(vh->geometry.width, vh->geometry.height) : RectI{};
+    // The blur node is in the view root, where the frame (the window geometry) is at the origin. A client blur
+    // region is surface-local and can reach the shadows outside the frame. With no region the frame is blurred, and
+    // a crop clips the blur at the frame as it clips the content.
+    RectI blurLocal;
+    if (wantsBlur && !vh->shaded) {
+        const RectI frameLocal{0, 0, std::max(0, vh->geometry.width), std::max(0, vh->geometry.height)};
+        if (sc && !sc->committedRegions.blurRegion.isEmpty()) {
+            const RectI windowGeometry = viewWindowGeometry(vid);
+            const RectI region = computeBlurLocalRect(sh->committed.surfaceWidth, sh->committed.surfaceHeight);
+            blurLocal = RectI::fromEdges(static_cast<std::int64_t>(region.x) - windowGeometry.x,
+                                         static_cast<std::int64_t>(region.y) - windowGeometry.y,
+                                         region.right64() - windowGeometry.x, region.bottom64() - windowGeometry.y);
+            if (vh->croppedLateClient) {
+                blurLocal = blurLocal.intersected(frameLocal);
+            }
+        } else {
+            blurLocal = frameLocal;
+        }
+    }
     if (!wantsBlur || vh->shaded || blurLocal.isEmpty()) {
         disableBlurAndDamage(vh->blurNode);
         syncBuiltInViewTransformers(vid);
@@ -4281,6 +4346,35 @@ bool Compositor::hitTestPortalMirror(double globalX, double globalY, std::uint64
     return false;
 }
 
+void Compositor::cropSurfaceQuadToFrame(QuadDrawItem& item, const ViewHot& vh, const SurfaceHot& sh) const noexcept
+{
+    // A copy of the window shows its frame: the window geometry inside the surface, without the client shadows.
+    // srcUv is a fraction of the surface, so the frame is a fraction of it.
+    if (item.op != DrawOpKind::TexturedSurface || sh.committed.surfaceWidth <= 0 || sh.committed.surfaceHeight <= 0) {
+        return;
+    }
+    const RectI wg = viewWindowGeometry(vh);
+    const RectI surfaceLocal{0, 0, sh.committed.surfaceWidth, sh.committed.surfaceHeight};
+    if (wg.isEmpty() || wg == surfaceLocal) {
+        return;
+    }
+    // A frame that lies outside the main surface (on a subsurface) has no part of this texture to show.
+    const RectI frame = wg.intersected(surfaceLocal);
+    if (frame.isEmpty()) {
+        return;
+    }
+    const float invW = 1.0f / static_cast<float>(surfaceLocal.width);
+    const float invH = 1.0f / static_cast<float>(surfaceLocal.height);
+    const float f0 = static_cast<float>(frame.x) * invW;
+    const float f1 = static_cast<float>(frame.y) * invH;
+    const float f2 = static_cast<float>(frame.right64()) * invW;
+    const float f3 = static_cast<float>(frame.bottom64()) * invH;
+    const std::array<float, 4> uv = item.srcUv;
+    const float uSpan = uv[2] - uv[0];
+    const float vSpan = uv[3] - uv[1];
+    item.srcUv = {uv[0] + f0 * uSpan, uv[1] + f1 * vSpan, uv[0] + f2 * uSpan, uv[1] + f3 * vSpan};
+}
+
 void Compositor::appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
                                          std::pmr::vector<QuadDrawItem>& outDraws) const
 {
@@ -4334,6 +4428,7 @@ void Compositor::appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
         surfItem.opacity = pm.opacity;
         surfItem.opaque = false;
         if (populateSurfaceQuadDrawItem(surfItem, vh->surface, *sh)) {
+            cropSurfaceQuadToFrame(surfItem, *vh, *sh);
             outDraws.push_back(surfItem);
         }
 
@@ -5006,6 +5101,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                         thumb.opacity = 0.88f;
                         thumb.opaque = false;
                         if (populateSurfaceQuadDrawItem(thumb, dvh->surface, *dsh)) {
+                            cropSurfaceQuadToFrame(thumb, *dvh, *dsh);
                             outPass.draws.push_back(thumb);
                         }
                     }

@@ -282,7 +282,14 @@ struct XdgSurfaceHot
     std::uint32_t queuedResets = 0;
     std::uint32_t lastSentSerial = 0;
     std::uint32_t lastAckedSerial = 0;
+    /// The geometry that set_window_geometry gave, applied by a commit. Once set, it stays set.
     std::optional<RectI> windowGeometry;
+    /// The window geometry in effect, in surface-local coordinates: windowGeometry clamped to treeBounds, or
+    /// treeBounds when the client set none. It is the frame of the window, and it moves the surface origin
+    /// to its position negated. Each commit of a mapped surface sets it.
+    RectI effectiveGeometry;
+    /// The bounds of the surface and its mapped subsurfaces in surface-local coordinates, at the last commit.
+    RectI treeBounds;
 };
 
 struct XdgSurfaceCold
@@ -309,6 +316,8 @@ struct XdgToplevelHot
     bool activated = false;
     bool resizing = false;
     bool lastConfiguredResizing = false;
+    /// The tiled states (all four edges) were in the last configure.
+    bool lastConfiguredTiled = false;
     bool isDialog = false;
     bool isModal = false;
     bool autoFloatedByDialog = false;
@@ -1909,6 +1918,9 @@ public:
     /// Returns true when it sent a configure with the new size of an unmapped maximized view.
     bool setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
+    /// Sends a configure to each mapped toplevel whose tiled states differ from its last configure. Placement calls
+    /// it when it tiles or untiles views, and each frame calls it.
+    void syncAllViewTiledStates();
     [[nodiscard]] ExclusiveInsets viewDecorationInsets(ViewId viewId) const noexcept;
     /// The insets the server-side decoration of @p viewId has as a tile (tiled, not maximized,
     /// not fullscreen), whatever its state now. A layout of tiles sizes each slot with them, so
@@ -1917,6 +1929,21 @@ public:
     [[nodiscard]] RectI contentToFrameGeometry(ViewId viewId, const RectI& contentGeometry) const noexcept;
     [[nodiscard]] RectI frameToContentGeometry(ViewId viewId, const RectI& frameGeometry) const noexcept;
     [[nodiscard]] RectI viewFrameGeometry(ViewId viewId) const noexcept;
+    /// The xdg window geometry in effect for @p viewId, in surface-local coordinates. The frame of the view
+    /// (ViewHot::geometry) holds this rectangle of the surface tree. Empty for a view with no xdg surface or
+    /// no commit yet: its surface origin is the origin of its frame.
+    [[nodiscard]] RectI viewWindowGeometry(ViewId viewId) const noexcept;
+    /// The global rectangle of the main surface of @p viewId when its frame is at @p frame.
+    [[nodiscard]] RectI viewSurfaceRect(ViewId viewId, const RectI& frame) const noexcept;
+    /// The global rectangle that the view draws when its frame is at @p frame: the frame and the surface tree
+    /// around it (client-side shadows), without the server-side decoration.
+    [[nodiscard]] RectI viewVisualBounds(ViewId viewId, const RectI& frame) const noexcept;
+    /// The bounds of @p surfaceId and its mapped subsurfaces, in its surface-local coordinates.
+    [[nodiscard]] RectI surfaceTreeBounds(SurfaceId surfaceId) const noexcept;
+    /// The surface rect of @p viewId for the frame @p frame when it differs from the frame (client shadows, or
+    /// subsurfaces that make the frame larger) and no crop is active, else an empty rect. A draw of the whole
+    /// surface texture covers this rect.
+    [[nodiscard]] RectI viewSurfaceTextureRect(ViewId viewId, const RectI& frame) const noexcept;
     [[nodiscard]] RectI clampContentGeometryToUsableArea(ViewId viewId, const RectI& contentGeometry,
                                                          const RectI& usableArea) const noexcept;
     [[nodiscard]] DecorationHitPart hitTestDecoration(double globalX, double globalY, ViewId& outView) const noexcept;
@@ -2734,6 +2761,54 @@ private:
     /// Moves the view to the output and to a workspace of that output. Returns true when the workspace changed.
     bool assignViewOutput(ViewId viewId, OutputId outputId);
     void setViewContentClipped(ViewHot& vh, bool clipped);
+    /// True when the frame of the committed content of @p vh fits its geometry. The frame is the window
+    /// geometry of an xdg surface, else the surface.
+    [[nodiscard]] bool committedFrameFits(const ViewHot& vh) const noexcept;
+    [[nodiscard]] RectI viewWindowGeometry(const ViewHot& vh) const noexcept;
+    /// Applies the window geometry of a commit of @p xdgSurfaceId: the effective geometry, the surface origin
+    /// of a toplevel, and the position of a popup and of the popups that it parents. Returns true when the
+    /// effective geometry or the bounds of the surface tree changed.
+    bool applyXdgWindowGeometry(XdgSurfaceId xdgSurfaceId);
+    /// Applies the window geometry of the xdg surface at the root of the tree of @p surfaceId, and the frame size
+    /// of its view, after a change of a subsurface in that tree.
+    void refreshTreeWindowGeometry(SurfaceId surfaceId);
+    /// The surface at the root of the subsurface tree of @p surfaceId.
+    [[nodiscard]] SurfaceId rootSurfaceOf(SurfaceId surfaceId) const noexcept;
+    /// The enabled output with the largest part of a view frame, or an invalid id when no output has a part.
+    [[nodiscard]] OutputId outputForFrame(const RectI& frame) const noexcept;
+    /// Sets the output of a view to the output with the most of its frame, and moves it to the workspaces of that
+    /// output when it changed.
+    void syncViewOutputToFrame(ViewId viewId);
+    /// syncViewOutputToFrame() for a frame that the client sized. A tiled, maximized or fullscreen view keeps its
+    /// output while a part of its frame is on it.
+    void syncViewOutputToClientFrame(ViewId viewId);
+    /// Reconciles the workspaces of a view whose output changed from @p prevOutput to its frame's output.
+    void finishViewOutputChange(ViewId viewId, OutputId prevOutput);
+    /// The first step of finishViewOutputChange(): moves the view to the workspaces of its new output. Returns
+    /// whether its workspaces changed.
+    bool reconcileViewOutputWorkspaces(ViewId viewId, OutputId prevOutput);
+    /// The second step of finishViewOutputChange(): tells the observers that the output of the view changed.
+    void notifyViewOutputChange(ViewId viewId, OutputId prevOutput, bool wsChanged);
+    /// Calls @p visit(surface, hot, x, y) for each mapped subsurface in the tree of @p surfaceId, with its position
+    /// relative to that surface. Defined in compositor.cpp, the only file that calls it.
+    template<typename Visit>
+    void forEachMappedSubsurface(SurfaceId surfaceId, Visit&& visit) const;
+    /// The surface tree of @p surfaceId moved: updates the outputs and text input popups of all its surfaces.
+    void syncSurfaceTreeMoved(SurfaceId surfaceId);
+    /// Sends a configure when the tiled states that the client last got differ from those of its view.
+    void syncViewTiledStates(ViewId viewId);
+    /// Holds the tiled-state send of a view while a configure that carries the states follows in the same call.
+    /// Each hold needs one release, and a view can be held more than once (see m_tiledStatesHeld).
+    void holdTiledStates(ViewId viewId);
+    void releaseTiledStates(ViewId viewId);
+    [[nodiscard]] bool tiledStatesHeld(ViewId viewId) const noexcept;
+    /// The rest rectangle of the wobbly mesh of @p viewId for the frame @p frame (global logical).
+    [[nodiscard]] RectI wobblyMeshRect(ViewId viewId, const RectI& frame) const noexcept;
+    /// Narrows the source of @p item, a draw of the whole surface of @p vh, to the frame (the window geometry).
+    void cropSurfaceQuadToFrame(QuadDrawItem& item, const ViewHot& vh, const SurfaceHot& sh) const noexcept;
+    /// Places the surface of @p popupId so that its window geometry is at the position of the positioner,
+    /// which is relative to the window geometry of its parent.
+    void syncXdgPopupPosition(XdgPopupId popupId);
     /// End the crop of @p vh when no commit of its surface is queued and the committed content
     /// fits its geometry. Otherwise the crop stays and clips to the geometry as it is now.
     void endCropIfContentFits(ViewHot& vh);
@@ -2884,6 +2959,9 @@ private:
     NodeId m_lockBackdropContainer;
     bool m_sessionLocked = false;
     bool m_shuttingDown = false;
+    /// Views that get no tiled-state configure yet, because a configure that carries the states follows in the same
+    /// call. A view can be held more than once (nested calls).
+    std::vector<ViewId> m_tiledStatesHeld;
 
     std::unordered_map<wl_resource*, BufferId> m_bufferResourceMap;
     std::unordered_map<BufferId, std::unique_ptr<BufferDestroyNode>> m_bufferDestroyNodes;
