@@ -17,6 +17,9 @@
 
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+#include "pointer-warp-v1-client-protocol.h"
+#endif
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
@@ -109,6 +112,9 @@ struct TestShmSurface
     wl_shm* shm = nullptr;
     wl_seat* seat = nullptr;
     wl_pointer* pointer = nullptr;
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+    wp_pointer_warp_v1* warpMgr = nullptr;
+#endif
     xdg_wm_base* wmBase = nullptr;
     wl_surface* surface = nullptr;
     xdg_surface* xdgSurface = nullptr;
@@ -232,6 +238,11 @@ struct TestShmSurface
                 static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(version, 2u)));
             static constexpr xdg_wm_base_listener kWmListener{&TestShmSurface::onWmBasePing};
             xdg_wm_base_add_listener(self->wmBase, &kWmListener, self);
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+        } else if (std::strcmp(iface, wp_pointer_warp_v1_interface.name) == 0) {
+            self->warpMgr = static_cast<wp_pointer_warp_v1*>(
+                wl_registry_bind(reg, name, &wp_pointer_warp_v1_interface, std::min(version, 1u)));
+#endif
         }
     }
 
@@ -374,6 +385,12 @@ struct TestShmSurface
             close(cursorFd);
             cursorFd = -1;
         }
+#ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
+        if (warpMgr) {
+            wp_pointer_warp_v1_destroy(warpMgr);
+            warpMgr = nullptr;
+        }
+#endif
         if (pointer) {
             wl_pointer_destroy(pointer);
             pointer = nullptr;
@@ -1126,6 +1143,81 @@ private Q_SLOTS:
         QImage clearedRight;
         QVERIFY(env.renderer.captureOutput(env.compositor, rightOut, clearedRight));
         QCOMPARE(countBrightPixelsInRect(clearedRight, QRect(20, 200, 160, 40), 25), 0);
+    }
+
+    void testPointerWarpBreaksStrokeHistory()
+    {
+#ifndef PHOSPHOR_HAVE_WP_POINTER_WARP
+        QSKIP("pointer-warp-v1 XML not available in wayland-protocols");
+#else
+        PointerTestEnv env;
+        if (!env.init(640, 480)) {
+            QSKIP("Vulkan/QRhi unavailable in test environment");
+        }
+
+        const std::uint64_t progId = env.controller.requestBakePack(QStringLiteral("comet"));
+        QVERIFY(progId != 0);
+        QVERIFY(waitForAllReady(env.renderer.shaderBaker()));
+        QVERIFY(isPackBakedReady(env.renderer.shaderBaker(), progId));
+        env.controller.setPointerChain(makeSinglePackProfile(QStringLiteral("comet")));
+
+        // Map a dark toplevel covering the output so the client receives pointer focus and can warp.
+        TestShmSurface clientWin;
+        QVERIFY(clientWin.create(env.compositor.display().socketName(), env.compositor, 640, 480, 0xFF000000u,
+                                 /*asToplevel=*/true));
+        QVERIFY(clientWin.warpMgr != nullptr);
+        const std::vector<ViewId> views = env.compositor.views().ids();
+        QCOMPARE(views.size(), std::size_t{1});
+        env.compositor.setViewGeometry(views[0], RectI{0, 0, 640, 480});
+
+        renderDrivenFrame(env, 100, /*forceRenderAll=*/true);
+
+        // Sweep horizontally across y = 200 to build an active comet stroke.
+        std::uint32_t t = 100;
+        for (int step = 0; step < 10; ++step) {
+            t += 16;
+            env.compositor.injectPointerMotionAbsolute(t, 120.0 + step * 24.0, 200.0);
+        }
+        env.compositor.injectPointerFrame();
+        clientWin.pump(env.compositor);
+        QVERIFY(clientWin.lastEnterSerial != 0);
+
+        QVERIFY(renderDrivenFrame(env, t + 16) >= 1U);
+        QVERIFY(env.controller.isLiveOnOutput(env.outputId));
+        QImage preWarpImg;
+        QVERIFY(env.renderer.captureOutput(env.compositor, env.outputId, preWarpImg));
+        QVERIFY(countBrightPixelsInRect(preWarpImg, QRect(140, 180, 170, 40), 25) >= 40);
+
+        // Warp across the output to (560, 400). The controller must break the active stroke immediately.
+        wp_pointer_warp_v1_warp_pointer(clientWin.warpMgr, clientWin.surface, clientWin.pointer, wl_fixed_from_int(560),
+                                        wl_fixed_from_int(400), clientWin.lastEnterSerial);
+        clientWin.pump(env.compositor);
+        QCOMPARE(wl_display_get_error(clientWin.display), 0);
+        QCOMPARE(env.compositor.input().pointerX(), 560.0);
+        QCOMPARE(env.compositor.input().pointerY(), 400.0);
+        QCOMPARE(env.controller.isLiveOnOutput(env.outputId), false);
+
+        // Next physical motion arrives 16 ms later only 4 px away. It must start a fresh stroke at (564, 400)
+        // with no fake cross-screen trail or damage stretching back to (336, 200).
+        t += 32;
+        env.compositor.injectPointerMotionAbsolute(t, 564.0, 400.0);
+        env.compositor.injectPointerFrame();
+        QVERIFY(renderDrivenFrame(env, t + 16) >= 1U);
+
+        const QRectF postWarpDmg = env.controller.lastDamagePxOnOutput(env.outputId);
+        QVERIFY(!postWarpDmg.isEmpty());
+        QVERIFY2(postWarpDmg.left() > 380.0 && postWarpDmg.top() > 240.0,
+                 qPrintable(QStringLiteral("Expected damage localized near warp target (564, 400), got (%1, %2, %3x%4)")
+                                .arg(postWarpDmg.x())
+                                .arg(postWarpDmg.y())
+                                .arg(postWarpDmg.width())
+                                .arg(postWarpDmg.height())));
+
+        QImage postWarpImg;
+        QVERIFY(env.renderer.captureOutput(env.compositor, env.outputId, postWarpImg));
+        const int bridgePixels = countBrightPixelsInRect(postWarpImg, QRect(140, 180, 260, 140), 25);
+        QCOMPARE(bridgePixels, 0);
+#endif
     }
 };
 

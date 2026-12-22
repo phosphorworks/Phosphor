@@ -183,6 +183,7 @@ private:
     [[nodiscard]] qint64 unwrapFrameTimeMs(std::uint32_t timestampMs) noexcept;
     [[nodiscard]] qint64 resolveInputTimeMs(std::uint32_t rawTimeMs) noexcept;
     void onPointerMotion(std::uint32_t timeMs, double globalX, double globalY);
+    void onPointerWarp(double globalX, double globalY);
     void onPointerButton(std::uint32_t timeMs, std::uint32_t button, bool pressed, double globalX, double globalY);
     void onOutputRemoved(OutputId outputId);
     void onRegistryEffectsChanged();
@@ -193,6 +194,7 @@ private:
     void damageAllLiveOutputs();
 
     static void handlePointerMotion(void* userData, std::uint32_t timeMs, double globalX, double globalY);
+    static void handlePointerWarp(void* userData, double globalX, double globalY);
     static void handlePointerButton(void* userData, std::uint32_t timeMs, std::uint32_t button, bool pressed,
                                     double globalX, double globalY);
     static void handleOutputRemoved(void* userData, OutputId outputId);

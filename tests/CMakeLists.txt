@@ -68,11 +68,29 @@ if(EXISTS "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}")
     )
 endif()
 
+set(TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS)
+if(EXISTS "${PHOSPHOR_POINTER_WARP_V1_XML}")
+    set(TEST_POINTER_WARP_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/pointer-warp-v1-client-protocol.h")
+    add_custom_command(
+        OUTPUT "${TEST_POINTER_WARP_CLIENT_HEADER}"
+        COMMAND "${WAYLAND_SCANNER}" client-header
+                "${PHOSPHOR_POINTER_WARP_V1_XML}"
+                "${TEST_POINTER_WARP_CLIENT_HEADER}"
+        DEPENDS "${PHOSPHOR_POINTER_WARP_V1_XML}"
+        COMMENT "Generating Wayland client header for pointer-warp-v1"
+        VERBATIM
+    )
+    add_custom_target(phosphor_pointer_warp_client_protocol
+        DEPENDS "${TEST_POINTER_WARP_CLIENT_HEADER}"
+    )
+    list(APPEND TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS phosphor_pointer_warp_client_protocol)
+endif()
+
 add_executable(test_wayland_protocols
     test_wayland_protocols.cpp
     "${XDG_OUTPUT_CLIENT_HEADER}"
 )
-add_dependencies(test_wayland_protocols phosphor phosphor_wayland_backend)
+add_dependencies(test_wayland_protocols phosphor phosphor_wayland_backend ${TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS})
 if(TARGET phosphor_test_xdg_toplevel_tag_client_header)
     add_dependencies(test_wayland_protocols phosphor_test_xdg_toplevel_tag_client_header)
 endif()
@@ -221,6 +239,9 @@ add_executable(test_phase4_input
     "${TEST_VKB_CLIENT_HDR}"
     "${TEST_VPTR_CLIENT_HDR}"
 )
+if(TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS)
+    add_dependencies(test_phase4_input ${TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS})
+endif()
 target_include_directories(test_phase4_input
     PRIVATE
         "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
@@ -862,7 +883,7 @@ set_property(TEST test_phase12_surface_decorations APPEND PROPERTY ENVIRONMENT_M
 add_executable(test_phase12_pointer_packs
     test_phase12_pointer_packs.cpp
 )
-add_dependencies(test_phase12_pointer_packs phosphor_wayland_backend)
+add_dependencies(test_phase12_pointer_packs phosphor_wayland_backend ${TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS})
 target_compile_definitions(test_phase12_pointer_packs
     PRIVATE
         "PHOSPHOR_POINTER_PACKS_DIR=\"${PHOSPHOR_POINTER_PACKS_DIR}\""

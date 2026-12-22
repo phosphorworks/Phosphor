@@ -204,6 +204,7 @@ void PointerTrailController::attach(Compositor& compositor, Renderer& renderer)
     PointerObserver obs;
     obs.userData = this;
     obs.onPointerMotion = &PointerTrailController::handlePointerMotion;
+    obs.onPointerWarp = &PointerTrailController::handlePointerWarp;
     obs.onPointerButton = &PointerTrailController::handlePointerButton;
     obs.onOutputRemoved = &PointerTrailController::handleOutputRemoved;
     m_compositor->setPointerObserver(obs);
@@ -811,6 +812,53 @@ void PointerTrailController::onPointerMotion(std::uint32_t timeMs, double global
     }
 }
 
+void PointerTrailController::onPointerWarp(double globalX, double globalY)
+{
+    if (!m_compositor) {
+        return;
+    }
+    auto resetOutputStroke = [this](OutputId targetOid) {
+        const auto it = m_outputStates.find(targetOid);
+        if (it == m_outputStates.end()) {
+            return;
+        }
+        OutputPointerState& state = it->second;
+        if (state.wasLive && !state.lastDamagePx.isEmpty()) {
+            damageOutputDeviceRect(targetOid, state.lastDamagePx);
+        }
+        state.history.reset();
+        releaseOutputMultipass(state);
+        state.lastDamagePx = QRectF{};
+        state.burstStartMs = -1;
+        state.wasLive = false;
+        m_compositor->setPointerForceSoftwareCursor(targetOid, false);
+        m_compositor->setPointerTrailActive(targetOid, false);
+    };
+
+    const OutputId oid = findOutputContainingPoint(*m_compositor, globalX, globalY);
+    if (m_lastPointerOutput.isValid() && m_lastPointerOutput != oid) {
+        resetOutputStroke(m_lastPointerOutput);
+    }
+    if (oid.isValid()) {
+        resetOutputStroke(oid);
+        m_lastPointerOutput = oid;
+    } else {
+        m_lastPointerOutput = OutputId{};
+    }
+
+    bool anyLive = false;
+    for (const auto& [outId, st] : m_outputStates) {
+        (void)outId;
+        if (st.wasLive) {
+            anyLive = true;
+            break;
+        }
+    }
+    if (!anyLive) {
+        m_compositor->setPointerNeedsCursorSprite(false);
+    }
+}
+
 void PointerTrailController::onPointerButton(std::uint32_t timeMs, std::uint32_t button, bool pressed, double globalX,
                                              double globalY)
 {
@@ -1229,6 +1277,13 @@ void PointerTrailController::handlePointerMotion(void* userData, std::uint32_t t
 {
     if (auto* self = static_cast<PointerTrailController*>(userData)) {
         self->onPointerMotion(timeMs, globalX, globalY);
+    }
+}
+
+void PointerTrailController::handlePointerWarp(void* userData, double globalX, double globalY)
+{
+    if (auto* self = static_cast<PointerTrailController*>(userData)) {
+        self->onPointerWarp(globalX, globalY);
     }
 }
 
