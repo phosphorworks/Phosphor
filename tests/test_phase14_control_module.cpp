@@ -17,6 +17,7 @@
 #include <pluginspagecontroller.h>
 #include <sessionpagecontroller.h>
 #include <startuppagecontroller.h>
+#include <workspacespagecontroller.h>
 #include <xwaylandpagecontroller.h>
 
 #include <backend/HeadlessBackend.h>
@@ -199,6 +200,10 @@ private Q_SLOTS:
         input.setTouchpadClickMethod(QStringLiteral("clickfinger"));
         input.setTabletOutputName(QStringLiteral("DP-1"));
         input.setTabletRotationDegrees(90);
+        input.setTabletAreaX(40);
+        input.setTabletAreaWidth(80); // Only 60 percent is left.
+        QCOMPARE(input.tabletAreaWidth(), 60);
+        input.setTabletAreaHeight(50);
         input.addDeviceOverride(QStringLiteral("Logitech"));
         input.updateDeviceOverride(0, QVariantMap{{QStringLiteral("naturalScroll"), true}});
         QVERIFY(input.isDirty());
@@ -212,6 +217,9 @@ private Q_SLOTS:
         QCOMPARE(mgr.data().focus.middleClickPaste, false);
         QCOMPARE(mgr.data().focus.focusStealingPrevention, FocusStealingPrevention::High);
         QCOMPARE(mgr.data().keyboard.numlockOnStartup, true);
+        QCOMPARE(mgr.data().inputDevices.tablet.regionX, 0.4);
+        QCOMPARE(mgr.data().inputDevices.tablet.regionW, 0.6);
+        QCOMPARE(mgr.data().inputDevices.tablet.regionH, 0.5);
         QCOMPARE(mgr.data().keyboard.perWindowLayout, true);
         QCOMPARE(mgr.data().inputDevices.mouse.accelProfile, AccelProfile::Flat);
         QCOMPARE(mgr.data().inputDevices.touchpad.clickMethod, ClickMethod::Clickfinger);
@@ -730,6 +738,56 @@ private Q_SLOTS:
         QCOMPARE(gesturesReloaded.swipeDistancePx(), 90);
         QCOMPARE(gesturesReloaded.topLeft(), QStringLiteral("overview"));
         QCOMPARE(gesturesReloaded.hotCornerDelayMs(), 250);
+
+        // The actions of single gestures reach the compositor, and a command of the user stays.
+        QVERIFY(!gestures.setBinding(QStringLiteral("pinch:4:left"), QStringLiteral("close")));
+        QVERIFY(!gestures.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("no-such-action")));
+        QVERIFY(gestures.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("close")));
+        QVERIFY(gestures.setBinding(QStringLiteral("swipe:5:up"), QStringLiteral("maximize")));
+        QVERIFY(gestures.setBinding(QStringLiteral("pinch:4:in"), QStringLiteral("overview")));
+        QCOMPARE(gestures.bindings().size(), 2);
+        QCOMPARE(gestures.bindings().first().toMap().value(QStringLiteral("target")).toString(),
+                 QStringLiteral("Toggle overview"));
+        gestures.apply();
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().gestures.bindings.size(), std::size_t{2});
+        QCOMPARE(mgr.data().gestures.bindings[0].action, std::string("overview"));
+        QVERIFY(gestures.removeBinding(0));
+        QVERIFY(gestures.removeBinding(0));
+        QVERIFY(!gestures.removeBinding(0));
+        gestures.apply();
+
+        // The Workspaces page writes what the compositor reads.
+        WorkspacesPageController workspaces(QStringLiteral("phosphor:workspaces"), &store);
+        QCOMPARE(workspaces.dynamic(), mgr.data().workspaces.dynamic);
+        QCOMPARE(workspaces.count(), static_cast<int>(mgr.data().workspaces.count));
+        QCOMPARE(workspaces.maxCount(), static_cast<int>(WorkspaceConfig::kMaxCount));
+        QCOMPARE(WorkspacesPageController::kMaxNameBytes, static_cast<int>(WorkspaceConfig::kMaxNameBytes));
+        workspaces.setDynamic(false);
+        workspaces.setCount(99);
+        workspaces.setPerOutput(true);
+        workspaces.setWrap(true);
+        QVERIFY(workspaces.addName(QStringLiteral(" Code ")));
+        QVERIFY(workspaces.addName(QStringLiteral("Web")));
+        QVERIFY(!workspaces.addName(QStringLiteral("Code")));
+        QVERIFY(!workspaces.addName(QStringLiteral("  ")));
+        QVERIFY(!workspaces.renameAt(1, QStringLiteral("Code")));
+        QVERIFY(workspaces.renameAt(1, QStringLiteral("Mail")));
+        QVERIFY(workspaces.move(1, 0));
+        QVERIFY(workspaces.isDirty());
+        workspaces.apply();
+        QVERIFY(!workspaces.isDirty());
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().workspaces,
+                 (WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput,
+                                  .dynamic = false,
+                                  .count = WorkspaceConfig::kMaxCount,
+                                  .wrap = true,
+                                  .names = {"Mail", "Code"}}));
+        workspaces.resetToDefaults();
+        workspaces.apply();
+        QVERIFY(mgr.reload());
+        QCOMPARE(mgr.data().workspaces, (WorkspaceConfig{.dynamic = true, .count = 4}));
 
         StartupPageController startup(QStringLiteral("phosphor:startup"), &store);
         QVERIFY(!startup.isDirty());

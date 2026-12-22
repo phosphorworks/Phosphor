@@ -3,7 +3,7 @@
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
 # phosphor-control ModuleHost (Facet) loads. It exposes outputs, input, cursor,
-# key bindings, gestures, decorations, compositor effects, accessibility,
+# key bindings, gestures, workspaces, decorations, compositor effects, accessibility,
 # XWayland, session and power, startup and privacy, plugins, system and
 # compatibility, and about pages backed by Phosphor's JSON config and live
 # PhosphorIpc socket.
@@ -45,6 +45,7 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/PluginsPage.qml
         qml/SessionPage.qml
         qml/StartupPage.qml
+        qml/WorkspacesPage.qml
         qml/XwaylandPage.qml
 )
 if(TARGET PhosphorControlQmlSharedplugin)
@@ -93,6 +94,8 @@ add_library(phosphor_control_module_core STATIC
     sessionpagecontroller.h
     startuppagecontroller.cpp
     startuppagecontroller.h
+    workspacespagecontroller.cpp
+    workspacespagecontroller.h
     xwaylandpagecontroller.cpp
     xwaylandpagecontroller.h
 )

@@ -434,7 +434,7 @@ enum class WorkspaceSwitchMode : std::uint8_t {
     PerOutput = 1, ///< Independent active workspace per output.
 };
 
-/// Cardinal direction for 2D workspace grid navigation (workspace#128).
+/// Direction of a move of the focus. The workspaces are one row, so they have only Left and Right.
 enum class WorkspaceDirection : std::uint8_t {
     Left = 0,
     Right = 1,
@@ -442,14 +442,22 @@ enum class WorkspaceDirection : std::uint8_t {
     Down = 3,
 };
 
-/// Workspace layout and switching configuration (workspace#128).
-struct WorkspaceGridConfig
+/// How the workspaces behave. They are always one row.
+struct WorkspaceConfig
 {
-    static constexpr std::uint32_t kMaxGridDimension = 32;
+    static constexpr std::uint32_t kMaxCount = 32;
+    static constexpr std::size_t kMaxNameBytes = 128;
 
     WorkspaceSwitchMode mode = WorkspaceSwitchMode::GlobalSync;
-    std::uint32_t rows = 1; ///< Grid row count (>= 1)
-    std::uint32_t columns = 0; ///< Grid column count (0 = automatic ceil(count / rows))
+    /// One empty workspace stays at the end of each row, and another empty one goes away when it is not
+    /// current. A workspace with a name or a pin stays.
+    bool dynamic = false;
+    std::uint32_t count = 1; ///< Workspaces that each row has at least when dynamic is false
+    bool wrap = false; ///< The step after the last workspace goes to the first one
+    /// Workspaces that always exist, in this order at the start of the row. The user gives the names.
+    std::vector<std::string> names{};
+
+    [[nodiscard]] bool operator==(const WorkspaceConfig&) const = default;
 };
 
 /// Per-workspace placement layout mode (workspace#106).
@@ -468,17 +476,18 @@ enum class WorkspaceLayoutMode : std::uint8_t {
 /// Hot per-workspace state in the compositor's flat workspace table.
 struct WorkspaceHot
 {
-    std::uint32_t number = 0;
+    std::uint32_t number = 0; ///< 1-based place in the order of all workspaces
     OutputId output; ///< Owning output in PerOutput mode (invalid in GlobalSync)
-    std::uint32_t row = 0;
-    std::uint32_t column = 0;
+    std::uint32_t index = 0; ///< 0-based place in the row of its output
     WorkspaceLayoutMode layoutMode = WorkspaceLayoutMode::Default;
     bool active = false;
+    bool pinned = false; ///< Stays when it is empty, also without a name
+    bool occupied = false; ///< Holds a window. updateWorkspaceOccupancy() brings it up to date.
 };
 
 struct WorkspaceCold
 {
-    std::string name;
+    std::string name; ///< The name that the user gave, or empty
     std::string uuid;
     std::string layoutScriptId; ///< Optional Luau script or tiling algorithm identifier
 };
@@ -872,6 +881,9 @@ struct PlacementObserver
     void (*onFrameFinished)(void* userData, std::uint64_t frameSequence) = nullptr;
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
     void (*onWorkspacesUpdated)(void* userData) = nullptr;
+    /// Whether the user has placement settings for the place of @p id in the row. An empty workspace with such
+    /// settings stays while another one follows it, because its removal would delete them.
+    bool (*workspaceHasSettings)(void* userData, WorkspaceId id) = nullptr;
     void (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                          std::string_view scriptId) = nullptr;
     void (*onTabGroupsChanged)(void* userData) = nullptr;
@@ -1785,30 +1797,36 @@ public:
     void destroyXdgPopup(XdgPopupId id);
 
     // ── Placement, Workspaces, Transactions & Phase 6 Protocols ──────────
-    void setWorkspaceGridConfig(const WorkspaceGridConfig& config);
+    void setWorkspaceConfig(const WorkspaceConfig& config);
     void setWorkspaceSwitchMode(WorkspaceSwitchMode mode);
-    void setWorkspaceGrid(std::uint32_t rows, std::uint32_t columns = 0);
-    [[nodiscard]] WorkspaceGridConfig workspaceGridConfig() const noexcept
+    [[nodiscard]] const WorkspaceConfig& workspaceConfig() const noexcept
     {
-        return m_workspaceGrid;
+        return m_workspaceConfig;
     }
     [[nodiscard]] WorkspaceSwitchMode workspaceSwitchMode() const noexcept
     {
-        return m_workspaceGrid.mode;
-    }
-    [[nodiscard]] std::uint32_t workspaceGridRows() const noexcept
-    {
-        return m_workspaceGrid.rows;
-    }
-    [[nodiscard]] std::uint32_t workspaceGridColumns() const noexcept
-    {
-        return m_workspaceGrid.columns;
+        return m_workspaceConfig.mode;
     }
     [[nodiscard]] WorkspaceId createWorkspace(std::string_view name = {}, OutputId targetOutput = {});
     bool removeWorkspace(WorkspaceId id);
+    /// Give a workspace a name. An empty name takes the name away.
+    bool setWorkspaceName(WorkspaceId id, std::string_view name);
+    /// A pinned workspace stays when it is empty.
+    bool setWorkspacePinned(WorkspaceId id, bool pinned);
+    /// Bring the rows in line with the config: in dynamic mode one empty workspace at the end of each row and
+    /// no other empty one, else at least the fixed count. Each round of commits does this.
+    void settleWorkspaces();
+    /// The empty workspace at the end of the row of @p output.
+    WorkspaceId spareWorkspace(OutputId output);
+    /// Whether the configuration lists the name of @p id, so that the workspace always exists.
+    [[nodiscard]] bool isConfiguredWorkspace(WorkspaceId id) const noexcept;
+    /// Keeps the empty workspaces while a caller fills them. The row settles when the pause ends.
+    void setWorkspaceSettlingPaused(bool paused);
     bool activateWorkspace(WorkspaceId id, OutputId targetOutput = {});
     bool activateWorkspaceByNumber(std::uint32_t number, OutputId targetOutput = {});
     bool activateWorkspaceInDirection(WorkspaceDirection direction, OutputId targetOutput = {}, bool wrap = false);
+    /// One step along the row, which wraps when the config says so.
+    bool stepWorkspace(WorkspaceDirection direction, OutputId targetOutput = {});
     bool assignWorkspaceToOutput(WorkspaceId id, OutputId outputId);
     [[nodiscard]] WorkspaceId activeWorkspace() const noexcept
     {
@@ -3228,7 +3246,7 @@ private:
     void enterPointerOverOverlay(std::uint32_t timeMs);
     [[nodiscard]] bool pointerGesturesSuppressed() const noexcept;
     InteractiveGrabState m_interactiveGrab{};
-    void recomputeWorkspaceCoordinates() noexcept;
+    void renumberWorkspaces() noexcept;
     bool ensurePerOutputWorkspaces();
     void damageSingleOutput(OutputId outputId) noexcept;
     void relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput);
@@ -3244,10 +3262,22 @@ private:
     bool reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId);
     bool m_suppressWorkspaceReconcile = false;
     [[nodiscard]] OutputId defaultWorkspaceOutput() const noexcept;
-    [[nodiscard]] std::uint32_t effectiveGridColumns(std::size_t count) const noexcept;
-    WorkspaceGridConfig m_workspaceGrid{};
+    /// Create, rename and order the workspaces of the config. @p before has the names of the last config.
+    void applyConfiguredWorkspaceNames(const std::vector<std::string>& before);
+    void trimFixedWorkspaces();
+    /// Whether the engine drops placement settings when @p id goes away. Those of the last workspace stay.
+    [[nodiscard]] bool losesSettingsWith(WorkspaceId id) const;
+    void updateWorkspaceOccupancy() noexcept;
+    void notifyWorkspacesChanged();
+    WorkspaceConfig m_workspaceConfig{};
+    bool m_settlingWorkspaces = false;
+    bool m_workspaceSettlingPaused = false;
     WorkspaceId m_activeWorkspace;
-    std::uint32_t m_nextWorkspaceNumber = 1;
+    std::uint32_t m_nextWorkspaceSerial = 1; ///< Makes the uuid of each workspace
+    /// Makes the uuids of this session different from those of the last one, so that nothing that was saved with an
+    /// old uuid goes to another workspace.
+    std::uint64_t m_workspaceSessionSeed = 0;
+    [[nodiscard]] std::string nextWorkspaceUuid();
     std::uint64_t m_nextStableViewId = 1;
     std::vector<std::string> m_tagRegistry;
     std::uint64_t m_globalActiveTagMask = 0;

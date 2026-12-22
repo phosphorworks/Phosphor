@@ -23,6 +23,7 @@
 #include <xf86drm.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+#include <random>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -223,7 +224,7 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
 
     // Ensure at least one workspace exists before backend outputs and views attach.
     if (m_workspaces.empty()) {
-        const WorkspaceId ws = createWorkspace("Workspace 1");
+        const WorkspaceId ws = createWorkspace();
         m_activeWorkspace = ws;
         if (WorkspaceHot* const wh = m_workspaces.hot(ws)) {
             wh->active = true;
@@ -490,9 +491,10 @@ void Compositor::shutdown()
     m_surfaces.clear();
     m_workspaces.clear();
     m_workspaceOrder.clear();
-    m_workspaceGrid = WorkspaceGridConfig{};
+    m_workspaceConfig = WorkspaceConfig{};
     m_activeWorkspace = {};
-    m_nextWorkspaceNumber = 1;
+    m_nextWorkspaceSerial = 1;
+    m_workspaceSessionSeed = 0;
     m_nextStableViewId = 1;
     m_outputs.clear();
     m_outputDamageRings = {};
@@ -592,7 +594,7 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
     hot.physicalHeightMm = spec.physicalHeightMm;
     hot.fractionalScale = spec.scale;
     hot.wlScale = wlScaleFromFractional(spec.scale);
-    hot.activeTagMask = (m_workspaceGrid.mode == WorkspaceSwitchMode::GlobalSync) ? m_globalActiveTagMask : 0;
+    hot.activeTagMask = (m_workspaceConfig.mode == WorkspaceSwitchMode::GlobalSync) ? m_globalActiveTagMask : 0;
     hot.logicalGeometry = RectI{
         spec.x,
         spec.y,
@@ -657,7 +659,7 @@ OutputId Compositor::addOutput(const OutputSpec& spec)
         return {};
     }
     bool createdOrChangedWs = false;
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
         createdOrChangedWs = ensurePerOutputWorkspaces();
     } else if (OutputHot* const oh = m_outputs.hot(id)) {
         oh->activeWorkspace = m_activeWorkspace;
@@ -1511,7 +1513,7 @@ bool Compositor::removeOutput(OutputId id)
         m_workspaceStream.toWorkspace = {};
         m_workspaceStream.progress = 1.0f;
     }
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
         OutputHot* const fallbackOh = fallbackOutput.isValid() ? m_outputs.hot(fallbackOutput) : nullptr;
         bool fallbackHasActive =
             fallbackOh && fallbackOh->activeWorkspace.isValid() && m_workspaces.alive(fallbackOh->activeWorkspace);
@@ -1533,7 +1535,7 @@ bool Compositor::removeOutput(OutputId id)
             }
         }
         if (migratedWorkspaces) {
-            recomputeWorkspaceCoordinates();
+            renumberWorkspaces();
         }
         if (fallbackOh && fallbackOh->activeWorkspace.isValid()) {
             m_activeWorkspace = fallbackOh->activeWorkspace;
@@ -1566,12 +1568,12 @@ bool Compositor::removeOutput(OutputId id)
     for (const ViewId vid : m_views.ids()) {
         if (ViewHot* const vh = m_views.hot(vid); vh && vh->output == id) {
             vh->output = fallbackOutput;
-            if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+            if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
                 syncViewVisibility(vid);
             }
         }
     }
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
         syncGhostVisibility();
         if (m_input.activeView().isValid() && !isViewVisibleOnActiveWorkspace(m_input.activeView())) {
             focusTopmostMappedView();
@@ -1589,6 +1591,10 @@ bool Compositor::removeOutput(OutputId id)
     clearOutputStripScrollState(id);
     cancelOverviewDrag();
     relocatePortalsForOutputs();
+    if (migratedWorkspaces && !m_shuttingDown) {
+        // The output gets its own number of workspaces again when it returns.
+        trimFixedWorkspaces();
+    }
     if (m_motionHooks.onOutputRemoved) {
         m_motionHooks.onOutputRemoved(m_motionHooks.userData, id);
     }
@@ -3213,7 +3219,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                                 if (candOh && candOh->enabled && candOh->logicalGeometry.contains(ptrX, ptrY)) {
                                     if (vh->output != oid) {
                                         vh->output = oid;
-                                        if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+                                        if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
                                             const WorkspaceId outWs = activeWorkspaceForOutput(oid);
                                             if (outWs.isValid()) {
                                                 vh->workspace = outWs;
@@ -5105,6 +5111,7 @@ void Compositor::applyCommits()
     (void)m_wlCommitTiming.advanceTime(nowNs);
     (void)tryCompleteLayoutTransaction(nowNs);
     drainCommits();
+    settleWorkspaces();
     syncTopLayerFullscreenVisibility();
     if (m_scene.isDirty()) {
         damageAllOutputs();
@@ -6226,12 +6233,6 @@ void Compositor::navigateOverviewSelection(WorkspaceDirection dir)
         return;
     }
     const std::size_t count = outWorkspaces.size();
-    std::size_t rows = 1;
-    std::size_t cols = 1;
-    WorkspaceStreamState::computeOverviewGridDimensions(count, m_workspaceGrid.rows, m_workspaceGrid.columns, rows,
-                                                        cols);
-    const std::size_t occupiedRows = std::max<std::size_t>(1, (count + cols - 1) / cols);
-
     const WorkspaceId activeWs = activeWorkspaceForOutput(focusOut);
     const WorkspaceId curWs = m_workspaceStream.overviewSelectedWorkspace;
     std::size_t curIdx = 0;
@@ -6260,20 +6261,9 @@ void Compositor::navigateOverviewSelection(WorkspaceDirection dir)
     case WorkspaceDirection::Left:
         nextIdx = (curIdx + count - 1) % count;
         break;
-    case WorkspaceDirection::Down: {
-        const std::size_t r = curIdx / cols;
-        const std::size_t c = curIdx % cols;
-        const std::size_t nextR = (r + 1) % occupiedRows;
-        nextIdx = std::min(count - 1, nextR * cols + c);
-        break;
-    }
-    case WorkspaceDirection::Up: {
-        const std::size_t r = curIdx / cols;
-        const std::size_t c = curIdx % cols;
-        const std::size_t nextR = (r + occupiedRows - 1) % occupiedRows;
-        nextIdx = std::min(count - 1, nextR * cols + c);
-        break;
-    }
+    case WorkspaceDirection::Down:
+    case WorkspaceDirection::Up:
+        return; // The workspaces are one row.
     }
     m_workspaceStream.overviewSelectedWorkspace = outWorkspaces[nextIdx];
     damageAllOutputs();
@@ -9394,9 +9384,9 @@ void Compositor::executeBindAction(std::string_view action)
             }
         }
     } else if (eq(verb, "workspace-next")) {
-        (void)activateWorkspaceInDirection(WorkspaceDirection::Right, {}, /*wrap=*/true);
+        (void)stepWorkspace(WorkspaceDirection::Right);
     } else if (eq(verb, "workspace-prev")) {
-        (void)activateWorkspaceInDirection(WorkspaceDirection::Left, {}, /*wrap=*/true);
+        (void)stepWorkspace(WorkspaceDirection::Left);
     } else if (eq(verb, "overview")) {
         setWorkspaceOverview(!isWorkspaceOverview());
     } else if (eq(verb, "layout-mode-next")) {
@@ -9528,18 +9518,6 @@ OutputId Compositor::defaultWorkspaceOutput() const noexcept
     return m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
 }
 
-std::uint32_t Compositor::effectiveGridColumns(std::size_t count) const noexcept
-{
-    if (m_workspaceGrid.columns > 0) {
-        return m_workspaceGrid.columns;
-    }
-    const std::uint32_t rows = std::max<std::uint32_t>(1, m_workspaceGrid.rows);
-    if (rows <= 1 || count == 0) {
-        return static_cast<std::uint32_t>(std::max<std::size_t>(1, count));
-    }
-    return static_cast<std::uint32_t>((count + rows - 1) / rows);
-}
-
 void Compositor::damageSingleOutput(OutputId outputId) noexcept
 {
     const OutputHot* const oh = m_outputs.hot(outputId);
@@ -9591,7 +9569,7 @@ RectI Compositor::moveStateToOutput(ViewId viewId, OutputId source, OutputId tar
 void Compositor::keepFullscreenOutput(ViewId viewId)
 {
     ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || !vh->fullscreenHomeOutput.isValid() || m_workspaceGrid.mode != WorkspaceSwitchMode::PerOutput) {
+    if (!vh || !vh->fullscreenHomeOutput.isValid() || m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput) {
         return;
     }
     (void)moveStateToOutput(viewId, vh->fullscreenHomeOutput, vh->output);
@@ -9632,7 +9610,7 @@ void Compositor::relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutp
 
 bool Compositor::reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId)
 {
-    if (m_workspaceGrid.mode != WorkspaceSwitchMode::PerOutput || !outputId.isValid() || !m_outputs.alive(outputId)) {
+    if (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || !outputId.isValid() || !m_outputs.alive(outputId)) {
         return false;
     }
     ViewHot* const vh = m_views.hot(viewId);
@@ -9677,51 +9655,30 @@ bool Compositor::reconcileViewWorkspacesForOutput(ViewId viewId, OutputId output
     return changed;
 }
 
-void Compositor::recomputeWorkspaceCoordinates() noexcept
+void Compositor::renumberWorkspaces() noexcept
 {
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::GlobalSync) {
-        const std::uint32_t cols = std::max<std::uint32_t>(1, effectiveGridColumns(m_workspaceOrder.size()));
-        std::uint32_t idx = 0;
-        for (const WorkspaceId wid : m_workspaceOrder) {
-            if (WorkspaceHot* const wh = m_workspaces.hot(wid)) {
-                wh->row = idx / cols;
-                wh->column = idx % cols;
-                ++idx;
+    std::uint32_t number = 0;
+    for (const WorkspaceId wid : m_workspaceOrder) {
+        WorkspaceHot* const wh = m_workspaces.hot(wid);
+        if (!wh) {
+            continue;
+        }
+        wh->number = ++number;
+        wh->index = 0;
+        for (const WorkspaceId before : m_workspaceOrder) {
+            if (before == wid) {
+                break;
+            }
+            if (const WorkspaceHot* const bh = m_workspaces.hot(before); bh && bh->output == wh->output) {
+                ++wh->index;
             }
         }
-        return;
     }
-
-    // Compute independent 2D grid coordinates for each output group in PerOutput mode.
-    const auto layoutGroup = [&](OutputId groupOut) noexcept {
-        std::size_t groupCount = 0;
-        for (const WorkspaceId wid : m_workspaceOrder) {
-            if (const WorkspaceHot* const wh = m_workspaces.hot(wid); wh && wh->output == groupOut) {
-                ++groupCount;
-            }
-        }
-        if (groupCount == 0) {
-            return;
-        }
-        const std::uint32_t cols = std::max<std::uint32_t>(1, effectiveGridColumns(groupCount));
-        std::uint32_t idx = 0;
-        for (const WorkspaceId wid : m_workspaceOrder) {
-            if (WorkspaceHot* const wh = m_workspaces.hot(wid); wh && wh->output == groupOut) {
-                wh->row = idx / cols;
-                wh->column = idx % cols;
-                ++idx;
-            }
-        }
-    };
-    for (const OutputId oid : m_outputs.ids()) {
-        layoutGroup(oid);
-    }
-    layoutGroup(OutputId{});
 }
 
 bool Compositor::ensurePerOutputWorkspaces()
 {
-    if (m_workspaceGrid.mode != WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput) {
         return false;
     }
     bool changed = false;
@@ -9749,16 +9706,11 @@ bool Compositor::ensurePerOutputWorkspaces()
             }
         }
         if (!firstOnOutput.isValid()) {
-            const std::uint32_t num = m_nextWorkspaceNumber++;
             WorkspaceHot hot;
-            hot.number = num;
             hot.output = oid;
             hot.active = true;
             WorkspaceCold cold;
-            cold.name = "Workspace " + std::to_string(num);
-            char uuidBuf[40];
-            std::snprintf(uuidBuf, sizeof(uuidBuf), "00000000-0000-4000-8000-%012u", num);
-            cold.uuid = uuidBuf;
+            cold.uuid = nextWorkspaceUuid();
             firstOnOutput = m_workspaces.emplace(hot, std::move(cold));
             m_workspaceOrder.push_back(firstOnOutput);
             changed = true;
@@ -9784,31 +9736,25 @@ bool Compositor::ensurePerOutputWorkspaces()
             m_activeWorkspace = primaryOh->activeWorkspace;
         }
     }
-    recomputeWorkspaceCoordinates();
+    renumberWorkspaces();
     return changed;
 }
 
-void Compositor::setWorkspaceGridConfig(const WorkspaceGridConfig& config)
+void Compositor::setWorkspaceConfig(const WorkspaceConfig& config)
 {
-    WorkspaceGridConfig sanitized;
-    sanitized.mode = config.mode;
-    sanitized.rows = std::clamp<std::uint32_t>(config.rows, 1, WorkspaceGridConfig::kMaxGridDimension);
-    sanitized.columns = (config.columns == 0)
-        ? 0
-        : std::clamp<std::uint32_t>(config.columns, 1, WorkspaceGridConfig::kMaxGridDimension);
-
-    const bool modeChanged = (m_workspaceGrid.mode != sanitized.mode);
-    const bool dimsChanged = (m_workspaceGrid.rows != sanitized.rows || m_workspaceGrid.columns != sanitized.columns);
-    if (!modeChanged && !dimsChanged) {
+    WorkspaceConfig sanitized = config;
+    sanitized.count = std::clamp<std::uint32_t>(config.count, 1, WorkspaceConfig::kMaxCount);
+    if (sanitized == m_workspaceConfig) {
         return;
     }
-
-    m_workspaceGrid = sanitized;
+    const bool modeChanged = (m_workspaceConfig.mode != sanitized.mode);
+    const std::vector<std::string> namesBefore = std::move(m_workspaceConfig.names);
+    m_workspaceConfig = std::move(sanitized);
     if (modeChanged) {
         m_workspaceStream.slideOutput = {};
     }
     std::vector<ViewId> remappedViews;
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
         (void)ensurePerOutputWorkspaces();
         if (modeChanged) {
             for (const ViewId vid : m_views.ids()) {
@@ -9835,8 +9781,16 @@ void Compositor::setWorkspaceGridConfig(const WorkspaceGridConfig& config)
                 wh->active = (wid == m_activeWorkspace);
             }
         }
-        recomputeWorkspaceCoordinates();
+        renumberWorkspaces();
     }
+    const std::vector<WorkspaceId> orderBefore = m_workspaceOrder;
+    applyConfiguredWorkspaceNames(namesBefore);
+    if (m_workspaceOrder != orderBefore) {
+        // The settings of a workspace follow its number, and the trim asks for them.
+        notifyWorkspacesChanged();
+    }
+    trimFixedWorkspaces();
+    settleWorkspaces();
 
     for (const ViewId vid : m_views.ids()) {
         syncViewVisibility(vid);
@@ -9846,6 +9800,8 @@ void Compositor::setWorkspaceGridConfig(const WorkspaceGridConfig& config)
     if (m_input.activeView().isValid() && !isViewVisibleOnActiveWorkspace(m_input.activeView())) {
         focusTopmostMappedView();
     }
+    // The row first: the state of a view names its workspace by the place in the new row.
+    notifyWorkspacesChanged();
     if (m_placementObserver.onViewStateChanged) {
         for (const ViewId vid : remappedViews) {
             if (m_views.alive(vid)) {
@@ -9853,32 +9809,300 @@ void Compositor::setWorkspaceGridConfig(const WorkspaceGridConfig& config)
             }
         }
     }
+}
+
+void Compositor::setWorkspaceSwitchMode(WorkspaceSwitchMode mode)
+{
+    WorkspaceConfig next = m_workspaceConfig;
+    next.mode = mode;
+    setWorkspaceConfig(next);
+}
+
+void Compositor::notifyWorkspacesChanged()
+{
     m_extWorkspace.notifyWorkspacesChanged();
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
     }
 }
 
-void Compositor::setWorkspaceSwitchMode(WorkspaceSwitchMode mode)
+bool Compositor::setWorkspaceName(WorkspaceId id, std::string_view name)
 {
-    WorkspaceGridConfig next = m_workspaceGrid;
-    next.mode = mode;
-    setWorkspaceGridConfig(next);
+    WorkspaceCold* const wc = m_workspaces.cold(id);
+    if (!wc || name.size() > WorkspaceConfig::kMaxNameBytes) {
+        return false;
+    }
+    if (wc->name != name) {
+        wc->name = std::string(name);
+        if (isWorkspaceOverviewShown()) {
+            damageAllOutputs();
+        }
+        notifyWorkspacesChanged();
+    }
+    return true;
 }
 
-void Compositor::setWorkspaceGrid(std::uint32_t rows, std::uint32_t columns)
+bool Compositor::setWorkspacePinned(WorkspaceId id, bool pinned)
 {
-    WorkspaceGridConfig next = m_workspaceGrid;
-    next.rows = rows;
-    next.columns = columns;
-    setWorkspaceGridConfig(next);
+    WorkspaceHot* const wh = m_workspaces.hot(id);
+    if (!wh) {
+        return false;
+    }
+    if (wh->pinned != pinned) {
+        wh->pinned = pinned;
+        notifyWorkspacesChanged();
+    }
+    return true;
+}
+
+void Compositor::updateWorkspaceOccupancy() noexcept
+{
+    for (const WorkspaceId wid : m_workspaceOrder) {
+        if (WorkspaceHot* const wh = m_workspaces.hot(wid)) {
+            wh->occupied = false;
+        }
+    }
+    const auto occupy = [this](WorkspaceId wid) noexcept {
+        if (WorkspaceHot* const wh = m_workspaces.hot(wid)) {
+            wh->occupied = true;
+        }
+    };
+    for (const ViewId vid : m_views.ids()) {
+        const ViewHot* const vh = m_views.hot(vid);
+        // A Wayland window that is not mapped yet opens on the workspace where its client made it. An X11
+        // client keeps withdrawn windows for as long as it runs.
+        if (!vh || vh->sticky || (vh->isXwayland && !vh->mapped && !vh->minimized)) {
+            continue;
+        }
+        if (std::any_of(m_scratchpads.begin(), m_scratchpads.end(), [vid](const ScratchpadEntry& entry) {
+                return entry.view == vid;
+            })) {
+            continue;
+        }
+        occupy(vh->workspace);
+        if (vh->hasPinnedWorkspaces) {
+            if (const ViewCold* const vc = m_views.cold(vid)) {
+                for (const WorkspaceId wid : vc->pinnedWorkspaces) {
+                    occupy(wid);
+                }
+            }
+        }
+    }
+    for (const ScratchpadEntry& entry : m_scratchpads) {
+        if (entry.scope == ScratchpadScope::Workspace) {
+            occupy(entry.boundWorkspace);
+        }
+    }
+}
+
+std::string Compositor::nextWorkspaceUuid()
+{
+    while (m_workspaceSessionSeed == 0) {
+        std::random_device device;
+        m_workspaceSessionSeed = (static_cast<std::uint64_t>(device()) << 32) | device();
+    }
+    char buffer[40];
+    std::snprintf(buffer, sizeof(buffer), "%08x-%04x-4%03x-8000-%012u",
+                  static_cast<unsigned>(m_workspaceSessionSeed >> 32),
+                  static_cast<unsigned>((m_workspaceSessionSeed >> 16) & 0xFFFFu),
+                  static_cast<unsigned>(m_workspaceSessionSeed & 0xFFFu), m_nextWorkspaceSerial++);
+    return buffer;
+}
+
+bool Compositor::isConfiguredWorkspace(WorkspaceId id) const noexcept
+{
+    const WorkspaceCold* const wc = m_workspaces.cold(id);
+    return wc && !wc->name.empty()
+        && std::find(m_workspaceConfig.names.begin(), m_workspaceConfig.names.end(), wc->name)
+        != m_workspaceConfig.names.end();
+}
+
+void Compositor::setWorkspaceSettlingPaused(bool paused)
+{
+    m_workspaceSettlingPaused = paused;
+    if (!paused) {
+        settleWorkspaces();
+    }
+}
+
+void Compositor::settleWorkspaces()
+{
+    // The faces of the cube and of the 3D overview have fixed angles, so their number does not change.
+    if (m_shuttingDown || m_settlingWorkspaces || m_workspaceSettlingPaused || m_workspaceOrder.empty()
+        || m_overviewDrag.active || m_workspaceStream.mode == WorkspaceStreamMode::Cube
+        || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
+        return;
+    }
+    m_settlingWorkspaces = true;
+    if (m_workspaceConfig.dynamic) {
+        updateWorkspaceOccupancy();
+    }
+    const auto settleRow = [this](OutputId rowOutput) {
+        const auto inRow = [&](const WorkspaceHot* wh) noexcept {
+            return wh && (!rowOutput.isValid() || wh->output == rowOutput);
+        };
+        if (!m_workspaceConfig.dynamic) {
+            std::uint32_t size = 0;
+            for (const WorkspaceId wid : m_workspaceOrder) {
+                size += inRow(m_workspaces.hot(wid)) ? 1u : 0u;
+            }
+            for (; size < m_workspaceConfig.count; ++size) {
+                (void)createWorkspace({}, rowOutput);
+            }
+            return;
+        }
+        const auto idle = [&](WorkspaceId wid) noexcept {
+            const WorkspaceHot* const wh = m_workspaces.hot(wid);
+            const WorkspaceCold* const wc = m_workspaces.cold(wid);
+            return wh && wc && !wh->occupied && !wh->pinned && wc->name.empty();
+        };
+        const WorkspaceId current = activeWorkspaceForOutput(rowOutput);
+        // The spare is the empty workspace at the end: the current one when nothing after it is in use, or
+        // else the first idle one of the tail.
+        WorkspaceId spare;
+        for (const WorkspaceId wid : m_workspaceOrder) {
+            if (!inRow(m_workspaces.hot(wid))) {
+                continue;
+            }
+            if (!idle(wid)) {
+                spare = {};
+            } else if (!spare.isValid() || wid == current) {
+                spare = wid;
+            }
+        }
+        if (!spare.isValid()) {
+            spare = createWorkspace({}, rowOutput);
+        }
+        const bool sliding = m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide;
+        for (std::size_t i = 0; i < m_workspaceOrder.size();) {
+            const WorkspaceId wid = m_workspaceOrder[i];
+            const bool shown = wid == current
+                || (m_workspaceStream.overviewActive && wid == m_workspaceStream.overviewSelectedWorkspace)
+                || (sliding && (wid == m_workspaceStream.fromWorkspace || wid == m_workspaceStream.toWorkspace));
+            if (inRow(m_workspaces.hot(wid)) && idle(wid) && wid != spare && !shown && !losesSettingsWith(wid)
+                && removeWorkspace(wid)) {
+                i = 0; // The observers can change the order.
+                continue;
+            }
+            ++i;
+        }
+    };
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
+        for (std::size_t i = 0; i < m_outputs.ids().size(); ++i) {
+            settleRow(m_outputs.ids()[i]);
+        }
+    } else {
+        settleRow(OutputId{});
+    }
+    m_settlingWorkspaces = false;
+}
+
+bool Compositor::losesSettingsWith(WorkspaceId id) const
+{
+    return id != m_workspaceOrder.back() && m_placementObserver.workspaceHasSettings
+        && m_placementObserver.workspaceHasSettings(m_placementObserver.userData, id);
+}
+
+WorkspaceId Compositor::spareWorkspace(OutputId output)
+{
+    // The row does not settle in some states, so the last workspace can be in use.
+    settleWorkspaces();
+    updateWorkspaceOccupancy();
+    const WorkspaceHot* const current = m_workspaces.hot(activeWorkspaceForOutput(output));
+    WorkspaceId last;
+    for (const WorkspaceId wid : m_workspaceOrder) {
+        if (const WorkspaceHot* const wh = m_workspaces.hot(wid); wh && current && wh->output == current->output) {
+            last = wid;
+        }
+    }
+    const WorkspaceHot* const wh = m_workspaces.hot(last);
+    const WorkspaceCold* const wc = m_workspaces.cold(last);
+    const bool spare = wh && wc && !wh->occupied && !wh->pinned && wc->name.empty();
+    return spare ? last : createWorkspace({}, current ? current->output : output);
+}
+
+void Compositor::trimFixedWorkspaces()
+{
+    if (m_workspaceConfig.dynamic) {
+        return;
+    }
+    updateWorkspaceOccupancy();
+    for (std::size_t i = m_workspaceOrder.size(); i-- > 0;) {
+        const WorkspaceId wid = m_workspaceOrder[i];
+        const WorkspaceHot* const wh = m_workspaces.hot(wid);
+        const WorkspaceCold* const wc = m_workspaces.cold(wid);
+        if (wh && wc && wh->index >= m_workspaceConfig.count && !wh->occupied && !wh->pinned && wc->name.empty()
+            && activeWorkspaceForOutput(wh->output) != wid && !losesSettingsWith(wid)) {
+            (void)removeWorkspace(wid);
+            i = std::min(i, m_workspaceOrder.size());
+        }
+    }
+}
+
+void Compositor::applyConfiguredWorkspaceNames(const std::vector<std::string>& before)
+{
+    const std::vector<std::string>& names = m_workspaceConfig.names;
+    if (names == before) {
+        return;
+    }
+    const auto contains = [](const std::vector<std::string>& list, const std::string& name) {
+        return std::find(list.begin(), list.end(), name) != list.end();
+    };
+    const auto byName = [this](const std::string& name) -> WorkspaceId {
+        for (const WorkspaceId wid : m_workspaceOrder) {
+            if (const WorkspaceCold* const wc = m_workspaces.cold(wid); wc && wc->name == name) {
+                return wid;
+            }
+        }
+        return {};
+    };
+    updateWorkspaceOccupancy();
+    const OutputId primary = primaryOutput();
+    const OutputHot* const primaryHot = m_outputs.hot(primary);
+    const OutputId mainOutput = primaryHot && primaryHot->enabled ? primary : defaultWorkspaceOutput();
+    std::vector<WorkspaceId> front;
+    front.reserve(names.size());
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        WorkspaceId target = byName(names[i]);
+        if (!target.isValid() && i < before.size() && !contains(names, before[i])) {
+            target = byName(before[i]); // The user renamed this entry, so its windows stay with it.
+        }
+        for (std::size_t k = 0; !target.isValid() && k < m_workspaceOrder.size(); ++k) {
+            const WorkspaceId wid = m_workspaceOrder[k];
+            const WorkspaceHot* const wh = m_workspaces.hot(wid);
+            const WorkspaceCold* const wc = m_workspaces.cold(wid);
+            const bool inRow =
+                m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || (wh && wh->output == mainOutput);
+            if (wh && wc && inRow && wc->name.empty() && !wh->occupied && !wh->pinned) {
+                target = wid;
+            }
+        }
+        if (!target.isValid()) {
+            target = createWorkspace(names[i], mainOutput);
+        }
+        if (WorkspaceCold* const wc = m_workspaces.cold(target)) {
+            wc->name = names[i];
+            front.push_back(target);
+        }
+    }
+    for (const std::string& name : before) {
+        if (!contains(names, name)) {
+            if (WorkspaceCold* const wc = m_workspaces.cold(byName(name))) {
+                wc->name.clear();
+            }
+        }
+    }
+    std::stable_partition(m_workspaceOrder.begin(), m_workspaceOrder.end(), [&front](WorkspaceId wid) {
+        return std::find(front.begin(), front.end(), wid) != front.end();
+    });
+    std::copy(front.begin(), front.end(), m_workspaceOrder.begin());
+    renumberWorkspaces();
 }
 
 WorkspaceId Compositor::createWorkspace(std::string_view name, OutputId targetOutput)
 {
-    const std::uint32_t num = m_nextWorkspaceNumber++;
     OutputId ownerOut;
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
         if (targetOutput.isValid() && m_outputs.alive(targetOutput)) {
             ownerOut = targetOutput;
         } else {
@@ -9887,9 +10111,8 @@ WorkspaceId Compositor::createWorkspace(std::string_view name, OutputId targetOu
     }
 
     WorkspaceHot hot;
-    hot.number = num;
     hot.output = ownerOut;
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
         const OutputHot* const oh = m_outputs.hot(ownerOut);
         hot.active = (!oh || !oh->activeWorkspace.isValid() || !m_workspaces.alive(oh->activeWorkspace));
     } else {
@@ -9897,14 +10120,12 @@ WorkspaceId Compositor::createWorkspace(std::string_view name, OutputId targetOu
     }
 
     WorkspaceCold cold;
-    cold.name = name.empty() ? ("Workspace " + std::to_string(num)) : std::string(name);
-    char uuidBuf[40];
-    std::snprintf(uuidBuf, sizeof(uuidBuf), "00000000-0000-4000-8000-%012u", num);
-    cold.uuid = uuidBuf;
+    cold.name = std::string(name);
+    cold.uuid = nextWorkspaceUuid();
 
     const WorkspaceId id = m_workspaces.emplace(hot, std::move(cold));
     m_workspaceOrder.push_back(id);
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
         if (OutputHot* const oh = m_outputs.hot(ownerOut); oh && hot.active) {
             oh->activeWorkspace = id;
         }
@@ -9918,7 +10139,7 @@ WorkspaceId Compositor::createWorkspace(std::string_view name, OutputId targetOu
     if (!m_activeWorkspace.isValid()) {
         m_activeWorkspace = id;
     }
-    recomputeWorkspaceCoordinates();
+    renumberWorkspaces();
     if (m_workspaceStream.mode == WorkspaceStreamMode::Overview) {
         damageAllOutputs();
     }
@@ -9932,12 +10153,12 @@ WorkspaceId Compositor::createWorkspace(std::string_view name, OutputId targetOu
 bool Compositor::removeWorkspace(WorkspaceId id)
 {
     const WorkspaceHot* const targetHot = m_workspaces.hot(id);
-    if (!targetHot || m_workspaces.size() <= 1) {
+    if (!targetHot || m_workspaces.size() <= 1 || isConfiguredWorkspace(id)) {
         return false;
     }
     const OutputId ownerOut = targetHot->output;
     WorkspaceId fallback;
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
         for (const WorkspaceId wid : m_workspaceOrder) {
             if (wid != id) {
                 if (const WorkspaceHot* const wh = m_workspaces.hot(wid); wh && wh->output == ownerOut) {
@@ -9995,7 +10216,7 @@ bool Compositor::removeWorkspace(WorkspaceId id)
         }
     }
 
-    const bool wasActiveOnOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid())
+    const bool wasActiveOnOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid())
         ? (activeWorkspaceForOutput(ownerOut) == id)
         : (m_activeWorkspace == id);
     const bool wasGlobalActive = (m_activeWorkspace == id);
@@ -10036,9 +10257,9 @@ bool Compositor::removeWorkspace(WorkspaceId id)
             ++it;
         }
     }
-    recomputeWorkspaceCoordinates();
+    renumberWorkspaces();
     if (wasActiveOnOutput) {
-        if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
+        if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && ownerOut.isValid()) {
             if (OutputHot* const oh = m_outputs.hot(ownerOut)) {
                 oh->activeWorkspace = {};
             }
@@ -10089,7 +10310,7 @@ bool Compositor::assignWorkspaceToOutput(WorkspaceId id, OutputId outputId)
     if (!wh || !dstOh) {
         return false;
     }
-    if (m_workspaceGrid.mode != WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput) {
         return false;
     }
     const OutputId srcOut = wh->output;
@@ -10165,7 +10386,7 @@ bool Compositor::assignWorkspaceToOutput(WorkspaceId id, OutputId outputId)
         syncViewVisibility(vid);
     }
     syncGhostVisibility();
-    recomputeWorkspaceCoordinates();
+    renumberWorkspaces();
     damageAllOutputs();
     if (m_input.activeView().isValid() && !isViewVisibleOnActiveWorkspace(m_input.activeView())) {
         focusTopmostMappedView();
@@ -10190,7 +10411,7 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
     if (!target) {
         return false;
     }
-    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
+    const bool perOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput);
     OutputId outId;
     if (perOutput) {
         if (targetOutput.isValid() && m_outputs.alive(targetOutput)) {
@@ -10203,7 +10424,7 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
         if (outId.isValid() && target->output != outId) {
             if (!target->output.isValid() || !m_outputs.alive(target->output)) {
                 target->output = outId;
-                recomputeWorkspaceCoordinates();
+                renumberWorkspaces();
             } else if (targetOutput.isValid() && targetOutput == outId) {
                 if (!assignWorkspaceToOutput(id, outId)) {
                     outId = target->output;
@@ -10235,13 +10456,9 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
         }
     }
 
-    std::uint32_t prevRow = 0;
-    std::uint32_t prevCol = 0;
-    bool hadPrevCoords = false;
+    std::int32_t prevIndex = static_cast<std::int32_t>(target->index);
     if (WorkspaceHot* const prev = m_workspaces.hot(prevWs)) {
-        prevRow = prev->row;
-        prevCol = prev->column;
-        hadPrevCoords = true;
+        prevIndex = static_cast<std::int32_t>(prev->index);
         prev->active = false;
     }
     target->active = true;
@@ -10265,25 +10482,11 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
         && !m_workspaceStream.overviewActive && m_workspaceStream.mode != WorkspaceStreamMode::Overview
         && m_workspaceStream.mode != WorkspaceStreamMode::Cube
         && m_workspaceStream.mode != WorkspaceStreamMode::Overview3D) {
-        std::int32_t dx = 0;
-        std::int32_t dy = 0;
-        if (hadPrevCoords && (target->column != prevCol || target->row != prevRow)) {
-            dx = static_cast<std::int32_t>(target->column) - static_cast<std::int32_t>(prevCol);
-            dy = static_cast<std::int32_t>(target->row) - static_cast<std::int32_t>(prevRow);
-        } else {
-            const std::uint32_t prevPos = workspacePosition(prevWs);
-            const std::uint32_t nextPos = workspacePosition(id);
-            dx = static_cast<std::int32_t>(nextPos) - static_cast<std::int32_t>(prevPos);
-            if (dx == 0) {
-                dx = 1;
-            }
+        std::int32_t dx = static_cast<std::int32_t>(target->index) - prevIndex;
+        if (dx == 0) {
+            dx = 1;
         }
-        const std::int32_t dir = (dx != 0) ? ((dx > 0) ? 1 : -1) : ((dy >= 0) ? 1 : -1);
-        const float fdx = static_cast<float>(dx);
-        const float fdy = static_cast<float>(dy);
-        const float len = std::hypot(fdx, fdy);
-        const float ux = (len > 1e-4f) ? (fdx / len) : static_cast<float>(dir);
-        const float uy = (len > 1e-4f) ? (fdy / len) : 0.0f;
+        const std::int32_t dir = (dx > 0) ? 1 : -1;
 
         const OutputId prevSlideOut =
             (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) ? m_workspaceStream.slideOutput : OutputId{};
@@ -10293,9 +10496,7 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
         m_workspaceStream.fromWorkspace = prevWs;
         m_workspaceStream.toWorkspace = id;
         m_workspaceStream.slideDirection = dir;
-        m_workspaceStream.slideDeltaX = dx;
-        m_workspaceStream.slideDeltaY = dy;
-        m_workspaceStream.switchDelta = {fdx, fdy, ux, uy};
+        m_workspaceStream.switchDelta = {static_cast<float>(dx), 0.0f, static_cast<float>(dir), 0.0f};
         const std::uint32_t wsDurMs = m_accessibility.reducedMotion
             ? std::min<std::uint32_t>(m_effectsConfig.workspaceSwitchMs, kReducedMotionFadeMs)
             : m_effectsConfig.workspaceSwitchMs;
@@ -10342,7 +10543,7 @@ bool Compositor::activateWorkspaceByNumber(std::uint32_t number, OutputId target
 
 WorkspaceId Compositor::activeWorkspaceForOutput(OutputId outputId) const noexcept
 {
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && outputId.isValid()) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && outputId.isValid()) {
         if (const OutputHot* const oh = m_outputs.hot(outputId);
             oh && oh->activeWorkspace.isValid() && m_workspaces.alive(oh->activeWorkspace)) {
             return oh->activeWorkspace;
@@ -10353,7 +10554,7 @@ WorkspaceId Compositor::activeWorkspaceForOutput(OutputId outputId) const noexce
 
 std::vector<WorkspaceId> Compositor::workspacesForOutput(OutputId outputId) const
 {
-    if (m_workspaceGrid.mode != WorkspaceSwitchMode::PerOutput || !outputId.isValid()) {
+    if (m_workspaceConfig.mode != WorkspaceSwitchMode::PerOutput || !outputId.isValid()) {
         return m_workspaceOrder;
     }
     std::vector<WorkspaceId> out;
@@ -10368,93 +10569,39 @@ std::vector<WorkspaceId> Compositor::workspacesForOutput(OutputId outputId) cons
 WorkspaceId Compositor::workspaceInDirection(WorkspaceId from, WorkspaceDirection direction, bool wrap) const noexcept
 {
     const WorkspaceHot* const fromHot = m_workspaces.hot(from);
-    if (!fromHot) {
+    if (!fromHot || (direction != WorkspaceDirection::Left && direction != WorkspaceDirection::Right)) {
         return {};
     }
-    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
-    const OutputId groupOut = perOutput ? fromHot->output : OutputId{};
-    std::size_t groupSize = 0;
+    WorkspaceId first;
+    WorkspaceId last;
+    WorkspaceId previous;
+    WorkspaceId next;
     for (const WorkspaceId wid : m_workspaceOrder) {
-        if (const WorkspaceHot* const wh = m_workspaces.hot(wid); wh && (!perOutput || wh->output == groupOut)) {
-            ++groupSize;
+        const WorkspaceHot* const wh = m_workspaces.hot(wid);
+        if (!wh || wh->output != fromHot->output) {
+            continue;
+        }
+        if (!first.isValid()) {
+            first = wid;
+        }
+        last = wid;
+        if (wh->index + 1 == fromHot->index) {
+            previous = wid;
+        } else if (wh->index == fromHot->index + 1) {
+            next = wid;
         }
     }
-    if (groupSize <= 1) {
-        return {};
+    const bool left = direction == WorkspaceDirection::Left;
+    if (const WorkspaceId neighbor = left ? previous : next; neighbor.isValid()) {
+        return neighbor;
     }
+    const WorkspaceId other = left ? last : first;
+    return wrap && other != from ? other : WorkspaceId{};
+}
 
-    const std::uint32_t cols = std::max<std::uint32_t>(1, effectiveGridColumns(groupSize));
-    const std::uint32_t rows = static_cast<std::uint32_t>((groupSize + cols - 1) / cols);
-    const std::int32_t curRow = static_cast<std::int32_t>(fromHot->row);
-    const std::int32_t curCol = static_cast<std::int32_t>(fromHot->column);
-
-    auto findCell = [&](std::int32_t r, std::int32_t c) noexcept -> WorkspaceId {
-        if (r < 0 || c < 0 || r >= static_cast<std::int32_t>(rows) || c >= static_cast<std::int32_t>(cols)) {
-            return {};
-        }
-        const std::size_t targetIdx = static_cast<std::size_t>(r) * cols + static_cast<std::size_t>(c);
-        if (targetIdx >= groupSize) {
-            return {};
-        }
-        std::size_t curIdx = 0;
-        for (const WorkspaceId wid : m_workspaceOrder) {
-            if (const WorkspaceHot* const wh = m_workspaces.hot(wid); wh && (!perOutput || wh->output == groupOut)) {
-                if (curIdx == targetIdx) {
-                    return wid;
-                }
-                ++curIdx;
-            }
-        }
-        return {};
-    };
-
-    switch (direction) {
-    case WorkspaceDirection::Left:
-        if (curCol > 0) {
-            return findCell(curRow, curCol - 1);
-        }
-        if (wrap) {
-            for (std::int32_t c = static_cast<std::int32_t>(cols) - 1; c >= 0; --c) {
-                if (const WorkspaceId cand = findCell(curRow, c); cand.isValid() && cand != from) {
-                    return cand;
-                }
-            }
-        }
-        return {};
-    case WorkspaceDirection::Right:
-        if (const WorkspaceId cand = findCell(curRow, curCol + 1); cand.isValid()) {
-            return cand;
-        }
-        if (wrap) {
-            if (const WorkspaceId cand = findCell(curRow, 0); cand.isValid() && cand != from) {
-                return cand;
-            }
-        }
-        return {};
-    case WorkspaceDirection::Up:
-        if (curRow > 0) {
-            return findCell(curRow - 1, curCol);
-        }
-        if (wrap) {
-            for (std::int32_t r = static_cast<std::int32_t>(rows) - 1; r >= 0; --r) {
-                if (const WorkspaceId cand = findCell(r, curCol); cand.isValid() && cand != from) {
-                    return cand;
-                }
-            }
-        }
-        return {};
-    case WorkspaceDirection::Down:
-        if (const WorkspaceId cand = findCell(curRow + 1, curCol); cand.isValid()) {
-            return cand;
-        }
-        if (wrap) {
-            if (const WorkspaceId cand = findCell(0, curCol); cand.isValid() && cand != from) {
-                return cand;
-            }
-        }
-        return {};
-    }
-    return {};
+bool Compositor::stepWorkspace(WorkspaceDirection direction, OutputId targetOutput)
+{
+    return activateWorkspaceInDirection(direction, targetOutput, m_workspaceConfig.wrap);
 }
 
 bool Compositor::activateWorkspaceInDirection(WorkspaceDirection direction, OutputId targetOutput, bool wrap)
@@ -10549,7 +10696,7 @@ bool Compositor::isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept
     if (activeTags != 0 && !isScratchpadActivelyShown(viewId)) {
         return vh->sticky || ((vh->tagMask & activeTags) != 0);
     }
-    const WorkspaceId activeWs = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
+    const WorkspaceId activeWs = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
         ? activeWorkspaceForOutput(vh->output)
         : m_activeWorkspace;
     return isViewOnWorkspace(viewId, activeWs);
@@ -10588,7 +10735,7 @@ void Compositor::syncViewVisibility(ViewId viewId)
             wsActive = vh->sticky || ((vh->tagMask & activeTags) != 0);
         } else {
             const WorkspaceId activeWs =
-                (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
+                (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid())
                 ? activeWorkspaceForOutput(vh->output)
                 : m_activeWorkspace;
             wsActive = isViewOnWorkspace(viewId, activeWs);
@@ -11008,7 +11155,7 @@ std::vector<std::string> Compositor::allKnownTags() const
 
 std::uint64_t Compositor::activeTagMaskForOutput(OutputId outputId) const noexcept
 {
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && outputId.isValid()) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && outputId.isValid()) {
         if (const OutputHot* const oh = m_outputs.hot(outputId)) {
             return oh->activeTagMask;
         }
@@ -11021,7 +11168,7 @@ bool Compositor::isTagViewActive(OutputId outputId) const noexcept
     if (outputId.isValid()) {
         return activeTagMaskForOutput(outputId) != 0;
     }
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) {
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
         for (const OutputId oid : m_outputs.ids()) {
             if (const OutputHot* const oh = m_outputs.hot(oid); oh && oh->activeTagMask != 0) {
                 return true;
@@ -11047,7 +11194,7 @@ std::vector<std::string> Compositor::activeTagsForOutput(OutputId outputId) cons
 
 bool Compositor::setActiveTags(std::span<const std::string> tags, OutputId targetOutput)
 {
-    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
+    const bool perOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput);
     OutputHot* targetOh = nullptr;
     if (perOutput && targetOutput.isValid()) {
         targetOh = m_outputs.hot(targetOutput);
@@ -11111,7 +11258,7 @@ bool Compositor::setActiveTags(std::span<const std::string> tags, OutputId targe
 
 bool Compositor::toggleActiveTag(std::string_view tag, OutputId targetOutput)
 {
-    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
+    const bool perOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput);
     OutputHot* targetOh = nullptr;
     if (perOutput && targetOutput.isValid()) {
         targetOh = m_outputs.hot(targetOutput);
@@ -11147,7 +11294,7 @@ bool Compositor::toggleActiveTag(std::string_view tag, OutputId targetOutput)
 
 void Compositor::clearActiveTags(OutputId targetOutput)
 {
-    const bool perOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput);
+    const bool perOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput);
     bool changed = false;
     if (perOutput && targetOutput.isValid()) {
         if (OutputHot* const oh = m_outputs.hot(targetOutput); oh && oh->activeTagMask != 0) {
@@ -11182,7 +11329,7 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
         return false;
     }
     const bool alreadySingle = (vh->workspace == workspaceId && !vh->hasPinnedWorkspaces);
-    const OutputId wsOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput) ? wsHot->output : OutputId{};
+    const OutputId wsOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) ? wsHot->output : OutputId{};
     // A workspace of one output is a choice of that output too, also when the view has it already.
     vh->outputChosen = !vh->mapped && (vh->outputChosen || wsOutput.isValid());
     if (alreadySingle && (!wsOutput.isValid() || vh->output == wsOutput)) {
@@ -11267,7 +11414,7 @@ bool Compositor::pinViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
     }
     // In PerOutput mode, pins stay within the view's owning output so a single view
     // is never split across two monitors.
-    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid() && wsHot->output.isValid()
+    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid() && wsHot->output.isValid()
         && wsHot->output != vh->output) {
         return false;
     }
@@ -11345,7 +11492,7 @@ bool Compositor::setViewWorkspaces(ViewId viewId, std::span<const WorkspaceId> w
         if (!wsHot) {
             continue;
         }
-        if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && wsHot->output.isValid()) {
+        if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && wsHot->output.isValid()) {
             if (!groupOutput.isValid()) {
                 groupOutput = wsHot->output;
             } else if (wsHot->output != groupOutput) {
@@ -11359,7 +11506,7 @@ bool Compositor::setViewWorkspaces(ViewId viewId, std::span<const WorkspaceId> w
     if (deduped.empty()) {
         return false;
     }
-    const bool crossOutput = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && groupOutput.isValid()
+    const bool crossOutput = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && groupOutput.isValid()
                               && m_outputs.alive(groupOutput) && vh->output != groupOutput);
     vh->workspace = deduped.front();
     vc->pinnedWorkspaces.assign(deduped.begin() + 1, deduped.end());
@@ -12462,6 +12609,10 @@ bool Compositor::setViewSticky(ViewId viewId, bool sticky)
     ++vh->titlebarCacheRevision;
     if (!sticky) {
         (void)reconcileViewWorkspacesForOutput(viewId, vh->output);
+        // The window stays where the user sees it. Its own workspace can be gone.
+        if (const WorkspaceId shown = activeWorkspaceForOutput(vh->output); !isViewOnWorkspace(viewId, shown)) {
+            (void)moveViewToWorkspace(viewId, shown);
+        }
     }
     syncViewVisibility(viewId);
     syncViewDecorations(viewId);
@@ -16633,7 +16784,7 @@ void Compositor::advanceInputTimers(std::uint64_t nowNs)
         m_pendingDndEdgeDeadlineNs = 0;
         m_dndEdgeLatched = true;
         if (m_wlDataDevice.isDragActive() && !m_sessionLocked) {
-            (void)activateWorkspaceInDirection(dir, targetOut, /*wrap=*/true);
+            (void)stepWorkspace(dir, targetOut);
         }
     }
     if ((m_pendingFfmView.isValid() || m_pendingFfmClearFocus) && m_pendingFfmDeadlineNs > 0
@@ -17477,7 +17628,7 @@ void Compositor::injectPointerSwipeUpdate(std::uint32_t timeMs, double dx, doubl
                 if (m_workspaceStream.overviewActive) {
                     navigateOverviewSelection(wsDir);
                 } else {
-                    (void)activateWorkspaceInDirection(wsDir, {}, /*wrap=*/true);
+                    (void)stepWorkspace(wsDir);
                 }
             }
         }

@@ -3,10 +3,13 @@
 
 #include "gesturespagecontroller.h"
 
+#include "bindspagecontroller.h"
 #include "phosphorconfigstore.h"
 
 #include <QCoreApplication>
 #include <QJsonObject>
+#include <QRegularExpression>
+#include <QStringList>
 
 #include <algorithm>
 #include <cmath>
@@ -56,6 +59,43 @@ QString normalizeHotCornerAction(const QString& raw, const QString& fallback)
         return QStringLiteral("close");
     }
     return fallback;
+}
+
+/// The gesture in the form that the compositor reads (parseGestureSpec), or an empty string.
+QString normalizeGesture(const QString& raw)
+{
+    static const QRegularExpression form(QStringLiteral("^(swipe:[2-5]:(left|right|up|down)|pinch:[2-5]:(in|out))$"));
+    QString s = raw.toLower();
+    s.remove(QLatin1Char(' '));
+    s.replace(QLatin1String("inward"), QLatin1String("in"));
+    s.replace(QLatin1String("outward"), QLatin1String("out"));
+    return form.match(s).hasMatch() ? s : QString();
+}
+
+QString gestureText(const QString& gesture)
+{
+    const QStringList parts = gesture.split(QLatin1Char(':'));
+    if (parts.size() != 3) {
+        return gesture;
+    }
+    const QString& way = parts.at(2);
+    const int fingers = parts.at(1).toInt();
+    if (way == QLatin1String("in")) {
+        return QCoreApplication::translate("phosphor", "Pinch in with %1 fingers").arg(fingers);
+    }
+    if (way == QLatin1String("out")) {
+        return QCoreApplication::translate("phosphor", "Pinch out with %1 fingers").arg(fingers);
+    }
+    if (way == QLatin1String("left")) {
+        return QCoreApplication::translate("phosphor", "Swipe left with %1 fingers").arg(fingers);
+    }
+    if (way == QLatin1String("right")) {
+        return QCoreApplication::translate("phosphor", "Swipe right with %1 fingers").arg(fingers);
+    }
+    if (way == QLatin1String("up")) {
+        return QCoreApplication::translate("phosphor", "Swipe up with %1 fingers").arg(fingers);
+    }
+    return QCoreApplication::translate("phosphor", "Swipe down with %1 fingers").arg(fingers);
 }
 
 int readClampedInt(const QJsonObject& obj, QLatin1String key, int minVal, int maxVal, int defaultVal)
@@ -148,6 +188,78 @@ void GesturesPageController::setSwipe4Vertical(const QString& value)
     m_staged.swipe4Vertical = norm;
     updateDirty();
     Q_EMIT stateChanged();
+}
+
+QVariantList GesturesPageController::bindings() const
+{
+    const QVariantList actions = availableActions();
+    QVariantList out;
+    for (const QJsonValue& value : m_staged.bindings) {
+        const QJsonObject entry = value.toObject();
+        const QString action = entry.value(QLatin1String("action")).toString().trimmed();
+        QString target = action;
+        for (const QVariant& option : actions) {
+            const QVariantMap map = option.toMap();
+            if (map.value(QStringLiteral("value")).toString() == action) {
+                target = map.value(QStringLiteral("text")).toString();
+            }
+        }
+        if (action.isEmpty()) {
+            const QJsonValue command = entry.value(QLatin1String("command"));
+            target = command.isArray() ? command.toVariant().toStringList().join(QLatin1Char(' ')) : command.toString();
+        }
+        const QString gesture = entry.value(QLatin1String("gesture")).toString();
+        out.append(QVariantMap{
+            {QStringLiteral("gesture"), gesture},
+            {QStringLiteral("text"), gestureText(normalizeGesture(gesture))},
+            {QStringLiteral("target"), target},
+        });
+    }
+    return out;
+}
+
+QVariantList GesturesPageController::availableActions() const
+{
+    return BindsPageController::actionOptions();
+}
+
+bool GesturesPageController::setBinding(const QString& gesture, const QString& action)
+{
+    const QString spec = normalizeGesture(gesture);
+    if (spec.isEmpty() || !BindsPageController::isValidCompositorAction(action)) {
+        return false;
+    }
+    const QJsonObject entry{{QLatin1String("gesture"), spec}, {QLatin1String("action"), action}};
+    QJsonArray next;
+    bool placed = false;
+    for (const QJsonValue& value : m_staged.bindings) {
+        if (normalizeGesture(value.toObject().value(QLatin1String("gesture")).toString()) != spec) {
+            next.append(value);
+        } else if (!placed) {
+            next.append(entry);
+            placed = true;
+        }
+    }
+    if (!placed) {
+        next.append(entry);
+    }
+    if (next != m_staged.bindings) {
+        m_staged.bindings = next;
+        updateDirty();
+        Q_EMIT stateChanged();
+    }
+    return true;
+}
+
+bool GesturesPageController::removeBinding(int index)
+{
+    if (index < 0 || index >= m_staged.bindings.size()) {
+        return false;
+    }
+    m_staged.bindings.removeAt(index);
+    updateDirty();
+    Q_EMIT stateChanged();
+    return true;
 }
 
 int GesturesPageController::swipeDistancePx() const noexcept
@@ -449,6 +561,12 @@ void GesturesPageController::apply()
             setOrRemoveInt(QLatin1String("hotCornerDelayMs"), target.hotCornerDelayMs, defaults.hotCornerDelayMs);
             setOrRemoveInt(QLatin1String("hotCornerBarrierPx"), target.hotCornerBarrierPx, defaults.hotCornerBarrierPx);
 
+            if (target.bindings.isEmpty()) {
+                obj.remove(QLatin1String("bindings"));
+            } else {
+                obj.insert(QLatin1String("bindings"), target.bindings);
+            }
+
             QJsonObject hc = obj.value(QLatin1String("hotCorners")).toObject();
             auto setCorner = [&](QLatin1String key, const QString& val, const QString& defVal) {
                 obj.remove(key);
@@ -563,6 +681,7 @@ bool GesturesPageController::loadFromStore(State& outState, QString& errorOut) c
         outState.swipe4Vertical =
             normalizeSwipeAction(obj.value(QLatin1String("swipe4Vertical")).toString(), outState.swipe4Vertical);
     }
+    outState.bindings = obj.value(QLatin1String("bindings")).toArray();
     outState.swipeDistancePx = readClampedInt(obj, QLatin1String("swipeDistancePx"), 40, 400, outState.swipeDistancePx);
     if (obj.value(QLatin1String("invertHorizontal")).isBool()) {
         outState.invertHorizontal = obj.value(QLatin1String("invertHorizontal")).toBool();

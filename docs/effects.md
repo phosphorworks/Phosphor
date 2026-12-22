@@ -49,6 +49,8 @@ Phosphor excludes views with active non-opaque transformers from opaque occlusio
 
 Workspace overview (`effects.setOverview`) and animated workspace switches (`workspaceSwitchMs`) render each participating workspace into a pooled offscreen render target scaled by its tile zoom factor. Phosphor animates overview entry and exit smoothly and completes immediately when reduced motion or a zero duration is active.
 
+The tiles of the overview are one row. A row that is too long for the output scrolls to the selected workspace.
+
 Inside overview, Phosphor intercepts navigation keys (`Escape`, arrow keys, `Tab`, `Shift+Tab`, `Return`, `Space`, and unmodified `1` to `9`). Phosphor keeps `TOP` and `OVERLAY` layer surfaces visible and pointer-reachable above the zoomed tiles. `BACKGROUND` and `BOTTOM` layer surfaces render behind the tiles with a dim scrim.
 
 ## Configuration

@@ -1832,7 +1832,7 @@ bool PhosphorConfigManager::reload()
         }
     }
 
-    // 10. Workspaces (per-output mode and 2D grid dimensions, workspace#128).
+    // 10. Workspaces (one row, dynamic or a fixed count, workspace#128).
     if (root.contains(QLatin1String("workspaces"))) {
         const QJsonValue wsVal = root.value(QLatin1String("workspaces"));
         if (!wsVal.isObject()) {
@@ -1854,25 +1854,37 @@ bool PhosphorConfigManager::reload()
                     }
                 }
             }
-            if (wsObj.contains(QLatin1String("rows"))) {
-                const QJsonValue v = wsObj.value(QLatin1String("rows"));
-                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
-                    qCWarning(lcPhosphorConfig) << "Ignoring invalid workspaces.rows setting";
-                } else {
-                    const double clamped =
-                        std::clamp(v.toDouble(), 1.0, static_cast<double>(WorkspaceGridConfig::kMaxGridDimension));
-                    next.workspaces.rows = static_cast<std::uint32_t>(std::lround(clamped));
+            const auto readBool = [&wsObj](QLatin1String key, bool& out) {
+                const QJsonValue v = wsObj.value(key);
+                if (v.isBool()) {
+                    out = v.toBool();
+                } else if (!v.isUndefined()) {
+                    qCWarning(lcPhosphorConfig) << "Ignoring non-boolean workspaces setting" << key;
                 }
+            };
+            readBool(QLatin1String("dynamic"), next.workspaces.dynamic);
+            readBool(QLatin1String("wrap"), next.workspaces.wrap);
+            if (const QJsonValue v = wsObj.value(QLatin1String("count")); v.isDouble() && std::isfinite(v.toDouble())) {
+                next.workspaces.count = static_cast<std::uint32_t>(
+                    std::lround(std::clamp(v.toDouble(), 1.0, static_cast<double>(WorkspaceConfig::kMaxCount))));
+            } else if (!v.isUndefined()) {
+                qCWarning(lcPhosphorConfig) << "Ignoring invalid workspaces.count setting";
             }
-            if (wsObj.contains(QLatin1String("columns"))) {
-                const QJsonValue v = wsObj.value(QLatin1String("columns"));
-                if (!v.isDouble() || !std::isfinite(v.toDouble())) {
-                    qCWarning(lcPhosphorConfig) << "Ignoring invalid workspaces.columns setting";
-                } else {
-                    const double clamped =
-                        std::clamp(v.toDouble(), 0.0, static_cast<double>(WorkspaceGridConfig::kMaxGridDimension));
-                    next.workspaces.columns = static_cast<std::uint32_t>(std::lround(clamped));
+            if (const QJsonValue v = wsObj.value(QLatin1String("names")); v.isArray()) {
+                std::vector<std::string>& names = next.workspaces.names;
+                names.clear();
+                for (const QJsonValue& entry : v.toArray()) {
+                    std::string name = entry.toString().trimmed().toStdString();
+                    if (name.empty() || name.size() > WorkspaceConfig::kMaxNameBytes
+                        || names.size() >= WorkspaceConfig::kMaxCount
+                        || std::find(names.begin(), names.end(), name) != names.end()) {
+                        qCWarning(lcPhosphorConfig) << "Ignoring an empty, long, repeated or extra workspace name";
+                        continue;
+                    }
+                    names.push_back(std::move(name));
                 }
+            } else if (!v.isUndefined()) {
+                qCWarning(lcPhosphorConfig) << "Ignoring non-array workspaces.names setting";
             }
         }
     }
@@ -2463,7 +2475,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     effects.animationsEnabled = compositor.effectsConfig().animationsEnabled;
     compositor.setEffectsConfig(effects);
     compositor.setLayerRules(m_data.layerRules);
-    compositor.setWorkspaceGridConfig(m_data.workspaces);
+    compositor.setWorkspaceConfig(m_data.workspaces);
     compositor.setVrrMode(m_data.vrrMode);
     compositor.setAllowTearing(m_data.allowTearing);
     compositor.setGlobalSdrBrightness(static_cast<float>(m_data.sdrBrightnessNits));
@@ -2915,8 +2927,14 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     wsMap.insert(QStringLiteral("mode"),
                  m_data.workspaces.mode == WorkspaceSwitchMode::PerOutput ? QStringLiteral("per-output")
                                                                           : QStringLiteral("global"));
-    wsMap.insert(QStringLiteral("rows"), static_cast<int>(m_data.workspaces.rows));
-    wsMap.insert(QStringLiteral("columns"), static_cast<int>(m_data.workspaces.columns));
+    wsMap.insert(QStringLiteral("dynamic"), m_data.workspaces.dynamic);
+    wsMap.insert(QStringLiteral("count"), static_cast<int>(m_data.workspaces.count));
+    wsMap.insert(QStringLiteral("wrap"), m_data.workspaces.wrap);
+    QStringList wsNames;
+    for (const std::string& name : m_data.workspaces.names) {
+        wsNames.append(QString::fromStdString(name));
+    }
+    wsMap.insert(QStringLiteral("names"), wsNames);
 
     auto serializeOutputEntry = [](const OutputConfigEntry& o) -> QVariantMap {
         QVariantMap om;
@@ -4026,7 +4044,8 @@ QVariantMap PhosphorConfigManager::configSchema()
                  prop(QStringLiteral("object"),
                       QStringLiteral("Luau plugin paths, disabled list, watchdog timeout, and memory cap.")));
     props.insert(QStringLiteral("workspaces"),
-                 prop(QStringLiteral("object"), QStringLiteral("Workspace switching mode and grid dimensions.")));
+                 prop(QStringLiteral("object"),
+                      QStringLiteral("One row of workspaces: dynamic or a fixed count, names, and switching.")));
     props.insert(
         QStringLiteral("configWatchReload"),
         prop(QStringLiteral("boolean"), QStringLiteral("Automatically reload config.json on external edits.")));

@@ -5,8 +5,10 @@
 
 #include <PhosphorControl/PageController.h>
 
+#include <QJsonArray>
 #include <QPointer>
 #include <QString>
+#include <QVariantList>
 
 namespace Phosphor::ControlModule {
 
@@ -26,6 +28,9 @@ class GesturesPageController final : public PhosphorControl::PageController
     Q_PROPERTY(QString swipe3Vertical READ swipe3Vertical WRITE setSwipe3Vertical NOTIFY stateChanged)
     Q_PROPERTY(QString swipe4Horizontal READ swipe4Horizontal WRITE setSwipe4Horizontal NOTIFY stateChanged)
     Q_PROPERTY(QString swipe4Vertical READ swipe4Vertical WRITE setSwipe4Vertical NOTIFY stateChanged)
+    /// The actions of single gestures: `gesture` (for example `pinch:4:in`), `text` and `target` of each.
+    Q_PROPERTY(QVariantList bindings READ bindings NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList availableActions READ availableActions CONSTANT)
     Q_PROPERTY(int swipeDistancePx READ swipeDistancePx WRITE setSwipeDistancePx NOTIFY stateChanged)
     Q_PROPERTY(bool invertHorizontal READ invertHorizontal WRITE setInvertHorizontal NOTIFY stateChanged)
     Q_PROPERTY(bool invertVertical READ invertVertical WRITE setInvertVertical NOTIFY stateChanged)
@@ -65,6 +70,13 @@ public:
 
     [[nodiscard]] QString swipe4Vertical() const;
     void setSwipe4Vertical(const QString& value);
+
+    [[nodiscard]] QVariantList bindings() const;
+    [[nodiscard]] QVariantList availableActions() const;
+    /// Run a compositor action on a gesture. It replaces the action that the gesture has. False for a gesture or
+    /// an action that the compositor does not know.
+    Q_INVOKABLE bool setBinding(const QString& gesture, const QString& action);
+    Q_INVOKABLE bool removeBinding(int index);
 
     [[nodiscard]] int swipeDistancePx() const noexcept;
     void setSwipeDistancePx(int value);
@@ -162,6 +174,7 @@ private:
         QString swipe3Vertical = QStringLiteral("none");
         QString swipe4Horizontal = QStringLiteral("workspace-switch");
         QString swipe4Vertical = QStringLiteral("overview");
+        QJsonArray bindings; ///< As in the file, so that commands and ids of the user stay
         int swipeDistancePx = 120;
         bool invertHorizontal = false;
         bool invertVertical = false;
@@ -178,7 +191,7 @@ private:
         int hotCornerDelayMs = 150;
         int hotCornerBarrierPx = 8;
 
-        bool operator==(const State&) const noexcept = default;
+        bool operator==(const State&) const = default;
     };
 
     [[nodiscard]] bool loadFromStore(State& outState, QString& errorOut) const;

@@ -332,6 +332,11 @@ QString BindsPageController::activeSubmap() const
 
 QVariantList BindsPageController::availableActions() const
 {
+    return actionOptions();
+}
+
+QVariantList BindsPageController::actionOptions()
+{
     return {
         makeActionOption(QCoreApplication::translate("phosphor", "Close focused window"), QStringLiteral("close")),
         makeActionOption(QCoreApplication::translate("phosphor", "Toggle maximize"), QStringLiteral("maximize")),

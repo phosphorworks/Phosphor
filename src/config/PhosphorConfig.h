@@ -166,7 +166,7 @@ struct PhosphorConfigData
     NewOutputFallbackConfig newOutputFallback{};
     AccessibilityState accessibility{};
     PluginsConfig plugins{};
-    WorkspaceGridConfig workspaces{};
+    WorkspaceConfig workspaces{.dynamic = true, .count = 4};
     std::vector<LayerRule> layerRules;
 };
 

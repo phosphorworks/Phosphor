@@ -656,9 +656,9 @@ struct WorkspaceStreamState
     WorkspaceId fromWorkspace;
     WorkspaceId toWorkspace;
     std::int32_t slideDirection = 1; ///< +1 sliding left-to-right, -1 right-to-left
-    std::int32_t slideDeltaX = 1; ///< Horizontal grid delta for SwitchSlide (-1/0/+1 or column delta)
-    std::int32_t slideDeltaY = 0; ///< Vertical grid delta for SwitchSlide (-1/0/+1 or row delta)
-    std::array<float, 4> switchDelta{1.0f, 0.0f, 1.0f, 0.0f}; ///< iSwitchDelta (.xy cell delta, .zw unit dir)
+    /// iSwitchDelta: x is the number of places in the row, z the direction. The workspaces have one row, so y and w
+    /// are 0.
+    std::array<float, 4> switchDelta{1.0f, 0.0f, 1.0f, 0.0f};
     std::uint64_t motionTrackId = 0; ///< Optional PhosphorAnimation track ID when MotionHooks is installed
     std::uint64_t startTimeNs = 0;
     std::uint64_t durationNs = 0;
@@ -712,25 +712,20 @@ struct WorkspaceStreamState
     /// Apply externally evaluated overview progress value in [0, 1] from MotionHooks. Returns true while animating.
     bool applyOverviewProgress(float evaluatedValue, bool stillActive) noexcept;
 
-    /// Compute overview grid row/column dimensions matching computeOverviewLayout.
-    static void computeOverviewGridDimensions(std::size_t count, std::uint32_t gridRows, std::uint32_t gridCols,
-                                              std::size_t& outRows, std::size_t& outCols) noexcept;
-
-    /// Compute overview grid tiles and zoom scale for @p workspaces. Each tile shows the whole of
-    /// @p outputBounds, and the grid fits inside @p layoutArea (the output's work area, so that a panel
-    /// with an exclusive zone covers no tile). An empty @p layoutArea, or one outside @p outputBounds,
-    /// uses @p outputBounds. When @p gridRows > 0 (or @p gridCols > 0), lays out tiles using those grid
-    /// dimensions.
+    /// Compute the tiles and the zoom scale of the overview for @p workspaces, which are one row. Each tile
+    /// shows the whole of @p outputBounds, and the row fits inside @p layoutArea (the output's work area, so
+    /// that a panel with an exclusive zone covers no tile). An empty @p layoutArea, or one outside
+    /// @p outputBounds, uses @p outputBounds. A row that is too long for its smallest scale scrolls, so that
+    /// @p focusWorkspace (or the active one) is in view.
     static void computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
                                       const RectI& outputBounds, const RectI& layoutArea,
-                                      std::vector<WorkspaceStreamTile>& outTiles, std::uint32_t gridRows = 0,
-                                      std::uint32_t gridCols = 0);
+                                      std::vector<WorkspaceStreamTile>& outTiles, WorkspaceId focusWorkspace = {});
 
     /// Interpolate overview grid tiles between full-screen @p anchorWorkspace (progress = 0) and grid (progress = 1).
     static void interpolateOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, WorkspaceId anchorWorkspace,
                                          const RectI& outputBounds, float progress) noexcept;
 
-    /// Compute 1D or 2D slide tiles for an active SwitchSlide stream.
+    /// Compute the slide tiles for an active SwitchSlide stream.
     void computeSwitchSlideLayout(const RectI& outputBounds, std::vector<WorkspaceStreamTile>& outTiles) const;
 
     /// Compute regular N-sided prism or cube face transforms for @p workspaces inside @p outputBounds.

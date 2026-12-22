@@ -16,7 +16,7 @@
             "Name": "Input",
             "Icon": "input-keyboard",
             "Keywords": ["input", "focus", "keyboard", "xkb", "layout", "repeat", "mouse", "touchpad", "trackpoint", "tablet", "touch", "numlock", "compose", "paste"],
-            "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "warpMouseToFocus", "focusFollowsMouseDelayMs", "middleClickPaste", "focusStealingPrevention", "xkbLayout", "layoutToggleShortcut", "composeKey", "numlockOnStartup", "perWindowLayout", "repeatRate", "repeatDelayMs", "mouseAccelSpeed", "mouseNaturalScroll", "touchpadTapToClick", "touchpadNaturalScroll", "touchpadDisableWhileTyping", "tabletOutputName", "deviceOverrides"]
+            "Anchors": ["focusPolicy", "raiseOnClick", "raiseOnFocus", "warpMouseToFocus", "focusFollowsMouseDelayMs", "middleClickPaste", "focusStealingPrevention", "xkbLayout", "layoutToggleShortcut", "composeKey", "numlockOnStartup", "perWindowLayout", "repeatRate", "repeatDelayMs", "mouseAccelSpeed", "mouseNaturalScroll", "touchpadTapToClick", "touchpadNaturalScroll", "touchpadDisableWhileTyping", "tabletOutputName", "deviceOverrides", "tabletArea"]
         },
         {
             "Id": "cursor",
@@ -37,7 +37,14 @@
             "Name": "Gestures",
             "Icon": "input-touchpad",
             "Keywords": ["gesture", "swipe", "touchpad", "hot corner", "edge", "screen edge", "drag", "overview", "workspace"],
-            "Anchors": ["swipe3Horizontal", "swipe3Vertical", "swipe4Horizontal", "swipe4Vertical", "swipeDistancePx", "dndEdgeWorkspaceSwitch", "hotCorners", "screenEdges"]
+            "Anchors": ["swipe3Horizontal", "swipe3Vertical", "swipe4Horizontal", "swipe4Vertical", "swipeDistancePx", "gestureBindings", "dndEdgeWorkspaceSwitch", "hotCorners", "screenEdges"]
+        },
+        {
+            "Id": "workspaces",
+            "Name": "Workspaces",
+            "Icon": "virtual-desktops",
+            "Keywords": ["workspace", "desktop", "dynamic", "count", "name", "screen", "wrap"],
+            "Anchors": ["dynamicWorkspaces", "workspaceCount", "workspacesPerScreen", "workspaceWrap", "namedWorkspaces"]
         },
         {
             "Id": "decorations",
@@ -126,6 +133,7 @@
         {"Page": "input", "Anchor": "xkbLayout", "Title": "Keyboard layout", "Keywords": ["xkb", "keymap", "keyboard", "layout", "variant", "compose", "numlock"]},
         {"Page": "input", "Anchor": "mouseAccelSpeed", "Title": "Mouse pointer speed", "Keywords": ["mouse", "acceleration", "speed", "flat", "adaptive"]},
         {"Page": "input", "Anchor": "touchpadTapToClick", "Title": "Touchpad tap to click", "Keywords": ["touchpad", "tap", "natural scroll", "palm", "libinput"]},
+        {"Page": "input", "Anchor": "tabletArea", "Title": "Tablet area", "Keywords": ["tablet", "stylus", "pen", "area", "region", "map"]},
         {"Page": "input", "Anchor": "deviceOverrides", "Title": "Per-device input overrides", "Keywords": ["device", "override", "libinput", "mouse", "touchpad"]},
         {"Page": "cursor", "Anchor": "cursorTheme", "Title": "Cursor theme", "Keywords": ["cursor", "xcursor", "theme", "pointer"]},
         {"Page": "cursor", "Anchor": "cursorSize", "Title": "Cursor size", "Keywords": ["cursor", "size", "pointer", "xcursor"]},
@@ -135,6 +143,12 @@
         {"Page": "gestures", "Anchor": "swipe3Horizontal", "Title": "Touchpad swipe gestures", "Keywords": ["gesture", "swipe", "3-finger", "4-finger", "touchpad"]},
         {"Page": "gestures", "Anchor": "hotCorners", "Title": "Screen hot corners", "Keywords": ["hot corner", "screen edge", "overview", "corner"]},
         {"Page": "gestures", "Anchor": "screenEdges", "Title": "Screen-edge triggers", "Keywords": ["screen edge", "top edge", "bottom edge", "left edge", "right edge", "barrier"]},
+        {"Page": "workspaces", "Anchor": "workspaceCount", "Title": "Number of workspaces", "Keywords": ["workspace", "desktop", "count", "fixed", "number"]},
+        {"Page": "workspaces", "Anchor": "workspaceWrap", "Title": "After the last workspace", "Keywords": ["workspace", "wrap", "cycle", "first", "last"]},
+        {"Page": "workspaces", "Anchor": "dynamicWorkspaces", "Title": "Dynamic workspaces", "Keywords": ["workspace", "desktop", "dynamic", "empty", "count"]},
+        {"Page": "workspaces", "Anchor": "workspacesPerScreen", "Title": "Workspaces for each screen", "Keywords": ["workspace", "screen", "monitor", "output"]},
+        {"Page": "workspaces", "Anchor": "namedWorkspaces", "Title": "Named workspaces", "Keywords": ["workspace", "name", "order"]},
+        {"Page": "gestures", "Anchor": "gestureBindings", "Title": "Actions for more gestures", "Keywords": ["gesture", "pinch", "swipe", "action", "command"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
         {"Page": "appearance", "Anchor": "interfaceFont", "Title": "Interface and fixed-width fonts", "Keywords": ["font", "interface", "monospace", "fixed-width", "size"]},
         {"Page": "appearance", "Anchor": "fontRendering", "Title": "Font rendering and hinting", "Keywords": ["subpixel", "rgb", "bgr", "grayscale", "hinting", "xft"]},

@@ -131,6 +131,8 @@ bool InputPageController::InputState::tabletEqual(const InputState& other) const
 {
     return tabletOutputName == other.tabletOutputName && tabletLeftHanded == other.tabletLeftHanded
         && tabletRotationDegrees == other.tabletRotationDegrees && tabletRelativeMode == other.tabletRelativeMode
+        && approxEqual(tabletRegionX, other.tabletRegionX) && approxEqual(tabletRegionY, other.tabletRegionY)
+        && approxEqual(tabletRegionW, other.tabletRegionW) && approxEqual(tabletRegionH, other.tabletRegionH)
         && approxEqual(tabletPressureMin, other.tabletPressureMin)
         && approxEqual(tabletPressureMax, other.tabletPressureMax)
         && approxEqual(tabletPressureGamma, other.tabletPressureGamma);
@@ -885,6 +887,56 @@ void InputPageController::setTabletRelativeMode(bool enabled)
     setStaged(next);
 }
 
+int InputPageController::tabletAreaX() const noexcept
+{
+    return static_cast<int>(std::lround(m_staged.tabletRegionX * 100.0));
+}
+
+void InputPageController::setTabletAreaX(int percent)
+{
+    InputState next = m_staged;
+    next.tabletRegionX = std::clamp(percent, 0, 90) / 100.0;
+    next.tabletRegionW = std::min(next.tabletRegionW, 1.0 - next.tabletRegionX);
+    setStaged(next);
+}
+
+int InputPageController::tabletAreaY() const noexcept
+{
+    return static_cast<int>(std::lround(m_staged.tabletRegionY * 100.0));
+}
+
+void InputPageController::setTabletAreaY(int percent)
+{
+    InputState next = m_staged;
+    next.tabletRegionY = std::clamp(percent, 0, 90) / 100.0;
+    next.tabletRegionH = std::min(next.tabletRegionH, 1.0 - next.tabletRegionY);
+    setStaged(next);
+}
+
+int InputPageController::tabletAreaWidth() const noexcept
+{
+    return static_cast<int>(std::lround(m_staged.tabletRegionW * 100.0));
+}
+
+void InputPageController::setTabletAreaWidth(int percent)
+{
+    InputState next = m_staged;
+    next.tabletRegionW = std::min(std::clamp(percent, 10, 100) / 100.0, 1.0 - next.tabletRegionX);
+    setStaged(next);
+}
+
+int InputPageController::tabletAreaHeight() const noexcept
+{
+    return static_cast<int>(std::lround(m_staged.tabletRegionH * 100.0));
+}
+
+void InputPageController::setTabletAreaHeight(int percent)
+{
+    InputState next = m_staged;
+    next.tabletRegionH = std::min(std::clamp(percent, 10, 100) / 100.0, 1.0 - next.tabletRegionY);
+    setStaged(next);
+}
+
 double InputPageController::tabletPressureMin() const noexcept
 {
     return m_staged.tabletPressureMin;
@@ -1220,6 +1272,10 @@ void InputPageController::apply()
         tab.insert(QLatin1String("leftHanded"), m_staged.tabletLeftHanded);
         tab.insert(QLatin1String("rotationDegrees"), m_staged.tabletRotationDegrees);
         tab.insert(QLatin1String("relativeMode"), m_staged.tabletRelativeMode);
+        tab.insert(QLatin1String("regionX"), m_staged.tabletRegionX);
+        tab.insert(QLatin1String("regionY"), m_staged.tabletRegionY);
+        tab.insert(QLatin1String("regionW"), m_staged.tabletRegionW);
+        tab.insert(QLatin1String("regionH"), m_staged.tabletRegionH);
         tab.insert(QLatin1String("pressureMin"), m_staged.tabletPressureMin);
         tab.insert(QLatin1String("pressureMax"), m_staged.tabletPressureMax);
         tab.insert(QLatin1String("pressureGamma"), m_staged.tabletPressureGamma);
@@ -1410,6 +1466,12 @@ bool InputPageController::loadFromStore(InputState& outState, QString& errorOut)
             outState.tabletRotationDegrees = 0;
         }
         outState.tabletRelativeMode = tab.value(QLatin1String("relativeMode")).toBool(false);
+        outState.tabletRegionX = clampFinite(tab.value(QLatin1String("regionX")).toDouble(0.0), 0.0, 0.99, 0.0);
+        outState.tabletRegionY = clampFinite(tab.value(QLatin1String("regionY")).toDouble(0.0), 0.0, 0.99, 0.0);
+        outState.tabletRegionW =
+            clampFinite(tab.value(QLatin1String("regionW")).toDouble(1.0), 0.01, 1.0 - outState.tabletRegionX, 1.0);
+        outState.tabletRegionH =
+            clampFinite(tab.value(QLatin1String("regionH")).toDouble(1.0), 0.01, 1.0 - outState.tabletRegionY, 1.0);
         outState.tabletPressureMin = clampFinite(tab.value(QLatin1String("pressureMin")).toDouble(0.0), 0.0, 0.95, 0.0);
         outState.tabletPressureMax = clampFinite(tab.value(QLatin1String("pressureMax")).toDouble(1.0),
                                                  outState.tabletPressureMin + 0.05, 1.0, 1.0);

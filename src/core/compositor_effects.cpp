@@ -649,7 +649,7 @@ void Compositor::syncGhostVisibility()
         if (!gh || !gh->sceneNode.isValid()) {
             continue;
         }
-        const WorkspaceId activeWs = (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && gh->output.isValid())
+        const WorkspaceId activeWs = (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && gh->output.isValid())
             ? activeWorkspaceForOutput(gh->output)
             : m_activeWorkspace;
         const bool visible =
@@ -1047,6 +1047,8 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
         if (!running) {
             destroyMotionTrack(m_workspaceStream.motionTrackId);
             m_workspaceStream.slideOutput = {};
+            // The slide kept the workspace that it left.
+            settleWorkspaces();
         }
         if (slideOut.isValid()) {
             damageSingleOutput(slideOut);
@@ -3160,7 +3162,7 @@ void Compositor::rotateWorkspaceCubeToWorkspace(WorkspaceId id)
     }
     const WorkspaceHot* const targetWh = m_workspaces.hot(id);
     const std::vector<WorkspaceId> cubeWorkspaces =
-        (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && targetWh && targetWh->output.isValid())
+        (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && targetWh && targetWh->output.isValid())
         ? workspacesForOutput(targetWh->output)
         : m_workspaceOrder;
     const std::size_t n = cubeWorkspaces.size();
@@ -4616,7 +4618,7 @@ void Compositor::computeOverviewTiles(OutputId outputId, std::span<const Workspa
     const WorkspaceId activeWs = activeWorkspaceForOutput(outputId);
     WorkspaceStreamState::computeOverviewLayout(workspaces, activeWs, oh->logicalGeometry,
                                                 overviewLayoutArea(outputId, hasPillRow), outTiles,
-                                                m_workspaceGrid.rows, m_workspaceGrid.columns);
+                                                m_workspaceStream.overviewSelectedWorkspace);
     WorkspaceStreamState::interpolateOverviewTiles(outTiles, activeWs, oh->logicalGeometry,
                                                    std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f));
 }
@@ -4678,7 +4680,7 @@ bool Compositor::hitTestOverviewTarget(double globalX, double globalY, OutputId&
                     if (!vh || !vh->mapped || vh->minimized || !isViewOnWorkspace(vid, tile.workspace)) {
                         continue;
                     }
-                    if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid()
+                    if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid()
                         && vh->output != oid) {
                         continue;
                     }
@@ -4760,7 +4762,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             if (!isViewOnWorkspace(vid, wsId)) {
                 continue;
             }
-            if (m_workspaceGrid.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid()
+            if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput && vh->output.isValid()
                 && vh->output != outputId) {
                 continue;
             }

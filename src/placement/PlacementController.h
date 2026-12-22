@@ -224,6 +224,11 @@ public:
     /// The layout mode that places the windows of @p workspace. A workspace with no mode of its own answers with
     /// the mode of its output, and Default means that nothing places its windows.
     [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace) const;
+    /// Whether the user has placement settings for the place of @p workspace in the row, for example a layout. The
+    /// mode that the workspace itself has does not count.
+    [[nodiscard]] bool hasWorkspaceSettings(WorkspaceId workspace) const;
+    /// The id that the engine has for the screen of @p id.
+    [[nodiscard]] QString screenIdForOutput(OutputId id) const;
     /// Sets the animation switch in the placement settings, which own it. False without a running engine.
     bool setAnimationsEnabled(bool enabled);
     /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers, touchpad gestures)
@@ -342,6 +347,7 @@ private:
     static void cbFrameFinished(void* userData, std::uint64_t frameSequence);
     static void cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
     static void cbWorkspacesUpdated(void* userData);
+    static bool cbWorkspaceHasSettings(void* userData, WorkspaceId id);
     static void cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                              std::string_view scriptId);
     static void cbTabGroupsChanged(void* userData);
@@ -384,6 +390,8 @@ private:
     void handleWorkspaceChanged(WorkspaceId activeWorkspace);
     void handleWorkspacesUpdated();
     void handleWorkspaceLayoutModeChanged(WorkspaceId workspace, WorkspaceLayoutMode mode, std::string_view scriptId);
+    /// Tells the engine which workspace each output shows.
+    void reportScreenDesktops();
     void handleTabGroupsChanged();
     void handlePortalsChanged();
     void handleScratchpadsChanged();
@@ -417,7 +425,6 @@ private:
     [[nodiscard]] QString canonicalIdFromTexts(const QString& stableId, const QString& appId,
                                                CompositeIdCache* compositeCache = nullptr) const;
     [[nodiscard]] QString screenIdForView(ViewId id) const;
-    [[nodiscard]] QString screenIdForOutput(OutputId id) const;
     /// The QString form of a UTF-8 id of the core, converted once and again only when the bytes change.
     struct IdText
     {

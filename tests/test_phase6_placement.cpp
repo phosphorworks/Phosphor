@@ -58,6 +58,7 @@
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #include <wayland-client.h>
 
+#include <PhosphorWorkspaces/VirtualDesktopManager.h>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -7854,6 +7855,98 @@ private Q_SLOTS:
         QCOMPARE(wt->frameGeometry(ids[0]), QRect(frame.x, frame.y, frame.width, frame.height));
     }
 
+    /// The engine keeps the row of the compositor through a create and a remove in one pass, a new order and a name.
+    void testEngineFollowsTheDynamicRow()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-row")));
+        WorkspaceConfig config;
+        config.dynamic = true;
+        f.comp.setWorkspaceConfig(config);
+        auto* const desktops = f.placement->runtime()->virtualDesktopManager();
+        const auto same = [&] {
+            QStringList ids;
+            for (const WorkspaceId wid : f.comp.orderedWorkspaces()) {
+                ids.append(QString::fromStdString(f.comp.workspaces().cold(wid)->uuid));
+            }
+            return !ids.isEmpty() && desktops->desktopIds() == ids && desktops->desktopCount() == ids.size();
+        };
+        const auto row = [&] {
+            const auto ids = f.comp.orderedWorkspaces();
+            return std::vector<WorkspaceId>(ids.begin(), ids.end());
+        };
+        QVERIFY(f.settle());
+        QVERIFY(same());
+        // One window on each of three workspaces, and the spare.
+        std::array<ViewId, 3> views;
+        const std::array<const char*, 3> apps{"app.row.a", "app.row.b", "app.row.c"};
+        for (std::size_t i = 0; i < 3; ++i) {
+            QVERIFY(f.comp.activateWorkspace(row().back()));
+            QVERIFY(f.open(i, apps[i], 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+            QVERIFY(same());
+        }
+        QCOMPARE(row().size(), std::size_t{4});
+        QVERIFY(f.comp.activateWorkspace(row().front()));
+        QVERIFY(f.settle());
+
+        // The second workspace goes away in the pass that makes a new spare.
+        const WorkspaceId second = row()[1];
+        QVERIFY(f.comp.moveViewToWorkspace(views[1], row().back()));
+        f.comp.applyCommits();
+        QVERIFY(!f.comp.workspaces().alive(second));
+        QVERIFY(same());
+        QVERIFY(f.settle());
+        QVERIFY(same());
+
+        // An empty workspace in the middle keeps the layout that the user gave its place. The mode of a workspace
+        // goes with it.
+        auto* const layouts = f.placement->runtime()->layoutService();
+        const QString layoutId = layouts->createLayout(QStringLiteral("RowKeep"), QStringLiteral("columns"));
+        QVERIFY(f.comp.activateWorkspace(row().back()));
+        QVERIFY(f.comp.moveViewToWorkspace(views[2], row().back()));
+        QVERIFY(f.settle());
+        const WorkspaceId middle = row()[1];
+        QCOMPARE(row().size(), std::size_t{4});
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 2, QString(), 0, layoutId, QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.placement->hasWorkspaceSettings(middle));
+        const ViewId moved = f.comp.views().hot(views[1])->workspace == middle ? views[1] : views[2];
+        QVERIFY(f.comp.moveViewToWorkspace(moved, row()[2]));
+        QVERIFY(f.comp.activateWorkspace(row().front()));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.workspaces().alive(middle));
+        layouts->clearAssignmentForScreenDesktop(QStringLiteral("OUT-1"), 2);
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.comp.setWorkspaceLayoutMode(middle, WorkspaceLayoutMode::Autotile));
+        QVERIFY(!f.placement->hasWorkspaceSettings(middle));
+        QVERIFY(f.settle());
+        QVERIFY(!f.comp.workspaces().alive(middle));
+        QVERIFY(same());
+
+        // Names in a new order, and a name alone, keep the count.
+        config.names = {"One", "Two"};
+        f.comp.setWorkspaceConfig(config);
+        QVERIFY(f.settle());
+        QVERIFY(same());
+        config.names = {"Two", "One"};
+        f.comp.setWorkspaceConfig(config);
+        QVERIFY(f.settle());
+        QVERIFY(same());
+        QVERIFY(f.comp.setWorkspaceName(row().front(), "Three"));
+        QVERIFY(f.settle());
+        QCOMPARE(desktops->desktopNames().front(), QStringLiteral("Three"));
+
+        // Several creates in one pass.
+        config.names.clear();
+        config.dynamic = false;
+        config.count = 9;
+        f.comp.setWorkspaceConfig(config);
+        QVERIFY(same());
+        QVERIFY(f.settle());
+        QVERIFY(same());
+    }
+
     /// The mode that IPC reports is the mode that places the windows, also on a workspace that has no mode of its
     /// own, and also after the user turns an engine off.
     void testIpcReportsTheModeThatRuns()
@@ -8073,6 +8166,88 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY2(f.comp.views().hot(b)->geometry.width > 1000,
                  qPrintable(QString::number(f.comp.views().hot(b)->geometry.width)));
+    }
+
+    /// The engine knows the workspace of an output before the user changes it there.
+    void testEngineKnowsTheWorkspaceOfANewOutput()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-newoutput")));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        const OutputId output =
+            f.comp.addOutput(OutputSpec{.name = "OUT-2", .width = 1200, .height = 800, .x = 1200, .scale = 1.0});
+        QVERIFY(output.isValid());
+        QVERIFY(f.settle());
+        const int shown = static_cast<int>(f.comp.workspacePosition(f.comp.activeWorkspaceForOutput(output)));
+        QVERIFY(shown > 1);
+        auto* const desktops = f.placement->runtime()->virtualDesktopManager();
+        const QString screen = f.placement->screenIdForOutput(output);
+        QCOMPARE(desktops->currentDesktopForScreen(screen), shown);
+
+        // An output that is on again shows the workspace that it had.
+        QVERIFY(f.comp.setOutputEnabled(output, false));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.setOutputEnabled(output, true));
+        QVERIFY(f.settle());
+        QCOMPARE(desktops->currentDesktopForScreen(screen),
+                 static_cast<int>(f.comp.workspacePosition(f.comp.activeWorkspaceForOutput(output))));
+        QVERIFY(desktops->currentDesktopForScreen(screen) > 1);
+    }
+
+    /// The removal of the workspace that one output shows is no switch on a different output.
+    void testRemovedWorkspaceSwitchesOneOutput()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-removeone")));
+        f.comp.setWorkspaceConfig(WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput, .dynamic = false});
+        const OutputId left = f.comp.outputs().ids().front();
+        const OutputId right =
+            f.comp.addOutput(OutputSpec{.name = "OUT-2", .width = 1200, .height = 800, .x = 1200, .scale = 1.0});
+        QVERIFY(right.isValid());
+        const WorkspaceId removed = f.comp.activeWorkspaceForOutput(right);
+        const WorkspaceId second = f.comp.createWorkspace({}, left);
+        QVERIFY(f.comp.createWorkspace({}, right).isValid());
+        QVERIFY(f.comp.activateWorkspace(second, left));
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.workspacePosition(removed) < f.comp.workspacePosition(second));
+
+        auto* const desktops = f.placement->runtime()->virtualDesktopManager();
+        const QString leftScreen = f.placement->screenIdForOutput(left);
+        QSignalSpy switched(desktops, &PhosphorWorkspaces::VirtualDesktopManager::screenDesktopChanged);
+        QVERIFY(f.comp.removeWorkspace(removed));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.activeWorkspaceForOutput(left), second);
+        for (const QList<QVariant>& arguments : std::as_const(switched)) {
+            QVERIFY(arguments.first().toString() != leftScreen);
+        }
+        QCOMPARE(desktops->currentDesktopForScreen(leftScreen), static_cast<int>(f.comp.workspacePosition(second)));
+    }
+
+    /// A new list of names moves a workspace, and a smaller row does not take its settings.
+    void testNamesAndCountKeepTheSettings()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-namesettings")));
+        WorkspaceConfig config{.dynamic = false, .count = 5};
+        f.comp.setWorkspaceConfig(config);
+        const std::vector<WorkspaceId> row(f.comp.orderedWorkspaces().begin(), f.comp.orderedWorkspaces().end());
+        QCOMPARE(row.size(), std::size_t{5});
+        QVERIFY(f.comp.setWorkspaceName(row[4], "mail"));
+        QVERIFY(f.settle());
+        auto* const layouts = f.placement->runtime()->layoutService();
+        const QString layoutId = layouts->createLayout(QStringLiteral("NameKeep"), QStringLiteral("columns"));
+        layouts->setAssignmentEntry(QStringLiteral("OUT-1"), 4, QString(), 0, layoutId, QString());
+        layouts->applyAssignmentChanges();
+        QVERIFY(f.placement->hasWorkspaceSettings(row[3]));
+        config.count = 3;
+        f.comp.setWorkspaceConfig(config);
+        QVERIFY(f.comp.workspaces().alive(row[3]));
+        config.names = {"mail"};
+        f.comp.setWorkspaceConfig(config);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.orderedWorkspaces().front(), row[4]);
+        QVERIFY(f.placement->runtime()->layoutManager()->hasExplicitAssignment(
+            f.placement->screenIdForOutput(f.comp.outputs().ids().front()), 5, QString()));
     }
 
     /// Only the fullscreen tab has the size of the output, and it has that size each time it shows.

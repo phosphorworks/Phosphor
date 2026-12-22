@@ -57,6 +57,10 @@ public:
     [[nodiscard]] bool isDirty() const override;
     [[nodiscard]] bool supportsReset() const override;
 
+    /// The compositor actions that a trigger can run, each with its text and value.
+    [[nodiscard]] static QVariantList actionOptions();
+    [[nodiscard]] static bool isValidCompositorAction(const QString& action);
+
 public Q_SLOTS:
     void apply() override;
     void discard() override;
@@ -95,7 +99,6 @@ private:
     [[nodiscard]] QVariantList toVariantList(const QList<BindEntry>& entries) const;
     [[nodiscard]] static QString generateUniqueId(const QList<BindEntry>& entries);
     [[nodiscard]] static bool isValidKeyCombo(const QString& combo);
-    [[nodiscard]] static bool isValidCompositorAction(const QString& action);
     [[nodiscard]] static bool isValidSubmapName(const QString& submap);
     [[nodiscard]] static QString formatCommandTokens(const QStringList& tokens);
     void setStaged(const QList<BindEntry>& next);

@@ -104,6 +104,11 @@ class InputPageController final : public PhosphorControl::PageController
     Q_PROPERTY(bool tabletLeftHanded READ tabletLeftHanded WRITE setTabletLeftHanded NOTIFY valuesChanged)
     Q_PROPERTY(int tabletRotationDegrees READ tabletRotationDegrees WRITE setTabletRotationDegrees NOTIFY valuesChanged)
     Q_PROPERTY(bool tabletRelativeMode READ tabletRelativeMode WRITE setTabletRelativeMode NOTIFY valuesChanged)
+    /// The part of the tablet that covers the screen, in percent of its width and height.
+    Q_PROPERTY(int tabletAreaX READ tabletAreaX WRITE setTabletAreaX NOTIFY valuesChanged)
+    Q_PROPERTY(int tabletAreaY READ tabletAreaY WRITE setTabletAreaY NOTIFY valuesChanged)
+    Q_PROPERTY(int tabletAreaWidth READ tabletAreaWidth WRITE setTabletAreaWidth NOTIFY valuesChanged)
+    Q_PROPERTY(int tabletAreaHeight READ tabletAreaHeight WRITE setTabletAreaHeight NOTIFY valuesChanged)
     Q_PROPERTY(double tabletPressureMin READ tabletPressureMin WRITE setTabletPressureMin NOTIFY valuesChanged)
     Q_PROPERTY(double tabletPressureMax READ tabletPressureMax WRITE setTabletPressureMax NOTIFY valuesChanged)
     Q_PROPERTY(double tabletPressureGamma READ tabletPressureGamma WRITE setTabletPressureGamma NOTIFY valuesChanged)
@@ -243,6 +248,14 @@ public:
     void setTabletRotationDegrees(int degrees);
     [[nodiscard]] bool tabletRelativeMode() const noexcept;
     void setTabletRelativeMode(bool enabled);
+    [[nodiscard]] int tabletAreaX() const noexcept;
+    void setTabletAreaX(int percent);
+    [[nodiscard]] int tabletAreaY() const noexcept;
+    void setTabletAreaY(int percent);
+    [[nodiscard]] int tabletAreaWidth() const noexcept;
+    void setTabletAreaWidth(int percent);
+    [[nodiscard]] int tabletAreaHeight() const noexcept;
+    void setTabletAreaHeight(int percent);
     [[nodiscard]] double tabletPressureMin() const noexcept;
     void setTabletPressureMin(double value);
     [[nodiscard]] double tabletPressureMax() const noexcept;
@@ -348,6 +361,10 @@ private:
         bool tabletLeftHanded = false;
         int tabletRotationDegrees = 0;
         bool tabletRelativeMode = false;
+        double tabletRegionX = 0.0;
+        double tabletRegionY = 0.0;
+        double tabletRegionW = 1.0;
+        double tabletRegionH = 1.0;
         double tabletPressureMin = 0.0;
         double tabletPressureMax = 1.0;
         double tabletPressureGamma = 1.0;
