@@ -12,10 +12,13 @@
 #include <gpu/SurfaceDecorationController.h>
 #include <ipc/AccessibilityIpcTarget.h>
 #include <ipc/EffectsIpcTarget.h>
+#include <ipc/WindowsIpcTarget.h>
+#include <ipc/WorkspacesIpcTarget.h>
 #include <placement/PlacementController.h>
 
 #include <PhosphorAnimation/ProfilePaths.h>
 #include <PhosphorAnimation/Spring.h>
+#include <PhosphorEngine/WindowRegistry.h>
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorEngineRuntime/RuleService.h>
@@ -26,6 +29,9 @@
 #include <PhosphorRules/RuleSet.h>
 
 #include "xdg-shell-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+#include "xdg-toplevel-tag-v1-client-protocol.h"
+#endif
 
 #include <QColor>
 #include <QFile>
@@ -34,6 +40,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
+#include <QSignalSpy>
 #include <QtPlugin>
 #include <QTemporaryDir>
 #include <QTest>
@@ -136,6 +143,9 @@ struct Stage7WaylandClient
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
     xdg_wm_base* wmBase = nullptr;
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+    xdg_toplevel_tag_manager_v1* toplevelTagManager = nullptr;
+#endif
     wl_seat* seat = nullptr;
     wl_pointer* pointer = nullptr;
 
@@ -162,6 +172,11 @@ struct Stage7WaylandClient
                 },
             };
             xdg_wm_base_add_listener(self->wmBase, &kWmListener, self);
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+        } else if (std::strcmp(iface, xdg_toplevel_tag_manager_v1_interface.name) == 0) {
+            self->toplevelTagManager = static_cast<xdg_toplevel_tag_manager_v1*>(
+                wl_registry_bind(reg, name, &xdg_toplevel_tag_manager_v1_interface, std::min(version, 1u)));
+#endif
         } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
             self->seat = static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(version, 8u)));
             static constexpr wl_seat_listener kSeatListener{
@@ -252,6 +267,11 @@ struct Stage7WaylandClient
         if (wmBase) {
             xdg_wm_base_destroy(wmBase);
         }
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+        if (toplevelTagManager) {
+            xdg_toplevel_tag_manager_v1_destroy(toplevelTagManager);
+        }
+#endif
         if (shm) {
             wl_shm_destroy(shm);
         }
@@ -298,7 +318,7 @@ struct MappedTestWindow
     }
 
     bool map(Stage7WaylandClient& client, Compositor& server, const char* appId, const char* title, int w, int h,
-             std::uint32_t argbPixel)
+             std::uint32_t argbPixel, const char* windowTag = nullptr, const char* windowDescription = nullptr)
     {
         surface = wl_compositor_create_surface(client.compositor);
         xdgSurface = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
@@ -327,6 +347,18 @@ struct MappedTestWindow
         if (title) {
             xdg_toplevel_set_title(toplevel, title);
         }
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+        if (windowTag && client.toplevelTagManager) {
+            xdg_toplevel_tag_manager_v1_set_toplevel_tag(client.toplevelTagManager, toplevel, windowTag);
+        }
+        if (windowDescription && client.toplevelTagManager) {
+            xdg_toplevel_tag_manager_v1_set_toplevel_description(client.toplevelTagManager, toplevel,
+                                                                 windowDescription);
+        }
+#else
+        (void)windowTag;
+        (void)windowDescription;
+#endif
         wl_surface_commit(surface);
         client.pump(server);
         if (!buffer.create(client.shm, w, h, argbPixel)) {
@@ -1347,6 +1379,226 @@ private Q_SLOTS:
 
         win.destroy();
         client.pump(comp);
+    }
+
+    void testWindowTagRulesAndIpc()
+    {
+#ifndef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+        QSKIP("wayland-protocols does not provide xdg-toplevel-tag-v1");
+#else
+        OutputSpec spec{};
+        spec.name = "HEADLESS-1";
+        spec.width = 1280;
+        spec.height = 720;
+        auto backend = std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec});
+        Compositor comp;
+        QVERIFY(comp.init(std::move(backend)));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        comp.setDecorationMode(DecorationMode::ServerSide);
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.enableEffectsRuntime = false;
+        opts.discoverSystemEffectPacks = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto placementGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        PhosphorIpc::IpcRouter router;
+        WindowsIpcTarget windowsIpc(&comp, &placement, &router);
+        WorkspacesIpcTarget workspacesIpc(&comp, &placement, &router);
+        QVERIFY(router.registerTarget(QStringLiteral("windows"), &windowsIpc));
+        QVERIFY(router.registerTarget(QStringLiteral("workspaces"), &workspacesIpc));
+
+        auto makeTagRule = [](const QString& name, int priority, const QString& tag,
+                              QList<PhosphorRules::RuleAction> actions) {
+            PhosphorRules::Rule r;
+            r.id = QUuid::createUuid();
+            r.name = name;
+            r.enabled = true;
+            r.priority = priority;
+            r.match = PhosphorRules::MatchExpression::makeLeaf(PhosphorRules::Field::WindowTag,
+                                                               PhosphorRules::Operator::Equals, tag);
+            r.actions = std::move(actions);
+            return r;
+        };
+
+        const PhosphorRules::Rule editorRule =
+            makeTagRule(QStringLiteral("RegionEditorTag"), 100, QStringLiteral("region-editor"),
+                        {
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.6}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::ScrollFactor),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 2.5}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetHideTitleBar),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                        });
+        const PhosphorRules::Rule settingsRule =
+            makeTagRule(QStringLiteral("SettingsTag"), 90, QStringLiteral("settings"),
+                        {
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.8}}},
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::OpenFullscreen),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, true}}},
+                        });
+        const PhosphorRules::Rule untaggedRule =
+            makeTagRule(QStringLiteral("UntaggedWindow"), 80, QString(),
+                        {
+                            PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::SetOpacity),
+                                                      QJsonObject{{PhosphorEngineRules::ActionParam::Value, 0.9}}},
+                        });
+        QVERIFY(
+            placement.runtime()->ruleService()->setAllRules(serializeRules({editorRule, settingsRule, untaggedRule})));
+        QCoreApplication::processEvents();
+
+        Stage7WaylandClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        QVERIFY(client.toplevelTagManager != nullptr);
+
+        auto findWindowInList = [](const QVariantList& list, const QString& stableId) -> QVariantMap {
+            for (const QVariant& item : list) {
+                const QVariantMap map = item.toMap();
+                if (map.value(QStringLiteral("stableId")).toString() == stableId) {
+                    return map;
+                }
+            }
+            return {};
+        };
+
+        // 1. Initial map with pre-set xdg_toplevel tag matches Field::WindowTag (including initial-open actions).
+        MappedTestWindow winSettings;
+        QVERIFY(winSettings.map(client, comp, "org.phosphor.app", "App Settings", 320, 240, 0xFF00AAFFu, "settings",
+                                "Application Settings"));
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const ViewId vidSettings = comp.views().ids().front();
+        const QString stableSettings = QString::fromStdString(comp.views().cold(vidSettings)->stableId);
+
+        QVERIFY(std::abs(comp.viewOpacity(vidSettings) - 0.8f) < 1e-4f);
+        QVERIFY(comp.isViewFullscreen(vidSettings));
+
+        auto regMeta = placement.runtime()->windowRegistry()->metadata(stableSettings);
+        QVERIFY(regMeta.has_value());
+        QCOMPARE(regMeta->windowTag, std::optional<QString>(QStringLiteral("settings")));
+
+        {
+            const QVariantList winList = router.invoke(QStringLiteral("windows"), QStringLiteral("list"), {}).toList();
+            const QVariantMap w = findWindowInList(winList, stableSettings);
+            QVERIFY(!w.isEmpty());
+            QCOMPARE(w.value(QStringLiteral("windowTag")).toString(), QStringLiteral("settings"));
+            QCOMPARE(w.value(QStringLiteral("windowDescription")).toString(), QStringLiteral("Application Settings"));
+
+            const QVariantMap snap =
+                router.invoke(QStringLiteral("workspaces"), QStringLiteral("liveSnapshot"), {}).toMap();
+            const QVariantMap sw = findWindowInList(snap.value(QStringLiteral("windows")).toList(), stableSettings);
+            QVERIFY(!sw.isEmpty());
+            QCOMPARE(sw.value(QStringLiteral("windowTag")).toString(), QStringLiteral("settings"));
+            QCOMPARE(sw.value(QStringLiteral("windowDescription")).toString(), QStringLiteral("Application Settings"));
+        }
+
+        // 2. Untagged window maps with engaged empty windowTag (matching untaggedRule),
+        // then dynamically matches editorRule when tag changes.
+        MappedTestWindow winMain;
+        QVERIFY(winMain.map(client, comp, "org.phosphor.app", "Main Window", 320, 240, 0xFF33CC44u));
+        QCOMPARE(comp.views().size(), std::size_t{2});
+        ViewId vidMain;
+        for (const ViewId vid : comp.views().ids()) {
+            if (vid != vidSettings) {
+                vidMain = vid;
+                break;
+            }
+        }
+        QVERIFY(vidMain.isValid());
+        const QString stableMain = QString::fromStdString(comp.views().cold(vidMain)->stableId);
+        comp.setViewServerDecorations(vidMain, true);
+        client.pump(comp);
+
+        QVERIFY(std::abs(comp.viewOpacity(vidMain) - 0.9f) < 1e-4f);
+        QVERIFY(std::abs(comp.viewScrollFactor(vidMain) - 1.0f) < 1e-4f);
+        QVERIFY(!comp.views().hot(vidMain)->noBorder);
+
+        regMeta = placement.runtime()->windowRegistry()->metadata(stableMain);
+        QVERIFY(regMeta.has_value());
+        QCOMPARE(regMeta->windowTag, std::optional<QString>(QString()));
+
+        QSignalSpy metaSpy(&windowsIpc, &WindowsIpcTarget::windowMetadataChanged);
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(client.toplevelTagManager, winMain.toplevel, "region-editor");
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(client.toplevelTagManager, winMain.toplevel,
+                                                             "Region Editor");
+        client.pump(comp);
+
+        QVERIFY(std::abs(comp.viewOpacity(vidMain) - 0.6f) < 1e-4f);
+        QVERIFY(std::abs(comp.viewScrollFactor(vidMain) - 2.5f) < 1e-4f);
+        QVERIFY(comp.views().hot(vidMain)->noBorder);
+
+        regMeta = placement.runtime()->windowRegistry()->metadata(stableMain);
+        QVERIFY(regMeta.has_value());
+        QCOMPARE(regMeta->windowTag, std::optional<QString>(QStringLiteral("region-editor")));
+
+        QVERIFY(metaSpy.count() >= 2);
+        const QVariantMap lastMetaEvent = metaSpy.last().at(0).toMap();
+        QCOMPARE(lastMetaEvent.value(QStringLiteral("stableId")).toString(), stableMain);
+        QCOMPARE(lastMetaEvent.value(QStringLiteral("windowTag")).toString(), QStringLiteral("region-editor"));
+        QCOMPARE(lastMetaEvent.value(QStringLiteral("windowDescription")).toString(), QStringLiteral("Region Editor"));
+
+        {
+            const QVariantList winList = router.invoke(QStringLiteral("windows"), QStringLiteral("list"), {}).toList();
+            const QVariantMap w = findWindowInList(winList, stableMain);
+            QVERIFY(!w.isEmpty());
+            QCOMPARE(w.value(QStringLiteral("windowTag")).toString(), QStringLiteral("region-editor"));
+            QCOMPARE(w.value(QStringLiteral("windowDescription")).toString(), QStringLiteral("Region Editor"));
+
+            const QVariantMap snap =
+                router.invoke(QStringLiteral("workspaces"), QStringLiteral("liveSnapshot"), {}).toMap();
+            const QVariantMap sw = findWindowInList(snap.value(QStringLiteral("windows")).toList(), stableMain);
+            QVERIFY(!sw.isEmpty());
+            QCOMPARE(sw.value(QStringLiteral("windowTag")).toString(), QStringLiteral("region-editor"));
+            QCOMPARE(sw.value(QStringLiteral("windowDescription")).toString(), QStringLiteral("Region Editor"));
+        }
+
+        // 3. Clearing tag with empty string re-evaluates rules and clears IPC metadata.
+        metaSpy.clear();
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(client.toplevelTagManager, winMain.toplevel, "");
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(client.toplevelTagManager, winMain.toplevel, "");
+        client.pump(comp);
+
+        QVERIFY(std::abs(comp.viewOpacity(vidMain) - 0.9f) < 1e-4f);
+        QVERIFY(std::abs(comp.viewScrollFactor(vidMain) - 1.0f) < 1e-4f);
+        QVERIFY(!comp.views().hot(vidMain)->noBorder);
+
+        regMeta = placement.runtime()->windowRegistry()->metadata(stableMain);
+        QVERIFY(regMeta.has_value());
+        QCOMPARE(regMeta->windowTag, std::optional<QString>(QString()));
+
+        QVERIFY(metaSpy.count() >= 2);
+        const QVariantMap clearedMetaEvent = metaSpy.last().at(0).toMap();
+        QCOMPARE(clearedMetaEvent.value(QStringLiteral("stableId")).toString(), stableMain);
+        QCOMPARE(clearedMetaEvent.value(QStringLiteral("windowTag")).toString(), QString());
+        QCOMPARE(clearedMetaEvent.value(QStringLiteral("windowDescription")).toString(), QString());
+
+        {
+            const QVariantList winList = router.invoke(QStringLiteral("windows"), QStringLiteral("list"), {}).toList();
+            const QVariantMap w = findWindowInList(winList, stableMain);
+            QVERIFY(!w.isEmpty());
+            QCOMPARE(w.value(QStringLiteral("windowTag")).toString(), QString());
+            QCOMPARE(w.value(QStringLiteral("windowDescription")).toString(), QString());
+
+            const QVariantMap snap =
+                router.invoke(QStringLiteral("workspaces"), QStringLiteral("liveSnapshot"), {}).toMap();
+            const QVariantMap sw = findWindowInList(snap.value(QStringLiteral("windows")).toList(), stableMain);
+            QVERIFY(!sw.isEmpty());
+            QCOMPARE(sw.value(QStringLiteral("windowTag")).toString(), QString());
+            QCOMPARE(sw.value(QStringLiteral("windowDescription")).toString(), QString());
+        }
+
+        winMain.destroy();
+        winSettings.destroy();
+        client.pump(comp);
+#endif
     }
 
 private:

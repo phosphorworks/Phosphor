@@ -49,7 +49,7 @@ A plugin defines any subset of these optional module functions:
 | `onWindowCreated` | `(window, context)` | When a Wayland or XWayland window maps. |
 | `onWindowClosed` | `(window, context)` | When a mapped window unmaps or destroys. |
 | `onWindowFocused` | `(window, context)` | When keyboard focus moves to a window or clears (`window` is `{}` when focus clears). |
-| `onWindowMetadataChanged` | `(window, context)` | When a window title or `appId` changes. |
+| `onWindowMetadataChanged` | `(window, context)` | When a window title, `appId`, `windowTag`, or `windowDescription` changes. |
 | `onWindowRuleMatch` | `(window, context)` | When a managed (non-shielded) window maps or updates metadata. |
 | `onWorkspaceChanged` | `(workspace, context)` | When the active workspace changes. |
 | `onOutputAdded` | `(output, context)` | When an output connects. |

@@ -192,17 +192,18 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
         || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
         || !m_xdgDecoration.init(this, dpy) || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy)
-        || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy) || !m_textInputMethod.init(this, dpy)
-        || !m_wlPointerGestures.init(*this, dpy) || !m_wlTabletV2.init(*this, dpy) || !m_wlDmabuf.init(this, dpy)
-        || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy)
-        || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy)
-        || !m_wlFractionalScale.init(this, dpy) || !m_wlSinglePixelBuffer.init(this, dpy)
-        || !m_wlContentType.init(this, dpy) || !m_extBackgroundEffect.init(this, dpy)
-        || !m_extImageCopyCapture.init(*this, dpy) || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy)
-        || !m_wlrLayerShell.init(this, dpy) || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy)
-        || !m_foreignToplevel.init(*this, dpy) || !m_extWorkspace.init(*this, dpy)
-        || !m_wlrOutputManagement.init(*this, dpy) || !m_wlrOutputPower.init(*this, dpy)
-        || !m_wlrGammaControl.init(*this, dpy) || !m_xwaylandShell.init(*this, dpy)) {
+        || !m_xdgToplevelTag.init(*this, dpy) || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy)
+        || !m_textInputMethod.init(this, dpy) || !m_wlPointerGestures.init(*this, dpy) || !m_wlTabletV2.init(*this, dpy)
+        || !m_wlDmabuf.init(this, dpy) || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy)
+        || !m_wlCommitTiming.init(this, dpy) || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy)
+        || !m_wlViewporter.init(this, dpy) || !m_wlFractionalScale.init(this, dpy)
+        || !m_wlSinglePixelBuffer.init(this, dpy) || !m_wlContentType.init(this, dpy)
+        || !m_extBackgroundEffect.init(this, dpy) || !m_extImageCopyCapture.init(*this, dpy)
+        || !m_wlSecurityContext.init(this, dpy) || !m_extIdle.init(this, dpy) || !m_wlrLayerShell.init(this, dpy)
+        || !m_extSessionLock.init(this, dpy) || !m_wlDataDevice.init(*this, dpy) || !m_foreignToplevel.init(*this, dpy)
+        || !m_extWorkspace.init(*this, dpy) || !m_wlrOutputManagement.init(*this, dpy)
+        || !m_wlrOutputPower.init(*this, dpy) || !m_wlrGammaControl.init(*this, dpy)
+        || !m_xwaylandShell.init(*this, dpy)) {
         shutdown();
         return false;
     }
@@ -366,6 +367,7 @@ void Compositor::shutdown()
     m_textInputMethod.destroy();
     m_wlSeat.destroy();
     m_xdgForeign.destroy();
+    m_xdgToplevelTag.destroy();
     m_xdgToplevelIcon.destroy();
     m_xdgDialog.destroy();
     m_xdgDecoration.destroy();
@@ -415,6 +417,7 @@ void Compositor::shutdown()
     m_bufferPendingReleaseCallbacks.clear();
     m_outputScanoutStates = {};
     m_xdgForeign.clearBindings();
+    m_xdgToplevelTag.clearBindings();
     m_xdgToplevelIcon.clearBindings();
     m_xdgDialog.clearBindings();
     m_xdgDecoration.clearBindings();
@@ -13862,7 +13865,7 @@ void Compositor::notifyViewMetadataChanged(ViewId viewId)
         if (m_placementObserver.onViewMetadataChanged) {
             m_placementObserver.onViewMetadataChanged(m_placementObserver.userData, viewId);
         }
-        if (m_scriptingObserver.onViewMetadataChanged && !m_shuttingDown) {
+        if (m_scriptingObserver.onViewMetadataChanged && !m_shuttingDown && m_views.alive(viewId)) {
             m_scriptingObserver.onViewMetadataChanged(m_scriptingObserver.userData, viewId);
         }
     }
@@ -15147,6 +15150,50 @@ void Compositor::setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon
         ++vh->iconRevision;
     }
     notifyViewMetadataChanged(tl->view);
+}
+
+void Compositor::setToplevelTag(XdgToplevelId toplevelId, std::string_view tag)
+{
+    XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId);
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl || !tlc) {
+        return;
+    }
+    bool changed = (tlc->tag != tag);
+    if (changed) {
+        tlc->tag.assign(tag.data(), tag.size());
+    }
+    if (ViewCold* const vc = m_views.cold(tl->view)) {
+        if (vc->windowTag != tag) {
+            vc->windowTag.assign(tag.data(), tag.size());
+            changed = true;
+        }
+    }
+    if (changed) {
+        notifyViewMetadataChanged(tl->view);
+    }
+}
+
+void Compositor::setToplevelDescription(XdgToplevelId toplevelId, std::string_view description)
+{
+    XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId);
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl || !tlc) {
+        return;
+    }
+    bool changed = (tlc->description != description);
+    if (changed) {
+        tlc->description.assign(description.data(), description.size());
+    }
+    if (ViewCold* const vc = m_views.cold(tl->view)) {
+        if (vc->windowDescription != description) {
+            vc->windowDescription.assign(description.data(), description.size());
+            changed = true;
+        }
+    }
+    if (changed) {
+        notifyViewMetadataChanged(tl->view);
+    }
 }
 
 void Compositor::setForeignParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel)

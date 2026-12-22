@@ -63,6 +63,7 @@
 #include <wayland/XdgForeign.h>
 #include <wayland/XdgShell.h>
 #include <wayland/XdgToplevelIcon.h>
+#include <wayland/XdgToplevelTag.h>
 #include <wayland/XwaylandShell.h>
 
 #include <cstdint>
@@ -337,6 +338,8 @@ struct XdgToplevelCold
     OutputId fullscreenOutputAfterReset;
     std::string title;
     std::string appId;
+    std::string tag;
+    std::string description;
     ToplevelIconData icon;
 };
 
@@ -735,6 +738,8 @@ struct ViewCold
     std::string stableId;
     std::string title;
     std::string appId;
+    std::string windowTag; ///< Client-provided toplevel tag (xdg-toplevel-tag-v1)
+    std::string windowDescription; ///< Client-provided translated toplevel description (xdg-toplevel-tag-v1)
     std::uint32_t mapGeneration = 0; ///< Incremented on each map transition so remaps rotate stableId
     std::vector<WorkspaceId> pinnedWorkspaces; ///< Additional workspaces when a view is pinned to multiple workspaces
     std::vector<std::string> tags; ///< Sorted normalized multi-tag labels assigned to this view (workspace#106)
@@ -2386,6 +2391,8 @@ public:
     void setToplevelModal(XdgToplevelId toplevelId, bool isModal);
     [[nodiscard]] bool isEffectiveDialog(XdgToplevelId toplevelId) const noexcept;
     void setToplevelIcon(XdgToplevelId toplevelId, ToplevelIconData icon);
+    void setToplevelTag(XdgToplevelId toplevelId, std::string_view tag);
+    void setToplevelDescription(XdgToplevelId toplevelId, std::string_view description);
     void setForeignParent(XdgToplevelId childToplevel, XdgToplevelId parentToplevel);
     void clearForeignParent(XdgToplevelId childToplevel, XdgToplevelId expectedParent);
 
@@ -2400,6 +2407,10 @@ public:
     [[nodiscard]] XdgToplevelIconGlobal& xdgToplevelIcon() noexcept
     {
         return m_xdgToplevelIcon;
+    }
+    [[nodiscard]] XdgToplevelTagGlobal& xdgToplevelTag() noexcept
+    {
+        return m_xdgToplevelTag;
     }
     [[nodiscard]] XdgForeignGlobal& xdgForeign() noexcept
     {
@@ -2871,6 +2882,7 @@ private:
     XdgDecorationGlobal m_xdgDecoration;
     XdgDialogGlobal m_xdgDialog;
     XdgToplevelIconGlobal m_xdgToplevelIcon;
+    XdgToplevelTagGlobal m_xdgToplevelTag;
     XdgForeignGlobal m_xdgForeign;
     struct DeferredScanoutRelease
     {

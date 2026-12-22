@@ -234,6 +234,8 @@ QVariantMap TestIpcTarget::dump()
         item.insert(QStringLiteral("surfaceId"), static_cast<qulonglong>(vh->surface.raw));
         item.insert(QStringLiteral("title"), QString::fromStdString(vc->title));
         item.insert(QStringLiteral("appId"), QString::fromStdString(vc->appId));
+        item.insert(QStringLiteral("windowTag"), QString::fromStdString(vc->windowTag));
+        item.insert(QStringLiteral("windowDescription"), QString::fromStdString(vc->windowDescription));
         item.insert(QStringLiteral("mapped"), vh->mapped);
         item.insert(QStringLiteral("x"), vh->geometry.x);
         item.insert(QStringLiteral("y"), vh->geometry.y);

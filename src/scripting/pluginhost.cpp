@@ -1767,6 +1767,8 @@ QVariantMap PluginHost::buildViewSnapshot(ViewId id) const
     m.insert(QStringLiteral("id"), QString::fromStdString(vc->stableId));
     m.insert(QStringLiteral("title"), QString::fromStdString(vc->title));
     m.insert(QStringLiteral("appId"), QString::fromStdString(vc->appId));
+    m.insert(QStringLiteral("windowTag"), QString::fromStdString(vc->windowTag));
+    m.insert(QStringLiteral("windowDescription"), QString::fromStdString(vc->windowDescription));
     m.insert(QStringLiteral("x"), vh->geometry.x);
     m.insert(QStringLiteral("y"), vh->geometry.y);
     m.insert(QStringLiteral("width"), vh->geometry.width);

@@ -301,6 +301,8 @@ QVariantMap WindowsIpcTarget::describeView(ViewId id) const
         {QStringLiteral("foreignToplevelId"), toQString(m_compositor->foreignToplevelIdForView(id))},
         {QStringLiteral("appId"), toQString(vc->appId)},
         {QStringLiteral("title"), toQString(vc->title)},
+        {QStringLiteral("windowTag"), toQString(vc->windowTag)},
+        {QStringLiteral("windowDescription"), toQString(vc->windowDescription)},
         {QStringLiteral("iconName"), tlc ? toQString(tlc->icon.name) : QString()},
         {QStringLiteral("hasIconBuffer"), tlc ? !tlc->icon.buffers.empty() : false},
         {QStringLiteral("iconRevision"), static_cast<qulonglong>(vh->iconRevision)},

@@ -6,6 +6,9 @@
 
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+#include "xdg-toplevel-tag-v1-client-protocol.h"
+#endif
 #include <wayland-client.h>
 
 #include <QByteArray>
@@ -17,7 +20,9 @@
 #include <QTest>
 
 #include <atomic>
+#include <cerrno>
 #include <cstring>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -90,6 +95,10 @@ struct ClientState
     std::uint32_t shmVersion = 0;
     xdg_wm_base* xdgWmBase = nullptr;
     std::uint32_t xdgWmBaseVersion = 0;
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+    xdg_toplevel_tag_manager_v1* xdgToplevelTagMgr = nullptr;
+    std::uint32_t xdgToplevelTagVersion = 0;
+#endif
     zxdg_output_manager_v1* xdgOutputMgr = nullptr;
     std::vector<wl_output*> outputs;
     std::vector<std::string> outputNames;
@@ -188,6 +197,12 @@ void handleRegistryGlobal(void* data, wl_registry* registry, std::uint32_t name,
         st->xdgWmBase =
             static_cast<xdg_wm_base*>(wl_registry_bind(registry, name, &xdg_wm_base_interface, std::min(version, 6u)));
         xdg_wm_base_add_listener(st->xdgWmBase, &kWmBaseListener, st);
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+    } else if (std::strcmp(interface, xdg_toplevel_tag_manager_v1_interface.name) == 0) {
+        st->xdgToplevelTagVersion = version;
+        st->xdgToplevelTagMgr = static_cast<xdg_toplevel_tag_manager_v1*>(
+            wl_registry_bind(registry, name, &xdg_toplevel_tag_manager_v1_interface, std::min(version, 1u)));
+#endif
     } else if (std::strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
         st->xdgOutputMgr = static_cast<zxdg_output_manager_v1*>(
             wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, std::min(version, 3u)));
@@ -310,6 +325,12 @@ void destroyClientGlobals(ClientState& st, wl_registry* registry)
         zxdg_output_manager_v1_destroy(st.xdgOutputMgr);
         st.xdgOutputMgr = nullptr;
     }
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+    if (st.xdgToplevelTagMgr) {
+        xdg_toplevel_tag_manager_v1_destroy(st.xdgToplevelTagMgr);
+        st.xdgToplevelTagMgr = nullptr;
+    }
+#endif
     if (st.xdgWmBase) {
         xdg_wm_base_destroy(st.xdgWmBase);
         st.xdgWmBase = nullptr;
@@ -422,6 +443,10 @@ private Q_SLOTS:
         QCOMPARE(st.xdgWmBaseVersion, 6u);
 #endif
         QVERIFY(st.xdgOutputMgr != nullptr);
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+        QVERIFY(st.xdgToplevelTagMgr != nullptr);
+        QCOMPARE(st.xdgToplevelTagVersion, 1u);
+#endif
         QCOMPARE(st.outputs.size(), std::size_t{2});
         QCOMPARE(st.outputNames.size(), std::size_t{2});
 
@@ -776,12 +801,286 @@ private Q_SLOTS:
         QVERIFY(output.contains(QStringLiteral("wl_subcompositor")));
         QVERIFY(output.contains(QStringLiteral("wl_shm")));
         QVERIFY(output.contains(QStringLiteral("xdg_wm_base")));
+#ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+        QVERIFY(output.contains(QStringLiteral("xdg_toplevel_tag_manager_v1")));
+#endif
         QVERIFY(output.contains(QStringLiteral("zxdg_output_manager_v1")));
         QVERIFY(output.contains(QStringLiteral("HEADLESS-1")));
         QVERIFY(output.contains(QStringLiteral("HEADLESS-2")));
         QVERIFY(output.contains(QStringLiteral("width: 1920 px, height: 1080 px")));
         QVERIFY(output.contains(QStringLiteral("width: 2560 px, height: 1440 px")));
         QVERIFY(output.contains(QStringLiteral("logical_width: 1280, logical_height: 720")));
+    }
+
+    void xdgToplevelTagLifecycle()
+    {
+#ifndef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
+        QSKIP("wayland-protocols does not provide xdg-toplevel-tag-v1");
+#else
+        ScopedRuntimeDir runtimeDir;
+        QVERIFY(runtimeDir.isValid());
+
+        std::vector<OutputSpec> specs;
+        specs.push_back(*parseOutputSpec("1280x720"));
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(specs)));
+        auto compGuard = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+
+        int metadataChangedCount = 0;
+        PlacementObserver obs{};
+        obs.userData = &metadataChangedCount;
+        obs.onViewMetadataChanged = [](void* ud, ViewId) {
+            ++(*static_cast<int*>(ud));
+        };
+        comp.setPlacementObserver(obs);
+        auto clearObs = qScopeGuard([&]() {
+            comp.setPlacementObserver(PlacementObserver{});
+        });
+
+        auto pump = [&](wl_display* dpy, int rounds = 4) -> bool {
+            const int fd = wl_display_get_fd(dpy);
+            for (int i = 0; i < rounds; ++i) {
+                if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+                    return false;
+                }
+                comp.display().dispatchPending(0);
+                comp.display().flushClients();
+                while (wl_display_prepare_read(dpy) != 0) {
+                    if (wl_display_dispatch_pending(dpy) < 0) {
+                        return false;
+                    }
+                }
+                if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+                    wl_display_cancel_read(dpy);
+                    return false;
+                }
+                pollfd pfd{fd, POLLIN, 0};
+                if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN) != 0) {
+                    if (wl_display_read_events(dpy) != 0) {
+                        return false;
+                    }
+                } else {
+                    wl_display_cancel_read(dpy);
+                }
+                if (wl_display_dispatch_pending(dpy) < 0) {
+                    return false;
+                }
+                if (wl_display_get_error(dpy) != 0) {
+                    return false;
+                }
+            }
+            return wl_display_get_error(dpy) == 0;
+        };
+
+        const std::string socket = comp.display().socketName();
+        wl_display* dpy = wl_display_connect(socket.c_str());
+        QVERIFY(dpy != nullptr);
+        auto disconnectDpy = qScopeGuard([&]() {
+            wl_display_disconnect(dpy);
+        });
+
+        ClientState st;
+        wl_registry* reg = wl_display_get_registry(dpy);
+        wl_registry_add_listener(reg, &kRegistryListener, &st);
+        auto cleanupGlobals = qScopeGuard([&]() {
+            destroyClientGlobals(st, reg);
+        });
+        QVERIFY(pump(dpy));
+        QCOMPARE(wl_display_get_error(dpy), 0);
+        QVERIFY(st.compositor != nullptr);
+        QVERIFY(st.shm != nullptr);
+        QVERIFY(st.xdgWmBase != nullptr);
+        QVERIFY(st.xdgToplevelTagMgr != nullptr);
+        QCOMPARE(st.xdgToplevelTagVersion, 1u);
+
+        wl_surface* surf = wl_compositor_create_surface(st.compositor);
+        xdg_surface* xdgSurf = xdg_wm_base_get_xdg_surface(st.xdgWmBase, surf);
+        xdg_surface_add_listener(xdgSurf, &kXdgSurfaceListener, &st);
+        xdg_toplevel* toplevel = xdg_surface_get_toplevel(xdgSurf);
+        xdg_toplevel_add_listener(toplevel, &kToplevelListener, &st);
+
+        // 1. Set tag and description before initial commit/map.
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(st.xdgToplevelTagMgr, toplevel, "settings");
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(st.xdgToplevelTagMgr, toplevel, "Settings Dialog");
+        QVERIFY(pump(dpy));
+        QCOMPARE(wl_display_get_error(dpy), 0);
+
+        QCOMPARE(comp.xdgToplevels().size(), std::size_t{1});
+        QCOMPARE(comp.views().size(), std::size_t{1});
+        const XdgToplevelId tlId = comp.xdgToplevels().ids().front();
+        const ViewId viewId = comp.views().ids().front();
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->tag, std::string("settings"));
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->description, std::string("Settings Dialog"));
+        QCOMPARE(comp.views().cold(viewId)->windowTag, std::string("settings"));
+        QCOMPARE(comp.views().cold(viewId)->windowDescription, std::string("Settings Dialog"));
+        QCOMPARE(metadataChangedCount, 2);
+
+        // 2. Setting identical values produces no redundant metadata notification.
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(st.xdgToplevelTagMgr, toplevel, "settings");
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(st.xdgToplevelTagMgr, toplevel, "Settings Dialog");
+        QVERIFY(pump(dpy));
+        QCOMPARE(metadataChangedCount, 2);
+
+        // 3. Initial commit + map retains the pre-map tag and description.
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy));
+        QVERIFY(st.configureReceived);
+
+        const int fd = createShmFile(64 * 64 * 4);
+        QVERIFY(fd >= 0);
+        wl_shm_pool* pool = wl_shm_create_pool(st.shm, fd, 64 * 64 * 4);
+        wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, 64, 64, 64 * 4, WL_SHM_FORMAT_ARGB8888);
+        close(fd);
+        wl_surface_attach(surf, buf, 0, 0);
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy));
+        QVERIFY(comp.views().hot(viewId)->mapped);
+        QCOMPARE(comp.views().cold(viewId)->windowTag, std::string("settings"));
+        QCOMPARE(comp.views().cold(viewId)->windowDescription, std::string("Settings Dialog"));
+
+        // 4. Updating after map takes effect immediately without requiring wl_surface.commit.
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(st.xdgToplevelTagMgr, toplevel, "e-mail composer");
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(st.xdgToplevelTagMgr, toplevel, "E-mail Composer");
+        QVERIFY(pump(dpy));
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->tag, std::string("e-mail composer"));
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->description, std::string("E-mail Composer"));
+        QCOMPARE(comp.views().cold(viewId)->windowTag, std::string("e-mail composer"));
+        QCOMPARE(comp.views().cold(viewId)->windowDescription, std::string("E-mail Composer"));
+        QCOMPARE(metadataChangedCount, 4);
+
+        // 5. Clearing with empty strings clears stored tag and description, and repeat clear is a no-op.
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(st.xdgToplevelTagMgr, toplevel, "");
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(st.xdgToplevelTagMgr, toplevel, "");
+        QVERIFY(pump(dpy));
+        QVERIFY(comp.xdgToplevels().cold(tlId)->tag.empty());
+        QVERIFY(comp.xdgToplevels().cold(tlId)->description.empty());
+        QVERIFY(comp.views().cold(viewId)->windowTag.empty());
+        QVERIFY(comp.views().cold(viewId)->windowDescription.empty());
+        QCOMPARE(metadataChangedCount, 6);
+
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(st.xdgToplevelTagMgr, toplevel, "");
+        QVERIFY(pump(dpy));
+        QCOMPARE(metadataChangedCount, 6);
+
+        // 6. Over-length multi-byte UTF-8 tag and description inputs clamp on a codepoint boundary.
+        const std::string euro = "\xE2\x82\xAC"; // 3-byte UTF-8 U+20AC
+        std::string longTagUtf8;
+        while (longTagUtf8.size() <= XdgToplevelTagGlobal::kMaxTagBytes + 12) {
+            longTagUtf8 += euro;
+        }
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(st.xdgToplevelTagMgr, toplevel, longTagUtf8.c_str());
+        QVERIFY(pump(dpy));
+        const std::string& clampedTag = comp.views().cold(viewId)->windowTag;
+        QCOMPARE(clampedTag.size(), (XdgToplevelTagGlobal::kMaxTagBytes / 3u) * 3u);
+        const QString decodedTag = QString::fromUtf8(clampedTag.data(), static_cast<qsizetype>(clampedTag.size()));
+        QCOMPARE(decodedTag.toUtf8().toStdString(), clampedTag);
+
+        std::string longDescUtf8;
+        while (longDescUtf8.size() <= XdgToplevelTagGlobal::kMaxDescriptionBytes + 12) {
+            longDescUtf8 += euro;
+        }
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(st.xdgToplevelTagMgr, toplevel, longDescUtf8.c_str());
+        QVERIFY(pump(dpy));
+        const std::string& clampedDesc = comp.views().cold(viewId)->windowDescription;
+        QCOMPARE(clampedDesc.size(), (XdgToplevelTagGlobal::kMaxDescriptionBytes / 3u) * 3u);
+        const QString decodedDesc = QString::fromUtf8(clampedDesc.data(), static_cast<qsizetype>(clampedDesc.size()));
+        QCOMPARE(decodedDesc.toUtf8().toStdString(), clampedDesc);
+
+        // 7. Destroying the manager object preserves existing toplevel tags and descriptions.
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(st.xdgToplevelTagMgr, toplevel, "main window");
+        xdg_toplevel_tag_manager_v1_set_toplevel_description(st.xdgToplevelTagMgr, toplevel, "Main Window");
+        QVERIFY(pump(dpy));
+        xdg_toplevel_tag_manager_v1_destroy(st.xdgToplevelTagMgr);
+        st.xdgToplevelTagMgr = nullptr;
+        QVERIFY(pump(dpy));
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->tag, std::string("main window"));
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->description, std::string("Main Window"));
+        QCOMPARE(comp.views().cold(viewId)->windowTag, std::string("main window"));
+        QCOMPARE(comp.views().cold(viewId)->windowDescription, std::string("Main Window"));
+
+        // 8. Null-buffer unmap and remap preserve toplevel tag and description across xdg_surface reset.
+        wl_surface_attach(surf, nullptr, 0, 0);
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy));
+        QVERIFY(!comp.views().hot(viewId)->mapped);
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->tag, std::string("main window"));
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->description, std::string("Main Window"));
+        QCOMPARE(comp.views().cold(viewId)->windowTag, std::string("main window"));
+        QCOMPARE(comp.views().cold(viewId)->windowDescription, std::string("Main Window"));
+
+        st.configureReceived = false;
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy));
+        QVERIFY(st.configureReceived);
+        wl_surface_attach(surf, buf, 0, 0);
+        wl_surface_commit(surf);
+        QVERIFY(pump(dpy));
+        QVERIFY(comp.views().hot(viewId)->mapped);
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->tag, std::string("main window"));
+        QCOMPARE(comp.xdgToplevels().cold(tlId)->description, std::string("Main Window"));
+        QCOMPARE(comp.views().cold(viewId)->windowTag, std::string("main window"));
+        QCOMPARE(comp.views().cold(viewId)->windowDescription, std::string("Main Window"));
+
+        // 9. Destroying the toplevel cleans up without leaks or errors. Stale IDs are safe no-ops.
+        wl_buffer_destroy(buf);
+        wl_shm_pool_destroy(pool);
+        xdg_toplevel_destroy(toplevel);
+        xdg_surface_destroy(xdgSurf);
+        wl_surface_destroy(surf);
+        QVERIFY(pump(dpy));
+        QCOMPARE(wl_display_get_error(dpy), 0);
+        QVERIFY(comp.xdgToplevels().empty());
+        QVERIFY(comp.views().empty());
+
+        const int beforeInert = metadataChangedCount;
+        comp.setToplevelTag(XdgToplevelId{}, "ignored");
+        comp.setToplevelTag(tlId, "stale");
+        comp.setToplevelDescription(XdgToplevelId{}, "ignored");
+        comp.setToplevelDescription(tlId, "stale");
+        QCOMPARE(metadataChangedCount, beforeInert);
+
+        // 10. Abrupt client disconnect while manager is bound cleans up server tracking safely.
+        {
+            wl_display* dpy2 = wl_display_connect(socket.c_str());
+            QVERIFY(dpy2 != nullptr);
+            ClientState st2;
+            wl_registry* reg2 = wl_display_get_registry(dpy2);
+            wl_registry_add_listener(reg2, &kRegistryListener, &st2);
+            QVERIFY(pump(dpy2));
+            QVERIFY(st2.xdgToplevelTagMgr != nullptr);
+            // Disconnect without sending xdg_toplevel_tag_manager_v1.destroy so the server resource
+            // destructor runs on client teardown.
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(st2.xdgToplevelTagMgr));
+            st2.xdgToplevelTagMgr = nullptr;
+            destroyClientGlobals(st2, reg2);
+            wl_display_disconnect(dpy2);
+            comp.display().dispatchPending(0);
+            comp.display().flushClients();
+            QVERIFY(pump(dpy));
+            QCOMPARE(wl_display_get_error(dpy), 0);
+        }
+
+        // 11. Leaving a manager bound across Compositor::shutdown exercises destroy() and clearBindings().
+        {
+            wl_display* dpy3 = wl_display_connect(socket.c_str());
+            QVERIFY(dpy3 != nullptr);
+            ClientState st3;
+            wl_registry* reg3 = wl_display_get_registry(dpy3);
+            wl_registry_add_listener(reg3, &kRegistryListener, &st3);
+            QVERIFY(pump(dpy3));
+            QVERIFY(st3.xdgToplevelTagMgr != nullptr);
+
+            // Shut down the compositor while dpy3 still holds a live server-side manager resource.
+            comp.shutdown();
+            QVERIFY(!comp.xdgToplevelTag().isActive());
+
+            destroyClientGlobals(st3, reg3);
+            wl_display_disconnect(dpy3);
+        }
+#endif
     }
 };
 

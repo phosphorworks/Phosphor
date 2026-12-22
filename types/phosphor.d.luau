@@ -7,6 +7,8 @@ export type WindowSnapshot = {
 	id: string,
 	title: string,
 	appId: string,
+	windowTag: string,
+	windowDescription: string,
 	x: number,
 	y: number,
 	width: number,
