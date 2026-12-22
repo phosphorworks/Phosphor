@@ -14,7 +14,7 @@ Phosphor installs three session integration files for display managers, `systemd
 | --- | --- |
 | `${CMAKE_INSTALL_DATADIR}/wayland-sessions/phosphor.desktop` | Display manager entry that starts `phosphor --session` with `DesktopNames=Phosphor` |
 | `lib/systemd/user/phosphor-session.target` | User unit (`BindsTo=graphical-session.target`, `Before=graphical-session.target`, `Wants=lambent.service`, `Before=lambent.service`) |
-| `${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/phosphor-portals.conf` | Portal backend selection (`lambent;gtk;kde` for FileChooser and Settings, `lambent` for GlobalShortcuts and Inhibit, `wlr` for ScreenCast and Screenshot, `gtk;kde` default) |
+| `${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/phosphor-portals.conf` | Portal backend selection (`lambent;gtk;kde` for FileChooser and Settings, `lambent` for GlobalShortcuts, Inhibit, and Screenshot, `wlr` for ScreenCast, `gtk;kde` default) |
 
 ## Session lifecycle
 
