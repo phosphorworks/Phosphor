@@ -295,6 +295,7 @@ struct Phase10WlClient
     int dndDropCount = 0;
     std::uint32_t lastDndEnterSerial = 0;
     std::uint32_t lastButtonSerial = 0;
+    int xdgConfigureCount = 0;
 
     std::string outgoingPayload;
     int sourceTargetCount = 0;
@@ -324,8 +325,11 @@ const xdg_wm_base_listener kXdgWmListener = {
 
 const xdg_surface_listener kXdgSurfaceListener = {
     .configure =
-        [](void*, xdg_surface* xs, uint32_t serial) {
+        [](void* data, xdg_surface* xs, uint32_t serial) {
             xdg_surface_ack_configure(xs, serial);
+            if (auto* c = static_cast<Phase10WlClient*>(data)) {
+                ++c->xdgConfigureCount;
+            }
         },
 };
 
@@ -653,6 +657,36 @@ void drawSolidX11Window(xcb_connection_t* conn, xcb_window_t win, std::uint16_t 
     xcb_poly_fill_rectangle(conn, win, gc, 1, &rect);
     xcb_free_gc(conn, gc);
     xcb_flush(conn);
+}
+
+// Maps an X11 window, waits for MapNotify so the window is viewable (after SubstructureRedirect
+// MapRequest -> WM MapWindow), and then draws so XWayland receives real post-map damage.
+[[nodiscard]] bool mapAndDrawX11Window(Compositor& comp, wl_display* wlDisp, xcb_connection_t* conn, xcb_window_t win,
+                                       std::uint16_t w, std::uint16_t h, std::uint32_t pixel, int maxMs = 4000)
+{
+    xcb_map_window(conn, win);
+    xcb_flush(conn);
+    bool mapped = false;
+    const bool ok = pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            while (xcb_generic_event_t* ev = xcb_poll_for_event(conn)) {
+                if ((ev->response_type & ~0x80u) == XCB_MAP_NOTIFY) {
+                    const auto* mn = reinterpret_cast<const xcb_map_notify_event_t*>(ev);
+                    if (mn->window == win) {
+                        mapped = true;
+                    }
+                }
+                std::free(ev);
+            }
+            return mapped;
+        },
+        maxMs);
+    if (!ok) {
+        return false;
+    }
+    drawSolidX11Window(conn, win, w, h, pixel);
+    return true;
 }
 
 } // namespace
@@ -1014,8 +1048,7 @@ void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
     xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, sizeof(wmClass),
                         wmClass);
     xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, win, aWmProtocols, XCB_ATOM_ATOM, 32, 1, &aWmDelete);
-    xcb_map_window(xconn, win);
-    drawSolidX11Window(xconn, win, 400, 300, 0xFF336699u);
+    QVERIFY(mapAndDrawX11Window(comp, obsDisp, xconn, win, 400, 300, 0xFF336699u));
 
     QVERIFY(pumpUntil(
         comp, nullptr,
@@ -1091,12 +1124,11 @@ void TestPhase10Xwayland::realXwaylandWindowLifecycleEwmhAndOverrideRedirect()
 
     // Override-redirect popup window maps above views without creating a managed view or stealing focus.
     const xcb_window_t popup = xcb_generate_id(xconn);
-    const std::uint32_t orMask = XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT;
-    const std::uint32_t orVals[2] = {screen->black_pixel, 1};
+    const std::uint32_t orMask = XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
+    const std::uint32_t orVals[3] = {screen->black_pixel, 1, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
     xcb_create_window(xconn, XCB_COPY_FROM_PARENT, popup, screen->root, 60, 70, 120, 80, 0,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, orMask, orVals);
-    xcb_map_window(xconn, popup);
-    drawSolidX11Window(xconn, popup, 120, 80, 0xFFCC4422u);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, popup, 120, 80, 0xFFCC4422u));
 
     QVERIFY(pumpUntil(
         comp, nullptr,
@@ -1246,8 +1278,7 @@ void TestPhase10Xwayland::normalHintsChangeAfterMapNotifiesPlacement()
     xcb_size_hints_t sh{};
     xcb_icccm_size_hints_set_min_size(&sh, 200, 150);
     xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
-    xcb_map_window(xconn, win);
-    drawSolidX11Window(xconn, win, 300, 200, 0xFF228844u);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, win, 300, 200, 0xFF228844u));
 
     QVERIFY(pumpUntil(
         comp, nullptr,
@@ -1344,8 +1375,7 @@ void TestPhase10Xwayland::normalHintsChangeAfterMapNotifiesPlacement()
     xcb_size_hints_t sh2{};
     xcb_icccm_size_hints_set_min_size(&sh2, 600, 450);
     xcb_icccm_set_wm_normal_hints(xconn, win2, &sh2);
-    xcb_map_window(xconn, win2);
-    drawSolidX11Window(xconn, win2, 700, 500, 0xFF884422u);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, win2, 700, 500, 0xFF884422u));
     ViewId vid2;
     QVERIFY(pumpUntil(
         comp, nullptr,
@@ -1678,8 +1708,7 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
     xcb_icccm_size_hints_set_resize_inc(&sh, 20, 10);
     xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
 
-    xcb_map_window(xconn, win);
-    drawSolidX11Window(xconn, win, 300, 200, 0xFF228844u);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, win, 300, 200, 0xFF228844u));
 
     QVERIFY(pumpUntil(
         comp, nullptr,
@@ -1852,9 +1881,7 @@ void TestPhase10Xwayland::netWmSyncRequestAndSizeHintsInLayoutTransaction()
     // configures it, and only the ConfigureNotify of that configure reaches the view.
     xcb_icccm_size_hints_set_min_size(&sh, 500, 400);
     xcb_icccm_set_wm_normal_hints(xconn, win, &sh);
-    xcb_map_window(xconn, win);
-    drawSolidX11Window(xconn, win, 500, 400, 0xFF228844u);
-    xcb_flush(xconn);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, win, 500, 400, 0xFF228844u));
     QVERIFY2(pumpUntil(
                  comp, nullptr,
                  [&]() {
@@ -1938,12 +1965,12 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
                           vals);
         xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, w.win, aWmProtocols, XCB_ATOM_ATOM, 32, 1, &aSyncReq);
         xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, w.win, aSyncCounter, XCB_ATOM_CARDINAL, 32, 1, &w.counter);
-        xcb_map_window(xconn, w.win);
-        drawSolidX11Window(xconn, w.win, 300, 200, 0xFF228844u);
         return w;
     };
     SyncWindow a = createSyncWindow(0);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, a.win, 300, 200, 0xFF228844u));
     SyncWindow b = createSyncWindow(400);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, b.win, 300, 200, 0xFF228844u));
     QVERIFY(pumpUntil(
         comp, nullptr,
         [&]() {
@@ -2193,9 +2220,7 @@ void TestPhase10Xwayland::layoutRetargetAndCancelOfSyncWindows()
     xcb_size_hints_t sh{};
     xcb_icccm_size_hints_set_min_size(&sh, 450, 330);
     xcb_icccm_set_wm_normal_hints(xconn, a.win, &sh);
-    xcb_map_window(xconn, a.win);
-    drawSolidX11Window(xconn, a.win, 450, 330, 0xFF228844u);
-    xcb_flush(xconn);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, a.win, 450, 330, 0xFF228844u));
     QVERIFY2(pumpUntil(
                  comp, nullptr,
                  [&]() {
@@ -2674,8 +2699,7 @@ void TestPhase10Xwayland::configureEchoesAndScaleModeAtAnOutputChange()
 
     // A window without _NET_WM_SYNC_REQUEST, maximized on the scale-2 output.
     const xcb_window_t maximizedWin = createWindow(2800, 100, 0);
-    xcb_map_window(xconn, maximizedWin);
-    drawSolidX11Window(xconn, maximizedWin, 600, 400, 0xFF228844u);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, maximizedWin, 600, 400, 0xFF228844u));
     const ViewId maximized = viewOf(1);
     QVERIFY(comp.views().hot(maximized)->mapped);
     QVERIFY(comp.setViewGeometry(maximized, RectI{1400, 100, 300, 200}, /*interactive=*/false,
@@ -2688,8 +2712,7 @@ void TestPhase10Xwayland::configureEchoesAndScaleModeAtAnOutputChange()
     xcb_size_hints_t sh{};
     xcb_icccm_size_hints_set_min_size(&sh, 60, 60);
     xcb_icccm_set_wm_normal_hints(xconn, borderWin, &sh);
-    xcb_map_window(xconn, borderWin);
-    drawSolidX11Window(xconn, borderWin, 600, 400, 0xFF884422u);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, borderWin, 600, 400, 0xFF884422u));
     const ViewId bordered = viewOf(2);
     QVERIFY(bordered != maximized && comp.views().hot(bordered)->mapped);
     QCOMPARE(comp.effectiveViewSizeHints(bordered).minWidth, 30);
@@ -2840,9 +2863,12 @@ void TestPhase10Xwayland::clipboardAndPrimaryBridgeWithIncrBothDirections()
         wl_surface_destroy(wlSurf);
     });
     wl_surface_commit(wlSurf);
-    for (int i = 0; i < 6; ++i) {
-        pumpOnce(comp, wlDisp, 2);
-    }
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return wlC.xdgConfigureCount > 0;
+        },
+        2000));
     shmBuf = createShmBuffer(wlC.shm, 300, 200);
     QVERIFY(shmBuf != nullptr);
     wl_surface_attach(wlSurf, shmBuf, 0, 0);
@@ -2850,7 +2876,11 @@ void TestPhase10Xwayland::clipboardAndPrimaryBridgeWithIncrBothDirections()
     QVERIFY(pumpUntil(
         comp, wlDisp,
         [&]() {
-            return !comp.views().ids().empty();
+            if (comp.views().ids().empty()) {
+                return false;
+            }
+            const ViewHot* vh = comp.views().hot(comp.views().ids().front());
+            return vh && vh->mapped;
         },
         2000));
     comp.focusView(comp.views().ids().front());
@@ -3175,9 +3205,12 @@ void TestPhase10Xwayland::xdndV5DragAndDropBridgeBothDirections()
         wl_surface_destroy(wlSurf);
     });
     wl_surface_commit(wlSurf);
-    for (int i = 0; i < 6; ++i) {
-        pumpOnce(comp, wlDisp, 2);
-    }
+    QVERIFY(pumpUntil(
+        comp, wlDisp,
+        [&]() {
+            return wlC.xdgConfigureCount > 0;
+        },
+        2000));
     shmBuf = createShmBuffer(wlC.shm, 300, 300);
     QVERIFY(shmBuf != nullptr);
     wl_surface_attach(wlSurf, shmBuf, 0, 0);
@@ -3185,7 +3218,11 @@ void TestPhase10Xwayland::xdndV5DragAndDropBridgeBothDirections()
     QVERIFY(pumpUntil(
         comp, wlDisp,
         [&]() {
-            return !comp.views().ids().empty();
+            if (comp.views().ids().empty()) {
+                return false;
+            }
+            const ViewHot* vh = comp.views().hot(comp.views().ids().front());
+            return vh && vh->mapped;
         },
         2000));
     const ViewId wlView = comp.views().ids().front();
@@ -3221,8 +3258,7 @@ void TestPhase10Xwayland::xdndV5DragAndDropBridgeBothDirections()
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
     const std::uint32_t ver5 = 5;
     xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, xwin, aXdndAware, XCB_ATOM_ATOM, 32, 1, &ver5);
-    xcb_map_window(xconn, xwin);
-    drawSolidX11Window(xconn, xwin, 300, 300, 0xFF5577AAu);
+    QVERIFY(mapAndDrawX11Window(comp, wlDisp, xconn, xwin, 300, 300, 0xFF5577AAu));
 
     QVERIFY(pumpUntil(
         comp, wlDisp,
@@ -3572,12 +3608,11 @@ void TestPhase10Xwayland::mixedScaleAppScaleAndCompositorScale()
     // Map an X11 window positioned on DP-2 in 2x X11 coordinates: (2560, 0, 800, 600).
     // In Phosphor logical space this maps to (1280, 0, 400, 300) with native 800x600 buffer.
     const xcb_window_t win = xcb_generate_id(xconn);
-    const std::uint32_t mask = XCB_CW_BACK_PIXEL;
-    const std::uint32_t vals[1] = {screen->white_pixel};
+    const std::uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    const std::uint32_t vals[2] = {screen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
     xcb_create_window(xconn, XCB_COPY_FROM_PARENT, win, screen->root, 2560, 0, 800, 600, 0,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
-    xcb_map_window(xconn, win);
-    drawSolidX11Window(xconn, win, 800, 600, 0xFF4488CCu);
+    QVERIFY(mapAndDrawX11Window(comp, nullptr, xconn, win, 800, 600, 0xFF4488CCu));
 
     QVERIFY(pumpUntil(
         comp, nullptr,

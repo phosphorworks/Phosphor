@@ -10,11 +10,13 @@
 #include <xcb/xfixes.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
+#include <sys/eventfd.h>
 #include <unistd.h>
+#include <vector>
 
 namespace Phosphor {
 namespace {
@@ -110,11 +112,27 @@ bool XwaylandWm::init(Compositor& compositor, int wmFd, double xwaylandScale, Xw
     initEwmhSupport();
     updateOutputsAndRootProperties();
 
-    // Register XCB fd on libwayland's main event loop.
+    // Register XCB fd and persistent eventfd wakeup source on libwayland's main event loop.
+    m_wakeFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (m_wakeFd < 0) {
+        shutdown();
+        return false;
+    }
     wl_event_loop* const loop = compositor.display().eventLoop();
     const int xcbFd = xcb_get_file_descriptor(m_conn);
-    if (loop && xcbFd >= 0) {
-        m_xcbEventSource = wl_event_loop_add_fd(loop, xcbFd, WL_EVENT_READABLE, &XwaylandWm::onXcbFdReadable, this);
+    if (loop) {
+        if (xcbFd >= 0) {
+            m_xcbEventSource = wl_event_loop_add_fd(loop, xcbFd, WL_EVENT_READABLE, &XwaylandWm::onXcbFdReadable, this);
+            if (!m_xcbEventSource) {
+                shutdown();
+                return false;
+            }
+        }
+        m_wakeSource = wl_event_loop_add_fd(loop, m_wakeFd, WL_EVENT_READABLE, &XwaylandWm::onWakeupFdReadable, this);
+        if (!m_wakeSource) {
+            shutdown();
+            return false;
+        }
     }
 
     xcb_flush(m_conn);
@@ -124,20 +142,21 @@ bool XwaylandWm::init(Compositor& compositor, int wmFd, double xwaylandScale, Xw
 
 void XwaylandWm::shutdown()
 {
+    if (m_wakeSource) {
+        wl_event_source_remove(m_wakeSource);
+        m_wakeSource = nullptr;
+    }
+    if (m_wakeFd >= 0) {
+        ::close(m_wakeFd);
+        m_wakeFd = -1;
+    }
+    m_wakePending = false;
     if (m_xcbEventSource) {
         wl_event_source_remove(m_xcbEventSource);
         m_xcbEventSource = nullptr;
     }
 
-    // Tear down any remaining X11 views cleanly in Compositor.
-    std::vector<xcb_window_t> winIds;
-    winIds.reserve(m_windows.size());
-    for (const auto& [win, _] : m_windows) {
-        winIds.push_back(win);
-    }
-    for (const xcb_window_t win : winIds) {
-        destroyWindowRecord(win);
-    }
+    auto windows = std::move(m_windows);
     m_windows.clear();
     m_viewToWindow.clear();
     m_surfaceToWindow.clear();
@@ -147,6 +166,12 @@ void XwaylandWm::shutdown()
     m_activeWindow = XCB_WINDOW_NONE;
 
     if (m_conn) {
+        for (const auto& [win, rec] : windows) {
+            (void)win;
+            if (rec.syncAlarm != XCB_NONE) {
+                xcb_sync_destroy_alarm(m_conn, rec.syncAlarm);
+            }
+        }
         if (m_wmWindow != XCB_WINDOW_NONE) {
             xcb_destroy_window(m_conn, m_wmWindow);
             m_wmWindow = XCB_WINDOW_NONE;
@@ -156,10 +181,25 @@ void XwaylandWm::shutdown()
         m_conn = nullptr;
     }
     m_screen = nullptr;
-    m_selectionBridge = nullptr;
+    Compositor* const comp = m_compositor;
     m_compositor = nullptr;
+    m_selectionBridge = nullptr;
     m_hasSync = false;
     m_hasXfixes = false;
+
+    // Tear down remaining X11 views and override-redirect surfaces in Compositor only after
+    // disconnecting m_conn and clearing WM state so re-entrant hooks cannot touch XCB.
+    if (comp) {
+        for (const auto& [win, rec] : windows) {
+            (void)win;
+            if (rec.overrideRedirect && rec.surface.isValid()) {
+                comp->unmapXwaylandOverrideRedirect(rec.surface);
+            }
+            if (rec.view.isValid()) {
+                comp->destroyXwaylandView(rec.view);
+            }
+        }
+    }
 }
 
 void XwaylandWm::internAllAtoms()
@@ -435,7 +475,7 @@ void XwaylandWm::updateOutputsAndRootProperties()
         xcb_change_property(m_conn, XCB_PROP_MODE_REPLACE, m_screen->root, m_atoms.netWorkarea, XCB_ATOM_CARDINAL, 32,
                             4, wa);
     }
-    xcb_flush(m_conn);
+    flush();
 }
 
 void XwaylandWm::setXwaylandScale(double scale, XwaylandScaleMode scaleMode)
@@ -507,9 +547,7 @@ void XwaylandWm::setXwaylandScale(double scale, XwaylandScaleMode scaleMode)
             m_compositor->notifyViewSizeHintsChanged(view);
         }
     }
-    if (m_conn) {
-        xcb_flush(m_conn);
-    }
+    flush();
 }
 
 void XwaylandWm::updateClientListProperties()
@@ -612,31 +650,162 @@ int XwaylandWm::onXcbFdReadable(int /*fd*/, std::uint32_t /*mask*/, void* data)
     return 0;
 }
 
-void XwaylandWm::dispatchEvents()
+int XwaylandWm::onWakeupFdReadable(int /*fd*/, std::uint32_t /*mask*/, void* data)
 {
-    if (!m_conn) {
+    if (auto* self = static_cast<XwaylandWm*>(data)) {
+        self->drainWakeupFd();
+        self->dispatchEvents();
+    }
+    return 0;
+}
+
+void XwaylandWm::drainWakeupFd() noexcept
+{
+    m_wakePending = false;
+    if (m_wakeFd < 0) {
         return;
     }
+    std::uint64_t val = 0;
+    for (;;) {
+        const ssize_t n = ::read(m_wakeFd, &val, sizeof(val));
+        if (n > 0) {
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+void XwaylandWm::flush()
+{
+    if (!m_conn || xcb_connection_has_error(m_conn) != 0) {
+        return;
+    }
+    xcb_flush(m_conn);
     if (xcb_connection_has_error(m_conn) != 0) {
-        if (m_xcbEventSource) {
-            wl_event_source_remove(m_xcbEventSource);
-            m_xcbEventSource = nullptr;
+        return;
+    }
+    scheduleDispatch();
+}
+
+void XwaylandWm::scheduleDispatch()
+{
+    if (!m_conn || xcb_connection_has_error(m_conn) != 0 || m_dispatching || m_wakePending || m_wakeFd < 0
+        || !m_wakeSource) {
+        return;
+    }
+    const std::uint64_t one = 1;
+    for (;;) {
+        const ssize_t n = ::write(m_wakeFd, &one, sizeof(one));
+        if (n == static_cast<ssize_t>(sizeof(one))) {
+            m_wakePending = true;
+            return;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && errno == EAGAIN) {
+            m_wakePending = true;
         }
         return;
     }
-    while (xcb_generic_event_t* const ev = xcb_poll_for_event(m_conn)) {
-        handleEvent(ev);
-        std::free(ev);
+}
+
+void XwaylandWm::dispatchEvents()
+{
+    drainWakeupFd();
+    if (!m_conn || m_dispatching) {
+        return;
     }
-    if (m_conn) {
-        if (xcb_connection_has_error(m_conn) != 0) {
+    bool reschedule = false;
+    {
+        struct DispatchGuard
+        {
+            bool& flag;
+            ~DispatchGuard()
+            {
+                flag = false;
+            }
+        };
+        m_dispatching = true;
+        const DispatchGuard guard{m_dispatching};
+
+        auto detachOnError = [&]() {
             if (m_xcbEventSource) {
                 wl_event_source_remove(m_xcbEventSource);
                 m_xcbEventSource = nullptr;
             }
-            return;
+            if (m_wakeSource) {
+                wl_event_source_remove(m_wakeSource);
+                m_wakeSource = nullptr;
+            }
+            drainWakeupFd();
+        };
+
+        constexpr int kMaxEventsPerDispatch = 256;
+        int dispatched = 0;
+        while (dispatched < kMaxEventsPerDispatch) {
+            if (xcb_connection_has_error(m_conn) != 0) {
+                detachOnError();
+                return;
+            }
+            while (dispatched < kMaxEventsPerDispatch) {
+                xcb_generic_event_t* const ev = xcb_poll_for_event(m_conn);
+                if (!ev) {
+                    break;
+                }
+                ++dispatched;
+                handleEvent(ev);
+                std::free(ev);
+                if (!m_conn) {
+                    return;
+                }
+            }
+            if (xcb_connection_has_error(m_conn) != 0) {
+                detachOnError();
+                return;
+            }
+            xcb_flush(m_conn);
+            if (xcb_connection_has_error(m_conn) != 0) {
+                detachOnError();
+                return;
+            }
+            if (dispatched >= kMaxEventsPerDispatch) {
+                reschedule = true;
+                break;
+            }
+            // xcb_flush() polls POLLIN|POLLOUT and can read incoming X11 events off the socket
+            // into libxcb's internal queue, leaving the fd unreadable to epoll. Drain any newly
+            // queued event before returning to the event loop.
+            xcb_generic_event_t* const queued = xcb_poll_for_queued_event(m_conn);
+            if (!queued) {
+                return;
+            }
+            ++dispatched;
+            handleEvent(queued);
+            std::free(queued);
+            if (!m_conn) {
+                return;
+            }
+            if (dispatched >= kMaxEventsPerDispatch) {
+                if (xcb_connection_has_error(m_conn) != 0) {
+                    detachOnError();
+                    return;
+                }
+                xcb_flush(m_conn);
+                if (xcb_connection_has_error(m_conn) != 0) {
+                    detachOnError();
+                    return;
+                }
+                reschedule = true;
+                break;
+            }
         }
-        xcb_flush(m_conn);
+    }
+    if (reschedule) {
+        scheduleDispatch();
     }
 }
 
@@ -768,6 +937,7 @@ void XwaylandWm::onMapRequest(const xcb_map_request_event_t& ev)
     writeWmState(rec->window, kWmStateNormal);
     writeNetWmState(*rec);
     xcb_map_window(m_conn, rec->window);
+    flush();
 }
 
 void XwaylandWm::onMapNotify(const xcb_map_notify_event_t& ev)
@@ -779,6 +949,10 @@ void XwaylandWm::onMapNotify(const xcb_map_notify_event_t& ev)
     handleOverrideRedirectChange(*rec, ev.override_redirect != 0);
     rec->mapped = true;
     readAllWindowProperties(*rec);
+    if (!rec->overrideRedirect && rec->view.isValid() && m_compositor) {
+        m_compositor->updateXwaylandViewMetadata(rec->view, rec->title, rec->appId, rec->logicalSizeHints);
+        (void)m_compositor->setViewNoBorder(rec->view, rec->noDecorations);
+    }
     syncMappedState(*rec);
     updateClientListProperties();
 }
@@ -1757,7 +1931,7 @@ void XwaylandWm::onViewActivated(ViewId viewId, bool active)
                             1, &noneWin);
         xcb_set_input_focus(m_conn, XCB_INPUT_FOCUS_POINTER_ROOT, XCB_INPUT_FOCUS_NONE, XCB_CURRENT_TIME);
     }
-    xcb_flush(m_conn);
+    flush();
 }
 
 void XwaylandWm::onViewConfigure(ViewId viewId, const RectI& logicalGeom, bool /*interactive*/)
@@ -1767,7 +1941,7 @@ void XwaylandWm::onViewConfigure(ViewId viewId, const RectI& logicalGeom, bool /
         return;
     }
     sendConfigureWindow(*rec, logicalToX11(logicalGeom), /*sendSyntheticNotify=*/true);
-    xcb_flush(m_conn);
+    flush();
 }
 
 bool XwaylandWm::onBeginTransactionConfigure(ViewId viewId, const RectI& logicalGeom, bool /*resizing*/,
@@ -1780,7 +1954,7 @@ bool XwaylandWm::onBeginTransactionConfigure(ViewId viewId, const RectI& logical
     }
     const bool waitingSync = sendSyncRequest(*rec, outSyncSerial);
     sendConfigureWindow(*rec, logicalToX11(logicalGeom), /*sendSyntheticNotify=*/true);
-    xcb_flush(m_conn);
+    flush();
     return waitingSync;
 }
 
@@ -1808,7 +1982,7 @@ void XwaylandWm::onViewStateChanged(ViewId viewId, bool maximized, bool fullscre
     rec->minimized = minimized;
     writeNetWmState(*rec);
     writeWmState(rec->window, minimized ? kWmStateIconic : (rec->mapped ? kWmStateNormal : kWmStateWithdrawn));
-    xcb_flush(m_conn);
+    flush();
 }
 
 void XwaylandWm::onViewClose(ViewId viewId)
@@ -1822,7 +1996,7 @@ void XwaylandWm::onViewClose(ViewId viewId)
     } else {
         xcb_kill_client(m_conn, rec->window);
     }
-    xcb_flush(m_conn);
+    flush();
 }
 
 } // namespace Phosphor

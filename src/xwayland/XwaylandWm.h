@@ -232,6 +232,12 @@ public:
 
     /// Pump any pending XCB events synchronously (also invoked by wl_event_loop fd watcher).
     void dispatchEvents();
+    /// Flush outgoing XCB requests and schedule a wakeup dispatch in case libxcb read incoming
+    /// events off the socket into its userspace queue while flushing.
+    void flush();
+    /// Wake wl_event_loop via eventfd to drain any events libxcb buffered during a synchronous
+    /// reply or flush outside dispatchEvents().
+    void scheduleDispatch();
 
 private:
     void internAllAtoms();
@@ -278,7 +284,10 @@ private:
     [[nodiscard]] X11WindowRecord* findByWindow(xcb_window_t win) noexcept;
     [[nodiscard]] X11WindowRecord* findByView(ViewId viewId) noexcept;
 
+    void drainWakeupFd() noexcept;
+
     static int onXcbFdReadable(int fd, std::uint32_t mask, void* data);
+    static int onWakeupFdReadable(int fd, std::uint32_t mask, void* data);
 
     Compositor* m_compositor = nullptr;
     XwaylandSelection* m_selectionBridge = nullptr;
@@ -286,6 +295,10 @@ private:
     xcb_screen_t* m_screen = nullptr;
     xcb_window_t m_wmWindow = XCB_WINDOW_NONE;
     wl_event_source* m_xcbEventSource = nullptr;
+    wl_event_source* m_wakeSource = nullptr;
+    int m_wakeFd = -1;
+    bool m_wakePending = false;
+    bool m_dispatching = false;
     double m_xwaylandScale = 1.0;
     XwaylandScaleMode m_scaleMode = XwaylandScaleMode::AppScale;
 
