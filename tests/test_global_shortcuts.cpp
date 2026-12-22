@@ -1187,7 +1187,45 @@ private Q_SLOTS:
         QVERIFY(overflowRes.has_value());
         QVERIFY(overflowRes->isError());
 
+        // Free one slot so peerClient can create a session while client is still connected,
+        // then verify disconnecting client closes only client's sessions and keeps peer-sess intact.
+        const auto freeSlot = call(QStringLiteral("closeSession"), QJsonArray{QStringLiteral("cap-0")});
+        QVERIFY(freeSlot.has_value());
+        QVERIFY(!freeSlot->isError());
+        QCOMPARE(comp.globalShortcuts().sessionCount(), GlobalShortcutLimits::kMaxSessions - 1);
+
+        PhosphorIpc::IpcClient peerClient;
+        QSignalSpy peerConnected(&peerClient, &PhosphorIpc::IpcClient::connected);
+        QVERIFY(peerClient.connectToServer(sockPath));
+        QTRY_COMPARE_WITH_TIMEOUT(peerConnected.count(), 1, 2000);
+
+        {
+            PhosphorIpc::IpcReply peerCreate;
+            bool done = false;
+            QEventLoop loop;
+            peerClient.call(QStringLiteral("shortcuts"), QStringLiteral("createSession"),
+                            QJsonArray{QStringLiteral("peer-sess"), QStringLiteral("org.peer")},
+                            [&](const PhosphorIpc::IpcReply& r) {
+                                peerCreate = r;
+                                done = true;
+                                loop.quit();
+                            });
+            if (!done) {
+                QTimer::singleShot(2000, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
+            QVERIFY(done);
+            QVERIFY(!peerCreate.isError());
+            QCOMPARE(comp.globalShortcuts().sessionCount(), GlobalShortcutLimits::kMaxSessions);
+        }
+
         client.close();
+        QTRY_COMPARE_WITH_TIMEOUT(comp.globalShortcuts().sessionCount(), std::size_t{1}, 2000);
+        QVERIFY(comp.globalShortcuts().hasSession("peer-sess"));
+
+        peerClient.close();
+        QTRY_COMPARE_WITH_TIMEOUT(comp.globalShortcuts().sessionCount(), std::size_t{0}, 2000);
+
         router.stop();
         router.unregisterTarget(QStringLiteral("shortcuts"), &target);
         comp.shutdown();
