@@ -1500,6 +1500,47 @@ set_property(TEST test_input_triggers APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "XDG_SESSION_ID=unset:"
 )
 
+add_executable(test_global_shortcuts
+    test_global_shortcuts.cpp
+    "${TEST_SHORTCUTS_INHIBIT_CLIENT_HDR}"
+)
+add_dependencies(test_global_shortcuts phosphor_wayland_backend)
+target_include_directories(test_global_shortcuts
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_global_shortcuts
+    PRIVATE
+        phosphor_core
+        phosphor_input
+        phosphor_ipc_targets
+        PhosphorIpc::PhosphorIpc
+        PhosphorShortcuts::PhosphorShortcuts
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::XKBCOMMON
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Network
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_global_shortcuts PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_global_shortcuts COMMAND test_global_shortcuts)
+phosphor_configure_test_properties(test_global_shortcuts)
+set_property(TEST test_global_shortcuts APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_global_shortcuts/config"
+    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+)
+set_property(TEST test_global_shortcuts APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
+
 add_executable(test_placement_drop_proxy
     test_placement_drop_proxy.cpp
 )

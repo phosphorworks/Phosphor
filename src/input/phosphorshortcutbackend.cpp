@@ -163,6 +163,7 @@ bool PhosphorShortcutBackend::syncBindToInput(const QString& id, const QKeySeque
     std::uint32_t sym = 0;
     if (keySequenceToXkb(seq, mods, sym)) {
         m_compositor->input().registerShortcutBind(idStr, mods, sym);
+        m_compositor->reconcileGlobalShortcutConflicts();
         return true;
     }
     m_compositor->input().unregisterShortcutBind(idStr);

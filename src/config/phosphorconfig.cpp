@@ -2643,6 +2643,7 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     for (const ConfigBindEntry& b : m_data.binds) {
         compositor.input().addUserBind(toKeybind(b));
     }
+    compositor.reconcileGlobalShortcutConflicts();
 
     if (xwayland) {
         xwayland->setScaleMode(m_data.xwaylandScaleMode);

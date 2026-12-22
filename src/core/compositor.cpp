@@ -155,6 +155,12 @@ Compositor::Compositor()
     m_views.reserve(64);
     initSceneLayers();
     m_input.setActionRunner(&Compositor::handleBindAction, this);
+    m_globalShortcuts.setConflictChecker(
+        [](void* userData, std::uint32_t mods, std::uint32_t keysym) -> bool {
+            const auto* const self = static_cast<const Compositor*>(userData);
+            return self && self->m_input.hasCompositorKeyBind(mods, keysym);
+        },
+        this);
 }
 
 Compositor::~Compositor()
@@ -253,6 +259,7 @@ void Compositor::shutdown()
     }
 
     m_layoutTransactions.cancel(*this);
+    m_globalShortcuts.clearAll(currentMonotonicNs() / 1'000'000ULL);
     m_interactiveGrab = InteractiveGrabState{};
     clearOverlayPointerFocus();
     m_overlayInputHooks = OverlayInputHooks{};
@@ -4775,6 +4782,7 @@ void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
     for (const std::uint32_t key : heldKeys) {
         injectKey(timeMs, key, false);
     }
+    m_globalShortcuts.deactivateAllHeld(static_cast<std::uint64_t>(timeMs));
     const std::vector<std::uint32_t> heldButtons = m_input.pressedButtons();
     if (!heldButtons.empty()) {
         for (const std::uint32_t button : heldButtons) {
@@ -8406,8 +8414,23 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
             m_input.syncKeybindRepeatModifiers();
         }
         consumed = m_input.interceptKey(evdevKeycode, false, inhibited, m_sessionLocked, currentMonotonicNs());
+        if (m_globalShortcuts.handleKeyRelease(evdevKeycode, static_cast<std::uint64_t>(timeMs))) {
+            consumed = true;
+        }
     } else {
         consumed = m_input.interceptKey(evdevKeycode, true, inhibited, m_sessionLocked, currentMonotonicNs());
+        if (!consumed && !m_sessionLocked && !inhibited && m_input.activeSubmap().empty()
+            && m_interactiveGrab.kind == InteractiveGrabKind::None && !hasExclusiveOverlayKeyboard()
+            && !exclusiveLayerKeyboardTarget().isValid() && !m_workspaceStream.overviewActive) {
+            std::uint32_t baseSym = 0;
+            std::uint32_t stateSym = 0;
+            m_input.keymap().lookupMatchKeysyms(evdevKeycode, baseSym, stateSym);
+            if (m_globalShortcuts.canHandleKeyPress(evdevKeycode, modsBefore, baseSym, stateSym)) {
+                m_input.suppressKey(evdevKeycode);
+                consumed = m_globalShortcuts.handleKeyPress(evdevKeycode, modsBefore, baseSym, stateSym,
+                                                            static_cast<std::uint64_t>(timeMs));
+            }
+        }
         modsChanged = m_input.keymap().updateKey(evdevKeycode, true);
         if (modsChanged) {
             m_input.syncKeybindRepeatModifiers();
@@ -8458,6 +8481,11 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
             m_wlSeat.sendModifiers(mods);
         }
     }
+}
+
+void Compositor::reconcileGlobalShortcutConflicts()
+{
+    m_globalShortcuts.reconcileCompositorConflicts(currentMonotonicNs() / 1'000'000ULL);
 }
 
 void Compositor::injectSwitchToggle(SwitchEventKind ev)
@@ -14207,6 +14235,7 @@ void Compositor::setSessionLocked(bool locked)
         m_input.setActiveSubmap({});
         m_input.clearKeybindRepeat();
         m_input.cancelPendingModifierTap();
+        m_globalShortcuts.deactivateAllHeld(currentMonotonicNs() / 1'000'000ULL);
         resetGestureAndEdgeState();
         if (m_interactiveGrab.kind != InteractiveGrabKind::None) {
             endInteractiveGrab(/*cancelled=*/true);

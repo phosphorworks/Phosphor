@@ -176,6 +176,8 @@ add_library(phosphor_core STATIC
     src/core/FramePlan.h
     src/core/ShaderParamBlock.h
     src/core/frameplan.cpp
+    src/core/GlobalShortcuts.h
+    src/core/globalshortcuts.cpp
     src/core/Input.h
     src/core/CursorTheme.h
     src/core/cursortheme.cpp
@@ -771,6 +773,8 @@ add_library(phosphor_ipc_targets STATIC
     src/ipc/pluginsipctarget.cpp
     src/ipc/SessionIpcTarget.h
     src/ipc/sessionipctarget.cpp
+    src/ipc/ShortcutsIpcTarget.h
+    src/ipc/shortcutsipctarget.cpp
     src/ipc/TestIpcTarget.h
     src/ipc/testipctarget.cpp
     src/ipc/WindowsIpcTarget.h
