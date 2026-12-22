@@ -30,6 +30,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <memory>
 #include <unordered_set>
 
@@ -80,9 +82,10 @@ quint32 ScreenSaverBridgeObject::Inhibit(const QString& applicationName, const Q
         }
         return 0;
     }
+    const QPointer<ScreenSaverBridgeObject> self(this);
     const QString caller = calledFromDBus() ? message().service() : QString{};
     const quint32 cookie = m_owner->inhibitScreenSaver(caller, applicationName, reasonForInhibit);
-    if (cookie == 0 && calledFromDBus()) {
+    if (cookie == 0 && self && calledFromDBus()) {
         sendErrorReply(QDBusError::LimitsExceeded, QStringLiteral("Maximum active ScreenSaver inhibits reached"));
     }
     return cookie;
@@ -91,10 +94,111 @@ quint32 ScreenSaverBridgeObject::Inhibit(const QString& applicationName, const Q
 void ScreenSaverBridgeObject::UnInhibit(quint32 cookie)
 {
     if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
         return;
     }
     const QString caller = calledFromDBus() ? message().service() : QString{};
     (void)m_owner->uninhibitScreenSaver(cookie, caller);
+}
+
+quint32 ScreenSaverBridgeObject::Throttle(const QString& applicationName, const QString& reasonForInhibit)
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return 0;
+    }
+    const QPointer<ScreenSaverBridgeObject> self(this);
+    const QString caller = calledFromDBus() ? message().service() : QString{};
+    const quint32 cookie = m_owner->throttleScreenSaver(caller, applicationName, reasonForInhibit);
+    if (cookie == 0 && self && calledFromDBus()) {
+        sendErrorReply(QDBusError::LimitsExceeded, QStringLiteral("Maximum active ScreenSaver throttles reached"));
+    }
+    return cookie;
+}
+
+void ScreenSaverBridgeObject::UnThrottle(quint32 cookie)
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return;
+    }
+    const QString caller = calledFromDBus() ? message().service() : QString{};
+    (void)m_owner->unthrottleScreenSaver(cookie, caller);
+}
+
+void ScreenSaverBridgeObject::Lock()
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return;
+    }
+    const QPointer<ScreenSaverBridgeObject> self(this);
+    if (!m_owner->requestLock() && self && calledFromDBus()) {
+        sendErrorReply(QDBusError::Failed, QStringLiteral("Failed to lock session"));
+    }
+}
+
+void ScreenSaverBridgeObject::SimulateUserActivity()
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return;
+    }
+    m_owner->simulateUserActivity();
+}
+
+bool ScreenSaverBridgeObject::GetActive()
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return false;
+    }
+    return m_owner->isScreenSaverActive();
+}
+
+quint32 ScreenSaverBridgeObject::GetActiveTime()
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return 0;
+    }
+    return m_owner->screenSaverActiveTimeSec();
+}
+
+quint32 ScreenSaverBridgeObject::GetSessionIdleTime()
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return 0;
+    }
+    return m_owner->sessionIdleTimeSec();
+}
+
+bool ScreenSaverBridgeObject::SetActive(bool active)
+{
+    if (!m_owner) {
+        if (calledFromDBus()) {
+            sendErrorReply(QDBusError::Failed, QStringLiteral("Session manager is unavailable"));
+        }
+        return false;
+    }
+    return m_owner->setScreenSaverActive(active);
 }
 
 SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions options, QObject* parent)
@@ -134,6 +238,8 @@ bool SessionManager::start()
         m_compositor->setSessionObserver(SessionObserver{this, &SessionManager::onCompositorSessionLockedChanged});
         syncIdleWatchers();
     }
+    m_sessionLockedActive = isSessionLocked();
+    m_lockedSinceNs = m_sessionLockedActive ? currentMonotonicNs() : 0ULL;
 
     if (m_options.exportEnvironment) {
         exportActivationEnvironment(/*startTarget=*/true);
@@ -182,8 +288,12 @@ void SessionManager::stop()
     }
 
     releaseSleepInhibitor();
+    m_sessionLockedActive = false;
+    m_lockedSinceNs = 0ULL;
     m_screenSaverInhibits.clear();
+    m_screenSaverThrottles.clear();
     syncExternalIdleInhibit();
+    syncScreenSaverThrottleCount();
 }
 
 void SessionManager::setLockCommand(const QStringList& command)
@@ -657,6 +767,12 @@ void SessionManager::handleSessionLockedChanged(bool locked)
         m_sleepLockTimer.stop();
         releaseSleepInhibitor();
     }
+    const bool changed = (locked != m_sessionLockedActive);
+    m_sessionLockedActive = locked;
+    if (changed) {
+        m_lockedSinceNs = locked ? currentMonotonicNs() : 0ULL;
+        emitScreenSaverActiveChanged(locked);
+    }
     Q_EMIT lockedChanged(locked);
 }
 
@@ -722,6 +838,7 @@ quint32 SessionManager::inhibitScreenSaver(const QString& ownerService, const QS
             if (QDBusConnectionInterface* const iface = bus.isConnected() ? bus.interface() : nullptr) {
                 if (!iface->isServiceRegistered(ownerService)) {
                     removeScreenSaverInhibitsForOwner(ownerService);
+                    removeScreenSaverThrottlesForOwner(ownerService);
                     return 0;
                 }
             }
@@ -743,14 +860,8 @@ bool SessionManager::uninhibitScreenSaver(quint32 cookie, const QString& callerS
     const QString owner = it->second.ownerService;
     m_screenSaverInhibits.erase(it);
 
-    if (m_screenSaverWatcher && !owner.isEmpty()) {
-        const bool stillOwned =
-            std::any_of(m_screenSaverInhibits.begin(), m_screenSaverInhibits.end(), [&owner](const auto& kv) {
-                return kv.second.ownerService == owner;
-            });
-        if (!stillOwned) {
-            m_screenSaverWatcher->removeWatchedService(owner);
-        }
+    if (m_screenSaverWatcher && !owner.isEmpty() && !hasWatchedScreenSaverEntries(owner)) {
+        m_screenSaverWatcher->removeWatchedService(owner);
     }
     syncExternalIdleInhibit();
     return true;
@@ -770,12 +881,188 @@ void SessionManager::removeScreenSaverInhibitsForOwner(const QString& ownerServi
             ++it;
         }
     }
-    if (m_screenSaverWatcher) {
+    if (m_screenSaverWatcher && !hasWatchedScreenSaverEntries(ownerService)) {
         m_screenSaverWatcher->removeWatchedService(ownerService);
     }
     if (removed) {
         syncExternalIdleInhibit();
     }
+}
+
+quint32 SessionManager::throttleScreenSaver(const QString& ownerService, const QString& applicationName,
+                                            const QString& reason)
+{
+    if (m_screenSaverThrottles.size() >= MaxScreenSaverThrottlesTotal) {
+        qCWarning(lcPhosphorSession) << "Rejecting ScreenSaver throttle: total cap reached";
+        return 0;
+    }
+    if (!ownerService.isEmpty()) {
+        std::size_t ownerCount = 0;
+        for (const auto& [_, entry] : m_screenSaverThrottles) {
+            if (entry.ownerService == ownerService) {
+                ++ownerCount;
+            }
+        }
+        if (ownerCount >= MaxScreenSaverThrottlesPerOwner) {
+            qCWarning(lcPhosphorSession) << "Rejecting ScreenSaver throttle: per-owner cap reached for" << ownerService;
+            return 0;
+        }
+    }
+
+    quint32 cookie = 0;
+    for (std::size_t attempts = 0; attempts <= MaxScreenSaverThrottlesTotal + 1; ++attempts) {
+        quint32 candidate = m_nextScreenSaverThrottleCookie++;
+        if (candidate == 0) {
+            candidate = m_nextScreenSaverThrottleCookie++;
+        }
+        if (m_screenSaverThrottles.find(candidate) == m_screenSaverThrottles.end()) {
+            cookie = candidate;
+            break;
+        }
+    }
+    if (cookie == 0) {
+        return 0;
+    }
+
+    const QString boundedApp = applicationName.left(MaxScreenSaverStringLength);
+    const QString boundedReason = reason.left(MaxScreenSaverStringLength);
+    m_screenSaverThrottles.emplace(cookie, ScreenSaverInhibitEntry{ownerService, boundedApp, boundedReason});
+
+    if (m_screenSaverWatcher && !ownerService.isEmpty()) {
+        m_screenSaverWatcher->addWatchedService(ownerService);
+        // Close the vanish race: verify the peer is still registered after installing the watch rule.
+        if (m_screenSaverRegistered) {
+            QDBusConnection bus = QDBusConnection::sessionBus();
+            if (QDBusConnectionInterface* const iface = bus.isConnected() ? bus.interface() : nullptr) {
+                if (!iface->isServiceRegistered(ownerService)) {
+                    removeScreenSaverInhibitsForOwner(ownerService);
+                    removeScreenSaverThrottlesForOwner(ownerService);
+                    return 0;
+                }
+            }
+        }
+    }
+    syncScreenSaverThrottleCount();
+    return cookie;
+}
+
+bool SessionManager::unthrottleScreenSaver(quint32 cookie, const QString& callerService)
+{
+    const auto it = m_screenSaverThrottles.find(cookie);
+    if (it == m_screenSaverThrottles.end()) {
+        return false;
+    }
+    if (!callerService.isEmpty() && !it->second.ownerService.isEmpty() && it->second.ownerService != callerService) {
+        return false;
+    }
+    const QString owner = it->second.ownerService;
+    m_screenSaverThrottles.erase(it);
+
+    if (m_screenSaverWatcher && !owner.isEmpty() && !hasWatchedScreenSaverEntries(owner)) {
+        m_screenSaverWatcher->removeWatchedService(owner);
+    }
+    syncScreenSaverThrottleCount();
+    return true;
+}
+
+void SessionManager::removeScreenSaverThrottlesForOwner(const QString& ownerService)
+{
+    if (ownerService.isEmpty()) {
+        return;
+    }
+    bool removed = false;
+    for (auto it = m_screenSaverThrottles.begin(); it != m_screenSaverThrottles.end();) {
+        if (it->second.ownerService == ownerService) {
+            it = m_screenSaverThrottles.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (m_screenSaverWatcher && !hasWatchedScreenSaverEntries(ownerService)) {
+        m_screenSaverWatcher->removeWatchedService(ownerService);
+    }
+    if (removed) {
+        syncScreenSaverThrottleCount();
+    }
+}
+
+void SessionManager::simulateUserActivity()
+{
+    if (m_compositor) {
+        m_compositor->notifyUserActivity();
+    }
+}
+
+bool SessionManager::isScreenSaverActive() const noexcept
+{
+    return isSessionLocked();
+}
+
+quint32 SessionManager::screenSaverActiveTimeSec() const noexcept
+{
+    if (!isSessionLocked() || m_lockedSinceNs == 0ULL) {
+        return 0;
+    }
+    const std::uint64_t nowNs = currentMonotonicNs();
+    if (nowNs <= m_lockedSinceNs) {
+        return 0;
+    }
+    const std::uint64_t elapsedSec = (nowNs - m_lockedSinceNs) / 1'000'000'000ULL;
+    return static_cast<quint32>(
+        std::min<std::uint64_t>(elapsedSec, static_cast<std::uint64_t>(std::numeric_limits<quint32>::max())));
+}
+
+quint32 SessionManager::sessionIdleTimeSec() const noexcept
+{
+    if (!m_compositor) {
+        return 0;
+    }
+    const std::uint64_t lastNs = m_compositor->idle().lastActivityNs();
+    if (lastNs == 0ULL) {
+        return 0;
+    }
+    const std::uint64_t nowNs = m_compositor->currentMonotonicNs();
+    if (nowNs <= lastNs) {
+        return 0;
+    }
+    const std::uint64_t elapsedSec = (nowNs - lastNs) / 1'000'000'000ULL;
+    return static_cast<quint32>(
+        std::min<std::uint64_t>(elapsedSec, static_cast<std::uint64_t>(std::numeric_limits<quint32>::max())));
+}
+
+bool SessionManager::setScreenSaverActive(bool active)
+{
+    if (active) {
+        if (isSessionLocked()) {
+            return true;
+        }
+        return requestLock();
+    }
+    if (isSessionLocked()) {
+        // Security: never allow D-Bus SetActive(false) to unlock an authenticated session lock.
+        return false;
+    }
+    simulateUserActivity();
+    return true;
+}
+
+std::uint64_t SessionManager::currentMonotonicNs() const noexcept
+{
+    if (m_compositor) {
+        return m_compositor->currentMonotonicNs();
+    }
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+bool SessionManager::hasWatchedScreenSaverEntries(const QString& ownerService) const noexcept
+{
+    const auto matchesOwner = [&ownerService](const auto& kv) {
+        return kv.second.ownerService == ownerService;
+    };
+    return std::any_of(m_screenSaverInhibits.begin(), m_screenSaverInhibits.end(), matchesOwner)
+        || std::any_of(m_screenSaverThrottles.begin(), m_screenSaverThrottles.end(), matchesOwner);
 }
 
 void SessionManager::syncExternalIdleInhibit()
@@ -788,6 +1075,35 @@ void SessionManager::syncExternalIdleInhibit()
         m_lastEmittedInhibitCount = count;
         Q_EMIT screenSaverInhibitCountChanged(count);
     }
+}
+
+void SessionManager::syncScreenSaverThrottleCount()
+{
+    const auto count = static_cast<std::uint32_t>(m_screenSaverThrottles.size());
+    if (count != m_lastEmittedThrottleCount) {
+        m_lastEmittedThrottleCount = count;
+        Q_EMIT screenSaverThrottleCountChanged(count);
+    }
+}
+
+void SessionManager::emitScreenSaverActiveChanged(bool active)
+{
+    const QPointer<SessionManager> self(this);
+    if (m_screenSaverRegistered) {
+        if (m_screenSaverBridge) {
+            Q_EMIT m_screenSaverBridge->ActiveChanged(active);
+            if (!self) {
+                return;
+            }
+        }
+        if (m_screenSaverRegistered && m_screenSaverAliasRegistered && m_screenSaverAliasBridge) {
+            Q_EMIT m_screenSaverAliasBridge->ActiveChanged(active);
+            if (!self) {
+                return;
+            }
+        }
+    }
+    Q_EMIT screenSaverActiveChanged(active);
 }
 
 QVariantMap SessionManager::statusMap() const
@@ -806,6 +1122,7 @@ QVariantMap SessionManager::statusMap() const
     map.insert(QStringLiteral("sleepInhibitorHeld"), isSleepInhibitorHeld());
     map.insert(QStringLiteral("waitingForSleepLock"), m_waitingForSleepLock);
     map.insert(QStringLiteral("screenSaverInhibitCount"), static_cast<int>(m_screenSaverInhibits.size()));
+    map.insert(QStringLiteral("screenSaverThrottleCount"), static_cast<int>(m_screenSaverThrottles.size()));
     map.insert(QStringLiteral("idleInhibited"), m_compositor ? m_compositor->idle().isInhibited() : false);
     return map;
 }
@@ -1392,18 +1709,20 @@ void SessionManager::setupScreenSaverBridge()
     }
 
     m_screenSaverBridge = std::make_unique<ScreenSaverBridgeObject>(this);
+    m_screenSaverAliasBridge = std::make_unique<ScreenSaverBridgeObject>(this);
     m_screenSaverWatcher = std::make_unique<QDBusServiceWatcher>(nullptr);
     m_screenSaverWatcher->setConnection(bus);
     m_screenSaverWatcher->setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
     QObject::connect(m_screenSaverWatcher.get(), &QDBusServiceWatcher::serviceUnregistered, this,
                      [this](const QString& service) {
                          removeScreenSaverInhibitsForOwner(service);
+                         removeScreenSaverThrottlesForOwner(service);
                      });
 
-    const auto flags = QDBusConnection::ExportScriptableSlots;
+    const auto flags = QDBusConnection::ExportScriptableSlots | QDBusConnection::ExportScriptableSignals;
     const bool regPrimary =
         bus.registerObject(QStringLiteral("/org/freedesktop/ScreenSaver"), m_screenSaverBridge.get(), flags);
-    const bool regAlias = bus.registerObject(QStringLiteral("/ScreenSaver"), m_screenSaverBridge.get(), flags);
+    const bool regAlias = bus.registerObject(QStringLiteral("/ScreenSaver"), m_screenSaverAliasBridge.get(), flags);
     if (!regPrimary || !bus.registerService(QStringLiteral("org.freedesktop.ScreenSaver"))) {
         qCWarning(lcPhosphorSession) << "Could not claim org.freedesktop.ScreenSaver on session D-Bus";
         if (regPrimary) {
@@ -1413,6 +1732,7 @@ void SessionManager::setupScreenSaverBridge()
             bus.unregisterObject(QStringLiteral("/ScreenSaver"));
         }
         m_screenSaverWatcher.reset();
+        m_screenSaverAliasBridge.reset();
         m_screenSaverBridge.reset();
         return;
     }
@@ -1424,6 +1744,7 @@ void SessionManager::teardownScreenSaverBridge()
 {
     if (!m_screenSaverRegistered) {
         m_screenSaverWatcher.reset();
+        m_screenSaverAliasBridge.reset();
         m_screenSaverBridge.reset();
         return;
     }
@@ -1438,6 +1759,7 @@ void SessionManager::teardownScreenSaverBridge()
     m_screenSaverRegistered = false;
     m_screenSaverAliasRegistered = false;
     m_screenSaverWatcher.reset();
+    m_screenSaverAliasBridge.reset();
     m_screenSaverBridge.reset();
 }
 

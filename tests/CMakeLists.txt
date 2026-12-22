@@ -1655,3 +1655,44 @@ set_property(TEST test_test_mode APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+# Live org.freedesktop.ScreenSaver D-Bus integration test on a private session bus.
+add_executable(test_session_screensaver
+    test_session_screensaver.cpp
+)
+target_link_libraries(test_session_screensaver
+    PRIVATE
+        phosphor_core
+        phosphor_session
+        Qt6::Core
+        Qt6::DBus
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_session_screensaver PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+set(test_session_screensaver_private_bus OFF)
+if(PHOSPHOR_DBUS_RUN_SESSION AND EXISTS "${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf")
+    add_test(NAME test_session_screensaver
+        COMMAND "${PHOSPHOR_DBUS_RUN_SESSION}"
+                "--config-file=${PHOSPHOR_LIBS_CMAKE_DIR}/test-session-bus.conf"
+                "--"
+                "$<TARGET_FILE:test_session_screensaver>"
+    )
+    set(test_session_screensaver_private_bus ON)
+else()
+    message(WARNING "test_session_screensaver cannot start a private bus, because dbus-run-session or "
+                    "test-session-bus.conf is missing")
+    add_test(NAME test_session_screensaver COMMAND test_session_screensaver)
+endif()
+phosphor_configure_test_properties(test_session_screensaver)
+if(test_session_screensaver_private_bus)
+    set_property(TEST test_session_screensaver APPEND PROPERTY ENVIRONMENT "PHOSPHOR_TEST_PRIVATE_BUS=1")
+endif()
+set_property(TEST test_session_screensaver APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
