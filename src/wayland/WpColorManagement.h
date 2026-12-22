@@ -20,10 +20,11 @@ namespace Phosphor {
 class Compositor;
 
 /**
- * @brief Server implementation of wp_color_manager_v1 (version 1).
+ * @brief Server implementation of wp_color_manager_v1 (up to version 3).
  *
  * Advertises parametric image description creation, named primaries and transfer
- * functions, Windows-scRGB, per-output image descriptions, per-surface color
+ * functions, Windows-scRGB, Windows-BT.2100 (v3), image description references (v2),
+ * 64-bit identities (v2), per-output image descriptions, per-surface color
  * management, and preferred image description feedback.
  */
 class WpColorManagementGlobal
@@ -44,18 +45,22 @@ public:
 
     /// Notify bound wp_color_management_output_v1 resources and surface feedback objects
     /// that @p outputId's active image description changed.
-    void notifyOutputImageDescriptionChanged(OutputId outputId, std::uint32_t newIdentity);
+    void notifyOutputImageDescriptionChanged(OutputId outputId, std::uint64_t newIdentity);
 
     /// Notify wp_color_management_surface_feedback_v1 resources attached to @p surfaceId
     /// that the surface's preferred image description changed.
-    void notifySurfacePreferredChanged(SurfaceId surfaceId, std::uint32_t newIdentity);
+    void notifySurfacePreferredChanged(SurfaceId surfaceId, std::uint64_t newIdentity);
 
-    /// Re-evaluate every active surface feedback binding and send preferred_changed when its preferred
-    /// image description identity changed (for example after output removal, unmap, or global fallback changes).
+    /// Re-evaluate every active surface feedback binding and send preferred_changed /
+    /// preferred_changed2 when its preferred image description identity changed.
     void syncAllSurfaceFeedbackPreferred();
 
-    /// Allocate a monotonically increasing non-zero image description identity.
-    [[nodiscard]] std::uint32_t allocateIdentity() noexcept;
+    /// Allocate a monotonically increasing non-zero 64-bit image description identity.
+    [[nodiscard]] std::uint64_t allocateIdentity() noexcept;
+
+    /// Create a wp_image_description_reference_v1 resource backed by @p desc (v2+).
+    wl_resource* createImageDescriptionReference(wl_client* client, std::uint32_t id, const ColorImageDescription& desc,
+                                                 bool allowInfo = true);
 
     [[nodiscard]] bool isPublished() const noexcept
     {
@@ -79,7 +84,7 @@ private:
     {
         WpColorManagementGlobal* owner = nullptr;
         SurfaceId surface;
-        std::uint32_t lastSentIdentity = 0;
+        std::uint64_t lastSentIdentity = 0;
     };
 
     struct ParamsCreatorState
@@ -108,6 +113,13 @@ private:
         bool allowInfo = false;
     };
 
+    struct ImageDescriptionReferenceState
+    {
+        WpColorManagementGlobal* owner = nullptr;
+        ColorImageDescription desc;
+        bool allowInfo = false;
+    };
+
     wl_resource* createImageDescription(wl_client* client, std::uint32_t version, std::uint32_t id,
                                         const ColorImageDescription& desc, bool ready, bool allowInfo,
                                         std::uint32_t failCause, const char* failMsg);
@@ -121,6 +133,10 @@ private:
     static void mgrCreateIccCreator(wl_client* client, wl_resource* resource, std::uint32_t id);
     static void mgrCreateParametricCreator(wl_client* client, wl_resource* resource, std::uint32_t id);
     static void mgrCreateWindowsScRgb(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void mgrGetImageDescription(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                       wl_resource* referenceRes);
+    static void mgrCreateWindowsBt2100(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void refDestroy(wl_client* client, wl_resource* resource);
 
     static void outDestroy(wl_client* client, wl_resource* resource);
     static void outGetImageDescription(wl_client* client, wl_resource* resource, std::uint32_t id);
@@ -156,7 +172,7 @@ private:
 
     Compositor* m_compositor = nullptr;
     wl_global* m_global = nullptr;
-    std::uint32_t m_nextIdentity = 10;
+    std::uint64_t m_nextIdentity = 10;
 
     std::unordered_map<wl_resource*, std::unique_ptr<OutputBinding>> m_outputs;
     std::unordered_map<wl_resource*, std::unique_ptr<SurfaceBinding>> m_surfaces;
@@ -164,6 +180,7 @@ private:
     std::unordered_map<wl_resource*, std::unique_ptr<FeedbackBinding>> m_feedbacks;
     std::unordered_map<wl_resource*, std::unique_ptr<ParamsCreatorState>> m_paramsCreators;
     std::unordered_map<wl_resource*, std::unique_ptr<ImageDescriptionState>> m_imageDescs;
+    std::unordered_map<wl_resource*, std::unique_ptr<ImageDescriptionReferenceState>> m_references;
 };
 
 } // namespace Phosphor

@@ -17,7 +17,7 @@ inline constexpr std::int32_t kDefaultCursorSize = 24;
 inline constexpr std::int32_t kMinCursorSize = 8;
 inline constexpr std::int32_t kMaxCursorSize = 256;
 inline constexpr std::uint32_t kMinCursorShape = 1;
-inline constexpr std::uint32_t kMaxCursorShape = 34;
+inline constexpr std::uint32_t kMaxCursorShape = 36;
 
 /// Decoded RGBA8888 (premultiplied) XCursor or built-in fallback image frame with hotspot.
 struct CursorBitmap
@@ -44,11 +44,11 @@ struct CursorBitmap
 /// Rejects path traversal components (`/`, `\`, `.`, `..`).
 [[nodiscard]] std::string resolveEffectiveCursorTheme(std::string_view configuredTheme);
 
-/// Clamp an arbitrary cursor shape integer into the valid wp_cursor_shape_device_v1 range (1..34).
+/// Clamp an arbitrary cursor shape integer into the valid wp_cursor_shape_device_v1 range (1..36).
 /// Unknown shapes map to shape 1 (default).
 [[nodiscard]] std::uint32_t normalizeCursorShape(std::uint32_t wpShape) noexcept;
 
-/// Map a wp_cursor_shape_device_v1::shape value (1..34) to ordered CSS/XCursor names.
+/// Map a wp_cursor_shape_device_v1::shape value (1..36) to ordered CSS/XCursor names.
 [[nodiscard]] std::vector<std::string_view> cursorShapeNames(std::uint32_t wpShape);
 
 /// Parse a binary XCursor file buffer and extract the frame closest to @p nominalSize.

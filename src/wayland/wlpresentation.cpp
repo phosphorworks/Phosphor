@@ -16,7 +16,12 @@ namespace Phosphor {
 
 namespace {
 
+#if defined(WP_PRESENTATION_FEEDBACK_KIND_FIXED_RATE_SINCE_VERSION)                                                    \
+    && defined(WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE_SINCE_VERSION)
+constexpr std::uint32_t kMaxPresentationVersion = 3;
+#else
 constexpr std::uint32_t kMaxPresentationVersion = 2;
+#endif
 
 } // namespace
 
@@ -79,7 +84,22 @@ void WlPresentationGlobal::sendPresented(const std::vector<PresentationFeedbackI
                 wp_presentation_feedback_send_sync_output(res, outRes);
             }
         }
-        wp_presentation_feedback_send_presented(res, tvSecHi, tvSecLo, tvNsec, refreshNs, seqHi, seqLo, flags);
+        std::uint32_t resFlags = flags;
+        std::uint32_t resRefreshNs = refreshNs;
+#if defined(WP_PRESENTATION_FEEDBACK_KIND_FIXED_RATE_SINCE_VERSION)                                                    \
+    && defined(WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE_SINCE_VERSION)
+        constexpr std::uint32_t kV3Flags =
+            WP_PRESENTATION_FEEDBACK_KIND_FIXED_RATE | WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE;
+        if (wl_resource_get_version(res) < WP_PRESENTATION_FEEDBACK_KIND_FIXED_RATE_SINCE_VERSION) {
+            if ((resFlags & WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE) != 0) {
+                resRefreshNs = 0u;
+            }
+            resFlags &= ~kV3Flags;
+        } else if (resRefreshNs == 0u) {
+            resFlags &= ~kV3Flags;
+        }
+#endif
+        wp_presentation_feedback_send_presented(res, tvSecHi, tvSecLo, tvNsec, resRefreshNs, seqHi, seqLo, resFlags);
         m_compositor->destroyPresentationFeedback(fid);
         m_feedbackBindings.erase(res);
         wl_resource_set_user_data(res, nullptr);

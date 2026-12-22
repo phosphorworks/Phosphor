@@ -51,7 +51,7 @@ struct DataBridgeHooks
 /**
  * @brief Implements Wayland data transfer, clipboard, primary selection,
  *        data-control, and toplevel-drag protocols:
- *   - wl_data_device_manager (v3)
+ *   - wl_data_device_manager (up to v4)
  *   - zwp_primary_selection_device_manager_v1 (v1)
  *   - ext_data_control_manager_v1 (v1, privileged, optional)
  *   - zwlr_data_control_manager_v1 (v2, privileged)
@@ -143,7 +143,7 @@ public:
     /// Always takes ownership of @p writeFd (closes it on return or failure).
     bool requestNestedClipboardData(std::string_view mimeType, int writeFd);
 
-    static constexpr std::uint32_t DataDeviceManagerVersion = 3;
+    static constexpr std::uint32_t DataDeviceManagerVersion = 4;
     static constexpr std::uint32_t PrimarySelectionVersion = 1;
     static constexpr std::uint32_t ExtDataControlVersion = 1;
     static constexpr std::uint32_t WlrDataControlVersion = 2;

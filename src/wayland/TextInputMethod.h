@@ -11,9 +11,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
+struct wl_array;
 struct wl_client;
 struct wl_display;
 struct wl_global;
@@ -25,7 +27,7 @@ class Compositor;
 
 /**
  * @brief Server implementation of Wayland text input and input method protocols:
- *   - zwp_text_input_manager_v3 / zwp_text_input_v3 (v1, unprivileged)
+ *   - zwp_text_input_manager_v3 / zwp_text_input_v3 (up to v2, unprivileged)
  *   - zwp_input_method_manager_v2 / zwp_input_method_v2 (v1, privileged)
  *   - zwp_input_popup_surface_v2 (v1)
  *   - zwp_input_method_keyboard_grab_v2 (v1)
@@ -72,8 +74,18 @@ public:
     [[nodiscard]] bool isPopupActive(SurfaceId surfaceId) const noexcept;
     [[nodiscard]] SurfaceId activeTextInputSurface() const noexcept;
     [[nodiscard]] std::size_t popupCount() const noexcept;
+    [[nodiscard]] bool isInputPanelRequested() const noexcept;
+    [[nodiscard]] std::uint32_t activeContentHint() const noexcept;
+    [[nodiscard]] const std::vector<std::uint32_t>& activeAvailableActions() const noexcept;
+    [[nodiscard]] bool hasActiveCursorRect() const noexcept;
+    [[nodiscard]] RectI activeCursorRect() const noexcept;
 
-    static constexpr std::uint32_t TextInputVersion = 1;
+    // ── zwp_text_input_v3 v2 events ──────────────────────────────────────
+    void sendActionToActiveTextInput(std::uint32_t action);
+    void setInputLanguage(std::string_view bcp47Tag);
+    void sendPreeditHintToActiveTextInput(std::uint32_t start, std::uint32_t end, std::uint32_t hint);
+
+    static constexpr std::uint32_t TextInputVersion = 2;
     static constexpr std::uint32_t InputMethodVersion = 1;
     static constexpr std::size_t MaxUtf8TextBytes = 4000;
 
@@ -93,6 +105,8 @@ private:
         bool hasContentType = false;
         bool hasCursorRect = false;
         RectI cursorRect;
+        bool hasAvailableActions = false;
+        std::vector<std::uint32_t> availableActions;
     };
 
     struct TextInputBinding
@@ -102,6 +116,11 @@ private:
         wl_resource* resource = nullptr;
         SurfaceId focusedSurface;
         std::uint32_t commitSerial = 0;
+        bool inputPanelRequested = false;
+        /// Two-stage cursor rectangle committed via zwp_text_input_v3.commit (v2+) and
+        /// awaiting wl_surface.commit on focusedSurface before applying to current.cursorRect.
+        bool hasCommittedCursorRect = false;
+        RectI committedCursorRect;
         TextInputState pending;
         TextInputState current;
     };
@@ -163,6 +182,9 @@ private:
     static void tiSetCursorRectangle(wl_client* client, wl_resource* resource, std::int32_t x, std::int32_t y,
                                      std::int32_t width, std::int32_t height);
     static void tiCommit(wl_client* client, wl_resource* resource);
+    static void tiSetAvailableActions(wl_client* client, wl_resource* resource, wl_array* availableActions);
+    static void tiShowInputPanel(wl_client* client, wl_resource* resource);
+    static void tiHideInputPanel(wl_client* client, wl_resource* resource);
 
     // ── zwp_input_method_manager_v2 / zwp_input_method_v2 ────────────────
     static void bindInputMethodMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
@@ -207,6 +229,7 @@ private:
     InputMethodBinding* m_activeInputMethod = nullptr;
     KeyboardGrabBinding* m_activeGrab = nullptr;
     std::vector<std::uint32_t> m_grabbedPressedKeys;
+    std::string m_currentLanguage;
 };
 
 } // namespace Phosphor

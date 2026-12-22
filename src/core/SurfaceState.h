@@ -67,6 +67,8 @@ struct LayerSurfaceSyncState
     std::uint32_t anchor = 0;
     bool exclusiveZoneChanged = false;
     std::int32_t exclusiveZone = 0;
+    bool exclusiveEdgeChanged = false;
+    std::uint32_t exclusiveEdge = 0;
     bool marginChanged = false;
     std::int32_t marginTop = 0;
     std::int32_t marginRight = 0;
@@ -146,6 +148,9 @@ struct SurfaceStateSnapshot
 
     /// Generational handles for frame callbacks registered prior to this commit.
     std::vector<FrameCallbackId> frameCallbacks;
+
+    /// Generational handles for wl_surface.get_release callbacks registered prior to this commit.
+    std::vector<FrameCallbackId> releaseCallbacks;
 
     /// Generational handles for wp_presentation_feedback objects queued prior to this commit.
     std::vector<PresentationFeedbackId> presentationFeedbacks;

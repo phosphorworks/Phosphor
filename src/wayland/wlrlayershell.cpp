@@ -23,6 +23,16 @@ namespace Phosphor {
 
 namespace {
 
+[[nodiscard]] std::uint32_t maxLayerShellVersion() noexcept
+{
+#ifdef ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE_SINCE_VERSION
+    constexpr std::uint32_t kTarget = WlrLayerShellGlobal::Version;
+#else
+    constexpr std::uint32_t kTarget = 4;
+#endif
+    return std::min<std::uint32_t>(kTarget, static_cast<std::uint32_t>(zwlr_layer_shell_v1_interface.version));
+}
+
 [[nodiscard]] bool isValidLayer(std::uint32_t layer) noexcept
 {
     return layer <= ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
@@ -44,7 +54,8 @@ bool WlrLayerShellGlobal::init(Compositor* compositor, wl_display* display)
         return false;
     }
     m_compositor = compositor;
-    m_global = wl_global_create(display, &zwlr_layer_shell_v1_interface, Version, this, &bindShell);
+    m_global = wl_global_create(display, &zwlr_layer_shell_v1_interface, static_cast<int>(maxLayerShellVersion()), this,
+                                &bindShell);
     return m_global != nullptr;
 }
 
@@ -108,8 +119,8 @@ void WlrLayerShellGlobal::bindShell(wl_client* client, void* data, std::uint32_t
     if (!self) {
         return;
     }
-    wl_resource* res =
-        wl_resource_create(client, &zwlr_layer_shell_v1_interface, static_cast<int>(std::min(version, Version)), id);
+    wl_resource* res = wl_resource_create(client, &zwlr_layer_shell_v1_interface,
+                                          static_cast<int>(std::min(version, maxLayerShellVersion())), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;
@@ -200,7 +211,9 @@ void WlrLayerShellGlobal::shellGetLayerSurface(wl_client* client, wl_resource* r
         .ack_configure = &lsAckConfigure,
         .destroy = &lsDestroy,
         .set_layer = &lsSetLayer,
-        .set_exclusive_edge = nullptr,
+#ifdef ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE_SINCE_VERSION
+        .set_exclusive_edge = &lsSetExclusiveEdge,
+#endif
     };
     wl_resource_set_implementation(lsRes, &kLsIface, raw, [](wl_resource* r) {
         auto* b = static_cast<LayerSurfaceBinding*>(wl_resource_get_user_data(r));
@@ -386,6 +399,31 @@ void WlrLayerShellGlobal::lsSetLayer(wl_client* client, wl_resource* resource, s
     }
     sc->pending.layerState.layerChanged = true;
     sc->pending.layerState.layer = layer;
+}
+
+void WlrLayerShellGlobal::lsSetExclusiveEdge(wl_client*, wl_resource* resource, std::uint32_t edge)
+{
+    const bool validSingleOrZero = (edge == 0u) || (edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP)
+        || (edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) || (edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT)
+        || (edge == ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    if (!validSingleOrZero) {
+#ifdef ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE_SINCE_VERSION
+        wl_resource_post_error(resource, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE,
+                               "exclusive edge must be 0 or a single anchor edge");
+#endif
+        return;
+    }
+    auto* bind = static_cast<LayerSurfaceBinding*>(wl_resource_get_user_data(resource));
+    if (!bind || !bind->owner || !bind->owner->m_compositor) {
+        return;
+    }
+    const LayerSurfaceHot* const lh = bind->owner->m_compositor->layerSurfaces().hot(bind->id);
+    SurfaceCold* const sc = lh ? bind->owner->m_compositor->surfaces().cold(lh->surface) : nullptr;
+    if (!sc) {
+        return;
+    }
+    sc->pending.layerState.exclusiveEdgeChanged = true;
+    sc->pending.layerState.exclusiveEdge = edge;
 }
 
 } // namespace Phosphor

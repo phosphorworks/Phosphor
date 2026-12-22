@@ -23,7 +23,12 @@ namespace Phosphor {
 
 namespace {
 
+#if defined(ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION)                                              \
+    && defined(ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING_SINCE_VERSION)
+constexpr std::uint32_t kMaxDmabufVersion = 6;
+#else
 constexpr std::uint32_t kMaxDmabufVersion = 5;
+#endif
 constexpr std::uint32_t kKnownDmabufFlags = ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT
     | ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_INTERLACED | ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_BOTTOM_FIRST;
 
@@ -358,13 +363,21 @@ void WlDmabufGlobal::sendFeedback(wl_resource* feedbackRes, FeedbackBinding* bin
         return;
     }
 
-    wl_array mainDevArr;
-    wl_array_init(&mainDevArr);
-    if (void* ptr = wl_array_add(&mainDevArr, sizeof(dev_t))) {
-        std::memcpy(ptr, &m_mainDeviceId, sizeof(dev_t));
+    bool sendMainDevice = true;
+#ifdef ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING_SINCE_VERSION
+    if (wl_resource_get_version(feedbackRes) >= ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING_SINCE_VERSION) {
+        sendMainDevice = false;
     }
-
-    zwp_linux_dmabuf_feedback_v1_send_main_device(feedbackRes, &mainDevArr);
+#endif
+    if (sendMainDevice) {
+        wl_array mainDevArr;
+        wl_array_init(&mainDevArr);
+        if (void* ptr = wl_array_add(&mainDevArr, sizeof(dev_t))) {
+            std::memcpy(ptr, &m_mainDeviceId, sizeof(dev_t));
+        }
+        zwp_linux_dmabuf_feedback_v1_send_main_device(feedbackRes, &mainDevArr);
+        wl_array_release(&mainDevArr);
+    }
     zwp_linux_dmabuf_feedback_v1_send_format_table(feedbackRes, tableFd, tableSize);
     ::close(tableFd);
 
@@ -392,10 +405,14 @@ void WlDmabufGlobal::sendFeedback(wl_resource* feedbackRes, FeedbackBinding* bin
     if (scanoutActive && !scanoutIndices.empty()) {
         emitTranche(scanoutDev, ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT, scanoutIndices);
     }
-    emitTranche(m_mainDeviceId, 0, defaultIndices);
+    std::uint32_t defaultTrancheFlags = 0;
+#ifdef ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING_SINCE_VERSION
+    if (wl_resource_get_version(feedbackRes) >= ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING_SINCE_VERSION) {
+        defaultTrancheFlags |= ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING;
+    }
+#endif
+    emitTranche(m_mainDeviceId, defaultTrancheFlags, defaultIndices);
     zwp_linux_dmabuf_feedback_v1_send_done(feedbackRes);
-
-    wl_array_release(&mainDevArr);
 
     if (binding) {
         binding->hasSentFeedback = true;
@@ -472,6 +489,9 @@ void WlDmabufGlobal::dmabufCreateParams(wl_client* client, wl_resource* resource
         v.add = &paramsAdd;
         v.create = &paramsCreate;
         v.create_immed = &paramsCreateImmed;
+#ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
+        v.set_sampling_device = &paramsSetSamplingDevice;
+#endif
         return v;
     }();
     wl_resource_set_implementation(paramsRes, &kParamsIface, raw, [](wl_resource* r) {
@@ -794,6 +814,33 @@ void WlDmabufGlobal::paramsCreateImmed(wl_client* client, wl_resource* resource,
     }
     (void)bind->owner->createDmabufWlBuffer(client, bufferId, *bind, width, height, format, flags, /*immediate=*/true,
                                             resource);
+}
+
+void WlDmabufGlobal::paramsSetSamplingDevice(wl_client*, wl_resource* resource, wl_array* device)
+{
+    auto* bind = static_cast<ParamsBinding*>(wl_resource_get_user_data(resource));
+    if (!bind || !bind->owner) {
+        return;
+    }
+    if (bind->used) {
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                               "params object already used to create a buffer");
+        return;
+    }
+#ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
+    if (!device || device->size != sizeof(dev_t)) {
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DEV_T_SIZE,
+                               "sampling device array size %zu does not match sizeof(dev_t) (%zu)",
+                               device ? device->size : std::size_t{0}, sizeof(dev_t));
+        return;
+    }
+    dev_t dev = 0;
+    std::memcpy(&dev, device->data, sizeof(dev_t));
+    bind->desc.hasSamplingDevice = true;
+    bind->desc.samplingDevice = dev;
+#else
+    (void)device;
+#endif
 }
 
 void WlDmabufGlobal::feedbackDestroy(wl_client*, wl_resource* resource)

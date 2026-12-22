@@ -1524,7 +1524,14 @@ void WaylandBackend::setHostCursorShape(std::uint32_t shape)
     if (!m_hostDisplay || !m_hostCursorShapeDevice || !m_pointerWindow) {
         return;
     }
-    if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT || shape > WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT) {
+    std::uint32_t maxHostShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT;
+#ifdef WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION
+    if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(m_hostCursorShapeDevice))
+        >= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION) {
+        maxHostShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE;
+    }
+#endif
+    if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT || shape > maxHostShape) {
         return;
     }
     if (m_hasLastHostCursor && !m_lastHostCursorHidden && m_lastHostCursorSerial == m_pointerEnterSerial
@@ -1632,8 +1639,15 @@ void WaylandBackend::onCursorChanged(const PointerCursorState& cursor)
         return;
     }
 
-    const std::uint32_t shape = (cursor.shape >= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
-                                 && cursor.shape <= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT)
+    std::uint32_t maxHostShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT;
+#ifdef WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION
+    if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(m_hostCursorShapeDevice))
+        >= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION) {
+        maxHostShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE;
+    }
+#endif
+    const std::uint32_t shape =
+        (cursor.shape >= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT && cursor.shape <= maxHostShape)
         ? cursor.shape
         : std::uint32_t{WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT};
     setHostCursorShape(shape);
@@ -2018,8 +2032,14 @@ void WaylandBackend::onRegistryGlobal(void* data, wl_registry* registry, std::ui
             }
         }
     } else if (std::strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0 && !self->m_hostCursorShapeMgr) {
+#ifdef WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION
+        const std::uint32_t maxShapeMgrVer =
+            std::min<std::uint32_t>(2u, static_cast<std::uint32_t>(wp_cursor_shape_manager_v1_interface.version));
+#else
+        constexpr std::uint32_t maxShapeMgrVer = 1u;
+#endif
         self->m_hostCursorShapeMgr = static_cast<wp_cursor_shape_manager_v1*>(
-            wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, std::min(version, 1u)));
+            wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, std::min(version, maxShapeMgrVer)));
         self->m_hostCursorShapeMgrName = name;
         self->attachHostCursorShapeDevice();
     } else if (std::strcmp(interface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0

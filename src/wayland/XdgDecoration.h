@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 
 struct wl_client;
 struct wl_display;
@@ -19,7 +20,7 @@ namespace Phosphor {
 class Compositor;
 
 /**
- * @brief Server implementation of zxdg_decoration_manager_v1 / zxdg_toplevel_decoration_v1 (version 1).
+ * @brief Server implementation of zxdg_decoration_manager_v1 / zxdg_toplevel_decoration_v1 (up to version 2).
  *
  * Negotiates server-side vs client-side decorations according to Compositor::decorationMode().
  */
@@ -44,6 +45,9 @@ public:
 
     /// Called during compositor teardown or client disconnect to detach silently.
     void onToplevelDestroyed(XdgToplevelId toplevelId);
+
+    /// Called on wl_surface.commit to complete deferred decoration resets after a v2 destroy.
+    void onSurfaceCommitted(SurfaceId surfaceId);
 
 private:
     struct DecorationBinding
@@ -71,6 +75,7 @@ private:
     wl_global* m_global = nullptr;
     std::unordered_map<wl_resource*, std::unique_ptr<DecorationBinding>> m_bindings;
     std::unordered_map<XdgToplevelId, wl_resource*> m_toplevelToRes;
+    std::unordered_set<XdgToplevelId> m_pendingClientSideReset;
 };
 
 } // namespace Phosphor

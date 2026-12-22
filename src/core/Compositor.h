@@ -125,6 +125,8 @@ struct SurfaceCold
     std::vector<SyncChildLock> syncChildLockedCommits;
     /// Presentation feedback handles latched on the currently committed content.
     std::vector<PresentationFeedbackId> latchedPresentationFeedbacks;
+    /// wl_surface.get_release callbacks latched on the currently committed buffer.
+    std::vector<FrameCallbackId> committedReleaseCallbacks;
 };
 
 struct SubsurfaceHot
@@ -364,6 +366,7 @@ struct LayerSurfaceHot
     std::uint32_t layer = 2;
     std::uint32_t anchor = 0;
     std::int32_t exclusiveZone = 0;
+    std::uint32_t exclusiveEdge = 0;
     std::int32_t marginTop = 0;
     std::int32_t marginRight = 0;
     std::int32_t marginBottom = 0;
@@ -1645,6 +1648,9 @@ public:
                                   double horizVal, bool hasHorizV120, std::int32_t horizV120, bool horizStop);
     void injectPointerFrame();
     void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard = false);
+    /// Emit a wl_keyboard key event with WL_KEYBOARD_KEY_STATE_REPEATED to v10+ clients
+    /// when @p evdevKeycode is currently held on the focused surface.
+    void injectKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode);
     void injectModifiers(std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group,
                          bool fromVirtualKeyboard = false);
     void injectSwitchToggle(SwitchEventKind ev);
@@ -2728,9 +2734,10 @@ private:
     void updateSurfacePrimaryOutput(SurfaceId surfaceId);
     void clearSurfaceOutputs(SurfaceId surfaceId);
     void releaseSurfaceBuffer(BufferId bufferId, bool hasExplicitRelease = false, SyncTimelineId releaseTimeline = {},
-                              std::uint64_t releasePoint = 0);
+                              std::uint64_t releasePoint = 0, std::vector<FrameCallbackId> releaseCallbacks = {});
     void finalizeDestroyedBuffer(BufferId id);
     void destroyFrameCallbackList(std::vector<FrameCallbackId>& callbacks);
+    void fireReleaseCallbacks(std::vector<FrameCallbackId>& callbacks);
     void flushFrameCallbacks(std::uint32_t timestampMs, OutputId onlyOutput = {});
     void drainCommits();
     void syncViewVisibility(ViewId viewId);
@@ -2976,6 +2983,7 @@ private:
     std::array<OutputFrameScheduler, 64> m_outputSchedulers{};
     std::array<OutputScanoutState, 64> m_outputScanoutStates{};
     std::unordered_map<BufferId, std::vector<DeferredScanoutRelease>> m_scanoutDeferredReleases;
+    std::unordered_map<BufferId, std::vector<FrameCallbackId>> m_bufferPendingReleaseCallbacks;
     std::unordered_map<std::uint32_t, std::uint32_t> m_padToTabletId;
     CompositorObserver m_observer{};
     SessionObserver m_sessionObserver{};

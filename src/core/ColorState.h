@@ -30,6 +30,7 @@ enum class TransferFunction : std::uint8_t {
     Hlg = 6,
     ExtSrgb = 7,
     CustomPower = 8,
+    CompoundPower24 = 9,
 };
 
 /// Rendering intent attached to a surface image description.
@@ -39,6 +40,7 @@ enum class RenderIntent : std::uint8_t {
     Saturation = 2,
     Absolute = 3,
     RelativeBpc = 4,
+    AbsoluteNoAdaptation = 5,
 };
 
 /// Alpha premultiplication mode from wp_color_representation_v1.
@@ -103,7 +105,7 @@ struct ColorPrimariesCoords
 /// Complete POD color image description for surfaces and outputs.
 struct ColorImageDescription
 {
-    std::uint32_t identity = 1;
+    std::uint64_t identity = 1;
     ColorPrimaries primaries = ColorPrimaries::Srgb;
     ColorPrimariesCoords primariesCoords = srgbPrimariesCoords();
     TransferFunction transfer = TransferFunction::Srgb;
@@ -118,10 +120,12 @@ struct ColorImageDescription
     std::uint32_t maxCll = 0;
     std::uint32_t maxFall = 0;
     bool isWindowsScRgb = false;
+    bool isWindowsBt2100 = false;
 
     [[nodiscard]] bool isDefaultSrgb() const noexcept
     {
-        return !isWindowsScRgb && primaries == ColorPrimaries::Srgb && transfer == TransferFunction::Srgb
+        const bool isSrgbTf = (transfer == TransferFunction::Srgb || transfer == TransferFunction::CompoundPower24);
+        return !isWindowsScRgb && !isWindowsBt2100 && primaries == ColorPrimaries::Srgb && isSrgbTf
             && std::abs(referenceLuminanceNits - 80.0f) < 1.0f && maxLuminanceNits <= 100.0f;
     }
 
@@ -160,16 +164,17 @@ inline constexpr float kMaxSdrBrightnessNits = 600.0f;
 
 /// Build the default SDR sRGB output image description for a given SDR reference brightness.
 [[nodiscard]] ColorImageDescription makeDefaultSdrImageDescription(float sdrBrightnessNits = kDefaultSdrBrightnessNits,
-                                                                   std::uint32_t identity = 1) noexcept;
+                                                                   std::uint64_t identity = 1) noexcept;
 
 /// Build an HDR BT.2020 + ST.2084 PQ output image description from display luminance capabilities.
 [[nodiscard]] ColorImageDescription makeHdrPqImageDescription(float maxLuminanceNits, float maxFallNits,
                                                               float minLuminanceNits, float sdrBrightnessNits,
-                                                              std::uint32_t identity = 2) noexcept;
+                                                              std::uint64_t identity = 2) noexcept;
 
 /// Compute a 3x3 column-major std140-padded chromaticity conversion matrix (12 floats = 3 vec4 columns)
 /// from @p src primaries to @p dst primaries. When @p adaptWhitePoint is true, applies Bradford
-/// chromatic adaptation between white points (skipped for RenderIntent::Absolute).
+/// chromatic adaptation between white points (skipped for RenderIntent::Absolute and
+/// RenderIntent::AbsoluteNoAdaptation).
 [[nodiscard]] std::array<float, 12> computePrimariesMatrixStd140(const ColorPrimariesCoords& src,
                                                                  const ColorPrimariesCoords& dst,
                                                                  bool adaptWhitePoint = true) noexcept;

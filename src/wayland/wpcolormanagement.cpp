@@ -18,12 +18,36 @@
 namespace Phosphor {
 
 namespace {
+#ifdef PHOSPHOR_HAVE_COLOR_MANAGEMENT
+#if defined(WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100_SINCE_VERSION)
+constexpr std::uint32_t kMaxColorManagementVersion = 3;
+#elif defined(WP_COLOR_MANAGER_V1_GET_IMAGE_DESCRIPTION_SINCE_VERSION)
+constexpr std::uint32_t kMaxColorManagementVersion = 2;
+#else
 constexpr std::uint32_t kMaxColorManagementVersion = 1;
+#endif
 constexpr float kCoordScale = 1000000.0f;
 constexpr float kMinLumScale = 10000.0f;
 constexpr float kPowerScale = 10000.0f;
 
-#ifdef PHOSPHOR_HAVE_COLOR_MANAGEMENT
+[[nodiscard]] std::uint32_t maxColorManagementVersion() noexcept
+{
+    return std::min<std::uint32_t>(kMaxColorManagementVersion,
+                                   static_cast<std::uint32_t>(wp_color_manager_v1_interface.version));
+}
+
+void sendFeedbackPreferredChanged(wl_resource* res, std::uint64_t identity)
+{
+#ifdef WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_PREFERRED_CHANGED2_SINCE_VERSION
+    if (wl_resource_get_version(res) >= WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_PREFERRED_CHANGED2_SINCE_VERSION) {
+        wp_color_management_surface_feedback_v1_send_preferred_changed2(
+            res, static_cast<std::uint32_t>(identity >> 32), static_cast<std::uint32_t>(identity & 0xFFFFFFFFu));
+        return;
+    }
+#endif
+    wp_color_management_surface_feedback_v1_send_preferred_changed(res,
+                                                                   static_cast<std::uint32_t>(identity & 0xFFFFFFFFu));
+}
 
 [[nodiscard]] std::int32_t toProtocolCoord(float v) noexcept
 {
@@ -41,7 +65,7 @@ constexpr float kPowerScale = 10000.0f;
     return static_cast<std::uint32_t>(std::lround(std::max(1.0, static_cast<double>(nits))));
 }
 
-[[nodiscard]] bool mapNamedTf(std::uint32_t protoTf, TransferFunction& outTf) noexcept
+[[nodiscard]] bool mapNamedTf(std::uint32_t protoTf, int resourceVersion, TransferFunction& outTf) noexcept
 {
     switch (protoTf) {
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886:
@@ -57,9 +81,19 @@ constexpr float kPowerScale = 10000.0f;
         outTf = TransferFunction::ExtLinear;
         return true;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB:
+#ifdef WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION
+        if (resourceVersion >= WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION) {
+            return false;
+        }
+#endif
         outTf = TransferFunction::Srgb;
         return true;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_SRGB:
+#ifdef WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION
+        if (resourceVersion >= WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION) {
+            return false;
+        }
+#endif
         outTf = TransferFunction::ExtSrgb;
         return true;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ:
@@ -68,12 +102,21 @@ constexpr float kPowerScale = 10000.0f;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG:
         outTf = TransferFunction::Hlg;
         return true;
+#ifdef WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION
+    case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4:
+        if (resourceVersion < WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION) {
+            return false;
+        }
+        outTf = TransferFunction::CompoundPower24;
+        return true;
+#endif
     default:
+        (void)resourceVersion;
         return false;
     }
 }
 
-[[nodiscard]] std::uint32_t toProtocolNamedTf(TransferFunction tf) noexcept
+[[nodiscard]] std::uint32_t toProtocolNamedTf(TransferFunction tf, int resourceVersion) noexcept
 {
     switch (tf) {
     case TransferFunction::Bt1886:
@@ -85,6 +128,13 @@ constexpr float kPowerScale = 10000.0f;
     case TransferFunction::ExtLinear:
         return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR;
     case TransferFunction::Srgb:
+    case TransferFunction::CompoundPower24:
+#ifdef WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION
+        if (resourceVersion >= WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION) {
+            return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4;
+        }
+#endif
+        (void)resourceVersion;
         return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB;
     case TransferFunction::ExtSrgb:
         return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_SRGB;
@@ -140,7 +190,7 @@ constexpr float kPowerScale = 10000.0f;
     return 0;
 }
 
-[[nodiscard]] bool mapRenderIntent(std::uint32_t protoIntent, RenderIntent& outIntent) noexcept
+[[nodiscard]] bool mapRenderIntent(std::uint32_t protoIntent, int resourceVersion, RenderIntent& outIntent) noexcept
 {
     switch (protoIntent) {
     case WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL:
@@ -158,7 +208,16 @@ constexpr float kPowerScale = 10000.0f;
     case WP_COLOR_MANAGER_V1_RENDER_INTENT_RELATIVE_BPC:
         outIntent = RenderIntent::RelativeBpc;
         return true;
+#ifdef WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE_NO_ADAPTATION_SINCE_VERSION
+    case WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE_NO_ADAPTATION:
+        if (resourceVersion < WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE_NO_ADAPTATION_SINCE_VERSION) {
+            return false;
+        }
+        outIntent = RenderIntent::AbsoluteNoAdaptation;
+        return true;
+#endif
     default:
+        (void)resourceVersion;
         return false;
     }
 }
@@ -182,6 +241,7 @@ void defaultLuminancesForTf(TransferFunction tf, float& outMin, float& outMax, f
         outRef = 203.0f;
         break;
     case TransferFunction::Srgb:
+    case TransferFunction::CompoundPower24:
     case TransferFunction::ExtLinear:
     case TransferFunction::Gamma22:
     case TransferFunction::Gamma28:
@@ -212,7 +272,7 @@ bool WpColorManagementGlobal::init(Compositor* compositor, wl_display* display)
     if (!compositor || !display) {
         return false;
     }
-    m_global = wl_global_create(display, &wp_color_manager_v1_interface, static_cast<int>(kMaxColorManagementVersion),
+    m_global = wl_global_create(display, &wp_color_manager_v1_interface, static_cast<int>(maxColorManagementVersion()),
                                 this, &bindManager);
     return m_global != nullptr;
 #else
@@ -244,6 +304,10 @@ void WpColorManagementGlobal::clearBindings()
         wl_resource_set_user_data(res, nullptr);
     }
     m_imageDescs.clear();
+    for (auto& [res, _] : m_references) {
+        wl_resource_set_user_data(res, nullptr);
+    }
+    m_references.clear();
 }
 
 void WpColorManagementGlobal::destroy()
@@ -256,13 +320,54 @@ void WpColorManagementGlobal::destroy()
     m_compositor = nullptr;
 }
 
-std::uint32_t WpColorManagementGlobal::allocateIdentity() noexcept
+std::uint64_t WpColorManagementGlobal::allocateIdentity() noexcept
 {
-    std::uint32_t id = m_nextIdentity++;
-    if (id == 0) {
+    std::uint64_t id = m_nextIdentity++;
+    if ((id & 0xFFFFFFFFu) == 0u) {
         id = m_nextIdentity++;
     }
     return id;
+}
+
+wl_resource* WpColorManagementGlobal::createImageDescriptionReference(wl_client* client, std::uint32_t id,
+                                                                      const ColorImageDescription& desc, bool allowInfo)
+{
+#if defined(PHOSPHOR_HAVE_COLOR_MANAGEMENT) && defined(WP_COLOR_MANAGER_V1_GET_IMAGE_DESCRIPTION_SINCE_VERSION)
+    if (!client) {
+        return nullptr;
+    }
+    wl_resource* refRes = wl_resource_create(client, &wp_image_description_reference_v1_interface, 1, id);
+    if (!refRes) {
+        wl_client_post_no_memory(client);
+        return nullptr;
+    }
+    auto state = std::make_unique<ImageDescriptionReferenceState>();
+    state->owner = this;
+    state->desc = desc;
+    if (state->desc.identity == 0) {
+        state->desc.identity = allocateIdentity();
+    }
+    state->allowInfo = allowInfo;
+    ImageDescriptionReferenceState* raw = state.get();
+    m_references.emplace(refRes, std::move(state));
+
+    static constexpr struct wp_image_description_reference_v1_interface kRefIface = {
+        .destroy = &refDestroy,
+    };
+    wl_resource_set_implementation(refRes, &kRefIface, raw, [](wl_resource* r) {
+        auto* s = static_cast<ImageDescriptionReferenceState*>(wl_resource_get_user_data(r));
+        if (s && s->owner) {
+            s->owner->m_references.erase(r);
+        }
+    });
+    return refRes;
+#else
+    (void)client;
+    (void)id;
+    (void)desc;
+    (void)allowInfo;
+    return nullptr;
+#endif
 }
 
 void WpColorManagementGlobal::onOutputRemoved(OutputId outputId)
@@ -295,7 +400,7 @@ void WpColorManagementGlobal::onSurfaceDestroyed(SurfaceId surfaceId)
     }
 }
 
-void WpColorManagementGlobal::notifyOutputImageDescriptionChanged(OutputId outputId, std::uint32_t newIdentity)
+void WpColorManagementGlobal::notifyOutputImageDescriptionChanged(OutputId outputId, std::uint64_t newIdentity)
 {
 #ifdef PHOSPHOR_HAVE_COLOR_MANAGEMENT
     if (!outputId.isValid()) {
@@ -321,7 +426,7 @@ void WpColorManagementGlobal::notifyOutputImageDescriptionChanged(OutputId outpu
             }
         }
         for (wl_resource* res : fbTargets) {
-            wp_color_management_surface_feedback_v1_send_preferred_changed(res, newIdentity);
+            sendFeedbackPreferredChanged(res, newIdentity);
         }
     }
 #else
@@ -330,7 +435,7 @@ void WpColorManagementGlobal::notifyOutputImageDescriptionChanged(OutputId outpu
 #endif
 }
 
-void WpColorManagementGlobal::notifySurfacePreferredChanged(SurfaceId surfaceId, std::uint32_t newIdentity)
+void WpColorManagementGlobal::notifySurfacePreferredChanged(SurfaceId surfaceId, std::uint64_t newIdentity)
 {
 #ifdef PHOSPHOR_HAVE_COLOR_MANAGEMENT
     if (!surfaceId.isValid()) {
@@ -344,7 +449,7 @@ void WpColorManagementGlobal::notifySurfacePreferredChanged(SurfaceId surfaceId,
         }
     }
     for (wl_resource* res : targets) {
-        wp_color_management_surface_feedback_v1_send_preferred_changed(res, newIdentity);
+        sendFeedbackPreferredChanged(res, newIdentity);
     }
 #else
     (void)surfaceId;
@@ -358,19 +463,19 @@ void WpColorManagementGlobal::syncAllSurfaceFeedbackPreferred()
     if (!m_compositor) {
         return;
     }
-    std::vector<std::pair<wl_resource*, std::uint32_t>> updates;
+    std::vector<std::pair<wl_resource*, std::uint64_t>> updates;
     for (const auto& [res, fb] : m_feedbacks) {
         if (!fb || !fb->surface.isValid()) {
             continue;
         }
-        const std::uint32_t nextId = m_compositor->preferredColorDescriptionForSurface(fb->surface).identity;
+        const std::uint64_t nextId = m_compositor->preferredColorDescriptionForSurface(fb->surface).identity;
         if (nextId != fb->lastSentIdentity) {
             fb->lastSentIdentity = nextId;
             updates.emplace_back(res, nextId);
         }
     }
     for (const auto& [res, nextId] : updates) {
-        wp_color_management_surface_feedback_v1_send_preferred_changed(res, nextId);
+        sendFeedbackPreferredChanged(res, nextId);
     }
 #endif
 }
@@ -412,7 +517,15 @@ wl_resource* WpColorManagementGlobal::createImageDescription(wl_client* client, 
     });
 
     if (ready) {
-        wp_image_description_v1_send_ready(descRes, raw->desc.identity);
+#ifdef WP_IMAGE_DESCRIPTION_V1_READY2_SINCE_VERSION
+        if (wl_resource_get_version(descRes) >= WP_IMAGE_DESCRIPTION_V1_READY2_SINCE_VERSION) {
+            wp_image_description_v1_send_ready2(descRes, static_cast<std::uint32_t>(raw->desc.identity >> 32),
+                                                static_cast<std::uint32_t>(raw->desc.identity & 0xFFFFFFFFu));
+        } else
+#endif
+        {
+            wp_image_description_v1_send_ready(descRes, static_cast<std::uint32_t>(raw->desc.identity & 0xFFFFFFFFu));
+        }
     } else {
         wp_image_description_v1_send_failed(descRes, failCause, failMsg ? failMsg : "unsupported image description");
     }
@@ -425,8 +538,8 @@ void WpColorManagementGlobal::bindManager(wl_client* client, void* data, std::ui
     if (!self) {
         return;
     }
-    wl_resource* res = wl_resource_create(client, &wp_color_manager_v1_interface,
-                                          static_cast<int>(std::min(version, kMaxColorManagementVersion)), id);
+    const std::uint32_t boundVer = std::min(version, maxColorManagementVersion());
+    wl_resource* res = wl_resource_create(client, &wp_color_manager_v1_interface, static_cast<int>(boundVer), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;
@@ -440,10 +553,10 @@ void WpColorManagementGlobal::bindManager(wl_client* client, void* data, std::ui
         .create_parametric_creator = &mgrCreateParametricCreator,
         .create_windows_scrgb = &mgrCreateWindowsScRgb,
 #ifdef WP_COLOR_MANAGER_V1_GET_IMAGE_DESCRIPTION_SINCE_VERSION
-        .get_image_description = nullptr,
+        .get_image_description = &mgrGetImageDescription,
 #endif
 #ifdef WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100_SINCE_VERSION
-        .create_windows_bt2100 = nullptr,
+        .create_windows_bt2100 = &mgrCreateWindowsBt2100,
 #endif
     };
     wl_resource_set_implementation(res, &kMgrIface, self, nullptr);
@@ -453,6 +566,11 @@ void WpColorManagementGlobal::bindManager(wl_client* client, void* data, std::ui
     wp_color_manager_v1_send_supported_intent(res, WP_COLOR_MANAGER_V1_RENDER_INTENT_SATURATION);
     wp_color_manager_v1_send_supported_intent(res, WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE);
     wp_color_manager_v1_send_supported_intent(res, WP_COLOR_MANAGER_V1_RENDER_INTENT_RELATIVE_BPC);
+#ifdef WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE_NO_ADAPTATION_SINCE_VERSION
+    if (boundVer >= WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE_NO_ADAPTATION_SINCE_VERSION) {
+        wp_color_manager_v1_send_supported_intent(res, WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE_NO_ADAPTATION);
+    }
+#endif
 
     wp_color_manager_v1_send_supported_feature(res, WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC);
     wp_color_manager_v1_send_supported_feature(res, WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES);
@@ -460,15 +578,32 @@ void WpColorManagementGlobal::bindManager(wl_client* client, void* data, std::ui
     wp_color_manager_v1_send_supported_feature(res, WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES);
     wp_color_manager_v1_send_supported_feature(res, WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES);
     wp_color_manager_v1_send_supported_feature(res, WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB);
+#ifdef WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100_SINCE_VERSION
+    if (boundVer >= WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100_SINCE_VERSION) {
+        wp_color_manager_v1_send_supported_feature(res, WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100);
+    }
+#endif
 
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886);
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28);
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR);
+#ifdef WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION
+    if (boundVer < WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION) {
+        wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
+        wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_SRGB);
+    }
+#else
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_SRGB);
+#endif
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
     wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG);
+#ifdef WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION
+    if (boundVer >= WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4_SINCE_VERSION) {
+        wp_color_manager_v1_send_supported_tf_named(res, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4);
+    }
+#endif
 
     wp_color_manager_v1_send_supported_primaries_named(res, WP_COLOR_MANAGER_V1_PRIMARIES_SRGB);
     wp_color_manager_v1_send_supported_primaries_named(res, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
@@ -673,6 +808,50 @@ void WpColorManagementGlobal::mgrCreateWindowsScRgb(wl_client* client, wl_resour
                                  /*ready=*/true, /*allowInfo=*/false, 0, nullptr);
 }
 
+void WpColorManagementGlobal::mgrGetImageDescription(wl_client* client, wl_resource* resource, std::uint32_t id,
+                                                     wl_resource* referenceRes)
+{
+    auto* self = static_cast<WpColorManagementGlobal*>(wl_resource_get_user_data(resource));
+    if (!self) {
+        return;
+    }
+    const auto version = static_cast<std::uint32_t>(wl_resource_get_version(resource));
+    const auto it = self->m_references.find(referenceRes);
+    if (it == self->m_references.end() || !it->second) {
+        self->createImageDescription(client, version, id, ColorImageDescription{}, /*ready=*/false,
+                                     /*allowInfo=*/false, WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED,
+                                     "unknown image description reference");
+        return;
+    }
+    self->createImageDescription(client, version, id, it->second->desc, /*ready=*/true, it->second->allowInfo, 0,
+                                 nullptr);
+}
+
+void WpColorManagementGlobal::mgrCreateWindowsBt2100(wl_client* client, wl_resource* resource, std::uint32_t id)
+{
+    auto* self = static_cast<WpColorManagementGlobal*>(wl_resource_get_user_data(resource));
+    if (!self) {
+        return;
+    }
+    ColorImageDescription desc{};
+    desc.identity = self->allocateIdentity();
+    desc.primaries = ColorPrimaries::Bt2020;
+    desc.primariesCoords = namedPrimariesCoords(ColorPrimaries::Bt2020);
+    desc.transfer = TransferFunction::St2084Pq;
+    desc.minLuminanceNits = 0.005f;
+    desc.maxLuminanceNits = 10000.0f;
+    desc.referenceLuminanceNits = 203.0f;
+    desc.isWindowsBt2100 = true;
+
+    self->createImageDescription(client, static_cast<std::uint32_t>(wl_resource_get_version(resource)), id, desc,
+                                 /*ready=*/true, /*allowInfo=*/false, 0, nullptr);
+}
+
+void WpColorManagementGlobal::refDestroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+
 void WpColorManagementGlobal::outDestroy(wl_client*, wl_resource* resource)
 {
     wl_resource_destroy(resource);
@@ -715,7 +894,7 @@ void WpColorManagementGlobal::surfSetImageDescription(wl_client*, wl_resource* r
         return;
     }
     RenderIntent intent = RenderIntent::Perceptual;
-    if (!mapRenderIntent(renderIntent, intent)) {
+    if (!mapRenderIntent(renderIntent, wl_resource_get_version(resource), intent)) {
         wl_resource_post_error(resource, WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_RENDER_INTENT,
                                "unsupported render_intent");
         return;
@@ -816,20 +995,23 @@ void WpColorManagementGlobal::paramsCreate(wl_client* client, wl_resource* resou
                                "max_fall must be less than or equal to max_cll");
         return;
     }
-    if (s->hasMaxCll && (static_cast<float>(desc.maxCll) <= mastMin || static_cast<float>(desc.maxCll) > mastMax)) {
-        wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE,
-                               "max_cll outside mastering luminance range");
-        return;
-    }
-    if (s->hasMaxFall && (static_cast<float>(desc.maxFall) <= mastMin || static_cast<float>(desc.maxFall) > mastMax)) {
-        wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE,
-                               "max_fall outside mastering luminance range");
-        return;
+    const auto version = static_cast<std::uint32_t>(wl_resource_get_version(resource));
+    if (version < 2u) {
+        if (s->hasMaxCll && (static_cast<float>(desc.maxCll) <= mastMin || static_cast<float>(desc.maxCll) > mastMax)) {
+            wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE,
+                                   "max_cll outside mastering luminance range");
+            return;
+        }
+        if (s->hasMaxFall
+            && (static_cast<float>(desc.maxFall) <= mastMin || static_cast<float>(desc.maxFall) > mastMax)) {
+            wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE,
+                                   "max_fall outside mastering luminance range");
+            return;
+        }
     }
 
     const bool coordsValid = arePrimariesCoordsValid(desc.primariesCoords)
         && (!s->hasMasteringPrimaries || arePrimariesCoordsValid(desc.masteringPrimaries));
-    const auto version = static_cast<std::uint32_t>(wl_resource_get_version(resource));
     WpColorManagementGlobal* owner = s->owner;
     if (coordsValid) {
         desc.identity = owner->allocateIdentity();
@@ -853,7 +1035,7 @@ void WpColorManagementGlobal::paramsSetTfNamed(wl_client*, wl_resource* resource
         return;
     }
     TransferFunction mapped = TransferFunction::Srgb;
-    if (!mapNamedTf(tf, mapped)) {
+    if (!mapNamedTf(tf, wl_resource_get_version(resource), mapped)) {
         wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF,
                                "unsupported named transfer function");
         return;
@@ -1073,7 +1255,8 @@ void WpColorManagementGlobal::imgDescGetInformation(wl_client* client, wl_resour
     if (d.transfer == TransferFunction::CustomPower) {
         wp_image_description_info_v1_send_tf_power(
             infoRes, static_cast<std::uint32_t>(std::lround(static_cast<double>(d.customPower) * kPowerScale)));
-    } else if (const std::uint32_t namedTf = toProtocolNamedTf(d.transfer); namedTf != 0) {
+    } else if (const std::uint32_t namedTf = toProtocolNamedTf(d.transfer, wl_resource_get_version(infoRes));
+               namedTf != 0) {
         wp_image_description_info_v1_send_tf_named(infoRes, namedTf);
     }
 

@@ -460,6 +460,7 @@ enum class FallbackGlyph : std::uint8_t {
         return FallbackGlyph::ResizeDiagNwse;
     case 13: // move
     case 32: // all_scroll
+    case 36: // all_resize
         return FallbackGlyph::MoveFourWay;
     default:
         return FallbackGlyph::Arrow;
@@ -629,6 +630,10 @@ std::vector<std::string_view> cursorShapeNames(std::uint32_t wpShape)
         return {"zoom-in", "default", "left_ptr"};
     case 34: // zoom_out
         return {"zoom-out", "default", "left_ptr"};
+    case 35: // dnd_ask
+        return {"dnd-ask", "question_arrow", "help", "default", "left_ptr"};
+    case 36: // all_resize
+        return {"all-resize", "fleur", "size_all", "move", "all-scroll"};
     default:
         return {"default", "left_ptr", "arrow", "top_left_arrow"};
     }

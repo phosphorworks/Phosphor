@@ -195,7 +195,10 @@ bool arePrimariesCoordsValid(const ColorPrimariesCoords& c) noexcept
 
 bool ColorImageDescription::matchesForDirectScanout(const ColorImageDescription& other) const noexcept
 {
-    if (transfer != other.transfer) {
+    auto canonicalTf = [](TransferFunction tf) noexcept {
+        return (tf == TransferFunction::CompoundPower24) ? TransferFunction::Srgb : tf;
+    };
+    if (canonicalTf(transfer) != canonicalTf(other.transfer)) {
         return false;
     }
     if (transfer == TransferFunction::CustomPower && std::abs(customPower - other.customPower) > 0.02f) {
@@ -214,7 +217,7 @@ bool ColorImageDescription::matchesForDirectScanout(const ColorImageDescription&
     return true;
 }
 
-ColorImageDescription makeDefaultSdrImageDescription(float sdrBrightnessNits, std::uint32_t identity) noexcept
+ColorImageDescription makeDefaultSdrImageDescription(float sdrBrightnessNits, std::uint64_t identity) noexcept
 {
     const float refNits = std::clamp(sdrBrightnessNits, kMinSdrBrightnessNits, kMaxSdrBrightnessNits);
     ColorImageDescription desc;
@@ -230,7 +233,7 @@ ColorImageDescription makeDefaultSdrImageDescription(float sdrBrightnessNits, st
 }
 
 ColorImageDescription makeHdrPqImageDescription(float maxLuminanceNits, float maxFallNits, float minLuminanceNits,
-                                                float sdrBrightnessNits, std::uint32_t identity) noexcept
+                                                float sdrBrightnessNits, std::uint64_t identity) noexcept
 {
     const float refNits = std::clamp(sdrBrightnessNits, kMinSdrBrightnessNits, kMaxSdrBrightnessNits);
     const float peakNits = std::clamp(maxLuminanceNits > 0.0f ? maxLuminanceNits : 1000.0f, refNits, 10000.0f);
