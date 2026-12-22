@@ -1696,3 +1696,36 @@ set_property(TEST test_session_screensaver APPEND PROPERTY ENVIRONMENT_MODIFICAT
     "QSG_RHI_BACKEND=unset:"
     "XDG_SESSION_ID=unset:"
 )
+
+set(TEST_PROTOCOL_UPGRADES_EXTRA_HEADERS
+    "${TEST_POINTER_CONSTRAINTS_CLIENT_HDR}"
+    "${TEST_WLR_LAYER_SHELL_CLIENT_HDR}"
+    "${TEST_TEXT_INPUT_V3_CLIENT_HDR}"
+)
+if(DEFINED TEST_COLOR_MANAGEMENT_CLIENT_HDR)
+    list(APPEND TEST_PROTOCOL_UPGRADES_EXTRA_HEADERS "${TEST_COLOR_MANAGEMENT_CLIENT_HDR}")
+endif()
+
+add_executable(test_wayland_protocol_upgrades
+    test_wayland_protocol_upgrades.cpp
+    ${TEST_PROTOCOL_UPGRADES_EXTRA_HEADERS}
+)
+add_dependencies(test_wayland_protocol_upgrades phosphor_wayland_backend)
+target_include_directories(test_wayland_protocol_upgrades
+    PRIVATE
+        "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
+)
+target_link_libraries(test_wayland_protocol_upgrades
+    PRIVATE
+        phosphor_core
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_wayland_protocol_upgrades PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_wayland_protocol_upgrades COMMAND test_wayland_protocol_upgrades)
+phosphor_configure_test_properties(test_wayland_protocol_upgrades)

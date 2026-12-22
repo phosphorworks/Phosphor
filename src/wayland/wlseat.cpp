@@ -27,6 +27,31 @@ namespace {
 
 constexpr std::uint32_t MaxVirtualKeymapBytes = 4u * 1024u * 1024u;
 constexpr std::uint32_t MaxCursorShapeV1 = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT;
+#ifdef WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION
+constexpr std::uint32_t MaxCursorShapeV2 = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE;
+#endif
+
+[[nodiscard]] std::uint32_t maxSeatVersion() noexcept
+{
+#if defined(WL_POINTER_WARP_SINCE_VERSION)
+    constexpr std::uint32_t kTarget = WlSeatGlobal::SeatVersion;
+#elif defined(WL_KEYBOARD_KEY_STATE_REPEATED_SINCE_VERSION)
+    constexpr std::uint32_t kTarget = 10;
+#else
+    constexpr std::uint32_t kTarget = 9;
+#endif
+    return std::min<std::uint32_t>(kTarget, static_cast<std::uint32_t>(wl_seat_interface.version));
+}
+
+[[nodiscard]] std::uint32_t maxCursorShapeVersion() noexcept
+{
+#ifdef WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION
+    constexpr std::uint32_t kTarget = WlSeatGlobal::CursorShapeVersion;
+#else
+    constexpr std::uint32_t kTarget = 1;
+#endif
+    return std::min<std::uint32_t>(kTarget, static_cast<std::uint32_t>(wp_cursor_shape_manager_v1_interface.version));
+}
 
 struct ScopedFd
 {
@@ -58,13 +83,15 @@ bool WlSeatGlobal::init(Compositor& compositor, wl_display* display)
         return false;
     }
     m_compositor = &compositor;
-    m_seatGlobal = wl_global_create(display, &wl_seat_interface, SeatVersion, this, &WlSeatGlobal::bindSeat);
+    m_seatGlobal = wl_global_create(display, &wl_seat_interface, static_cast<int>(maxSeatVersion()), this,
+                                    &WlSeatGlobal::bindSeat);
     m_relPtrGlobal = wl_global_create(display, &zwp_relative_pointer_manager_v1_interface, RelativePointerVersion, this,
                                       &WlSeatGlobal::bindRelativePointerMgr);
     m_constraintsGlobal = wl_global_create(display, &zwp_pointer_constraints_v1_interface, PointerConstraintsVersion,
                                            this, &WlSeatGlobal::bindPointerConstraints);
-    m_cursorShapeGlobal = wl_global_create(display, &wp_cursor_shape_manager_v1_interface, CursorShapeVersion, this,
-                                           &WlSeatGlobal::bindCursorShapeMgr);
+    m_cursorShapeGlobal =
+        wl_global_create(display, &wp_cursor_shape_manager_v1_interface, static_cast<int>(maxCursorShapeVersion()),
+                         this, &WlSeatGlobal::bindCursorShapeMgr);
     m_shortcutsInhibitGlobal = wl_global_create(display, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface,
                                                 ShortcutsInhibitVersion, this, &WlSeatGlobal::bindShortcutsInhibitMgr);
     m_virtualKeyboardGlobal = wl_global_create(display, &zwp_virtual_keyboard_manager_v1_interface,
@@ -278,6 +305,30 @@ void WlSeatGlobal::sendKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
     }
 }
 
+void WlSeatGlobal::sendKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode)
+{
+#ifdef WL_KEYBOARD_KEY_STATE_REPEATED_SINCE_VERSION
+    if (!m_compositor || m_compositor->input().keyboardConfig().repeatRate != 0) {
+        return;
+    }
+    const SurfaceId focus = m_compositor->input().keyboardFocus();
+    wl_client* const client = surfaceClient(focus);
+    if (!client) {
+        return;
+    }
+    const std::uint32_t serial = m_compositor->display().nextSerial();
+    for (auto& [res, binding] : m_keyboardBindings) {
+        if (binding && binding->client == client
+            && wl_resource_get_version(res) >= WL_KEYBOARD_KEY_STATE_REPEATED_SINCE_VERSION) {
+            wl_keyboard_send_key(res, serial, timeMs, evdevKeycode, WL_KEYBOARD_KEY_STATE_REPEATED);
+        }
+    }
+#else
+    (void)timeMs;
+    (void)evdevKeycode;
+#endif
+}
+
 void WlSeatGlobal::sendModifiers(const XkbModifierWireState& mods)
 {
     if (!m_compositor) {
@@ -403,6 +454,47 @@ void WlSeatGlobal::sendPointerMotion(std::uint32_t timeMs, double localX, double
         if (binding && binding->client == client) {
             wl_pointer_send_motion(res, timeMs, fx, fy);
             m_pointerFrameDirty = true;
+        }
+    }
+}
+
+void WlSeatGlobal::sendPointerWarp(double localX, double localY)
+{
+    if (!m_compositor) {
+        return;
+    }
+    const SurfaceId focus = m_compositor->input().pointerFocus();
+    wl_client* const client = surfaceClient(focus);
+    if (!client) {
+        return;
+    }
+    // wl_pointer.warp must not occur in the same wl_pointer.frame as enter or motion.
+    if (m_pointerFrameDirty) {
+        sendPointerFrame();
+    }
+    double wireX = localX;
+    double wireY = localY;
+    if (const SurfaceHot* const sh = m_compositor->surfaces().hot(focus); sh && sh->committed.xwaylandScale > 1.0001) {
+        wireX *= sh->committed.xwaylandScale;
+        wireY *= sh->committed.xwaylandScale;
+    }
+    const wl_fixed_t fx = wl_fixed_from_double(wireX);
+    const wl_fixed_t fy = wl_fixed_from_double(wireY);
+    for (auto& [res, binding] : m_pointerBindings) {
+        if (!binding || binding->client != client) {
+            continue;
+        }
+        const int ver = wl_resource_get_version(res);
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+        if (ver >= WL_POINTER_WARP_SINCE_VERSION) {
+            wl_pointer_send_warp(res, fx, fy);
+            wl_pointer_send_frame(res);
+            continue;
+        }
+#endif
+        wl_pointer_send_motion(res, 0, fx, fy);
+        if (ver >= WL_POINTER_FRAME_SINCE_VERSION) {
+            wl_pointer_send_frame(res);
         }
     }
 }
@@ -776,8 +868,7 @@ void WlSeatGlobal::deactivateConstraint(ConstraintBinding& c, bool sendEvent, bo
             m_compositor->input().setPointerPosition(gx, gy);
             m_compositor->syncSoftwareCursorPosition();
             if (sendHintMotion && m_compositor->input().pointerFocus() == c.surface) {
-                sendPointerMotion(0, gx - minX, gy - minY);
-                sendPointerFrame();
+                sendPointerWarp(gx - minX, gy - minY);
             }
         }
     }
@@ -876,9 +967,8 @@ void WlSeatGlobal::onSurfaceCommitted(SurfaceId surfaceId)
                         m_compositor->input().setPointerPosition(warpedX, warpedY);
                         m_compositor->syncSoftwareCursorPosition();
                         const RectI surfRect = surfaceGlobalRect(surfaceId);
-                        sendPointerMotion(0, warpedX - static_cast<double>(surfRect.x),
-                                          warpedY - static_cast<double>(surfRect.y));
-                        sendPointerFrame();
+                        sendPointerWarp(warpedX - static_cast<double>(surfRect.x),
+                                        warpedY - static_cast<double>(surfRect.y));
                     } else {
                         deactivateConstraint(*m_activeConstraint, /*sendEvent=*/true);
                     }
@@ -1179,8 +1269,8 @@ void WlSeatGlobal::bindSeat(wl_client* client, void* data, std::uint32_t version
     if (!self) {
         return;
     }
-    const std::uint32_t boundVer = std::min(version, SeatVersion);
-    wl_resource* res = wl_resource_create(client, &wl_seat_interface, boundVer, id);
+    const std::uint32_t boundVer = std::min(version, maxSeatVersion());
+    wl_resource* res = wl_resource_create(client, &wl_seat_interface, static_cast<int>(boundVer), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;
@@ -1480,7 +1570,13 @@ void WlSeatGlobal::cursorShapeDeviceSetShape(wl_client* client, wl_resource* res
     if (!bind || !bind->owner || !bind->owner->m_compositor) {
         return;
     }
-    if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT || shape > MaxCursorShapeV1) {
+    std::uint32_t maxShape = MaxCursorShapeV1;
+#ifdef WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION
+    if (wl_resource_get_version(resource) >= WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION) {
+        maxShape = MaxCursorShapeV2;
+    }
+#endif
+    if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT || shape > maxShape) {
         wl_resource_post_error(resource, WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE, "invalid cursor shape");
         return;
     }
@@ -1599,8 +1695,8 @@ void WlSeatGlobal::cursorShapeMgrGetTabletTool(wl_client* client, wl_resource* r
 
 void WlSeatGlobal::bindCursorShapeMgr(wl_client* client, void* data, std::uint32_t version, std::uint32_t id)
 {
-    wl_resource* res =
-        wl_resource_create(client, &wp_cursor_shape_manager_v1_interface, std::min(version, CursorShapeVersion), id);
+    wl_resource* res = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface,
+                                          static_cast<int>(std::min(version, maxCursorShapeVersion())), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;

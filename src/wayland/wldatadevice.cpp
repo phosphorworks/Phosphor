@@ -25,6 +25,16 @@ namespace {
 constexpr std::uint32_t kAllDndActions = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
     | WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
 
+[[nodiscard]] std::uint32_t maxDataDeviceManagerVersion() noexcept
+{
+#ifdef WL_DATA_DEVICE_MANAGER_RELEASE_SINCE_VERSION
+    constexpr std::uint32_t kTarget = WlDataDeviceGlobal::DataDeviceManagerVersion;
+#else
+    constexpr std::uint32_t kTarget = 3;
+#endif
+    return std::min<std::uint32_t>(kTarget, static_cast<std::uint32_t>(wl_data_device_manager_interface.version));
+}
+
 bool isValidSingleDndAction(std::uint32_t action) noexcept
 {
     return action == WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE || action == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
@@ -42,8 +52,8 @@ bool WlDataDeviceGlobal::init(Compositor& compositor, wl_display* display)
 {
     m_compositor = &compositor;
     m_dataManagerGlobal =
-        wl_global_create(display, &wl_data_device_manager_interface, static_cast<int>(DataDeviceManagerVersion), this,
-                         &WlDataDeviceGlobal::bindDataManager);
+        wl_global_create(display, &wl_data_device_manager_interface, static_cast<int>(maxDataDeviceManagerVersion()),
+                         this, &WlDataDeviceGlobal::bindDataManager);
     m_primaryManagerGlobal =
         wl_global_create(display, &zwp_primary_selection_device_manager_v1_interface,
                          static_cast<int>(PrimarySelectionVersion), this, &WlDataDeviceGlobal::bindPrimaryManager);
@@ -1295,7 +1305,7 @@ void WlDataDeviceGlobal::bindDataManager(wl_client* client, void* data, std::uin
         wl_client_post_no_memory(client);
         return;
     }
-    const std::uint32_t clamped = std::min(version, DataDeviceManagerVersion);
+    const std::uint32_t clamped = std::min(version, maxDataDeviceManagerVersion());
     wl_resource* const res =
         wl_resource_create(client, &wl_data_device_manager_interface, static_cast<int>(clamped), id);
     if (!res) {

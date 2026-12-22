@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+struct wl_array;
 struct wl_client;
 struct wl_display;
 struct wl_global;
@@ -23,7 +24,7 @@ namespace Phosphor {
 class Compositor;
 
 /**
- * @brief Server implementation of zwp_linux_dmabuf_v1 (version 5) with feedback
+ * @brief Server implementation of zwp_linux_dmabuf_v1 (up to version 6) with feedback
  *        and buffer params validation/import at creation time (workspace#6, #32).
  */
 class WlDmabufGlobal
@@ -138,6 +139,7 @@ private:
                              std::uint32_t format, std::uint32_t flags);
     static void paramsCreateImmed(wl_client* client, wl_resource* resource, std::uint32_t bufferId, std::int32_t width,
                                   std::int32_t height, std::uint32_t format, std::uint32_t flags);
+    static void paramsSetSamplingDevice(wl_client* client, wl_resource* resource, wl_array* device);
 
     static void feedbackDestroy(wl_client* client, wl_resource* resource);
     static void bufferDestroy(wl_client* client, wl_resource* resource);

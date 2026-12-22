@@ -6,12 +6,23 @@
 
 #include <wayland-server-protocol.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
 namespace Phosphor {
 
 namespace {
+
+[[nodiscard]] std::uint32_t maxCompositorVersion() noexcept
+{
+#if defined(WL_COMPOSITOR_RELEASE_SINCE_VERSION) && defined(WL_SURFACE_GET_RELEASE_SINCE_VERSION)
+    constexpr std::uint32_t kTarget = WlCompositorGlobal::Version;
+#else
+    constexpr std::uint32_t kTarget = 6;
+#endif
+    return std::min<std::uint32_t>(kTarget, static_cast<std::uint32_t>(wl_compositor_interface.version));
+}
 
 void regionDestroy(wl_client* /*client*/, wl_resource* resource)
 {
@@ -62,6 +73,53 @@ void WlCompositorGlobal::surfaceFrame(wl_client* client, wl_resource* resource, 
     });
 
     sc->pending.frameCallbacks.push_back(cbId);
+}
+
+void WlCompositorGlobal::surfaceGetRelease(wl_client* client, wl_resource* resource, std::uint32_t callbackId)
+{
+    auto* binding = resource ? static_cast<SurfaceBinding*>(wl_resource_get_user_data(resource)) : nullptr;
+    if (!binding || !binding->owner || !binding->compositor) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    SurfaceCold* const sc = binding->compositor->surfaces().cold(binding->id);
+    if (!sc || sc->pending.releaseCallbacks.size() >= MaxPendingFrameCallbacks) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    wl_resource* const cb = wl_resource_create(client, &wl_callback_interface, 1, callbackId);
+    if (!cb) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    const FrameCallbackId cbId = binding->compositor->createFrameCallback(binding->id, cb);
+    auto cbBinding =
+        std::make_unique<FrameCallbackBinding>(FrameCallbackBinding{binding->owner, binding->compositor, cbId});
+    FrameCallbackBinding* const raw = cbBinding.get();
+    binding->owner->m_callbackBindings.emplace(cb, std::move(cbBinding));
+
+    wl_resource_set_implementation(cb, nullptr, raw, [](wl_resource* r) {
+        auto* b = static_cast<FrameCallbackBinding*>(wl_resource_get_user_data(r));
+        if (!b) {
+            return;
+        }
+        WlCompositorGlobal* const owner = b->owner;
+        if (b->compositor) {
+            b->compositor->unregisterFrameCallback(b->id);
+        }
+        if (owner) {
+            owner->m_callbackBindings.erase(r);
+        }
+    });
+
+    sc->pending.releaseCallbacks.push_back(cbId);
+}
+
+void WlCompositorGlobal::compositorRelease(wl_client* /*client*/, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
 }
 
 void WlCompositorGlobal::compositorCreateSurface(wl_client* client, wl_resource* resource, std::uint32_t id)
@@ -234,7 +292,7 @@ void WlCompositorGlobal::compositorCreateSurface(wl_client* client, wl_resource*
                 }
             },
 #ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
-        .get_release = nullptr,
+        .get_release = &WlCompositorGlobal::surfaceGetRelease,
 #endif
     };
 
@@ -336,7 +394,8 @@ WlCompositorGlobal::~WlCompositorGlobal()
 bool WlCompositorGlobal::init(Compositor& compositor, wl_display* display)
 {
     m_compositor = &compositor;
-    m_global = wl_global_create(display, &wl_compositor_interface, Version, this, &WlCompositorGlobal::bind);
+    m_global = wl_global_create(display, &wl_compositor_interface, static_cast<int>(maxCompositorVersion()), this,
+                                &WlCompositorGlobal::bind);
     return m_global != nullptr;
 }
 
@@ -371,11 +430,12 @@ void WlCompositorGlobal::bind(wl_client* client, void* data, std::uint32_t versi
         .create_surface = &WlCompositorGlobal::compositorCreateSurface,
         .create_region = &WlCompositorGlobal::compositorCreateRegion,
 #ifdef WL_COMPOSITOR_RELEASE_SINCE_VERSION
-        .release = nullptr,
+        .release = &WlCompositorGlobal::compositorRelease,
 #endif
     };
 
-    wl_resource* const res = wl_resource_create(client, &wl_compositor_interface, static_cast<int>(version), id);
+    const std::uint32_t boundVer = std::min(version, maxCompositorVersion());
+    wl_resource* const res = wl_resource_create(client, &wl_compositor_interface, static_cast<int>(boundVer), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;

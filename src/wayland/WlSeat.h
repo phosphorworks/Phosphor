@@ -20,10 +20,10 @@ class Compositor;
 
 /**
  * @brief Implements Phase 4 Wayland seat and input protocols:
- *   - wl_seat (v9), wl_pointer (v9), wl_keyboard (v9), wl_touch (v9)
+ *   - wl_seat (up to v11), wl_pointer (up to v11), wl_keyboard (up to v11), wl_touch (up to v11)
  *   - zwp_relative_pointer_manager_v1 (v1)
  *   - zwp_pointer_constraints_v1 (v1: lock_pointer, confine_pointer)
- *   - wp_cursor_shape_manager_v1 (v1)
+ *   - wp_cursor_shape_manager_v1 (up to v2)
  *   - zwp_keyboard_shortcuts_inhibit_manager_v1 (v1)
  *   - zwp_virtual_keyboard_manager_v1 (v1, privileged)
  *   - zwlr_virtual_pointer_manager_v1 (v2, privileged)
@@ -51,11 +51,13 @@ public:
     void broadcastRepeatInfo();
     void setKeyboardFocus(SurfaceId surfaceId);
     void sendKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
+    void sendKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode);
     void sendModifiers(const XkbModifierWireState& mods);
 
     // ── Pointer delivery ─────────────────────────────────────────────────
     void setPointerFocus(SurfaceId surfaceId, double localX, double localY);
     void sendPointerMotion(std::uint32_t timeMs, double localX, double localY);
+    void sendPointerWarp(double localX, double localY);
     void sendRelativeMotion(std::uint64_t timeUsec, double dx, double dy, double dxUnaccel, double dyUnaccel);
     void sendPointerButton(std::uint32_t timeMs, std::uint32_t button, bool pressed);
     void sendPointerAxis(std::uint32_t timeMs, std::uint32_t axis, double value);
@@ -78,10 +80,10 @@ public:
     void onSurfaceDestroyed(SurfaceId surfaceId);
     void onSurfaceUnmapped(SurfaceId surfaceId);
 
-    static constexpr std::uint32_t SeatVersion = 9;
+    static constexpr std::uint32_t SeatVersion = 11;
     static constexpr std::uint32_t RelativePointerVersion = 1;
     static constexpr std::uint32_t PointerConstraintsVersion = 1;
-    static constexpr std::uint32_t CursorShapeVersion = 1;
+    static constexpr std::uint32_t CursorShapeVersion = 2;
     static constexpr std::uint32_t ShortcutsInhibitVersion = 1;
     static constexpr std::uint32_t VirtualKeyboardVersion = 1;
     static constexpr std::uint32_t VirtualPointerVersion = 2;

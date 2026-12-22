@@ -14,7 +14,13 @@ namespace Phosphor {
 
 namespace {
 
-constexpr std::uint32_t kMaxXdgDecorationVersion = 1;
+constexpr std::uint32_t kMaxXdgDecorationVersion = 2;
+
+[[nodiscard]] std::uint32_t maxXdgDecorationVersion() noexcept
+{
+    return std::min<std::uint32_t>(kMaxXdgDecorationVersion,
+                                   static_cast<std::uint32_t>(zxdg_decoration_manager_v1_interface.version));
+}
 
 } // namespace
 
@@ -32,8 +38,8 @@ bool XdgDecorationGlobal::init(Compositor* compositor, wl_display* display)
         return false;
     }
     m_compositor = compositor;
-    m_global =
-        wl_global_create(display, &zxdg_decoration_manager_v1_interface, kMaxXdgDecorationVersion, this, &bindManager);
+    m_global = wl_global_create(display, &zxdg_decoration_manager_v1_interface,
+                                static_cast<int>(maxXdgDecorationVersion()), this, &bindManager);
     return m_global != nullptr;
 }
 
@@ -52,6 +58,7 @@ void XdgDecorationGlobal::clearBindings()
     }
     m_bindings.clear();
     m_toplevelToRes.clear();
+    m_pendingClientSideReset.clear();
     m_compositor = nullptr;
 }
 
@@ -135,9 +142,29 @@ void XdgDecorationGlobal::onToplevelDestroyed(XdgToplevelId toplevelId)
         return;
     }
     m_toplevelToRes.erase(toplevelId);
+    m_pendingClientSideReset.erase(toplevelId);
     for (auto& [res, binding] : m_bindings) {
         if (binding && binding->toplevel == toplevelId) {
             binding->toplevel = XdgToplevelId{};
+        }
+    }
+}
+
+void XdgDecorationGlobal::onSurfaceCommitted(SurfaceId surfaceId)
+{
+    if (!m_compositor || !surfaceId.isValid() || m_pendingClientSideReset.empty()) {
+        return;
+    }
+    const SurfaceHot* const sh = m_compositor->surfaces().hot(surfaceId);
+    const XdgSurfaceHot* const xdg =
+        (sh && sh->xdgSurface.isValid()) ? m_compositor->xdgSurfaces().hot(sh->xdgSurface) : nullptr;
+    if (!xdg || !xdg->toplevel.isValid()) {
+        return;
+    }
+    const XdgToplevelId tid = xdg->toplevel;
+    if (m_pendingClientSideReset.erase(tid) > 0 && m_toplevelToRes.find(tid) == m_toplevelToRes.end()) {
+        if (const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(tid)) {
+            (void)m_compositor->setViewServerDecorations(tl->view, false);
         }
     }
 }
@@ -149,7 +176,7 @@ void XdgDecorationGlobal::bindManager(wl_client* client, void* data, std::uint32
         return;
     }
     wl_resource* res = wl_resource_create(client, &zxdg_decoration_manager_v1_interface,
-                                          static_cast<int>(std::min(version, kMaxXdgDecorationVersion)), id);
+                                          static_cast<int>(std::min(version, maxXdgDecorationVersion())), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;
@@ -188,14 +215,17 @@ void XdgDecorationGlobal::mgrGetToplevelDecoration(wl_client* client, wl_resourc
     const SurfaceCold* const sc = self->m_compositor->surfaces().cold(tl->surface);
     const bool hasCommittedOrPendingBuffer = (sh && (sh->committed.mapped || sh->committed.buffer.isValid()))
         || (sc && sc->pending.bufferAttached && sc->pending.buffer.isValid());
-    if (hasCommittedOrPendingBuffer) {
+    const int mgrVersion = wl_resource_get_version(resource);
+    if (mgrVersion < 2 && hasCommittedOrPendingBuffer) {
         wl_resource_post_error(resource, ZXDG_TOPLEVEL_DECORATION_V1_ERROR_UNCONFIGURED_BUFFER,
                                "xdg_toplevel already has a buffer attached or committed");
         return;
     }
 
-    wl_resource* decRes =
-        wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, wl_resource_get_version(resource), id);
+    // Re-creating a decoration object before a commit retains the prior decoration mode per v2 spec.
+    self->m_pendingClientSideReset.erase(tlId);
+
+    wl_resource* decRes = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, mgrVersion, id);
     if (!decRes) {
         wl_client_post_no_memory(client);
         return;
@@ -226,7 +256,11 @@ void XdgDecorationGlobal::mgrGetToplevelDecoration(wl_client* client, wl_resourc
                 owner->m_toplevelToRes.erase(it);
             }
             if (owner->m_compositor) {
-                if (const XdgToplevelHot* const tl = owner->m_compositor->xdgToplevels().hot(tid)) {
+                if (wl_resource_get_version(r) >= 2) {
+                    // In zxdg_toplevel_decoration_v1 v2, defer the client-side reset until the
+                    // next surface commit unless a new decoration object is created first.
+                    owner->m_pendingClientSideReset.insert(tid);
+                } else if (const XdgToplevelHot* const tl = owner->m_compositor->xdgToplevels().hot(tid)) {
                     (void)owner->m_compositor->setViewServerDecorations(tl->view, false);
                 }
             }

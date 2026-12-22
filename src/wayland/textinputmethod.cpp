@@ -19,6 +19,20 @@ namespace Phosphor {
 
 namespace {
 
+constexpr std::uint32_t kV1ContentHintMask = 0x3FFu;
+
+[[nodiscard]] std::uint32_t maxTextInputVersion() noexcept
+{
+#if defined(ZWP_TEXT_INPUT_V3_SET_AVAILABLE_ACTIONS_SINCE_VERSION)                                                     \
+    && defined(ZWP_TEXT_INPUT_V3_SHOW_INPUT_PANEL_SINCE_VERSION)                                                       \
+    && defined(ZWP_TEXT_INPUT_V3_HIDE_INPUT_PANEL_SINCE_VERSION)
+    constexpr std::uint32_t kTarget = TextInputMethodGlobal::TextInputVersion;
+#else
+    constexpr std::uint32_t kTarget = 1;
+#endif
+    return std::min<std::uint32_t>(kTarget, static_cast<std::uint32_t>(zwp_text_input_manager_v3_interface.version));
+}
+
 /// Truncate UTF-8 text to at most @p maxBytes without splitting a multi-byte sequence.
 std::string clampUtf8Bytes(const char* text, std::size_t maxBytes)
 {
@@ -88,7 +102,7 @@ bool TextInputMethodGlobal::init(Compositor* compositor, wl_display* display)
     m_compositor = compositor;
 
     m_textInputMgrGlobal = wl_global_create(display, &zwp_text_input_manager_v3_interface,
-                                            static_cast<int>(TextInputVersion), this, &bindTextInputMgr);
+                                            static_cast<int>(maxTextInputVersion()), this, &bindTextInputMgr);
     if (!m_textInputMgrGlobal) {
         destroy();
         return false;
@@ -129,6 +143,7 @@ void TextInputMethodGlobal::clearBindings()
     m_activeInputMethod = nullptr;
     m_activeGrab = nullptr;
     m_grabbedPressedKeys.clear();
+    m_currentLanguage.clear();
 }
 
 void TextInputMethodGlobal::destroy()
@@ -195,6 +210,86 @@ std::size_t TextInputMethodGlobal::popupCount() const noexcept
     return m_popups.size();
 }
 
+bool TextInputMethodGlobal::isInputPanelRequested() const noexcept
+{
+    return m_activeTextInput != nullptr && m_activeTextInput->inputPanelRequested;
+}
+
+std::uint32_t TextInputMethodGlobal::activeContentHint() const noexcept
+{
+    return (m_activeTextInput && m_activeTextInput->current.enabled) ? m_activeTextInput->current.contentHint : 0u;
+}
+
+const std::vector<std::uint32_t>& TextInputMethodGlobal::activeAvailableActions() const noexcept
+{
+    static const std::vector<std::uint32_t> kEmpty;
+    return (m_activeTextInput && m_activeTextInput->current.enabled) ? m_activeTextInput->current.availableActions
+                                                                     : kEmpty;
+}
+
+bool TextInputMethodGlobal::hasActiveCursorRect() const noexcept
+{
+    return m_activeTextInput && m_activeTextInput->current.enabled && m_activeTextInput->current.hasCursorRect;
+}
+
+RectI TextInputMethodGlobal::activeCursorRect() const noexcept
+{
+    return hasActiveCursorRect() ? m_activeTextInput->current.cursorRect : RectI{};
+}
+
+void TextInputMethodGlobal::sendActionToActiveTextInput(std::uint32_t action)
+{
+#ifdef ZWP_TEXT_INPUT_V3_ACTION_SINCE_VERSION
+    if (!m_compositor || !m_activeTextInput || !m_activeTextInput->resource || !m_activeTextInput->current.enabled) {
+        return;
+    }
+    if (wl_resource_get_version(m_activeTextInput->resource) < ZWP_TEXT_INPUT_V3_ACTION_SINCE_VERSION) {
+        return;
+    }
+    if (action == ZWP_TEXT_INPUT_V3_ACTION_NONE || action > ZWP_TEXT_INPUT_V3_ACTION_SUBMIT) {
+        return;
+    }
+    const std::uint32_t serial = m_compositor->display().nextSerial();
+    zwp_text_input_v3_send_action(m_activeTextInput->resource, action, serial);
+    zwp_text_input_v3_send_done(m_activeTextInput->resource, m_activeTextInput->commitSerial);
+#else
+    (void)action;
+#endif
+}
+
+void TextInputMethodGlobal::setInputLanguage(std::string_view bcp47Tag)
+{
+    m_currentLanguage.assign(bcp47Tag);
+#ifdef ZWP_TEXT_INPUT_V3_LANGUAGE_SINCE_VERSION
+    for (auto& [res, ti] : m_textInputs) {
+        if (ti && res && wl_resource_get_version(res) >= ZWP_TEXT_INPUT_V3_LANGUAGE_SINCE_VERSION) {
+            zwp_text_input_v3_send_language(res, m_currentLanguage.c_str());
+        }
+    }
+#endif
+}
+
+void TextInputMethodGlobal::sendPreeditHintToActiveTextInput(std::uint32_t start, std::uint32_t end, std::uint32_t hint)
+{
+#ifdef ZWP_TEXT_INPUT_V3_PREEDIT_HINT_SINCE_VERSION
+    if (!m_activeTextInput || !m_activeTextInput->resource || !m_activeTextInput->current.enabled) {
+        return;
+    }
+    if (wl_resource_get_version(m_activeTextInput->resource) < ZWP_TEXT_INPUT_V3_PREEDIT_HINT_SINCE_VERSION) {
+        return;
+    }
+    if (start > end || hint < ZWP_TEXT_INPUT_V3_PREEDIT_HINT_WHOLE
+        || hint > ZWP_TEXT_INPUT_V3_PREEDIT_HINT_COMPOSE_ERROR) {
+        return;
+    }
+    zwp_text_input_v3_send_preedit_hint(m_activeTextInput->resource, start, end, hint);
+#else
+    (void)start;
+    (void)end;
+    (void)hint;
+#endif
+}
+
 void TextInputMethodGlobal::onKeyboardFocusChanged(SurfaceId oldFocus, SurfaceId newFocus)
 {
     if (!m_compositor || oldFocus == newFocus) {
@@ -218,6 +313,9 @@ void TextInputMethodGlobal::onKeyboardFocusChanged(SurfaceId oldFocus, SurfaceId
                     zwp_text_input_v3_send_leave(res, oldRes);
                 }
                 ti->focusedSurface = SurfaceId{};
+                ti->inputPanelRequested = false;
+                ti->hasCommittedCursorRect = false;
+                ti->committedCursorRect = RectI{};
                 ti->pending = TextInputState{};
                 ti->current = TextInputState{};
             }
@@ -235,6 +333,9 @@ void TextInputMethodGlobal::onKeyboardFocusChanged(SurfaceId oldFocus, SurfaceId
                     continue;
                 }
                 ti->focusedSurface = newFocus;
+                ti->inputPanelRequested = false;
+                ti->hasCommittedCursorRect = false;
+                ti->committedCursorRect = RectI{};
                 ti->pending = TextInputState{};
                 ti->current = TextInputState{};
                 zwp_text_input_v3_send_enter(res, newRes);
@@ -251,6 +352,18 @@ void TextInputMethodGlobal::onSurfaceCommitted(SurfaceId surfaceId)
         return;
     }
     bool relevant = (m_activeTextInput && m_activeTextInput->focusedSurface == surfaceId);
+    for (auto& [res, ti] : m_textInputs) {
+        if (!ti || ti->focusedSurface != surfaceId || !ti->hasCommittedCursorRect) {
+            continue;
+        }
+        if (ti->current.enabled) {
+            ti->current.cursorRect = ti->committedCursorRect;
+            ti->current.hasCursorRect = true;
+            relevant = true;
+        }
+        ti->hasCommittedCursorRect = false;
+        ti->committedCursorRect = RectI{};
+    }
     for (auto& [res, popup] : m_popups) {
         if (popup && popup->surface == surfaceId) {
             relevant = true;
@@ -289,6 +402,9 @@ void TextInputMethodGlobal::onSurfaceDestroyed(SurfaceId surfaceId)
             zwp_text_input_v3_send_leave(res, surfRes);
         }
         ti->focusedSurface = SurfaceId{};
+        ti->inputPanelRequested = false;
+        ti->hasCommittedCursorRect = false;
+        ti->committedCursorRect = RectI{};
         ti->pending = TextInputState{};
         ti->current = TextInputState{};
     }
@@ -322,6 +438,9 @@ void TextInputMethodGlobal::onSessionLockChanged(bool locked)
                 zwp_text_input_v3_send_leave(res, surfRes);
             }
             ti->focusedSurface = SurfaceId{};
+            ti->inputPanelRequested = false;
+            ti->hasCommittedCursorRect = false;
+            ti->committedCursorRect = RectI{};
             ti->pending = TextInputState{};
             ti->current = TextInputState{};
         }
@@ -404,6 +523,7 @@ void TextInputMethodGlobal::deactivateTextInput(TextInputBinding* ti, bool sendI
         return;
     }
     ti->current.enabled = false;
+    ti->inputPanelRequested = false;
     if (m_activeTextInput == ti) {
         m_activeTextInput = nullptr;
         if (sendImDeactivate) {
@@ -435,7 +555,8 @@ void TextInputMethodGlobal::syncInputMethodFromTextInput(TextInputBinding& ti, b
         zwp_input_method_v2_send_text_change_cause(imRes, ti.current.changeCause);
     }
     if (ti.current.hasContentType) {
-        zwp_input_method_v2_send_content_type(imRes, ti.current.contentHint, ti.current.contentPurpose);
+        zwp_input_method_v2_send_content_type(imRes, ti.current.contentHint & kV1ContentHintMask,
+                                              ti.current.contentPurpose);
     }
     ++m_activeInputMethod->doneSerial;
     zwp_input_method_v2_send_done(imRes);
@@ -623,7 +744,7 @@ void TextInputMethodGlobal::bindTextInputMgr(wl_client* client, void* data, std:
         return;
     }
     wl_resource* const res = wl_resource_create(client, &zwp_text_input_manager_v3_interface,
-                                                static_cast<int>(std::min(version, TextInputVersion)), id);
+                                                static_cast<int>(std::min(version, maxTextInputVersion())), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;
@@ -671,9 +792,9 @@ void TextInputMethodGlobal::tiMgrGetTextInput(wl_client* client, wl_resource* re
         .set_cursor_rectangle = &tiSetCursorRectangle,
         .commit = &tiCommit,
 #ifdef ZWP_TEXT_INPUT_V3_SET_AVAILABLE_ACTIONS_SINCE_VERSION
-        .set_available_actions = nullptr,
-        .show_input_panel = nullptr,
-        .hide_input_panel = nullptr,
+        .set_available_actions = &tiSetAvailableActions,
+        .show_input_panel = &tiShowInputPanel,
+        .hide_input_panel = &tiHideInputPanel,
 #endif
     };
     wl_resource_set_implementation(tiRes, &kTextInputIface, raw, [](wl_resource* r) {
@@ -699,6 +820,12 @@ void TextInputMethodGlobal::tiMgrGetTextInput(wl_client* client, wl_resource* re
             }
         }
     }
+#ifdef ZWP_TEXT_INPUT_V3_LANGUAGE_SINCE_VERSION
+    if (!self->m_currentLanguage.empty()
+        && wl_resource_get_version(tiRes) >= ZWP_TEXT_INPUT_V3_LANGUAGE_SINCE_VERSION) {
+        zwp_text_input_v3_send_language(tiRes, self->m_currentLanguage.c_str());
+    }
+#endif
 }
 
 void TextInputMethodGlobal::tiDestroy(wl_client*, wl_resource* resource)
@@ -760,9 +887,14 @@ void TextInputMethodGlobal::tiSetContentType(wl_client*, wl_resource* resource, 
     if (!ti || !ti->focusedSurface.isValid()) {
         return;
     }
-    // Mask content_hint to v1 bitfield (0x001..0x200) and clamp purpose to v1 enum range.
-    constexpr std::uint32_t kV1ContentHintMask = 0x3FFu;
-    ti->pending.contentHint = hint & kV1ContentHintMask;
+    std::uint32_t hintMask = kV1ContentHintMask;
+#ifdef ZWP_TEXT_INPUT_V3_CONTENT_HINT_PREEDIT_SHOWN_SINCE_VERSION
+    if (wl_resource_get_version(resource) >= ZWP_TEXT_INPUT_V3_CONTENT_HINT_PREEDIT_SHOWN_SINCE_VERSION) {
+        hintMask |= ZWP_TEXT_INPUT_V3_CONTENT_HINT_ON_SCREEN_INPUT_PROVIDED | ZWP_TEXT_INPUT_V3_CONTENT_HINT_NO_EMOJI
+            | ZWP_TEXT_INPUT_V3_CONTENT_HINT_PREEDIT_SHOWN;
+    }
+#endif
+    ti->pending.contentHint = hint & hintMask;
     ti->pending.contentPurpose = (purpose <= ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL)
         ? purpose
         : static_cast<std::uint32_t>(ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
@@ -806,8 +938,30 @@ void TextInputMethodGlobal::tiCommit(wl_client*, wl_resource* resource)
             return;
         }
         const bool wasEnabled = ti->current.enabled;
+        const bool prevHasCursorRect = ti->current.hasCursorRect;
+        const RectI prevCursorRect = ti->current.cursorRect;
+        const bool deferCursorRect = (wl_resource_get_version(resource) >= 2);
         ti->current = pendingCopy;
         ti->current.enabled = true;
+        if (deferCursorRect) {
+            // In zwp_text_input_v3 v2, set_cursor_rectangle is synchronized with the
+            // focused wl_surface.commit. A committed enable resets any prior cursor rect.
+            if (pendingCopy.enableRequested || !wasEnabled) {
+                ti->current.hasCursorRect = false;
+                ti->current.cursorRect = RectI{};
+                ti->hasCommittedCursorRect = false;
+                ti->committedCursorRect = RectI{};
+            } else {
+                ti->current.hasCursorRect = prevHasCursorRect;
+                ti->current.cursorRect = prevCursorRect;
+            }
+            if (pendingCopy.hasCursorRect) {
+                ti->hasCommittedCursorRect = true;
+                ti->committedCursorRect = pendingCopy.cursorRect;
+                ti->pending.hasCursorRect = false;
+                ti->pending.cursorRect = RectI{};
+            }
+        }
         self->m_activeTextInput = ti;
 
         const bool sendActivate = !wasEnabled || pendingCopy.enableRequested;
@@ -815,10 +969,75 @@ void TextInputMethodGlobal::tiCommit(wl_client*, wl_resource* resource)
         self->updateAllPopups();
     } else {
         ti->current = TextInputState{};
+        ti->hasCommittedCursorRect = false;
+        ti->committedCursorRect = RectI{};
         if (self->m_activeTextInput == ti) {
             self->deactivateTextInput(ti, /*sendImDeactivate=*/true);
         }
     }
+}
+
+void TextInputMethodGlobal::tiSetAvailableActions(wl_client*, wl_resource* resource, wl_array* availableActions)
+{
+    auto* ti = static_cast<TextInputBinding*>(wl_resource_get_user_data(resource));
+    if (!ti) {
+        return;
+    }
+#ifdef ZWP_TEXT_INPUT_V3_SET_AVAILABLE_ACTIONS_SINCE_VERSION
+    if (!availableActions || (availableActions->size % sizeof(std::uint32_t)) != 0) {
+        wl_resource_post_error(resource, ZWP_TEXT_INPUT_V3_ERROR_INVALID_ACTION,
+                               "available_actions array size is not a multiple of uint32");
+        return;
+    }
+    const std::size_t count = availableActions->size / sizeof(std::uint32_t);
+    if (count > static_cast<std::size_t>(ZWP_TEXT_INPUT_V3_ACTION_SUBMIT) || (count > 0 && !availableActions->data)) {
+        wl_resource_post_error(resource, ZWP_TEXT_INPUT_V3_ERROR_INVALID_ACTION,
+                               "available_actions contains invalid or duplicate entries");
+        return;
+    }
+    std::vector<std::uint32_t> parsed;
+    parsed.reserve(count);
+    const auto* entries = static_cast<const std::uint32_t*>(availableActions->data);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t act = entries[i];
+        if (act == ZWP_TEXT_INPUT_V3_ACTION_NONE || act > ZWP_TEXT_INPUT_V3_ACTION_SUBMIT) {
+            wl_resource_post_error(resource, ZWP_TEXT_INPUT_V3_ERROR_INVALID_ACTION,
+                                   "invalid action %u in available_actions", act);
+            return;
+        }
+        if (std::find(parsed.begin(), parsed.end(), act) != parsed.end()) {
+            wl_resource_post_error(resource, ZWP_TEXT_INPUT_V3_ERROR_INVALID_ACTION,
+                                   "duplicate action %u in available_actions", act);
+            return;
+        }
+        parsed.push_back(act);
+    }
+    if (!ti->focusedSurface.isValid()) {
+        return;
+    }
+    ti->pending.availableActions = std::move(parsed);
+    ti->pending.hasAvailableActions = true;
+#else
+    (void)availableActions;
+#endif
+}
+
+void TextInputMethodGlobal::tiShowInputPanel(wl_client*, wl_resource* resource)
+{
+    auto* ti = static_cast<TextInputBinding*>(wl_resource_get_user_data(resource));
+    if (!ti || !ti->focusedSurface.isValid()) {
+        return;
+    }
+    ti->inputPanelRequested = true;
+}
+
+void TextInputMethodGlobal::tiHideInputPanel(wl_client*, wl_resource* resource)
+{
+    auto* ti = static_cast<TextInputBinding*>(wl_resource_get_user_data(resource));
+    if (!ti) {
+        return;
+    }
+    ti->inputPanelRequested = false;
 }
 
 // ── zwp_input_method_manager_v2 / zwp_input_method_v2 ────────────────────────

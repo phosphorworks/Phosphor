@@ -61,6 +61,7 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
         }
         switch (srcDesc.transfer) {
         case TransferFunction::Srgb:
+        case TransferFunction::CompoundPower24:
             return srgbToLinearScalar(v) * dispScale;
         case TransferFunction::ExtLinear:
             if (srcDesc.isWindowsScRgb) {
@@ -82,7 +83,8 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
             const float p = std::pow(std::clamp(v, 0.0f, 1.0f), 1.0f / kM2);
             const float num = std::max(p - kC1, 0.0f);
             const float den = std::max(kC2 - kC3 * p, 1e-6f);
-            return (10000.0f * std::pow(num / den, 1.0f / kM1)) / srcRef;
+            const float denom = (srcDesc.isWindowsBt2100 && effectiveHdr) ? dstRef : srcRef;
+            return (10000.0f * std::pow(num / den, 1.0f / kM1)) / denom;
         }
         case TransferFunction::ExtSrgb: {
             const float ax = std::min(std::abs(v), 100.0f);
@@ -131,8 +133,9 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
 
     const ColorPrimariesCoords dstPrim =
         effectiveHdr ? outPlan.colorDescription.primariesCoords : namedPrimariesCoords(ColorPrimaries::Srgb);
-    const std::array<float, 12> m =
-        computePrimariesMatrixStd140(srcDesc.primariesCoords, dstPrim, item.renderIntent != RenderIntent::Absolute);
+    const bool adaptWhitePoint =
+        (item.renderIntent != RenderIntent::Absolute && item.renderIntent != RenderIntent::AbsoluteNoAdaptation);
+    const std::array<float, 12> m = computePrimariesMatrixStd140(srcDesc.primariesCoords, dstPrim, adaptWhitePoint);
     float r = std::max(0.0f, m[0] * lin[0] + m[4] * lin[1] + m[8] * lin[2]);
     float g = std::max(0.0f, m[1] * lin[0] + m[5] * lin[1] + m[9] * lin[2]);
     float b = std::max(0.0f, m[2] * lin[0] + m[6] * lin[1] + m[10] * lin[2]);
@@ -140,13 +143,15 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
     const float peakNits = (srcDesc.hasMasteringDisplay && srcDesc.masteringMaxLuminanceNits > 0.0f)
         ? srcDesc.masteringMaxLuminanceNits
         : srcDesc.maxLuminanceNits;
-    const float srcPeakRel = (srcDesc.isWindowsScRgb && effectiveHdr)
+    const bool windowsAbsHdr = srcDesc.isWindowsScRgb || srcDesc.isWindowsBt2100;
+    const float srcPeakRel = (windowsAbsHdr && effectiveHdr)
         ? std::max(peakNits / dstRef, 1.0f)
         : (srcDesc.isHdr() ? std::max(peakNits / srcRef, 1.0f) : 1.0f);
     if (srcPeakRel > dstPeakRel * 1.01f) {
         const float y =
             effectiveHdr ? (0.2627f * r + 0.6780f * g + 0.0593f * b) : (0.2126f * r + 0.7152f * g + 0.0722f * b);
-        if (item.renderIntent == RenderIntent::Relative || item.renderIntent == RenderIntent::Absolute) {
+        if (item.renderIntent == RenderIntent::Relative || item.renderIntent == RenderIntent::Absolute
+            || item.renderIntent == RenderIntent::AbsoluteNoAdaptation) {
             if (y > dstPeakRel && y > 1e-6f) {
                 const float s = dstPeakRel / y;
                 r *= s;
@@ -2524,7 +2529,8 @@ void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& 
         item.hasColorDescription ? item.colorDescription : makeDefaultSdrImageDescription(80.0f, 1);
     const ColorPrimariesCoords dstPrim =
         outPlan.hdrEnabled ? outPlan.colorDescription.primariesCoords : namedPrimariesCoords(ColorPrimaries::Srgb);
-    const bool adaptWhitePoint = (item.renderIntent != RenderIntent::Absolute);
+    const bool adaptWhitePoint =
+        (item.renderIntent != RenderIntent::Absolute && item.renderIntent != RenderIntent::AbsoluteNoAdaptation);
     const std::array<float, 12> mat = computePrimariesMatrixStd140(srcDesc.primariesCoords, dstPrim, adaptWhitePoint);
     std::memcpy(outParams.primariesCol0, &mat[0], sizeof(float) * 4);
     std::memcpy(outParams.primariesCol1, &mat[4], sizeof(float) * 4);
@@ -2585,7 +2591,8 @@ void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& 
             }
         }
     }
-    if (srcDesc.isWindowsScRgb) {
+    const bool windowsAbsHdr = srcDesc.isWindowsScRgb || srcDesc.isWindowsBt2100;
+    if (windowsAbsHdr) {
         yuvFlags |= 8;
     }
     outParams.colorFlags[2] = static_cast<std::int32_t>(yuvCoeff);
@@ -2608,7 +2615,7 @@ void Renderer::fillColorParams(const QuadDrawItem& item, const OutputFramePlan& 
     outParams.dstLuminance[2] = dstRef;
     outParams.dstLuminance[3] = outPlan.hdrEnabled ? std::max(dstMax / dstRef, 1.0f) : 1.0f;
 
-    const float srcPeakRel = (srcDesc.isWindowsScRgb && outPlan.hdrEnabled)
+    const float srcPeakRel = (windowsAbsHdr && outPlan.hdrEnabled)
         ? std::max(srcPeakNits / dstRef, 1.0f)
         : (srcDesc.isHdr() ? std::max(srcPeakNits / srcRef, 1.0f) : 1.0f);
     outParams.colorExtra[0] = static_cast<float>(item.renderIntent);

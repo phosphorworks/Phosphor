@@ -16,8 +16,8 @@ namespace Phosphor {
 class Compositor;
 
 /**
- * @brief Implements xdg_wm_base (v6), xdg_positioner (v6), xdg_surface (v6),
- *        xdg_toplevel (v6), and xdg_popup (v6).
+ * @brief Implements xdg_wm_base (up to v7), xdg_positioner (up to v7), xdg_surface (up to v7),
+ *        xdg_toplevel (up to v7), and xdg_popup (up to v7).
  *
  * Owns all protocol resource bindings as member maps (destroyed after
  * Display::destroy so resource destructors remain valid during shutdown).
@@ -65,7 +65,7 @@ public:
     /// falling back to XDG_SURFACE_ERROR_NOT_CONSTRUCTED on the xdg_surface if wm_base is gone.
     void postWmBaseError(XdgSurfaceId xdgSurfaceId, std::uint32_t errorCode, const char* message) const;
 
-    static constexpr std::uint32_t Version = 6;
+    static constexpr std::uint32_t Version = 7;
 
 private:
     struct WmBaseBinding

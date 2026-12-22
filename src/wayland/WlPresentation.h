@@ -20,7 +20,7 @@ namespace Phosphor {
 class Compositor;
 
 /**
- * @brief Server implementation of wp_presentation (version 2).
+ * @brief Server implementation of wp_presentation (up to version 3).
  *
  * Advertises CLOCK_MONOTONIC, tracks per-surface wp_presentation_feedback
  * handles through the commit queue, delivers sync_output + presented on output

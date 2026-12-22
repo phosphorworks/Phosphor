@@ -456,7 +456,13 @@ void Phase13cInputMethodZoomTest::testTextInputAndInputMethodRelay()
     pumpPair(comp, {&appClient, &imClient, &secondImClient, &sandboxedClient});
 
     QVERIFY(appClient.sawTextInputGlobal);
+#if defined(ZWP_TEXT_INPUT_V3_SET_AVAILABLE_ACTIONS_SINCE_VERSION)                                                     \
+    && defined(ZWP_TEXT_INPUT_V3_SHOW_INPUT_PANEL_SINCE_VERSION)                                                       \
+    && defined(ZWP_TEXT_INPUT_V3_HIDE_INPUT_PANEL_SINCE_VERSION)
+    QCOMPARE(appClient.textInputGlobalVersion, 2u);
+#else
     QCOMPARE(appClient.textInputGlobalVersion, 1u);
+#endif
     QVERIFY(imClient.sawInputMethodGlobal);
     QCOMPARE(imClient.inputMethodGlobalVersion, 1u);
     // Sandboxed client sees zwp_text_input_manager_v3, NOT privileged zwp_input_method_manager_v2.

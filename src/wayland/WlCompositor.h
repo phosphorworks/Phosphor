@@ -15,7 +15,7 @@ namespace Phosphor {
 
 class Compositor;
 
-/// Implements wl_compositor (v6), wl_surface (v6), and wl_region (v1).
+/// Implements wl_compositor (up to v7), wl_surface (up to v7), and wl_region (v1).
 /// Owns all per-resource binding nodes as member maps (destroyed after Display::destroy).
 class WlCompositorGlobal
 {
@@ -33,7 +33,7 @@ public:
     [[nodiscard]] SurfaceId surfaceIdFromResource(wl_resource* surfaceResource) const noexcept;
     [[nodiscard]] RegionId regionIdFromResource(wl_resource* regionResource) const noexcept;
 
-    static constexpr std::uint32_t Version = 6;
+    static constexpr std::uint32_t Version = 7;
     static constexpr std::size_t MaxPendingFrameCallbacks = 64;
 
 private:
@@ -61,7 +61,9 @@ private:
     static void bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
     static void compositorCreateSurface(wl_client* client, wl_resource* resource, std::uint32_t id);
     static void compositorCreateRegion(wl_client* client, wl_resource* resource, std::uint32_t id);
+    static void compositorRelease(wl_client* client, wl_resource* resource);
     static void surfaceFrame(wl_client* client, wl_resource* resource, std::uint32_t callbackId);
+    static void surfaceGetRelease(wl_client* client, wl_resource* resource, std::uint32_t callbackId);
 
     Compositor* m_compositor = nullptr;
     wl_global* m_global = nullptr;

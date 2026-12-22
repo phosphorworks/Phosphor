@@ -14,6 +14,16 @@ namespace Phosphor {
 
 namespace {
 
+[[nodiscard]] std::uint32_t maxXdgWmBaseVersion() noexcept
+{
+#ifdef XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT_SINCE_VERSION
+    constexpr std::uint32_t kTarget = XdgShellGlobal::Version;
+#else
+    constexpr std::uint32_t kTarget = 6;
+#endif
+    return std::min<std::uint32_t>(kTarget, static_cast<std::uint32_t>(xdg_wm_base_interface.version));
+}
+
 void resourceDestroy(wl_client* /*client*/, wl_resource* resource)
 {
     wl_resource_destroy(resource);
@@ -715,7 +725,8 @@ XdgShellGlobal::~XdgShellGlobal()
 bool XdgShellGlobal::init(Compositor& compositor, wl_display* display)
 {
     m_compositor = &compositor;
-    m_global = wl_global_create(display, &xdg_wm_base_interface, Version, this, &XdgShellGlobal::bind);
+    m_global = wl_global_create(display, &xdg_wm_base_interface, static_cast<int>(maxXdgWmBaseVersion()), this,
+                                &XdgShellGlobal::bind);
     return m_global != nullptr;
 }
 
@@ -829,6 +840,14 @@ std::uint32_t XdgShellGlobal::sendToplevelConfigure(XdgToplevelId toplevelId, st
         pushState(XDG_TOPLEVEL_STATE_TILED_RIGHT);
         pushState(XDG_TOPLEVEL_STATE_TILED_TOP);
         pushState(XDG_TOPLEVEL_STATE_TILED_BOTTOM);
+#ifdef XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT_SINCE_VERSION
+        if (wl_resource_get_version(tlc->resource) >= XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT_SINCE_VERSION) {
+            pushState(XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT);
+            pushState(XDG_TOPLEVEL_STATE_CONSTRAINED_RIGHT);
+            pushState(XDG_TOPLEVEL_STATE_CONSTRAINED_TOP);
+            pushState(XDG_TOPLEVEL_STATE_CONSTRAINED_BOTTOM);
+        }
+#endif
     }
     xdg_toplevel_send_configure(tlc->resource, width, height, &states);
     wl_array_release(&states);
@@ -950,7 +969,8 @@ void XdgShellGlobal::bind(wl_client* client, void* data, std::uint32_t version, 
         .pong = [](wl_client*, wl_resource*, std::uint32_t) { },
     };
 
-    wl_resource* const res = wl_resource_create(client, &xdg_wm_base_interface, static_cast<int>(version), id);
+    const std::uint32_t boundVer = std::min(version, maxXdgWmBaseVersion());
+    wl_resource* const res = wl_resource_create(client, &xdg_wm_base_interface, static_cast<int>(boundVer), id);
     if (!res) {
         wl_client_post_no_memory(client);
         return;

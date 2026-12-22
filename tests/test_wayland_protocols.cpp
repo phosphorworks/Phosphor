@@ -408,11 +408,19 @@ private Q_SLOTS:
         QVERIFY(wl_display_roundtrip(clientDpy) >= 0);
 
         QVERIFY(st.compositor != nullptr);
+#if defined(WL_COMPOSITOR_RELEASE_SINCE_VERSION) && defined(WL_SURFACE_GET_RELEASE_SINCE_VERSION)
+        QCOMPARE(st.compositorVersion, 7u);
+#else
         QCOMPARE(st.compositorVersion, 6u);
+#endif
         QVERIFY(st.subcompositor != nullptr);
         QVERIFY(st.shm != nullptr);
         QVERIFY(st.xdgWmBase != nullptr);
+#ifdef XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT_SINCE_VERSION
+        QCOMPARE(st.xdgWmBaseVersion, 7u);
+#else
         QCOMPARE(st.xdgWmBaseVersion, 6u);
+#endif
         QVERIFY(st.xdgOutputMgr != nullptr);
         QCOMPARE(st.outputs.size(), std::size_t{2});
         QCOMPARE(st.outputNames.size(), std::size_t{2});

@@ -13,6 +13,7 @@
 #include <linux/dma-buf.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 namespace Phosphor {
@@ -50,6 +51,8 @@ struct ClientDmabufDesc
     std::uint32_t flags = 0;
     std::uint32_t planeCount = 0;
     std::array<DmabufPlane, 4> planes{};
+    bool hasSamplingDevice = false;
+    dev_t samplingDevice = 0;
 
     void closeFds() noexcept
     {

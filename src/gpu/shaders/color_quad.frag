@@ -22,7 +22,7 @@ layout(std140, binding = 0) uniform ColorParams {
     vec4 primariesCol0;
     vec4 primariesCol1;
     vec4 primariesCol2;
-    ivec4 colorFlags;     // x=srcTransfer, y=dstTransfer, z=yuvCoeffs, w=extraFlags (bit3=windowsScRgb)
+    ivec4 colorFlags;     // x=srcTransfer, y=dstTransfer, z=yuvCoeffs, w=extraFlags (bit3=windowsAbsHdr)
     vec4 srcLuminance;    // x=minNits, y=maxNits, z=refNits, w=customPower
     vec4 dstLuminance;    // x=minNits, y=maxNits, z=refNits, w=dstPeakRel
     vec4 colorExtra;      // x=renderIntent, y=srcPeakRel, z=0, w=0
@@ -101,8 +101,8 @@ vec3 decodeTransferToRelLinear(vec3 rgbIn)
     int tf = colorFlags.x;
     float srcRef = max(srcLuminance.z, 1.0);
     float dispScale = max(srcLuminance.y, 1.0) / srcRef;
-    if (tf == 0) {
-        return srgbEotf(max(rgb, vec3(0.0))) * dispScale;
+    if (tf == 0 || tf == 9) {
+        return srgbEotf(clamp(rgb, vec3(0.0), vec3(1.0))) * dispScale;
     }
     if (tf == 1) {
         if ((colorFlags.w & 8) != 0) {
@@ -121,7 +121,8 @@ vec3 decodeTransferToRelLinear(vec3 rgbIn)
         return pow(clamp(rgb, vec3(0.0), vec3(100.0)), vec3(2.4)) * dispScale;
     }
     if (tf == 5) {
-        return pqEotfNits(rgb) / srcRef;
+        float denom = ((colorFlags.w & 8) != 0 && colorFlags.y == 1) ? max(dstLuminance.z, 1.0) : srcRef;
+        return pqEotfNits(rgb) / denom;
     }
     if (tf == 6) {
         return hlgEotfNits(rgb) / srcRef;
@@ -133,7 +134,7 @@ vec3 decodeTransferToRelLinear(vec3 rgbIn)
         float expVal = clamp(srcLuminance.w, 1.0, 10.0);
         return sign(rgb) * pow(min(abs(rgb), vec3(10.0)), vec3(expVal)) * dispScale;
     }
-    return srgbEotf(max(rgb, vec3(0.0))) * dispScale;
+    return srgbEotf(clamp(rgb, vec3(0.0), vec3(1.0))) * dispScale;
 }
 
 vec3 toneMapLuminance(vec3 rgb, float srcPeakRel, float dstPeakRel, bool bt2020Luma)
@@ -145,8 +146,8 @@ vec3 toneMapLuminance(vec3 rgb, float srcPeakRel, float dstPeakRel, bool bt2020L
     vec3 w = bt2020Luma ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
     float y = dot(clamped, w);
     int intent = int(colorExtra.x + 0.5);
-    if (intent == 1 || intent == 3) {
-        // Relative / Absolute colorimetric: preserve in-range values and clip above dstPeakRel.
+    if (intent == 1 || intent == 3 || intent == 5) {
+        // Relative / Absolute / Absolute-no-adaptation colorimetric: preserve in-range values and clip above dstPeakRel.
         if (y <= dstPeakRel || y <= 1e-6) {
             return clamped;
         }

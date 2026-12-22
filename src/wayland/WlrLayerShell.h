@@ -19,7 +19,7 @@ namespace Phosphor {
 class Compositor;
 
 /**
- * @brief Server implementation of zwlr_layer_shell_v1 (version 4) and zwlr_layer_surface_v1.
+ * @brief Server implementation of zwlr_layer_shell_v1 (up to version 5) and zwlr_layer_surface_v1.
  *
  * Enforces sandbox privilege policy on the OVERLAY layer (workspace#6),
  * computes anchored geometry and per-output exclusive insets, and supports
@@ -44,7 +44,7 @@ public:
     /// Send zwlr_layer_surface_v1.closed (for example when the bound output is removed).
     void sendClosed(LayerSurfaceId layerId);
 
-    static constexpr std::uint32_t Version = 4;
+    static constexpr std::uint32_t Version = 5;
 
 private:
     struct LayerSurfaceBinding
@@ -69,6 +69,7 @@ private:
     static void lsAckConfigure(wl_client* client, wl_resource* resource, std::uint32_t serial);
     static void lsDestroy(wl_client* client, wl_resource* resource);
     static void lsSetLayer(wl_client* client, wl_resource* resource, std::uint32_t layer);
+    static void lsSetExclusiveEdge(wl_client* client, wl_resource* resource, std::uint32_t edge);
 
     Compositor* m_compositor = nullptr;
     wl_global* m_global = nullptr;
