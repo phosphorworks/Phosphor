@@ -789,6 +789,16 @@ void Phase12EffectsTest::liveBlurTwoStepDamageAndAlphaMask()
         buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
                              comp.frameArena(), fullPlan);
         QVERIFY(fullPlan.blurPaddingPx.isEmpty());
+        // Full output damage in several pieces is full damage too.
+        OutputDamageRing::DamageList piecesDmg;
+        piecesDmg.add(RectI{120, 100, 16, 16});
+        piecesDmg.add(RectI{0, 0, 256, 256});
+        QVERIFY(piecesDmg.size() > 1);
+        OutputFramePlan piecesPlan(comp.frameArena().resource());
+        buildOutputFramePlan(comp, outId, piecesDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                             comp.backgroundColor(), comp.frameArena(), piecesPlan);
+        QVERIFY(piecesPlan.blurPaddingPx.isEmpty());
+        QVERIFY(piecesPlan.hasFullDamage());
     }
 
     // 2. Render on Vulkan and verify live blur + alpha masking:

@@ -428,6 +428,7 @@ private Q_SLOTS:
     void tier1SharedDualKawaseBackdropGlassAndFloatingTier2();
     void tier2OffscreenChainAndAnimationClassification();
     void builtInSsdBorderAndShadowUnificationThroughTier1();
+    void builtInSsdBorderSurvivesFullDamageInPieces();
     void defaultOpenCloseAnimationPackAndReducedMotionPlainFade();
 };
 
@@ -956,6 +957,77 @@ void TestPhase14ShaderLifting::builtInSsdBorderAndShadowUnificationThroughTier1(
 
         QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid), ShaderLiftTier::ZeroCopy);
         QVERIFY(outPass.customShaderDraws.empty());
+    }
+
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void TestPhase14ShaderLifting::builtInSsdBorderSurvivesFullDamageInPieces()
+{
+    LiftRig rig;
+    if (!rig.initGpu()) {
+        QSKIP("Vulkan unavailable");
+    }
+    QVERIFY(rig.initCompositorAndRenderer(640, 480));
+    QVERIFY(rig.waitForSurfacePack(QStringLiteral("border")));
+
+    DecorationStyle style = rig.comp.decorationStyle();
+    style.enabled = true;
+    style.titleBarHeight = 32;
+    style.borderWidth = 4;
+    style.inactiveBorderWidth = 2;
+    style.activeBorderColor = {0.0f, 1.0f, 1.0f, 1.0f};
+    style.shadowEnabled = false;
+    rig.comp.setDecorationStyle(style);
+
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    auto clientGuard = qScopeGuard([&]() {
+        client.disconnect();
+    });
+    ShmClient::Window win;
+    QVERIFY(client.createWindow(rig.comp, win, 220, 140, 0xFF182430u, "Pieces"));
+    auto winGuard = qScopeGuard([&]() {
+        client.destroyWindow(win);
+    });
+    QCOMPARE(rig.comp.views().size(), std::size_t{1});
+    const ViewId vid = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(vid, RectI{200, 160, 220, 140});
+    rig.comp.setViewServerDecorations(vid, true);
+    rig.comp.focusView(vid);
+
+    // Add a small damage rect inside the window, then the whole output. The list keeps disjoint pieces,
+    // so the whole output is damaged in more than one rect. The border must still be drawn.
+    {
+        rig.comp.frameArena().reset();
+        FramePlan plan(rig.comp.frameArena().resource());
+        auto& outPass = plan.outputPasses.emplace_back(rig.comp.frameArena().resource());
+        OutputDamageRing::DamageList pieces;
+        pieces.add(RectI{250, 220, 10, 10});
+        pieces.add(RectI{0, 0, 640, 480});
+        QVERIFY(pieces.size() > 1);
+        buildOutputFramePlan(rig.comp, rig.outId, pieces, SoftwareCursorState{}, DebugRenderMode::None,
+                             rig.comp.backgroundColor(), rig.comp.frameArena(), outPass);
+        QVERIFY(outPass.renderDamagePx.size() > 1);
+        rig.surfaceCtrl.augmentFramePlan(rig.comp, plan, outPass);
+
+        QCOMPARE(rig.surfaceCtrl.lastLiftTierForView(vid), ShaderLiftTier::MainPass);
+        QCOMPARE(outPass.customShaderDraws.size(), std::size_t{1});
+    }
+
+    // A frame with partial damage asks for a full redraw, and the redraw must decorate the view. Full frames
+    // first give every swapchain buffer a damage history. Then each frame damages one small rect, as a blinking
+    // text cursor does, so each buffer reads its damage from the ring and every frame must decorate the view.
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        QCOMPARE(rig.renderer.renderFrame(rig.comp, 16 * (i + 1), /*forceRenderAll=*/true), std::uint32_t{1});
+    }
+    for (std::uint32_t i = 0; i < 6; ++i) {
+        // A frame that is not forced waits while the GPU has frames in flight. A slow software GPU must finish them.
+        QTRY_VERIFY_WITH_TIMEOUT(rig.gpu.canStartNextFrame(), 10000);
+        const std::uint64_t mainPassBefore = rig.surfaceCtrl.tier1MainPassViewCount();
+        rig.comp.damageGlobalRect(RectI{250, 220, 10, 10});
+        QCOMPARE(rig.renderer.renderFrame(rig.comp, 80 + 16 * i, /*forceRenderAll=*/false), std::uint32_t{1});
+        QCOMPARE(rig.surfaceCtrl.tier1MainPassViewCount(), mainPassBefore + 1);
     }
 
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});

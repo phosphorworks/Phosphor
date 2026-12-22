@@ -651,7 +651,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     // 1) Expand damage by blur sampling radius and intersect with live blur rects -> fbDamageLogical.
     // 2) Expand that live blur region by sampling radius and subtract fbDamageLogical -> blurPaddingLogical.
     // Static-backdrop blur nodes sample the cached BACKGROUND+BOTTOM buffer and need zero damage expansion.
-    const bool fullLogicalDamaged = (logicalDamage.size() == 1 && logicalDamage[0] == outputBounds);
+    const bool fullLogicalDamaged = logicalDamage.coversRect(outputBounds);
     OutputDamageRing::DamageList fbDamageLogical = logicalDamage;
     OutputDamageRing::DamageList blurPaddingLogical;
     BlurRectList blurLogicalRects;

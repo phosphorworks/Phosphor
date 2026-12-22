@@ -393,6 +393,22 @@ public:
         return area;
     }
 
+    /// Return true if @p rect is non-empty and the union of the stored rects covers it.
+    /// The stored rects are pairwise disjoint, so their areas inside @p rect add up to its area
+    /// only when they cover all of it.
+    [[nodiscard]] bool coversRect(const RectI& rect) const noexcept
+    {
+        if (rect.isEmpty() || m_count == 0 || !boundsContains(rect)) {
+            return false;
+        }
+        std::int64_t covered = 0;
+        for (std::size_t i = 0; i < m_count; ++i) {
+            const RectI hit = m_rects[i].intersected(rect);
+            covered += static_cast<std::int64_t>(hit.width) * static_cast<std::int64_t>(hit.height);
+        }
+        return covered == static_cast<std::int64_t>(rect.width) * static_cast<std::int64_t>(rect.height);
+    }
+
 private:
     [[nodiscard]] bool boundsIntersects(const RectI& rect) const noexcept
     {
