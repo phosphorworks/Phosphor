@@ -20,6 +20,7 @@
 #include "pluginspagecontroller.h"
 #include "sessionpagecontroller.h"
 #include "startuppagecontroller.h"
+#include "workspacespagecontroller.h"
 #include "xwaylandpagecontroller.h"
 
 #include <PhosphorConfig/JsonBackend.h>
@@ -64,6 +65,11 @@ QString PhosphorComposition::cursorPageId()
 QString PhosphorComposition::bindsPageId()
 {
     return QStringLiteral("binds");
+}
+
+QString PhosphorComposition::workspacesPageId()
+{
+    return QStringLiteral("workspaces");
 }
 
 QString PhosphorComposition::gesturesPageId()
@@ -148,6 +154,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     m_cursor = new CursorPageController(context.pageId(cursorPageId()), m_store, m_ipc, this);
     m_binds = new BindsPageController(context.pageId(bindsPageId()), m_store, m_ipc, this);
     m_gestures = new GesturesPageController(context.pageId(gesturesPageId()), m_store, this);
+    m_workspaces = new WorkspacesPageController(context.pageId(workspacesPageId()), m_store, this);
     m_decorations = new DecorationsPageController(context.pageId(decorationsPageId()), m_store, this);
     m_appearance = new AppearancePageController(context.pageId(appearancePageId()), m_store, this);
     m_effects = new EffectsPageController(context.pageId(effectsPageId()), m_store, m_ipc, this);
@@ -167,7 +174,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
         // Refresh every sibling page controller after a full config import.
         PhosphorControl::PageController* const siblings[] = {
             m_outputs, m_input,         m_cursor,   m_binds,   m_gestures, m_decorations, m_appearance,
-            m_effects, m_accessibility, m_xwayland, m_session, m_startup,  m_plugins,
+            m_effects, m_accessibility, m_xwayland, m_session, m_startup,  m_plugins,     m_workspaces,
         };
         for (PhosphorControl::PageController* ctrl : siblings) {
             if (ctrl) {
@@ -183,6 +190,7 @@ PhosphorComposition::PhosphorComposition(PhosphorControl::ModuleContext& context
     context.registerPage(cursorPageId(), m_cursor, qmlSource("CursorPage.qml"));
     context.registerPage(bindsPageId(), m_binds, qmlSource("BindsPage.qml"));
     context.registerPage(gesturesPageId(), m_gestures, qmlSource("GesturesPage.qml"));
+    context.registerPage(workspacesPageId(), m_workspaces, qmlSource("WorkspacesPage.qml"));
     context.registerPage(decorationsPageId(), m_decorations, qmlSource("DecorationsPage.qml"));
     context.registerPage(appearancePageId(), m_appearance, qmlSource("AppearancePage.qml"));
     context.registerPage(effectsPageId(), m_effects, qmlSource("EffectsPage.qml"));

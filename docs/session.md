@@ -69,12 +69,40 @@ warning and keeps the previous valid configuration (or falls back to defaults at
 | `binds` | Array of `{ "id", "combo", "action", "command", "submap", "allowWhenLocked", "repeat", "onRelease", "inhibitBypass", "disabled" }` objects | Built-in session defaults when `binds` is omitted (CLI `--bind` entries stay active across reloads) |
 | `useDefaultBinds` | Boolean controlling whether built-in session keybinds load alongside `binds` | `true` when `binds` is omitted, `false` when `binds` is present |
 | `gestures` | `swipe3Horizontal`, `swipe3Vertical`, `swipe4Horizontal`, `swipe4Vertical`, `swipeDistancePx`, `pinchThreshold`, `invertHorizontal`, `invertVertical`, `bindings`, `dndEdgeWorkspaceSwitch`, `dndEdgeDelayMs`, `hotCorners`, `screenEdges`, `hotCornerDelayMs`, `hotCornerCooldownMs`, `hotCornerBarrierPx` | 3-finger horizontal `scrolling-pan`, 4-finger horizontal `workspace-switch`, 4-finger vertical `overview`, DnD edge switching on (450 ms), hot corners opt-in (`none`) |
+| `workspaces` | `dynamic`, `count`, `mode` (`global`, `per-output`), `wrap`, `names` | `true`, 4 (used when `dynamic` is `false`), `global`, `false`, no names |
 | `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`, `unscaled`) | `true`, `app` |
 | `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s (0 and 0 in `--test-mode`) |
+
+The settings pages have no control for `decorations.packParameters`, `gestures.pinchThreshold`,
+`gestures.hotCornerCooldownMs`, `layerRules` and the `calibrationMatrix` of a tablet or a touchscreen. Set these keys in
+the file. The settings pages keep them.
 
 Explicit CLI flags override loaded configuration values at startup. `SessionManager` enforces `idleLockTimeoutSec`
 and `idleDpmsTimeoutSec` through internal `ExtIdleGlobal` watchers (0 disables a timer), and `config.list` and
 `session.status` expose both values.
+
+## Workspaces
+
+The workspaces are one row. By default they are dynamic. The row always has one empty workspace at its end, and another
+empty workspace goes away when you leave it. A workspace with a name or a pin stays when it is empty. Set `dynamic` to
+`false` for a fixed number of workspaces, which is `count` (1 to 32). The row can have more: a workspace that you create
+stays, and a smaller `count` removes only empty workspaces that you do not look at.
+
+With `mode` set to `per-output`, each output has a row of its own. `wrap` lets the step after the last workspace go to
+the first one. `names` lists the workspaces that always exist, in their order at the start of the row. It has at most 32
+different names of up to 128 bytes. With a row for each output, a new one of them goes to the primary output. An empty
+workspace that has placement settings of its own, for example a layout, stays while another workspace follows it.
+
+`workspaces.list` gives each workspace with its `number`, the 1-based place in the order, and its `name`. The name is an
+empty string when the user gave none. The `ext-workspace-v1` protocol cannot show that a workspace has no name, so it
+gets the number as its name there.
+
+| Verb | Description |
+| --- | --- |
+| `workspaces.settings` | The settings that apply now: `mode`, `dynamic`, `count`, `wrap` and `names`. |
+| `workspaces.create` | Create a workspace. Without a name and with dynamic workspaces, it gives the empty one at the end of the row. |
+| `workspaces.rename` | Give a workspace a name until the session ends. An empty name takes the name away. |
+| `workspaces.setPinned` | Keep a workspace when it is empty, or stop that. |
 
 ## Placement engine settings
 

@@ -208,7 +208,7 @@ RectI XdgSessionManagementGlobal::applyPendingRestore(XdgToplevelId toplevelId, 
     }
 
     // Resolve saved workspace by UUID first, then by 1-based workspace number.
-    const bool perOutputWs = (m_compositor->workspaceGridConfig().mode == WorkspaceSwitchMode::PerOutput);
+    const bool perOutputWs = (m_compositor->workspaceConfig().mode == WorkspaceSwitchMode::PerOutput);
     WorkspaceId targetWorkspace;
     if (!rec.workspaceUuid.empty()) {
         for (const WorkspaceId wid : m_compositor->workspaces().ids()) {

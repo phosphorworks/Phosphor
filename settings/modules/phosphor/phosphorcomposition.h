@@ -24,6 +24,7 @@ class CursorPageController;
 class DecorationsPageController;
 class EffectsPageController;
 class GesturesPageController;
+class WorkspacesPageController;
 class InputPageController;
 class OutputsPageController;
 class PhosphorConfigStore;
@@ -36,7 +37,7 @@ class XwaylandPageController;
 /**
  * Owns one loaded instance of the `phosphor` control module for a host
  * ApplicationController. Creates the IPC bridge, config store, connection
- * notice, and page controllers for Outputs, Input, Cursor, Binds, Gestures,
+ * notice, and page controllers for Outputs, Input, Cursor, Binds, Gestures, Workspaces,
  * Decorations, Effects, Accessibility, XWayland, Session, Startup and privacy,
  * Plugins, System and compatibility, and About.
  */
@@ -56,6 +57,7 @@ public:
     [[nodiscard]] static QString cursorPageId();
     [[nodiscard]] static QString bindsPageId();
     [[nodiscard]] static QString gesturesPageId();
+    [[nodiscard]] static QString workspacesPageId();
     [[nodiscard]] static QString decorationsPageId();
     [[nodiscard]] static QString appearancePageId();
     [[nodiscard]] static QString effectsPageId();
@@ -80,6 +82,7 @@ private:
     CursorPageController* m_cursor = nullptr;
     BindsPageController* m_binds = nullptr;
     GesturesPageController* m_gestures = nullptr;
+    WorkspacesPageController* m_workspaces = nullptr;
     DecorationsPageController* m_decorations = nullptr;
     AppearancePageController* m_appearance = nullptr;
     EffectsPageController* m_effects = nullptr;

@@ -14,6 +14,7 @@
 #include <PhosphorEngineRules/ExclusionRules.h>
 #include <PhosphorEngineRules/MatchFields.h>
 #include <PhosphorEngineRules/Registration.h>
+#include <PhosphorEngineRuntime/DesktopRuleRemap.h>
 #include <PhosphorEngineRuntime/AutotileService.h>
 #include <PhosphorEngineRuntime/ConfigDefaults.h>
 #include <PhosphorEngineRuntime/ControlService.h>
@@ -489,7 +490,6 @@ public:
     explicit PhosphorVirtualDesktopBackend(Compositor* compositor, QObject* parent = nullptr)
         : PhosphorWorkspaces::IVirtualDesktopBackend(parent)
         , m_compositor(compositor)
-        , m_lastRows(compositor ? static_cast<int>(compositor->workspaceGridRows()) : 1)
     {
     }
 
@@ -506,8 +506,8 @@ public:
     void subscribe() override
     {
         m_subscribed = true;
-        if (m_compositor) {
-            m_lastRows = static_cast<int>(m_compositor->workspaceGridRows());
+        if (const auto snap = readSnapshot()) {
+            m_published = snap->desktops;
         }
     }
 
@@ -522,9 +522,7 @@ public:
             return std::nullopt;
         }
         Snapshot snap;
-        const int curRows = static_cast<int>(m_compositor->workspaceGridRows());
-        snap.rows = curRows;
-        m_lastRows = curRows;
+        snap.rows = 1;
         int pos = 0;
         for (const WorkspaceId wid : m_compositor->orderedWorkspaces()) {
             const WorkspaceCold* const wc = m_compositor->workspaces().cold(wid);
@@ -548,11 +546,11 @@ public:
         if (!done) {
             return;
         }
-        auto snap = readSnapshot();
+        // The row can change before the answer, so the answer reads it.
         QMetaObject::invokeMethod(
             this,
-            [cb = std::move(done), snap = std::move(snap)]() mutable {
-                cb(std::move(snap));
+            [this, cb = std::move(done)]() {
+                cb(readSnapshot());
             },
             Qt::QueuedConnection);
     }
@@ -618,14 +616,8 @@ public:
         const QByteArray utf8 = desktopId.toUtf8();
         const WorkspaceId wid =
             m_compositor->workspaceByUuid(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
-        if (WorkspaceCold* const wc = m_compositor->workspaces().cold(wid)) {
-            wc->name = name.toUtf8().toStdString();
-            if (m_subscribed) {
-                const std::uint32_t pos1 = m_compositor->workspacePosition(wid);
-                const int pos = pos1 > 0 ? static_cast<int>(pos1 - 1) : 0;
-                Q_EMIT desktopDataChanged(desktopId, pos, name);
-            }
-        }
+        // The answer comes back through notifyWorkspacesUpdated().
+        (void)m_compositor->setWorkspaceName(wid, name.toStdString());
     }
 
     void notifyWorkspaceChanged(WorkspaceId activeWorkspace)
@@ -638,23 +630,67 @@ public:
         }
     }
 
+    /// Sends each change of the row since the last call. One pass can create and remove workspaces, and a new order or
+    /// name keeps the count, so the count alone does not tell the engine what changed.
     void notifyWorkspacesUpdated()
     {
         if (!m_subscribed || !m_compositor) {
             return;
         }
-        const int curRows = static_cast<int>(m_compositor->workspaceGridRows());
-        if (curRows != m_lastRows) {
-            m_lastRows = curRows;
-            Q_EMIT rowsChanged(curRows);
+        if (m_publishing) {
+            m_publishAgain = true;
+            return;
         }
-        Q_EMIT countChanged(static_cast<int>(m_compositor->workspaces().size()));
+        m_publishing = true;
+        do {
+            m_publishAgain = false;
+            publishRow();
+        } while (m_publishAgain);
+        m_publishing = false;
     }
 
 private:
+    void publishRow()
+    {
+        const QList<PhosphorWorkspaces::DesktopEntry> next = readSnapshot()->desktops;
+        QStringList nextIds;
+        for (const auto& entry : next) {
+            nextIds.append(entry.id);
+        }
+        // The list as the engine has it after each signal.
+        QStringList live;
+        QHash<QString, QString> names;
+        for (const auto& entry : std::as_const(m_published)) {
+            live.append(entry.id);
+            names.insert(entry.id, entry.name);
+        }
+        m_published = next;
+        const QStringList before = live;
+        for (const QString& id : before) {
+            if (!nextIds.contains(id)) {
+                live.removeAll(id);
+                Q_EMIT desktopRemoved(id);
+            }
+        }
+        for (const auto& entry : next) {
+            const auto at = live.indexOf(entry.id);
+            if (at < 0) {
+                live.insert(entry.position, entry.id);
+                Q_EMIT desktopCreated(entry.id, entry.position, entry.name);
+            } else if (at != entry.position || names.value(entry.id) != entry.name) {
+                live.move(at, entry.position);
+                Q_EMIT desktopDataChanged(entry.id, entry.position, entry.name);
+            }
+        }
+        Q_EMIT countChanged(static_cast<int>(next.size()));
+    }
+
     Compositor* m_compositor = nullptr;
-    int m_lastRows = 1;
     bool m_subscribed = false;
+    bool m_publishing = false;
+    bool m_publishAgain = false;
+    /// The row that the last signals describe.
+    QList<PhosphorWorkspaces::DesktopEntry> m_published;
 };
 
 // ── PlacementController ──────────────────────────────────────────────────────
@@ -882,6 +918,7 @@ bool PlacementController::start()
         .onFrameFinished = &PlacementController::cbFrameFinished,
         .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
         .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
+        .workspaceHasSettings = &PlacementController::cbWorkspaceHasSettings,
         .onWorkspaceLayoutModeChanged = &PlacementController::cbWorkspaceLayoutModeChanged,
         .onTabGroupsChanged = &PlacementController::cbTabGroupsChanged,
         .onPortalsChanged = &PlacementController::cbPortalsChanged,
@@ -900,6 +937,7 @@ bool PlacementController::start()
 
     syncInitialOutputsAndViews();
     m_running = true;
+    reportScreenDesktops();
     syncTabGroupTiles();
     for (const WorkspaceId wid : m_compositor->orderedWorkspaces()) {
         if (m_compositor->workspaceLayoutMode(wid) != WorkspaceLayoutMode::Default) {
@@ -3254,6 +3292,11 @@ void PlacementController::cbWorkspaceChanged(void* userData, WorkspaceId activeW
     static_cast<PlacementController*>(userData)->handleWorkspaceChanged(activeWorkspace);
 }
 
+bool PlacementController::cbWorkspaceHasSettings(void* userData, WorkspaceId id)
+{
+    return static_cast<const PlacementController*>(userData)->hasWorkspaceSettings(id);
+}
+
 void PlacementController::cbWorkspacesUpdated(void* userData)
 {
     static_cast<PlacementController*>(userData)->handleWorkspacesUpdated();
@@ -3348,6 +3391,7 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
         m_overlayManager->onOutputChanged(id);
     }
     m_host.notifyOutputsChanged();
+    reportScreenDesktops();
     if (m_compositor && hot.enabled) {
         for (const WorkspaceId wid : m_compositor->orderedWorkspaces()) {
             if (m_compositor->workspaceLayoutMode(wid) != WorkspaceLayoutMode::Default) {
@@ -3383,6 +3427,8 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
         m_overlayManager->onOutputChanged(id);
     }
     m_host.notifyOutputsChanged();
+    // The engine forgets the workspace of an output that is off.
+    reportScreenDesktops();
     Q_EMIT outputChanged(id);
 }
 
@@ -4051,32 +4097,11 @@ void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
     // Report per-screen desktop switches BEFORE notifyWorkspaceChanged() so
     // VirtualDesktopManager::m_screenDesktopValues already holds the new
     // desktop when currentDesktopChanged / managedScreensChanged runs.
-    if (m_compositor && m_runtime) {
-        if (auto* wt = m_runtime->windowTracker()) {
-            const WorkspaceHot* const wh = m_compositor->workspaces().hot(activeWorkspace);
-            const std::uint32_t pos = m_compositor->workspacePosition(activeWorkspace);
-            const int desktop = pos > 0 ? static_cast<int>(pos) : (wh ? static_cast<int>(wh->number) : 0);
-            if (desktop >= 1) {
-                if (wh && wh->output.isValid()) {
-                    const QString sid = screenIdForOutput(wh->output);
-                    if (!sid.isEmpty()) {
-                        wt->screenDesktopChanged(sid, desktop);
-                    }
-                } else {
-                    for (const OutputId oid : m_compositor->outputs().ids()) {
-                        const OutputHot* const oh = m_compositor->outputs().hot(oid);
-                        if (!oh || !oh->enabled) {
-                            continue;
-                        }
-                        const QString sid = screenIdForOutput(oid);
-                        if (!sid.isEmpty()) {
-                            wt->screenDesktopChanged(sid, desktop);
-                        }
-                    }
-                }
-            }
-        }
+    // The row goes first: the change can come from the removal of a workspace, and the places are those of the new row.
+    if (m_desktopBackend) {
+        m_desktopBackend->notifyWorkspacesUpdated();
     }
+    reportScreenDesktops();
     if (m_desktopBackend) {
         m_desktopBackend->notifyWorkspaceChanged(activeWorkspace);
     }
@@ -4085,11 +4110,32 @@ void PlacementController::handleWorkspaceChanged(WorkspaceId activeWorkspace)
     Q_EMIT workspaceChanged(activeWorkspace);
 }
 
+void PlacementController::reportScreenDesktops()
+{
+    auto* const wt = m_compositor && m_runtime ? m_runtime->windowTracker() : nullptr;
+    if (!wt) {
+        return;
+    }
+    // A copy: a report can lay windows out, and that can change the outputs.
+    const std::vector<OutputId> outputs(m_compositor->outputs().ids().begin(), m_compositor->outputs().ids().end());
+    for (const OutputId oid : outputs) {
+        const OutputHot* const oh = m_compositor->outputs().hot(oid);
+        const std::uint32_t desktop =
+            oh && oh->enabled ? m_compositor->workspacePosition(m_compositor->activeWorkspaceForOutput(oid)) : 0;
+        const QString sid = desktop > 0 ? screenIdForOutput(oid) : QString();
+        if (!sid.isEmpty()) {
+            wt->screenDesktopChanged(sid, static_cast<int>(desktop));
+        }
+    }
+}
+
 void PlacementController::handleWorkspacesUpdated()
 {
     if (m_desktopBackend) {
         m_desktopBackend->notifyWorkspacesUpdated();
     }
+    // The engine moved its numbers with the row. A workspace that went away while it showed has no number to move.
+    reportScreenDesktops();
     Q_EMIT workspacesUpdated();
 }
 
@@ -4386,6 +4432,28 @@ WorkspaceLayoutMode PlacementController::runningLayoutMode(WorkspaceId workspace
         break;
     }
     return settings->snappingEnabled() ? WorkspaceLayoutMode::Snap : WorkspaceLayoutMode::Default;
+}
+
+bool PlacementController::hasWorkspaceSettings(WorkspaceId workspace) const
+{
+    namespace ActionType = PhosphorEngineRules::ActionType;
+    const WorkspaceHot* const wh = m_compositor ? m_compositor->workspaces().hot(workspace) : nullptr;
+    const int desktop = wh ? static_cast<int>(m_compositor->workspacePosition(workspace)) : 0;
+    if (desktop < 1) {
+        return false;
+    }
+    // applyWorkspaceLayoutMode() writes the mode of the workspace as settings too, and those go with the workspace.
+    const bool ownMode = wh->layoutMode != WorkspaceLayoutMode::Default;
+    const auto written = [ownMode](const PhosphorRules::RuleAction& action) {
+        return ownMode
+            && (action.type == ActionType::SetEngineMode || action.type == ActionType::SetSnappingLayout
+                || action.type == ActionType::SetTilingAlgorithm || action.type == ActionType::SetScrollingTemplate);
+    };
+    const QList<PhosphorRules::Rule> rules = m_ruleSet.rules();
+    return std::any_of(rules.cbegin(), rules.cend(), [&](const PhosphorRules::Rule& rule) {
+        return PhosphorEngineRuntime::contextSettingDesktop(rule) == desktop
+            && !std::all_of(rule.actions.cbegin(), rule.actions.cend(), written);
+    });
 }
 
 void PlacementController::applyWorkspaceLayoutMode(WorkspaceId workspace)

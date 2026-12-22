@@ -763,11 +763,6 @@ void NativeOverviewTest::keyboardNavigationAndClientSuppression()
         comp.shutdown();
     });
 
-    WorkspaceGridConfig gridCfg;
-    gridCfg.rows = 2;
-    gridCfg.columns = 2;
-    comp.setWorkspaceGridConfig(gridCfg);
-
     const WorkspaceId ws1 = comp.activeWorkspace();
     const WorkspaceId ws2 = comp.createWorkspace("WS2");
     const WorkspaceId ws3 = comp.createWorkspace("WS3");
@@ -802,14 +797,14 @@ void NativeOverviewTest::keyboardNavigationAndClientSuppression()
     QVERIFY(comp.isWorkspaceOverview());
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
 
-    // Navigate the 2x2 grid across all directions and tab order.
+    // Left, right and tab move along the row. Up and down have no other row.
     tapKey(KEY_RIGHT, t);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
     tapKey(KEY_DOWN, t);
-    QCOMPARE(comp.overviewSelectedWorkspace(), ws4);
-    tapKey(KEY_LEFT, t);
-    QCOMPARE(comp.overviewSelectedWorkspace(), ws3);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
     tapKey(KEY_UP, t);
+    QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
+    tapKey(KEY_LEFT, t);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws1);
     tapKey(KEY_TAB, t);
     QCOMPARE(comp.overviewSelectedWorkspace(), ws2);
@@ -959,9 +954,9 @@ void NativeOverviewTest::perOutputKeyboardDoesNotMigrateWorkspaces()
         comp.shutdown();
     });
 
-    WorkspaceGridConfig gridCfg;
+    WorkspaceConfig gridCfg;
     gridCfg.mode = WorkspaceSwitchMode::PerOutput;
-    comp.setWorkspaceGridConfig(gridCfg);
+    comp.setWorkspaceConfig(gridCfg);
 
     QCOMPARE(comp.outputs().ids().size(), std::size_t{2});
     const OutputId dp1 = comp.outputs().ids()[0];

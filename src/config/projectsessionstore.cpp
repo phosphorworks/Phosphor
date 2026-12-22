@@ -32,10 +32,9 @@ namespace Phosphor {
 namespace {
 
 constexpr int kMaxSavedOutputs = 64;
-constexpr int kMaxSavedWorkspaces = 64;
+constexpr int kMaxSavedWorkspaces = 2048; // Each output can have WorkspaceConfig::kMaxCount of them.
 constexpr int kMaxSavedTabGroups = 1024;
 constexpr int kMaxSavedWindows = 2048;
-constexpr int kMaxWorkspaceNameBytes = 128;
 
 [[nodiscard]] QString toQString(std::string_view sv)
 {
@@ -337,14 +336,6 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
         });
     }
 
-    const WorkspaceGridConfig grid = compositor.workspaceGridConfig();
-    QJsonObject gridObj{
-        {QStringLiteral("mode"),
-         grid.mode == WorkspaceSwitchMode::PerOutput ? QStringLiteral("per-output") : QStringLiteral("global")},
-        {QStringLiteral("rows"), static_cast<int>(grid.rows)},
-        {QStringLiteral("columns"), static_cast<int>(grid.columns)},
-    };
-
     QJsonArray workspacesArr;
     int activeWorkspaceNumber = 1;
     if (const WorkspaceHot* const awh = compositor.workspaces().hot(compositor.activeWorkspace())) {
@@ -365,6 +356,7 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
         workspacesArr.append(QJsonObject{
             {QStringLiteral("number"), static_cast<int>(wh->number)},
             {QStringLiteral("name"), toQString(wc->name)},
+            {QStringLiteral("pinned"), wh->pinned},
             {QStringLiteral("output"), outName},
             {QStringLiteral("layoutMode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
             {QStringLiteral("layoutScriptId"), toQString(wc->layoutScriptId)},
@@ -493,7 +485,9 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
         {QStringLiteral("name"), name},
         {QStringLiteral("savedAtUtc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
         {QStringLiteral("monitorProfile"), QJsonObject{{QStringLiteral("outputs"), outputsArr}}},
-        {QStringLiteral("workspaceGrid"), gridObj},
+        {QStringLiteral("workspaceMode"),
+         compositor.workspaceSwitchMode() == WorkspaceSwitchMode::PerOutput ? QStringLiteral("per-output")
+                                                                            : QStringLiteral("global")},
         {QStringLiteral("activeWorkspaceNumber"), activeWorkspaceNumber},
         {QStringLiteral("activeTags"), activeTagsArr},
         {QStringLiteral("perOutputActiveTags"), perOutputActiveTags},
@@ -641,7 +635,7 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
 
     // Pre-validate all top-level field types and collection caps BEFORE mutating live compositor state.
     if (!validateOptionalType(root, QStringLiteral("monitorProfile"), QJsonValue::Object, res.error)
-        || !validateOptionalType(root, QStringLiteral("workspaceGrid"), QJsonValue::Object, res.error)
+        || !validateOptionalType(root, QStringLiteral("workspaceMode"), QJsonValue::String, res.error)
         || !validateOptionalType(root, QStringLiteral("workspaces"), QJsonValue::Array, res.error)
         || !validateOptionalType(root, QStringLiteral("tabGroups"), QJsonValue::Array, res.error)
         || !validateOptionalType(root, QStringLiteral("windows"), QJsonValue::Array, res.error)
@@ -681,68 +675,106 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
         }
     }
 
-    // 2. Restore workspace grid configuration.
-    if (const QJsonObject gridObj = root.value(QStringLiteral("workspaceGrid")).toObject(); !gridObj.isEmpty()) {
-        WorkspaceGridConfig cfg;
-        const QString modeStr = gridObj.value(QStringLiteral("mode")).toString().trimmed().toLower();
-        cfg.mode =
-            (modeStr == QLatin1String("per-output")) ? WorkspaceSwitchMode::PerOutput : WorkspaceSwitchMode::GlobalSync;
-        cfg.rows = static_cast<std::uint32_t>(std::clamp(gridObj.value(QStringLiteral("rows")).toInt(1), 1,
-                                                         static_cast<int>(WorkspaceGridConfig::kMaxGridDimension)));
-        cfg.columns = static_cast<std::uint32_t>(std::clamp(gridObj.value(QStringLiteral("columns")).toInt(0), 0,
-                                                            static_cast<int>(WorkspaceGridConfig::kMaxGridDimension)));
-        compositor.setWorkspaceGridConfig(cfg);
+    // 2. Restore the workspace mode. The other workspace settings are the choice of the user, not of a project.
+    if (const QString modeStr = root.value(QStringLiteral("workspaceMode")).toString(); !modeStr.isEmpty()) {
+        compositor.setWorkspaceSwitchMode(modeStr == QLatin1String("per-output") ? WorkspaceSwitchMode::PerOutput
+                                                                                 : WorkspaceSwitchMode::GlobalSync);
     }
 
-    // 3. Ensure workspaces exist (deduplicated by saved number, capped) and restore per-workspace layout modes.
-    std::unordered_map<std::uint32_t, WorkspaceId> wsBySavedNumber;
-    for (const WorkspaceId wid : compositor.orderedWorkspaces()) {
-        if (const WorkspaceHot* const wh = compositor.workspaces().hot(wid)) {
-            wsBySavedNumber.emplace(wh->number, wid);
-        }
-    }
-    int createdWorkspaces = 0;
+    // 3. Give each saved workspace (deduplicated by number, capped) one live workspace of its own, and restore its
+    // layout mode. An empty workspace stays until its windows are back.
+    compositor.setWorkspaceSettlingPaused(true);
+    const auto settle = qScopeGuard([&compositor] {
+        compositor.setWorkspaceSettlingPaused(false);
+    });
+    struct SavedWorkspace
+    {
+        QJsonObject obj;
+        std::uint32_t number = 0;
+        std::string name;
+        WorkspaceId live;
+    };
+    std::vector<SavedWorkspace> savedWorkspaces;
     std::unordered_set<std::uint32_t> processedSavedWsNums;
     for (const QJsonValue& val : workspacesArr) {
-        if (!val.isObject()) {
-            continue;
-        }
         const QJsonObject wObj = val.toObject();
         const int numInt = wObj.value(QStringLiteral("number")).toInt(0);
-        if (numInt <= 0) {
+        if (numInt <= 0 || !processedSavedWsNums.insert(static_cast<std::uint32_t>(numInt)).second) {
             continue;
         }
-        const auto num = static_cast<std::uint32_t>(numInt);
-        if (!processedSavedWsNums.insert(num).second) {
-            continue;
+        std::string wsName = toStdString(wObj.value(QStringLiteral("name")).toString());
+        if (wsName.size() > WorkspaceConfig::kMaxNameBytes) {
+            std::size_t cut = WorkspaceConfig::kMaxNameBytes;
+            while (cut > 0 && (static_cast<unsigned char>(wsName[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            wsName.resize(cut);
         }
-        WorkspaceId wid = wsBySavedNumber.contains(num) ? wsBySavedNumber[num] : compositor.workspaceByNumber(num);
+        savedWorkspaces.push_back({wObj, static_cast<std::uint32_t>(numInt), std::move(wsName), {}});
+    }
+    std::unordered_set<std::uint64_t> claimedWorkspaces;
+    const auto claim = [&claimedWorkspaces](SavedWorkspace& saved, WorkspaceId wid) {
+        if (wid.isValid() && claimedWorkspaces.insert(wid.raw).second) {
+            saved.live = wid;
+        }
+    };
+    const auto liveName = [&compositor](WorkspaceId wid) {
+        const WorkspaceCold* const wc = compositor.workspaces().cold(wid);
+        return wc ? wc->name : std::string{};
+    };
+    // The names first: a name says more than a number, which changes when a workspace goes away.
+    for (SavedWorkspace& saved : savedWorkspaces) {
+        for (const WorkspaceId wid : compositor.orderedWorkspaces()) {
+            if (!saved.live.isValid() && !saved.name.empty() && liveName(wid) == saved.name) {
+                claim(saved, wid);
+            }
+        }
+    }
+    // The output that a saved workspace must stay on. None when all outputs show one row.
+    const auto targetOutput = [&compositor](const SavedWorkspace& saved) {
+        const std::string outName = toStdString(saved.obj.value(QStringLiteral("output")).toString());
+        return outName.empty() || compositor.workspaceSwitchMode() != WorkspaceSwitchMode::PerOutput
+            ? OutputId{}
+            : compositor.outputByName(outName);
+    };
+    // A live workspace with another name belongs to the user, not to this entry. One on another output would take
+    // the windows there.
+    const auto fits = [&](const SavedWorkspace& saved, WorkspaceId wid) {
+        const WorkspaceHot* const wh = compositor.workspaces().hot(wid);
+        const OutputId targetOut = targetOutput(saved);
+        return wh && liveName(wid).empty() && (!targetOut.isValid() || wh->output == targetOut);
+    };
+    // Then the numbers of all entries, so that no other entry takes the workspace with the number of this one.
+    for (SavedWorkspace& saved : savedWorkspaces) {
+        if (const WorkspaceId wid = compositor.workspaceByNumber(saved.number);
+            !saved.live.isValid() && fits(saved, wid)) {
+            claim(saved, wid);
+        }
+    }
+    std::unordered_map<std::uint32_t, WorkspaceId> wsBySavedNumber;
+    for (SavedWorkspace& saved : savedWorkspaces) {
+        for (const WorkspaceId wid : compositor.orderedWorkspaces()) {
+            if (!saved.live.isValid() && fits(saved, wid)) {
+                claim(saved, wid);
+            }
+        }
+        if (!saved.live.isValid()) {
+            claim(saved, compositor.createWorkspace(saved.name, targetOutput(saved)));
+        }
+        const WorkspaceId wid = saved.live;
         if (!wid.isValid()) {
-            if (createdWorkspaces >= kMaxSavedWorkspaces) {
-                continue;
-            }
-            std::string wsName = toStdString(wObj.value(QStringLiteral("name")).toString());
-            if (wsName.size() > static_cast<std::size_t>(kMaxWorkspaceNameBytes)) {
-                std::size_t cut = static_cast<std::size_t>(kMaxWorkspaceNameBytes);
-                while (cut > 0 && (static_cast<unsigned char>(wsName[cut]) & 0xC0u) == 0x80u) {
-                    --cut;
-                }
-                wsName.resize(cut);
-            }
-            const std::string outName = toStdString(wObj.value(QStringLiteral("output")).toString());
-            const OutputId targetOut = outName.empty() ? OutputId{} : compositor.outputByName(outName);
-            wid = compositor.createWorkspace(wsName, targetOut);
-            if (wid.isValid()) {
-                ++createdWorkspaces;
-            }
-        }
-        if (!wid.isValid()) {
             continue;
         }
-        wsBySavedNumber[num] = wid;
+        wsBySavedNumber[saved.number] = wid;
+        if (!saved.name.empty() && liveName(wid).empty()) {
+            (void)compositor.setWorkspaceName(wid, saved.name);
+        }
+        if (saved.obj.value(QStringLiteral("pinned")).toBool()) {
+            (void)compositor.setWorkspacePinned(wid, true);
+        }
         WorkspaceLayoutMode mode = WorkspaceLayoutMode::Default;
-        const std::string modeStr = toStdString(wObj.value(QStringLiteral("layoutMode")).toString());
-        const std::string scriptId = toStdString(wObj.value(QStringLiteral("layoutScriptId")).toString());
+        const std::string modeStr = toStdString(saved.obj.value(QStringLiteral("layoutMode")).toString());
+        const std::string scriptId = toStdString(saved.obj.value(QStringLiteral("layoutScriptId")).toString());
         if (parseWorkspaceLayoutMode(modeStr, mode) && compositor.setWorkspaceLayoutMode(wid, mode, scriptId)) {
             ++res.restoredWorkspaces;
         }
@@ -882,6 +914,8 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
 
         (void)compositor.removeViewFromTabGroup(vid);
 
+        // First: a window that is not on all workspaces any more goes to the one that shows.
+        (void)compositor.setViewSticky(vid, rec.obj.value(QStringLiteral("sticky")).toBool(false));
         const int wsNum = rec.obj.value(QStringLiteral("workspaceNumber")).toInt(0);
         if (wsNum > 0) {
             if (const auto it = wsBySavedNumber.find(static_cast<std::uint32_t>(wsNum)); it != wsBySavedNumber.end()) {
@@ -910,7 +944,6 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
             viewTags.push_back(norm);
         }
         (void)compositor.setViewTags(vid, viewTags);
-        (void)compositor.setViewSticky(vid, rec.obj.value(QStringLiteral("sticky")).toBool(false));
         (void)compositor.setViewFloating(vid, rec.obj.value(QStringLiteral("floating")).toBool(false));
         (void)compositor.setViewKeepPlacement(vid, rec.obj.value(QStringLiteral("keepPlacement")).toBool(false));
 

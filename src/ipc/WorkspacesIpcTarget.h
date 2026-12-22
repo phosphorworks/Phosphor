@@ -27,7 +27,7 @@ enum class WorkspaceLayoutMode : std::uint8_t;
  * @brief IPC target registered under "workspaces" (workspace#6 Phase 6, workspace#128).
  *
  * Exposes workspace listing, per-output creation and activation, removal,
- * 2D grid navigation, and sticky or multi-workspace pinning. Broadcasts
+ * steps along the row, and sticky or multi-workspace pinning. Broadcasts
  * workspaceChanged and workspacesUpdated events.
  */
 class WorkspacesIpcTarget final : public QObject, protected PhosphorIpc::IpcCallContext
@@ -40,12 +40,17 @@ public:
     ~WorkspacesIpcTarget() override = default;
 
     Q_INVOKABLE QVariantList list();
-    Q_INVOKABLE QVariantMap grid();
+    /// The workspace settings that apply now: mode, dynamic, count, wrap and names.
+    Q_INVOKABLE QVariantMap settings();
     Q_INVOKABLE bool setMode(const QString& mode);
-    Q_INVOKABLE bool setGrid(int rows, int columns = 0);
+    /// Name a workspace until the session ends. An empty name takes the name away. A dynamic workspace with a name
+    /// stays when it is empty.
+    Q_INVOKABLE bool rename(const QString& workspace, const QString& name);
+    Q_INVOKABLE bool setPinned(const QString& workspace, bool pinned);
     Q_INVOKABLE bool activate(const QString& workspace);
     Q_INVOKABLE bool activateOnOutput(const QString& workspace, const QString& output);
     Q_INVOKABLE bool activateDirection(const QString& direction, const QString& output = {}, bool wrap = false);
+    /// Without a name and with dynamic workspaces, this gives the empty workspace at the end of the row.
     Q_INVOKABLE QVariantMap create(const QString& name = {});
     Q_INVOKABLE QVariantMap createOnOutput(const QString& name, const QString& output);
     Q_INVOKABLE bool remove(const QString& workspace);

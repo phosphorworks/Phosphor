@@ -24,8 +24,11 @@
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QRegularExpression>
 #include <QTest>
 #include <QtPlugin>
+
+#include <linux/input-event-codes.h>
 
 #include <algorithm>
 #include <array>
@@ -197,7 +200,22 @@ private Q_SLOTS:
     void perOutputIndependentWorkspacesAndHotplugMigration();
     void extWorkspacePerOutputGroupsAssignAnd2DCoordinates();
     void stickyAndMultiWorkspacePinningVisibilityAndStreams();
-    void grid2DNavigationSlideConfigAndIpc();
+    void rowNavigationSlideConfigAndIpc();
+    void dynamicWorkspacesKeepOneEmptyAtTheEnd();
+    void dynamicWorkspacesKeepNamedPinnedAndShown();
+    void dynamicWorkspacesOfEachOutput();
+    void overviewKeepsTheSelectedWorkspace();
+    void fixedCountSurvivesAnOutputThatReturns();
+    void configuredWorkspaceStays();
+    void unstickyWindowStaysInView();
+    void workspaceIdsAreOfOneSession();
+    void sessionRestoreKeepsTheOutput();
+    void sessionRestoreKeepsTheRow();
+    void smallerCountKeepsWorkspacesWithSettings();
+    void newWorkspacesGoWhereTheyBelong();
+    void sessionRestoreKeepsWorkspacesApart();
+    void fixedCountAndConfiguredNames();
+    void overviewIsOneRow();
     void mixedPerWorkspaceLayoutModesAndBinds();
     void universalWindowGroupsDragMergeAndTearOff();
     void multiTagViewsGlobalPerOutputAndIpc();
@@ -383,8 +401,8 @@ void TestPhase14Workspaces::extWorkspacePerOutputGroupsAssignAnd2DCoordinates()
     const OutputId dp1 = outputIds[0];
     const OutputId dp2 = outputIds[1];
 
-    // Configure PerOutput mode with a 2x2 grid on DP-1 (4 workspaces) and 1 workspace on DP-2.
-    comp.setWorkspaceGridConfig(WorkspaceGridConfig{WorkspaceSwitchMode::PerOutput, 2, 2});
+    // Four workspaces in the row of DP-1 and one on DP-2.
+    comp.setWorkspaceConfig(WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput});
     (void)comp.createWorkspace("DP1-W2", dp1);
     (void)comp.createWorkspace("DP1-W3", dp1);
     (void)comp.createWorkspace("DP1-W4", dp1);
@@ -607,15 +625,12 @@ void TestPhase14Workspaces::extWorkspacePerOutputGroupsAssignAnd2DCoordinates()
     QVERIFY(singleWsGroup != nullptr);
     QVERIFY(multiWsGroup != nullptr);
 
-    // Verify simultaneous ACTIVE state (one per output group), REMOVE caps, and 2D coordinates.
+    // Verify simultaneous ACTIVE state (one per output group), REMOVE caps, and the place in the row.
     int activeCount = 0;
-    bool saw00 = false;
-    bool saw10 = false;
-    bool saw01 = false;
-    bool saw11 = false;
+    std::set<std::uint32_t> places;
     ext_workspace_handle_v1* dp1W4Handle = nullptr;
     for (const auto& w : ct.workspaces) {
-        QCOMPARE(w->coords.size(), std::size_t{2});
+        QCOMPARE(w->coords.size(), std::size_t{1});
         QVERIFY((w->caps & EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ASSIGN) != 0);
         if ((w->state & EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE) != 0) {
             ++activeCount;
@@ -624,26 +639,17 @@ void TestPhase14Workspaces::extWorkspacePerOutputGroupsAssignAnd2DCoordinates()
             != multiWsGroup->workspaces.end();
         if (inMulti) {
             QVERIFY((w->caps & EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE) != 0);
-            if (w->coords[0] == 0 && w->coords[1] == 0) {
-                saw00 = true;
-            } else if (w->coords[0] == 1 && w->coords[1] == 0) {
-                saw10 = true;
-            } else if (w->coords[0] == 0 && w->coords[1] == 1) {
-                saw01 = true;
-            } else if (w->coords[0] == 1 && w->coords[1] == 1) {
-                saw11 = true;
-            }
+            places.insert(w->coords[0]);
         } else {
             QVERIFY((w->caps & EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE) == 0);
         }
         if (w->name == "DP1-W4") {
             dp1W4Handle = w->handle;
-            QCOMPARE(w->coords[0], std::uint32_t{1});
-            QCOMPARE(w->coords[1], std::uint32_t{1});
+            QCOMPARE(w->coords[0], std::uint32_t{3});
         }
     }
     QCOMPARE(activeCount, 2);
-    QVERIFY(saw00 && saw10 && saw01 && saw11);
+    QCOMPARE(places, (std::set<std::uint32_t>{0, 1, 2, 3}));
     QVERIFY(dp1W4Handle != nullptr);
 
     // Stop manager 2 and verify wsAssign on manager 1 rejects DP-2's group handle belonging to manager 2.
@@ -727,21 +733,8 @@ void TestPhase14Workspaces::extWorkspacePerOutputGroupsAssignAnd2DCoordinates()
     QVERIFY(dp2Third != nullptr);
     QCOMPARE(dp2Third->workspaces.size(), std::size_t{3});
 
-    // Verify column-wrapped rows == 1 with columns == 2 emits unique 2D coordinates.
-    comp.setWorkspaceGrid(1, 2);
-    pumpWayland(comp, clientDpy);
-    std::set<std::pair<std::uint32_t, std::uint32_t>> multiCoords;
-    for (const auto& w : ct.workspaces) {
-        QCOMPARE(w->coords.size(), std::size_t{2});
-        if (std::find(multiWsGroup->workspaces.begin(), multiWsGroup->workspaces.end(), w->handle)
-            != multiWsGroup->workspaces.end()) {
-            multiCoords.insert({w->coords[0], w->coords[1]});
-        }
-    }
-    QCOMPARE(multiCoords.size(), std::size_t{3});
-
-    // Switch back to GlobalSync with rows == 1 and columns == 0 to verify 1D coordinates and group retirement.
-    comp.setWorkspaceGridConfig(WorkspaceGridConfig{WorkspaceSwitchMode::GlobalSync, 1, 0});
+    // Switch back to GlobalSync to verify the retirement of the second group.
+    comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::GlobalSync);
     pumpWayland(comp, clientDpy);
     QVERIFY(multiWsGroup->removed);
     for (const auto& w : ct.workspaces) {
@@ -881,7 +874,7 @@ void TestPhase14Workspaces::stickyAndMultiWorkspacePinningVisibilityAndStreams()
     QVERIFY(comp.isViewOnWorkspace(pinnedView, ws3));
 }
 
-void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
+void TestPhase14Workspaces::rowNavigationSlideConfigAndIpc()
 {
     ScopedRuntimeDir rtDir;
     QVERIFY(rtDir.isValid());
@@ -905,66 +898,45 @@ void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
     const WorkspaceId ws4 = comp.createWorkspace("W4");
     QVERIFY(ws1.isValid() && ws2.isValid() && ws3.isValid() && ws4.isValid());
 
-    // Arrange workspaces in a 2x2 grid: (0,0)=ws1, (0,1)=ws2, (1,0)=ws3, (1,1)=ws4.
-    comp.setWorkspaceGrid(2, 2);
-    QCOMPARE(comp.workspaceGridRows(), std::uint32_t{2});
-    QCOMPARE(comp.workspaceGridColumns(), std::uint32_t{2});
-    const WorkspaceHot* const h1 = comp.workspaces().hot(ws1);
-    const WorkspaceHot* const h2 = comp.workspaces().hot(ws2);
-    const WorkspaceHot* const h3 = comp.workspaces().hot(ws3);
-    const WorkspaceHot* const h4 = comp.workspaces().hot(ws4);
-    QVERIFY(h1 != nullptr && h2 != nullptr && h3 != nullptr && h4 != nullptr);
-    QCOMPARE(h1->row, std::uint32_t{0});
-    QCOMPARE(h1->column, std::uint32_t{0});
-    QCOMPARE(h2->row, std::uint32_t{0});
-    QCOMPARE(h2->column, std::uint32_t{1});
-    QCOMPARE(h3->row, std::uint32_t{1});
-    QCOMPARE(h3->column, std::uint32_t{0});
-    QCOMPARE(h4->row, std::uint32_t{1});
-    QCOMPARE(h4->column, std::uint32_t{1});
-
-    // Verify 4-way navigation without wrap, including right-edge boundary on non-final row 0.
+    // The workspaces are one row, in the order of their creation.
+    std::uint32_t place = 0;
+    for (const WorkspaceId wid : {ws1, ws2, ws3, ws4}) {
+        QCOMPARE(comp.workspaces().hot(wid)->index, place++);
+        QCOMPARE(comp.workspaces().hot(wid)->number, place);
+    }
     QCOMPARE(comp.workspaceInDirection(ws1, WorkspaceDirection::Right, false), ws2);
-    QVERIFY(!comp.workspaceInDirection(ws2, WorkspaceDirection::Right, false).isValid());
-    QCOMPARE(comp.workspaceInDirection(ws2, WorkspaceDirection::Right, true), ws1);
-    QCOMPARE(comp.workspaceInDirection(ws1, WorkspaceDirection::Down, false), ws3);
+    QCOMPARE(comp.workspaceInDirection(ws2, WorkspaceDirection::Left, false), ws1);
+    QVERIFY(!comp.workspaceInDirection(ws4, WorkspaceDirection::Right, false).isValid());
+    QCOMPARE(comp.workspaceInDirection(ws4, WorkspaceDirection::Right, true), ws1);
     QVERIFY(!comp.workspaceInDirection(ws1, WorkspaceDirection::Left, false).isValid());
-    QVERIFY(!comp.workspaceInDirection(ws1, WorkspaceDirection::Up, false).isValid());
-    QCOMPARE(comp.workspaceInDirection(ws1, WorkspaceDirection::Left, true), ws2);
-    QCOMPARE(comp.workspaceInDirection(ws1, WorkspaceDirection::Up, true), ws3);
+    QCOMPARE(comp.workspaceInDirection(ws1, WorkspaceDirection::Left, true), ws4);
+    QVERIFY(!comp.workspaceInDirection(ws1, WorkspaceDirection::Down, true).isValid());
+    QVERIFY(!comp.workspaceInDirection(ws1, WorkspaceDirection::Up, true).isValid());
 
-    // Enable animations and move Down (ws1 to ws3) to verify vertical 2D SwitchSlide.
+    // The slide is horizontal.
     EffectsConfig fx = comp.effectsConfig();
     fx.animationsEnabled = true;
     fx.workspaceSwitchMs = 250;
     comp.setEffectsConfig(fx);
 
-    QVERIFY(comp.activateWorkspaceInDirection(WorkspaceDirection::Down, dp1, false));
-    QCOMPARE(comp.activeWorkspace(), ws3);
+    QVERIFY(!comp.activateWorkspaceInDirection(WorkspaceDirection::Down, dp1, false));
+    QVERIFY(comp.activateWorkspaceInDirection(WorkspaceDirection::Right, dp1, false));
+    QCOMPARE(comp.activeWorkspace(), ws2);
     QCOMPARE(comp.workspaceStream().mode, WorkspaceStreamMode::SwitchSlide);
-    QCOMPARE(comp.workspaceStream().slideDeltaX, 0);
-    QCOMPARE(comp.workspaceStream().slideDeltaY, 1);
+    QCOMPARE(comp.workspaceStream().slideDirection, 1);
 
     WorkspaceStreamState midSlide = comp.workspaceStream();
     midSlide.progress = 0.5f;
     std::vector<WorkspaceStreamTile> slideTiles;
     midSlide.computeSwitchSlideLayout(RectI{0, 0, 1920, 1080}, slideTiles);
     QCOMPARE(slideTiles.size(), std::size_t{2});
-    QCOMPARE(slideTiles[0].dstRect.x, 0);
-    QCOMPARE(slideTiles[0].dstRect.y, -540);
-    QCOMPARE(slideTiles[1].dstRect.x, 0);
-    QCOMPARE(slideTiles[1].dstRect.y, 540);
+    QCOMPARE(slideTiles[0].dstRect, (RectI{-960, 0, 1920, 1080}));
+    QCOMPARE(slideTiles[1].dstRect, (RectI{960, 0, 1920, 1080}));
 
-    // Move Right (ws3 to ws4) to verify horizontal SwitchSlide.
-    QVERIFY(comp.activateWorkspaceInDirection(WorkspaceDirection::Right, dp1, false));
-    QCOMPARE(comp.activeWorkspace(), ws4);
-    QCOMPARE(comp.workspaceStream().slideDeltaX, 1);
-    QCOMPARE(comp.workspaceStream().slideDeltaY, 0);
-
-    // Jump diagonally from ws4 (1,1) to ws1 (0,0) to verify negative X and Y deltas.
+    // A jump back over two workspaces slides the other way.
+    QVERIFY(comp.activateWorkspace(ws4));
     QVERIFY(comp.activateWorkspace(ws1));
-    QCOMPARE(comp.workspaceStream().slideDeltaX, -1);
-    QCOMPARE(comp.workspaceStream().slideDeltaY, -1);
+    QCOMPARE(comp.workspaceStream().slideDirection, -1);
 
     // Verify PhosphorConfig JSON parsing, clamping, applyTo, and serialization.
     QTemporaryDir cfgDir;
@@ -976,8 +948,11 @@ void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
         const QByteArray json = R"({
             "workspaces": {
                 "mode": "per-output",
-                "rows": 99,
-                "columns": 3
+                "dynamic": false,
+                "count": 99,
+                "wrap": true,
+                "rows": 2,
+                "names": ["Code", " Web ", "Code", "", 7]
             }
         })";
         QCOMPARE(f.write(json), json.size());
@@ -985,22 +960,26 @@ void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
     PhosphorConfigManager cfgMgr(cfgPath);
     QVERIFY(cfgMgr.reload());
     QCOMPARE(cfgMgr.data().workspaces.mode, WorkspaceSwitchMode::PerOutput);
-    QCOMPARE(cfgMgr.data().workspaces.rows, WorkspaceGridConfig::kMaxGridDimension);
-    QCOMPARE(cfgMgr.data().workspaces.columns, std::uint32_t{3});
+    QCOMPARE(cfgMgr.data().workspaces.dynamic, false);
+    QCOMPARE(cfgMgr.data().workspaces.count, WorkspaceConfig::kMaxCount);
+    QCOMPARE(cfgMgr.data().workspaces.wrap, true);
+    QCOMPARE(cfgMgr.data().workspaces.names, (std::vector<std::string>{"Code", "Web"}));
     const QVariantMap wsCfgMap = cfgMgr.toVariantMap().value(QStringLiteral("workspaces")).toMap();
     QCOMPARE(wsCfgMap.value(QStringLiteral("mode")).toString(), QStringLiteral("per-output"));
-    QCOMPARE(wsCfgMap.value(QStringLiteral("rows")).toInt(), static_cast<int>(WorkspaceGridConfig::kMaxGridDimension));
-    QCOMPARE(wsCfgMap.value(QStringLiteral("columns")).toInt(), 3);
+    QCOMPARE(wsCfgMap.value(QStringLiteral("count")).toInt(), static_cast<int>(WorkspaceConfig::kMaxCount));
+    QCOMPARE(wsCfgMap.value(QStringLiteral("names")).toStringList(),
+             (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
     cfgMgr.applyTo(comp, nullptr);
     QCOMPARE(comp.workspaceSwitchMode(), WorkspaceSwitchMode::PerOutput);
-    QCOMPARE(comp.workspaceGridRows(), WorkspaceGridConfig::kMaxGridDimension);
-    QCOMPARE(comp.workspaceGridColumns(), std::uint32_t{3});
+    QCOMPARE(comp.workspaceConfig(), cfgMgr.data().workspaces);
+    // Back to the four workspaces of this test.
+    comp.setWorkspaceConfig(WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput, .count = 1});
 
     // Verify WorkspacesIpcTarget and WindowsIpcTarget verbs and error handling.
     WorkspacesIpcTarget wsIpc(&comp, nullptr, nullptr);
     WindowsIpcTarget winIpc(&comp, nullptr, nullptr);
     QVERIFY(!wsIpc.setMode(QStringLiteral("invalid-mode")));
-    QVERIFY(!wsIpc.setGrid(0, 0));
+    QVERIFY(!wsIpc.rename(QStringLiteral("no such workspace"), QStringLiteral("x")));
     QVERIFY(!wsIpc.activateDirection(QStringLiteral("diagonal")));
 
     const QVariantMap createdOnDp2 = wsIpc.createOnOutput(QStringLiteral("DP2-Ipc"), QStringLiteral("DP-2"));
@@ -1008,9 +987,8 @@ void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
     QVERIFY(wsIpc.activateOnOutput(QStringLiteral("DP2-Ipc"), QStringLiteral("DP-2")));
 
     QVERIFY(wsIpc.setMode(QStringLiteral("global")));
-    QVERIFY(wsIpc.setGrid(2, 2));
-    QCOMPARE(wsIpc.grid().value(QStringLiteral("rows")).toInt(), 2);
-    QCOMPARE(wsIpc.grid().value(QStringLiteral("columns")).toInt(), 2);
+    QCOMPARE(wsIpc.settings().value(QStringLiteral("count")).toInt(), 1);
+    QCOMPARE(wsIpc.settings().value(QStringLiteral("dynamic")).toBool(), false);
 
     const ViewId vid = createMappedTestView(comp, dp1, ws1, RectI{50, 50, 400, 300}, "IpcWin");
     QVERIFY(vid.isValid());
@@ -1021,15 +999,14 @@ void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
     const QVariantList winWsList = wins.front().toMap().value(QStringLiteral("workspaces")).toList();
     QCOMPARE(winWsList.size(), 2);
 
-    // Check list() metadata (row, column, output, windowCount).
+    // Check list() metadata (index, output, windowCount).
     const QVariantList listed = wsIpc.list();
     QVERIFY(listed.size() >= 4);
     bool sawWs3Count = false;
     for (const QVariant& item : listed) {
         const QVariantMap m = item.toMap();
         if (m.value(QStringLiteral("number")).toInt() == 3) {
-            QCOMPARE(m.value(QStringLiteral("row")).toInt(), 1);
-            QCOMPARE(m.value(QStringLiteral("column")).toInt(), 0);
+            QCOMPARE(m.value(QStringLiteral("index")).toInt(), 2);
             QCOMPARE(m.value(QStringLiteral("windowCount")).toInt(), 1);
             sawWs3Count = true;
         }
@@ -1037,7 +1014,9 @@ void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
     QVERIFY(sawWs3Count);
 
     QVERIFY(wsIpc.activate(QStringLiteral("1")));
-    QVERIFY(wsIpc.activateDirection(QStringLiteral("down")));
+    QVERIFY(!wsIpc.activateDirection(QStringLiteral("down")));
+    QVERIFY(wsIpc.activate(QStringLiteral("2")));
+    QVERIFY(wsIpc.activateDirection(QStringLiteral("right")));
     QCOMPARE(comp.activeWorkspace(), ws3);
     // Focusing a window pinned to the active workspace keeps ws3 active.
     QVERIFY(winIpc.focus(winIdStr));
@@ -1050,6 +1029,466 @@ void TestPhase14Workspaces::grid2DNavigationSlideConfigAndIpc()
     QVERIFY(wsIpc.unpinWindow(winIdStr, QStringLiteral("3")));
     QCOMPARE(comp.viewWorkspaces(vid).size(), std::size_t{1});
     QVERIFY(!wsIpc.unpinWindow(winIdStr, QStringLiteral("1")));
+}
+
+namespace {
+
+/// A compositor with outputs of 1920x1080 side by side and with no animations.
+struct RowFixture
+{
+    explicit RowFixture(int outputs, const WorkspaceConfig& config)
+    {
+        std::vector<OutputSpec> specs;
+        for (int i = 0; i < outputs; ++i) {
+            specs.push_back(OutputSpec{"DP-" + std::to_string(i + 1), 1920, 1080, 60000, 1920 * i, 0, 1.0});
+        }
+        ok = rtDir.isValid() && comp.init(std::make_unique<HeadlessBackend>(std::move(specs)));
+        EffectsConfig fx = comp.effectsConfig();
+        fx.animationsEnabled = false;
+        comp.setEffectsConfig(fx);
+        comp.setWorkspaceConfig(config);
+    }
+    ~RowFixture()
+    {
+        comp.shutdown();
+    }
+    ViewId window(WorkspaceId workspace, int output = 0)
+    {
+        const ViewId view = createMappedTestView(comp, comp.outputs().ids()[static_cast<std::size_t>(output)],
+                                                 workspace, RectI{50 + 1920 * output, 50, 400, 300}, "RowWin");
+        comp.applyCommits();
+        return view;
+    }
+    std::vector<WorkspaceId> row()
+    {
+        comp.applyCommits();
+        const auto& order = comp.orderedWorkspaces();
+        return {order.begin(), order.end()};
+    }
+    ScopedRuntimeDir rtDir;
+    Compositor comp;
+    bool ok = false;
+};
+
+} // namespace
+
+void TestPhase14Workspaces::dynamicWorkspacesKeepOneEmptyAtTheEnd()
+{
+    RowFixture f(1, WorkspaceConfig{.dynamic = true});
+    QVERIFY(f.ok);
+    const WorkspaceId first = f.comp.activeWorkspace();
+    QCOMPARE(f.row(), (std::vector<WorkspaceId>{first}));
+    QVERIFY(f.comp.workspaces().cold(first)->name.empty());
+
+    // A window makes the first one busy, and an empty one comes after it.
+    const ViewId a = f.window(first);
+    std::vector<WorkspaceId> row = f.row();
+    QCOMPARE(row.size(), std::size_t{2});
+    QCOMPARE(row[0], first);
+    const WorkspaceId second = row[1];
+
+    // Look at the empty one: nothing more comes. A window there gives the next empty one.
+    QVERIFY(f.comp.activateWorkspace(second));
+    QCOMPARE(f.row(), (std::vector<WorkspaceId>{first, second}));
+    const ViewId b = f.window(second);
+    row = f.row();
+    QCOMPARE(row.size(), std::size_t{3});
+    const WorkspaceId third = row[2];
+
+    // The first one loses its window and is not current, so it goes away and the numbers close up.
+    QVERIFY(f.comp.moveViewToWorkspace(a, second));
+    QCOMPARE(f.row(), (std::vector<WorkspaceId>{second, third}));
+    QCOMPARE(f.comp.workspaces().hot(second)->number, std::uint32_t{1});
+    QCOMPARE(f.comp.workspaces().hot(third)->index, std::uint32_t{1});
+
+    // The windows go to the last one. The current one is empty now and stays while the user looks at it.
+    QVERIFY(f.comp.moveViewToWorkspace(a, third));
+    QVERIFY(f.comp.moveViewToWorkspace(b, third));
+    row = f.row();
+    QCOMPARE(row.size(), std::size_t{3});
+    QCOMPARE(row[0], second);
+    QVERIFY(f.comp.activateWorkspace(third));
+    row = f.row();
+    QCOMPARE(row.size(), std::size_t{2});
+    QCOMPARE(row[0], third);
+
+    // A sticky window is on each workspace and keeps none.
+    QVERIFY(f.comp.setViewSticky(a, true));
+    QVERIFY(f.comp.setViewSticky(b, true));
+    QCOMPARE(f.row(), (std::vector<WorkspaceId>{third}));
+}
+
+void TestPhase14Workspaces::dynamicWorkspacesKeepNamedPinnedAndShown()
+{
+    RowFixture f(1, WorkspaceConfig{.dynamic = true});
+    QVERIFY(f.ok);
+    WorkspacesIpcTarget ipc(&f.comp, nullptr, nullptr);
+    const WorkspaceId first = f.comp.activeWorkspace();
+    QCOMPARE(ipc.list().first().toMap().value(QStringLiteral("name")).toString(), QString());
+
+    // `create` with no name gives the empty one that the row has.
+    (void)f.window(first);
+    const int spare = ipc.create().value(QStringLiteral("number")).toInt();
+    QCOMPARE(spare, 2);
+    QCOMPARE(f.row().size(), std::size_t{2});
+
+    // An empty workspace with a name stays, and so does one with a pin.
+    QVERIFY(ipc.rename(QStringLiteral("2"), QStringLiteral(" Mail ")));
+    QCOMPARE(f.row().size(), std::size_t{3});
+    QCOMPARE(ipc.list().at(1).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("Mail"));
+    QVERIFY(ipc.setPinned(QStringLiteral("3"), true));
+    QCOMPARE(f.row().size(), std::size_t{4});
+
+    // Without them, both go away.
+    QVERIFY(ipc.rename(QStringLiteral("Mail"), QString()));
+    QVERIFY(ipc.setPinned(QStringLiteral("3"), false));
+    QCOMPARE(f.row().size(), std::size_t{2});
+    QVERIFY(!ipc.rename(QStringLiteral("1"), QString(200, QLatin1Char('x'))));
+
+    // The workspace that a slide leaves stays until the slide ends.
+    QVERIFY(f.comp.activateWorkspace(f.row()[1]));
+    const ViewId moved = f.window(f.row()[1]);
+    const WorkspaceId last = f.row()[2];
+    EffectsConfig fx = f.comp.effectsConfig();
+    fx.animationsEnabled = true;
+    fx.workspaceSwitchMs = 100;
+    f.comp.setEffectsConfig(fx);
+    const WorkspaceId left = f.comp.activeWorkspace();
+    QVERIFY(f.comp.moveViewToWorkspace(moved, last));
+    QVERIFY(f.comp.activateWorkspace(last));
+    f.comp.applyCommits();
+    QCOMPARE(f.comp.workspaceStream().mode, WorkspaceStreamMode::SwitchSlide);
+    QVERIFY(f.comp.workspaces().alive(left));
+}
+
+/// The overview keeps the workspace that the user selected, also when its last window goes away.
+void TestPhase14Workspaces::overviewKeepsTheSelectedWorkspace()
+{
+    RowFixture f(1, WorkspaceConfig{.dynamic = true});
+    QVERIFY(f.ok);
+    const WorkspaceId first = f.comp.activeWorkspace();
+    (void)f.window(first);
+    const WorkspaceId second = f.row().back();
+    const ViewId moved = f.window(second);
+    (void)f.window(f.row().back());
+    QCOMPARE(f.row().size(), std::size_t{4});
+    f.comp.setWorkspaceOverview(true);
+    f.comp.injectKey(100, KEY_RIGHT, true);
+    f.comp.injectKey(101, KEY_RIGHT, false);
+    QCOMPARE(f.comp.workspaceStream().overviewSelectedWorkspace, second);
+    QVERIFY(f.comp.moveViewToWorkspace(moved, first));
+    f.comp.applyCommits();
+    QCOMPARE(f.comp.workspaceStream().overviewSelectedWorkspace, second);
+    f.comp.setWorkspaceOverview(false);
+    f.comp.applyCommits();
+    QVERIFY(!f.comp.workspaces().alive(second));
+}
+
+/// With a fixed count, an output that goes away and returns leaves the count as it is.
+void TestPhase14Workspaces::fixedCountSurvivesAnOutputThatReturns()
+{
+    RowFixture f(2, WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput, .count = 4});
+    QVERIFY(f.ok);
+    QCOMPARE(f.row().size(), std::size_t{8});
+    for (int i = 0; i < 2; ++i) {
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("DP-2")));
+        QCOMPARE(f.row().size(), std::size_t{4});
+        QVERIFY(f.comp.addOutput(OutputSpec{"DP-2", 1920, 1080, 60000, 1920, 0, 1.0}).isValid());
+        QCOMPARE(f.row().size(), std::size_t{8});
+    }
+}
+
+/// A workspace of the configuration always exists, so nothing removes it.
+void TestPhase14Workspaces::configuredWorkspaceStays()
+{
+    RowFixture f(1, WorkspaceConfig{.dynamic = true, .names = {"Code"}});
+    QVERIFY(f.ok);
+    const WorkspaceId code = f.row().front();
+    (void)f.window(f.row().back());
+    QVERIFY(f.comp.isConfiguredWorkspace(code));
+    QVERIFY(!f.comp.removeWorkspace(code));
+    QVERIFY(f.comp.workspaces().alive(code));
+}
+
+/// A window that leaves all workspaces stays on the one that shows, also when its own workspace is gone.
+void TestPhase14Workspaces::unstickyWindowStaysInView()
+{
+    RowFixture f(1, WorkspaceConfig{.dynamic = true});
+    QVERIFY(f.ok);
+    (void)f.window(f.comp.activeWorkspace());
+    const WorkspaceId second = f.row().back();
+    (void)f.window(second);
+    const WorkspaceId third = f.row().back();
+    const ViewId sticky = f.window(third);
+    QVERIFY(f.comp.setViewSticky(sticky, true));
+    QVERIFY(f.comp.activateWorkspace(second));
+    QCOMPARE(f.row().size(), std::size_t{3});
+    QVERIFY(f.comp.setViewSticky(sticky, false));
+    QCOMPARE(f.comp.views().hot(sticky)->workspace, second);
+}
+
+/// The ids of two sessions differ, so that saved settings follow the place and not another workspace.
+void TestPhase14Workspaces::workspaceIdsAreOfOneSession()
+{
+    RowFixture a(1, WorkspaceConfig{.dynamic = true});
+    RowFixture b(1, WorkspaceConfig{.dynamic = true});
+    QVERIFY(a.ok && b.ok);
+    QVERIFY(a.comp.workspaces().cold(a.row().front())->uuid != b.comp.workspaces().cold(b.row().front())->uuid);
+}
+
+/// With a row for each output, a saved workspace returns to its own output whatever its number was.
+void TestPhase14Workspaces::sessionRestoreKeepsTheOutput()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProjectSessionStore store(dir.path());
+    const WorkspaceConfig config{.mode = WorkspaceSwitchMode::PerOutput, .dynamic = true};
+    const auto onOutput = [](RowFixture& f, std::size_t output) {
+        std::vector<WorkspaceId> ids;
+        for (const WorkspaceId wid : f.row()) {
+            if (f.comp.workspaces().hot(wid)->output == f.comp.outputs().ids()[output]) {
+                ids.push_back(wid);
+            }
+        }
+        return ids;
+    };
+    {
+        // The second output gets its spare first.
+        RowFixture f(2, config);
+        QVERIFY(f.ok);
+        (void)f.window(onOutput(f, 1).front(), 1);
+        (void)f.window(onOutput(f, 0).front(), 0);
+        (void)f.window(onOutput(f, 1).back(), 1);
+        QVERIFY(store.saveSession(f.comp, QStringLiteral("outputs")));
+    }
+    // The windows open in the same order, so each one gets the id that the session has for it. One more workspace on
+    // the first output moves the numbers.
+    RowFixture f(2, config);
+    QVERIFY(f.ok);
+    QVERIFY(f.comp.setWorkspacePinned(f.comp.createWorkspace("Extra", f.comp.outputs().ids()[0]), true));
+    const ViewId one = f.window(onOutput(f, 1).front(), 1);
+    (void)f.window(onOutput(f, 0).front(), 0);
+    const ViewId two = f.window(onOutput(f, 1).front(), 1);
+    const auto restored = store.restoreSession(f.comp, QStringLiteral("outputs"));
+    QVERIFY2(restored.ok, qPrintable(restored.error));
+    QCOMPARE(restored.matchedWindows, 3);
+    const OutputId right = f.comp.outputs().ids()[1];
+    QCOMPARE(f.comp.views().hot(one)->output, right);
+    QCOMPARE(f.comp.views().hot(two)->output, right);
+    QCOMPARE(f.comp.workspaces().hot(f.comp.views().hot(two)->workspace)->output, right);
+}
+
+/// A restore puts each window where it was, and it adds no workspace that nobody asked for.
+void TestPhase14Workspaces::sessionRestoreKeepsTheRow()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProjectSessionStore store(dir.path());
+    const WorkspaceConfig config{.dynamic = false, .count = 4};
+    {
+        RowFixture f(1, config);
+        QVERIFY(f.ok);
+        (void)f.window(f.row()[2]);
+        QVERIFY(store.saveSession(f.comp, QStringLiteral("row")));
+    }
+    RowFixture f(1, config);
+    QVERIFY(f.ok);
+    const WorkspaceId third = f.row()[2];
+    const ViewId window = f.window(f.row()[0]);
+    QVERIFY(f.comp.setViewSticky(window, true));
+    QVERIFY(store.restoreSession(f.comp, QStringLiteral("row")).ok);
+    QVERIFY(!f.comp.views().hot(window)->sticky);
+    QCOMPARE(f.comp.views().hot(window)->workspace, third);
+    QCOMPARE(f.row().size(), std::size_t{4});
+
+    // One live workspace belongs to the user now, so one new one comes, and only once.
+    QVERIFY(f.comp.setWorkspaceName(f.row()[1], "Mine"));
+    QVERIFY(store.restoreSession(f.comp, QStringLiteral("row")).ok);
+    QCOMPARE(f.row().size(), std::size_t{5});
+    QVERIFY(store.restoreSession(f.comp, QStringLiteral("row")).ok);
+    QCOMPARE(f.row().size(), std::size_t{5});
+}
+
+/// An empty workspace with settings stays while the removal would delete them.
+void TestPhase14Workspaces::smallerCountKeepsWorkspacesWithSettings()
+{
+    WorkspaceConfig config{.dynamic = false, .count = 4};
+    RowFixture f(1, config);
+    QVERIFY(f.ok);
+    const std::vector<WorkspaceId> row = f.row();
+    WorkspaceId withSettings = row[2];
+    PlacementObserver observer;
+    observer.userData = &withSettings;
+    observer.workspaceHasSettings = [](void* data, WorkspaceId id) {
+        return id == *static_cast<WorkspaceId*>(data);
+    };
+    f.comp.setPlacementObserver(observer);
+    (void)f.window(row[3]);
+    config.count = 1;
+    f.comp.setWorkspaceConfig(config);
+    QCOMPARE(f.row(), (std::vector<WorkspaceId>{row[0], row[2], row[3]}));
+    f.comp.setPlacementObserver({});
+}
+
+/// A configured name goes to the main output, and a request for an empty workspace never gives one in use.
+void TestPhase14Workspaces::newWorkspacesGoWhereTheyBelong()
+{
+    WorkspaceConfig config{.mode = WorkspaceSwitchMode::PerOutput, .dynamic = true};
+    RowFixture f(2, config);
+    QVERIFY(f.ok);
+    const OutputId main = f.comp.primaryOutput();
+    QCOMPARE(main, f.comp.outputs().ids()[0]);
+    f.comp.focusView(f.window(f.comp.activeWorkspaceForOutput(f.comp.outputs().ids()[1]), 1));
+    config.names = {"Mail"};
+    f.comp.setWorkspaceConfig(config);
+    const auto& order = f.comp.orderedWorkspaces();
+    const auto mail = std::find_if(order.begin(), order.end(), [&](WorkspaceId wid) {
+        return f.comp.workspaces().cold(wid)->name == "Mail";
+    });
+    QVERIFY(mail != order.end());
+    QCOMPARE(f.comp.workspaces().hot(*mail)->output, main);
+
+    // The row does not settle while the cube shows.
+    RowFixture g(1, WorkspaceConfig{.dynamic = true});
+    QVERIFY(g.ok);
+    (void)g.window(g.comp.activeWorkspace());
+    const WorkspaceId spare = g.comp.spareWorkspace({});
+    QCOMPARE(spare, g.row().back());
+    g.comp.setWorkspaceCube(true);
+    (void)g.window(spare);
+    const WorkspaceId next = g.comp.spareWorkspace({});
+    QVERIFY(next != spare);
+    QVERIFY(g.comp.setWorkspaceName(next, "Mail"));
+    QVERIFY(g.comp.spareWorkspace({}) != next);
+    g.comp.setWorkspaceCube(false);
+}
+
+/// Each saved workspace gets a live workspace of its own, whatever names and numbers the live ones have.
+void TestPhase14Workspaces::sessionRestoreKeepsWorkspacesApart()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProjectSessionStore store(dir.path());
+    {
+        // Saved: an unnamed workspace with a window, "web" with a window, "mail".
+        RowFixture f(1, WorkspaceConfig{.dynamic = true});
+        QVERIFY(f.ok);
+        (void)f.window(f.comp.activeWorkspace());
+        const WorkspaceId web = f.row().back();
+        QVERIFY(f.comp.setWorkspaceName(web, "web"));
+        (void)f.window(web);
+        QVERIFY(f.comp.setWorkspaceName(f.row().back(), "mail"));
+        QVERIFY(store.saveSession(f.comp, QStringLiteral("apart")));
+    }
+    // Live: "web" has the number of the unnamed one, and it has both windows.
+    RowFixture f(1, WorkspaceConfig{.dynamic = true});
+    QVERIFY(f.ok);
+    const WorkspaceId web = f.comp.activeWorkspace();
+    QVERIFY(f.comp.setWorkspaceName(web, "web"));
+    const ViewId a = f.window(web);
+    const ViewId b = f.window(web);
+    QVERIFY(store.restoreSession(f.comp, QStringLiteral("apart")).ok);
+    QCOMPARE(f.comp.views().hot(b)->workspace, web);
+    const WorkspaceId other = f.comp.views().hot(a)->workspace;
+    QVERIFY(other != web);
+    QVERIFY(f.comp.workspaces().cold(other)->name.empty());
+    int mails = 0;
+    for (const WorkspaceId wid : f.row()) {
+        mails += f.comp.workspaces().cold(wid)->name == "mail" ? 1 : 0;
+    }
+    QCOMPARE(mails, 1);
+}
+
+void TestPhase14Workspaces::dynamicWorkspacesOfEachOutput()
+{
+    RowFixture f(2, WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput, .dynamic = true});
+    QVERIFY(f.ok);
+    const OutputId dp1 = f.comp.outputs().ids()[0];
+    const OutputId dp2 = f.comp.outputs().ids()[1];
+    const auto count = [&](OutputId output) {
+        int n = 0;
+        for (const WorkspaceId wid : f.row()) {
+            n += f.comp.workspaces().hot(wid)->output == output ? 1 : 0;
+        }
+        return n;
+    };
+    QCOMPARE(count(dp1), 1);
+    QCOMPARE(count(dp2), 1);
+    (void)f.window(f.comp.activeWorkspaceForOutput(dp2), 1);
+    QCOMPARE(count(dp1), 1);
+    QCOMPARE(count(dp2), 2);
+}
+
+void TestPhase14Workspaces::fixedCountAndConfiguredNames()
+{
+    WorkspaceConfig config{.dynamic = false, .count = 3};
+    RowFixture f(1, config);
+    QVERIFY(f.ok);
+    QCOMPARE(f.row().size(), std::size_t{3});
+
+    // The step after the last one stops, or goes to the first one when the user wants that.
+    QVERIFY(f.comp.activateWorkspace(f.row()[2]));
+    QVERIFY(!f.comp.stepWorkspace(WorkspaceDirection::Right));
+    config.wrap = true;
+    f.comp.setWorkspaceConfig(config);
+    QVERIFY(f.comp.stepWorkspace(WorkspaceDirection::Right));
+    QCOMPARE(f.comp.activeWorkspace(), f.row()[0]);
+
+    // A smaller count removes the empty ones only.
+    const WorkspaceId busy = f.row()[2];
+    (void)f.window(busy);
+    config.count = 1;
+    f.comp.setWorkspaceConfig(config);
+    QCOMPARE(f.row(), (std::vector<WorkspaceId>{f.comp.activeWorkspace(), busy}));
+
+    // The names are at the start, in the order of the list.
+    config.dynamic = true;
+    config.names = {"Code", "Web"};
+    f.comp.setWorkspaceConfig(config);
+    const auto names = [&]() {
+        QStringList out;
+        for (const WorkspaceId wid : f.row()) {
+            out.append(QString::fromStdString(f.comp.workspaces().cold(wid)->name));
+        }
+        return out;
+    };
+    QCOMPARE(names().mid(0, 2), (QStringList{QStringLiteral("Code"), QStringLiteral("Web")}));
+    const WorkspaceId code = f.row()[0];
+
+    // A new order moves them, a new name stays on its workspace, and a name that goes frees its workspace.
+    config.names = {"Web", "Code"};
+    f.comp.setWorkspaceConfig(config);
+    QCOMPARE(f.row()[1], code);
+    config.names = {"Web", "Editor"};
+    f.comp.setWorkspaceConfig(config);
+    QCOMPARE(f.row()[1], code);
+    QCOMPARE(names().at(1), QStringLiteral("Editor"));
+    config.names.clear();
+    f.comp.setWorkspaceConfig(config);
+    QCOMPARE(names().filter(QRegularExpression(QStringLiteral("."))), QStringList());
+}
+
+void TestPhase14Workspaces::overviewIsOneRow()
+{
+    const RectI output{0, 0, 1920, 1080};
+    std::vector<WorkspaceId> ids;
+    std::vector<WorkspaceStreamTile> tiles;
+    for (std::uint64_t i = 1; i <= 24; ++i) {
+        ids.push_back(WorkspaceId{i});
+        WorkspaceStreamState::computeOverviewLayout(ids, ids.front(), output, output, tiles, ids.back());
+        QCOMPARE(tiles.size(), ids.size());
+        for (std::size_t k = 0; k < tiles.size(); ++k) {
+            QCOMPARE(tiles[k].dstRect.y, tiles[0].dstRect.y);
+            QVERIFY(k == 0 || tiles[k].dstRect.x >= tiles[k - 1].dstRect.x + tiles[k - 1].dstRect.width);
+        }
+        // The selected one is always in view.
+        QVERIFY(output.contains(tiles.back().dstRect.x, tiles.back().dstRect.y));
+        QVERIFY(tiles.back().dstRect.x + tiles.back().dstRect.width <= output.width);
+    }
+    // A long row scrolls back to its start.
+    WorkspaceStreamState::computeOverviewLayout(ids, ids.back(), output, output, tiles, ids.front());
+    QVERIFY(tiles.front().dstRect.x >= 0);
+    QVERIFY(tiles.back().dstRect.x > output.width);
 }
 
 void TestPhase14Workspaces::mixedPerWorkspaceLayoutModesAndBinds()

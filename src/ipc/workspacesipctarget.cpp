@@ -199,8 +199,8 @@ QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
         {QStringLiteral("number"), static_cast<int>(wh->number)},
         {QStringLiteral("name"), toQString(wc->name)},
         {QStringLiteral("output"), outputName},
-        {QStringLiteral("row"), static_cast<int>(wh->row)},
-        {QStringLiteral("column"), static_cast<int>(wh->column)},
+        {QStringLiteral("index"), static_cast<int>(wh->index)},
+        {QStringLiteral("pinned"), wh->pinned},
         {QStringLiteral("active"), wh->active},
         {QStringLiteral("layoutMode"), toQString(workspaceLayoutModeName(runningLayoutMode(id)))},
         {QStringLiteral("layoutScriptId"), toQString(wc->layoutScriptId)},
@@ -220,17 +220,23 @@ QVariantList WorkspacesIpcTarget::list()
     return result;
 }
 
-QVariantMap WorkspacesIpcTarget::grid()
+QVariantMap WorkspacesIpcTarget::settings()
 {
     if (!m_compositor) {
         return {};
     }
-    const WorkspaceGridConfig cfg = m_compositor->workspaceGridConfig();
+    const WorkspaceConfig& cfg = m_compositor->workspaceConfig();
+    QStringList names;
+    for (const std::string& name : cfg.names) {
+        names.append(toQString(name));
+    }
     return QVariantMap{
         {QStringLiteral("mode"),
          cfg.mode == WorkspaceSwitchMode::PerOutput ? QStringLiteral("per-output") : QStringLiteral("global")},
-        {QStringLiteral("rows"), static_cast<int>(cfg.rows)},
-        {QStringLiteral("columns"), static_cast<int>(cfg.columns)},
+        {QStringLiteral("dynamic"), cfg.dynamic},
+        {QStringLiteral("count"), static_cast<int>(cfg.count)},
+        {QStringLiteral("wrap"), cfg.wrap},
+        {QStringLiteral("names"), names},
     };
 }
 
@@ -253,18 +259,28 @@ bool WorkspacesIpcTarget::setMode(const QString& mode)
     return false;
 }
 
-bool WorkspacesIpcTarget::setGrid(int rows, int columns)
+bool WorkspacesIpcTarget::rename(const QString& workspace, const QString& name)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
+    const WorkspaceId wid = resolveWorkspace(workspace);
+    if (!m_compositor || !wid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown workspace: %1").arg(workspace));
         return false;
     }
-    if (rows < 1 || columns < 0) {
-        sendErrorReply(QStringLiteral("Grid rows must be >= 1 and columns must be >= 0"));
+    if (!m_compositor->setWorkspaceName(wid, name.trimmed().toStdString())) {
+        sendErrorReply(QStringLiteral("The name is longer than %1 bytes").arg(WorkspaceConfig::kMaxNameBytes));
         return false;
     }
-    m_compositor->setWorkspaceGrid(static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns));
     return true;
+}
+
+bool WorkspacesIpcTarget::setPinned(const QString& workspace, bool pinned)
+{
+    const WorkspaceId wid = resolveWorkspace(workspace);
+    if (!m_compositor || !wid.isValid()) {
+        sendErrorReply(QStringLiteral("Unknown workspace: %1").arg(workspace));
+        return false;
+    }
+    return m_compositor->setWorkspacePinned(wid, pinned);
 }
 
 bool WorkspacesIpcTarget::activate(const QString& workspace)
@@ -318,14 +334,7 @@ bool WorkspacesIpcTarget::activateDirection(const QString& direction, const QStr
 
 QVariantMap WorkspacesIpcTarget::create(const QString& name)
 {
-    if (!m_compositor) {
-        sendErrorReply(QStringLiteral("Compositor is unavailable"));
-        return {};
-    }
-    const QByteArray utf8 = name.toUtf8();
-    const WorkspaceId wid =
-        m_compositor->createWorkspace(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
-    return describeWorkspace(wid);
+    return createOnOutput(name, QString());
 }
 
 QVariantMap WorkspacesIpcTarget::createOnOutput(const QString& name, const QString& output)
@@ -339,10 +348,16 @@ QVariantMap WorkspacesIpcTarget::createOnOutput(const QString& name, const QStri
         sendErrorReply(QStringLiteral("Unknown output: %1").arg(output));
         return {};
     }
-    const QByteArray utf8 = name.toUtf8();
-    const WorkspaceId wid =
-        m_compositor->createWorkspace(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), oid);
-    return describeWorkspace(wid);
+    const std::string text = name.trimmed().toStdString();
+    if (text.size() > WorkspaceConfig::kMaxNameBytes) {
+        sendErrorReply(QStringLiteral("The name is longer than %1 bytes").arg(WorkspaceConfig::kMaxNameBytes));
+        return {};
+    }
+    if (text.empty() && m_compositor->workspaceConfig().dynamic) {
+        // The row always has one empty workspace at its end, and a second one goes away at once.
+        return describeWorkspace(m_compositor->spareWorkspace(oid));
+    }
+    return describeWorkspace(m_compositor->createWorkspace(text, oid));
 }
 
 bool WorkspacesIpcTarget::remove(const QString& workspace)

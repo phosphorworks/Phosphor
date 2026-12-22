@@ -3300,10 +3300,9 @@ void TestPhase9ScanoutInput::gesturesHotCornersScreencastPrivacyAndDirectScanout
     spec.scale = 1.0;
     QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p9-tier2c"));
 
-    WorkspaceGridConfig grid{};
-    grid.rows = 1;
-    grid.columns = 3;
-    comp.setWorkspaceGridConfig(grid);
+    WorkspaceConfig config{};
+    config.wrap = true;
+    comp.setWorkspaceConfig(config);
     (void)comp.createWorkspace("ws-2");
     (void)comp.createWorkspace("ws-3");
     const WorkspaceId ws0 = comp.activeWorkspace();

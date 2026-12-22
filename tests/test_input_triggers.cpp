@@ -632,10 +632,9 @@ void TestInputTriggers::touchpadSwipeAndPinchGestures()
         comp.shutdown();
     });
 
-    WorkspaceGridConfig grid{};
-    grid.rows = 1;
-    grid.columns = 3;
-    comp.setWorkspaceGridConfig(grid);
+    WorkspaceConfig config{};
+    config.wrap = true;
+    comp.setWorkspaceConfig(config);
     const WorkspaceId ws1 = comp.activeWorkspace();
     const WorkspaceId ws2 = comp.createWorkspace("ws-2");
     const WorkspaceId ws3 = comp.createWorkspace("ws-3");
@@ -949,10 +948,9 @@ void TestInputTriggers::hotCornersMultiOutputHysteresisAndSuppression()
         comp.shutdown();
     });
 
-    WorkspaceGridConfig grid{};
-    grid.rows = 1;
-    grid.columns = 3;
-    comp.setWorkspaceGridConfig(grid);
+    WorkspaceConfig config{};
+    config.wrap = true;
+    comp.setWorkspaceConfig(config);
     (void)comp.createWorkspace("ws-2");
     (void)comp.createWorkspace("ws-3");
 

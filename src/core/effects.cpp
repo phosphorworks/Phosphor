@@ -850,31 +850,16 @@ bool WorkspaceStreamState::stepOverview(std::uint64_t nowNs) noexcept
     return applyOverviewProgress(val, true);
 }
 
-void WorkspaceStreamState::computeOverviewGridDimensions(std::size_t count, std::uint32_t gridRows,
-                                                         std::uint32_t gridCols, std::size_t& outRows,
-                                                         std::size_t& outCols) noexcept
-{
-    if (count == 0) {
-        outRows = 0;
-        outCols = 0;
-        return;
-    }
-    if (gridCols > 0) {
-        outCols = std::max<std::size_t>(1, gridCols);
-        outRows = std::max<std::size_t>(gridRows > 0 ? gridRows : 1, (count + outCols - 1) / outCols);
-    } else if (gridRows > 1) {
-        outRows = gridRows;
-        outCols = std::max<std::size_t>(1, (count + outRows - 1) / outRows);
-    } else {
-        outCols = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(count)))));
-        outRows = (count + outCols - 1) / outCols;
-    }
-}
+namespace {
+
+/// A smaller tile shows nothing that a user can tell apart, so a longer row scrolls.
+constexpr double kMinOverviewZoom = 0.14;
+
+} // namespace
 
 void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
                                                  const RectI& outputBounds, const RectI& layoutArea,
-                                                 std::vector<WorkspaceStreamTile>& outTiles, std::uint32_t gridRows,
-                                                 std::uint32_t gridCols)
+                                                 std::vector<WorkspaceStreamTile>& outTiles, WorkspaceId focusWorkspace)
 {
     outTiles.clear();
     if (workspaces.empty() || outputBounds.isEmpty()) {
@@ -882,41 +867,47 @@ void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> wo
     }
     const RectI area =
         (!layoutArea.isEmpty() && outputBounds.intersected(layoutArea) == layoutArea) ? layoutArea : outputBounds;
-    const std::size_t count = workspaces.size();
-    std::size_t cols = 1;
-    std::size_t rows = 1;
-    computeOverviewGridDimensions(count, gridRows, gridCols, rows, cols);
+    const auto count = static_cast<std::int32_t>(std::min<std::size_t>(workspaces.size(), 1024));
 
     // The gap follows the output, so a panel that reserves space does not change it.
     const std::int32_t pad = std::clamp<std::int32_t>(std::min(outputBounds.width, outputBounds.height) / 30, 12, 48);
-    const std::int32_t availW = std::max<std::int32_t>(1, area.width - pad * static_cast<std::int32_t>(cols + 1));
-    const std::int32_t availH = std::max<std::int32_t>(1, area.height - pad * static_cast<std::int32_t>(rows + 1));
-    const double scaleX =
-        static_cast<double>(availW) / (static_cast<double>(cols) * static_cast<double>(outputBounds.width));
-    const double scaleY =
-        static_cast<double>(availH) / (static_cast<double>(rows) * static_cast<double>(outputBounds.height));
-    const float zoom = static_cast<float>(std::clamp(std::min(scaleX, scaleY), 0.10, 0.85));
+    const std::int32_t availW = std::max<std::int32_t>(1, area.width - pad * (count + 1));
+    const std::int32_t availH = std::max<std::int32_t>(1, area.height - pad * 2);
+    const double scaleX = static_cast<double>(availW) / (static_cast<double>(count) * outputBounds.width);
+    const double scaleY = static_cast<double>(availH) / static_cast<double>(outputBounds.height);
+    const double zoom = std::clamp(std::min(scaleX, scaleY), kMinOverviewZoom, 0.85);
 
-    const std::int32_t tileW = std::max<std::int32_t>(
-        1, static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.width) * zoom)));
-    const std::int32_t tileH = std::max<std::int32_t>(
-        1, static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.height) * zoom)));
-    const std::int32_t gridW = static_cast<std::int32_t>(cols) * tileW + static_cast<std::int32_t>(cols - 1) * pad;
-    const std::int32_t gridH = static_cast<std::int32_t>(rows) * tileH + static_cast<std::int32_t>(rows - 1) * pad;
-    const std::int32_t startX = area.x + (area.width - gridW) / 2;
-    const std::int32_t startY = area.y + (area.height - gridH) / 2;
+    const std::int32_t tileW =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(outputBounds.width * zoom)));
+    const std::int32_t tileH =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(outputBounds.height * zoom)));
+    const std::int32_t rowW = count * tileW + (count - 1) * pad;
+    std::int32_t startX = area.x + (area.width - rowW) / 2;
+    if (rowW + 2 * pad > area.width + count) {
+        std::int32_t focus = 0;
+        for (std::int32_t i = 0; i < count; ++i) {
+            const WorkspaceId wid = workspaces[static_cast<std::size_t>(i)];
+            if (wid == focusWorkspace) {
+                focus = i;
+                break;
+            }
+            if (wid == activeWorkspace) {
+                focus = i;
+            }
+        }
+        const std::int32_t centered = area.x + (area.width - tileW) / 2 - focus * (tileW + pad);
+        startX = std::clamp(centered, area.x + area.width - pad - rowW, area.x + pad);
+    }
+    const std::int32_t startY = area.y + (area.height - tileH) / 2;
 
-    outTiles.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const std::size_t r = i / cols;
-        const std::size_t c = i % cols;
+    outTiles.reserve(static_cast<std::size_t>(count));
+    for (std::int32_t i = 0; i < count; ++i) {
         WorkspaceStreamTile tile;
-        tile.workspace = workspaces[i];
-        tile.dstRect = RectI{startX + static_cast<std::int32_t>(c) * (tileW + pad),
-                             startY + static_cast<std::int32_t>(r) * (tileH + pad), tileW, tileH};
-        tile.zoomScale = zoom;
+        tile.workspace = workspaces[static_cast<std::size_t>(i)];
+        tile.dstRect = RectI{startX + i * (tileW + pad), startY, tileW, tileH};
+        tile.zoomScale = static_cast<float>(zoom);
         tile.offscreenTargetId = static_cast<std::uint32_t>(i + 1);
-        tile.active = (workspaces[i] == activeWorkspace);
+        tile.active = (tile.workspace == activeWorkspace);
         outTiles.push_back(tile);
     }
 }
@@ -958,7 +949,8 @@ void WorkspaceStreamState::interpolateOverviewTiles(std::vector<WorkspaceStreamT
         const auto nh = std::max<std::int32_t>(
             1, static_cast<std::int32_t>(std::lround(static_cast<double>(tile.dstRect.height) * scaleRatioY)));
         tile.dstRect = RectI{nx, ny, nw, nh};
-        tile.zoomScale = std::clamp(static_cast<float>(static_cast<double>(tile.zoomScale) * scaleRatioX), 0.10f, 1.0f);
+        tile.zoomScale = std::clamp(static_cast<float>(static_cast<double>(tile.zoomScale) * scaleRatioX),
+                                    static_cast<float>(kMinOverviewZoom), 1.0f);
     }
 }
 
@@ -970,19 +962,13 @@ void WorkspaceStreamState::computeSwitchSlideLayout(const RectI& outputBounds,
         return;
     }
     const float t = std::clamp(progress, 0.0f, 1.0f);
-    std::int32_t dirX = (slideDeltaX > 0) ? 1 : ((slideDeltaX < 0) ? -1 : 0);
-    const std::int32_t dirY = (slideDeltaY > 0) ? 1 : ((slideDeltaY < 0) ? -1 : 0);
-    if (dirX == 0 && dirY == 0) {
-        dirX = (slideDirection >= 0) ? 1 : -1;
-    }
-    const auto shiftX = static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.width) * t));
-    const auto shiftY = static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.height) * t));
+    const std::int32_t dir = (slideDirection >= 0) ? 1 : -1;
+    const auto shift = static_cast<std::int32_t>(std::lround(static_cast<double>(outputBounds.width) * t));
 
     if (fromWorkspace.isValid()) {
         WorkspaceStreamTile fromTile;
         fromTile.workspace = fromWorkspace;
-        fromTile.dstRect = RectI{outputBounds.x - dirX * shiftX, outputBounds.y - dirY * shiftY, outputBounds.width,
-                                 outputBounds.height};
+        fromTile.dstRect = outputBounds.translated(-dir * shift, 0);
         fromTile.zoomScale = 1.0f;
         fromTile.offscreenTargetId = 1;
         fromTile.active = false;
@@ -991,9 +977,7 @@ void WorkspaceStreamState::computeSwitchSlideLayout(const RectI& outputBounds,
     if (toWorkspace.isValid()) {
         WorkspaceStreamTile toTile;
         toTile.workspace = toWorkspace;
-        toTile.dstRect =
-            RectI{outputBounds.x + dirX * (outputBounds.width - shiftX),
-                  outputBounds.y + dirY * (outputBounds.height - shiftY), outputBounds.width, outputBounds.height};
+        toTile.dstRect = outputBounds.translated(dir * (outputBounds.width - shift), 0);
         toTile.zoomScale = 1.0f;
         toTile.offscreenTargetId = 2;
         toTile.active = true;

@@ -762,6 +762,96 @@ SettingsFlickable {
                 }
 
                 SettingsRow {
+                    visible: !root.controller.tabletRelativeMode
+                    title: PhosphorI18n.i18n("Tablet area: left edge")
+                    description: PhosphorI18n.i18n("The part of the tablet that covers the screen.")
+                    searchAnchor: "tabletArea"
+
+                    SettingsSpinBox {
+                        id: areaXSpin
+
+                        from: 0
+                        to: 90
+                        stepSize: 5
+                        unitText: "%"
+                        accessibleName: PhosphorI18n.i18n("Tablet area: left edge")
+                        onValueModified: newValue => root.controller.tabletAreaX = newValue
+
+                        Binding on value {
+                            value: root.controller.tabletAreaX
+                            when: !areaXSpin.editing
+                            restoreMode: Binding.RestoreNone
+                        }
+                    }
+                }
+
+                SettingsRow {
+                    visible: !root.controller.tabletRelativeMode
+                    title: PhosphorI18n.i18n("Tablet area: top edge")
+
+                    SettingsSpinBox {
+                        id: areaYSpin
+
+                        from: 0
+                        to: 90
+                        stepSize: 5
+                        unitText: "%"
+                        accessibleName: PhosphorI18n.i18n("Tablet area: top edge")
+                        onValueModified: newValue => root.controller.tabletAreaY = newValue
+
+                        Binding on value {
+                            value: root.controller.tabletAreaY
+                            when: !areaYSpin.editing
+                            restoreMode: Binding.RestoreNone
+                        }
+                    }
+                }
+
+                SettingsRow {
+                    visible: !root.controller.tabletRelativeMode
+                    title: PhosphorI18n.i18n("Tablet area: width")
+
+                    SettingsSpinBox {
+                        id: areaWidthSpin
+
+                        from: 10
+                        to: 100 - root.controller.tabletAreaX
+                        stepSize: 5
+                        unitText: "%"
+                        accessibleName: PhosphorI18n.i18n("Tablet area: width")
+                        onValueModified: newValue => root.controller.tabletAreaWidth = newValue
+
+                        Binding on value {
+                            value: root.controller.tabletAreaWidth
+                            when: !areaWidthSpin.editing
+                            restoreMode: Binding.RestoreNone
+                        }
+                    }
+                }
+
+                SettingsRow {
+                    visible: !root.controller.tabletRelativeMode
+                    title: PhosphorI18n.i18n("Tablet area: height")
+
+                    SettingsSpinBox {
+                        id: areaHeightSpin
+
+                        from: 10
+                        to: 100 - root.controller.tabletAreaY
+                        stepSize: 5
+                        unitText: "%"
+                        accessibleName: PhosphorI18n.i18n("Tablet area: height")
+                        onValueModified: newValue => root.controller.tabletAreaHeight = newValue
+
+                        Binding on value {
+                            value: root.controller.tabletAreaHeight
+                            when: !areaHeightSpin.editing
+                            restoreMode: Binding.RestoreNone
+                        }
+                    }
+                }
+
+                SettingsRow {
                     title: PhosphorI18n.i18n("Tablet pressure gamma")
                     description: PhosphorI18n.i18n("Curve exponent applied to stylus pressure (100% is linear).")
 

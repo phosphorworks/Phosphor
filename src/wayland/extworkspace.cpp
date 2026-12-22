@@ -278,14 +278,10 @@ void ExtWorkspaceGlobal::syncManager(ManagerBinding& mgr)
 
     // 4. Create/update handles for all live workspaces in display order.
     const auto& ordered = m_compositor->orderedWorkspaces();
-    bool is2D = (m_compositor->workspaceGridRows() > 1);
     const bool canAssign = (perOutput && desiredGroups.size() > 1);
     std::unordered_map<OutputId, std::size_t> countByOutput;
     for (const WorkspaceId wsId : ordered) {
         if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(wsId)) {
-            if (wh->row > 0) {
-                is2D = true;
-            }
             ++countByOutput[perOutput ? wh->output : OutputId{}];
         }
     }
@@ -389,21 +385,14 @@ void ExtWorkspaceGlobal::syncManager(ManagerBinding& mgr)
             const std::string stableId = !wc->uuid.empty() ? wc->uuid : ("ws-" + std::to_string(wh->number));
             ext_workspace_handle_v1_send_id(wres, stableId.c_str());
         }
-        ext_workspace_handle_v1_send_name(wres, wc->name.c_str());
+        // The protocol has no way to say that a workspace has no name, so it gets its number.
+        const std::string shownName = wc->name.empty() ? std::to_string(wh->number) : wc->name;
+        ext_workspace_handle_v1_send_name(wres, shownName.c_str());
 
         wl_array coords;
         wl_array_init(&coords);
-        if (is2D) {
-            if (auto* xElem = static_cast<std::uint32_t*>(wl_array_add(&coords, sizeof(std::uint32_t)))) {
-                *xElem = wh->column;
-            }
-            if (auto* yElem = static_cast<std::uint32_t*>(wl_array_add(&coords, sizeof(std::uint32_t)))) {
-                *yElem = wh->row;
-            }
-        } else {
-            if (auto* elem = static_cast<std::uint32_t*>(wl_array_add(&coords, sizeof(std::uint32_t)))) {
-                *elem = wh->column;
-            }
+        if (auto* elem = static_cast<std::uint32_t*>(wl_array_add(&coords, sizeof(std::uint32_t)))) {
+            *elem = wh->index;
         }
         ext_workspace_handle_v1_send_coordinates(wres, &coords);
         wl_array_release(&coords);
@@ -416,7 +405,7 @@ void ExtWorkspaceGlobal::syncManager(ManagerBinding& mgr)
 
         const std::size_t groupSize = countByOutput[perOutput ? wh->output : OutputId{}];
         std::uint32_t caps = EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE;
-        if (groupSize > 1) {
+        if (groupSize > 1 && !m_compositor->isConfiguredWorkspace(wsId)) {
             caps |= EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE;
         }
         if (canAssign) {

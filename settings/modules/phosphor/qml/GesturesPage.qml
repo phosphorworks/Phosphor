@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import QtQuick
+import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.phosphor.control
@@ -29,6 +30,33 @@ SettingsFlickable {
         {
             text: PhosphorI18n.i18n("Pan scrolling strip"),
             value: "scrolling-pan"
+        }
+    ]
+
+    readonly property var gestureModel: [
+        {
+            text: PhosphorI18n.i18n("Pinch in"),
+            value: "pinch:in"
+        },
+        {
+            text: PhosphorI18n.i18n("Pinch out"),
+            value: "pinch:out"
+        },
+        {
+            text: PhosphorI18n.i18n("Swipe left"),
+            value: "swipe:left"
+        },
+        {
+            text: PhosphorI18n.i18n("Swipe right"),
+            value: "swipe:right"
+        },
+        {
+            text: PhosphorI18n.i18n("Swipe up"),
+            value: "swipe:up"
+        },
+        {
+            text: PhosphorI18n.i18n("Swipe down"),
+            value: "swipe:down"
         }
     ]
 
@@ -177,6 +205,90 @@ SettingsFlickable {
                         checked: root.controller.invertVertical
                         accessibleName: PhosphorI18n.i18n("Invert vertical swipe")
                         onToggled: newValue => root.controller.invertVertical = newValue
+                    }
+                }
+            }
+        }
+
+        SettingsCard {
+            Layout.fillWidth: true
+            headerText: PhosphorI18n.i18n("Actions for more gestures")
+            searchAnchor: "gestureBindings"
+
+            contentItem: ColumnLayout {
+                spacing: Kirigami.Units.smallSpacing
+
+                Repeater {
+                    model: root.controller.bindings
+
+                    delegate: SettingsRow {
+                        id: gestureRow
+
+                        required property int index
+                        required property var modelData
+
+                        title: modelData.text.length > 0 ? modelData.text : modelData.gesture
+                        description: modelData.target
+
+                        QQC2.Button {
+                            text: PhosphorI18n.i18n("Remove")
+                            icon.name: "list-remove"
+                            Accessible.name: PhosphorI18n.i18n("Remove the action of %1", gestureRow.title)
+                            onClicked: {
+                                root.holdContentHeight();
+                                root.controller.removeBinding(gestureRow.index);
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Kirigami.Units.largeSpacing
+                    Layout.rightMargin: Kirigami.Units.largeSpacing
+                    spacing: Kirigami.Units.smallSpacing
+
+                    WideComboBox {
+                        id: gestureWay
+
+                        Layout.fillWidth: true
+                        Accessible.name: PhosphorI18n.i18n("Gesture")
+                        textRole: "text"
+                        valueRole: "value"
+                        model: root.gestureModel
+                    }
+
+                    SettingsSpinBox {
+                        id: gestureFingers
+
+                        // The input library reports two fingers that move together as scrolling, not as a swipe.
+                        from: String(gestureWay.currentValue).startsWith("swipe") ? 3 : 2
+                        to: 5
+                        value: 4
+                        unitText: PhosphorI18n.i18n("fingers")
+                        accessibleName: PhosphorI18n.i18n("Number of fingers")
+                        onValueModified: newValue => value = newValue
+                    }
+
+                    WideComboBox {
+                        id: gestureAction
+
+                        Layout.fillWidth: true
+                        Accessible.name: PhosphorI18n.i18n("Action of the gesture")
+                        textRole: "text"
+                        valueRole: "value"
+                        model: root.controller.availableActions
+                    }
+
+                    QQC2.Button {
+                        text: PhosphorI18n.i18n("Add")
+                        icon.name: "list-add"
+                        Accessible.name: PhosphorI18n.i18n("Add the gesture")
+                        onClicked: {
+                            root.holdContentHeight();
+                            const way = String(gestureWay.currentValue).split(":");
+                            root.controller.setBinding(way[0] + ":" + gestureFingers.value + ":" + way[1], String(gestureAction.currentValue));
+                        }
                     }
                 }
             }
