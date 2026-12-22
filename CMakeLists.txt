@@ -983,4 +983,7 @@ endif()
 if(BUILD_TESTING)
     enable_testing()
     add_subdirectory(tests)
+    # Last, so that it sees every test. The tests start the buses that they
+    # need, so they have no launcher (tests/CMakeLists.txt).
+    phosphor_check_test_isolation(NO_LAUNCHER)
 endif()
