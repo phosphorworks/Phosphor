@@ -299,6 +299,10 @@ bool PhosphorConfigManager::reload()
 {
     m_lastError.clear();
     PhosphorConfigData next{};
+    if (m_idleTimersOffByDefault) {
+        next.idleLockTimeoutSec = 0;
+        next.idleDpmsTimeoutSec = 0;
+    }
 
     QFile file(m_configPath);
     if (!file.exists()) {
@@ -1368,12 +1372,12 @@ bool PhosphorConfigManager::reload()
         next.lockBeforeSleep = sessObj.value(QLatin1String("lockBeforeSleep")).toBool(true);
     }
     if (sessObj.contains(QLatin1String("idleLockTimeoutSec"))) {
-        next.idleLockTimeoutSec =
-            std::clamp<std::int32_t>(sessObj.value(QLatin1String("idleLockTimeoutSec")).toInt(300), 0, 86400);
+        next.idleLockTimeoutSec = std::clamp<std::int32_t>(
+            sessObj.value(QLatin1String("idleLockTimeoutSec")).toInt(next.idleLockTimeoutSec), 0, 86400);
     }
     if (sessObj.contains(QLatin1String("idleDpmsTimeoutSec"))) {
-        next.idleDpmsTimeoutSec =
-            std::clamp<std::int32_t>(sessObj.value(QLatin1String("idleDpmsTimeoutSec")).toInt(600), 0, 86400);
+        next.idleDpmsTimeoutSec = std::clamp<std::int32_t>(
+            sessObj.value(QLatin1String("idleDpmsTimeoutSec")).toInt(next.idleDpmsTimeoutSec), 0, 86400);
     }
 
     // 6. Effects (Phase 12).

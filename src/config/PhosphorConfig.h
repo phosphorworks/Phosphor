@@ -205,6 +205,13 @@ public:
     /// Record CLI-specified user binds so reload() preserves them alongside config binds.
     void setCliBinds(std::vector<ConfigBindEntry> cliBinds);
 
+    /// When @p off is true, reload() turns the idle lock and idle DPMS timers off unless the config file sets them.
+    /// Test mode uses this: a headless test session has no input that can wake a locked or powered-off output.
+    void setIdleTimersOffByDefault(bool off) noexcept
+    {
+        m_idleTimersOffByDefault = off;
+    }
+
     /// Load or reload the JSON file. Returns true when parsed cleanly (or file absent -> defaults).
     /// Returns false when the file exists but failed validation/parsing (defaults stay active).
     bool reload();
@@ -254,6 +261,7 @@ private:
     QStringList m_loadedSurfacePacks;
     bool m_usingDefaults = true;
     bool m_hasLoadedValidConfig = false;
+    bool m_idleTimersOffByDefault = false;
     QString m_lastError;
     mutable std::set<std::pair<std::uintptr_t, std::uint64_t>> m_fallbackPlacedOutputs;
 };

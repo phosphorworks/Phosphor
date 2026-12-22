@@ -3534,6 +3534,97 @@ private Q_SLOTS:
         QVERIFY(movedFrame.bottom() <= usable1.bottom());
     }
 
+    void testTestModeTurnsIdleTimersOffUnlessTheConfigSetsThem()
+    {
+        // A headless test session has no input that can wake it. A test-mode compositor must not lock the session or
+        // turn its outputs off after the default idle timeouts, or a recording goes black after 10 minutes.
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+        const QString cfgPath = cfgDir.filePath(QStringLiteral("config.json"));
+
+        PhosphorConfigManager normal(cfgPath);
+        QVERIFY(normal.reload());
+        QCOMPARE(normal.data().idleLockTimeoutSec, 300);
+        QCOMPARE(normal.data().idleDpmsTimeoutSec, 600);
+
+        PhosphorConfigManager test(cfgPath);
+        test.setIdleTimersOffByDefault(true);
+        // No config file.
+        QVERIFY(test.reload());
+        QCOMPARE(test.data().idleLockTimeoutSec, 0);
+        QCOMPARE(test.data().idleDpmsTimeoutSec, 0);
+
+        // A config file that does not set the timeouts, such as a seeded demo home.
+        QVERIFY(writeTextFile(cfgPath, "{\n  \"session\": {\n    \"lockBeforeSleep\": false\n  }\n}\n"));
+        QVERIFY(test.reload());
+        QCOMPARE(test.data().idleLockTimeoutSec, 0);
+        QCOMPARE(test.data().idleDpmsTimeoutSec, 0);
+        QVERIFY(normal.reload());
+        QCOMPARE(normal.data().idleLockTimeoutSec, 300);
+        QCOMPARE(normal.data().idleDpmsTimeoutSec, 600);
+
+        // A test of the idle timers sets them in the config file.
+        QVERIFY(writeTextFile(cfgPath,
+                              "{\n  \"session\": {\n    \"idleLockTimeoutSec\": 2,\n"
+                              "    \"idleDpmsTimeoutSec\": 4\n  }\n}\n"));
+        QVERIFY(test.reload());
+        QCOMPARE(test.data().idleLockTimeoutSec, 2);
+        QCOMPARE(test.data().idleDpmsTimeoutSec, 4);
+
+        // Each key falls back on its own.
+        QVERIFY(writeTextFile(cfgPath, "{\n  \"session\": {\n    \"idleDpmsTimeoutSec\": 4\n  }\n}\n"));
+        QVERIFY(test.reload());
+        QCOMPARE(test.data().idleLockTimeoutSec, 0);
+        QCOMPARE(test.data().idleDpmsTimeoutSec, 4);
+
+        // A value that is not a whole number keeps the default of the mode.
+        QVERIFY(writeTextFile(cfgPath,
+                              "{\n  \"session\": {\n    \"idleLockTimeoutSec\": \"300\",\n"
+                              "    \"idleDpmsTimeoutSec\": 1.5\n  }\n}\n"));
+        QVERIFY(test.reload());
+        QCOMPARE(test.data().idleLockTimeoutSec, 0);
+        QCOMPARE(test.data().idleDpmsTimeoutSec, 0);
+        QVERIFY(normal.reload());
+        QCOMPARE(normal.data().idleLockTimeoutSec, 300);
+        QCOMPARE(normal.data().idleDpmsTimeoutSec, 600);
+
+        // An invalid file falls back to the defaults of test mode.
+        PhosphorConfigManager fresh(cfgPath);
+        fresh.setIdleTimersOffByDefault(true);
+        QVERIFY(writeTextFile(cfgPath, "{ not json"));
+        QVERIFY(!fresh.reload());
+        QCOMPARE(fresh.data().idleLockTimeoutSec, 0);
+        QCOMPARE(fresh.data().idleDpmsTimeoutSec, 0);
+
+        // The session manager gets the values that applyTo() passes.
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(320, 200)})));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        SessionManagerOptions opts;
+        opts.exportEnvironment = false;
+        opts.enableAutostart = false;
+        opts.enableStartupCommands = false;
+        opts.connectLogind = false;
+        opts.enableScreenSaverBridge = false;
+        opts.processLauncher = [](const QStringList&, const QProcessEnvironment&, const QString&) {
+            return true;
+        };
+        SessionManager sm(&comp, std::move(opts));
+        QVERIFY(sm.start());
+        auto sessGuard = qScopeGuard([&sm]() {
+            sm.stop();
+        });
+        QCOMPARE(sm.idleLockTimeoutSec(), 300);
+        QCOMPARE(sm.idleDpmsTimeoutSec(), 600);
+        QVERIFY(QFile::remove(cfgPath));
+        QVERIFY(test.reload());
+        test.applyTo(comp, nullptr, &sm);
+        QCOMPARE(sm.idleLockTimeoutSec(), 0);
+        QCOMPARE(sm.idleDpmsTimeoutSec(), 0);
+    }
+
     void testDefaultLockCommandSleepCoordinationIdleInhibitorsAndSessionUnit()
     {
         // 1. Default lockCommand in SessionManagerOptions and PhosphorConfigData is ["lambentctl", "call",

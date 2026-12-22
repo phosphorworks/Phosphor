@@ -57,7 +57,7 @@ warning and keeps the previous valid configuration (or falls back to defaults at
 | `useDefaultBinds` | Boolean controlling whether built-in session keybinds load alongside `binds` | `true` when `binds` is omitted, `false` when `binds` is present |
 | `gestures` | `swipe3Horizontal`, `swipe3Vertical`, `swipe4Horizontal`, `swipe4Vertical`, `swipeDistancePx`, `pinchThreshold`, `invertHorizontal`, `invertVertical`, `bindings`, `dndEdgeWorkspaceSwitch`, `dndEdgeDelayMs`, `hotCorners`, `screenEdges`, `hotCornerDelayMs`, `hotCornerCooldownMs`, `hotCornerBarrierPx` | 3-finger horizontal `scrolling-pan`, 4-finger horizontal `workspace-switch`, 4-finger vertical `overview`, DnD edge switching on (450 ms), hot corners opt-in (`none`) |
 | `xwayland` | `enabled` (startup only), `scaleMode` (`app`, `compositor`, `unscaled`) | `true`, `app` |
-| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s |
+| `session` | `lockCommand`, `lockBeforeSleep`, `idleLockTimeoutSec`, `idleDpmsTimeoutSec` | `["lambentctl", "call", "lock.lock"]`, `true`, 300 s, 600 s (0 and 0 in `--test-mode`) |
 
 Explicit CLI flags override loaded configuration values at startup. `SessionManager` enforces `idleLockTimeoutSec`
 and `idleDpmsTimeoutSec` through internal `ExtIdleGlobal` watchers (0 disables a timer), and `config.list` and
@@ -133,11 +133,15 @@ that changed in the last 500 ms and is not saved yet keeps its new value.
 
 `--test-mode` registers the `test` IPC target for test harnesses: `test.capture`, `test.dump`, `test.setDebugMode`,
 `test.renderNow`, and the recording calls `test.recordStart` and `test.recordStop` (see
-[capture-and-display.md](capture-and-display.md#test-recording)). Test mode also changes two defaults, so that a test
-does not depend on animation timing or touch the user's desktop:
+[capture-and-display.md](capture-and-display.md#test-recording)). Test mode also changes three defaults, so that a
+test does not depend on animation timing or on how long it runs, and does not touch the user's desktop:
 
 - Without a config file, test mode keeps window animations off, also after `config.reload` and placement setting
   changes. Pass `--animations` to keep them on.
+- Test mode turns the idle lock and idle DPMS timers off. A timer stays off unless the config file sets its key,
+  `session.idleLockTimeoutSec` or `session.idleDpmsTimeoutSec`. A headless test session has no input that can wake
+  it. With the normal defaults, it locks after 5 minutes and its outputs stay black after 10 minutes. The Session
+  page of the settings app writes both keys, so applying that page in a test session turns the timers on again.
 - By default, test mode does not publish the placement D-Bus API (`org.phosphor_works.Placement`). A desktop daemon
   can already own that name on the user's session bus. Pass `--session-bus` to publish the API on a private session
   bus, such as the bus of a nested test session. Shells such as Lambent read placement state only over this API.
