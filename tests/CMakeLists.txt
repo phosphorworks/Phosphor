@@ -3,19 +3,21 @@
 
 find_package(Qt6 6.11.0 REQUIRED COMPONENTS Test)
 
+# These tests use the test isolation of phosphor-libs without its private bus.
+# They start the buses that they need. Each test gets its own XDG folders
+# (test-xdg/<test>), HOME (test-home/<test>), and an XDG_DATA_DIRS with only
+# the system mime and vulkan folders, so it reads no installed suite data. A
+# test that reads data names its folders with phosphor_add_test_data_dirs().
+# The root CMakeLists.txt checks the isolation of every test.
+include("${PHOSPHOR_LIBS_CMAKE_DIR}/PhosphorTestIsolation.cmake")
+
 function(phosphor_configure_test_properties target)
-    set(test_env_dir "${CMAKE_BINARY_DIR}/test-env/${target}")
-    file(MAKE_DIRECTORY
-        "${test_env_dir}/home"
-        "${test_env_dir}/config"
-        "${test_env_dir}/cache"
-        "${test_env_dir}/data"
-        "${test_env_dir}/state"
-        "${test_env_dir}/runtime"
-    )
+    phosphor_apply_command_test_isolation(${target})
+    set(test_runtime_dir "${CMAKE_BINARY_DIR}/test-xdg/${target}/runtime")
+    file(MAKE_DIRECTORY "${test_runtime_dir}")
+    set_property(TEST ${target} APPEND PROPERTY ENVIRONMENT "XDG_RUNTIME_DIR=${test_runtime_dir}")
     set_tests_properties(${target} PROPERTIES
         TIMEOUT 60
-        ENVIRONMENT "HOME=${test_env_dir}/home;XDG_CONFIG_HOME=${test_env_dir}/config;XDG_CACHE_HOME=${test_env_dir}/cache;XDG_DATA_HOME=${test_env_dir}/data;XDG_STATE_HOME=${test_env_dir}/state;XDG_RUNTIME_DIR=${test_env_dir}/runtime"
         ENVIRONMENT_MODIFICATION "WAYLAND_DISPLAY=unset:;DBUS_SESSION_BUS_ADDRESS=unset:;QT_QPA_PLATFORM=unset:;DISPLAY=unset:;PHOSPHOR_SOCKET=unset:;PHOSPHOR_VULKAN_VALIDATION=unset:;PHOSPHOR_VKMS_DEVICE=unset:;XDG_VTNR=unset:;SEATD_SOCK=unset:;LIBSEAT_BACKEND=unset:;XKB_DEFAULT_RULES=unset:;XKB_DEFAULT_MODEL=unset:;XKB_DEFAULT_LAYOUT=unset:;XKB_DEFAULT_VARIANT=unset:;XKB_DEFAULT_OPTIONS=unset:;XCURSOR_THEME=unset:;XCURSOR_SIZE=unset:;XCURSOR_PATH=unset:"
     )
 endfunction()
@@ -674,7 +676,7 @@ endif()
 add_test(NAME test_phase11_session COMMAND test_phase11_session)
 phosphor_configure_test_properties(test_phase11_session)
 set_property(TEST test_phase11_session APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase11_session/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase11_session/config"
 )
 set_property(TEST test_phase11_session APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -721,7 +723,7 @@ endif()
 add_test(NAME test_phase12_effects COMMAND test_phase12_effects)
 phosphor_configure_test_properties(test_phase12_effects)
 set_property(TEST test_phase12_effects APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_effects/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_effects/config"
 )
 set_property(TEST test_phase12_effects APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -754,7 +756,7 @@ endif()
 add_test(NAME test_phase12_custom_shaders COMMAND test_phase12_custom_shaders)
 phosphor_configure_test_properties(test_phase12_custom_shaders)
 set_property(TEST test_phase12_custom_shaders APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_custom_shaders/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_custom_shaders/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase12_custom_shaders APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -790,7 +792,7 @@ add_test(NAME test_phase12_animation_packs COMMAND test_phase12_animation_packs)
 phosphor_configure_test_properties(test_phase12_animation_packs)
 set_tests_properties(test_phase12_animation_packs PROPERTIES TIMEOUT 180)
 set_property(TEST test_phase12_animation_packs APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_animation_packs/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_animation_packs/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase12_animation_packs APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -826,7 +828,7 @@ add_test(NAME test_phase12_surface_decorations COMMAND test_phase12_surface_deco
 phosphor_configure_test_properties(test_phase12_surface_decorations)
 set_tests_properties(test_phase12_surface_decorations PROPERTIES TIMEOUT 180)
 set_property(TEST test_phase12_surface_decorations APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_surface_decorations/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_surface_decorations/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase12_surface_decorations APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -862,7 +864,7 @@ add_test(NAME test_phase12_pointer_packs COMMAND test_phase12_pointer_packs)
 phosphor_configure_test_properties(test_phase12_pointer_packs)
 set_tests_properties(test_phase12_pointer_packs PROPERTIES TIMEOUT 180)
 set_property(TEST test_phase12_pointer_packs APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_pointer_packs/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_pointer_packs/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase12_pointer_packs APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -909,7 +911,7 @@ add_test(NAME test_phase12_rules_and_facet_sync COMMAND test_phase12_rules_and_f
 phosphor_configure_test_properties(test_phase12_rules_and_facet_sync)
 set_tests_properties(test_phase12_rules_and_facet_sync PROPERTIES TIMEOUT 180)
 set_property(TEST test_phase12_rules_and_facet_sync APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase12_rules_and_facet_sync/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase12_rules_and_facet_sync/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase12_rules_and_facet_sync APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -975,7 +977,7 @@ endif()
 add_test(NAME test_phase13a_capture_vrr_tearing COMMAND test_phase13a_capture_vrr_tearing)
 phosphor_configure_test_properties(test_phase13a_capture_vrr_tearing)
 set_property(TEST test_phase13a_capture_vrr_tearing APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13a_capture_vrr_tearing/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase13a_capture_vrr_tearing/config"
 )
 set_property(TEST test_phase13a_capture_vrr_tearing APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -1031,7 +1033,7 @@ endif()
 add_test(NAME test_phase13b_hdr_color_yuv COMMAND test_phase13b_hdr_color_yuv)
 phosphor_configure_test_properties(test_phase13b_hdr_color_yuv)
 set_property(TEST test_phase13b_hdr_color_yuv APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13b_hdr_color_yuv/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase13b_hdr_color_yuv/config"
 )
 set_property(TEST test_phase13b_hdr_color_yuv APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -1079,7 +1081,7 @@ endif()
 add_test(NAME test_phase13c_input_method_zoom COMMAND test_phase13c_input_method_zoom)
 phosphor_configure_test_properties(test_phase13c_input_method_zoom)
 set_property(TEST test_phase13c_input_method_zoom APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13c_input_method_zoom/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase13c_input_method_zoom/config"
 )
 set_property(TEST test_phase13c_input_method_zoom APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -1112,7 +1114,7 @@ endif()
 add_test(NAME test_phase13d_scripting COMMAND test_phase13d_scripting)
 phosphor_configure_test_properties(test_phase13d_scripting)
 set_property(TEST test_phase13d_scripting APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13d_scripting/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase13d_scripting/config"
 )
 set_property(TEST test_phase13d_scripting APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -1141,7 +1143,7 @@ endif()
 add_test(NAME test_phase13e_multigpu COMMAND test_phase13e_multigpu)
 phosphor_configure_test_properties(test_phase13e_multigpu)
 set_property(TEST test_phase13e_multigpu APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase13e_multigpu/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase13e_multigpu/config"
 )
 set_property(TEST test_phase13e_multigpu APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -1161,7 +1163,7 @@ target_link_libraries(test_phase14_control_module_testhost
 target_compile_definitions(test_phase14_control_module_testhost
     PRIVATE
         PHOSPHOR_CONTROL_MODULE_PATH="$<TARGET_FILE:phosphor_control_module>"
-        PHOSPHOR_CONTROL_MODULE_STAGING_DIR="${CMAKE_BINARY_DIR}/test-env/test_phase14_control_module_testhost/staging"
+        PHOSPHOR_CONTROL_MODULE_STAGING_DIR="${CMAKE_BINARY_DIR}/test-xdg/test_phase14_control_module_testhost/staging"
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_phase14_control_module_testhost PRIVATE
@@ -1172,7 +1174,7 @@ add_test(NAME test_phase14_control_module_testhost COMMAND test_phase14_control_
 phosphor_configure_test_properties(test_phase14_control_module_testhost)
 set_property(TEST test_phase14_control_module_testhost APPEND PROPERTY ENVIRONMENT
     "PHOSPHOR_CONTROL_SOCKET="
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_control_module_testhost/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_control_module_testhost/config"
 )
 set_property(TEST test_phase14_control_module_testhost APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORM=set:offscreen"
@@ -1202,7 +1204,7 @@ endif()
 add_test(NAME test_phase14_control_module COMMAND test_phase14_control_module)
 phosphor_configure_test_properties(test_phase14_control_module)
 set_property(TEST test_phase14_control_module APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_control_module/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_control_module/config"
 )
 set_property(TEST test_phase14_control_module APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORM=set:offscreen"
@@ -1231,7 +1233,7 @@ endif()
 add_test(NAME test_phase14_render_graph COMMAND test_phase14_render_graph)
 phosphor_configure_test_properties(test_phase14_render_graph)
 set_property(TEST test_phase14_render_graph APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_render_graph/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_render_graph/config"
 )
 set_property(TEST test_phase14_render_graph APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -1267,7 +1269,7 @@ add_test(NAME test_phase14_shader_lifting COMMAND test_phase14_shader_lifting)
 phosphor_configure_test_properties(test_phase14_shader_lifting)
 set_tests_properties(test_phase14_shader_lifting PROPERTIES TIMEOUT 180)
 set_property(TEST test_phase14_shader_lifting APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_shader_lifting/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_shader_lifting/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase14_shader_lifting APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -1303,7 +1305,7 @@ add_test(NAME test_phase14_transform3d_cube COMMAND test_phase14_transform3d_cub
 phosphor_configure_test_properties(test_phase14_transform3d_cube)
 set_tests_properties(test_phase14_transform3d_cube PROPERTIES TIMEOUT 180)
 set_property(TEST test_phase14_transform3d_cube APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_transform3d_cube/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_transform3d_cube/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase14_transform3d_cube APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -1337,7 +1339,7 @@ add_test(NAME test_phase14_tracy_bench COMMAND test_phase14_tracy_bench)
 phosphor_configure_test_properties(test_phase14_tracy_bench)
 set_tests_properties(test_phase14_tracy_bench PROPERTIES TIMEOUT 180)
 set_property(TEST test_phase14_tracy_bench APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_tracy_bench/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_tracy_bench/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_phase14_tracy_bench APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -1380,7 +1382,7 @@ endif()
 add_test(NAME test_phase14_workspaces COMMAND test_phase14_workspaces)
 phosphor_configure_test_properties(test_phase14_workspaces)
 set_property(TEST test_phase14_workspaces APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_phase14_workspaces/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_phase14_workspaces/config"
 )
 set_property(TEST test_phase14_workspaces APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "QT_QPA_PLATFORMTHEME=unset:"
@@ -1420,7 +1422,7 @@ endif()
 add_test(NAME test_touchpad_gestures COMMAND test_touchpad_gestures)
 phosphor_configure_test_properties(test_touchpad_gestures)
 set_property(TEST test_touchpad_gestures APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_touchpad_gestures/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_touchpad_gestures/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_touchpad_gestures APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -1460,7 +1462,7 @@ endif()
 add_test(NAME test_native_overview COMMAND test_native_overview)
 phosphor_configure_test_properties(test_native_overview)
 set_property(TEST test_native_overview APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_native_overview/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_native_overview/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_native_overview APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -1498,7 +1500,7 @@ endif()
 add_test(NAME test_input_triggers COMMAND test_input_triggers)
 phosphor_configure_test_properties(test_input_triggers)
 set_property(TEST test_input_triggers APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_input_triggers/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_input_triggers/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_input_triggers APPEND PROPERTY ENVIRONMENT_MODIFICATION
@@ -1593,7 +1595,7 @@ else()
 endif()
 phosphor_configure_test_properties(test_placement_drop_proxy)
 set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-env/test_placement_drop_proxy/config"
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_placement_drop_proxy/config"
     "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
 )
 set_property(TEST test_placement_drop_proxy APPEND PROPERTY ENVIRONMENT_MODIFICATION
