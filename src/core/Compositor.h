@@ -13,6 +13,7 @@
 #include <core/FrameArena.h>
 #include <core/FramePlan.h>
 #include <core/FrameScheduler.h>
+#include <core/GlobalShortcuts.h>
 #include <core/Handle.h>
 #include <core/Input.h>
 #include <core/LayoutTransaction.h>
@@ -1496,6 +1497,18 @@ public:
         return m_input;
     }
 
+    [[nodiscard]] GlobalShortcutRegistry& globalShortcuts() noexcept
+    {
+        return m_globalShortcuts;
+    }
+
+    [[nodiscard]] const GlobalShortcutRegistry& globalShortcuts() const noexcept
+    {
+        return m_globalShortcuts;
+    }
+
+    void reconcileGlobalShortcutConflicts();
+
     [[nodiscard]] WlSeatGlobal& seat() noexcept
     {
         return m_wlSeat;
@@ -2783,6 +2796,7 @@ private:
     XwaylandShellGlobal m_xwaylandShell;
     OutputConfigStore m_outputConfigStore;
     InputManager m_input;
+    GlobalShortcutRegistry m_globalShortcuts;
 
     ImageCaptureHooks m_imageCaptureHooks;
     DisplayPolicyObserver m_displayPolicyObserver;

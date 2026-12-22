@@ -19,6 +19,7 @@
 #include <ipc/PlacementIpcTarget.h>
 #include <ipc/PluginsIpcTarget.h>
 #include <ipc/SessionIpcTarget.h>
+#include <ipc/ShortcutsIpcTarget.h>
 #include <ipc/TestIpcTarget.h>
 #include <ipc/WindowsIpcTarget.h>
 #include <ipc/WorkspacesIpcTarget.h>
@@ -771,6 +772,7 @@ int main(int argc, char* argv[])
     configIpcTarget.setPlacementController(&placementController);
     Phosphor::AccessibilityIpcTarget accessibilityIpcTarget(&compositor, &ipcRouter);
     Phosphor::InputIpcTarget inputIpcTarget(&compositor, &ipcRouter);
+    Phosphor::ShortcutsIpcTarget shortcutsIpcTarget(&compositor, &ipcRouter);
     Phosphor::PluginsIpcTarget pluginsIpcTarget(&pluginHost, &ipcRouter);
     configIpcTarget.setPluginHost(&pluginHost);
     bindsIpcTarget.setPluginHost(&pluginHost);
@@ -870,6 +872,7 @@ int main(int argc, char* argv[])
     (void)ipcRouter.registerTarget(QStringLiteral("effects"), &effectsIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
     (void)ipcRouter.registerTarget(QStringLiteral("input"), &inputIpcTarget);
+    (void)ipcRouter.registerTarget(QStringLiteral("shortcuts"), &shortcutsIpcTarget);
 
     std::unique_ptr<Phosphor::TestIpcTarget> testIpcTarget;
     if (testMode) {
@@ -1073,6 +1076,7 @@ int main(int argc, char* argv[])
         ipcRouter.unregisterTarget(QStringLiteral("test"), testIpcTarget.get());
         testIpcTarget.reset();
     }
+    ipcRouter.unregisterTarget(QStringLiteral("shortcuts"), &shortcutsIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("input"), &inputIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("accessibility"), &accessibilityIpcTarget);
     ipcRouter.unregisterTarget(QStringLiteral("effects"), &effectsIpcTarget);

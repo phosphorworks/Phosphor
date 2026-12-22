@@ -1019,6 +1019,14 @@ bool InputManager::isKeySuppressed(std::uint32_t keycode) const noexcept
     return std::find(m_suppressedKeys.begin(), m_suppressedKeys.end(), keycode) != m_suppressedKeys.end();
 }
 
+void InputManager::suppressKey(std::uint32_t keycode)
+{
+    if (std::find(m_suppressedKeys.begin(), m_suppressedKeys.end(), keycode) == m_suppressedKeys.end()
+        && m_suppressedKeys.size() < MaxSuppressedKeys) {
+        m_suppressedKeys.push_back(keycode);
+    }
+}
+
 bool InputManager::trackKeyState(std::uint32_t keycode, bool pressed)
 {
     auto it = std::find(m_pressedKeys.begin(), m_pressedKeys.end(), keycode);
@@ -1182,6 +1190,20 @@ void InputManager::clearUserCommandBinds()
                   m_binds.end());
     clearKeybindRepeat();
     m_pendingModifierTap = PendingModifierTap{};
+}
+
+bool InputManager::hasCompositorKeyBind(std::uint32_t mods, std::uint32_t keysym) const noexcept
+{
+    const std::uint32_t normSym = normalizeBindKeysym(keysym);
+    if (normSym == 0) {
+        return false;
+    }
+    for (const Keybind& b : m_binds) {
+        if (b.trigger == BindTriggerKind::Key && b.submap.empty() && b.mods == mods && b.keysym == normSym) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void InputManager::invokeBindPayload(const std::string& action, const std::vector<std::string>& command)

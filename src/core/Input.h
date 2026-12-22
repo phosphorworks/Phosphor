@@ -831,6 +831,8 @@ public:
     }
 
     [[nodiscard]] bool isKeySuppressed(std::uint32_t keycode) const noexcept;
+    /// Mark @p keycode as suppressed until its matching physical release.
+    void suppressKey(std::uint32_t keycode);
 
     [[nodiscard]] const std::vector<std::uint32_t>& pressedButtons() const noexcept
     {
@@ -887,6 +889,9 @@ public:
     {
         return m_binds;
     }
+
+    /// True when any default-submap compositor keybind or internal shortcut uses (@p mods, @p keysym).
+    [[nodiscard]] bool hasCompositorKeyBind(std::uint32_t mods, std::uint32_t keysym) const noexcept;
 
     /// Check whether @p evdevKeycode (press or release) is intercepted by a
     /// compositor shortcut or user bind. Bypassed when @p shortcutsInhibited is true
