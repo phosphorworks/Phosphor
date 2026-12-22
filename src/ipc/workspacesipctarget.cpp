@@ -773,6 +773,17 @@ QVariantMap WorkspacesIpcTarget::liveSnapshot()
         });
     }
 
+    // The outputs that show a fullscreen window now. Only the compositor knows this: the answer needs the
+    // active workspace of the output, its tag view and the sticky windows. An output that sleeps keeps its
+    // answer, because no event tells a client that it woke up.
+    QStringList fullscreenOutputs;
+    for (const OutputId oid : m_compositor->outputs().ids()) {
+        if (const OutputCold* const oc = m_compositor->outputs().cold(oid);
+            oc && m_compositor->fullscreenViewCoversOutput(oid)) {
+            fullscreenOutputs.append(toQString(oc->name));
+        }
+    }
+
     return QVariantMap{
         {QStringLiteral("activeWorkspace"), activeWsNum},
         {QStringLiteral("activeProject"), toQString(m_compositor->activeProjectName())},
@@ -782,6 +793,7 @@ QVariantMap WorkspacesIpcTarget::liveSnapshot()
         {QStringLiteral("tabGroups"), tabGroupsList},
         {QStringLiteral("portals"), portalsList},
         {QStringLiteral("scratchpads"), scratchpadsList},
+        {QStringLiteral("fullscreenOutputs"), fullscreenOutputs},
     };
 }
 
