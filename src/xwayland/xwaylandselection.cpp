@@ -125,7 +125,7 @@ bool XwaylandSelection::init(Compositor& compositor, XwaylandWm& wm, std::size_t
     xcb_xfixes_select_selection_input(conn, m_selWindow, wm.atoms().primary, xfixesMask);
     xcb_xfixes_select_selection_input(conn, m_selWindow, wm.atoms().xdndSelection, xfixesMask);
 
-    xcb_flush(conn);
+    m_wm->flush();
     return true;
 }
 
@@ -146,6 +146,9 @@ void XwaylandSelection::shutdown()
     }
     m_outgoingTransfers.clear();
 
+    m_wlToX11Drag = WaylandToX11DragState{};
+    m_x11ToWlDrag = X11ToWaylandDragState{};
+
     if (m_compositor) {
         m_compositor->dataDevice().clearExternalSelection(/*isPrimary=*/false);
         m_compositor->dataDevice().clearExternalSelection(/*isPrimary=*/true);
@@ -154,7 +157,7 @@ void XwaylandSelection::shutdown()
 
     if (m_wm && m_wm->connection() && m_selWindow != XCB_WINDOW_NONE) {
         xcb_destroy_window(m_wm->connection(), m_selWindow);
-        xcb_flush(m_wm->connection());
+        m_wm->flush();
     }
     m_selWindow = XCB_WINDOW_NONE;
     m_wlClipboardMimes.clear();
@@ -167,8 +170,6 @@ void XwaylandSelection::shutdown()
     m_ownsX11Xdnd = false;
     m_mimeToAtomCache.clear();
     m_atomToMimeCache.clear();
-    m_wlToX11Drag = WaylandToX11DragState{};
-    m_x11ToWlDrag = X11ToWaylandDragState{};
     m_wm = nullptr;
     m_compositor = nullptr;
 }
@@ -192,6 +193,7 @@ std::string XwaylandSelection::atomToMime(xcb_atom_t atom)
         return it->second;
     }
     const std::string name = queryAtomName(m_wm->connection(), atom);
+    m_wm->scheduleDispatch();
     if (name.empty() || name.size() > kMaxMimeNameBytes || name.find('/') == std::string::npos) {
         return {};
     }
@@ -222,6 +224,7 @@ xcb_atom_t XwaylandSelection::mimeToAtom(std::string_view mime)
         return it->second;
     }
     const xcb_atom_t atom = internAtom(m_wm->connection(), mime);
+    m_wm->scheduleDispatch();
     if (atom != XCB_ATOM_NONE && m_mimeToAtomCache.size() < kMaxMimeAtomCacheEntries) {
         m_mimeToAtomCache[key] = atom;
         m_atomToMimeCache[atom] = key;
@@ -315,13 +318,13 @@ void XwaylandSelection::onWaylandClipboardChanged(std::span<const std::string> m
         if (m_ownsX11Clipboard) {
             m_ownsX11Clipboard = false;
             xcb_set_selection_owner(m_wm->connection(), XCB_WINDOW_NONE, m_wm->atoms().clipboard, XCB_CURRENT_TIME);
-            xcb_flush(m_wm->connection());
+            m_wm->flush();
         }
         return;
     }
     m_ownsX11Clipboard = true;
     xcb_set_selection_owner(m_wm->connection(), m_selWindow, m_wm->atoms().clipboard, XCB_CURRENT_TIME);
-    xcb_flush(m_wm->connection());
+    m_wm->flush();
 }
 
 void XwaylandSelection::onWaylandPrimaryChanged(std::span<const std::string> mimeTypes)
@@ -334,13 +337,13 @@ void XwaylandSelection::onWaylandPrimaryChanged(std::span<const std::string> mim
         if (m_ownsX11Primary) {
             m_ownsX11Primary = false;
             xcb_set_selection_owner(m_wm->connection(), XCB_WINDOW_NONE, m_wm->atoms().primary, XCB_CURRENT_TIME);
-            xcb_flush(m_wm->connection());
+            m_wm->flush();
         }
         return;
     }
     m_ownsX11Primary = true;
     xcb_set_selection_owner(m_wm->connection(), m_selWindow, m_wm->atoms().primary, XCB_CURRENT_TIME);
-    xcb_flush(m_wm->connection());
+    m_wm->flush();
 }
 
 void XwaylandSelection::onReceiveExternalSelection(bool isPrimary, std::string_view mimeType, int writeFd)
@@ -408,7 +411,7 @@ void XwaylandSelection::requestX11Targets(xcb_atom_t selection)
     }
     const xcb_atom_t prop = (selection == m_wm->atoms().primary) ? m_primaryTargetsProp : m_clipboardTargetsProp;
     xcb_convert_selection(m_wm->connection(), m_selWindow, selection, m_wm->atoms().targets, prop, XCB_CURRENT_TIME);
-    xcb_flush(m_wm->connection());
+    m_wm->flush();
 }
 
 void XwaylandSelection::sendSelectionNotify(xcb_window_t requestor, xcb_atom_t selection, xcb_atom_t target,
@@ -425,7 +428,7 @@ void XwaylandSelection::sendSelectionNotify(xcb_window_t requestor, xcb_atom_t s
     notify.target = target;
     notify.property = property;
     xcb_send_event(m_wm->connection(), 0, requestor, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&notify));
-    xcb_flush(m_wm->connection());
+    m_wm->flush();
 }
 
 void XwaylandSelection::handleSelectionRequest(const xcb_selection_request_event_t& ev)
@@ -562,7 +565,7 @@ int XwaylandSelection::onOutgoingTimeout(void* data)
     } else if (self->m_wm && self->m_wm->connection()) {
         xcb_change_property(self->m_wm->connection(), XCB_PROP_MODE_REPLACE, tr->requestor, tr->property, tr->target, 8,
                             0, nullptr);
-        xcb_flush(self->m_wm->connection());
+        self->m_wm->flush();
     }
     self->finishOutgoingTransfer(tr);
     return 0;
@@ -624,7 +627,7 @@ int XwaylandSelection::onOutgoingPipeReadable(int /*fd*/, std::uint32_t mask, vo
         } else if (self->m_wm && self->m_wm->connection()) {
             xcb_change_property(self->m_wm->connection(), XCB_PROP_MODE_REPLACE, tr->requestor, tr->property,
                                 tr->target, 8, 0, nullptr);
-            xcb_flush(self->m_wm->connection());
+            self->m_wm->flush();
         }
         self->finishOutgoingTransfer(tr);
         return 0;
@@ -669,6 +672,7 @@ void XwaylandSelection::stepOutgoingTransfer(OutgoingTransfer& tr)
                 evMask |= attrs->your_event_mask;
                 std::free(attrs);
             }
+            m_wm->scheduleDispatch();
             xcb_change_window_attributes(conn, tr.requestor, XCB_CW_EVENT_MASK, &evMask);
             const std::uint32_t sizeHint = static_cast<std::uint32_t>(
                 std::min<std::size_t>(tr.buffer.size(), static_cast<std::size_t>(0x7FFFFFFFu)));
@@ -696,7 +700,7 @@ void XwaylandSelection::stepOutgoingTransfer(OutgoingTransfer& tr)
         const std::size_t toWrite = std::min(remaining, m_incrThreshold);
         xcb_change_property(conn, XCB_PROP_MODE_REPLACE, tr.requestor, tr.property, tr.target, 8,
                             static_cast<std::uint32_t>(toWrite), tr.buffer.data() + tr.offset);
-        xcb_flush(conn);
+        m_wm->flush();
         tr.offset += toWrite;
         tr.waitingForDelete = true;
         if (tr.offset >= tr.buffer.size()) {
@@ -706,7 +710,7 @@ void XwaylandSelection::stepOutgoingTransfer(OutgoingTransfer& tr)
     } else if (tr.pipeEof) {
         // Send zero-length property to terminate INCR sequence.
         xcb_change_property(conn, XCB_PROP_MODE_REPLACE, tr.requestor, tr.property, tr.target, 8, 0, nullptr);
-        xcb_flush(conn);
+        m_wm->flush();
         finishOutgoingTransfer(&tr);
     }
 }
@@ -833,7 +837,7 @@ void XwaylandSelection::startIncomingTransfer(xcb_atom_t selection, std::string_
 
     xcb_delete_property(m_wm->connection(), m_selWindow, prop);
     xcb_convert_selection(m_wm->connection(), m_selWindow, selection, target, prop, XCB_CURRENT_TIME);
-    xcb_flush(m_wm->connection());
+    m_wm->flush();
 }
 
 int XwaylandSelection::onIncomingTimeout(void* data)
@@ -922,7 +926,7 @@ void XwaylandSelection::handleSelectionNotify(const xcb_selection_notify_event_t
         tr.isIncr = true;
         ++m_incomingIncrCount;
         std::free(r);
-        xcb_flush(conn);
+        m_wm->flush();
         return;
     }
 
@@ -988,7 +992,7 @@ void XwaylandSelection::handlePropertyNotify(const xcb_property_notify_event_t& 
             const auto count = static_cast<std::size_t>(len);
             if (tr.totalBytesReceived + count > kMaxSelectionTransferBytes) {
                 std::free(r);
-                xcb_flush(m_wm->connection());
+                m_wm->flush();
                 finishIncomingTransfer(ev.atom);
                 return;
             }
@@ -997,7 +1001,7 @@ void XwaylandSelection::handlePropertyNotify(const xcb_property_notify_event_t& 
             tr.writeQueue.insert(tr.writeQueue.end(), bytes, bytes + count);
         }
         std::free(r);
-        xcb_flush(m_wm->connection());
+        m_wm->flush();
         drainIncomingWriteQueue(tr);
     }
 }
@@ -1132,6 +1136,7 @@ std::uint32_t XwaylandSelection::queryXdndAwareVersion(xcb_window_t win) const
     const xcb_get_property_cookie_t c =
         xcb_get_property(m_wm->connection(), 0, win, m_wm->atoms().xdndAware, XCB_ATOM_ATOM, 0, 1);
     xcb_get_property_reply_t* const r = xcb_get_property_reply(m_wm->connection(), c, nullptr);
+    m_wm->scheduleDispatch();
     if (!r) {
         return 0;
     }
@@ -1160,7 +1165,7 @@ void XwaylandSelection::sendXdndClientMessage(xcb_window_t target, xcb_atom_t ty
     ev.data.data32[3] = d3;
     ev.data.data32[4] = d4;
     xcb_send_event(m_wm->connection(), 0, target, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&ev));
-    xcb_flush(m_wm->connection());
+    m_wm->flush();
 }
 
 void XwaylandSelection::onWaylandDragEnter(SurfaceId targetSurface, std::uint32_t /*serial*/, double localX,
@@ -1248,7 +1253,7 @@ void XwaylandSelection::onWaylandDragLeave()
     if (m_ownsX11Xdnd && m_wm->connection()) {
         m_ownsX11Xdnd = false;
         xcb_set_selection_owner(m_wm->connection(), XCB_WINDOW_NONE, m_wm->atoms().xdndSelection, XCB_CURRENT_TIME);
-        xcb_flush(m_wm->connection());
+        m_wm->flush();
     }
     m_wlToX11Drag.active = false;
     m_wlToX11Drag.targetWindow = XCB_WINDOW_NONE;
