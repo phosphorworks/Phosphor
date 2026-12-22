@@ -683,6 +683,7 @@ QVariantMap WorkspacesIpcTarget::liveSnapshot()
             {QStringLiteral("focused"), m_compositor->activeView() == vid},
             {QStringLiteral("floating"), vh->floating},
             {QStringLiteral("minimized"), vh->minimized},
+            {QStringLiteral("urgent"), vh->urgent},
             {QStringLiteral("tags"), tags},
             {QStringLiteral("tabGroup"), tabGroupStr},
             {QStringLiteral("tabIndex"), tabIndex},

@@ -2448,6 +2448,7 @@ void TestPhase14Workspaces::liveSnapshotIpc()
     QVERIFY(comp.createPortalMirror(v1, RectI{1400, 800, 320, 180}) != 0);
     QVERIFY(comp.bindScratchpad("drop", v2));
     comp.setActiveProjectName("phosphor");
+    QVERIFY(comp.setViewUrgent(v2, true));
 
     const QString id1 = QString::fromStdString(comp.views().cold(v1)->stableId);
     const QString id2 = QString::fromStdString(comp.views().cold(v2)->stableId);
@@ -2475,9 +2476,11 @@ void TestPhase14Workspaces::liveSnapshotIpc()
             QCOMPARE(wm.value(QStringLiteral("tags")).toStringList(), QStringList{QStringLiteral("code")});
             QVERIFY(wm.value(QStringLiteral("tabGroup")).toString().startsWith(QLatin1String("group:")));
             QCOMPARE(wm.value(QStringLiteral("tabCount")).toInt(), 2);
+            QCOMPARE(wm.value(QStringLiteral("urgent")), QVariant(false));
             checkedV1 = true;
         } else if (wm.value(QStringLiteral("stableId")).toString() == id2) {
             QCOMPARE(wm.value(QStringLiteral("scratchpad")).toString(), QStringLiteral("drop"));
+            QCOMPARE(wm.value(QStringLiteral("urgent")), QVariant(true));
             checkedV2 = true;
         }
     }
