@@ -70,14 +70,15 @@ struct ScopedTestEnv
     }
 };
 
-OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h)
+OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h, double scale = 1.0)
 {
     OutputSpec spec;
     spec.name = "HEADLESS-1";
     spec.width = w;
     spec.height = h;
     spec.refreshMilliHz = 60000;
-    spec.scale = 1.0;
+    spec.scale = scale;
+    spec.hasExplicitScale = scale != 1.0;
     return spec;
 }
 
@@ -263,8 +264,59 @@ struct ShmWindow
         return true;
     }
 
+    /// Attaches a new buffer of @p w x @p h that @p paint colors pixel by pixel, sets the window geometry to
+    /// @p windowGeometry, and commits.
+    template<typename Paint>
+    bool commitPainted(ShmClient& client, Compositor& comp, std::int32_t w, std::int32_t h, const RectI& windowGeometry,
+                       Paint paint)
+    {
+        const std::size_t stride = static_cast<std::size_t>(w) * 4u;
+        const std::size_t bytes = stride * static_cast<std::size_t>(h);
+        const int fd = createShmFile(bytes);
+        if (fd < 0) {
+            return false;
+        }
+        void* const px = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (px == MAP_FAILED) {
+            ::close(fd);
+            return false;
+        }
+        auto* const pixels = static_cast<std::uint32_t*>(px);
+        for (std::int32_t y = 0; y < h; ++y) {
+            for (std::int32_t x = 0; x < w; ++x) {
+                pixels[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] =
+                    paint(x, y);
+            }
+        }
+        ::munmap(px, bytes);
+        wl_shm_pool* const extraPool = wl_shm_create_pool(client.shm, fd, static_cast<std::int32_t>(bytes));
+        ::close(fd);
+        wl_buffer* const extraBuffer =
+            wl_shm_pool_create_buffer(extraPool, 0, w, h, static_cast<std::int32_t>(stride), WL_SHM_FORMAT_ARGB8888);
+        extraPools.push_back(extraPool);
+        extraBuffers.push_back(extraBuffer);
+        xdg_surface_set_window_geometry(xdgSurface, windowGeometry.x, windowGeometry.y, windowGeometry.width,
+                                        windowGeometry.height);
+        wl_surface_attach(surface, extraBuffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, w, h);
+        wl_surface_commit(surface);
+        client.pump(comp);
+        return true;
+    }
+
+    std::vector<wl_shm_pool*> extraPools;
+    std::vector<wl_buffer*> extraBuffers;
+
     void destroy()
     {
+        for (wl_buffer* const b : extraBuffers) {
+            wl_buffer_destroy(b);
+        }
+        extraBuffers.clear();
+        for (wl_shm_pool* const p : extraPools) {
+            wl_shm_pool_destroy(p);
+        }
+        extraPools.clear();
         if (toplevel) {
             xdg_toplevel_destroy(toplevel);
             toplevel = nullptr;
@@ -804,6 +856,297 @@ private Q_SLOTS:
         }
         QCOMPARE(cd.anchorSize[0], static_cast<float>(kFrameW));
         QCOMPARE(cd.anchorSize[1], static_cast<float>(kFrameH));
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void geometryMorphOldContentLandsWhereItWas_data()
+    {
+        QTest::addColumn<double>("scale");
+        QTest::newRow("scale 1") << 1.0;
+        QTest::newRow("scale 1.5") << 1.5;
+    }
+
+    // A client with shadows drops them in the buffer that it commits after the morph starts, as a GTK window does
+    // when it tiles. The live texture then has no shadow margin, but the old-content snapshot still has one. The
+    // old content must land where it was: its own frame, not its shadow, fills the old frame at the start.
+    void geometryMorphOldContentLandsWhereItWas()
+    {
+        QFETCH(double, scale);
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        const auto outW = static_cast<std::int32_t>(std::lround(320 * scale));
+        const auto outH = static_cast<std::int32_t>(std::lround(240 * scale));
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(outW, outH, scale)}),
+                          "phosphor-p12-morph-old-anchor"));
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, outW, outH);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow win;
+        auto cleanup = qScopeGuard([&]() {
+            win.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        // A wide shadow on the left: a sample through the live anchor would read the shadow inside the old frame.
+        constexpr std::int32_t kLeft = 30;
+        constexpr std::int32_t kTop = 10;
+        constexpr std::int32_t kRight = 6;
+        constexpr std::int32_t kBottom = 14;
+        constexpr std::int32_t kFrameW = 100;
+        constexpr std::int32_t kFrameH = 80;
+        constexpr std::uint32_t kShadow = 0xFF2020D0u; // blue
+        constexpr std::uint32_t kOldFrame = 0xFF20D840u; // green
+        constexpr std::uint32_t kNewFrame = 0xFFD02020u; // red
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(win.createAndMap(client, comp, kLeft + kFrameW + kRight, kTop + kFrameH + kBottom, kShadow,
+                                 RectI{kLeft, kTop, kFrameW, kFrameH}));
+        QVERIFY(win.commitPainted(client, comp, kLeft + kFrameW + kRight, kTop + kFrameH + kBottom,
+                                  RectI{kLeft, kTop, kFrameW, kFrameH}, [](std::int32_t x, std::int32_t y) {
+                                      const bool inFrame =
+                                          x >= kLeft && x < kLeft + kFrameW && y >= kTop && y < kTop + kFrameH;
+                                      return inFrame ? kOldFrame : kShadow;
+                                  }));
+        const ViewId vid = comp.views().ids().front();
+        const RectI oldFrame{40, 60, kFrameW, kFrameH};
+        QVERIFY(comp.setViewGeometry(vid, oldFrame, false, true, true));
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+
+        QVERIFY(controller.requestBakePack(QStringLiteral("stretch")) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.layoutTransitionMs = 2000;
+        comp.setEffectsConfig(cfg);
+        assignPack(motion, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, QStringLiteral("stretch"));
+        // The view tiles one pixel to the right.
+        QVERIFY(comp.setViewGeometry(vid, RectI{oldFrame.x + 1, oldFrame.y, kFrameW, kFrameH}, false, true, false));
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid) != nullptr);
+        QVERIFY(comp.activeLayoutCrossfadeForView(vid)->snapshotTextureId != 0);
+        // The tiled client draws no shadow.
+        QVERIFY(win.commitPainted(client, comp, kFrameW, kFrameH, RectI{0, 0, kFrameW, kFrameH},
+                                  [](std::int32_t, std::int32_t) {
+                                      return kNewFrame;
+                                  }));
+
+        // The draw places the old card inside the canvas of its snapshot, and the live card inside the live texture.
+        {
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{0, 0, 320, 240});
+            OutputFramePlan plan(comp.frameArena().resource());
+            buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), comp.frameArena(), plan);
+            controller.augmentOutputPlan(comp, plan);
+            QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
+            const CustomShaderDrawData& cd = plan.customShaderDraws.front();
+            constexpr float kCanvasW = kLeft + kFrameW + kRight;
+            constexpr float kCanvasH = kTop + kFrameH + kBottom;
+            const std::array<float, 4> expectedOld{kLeft / kCanvasW, kTop / kCanvasH, kFrameW / kCanvasW,
+                                                   kFrameH / kCanvasH};
+            for (std::size_t i = 0; i < expectedOld.size(); ++i) {
+                QVERIFY(std::abs(cd.oldAnchorRectInTexture[i] - expectedOld[i]) < 1e-5f);
+            }
+            QCOMPARE(cd.anchorRectInTexture, (std::array<float, 4>{0.0f, 0.0f, 1.0f, 1.0f}));
+        }
+
+        const std::uint64_t drawsBefore = controller.augmentedDrawCount();
+        QCOMPARE(renderer.renderFrame(comp, 24, true), std::uint32_t{1});
+        QVERIFY(controller.augmentedDrawCount() > drawsBefore);
+        QImage img;
+        QVERIFY(renderer.captureOutput(comp, outId, img));
+        const RectI frame = comp.views().hot(vid)->geometry;
+        // Columns just inside the left edge of the frame, where the left shadow would land. The old content shows
+        // its frame (green, fading to the red new frame), never the blue shadow.
+        int shadowPixels = 0;
+        int framePixels = 0;
+        for (std::int32_t ly = frame.y + 10; ly < frame.y + frame.height - 10; ly += 6) {
+            for (std::int32_t lx = frame.x + 3; lx < frame.x + 20; lx += 4) {
+                const QColor c = img.pixelColor(static_cast<int>(std::lround(lx * scale)),
+                                                static_cast<int>(std::lround(ly * scale)));
+                if (c.blue() > 150 && c.green() < 100) {
+                    ++shadowPixels;
+                } else if (c.green() > 120 || c.red() > 120) {
+                    ++framePixels;
+                }
+            }
+        }
+        QVERIFY2(
+            shadowPixels == 0 && framePixels > 0,
+            qPrintable(
+                QStringLiteral("old frame shows %1 shadow and %2 frame pixels").arg(shadowPixels).arg(framePixels)));
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void tabSwitchOldContentLandsWhereItWas_data()
+    {
+        QTest::addColumn<double>("scale");
+        QTest::newRow("scale 1") << 1.0;
+        QTest::newRow("scale 1.5") << 1.5;
+    }
+
+    // The outgoing tab has client shadows and the arriving tab has none. The snapshot of the outgoing tab keeps its
+    // shadow margin, so its frame, not its shadow, must fill the frame at the start of the switch.
+    void tabSwitchOldContentLandsWhereItWas()
+    {
+        QFETCH(double, scale);
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        const auto outW = static_cast<std::int32_t>(std::lround(320 * scale));
+        const auto outH = static_cast<std::int32_t>(std::lround(240 * scale));
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(outW, outH, scale)}),
+                          "phosphor-p12-tab-old-anchor"));
+        const OutputId outId = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        std::uint64_t simNs = 1'000'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + gpu.lastError()));
+        }
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(outId, outW, outH);
+
+        MotionRuntime motion;
+        motion.attachCompositor(comp);
+        AnimationPackController controller;
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+
+        ShmClient client;
+        ShmWindow outgoing;
+        ShmWindow incoming;
+        auto cleanup = qScopeGuard([&]() {
+            incoming.destroy();
+            outgoing.destroy();
+            client.disconnect();
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+            comp.shutdown();
+            gpu.shutdown();
+        });
+
+        constexpr std::int32_t kLeft = 30;
+        constexpr std::int32_t kTop = 10;
+        constexpr std::int32_t kRight = 6;
+        constexpr std::int32_t kBottom = 14;
+        constexpr std::int32_t kFrameW = 100;
+        constexpr std::int32_t kFrameH = 80;
+        constexpr std::uint32_t kShadow = 0xFF2020D0u; // blue
+        constexpr std::uint32_t kOldFrame = 0xFF20D840u; // green
+        constexpr std::uint32_t kNewFrame = 0xFFD02020u; // red
+        QVERIFY(client.connectTo(comp));
+        QVERIFY(outgoing.createAndMap(client, comp, kLeft + kFrameW + kRight, kTop + kFrameH + kBottom, kShadow,
+                                      RectI{kLeft, kTop, kFrameW, kFrameH}));
+        QVERIFY(outgoing.commitPainted(client, comp, kLeft + kFrameW + kRight, kTop + kFrameH + kBottom,
+                                       RectI{kLeft, kTop, kFrameW, kFrameH}, [](std::int32_t x, std::int32_t y) {
+                                           const bool inFrame =
+                                               x >= kLeft && x < kLeft + kFrameW && y >= kTop && y < kTop + kFrameH;
+                                           return inFrame ? kOldFrame : kShadow;
+                                       }));
+        const ViewId outgoingView = comp.views().ids().front();
+        QVERIFY(incoming.createAndMap(client, comp, kFrameW, kFrameH, kNewFrame));
+        ViewId incomingView;
+        for (const ViewId id : comp.views().ids()) {
+            if (id != outgoingView) {
+                incomingView = id;
+            }
+        }
+        QVERIFY(incomingView.isValid());
+        const RectI frame{40, 60, kFrameW, kFrameH};
+        QVERIFY(comp.setViewGeometry(outgoingView, frame, false, true, true));
+        QVERIFY(comp.setViewGeometry(incomingView, frame, false, true, true));
+        QCOMPARE(renderer.renderFrame(comp, 16, true), std::uint32_t{1});
+
+        QVERIFY(controller.requestBakePack(QStringLiteral("tab-fade")) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(15000)));
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 2000;
+        comp.setEffectsConfig(cfg);
+        assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        const TabGroupId gid = comp.createTabGroup(outgoingView);
+        QVERIFY(gid.isValid());
+        QVERIFY(comp.addViewToTabGroup(gid, incomingView));
+        QVERIFY(comp.activateTabInGroup(gid, outgoingView));
+        QCOMPARE(renderer.renderFrame(comp, 24, true), std::uint32_t{1});
+        advanceSim(comp, simNs, 3000);
+        QCOMPARE(renderer.renderFrame(comp, 32, true), std::uint32_t{1});
+
+        QVERIFY(comp.activateTabInGroup(gid, incomingView));
+        const TabSwitchState* const ts = comp.activeTabSwitchForView(incomingView);
+        QVERIFY(ts != nullptr);
+        QVERIFY(ts->oldSnapshotTextureId != 0);
+        const RectI liveFrame = comp.views().hot(incomingView)->geometry;
+        {
+            OutputDamageRing::DamageList fullDmg;
+            fullDmg.add(RectI{0, 0, 320, 240});
+            OutputFramePlan plan(comp.frameArena().resource());
+            buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
+                                 comp.backgroundColor(), comp.frameArena(), plan);
+            controller.augmentOutputPlan(comp, plan);
+            QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
+            const CustomShaderDrawData& cd = plan.customShaderDraws.front();
+            constexpr float kCanvasW = kLeft + kFrameW + kRight;
+            constexpr float kCanvasH = kTop + kFrameH + kBottom;
+            const std::array<float, 4> expectedOld{kLeft / kCanvasW, kTop / kCanvasH, kFrameW / kCanvasW,
+                                                   kFrameH / kCanvasH};
+            for (std::size_t i = 0; i < expectedOld.size(); ++i) {
+                QVERIFY(std::abs(cd.oldAnchorRectInTexture[i] - expectedOld[i]) < 1e-5f);
+            }
+        }
+
+        QCOMPARE(renderer.renderFrame(comp, 40, true), std::uint32_t{1});
+        QImage img;
+        QVERIFY(renderer.captureOutput(comp, outId, img));
+        int shadowPixels = 0;
+        int framePixels = 0;
+        for (std::int32_t ly = liveFrame.y + 10; ly < liveFrame.y + liveFrame.height - 10; ly += 6) {
+            for (std::int32_t lx = liveFrame.x + 3; lx < liveFrame.x + 20; lx += 4) {
+                const QColor c = img.pixelColor(static_cast<int>(std::lround(lx * scale)),
+                                                static_cast<int>(std::lround(ly * scale)));
+                if (c.blue() > 150 && c.green() < 100) {
+                    ++shadowPixels;
+                } else if (c.green() > 120 || c.red() > 120) {
+                    ++framePixels;
+                }
+            }
+        }
+        QVERIFY2(
+            shadowPixels == 0 && framePixels > 0,
+            qPrintable(
+                QStringLiteral("outgoing tab shows %1 shadow and %2 frame pixels").arg(shadowPixels).arg(framePixels)));
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 

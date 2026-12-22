@@ -807,6 +807,8 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data,
                                           data.anchorRectInTexture[2], data.anchorRectInTexture[3]));
     ext.setILayerRectInTexture(QVector4D(data.layerRectInTexture[0], data.layerRectInTexture[1],
                                          data.layerRectInTexture[2], data.layerRectInTexture[3]));
+    ext.setIOldAnchorRectInTexture(QVector4D(data.oldAnchorRectInTexture[0], data.oldAnchorRectInTexture[1],
+                                             data.oldAnchorRectInTexture[2], data.oldAnchorRectInTexture[3]));
     ext.setISwitchDelta(QVector4D(data.switchDelta[0], data.switchDelta[1], data.switchDelta[2], data.switchDelta[3]));
     ext.setIStripMotion(QVector4D(data.stripMotion[0], data.stripMotion[1], data.stripMotion[2], data.stripMotion[3]));
     ext.setIStripRect(QVector4D(data.stripRect[0], data.stripRect[1], data.stripRect[2], data.stripRect[3]));
@@ -1219,6 +1221,9 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                 slot.extension->setILayerRectInTexture(QVector4D(data.layerRectInTexture[0], data.layerRectInTexture[1],
                                                                  data.layerRectInTexture[2],
                                                                  data.layerRectInTexture[3]));
+                slot.extension->setIOldAnchorRectInTexture(
+                    QVector4D(data.oldAnchorRectInTexture[0], data.oldAnchorRectInTexture[1],
+                              data.oldAnchorRectInTexture[2], data.oldAnchorRectInTexture[3]));
                 slot.extension->setISwitchDelta(
                     QVector4D(data.switchDelta[0], data.switchDelta[1], data.switchDelta[2], data.switchDelta[3]));
                 slot.extension->setIStripMotion(
