@@ -5628,7 +5628,13 @@ bool Compositor::hasActivePointerTrail(OutputId outputId) const noexcept
 bool Compositor::outputHasFullscreenView(OutputId outputId) const noexcept
 {
     const OutputHot* const oh = m_outputs.hot(outputId);
-    if (!oh || !oh->enabled || !oh->powerOn) {
+    return oh && oh->powerOn && fullscreenViewCoversOutput(outputId);
+}
+
+bool Compositor::fullscreenViewCoversOutput(OutputId outputId) const noexcept
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled) {
         return false;
     }
     for (const ViewId vid : m_stackingOrder) {

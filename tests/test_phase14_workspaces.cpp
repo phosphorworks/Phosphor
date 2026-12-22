@@ -208,6 +208,7 @@ private Q_SLOTS:
     void smartDropdownScratchpads();
     void directionalFocusNavigation();
     void liveSnapshotIpc();
+    void liveSnapshotListsTheOutputsThatShowAFullscreenWindow();
     void scrollingOffscreenColumnsNotClampedOnDecorationOrWorkAreaChange();
 };
 
@@ -2359,6 +2360,63 @@ void TestPhase14Workspaces::directionalFocusNavigation()
     QCOMPARE(comp.activeView(), vTR);
     comp.executeBindAction("focus-left");
     QCOMPARE(comp.activeView(), vTL);
+}
+
+void TestPhase14Workspaces::liveSnapshotListsTheOutputsThatShowAFullscreenWindow()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{
+        OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0},
+        OutputSpec{"DP-2", 1920, 1080, 60000, 1920, 0, 1.0},
+    };
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+
+    const OutputId dp1 = comp.outputs().ids().front();
+    const WorkspaceId ws1 = comp.activeWorkspace();
+    const WorkspaceId ws2 = comp.createWorkspace("Empty");
+    QVERIFY(ws2.isValid());
+    const ViewId view = createMappedTestView(comp, dp1, ws1, RectI{40, 40, 700, 500}, "Video");
+    QVERIFY(view.isValid());
+
+    WorkspacesIpcTarget wsIpc(&comp, nullptr, nullptr);
+    const auto fullscreenOutputs = [&wsIpc] {
+        const QVariantMap snap = wsIpc.liveSnapshot();
+        return snap.contains(QStringLiteral("fullscreenOutputs"))
+            ? snap.value(QStringLiteral("fullscreenOutputs")).toStringList()
+            : QStringList{QStringLiteral("missing")};
+    };
+    QCOMPARE(fullscreenOutputs(), QStringList{});
+
+    QVERIFY(comp.setViewFullscreen(view, true, /*forceConfigure=*/true));
+    QCOMPARE(fullscreenOutputs(), QStringList{QStringLiteral("DP-1")});
+
+    // The window still covers an output that sleeps. No event tells a client that the output woke up.
+    QVERIFY(comp.setOutputPowerMode(dp1, false));
+    QVERIFY(!comp.outputHasFullscreenView(dp1));
+    QCOMPARE(fullscreenOutputs(), QStringList{QStringLiteral("DP-1")});
+    QVERIFY(comp.setOutputPowerMode(dp1, true));
+
+    // The window stays fullscreen on a workspace that no output shows.
+    QVERIFY(comp.activateWorkspace(ws2, dp1));
+    QVERIFY(comp.isViewFullscreen(view));
+    QCOMPARE(fullscreenOutputs(), QStringList{});
+
+    QVERIFY(comp.activateWorkspace(ws1, dp1));
+    QCOMPARE(fullscreenOutputs(), QStringList{QStringLiteral("DP-1")});
+    QVERIFY(comp.setViewFullscreen(view, false, /*forceConfigure=*/true));
+    QCOMPARE(fullscreenOutputs(), QStringList{});
+
+    const OutputId dp2 = comp.outputs().ids().back();
+    const ViewId other = createMappedTestView(comp, dp2, ws1, RectI{1960, 40, 700, 500}, "Slides");
+    QVERIFY(other.isValid());
+    QVERIFY(comp.setViewFullscreen(other, true, /*forceConfigure=*/true));
+    QCOMPARE(fullscreenOutputs(), QStringList{QStringLiteral("DP-2")});
 }
 
 void TestPhase14Workspaces::liveSnapshotIpc()

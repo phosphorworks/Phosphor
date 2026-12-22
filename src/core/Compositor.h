@@ -1812,7 +1812,10 @@ public:
 
     [[nodiscard]] bool isViewMaximized(ViewId viewId) const noexcept;
     [[nodiscard]] bool isViewFullscreen(ViewId viewId) const noexcept;
+    /// The output is on and shows a fullscreen window.
     [[nodiscard]] bool outputHasFullscreenView(OutputId outputId) const noexcept;
+    /// A fullscreen window covers the output now, also while the output sleeps.
+    [[nodiscard]] bool fullscreenViewCoversOutput(OutputId outputId) const noexcept;
     [[nodiscard]] ViewSizeHints effectiveViewSizeHints(ViewId viewId) const noexcept;
 
     bool setViewGeometry(ViewId viewId, const RectI& geometry, bool interactive = false, bool forceConfigure = false,
