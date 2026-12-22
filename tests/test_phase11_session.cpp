@@ -3913,8 +3913,8 @@ private Q_SLOTS:
         QVERIFY(targetContent.contains(QLatin1String("Wants=lambent.service")));
         QVERIFY(targetContent.contains(QLatin1String("Before=lambent.service")));
 
-        // 6. Verify data/session/phosphor-portals.conf routes FileChooser, GlobalShortcuts, Inhibit, and Screenshot to
-        // Lambent with non-Lambent fallbacks.
+        // 6. Verify data/session/phosphor-portals.conf routes FileChooser, GlobalShortcuts, Inhibit, ScreenCast, and
+        // Screenshot to Lambent with non-Lambent fallbacks.
         const QString portalsPath = QStringLiteral(PHOSPHOR_SESSION_DATA_DIR "/phosphor-portals.conf");
         QFile portalsFile(portalsPath);
         QVERIFY2(portalsFile.open(QIODevice::ReadOnly | QIODevice::Text),
@@ -3924,6 +3924,7 @@ private Q_SLOTS:
         QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.FileChooser=lambent;gtk;kde")));
         QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.GlobalShortcuts=lambent;gtk;kde")));
         QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.Inhibit=lambent;gtk;kde")));
+        QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.ScreenCast=lambent;wlr;gtk;kde")));
         QVERIFY(portalLines.contains(QStringLiteral("org.freedesktop.impl.portal.Screenshot=lambent;wlr;gtk;kde")));
     }
 
