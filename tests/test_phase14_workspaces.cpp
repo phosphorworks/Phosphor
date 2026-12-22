@@ -1828,7 +1828,7 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
     std::vector<WorkspaceStreamTile> tiles;
     const OutputHot* const oh = comp.outputs().hot(dp1);
     QVERIFY(oh != nullptr);
-    WorkspaceStreamState::computeOverviewLayout(comp.orderedWorkspaces(), ws1, oh->logicalGeometry, tiles, 1, 0);
+    comp.computeOverviewTiles(dp1, tiles);
     QCOMPARE(tiles.size(), std::size_t{2});
 
     std::vector<OverviewTagPill> pills;

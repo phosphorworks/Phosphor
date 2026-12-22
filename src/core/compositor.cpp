@@ -15717,8 +15717,9 @@ void Compositor::syncTopLayerFullscreenVisibility()
 {
     // wlr-layer-shell order: a fullscreen view draws above the top layer and below the overlay layer.
     // A top-layer surface with exclusive keyboard interactivity (a launcher) stays visible, because
-    // it holds the keyboard. The workspace stream shows every window small, so it keeps the top layer.
-    const bool canHide = !m_sessionLocked && !isWorkspaceStreamActive();
+    // it holds the keyboard. The overview shows every window small, so it keeps the top layer. A workspace
+    // slide or the cube shows the workspaces at full size, so a fullscreen view still covers the top layer.
+    const bool canHide = !m_sessionLocked && !isWorkspaceOverviewShown();
     // One scan of the stacking order for each output, not for each layer surface.
     std::uint64_t scannedOutputs = 0;
     std::uint64_t fullscreenOutputs = 0;

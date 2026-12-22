@@ -15,6 +15,10 @@ namespace Phosphor {
 
 namespace {
 
+// The row of tag pills at the top of the overview.
+constexpr std::int32_t kOverviewPillHeight = 26;
+constexpr std::int32_t kOverviewPillTopMargin = 10;
+
 [[nodiscard]] QuadFormatFlags shmFormatFlags(std::uint32_t format) noexcept
 {
     // ARGB8888 and XRGB8888 upload into QRhiTexture::BGRA8 (hardware swizzled).
@@ -4480,9 +4484,9 @@ bool Compositor::computeOverviewTagPills(OutputId outputId, std::vector<Overview
     if (tags.empty()) {
         return false;
     }
-    constexpr std::int32_t kPillH = 26;
+    constexpr std::int32_t kPillH = kOverviewPillHeight;
     constexpr std::int32_t kPillGap = 10;
-    constexpr std::int32_t kTopMargin = 10;
+    constexpr std::int32_t kTopMargin = kOverviewPillTopMargin;
     constexpr std::int32_t kMinPillW = 64;
     constexpr std::int32_t kMaxPillW = 140;
     const std::size_t maxPills = std::min<std::size_t>(tags.size(), 12);
@@ -4496,17 +4500,57 @@ bool Compositor::computeOverviewTagPills(OutputId outputId, std::vector<Overview
         widths.push_back(w);
         totalW += w + (i > 0 ? kPillGap : 0);
     }
-    std::int32_t x = oh->logicalGeometry.x + std::max<std::int32_t>(12, (oh->logicalGeometry.width - totalW) / 2);
-    const std::int32_t topBaseY = oh->workArea().y;
-    const std::int32_t y = topBaseY + kTopMargin;
+    // The pills stay inside the work area, clear of every panel that reserves space.
+    const RectI workArea = oh->workArea();
+    std::int32_t x = workArea.x + std::max<std::int32_t>(12, (workArea.width - totalW) / 2);
+    const std::int32_t y = workArea.y + kTopMargin;
     for (std::size_t i = 0; i < maxPills; ++i) {
-        if (x + widths[i] > oh->logicalGeometry.right() - 12) {
+        if (x + widths[i] > workArea.right() - 12) {
             break;
         }
         outPills.push_back(OverviewTagPill{tags[i], RectI{x, y, widths[i], kPillH}});
         x += widths[i] + kPillGap;
     }
     return !outPills.empty();
+}
+
+RectI Compositor::overviewLayoutArea(OutputId outputId, bool hasPillRow) const
+{
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh) {
+        return {};
+    }
+    RectI area = oh->workArea();
+    if (hasPillRow) {
+        // The pills sit at the top of the work area. The grid starts below them.
+        const std::int32_t pillRow = kOverviewPillTopMargin + kOverviewPillHeight;
+        area.y += pillRow;
+        area.height = std::max<std::int32_t>(0, area.height - pillRow);
+    }
+    return area;
+}
+
+void Compositor::computeOverviewTiles(OutputId outputId, std::span<const WorkspaceId> workspaces, bool hasPillRow,
+                                      std::vector<WorkspaceStreamTile>& outTiles) const
+{
+    outTiles.clear();
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty()) {
+        return;
+    }
+    const WorkspaceId activeWs = activeWorkspaceForOutput(outputId);
+    WorkspaceStreamState::computeOverviewLayout(workspaces, activeWs, oh->logicalGeometry,
+                                                overviewLayoutArea(outputId, hasPillRow), outTiles,
+                                                m_workspaceGrid.rows, m_workspaceGrid.columns);
+    WorkspaceStreamState::interpolateOverviewTiles(outTiles, activeWs, oh->logicalGeometry,
+                                                   std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f));
+}
+
+void Compositor::computeOverviewTiles(OutputId outputId, std::vector<WorkspaceStreamTile>& outTiles) const
+{
+    std::vector<OverviewTagPill> pills;
+    const bool hasPillRow = computeOverviewTagPills(outputId, pills);
+    computeOverviewTiles(outputId, workspacesForOutput(outputId), hasPillRow, outTiles);
 }
 
 bool Compositor::hitTestOverviewTarget(double globalX, double globalY, OutputId& outOutput, WorkspaceId& outWorkspace,
@@ -4530,20 +4574,14 @@ bool Compositor::hitTestOverviewTarget(double globalX, double globalY, OutputId&
             continue;
         }
         outOutput = oid;
-        if (computeOverviewTagPills(oid, pills)) {
-            for (const OverviewTagPill& pill : pills) {
-                if (pill.rect.contains(px, py)) {
-                    outTag = pill.tag;
-                    return true;
-                }
+        const bool hasPillRow = computeOverviewTagPills(oid, pills);
+        for (const OverviewTagPill& pill : pills) {
+            if (pill.rect.contains(px, py)) {
+                outTag = pill.tag;
+                return true;
             }
         }
-        const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(oid);
-        const WorkspaceId outActiveWs = activeWorkspaceForOutput(oid);
-        WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
-                                                    m_workspaceGrid.rows, m_workspaceGrid.columns);
-        WorkspaceStreamState::interpolateOverviewTiles(tiles, outActiveWs, oh->logicalGeometry,
-                                                       m_workspaceStream.overviewProgress);
+        computeOverviewTiles(oid, workspacesForOutput(oid), hasPillRow, tiles);
         for (const WorkspaceStreamTile& tile : tiles) {
             if (!tile.dstRect.contains(px, py)) {
                 continue;
@@ -4688,6 +4726,56 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     const std::vector<WorkspaceId> outWorkspaces = workspacesForOutput(outputId);
     const WorkspaceId outActiveWs = activeWorkspaceForOutput(outputId);
 
+    // The top and overlay layers belong to the output, not to a workspace. Every stream keeps them fixed on
+    // the screen above the workspaces: the bar, the OSD, the popouts and the drag icon do not slide, turn
+    // or shrink with them. The layer rules of the overview apply to the two overview modes only.
+    auto topEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    auto ovEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
+    if (m_layerTop.isValid()) {
+        m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
+    }
+    if (m_layerOverlay.isValid()) {
+        m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
+    }
+    const bool overviewRules = isWorkspaceOverviewShown();
+    // The drag icon and its subsurfaces are no layer surfaces, but they belong to the screen too.
+    const auto isUnderDragIcon = [this](SurfaceId surface) {
+        SurfaceId cur = surface;
+        for (int depth = 0; depth < 32 && cur.isValid(); ++depth) {
+            const SurfaceHot* const sh = m_surfaces.hot(cur);
+            if (!sh) {
+                return false;
+            }
+            if (sh->role == SurfaceRole::DragIcon) {
+                return true;
+            }
+            const SubsurfaceHot* const sub = sh->subsurface.isValid() ? m_subsurfaces.hot(sh->subsurface) : nullptr;
+            if (!sub) {
+                return false;
+            }
+            cur = sub->parentSurface;
+        }
+        return false;
+    };
+    auto appendScreenLayers = [&](OutputFramePlan& pass) {
+        for (const auto* entries : {&topEntries, &ovEntries}) {
+            for (const DrawListEntry& e : *entries) {
+                bool isBackdrop = false;
+                bool hideInOverview = false;
+                const bool isLayerSurf = resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
+                // An XWayland override-redirect window sits in the top layer but belongs to its workspace.
+                if ((e.surface.isValid() && !isLayerSurf && !isUnderDragIcon(e.surface))
+                    || (overviewRules && (isBackdrop || hideInOverview))
+                    || (m_capturingWithoutPrivateViews
+                        && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
+                    continue;
+                }
+                appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale,
+                                      m_effectsConfig.analyticShadows, pass.draws);
+            }
+        }
+    };
+
     if (m_workspaceStream.mode == WorkspaceStreamMode::Cube
         || m_workspaceStream.mode == WorkspaceStreamMode::Overview3D) {
         std::vector<WorkspaceCubeFace> faces;
@@ -4735,7 +4823,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         }
 
         outPass.quad3Ds.reserve(faces.size());
-        outPass.draws.reserve(faces.size() + 1);
+        outPass.draws.reserve(faces.size() + 1 + topEntries.size() + ovEntries.size());
         for (const WorkspaceCubeFace& face : faces) {
             if (!isOverview3D && face.transform.backfaceCull) {
                 const std::array<float, 16> m = face.transform.computeModelMatrix(face.logicalBounds);
@@ -4784,6 +4872,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
             outPass.draws.push_back(faceItem);
         }
 
+        appendScreenLayers(outPass);
         appendSoftwareCursorDraw(outputId, *oh, outPass);
         outPlan.outputPasses.push_back(std::move(outPass));
         return;
@@ -4792,10 +4881,11 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     std::vector<WorkspaceStreamTile> tiles;
     const bool isOverview = (m_workspaceStream.mode == WorkspaceStreamMode::Overview);
     const float overviewT = isOverview ? std::clamp(m_workspaceStream.overviewProgress, 0.0f, 1.0f) : 1.0f;
+    // The tag pills of the overview, computed once for the grid area and for their draws.
+    std::vector<OverviewTagPill> pills;
+    const bool hasPillRow = isOverview && computeOverviewTagPills(outputId, pills);
     if (isOverview) {
-        WorkspaceStreamState::computeOverviewLayout(outWorkspaces, outActiveWs, oh->logicalGeometry, tiles,
-                                                    m_workspaceGrid.rows, m_workspaceGrid.columns);
-        WorkspaceStreamState::interpolateOverviewTiles(tiles, outActiveWs, oh->logicalGeometry, overviewT);
+        computeOverviewTiles(outputId, outWorkspaces, hasPillRow, tiles);
     } else if (m_workspaceStream.mode == WorkspaceStreamMode::SwitchSlide) {
         m_workspaceStream.computeSwitchSlideLayout(oh->logicalGeometry, tiles);
     }
@@ -4866,16 +4956,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
     outPass.clearDamagePx.add(fullPx);
     outPass.needsBackgroundClear = true;
 
-    auto topEntries = arena.makeVector<DrawListEntry>(isOverview ? m_scene.nodeCount() : 0);
-    auto ovEntries = arena.makeVector<DrawListEntry>(isOverview ? m_scene.nodeCount() : 0);
     if (isOverview) {
-        if (m_layerTop.isValid()) {
-            m_scene.flatten(m_layerTop, oh->logicalGeometry, topEntries);
-        }
-        if (m_layerOverlay.isValid()) {
-            m_scene.flatten(m_layerOverlay, oh->logicalGeometry, ovEntries);
-        }
-
         // Render BACKGROUND, BOTTOM, and explicit overviewBackdrop layer-shell surfaces behind the workspace grid.
         for (const DrawListEntry& e : bgEntries) {
             bool isBackdrop = false;
@@ -5050,11 +5131,10 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
         }
     }
 
-    // Overview tag drop dock pills, zero-copy live dragged window thumbnail, and TOP/OVERLAY shell chrome.
+    // Overview tag drop dock pills and the zero-copy live thumbnail of the dragged window.
     if (isOverview) {
         if (overviewT > 0.05f) {
-            std::vector<OverviewTagPill> pills;
-            if (computeOverviewTagPills(outputId, pills)) {
+            if (hasPillRow) {
                 const auto pillRad =
                     static_cast<std::uint16_t>(std::clamp<long>(std::lround(12.0 * oh->fractionalScale), 0, 65535));
                 for (const OverviewTagPill& pill : pills) {
@@ -5108,33 +5188,9 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                 }
             }
         }
-
-        // Keep TOP and OVERLAY layer-shell surfaces (shell bar, popouts, OSDs) visible above overview
-        // unless moved to overviewBackdrop or hidden by a LayerRule. Skip non-layer surfaces such as XWayland OR.
-        for (const DrawListEntry& e : topEntries) {
-            bool isBackdrop = false;
-            bool hideInOverview = false;
-            const bool isLayerSurf = resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
-            if ((e.surface.isValid() && !isLayerSurf) || isBackdrop || hideInOverview
-                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
-                continue;
-            }
-            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
-                                  outPass.draws);
-        }
-        for (const DrawListEntry& e : ovEntries) {
-            bool isBackdrop = false;
-            bool hideInOverview = false;
-            const bool isLayerSurf = resolveLayerOverviewRule(e.surface, isBackdrop, hideInOverview);
-            if ((e.surface.isValid() && !isLayerSurf) || isBackdrop || hideInOverview
-                || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
-                continue;
-            }
-            appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
-                                  outPass.draws);
-        }
     }
 
+    appendScreenLayers(outPass);
     appendSoftwareCursorDraw(outputId, *oh, outPass);
 
     outPlan.outputPasses.push_back(std::move(outPass));
