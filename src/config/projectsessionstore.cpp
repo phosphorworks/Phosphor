@@ -328,7 +328,7 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
         if (!oh || !oc || !oh->enabled) {
             continue;
         }
-        const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+        const RectI area = oh->workArea();
         outputsArr.append(QJsonObject{
             {QStringLiteral("name"), toQString(oc->name)},
             {QStringLiteral("primary"), oh->primary},
@@ -810,7 +810,7 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
     }
     auto outputUsableArea = [&](OutputId oid) -> RectI {
         if (const OutputHot* const oh = compositor.outputs().hot(oid)) {
-            return !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            return oh->workArea();
         }
         return {};
     };

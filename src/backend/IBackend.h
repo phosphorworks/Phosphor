@@ -226,6 +226,12 @@ struct OutputHot
     float hdrMinLuminanceNits = 0.0f;
     float sdrBrightnessNits = kDefaultSdrBrightnessNits;
     ColorImageDescription colorDescription = makeDefaultSdrImageDescription(kDefaultSdrBrightnessNits, 1);
+
+    /// The usable area, or the whole logical area when no panel reserves space.
+    [[nodiscard]] constexpr RectI workArea() const noexcept
+    {
+        return !usableArea.isEmpty() ? usableArea : logicalGeometry;
+    }
 };
 
 /// Cold per-output metadata (strings, EDID identifiers, modes, gamma LUT, color profile).

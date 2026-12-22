@@ -1071,9 +1071,7 @@ void PlacementController::connectRuntimeSignals()
                                          cancelActiveTouchpadGesture();
                                      }
                                      const OutputHot* const oh = m_compositor->outputs().hot(oid);
-                                     const RectI workArea = oh
-                                         ? (!oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry)
-                                         : RectI{};
+                                     const RectI workArea = oh ? oh->workArea() : RectI{};
                                      const bool vertical = scrollAxisVerticalForScreen(req.screenId);
                                      if (req.viewImmediate || !m_compositor->effectsConfig().animationsEnabled) {
                                          m_motionRuntime->applyStripImmediateDelta(
@@ -1491,7 +1489,7 @@ void PlacementController::syncInitialOutputsAndViews()
                 continue;
             }
             const QString name = utf8ToQString(oc->name);
-            const RectI workRect = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const RectI workRect = oh->workArea();
             const QRect avail(workRect.x, workRect.y, workRect.width, workRect.height);
             sm->setCompositorAvailableGeometry(name, avail);
         }
@@ -2521,7 +2519,7 @@ void PlacementController::applyEngineFloatingState(ViewId vid, bool isFloating)
         if (limited != floated->geometry) {
             RectI placed = limited;
             if (const OutputHot* const oh = m_compositor->outputs().hot(floated->output)) {
-                const RectI workRect = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+                const RectI workRect = oh->workArea();
                 const RectI inside = m_compositor->clampContentGeometryToUsableArea(vid, limited, workRect);
                 placed.x = inside.x;
                 placed.y = inside.y;
@@ -3103,7 +3101,7 @@ void PlacementController::handleOutputAdded(OutputId id, const OutputHot& hot, c
     }
     if (m_runtime && m_runtime->screenManager()) {
         const QString name = utf8ToQString(cold.name);
-        const RectI workRect = !hot.usableArea.isEmpty() ? hot.usableArea : hot.logicalGeometry;
+        const RectI workRect = hot.workArea();
         m_runtime->screenManager()->setCompositorAvailableGeometry(
             name, QRect(workRect.x, workRect.y, workRect.width, workRect.height));
     }
@@ -3132,7 +3130,7 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
     const QString name = utf8ToQString(cold.name);
     if (m_runtime && m_runtime->screenManager()) {
         if (hot.enabled) {
-            const RectI workRect = !hot.usableArea.isEmpty() ? hot.usableArea : hot.logicalGeometry;
+            const RectI workRect = hot.workArea();
             m_runtime->screenManager()->setCompositorAvailableGeometry(
                 name, QRect(workRect.x, workRect.y, workRect.width, workRect.height));
         } else {
@@ -3153,7 +3151,7 @@ void PlacementController::handleOutputWorkAreaChanged(OutputId id, const OutputH
 {
     const QString name = utf8ToQString(cold.name);
     if (m_runtime && m_runtime->screenManager() && hot.enabled) {
-        const RectI workRect = !hot.usableArea.isEmpty() ? hot.usableArea : hot.logicalGeometry;
+        const RectI workRect = hot.workArea();
         m_runtime->screenManager()->setCompositorAvailableGeometry(
             name, QRect(workRect.x, workRect.y, workRect.width, workRect.height));
     }
@@ -4100,7 +4098,7 @@ bool PlacementController::resolveGestureTarget(GestureTarget& out) const
     }
     out.output = oid;
     out.screenId = effectiveId;
-    out.workArea = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    out.workArea = oh->workArea();
     out.mode = mode;
     out.stripVertical = (mode == TG::PlacementMode::Scroll) && scrollAxisVerticalForScreen(effectiveId);
     return true;

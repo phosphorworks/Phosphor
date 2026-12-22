@@ -3890,7 +3890,7 @@ std::uint64_t Compositor::createPortalMirror(ViewId sourceView, const RectI& geo
     }
     RectI outArea{0, 0, 1920, 1080};
     if (const OutputHot* const oh = targetOut.isValid() ? m_outputs.hot(targetOut) : nullptr) {
-        outArea = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+        outArea = oh->workArea();
     }
 
     RectI finalGeom = geometry;
@@ -4402,7 +4402,7 @@ bool Compositor::computeOverviewTagPills(OutputId outputId, std::vector<Overview
         totalW += w + (i > 0 ? kPillGap : 0);
     }
     std::int32_t x = oh->logicalGeometry.x + std::max<std::int32_t>(12, (oh->logicalGeometry.width - totalW) / 2);
-    const std::int32_t topBaseY = !oh->usableArea.isEmpty() ? oh->usableArea.y : oh->logicalGeometry.y;
+    const std::int32_t topBaseY = oh->workArea().y;
     const std::int32_t y = topBaseY + kTopMargin;
     for (std::size_t i = 0; i < maxPills; ++i) {
         if (x + widths[i] > oh->logicalGeometry.right() - 12) {
@@ -5641,7 +5641,7 @@ RectI Compositor::computeScratchpadDropdownGeometry(const ScratchpadEntry& entry
         }
     }
     if (oh) {
-        area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+        area = oh->workArea();
     }
     if (area.width <= 0 || area.height <= 0) {
         area = RectI{0, 0, 1920, 1080};

@@ -276,6 +276,9 @@ struct XdgSurfaceHot
     XdgPopupId popup;
     bool configured = false;
     bool initialConfigureSent = false;
+    /// Null-buffer commits in the queue that have not been applied. A state request that comes after one of
+    /// them is for the remap.
+    std::uint32_t queuedResets = 0;
     std::uint32_t lastSentSerial = 0;
     std::uint32_t lastAckedSerial = 0;
     std::optional<RectI> windowGeometry;
@@ -313,6 +316,13 @@ struct XdgToplevelHot
 struct XdgToplevelCold
 {
     wl_resource* resource = nullptr;
+    /// The output that set_fullscreen named before the initial configure, applied by that configure.
+    OutputId requestedFullscreenOutput;
+    /// State requests that came after a null-buffer commit that is still in the queue. The reset of that commit
+    /// applies them after it discards the old state.
+    std::optional<bool> maximizedAfterReset;
+    std::optional<bool> fullscreenAfterReset;
+    OutputId fullscreenOutputAfterReset;
     std::string title;
     std::string appId;
     ToplevelIconData icon;
@@ -696,6 +706,13 @@ struct ViewHot
     float scrollFactor = 1.0f; ///< Per-view pointer wheel/touchpad scroll multiplier in [0.05, 10.0]
     std::uint32_t xkbLayoutGroup = 0; ///< Remembered XKB layout group for per-window keyboard layout
     std::uint32_t cropExpectedSerial = 0;
+    /// The 0x0 configure after which the size that the client chooses is fitted into the usable area.
+    std::uint32_t fitAfterConfigureSerial = 0;
+    /// Set fitAfterConfigureSerial from the next initial configure when it is 0x0: the view has no geometry of
+    /// its own (a remap, or a state that ended before the initial configure).
+    bool fitAtInitialConfigure = false;
+    /// The geometry is that of maximized or fullscreen, not one of the view's own to go back to.
+    bool geometryIsState = false;
     std::uint32_t resizeEdges = 0;
     std::uint64_t tagMask = 0; ///< Bitmask of normalized multi-tag memberships (workspace#106)
 };
@@ -1761,6 +1778,9 @@ public:
     bool setViewMaximized(ViewId viewId, bool maximized, bool forceConfigure = false);
     bool setViewFullscreen(ViewId viewId, bool fullscreen, bool forceConfigure = false, OutputId targetOutput = {});
     bool setViewMinimized(ViewId viewId, bool minimized);
+    /// set_maximized, unset_maximized, set_fullscreen and unset_fullscreen from the client. The output applies
+    /// to set_fullscreen only.
+    void handleToplevelStateRequest(XdgToplevelId toplevelId, bool fullscreen, bool enable, OutputId output);
     bool setViewIconGeometry(ViewId viewId, const RectI& iconRect);
     [[nodiscard]] RectI viewIconGeometry(ViewId viewId) const noexcept;
     [[nodiscard]] RectI resolveMinimizeIconRect(ViewId viewId) const noexcept;
@@ -1873,7 +1893,8 @@ public:
     /// Emit compositor-native tab indicator draws for @p outputId, shifted by (@p shiftX, @p shiftY).
     void appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws) const;
-    void setViewServerDecorations(ViewId viewId, bool enabled);
+    /// Returns true when it sent a configure with the new size of an unmapped maximized view.
+    bool setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
     [[nodiscard]] ExclusiveInsets viewDecorationInsets(ViewId viewId) const noexcept;
     /// The insets the server-side decoration of @p viewId has as a tile (tiled, not maximized,
@@ -2675,6 +2696,30 @@ private:
     void syncViewVisibility(ViewId viewId);
     void prepareViewStableIdForMap(ViewId viewId);
     bool syncToplevelDialogFloating(XdgToplevelId toplevelId);
+    /// The geometry that maximized or fullscreen gives the view on its output, empty without an output.
+    [[nodiscard]] RectI maximizedGeometryFor(ViewId viewId) const noexcept;
+    [[nodiscard]] RectI fullscreenGeometryFor(ViewId viewId) const noexcept;
+    /// Places a toplevel that asked for maximized or fullscreen before its initial commit, and returns the
+    /// geometry of its initial configure: that of the state, or empty (0x0) to let the client choose.
+    [[nodiscard]] RectI placeToplevelForInitialState(XdgToplevelId toplevelId);
+    /// Sets the geometry of a view that has not mapped, with no configure or damage. isStateGeometry says whether
+    /// the geometry belongs to maximized or fullscreen.
+    void placeUnmappedView(ViewHot& vh, const RectI& target, bool isStateGeometry);
+    /// xdg-shell: an unmapped toplevel discards its state and returns to the state it had right after
+    /// get_toplevel. The view goes back to its geometry from before the state, or is placed at the next map.
+    void discardToplevelState(XdgToplevelId toplevelId);
+    /// An xdg toplevel whose initial configure has not gone out. Its client states are only flags until then.
+    [[nodiscard]] bool isBeforeInitialConfigure(const ViewHot& vh) const noexcept;
+    /// unset_maximized or unset_fullscreen before the initial configure. A state that the compositor already
+    /// applied (IPC, a script) ends as setViewMaximized/setViewFullscreen end it, so its geometry goes too.
+    void unsetToplevelStateBeforeConfigure(XdgToplevelId toplevelId, bool fullscreen);
+    /// Sends a 0x0 configure for a toplevel that leaves a state with no size of its own to go back to, and
+    /// fits the size that the client then chooses into the usable area.
+    void letClientChooseSize(ViewHot& vh);
+    /// The enabled output that holds the center of the rectangle, else the fallback.
+    [[nodiscard]] OutputId enabledOutputAt(const RectI& rect, OutputId fallback) const noexcept;
+    /// Moves the view to the output and to a workspace of that output. Returns true when the workspace changed.
+    bool assignViewOutput(ViewId viewId, OutputId outputId);
     void setViewContentClipped(ViewHot& vh, bool clipped);
     /// End the crop of @p vh when no commit of its surface is queued and the committed content
     /// fits its geometry. Otherwise the crop stays and clips to the geometry as it is now.

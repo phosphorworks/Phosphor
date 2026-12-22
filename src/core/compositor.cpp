@@ -1927,6 +1927,7 @@ bool Compositor::commitSurface(SurfaceId id)
     const std::uint64_t targetTimeNs = snap.commitTargetTimeNs;
     const bool hasAckedConfigure = snap.xdgState.hasAckedSerial;
     const std::uint32_t ackedConfigureSerial = snap.xdgState.ackedSerial;
+    const bool isNullBufferCommit = snap.bufferAttached && !snap.buffer.isValid();
 
     const bool syncLocked = isEffectivelySynchronized(id);
     const std::uint32_t initialLocks = syncLocked ? 1u : 0u;
@@ -1939,6 +1940,19 @@ bool Compositor::commitSurface(SurfaceId id)
             wl_client_post_no_memory(wl_resource_get_client(sc->resource));
         }
         return false;
+    }
+    if (isNullBufferCommit) {
+        if (XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(sh->xdgSurface)) {
+            // A reset that is queued after another one discards the requests that came between them.
+            if (xdg->queuedResets > 0) {
+                if (XdgToplevelCold* const tlc = m_xdgToplevels.cold(xdg->toplevel)) {
+                    tlc->maximizedAfterReset.reset();
+                    tlc->fullscreenAfterReset.reset();
+                    tlc->fullscreenOutputAfterReset = {};
+                }
+            }
+            ++xdg->queuedResets;
+        }
     }
 
     if (syncLocked) {
@@ -2311,6 +2325,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             if (xdg) {
                 xdg->configured = false;
                 xdg->initialConfigureSent = false;
+                if (xdg->queuedResets > 0) {
+                    --xdg->queuedResets;
+                }
                 if (xdgc) {
                     xdgc->pendingConfigureSerials.clear();
                 }
@@ -2693,12 +2710,29 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
         // Send initial preferred output hints and initial configure on the first empty commit after role creation.
         if (!xdg->initialConfigureSent && !sh->committed.mapped && !isNullBufferUnmap) {
-            if (!m_outputs.empty()) {
-                sendPreferredOutputHints(surfaceId, m_outputs.ids().front());
+            const RectI initial = xdg->toplevel.isValid() ? placeToplevelForInitialState(xdg->toplevel) : RectI{};
+            OutputId hintOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
+            if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
+                const ViewHot* const vh = m_views.hot(tl->view);
+                if (const OutputHot* const oh = vh ? m_outputs.hot(vh->output) : nullptr; oh && oh->enabled) {
+                    hintOutput = vh->output;
+                }
+            }
+            if (hintOutput.isValid()) {
+                sendPreferredOutputHints(surfaceId, hintOutput);
             }
             if (xdg->toplevel.isValid()) {
-                m_xdgShell.sendToplevelConfigure(xdg->toplevel, 0, 0);
+                const std::uint32_t serial =
+                    m_xdgShell.sendToplevelConfigure(xdg->toplevel, initial.width, initial.height);
                 xdg->initialConfigureSent = true;
+                if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
+                    if (ViewHot* const vh = m_views.hot(tl->view); vh && vh->fitAtInitialConfigure) {
+                        vh->fitAtInitialConfigure = false;
+                        if (initial.isEmpty()) {
+                            vh->fitAfterConfigureSerial = serial;
+                        }
+                    }
+                }
             } else if (xdg->popup.isValid()) {
                 if (const XdgPopupHot* const pop = m_xdgPopups.hot(xdg->popup)) {
                     const bool hasLiveParent =
@@ -2920,8 +2954,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             }
                         }
                         const OutputHot* const oh = m_outputs.hot(vh->output);
-                        const RectI area =
-                            oh ? (!oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry) : RectI{};
+                        const RectI area = oh ? oh->workArea() : RectI{};
                         const ExclusiveInsets insets = viewDecorationInsets(tl->view);
                         const std::int32_t insetW = insets.left + insets.right;
                         const std::int32_t insetH = insets.top + insets.bottom;
@@ -3074,6 +3107,20 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (m_placementObserver.onViewGeometryChanged) {
                         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, tl->view, vh->geometry);
                     }
+                }
+                // The client acked a 0x0 configure (in this commit or an earlier one) and shows a size of its own:
+                // fit it into the usable area, so that a title bar at the output origin does not stay above the
+                // top edge. At the first map this runs after the placement, which places only server-side
+                // decorated views. The observers above may have changed the view table, so read the row again.
+                if (ViewHot* const fitVh = m_views.hot(tl->view); fitVh && contentVisible
+                    && fitVh->fitAfterConfigureSerial != 0 && xdg->configured
+                    && static_cast<std::int32_t>(xdg->lastAckedSerial - fitVh->fitAfterConfigureSerial) >= 0) {
+                    fitVh->fitAfterConfigureSerial = 0;
+                    (void)clampMappedViewToOutputUsableArea(tl->view);
+                }
+                if (isNullBufferUnmap) {
+                    // After the unmap observers above, so that they see the state that the window had.
+                    discardToplevelState(xdg->toplevel);
                 }
             }
         }
@@ -10705,6 +10752,14 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     }
     const RectI oldGeom = vh->geometry;
     const bool sizeChanged = (vh->geometry.width != geometry.width || vh->geometry.height != geometry.height);
+    // A geometry that the compositor sets replaces a size that the client was to choose.
+    vh->fitAfterConfigureSerial = 0;
+    vh->fitAtInitialConfigure = false;
+    // Before the initial configure, a state that the client set is a flag that the initial configure applies, so
+    // a geometry that a caller sets then is the view's own. A state that the compositor applied keeps its mark:
+    // setViewMaximized() and setViewFullscreen() mark the geometry that they set as that of the state.
+    const bool inState = isViewMaximized(viewId) || isViewFullscreen(viewId);
+    vh->geometryIsState = inState && (!isBeforeInitialConfigure(*vh) || vh->geometryIsState);
 
     if (skipAnimation && oldGeom != geometry) {
         cancelLayoutCrossfade(viewId);
@@ -10839,26 +10894,55 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     } else if (vh->isXwayland) {
         vh->xwaylandMaximized = maximized;
     }
+    // While a mapped client chooses its size after a state, the geometry is still that of the state, not its own.
+    // An unmapped view has its own geometry or none.
+    const RectI ownGeometry = vh->mapped && vh->fitAfterConfigureSerial != 0 ? RectI{} : vh->geometry;
+    // The new state decides the size. letClientChooseSize() sets the serial again when the client chooses.
+    vh->fitAfterConfigureSerial = 0;
 
     RectI target = vh->geometry;
-    if (maximized) {
-        vh->preMaximizedGeometry = vh->geometry;
-        if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
-            target = frameToContentGeometry(viewId, area);
+    bool clientChoosesSize = false;
+    if (isViewFullscreen(viewId)) {
+        // Fullscreen keeps the output geometry. Only record what leaving fullscreen goes back to: the maximized
+        // area (setViewFullscreen reads the state), or the size from before both states.
+        if (maximized) {
+            // A client fullscreen before the initial configure is only a flag: the geometry is still its own.
+            if (!vh->geometryIsState) {
+                vh->preFullscreenGeometry = ownGeometry;
+            }
+            vh->preMaximizedGeometry = vh->preFullscreenGeometry;
+        } else if (!vh->preMaximizedGeometry.isEmpty()) {
+            vh->preFullscreenGeometry = vh->preMaximizedGeometry;
+        }
+    } else if (maximized) {
+        vh->preMaximizedGeometry = ownGeometry;
+        if (const RectI area = maximizedGeometryFor(viewId); !area.isEmpty()) {
+            target = area;
         }
     } else if (!vh->preMaximizedGeometry.isEmpty()) {
         target = vh->preMaximizedGeometry;
         if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const RectI area = oh->workArea();
             target = clampContentGeometryToUsableArea(viewId, target, area);
         }
+    } else {
+        // Maximized from the initial configure: no size of its own to go back to, so the client chooses one. A
+        // geometry that is already its own (a rule placed it before the initial configure) stays.
+        clientChoosesSize = tl != nullptr && vh->geometryIsState;
     }
 
-    if (!target.isEmpty() && target != vh->geometry) {
-        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
-    } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
-        (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+    if (clientChoosesSize) {
+        letClientChooseSize(*vh);
+    } else {
+        if (!target.isEmpty() && target != vh->geometry) {
+            (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
+        } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
+            (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+        }
+        // The geometry, changed or not, belongs to the new state.
+        if (ViewHot* const stateVh = m_views.hot(viewId)) {
+            stateVh->geometryIsState = isViewMaximized(viewId) || isViewFullscreen(viewId);
+        }
     }
     if (vh->isXwayland && m_xwaylandHooks.onViewStateChanged) {
         m_xwaylandHooks.onViewStateChanged(m_xwaylandHooks.userData, viewId, vh->xwaylandMaximized,
@@ -10882,7 +10966,8 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     if (!vh) {
         return false;
     }
-    const bool hasValidTargetOutput = fullscreen && targetOutput.isValid() && m_outputs.alive(targetOutput);
+    const OutputHot* const targetOh = fullscreen ? m_outputs.hot(targetOutput) : nullptr;
+    const bool hasValidTargetOutput = targetOh && targetOh->enabled;
     const bool outputChanged = hasValidTargetOutput && vh->output != targetOutput;
     XdgToplevelHot* const tl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
     const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
@@ -10896,66 +10981,320 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     if (fullscreen && vh->shaded) {
         (void)setViewShaded(viewId, false);
     }
-    if (outputChanged) {
-        vh->output = targetOutput;
+    const bool workspaceChanged = outputChanged && assignViewOutput(viewId, targetOutput);
+    // The geometry to go back to: that from before maximize, and none while the client chooses its size after
+    // a state, because the geometry is still that of the state.
+    // A client maximize before the initial configure is only a flag: the geometry is still its own, and it is
+    // also the geometry that leaving maximize goes back to.
+    RectI ownGeometry = vh->geometry;
+    if (isViewMaximized(viewId) && vh->geometryIsState) {
+        ownGeometry = vh->preMaximizedGeometry;
+    } else if (isViewMaximized(viewId)) {
+        if (fullscreen && !prevFs) {
+            vh->preMaximizedGeometry = ownGeometry;
+        }
+    } else if (vh->mapped && vh->fitAfterConfigureSerial != 0) {
+        ownGeometry = {};
     }
     if (tl) {
         tl->fullscreen = fullscreen;
     } else if (vh->isXwayland) {
         vh->xwaylandFullscreen = fullscreen;
     }
+    // The new state decides the size. letClientChooseSize() sets the serial again when the client chooses.
+    vh->fitAfterConfigureSerial = 0;
 
     RectI target = vh->geometry;
+    bool clientChoosesSize = false;
     if (fullscreen) {
         if (!prevFs) {
-            vh->preFullscreenGeometry = vh->geometry;
+            vh->preFullscreenGeometry = ownGeometry;
         }
-        if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
-            target = oh->logicalGeometry;
+        if (const RectI area = fullscreenGeometryFor(viewId); !area.isEmpty()) {
+            target = area;
         }
     } else if (isViewMaximized(viewId)) {
-        if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
-            if (!area.isEmpty()) {
-                target = frameToContentGeometry(viewId, area);
-            }
+        if (const RectI area = maximizedGeometryFor(viewId); !area.isEmpty()) {
+            target = area;
         }
-    } else if (!vh->preFullscreenGeometry.isEmpty()) {
+    } else if (vh->preFullscreenGeometry.isEmpty()) {
+        // Fullscreen from the initial configure: no size of its own to go back to, so the client chooses one. A
+        // geometry that is already its own (a rule placed it before the initial configure) stays.
+        clientChoosesSize = tl != nullptr && vh->geometryIsState;
+    } else {
         target = vh->preFullscreenGeometry;
-        OutputId clampOutput = vh->output;
-        const std::int32_t cx = target.x + target.width / 2;
-        const std::int32_t cy = target.y + target.height / 2;
-        for (const OutputId oid : m_outputs.ids()) {
-            const OutputHot* const cand = m_outputs.hot(oid);
-            if (cand && cand->enabled && cand->logicalGeometry.contains(cx, cy)) {
-                clampOutput = oid;
-                break;
-            }
-        }
+        const OutputId clampOutput = enabledOutputAt(target, vh->output);
         if (const OutputHot* const oh = m_outputs.hot(clampOutput)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const RectI area = oh->workArea();
             if (!area.isEmpty()) {
                 target = clampContentGeometryToUsableArea(viewId, target, area);
             }
         }
     }
 
-    if (!target.isEmpty() && target != vh->geometry) {
-        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
-    } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
-        (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+    if (clientChoosesSize) {
+        letClientChooseSize(*vh);
+    } else {
+        if (!target.isEmpty() && target != vh->geometry) {
+            (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true);
+        } else if (tl && vh->toplevel.isValid() && xdg && xdg->initialConfigureSent) {
+            (void)m_xdgShell.sendToplevelConfigure(vh->toplevel, vh->geometry.width, vh->geometry.height);
+        }
+        // The geometry, changed or not, belongs to the new state.
+        if (ViewHot* const stateVh = m_views.hot(viewId)) {
+            stateVh->geometryIsState = isViewMaximized(viewId) || isViewFullscreen(viewId);
+        }
     }
     if (vh->isXwayland && m_xwaylandHooks.onViewStateChanged) {
         m_xwaylandHooks.onViewStateChanged(m_xwaylandHooks.userData, viewId, vh->xwaylandMaximized,
                                            vh->xwaylandFullscreen, vh->minimized);
     }
 
+    if (workspaceChanged) {
+        syncViewVisibility(viewId);
+    }
     syncViewDecorations(viewId);
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
     return true;
+}
+
+RectI Compositor::maximizedGeometryFor(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const OutputHot* const oh = vh ? m_outputs.hot(vh->output) : nullptr;
+    if (!oh) {
+        return {};
+    }
+    return frameToContentGeometry(viewId, oh->workArea());
+}
+
+RectI Compositor::fullscreenGeometryFor(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const OutputHot* const oh = vh ? m_outputs.hot(vh->output) : nullptr;
+    return oh ? oh->logicalGeometry : RectI{};
+}
+
+RectI Compositor::placeToplevelForInitialState(XdgToplevelId toplevelId)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl) {
+        return {};
+    }
+    const ViewId viewId = tl->view;
+    OutputId requestedOutput;
+    if (XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId)) {
+        requestedOutput = tlc->requestedFullscreenOutput;
+        tlc->requestedFullscreenOutput = {};
+    }
+    if (!tl->fullscreen && !tl->maximized) {
+        return {};
+    }
+    if (tl->fullscreen && requestedOutput.isValid()) {
+        (void)assignViewOutput(viewId, requestedOutput);
+    }
+    // xdg-shell: a client may set a state before its initial commit, and the initial configure must honor it
+    // with the size of that state. With 0x0 the client keeps its own size and only draws as fullscreen.
+    const RectI target = tl->fullscreen ? fullscreenGeometryFor(viewId) : maximizedGeometryFor(viewId);
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || target.isEmpty()) {
+        return {};
+    }
+    // A remap, or a view that IPC placed before its initial commit, goes back to its own geometry when it leaves
+    // the state. A state that the compositor applied already recorded that geometry. A restore geometry of a
+    // state that already ended is older than the current one.
+    if (!vh->geometryIsState && !vh->geometry.isEmpty()) {
+        if (tl->maximized) {
+            vh->preMaximizedGeometry = vh->geometry;
+        }
+        if (tl->fullscreen) {
+            vh->preFullscreenGeometry = vh->geometry;
+        }
+    }
+    // A client maximize over a fullscreen that the compositor applied: leaving both goes back to the geometry from
+    // before fullscreen, as setViewMaximized() records it.
+    if (tl->maximized && tl->fullscreen && vh->preMaximizedGeometry.isEmpty()) {
+        vh->preMaximizedGeometry = vh->preFullscreenGeometry;
+    }
+    vh->fitAtInitialConfigure = false;
+    ++vh->titlebarCacheRevision;
+    placeUnmappedView(*vh, target, /*isStateGeometry=*/true);
+    return target;
+}
+
+void Compositor::discardToplevelState(XdgToplevelId toplevelId)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl) {
+        return;
+    }
+    const bool wasMaximized = tl->maximized;
+    const bool wasFullscreen = tl->fullscreen;
+    tl->maximized = false;
+    tl->fullscreen = false;
+    if (XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId)) {
+        tlc->requestedFullscreenOutput = {};
+    }
+    ViewHot* const vh = m_views.hot(tl->view);
+    if (!vh) {
+        return;
+    }
+    vh->fitAfterConfigureSerial = 0;
+    if (wasMaximized || wasFullscreen) {
+        // Go back to the geometry from before the state, on the enabled output that holds it. The client
+        // chooses its size again, and that size is fitted.
+        vh->fitAtInitialConfigure = true;
+        RectI restore = wasMaximized ? vh->preMaximizedGeometry : vh->preFullscreenGeometry;
+        if (!restore.isEmpty()) {
+            const OutputId restoreOutput = enabledOutputAt(restore, vh->output);
+            (void)assignViewOutput(tl->view, restoreOutput);
+            if (const OutputHot* const oh = m_outputs.hot(vh->output)) {
+                restore = clampContentGeometryToUsableArea(tl->view, restore, oh->workArea());
+            }
+        } else {
+            vh->hasExplicitGeometry = false;
+        }
+        placeUnmappedView(*vh, restore, /*isStateGeometry=*/false);
+        ++vh->titlebarCacheRevision;
+    }
+    vh->preMaximizedGeometry = {};
+    vh->preFullscreenGeometry = {};
+    // The requests that came after the last queued reset are for the remap. Apply them at that reset only.
+    const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(tl->xdgSurface);
+    if (xdg && xdg->queuedResets > 0) {
+        return;
+    }
+    if (XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId)) {
+        if (tlc->maximizedAfterReset) {
+            tl->maximized = *tlc->maximizedAfterReset;
+        }
+        if (tlc->fullscreenAfterReset) {
+            tl->fullscreen = *tlc->fullscreenAfterReset;
+            tlc->requestedFullscreenOutput = tlc->fullscreenOutputAfterReset;
+        }
+        tlc->maximizedAfterReset.reset();
+        tlc->fullscreenAfterReset.reset();
+        tlc->fullscreenOutputAfterReset = {};
+    }
+}
+
+bool Compositor::isBeforeInitialConfigure(const ViewHot& vh) const noexcept
+{
+    const XdgToplevelHot* const tl = vh.toplevel.isValid() ? m_xdgToplevels.hot(vh.toplevel) : nullptr;
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    return xdg && !xdg->initialConfigureSent;
+}
+
+void Compositor::placeUnmappedView(ViewHot& vh, const RectI& target, bool isStateGeometry)
+{
+    vh.geometryIsState = isStateGeometry;
+    vh.geometry = target;
+    vh.pendingGeometry = target;
+    m_scene.setGeometry(vh.viewRootNode, target);
+}
+
+void Compositor::letClientChooseSize(ViewHot& vh)
+{
+    // The next size is the client's own.
+    vh.geometryIsState = false;
+    if (!vh.mapped) {
+        // The state ended before the first buffer: the placement at map chooses the position.
+        placeUnmappedView(vh, RectI{}, /*isStateGeometry=*/false);
+        vh.hasExplicitGeometry = false;
+    }
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh.toplevel);
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    if (!xdg || !xdg->initialConfigureSent) {
+        // The initial configure sends the 0x0 and sets the fit.
+        vh.fitAfterConfigureSerial = 0;
+        vh.fitAtInitialConfigure = true;
+        return;
+    }
+    vh.fitAfterConfigureSerial = m_xdgShell.sendToplevelConfigure(vh.toplevel, 0, 0);
+}
+
+void Compositor::handleToplevelStateRequest(XdgToplevelId toplevelId, bool fullscreen, bool enable, OutputId output)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId);
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    if (!tl || !tlc || !xdg) {
+        return;
+    }
+    if (xdg->queuedResets > 0) {
+        // A null-buffer commit waits in the queue: the request is for the remap, after that reset.
+        if (fullscreen) {
+            tlc->fullscreenAfterReset = enable;
+            tlc->fullscreenOutputAfterReset = enable ? output : OutputId{};
+        } else {
+            tlc->maximizedAfterReset = enable;
+        }
+        return;
+    }
+    if (xdg->initialConfigureSent) {
+        if (fullscreen) {
+            (void)setViewFullscreen(tl->view, enable, /*forceConfigure=*/true, enable ? output : OutputId{});
+        } else {
+            (void)setViewMaximized(tl->view, enable, /*forceConfigure=*/true);
+        }
+        return;
+    }
+    if (!enable) {
+        unsetToplevelStateBeforeConfigure(toplevelId, fullscreen);
+        return;
+    }
+    // The initial configure applies the state, with the size of this output for fullscreen.
+    if (fullscreen) {
+        tl->fullscreen = true;
+        tlc->requestedFullscreenOutput = output;
+    } else {
+        tl->maximized = true;
+    }
+}
+
+void Compositor::unsetToplevelStateBeforeConfigure(XdgToplevelId toplevelId, bool fullscreen)
+{
+    XdgToplevelHot* const tl = m_xdgToplevels.hot(toplevelId);
+    if (!tl) {
+        return;
+    }
+    if (fullscreen) {
+        if (XdgToplevelCold* const tlc = m_xdgToplevels.cold(toplevelId)) {
+            tlc->requestedFullscreenOutput = {};
+        }
+    }
+    if (const ViewHot* const vh = m_views.hot(tl->view); vh && vh->geometryIsState) {
+        (void)(fullscreen ? setViewFullscreen(tl->view, false) : setViewMaximized(tl->view, false));
+        return;
+    }
+    (fullscreen ? tl->fullscreen : tl->maximized) = false;
+}
+
+OutputId Compositor::enabledOutputAt(const RectI& rect, OutputId fallback) const noexcept
+{
+    const std::int32_t cx = rect.x + rect.width / 2;
+    const std::int32_t cy = rect.y + rect.height / 2;
+    for (const OutputId oid : m_outputs.ids()) {
+        const OutputHot* const oh = m_outputs.hot(oid);
+        if (oh && oh->enabled && oh->logicalGeometry.contains(cx, cy)) {
+            return oid;
+        }
+    }
+    return fallback;
+}
+
+bool Compositor::assignViewOutput(ViewId viewId, OutputId outputId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    const OutputHot* const oh = m_outputs.hot(outputId);
+    if (!vh || !oh || !oh->enabled || vh->output == outputId) {
+        return false;
+    }
+    vh->output = outputId;
+    return !m_suppressWorkspaceReconcile && reconcileViewWorkspacesForOutput(viewId, outputId);
 }
 
 bool Compositor::setViewIconGeometry(ViewId viewId, const RectI& iconRect)
@@ -11495,12 +11834,15 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
     if (prevOutput != outputId) {
         wsChanged = reconcileViewWorkspacesForOutput(viewId, outputId);
     }
-    const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    const RectI area = oh->workArea();
+    // A client state that is only a flag before the initial configure moves the view's own geometry. The initial
+    // configure then places the state on the new output.
+    const bool stateApplied = vh->geometryIsState || !isBeforeInitialConfigure(*vh);
     RectI target;
-    if (isViewFullscreen(viewId)) {
-        target = oh->logicalGeometry;
-    } else if (isViewMaximized(viewId)) {
-        target = frameToContentGeometry(viewId, area);
+    if (stateApplied && isViewFullscreen(viewId)) {
+        target = fullscreenGeometryFor(viewId);
+    } else if (stateApplied && isViewMaximized(viewId)) {
+        target = maximizedGeometryFor(viewId);
     } else {
         const ExclusiveInsets insets = viewDecorationInsets(viewId);
         const std::int32_t availW = std::max<std::int32_t>(1, area.width - insets.left - insets.right);
@@ -11740,21 +12082,33 @@ void Compositor::setTabGroupIndicatorTexture(TabGroupId groupId, std::uint64_t e
     damageAllOutputs();
 }
 
-void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
+bool Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh) {
-        return;
+        return false;
     }
     if (vh->serverDecorations == enabled) {
-        return;
+        return false;
     }
+    bool sentConfigure = false;
     const ExclusiveInsets prevInsets = viewDecorationInsets(viewId);
     const ExclusiveInsets prevTileInsets = viewTileDecorationInsets(viewId);
     vh->serverDecorations = enabled;
     syncViewDecorations(viewId);
     const bool tileInsetsChanged = (prevTileInsets != viewTileDecorationInsets(viewId));
     const bool mapped = vh->mapped;
+    // A view that is maximized from its initial configure got that size with the insets of then. Refit it
+    // before it maps, so its frame stays inside the usable area.
+    if (!mapped && isViewMaximized(viewId) && !isViewFullscreen(viewId)) {
+        const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel);
+        const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+        const RectI target = maximizedGeometryFor(viewId);
+        if (xdg && xdg->initialConfigureSent && !target.isEmpty() && target != vh->geometry) {
+            placeUnmappedView(*vh, target, /*isStateGeometry=*/true);
+            sentConfigure = m_xdgShell.sendToplevelConfigure(vh->toplevel, target.width, target.height) != 0;
+        }
+    }
     if (mapped && prevInsets != viewDecorationInsets(viewId)) {
         const bool clamped = clampMappedViewToOutputUsableArea(viewId);
         if (!clamped) {
@@ -11769,6 +12123,7 @@ void Compositor::setViewServerDecorations(ViewId viewId, bool enabled)
     if (mapped && tileInsetsChanged && m_views.hot(viewId)) {
         notifyViewSizeHintsChanged(viewId);
     }
+    return sentConfigure;
 }
 
 bool Compositor::isViewTiled(ViewId viewId) const noexcept
@@ -11993,7 +12348,7 @@ bool Compositor::clampMappedViewToOutputUsableArea(ViewId viewId)
     if (!oh) {
         return false;
     }
-    const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+    const RectI area = oh->workArea();
     if (area.isEmpty()) {
         return false;
     }
@@ -13284,7 +13639,7 @@ RectI Compositor::computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh,
         left += dxTotal;
         if (const OutputHot* const oh = m_outputs.hot(vh.output);
             oh && oh->exclusiveInsets.left > 0 && !hasAdjacentOutput(vh.output, XDG_TOPLEVEL_RESIZE_EDGE_LEFT)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const RectI area = oh->workArea();
             if (!area.isEmpty()) {
                 const ExclusiveInsets insets = viewDecorationInsets(viewId);
                 const std::int64_t minLeft = static_cast<std::int64_t>(area.x) + static_cast<std::int64_t>(insets.left);
@@ -13303,7 +13658,7 @@ RectI Compositor::computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh,
         right += dxTotal;
         if (const OutputHot* const oh = m_outputs.hot(vh.output);
             oh && oh->exclusiveInsets.right > 0 && !hasAdjacentOutput(vh.output, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const RectI area = oh->workArea();
             if (!area.isEmpty()) {
                 const ExclusiveInsets insets = viewDecorationInsets(viewId);
                 const std::int64_t maxRight = area.right64() - static_cast<std::int64_t>(insets.right);
@@ -13323,7 +13678,7 @@ RectI Compositor::computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh,
     if ((edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) != 0) {
         top += dyTotal;
         if (const OutputHot* const oh = m_outputs.hot(vh.output); oh && !hasOutputAbove(vh.output)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const RectI area = oh->workArea();
             if (!area.isEmpty()) {
                 const ExclusiveInsets insets = viewDecorationInsets(viewId);
                 const std::int64_t minTop = static_cast<std::int64_t>(area.y) + static_cast<std::int64_t>(insets.top);
@@ -13342,7 +13697,7 @@ RectI Compositor::computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh,
         bottom += dyTotal;
         if (const OutputHot* const oh = m_outputs.hot(vh.output);
             oh && oh->exclusiveInsets.bottom > 0 && !hasAdjacentOutput(vh.output, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM)) {
-            const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+            const RectI area = oh->workArea();
             if (!area.isEmpty()) {
                 const ExclusiveInsets insets = viewDecorationInsets(viewId);
                 const std::int64_t maxBottom = area.bottom64() - static_cast<std::int64_t>(insets.bottom);
@@ -13476,7 +13831,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 if (!oh || !oh->enabled) {
                     continue;
                 }
-                const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+                const RectI area = oh->workArea();
                 if (area.isEmpty()) {
                     continue;
                 }
@@ -13526,7 +13881,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 }
             }
             if (const OutputHot* const oh = m_outputs.hot(clampOut); oh && !hasOutputAbove(clampOut)) {
-                const RectI area = !oh->usableArea.isEmpty() ? oh->usableArea : oh->logicalGeometry;
+                const RectI area = oh->workArea();
                 if (!area.isEmpty()) {
                     const ExclusiveInsets ins = viewDecorationInsets(m_interactiveGrab.view);
                     const std::int32_t minY = area.y + ins.top;

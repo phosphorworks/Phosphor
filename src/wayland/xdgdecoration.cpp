@@ -99,8 +99,10 @@ void XdgDecorationGlobal::applyConfiguredMode(wl_resource* resource, DecorationB
     binding.lastConfiguredMode = configured;
     zxdg_toplevel_decoration_v1_send_configure(resource, configured);
     if (const XdgToplevelHot* const tl = m_compositor->xdgToplevels().hot(binding.toplevel)) {
-        m_compositor->setViewServerDecorations(tl->view, configured == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-        if (sendToplevelConfigure) {
+        // A refit of an unmapped maximized view already sent the configure with its new size.
+        const bool sent = m_compositor->setViewServerDecorations(
+            tl->view, configured == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        if (sendToplevelConfigure && !sent) {
             if (const XdgSurfaceHot* const xdg = m_compositor->xdgSurfaces().hot(tl->xdgSurface);
                 xdg && xdg->initialConfigureSent) {
                 (void)m_compositor->xdgShell().sendToplevelStateConfigure(binding.toplevel);
@@ -225,7 +227,7 @@ void XdgDecorationGlobal::mgrGetToplevelDecoration(wl_client* client, wl_resourc
             }
             if (owner->m_compositor) {
                 if (const XdgToplevelHot* const tl = owner->m_compositor->xdgToplevels().hot(tid)) {
-                    owner->m_compositor->setViewServerDecorations(tl->view, false);
+                    (void)owner->m_compositor->setViewServerDecorations(tl->view, false);
                 }
             }
         }
