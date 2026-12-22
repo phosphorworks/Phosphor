@@ -271,6 +271,8 @@ add_library(phosphor_core STATIC
     src/wayland/xdgdialog.cpp
     src/wayland/XdgToplevelIcon.h
     src/wayland/xdgtoplevelicon.cpp
+    src/wayland/XdgToplevelTag.h
+    src/wayland/xdgtopleveltag.cpp
     src/wayland/XdgForeign.h
     src/wayland/xdgforeign.cpp
     src/wayland/XwaylandShell.h
@@ -391,6 +393,12 @@ if(EXISTS "${PHOSPHOR_EXT_IMAGE_CAPTURE_SOURCE_V1_XML}" AND EXISTS "${PHOSPHOR_E
     phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-image-capture-source/ext-image-capture-source-v1.xml" "ext-image-capture-source-v1")
     phosphor_add_wayland_server_protocol(phosphor_core "staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml" "ext-image-copy-capture-v1")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_EXT_IMAGE_COPY_CAPTURE=1)
+endif()
+
+set(PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml")
+if(EXISTS "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml" "xdg-toplevel-tag-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG=1)
 endif()
 
 target_include_directories(phosphor_core

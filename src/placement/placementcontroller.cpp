@@ -1781,6 +1781,9 @@ PhosphorRules::WindowQuery PlacementController::buildWindowQuery(ViewId id) cons
     q.windowClass = appId;
     q.title = title;
     q.captionNormal = title;
+    if (m_compositor->xdgToplevelTag().isActive()) {
+        q.windowTag = utf8ToQString(vc->windowTag);
+    }
     q.isSticky = vh->sticky;
     q.isFullscreen = m_compositor->isViewFullscreen(id);
     q.isMinimized = vh->minimized;
@@ -2624,6 +2627,10 @@ void PlacementController::publishViewMetadata(ViewId id)
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::Height), frame.height);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionX), frame.x);
         extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::PositionY), frame.y);
+        if (m_compositor->xdgToplevelTag().isActive()) {
+            extended.insert(QString(PhosphorProtocol::Service::WindowMetadataKey::WindowTag),
+                            utf8ToQString(vc->windowTag));
+        }
         const std::vector<WorkspaceId> viewWs = m_compositor->viewWorkspaces(id);
         if (!vh->sticky && wsPos > 0 && viewWs.size() >= 2) {
             QVariantList desktopPositions;

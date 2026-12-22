@@ -53,11 +53,29 @@ add_custom_command(
     VERBATIM
 )
 
+if(EXISTS "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}")
+    set(XDG_TOPLEVEL_TAG_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-toplevel-tag-v1-client-protocol.h")
+    add_custom_command(
+        OUTPUT "${XDG_TOPLEVEL_TAG_CLIENT_HEADER}"
+        COMMAND "${WAYLAND_SCANNER}" client-header
+                "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}"
+                "${XDG_TOPLEVEL_TAG_CLIENT_HEADER}"
+        DEPENDS "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}"
+        VERBATIM
+    )
+    add_custom_target(phosphor_test_xdg_toplevel_tag_client_header
+        DEPENDS "${XDG_TOPLEVEL_TAG_CLIENT_HEADER}"
+    )
+endif()
+
 add_executable(test_wayland_protocols
     test_wayland_protocols.cpp
     "${XDG_OUTPUT_CLIENT_HEADER}"
 )
 add_dependencies(test_wayland_protocols phosphor phosphor_wayland_backend)
+if(TARGET phosphor_test_xdg_toplevel_tag_client_header)
+    add_dependencies(test_wayland_protocols phosphor_test_xdg_toplevel_tag_client_header)
+endif()
 target_link_libraries(test_wayland_protocols
     PRIVATE
         phosphor_core
@@ -881,6 +899,9 @@ add_executable(test_phase12_rules_and_facet_sync
     test_phase12_rules_and_facet_sync.cpp
 )
 add_dependencies(test_phase12_rules_and_facet_sync phosphor_wayland_backend)
+if(TARGET phosphor_test_xdg_toplevel_tag_client_header)
+    add_dependencies(test_phase12_rules_and_facet_sync phosphor_test_xdg_toplevel_tag_client_header)
+endif()
 target_compile_definitions(test_phase12_rules_and_facet_sync
     PRIVATE
         "PHOSPHOR_ANIMATION_PACKS_DIR=\"${PHOSPHOR_ANIMATION_PACKS_DIR}\""
@@ -897,6 +918,7 @@ target_link_libraries(test_phase12_rules_and_facet_sync
         phosphor_placement
         phosphor_ipc_targets
         PhosphorAnimation::PhosphorAnimation
+        PhosphorEngine::PhosphorEngine
         PhosphorEngineRules::PhosphorEngineRules
         PhosphorEngineRuntime::PhosphorEngineRuntime
         PhosphorIpc::PhosphorIpc
