@@ -147,9 +147,18 @@ private:
             m_elapsedMs = 0;
         }
 
+        /// The time since start(). Qt adds it to the time at which it started
+        /// the driver.
         qint64 elapsed() const override
         {
             return m_elapsedMs;
+        }
+
+    protected:
+        void start() override
+        {
+            resetClock();
+            QAnimationDriver::start();
         }
 
     private:
