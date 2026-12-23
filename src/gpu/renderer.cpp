@@ -5562,15 +5562,31 @@ bool Renderer::captureOutput(Compositor& compositor, OutputId outputId, QImage& 
 bool Renderer::captureNextFrame(Compositor& compositor, OutputId outputId, QImage& outImage)
 {
     m_frameCapture.emplace().output = outputId;
-    (void)renderFrame(compositor, static_cast<std::uint32_t>(compositor.currentMonotonicNs() / 1'000'000ULL),
-                      /*forceRenderAll=*/true);
+    const auto present = [&]() {
+        (void)renderFrame(compositor, static_cast<std::uint32_t>(compositor.currentMonotonicNs() / 1'000'000ULL),
+                          /*forceRenderAll=*/true);
+    };
+    present();
+    bool hostStopped = false;
+    if (!m_frameCapture->staged && !m_pendingDeviceLost && hostHoldsLastFrame(compositor, outputId)) {
+        // The host holds all buffers. It gives the oldest one back as soon as it takes a newer frame, but the last one
+        // only after a frame that does not exist yet.
+        if (const auto it = m_dmabufSwapchains.find(outputId); it != m_dmabufSwapchains.end() && it->second) {
+            const std::uint64_t oldestKey = it->second->oldestBufferKey();
+            compositor.backend()->waitForDmabufRelease(outputId, oldestKey);
+            hostStopped = compositor.backend()->isDmabufBufferBusy(outputId, oldestKey);
+            if (!hostStopped) {
+                present();
+            }
+        }
+    }
     FrameCapture capture = std::move(*m_frameCapture);
     m_frameCapture.reset();
     const bool ok = capture.staged && !m_pendingDeviceLost
         && readBackTexture(capture.staging.texture.get(), capture.staging.swizzle10Rb, outImage);
     releaseStagedFrame(capture.staging);
-    // The output shows no new frame while the host holds all of its buffers. Then only the last one is left to read.
-    return ok || readbackLastPresented(compositor, outputId, outImage);
+    // Without a new frame, only the last one is left to read.
+    return ok || readbackLastPresented(compositor, outputId, outImage, /*waitForHost=*/!hostStopped);
 }
 
 void Renderer::releaseStagedFrame(StagedFrame& staging)
@@ -5600,7 +5616,7 @@ bool Renderer::hostHoldsLastFrame(const Compositor& compositor, OutputId outputI
     return bufferKey != 0 && backend->isDmabufBufferBusy(outputId, bufferKey);
 }
 
-bool Renderer::readbackLastPresented(Compositor& compositor, OutputId outputId, QImage& outImage)
+bool Renderer::readbackLastPresented(Compositor& compositor, OutputId outputId, QImage& outImage, bool waitForHost)
 {
     if (!m_initialized || !m_device || !m_device->rhi() || m_lastPresentedUsedOverlay.contains(outputId)) {
         return false;
@@ -5616,7 +5632,7 @@ bool Renderer::readbackLastPresented(Compositor& compositor, OutputId outputId, 
     }
     if (auto dit = m_dmabufSwapchains.find(outputId);
         dit != m_dmabufSwapchains.end() && dit->second && dit->second->lastPresented()) {
-        if (IBackend* const backend = compositor.backend()) {
+        if (IBackend* const backend = compositor.backend(); backend && waitForHost) {
             backend->waitForDmabufRelease(outputId, dit->second->lastPresented()->bufferKey);
         }
         return dit->second->readbackLastPresented(*m_device, outImage);

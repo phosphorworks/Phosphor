@@ -767,7 +767,9 @@ private:
     /// Present a frame on @p outputId now and read a copy of it back.
     [[nodiscard]] bool captureNextFrame(Compositor& compositor, OutputId outputId, QImage& outImage);
     /// Read back the swapchain buffer that @p outputId presented last (test.capture). False for overlay frames.
-    [[nodiscard]] bool readbackLastPresented(Compositor& compositor, OutputId outputId, QImage& outImage);
+    /// @p waitForHost is false after a wait that the host did not end, so that one capture waits only one time.
+    [[nodiscard]] bool readbackLastPresented(Compositor& compositor, OutputId outputId, QImage& outImage,
+                                             bool waitForHost = true);
     std::unordered_map<OutputId, OutputRecording> m_recordings;
     struct FrameCapture
     {
