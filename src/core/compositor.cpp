@@ -13812,7 +13812,12 @@ void Compositor::setAppearanceConfig(const AppearanceConfig& config)
     }
     const bool chromeChanged =
         (m_appearanceConfig.interfaceFont != next.interfaceFont) || (m_appearanceConfig.iconTheme != next.iconTheme);
+    const bool fixedWidthFontChanged = m_appearanceConfig.fixedWidthFont != next.fixedWidthFont;
     m_appearanceConfig = std::move(next);
+    if (fixedWidthFontChanged) {
+        // The overlays take the font in the next frame. No title bar uses it.
+        damageAllOutputs();
+    }
     if (chromeChanged) {
         ++m_decorationStyle.themeRevision;
         for (const ViewId vid : m_views.ids()) {

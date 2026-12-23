@@ -615,6 +615,8 @@ target_link_libraries(phosphor_gpu
         phosphor_core
         PhosphorAnimation::Core
         PhosphorAnimation::Shaders
+        # <PhosphorDesign/Fonts.h>: the bundled fonts, for the titles that QPainter draws.
+        PhosphorDesign::PhosphorDesignQml
         PhosphorFsLoader::PhosphorFsLoader
         PhosphorPaths::PhosphorPaths
         PhosphorPointer::PhosphorPointer

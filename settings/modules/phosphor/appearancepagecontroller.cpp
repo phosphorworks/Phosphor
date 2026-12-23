@@ -84,6 +84,12 @@ QString sanitizeName(const QString& raw, const QString& fallback)
     return trimmed;
 }
 
+// As sanitizeName(), but an empty family is a value: the bundled font.
+QString sanitizeFontFamily(const QString& raw, const QString& fallback)
+{
+    return raw.trimmed().isEmpty() ? QString() : sanitizeName(raw, fallback);
+}
+
 int readClampedSize(const QJsonObject& obj, QLatin1String key, int fallback)
 {
     const QJsonValue v = obj.value(key);
@@ -120,7 +126,7 @@ QString AppearancePageController::interfaceFont() const
 
 void AppearancePageController::setInterfaceFont(const QString& family)
 {
-    const QString norm = sanitizeName(family, m_staged.interfaceFont);
+    const QString norm = sanitizeFontFamily(family, m_staged.interfaceFont);
     if (m_staged.interfaceFont == norm) {
         return;
     }
@@ -152,7 +158,7 @@ QString AppearancePageController::fixedWidthFont() const
 
 void AppearancePageController::setFixedWidthFont(const QString& family)
 {
-    const QString norm = sanitizeName(family, m_staged.fixedWidthFont);
+    const QString norm = sanitizeFontFamily(family, m_staged.fixedWidthFont);
     if (m_staged.fixedWidthFont == norm) {
         return;
     }
@@ -462,12 +468,12 @@ bool AppearancePageController::loadFromStore(State& outState, QString& errorOut)
     }
     if (obj.value(QLatin1String("interfaceFont")).isString()) {
         outState.interfaceFont =
-            sanitizeName(obj.value(QLatin1String("interfaceFont")).toString(), outState.interfaceFont);
+            sanitizeFontFamily(obj.value(QLatin1String("interfaceFont")).toString(), outState.interfaceFont);
     }
     outState.interfaceFontSize = readClampedSize(obj, QLatin1String("interfaceFontSize"), outState.interfaceFontSize);
     if (obj.value(QLatin1String("fixedWidthFont")).isString()) {
         outState.fixedWidthFont =
-            sanitizeName(obj.value(QLatin1String("fixedWidthFont")).toString(), outState.fixedWidthFont);
+            sanitizeFontFamily(obj.value(QLatin1String("fixedWidthFont")).toString(), outState.fixedWidthFont);
     }
     outState.fixedWidthFontSize =
         readClampedSize(obj, QLatin1String("fixedWidthFontSize"), outState.fixedWidthFontSize);

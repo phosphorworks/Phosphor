@@ -1676,7 +1676,9 @@ private Q_SLOTS:
         // 1. AppearancePageController (Fonts and icons) staging, persistence, discard, reset.
         AppearancePageController appCtrl(QStringLiteral("phosphor:appearance"), &store);
         QVERIFY(!appCtrl.isDirty());
-        QCOMPARE(appCtrl.interfaceFont(), QStringLiteral("Inter"));
+        // The default is the bundled font, which has no name in the file.
+        QCOMPARE(appCtrl.interfaceFont(), QString());
+        QCOMPARE(appCtrl.fixedWidthFont(), QString());
         QCOMPARE(appCtrl.portalColorScheme(), QStringLiteral("follow"));
 
         appCtrl.setInterfaceFont(QStringLiteral("IBM Plex Sans"));
@@ -1696,6 +1698,12 @@ private Q_SLOTS:
         QCOMPARE(appReload.interfaceFontSize(), 11);
         QCOMPARE(appReload.fixedWidthFont(), QStringLiteral("Iosevka"));
         QCOMPARE(appReload.fixedWidthFontSize(), 12);
+        // The user goes back to the bundled font, and then to the saved one.
+        appReload.setInterfaceFont(QString());
+        QCOMPARE(appReload.interfaceFont(), QString());
+        QVERIFY(appReload.isDirty());
+        appReload.setInterfaceFont(QStringLiteral("IBM Plex Sans"));
+        QVERIFY(!appReload.isDirty());
         QCOMPARE(appReload.subpixelRendering(), QStringLiteral("grayscale"));
         QCOMPARE(appReload.fontHinting(), QStringLiteral("full"));
         QCOMPARE(appReload.iconTheme(), QStringLiteral("Papirus-Dark"));

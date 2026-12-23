@@ -201,7 +201,12 @@ private:
         QImage rgbaImage;
     };
 
-    [[nodiscard]] static QFont resolveUiFont(int pixelSize, QFont::Weight weight, const QString& preferredFamily = {});
+    /// The two weights of the type scale of Phosphor.Design.
+    enum class UiTextWeight {
+        Body,
+        Strong,
+    };
+    [[nodiscard]] static QFont resolveUiFont(int pixelSize, UiTextWeight weight, const QString& preferredFamily = {});
     const DecorationThemePack* resolveActiveThemePack(const DecorationStyle& style);
     bool prepareEntryTexture(Renderer& renderer, CachedTextureEntry& entry, const QImage& image,
                              std::vector<PendingUpload>& outUploads);

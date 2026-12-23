@@ -212,10 +212,13 @@ void validateJsonObjectOffline(const QJsonObject& root, QVariantList& errors, QV
              {QLatin1String("interfaceFont"), QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
             if (aObj.contains(key)) {
                 const QJsonValue v = aObj.value(key);
-                if (!v.isString() || v.toString().trimmed().isEmpty() || v.toString().trimmed().size() > 128) {
-                    addDiag(
-                        errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
-                        QCoreApplication::translate("phosphor", "Expected a non-empty string up to 128 characters."));
+                // An empty font is the bundled one. An icon theme needs a name.
+                const bool mayBeEmpty = key != QLatin1String("iconTheme");
+                if (!v.isString() || (!mayBeEmpty && v.toString().trimmed().isEmpty())
+                    || v.toString().trimmed().size() > 128) {
+                    addDiag(errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
+                            QCoreApplication::translate(
+                                "phosphor", "Expected a string of 1 to 128 characters. A font can be empty."));
                 }
             }
         }

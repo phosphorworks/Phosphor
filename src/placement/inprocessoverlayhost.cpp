@@ -1434,6 +1434,7 @@ void InProcessOverlayManager::renderPendingOverlays(std::uint32_t timestampMs)
         m_inPreFrame = false;
     };
 
+    syncOverlayFonts();
     if (m_animDriver && m_animDriverInstalled) {
         m_animDriver->advanceTo(timestampMs);
     }
@@ -1964,6 +1965,10 @@ void InProcessOverlayManager::configureOverlayQmlEngine(QQmlEngine& engine)
         theme->setProperty("scheme", QStringLiteral("dark"));
         new OverlayPalette(theme);
     }
+    if (auto* const metrics = engine.singletonInstance<QObject*>("Phosphor.Design", "Metrics")) {
+        m_fontMetrics.push_back(metrics);
+        syncOverlayFonts();
+    }
     if (!m_thumbnailStore) {
         return;
     }
@@ -1974,6 +1979,32 @@ void InProcessOverlayManager::configureOverlayQmlEngine(QQmlEngine& engine)
 static QString viewPictureHandle(ViewId view)
 {
     return QStringLiteral("view-") + QString::number(view.raw);
+}
+
+void InProcessOverlayManager::syncOverlayFonts()
+{
+    if (!m_compositor) {
+        return;
+    }
+    const AppearanceConfig& appearance = m_compositor->appearanceConfig();
+    if (m_interfaceFontSource != appearance.interfaceFont || m_fixedWidthFontSource != appearance.fixedWidthFont) {
+        m_interfaceFontSource = appearance.interfaceFont;
+        m_fixedWidthFontSource = appearance.fixedWidthFont;
+        m_fontsSyncedTo = 0;
+    }
+    if (m_fontsSyncedTo == m_fontMetrics.size()) {
+        return;
+    }
+    const QString uiFont = QString::fromStdString(m_interfaceFontSource);
+    const QString monoFont = QString::fromStdString(m_fixedWidthFontSource);
+    std::erase_if(m_fontMetrics, [](const QPointer<QObject>& metrics) {
+        return metrics.isNull();
+    });
+    for (const QPointer<QObject>& metrics : m_fontMetrics) {
+        metrics->setProperty("uiFont", uiFont);
+        metrics->setProperty("monoFont", monoFont);
+    }
+    m_fontsSyncedTo = m_fontMetrics.size();
 }
 
 bool InProcessOverlayManager::importThumbnailTexture(

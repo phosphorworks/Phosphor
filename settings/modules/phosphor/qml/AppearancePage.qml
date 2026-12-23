@@ -16,6 +16,16 @@ SettingsFlickable {
     property list<var> fontFamilyOptions: []
     property var _cachedFontSet: ({})
 
+    // The first choice of each list: the font that comes with the desktop.
+    function withBundledFont(name: string): list<var> {
+        return [
+            {
+                text: PhosphorI18n.i18n("Default (%1)", name),
+                value: ""
+            }
+        ].concat(root.fontFamilyOptions);
+    }
+
     function ensureStagedFontsInModel() {
         const extras = [root.controller.interfaceFont, root.controller.fixedWidthFont];
         let changed = false;
@@ -52,7 +62,7 @@ SettingsFlickable {
                 value: name
             });
         };
-        const preferred = ["Inter", "Manrope", "Noto Sans", "IBM Plex Sans", "JetBrains Mono", "Fira Code", "Iosevka", "Noto Sans Mono"];
+        const preferred = ["Manrope", "Inter", "Noto Sans", "IBM Plex Sans", "JetBrains Mono", "Fira Code", "Iosevka", "Noto Sans Mono"];
         for (let i = 0; i < preferred.length; ++i) {
             if (installed.indexOf(preferred[i]) >= 0) {
                 addFont(preferred[i]);
@@ -100,7 +110,7 @@ SettingsFlickable {
                         Accessible.name: PhosphorI18n.i18n("Interface font")
                         textRole: "text"
                         valueRole: "value"
-                        model: root.fontFamilyOptions
+                        model: root.withBundledFont("Manrope")
                         storedValue: root.controller.interfaceFont
                         onActivated: root.controller.interfaceFont = String(currentValue)
                     }
@@ -139,7 +149,7 @@ SettingsFlickable {
                         Accessible.name: PhosphorI18n.i18n("Fixed-width font")
                         textRole: "text"
                         valueRole: "value"
-                        model: root.fontFamilyOptions
+                        model: root.withBundledFont("JetBrains Mono")
                         storedValue: root.controller.fixedWidthFont
                         onActivated: root.controller.fixedWidthFont = String(currentValue)
                     }

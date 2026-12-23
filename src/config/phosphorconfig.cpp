@@ -2223,7 +2223,7 @@ bool PhosphorConfigManager::reload()
             const QJsonObject aObj = appVal.toObject();
             if (aObj.value(QLatin1String("interfaceFont")).isString()) {
                 const QString f = aObj.value(QLatin1String("interfaceFont")).toString().trimmed();
-                if (!f.isEmpty() && f.size() <= 128) {
+                if (f.size() <= 128) {
                     next.appearance.interfaceFont = f.toStdString();
                 }
             }
@@ -2233,7 +2233,7 @@ bool PhosphorConfigManager::reload()
             }
             if (aObj.value(QLatin1String("fixedWidthFont")).isString()) {
                 const QString f = aObj.value(QLatin1String("fixedWidthFont")).toString().trimmed();
-                if (!f.isEmpty() && f.size() <= 128) {
+                if (f.size() <= 128) {
                     next.appearance.fixedWidthFont = f.toStdString();
                 }
             }
@@ -3585,9 +3585,12 @@ QVariantMap PhosphorConfigManager::validateJsonBytes(const QByteArray& bytes, co
              {QLatin1String("interfaceFont"), QLatin1String("fixedWidthFont"), QLatin1String("iconTheme")}) {
             if (aObj.contains(key)) {
                 const QJsonValue v = aObj.value(key);
-                if (!v.isString() || v.toString().trimmed().isEmpty() || v.toString().trimmed().size() > 128) {
+                // An empty font is the bundled one. An icon theme needs a name.
+                const bool mayBeEmpty = key != QLatin1String("iconTheme");
+                if (!v.isString() || (!mayBeEmpty && v.toString().trimmed().isEmpty())
+                    || v.toString().trimmed().size() > 128) {
                     addDiag(errors, QStringLiteral("appearance.") + key, QStringLiteral("error"),
-                            QStringLiteral("Expected a non-empty string up to 128 characters."));
+                            QStringLiteral("Expected a string of 1 to 128 characters. A font can be empty."));
                 }
             }
         }
