@@ -49,6 +49,7 @@ class OverviewView;
 class PhosphorPhysicalScreenSource;
 class PhosphorPanelSource;
 class PhosphorVirtualDesktopBackend;
+class SwitcherView;
 class Renderer;
 
 /// Configuration for embedding EngineRuntime inside Phosphor.
@@ -191,6 +192,11 @@ public:
     [[nodiscard]] InProcessOverlayManager* overlayManager() const noexcept
     {
         return m_overlayManager.get();
+    }
+
+    [[nodiscard]] SwitcherView* switcherView() const noexcept
+    {
+        return m_switcherView.get();
     }
 
     [[nodiscard]] OverviewView* overviewView() const noexcept
@@ -362,6 +368,7 @@ private:
     static void cbFrameFinished(void* userData, std::uint64_t frameSequence);
     static void cbWorkspaceChanged(void* userData, WorkspaceId activeWorkspace);
     static void cbWorkspacesUpdated(void* userData);
+    static void cbWindowSwitchChanged(void* userData);
     static bool cbWorkspaceHasSettings(void* userData, WorkspaceId id);
     static void cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
                                              std::string_view scriptId, bool chosen);
@@ -518,6 +525,7 @@ private:
     PhosphorVirtualDesktopBackend* m_desktopBackend = nullptr;
     std::unique_ptr<InProcessOverlayManager> m_overlayManager;
     std::unique_ptr<OverviewView> m_overviewView;
+    std::unique_ptr<SwitcherView> m_switcherView;
     /// Workspaces whose placement this controller turned off (WorkspaceLayoutMode::Off).
     std::unordered_set<std::uint64_t> m_offWorkspaces;
     PhosphorAnimation::QtQuickClockManager m_clockManager;

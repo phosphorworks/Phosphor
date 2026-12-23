@@ -471,6 +471,11 @@ enum BindFlags : std::uint32_t {
     BindFlagInhibitBypass = 1u << 3,
 };
 
+/// The key above Tab in a bind ("Above_Tab"). Its keysym is different in each keyboard layout, and its place is not.
+/// The value is not a keysym of any key.
+inline constexpr std::uint32_t kKeysymAboveTab = 0x1fff0029u;
+inline constexpr std::uint32_t kEvdevKeyAboveTab = 41;
+
 /// One compositor keybind, mouse/wheel/switch bind, or registered global shortcut.
 struct Keybind
 {
@@ -917,6 +922,10 @@ public:
     /// Advance held keybind repeat timer for BindFlagRepeat binds.
     void advanceKeybindRepeat(std::uint64_t nowNs, bool sessionLocked, bool shortcutsInhibited = false);
     void clearKeybindRepeat() noexcept;
+    /// Runs @p action again and again while the key at @p evdevKeycode and the current modifiers stay down.
+    void armKeybindRepeat(std::uint32_t evdevKeycode, std::string action, std::uint64_t nowNs);
+    /// The action that the key at @p evdevKeycode has with the current modifiers. Empty without one.
+    [[nodiscard]] std::string boundKeyAction(std::uint32_t evdevKeycode) const;
     /// Clear active keybind repeat if the current modifier mask no longer matches the repeating bind.
     void syncKeybindRepeatModifiers() noexcept;
     /// Cancel all pending on-release binds without disturbing key/button suppression state.

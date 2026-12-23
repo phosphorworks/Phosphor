@@ -218,6 +218,10 @@ private Q_SLOTS:
     void fixedCountAndConfiguredNames();
     void overviewIsOneRow();
     void focusHistoryStepsAndMoveToTheNextWorkspace();
+    void windowSwitch();
+    void windowSwitchKeys();
+    void windowSwitchOfOneApp();
+    void windowSwitchOnTwoOutputs();
     void mixedPerWorkspaceLayoutModesAndBinds();
     void universalWindowGroupsDragMergeAndTearOff();
     void multiTagViewsGlobalPerOutputAndIpc();
@@ -2953,6 +2957,276 @@ void TestPhase14Workspaces::directionalFocusNavigation()
     QCOMPARE(comp.activeView(), vTR);
     comp.executeBindAction("focus-left");
     QCOMPARE(comp.activeView(), vTL);
+}
+
+namespace {
+
+/// Alt+Tab and its keys on a compositor with the default binds.
+struct SwitchFixture
+{
+    static constexpr std::uint32_t kEsc = 1;
+    static constexpr std::uint32_t kTab = 15;
+    static constexpr std::uint32_t kAboveTab = 41;
+    static constexpr std::uint32_t kShift = 42;
+    static constexpr std::uint32_t kAlt = 56;
+    static constexpr std::uint32_t kLeft = 105;
+    static constexpr std::uint32_t kRight = 106;
+
+    ScopedRuntimeDir runtimeDir;
+    Compositor comp;
+    std::uint32_t now = 100;
+
+    ~SwitchFixture()
+    {
+        comp.shutdown();
+    }
+
+    bool init(std::vector<OutputSpec> specs)
+    {
+        if (!runtimeDir.isValid() || !comp.init(std::make_unique<HeadlessBackend>(std::move(specs)))) {
+            return false;
+        }
+        PhosphorConfigManager config(QStringLiteral("/nonexistent/config.json"));
+        config.applyTo(comp);
+        return true;
+    }
+
+    ViewId open(OutputId output, std::string title, const char* appId = "app")
+    {
+        const ViewId view = createMappedTestView(comp, output, comp.activeWorkspaceForOutput(output),
+                                                 RectI{20, 20, 400, 300}, std::move(title));
+        comp.views().cold(view)->appId = appId;
+        comp.focusView(view);
+        return view;
+    }
+
+    void key(std::uint32_t code, bool pressed)
+    {
+        comp.injectKey(now++, code, pressed);
+    }
+
+    void tap(std::uint32_t code)
+    {
+        key(code, true);
+        key(code, false);
+    }
+};
+
+} // namespace
+
+void TestPhase14Workspaces::windowSwitch()
+{
+    using Views = std::vector<ViewId>;
+    SwitchFixture f;
+    QVERIFY(f.init({OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0}}));
+    Compositor& comp = f.comp;
+    const OutputId output = comp.outputs().ids().front();
+    const ViewId a = f.open(output, "A");
+    const ViewId b = f.open(output, "B");
+    const ViewId c = f.open(output, "C");
+
+    // A fast press changes between the last two windows.
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    QVERIFY(comp.windowSwitch().active);
+    QCOMPARE(comp.windowSwitch().views, (Views{c, b, a}));
+    QCOMPARE(comp.windowSwitch().current, std::size_t{1});
+    QCOMPARE(comp.activeView(), c);
+    f.key(f.kAlt, false);
+    QVERIFY(!comp.windowSwitch().active);
+    QCOMPARE(comp.activeView(), b);
+
+    // Tab, Shift+Tab and the arrow keys move, and the ends of the row meet. The list keeps its order.
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    QCOMPARE(comp.windowSwitch().views, (Views{b, c, a}));
+    f.tap(f.kTab);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{2});
+    f.tap(f.kTab);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{0});
+    f.key(f.kShift, true);
+    f.tap(f.kTab);
+    f.key(f.kShift, false);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{2});
+    f.tap(f.kLeft);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{1});
+    f.tap(f.kRight);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{2});
+    // Escape cancels, and the release of Alt does nothing then.
+    f.tap(f.kEsc);
+    QVERIFY(!comp.windowSwitch().active);
+    f.key(f.kAlt, false);
+    QCOMPARE(comp.activeView(), b);
+
+    // A minimized window is in the list and comes back.
+    QVERIFY(comp.setViewMinimized(c, true));
+    comp.focusView(b);
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    QCOMPARE(comp.windowSwitch().views, (Views{b, c, a}));
+    f.key(f.kAlt, false);
+    QVERIFY(!comp.views().hot(c)->minimized);
+    QCOMPARE(comp.activeView(), c);
+
+    // The selected window closes, and nothing reads the list before the release.
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    comp.views().hot(b)->mapped = false;
+    f.key(f.kAlt, false);
+    QCOMPARE(comp.activeView(), a);
+    comp.views().hot(b)->mapped = true;
+    comp.focusView(b);
+    comp.focusView(c);
+    comp.focusView(a);
+    comp.focusView(b);
+    comp.focusView(c);
+
+    // The selected window closes: the one after it takes its place.
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    QCOMPARE(comp.windowSwitch().views, (Views{c, b, a}));
+    comp.views().hot(b)->mapped = false;
+    QCOMPARE(comp.windowSwitch().views, (Views{c, a}));
+    QCOMPARE(comp.windowSwitch().current, std::size_t{1});
+    // A window before the selected one closes: the selection stays on its window.
+    comp.views().hot(b)->mapped = true;
+    f.key(f.kAlt, false);
+    QCOMPARE(comp.activeView(), a);
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    f.tap(f.kTab);
+    const ViewId selected = comp.windowSwitch().views[2];
+    comp.views().hot(comp.windowSwitch().views[1])->mapped = false;
+    QCOMPARE(comp.windowSwitch().views[comp.windowSwitch().current], selected);
+    f.key(f.kAlt, false);
+    QCOMPARE(comp.activeView(), selected);
+
+    // A click picks a window, and a press beside the switcher cancels.
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    const ViewId front = comp.windowSwitch().views[0];
+    comp.selectWindowSwitch(front);
+    comp.endWindowSwitch(true);
+    QCOMPARE(comp.activeView(), front);
+    f.tap(f.kTab);
+    QVERIFY(comp.windowSwitch().active);
+    comp.injectPointerMotionAbsolute(f.now++, 1900.0, 1000.0);
+    comp.injectPointerButton(f.now++, BTN_LEFT, true);
+    comp.injectPointerButton(f.now++, BTN_LEFT, false);
+    QVERIFY(!comp.windowSwitch().active);
+    f.key(f.kAlt, false);
+
+    // Without a held key, the action gives the focus to the last used window immediately.
+    comp.focusView(a);
+    comp.focusView(c);
+    comp.executeBindAction("switch-windows");
+    QVERIFY(!comp.windowSwitch().active);
+    QCOMPARE(comp.activeView(), a);
+
+    // A locked session has no switcher, and a lock ends one.
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    QVERIFY(comp.windowSwitch().active);
+    comp.setSessionLocked(true);
+    QVERIFY(!comp.windowSwitch().active);
+    f.tap(f.kTab);
+    QVERIFY(!comp.windowSwitch().active);
+    f.key(f.kAlt, false);
+}
+
+/// The switch has the key that the user gave it, and a held key moves on.
+void TestPhase14Workspaces::windowSwitchKeys()
+{
+    constexpr std::uint32_t kW = 17;
+    constexpr std::uint32_t kSuper = 125;
+    SwitchFixture f;
+    QVERIFY(f.init({OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0}}));
+    Compositor& comp = f.comp;
+    const OutputId output = comp.outputs().ids().front();
+    for (const char* const title : {"A", "B", "C", "D"}) {
+        (void)f.open(output, title);
+    }
+    Keybind bind;
+    QVERIFY(parseKeyCombo("Super+W", bind.mods, bind.keysym));
+    bind.id = "user-switch";
+    bind.action = "switch-windows";
+    comp.input().addUserBind(bind);
+    f.key(kSuper, true);
+    f.tap(kW);
+    f.tap(kW);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{2});
+    f.tap(f.kEsc);
+    f.key(kSuper, false);
+
+    // Each held key moves again and again, not only the first one, and it stops the one before it.
+    const auto repeat = [&] {
+        comp.input().advanceKeybindRepeat(std::numeric_limits<std::uint64_t>::max() / 2, false);
+    };
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    f.key(f.kTab, true);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{2});
+    repeat();
+    QCOMPARE(comp.windowSwitch().current, std::size_t{3});
+    f.key(f.kLeft, true);
+    QCOMPARE(comp.windowSwitch().current, std::size_t{2});
+    repeat();
+    QCOMPARE(comp.windowSwitch().current, std::size_t{1});
+    f.key(f.kLeft, false);
+    repeat();
+    QCOMPARE(comp.windowSwitch().current, std::size_t{1});
+    f.key(f.kTab, false);
+    f.key(f.kAlt, false);
+
+    // The bind of the key above Tab is a conflict for an app that asks for its keysym.
+    QVERIFY(comp.input().hasCompositorKeyBind(ModAlt, 0x60 /* grave on a US keyboard */));
+    QVERIFY(!comp.input().hasCompositorKeyBind(ModAlt, 0x61));
+}
+
+/// The key above Tab goes through the windows of the app that has the focus.
+void TestPhase14Workspaces::windowSwitchOfOneApp()
+{
+    SwitchFixture f;
+    QVERIFY(f.init({OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0}}));
+    const OutputId output = f.comp.outputs().ids().front();
+    const ViewId first = f.open(output, "First", "browser");
+    const ViewId other = f.open(output, "Other", "editor");
+    const ViewId second = f.open(output, "Second", "browser");
+    f.key(f.kAlt, true);
+    f.tap(f.kAboveTab);
+    QCOMPARE(f.comp.windowSwitch().views, (std::vector<ViewId>{second, first}));
+    f.key(f.kAlt, false);
+    QCOMPARE(f.comp.activeView(), first);
+    f.comp.focusView(other);
+    f.key(f.kAlt, true);
+    f.tap(f.kAboveTab);
+    f.key(f.kAlt, false);
+    QCOMPARE(f.comp.activeView(), other);
+}
+
+/// The list has the windows of the workspaces that the outputs show, and no others.
+void TestPhase14Workspaces::windowSwitchOnTwoOutputs()
+{
+    SwitchFixture f;
+    QVERIFY(f.init(
+        {OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0}, OutputSpec{"DP-2", 1920, 1080, 60000, 1920, 0, 1.0}}));
+    Compositor& comp = f.comp;
+    const OutputId left = comp.outputs().ids()[0];
+    const OutputId right = comp.outputs().ids()[1];
+    const ViewId a = f.open(left, "A");
+    const ViewId b = f.open(right, "B");
+    const ViewId hidden = f.open(left, "Hidden");
+    const WorkspaceId away = comp.createWorkspace("Away");
+    QVERIFY(away.isValid());
+    QVERIFY(comp.moveViewToWorkspace(hidden, away));
+    comp.focusView(b);
+    f.key(f.kAlt, true);
+    f.tap(f.kTab);
+    QCOMPARE(comp.windowSwitch().views, (std::vector<ViewId>{b, a}));
+    QCOMPARE(comp.windowSwitch().output, right);
+    QVERIFY(comp.removeOutput(right));
+    QVERIFY2(!comp.windowSwitch().active, "the output of the switcher went away");
+    f.key(f.kAlt, false);
 }
 
 void TestPhase14Workspaces::focusHistoryStepsAndMoveToTheNextWorkspace()

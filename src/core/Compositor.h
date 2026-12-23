@@ -909,6 +909,8 @@ struct PlacementObserver
     void (*onFrameFinished)(void* userData, std::uint64_t frameSequence) = nullptr;
     void (*onWorkspaceChanged)(void* userData, WorkspaceId activeWorkspace) = nullptr;
     void (*onWorkspacesUpdated)(void* userData) = nullptr;
+    /// The switch of the windows (windowSwitch()) starts, ends or selects a different window.
+    void (*onWindowSwitchChanged)(void* userData) = nullptr;
     /// Whether the user has placement settings for the place of @p id in the row. An empty workspace with such
     /// settings stays while another one follows it, because its removal would delete them.
     bool (*workspaceHasSettings)(void* userData, WorkspaceId id) = nullptr;
@@ -963,6 +965,17 @@ struct PointerObserver
     void (*onPointerButton)(void* userData, std::uint32_t timeMs, std::uint32_t button, bool pressed, double globalX,
                             double globalY) = nullptr;
     void (*onOutputRemoved)(void* userData, OutputId outputId) = nullptr;
+};
+
+/// The choice of a window with a held key, as Alt+Tab does it. The list does not change while the user chooses, but a
+/// window that closes leaves it.
+struct WindowSwitch
+{
+    bool active = false;
+    std::uint32_t heldMods = 0; ///< The switch ends when the user releases one of these modifiers
+    OutputId output; ///< The output that shows the switcher
+    std::vector<ViewId> views; ///< The last used window first
+    std::size_t current = 0;
 };
 
 /// Plain function-pointer bridge between Qt-free phosphor_core and phosphor_xwayland.
@@ -1739,6 +1752,19 @@ public:
     bool focusViewInDirection(WorkspaceDirection direction);
     /// Focus the window that had the focus before the active one. False when no other window can take it.
     bool focusLastView();
+    /// Selects the next (@p step 1) or the previous (-1) window in the order of the last use, and starts the switch
+    /// when none runs. The list has the windows of the workspaces that the outputs show, as the focus history does,
+    /// and the minimized ones. With @p sameApp it has only the windows of the app that has the focus. Without a held
+    /// modifier, the selected window gets the focus immediately.
+    bool stepWindowSwitch(int step, bool sameApp = false);
+    /// Selects @p view, when it is in the list. endWindowSwitch() gives it the focus.
+    void selectWindowSwitch(ViewId view);
+    /// Ends the switch. The selected window comes to the front and gets the focus when @p accept is true.
+    void endWindowSwitch(bool accept);
+    /// Finds out again if the pointer is over an overlay window, after one appears or goes away below it.
+    void refreshPointerOverOverlay();
+    /// The switch that runs, without the windows that closed.
+    const WindowSwitch& windowSwitch();
     /// Focus the next (@p step 1) or the previous (-1) window in the order in which the windows opened.
     bool focusAdjacentView(int step);
 
@@ -3233,6 +3259,11 @@ private:
     std::vector<ViewId> m_stackingOrder;
     /// The windows in the order of their last focus, the latest one first.
     std::vector<ViewId> m_focusHistory;
+    WindowSwitch m_windowSwitch;
+    [[nodiscard]] bool canSwitchTo(ViewId viewId) const;
+    [[nodiscard]] bool isViewOfShownWorkspace(ViewId viewId) const noexcept;
+    void handleWindowSwitchKey(std::uint32_t evdevKeycode, std::uint32_t mods, std::uint64_t nowNs);
+    void windowSwitchChanged();
     [[nodiscard]] bool canTakeFocus(ViewId viewId) const;
     /// Move the active window one workspace forward or back, and go there with it.
     void moveActiveViewToAdjacentWorkspace(WorkspaceDirection direction);

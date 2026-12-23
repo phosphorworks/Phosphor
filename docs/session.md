@@ -143,7 +143,8 @@ When `config.json` omits `binds`, Phosphor installs these default session keybin
 | `Super+Shift+1` to `Super+Shift+9` | Move the window to that workspace |
 | `Super+Ctrl+Up`, `Super+Ctrl+Down` | Show the previous or the next workspace |
 | `Super+Ctrl+Alt+Page_Up`, `Super+Ctrl+Alt+Page_Down` | Move the window to the previous or the next workspace and go there |
-| `Alt+Tab` | Focus the last used window |
+| `Alt+Tab`, `Alt+Shift+Tab` | Switch windows, with the last used window first |
+| `Alt+Above_Tab`, `Alt+Shift+Above_Tab` | Switch the windows of the app. `Above_Tab` is the key above Tab in each keyboard layout |
 | `Super+Tab`, `Super+Shift+Tab` | Focus the next or the previous window |
 | `Alt+F4` | Close the window |
 | `Super+Page_Up`, `Super+Page_Down` | Maximize or minimize the window |

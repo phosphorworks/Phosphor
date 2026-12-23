@@ -5395,6 +5395,7 @@ void Compositor::requestAllViewsReconfigure()
 
 void Compositor::releaseAllPressedInput(std::uint32_t timeMs)
 {
+    endWindowSwitch(false);
     cancelActivePointerGestures(timeMs);
     m_pendingHotCorner = HotCornerSlot::None;
     m_pendingHotCornerOutput = OutputId{};
@@ -7119,6 +7120,161 @@ bool Compositor::focusLastView()
     return true;
 }
 
+bool Compositor::canSwitchTo(ViewId viewId) const
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    return vh && (vh->minimized ? isViewOfShownWorkspace(viewId) : canTakeFocus(viewId));
+}
+
+const WindowSwitch& Compositor::windowSwitch()
+{
+    WindowSwitch& run = m_windowSwitch;
+    if (!run.active) {
+        return run;
+    }
+    const auto before = static_cast<std::size_t>(std::count_if(
+        run.views.cbegin(), run.views.cbegin() + static_cast<std::ptrdiff_t>(run.current), [this](ViewId id) {
+            return canSwitchTo(id);
+        }));
+    std::erase_if(run.views, [this](ViewId id) {
+        return !canSwitchTo(id);
+    });
+    // The window after a selected one that closes takes its place.
+    run.current = run.views.empty() ? 0 : std::min(before, run.views.size() - 1);
+    if (run.views.empty() || !m_outputs.alive(run.output)) {
+        endWindowSwitch(false);
+    }
+    return run;
+}
+
+void Compositor::windowSwitchChanged()
+{
+    if (m_placementObserver.onWindowSwitchChanged) {
+        m_placementObserver.onWindowSwitchChanged(m_placementObserver.userData);
+    }
+}
+
+bool Compositor::stepWindowSwitch(int step, bool sameApp)
+{
+    if (m_sessionLocked || m_workspaceStream.overviewActive || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        return false;
+    }
+    if (!windowSwitch().active) {
+        WindowSwitch run;
+        const auto appOf = [this](ViewId id) {
+            const ViewCold* const cold = m_views.cold(id);
+            return cold ? std::string_view(cold->appId) : std::string_view();
+        };
+        const auto add = [&](ViewId id) {
+            if (canSwitchTo(id) && (!sameApp || appOf(id) == appOf(activeView()))
+                && std::find(run.views.cbegin(), run.views.cend(), id) == run.views.cend()) {
+                run.views.push_back(id);
+            }
+        };
+        std::for_each(m_focusHistory.cbegin(), m_focusHistory.cend(), add);
+        // The windows that never had the focus come last.
+        std::for_each(m_stackingOrder.crbegin(), m_stackingOrder.crend(), add);
+        if (run.views.empty()) {
+            return false;
+        }
+        run.active = true;
+        run.output = defaultWorkspaceOutput();
+        run.heldMods = m_input.keymap().activeModifiers() & ~static_cast<std::uint32_t>(ModShift);
+        m_windowSwitch = std::move(run);
+        // The steps start at the active window. Without one, the first step selects the last used window.
+        if (m_windowSwitch.views.front() != activeView()) {
+            m_windowSwitch.current = step > 0 ? m_windowSwitch.views.size() - 1 : 0;
+        }
+    }
+    const auto count = static_cast<std::ptrdiff_t>(m_windowSwitch.views.size());
+    m_windowSwitch.current =
+        static_cast<std::size_t>((static_cast<std::ptrdiff_t>(m_windowSwitch.current) + step % count + count) % count);
+    if (m_windowSwitch.heldMods == ModNone) {
+        endWindowSwitch(true);
+    } else {
+        windowSwitchChanged();
+    }
+    return true;
+}
+
+void Compositor::selectWindowSwitch(ViewId view)
+{
+    const std::vector<ViewId>& views = windowSwitch().views;
+    if (const auto it = std::find(views.cbegin(), views.cend(), view); it != views.cend()) {
+        m_windowSwitch.current = static_cast<std::size_t>(it - views.cbegin());
+        windowSwitchChanged();
+    }
+}
+
+void Compositor::endWindowSwitch(bool accept)
+{
+    if (accept) {
+        // The selected window can be gone since the last step.
+        (void)windowSwitch();
+    }
+    if (!m_windowSwitch.active) {
+        return;
+    }
+    const WindowSwitch run = std::exchange(m_windowSwitch, WindowSwitch{});
+    m_input.clearKeybindRepeat();
+    windowSwitchChanged();
+    // Before the change of the focus: with focus that follows the mouse, the chosen window must win.
+    refreshPointerOverOverlay();
+    const ViewId target = accept && run.current < run.views.size() ? run.views[run.current] : ViewId{};
+    if (m_sessionLocked || !canSwitchTo(target)) {
+        return;
+    }
+    if (m_views.hot(target)->minimized) {
+        (void)setViewMinimized(target, false);
+    }
+    raiseView(target);
+    focusView(target);
+}
+
+void Compositor::handleWindowSwitchKey(std::uint32_t evdevKeycode, std::uint32_t mods, std::uint64_t nowNs)
+{
+    constexpr std::uint32_t kEvdevEsc = 1;
+    constexpr std::uint32_t kEvdevTab = 15;
+    constexpr std::uint32_t kEvdevEnter = 28;
+    constexpr std::uint32_t kEvdevKpEnter = 96;
+    constexpr std::uint32_t kEvdevUp = 103;
+    constexpr std::uint32_t kEvdevLeft = 105;
+    constexpr std::uint32_t kEvdevRight = 106;
+    constexpr std::uint32_t kEvdevDown = 108;
+    m_input.clearKeybindRepeat();
+    std::string action;
+    switch (evdevKeycode) {
+    case kEvdevEsc:
+        endWindowSwitch(false);
+        return;
+    case kEvdevEnter:
+    case kEvdevKpEnter:
+        endWindowSwitch(true);
+        return;
+    case kEvdevTab:
+    case kEvdevKeyAboveTab:
+        action = (mods & ModShift) != 0 ? "switch-windows-prev" : "switch-windows";
+        break;
+    case kEvdevRight:
+    case kEvdevDown:
+        action = "switch-windows";
+        break;
+    case kEvdevLeft:
+    case kEvdevUp:
+        action = "switch-windows-prev";
+        break;
+    default:
+        // The user can give the switch another key.
+        action = m_input.boundKeyAction(evdevKeycode);
+        if (!action.starts_with("switch-windows") && !action.starts_with("switch-app-windows")) {
+            return;
+        }
+        break;
+    }
+    m_input.armKeybindRepeat(evdevKeycode, action, nowNs);
+    executeBindAction(action);
+}
+
 bool Compositor::focusAdjacentView(int step)
 {
     if (m_sessionLocked) {
@@ -8242,6 +8398,13 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
     notifyUserActivity();
     if (pressed) {
         m_input.cancelPendingModifierTap();
+        // A press beside the switcher ends it, and the window under the pointer gets the press.
+        if (m_windowSwitch.active) {
+            refreshPointerOverOverlay();
+            if (!m_pointerOverOverlay) {
+                endWindowSwitch(false);
+            }
+        }
     }
     recordPointerActivityForCursor(currentMonotonicNs(), 0.0, 0.0);
     if (pressed) {
@@ -9260,13 +9423,25 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
         modsChanged = m_input.keymap().updateKey(evdevKeycode, false);
         if (modsChanged) {
             m_input.syncKeybindRepeatModifiers();
+            if (m_windowSwitch.active
+                && (m_input.keymap().activeModifiers() & m_windowSwitch.heldMods) != m_windowSwitch.heldMods) {
+                endWindowSwitch(true);
+            }
         }
         consumed = m_input.interceptKey(evdevKeycode, false, inhibited, m_sessionLocked, currentMonotonicNs());
         if (m_globalShortcuts.handleKeyRelease(evdevKeycode, static_cast<std::uint64_t>(timeMs))) {
             consumed = true;
         }
     } else {
-        consumed = m_input.interceptKey(evdevKeycode, true, inhibited, m_sessionLocked, currentMonotonicNs());
+        // While the user chooses a window, no key goes to an app and no other bind runs.
+        const bool switching = m_windowSwitch.active && !isModifierEvdevKeycode(evdevKeycode);
+        if (switching) {
+            m_input.suppressKey(evdevKeycode);
+            handleWindowSwitchKey(evdevKeycode, modsBefore, currentMonotonicNs());
+            consumed = true;
+        } else {
+            consumed = m_input.interceptKey(evdevKeycode, true, inhibited, m_sessionLocked, currentMonotonicNs());
+        }
         if (!consumed && !m_sessionLocked && !inhibited && m_input.activeSubmap().empty()
             && m_interactiveGrab.kind == InteractiveGrabKind::None && !hasExclusiveOverlayKeyboard()
             && !exclusiveLayerKeyboardTarget().isValid() && !m_workspaceStream.overviewActive) {
@@ -9322,6 +9497,13 @@ void Compositor::injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, boo
             m_wlSeat.sendKey(timeMs, evdevKeycode, pressed);
         } else if (pressed) {
             m_wlSeat.recordPressFor(m_input.keyboardFocus());
+        }
+    }
+    if (skipReleaseAfterFocusChange && m_textInputMethod.isKeyGrabbed(evdevKeycode)) {
+        // The new client never had the key, but the input method did.
+        (void)m_textInputMethod.forwardKeyToGrab(timeMs, evdevKeycode, false);
+        if (modsChanged) {
+            (void)m_textInputMethod.forwardModifiersToGrab(m_input.keymap().wireState());
         }
     }
     if (modsChanged && !skipReleaseAfterFocusChange) {
@@ -9499,6 +9681,10 @@ void Compositor::executeBindAction(std::string_view action)
         (void)focusAdjacentView(1);
     } else if (eq(verb, "focus-prev")) {
         (void)focusAdjacentView(-1);
+    } else if (eq(verb, "switch-windows") || eq(verb, "switch-app-windows")) {
+        (void)stepWindowSwitch(1, eq(verb, "switch-app-windows"));
+    } else if (eq(verb, "switch-windows-prev") || eq(verb, "switch-app-windows-prev")) {
+        (void)stepWindowSwitch(-1, eq(verb, "switch-app-windows-prev"));
     } else if (eq(verb, "overview")) {
         setWorkspaceOverview(!isWorkspaceOverview());
     } else if (eq(verb, "layout-mode-next")) {
@@ -10796,7 +10982,13 @@ bool Compositor::isViewOnWorkspace(ViewId viewId, WorkspaceId workspaceId) const
 bool Compositor::isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
-    if (!vh || !vh->mapped || vh->minimized) {
+    return vh && !vh->minimized && isViewOfShownWorkspace(viewId);
+}
+
+bool Compositor::isViewOfShownWorkspace(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped) {
         return false;
     }
     if (vh->tabGroup.isValid()) {
@@ -16641,6 +16833,7 @@ void Compositor::setSessionLocked(bool locked)
     if (m_sessionLocked == locked) {
         return;
     }
+    endWindowSwitch(false);
     m_sessionLocked = locked;
 
     if (locked) {
@@ -17500,6 +17693,19 @@ void Compositor::cancelActivePointerGestures(std::uint32_t timeMs)
     m_wlPointerGestures.cancelActiveGesture(timeMs);
     if (m_placementObserver.onPointerGestureCancelled) {
         m_placementObserver.onPointerGestureCancelled(m_placementObserver.userData, timeMs);
+    }
+}
+
+void Compositor::refreshPointerOverOverlay()
+{
+    if (m_sessionLocked || m_wlSeat.isPointerLocked() || m_wlDataDevice.isDragActive() || m_overviewDrag.active
+        || m_interactiveGrab.kind != InteractiveGrabKind::None) {
+        return;
+    }
+    const bool over = m_overlayInputHooks.onPointerMotion
+        && m_overlayInputHooks.onPointerMotion(m_overlayInputHooks.userData, 0, m_input.pointerX(), m_input.pointerY());
+    if (over || m_pointerOverOverlay) {
+        updatePointerAfterGrabOrUnlock(0);
     }
 }
 

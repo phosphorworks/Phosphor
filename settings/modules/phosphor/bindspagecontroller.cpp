@@ -364,6 +364,13 @@ QVariantList BindsPageController::actionOptions()
                          QStringLiteral("move-to-workspace-prev")),
         makeActionOption(QCoreApplication::translate("phosphor", "Focus last used window"),
                          QStringLiteral("focus-last")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows"), QStringLiteral("switch-windows")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows backward"),
+                         QStringLiteral("switch-windows-prev")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows of the app"),
+                         QStringLiteral("switch-app-windows")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Switch windows of the app backward"),
+                         QStringLiteral("switch-app-windows-prev")),
         makeActionOption(QCoreApplication::translate("phosphor", "Focus next window"), QStringLiteral("focus-next")),
         makeActionOption(QCoreApplication::translate("phosphor", "Focus previous window"),
                          QStringLiteral("focus-prev")),
@@ -1008,6 +1015,8 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
             || verb == QLatin1String("focus-left") || verb == QLatin1String("focus-right")
             || verb == QLatin1String("focus-up") || verb == QLatin1String("focus-down") || verb == QLatin1String("quit")
             || verb == QLatin1String("submap-reset") || verb == QLatin1String("focus-last")
+            || verb == QLatin1String("switch-windows") || verb == QLatin1String("switch-windows-prev")
+            || verb == QLatin1String("switch-app-windows") || verb == QLatin1String("switch-app-windows-prev")
             || verb == QLatin1String("focus-next") || verb == QLatin1String("focus-prev")
             || verb == QLatin1String("move-to-workspace-next") || verb == QLatin1String("move-to-workspace-prev");
     }
