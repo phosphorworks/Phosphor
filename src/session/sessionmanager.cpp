@@ -674,14 +674,15 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
     }
     if (m_compositor) {
         const AppearanceConfig& appearance = m_compositor->appearanceConfig();
+        // No name for the bundled fonts: only the programs of the suite have them.
         if (!appearance.interfaceFont.empty()) {
             env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QString::fromStdString(appearance.interfaceFont));
-            env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE"), QString::number(appearance.interfaceFontSize));
         }
         if (!appearance.fixedWidthFont.empty()) {
             env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT"), QString::fromStdString(appearance.fixedWidthFont));
-            env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE"), QString::number(appearance.fixedWidthFontSize));
         }
+        env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE"), QString::number(appearance.interfaceFontSize));
+        env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE"), QString::number(appearance.fixedWidthFontSize));
         if (!appearance.iconTheme.empty()) {
             env.insert(QStringLiteral("PHOSPHOR_ICON_THEME"), QString::fromStdString(appearance.iconTheme));
         }

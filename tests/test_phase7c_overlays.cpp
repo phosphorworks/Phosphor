@@ -1495,6 +1495,61 @@ private Q_SLOTS:
         QTRY_COMPARE(QGuiApplication::palette().color(QPalette::Highlight).rgb(), QColor(255, 136, 0).rgb());
     }
 
+    /// The fonts of the appearance settings reach the text of the overlays, at
+    /// the start and after each change.
+    void testTheOverlaysUseTheFontsOfTheAppearanceSettings()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 320;
+        outSpec.height = 240;
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        // The bundled fonts, one for the other: no other font is sure to be there.
+        AppearanceConfig appearance = comp.appearanceConfig();
+        QVERIFY(appearance.interfaceFont.empty());
+        appearance.interfaceFont = "JetBrains Mono";
+        comp.setAppearanceConfig(appearance);
+
+        InProcessOverlayManager manager(&comp, nullptr, nullptr);
+        manager.start();
+        auto shutdownManager = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+        const auto fonts = [](QQmlEngine& engine) {
+            const auto* const metrics = engine.singletonInstance<QObject*>("Phosphor.Design", "Metrics");
+            return QStringList{metrics->property("fontUi").toString(), metrics->property("fontMono").toString()};
+        };
+        const QString manrope = QStringLiteral("Manrope");
+        const QString jetBrainsMono = QStringLiteral("JetBrains Mono");
+        QQmlEngine first;
+        manager.configureOverlayQmlEngine(first);
+        QCOMPARE(fonts(first), (QStringList{jetBrainsMono, jetBrainsMono}));
+
+        // An engine that starts later has the same fonts.
+        appearance.interfaceFont.clear();
+        appearance.fixedWidthFont = "Manrope";
+        comp.setAppearanceConfig(appearance);
+        QQmlEngine second;
+        manager.configureOverlayQmlEngine(second);
+        manager.renderPendingOverlays(1000);
+        QCOMPARE(fonts(first), (QStringList{manrope, manrope}));
+        QCOMPARE(fonts(second), (QStringList{manrope, manrope}));
+
+        // A family that is not installed is the bundled one.
+        appearance.interfaceFont = "Phosphor No Such Font";
+        appearance.fixedWidthFont = "Phosphor No Such Font";
+        comp.setAppearanceConfig(appearance);
+        manager.renderPendingOverlays(1016);
+        QCOMPARE(fonts(first), (QStringList{manrope, jetBrainsMono}));
+        QCOMPARE(fonts(second), (QStringList{manrope, jetBrainsMono}));
+    }
+
     /// A QML Timer is a pause animation. It keeps its time when another
     /// animation starts, also after many frames in which none ran.
     void testAnAnimationThatStartsDoesNotEndARunningPause()

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -273,6 +274,17 @@ private:
         InProcessOverlayManager* manager = nullptr;
         QThread* mainThread = nullptr;
     };
+
+    /// Gives the two fonts of the appearance settings to Phosphor.Design in each overlay engine. It
+    /// runs on every frame tick and does work only after a change: setAppearanceConfig() damages the
+    /// outputs, so a change always has a frame.
+    void syncOverlayFonts();
+
+    /// Metrics of Phosphor.Design, one for each overlay engine, and the settings that they have.
+    std::vector<QPointer<QObject>> m_fontMetrics;
+    std::size_t m_fontsSyncedTo = 0;
+    std::string m_interfaceFontSource;
+    std::string m_fixedWidthFontSource;
 
     Compositor* m_compositor = nullptr;
     GpuDevice* m_gpuDevice = nullptr;

@@ -2884,6 +2884,14 @@ private Q_SLOTS:
             QStringLiteral("mem"));
         QCOMPARE(badRes.value(QStringLiteral("valid")).toBool(), false);
         QVERIFY(badRes.value(QStringLiteral("errors")).toList().size() >= 5);
+        // An empty font is the bundled one. An icon theme needs a name.
+        const auto isValid = [](const QByteArray& json) {
+            return PhosphorConfigManager::validateJsonBytes(json, QStringLiteral("mem"))
+                .value(QStringLiteral("valid"))
+                .toBool();
+        };
+        QVERIFY(isValid(R"json({"appearance":{"interfaceFont":"","fixedWidthFont":""}})json"));
+        QVERIFY(!isValid(R"json({"appearance":{"iconTheme":""}})json"));
 
         std::vector<OutputSpec> specs;
         OutputSpec s1;
@@ -2921,6 +2929,17 @@ private Q_SLOTS:
         QCOMPARE(env.value(QStringLiteral("PHOSPHOR_FIXED_FONT")), QStringLiteral("Fira Code"));
         QCOMPARE(env.value(QStringLiteral("PHOSPHOR_ICON_THEME")), QStringLiteral("Papirus-Dark"));
         QCOMPARE(env.value(QStringLiteral("PHOSPHOR_COLOR_SCHEME")), QStringLiteral("dark"));
+
+        // Other programs do not have the bundled fonts, so they get no name. The sizes stay.
+        AppearanceConfig bundled = comp.appearanceConfig();
+        bundled.interfaceFont.clear();
+        bundled.fixedWidthFont.clear();
+        comp.setAppearanceConfig(bundled);
+        const QProcessEnvironment bundledEnv = session.childProcessEnvironment();
+        QVERIFY(!bundledEnv.contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
+        QVERIFY(!bundledEnv.contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+        QCOMPARE(bundledEnv.value(QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE")), QStringLiteral("11"));
+        QCOMPARE(bundledEnv.value(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE")), QStringLiteral("12"));
 
         // 2. Per-output VFR override + OutputsIpcTarget::setOutputVfr.
         const OutputId o1 = comp.outputByName("DP-1");

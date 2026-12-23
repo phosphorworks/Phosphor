@@ -471,9 +471,11 @@ enum class PortalColorScheme : std::uint8_t {
 /// Fonts, font rendering, icon theme, and portal color scheme settings (workspace#119 comment 2).
 struct AppearanceConfig
 {
-    std::string interfaceFont = "Inter";
+    /// Empty, or a family that is not installed: the bundled Manrope of Phosphor.Design.
+    std::string interfaceFont;
     std::int32_t interfaceFontSize = 10; ///< Clamped to [6, 36] pt
-    std::string fixedWidthFont = "JetBrains Mono";
+    /// Empty, or a family that is not installed: the bundled JetBrains Mono of Phosphor.Design.
+    std::string fixedWidthFont;
     std::int32_t fixedWidthFontSize = 10; ///< Clamped to [6, 36] pt
     SubpixelRendering subpixelRendering = SubpixelRendering::Rgb;
     FontHinting fontHinting = FontHinting::Slight;

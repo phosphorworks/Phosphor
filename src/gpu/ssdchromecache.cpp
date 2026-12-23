@@ -7,9 +7,10 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 
+#include <PhosphorDesign/Fonts.h>
+
 #include <QColor>
 #include <QFileInfo>
-#include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QHash>
 #include <QIcon>
@@ -478,28 +479,14 @@ SsdChromeCache::SsdChromeCache() = default;
 
 SsdChromeCache::~SsdChromeCache() = default;
 
-QFont SsdChromeCache::resolveUiFont(int pixelSize, QFont::Weight weight, const QString& preferredFamily)
+QFont SsdChromeCache::resolveUiFont(int pixelSize, UiTextWeight weight, const QString& preferredFamily)
 {
-    static const QString kResolvedFamily = []() -> QString {
-        const QStringList families = QFontDatabase::families();
-        for (const QString& candidate :
-             {QStringLiteral("Manrope"), QStringLiteral("Inter"), QStringLiteral("Noto Sans")}) {
-            if (families.contains(candidate, Qt::CaseInsensitive)) {
-                return candidate;
-            }
-        }
-        return QString();
-    }();
-
-    QFont font;
-    const QString trimmedPref = preferredFamily.trimmed();
-    if (!trimmedPref.isEmpty()) {
-        font.setFamily(trimmedPref);
-    } else if (!kResolvedFamily.isEmpty()) {
-        font.setFamily(kResolvedFamily);
-    }
+    // The font and the weights of Phosphor.Design, so a title has the face of the text in the overlays.
+    const QString family = PhosphorDesign::uiFontFamily(preferredFamily.trimmed());
+    QFont font(family);
     font.setPixelSize(pixelSize);
-    font.setWeight(weight);
+    font.setWeight(weight == UiTextWeight::Strong ? QFont::Weight(PhosphorDesign::strongFontWeight(family))
+                                                  : QFont::Medium);
     return font;
 }
 
@@ -731,11 +718,11 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
                               clampedFocus, isCompactBar, isDark, st.maximized, st.pinned, st.shaded, style, themePack);
     }
 
-    const QFont strongFont = resolveUiFont(12, QFont::DemiBold, preferredFontFamily);
+    const QFont strongFont = resolveUiFont(12, UiTextWeight::Strong, preferredFontFamily);
     if (st.tabs.size() >= 2) {
         // Integrated TabStrip replaces single-window title when a column holds multiple tabbed windows.
-        const QFont bodyFont = resolveUiFont(12, QFont::Medium, preferredFontFamily);
-        const QFont captionFont = resolveUiFont(11, QFont::DemiBold, preferredFontFamily);
+        const QFont bodyFont = resolveUiFont(12, UiTextWeight::Body, preferredFontFamily);
+        const QFont captionFont = resolveUiFont(11, UiTextWeight::Strong, preferredFontFamily);
         drawIntegratedTabStrip(p, logicalWidth, logicalHeight, clampedFocus, isCompactBar, isDark, style, st,
                                strongFont, bodyFont, captionFont);
     } else {
@@ -775,7 +762,7 @@ QImage SsdChromeCache::rasterizeTitlebar(std::int32_t logicalWidth, std::int32_t
             }
             const qreal titleLeft = hasLeadingMark ? (curX + (drewIcon ? 10.0 : 4.0)) : curX;
 
-            // 12 px DemiBold elided title: full Theme.text on focus, 65% Theme.muted when unfocused.
+            // 12 px strong elided title: full Theme.text on focus, 65% Theme.muted when unfocused.
             const qreal availW = titleRight - titleLeft;
             if (!title.isEmpty() && availW > 8.0) {
                 const qreal titleOpacity = static_cast<qreal>(DecorationStyle::kUnfocusedTitleOpacity)
@@ -897,7 +884,7 @@ QImage SsdChromeCache::rasterizeTabChips(const RectI& barRectLogical, const std:
 
     const bool vertical = (config.edge == TabIndicatorEdge::Left);
     const qreal radius = static_cast<qreal>(config.chipRadiusPx);
-    const QFont chipFont = resolveUiFont(12, QFont::DemiBold, preferredFontFamily);
+    const QFont chipFont = resolveUiFont(12, UiTextWeight::Strong, preferredFontFamily);
     const QFontMetricsF fm(chipFont);
 
     const QColor accentCol = colorFromRgba(style.accentColor);

@@ -90,9 +90,10 @@ Q_SIGNALS:
 private:
     struct State
     {
-        QString interfaceFont = QStringLiteral("Inter");
+        // Empty: the bundled fonts of Phosphor.Design.
+        QString interfaceFont;
         int interfaceFontSize = 10;
-        QString fixedWidthFont = QStringLiteral("JetBrains Mono");
+        QString fixedWidthFont;
         int fixedWidthFontSize = 10;
         QString subpixelRendering = QStringLiteral("rgb");
         QString fontHinting = QStringLiteral("slight");
