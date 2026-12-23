@@ -496,6 +496,8 @@ bool parseKeyCombo(std::string_view spec, std::uint32_t& outMods, std::uint32_t&
             sym = XKB_KEY_BackSpace;
         } else if (iequalsAscii(lastToken, "del")) {
             sym = XKB_KEY_Delete;
+        } else if (iequalsAscii(lastToken, "above_tab")) {
+            sym = kKeysymAboveTab;
         } else {
             return false;
         }
@@ -826,6 +828,8 @@ bool isValidCompositorAction(std::string_view action) noexcept
             || iequalsAscii(verb, "workspace-next") || iequalsAscii(verb, "workspace-prev")
             || iequalsAscii(verb, "move-to-workspace-next") || iequalsAscii(verb, "move-to-workspace-prev")
             || iequalsAscii(verb, "focus-last") || iequalsAscii(verb, "focus-next") || iequalsAscii(verb, "focus-prev")
+            || iequalsAscii(verb, "switch-windows") || iequalsAscii(verb, "switch-windows-prev")
+            || iequalsAscii(verb, "switch-app-windows") || iequalsAscii(verb, "switch-app-windows-prev")
             || iequalsAscii(verb, "overview") || iequalsAscii(verb, "lock") || iequalsAscii(verb, "reload-config")
             || iequalsAscii(verb, "zoom-in") || iequalsAscii(verb, "zoom-out") || iequalsAscii(verb, "zoom-reset")
             || iequalsAscii(verb, "layout-next") || iequalsAscii(verb, "layout-mode-next")
@@ -1212,8 +1216,14 @@ bool InputManager::hasCompositorKeyBind(std::uint32_t mods, std::uint32_t keysym
     if (normSym == 0) {
         return false;
     }
+    // The place of the key above Tab is fixed, and its keysym comes from the layout.
+    std::uint32_t aboveTabSym = 0;
+    std::uint32_t aboveTabStateSym = 0;
+    m_keymap.lookupMatchKeysyms(kEvdevKeyAboveTab, aboveTabSym, aboveTabStateSym);
+    const bool isAboveTab = normSym == aboveTabSym || normSym == aboveTabStateSym;
     for (const Keybind& b : m_binds) {
-        if (b.trigger == BindTriggerKind::Key && b.submap.empty() && b.mods == mods && b.keysym == normSym) {
+        if (b.trigger == BindTriggerKind::Key && b.submap.empty() && b.mods == mods
+            && (b.keysym == normSym || (isAboveTab && b.keysym == kKeysymAboveTab))) {
             return true;
         }
     }
@@ -1239,6 +1249,35 @@ void InputManager::fireBindPayload(const std::string& action, const std::vector<
             (void)spawnDetachedCommand(cmdCopy);
         }
     }
+}
+
+void InputManager::armKeybindRepeat(std::uint32_t evdevKeycode, std::string action, std::uint64_t nowNs)
+{
+    if (m_keyboardConfig.repeatRate <= 0) {
+        return;
+    }
+    const std::uint64_t delayNs =
+        static_cast<std::uint64_t>(std::max<std::int32_t>(50, m_keyboardConfig.repeatDelayMs)) * 1'000'000ULL;
+    m_repeatBind = ActiveRepeatBind{};
+    m_repeatBind.active = true;
+    m_repeatBind.keycode = evdevKeycode;
+    m_repeatBind.mods = m_keymap.activeModifiers();
+    m_repeatBind.nextFireNs = nowNs + delayNs;
+    m_repeatBind.action = std::move(action);
+}
+
+std::string InputManager::boundKeyAction(std::uint32_t evdevKeycode) const
+{
+    std::uint32_t baseSym = 0;
+    std::uint32_t stateSym = 0;
+    m_keymap.lookupMatchKeysyms(evdevKeycode, baseSym, stateSym);
+    const auto it = std::find_if(m_binds.cbegin(), m_binds.cend(), [&](const Keybind& b) {
+        return b.trigger == BindTriggerKind::Key && b.keysym != 0 && !b.isShortcut
+            && b.mods == m_keymap.activeModifiers() && b.submap == m_activeSubmap
+            && (b.keysym == baseSym || b.keysym == stateSym
+                || (b.keysym == kKeysymAboveTab && evdevKeycode == kEvdevKeyAboveTab));
+    });
+    return it == m_binds.cend() ? std::string() : it->action;
 }
 
 void InputManager::clearKeybindRepeat() noexcept
@@ -1352,7 +1391,8 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
         if (b.submap != m_activeSubmap) {
             continue;
         }
-        if (b.keysym != baseSym && b.keysym != stateSym) {
+        if (b.keysym != baseSym && b.keysym != stateSym
+            && !(b.keysym == kKeysymAboveTab && evdevKeycode == kEvdevKeyAboveTab)) {
             continue;
         }
         const bool allowLocked = (b.flags & BindFlagAllowWhenLocked) != 0;
@@ -1392,16 +1432,10 @@ bool InputManager::interceptKey(std::uint32_t evdevKeycode, bool pressed, bool s
             return true;
         }
 
-        if ((flags & BindFlagRepeat) != 0 && m_keyboardConfig.repeatRate > 0) {
-            const std::uint64_t delayNs =
-                static_cast<std::uint64_t>(std::max<std::int32_t>(50, m_keyboardConfig.repeatDelayMs)) * 1'000'000ULL;
-            m_repeatBind.active = true;
-            m_repeatBind.keycode = evdevKeycode;
-            m_repeatBind.mods = activeMods;
-            m_repeatBind.nextFireNs = nowNs + delayNs;
+        if ((flags & BindFlagRepeat) != 0) {
+            armKeybindRepeat(evdevKeycode, actionCopy, nowNs);
             m_repeatBind.allowWhenLocked = allowLocked;
             m_repeatBind.inhibitBypass = bypassInhibit;
-            m_repeatBind.action = actionCopy;
             m_repeatBind.command = cmdCopy;
         }
         fireBindPayload(actionCopy, cmdCopy);

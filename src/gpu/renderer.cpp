@@ -548,6 +548,22 @@ std::uint64_t Renderer::handleCaptureViewSnapshot(void* userData, ViewId viewId)
     return extId;
 }
 
+std::unique_ptr<QRhiTexture> Renderer::captureViewPicture(Compositor& compositor, ViewId viewId, bool decorations,
+                                                          SnapshotCaptureResult& outResult)
+{
+    SnapshotCaptureFlags flags = SnapshotCaptureFlags::Immediate | SnapshotCaptureFlags::Upright;
+    if (decorations) {
+        flags = flags | SnapshotCaptureFlags::IncludeDecorations;
+    }
+    if (!captureViewCompositeToTexture(compositor, viewId, flags, outResult)) {
+        return nullptr;
+    }
+    unregisterExternalTexture(outResult.textureId);
+    auto snapshot = m_ownedSnapshots.extract(outResult.textureId);
+    outResult.textureId = 0;
+    return snapshot.empty() ? nullptr : std::move(snapshot.mapped());
+}
+
 void Renderer::handleReleaseSnapshot(void* userData, std::uint64_t textureId)
 {
     auto* self = static_cast<Renderer*>(userData);
@@ -649,8 +665,9 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
 
     // Fast zero-render-pass GPU copy when the view is plain, undecorated, single-surface,
     // and its committed texture is already live and transfer-copyable.
-    const bool plainEligible = !hasDecorations && !hasSubsurfaces && !vh->croppedLateClient && !vh->shaded && rootSh
-        && rootSh->committed.mapped && !rootSh->committed.isSinglePixel && !rootSh->committed.shmUploadNeeded
+    const bool plainEligible = !hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Upright) && !hasDecorations
+        && !hasSubsurfaces && !vh->croppedLateClient && !vh->shaded && rootSh && rootSh->committed.mapped
+        && !rootSh->committed.isSinglePixel && !rootSh->committed.shmUploadNeeded
         && !rootSh->committed.hasViewportSource && rootSh->committed.alphaMultiplier >= 0.999f
         && !(rootSh->committed.hasColorDescription && !rootSh->committed.colorDescription.isDefaultSrgb())
         && rootSh->committed.colorRepresentation.alphaMode == AlphaMode::PremultipliedElectrical;

@@ -224,6 +224,12 @@ public:
         return (it != m_records.constEnd()) ? it->texture : nullptr;
     }
 
+    void remove(const QString& handle)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_records.remove(handle);
+    }
+
     void clear()
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -274,7 +280,7 @@ public:
 
     bool hasMipmaps() const override
     {
-        return false;
+        return m_texture && m_texture->flags().testFlag(QRhiTexture::MipMapped);
     }
 
 private:
@@ -725,6 +731,7 @@ void InProcessOverlayManager::onBeforeDeviceReset()
     if (m_shuttingDown) {
         return;
     }
+    Q_EMIT deviceResetting();
     if (m_gpuDevice && m_gpuDevice->isValid() && m_gpuDevice->rhi()) {
         m_gpuDevice->rhi()->finish();
     }
@@ -1964,9 +1971,14 @@ void InProcessOverlayManager::configureOverlayQmlEngine(QQmlEngine& engine)
                             new InProcessThumbnailProvider(m_thumbnailStore));
 }
 
+static QString viewPictureHandle(ViewId view)
+{
+    return QStringLiteral("view-") + QString::number(view.raw);
+}
+
 bool InProcessOverlayManager::importThumbnailTexture(
     const QString& compositorHandle, QRhiTexture* texture,
-    const PhosphorEngineRuntime::ISurfacePresentationHost::RevealThumbnail& reveal)
+    const PhosphorEngineRuntime::ISurfacePresentationHost::RevealThumbnail& reveal, QRect source)
 {
     if (compositorHandle.isEmpty() || !texture || !m_gpuDevice || !m_gpuDevice->isValid() || !m_gpuDevice->rhi()
         || !m_thumbnailStore) {
@@ -1980,12 +1992,17 @@ bool InProcessOverlayManager::importThumbnailTexture(
         return false;
     }
 
-    const QSize sz = texture->pixelSize();
-    if (sz.isEmpty()) {
+    const QRect whole(QPoint(), texture->pixelSize());
+    source = source.isNull() ? whole : source.intersected(whole);
+    if (source.isEmpty()) {
         return false;
     }
 
-    auto copyRaw = std::unique_ptr<QRhiTexture>(rhi->newTexture(texture->format(), sz, 1, {}));
+    // A picture is much smaller on the screen than the window, so it needs its smaller levels.
+    constexpr QRhiTexture::Flags kLevels = QRhiTexture::MipMapped | QRhiTexture::UsedWithGenerateMips;
+    const bool levels = rhi->isTextureFormatSupported(texture->format(), kLevels);
+    auto copyRaw = std::unique_ptr<QRhiTexture>(
+        rhi->newTexture(texture->format(), source.size(), 1, levels ? kLevels : QRhiTexture::Flags{}));
     if (!copyRaw || !copyRaw->create()) {
         return false;
     }
@@ -1995,7 +2012,13 @@ bool InProcessOverlayManager::importThumbnailTexture(
         return false;
     }
     QRhiResourceUpdateBatch* batch = rhi->nextResourceUpdateBatch();
-    batch->copyTexture(copyRaw.get(), texture);
+    QRhiTextureCopyDescription part;
+    part.setPixelSize(source.size());
+    part.setSourceTopLeft(source.topLeft());
+    batch->copyTexture(copyRaw.get(), texture, part);
+    if (levels) {
+        batch->generateMips(copyRaw.get());
+    }
     cb->resourceUpdate(batch);
     if (rhi->endOffscreenFrame() != QRhi::FrameOpSuccess) {
         return false;
@@ -2046,6 +2069,33 @@ bool InProcessOverlayManager::importThumbnailTexture(
         reveal(url);
     }
     return true;
+}
+
+QString InProcessOverlayManager::captureViewPicture(ViewId view)
+{
+    const ViewHot* const vh = m_compositor ? m_compositor->views().hot(view) : nullptr;
+    if (!vh || !isGpuMode()) {
+        return {};
+    }
+    // The scene has no decoration for a minimized window, but its surface keeps the last content.
+    SnapshotCaptureResult shot;
+    const RectI frame = vh->minimized ? vh->geometry : m_compositor->viewFrameGeometry(view);
+    const auto texture = m_renderer->captureViewPicture(*m_compositor, view, !vh->minimized, shot);
+    if (!texture || shot.canvasRect.isEmpty()) {
+        return {};
+    }
+    const double scale = static_cast<double>(texture->pixelSize().width()) / shot.canvasRect.width;
+    const QRect source(QPointF((frame.x - shot.canvasRect.x) * scale, (frame.y - shot.canvasRect.y) * scale).toPoint(),
+                       QSizeF(frame.width * scale, frame.height * scale).toSize());
+    const QString handle = viewPictureHandle(view);
+    return importThumbnailTexture(handle, texture.get(), {}, source) ? thumbnailUrlFor(handle) : QString();
+}
+
+void InProcessOverlayManager::dropViewPicture(ViewId view)
+{
+    if (m_thumbnailStore) {
+        m_thumbnailStore->remove(viewPictureHandle(view));
+    }
 }
 
 QString InProcessOverlayManager::thumbnailUrlFor(const QString& compositorHandle) const

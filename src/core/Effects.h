@@ -385,6 +385,8 @@ enum class SnapshotCaptureFlags : std::uint8_t {
     Immediate = 1u << 0,
     /// Composite SSD titlebar, borders, shadow, and child subsurfaces alongside the client surface.
     IncludeDecorations = 1u << 1,
+    /// Always draw an upright RGBA picture, never a raw copy of the buffer of the client.
+    Upright = 1u << 2,
 };
 
 [[nodiscard]] constexpr SnapshotCaptureFlags operator|(SnapshotCaptureFlags a, SnapshotCaptureFlags b) noexcept

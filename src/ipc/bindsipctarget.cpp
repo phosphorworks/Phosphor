@@ -40,6 +40,9 @@ namespace {
 
 [[nodiscard]] QString keysymName(std::uint32_t keysym)
 {
+    if (keysym == kKeysymAboveTab) {
+        return QStringLiteral("Above_Tab");
+    }
     char buf[64]{};
     const int len = xkb_keysym_get_name(static_cast<xkb_keysym_t>(keysym), buf, sizeof(buf));
     if (len > 0) {
