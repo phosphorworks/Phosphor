@@ -665,6 +665,11 @@ add_library(phosphor_placement STATIC
     src/placement/inprocessoverlayhost.cpp
     src/placement/OverlayPalette.h
     src/placement/overlaypalette.cpp
+    src/placement/OverlayPart.h
+    src/placement/overlaypart.cpp
+    src/placement/OverviewView.h
+    src/placement/overviewview.cpp
+    src/placement/phosphor_overview.qrc
     src/placement/PhosphorHost.h
     src/placement/phosphorhost.cpp
     src/placement/PlacementController.h
@@ -681,8 +686,6 @@ target_link_libraries(phosphor_placement
         PhosphorAnimationQmlplugin
         PhosphorComponents::PhosphorComponentsQml
         PhosphorComponentsQmlplugin
-        PhosphorDesign::PhosphorDesignQml
-        PhosphorDesignQmlplugin
         PhosphorCompositor::PhosphorCompositor
         PhosphorDesign::PhosphorDesignQml
         PhosphorDesignQmlplugin

@@ -852,10 +852,31 @@ bool WorkspaceStreamState::stepOverview(std::uint64_t nowNs) noexcept
 
 namespace {
 
-/// A smaller tile shows nothing that a user can tell apart, so a longer row scrolls.
-constexpr double kMinOverviewZoom = 0.14;
+// The measures of the row, as in the overview of the design language.
+constexpr std::int32_t kOverviewCardMinWidth = 160;
+constexpr std::int32_t kOverviewCardMaxWidth = 380;
+constexpr std::int32_t kOverviewCardGap = 12;
+constexpr std::int32_t kOverviewCardPadding = 10;
+constexpr std::int32_t kOverviewPageMargin = 24;
 
 } // namespace
+
+RectI WorkspaceStreamState::overviewCardSize(std::size_t count, const RectI& outputBounds, std::int32_t availableWidth,
+                                             std::int32_t room) noexcept
+{
+    if (count == 0 || outputBounds.isEmpty()) {
+        return {};
+    }
+    const auto cards = static_cast<std::int32_t>(std::min<std::size_t>(count, 1024));
+    const std::int32_t rowRoom = availableWidth - 2 * kOverviewPageMargin - (cards - 1) * kOverviewCardGap;
+    const std::int32_t shared = std::clamp(rowRoom / cards, kOverviewCardMinWidth, kOverviewCardMaxWidth);
+    const double aspect = static_cast<double>(outputBounds.height) / static_cast<double>(outputBounds.width);
+    // A tall output, or a small one, has less room than the card wants.
+    const double widthForRoom = static_cast<double>(std::max<std::int32_t>(1, room)) / aspect;
+    const std::int32_t width = std::max<std::int32_t>(
+        1, std::min({shared, static_cast<std::int32_t>(widthForRoom), std::max<std::int32_t>(1, availableWidth)}));
+    return RectI{0, 0, width, std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(width * aspect)))};
+}
 
 void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
                                                  const RectI& outputBounds, const RectI& layoutArea,
@@ -868,22 +889,16 @@ void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> wo
     const RectI area =
         (!layoutArea.isEmpty() && outputBounds.intersected(layoutArea) == layoutArea) ? layoutArea : outputBounds;
     const auto count = static_cast<std::int32_t>(std::min<std::size_t>(workspaces.size(), 1024));
+    const RectI card = overviewCardSize(workspaces.size(), outputBounds, area.width, area.height);
+    const std::int32_t tileW = card.width;
+    const std::int32_t tileH = card.height;
+    const double zoom = static_cast<double>(tileW) / static_cast<double>(outputBounds.width);
 
-    // The gap follows the output, so a panel that reserves space does not change it.
-    const std::int32_t pad = std::clamp<std::int32_t>(std::min(outputBounds.width, outputBounds.height) / 30, 12, 48);
-    const std::int32_t availW = std::max<std::int32_t>(1, area.width - pad * (count + 1));
-    const std::int32_t availH = std::max<std::int32_t>(1, area.height - pad * 2);
-    const double scaleX = static_cast<double>(availW) / (static_cast<double>(count) * outputBounds.width);
-    const double scaleY = static_cast<double>(availH) / static_cast<double>(outputBounds.height);
-    const double zoom = std::clamp(std::min(scaleX, scaleY), kMinOverviewZoom, 0.85);
-
-    const std::int32_t tileW =
-        std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(outputBounds.width * zoom)));
-    const std::int32_t tileH =
-        std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(outputBounds.height * zoom)));
+    constexpr std::int32_t pad = kOverviewCardGap;
+    constexpr std::int32_t margin = kOverviewPageMargin;
     const std::int32_t rowW = count * tileW + (count - 1) * pad;
     std::int32_t startX = area.x + (area.width - rowW) / 2;
-    if (rowW + 2 * pad > area.width + count) {
+    if (rowW + 2 * margin > area.width) {
         std::int32_t focus = 0;
         for (std::int32_t i = 0; i < count; ++i) {
             const WorkspaceId wid = workspaces[static_cast<std::size_t>(i)];
@@ -896,7 +911,9 @@ void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> wo
             }
         }
         const std::int32_t centered = area.x + (area.width - tileW) / 2 - focus * (tileW + pad);
-        startX = std::clamp(centered, area.x + area.width - pad - rowW, area.x + pad);
+        const std::int32_t first = area.x + margin;
+        const std::int32_t last = area.x + area.width - margin - rowW;
+        startX = std::clamp(centered, std::min(first, last), std::max(first, last));
     }
     const std::int32_t startY = area.y + (area.height - tileH) / 2;
 
@@ -909,6 +926,33 @@ void WorkspaceStreamState::computeOverviewLayout(std::span<const WorkspaceId> wo
         tile.offscreenTargetId = static_cast<std::uint32_t>(i + 1);
         tile.active = (tile.workspace == activeWorkspace);
         outTiles.push_back(tile);
+    }
+}
+
+void WorkspaceStreamState::insetOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, const RectI& outputBounds,
+                                              const RectI& workArea) noexcept
+{
+    if (outputBounds.isEmpty()) {
+        return;
+    }
+    const RectI inside = outputBounds.intersected(workArea);
+    const RectI work = inside.isEmpty() ? outputBounds : inside;
+    for (WorkspaceStreamTile& tile : tiles) {
+        const double width = tile.dstRect.width;
+        const double height = tile.dstRect.height;
+        const double zoom = std::min({(width - 2.0 * kOverviewCardPadding) / work.width,
+                                      (height - 2.0 * kOverviewCardPadding) / work.height, width / outputBounds.width,
+                                      height / outputBounds.height});
+        if (zoom <= 0.0) {
+            continue;
+        }
+        const auto inset = [zoom](double card, std::int32_t start, std::int32_t length, std::int32_t whole) {
+            const double middle = (card - length * zoom) / 2.0 - start * zoom;
+            return static_cast<float>(std::clamp(middle, 0.0, std::max(0.0, card - whole * zoom)));
+        };
+        tile.insetX = inset(width, work.x - outputBounds.x, work.width, outputBounds.width);
+        tile.insetY = inset(height, work.y - outputBounds.y, work.height, outputBounds.height);
+        tile.zoomScale = static_cast<float>(zoom);
     }
 }
 
@@ -949,8 +993,12 @@ void WorkspaceStreamState::interpolateOverviewTiles(std::vector<WorkspaceStreamT
         const auto nh = std::max<std::int32_t>(
             1, static_cast<std::int32_t>(std::lround(static_cast<double>(tile.dstRect.height) * scaleRatioY)));
         tile.dstRect = RectI{nx, ny, nw, nh};
-        tile.zoomScale = std::clamp(static_cast<float>(static_cast<double>(tile.zoomScale) * scaleRatioX),
-                                    static_cast<float>(kMinOverviewZoom), 1.0f);
+        // The picture fills the card at the start, where the card is the whole output.
+        const double whole = static_cast<double>(nw) / outputBounds.width;
+        const double zoom = whole + (static_cast<double>(tile.zoomScale) * scaleRatioX - whole) * t;
+        tile.zoomScale = std::clamp(static_cast<float>(zoom), 0.01f, 1.0f);
+        tile.insetX *= static_cast<float>(scaleRatioX) * t;
+        tile.insetY *= static_cast<float>(scaleRatioY) * t;
     }
 }
 

@@ -632,6 +632,9 @@ struct WorkspaceStreamTile
 {
     WorkspaceId workspace;
     RectI dstRect; ///< Destination logical rect on the output
+    /// The distance of the picture of the output from the top left corner of dstRect, in logical pixels
+    float insetX = 0.0f;
+    float insetY = 0.0f;
     float zoomScale = 1.0f; ///< Render scale derived from the tile zoom
     std::uint32_t offscreenTargetId = 0;
     bool active = false;
@@ -671,6 +674,8 @@ struct WorkspaceStreamState
     WorkspaceId overviewOriginalWorkspace; ///< Active workspace when overview opened (for Escape restore)
     WorkspaceId overviewSelectedWorkspace; ///< Keyboard-focused workspace tile inside overview
     WorkspaceId overviewHoveredWorkspace; ///< Pointer-hovered workspace tile inside overview
+    WorkspaceId overviewRenamedWorkspace; ///< The workspace that the user gives a name inside overview
+    OutputId overviewRenamedOutput; ///< The output that shows the name field
     ViewId overviewHoveredView; ///< Pointer-hovered window card inside an overview tile
     float overviewProgress = 0.0f; ///< Smooth zoom progress: 0.0 = desktop, 1.0 = overview grid
     float overviewStartProgress = 0.0f; ///< Starting progress of the active overview animation leg
@@ -712,14 +717,23 @@ struct WorkspaceStreamState
     /// Apply externally evaluated overview progress value in [0, 1] from MotionHooks. Returns true while animating.
     bool applyOverviewProgress(float evaluatedValue, bool stillActive) noexcept;
 
+    /// The size of one card of an overview row of @p count workspaces on @p outputBounds, in a row that has
+    /// @p room for its height. The cards share the width of the output, and they never become too small to read.
+    [[nodiscard]] static RectI overviewCardSize(std::size_t count, const RectI& outputBounds,
+                                                std::int32_t availableWidth, std::int32_t room) noexcept;
+
     /// Compute the tiles and the zoom scale of the overview for @p workspaces, which are one row. Each tile
-    /// shows the whole of @p outputBounds, and the row fits inside @p layoutArea (the output's work area, so
-    /// that a panel with an exclusive zone covers no tile). An empty @p layoutArea, or one outside
-    /// @p outputBounds, uses @p outputBounds. A row that is too long for its smallest scale scrolls, so that
-    /// @p focusWorkspace (or the active one) is in view.
+    /// shows the whole of @p outputBounds, and the row is in the middle of @p layoutArea. An empty @p layoutArea,
+    /// or one outside @p outputBounds, uses @p outputBounds. A row that is too long for its smallest cards
+    /// scrolls, so that @p focusWorkspace (or the active one) is in view.
     static void computeOverviewLayout(std::span<const WorkspaceId> workspaces, WorkspaceId activeWorkspace,
                                       const RectI& outputBounds, const RectI& layoutArea,
                                       std::vector<WorkspaceStreamTile>& outTiles, WorkspaceId focusWorkspace = {});
+
+    /// Puts the picture of each tile inside its card: @p workArea lies in the middle with a margin on each side, so no
+    /// window touches the edge of the card. The whole of @p outputBounds stays inside the card.
+    static void insetOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, const RectI& outputBounds,
+                                   const RectI& workArea) noexcept;
 
     /// Interpolate overview grid tiles between full-screen @p anchorWorkspace (progress = 0) and grid (progress = 1).
     static void interpolateOverviewTiles(std::vector<WorkspaceStreamTile>& tiles, WorkspaceId anchorWorkspace,

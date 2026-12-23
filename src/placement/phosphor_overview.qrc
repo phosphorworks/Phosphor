@@ -1,0 +1,9 @@
+<!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<RCC>
+    <qresource prefix="/phosphor/overview">
+        <file alias="OverviewLabels.qml">qml/OverviewLabels.qml</file>
+        <file alias="OverviewControls.qml">qml/OverviewControls.qml</file>
+        <file alias="OverviewRename.qml">qml/OverviewRename.qml</file>
+    </qresource>
+</RCC>

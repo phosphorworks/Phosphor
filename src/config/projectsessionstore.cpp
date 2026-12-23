@@ -775,7 +775,8 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
         WorkspaceLayoutMode mode = WorkspaceLayoutMode::Default;
         const std::string modeStr = toStdString(saved.obj.value(QStringLiteral("layoutMode")).toString());
         const std::string scriptId = toStdString(saved.obj.value(QStringLiteral("layoutScriptId")).toString());
-        if (parseWorkspaceLayoutMode(modeStr, mode) && compositor.setWorkspaceLayoutMode(wid, mode, scriptId)) {
+        if (parseWorkspaceLayoutMode(modeStr, mode)
+            && compositor.setWorkspaceLayoutMode(wid, mode, scriptId, /*chosen=*/false)) {
             ++res.restoredWorkspaces;
         }
     }
