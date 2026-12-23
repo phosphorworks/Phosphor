@@ -135,6 +135,14 @@ public:
         return m_tabChips.size();
     }
 
+    /// The two weights of the type scale of Phosphor.Design.
+    enum class UiTextWeight {
+        Body,
+        Strong,
+    };
+    // The font of a title: the selected family, or the font of the design when it is not available.
+    [[nodiscard]] static QFont resolveUiFont(int pixelSize, UiTextWeight weight, const QString& preferredFamily = {});
+
 private:
     struct TitlebarKey
     {
@@ -201,12 +209,6 @@ private:
         QImage rgbaImage;
     };
 
-    /// The two weights of the type scale of Phosphor.Design.
-    enum class UiTextWeight {
-        Body,
-        Strong,
-    };
-    [[nodiscard]] static QFont resolveUiFont(int pixelSize, UiTextWeight weight, const QString& preferredFamily = {});
     const DecorationThemePack* resolveActiveThemePack(const DecorationStyle& style);
     bool prepareEntryTexture(Renderer& renderer, CachedTextureEntry& entry, const QImage& image,
                              std::vector<PendingUpload>& outUploads);

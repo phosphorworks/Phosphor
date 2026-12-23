@@ -22,6 +22,7 @@
 #include <vector>
 
 class QDBusServiceWatcher;
+class QProcess;
 
 namespace Phosphor {
 
@@ -305,10 +306,9 @@ private:
     void clearIdleWatchers();
 
     void exportActivationEnvironment(bool startTarget);
-    void unsetActivationEnvironment();
-    void unsetX11ActivationEnvironment();
-    void unsetCursorThemeActivationEnvironment();
-    void unsetExtraActivationEnvironment(const QStringList& keys, std::function<void()> onFinished = {});
+    // Also unsets `more`, the names of an unset that did not end.
+    void unsetActivationEnvironment(const QStringList& more);
+    void unsetActivationVariables(const QStringList& keys);
     void launchAutostartEntries();
     void setupLogind();
     void teardownLogind();
@@ -324,14 +324,27 @@ private:
     [[nodiscard]] std::uint64_t currentMonotonicNs() const noexcept;
     [[nodiscard]] bool hasWatchedScreenSaverEntries(const QString& ownerService) const noexcept;
     bool launchDetachedProcess(const QStringList& args, const QProcessEnvironment& env, const QString& workDir = {});
-    void runHelperAsync(const QString& program, const QStringList& args, const QProcessEnvironment& env,
-                        std::function<void()> onFinished = {});
+    // The helpers run one at a time in the order of the calls, so the last request is the one that stays.
+    void enqueueHelper(const QString& program, const QStringList& args, const QProcessEnvironment& env);
+    void startNextHelper();
+    // Stops the helper that runs and drops the others. Gives the names that they had still to unset.
+    [[nodiscard]] QStringList cancelHelpers();
+
+    struct HelperCall
+    {
+        QString program;
+        QStringList args;
+        QProcessEnvironment env;
+    };
 
     Compositor* m_compositor = nullptr;
     SessionManagerOptions m_options;
     bool m_running = false;
     bool m_environmentExported = false;
     bool m_injectedQtPlatformTheme = false;
+    QList<HelperCall> m_helperQueue;
+    HelperCall m_helperCall; // What m_helperProcess runs.
+    QProcess* m_helperProcess = nullptr; // The helper that runs. This object is its parent.
     QStringList m_exportedFontVariables; // The font names in the activation environment.
     bool m_logindConnected = false;
     bool m_screenSaverRegistered = false;

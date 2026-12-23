@@ -202,6 +202,16 @@ bool ScreenSaverBridgeObject::SetActive(bool active)
     return m_owner->setScreenSaverActive(active);
 }
 
+namespace {
+
+// The variables that name a font. They exist only while the user selects a font.
+QStringList fontVariables()
+{
+    return {QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QStringLiteral("PHOSPHOR_FIXED_FONT")};
+}
+
+} // namespace
+
 SessionManager::SessionManager(Compositor* compositor, SessionManagerOptions options, QObject* parent)
     : QObject(parent)
     , m_compositor(compositor)
@@ -246,6 +256,8 @@ bool SessionManager::start()
     m_lockedSinceNs = m_sessionLockedActive ? currentMonotonicNs() : 0ULL;
 
     if (m_options.exportEnvironment) {
+        // A session that crashed left its names in the user manager.
+        m_exportedFontVariables = fontVariables();
         exportActivationEnvironment(/*startTarget=*/true);
     }
 
@@ -283,8 +295,10 @@ void SessionManager::stop()
         teardownLogind();
         teardownScreenSaverBridge();
 
+        // An export that still waits or runs must not set a variable again after the unset.
+        const QStringList notUnset = cancelHelpers();
         if (m_environmentExported) {
-            unsetActivationEnvironment();
+            unsetActivationEnvironment(notUnset);
             m_environmentExported = false;
         }
 
@@ -440,7 +454,7 @@ void SessionManager::updateX11Environment(const QString& display, const QString&
         if (!display.isEmpty()) {
             exportActivationEnvironment(/*startTarget=*/false);
         } else {
-            unsetX11ActivationEnvironment();
+            unsetActivationVariables({QStringLiteral("DISPLAY"), QStringLiteral("XAUTHORITY")});
         }
     }
 }
@@ -457,7 +471,7 @@ void SessionManager::setCursorEnvironment(const QString& theme, int size)
     m_options.cursorSize = clampedSize;
     if (m_running && m_options.exportEnvironment) {
         if (clearingTheme) {
-            unsetCursorThemeActivationEnvironment();
+            unsetActivationVariables({QStringLiteral("XCURSOR_THEME")});
         }
         exportActivationEnvironment(/*startTarget=*/false);
     }
@@ -465,24 +479,9 @@ void SessionManager::setCursorEnvironment(const QString& theme, int size)
 
 void SessionManager::syncAppearanceEnvironment()
 {
-    if (!m_running || !m_options.exportEnvironment) {
-        return;
-    }
-    // The export only sets variables. The name of a font that is now the default must go away first.
-    const QProcessEnvironment env = childProcessEnvironment();
-    QStringList cleared;
-    for (const QString& key : std::as_const(m_exportedFontVariables)) {
-        if (!env.contains(key)) {
-            cleared.append(key);
-        }
-    }
-    const std::uint64_t gen = m_sessionGeneration;
-    unsetExtraActivationEnvironment(cleared, [this, gen]() {
-        if (!m_running || m_sessionGeneration != gen) {
-            return;
-        }
+    if (m_running && m_options.exportEnvironment) {
         exportActivationEnvironment(/*startTarget=*/false);
-    });
+    }
 }
 
 bool SessionManager::isValidUserEnvironmentName(const QString& name) noexcept
@@ -549,17 +548,11 @@ void SessionManager::setExtraEnvironment(const QMap<QString, QString>& env)
     }
     m_extraEnvironment = std::move(sanitized);
     if (m_running && m_options.exportEnvironment) {
-        if (!removed.isEmpty()) {
-            const std::uint64_t gen = m_sessionGeneration;
-            unsetExtraActivationEnvironment(removed, [this, gen]() {
-                if (!m_running || m_sessionGeneration != gen) {
-                    return;
-                }
-                exportActivationEnvironment(/*startTarget=*/false);
-            });
-        } else {
-            exportActivationEnvironment(/*startTarget=*/false);
+        for (const QString& key : std::as_const(removed)) {
+            m_exportedFontVariables.removeAll(key);
         }
+        unsetActivationVariables(removed);
+        exportActivationEnvironment(/*startTarget=*/false);
     }
 }
 
@@ -1473,74 +1466,47 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
         }
     }
 
+    // The export only sets variables. The name of a font that is now the default must go away.
+    QStringList cleared;
+    for (const QString& key : std::as_const(m_exportedFontVariables)) {
+        if (!vars.contains(key)) {
+            cleared.append(key);
+        }
+    }
+    unsetActivationVariables(cleared);
     m_exportedFontVariables.clear();
-    for (const QString& key : {QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QStringLiteral("PHOSPHOR_FIXED_FONT")}) {
+    for (const QString& key : fontVariables()) {
         if (vars.contains(key)) {
             m_exportedFontVariables.append(key);
         }
     }
 
-    QStringList dbusArgs{QStringLiteral("--systemd")};
-    dbusArgs.append(vars);
-
-    QStringList importArgs{QStringLiteral("--user"), QStringLiteral("import-environment")};
-    importArgs.append(vars);
-
-    const std::uint64_t gen = m_sessionGeneration;
     // Order: import environment into D-Bus and systemd --user BEFORE starting phosphor-session.target
     // so portal and user services always see WAYLAND_DISPLAY, XDG_CURRENT_DESKTOP, and PHOSPHOR_SOCKET.
-    runHelperAsync(QStringLiteral("dbus-update-activation-environment"), dbusArgs, env,
-                   [this, gen, importArgs, env, startTarget]() {
-                       if (!m_running || m_sessionGeneration != gen) {
-                           return;
-                       }
-                       runHelperAsync(QStringLiteral("systemctl"), importArgs, env, [this, gen, env, startTarget]() {
-                           if (!m_running || m_sessionGeneration != gen || !startTarget) {
-                               return;
-                           }
-                           runHelperAsync(QStringLiteral("systemctl"),
-                                          QStringList{QStringLiteral("--user"), QStringLiteral("start"),
-                                                      QStringLiteral("--no-block"),
-                                                      QStringLiteral("phosphor-session.target")},
-                                          env);
-                       });
-                   });
+    enqueueHelper(QStringLiteral("dbus-update-activation-environment"), QStringList{QStringLiteral("--systemd")} + vars,
+                  env);
+    enqueueHelper(QStringLiteral("systemctl"),
+                  QStringList{QStringLiteral("--user"), QStringLiteral("import-environment")} + vars, env);
+    if (startTarget) {
+        enqueueHelper(QStringLiteral("systemctl"),
+                      QStringList{QStringLiteral("--user"), QStringLiteral("start"), QStringLiteral("--no-block"),
+                                  QStringLiteral("phosphor-session.target")},
+                      env);
+    }
     m_environmentExported = true;
 }
 
-void SessionManager::unsetX11ActivationEnvironment()
-{
-    const QProcessEnvironment env = childProcessEnvironment();
-    runHelperAsync(QStringLiteral("systemctl"),
-                   QStringList{QStringLiteral("--user"), QStringLiteral("unset-environment"), QStringLiteral("DISPLAY"),
-                               QStringLiteral("XAUTHORITY")},
-                   env);
-}
-
-void SessionManager::unsetExtraActivationEnvironment(const QStringList& keys, std::function<void()> onFinished)
+void SessionManager::unsetActivationVariables(const QStringList& keys)
 {
     if (keys.isEmpty()) {
-        if (onFinished) {
-            onFinished();
-        }
         return;
     }
-    const QProcessEnvironment env = childProcessEnvironment();
-    QStringList args{QStringLiteral("--user"), QStringLiteral("unset-environment")};
-    args.append(keys);
-    runHelperAsync(QStringLiteral("systemctl"), args, env, std::move(onFinished));
+    enqueueHelper(QStringLiteral("systemctl"),
+                  QStringList{QStringLiteral("--user"), QStringLiteral("unset-environment")} + keys,
+                  childProcessEnvironment());
 }
 
-void SessionManager::unsetCursorThemeActivationEnvironment()
-{
-    const QProcessEnvironment env = childProcessEnvironment();
-    runHelperAsync(
-        QStringLiteral("systemctl"),
-        QStringList{QStringLiteral("--user"), QStringLiteral("unset-environment"), QStringLiteral("XCURSOR_THEME")},
-        env);
-}
-
-void SessionManager::unsetActivationEnvironment()
+void SessionManager::unsetActivationEnvironment(const QStringList& more)
 {
     const QProcessEnvironment env = childProcessEnvironment();
     QStringList unsetArgs{
@@ -1567,6 +1533,11 @@ void SessionManager::unsetActivationEnvironment()
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
         if (isValidUserEnvironmentName(it.key()) && !unsetArgs.contains(it.key())) {
             unsetArgs.append(it.key());
+        }
+    }
+    for (const QString& key : more) {
+        if (!unsetArgs.contains(key)) {
+            unsetArgs.append(key);
         }
     }
     const QStringList stopArgs{
@@ -1852,41 +1823,39 @@ bool SessionManager::launchDetachedProcess(const QStringList& args, const QProce
     return proc.startDetached();
 }
 
-void SessionManager::runHelperAsync(const QString& program, const QStringList& args, const QProcessEnvironment& env,
-                                    std::function<void()> onFinished)
+void SessionManager::enqueueHelper(const QString& program, const QStringList& args, const QProcessEnvironment& env)
 {
     if (m_options.processLauncher) {
-        QStringList full{program};
-        full.append(args);
-        (void)m_options.processLauncher(full, env, {});
-        if (onFinished) {
-            onFinished();
-        }
+        (void)m_options.processLauncher(QStringList{program} + args, env, {});
         return;
     }
-    auto* proc = new QProcess(this);
-    proc->setProgram(program);
-    proc->setArguments(args);
-    proc->setProcessEnvironment(env);
+    m_helperQueue.append(HelperCall{program, args, env});
+    startNextHelper();
+}
 
-    auto done = std::make_shared<bool>(false);
-    auto finishOnce = [proc, done, cb = std::move(onFinished)]() mutable {
-        if (*done) {
+void SessionManager::startNextHelper()
+{
+    if (m_helperProcess || m_helperQueue.isEmpty()) {
+        return;
+    }
+    m_helperCall = m_helperQueue.takeFirst();
+    auto* const proc = new QProcess(this);
+    m_helperProcess = proc;
+    proc->setProgram(m_helperCall.program);
+    proc->setArguments(m_helperCall.args);
+    proc->setProcessEnvironment(m_helperCall.env);
+    const auto finished = [this, proc]() {
+        // A crash gives both signals.
+        if (m_helperProcess != proc) {
             return;
         }
-        *done = true;
+        m_helperProcess = nullptr;
         proc->deleteLater();
-        if (cb) {
-            auto localCb = std::move(cb);
-            localCb();
-        }
+        // Queued: start() of the next program can fail at once and give its signal here.
+        QMetaObject::invokeMethod(this, &SessionManager::startNextHelper, Qt::QueuedConnection);
     };
-    QObject::connect(proc, &QProcess::finished, this, [finishOnce](int, QProcess::ExitStatus) mutable {
-        finishOnce();
-    });
-    QObject::connect(proc, &QProcess::errorOccurred, this, [finishOnce](QProcess::ProcessError) mutable {
-        finishOnce();
-    });
+    QObject::connect(proc, &QProcess::finished, this, finished);
+    QObject::connect(proc, &QProcess::errorOccurred, this, finished);
     proc->setChildProcessModifier([]() {
         sigset_t emptyMask;
         sigemptyset(&emptyMask);
@@ -1894,6 +1863,26 @@ void SessionManager::runHelperAsync(const QString& program, const QStringList& a
         std::signal(SIGPIPE, SIG_DFL);
     });
     proc->start();
+}
+
+QStringList SessionManager::cancelHelpers()
+{
+    QList<HelperCall> dropped = std::exchange(m_helperQueue, {});
+    if (QProcess* const proc = std::exchange(m_helperProcess, nullptr)) {
+        dropped.prepend(m_helperCall);
+        proc->disconnect(this);
+        proc->kill();
+        proc->waitForFinished(1000);
+        proc->deleteLater();
+    }
+    QStringList names;
+    for (const HelperCall& call : std::as_const(dropped)) {
+        const qsizetype verb = call.args.indexOf(QStringLiteral("unset-environment"));
+        if (verb >= 0) {
+            names.append(call.args.mid(verb + 1));
+        }
+    }
+    return names;
 }
 
 } // namespace Phosphor

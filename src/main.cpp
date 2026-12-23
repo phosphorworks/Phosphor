@@ -665,6 +665,13 @@ int main(int argc, char* argv[])
     sessionOpts.connectLogind = fullSession;
     sessionOpts.enableScreenSaverBridge = fullSession;
     Phosphor::SessionManager sessionManager(&compositor, std::move(sessionOpts));
+    // The selected font can appear or go away while Phosphor runs. Queued: a title bar can register the fonts.
+    QObject::connect(
+        &app, &QGuiApplication::fontDatabaseChanged, &sessionManager,
+        [&compositor]() {
+            compositor.redrawTitlebars();
+        },
+        Qt::QueuedConnection);
 
     CommandRunnerContext cmdRunnerCtx{};
     cmdRunnerCtx.waylandDisplay = waylandDisplayName;

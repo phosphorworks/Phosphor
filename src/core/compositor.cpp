@@ -13819,14 +13819,19 @@ void Compositor::setAppearanceConfig(const AppearanceConfig& config)
         damageAllOutputs();
     }
     if (chromeChanged) {
-        ++m_decorationStyle.themeRevision;
-        for (const ViewId vid : m_views.ids()) {
-            if (ViewHot* const vh = m_views.hot(vid)) {
-                ++vh->titlebarCacheRevision;
-            }
-        }
-        damageAllOutputs();
+        redrawTitlebars();
     }
+}
+
+void Compositor::redrawTitlebars()
+{
+    ++m_decorationStyle.themeRevision;
+    for (const ViewId vid : m_views.ids()) {
+        if (ViewHot* const vh = m_views.hot(vid)) {
+            ++vh->titlebarCacheRevision;
+        }
+    }
+    damageAllOutputs();
 }
 
 void Compositor::setViewTitlebarTexture(ViewId viewId, std::uint64_t externalTextureId)

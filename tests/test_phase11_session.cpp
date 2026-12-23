@@ -10,6 +10,7 @@
 #include <core/Visibility.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <gpu/SsdChromeCache.h>
 #include <ipc/BindsIpcTarget.h>
 #include <ipc/ConfigIpcTarget.h>
 #include <ipc/OutputsIpcTarget.h>
@@ -24,6 +25,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QImage>
 #include <QJsonArray>
@@ -1865,8 +1867,14 @@ private Q_SLOTS:
         QSignalSpy inhibitCountSpy(&mgr, &SessionManager::screenSaverInhibitCountChanged);
         QVERIFY(mgr.start());
 
+        // The names of fonts from a session that crashed go away first.
+        QVERIFY(spawnedCommands.size() >= 5);
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("unset-environment")));
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
+        QVERIFY(spawnedCommands[0].contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+        spawnedCommands.erase(spawnedCommands.begin());
+
         // Verify ordered env export: dbus-update-activation-environment -> import-environment -> start target.
-        QVERIFY(spawnedCommands.size() >= 4);
         QCOMPARE(spawnedCommands[0].first(), QStringLiteral("dbus-update-activation-environment"));
         QCOMPARE(spawnedCommands[1].first(), QStringLiteral("systemctl"));
         QVERIFY(spawnedCommands[1].contains(QStringLiteral("import-environment")));
@@ -3177,12 +3185,174 @@ private Q_SLOTS:
         QVERIFY(!helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
         QVERIFY(helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
 
+        // A cursor change in the same apply exports first. The name goes away with that export.
+        comp.setAppearanceConfig(named);
+        mgr.syncAppearanceEnvironment();
+        comp.setAppearanceConfig(cleared);
+        helperCalls.clear();
+        mgr.setCursorEnvironment(QStringLiteral("Adwaita"), 48);
+        mgr.syncAppearanceEnvironment();
+        QVERIFY(helperCalls.first().contains(QStringLiteral("unset-environment")));
+        QVERIFY(helperCalls.first().contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
+
         // Nothing to unset the next time.
         helperCalls.clear();
         mgr.syncAppearanceEnvironment();
         QVERIFY(!helperCalls.isEmpty());
         QVERIFY(!helperCalls.first().contains(QStringLiteral("unset-environment")));
         mgr.stop();
+    }
+
+    // A stop drops the helpers that wait. The names that they had still to unset go away with the others.
+    void stopKeepsTheUnsetsThatWait()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString log = dir.filePath(QStringLiteral("log"));
+        for (const char* const name : {"systemctl", "dbus-update-activation-environment"}) {
+            QFile script(dir.filePath(QLatin1String(name)));
+            QVERIFY(script.open(QIODevice::WriteOnly));
+            script.write("#!/bin/sh\n/bin/sleep 0.1\necho \"$*\" >> '" + log.toUtf8() + "'\n");
+            script.close();
+            QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+        ScopedEnvVar path("PATH", QFile::encodeName(dir.path()) + ":/usr/bin:/bin");
+        Compositor comp;
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 800;
+        spec.height = 600;
+        spec.scale = 1.0;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        SessionManagerOptions opts;
+        opts.waylandDisplay = QStringLiteral("wayland-p11-stop");
+        opts.exportEnvironment = true;
+        opts.enableAutostart = false;
+        SessionManager mgr(&comp, std::move(opts));
+        mgr.setExtraEnvironment({{QStringLiteral("P11_REMOVED"), QStringLiteral("1")}});
+        QVERIFY(mgr.start());
+        mgr.setExtraEnvironment({});
+        mgr.stop();
+        const auto unsetLine = [&log]() {
+            QFile file(log);
+            const QList<QByteArray> all =
+                file.open(QIODevice::ReadOnly) ? file.readAll().split('\n') : QList<QByteArray>{};
+            for (const QByteArray& line : all) {
+                if (line.contains("unset-environment") && line.contains("WAYLAND_DISPLAY")) {
+                    return line;
+                }
+            }
+            return QByteArray{};
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!unsetLine().isEmpty(), 10000);
+        QVERIFY(unsetLine().contains("P11_REMOVED"));
+    }
+
+    // The family that the user selects can appear while Phosphor runs, and the next title has it.
+    void titleFontFollowsTheFontDatabase()
+    {
+        // The registration of the fonts of the design comes first: it changes the database too.
+        const QFont before = SsdChromeCache::resolveUiFont(13, SsdChromeCache::UiTextWeight::Body);
+        QCOMPARE(before.families().value(0), QStringLiteral("Manrope"));
+        // A font that no computer has: a copy with another name of the same length.
+        QFile file(QStringLiteral(":/phosphor-design/fonts/manrope/manrope-medium.ttf"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QByteArray data = file.readAll();
+        const auto utf16 = [](const char* text) {
+            QByteArray out;
+            for (; *text; ++text) {
+                out.append('\0').append(*text);
+            }
+            return out;
+        };
+        data.replace(utf16("Manrope"), utf16("Manropz"));
+        data.replace("Manrope", "Manropz");
+        const QString late = QStringLiteral("Manropz");
+        const auto family = [&late]() {
+            return SsdChromeCache::resolveUiFont(13, SsdChromeCache::UiTextWeight::Body, late).families().value(0);
+        };
+        QCOMPARE(family(), QStringLiteral("Manrope"));
+        const int id = QFontDatabase::addApplicationFontFromData(data);
+        QVERIFY(id >= 0);
+        const QString registered = QFontDatabase::applicationFontFamilies(id).value(0);
+        QVERIFY2(registered.startsWith(late), qPrintable(registered));
+        QCOMPARE(family(), late);
+    }
+
+    // The helper programs run one after the other. An export that still runs with the old name
+    // must not set it again after the unset.
+    void quickFontChangesKeepTheOrderOfTheHelpers()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString log = dir.filePath(QStringLiteral("log"));
+        // Fake helpers: they write their arguments at the start and at the end, and take some time.
+        for (const char* const name : {"systemctl", "dbus-update-activation-environment"}) {
+            QFile script(dir.filePath(QLatin1String(name)));
+            QVERIFY(script.open(QIODevice::WriteOnly));
+            script.write("#!/bin/sh\necho \"begin $*\" >> '" + log.toUtf8() + "'\n/bin/sleep 0.1\necho \"end $*\" >> '"
+                         + log.toUtf8() + "'\n");
+            script.close();
+            QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+        ScopedEnvVar path("PATH", QFile::encodeName(dir.path()) + ":/usr/bin:/bin");
+        Compositor comp;
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 800;
+        spec.height = 600;
+        spec.scale = 1.0;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        AppearanceConfig named = comp.appearanceConfig();
+        named.interfaceFont = "Noto Sans";
+        comp.setAppearanceConfig(named);
+        SessionManagerOptions opts;
+        opts.waylandDisplay = QStringLiteral("wayland-p11-font-order");
+        opts.exportEnvironment = true;
+        opts.enableAutostart = false;
+        SessionManager mgr(&comp, std::move(opts));
+        QVERIFY(mgr.start());
+
+        AppearanceConfig cleared = named;
+        cleared.interfaceFont.clear();
+        comp.setAppearanceConfig(cleared);
+        mgr.syncAppearanceEnvironment();
+        // A last change, whose value marks the end of the work.
+        mgr.setCursorEnvironment(QStringLiteral("Adwaita"), 48);
+        mgr.setExtraEnvironment({{QStringLiteral("P11_LAST"), QStringLiteral("1")}});
+
+        const auto lines = [&log]() {
+            QFile file(log);
+            return file.open(QIODevice::ReadOnly) ? file.readAll().split('\n') : QList<QByteArray>{};
+        };
+        const auto indexOfLast = [](const QList<QByteArray>& all, const QByteArray& first, const QByteArray& name) {
+            for (qsizetype i = all.size() - 1; i >= 0; --i) {
+                if (all[i].contains(first) && (all[i] + ' ').contains(' ' + name + ' ')) {
+                    return i;
+                }
+            }
+            return qsizetype{-1};
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(indexOfLast(lines(), "end --user import-environment", "P11_LAST") >= 0, 10000);
+        const QList<QByteArray> all = lines();
+        const qsizetype unset = indexOfLast(all, "begin --user unset-environment", "PHOSPHOR_INTERFACE_FONT");
+        QVERIFY(unset >= 0);
+        QVERIFY(indexOfLast(all, "import-environment", "PHOSPHOR_INTERFACE_FONT") < unset);
+        QVERIFY(indexOfLast(all, "--systemd", "PHOSPHOR_INTERFACE_FONT") < unset);
+        // One helper at a time: each begin has its end before the next one.
+        for (qsizetype i = 0; i + 1 < all.size(); i += 2) {
+            QVERIFY(all[i].startsWith("begin "));
+            QCOMPARE(all[i + 1], "end " + all[i].mid(6));
+        }
+        mgr.stop();
+        // The detached helpers of stop() end before their folder goes away.
+        QTRY_VERIFY_WITH_TIMEOUT(indexOfLast(lines(), "end --user unset-environment", "WAYLAND_DISPLAY") >= 0, 10000);
     }
 
     void testSsdPlacementAndClampingWithTopExclusiveZone()
