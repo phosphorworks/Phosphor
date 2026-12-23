@@ -2385,6 +2385,13 @@ void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
         const TabGroupId elsewhere = comp.createTabGroup(owner);
         QVERIFY(comp.addViewToTabGroup(elsewhere, addView(RectI{70, 70, 50, 50})));
         QCOMPARE(usesPlane(RectI{}), std::optional(true));
+        // An indicator below the window is covered. The same indicator above the window is not.
+        comp.views().hot(owner)->geometry = RectI{0, 0, 64, 64};
+        comp.raiseView(owner);
+        QCOMPARE(usesPlane(RectI{}), std::optional(false));
+        comp.raiseView(window);
+        QCOMPARE(usesPlane(RectI{}), std::optional(true));
+        comp.views().hot(owner)->geometry = RectI{70, 70, 50, 50};
         const TabGroupId group = comp.createTabGroup(window);
         const ViewId second = addView(RectI{0, 0, 64, 64});
         QVERIFY(comp.addViewToTabGroup(group, second));

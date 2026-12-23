@@ -1762,6 +1762,43 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
         QCOMPARE(comp.decorationStyle().chipColor, comp.decorationPalette().shellSurface);
         QVERIFY(comp.decorationStyle().chipColor[3] < 1.0f);
 
+        // Each blur is right below its own chips. The window of another group is between the two.
+        {
+            const ViewId low = createMappedTestView(comp, dp1, ws1, RectI{1200, 100, 500, 400}, "Low");
+            const ViewId high = createMappedTestView(comp, dp1, ws1, RectI{1200, 100, 500, 400}, "High");
+            const TabGroupId other = comp.createTabGroup(low);
+            QVERIFY(comp.addViewToTabGroup(other, high));
+            comp.raiseView(comp.tabGroups().hot(other)->activeView);
+            const SurfaceId between = comp.views().hot(comp.tabGroups().hot(other)->activeView)->surface;
+            RectI otherBar;
+            std::vector<RectI> otherRects;
+            QVERIFY(comp.computeTabIndicatorLayout(other, otherBar, otherRects));
+            const std::size_t glass = comp.tabGroups().hot(other)->activeView == low ? 1 : 0;
+            FrameArena arena;
+            OutputFramePlan plan(arena.resource());
+            OutputDamageRing::DamageList all;
+            all.add(comp.outputs().hot(dp1)->logicalGeometry);
+            buildOutputFramePlan(comp, dp1, all, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                                 arena, plan);
+            const auto at = [&](const auto& matches) {
+                return std::find_if(plan.draws.begin(), plan.draws.end(), matches);
+            };
+            const auto blurOf = [&](const RectI& chip) {
+                return at([&](const QuadDrawItem& item) {
+                    return item.op == DrawOpKind::BlurBackdrop && item.dstPixels == chip;
+                });
+            };
+            const auto window = at([&](const QuadDrawItem& item) {
+                return item.surface == between;
+            });
+            const auto end = plan.draws.end();
+            QVERIFY(blurOf(chipRects[0]) != end && window != end && blurOf(otherRects[glass]) != end);
+            QVERIFY(blurOf(chipRects[0]) < window);
+            QVERIFY(window < blurOf(otherRects[glass]));
+            comp.destroySurface(comp.views().hot(low)->surface);
+            comp.destroySurface(comp.views().hot(high)->surface);
+        }
+
         // The scroll of a strip draws in an offscreen pass with no blur: the glass is on its solid color.
         const auto offscreen = [&](std::int32_t shiftX) {
             FrameArena arena;
@@ -2378,31 +2415,103 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     comp.syncViewDecorations(game);
     comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
     QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
-    const auto indicatorIsAbove = [&](ViewId view) {
+    const auto isAboveIn = [&](const std::pmr::vector<QuadDrawItem>& draws, SurfaceId surface, std::int32_t shiftX) {
         RectI bar;
         std::vector<RectI> segments;
+        const bool shown = comp.computeTabIndicatorLayout(tabs, bar, segments);
+        const auto last = [&](const auto& matches) {
+            return std::find_if(draws.rbegin(), draws.rend(), matches);
+        };
+        const auto chip = last([&](const QuadDrawItem& item) {
+            return shown && item.op == DrawOpKind::SolidRect
+                && item.dstPixels == segments.front().translated(shiftX, 0);
+        });
+        const auto window = last([&](const QuadDrawItem& item) {
+            return item.surface == surface;
+        });
+        return chip == draws.rend() || window == draws.rend() ? std::nullopt : std::optional(chip < window);
+    };
+    const auto indicatorIsAbove = [&](SurfaceId surface) {
         FrameArena arena;
         OutputFramePlan plan(arena.resource());
         OutputDamageRing::DamageList all;
         all.add(comp.outputs().hot(dp1)->logicalGeometry);
         buildOutputFramePlan(comp, dp1, all, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
                              arena, plan);
-        const bool shown = comp.computeTabIndicatorLayout(tabs, bar, segments);
-        const auto last = [&](const auto& matches) {
-            return std::find_if(plan.draws.rbegin(), plan.draws.rend(), matches);
-        };
-        const auto chip = last([&](const QuadDrawItem& item) {
-            return shown && item.op == DrawOpKind::SolidRect && item.dstPixels == segments.front();
-        });
-        const auto window = last([&](const QuadDrawItem& item) {
-            return item.surface == comp.views().hot(view)->surface;
-        });
-        return chip == plan.draws.rend() || window == plan.draws.rend() ? std::nullopt : std::optional(chip < window);
+        return isAboveIn(plan.draws, surface, 0);
     };
-    QCOMPARE(indicatorIsAbove(game), std::optional(false));
+    QCOMPARE(indicatorIsAbove(comp.views().hot(game)->surface), std::optional(false));
+    const auto fillChild = [&](SurfaceId child, const RectI& geometry) {
+        SurfaceHot* const hot = comp.surfaces().hot(child);
+        hot->committed.mapped = true;
+        hot->committed.surfaceWidth = geometry.width;
+        hot->committed.surfaceHeight = geometry.height;
+        hot->committed.bufferWidth = geometry.width;
+        hot->committed.bufferHeight = geometry.height;
+        comp.scene().setGeometry(hot->containerNode, geometry);
+        comp.scene().setGeometry(hot->contentNode, RectI{0, 0, geometry.width, geometry.height});
+        comp.scene().setEnabled(hot->containerNode, true);
+        comp.scene().setEnabled(hot->contentNode, true);
+        showOpaqueDmabuf(child, 304u);
+    };
+    // A player with black bars around the picture. The left one covers the indicator.
+    SurfaceHot* const player = comp.surfaces().hot(comp.views().hot(game)->surface);
+    player->committed.isDmabuf = false;
+    player->committed.buffer = {};
+    player->committed.isSinglePixel = true;
+    player->committed.singlePixelRgba = {0.0f, 0.0f, 0.0f, 1.0f};
+    const SurfaceId film = comp.createSurface(nullptr);
+    QVERIFY(comp.createSubsurface(film, comp.views().hot(game)->surface, nullptr).isValid());
+    fillChild(film, RectI{240, 0, 1440, 1080});
+    const DirectScanoutPlan filmPlan = comp.evaluateOutputDirectScanout(dp1);
+    QCOMPARE(filmPlan.status, DirectScanoutStatus::Candidate);
+    QCOMPARE(filmPlan.surface, film);
+    QCOMPARE(filmPlan.dstPixels, (RectI{240, 0, 1440, 1080}));
+    RectI hiddenBar;
+    std::vector<RectI> hiddenSegments;
+    QVERIFY(comp.computeTabIndicatorLayout(tabs, hiddenBar, hiddenSegments));
+    QVERIFY(!hiddenBar.intersects(filmPlan.dstPixels));
+    comp.destroySurface(film);
     comp.raiseView(v1);
     QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
-    QCOMPARE(indicatorIsAbove(v1), std::optional(true));
+    const SurfaceId content = comp.views().hot(v1)->surface;
+    QCOMPARE(indicatorIsAbove(content), std::optional(true));
+
+    // The picture of a player is a subsurface over the window. The indicator is above that too, and below a popup.
+    const SurfaceId picture = comp.createSurface(nullptr);
+    QVERIFY(comp.createSubsurface(picture, content, nullptr).isValid());
+    fillChild(picture, RectI{0, 0, 1920, 1080});
+    QCOMPARE(indicatorIsAbove(picture), std::optional(true));
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
+    const SurfaceId menu = comp.createSurface(nullptr);
+    const RectI menuRect{0, 0, 200, 100};
+    QVERIFY(comp.createXdgPopup(comp.createXdgSurface(menu, nullptr), comp.surfaces().hot(content)->xdgSurface,
+                                menuRect, nullptr)
+                .isValid());
+    fillChild(menu, menuRect);
+    QCOMPARE(indicatorIsAbove(menu), std::optional(false));
+    QCOMPARE(indicatorIsAbove(picture), std::optional(true));
+
+    // The scroll of a strip has the same order. The indicator moves with its column, and stays with a floating window.
+    StripScrollState moving;
+    moving.output = dp1;
+    moving.offsetLogicalPx = 120.0;
+    moving.active = true;
+    comp.setOutputStripScrollState(dp1, moving);
+    for (const bool floating : {false, true}) {
+        comp.views().hot(v1)->floating = floating;
+        FrameArena arena;
+        FramePlan plan(arena.resource());
+        comp.buildStripScrollPlan(dp1, arena, plan);
+        const auto& draws = floating ? plan.outputPasses.front().draws : plan.offscreenPasses.back().draws;
+        const std::int32_t shift = floating ? 0 : 120;
+        QCOMPARE(isAboveIn(draws, picture, shift), std::optional(true));
+        QCOMPARE(isAboveIn(draws, menu, shift), std::optional(false));
+    }
+    comp.views().hot(v1)->floating = false;
+    comp.clearOutputStripScrollState(dp1);
+    comp.destroySurface(menu);
+    comp.destroySurface(picture);
     comp.destroySurface(comp.views().hot(game)->surface);
     QVERIFY(comp.removeViewFromTabGroup(tab));
     comp.destroySurface(comp.views().hot(tab)->surface);

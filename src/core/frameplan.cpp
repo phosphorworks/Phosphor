@@ -199,10 +199,20 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     }
 
     const DrawListEntry& cand = drawList[candidateIdx];
-    // A tab indicator above the candidate, or beside it, needs a composited frame.
+    // A tab indicator needs a composited frame, unless the candidate and the black rects above the indicator hide it.
     if (std::ranges::any_of(compositor.tabIndicatorPlaces(*oh, drawList), [&](const TabIndicatorPlace& place) {
-            const RectI shown = place.bar.intersected(outputBounds);
-            return place.index > candidateIdx || cand.globalGeometry.intersected(shown) != shown;
+            if (place.index > candidateIdx) {
+                return true;
+            }
+            OutputDamageRing::DamageList shown;
+            shown.add(place.bar.intersected(outputBounds));
+            shown.subtract(cand.globalGeometry);
+            for (std::size_t i = place.index; i < candidateIdx; ++i) {
+                if (visInfo[i].visible) {
+                    shown.subtract(drawList[i].globalGeometry);
+                }
+            }
+            return !shown.isEmpty();
         })) {
         return plan;
     }
