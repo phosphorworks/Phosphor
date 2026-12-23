@@ -409,7 +409,8 @@ struct TestClient
                     struct pollfd pfd{};
                     pfd.fd = wl_display_get_fd(display);
                     pfd.events = POLLIN;
-                    if (::poll(&pfd, 1, 2) > 0) {
+                    // The compositor runs in this thread and has flushed already, so a wait gets nothing more.
+                    if (::poll(&pfd, 1, 0) > 0) {
                         wl_display_read_events(display);
                     } else {
                         wl_display_cancel_read(display);
