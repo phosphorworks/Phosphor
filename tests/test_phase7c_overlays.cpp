@@ -20,6 +20,7 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QMouseEvent>
+#include <QPauseAnimation>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -28,6 +29,7 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QVariantAnimation>
 #include <QWheelEvent>
 #include <QtPlugin>
 #include <QtGui/qpa/qplatformtheme.h>
@@ -1008,6 +1010,52 @@ private Q_SLOTS:
         QVERIFY(client.hasKeyboardFocus);
 
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// A QML Timer is a pause animation. It keeps its time when another
+    /// animation starts, also after many frames in which none ran.
+    void testAnAnimationThatStartsDoesNotEndARunningPause()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        OutputSpec outSpec;
+        outSpec.name = "HEADLESS-1";
+        outSpec.width = 320;
+        outSpec.height = 240;
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{outSpec})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        InProcessOverlayManager manager(&comp, nullptr, nullptr);
+        manager.start();
+        auto shutdownManager = qScopeGuard([&]() {
+            manager.shutdown();
+        });
+        std::uint32_t now = 1000;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                manager.renderPendingOverlays(now += 16);
+                QCoreApplication::processEvents();
+            }
+        };
+        frames(1000);
+
+        QPauseAnimation pause(5000);
+        pause.start();
+        frames(2);
+        QVariantAnimation fade;
+        fade.setStartValue(0.0);
+        fade.setEndValue(1.0);
+        fade.setDuration(160);
+        fade.start();
+        frames(5);
+        QCOMPARE(pause.state(), QAbstractAnimation::Running);
+        QVERIFY(pause.currentTime() < 2000);
+        QCOMPARE(fade.state(), QAbstractAnimation::Running);
+        frames(10);
+        QCOMPARE(fade.state(), QAbstractAnimation::Stopped);
+        QCOMPARE(pause.state(), QAbstractAnimation::Running);
     }
 
     void testInProcessThumbnailTextureImport()
