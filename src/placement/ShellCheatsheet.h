@@ -8,6 +8,10 @@
 #include <QObject>
 #include <QString>
 
+#include <chrono>
+#include <functional>
+#include <optional>
+
 namespace PhosphorIpc {
 class IpcClient;
 struct IpcReply;
@@ -20,7 +24,10 @@ namespace Phosphor {
 class ShellCheatsheet final : public QObject, public PhosphorEngineRuntime::IShellCheatsheet
 {
 public:
-    explicit ShellCheatsheet(QString socketPath, QObject* parent = nullptr);
+    using Clock = std::function<std::chrono::steady_clock::time_point()>;
+
+    explicit ShellCheatsheet(QString socketPath, QObject* parent = nullptr,
+                             Clock clock = &std::chrono::steady_clock::now);
     ~ShellCheatsheet() override;
 
     void setHandlers(Handlers handlers) override;
@@ -30,11 +37,16 @@ public:
 private:
     void answer(const QString& screenId, const PhosphorIpc::IpcReply& reply);
     void drop();
+    /// A shell that does not answer must not block the key, and an answer that comes too late has no effect.
+    [[nodiscard]] bool isTooLate() const;
 
     QString m_socketPath;
+    Clock m_clock;
     Handlers m_handlers;
     /// The connection of the request that waits.
     PhosphorIpc::IpcClient* m_client = nullptr;
+    /// When the shell got the request.
+    std::optional<std::chrono::steady_clock::time_point> m_sentAt;
 };
 
 } // namespace Phosphor
