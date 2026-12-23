@@ -2581,6 +2581,9 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
     if (!gh->activeView.isValid()) {
         gh->activeView = viewId;
     }
+    if (gh->activeView != viewId) {
+        shareOutputReturn(viewId, gh->activeView);
+    }
     const std::vector<ViewId> members = gc->views;
     for (const ViewId member : members) {
         if (ViewHot* const mvh = m_views.hot(member)) {

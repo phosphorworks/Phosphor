@@ -870,18 +870,23 @@ struct StateFixture
         return true;
     }
 
+    static OutputSpec secondSpec()
+    {
+        return OutputSpec{.name = "OUT-2",
+                          .width = 1920,
+                          .height = 1080,
+                          .x = 1280,
+                          .y = 0,
+                          .scale = 1.5,
+                          .hasExplicitPosition = true,
+                          .hasExplicitScale = true};
+    }
+
     bool init()
     {
         std::vector<OutputSpec> specs{
             OutputSpec{.name = "OUT-1", .width = 1280, .height = 650, .x = 0, .y = 0, .hasExplicitPosition = true},
-            OutputSpec{.name = "OUT-2",
-                       .width = 1920,
-                       .height = 1080,
-                       .x = 1280,
-                       .y = 0,
-                       .scale = 1.5,
-                       .hasExplicitPosition = true,
-                       .hasExplicitScale = true},
+            secondSpec(),
         };
         if (!env.dir.isValid() || !comp.init(std::make_unique<HeadlessBackend>(std::move(specs)))
             || comp.outputs().size() != 2 || !client.connect(comp.display().socketName(), comp)
@@ -3418,6 +3423,853 @@ private Q_SLOTS:
         QCOMPARE(f.onlyView()->geometry, own);
     }
 
+    /// The windows of an output that goes away, and the places that their states go back to, move to the output that
+    /// is left.
+    void testOutputRemovalBringsWindows()
+    {
+        enum class State {
+            Normal,
+            Maximized,
+            Fullscreen,
+            FullscreenOverMaximized
+        };
+        for (const State state : {State::Normal, State::Maximized, State::Fullscreen, State::FullscreenOverMaximized}) {
+            StateFixture f;
+            QVERIFY(f.init());
+            TestToplevel win;
+            QVERIFY(win.create(f.client, f.comp, "app.removal", "Removal", 400, 300));
+            const ViewId vid = f.onlyViewId();
+            QVERIFY(f.comp.setViewGeometry(vid, RectI{2100, 400, 400, 300}));
+            f.client.pump(f.comp);
+            if (state == State::Maximized || state == State::FullscreenOverMaximized) {
+                QVERIFY(f.comp.setViewMaximized(vid, true));
+            }
+            if (state == State::Fullscreen || state == State::FullscreenOverMaximized) {
+                QVERIFY(f.comp.setViewFullscreen(vid, true));
+            }
+            f.client.pump(f.comp);
+            QVERIFY(f.onOutputAt(1280));
+
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            f.client.pump(f.comp);
+            QVERIFY(f.onOutputAt(0));
+            if (state == State::Fullscreen || state == State::FullscreenOverMaximized) {
+                QCOMPARE(f.onlyView()->geometry, f.firstArea);
+                QCOMPARE(win.lastConfigureHeight, f.firstArea.height);
+                QVERIFY(f.comp.setViewFullscreen(vid, false));
+            }
+            if (state == State::Maximized || state == State::FullscreenOverMaximized) {
+                QCOMPARE(f.comp.viewFrameGeometry(vid), f.usable);
+                QVERIFY(f.comp.setViewMaximized(vid, false));
+            }
+            // The same place in the output, moved up as far as its lower edge needs.
+            QCOMPARE(f.onlyView()->geometry, (RectI{820, 350, 400, 300}));
+            QVERIFY(f.frameInsideOwnOutput());
+
+            // The output comes back, and the window with it. The state of the window can change in between.
+            const bool stateAgain = state == State::Maximized;
+            if (stateAgain) {
+                QVERIFY(f.comp.setViewMaximized(vid, true));
+            }
+            const OutputId back = f.comp.addOutput(StateFixture::secondSpec());
+            f.client.pump(f.comp);
+            QCOMPARE(f.onlyView()->output, back);
+            if (stateAgain) {
+                QCOMPARE(f.comp.viewFrameGeometry(vid), f.comp.outputs().hot(back)->workArea());
+                QVERIFY(f.comp.setViewMaximized(vid, false));
+            }
+            QCOMPARE(f.onlyView()->geometry, (RectI{2100, 400, 400, 300}));
+
+            // A window that the user moved in between stays.
+            QVERIFY(f.comp.removeOutput(back));
+            QVERIFY(f.comp.moveViewToOutput(vid, f.firstOutput));
+            QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+            QCOMPARE(f.onlyView()->output, f.firstOutput);
+        }
+    }
+
+    void testRemovalWithAFullscreenGuest_data()
+    {
+        QTest::addColumn<bool>("perOutput");
+        QTest::addColumn<bool>("homeGoes");
+        QTest::addColumn<bool>("leaveFirst");
+        QTest::newRow("the other output goes") << false << false << false;
+        QTest::newRow("the home goes") << false << true << false;
+        QTest::newRow("the home goes, and fullscreen ends before it is back") << false << true << true;
+        QTest::newRow("the other output goes, a row for each") << true << false << false;
+        QTest::newRow("the home goes, a row for each") << true << true << false;
+        QTest::newRow("the home goes, and fullscreen ends before it is back, a row for each") << true << true << true;
+    }
+
+    /// A maximized window of the first output is fullscreen on the second one when one of the two goes away.
+    void testRemovalWithAFullscreenGuest()
+    {
+        QFETCH(const bool, perOutput);
+        QFETCH(const bool, homeGoes);
+        QFETCH(const bool, leaveFirst);
+        StateFixture f;
+        QVERIFY(f.init());
+        if (perOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+            f.client.pump(f.comp);
+        }
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId vid = f.onlyViewId();
+        const RectI own = f.onlyView()->geometry;
+        OutputSpec homeSpec{.name = f.comp.outputs().cold(f.firstOutput)->name,
+                            .width = f.firstArea.width,
+                            .height = f.firstArea.height,
+                            .x = f.firstArea.x,
+                            .y = f.firstArea.y,
+                            .scale = 1.0,
+                            .hasExplicitPosition = true};
+        QVERIFY(f.comp.setViewMaximized(vid, true));
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        xdg_toplevel_set_fullscreen(win.toplevel, f.secondWlOutput);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.onOutputAt(1280));
+
+        QVERIFY(f.comp.removeOutput(homeGoes ? f.firstOutput : f.secondOutputId));
+        f.client.pump(f.comp);
+        // It stays fullscreen, on the output that is left.
+        QVERIFY(f.onOutputAt(homeGoes ? 1280 : 0));
+        QVERIFY(f.comp.isViewFullscreen(vid));
+        QCOMPARE(f.onlyView()->geometry, f.comp.outputs().hot(f.onlyView()->output)->logicalGeometry);
+        const auto leaveStates = [&] {
+            (void)f.comp.setViewFullscreen(vid, false);
+            (void)f.comp.setViewMaximized(vid, false);
+            return !f.comp.isViewFullscreen(vid) && !f.comp.isViewMaximized(vid);
+        };
+        if (leaveFirst) {
+            QVERIFY(leaveStates());
+            QVERIFY(f.onOutputAt(homeGoes ? 1280 : 0));
+            QVERIFY(f.frameInsideOwnOutput());
+        }
+        QVERIFY(f.comp.addOutput(homeGoes ? homeSpec : StateFixture::secondSpec()).isValid());
+        f.client.pump(f.comp);
+        if (!leaveFirst) {
+            // Only leaving fullscreen goes home.
+            QVERIFY(f.comp.isViewFullscreen(vid));
+            QVERIFY(f.onOutputAt(homeGoes ? 1280 : 0));
+            QVERIFY(leaveStates());
+        }
+        // With a row for each output, the window stays with its workspace.
+        QVERIFY(f.onOutputAt(perOutput && homeGoes ? 1280 : 0));
+        QVERIFY(f.frameInsideOwnOutput());
+        if (!perOutput) {
+            QCOMPARE(f.onlyView()->geometry, own);
+        }
+    }
+
+    void testFullscreenGuestKeepsItsHome_data()
+    {
+        QTest::addColumn<QString>("sequence");
+        for (const char* const name :
+             {"third output", "third output, from the second", "third output, and back", "home is off",
+              "home is off, with a third output", "covered output", "names its own output",
+              "both go, the second comes first", "place on the second output"}) {
+            QTest::newRow(name) << QString::fromLatin1(name);
+        }
+    }
+
+    /// The output of a maximized window is the one that it had before its client made it fullscreen somewhere else.
+    /// It goes back there after each of these output changes.
+    void testFullscreenGuestKeepsItsHome()
+    {
+        QFETCH(const QString, sequence);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId vid = f.onlyViewId();
+        const RectI own = f.onlyView()->geometry;
+        const RectI ownFrame = f.comp.viewFrameGeometry(vid);
+        QVERIFY(f.comp.setViewMaximized(vid, true));
+        const OutputSpec homeSpec{.name = "OUT-1", .width = 1280, .height = 650, .hasExplicitPosition = true};
+        OutputSpec thirdSpec{.name = "OUT-3", .width = 1280, .height = 720, .x = 2560, .hasExplicitPosition = true};
+        const auto fullscreenOn = [&](OutputId output) {
+            return f.comp.setViewFullscreen(vid, true, /*forceConfigure=*/false, output)
+                && f.onlyView()->output == output
+                && f.onlyView()->geometry == f.comp.outputs().hot(output)->logicalGeometry;
+        };
+        OutputId home = f.firstOutput;
+        if (sequence.startsWith(QLatin1String("third output"))) {
+            const OutputId third = f.comp.addOutput(thirdSpec);
+            if (sequence == QLatin1String("third output, from the second")) {
+                QVERIFY(fullscreenOn(f.secondOutputId));
+            }
+            QVERIFY(f.comp.removeOutput(home));
+            const OutputId other = f.onlyView()->output == third ? f.secondOutputId : third;
+            const OutputId refuge = f.onlyView()->output;
+            QVERIFY(fullscreenOn(other));
+            const bool back = sequence == QLatin1String("third output, and back");
+            if (back) {
+                QVERIFY(fullscreenOn(refuge));
+            }
+            home = f.comp.addOutput(homeSpec);
+            QCOMPARE(f.onlyView()->output, back ? home : other);
+        } else if (sequence == QLatin1String("home is off")) {
+            QVERIFY(fullscreenOn(f.secondOutputId));
+            QVERIFY(f.comp.setOutputEnabled(home, false));
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            QVERIFY(f.comp.setOutputEnabled(home, true));
+            QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+            QCOMPARE(f.onlyView()->output, home);
+        } else if (sequence == QLatin1String("home is off, with a third output")) {
+            const OutputId third = f.comp.addOutput(thirdSpec);
+            QVERIFY(fullscreenOn(f.secondOutputId));
+            QVERIFY(f.comp.setOutputEnabled(home, false));
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            QCOMPARE(f.onlyView()->output, third);
+            QVERIFY(f.comp.setOutputEnabled(home, true));
+        } else if (sequence == QLatin1String("place on the second output")) {
+            QVERIFY(fullscreenOn(f.secondOutputId));
+            const RectI area = f.onlyView()->geometry;
+            const LayoutTransactionTarget target{
+                .view = vid,
+                .targetGeometry = area,
+                .placeFrame = RectI{ownFrame.x + area.x, ownFrame.y + area.y, ownFrame.width, ownFrame.height}};
+            (void)f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+            f.client.pump(f.comp);
+            QCOMPARE(f.onlyView()->preMaximizedGeometry.x, own.x + area.x);
+            QVERIFY(f.comp.removeOutput(home));
+            home = f.comp.addOutput(homeSpec);
+        } else if (sequence == QLatin1String("covered output")) {
+            thirdSpec.x = 1280;
+            QVERIFY(f.comp.addOutput(thirdSpec).isValid());
+            QVERIFY(fullscreenOn(f.secondOutputId));
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            QCOMPARE(f.onlyView()->output, home);
+            QCOMPARE(f.onlyView()->geometry, f.firstArea);
+        } else if (sequence == QLatin1String("names its own output")) {
+            QVERIFY(fullscreenOn(f.secondOutputId));
+            QVERIFY(fullscreenOn(home));
+            QVERIFY(f.comp.removeOutput(home));
+            QCOMPARE(f.onlyView()->output, f.secondOutputId);
+            home = f.comp.addOutput(homeSpec);
+            QCOMPARE(f.onlyView()->output, home);
+            QVERIFY(fullscreenOn(f.secondOutputId));
+        } else {
+            QVERIFY(fullscreenOn(f.secondOutputId));
+            QVERIFY(f.comp.removeOutput(home));
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            const OutputId second = f.comp.addOutput(StateFixture::secondSpec());
+            home = f.comp.addOutput(homeSpec);
+            QCOMPARE(f.onlyView()->output, second);
+        }
+        QVERIFY(f.comp.isViewFullscreen(vid));
+        QVERIFY(f.comp.setViewFullscreen(vid, false));
+        QCOMPARE(f.onlyView()->output, home);
+        // An output that comes back has no panel, so its work area is larger than before.
+        QCOMPARE(f.onlyView()->geometry, f.comp.outputs().hot(home)->workArea());
+        QVERIFY(f.comp.setViewMaximized(vid, false));
+        QCOMPARE(f.onlyView()->geometry, own);
+    }
+
+    /// The hotplug of the DRM backend adds the output at the right edge, and then applies the stored places.
+    void testWindowReturnsToTheStoredPlaceOfItsOutput()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(win.create(f.client, f.comp, "app.removal", "Removal", 400, 300));
+        const ViewId vid = f.onlyViewId();
+        const RectI own{1400, 100, 400, 300};
+        QVERIFY(f.comp.setViewGeometry(vid, own));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.onOutputAt(0));
+        {
+            const OutputChangeScope changes(f.comp);
+            OutputSpec spec = StateFixture::secondSpec();
+            spec.x = 5000;
+            const OutputId back = f.comp.addOutput(spec);
+            QVERIFY(f.comp.setOutputPosition(back, 1280, 0));
+        }
+        QVERIFY(f.onOutputAt(1280));
+        QCOMPARE(f.onlyView()->geometry, own);
+    }
+
+    /// Only a move by the user ends the return of a window, not the click that focuses it.
+    void testClickOnTitleBarKeepsTheReturn()
+    {
+        for (const bool drag : {false, true}) {
+            StateFixture f;
+            QVERIFY(f.init());
+            TestToplevel win;
+            QVERIFY(f.openNormal(win));
+            const ViewId vid = f.onlyViewId();
+            f.comp.setViewServerDecorations(vid, true);
+            QVERIFY(f.comp.setViewGeometry(vid, RectI{1400, 100, 400, 300}));
+            f.client.pump(f.comp);
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            const RectI frame = f.comp.viewFrameGeometry(vid);
+            QVERIFY(frame.y < f.onlyView()->geometry.y);
+            const double x = frame.x + frame.width / 2.0;
+            const double y = (frame.y + f.onlyView()->geometry.y) / 2.0;
+            f.comp.injectPointerMotionAbsolute(1, x, y);
+            f.comp.injectPointerButton(1, 272 /* BTN_LEFT */, true);
+            QCOMPARE(f.comp.interactiveGrab().kind, InteractiveGrabKind::Move);
+            if (drag) {
+                f.comp.injectPointerMotionAbsolute(2, x + 30, y + 30);
+            }
+            f.comp.injectPointerButton(3, 272 /* BTN_LEFT */, false);
+            QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+            QVERIFY(f.onOutputAt(drag ? 0 : 1280));
+        }
+    }
+
+    /// The output goes away during a drag that began on it. The window has a place on the output that is left.
+    void testOutputRemovalEndsADragThatBeganThere()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId vid = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{1400, 100, 400, 300}));
+        f.client.pump(f.comp);
+        f.comp.injectPointerMotionAbsolute(1, 1600, 200);
+        QVERIFY(f.comp.beginInteractiveMove(vid, 272 /* BTN_LEFT */));
+        f.comp.injectPointerMotionAbsolute(2, 600, 200);
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QCOMPARE(f.comp.interactiveGrab().kind, InteractiveGrabKind::None);
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.frameInsideOwnOutput());
+        QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        QCOMPARE(f.onlyView()->geometry, (RectI{1400, 100, 400, 300}));
+    }
+
+    /// The user moves a tab group, and shows its other tab. The group stays.
+    void testMovedTabGroupStays()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        const ViewId firstTab = f.comp.stackingOrder().back();
+        QVERIFY(second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        const ViewId secondTab = f.comp.stackingOrder().back();
+        QVERIFY(firstTab != secondTab);
+        for (const ViewId tab : {firstTab, secondTab}) {
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{1400, 100, 400, 300}));
+        }
+        const TabGroupId group = f.comp.createTabGroup(firstTab);
+        QVERIFY(f.comp.addViewToTabGroup(group, secondTab));
+        QVERIFY(f.comp.activateTabInGroup(group, firstTab));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.comp.moveViewToOutput(firstTab, f.firstOutput));
+        QVERIFY(f.comp.activateTabInGroup(group, secondTab));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        QCOMPARE(f.comp.views().hot(secondTab)->output, f.firstOutput);
+    }
+
+    void testHiddenTabGoesWhereItsGroupGoes_data()
+    {
+        QTest::addColumn<QString>("sequence");
+        for (const char* const name :
+             {"group moved away before", "group moved to a third output before", "group moved there before",
+              "group moved on its output", "tab joins a group that stays", "tab joins a group that waits"}) {
+            QTest::newRow(name) << QString::fromLatin1(name);
+        }
+    }
+
+    /// A hidden tab does not move with its group. The second output goes away, the tab shows, and the output comes
+    /// back.
+    void testHiddenTabGoesWhereItsGroupGoes()
+    {
+        QFETCH(const QString, sequence);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        const ViewId firstTab = f.comp.stackingOrder().back();
+        QVERIFY(second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        const ViewId secondTab = f.comp.stackingOrder().back();
+        const RectI onFirst{100, 100, 400, 300};
+        const RectI onSecond{1400, 100, 400, 300};
+        const RectI elsewhere{1700, 300, 400, 300};
+        const RectI onThird{3100, 100, 400, 300};
+        const bool joins = sequence.startsWith(QLatin1String("tab joins"));
+        const bool third = sequence == QLatin1String("group moved to a third output before");
+        const bool stays = third || sequence == QLatin1String("group moved away before")
+            || sequence == QLatin1String("tab joins a group that stays");
+        const bool there = sequence == QLatin1String("group moved there before");
+        const bool waits = sequence == QLatin1String("tab joins a group that waits");
+        QVERIFY(f.comp.setViewGeometry(firstTab, there || (joins && stays) ? onFirst : onSecond));
+        QVERIFY(f.comp.setViewGeometry(secondTab, there || waits ? onFirst : onSecond));
+        const TabGroupId group = f.comp.createTabGroup(firstTab);
+        if (!joins) {
+            QVERIFY(f.comp.addViewToTabGroup(group, secondTab));
+            QVERIFY(f.comp.activateTabInGroup(group, firstTab));
+            f.client.pump(f.comp);
+            QVERIFY(f.comp.setViewGeometry(firstTab, stays ? onFirst : there ? onSecond : elsewhere));
+        }
+        QCOMPARE(f.comp.views().hot(firstTab)->output, stays ? f.firstOutput : f.secondOutputId);
+        OutputId ownOutput = f.firstOutput;
+        if (third) {
+            ownOutput = f.comp.addOutput(
+                OutputSpec{.name = "OUT-3", .width = 1280, .height = 720, .x = 3000, .hasExplicitPosition = true});
+            QVERIFY(f.comp.setViewGeometry(firstTab, onThird));
+        }
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        if (!joins) {
+            QCOMPARE(f.comp.views().hot(secondTab)->output, f.comp.views().hot(firstTab)->output);
+        }
+        if (joins) {
+            QVERIFY(f.comp.addViewToTabGroup(group, secondTab));
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, secondTab));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(secondTab)->output, ownOutput);
+        const OutputId back = f.comp.addOutput(StateFixture::secondSpec());
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(secondTab)->output, stays ? ownOutput : back);
+        const RectI place = third ? onThird : stays ? onFirst : there || waits ? onSecond : elsewhere;
+        QCOMPARE(f.comp.views().hot(secondTab)->geometry, place);
+    }
+
+    void testOnlyOutputsThatAreOffLeft_data()
+    {
+        QTest::addColumn<bool>("goesOn");
+        QTest::addColumn<bool>("grabbed");
+        QTest::newRow("another output comes") << false << false;
+        QTest::newRow("another output comes during a move") << false << true;
+        QTest::newRow("the output goes on") << true << false;
+    }
+
+    /// The panel of a laptop is off, and its monitor goes away. The next output that is on gets the windows.
+    void testOnlyOutputsThatAreOffLeft()
+    {
+        QFETCH(const bool, goesOn);
+        QFETCH(const bool, grabbed);
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId vid = f.onlyViewId();
+        const RectI own{1400, 100, 400, 300};
+        QVERIFY(f.comp.setViewGeometry(vid, own));
+        QVERIFY(f.comp.setOutputEnabled(f.firstOutput, false));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        f.client.pump(f.comp);
+        const OutputSpec thirdSpec{.name = "OUT-3",
+                                   .width = 1280,
+                                   .height = 720,
+                                   .x = 3000,
+                                   .hasExplicitPosition = true};
+        {
+            // The stored state of this output is "off", so it takes nothing.
+            const OutputChangeScope changes(f.comp);
+            OutputSpec offSpec = thirdSpec;
+            offSpec.name = "OUT-4";
+            offSpec.x = 5000;
+            QVERIFY(f.comp.setOutputEnabled(f.comp.addOutput(offSpec), false));
+        }
+        if (grabbed) {
+            QVERIFY(f.comp.beginInteractiveMove(vid));
+        }
+        OutputId next = f.firstOutput;
+        if (goesOn) {
+            QVERIFY(f.comp.setOutputEnabled(next, true));
+        } else {
+            next = f.comp.addOutput(thirdSpec);
+        }
+        if (grabbed) {
+            f.comp.endInteractiveGrab(/*cancelled=*/true);
+        }
+        f.client.pump(f.comp);
+        QCOMPARE(f.onlyView()->output, next);
+        QVERIFY(f.frameInsideOwnOutput());
+        const OutputId back = f.comp.addOutput(StateFixture::secondSpec());
+        QCOMPARE(f.onlyView()->output, back);
+        QCOMPARE(f.onlyView()->geometry, own);
+    }
+
+    /// A group moved from the second output to a third one with only its shown tab. The second output goes away.
+    void testHiddenTabGetsTheWorkspaceOfItsGroup()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        const OutputId third = f.comp.addOutput(
+            OutputSpec{.name = "OUT-3", .width = 1280, .height = 720, .x = 3000, .hasExplicitPosition = true});
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        const ViewId firstTab = f.comp.stackingOrder().back();
+        QVERIFY(second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        const ViewId secondTab = f.comp.stackingOrder().back();
+        for (const ViewId tab : {firstTab, secondTab}) {
+            QVERIFY(f.comp.moveViewToOutput(tab, f.secondOutputId));
+        }
+        const TabGroupId group = f.comp.createTabGroup(firstTab);
+        QVERIFY(f.comp.addViewToTabGroup(group, secondTab));
+        QVERIFY(f.comp.activateTabInGroup(group, firstTab));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.moveViewToOutput(firstTab, third));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.comp.activateTabInGroup(group, secondTab));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(secondTab)->output, third);
+        QCOMPARE(f.comp.views().hot(secondTab)->workspace, f.comp.views().hot(firstTab)->workspace);
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(secondTab));
+    }
+
+    /// A toplevel without a buffer has no place to go back to. It still needs an output that is on.
+    void testUnmappedViewLeavesTheOutputThatIsOff()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId vid = f.onlyViewId();
+        QVERIFY(f.comp.moveViewToOutput(vid, f.secondOutputId));
+        wl_surface_attach(win.surface, nullptr, 0, 0);
+        wl_surface_commit(win.surface);
+        f.client.pump(f.comp);
+        const ViewHot* const vh = f.comp.views().hot(vid);
+        QVERIFY(vh);
+        QVERIFY(!vh->mapped);
+        QCOMPARE(vh->output, f.secondOutputId);
+        QVERIFY(f.comp.setOutputEnabled(f.firstOutput, false));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        const OutputId third = f.comp.addOutput(
+            OutputSpec{.name = "OUT-3", .width = 1280, .height = 720, .x = 3000, .hasExplicitPosition = true});
+        QCOMPARE(f.comp.views().hot(vid)->output, third);
+    }
+
+    /// The user drags a tab out of its group with one motion, and releases it there. The tab stays, and the other one
+    /// returns.
+    void testTornOffTabStays()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        const ViewId firstTab = f.comp.stackingOrder().back();
+        QVERIFY(second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        const ViewId secondTab = f.comp.stackingOrder().back();
+        for (const ViewId tab : {firstTab, secondTab}) {
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{1400, 100, 400, 300}));
+        }
+        const TabGroupId group = f.comp.createTabGroup(firstTab);
+        QVERIFY(f.comp.addViewToTabGroup(group, secondTab));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(f.comp.computeTabIndicatorLayout(group, bar, segments));
+        QCOMPARE(segments.size(), std::size_t{2});
+        const double x = segments[1].x + segments[1].width / 2.0;
+        const double y = segments[1].y + segments[1].height / 2.0;
+        f.comp.injectPointerMotionAbsolute(1, x, y);
+        f.comp.injectPointerButton(2, 272 /* BTN_LEFT */, true);
+        QCOMPARE(f.comp.interactiveGrab().kind, InteractiveGrabKind::TabTearOff);
+        f.comp.injectPointerMotionAbsolute(3, x + 40.0, y + 40.0);
+        QCOMPARE(f.comp.interactiveGrab().kind, InteractiveGrabKind::Move);
+        f.comp.injectPointerButton(4, 272 /* BTN_LEFT */, false);
+        const OutputId back = f.comp.addOutput(StateFixture::secondSpec());
+        QCOMPARE(f.comp.views().hot(secondTab)->output, f.firstOutput);
+        QCOMPARE(f.comp.views().hot(firstTab)->output, back);
+    }
+
+    /// A guest that something moved to a third output belongs there. It returns to that one, not to its first output.
+    void testWindowReturnsToTheOutputItWasMovedTo()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        const OutputSpec thirdSpec{.name = "OUT-3",
+                                   .width = 1000,
+                                   .height = 700,
+                                   .x = 3000,
+                                   .y = 0,
+                                   .hasExplicitPosition = true};
+        const OutputId third = f.comp.addOutput(thirdSpec);
+        TestToplevel win;
+        QVERIFY(win.create(f.client, f.comp, "app.removal", "Removal", 400, 300));
+        const ViewId vid = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(vid, RectI{1400, 100, 400, 300}));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.onOutputAt(0));
+        const RectI own{3100, 100, 400, 300};
+        QVERIFY(f.comp.setViewGeometry(vid, own));
+        QVERIFY(f.onOutputAt(3000));
+        QVERIFY(f.comp.removeOutput(third));
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.comp.addOutput(thirdSpec).isValid());
+        QVERIFY(f.onOutputAt(3000));
+        QCOMPARE(f.onlyView()->geometry, own);
+    }
+
+    /// With a row for each output the windows stay with their workspace, also after a change to one row.
+    void testRowForEachOutputKeepsTheWindows()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        TestToplevel win;
+        QVERIFY(win.create(f.client, f.comp, "app.removal", "Removal", 400, 300));
+        QVERIFY(f.comp.setViewGeometry(f.onlyViewId(), RectI{1400, 100, 400, 300}));
+        QVERIFY(f.onOwnOutputWorkspace());
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.onOwnOutputWorkspace());
+        const OutputId back = f.comp.addOutput(StateFixture::secondSpec());
+        QVERIFY(f.onOutputAt(0));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::GlobalSync);
+        QVERIFY(f.comp.removeOutput(back));
+        QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        QVERIFY(f.onOutputAt(0));
+
+        // The other way: the return belongs to the one row, and ends with it.
+        QVERIFY(f.comp.setViewGeometry(f.onlyViewId(), RectI{1400, 100, 400, 300}));
+        QVERIFY(f.comp.removeOutput(f.comp.outputByName("OUT-2")));
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::GlobalSync);
+        QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        QVERIFY(f.onOutputAt(0));
+    }
+
+    /// All outputs go away with a row for each output. The window is on the output that has its workspace now.
+    void testAllOutputsRemovedAndBackWithARowForEach()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.comp.removeOutput(f.firstOutput));
+        QVERIFY(f.onOutputAt(1280));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.comp.addOutput(OutputSpec{.name = "OUT-1", .width = 1280, .height = 650, .hasExplicitPosition = true})
+                    .isValid());
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.frameInsideOwnOutput());
+        QVERIFY(f.onOwnOutputWorkspace());
+        QVERIFY(f.comp.isViewVisibleOnActiveWorkspace(f.onlyViewId()));
+    }
+
+    /// All outputs come back in one change, as when all monitors wake up. The window is where its output is.
+    void testAllOutputsBackInOneChange()
+    {
+        for (const bool perOutput : {false, true}) {
+            StateFixture f;
+            QVERIFY(f.init());
+            if (perOutput) {
+                f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+            }
+            TestToplevel win;
+            QVERIFY(f.openNormal(win));
+            QVERIFY(f.comp.removeOutput(f.firstOutput));
+            QVERIFY(f.onOutputAt(1280));
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            {
+                // With one row the names are new ones, so no output is the one that the window had.
+                const OutputChangeScope changes(f.comp);
+                OutputSpec first{.name = "OUT-1", .width = 1280, .height = 650, .hasExplicitPosition = true};
+                OutputSpec second = StateFixture::secondSpec();
+                if (!perOutput) {
+                    first.name = "OUT-3";
+                    second.name = "OUT-4";
+                }
+                QVERIFY(f.comp.addOutput(first).isValid());
+                QVERIFY(f.comp.addOutput(second).isValid());
+            }
+            QVERIFY(f.onOutputAt(0));
+            QVERIFY(f.frameInsideOwnOutput());
+        }
+    }
+
+    /// The output comes back while the user holds the window. The window stays in the hand of the user, and it
+    /// returns only when the user gives up the move.
+    void testOutputReturnsDuringADrag()
+    {
+        for (const bool cancelled : {false, true}) {
+            StateFixture f;
+            QVERIFY(f.init());
+            TestToplevel win;
+            QVERIFY(f.openNormal(win));
+            const ViewId vid = f.onlyViewId();
+            const RectI own{1400, 100, 400, 300};
+            QVERIFY(f.comp.setViewGeometry(vid, own));
+            f.client.pump(f.comp);
+            QVERIFY(f.comp.removeOutput(f.secondOutputId));
+            f.comp.injectPointerMotionAbsolute(1, 300, 200);
+            QVERIFY(f.comp.beginInteractiveMove(vid, 272 /* BTN_LEFT */));
+            f.comp.injectPointerMotionAbsolute(2, 340, 240);
+            const RectI held = f.onlyView()->geometry;
+            QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+            QCOMPARE(f.onlyView()->geometry, held);
+            f.comp.endInteractiveGrab(cancelled);
+            QCOMPARE(f.onlyView()->geometry, cancelled ? own : held);
+            QVERIFY(f.onOutputAt(cancelled ? 1280 : 0));
+        }
+    }
+
+    /// The same with the window over a third output at that moment. The user gives up the move.
+    void testOutputReturnsWhileTheWindowIsOverAThirdOne()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        QVERIFY(f.comp
+                    .addOutput(OutputSpec{.name = "OUT-3",
+                                          .width = 1000,
+                                          .height = 700,
+                                          .x = 3000,
+                                          .y = 0,
+                                          .hasExplicitPosition = true})
+                    .isValid());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const ViewId vid = f.onlyViewId();
+        const RectI own{1400, 100, 400, 300};
+        QVERIFY(f.comp.setViewGeometry(vid, own));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.onOutputAt(0));
+        f.comp.injectPointerMotionAbsolute(1, 300, 200);
+        QVERIFY(f.comp.beginInteractiveMove(vid, 272 /* BTN_LEFT */));
+        f.comp.injectPointerMotionAbsolute(2, 3500, 300);
+        QVERIFY(f.onOutputAt(3000));
+        QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        QVERIFY(f.onOutputAt(3000));
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QCOMPARE(f.onlyView()->geometry, own);
+        QVERIFY(f.onOutputAt(1280));
+    }
+
+    /// The output comes back with its stored state "off", and an output manager turns it on later.
+    void testWindowReturnsWhenItsOutputIsEnabled()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        const RectI own{1400, 100, 400, 300};
+        QVERIFY(f.comp.setViewGeometry(f.onlyViewId(), own));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        OutputId back;
+        {
+            const OutputChangeScope changes(f.comp);
+            back = f.comp.addOutput(StateFixture::secondSpec());
+            QVERIFY(f.comp.setOutputEnabled(back, false));
+        }
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.comp.setOutputEnabled(back, true));
+        QCOMPARE(f.onlyView()->geometry, own);
+    }
+
+    /// Both outputs go away, as when all monitors sleep, and come back one after the other.
+    void testAllOutputsRemovedAndBack()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        QVERIFY(f.comp.removeOutput(f.firstOutput));
+        QVERIFY(f.onOutputAt(1280));
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        QVERIFY(f.comp.addOutput(StateFixture::secondSpec()).isValid());
+        QVERIFY(f.onOutputAt(1280));
+        QVERIFY(f.frameInsideOwnOutput());
+        QVERIFY(f.comp.addOutput(OutputSpec{.name = "OUT-1", .width = 1280, .height = 650, .hasExplicitPosition = true})
+                    .isValid());
+        QVERIFY(f.onOutputAt(0));
+        QCOMPARE(f.onlyView()->geometry, StateFixture::kNormal);
+    }
+
+    /// A layout that already gives the window a place on the other output is not disturbed.
+    void testOutputRemovalKeepsWaitingLayout()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(win.create(f.client, f.comp, "app.removal", "Removal", 400, 300));
+        QVERIFY(f.comp.setViewGeometry(f.onlyViewId(), RectI{1400, 100, 400, 300}));
+        f.client.pump(f.comp);
+        const RectI tile{40, 60, 700, 500};
+        const LayoutTransactionTarget target{f.onlyViewId(), tile};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1)) != 0);
+        f.client.pump(f.comp);
+        const int configures = win.configureCount;
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        f.client.pump(f.comp);
+        QCOMPARE(win.configureCount, configures);
+        QVERIFY(f.commitAtConfigure(win));
+        QCOMPARE(f.onlyView()->geometry, tile);
+    }
+
+    /// The shutdown removes the outputs one after the other. The windows keep their places for the session store.
+    void testShutdownMovesNoWindow()
+    {
+        int moves = 0;
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openNormal(win));
+        PlacementObserver observer{};
+        observer.userData = &moves;
+        observer.onViewGeometryChanged = [](void* data, ViewId, const RectI&) {
+            ++*static_cast<int*>(data);
+        };
+        f.comp.setPlacementObserver(observer);
+        f.comp.shutdown();
+        QCOMPARE(moves, 0);
+    }
+
+    void testOutputRemovalKeepsUnmappedWindowWithoutSize()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel win;
+        QVERIFY(f.openUnmapped(win, [](xdg_toplevel*) { }));
+        QVERIFY(f.comp.removeOutput(f.firstOutput));
+        f.client.pump(f.comp);
+        QVERIFY(f.onlyView()->geometry.isEmpty());
+        QVERIFY(f.answerZeroWithOwnSize(win));
+        QVERIFY(f.onOutputAt(1280));
+    }
+
+    /// The windows go to an output that shows them.
+    void testOutputRemovalSkipsDisabledOutput()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+        Compositor comp;
+        std::vector<OutputSpec> specs;
+        for (const char* const name : {"OUT-1", "OUT-2", "OUT-3"}) {
+            specs.push_back(OutputSpec{.name = name,
+                                       .width = 1000,
+                                       .height = 700,
+                                       .x = static_cast<std::int32_t>(specs.size()) * 1000,
+                                       .y = 0,
+                                       .hasExplicitPosition = true});
+        }
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.removal", "Removal", 400, 300));
+        const ViewId vid = comp.stackingOrder().front();
+        QVERIFY(comp.setViewGeometry(vid, RectI{1100, 100, 400, 300}));
+        QVERIFY(comp.setOutputEnabled(comp.outputByName("OUT-1"), false));
+        QVERIFY(comp.removeOutput(comp.outputByName("OUT-2")));
+        QCOMPARE(comp.views().hot(vid)->output, comp.outputByName("OUT-3"));
+        QCOMPARE(comp.views().hot(vid)->geometry, (RectI{2100, 100, 400, 300}));
+    }
+
     void testUnmapObserversSeeStateBeforeDiscard()
     {
         StateFixture f;
@@ -5408,6 +6260,8 @@ private Q_SLOTS:
         QVERIFY(comp.moveViewToOutput(v2, out2));
         QCoreApplication::processEvents();
         QVERIFY(comp.removeOutput(out2));
+        const RectI left = comp.outputs().hot(comp.outputs().ids().front())->logicalGeometry;
+        QCOMPARE(comp.views().hot(v2)->geometry.intersected(left), comp.views().hot(v2)->geometry);
         QCoreApplication::processEvents();
         QVERIFY(placement.screenChangeHandler()->isScreenChangeInProgress());
         const auto settleRows = placement.screenChangeHandler()->buildSettleRows();
@@ -7487,6 +8341,99 @@ private Q_SLOTS:
         // park takes the new minimum (the engine tests cover that).
         QVERIFY(scrollEngine->hasParked(placement.canonicalIdForView(vid), QStringLiteral("OUT-2")));
         QVERIFY(!comp.views().hot(vid)->floating);
+
+        win.destroy();
+        client.pump(comp);
+    }
+
+    /// A tiled window goes with its output, floats on the other one, and takes its tile again when the output comes
+    /// back.
+    void testTiledWindowReturnsWithItsOutput()
+    {
+        ScopedTestEnv runtimeDir;
+        QVERIFY(runtimeDir.dir.isValid());
+
+        Compositor comp;
+        std::vector<OutputSpec> specs{
+            OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 0, .y = 0, .hasExplicitPosition = true},
+            OutputSpec{.name = "OUT-1", .width = 2560, .height = 1440, .x = 1280, .y = 0, .hasExplicitPosition = true},
+        };
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        opts.appDirectoryName = QStringLiteral("phosphor-test-p6-output-return");
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+
+        auto* rt = placement.runtime();
+        QVERIFY(rt != nullptr);
+        auto* scrollEngine = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(rt->scrollEngine());
+        QVERIFY(scrollEngine != nullptr);
+        rt->settings()->setScrollingEnabled(true);
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-1"), 0, QString(), QStringLiteral("scrolling:"));
+        rt->layoutManager()->assignLayoutById(QStringLiteral("OUT-2"), 0, QString(), QStringLiteral("scrolling:"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-1")));
+        QTRY_VERIFY(scrollEngine->isActiveOnScreen(QStringLiteral("OUT-2")));
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "app.removal", "Removal", 500, 400));
+        for (int round = 0; round < 4; ++round) {
+            QCoreApplication::processEvents();
+            client.pump(comp);
+            comp.applyCommits();
+        }
+        QVERIFY(!comp.stackingOrder().empty());
+        const ViewId vid = comp.stackingOrder().front();
+        const OutputId narrow = comp.outputByName("OUT-2");
+        QVERIFY(narrow.isValid());
+        if (comp.views().hot(vid)->output != narrow) {
+            QVERIFY(comp.moveViewToOutput(vid, narrow));
+            QCoreApplication::processEvents();
+        }
+        QVERIFY(!comp.views().hot(vid)->floating);
+
+        QVERIFY(scrollEngine->isWindowTiled(placement.canonicalIdForView(vid)));
+
+        const auto takeConfigure = [&] {
+            return win.commitSize(client, comp, win.lastConfigureWidth, win.lastConfigureHeight,
+                                  win.lastConfigureSerial);
+        };
+        QVERIFY(takeConfigure());
+        const RectI tile = comp.views().hot(vid)->geometry;
+        QVERIFY(comp.removeOutput(narrow));
+        for (int round = 0; round < 4; ++round) {
+            QCoreApplication::processEvents();
+            client.pump(comp);
+            comp.applyCommits();
+        }
+        QCOMPARE(comp.views().hot(vid)->output, comp.outputByName("OUT-1"));
+        QVERIFY(scrollEngine->hasParked(placement.canonicalIdForView(vid), QStringLiteral("OUT-2")));
+
+        // The output comes back. The compositor returns the window, and the engines take that for the return of a
+        // window that the user did not touch.
+        QTRY_VERIFY(!placement.screenChangeHandler()->isScreenChangeInProgress());
+        const OutputId back = comp.addOutput(
+            OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 0, .y = 0, .hasExplicitPosition = true});
+        QCOMPARE(comp.views().hot(vid)->output, back);
+        for (int round = 0; round < 4; ++round) {
+            QCoreApplication::processEvents();
+            client.pump(comp);
+            comp.applyCommits();
+        }
+        QTRY_VERIFY(!placement.screenChangeHandler()->isScreenChangeInProgress());
+        QCOMPARE(comp.views().hot(vid)->output, back);
+        QVERIFY(!comp.views().hot(vid)->floating);
+        QVERIFY(scrollEngine->isWindowTiled(placement.canonicalIdForView(vid)));
+        QVERIFY(takeConfigure());
+        QCOMPARE(comp.views().hot(vid)->geometry, tile);
 
         win.destroy();
         client.pump(comp);
