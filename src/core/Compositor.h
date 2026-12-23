@@ -2220,7 +2220,8 @@ public:
     void storePlace(ViewId viewId, const RectI& place) noexcept;
     /// A layout gives the fullscreen view a place or an output. The view keeps the area of its output.
     void placeFullscreenView(const LayoutTransactionTarget& target);
-    /// The press of @p button began a grab that ended early, so no client gets its release.
+    /// The press of @p button began a grab that ended early, so no client gets its release. A button that a mouse bind
+    /// took is left out, because the bind takes its release.
     void consumeButtonRelease(std::uint32_t button) noexcept;
     /// The resize ends while the user still holds the button.
     void finishResizeEarly();

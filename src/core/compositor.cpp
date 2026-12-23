@@ -15876,7 +15876,14 @@ void Compositor::finishResizeEarly()
 {
     const std::uint32_t button = m_interactiveGrab.triggerButton;
     endInteractiveGrab(/*cancelled=*/false);
-    consumeButtonRelease(button);
+    if (button != 0) {
+        consumeButtonRelease(button);
+        return;
+    }
+    // An X11 window asks for the resize and names no button, so each button that is down can be the one.
+    for (const std::uint32_t pressed : m_input.pressedButtons()) {
+        consumeButtonRelease(pressed);
+    }
 }
 
 void Compositor::endFreeResizeBeforeTab(ViewId next)

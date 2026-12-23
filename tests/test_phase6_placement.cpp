@@ -10042,7 +10042,8 @@ private Q_SLOTS:
         QTest::addColumn<QString>("then");
         for (const bool scrolling : {false, true}) {
             for (const bool second : {false, true}) {
-                for (const char* const then : {"release", "switch", "unmap", "another window unmaps"}) {
+                for (const char* const then : {"release", "switch", "switch, no button",
+                                               "switch, a bind has the button", "unmap", "another window unmaps"}) {
                     QTest::addRow("%s, the %s tab shows, %s", scrolling ? "strip" : "tiles",
                                   second ? "second" : "first", then)
                         << scrolling << second << QString::fromLatin1(then);
@@ -10055,7 +10056,10 @@ private Q_SLOTS:
         QFETCH(bool, scrolling);
         QFETCH(bool, second);
         QFETCH(QString, then);
-        const bool switches = then == QLatin1String("switch");
+        const bool switches = then.startsWith(QLatin1String("switch"));
+        // An X11 window names no button when it asks for the resize.
+        const bool bound = then == QLatin1String("switch, a bind has the button");
+        const std::uint32_t button = bound || then == QLatin1String("switch, no button") ? 0 : BTN_LEFT;
         const bool unmaps = then == QLatin1String("unmap");
         const bool otherUnmaps = then == QLatin1String("another window unmaps");
         ModeFixture f;
@@ -10120,8 +10124,17 @@ private Q_SLOTS:
         const double x = tile.x + 100.0;
         const double y = tile.y + 5.0;
         f.comp.injectPointerMotionAbsolute(100, x, y);
+        if (bound) {
+            Keybind bind;
+            bind.id = "p6-left";
+            bind.trigger = BindTriggerKind::MouseButton;
+            bind.mouseButton = BTN_LEFT;
+            bind.action = "zoom-out"; // Does nothing, because no zoom is active
+            f.comp.input().addUserBind(std::move(bind));
+        }
         f.comp.injectPointerButton(101, BTN_LEFT, true);
-        QVERIFY(f.comp.beginInteractiveResize(shown, XDG_TOPLEVEL_RESIZE_EDGE_TOP, BTN_LEFT));
+        QCOMPARE(f.comp.input().isButtonSuppressed(BTN_LEFT), bound);
+        QVERIFY(f.comp.beginInteractiveResize(shown, XDG_TOPLEVEL_RESIZE_EDGE_TOP, button));
         QVERIFY(!f.comp.interactiveGrab().handledByPlacement);
         f.comp.injectPointerMotionAbsolute(110, x, y + 40.0);
         QVERIFY(f.settle());
@@ -10144,6 +10157,14 @@ private Q_SLOTS:
         f.client.pump(f.comp);
         // The press began the resize, so no client gets a release for a resize that ended before it.
         QVERIFY(!switches || f.client.buttonReleaseCount == releases);
+        if (bound) {
+            // The bind took that release. The next click is a whole one for the client.
+            f.comp.input().clearUserCommandBinds();
+            f.comp.injectPointerButton(121, BTN_LEFT, true);
+            f.comp.injectPointerButton(122, BTN_LEFT, false);
+            f.client.pump(f.comp);
+            QCOMPARE(f.client.buttonReleaseCount, releases + 1);
+        }
         QVERIFY(f.settle());
         QVERIFY(unmaps || (!f.windows[0].lastConfigureResizing && !f.windows[1].lastConfigureResizing));
         f.checkLayout(scrolling, switches || unmaps ? other : shown);

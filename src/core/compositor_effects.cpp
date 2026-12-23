@@ -4644,7 +4644,8 @@ void Compositor::appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
 void Compositor::consumeButtonRelease(std::uint32_t button) noexcept
 {
     const auto& pressed = m_input.pressedButtons();
-    if (button == 0 || std::find(pressed.begin(), pressed.end(), button) == pressed.end()) {
+    if (button == 0 || std::find(pressed.begin(), pressed.end(), button) == pressed.end()
+        || m_input.isButtonSuppressed(button)) {
         return;
     }
     const auto last = m_ssdConsumedButtons.begin() + m_ssdConsumedButtonCount;
