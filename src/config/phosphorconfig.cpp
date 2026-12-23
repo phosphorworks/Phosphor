@@ -241,6 +241,28 @@ std::vector<ConfigBindEntry> PhosphorConfigManager::defaultSessionBinds()
     addDefault("default-power", "Super+Shift+e", {}, {"lambentctl", "call", "power.toggle"});
     addDefault("default-cheatsheet", "Super+slash", {}, {"lambentctl", "call", "cheatsheet.toggle"});
 
+    // Workspaces. The step keys are those of the shared placement defaults.
+    for (int number = 1; number <= 9; ++number) {
+        const std::string digit = std::to_string(number);
+        addDefault("default-workspace-" + digit, "Super+" + digit, "workspace " + digit, {});
+        addDefault("default-move-to-workspace-" + digit, "Super+Shift+" + digit, "move-to-workspace " + digit, {});
+    }
+    addDefault("default-workspace-prev", "Super+Ctrl+Up", "workspace-prev", {});
+    addDefault("default-workspace-next", "Super+Ctrl+Down", "workspace-next", {});
+    addDefault("default-move-to-workspace-prev", "Super+Ctrl+Alt+Page_Up", "move-to-workspace-prev", {});
+    addDefault("default-move-to-workspace-next", "Super+Ctrl+Alt+Page_Down", "move-to-workspace-next", {});
+
+    // Windows. Alt+Tab changes between the last two windows.
+    addDefault("default-close", "Alt+F4", "close", {});
+    addDefault("default-maximize", "Super+Page_Up", "maximize", {});
+    addDefault("default-minimize", "Super+Page_Down", "minimize", {});
+    addDefault("default-focus-last", "Alt+Tab", "focus-last", {});
+    addDefault("default-focus-next", "Super+Tab", "focus-next", {});
+    addDefault("default-focus-prev", "Super+Shift+Tab", "focus-prev", {});
+    addDefault("default-terminal", "Super+Return", {},
+               {"sh", "-c",
+                "if command -v xdg-terminal-exec >/dev/null; then exec xdg-terminal-exec; else exec afterglow; fi"});
+
     // Media and brightness keys -> PipeWire/backlight update + Lambent OSD.
     addDefault("default-volume-up", "XF86AudioRaiseVolume", {},
                {"sh", "-c",
@@ -2575,6 +2597,14 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         compositor.setKeyboardRepeat(m_data.keyboard.repeatRate, m_data.keyboard.repeatDelayMs);
     }
 
+    // A bind of the file that is still equal to the default is one. The settings page writes the defaults too.
+    const std::vector<ConfigBindEntry> defaults = defaultSessionBinds();
+    const auto isDefault = [&defaults](const ConfigBindEntry& b) {
+        return std::any_of(defaults.begin(), defaults.end(), [&b](const ConfigBindEntry& d) {
+            return d.id == b.id && d.trigger == b.trigger && d.mods == b.mods && d.keysym == b.keysym
+                && d.flags == b.flags && d.submap == b.submap && d.action == b.action && d.command == b.command;
+        });
+    };
     auto toKeybind = [](const ConfigBindEntry& b) -> Keybind {
         Keybind kb;
         kb.id = b.id;
@@ -2596,7 +2626,9 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
         compositor.input().addUserBind(toKeybind(b));
     }
     for (const ConfigBindEntry& b : m_data.binds) {
-        compositor.input().addUserBind(toKeybind(b));
+        Keybind bind = toKeybind(b);
+        bind.isDefault = isDefault(b);
+        compositor.input().addUserBind(std::move(bind));
     }
     compositor.reconcileGlobalShortcutConflicts();
 

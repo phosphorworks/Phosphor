@@ -824,6 +824,8 @@ bool isValidCompositorAction(std::string_view action) noexcept
         return iequalsAscii(verb, "close") || iequalsAscii(verb, "maximize") || iequalsAscii(verb, "fullscreen")
             || iequalsAscii(verb, "minimize") || iequalsAscii(verb, "toggle-floating")
             || iequalsAscii(verb, "workspace-next") || iequalsAscii(verb, "workspace-prev")
+            || iequalsAscii(verb, "move-to-workspace-next") || iequalsAscii(verb, "move-to-workspace-prev")
+            || iequalsAscii(verb, "focus-last") || iequalsAscii(verb, "focus-next") || iequalsAscii(verb, "focus-prev")
             || iequalsAscii(verb, "overview") || iequalsAscii(verb, "lock") || iequalsAscii(verb, "reload-config")
             || iequalsAscii(verb, "zoom-in") || iequalsAscii(verb, "zoom-out") || iequalsAscii(verb, "zoom-reset")
             || iequalsAscii(verb, "layout-next") || iequalsAscii(verb, "layout-mode-next")
@@ -1083,7 +1085,19 @@ void InputManager::registerShortcutBind(std::string id, std::uint32_t mods, std:
     entry.mods = mods;
     entry.keysym = normSym;
     entry.isShortcut = true;
-    m_binds.push_back(std::move(entry));
+    insertBind(std::move(entry));
+}
+
+void InputManager::insertBind(Keybind entry)
+{
+    const auto rank = [](const Keybind& bind) noexcept {
+        return bind.isShortcut ? 1 : bind.isDefault ? 2 : 0;
+    };
+    const auto at =
+        std::upper_bound(m_binds.begin(), m_binds.end(), rank(entry), [&rank](int value, const Keybind& bind) {
+            return value < rank(bind);
+        });
+    m_binds.insert(at, std::move(entry));
 }
 
 void InputManager::unregisterShortcutBind(std::string_view id)
@@ -1128,7 +1142,7 @@ void InputManager::addUserCommandBind(std::string id, std::uint32_t mods, std::u
     entry.keysym = normSym;
     entry.command = std::move(command);
     entry.isShortcut = false;
-    m_binds.push_back(std::move(entry));
+    insertBind(std::move(entry));
 }
 
 void InputManager::addUserBind(Keybind entry)
@@ -1178,7 +1192,7 @@ void InputManager::addUserBind(Keybind entry)
         entry.flags &= ~BindFlagRepeat;
         entry.flags |= BindFlagOnRelease;
     }
-    m_binds.push_back(std::move(entry));
+    insertBind(std::move(entry));
 }
 
 void InputManager::clearUserCommandBinds()

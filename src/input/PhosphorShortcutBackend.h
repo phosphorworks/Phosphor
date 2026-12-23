@@ -8,6 +8,7 @@
 #include <PhosphorShortcuts/IBackend.h>
 
 #include <QHash>
+#include <QSet>
 #include <QKeySequence>
 #include <QString>
 
@@ -30,7 +31,9 @@ class PhosphorShortcutBackend final : public PhosphorShortcuts::IBackend
 {
     Q_OBJECT
 public:
-    explicit PhosphorShortcutBackend(Compositor* compositor, QObject* parent = nullptr);
+    /// @p unhandledIds are the shortcuts that do nothing in this compositor. They take no key.
+    explicit PhosphorShortcutBackend(Compositor* compositor, QSet<QString> unhandledIds = {},
+                                     QObject* parent = nullptr);
     ~PhosphorShortcutBackend() override;
 
     void registerShortcut(const QString& id, const QKeySequence& defaultSeq, const QKeySequence& currentSeq,
@@ -62,6 +65,7 @@ private:
     [[nodiscard]] bool syncBindToInput(const QString& id, const QKeySequence& seq);
 
     Compositor* m_compositor = nullptr;
+    const QSet<QString> m_unhandledIds;
     QHash<QString, Record> m_records;
 };
 

@@ -217,6 +217,7 @@ private Q_SLOTS:
     void sessionRestoreKeepsWorkspacesApart();
     void fixedCountAndConfiguredNames();
     void overviewIsOneRow();
+    void focusHistoryStepsAndMoveToTheNextWorkspace();
     void mixedPerWorkspaceLayoutModesAndBinds();
     void universalWindowGroupsDragMergeAndTearOff();
     void multiTagViewsGlobalPerOutputAndIpc();
@@ -2830,6 +2831,74 @@ void TestPhase14Workspaces::directionalFocusNavigation()
     QCOMPARE(comp.activeView(), vTR);
     comp.executeBindAction("focus-left");
     QCOMPARE(comp.activeView(), vTL);
+}
+
+void TestPhase14Workspaces::focusHistoryStepsAndMoveToTheNextWorkspace()
+{
+    ScopedRuntimeDir rtDir;
+    QVERIFY(rtDir.isValid());
+
+    Compositor comp;
+    std::vector<OutputSpec> specs{OutputSpec{"DP-1", 1920, 1080, 60000, 0, 0, 1.0}};
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::move(specs))));
+    const auto guard = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    const OutputId output = comp.outputs().ids().front();
+    const WorkspaceId first = comp.activeWorkspace();
+    const ViewId a = createMappedTestView(comp, output, first, RectI{20, 20, 400, 300}, "A");
+    const ViewId b = createMappedTestView(comp, output, first, RectI{60, 60, 400, 300}, "B");
+    const ViewId c = createMappedTestView(comp, output, first, RectI{90, 90, 400, 300}, "C");
+    for (const char* const action :
+         {"focus-last", "focus-next", "focus-prev", "move-to-workspace-next", "move-to-workspace-prev"}) {
+        QVERIFY2(isValidCompositorAction(action), action);
+    }
+
+    // The last used window changes places with the active one, wherever it is in the stack.
+    comp.focusView(a);
+    comp.focusView(b);
+    comp.focusView(c);
+    comp.focusView(a);
+    comp.executeBindAction("focus-last");
+    QCOMPARE(comp.activeView(), c);
+    comp.executeBindAction("focus-last");
+    QCOMPARE(comp.activeView(), a);
+
+    // A minimized window is not a target: the one before it is.
+    QVERIFY(comp.setViewMinimized(c, true));
+    comp.focusView(a);
+    comp.executeBindAction("focus-last");
+    QCOMPARE(comp.activeView(), b);
+    QVERIFY(comp.setViewMinimized(c, false));
+
+    // The steps keep the order in which the windows opened, although each one raises a window.
+    comp.focusView(a);
+    for (const ViewId expected : {b, c, a}) {
+        comp.executeBindAction("focus-next");
+        QCOMPARE(comp.activeView(), expected);
+    }
+    comp.executeBindAction("focus-prev");
+    QCOMPARE(comp.activeView(), c);
+
+    comp.setSessionLocked(true);
+    QVERIFY(!comp.focusLastView());
+    QVERIFY(!comp.focusAdjacentView(1));
+    comp.setSessionLocked(false);
+
+    // The window goes one workspace on, keeps the focus, and comes back.
+    comp.focusView(a);
+    comp.setWorkspaceConfig(WorkspaceConfig{.dynamic = true}); // An empty workspace is at the end.
+    comp.executeBindAction("move-to-workspace-next");
+    const WorkspaceId second = comp.activeWorkspace();
+    QVERIFY(second != first);
+    QCOMPARE(comp.views().hot(a)->workspace, second);
+    QCOMPARE(comp.activeView(), a);
+    comp.executeBindAction("move-to-workspace-prev");
+    QCOMPARE(comp.activeWorkspace(), first);
+    QCOMPARE(comp.views().hot(a)->workspace, first);
+    // Nothing is before the first workspace.
+    comp.executeBindAction("move-to-workspace-prev");
+    QCOMPARE(comp.activeWorkspace(), first);
 }
 
 void TestPhase14Workspaces::liveSnapshotListsTheOutputsThatShowAFullscreenWindow()

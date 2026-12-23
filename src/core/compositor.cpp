@@ -4754,6 +4754,7 @@ XdgToplevelId Compositor::createXdgToplevel(XdgSurfaceId xdgSurface, wl_resource
     viewHot.output = defaultWorkspaceOutput();
     viewHot.workspace = activeWorkspaceForOutput(viewHot.output);
     ViewCold viewCold;
+    viewHot.openSerial = m_nextStableViewId;
     viewCold.stableId = "phosphor-view-" + std::to_string(m_nextStableViewId++);
     const ViewId viewId = m_views.emplace(viewHot, std::move(viewCold));
     m_scene.setView(viewRoot, viewId);
@@ -6995,6 +6996,10 @@ void Compositor::focusView(ViewId viewId)
         }
     }
     m_input.setActiveView(viewId);
+    std::erase_if(m_focusHistory, [this, viewId](ViewId id) {
+        return id == viewId || !m_views.alive(id);
+    });
+    m_focusHistory.insert(m_focusHistory.begin(), viewId);
     if (m_effectsConfig.animationsEnabled && effectiveFocusFadeMs() > 0) {
         nextVh->focusFadeStart = nextVh->focusFade;
         nextVh->focusFadeTarget = 1.0f;
@@ -7062,27 +7067,88 @@ void Compositor::focusView(ViewId viewId)
     }
 }
 
+void Compositor::moveActiveViewToAdjacentWorkspace(WorkspaceDirection direction)
+{
+    const ViewId view = activeView();
+    const ViewHot* const vh = m_views.hot(view);
+    if (!vh) {
+        return;
+    }
+    const OutputId output = vh->output;
+    const WorkspaceId target = workspaceInDirection(activeWorkspaceForOutput(output), direction, false);
+    if (target.isValid() && moveViewToWorkspace(view, target) && activateWorkspace(target, output)) {
+        raiseView(view);
+        focusView(view);
+    }
+}
+
+bool Compositor::canTakeFocus(ViewId viewId) const
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->mapped || vh->minimized || vh->geometry.isEmpty() || !isViewVisibleOnActiveWorkspace(viewId)) {
+        return false;
+    }
+    if (vh->tabGroup.isValid()) {
+        const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup);
+        if (tgh && tgh->activeView.isValid() && tgh->activeView != viewId) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Compositor::focusLastView()
+{
+    if (m_sessionLocked) {
+        return false;
+    }
+    const auto it = std::find_if(m_focusHistory.cbegin(), m_focusHistory.cend(), [this](ViewId id) {
+        return id != activeView() && canTakeFocus(id);
+    });
+    if (it == m_focusHistory.cend()) {
+        return false;
+    }
+    const ViewId target = *it;
+    raiseView(target);
+    focusView(target);
+    return true;
+}
+
+bool Compositor::focusAdjacentView(int step)
+{
+    if (m_sessionLocked) {
+        return false;
+    }
+    std::vector<ViewId> order;
+    for (const ViewId id : m_stackingOrder) {
+        if (canTakeFocus(id)) {
+            order.push_back(id);
+        }
+    }
+    std::sort(order.begin(), order.end(), [this](ViewId a, ViewId b) {
+        return m_views.hot(a)->openSerial < m_views.hot(b)->openSerial;
+    });
+    const auto count = static_cast<std::ptrdiff_t>(order.size());
+    const auto current = std::find(order.cbegin(), order.cend(), activeView());
+    if (count == 0 || (count == 1 && current != order.cend())) {
+        return false;
+    }
+    // Without an active window, the first step gives the first or the last window.
+    const std::ptrdiff_t from = current != order.cend() ? current - order.cbegin() : (step > 0 ? -1 : count);
+    const ViewId target = order[static_cast<std::size_t>((from + step + count) % count)];
+    raiseView(target);
+    focusView(target);
+    return true;
+}
+
 bool Compositor::focusViewInDirection(WorkspaceDirection direction)
 {
     if (m_sessionLocked) {
         return false;
     }
 
-    auto isCandidate = [this](ViewId vid) -> bool {
-        const ViewHot* const vh = m_views.hot(vid);
-        if (!vh || !vh->mapped || vh->minimized || vh->geometry.isEmpty()) {
-            return false;
-        }
-        if (!isViewVisibleOnActiveWorkspace(vid)) {
-            return false;
-        }
-        if (vh->tabGroup.isValid()) {
-            const TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup);
-            if (tgh && tgh->activeView.isValid() && tgh->activeView != vid) {
-                return false;
-            }
-        }
-        return true;
+    auto isCandidate = [this](ViewId vid) {
+        return canTakeFocus(vid);
     };
 
     auto effectiveRect = [this](ViewId vid) -> RectI {
@@ -9398,6 +9464,15 @@ void Compositor::executeBindAction(std::string_view action)
         (void)stepWorkspace(WorkspaceDirection::Right);
     } else if (eq(verb, "workspace-prev")) {
         (void)stepWorkspace(WorkspaceDirection::Left);
+    } else if (eq(verb, "move-to-workspace-next") || eq(verb, "move-to-workspace-prev")) {
+        moveActiveViewToAdjacentWorkspace(eq(verb, "move-to-workspace-next") ? WorkspaceDirection::Right
+                                                                             : WorkspaceDirection::Left);
+    } else if (eq(verb, "focus-last")) {
+        (void)focusLastView();
+    } else if (eq(verb, "focus-next")) {
+        (void)focusAdjacentView(1);
+    } else if (eq(verb, "focus-prev")) {
+        (void)focusAdjacentView(-1);
     } else if (eq(verb, "overview")) {
         setWorkspaceOverview(!isWorkspaceOverview());
     } else if (eq(verb, "layout-mode-next")) {
@@ -14009,6 +14084,7 @@ ViewId Compositor::createXwaylandView(SurfaceId surfaceId, const RectI& geometry
     m_scene.setEnabled(vh.viewRootNode, false);
 
     ViewCold vc;
+    vh.openSerial = m_nextStableViewId;
     vc.stableId = "x11-" + std::to_string(m_nextStableViewId++);
     vc.title = std::string(title);
     vc.appId = std::string(appId);

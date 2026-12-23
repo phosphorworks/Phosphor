@@ -1157,12 +1157,12 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
     QVERIFY(cfgMgr.reload());
     QVERIFY(cfgMgr.usingDefaults());
     QCOMPARE(cfgMgr.data().binds.size(), PhosphorConfigManager::defaultSessionBinds().size());
-    QCOMPARE(cfgMgr.data().binds.size(), std::size_t{13});
     cfgMgr.applyTo(comp);
+    const auto defaults = static_cast<qsizetype>(PhosphorConfigManager::defaultSessionBinds().size());
 
     BindsIpcTarget bindsTarget(&comp, &cfgMgr, nullptr, nullptr, nullptr);
     const QVariantList listed = bindsTarget.list();
-    QCOMPARE(listed.size(), 13);
+    QCOMPARE(listed.size(), defaults);
 
     auto findBindById = [](const QVariantList& list, const QString& id) -> QVariantMap {
         for (const QVariant& item : list) {
@@ -1235,7 +1235,7 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
     QCOMPARE(ranCommands.size(), std::size_t{1});
     QCOMPARE(ranCommands[0], (std::vector<std::string>{"lambentctl", "call", "launcher.toggle"}));
 
-    // 3. Existing config file omitting "binds" preserves all 13 default session keybinds.
+    // 3. Existing config file omitting "binds" preserves all default session keybinds.
     const QString cfgPath = env.dir.filePath(QStringLiteral("override.json"));
     QVERIFY(writeTextFile(cfgPath, R"json({
         "gestures": {
@@ -1245,9 +1245,9 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
     cfgMgr.setConfigPath(cfgPath);
     QVERIFY(cfgMgr.reload());
     QCOMPARE(cfgMgr.data().useDefaultBinds, true);
-    QCOMPARE(cfgMgr.data().binds.size(), std::size_t{13});
+    QCOMPARE(cfgMgr.data().binds.size(), static_cast<std::size_t>(defaults));
     cfgMgr.applyTo(comp);
-    QCOMPARE(bindsTarget.list().size(), 13);
+    QCOMPARE(bindsTarget.list().size(), defaults);
 
     // 4. Setting "useDefaultBinds": false without "binds" disables all default session keybinds.
     QVERIFY(writeTextFile(cfgPath, R"json({ "useDefaultBinds": false })json"));
@@ -1285,7 +1285,7 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
     QVERIFY(cfgMgr.reload());
     cfgMgr.applyTo(comp);
     const QVariantList merged = bindsTarget.list();
-    QCOMPARE(merged.size(), 13);
+    QCOMPARE(merged.size(), defaults);
     bool foundCustomLauncher = false;
     for (const QVariant& item : merged) {
         const QVariantMap m = item.toMap();
@@ -1309,7 +1309,7 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
     QVERIFY(cfgMgr.reload());
     cfgMgr.applyTo(comp);
     const QVariantList afterDisable = bindsTarget.list();
-    QCOMPARE(afterDisable.size(), 12);
+    QCOMPARE(afterDisable.size(), defaults - 1);
     QVERIFY(findBindById(afterDisable, QStringLiteral("default-overview")).isEmpty());
     QVERIFY(!findBindById(afterDisable, QStringLiteral("default-launcher")).isEmpty());
 
@@ -1323,7 +1323,7 @@ void TestInputTriggers::defaultSessionKeybindsAndConfigOverride()
     QVERIFY(cfgMgr.reload());
     cfgMgr.applyTo(comp);
     const QVariantList afterRebind = bindsTarget.list();
-    QCOMPARE(afterRebind.size(), 12);
+    QCOMPARE(afterRebind.size(), defaults - 1);
     int spaceMatches = 0;
     for (const QVariant& item : afterRebind) {
         const QVariantMap m = item.toMap();

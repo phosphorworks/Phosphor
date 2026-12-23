@@ -559,6 +559,7 @@ target_link_libraries(test_phase7c_overlays
         phosphor_qpa
         phosphor_gpu
         phosphor_placement
+        phosphor_session
         PkgConfig::WAYLAND_SERVER
         PkgConfig::WAYLAND_CLIENT
         Qt6::Gui

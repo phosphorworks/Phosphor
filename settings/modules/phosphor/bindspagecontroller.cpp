@@ -358,6 +358,15 @@ QVariantList BindsPageController::actionOptions()
                          QStringLiteral("move-to-workspace 3")),
         makeActionOption(QCoreApplication::translate("phosphor", "Move window to workspace 4"),
                          QStringLiteral("move-to-workspace 4")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Move window to next workspace"),
+                         QStringLiteral("move-to-workspace-next")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Move window to previous workspace"),
+                         QStringLiteral("move-to-workspace-prev")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Focus last used window"),
+                         QStringLiteral("focus-last")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Focus next window"), QStringLiteral("focus-next")),
+        makeActionOption(QCoreApplication::translate("phosphor", "Focus previous window"),
+                         QStringLiteral("focus-prev")),
         makeActionOption(QCoreApplication::translate("phosphor", "Toggle overview"), QStringLiteral("overview")),
         makeActionOption(QCoreApplication::translate("phosphor", "Cycle workspace layout mode"),
                          QStringLiteral("layout-mode-next")),
@@ -998,7 +1007,9 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
             || verb == QLatin1String("toggle-pip") || verb == QLatin1String("toggle-private")
             || verb == QLatin1String("focus-left") || verb == QLatin1String("focus-right")
             || verb == QLatin1String("focus-up") || verb == QLatin1String("focus-down") || verb == QLatin1String("quit")
-            || verb == QLatin1String("submap-reset");
+            || verb == QLatin1String("submap-reset") || verb == QLatin1String("focus-last")
+            || verb == QLatin1String("focus-next") || verb == QLatin1String("focus-prev")
+            || verb == QLatin1String("move-to-workspace-next") || verb == QLatin1String("move-to-workspace-prev");
     }
 
     if (verb == QLatin1String("workspace") || verb == QLatin1String("move-to-workspace")) {

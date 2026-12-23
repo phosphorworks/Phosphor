@@ -110,6 +110,7 @@ struct CompositeIdCache
  * (workspace#39) into Compositor::beginLayoutTransaction() so every affected
  * window updates atomically in one frame.
  */
+class ShellCheatsheet;
 class PlacementController final : public QObject,
                                   public PhosphorCompositor::IPlacementDragObserver,
                                   public PhosphorCompositor::IPlacementScreenChangeObserver
@@ -520,6 +521,8 @@ private:
     /// Workspaces whose placement this controller turned off (WorkspaceLayoutMode::Off).
     std::unordered_set<std::uint64_t> m_offWorkspaces;
     PhosphorAnimation::QtQuickClockManager m_clockManager;
+    /// The engine keeps a pointer to it, so it lives longer.
+    std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;
     std::unique_ptr<PhosphorCompositor::DecorationManager> m_decorationManager;
