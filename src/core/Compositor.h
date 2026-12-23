@@ -3374,6 +3374,34 @@ private:
     bool ensurePerOutputWorkspaces();
     void damageSingleOutput(OutputId outputId) noexcept;
     void relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput);
+    /// Moves a view, and the places that its states go back to, from an output that is gone to the output it has now.
+    /// A place that another output shows stays, unless @p onlyNewOutput.
+    void bringViewFromRemovedOutput(ViewId viewId, const RectI& removedGeometry, bool onlyNewOutput);
+    /// The place of a view at the same position on @p target, inside its work area.
+    [[nodiscard]] RectI placeOnOutput(ViewId viewId, const RectI& place, const RectI& sourceGeometry,
+                                      const OutputHot& target) const noexcept;
+    /// Gives the view @p place on @p target, or the area of its state there.
+    void putViewOnOutput(ViewId viewId, const RectI& place, const OutputHot& target);
+    /// A view whose output went away. It goes back when an output of that name comes, unless it was moved since.
+    struct OutputReturn
+    {
+        ViewId view;
+        std::string outputName;
+        RectI outputGeometry;
+        RectI place; ///< Its geometry without a state, empty when it had none.
+        OutputId refuge; ///< The output that has the view now, invalid when none was left.
+        RectI refugeGeometry; ///< The output that the view had last, for a view that has none now.
+        bool homeOnly = false; ///< The view is fullscreen on another output, and leaving that goes to this one.
+    };
+    std::vector<OutputReturn> m_outputReturns;
+    std::vector<OutputId> m_appearedOutputs; ///< The outputs that the open OutputChangeScope added or enabled.
+    void rememberOutputOfView(ViewId viewId, OutputId removed, const std::string& outputName,
+                              const RectI& outputGeometry, bool homeOnly = false);
+    void forgetOutputOfView(ViewId viewId) noexcept;
+    /// A hidden tab stays where it was hidden, so it goes back to the output that the shown tab goes back to, or to
+    /// none.
+    void shareOutputReturn(ViewId hiddenTab, ViewId shownTab);
+    void returnViewsToOutput(OutputId id);
     /// The rect at the same place of another output, made to fit there. Without a place it goes to the center.
     [[nodiscard]] static RectI rectOnOutput(const RectI& rect, const OutputHot* source,
                                             const OutputHot& target) noexcept;
