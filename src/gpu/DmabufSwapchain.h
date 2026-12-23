@@ -149,6 +149,10 @@ public:
         return m_slots[m_nextAcquire].bufferKey;
     }
 
+    /// Wait until the GPU work on that buffer is over, at most one second for a read of the host. acquireNext() skips
+    /// a buffer until then, also when the host gave it back.
+    void waitForOldestBuffer() noexcept;
+
     /// Wait on host implicit read fences (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) and
     /// re-acquire queue ownership from VK_QUEUE_FAMILY_FOREIGN_EXT before QRhi
     /// renders into @p slot.

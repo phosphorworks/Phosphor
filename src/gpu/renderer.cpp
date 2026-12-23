@@ -5605,15 +5605,15 @@ bool Renderer::captureNextFrame(Compositor& compositor, OutputId outputId, QImag
                           /*forceRenderAll=*/true);
     };
     present();
-    bool hostStopped = false;
     if (!m_frameCapture->staged && !m_pendingDeviceLost && hostHoldsLastFrame(compositor, outputId)) {
         // The host holds all buffers. It gives the oldest one back as soon as it takes a newer frame, but the last one
         // only after a frame that does not exist yet.
         if (const auto it = m_dmabufSwapchains.find(outputId); it != m_dmabufSwapchains.end() && it->second) {
             const std::uint64_t oldestKey = it->second->oldestBufferKey();
             compositor.backend()->waitForDmabufRelease(outputId, oldestKey);
-            hostStopped = compositor.backend()->isDmabufBufferBusy(outputId, oldestKey);
-            if (!hostStopped) {
+            if (!compositor.backend()->isDmabufBufferBusy(outputId, oldestKey)) {
+                // The host can still read it on the GPU.
+                it->second->waitForOldestBuffer();
                 present();
             }
         }
@@ -5623,8 +5623,9 @@ bool Renderer::captureNextFrame(Compositor& compositor, OutputId outputId, QImag
     const bool ok = capture.staged && !m_pendingDeviceLost
         && readBackTexture(capture.staging.texture.get(), capture.staging.swizzle10Rb, outImage);
     releaseStagedFrame(capture.staging);
-    // Without a new frame, only the last one is left to read.
-    return ok || readbackLastPresented(compositor, outputId, outImage, /*waitForHost=*/!hostStopped);
+    // Without a new frame, only the last one is left to read. The host keeps that one until it gets a newer frame, so
+    // a wait for it would always take the whole time limit.
+    return ok || readbackLastPresented(compositor, outputId, outImage, /*waitForHost=*/false);
 }
 
 void Renderer::releaseStagedFrame(StagedFrame& staging)
