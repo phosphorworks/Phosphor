@@ -2567,6 +2567,163 @@ private Q_SLOTS:
         }
     }
 
+    void testMaximizedGoesBackAfterFullscreenOnAnotherOutput_data()
+    {
+        QTest::addColumn<bool>("perOutput");
+        QTest::addColumn<bool>("maximizedFromStart");
+        QTest::newRow("one row of workspaces") << false << false;
+        QTest::newRow("a row for each output") << true << false;
+        QTest::newRow("no geometry of its own") << true << true;
+    }
+
+    /// The client of a maximized window makes it fullscreen on the second output. Leaving fullscreen goes back to
+    /// the first output, unless the user moved the window since.
+    void testMaximizedGoesBackAfterFullscreenOnAnotherOutput()
+    {
+        QFETCH(const bool, perOutput);
+        QFETCH(const bool, maximizedFromStart);
+        StateFixture f;
+        QVERIFY(f.init());
+        if (perOutput) {
+            f.comp.setWorkspaceSwitchMode(WorkspaceSwitchMode::PerOutput);
+            f.client.pump(f.comp);
+        }
+        TestToplevel win;
+        if (maximizedFromStart) {
+            QVERIFY(f.openWithState(win, [](xdg_toplevel* tl) {
+                xdg_toplevel_set_maximized(tl);
+            }));
+        } else {
+            QVERIFY(f.openNormal(win));
+            xdg_toplevel_set_maximized(win.toplevel);
+            f.client.pump(f.comp);
+            QVERIFY(f.commitAtConfigure(win));
+        }
+        const RectI maximized = f.onlyView()->geometry;
+        const auto fullscreenOnSecond = [&f, &win] {
+            xdg_toplevel_set_fullscreen(win.toplevel, f.secondWlOutput);
+            f.client.pump(f.comp);
+            return f.commitAtConfigure(win) && f.onOutputAt(1280) && f.comp.isViewFullscreen(f.onlyViewId());
+        };
+        const auto leave = [&f, &win] {
+            xdg_toplevel_unset_fullscreen(win.toplevel);
+            f.client.pump(f.comp);
+            return f.commitAtConfigure(win) && win.lastConfigureMaximized && !win.lastConfigureFullscreen;
+        };
+
+        QVERIFY(fullscreenOnSecond());
+        QVERIFY(leave());
+        QVERIFY(f.onOutputAt(0));
+        QCOMPARE(f.onlyView()->geometry, maximized);
+        QVERIFY(!perOutput || f.onOwnOutputWorkspace());
+
+        // Fullscreen on its own output first, and then on the second one.
+        xdg_toplevel_set_fullscreen(win.toplevel, nullptr);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(fullscreenOnSecond());
+        QVERIFY(leave());
+        QVERIFY(f.onOutputAt(0));
+        QCOMPARE(f.onlyView()->geometry, maximized);
+
+        // An unmap ends both states, and the window opens again on the first output.
+        QVERIFY(fullscreenOnSecond());
+        QVERIFY(f.unmapAndCommitAgain(win));
+        QVERIFY(f.onOutputAt(0));
+        xdg_toplevel_set_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QCOMPARE(f.onlyView()->geometry, maximized);
+
+        // The user moves the fullscreen window away and back, so the second output is its own.
+        QVERIFY(fullscreenOnSecond());
+        QVERIFY(f.comp.moveViewToOutput(f.onlyViewId(), f.firstOutput));
+        QVERIFY(f.comp.moveViewToOutput(f.onlyViewId(), f.secondOutputId));
+        f.client.pump(f.comp);
+        QVERIFY(leave());
+        QVERIFY(f.onOutputAt(1280));
+        const auto startAgain = [&] {
+            const bool moved = f.comp.moveViewToOutput(f.onlyViewId(), f.firstOutput);
+            f.client.pump(f.comp);
+            return moved && f.commitAtConfigure(win) && f.onlyView()->geometry == maximized && fullscreenOnSecond();
+        };
+        const auto layOut = [&f](const RectI& rect) {
+            const LayoutTransactionTarget target{.view = f.onlyViewId(), .targetGeometry = rect, .placeFrame = rect};
+            (void)f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+            f.client.pump(f.comp);
+        };
+
+        if (perOutput) {
+            // The user moves it to another workspace of the second output.
+            const WorkspaceId other = f.comp.createWorkspace("other", f.secondOutputId);
+            for (const bool pins : {false, true}) {
+                QVERIFY(startAgain());
+                QVERIFY(pins ? f.comp.setViewWorkspaces(f.onlyViewId(), std::span<const WorkspaceId>(&other, 1))
+                             : f.comp.moveViewToWorkspace(f.onlyViewId(), other));
+                QVERIFY(leave());
+                QVERIFY(f.onOutputAt(1280));
+                QCOMPARE(f.onlyView()->workspace, other);
+                // The place without the state is on that output too.
+                xdg_toplevel_unset_maximized(win.toplevel);
+                f.client.pump(f.comp);
+                if (!maximizedFromStart) {
+                    QVERIFY(f.commitAtConfigure(win));
+                }
+                QVERIFY(f.onOutputAt(1280));
+                QCOMPARE(f.onlyView()->workspace, other);
+                xdg_toplevel_set_maximized(win.toplevel);
+                f.client.pump(f.comp);
+                QVERIFY(f.commitAtConfigure(win));
+            }
+            // A list with no workspace in it changes nothing.
+            QVERIFY(startAgain());
+            QVERIFY(!f.comp.setViewWorkspaces(f.onlyViewId(), {}));
+        } else {
+            // All outputs show the same row, so another workspace does not choose an output.
+            QVERIFY(startAgain());
+            QVERIFY(f.comp.moveViewToWorkspace(f.onlyViewId(), f.comp.createWorkspace("other")));
+        }
+        QVERIFY(leave());
+        QVERIFY(f.onOutputAt(0));
+        QCOMPARE(f.onlyView()->geometry, maximized);
+
+        // A layout moves it away and back.
+        QVERIFY(startAgain());
+        layOut(RectI{0, 40, 600, 500});
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.onOutputAt(0));
+        layOut(RectI{1300, 40, 600, 500});
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.onOutputAt(1280));
+        QVERIFY(leave());
+        QVERIFY(f.onOutputAt(1280));
+
+        // A layout gives it a place on the second output. That place follows it home.
+        QVERIFY(startAgain());
+        layOut(RectI{1300, 40, 600, 500});
+        QVERIFY(leave());
+        QVERIFY(f.onOutputAt(0));
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.onOutputAt(0));
+        QVERIFY(f.frameInsideOwnOutput());
+
+        // The window opens again with both states, with fullscreen on the second output.
+        const RectI own = f.onlyView()->geometry;
+        QVERIFY(f.unmapAndCommitAgain(win, [&f](xdg_toplevel* tl) {
+            xdg_toplevel_set_maximized(tl);
+            xdg_toplevel_set_fullscreen(tl, f.secondWlOutput);
+        }));
+        QVERIFY(f.commitAtConfigure(win));
+        QVERIFY(f.onOutputAt(1280));
+        QVERIFY(leave());
+        QCOMPARE(f.onlyView()->geometry, maximized);
+        xdg_toplevel_unset_maximized(win.toplevel);
+        f.client.pump(f.comp);
+        QCOMPARE(f.onlyView()->geometry, own);
+    }
+
     void testUnmapObserversSeeStateBeforeDiscard()
     {
         StateFixture f;
