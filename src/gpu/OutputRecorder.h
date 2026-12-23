@@ -28,8 +28,9 @@ namespace Phosphor {
  *
  * A writer thread writes to a file or a FIFO, so the render thread only queues an implicitly shared image. When
  * maxQueuedFrames images wait, the recorder drops the new image and counts it. The image before it then fills its
- * slots. The writer never blocks the caller: finish() gives a slow reader a deadline and then ends the stream with an
- * error.
+ * slots. While a FIFO has no reader, the recorder keeps only the newest image, and the grid starts when the reader
+ * opens the FIFO. So a reader that starts late gets no backlog. The writer never blocks the caller: finish() gives a
+ * slow reader a deadline and then ends the stream with an error.
  */
 class OutputRecorder
 {
@@ -42,7 +43,8 @@ public:
 
     struct Stats
     {
-        std::uint64_t framesPresented = 0; ///< Images that pushFrame() took, dropped ones included
+        /// Images that pushFrame() took, dropped ones and those before the reader opened the FIFO included
+        std::uint64_t framesPresented = 0;
         std::uint64_t framesWritten = 0; ///< Frames in the stream, repeats included
         std::uint64_t framesDropped = 0; ///< Images that a full queue dropped
         std::uint64_t bytesWritten = 0;
@@ -64,6 +66,9 @@ public:
 
     /// Queue the image that the output presents from @p presentNs on. An image of another size is ignored.
     void pushFrame(QImage image, std::uint64_t presentNs);
+
+    /// True while the path is a FIFO with no reader. The stream starts when the reader opens it.
+    [[nodiscard]] bool waitsForReader();
 
     /// Count one read-back of @p ns render-thread time.
     void addReadbackTime(std::uint64_t ns) noexcept;
@@ -123,7 +128,9 @@ private:
     std::optional<std::uint64_t> m_firstPresentNs; ///< Guarded by m_mutex
     std::uint64_t m_lastPushedSlot = 0; ///< Guarded by m_mutex
     bool m_stopping = false; ///< Guarded by m_mutex
-    std::uint64_t m_endSlot = 0; ///< Guarded by m_mutex, set with m_stopping
+    std::uint64_t m_endNs = 0; ///< Guarded by m_mutex, set with m_stopping
+    bool m_waitsForReader = false; ///< Guarded by m_mutex. The FIFO has no reader yet
+    std::uint64_t m_streamStartNs = 0; ///< Guarded by m_mutex. The time when a late reader opened the FIFO, or 0
     std::chrono::steady_clock::time_point m_stopDeadline; ///< Guarded by m_mutex, set with m_stopping
     Stats m_stats; ///< Guarded by m_mutex
     std::atomic<bool> m_failed{false};

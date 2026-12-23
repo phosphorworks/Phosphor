@@ -203,6 +203,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_phase3_nested COMMAND test_phase3_nested)
 phosphor_configure_test_properties(test_phase3_nested)
+set_tests_properties(test_phase3_nested PROPERTIES TIMEOUT 180)
 # scripts/nested/record.sh encodes with ffmpeg and starts it with setsid and setpriv (util-linux). When CMake finds
 # them, the test fails without them, so that a CI job cannot skip the record.sh cases without a trace.
 find_program(PHOSPHOR_TEST_FFMPEG ffmpeg)

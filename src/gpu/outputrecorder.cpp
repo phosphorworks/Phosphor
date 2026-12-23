@@ -99,7 +99,12 @@ void OutputRecorder::pushFrame(QImage image, std::uint64_t presentNs)
         }
         ++m_stats.framesPresented;
         if (!m_firstPresentNs) {
-            m_firstPresentNs = presentNs;
+            m_firstPresentNs = std::max(presentNs, m_streamStartNs);
+        }
+        if (m_waitsForReader) {
+            m_queue.clear();
+            m_queue.push_back(Item{std::move(image), 0});
+            return;
         }
         // A present time never goes back. An earlier one shares the slot of the last image.
         const std::uint64_t slot = std::max(slotOf(presentNs), m_lastPushedSlot);
@@ -112,6 +117,12 @@ void OutputRecorder::pushFrame(QImage image, std::uint64_t presentNs)
         m_queue.push_back(Item{std::move(image), slot});
     }
     wake();
+}
+
+bool OutputRecorder::waitsForReader()
+{
+    std::lock_guard lock(m_mutex);
+    return m_waitsForReader;
 }
 
 void OutputRecorder::addReadbackTime(std::uint64_t ns) noexcept
@@ -127,7 +138,7 @@ OutputRecorder::Stats OutputRecorder::finish(std::uint64_t endNs, std::chrono::m
         std::lock_guard lock(m_mutex);
         if (!m_stopping) {
             m_stopping = true;
-            m_endSlot = slotOf(endNs);
+            m_endNs = endNs;
             m_stopDeadline = std::chrono::steady_clock::now() + deadline;
         }
     }
@@ -193,6 +204,15 @@ bool OutputRecorder::openOutput()
         const int fd = ::open(path.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NONBLOCK, 0644);
         if (fd >= 0) {
             m_fd = fd;
+            std::lock_guard lock(m_mutex);
+            if (m_waitsForReader) {
+                // The stream starts now, with the newest image.
+                m_waitsForReader = false;
+                m_streamStartNs = m_clock();
+                if (m_firstPresentNs) {
+                    m_firstPresentNs = m_streamStartNs;
+                }
+            }
             return true;
         }
         const int err = errno;
@@ -207,6 +227,15 @@ bool OutputRecorder::openOutput()
         {
             std::lock_guard lock(m_mutex);
             stopping = m_stopping;
+            if (!m_waitsForReader) {
+                m_waitsForReader = true;
+                if (!m_queue.empty()) {
+                    Item newest{std::move(m_queue.back().image), 0};
+                    m_queue.clear();
+                    m_queue.push_back(std::move(newest));
+                }
+                m_lastPushedSlot = 0;
+            }
         }
         if (stopping) {
             fail(QStringLiteral("no reader opened the FIFO %1").arg(m_path));
@@ -293,7 +322,7 @@ void OutputRecorder::writerMain()
                 m_queue.pop_front();
             }
             stopping = m_stopping;
-            endSlot = m_endSlot;
+            endSlot = slotOf(m_endNs);
             firstNs = m_firstPresentNs;
         }
         if (item) {

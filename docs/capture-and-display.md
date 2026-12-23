@@ -109,7 +109,8 @@ period of the output, also while the screen does not change. So a player reads i
   windowed session, `test.capture` can present one more frame, and the recording then has that frame too.
 - The frames form a grid of refresh periods from the first frame. When no new frame comes, the writer repeats the last
   one as real time passes, 200 ms behind it.
-- The path can be a FIFO. Phosphor opens it when the reader opens it.
+- The path can be a FIFO. Phosphor opens it when the reader opens it. The stream then starts at that time, with the
+  newest frame.
 - The stream ends with an error when it cannot open or write the path, when a frame cannot be copied or read back,
   when the output changes its mode or turns HDR on or off, when the output goes away, or when the GPU device is lost.
   `test.recordStop` then returns the totals and the error. The output can record again.
@@ -117,6 +118,8 @@ period of the output, also while the screen does not change. So a player reads i
 `scripts/nested/record.sh` records with `ffmpeg` (H.264), or keeps the raw stream for a path that ends in `.rgba`. The
 H.264 path also needs `setsid` and `setpriv` from util-linux. The script stops the recording when it exits, also after
 an error or a signal. When a SIGKILL ends the script, ffmpeg stops too, and the compositor ends the recording.
+
+For H.264, the seconds count from when ffmpeg opens the stream.
 
 To record 10 s of `HEADLESS-1`:
 
@@ -134,6 +137,7 @@ scripts/nested/record.sh demo.mp4 10 HEADLESS-1
 | Tearing control objects per surface | 1 `wp_tearing_control_v1` | Calling `get_tearing_control` again disconnects the client with `TEARING_CONTROL_EXISTS`. |
 | Asynchronous page flips | Native DRM/KMS backend only | Unsupported backends omit `wp_tearing_control_manager_v1` and commit synchronously. |
 | Frames that wait for the writer of a test recording | 8 frames (about 66 MB at 1920x1080) | Phosphor drops the new frame, and the frame before it fills its periods. `framesDropped` counts the drops. |
+| Start of `ffmpeg` in `record.sh` | 30 s until it reads the stream | The script ends with an error. |
 | Stop of a test recording | 2 s for the reader to take the rest of the stream | The stream ends with an error, and the compositor goes on. |
 
 ## Troubleshooting

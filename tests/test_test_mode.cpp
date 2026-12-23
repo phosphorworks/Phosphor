@@ -350,6 +350,8 @@ private Q_SLOTS:
     void recorderKeepsTheDurationOffTheGrid();
     void recorderKeepsTheDurationWhenTheReaderIsSlow();
     void recorderRepeatsTheLastFrameLive();
+    void recorderStartsWithItsReader_data();
+    void recorderStartsWithItsReader();
     void recorderStopsWithoutAReader();
     void recorderGivesUpOnAStalledReader();
     void recordStartStreamsTheOutput();
@@ -680,6 +682,54 @@ void TestTestMode::recorderRepeatsTheLastFrameLive()
     const std::uint64_t expected = (endNs - startNs + kPeriod / 2) / kPeriod;
     QVERIFY2(stats.framesWritten + 1 >= expected && stats.framesWritten <= expected + 1,
              qPrintable(QStringLiteral("%1 frames, expected %2").arg(stats.framesWritten).arg(expected)));
+}
+
+void TestTestMode::recorderStartsWithItsReader_data()
+{
+    QTest::addColumn<bool>("imageBeforeReader");
+    QTest::newRow("images before the reader") << true;
+    QTest::newRow("no image before the reader") << false;
+}
+
+void TestTestMode::recorderStartsWithItsReader()
+{
+    QFETCH(const bool, imageBeforeReader);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString fifo = dir.filePath(QStringLiteral("frames.fifo"));
+    QVERIFY(::mkfifo(QFile::encodeName(fifo).constData(), 0600) == 0);
+    constexpr std::uint64_t kPeriod = 1'000'000;
+    // The reader opens the FIFO after 1000 periods. The writer reads the clock only after that.
+    std::atomic<int> clockReads{0};
+    OutputRecorder recorder(fifo, 2, 2, kPeriod, 64, [&clockReads]() {
+        ++clockReads;
+        return 1000 * kPeriod;
+    });
+    const auto pushBefore = [&](int from, int to) {
+        for (int i = from; imageBeforeReader && i < to; ++i) {
+            recorder.pushFrame(solidImage(2, 2, qRgb(i, 0, 0)), static_cast<std::uint64_t>(i) * kPeriod);
+        }
+    };
+    // Some images come before the writer looks for a reader, and some after that. The newest one counts.
+    pushBefore(0, 10);
+    recorder.start();
+    QTRY_VERIFY_WITH_TIMEOUT(recorder.waitsForReader(), 10000);
+    pushBefore(10, 20);
+    QCOMPARE(clockReads.load(), 0);
+    FifoReader reader(fifo);
+    QVERIFY(reader.isOpen());
+    QTRY_VERIFY_WITH_TIMEOUT(clockReads > 0, 10000);
+    if (!imageBeforeReader) {
+        // The output presented this image before the reader came, but its read-back is late.
+        recorder.pushFrame(solidImage(2, 2, qRgb(19, 0, 0)), 10 * kPeriod);
+    }
+    recorder.pushFrame(solidImage(2, 2, qRgb(50, 0, 0)), 1002 * kPeriod);
+    const OutputRecorder::Stats stats = recorder.finish(1005 * kPeriod);
+    QVERIFY2(stats.error.isEmpty(), qPrintable(stats.error));
+    QCOMPARE(stats.framesPresented, imageBeforeReader ? std::uint64_t{21} : std::uint64_t{2});
+    QCOMPARE(stats.framesDropped, std::uint64_t{0});
+    QCOMPARE(frameReds(reader.read(std::numeric_limits<qsizetype>::max(), 10000), 2, 2),
+             (QList<int>{19, 19, 50, 50, 50}));
 }
 
 void TestTestMode::recorderStopsWithoutAReader()
