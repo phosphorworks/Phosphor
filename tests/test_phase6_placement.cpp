@@ -482,6 +482,7 @@ struct TestToplevel
     TestShmBuffer shmBuf;
 
     std::uint32_t lastConfigureSerial = 0;
+    std::uint32_t lastAckedConfigureSerial = 0;
     std::int32_t lastConfigureWidth = 0;
     std::int32_t lastConfigureHeight = 0;
     bool lastConfigureResizing = false;
@@ -518,6 +519,7 @@ struct TestToplevel
     bool createUnmapped(TestClient& client, Compositor& comp, const char* appId, const char* title,
                         const std::function<void(xdg_toplevel*)>& beforeInitialCommit = {})
     {
+        lastAckedConfigureSerial = 0;
         surface = wl_compositor_create_surface(client.compositor);
         xdgSurf = xdg_wm_base_get_xdg_surface(client.wmBase, surface);
         toplevel = xdg_surface_get_toplevel(xdgSurf);
@@ -597,14 +599,15 @@ struct TestToplevel
         if (!shmBuf.create(client.shm, w, h)) {
             return false;
         }
-        if (ackSerial != 0) {
+        if (ackSerial != 0 && ackSerial != lastAckedConfigureSerial) {
             xdg_surface_ack_configure(xdgSurf, ackSerial);
+            lastAckedConfigureSerial = ackSerial;
         }
         wl_surface_attach(surface, shmBuf.buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, w, h);
         wl_surface_commit(surface);
         client.pump(comp);
-        return true;
+        return wl_display_get_error(client.display) == 0;
     }
 
     /// Commits a frame of w x h with client-side shadows around it, as a GTK 4 window does: the buffer is larger
@@ -618,15 +621,16 @@ struct TestToplevel
         if (!shmBuf.create(client.shm, bufW, bufH)) {
             return false;
         }
-        if (ackSerial != 0) {
+        if (ackSerial != 0 && ackSerial != lastAckedConfigureSerial) {
             xdg_surface_ack_configure(xdgSurf, ackSerial);
+            lastAckedConfigureSerial = ackSerial;
         }
         xdg_surface_set_window_geometry(xdgSurf, shadow.x, shadow.y, w, h);
         wl_surface_attach(surface, shmBuf.buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, bufW, bufH);
         wl_surface_commit(surface);
         client.pump(comp);
-        return true;
+        return wl_display_get_error(client.display) == 0;
     }
 
     void destroy()
@@ -1449,6 +1453,7 @@ private Q_SLOTS:
 
         // Start a second drag and cancel with Escape -> pre-resize geometries restore atomically.
         const int committedWidthA = comp.views().hot(viewA)->geometry.width;
+        const int committedWidthB = comp.views().hot(viewB)->geometry.width;
         comp.injectPointerMotionAbsolute(310, static_cast<double>(committedWidthA), 400.0);
         comp.injectPointerButton(311, BTN_LEFT, true);
         QVERIFY(comp.beginInteractiveResize(viewA, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, BTN_LEFT));
@@ -1459,6 +1464,19 @@ private Q_SLOTS:
         QVERIFY(
             winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight, winB.lastConfigureSerial));
         QVERIFY(comp.views().hot(viewA)->geometry.width < committedWidthA);
+        const int midDragWidthB = comp.views().hot(viewB)->geometry.width;
+        QVERIFY(midDragWidthB > committedWidthB);
+
+        // A mid-drag retile on the resized output must not snap sibling tiles back to pre-drag width.
+        QVERIFY(rt->tilingService() != nullptr);
+        QSignalSpy tileSpy(rt->tilingService(), &PhosphorEngineRuntime::TilingService::windowsTileRequested);
+        const int winBConfiguresBeforeRetile = winB.configureCount;
+        autotile->retile(QStringLiteral("OUT-1"));
+        QCoreApplication::processEvents();
+        client.pump(comp);
+        QVERIFY(tileSpy.count() >= 1);
+        QCOMPARE(winB.configureCount, winBConfiguresBeforeRetile);
+        QCOMPARE(comp.views().hot(viewB)->geometry.width, midDragWidthB);
 
         comp.injectKey(330, KEY_ESC, true);
         comp.injectKey(331, KEY_ESC, false);
@@ -1468,8 +1486,10 @@ private Q_SLOTS:
             winA.commitSize(client, comp, winA.lastConfigureWidth, winA.lastConfigureHeight, winA.lastConfigureSerial));
         QVERIFY(
             winB.commitSize(client, comp, winB.lastConfigureWidth, winB.lastConfigureHeight, winB.lastConfigureSerial));
+        QCOMPARE(wl_display_get_error(client.display), 0);
         QCOMPARE(comp.interactiveGrab().kind, InteractiveGrabKind::None);
         QCOMPARE(comp.views().hot(viewA)->geometry.width, committedWidthA);
+        QCOMPARE(comp.views().hot(viewB)->geometry.width, committedWidthB);
 
         winB.destroy();
         winA.destroy();

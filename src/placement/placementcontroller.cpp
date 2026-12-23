@@ -1043,11 +1043,26 @@ void PlacementController::connectRuntimeSignals()
                              if (!self || !m_running || !m_compositor) {
                                  return;
                              }
+                             OutputId activeResizeOutput;
+                             if (m_activeResizeSession.has_value() && m_activeResizeView.isValid()) {
+                                 if (const ViewHot* const rvh = m_compositor->views().hot(m_activeResizeView)) {
+                                     activeResizeOutput = rvh->output;
+                                 }
+                             }
                              std::vector<LayoutTransactionTarget> targets;
                              targets.reserve(static_cast<std::size_t>(plan.tiles.size()));
                              for (const auto& tile : plan.tiles) {
                                  const ViewId vid = PhosphorHost::toViewId(tile.windowId);
-                                 if (!vid.isValid() || !m_compositor->views().alive(vid)) {
+                                 const ViewHot* const vh = m_compositor->views().hot(vid);
+                                 if (!vh) {
+                                     continue;
+                                 }
+                                 if (m_activeResizeSession.has_value()
+                                     && ((activeResizeOutput.isValid()
+                                          && (vh->output == activeResizeOutput
+                                              || (!tile.screenId.isEmpty()
+                                                  && outputIdForScreenId(tile.screenId) == activeResizeOutput)))
+                                         || vid == m_activeResizeView)) {
                                      continue;
                                  }
                                  targets.push_back(LayoutTransactionTarget{
@@ -1067,7 +1082,8 @@ void PlacementController::connectRuntimeSignals()
                                          continue;
                                      }
                                      const OutputId oid = outputIdForScreenId(req.screenId);
-                                     if (!oid.isValid() || seededOutputs.contains(oid.raw)) {
+                                     if (!oid.isValid() || (activeResizeOutput.isValid() && oid == activeResizeOutput)
+                                         || seededOutputs.contains(oid.raw)) {
                                          continue;
                                      }
                                      seededOutputs.insert(oid.raw);
