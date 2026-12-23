@@ -47,6 +47,7 @@
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -606,6 +607,7 @@ private Q_SLOTS:
     void overviewTilesStayInsideWorkArea();
     void topAndOverlayLayersStayOverEveryStream();
     void overviewRowIsBelowTheTagPills();
+    void overviewTextShowsOnEachWallpaper();
     void overviewMarginReachesNoOtherOutput();
 };
 
@@ -1613,6 +1615,61 @@ void NativeOverviewTest::overviewTilesStayInsideWorkArea()
     }
     QCOMPARE(tileDraws, 3);
     QVERIFY2(panelDrawn, "the panel stays on the screen above the overview");
+}
+
+void NativeOverviewTest::overviewTextShowsOnEachWallpaper()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.dir.isValid());
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{makeOutputSpec(1280, 720)}),
+                      "phosphor-overview-ground"));
+    const auto cleanup = qScopeGuard([&]() {
+        comp.shutdown();
+    });
+    EffectsConfig fx = comp.effectsConfig();
+    fx.animationsEnabled = false;
+    comp.setEffectsConfig(fx);
+
+    const auto rgba = [](const char* name) {
+        const QColor color(QString::fromLatin1(name));
+        return std::array<float, 4>{color.redF(), color.greenF(), color.blueF(), color.alphaF()};
+    };
+    DecorationPalette light;
+    light.desktop = rgba("#DDE4EF");
+    light.shade = rgba("#330B1730");
+    light.muted = rgba("#4B5A75");
+    const auto luminance = [](const std::array<double, 3>& color) {
+        const auto linear = [](double v) {
+            return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2]);
+    };
+    const RectI full{0, 0, 1280, 720};
+    for (const DecorationPalette& palette : {DecorationPalette{}, light}) {
+        comp.setDecorationPalette(palette);
+        comp.setWorkspaceOverview(true);
+        FrameArena arena;
+        FramePlan plan(arena.resource());
+        comp.buildWorkspaceStreamPlan(comp.outputs().ids().front(), arena, plan);
+        comp.setWorkspaceOverview(false);
+        QCOMPARE(plan.outputPasses.size(), std::size_t{1});
+        for (const double wallpaper : {0.0, 1.0}) {
+            std::array<double, 3> ground{wallpaper, wallpaper, wallpaper};
+            for (const QuadDrawItem& draw : plan.outputPasses.front().draws) {
+                if (draw.op != DrawOpKind::SolidRect || draw.dstPixels != full) {
+                    continue;
+                }
+                for (std::size_t i = 0; i < ground.size(); ++i) {
+                    ground[i] += (static_cast<double>(draw.colorRgba[i]) - ground[i]) * draw.opacity;
+                }
+            }
+            const double text = luminance({palette.muted[0], palette.muted[1], palette.muted[2]});
+            const double back = luminance(ground);
+            const double contrast = (std::max(text, back) + 0.05) / (std::min(text, back) + 0.05);
+            QVERIFY2(contrast >= 3.0, qPrintable(QStringLiteral("contrast %1").arg(contrast)));
+        }
+    }
 }
 
 void NativeOverviewTest::overviewMarginReachesNoOtherOutput()

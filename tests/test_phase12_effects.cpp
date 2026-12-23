@@ -1366,7 +1366,10 @@ void Phase12EffectsTest::shadingDoubleClickAndSsdCascade()
     QVERIFY2(vh2->geometry.x > vh1->geometry.x && vh2->geometry.y > vh1->geometry.y,
              "Second SSD window must cascade offset from first");
 
-    // 2. Double-clicking v2's title bar toggles window shading.
+    // 2. Double-clicking v2's title bar toggles window shading, when the user chose that.
+    WindowBehaviorConfig behavior = comp.windowBehaviorConfig();
+    behavior.titlebarDoubleClick = TitlebarAction::Shade;
+    comp.setWindowBehaviorConfig(behavior);
     const double tbX = static_cast<double>(vh2->geometry.x + 80);
     const double tbY = static_cast<double>(vh2->geometry.y - 14);
     comp.injectPointerMotionAbsolute(100, tbX, tbY);

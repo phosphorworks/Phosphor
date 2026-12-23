@@ -734,7 +734,7 @@ QString DecorationsPageController::titlebarDoubleClick() const
 void DecorationsPageController::setTitlebarDoubleClick(const QString& action)
 {
     DecorationsState next = m_staged;
-    next.titlebarDoubleClick = normalizeTitlebarAction(action, QStringLiteral("shade"));
+    next.titlebarDoubleClick = normalizeTitlebarAction(action, QStringLiteral("maximize"));
     setStaged(next);
 }
 
@@ -746,7 +746,7 @@ QString DecorationsPageController::titlebarMiddleClick() const
 void DecorationsPageController::setTitlebarMiddleClick(const QString& action)
 {
     DecorationsState next = m_staged;
-    next.titlebarMiddleClick = normalizeTitlebarAction(action, QStringLiteral("none"));
+    next.titlebarMiddleClick = normalizeTitlebarAction(action, QStringLiteral("lower"));
     setStaged(next);
 }
 

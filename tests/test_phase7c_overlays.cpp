@@ -1323,6 +1323,29 @@ private Q_SLOTS:
         comp.setWorkspaceOverview(false);
         frames(2);
         QVERIFY(!view->model(output));
+
+        // The title bars follow the scheme while the session runs. A color that the user set stays.
+        QObject* const theme = view->theme();
+        QVERIFY(theme);
+        const auto hex = [](const std::array<float, 4>& color) {
+            return QColor::fromRgbF(color[0], color[1], color[2], color[3]).name(QColor::HexArgb);
+        };
+        const auto role = [theme](const char* name) {
+            return theme->property(name).value<QColor>().name(QColor::HexArgb);
+        };
+        DecorationStyle style = DecorationStyle::phosphorPreset();
+        style.inactiveTitleColor = {1.0f, 0.0f, 0.0f, 1.0f};
+        comp.setDecorationStyle(style);
+        const QString darkCard = role("card");
+        QCOMPARE(hex(comp.decorationStyle().activeTitleColor), darkCard);
+        theme->setProperty("scheme", QStringLiteral("light"));
+        QTRY_COMPARE(hex(comp.decorationStyle().activeTitleColor), role("card"));
+        QVERIFY(role("card") != darkCard);
+        QCOMPARE(hex(comp.decorationStyle().textColor), role("text"));
+        QCOMPARE(hex(comp.decorationStyle().activeBorderColor), role("accent"));
+        QCOMPARE(hex(comp.decorationStyle().inactiveTitleColor), QStringLiteral("#ffff0000"));
+        theme->setProperty("scheme", QStringLiteral("dark"));
+        QTRY_COMPARE(hex(comp.decorationStyle().activeTitleColor), darkCard);
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
     }
 

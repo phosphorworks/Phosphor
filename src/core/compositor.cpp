@@ -13067,6 +13067,15 @@ void Compositor::setDecorationMode(DecorationMode mode)
     damageAllOutputs();
 }
 
+void Compositor::setDecorationPalette(const DecorationPalette& palette)
+{
+    if (m_decorationPalette == palette) {
+        return;
+    }
+    m_decorationPalette = palette;
+    setDecorationStyle(DecorationStyle(m_configuredDecorationStyle));
+}
+
 void Compositor::setDecorationStyle(const DecorationStyle& style)
 {
     const bool enabledChanged = (m_decorationStyle.enabled != style.enabled);
@@ -13093,7 +13102,8 @@ void Compositor::setDecorationStyle(const DecorationStyle& style)
         });
     }
 
-    m_decorationStyle = style;
+    m_configuredDecorationStyle = style;
+    m_decorationStyle = style.withPalette(m_decorationPalette);
     m_decorationStyle.titleBarHeight = std::clamp<std::int32_t>(m_decorationStyle.titleBarHeight, 0, 128);
     m_decorationStyle.borderWidth = std::clamp<std::int32_t>(m_decorationStyle.borderWidth, 0, 32);
     m_decorationStyle.inactiveBorderWidth = std::clamp<std::int32_t>(m_decorationStyle.inactiveBorderWidth, 0, 32);

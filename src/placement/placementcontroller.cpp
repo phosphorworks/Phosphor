@@ -1720,10 +1720,22 @@ void PlacementController::syncShaderAndMotionTreesFromSettings()
     m_motionRuntime->loadMotionProfileTreeFromVariantMap(settings->motionProfileTree());
     const PhosphorAnimation::Profile globalProfile = settings->animationProfile();
     PhosphorAnimation::Profile mergedBaseline = m_motionRuntime->profileTree().baseline();
+    // The defaults of the engine are not a choice of the user. Without one, a movement uses the spring of the design
+    // language, and a fade uses the times of the effects section.
+    using Defaults = PhosphorEngineRuntime::ConfigDefaults;
+    const auto defaultCurve = Defaults::fallbackCurveRegistry().tryCreate(Defaults::animationEasingCurve());
+    const bool curveChosen =
+        mergedBaseline.curve || (globalProfile.curve && !(defaultCurve && globalProfile.curve->equals(*defaultCurve)));
+    // A spring has no duration, so a duration that the user sets keeps the curve with a time.
+    const bool durationChosen = mergedBaseline.duration.has_value()
+        || (globalProfile.duration.has_value()
+            && !qFuzzyCompare(*globalProfile.duration, static_cast<qreal>(Defaults::animationDuration())));
+    m_motionRuntime->setMovementCurve(curveChosen || durationChosen ? nullptr : MotionRuntime::flowSpring());
     if (!mergedBaseline.curve && globalProfile.curve) {
         mergedBaseline.curve = globalProfile.curve;
     }
-    if (!mergedBaseline.duration.has_value() && globalProfile.duration.has_value()) {
+    if (!mergedBaseline.duration.has_value() && globalProfile.duration.has_value()
+        && !qFuzzyCompare(*globalProfile.duration, static_cast<qreal>(Defaults::animationDuration()))) {
         mergedBaseline.duration = globalProfile.duration;
     }
     if (!mergedBaseline.minDistance.has_value() && globalProfile.minDistance.has_value()) {

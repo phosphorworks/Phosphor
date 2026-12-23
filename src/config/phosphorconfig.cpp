@@ -1388,7 +1388,7 @@ bool PhosphorConfigManager::reload()
     }
     if (fxObj.contains(QLatin1String("windowAnimMs"))) {
         next.effects.windowAnimMs =
-            static_cast<std::uint32_t>(std::clamp<int>(fxObj.value(QLatin1String("windowAnimMs")).toInt(180), 0, 2000));
+            static_cast<std::uint32_t>(std::clamp<int>(fxObj.value(QLatin1String("windowAnimMs")).toInt(160), 0, 2000));
     }
 
     // 6b. Layer-shell overview rules (workspace#151).

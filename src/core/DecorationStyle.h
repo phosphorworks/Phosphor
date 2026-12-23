@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -243,8 +244,8 @@ enum class FloatingPlacementPolicy : std::uint8_t {
 /// Window interaction, placement, resize-border, snap, and inactive-dim settings (Tier 2D).
 struct WindowBehaviorConfig
 {
-    TitlebarAction titlebarDoubleClick = TitlebarAction::Shade;
-    TitlebarAction titlebarMiddleClick = TitlebarAction::None;
+    TitlebarAction titlebarDoubleClick = TitlebarAction::Maximize;
+    TitlebarAction titlebarMiddleClick = TitlebarAction::Lower;
     TitlebarAction titlebarWheelUp = TitlebarAction::None;
     TitlebarAction titlebarWheelDown = TitlebarAction::None;
     FloatingPlacementPolicy floatingPlacement = FloatingPlacementPolicy::Cascade;
@@ -529,6 +530,25 @@ struct DecorationThemeLayoutMetrics
     [[nodiscard]] bool operator==(const DecorationThemeLayoutMetrics&) const noexcept = default;
 };
 
+/// The colors that the shell gives to the parts that the compositor draws, as straight RGBA. Each one is a color of
+/// the theme of the design system. The defaults are the dark theme.
+struct DecorationPalette
+{
+    std::array<float, 4> card{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f, 1.0f}; ///< #0B1730
+    std::array<float, 4> surface{7.0f / 255.0f, 15.0f / 255.0f, 34.0f / 255.0f, 1.0f}; ///< #070F22
+    std::array<float, 4> accent{59.0f / 255.0f, 130.0f / 255.0f, 246.0f / 255.0f, 1.0f}; ///< #3B82F6
+    std::array<float, 4> line{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 36.0f / 255.0f}; ///< #2494A3B8
+    std::array<float, 4> text{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 1.0f}; ///< #E6EDFF
+    std::array<float, 4> muted{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; ///< #94A3B8
+    std::array<float, 4> hover{230.0f / 255.0f, 237.0f / 255.0f, 1.0f, 18.0f / 255.0f}; ///< #12E6EDFF
+    std::array<float, 4> danger{244.0f / 255.0f, 63.0f / 255.0f, 94.0f / 255.0f, 1.0f}; ///< #F43F5E
+    std::array<float, 4> ink{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; ///< #050916
+    std::array<float, 4> shade{0.0f, 0.0f, 0.0f, 128.0f / 255.0f}; ///< #80000000
+    std::array<float, 4> desktop{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; ///< #050916
+
+    bool operator==(const DecorationPalette&) const = default;
+};
+
 /// Visual geometry and palette for server-side decorations matching the formal Phosphor Window Chrome spec
 /// (ChromeSpec.qml / WindowFrame.qml / TitleBar.qml / TabStrip.qml in design-language#22).
 /// Qt-free POD for Phosphor's DOD core.
@@ -555,8 +575,8 @@ struct DecorationStyle
     std::array<std::uint16_t, 4> cornerRadii{kDefaultFloatingCornerRadius, kDefaultFloatingCornerRadius,
                                              kDefaultFloatingCornerRadius, kDefaultFloatingCornerRadius};
 
-    /// Straight (non-premultiplied) RGBA colors matching Phosphor Design Theme dark defaults.
-    /// Compositor premultiplies RGB by alpha when writing premultiplied Scene and QuadDrawItem colors.
+    /// The colors of the shell, which the compositor changes while it runs (Compositor::setDecorationPalette).
+    /// The user can set the colors of the title bar and of the border.
     std::array<float, 4> activeTitleColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f, 1.0f}; // #0B1730 (Theme.card)
     std::array<float, 4> inactiveTitleColor{7.0f / 255.0f, 15.0f / 255.0f, 34.0f / 255.0f,
                                             1.0f}; // #070F22 (Theme.surface)
@@ -575,6 +595,7 @@ struct DecorationStyle
     std::array<float, 4> shellSurfaceColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f,
                                            1.0f}; // #0B1730 (Theme.card)
     std::array<float, 4> shadeColor{0.0f, 0.0f, 0.0f, 128.0f / 255.0f}; // #80000000 (Theme.shade)
+    std::array<float, 4> desktopColor{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; // #050916 (Theme.desktop)
     std::array<float, 4> closeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
     std::array<float, 4> maximizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
     std::array<float, 4> minimizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
@@ -599,6 +620,40 @@ struct DecorationStyle
     DecorationThemeLayoutMetrics themeLayout{};
     std::string themeSurfaceShaderPack;
     std::uint64_t themeRevision = 1; ///< Monotonic token bumped whenever palette, buttons, or theme changes
+
+    /// This style with the colors of @p palette. A color that the user set stays: it differs from its default.
+    [[nodiscard]] DecorationStyle withPalette(const DecorationPalette& palette) const
+    {
+        const DecorationStyle defaults{};
+        DecorationStyle out = *this;
+        const auto take = [&defaults](std::array<float, 4>& color, std::array<float, 4> DecorationStyle::* member,
+                                      const std::array<float, 4>& next) {
+            // The settings store a color as eight bits for each channel.
+            const std::array<float, 4>& preset = defaults.*member;
+            if (std::equal(color.begin(), color.end(), preset.begin(), [](float a, float b) {
+                    return std::abs(a - b) < 1.0f / 512.0f;
+                })) {
+                color = next;
+            }
+        };
+        take(out.activeTitleColor, &DecorationStyle::activeTitleColor, palette.card);
+        take(out.inactiveTitleColor, &DecorationStyle::inactiveTitleColor, palette.surface);
+        take(out.activeBorderColor, &DecorationStyle::activeBorderColor, palette.accent);
+        take(out.inactiveBorderColor, &DecorationStyle::inactiveBorderColor, palette.line);
+        take(out.textColor, &DecorationStyle::textColor, palette.text);
+        take(out.mutedTextColor, &DecorationStyle::mutedTextColor, palette.muted);
+        take(out.hoverFillColor, &DecorationStyle::hoverFillColor, palette.hover);
+        take(out.accentColor, &DecorationStyle::accentColor, palette.accent);
+        take(out.dangerColor, &DecorationStyle::dangerColor, palette.danger);
+        take(out.inkColor, &DecorationStyle::inkColor, palette.ink);
+        take(out.shellSurfaceColor, &DecorationStyle::shellSurfaceColor, palette.card);
+        take(out.shadeColor, &DecorationStyle::shadeColor, palette.shade);
+        take(out.desktopColor, &DecorationStyle::desktopColor, palette.desktop);
+        take(out.closeButtonColor, &DecorationStyle::closeButtonColor, palette.muted);
+        take(out.maximizeButtonColor, &DecorationStyle::maximizeButtonColor, palette.muted);
+        take(out.minimizeButtonColor, &DecorationStyle::minimizeButtonColor, palette.muted);
+        return out;
+    }
 
     [[nodiscard]] static DecorationStyle phosphorPreset(bool compactMode = false) noexcept
     {

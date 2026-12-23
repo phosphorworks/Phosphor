@@ -83,7 +83,7 @@ struct EffectsConfig
     float wobblyDrag = 0.80f;
     std::uint32_t layoutTransitionMs = 200;
     std::uint32_t workspaceSwitchMs = 250;
-    std::uint32_t windowAnimMs = 180;
+    std::uint32_t windowAnimMs = 160;
 
     [[nodiscard]] bool operator==(const EffectsConfig&) const noexcept = default;
 };

@@ -251,6 +251,31 @@ void MotionRuntime::loadMotionProfileTreeFromJson(const QString& json)
     m_profileTree = PhosphorAnimation::ProfileTree::fromJson(doc.object(), m_curveRegistry);
 }
 
+namespace {
+
+/// Whether the user gave the movement @p eventPath a time of its own in the effects section.
+bool hasOwnTime(const EffectsConfig& effects, const QString& eventPath)
+{
+    const EffectsConfig defaults;
+    return eventPath == PhosphorAnimation::ProfilePaths::WindowLayoutSwitch
+        ? effects.layoutTransitionMs != defaults.layoutTransitionMs
+        : effects.workspaceSwitchMs != defaults.workspaceSwitchMs;
+}
+
+bool isMovementPath(const QString& eventPath)
+{
+    return eventPath == PhosphorAnimation::ProfilePaths::WindowLayoutSwitch
+        || eventPath == PhosphorAnimation::ProfilePaths::DesktopSwitch
+        || eventPath == PhosphorAnimation::ProfilePaths::DesktopPeek;
+}
+
+} // namespace
+
+std::shared_ptr<const PhosphorAnimation::Curve> MotionRuntime::flowSpring()
+{
+    return std::make_shared<PhosphorAnimation::Spring>(18.0, 0.8);
+}
+
 PhosphorAnimation::Profile MotionRuntime::resolveProfile(const QString& eventPath,
                                                          std::uint32_t fallbackDurationMs) const
 {
@@ -263,6 +288,12 @@ PhosphorAnimation::Profile MotionRuntime::resolveProfileForView(ViewId viewId, c
     PhosphorAnimation::Profile base = m_profileTree.baseline();
     if (!base.duration.has_value() || *base.duration <= 0.0) {
         base.duration = static_cast<qreal>(std::max<std::uint32_t>(1u, fallbackDurationMs));
+    }
+    const auto timedCurve = base.curve;
+    if (m_movementCurve && isMovementPath(eventPath)
+        && !(m_compositor && hasOwnTime(m_compositor->effectsConfig(), eventPath))
+        && !m_profileTree.overlayChainOnto(eventPath, PhosphorAnimation::Profile{}).duration.has_value()) {
+        base.curve = m_movementCurve;
     }
     PhosphorAnimation::Profile profile = m_profileTree.overlayChainOnto(eventPath, base);
 
@@ -289,6 +320,10 @@ PhosphorAnimation::Profile MotionRuntime::resolveProfileForView(ViewId viewId, c
                         appliedCurve = true;
                     }
                 }
+            }
+            if (appliedDuration && !appliedCurve && profile.curve == m_movementCurve) {
+                // A spring has no duration, so a rule with a time of its own gets the curve that has one.
+                profile.curve = timedCurve;
             }
         }
     }

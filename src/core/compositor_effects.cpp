@@ -28,6 +28,9 @@ constexpr std::int32_t kOverviewTrackHeight = 4;
 constexpr std::int32_t kOverviewControlsHeight = 30;
 constexpr double kOverviewCardRadius = 14.0;
 constexpr float kOverviewSelectedAlpha = 0.2f;
+/// The part of the desktop color of the theme over the wallpaper. The names and the actions have the text colors of the
+/// theme, so they must show on each wallpaper: a dark one in the light scheme, and a light one in the dark scheme.
+constexpr float kOverviewDesktopAlpha = 0.94f;
 
 [[nodiscard]] QuadFormatFlags shmFormatFlags(std::uint32_t format) noexcept
 {
@@ -5128,6 +5131,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
 
     if (isOverview) {
         // Render BACKGROUND, BOTTOM, and explicit overviewBackdrop layer-shell surfaces behind the row of cards.
+        bool hasOwnBackdrop = false;
         for (const DrawListEntry& e : bgEntries) {
             bool isBackdrop = false;
             bool hideInOverview = false;
@@ -5136,6 +5140,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                 || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
                 continue;
             }
+            hasOwnBackdrop |= isBackdrop;
             appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                                   outPass.draws);
         }
@@ -5147,6 +5152,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                 || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
                 continue;
             }
+            hasOwnBackdrop |= isBackdrop;
             appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                                   outPass.draws);
         }
@@ -5157,6 +5163,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                 || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
                 continue;
             }
+            hasOwnBackdrop |= isBackdrop;
             appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                                   outPass.draws);
         }
@@ -5167,18 +5174,25 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                 || (m_capturingWithoutPrivateViews && isDrawEntryBlockedFromScreencast(e.view, e.surface, e.ghost))) {
                 continue;
             }
+            hasOwnBackdrop |= isBackdrop;
             appendDrawEntryScaled(*this, e, oh->logicalGeometry, oh->fractionalScale, m_effectsConfig.analyticShadows,
                                   outPass.draws);
         }
         if (overviewT > 0.001f) {
-            QuadDrawItem scrim;
-            scrim.op = DrawOpKind::SolidRect;
-            scrim.dstPixels = fullPx;
-            const std::array<float, 4>& shade = m_decorationStyle.shadeColor;
-            scrim.colorRgba = {shade[0], shade[1], shade[2], 1.0f};
-            scrim.opacity = shade[3] * overviewT;
-            scrim.opaque = false;
-            outPass.draws.push_back(scrim);
+            const auto cover = [&](const std::array<float, 4>& color, float alpha) {
+                QuadDrawItem scrim;
+                scrim.op = DrawOpKind::SolidRect;
+                scrim.dstPixels = fullPx;
+                scrim.colorRgba = {color[0], color[1], color[2], 1.0f};
+                scrim.opacity = alpha * overviewT;
+                scrim.opaque = false;
+                outPass.draws.push_back(scrim);
+            };
+            // A surface with the rule overviewBackdrop is the choice of the user, so it shows.
+            if (!hasOwnBackdrop) {
+                cover(m_decorationStyle.desktopColor, kOverviewDesktopAlpha);
+            }
+            cover(m_decorationStyle.shadeColor, m_decorationStyle.shadeColor[3]);
         }
     }
 
