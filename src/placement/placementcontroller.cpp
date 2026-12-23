@@ -4,6 +4,7 @@
 #include <placement/InProcessOverlayHost.h>
 #include <placement/OverviewView.h>
 #include <placement/PlacementController.h>
+#include <placement/ShellCheatsheet.h>
 
 #include <input/PhosphorShortcutBackend.h>
 
@@ -32,10 +33,12 @@
 #include <PhosphorEngineRuntime/ShaderService.h>
 #include <PhosphorEngineRuntime/SnapService.h>
 #include <PhosphorEngineRuntime/ShortcutManager.h>
+#include <PhosphorEngineRuntime/ShortcutManagerIds.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
 #include <PhosphorIdentity/WindowId.h>
+#include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorLayer/ILayerShellTransport.h>
 #include <PhosphorPaths/SuiteDirectories.h>
 #include <PhosphorProtocol/AutotileTypes.h>
@@ -65,9 +68,11 @@
 #include <QJsonObject>
 #include <QMetaObject>
 #include <QPointer>
+#include <QProcessEnvironment>
 #include <QRect>
 #include <QScopedValueRollback>
 #include <QScreen>
+#include <QSet>
 #include <QStandardPaths>
 #include <QString>
 #include <QTimer>
@@ -83,6 +88,21 @@
 namespace Phosphor {
 
 namespace {
+
+/// The shortcuts of the engine that nothing handles here. The compositor owns the workspaces and their keys, and it
+/// has no layout editor and no settings program of the engine to open.
+QSet<QString> unhandledShortcuts()
+{
+    using namespace PhosphorEngineRuntime::ShortcutIds;
+    QSet<QString> ids;
+    for (const char* const id :
+         {kIdOpenEditor, kIdOpenSettings, kIdWorkspaceFocusUp, kIdWorkspaceFocusDown, kIdWorkspaceMoveWindowUp,
+          kIdWorkspaceMoveWindowDown, kIdWorkspaceMoveColumnUp, kIdWorkspaceMoveColumnDown, kIdWorkspaceReorderUp,
+          kIdWorkspaceReorderDown, kIdWorkspaceMoveToMonitorLeft, kIdWorkspaceMoveToMonitorRight}) {
+        ids.insert(QString::fromLatin1(id));
+    }
+    return ids;
+}
 
 static_assert(static_cast<double>(Compositor::kMinViewScrollFactor)
               == static_cast<double>(static_cast<float>(PhosphorEngineRules::MinScrollFactor)));
@@ -777,7 +797,7 @@ bool PlacementController::start()
     platform.desktops = std::move(desktopBackend);
     Compositor* const comp = m_compositor;
     platform.shortcutBackends = [comp]() -> std::unique_ptr<PhosphorShortcuts::IBackend> {
-        return std::make_unique<PhosphorShortcutBackend>(comp);
+        return std::make_unique<PhosphorShortcutBackend>(comp, unhandledShortcuts());
     };
     platform.idleSource = [comp]() -> std::unique_ptr<PhosphorEngineRuntime::IIdleSource> {
         return std::make_unique<PhosphorIdleSource>(comp);
@@ -798,6 +818,9 @@ bool PlacementController::start()
         m_desktopBackend = nullptr;
         return false;
     }
+    m_shellCheatsheet =
+        std::make_unique<ShellCheatsheet>(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent")));
+    m_runtime->setShellCheatsheet(m_shellCheatsheet.get());
     m_runtime->start();
 
     m_host.setCanonicalIdResolver([this](ViewId vid) {
@@ -1065,7 +1088,9 @@ void PlacementController::stop()
     }
     if (m_runtime) {
         m_runtime->stop();
+        m_runtime->setShellCheatsheet(nullptr);
         m_runtime.reset();
+        m_shellCheatsheet.reset();
     }
     PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
     if (m_overlayManager) {

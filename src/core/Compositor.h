@@ -774,6 +774,7 @@ struct ViewHot
     /// The geometry is that of maximized or fullscreen, not one of the view's own to go back to.
     bool geometryIsState = false;
     std::uint32_t resizeEdges = 0;
+    std::uint64_t openSerial = 0; ///< Grows with each view: the order in which the views opened
     std::uint64_t tagMask = 0; ///< Bitmask of normalized multi-tag memberships (workspace#106)
     /// The time of the map, or 0 after the first focus or the first activation request.
     std::uint64_t mappedWithoutFocusNs = 0;
@@ -1736,6 +1737,10 @@ public:
     /// Focus the nearest visible window in @p direction from the active view.
     /// Returns false when no candidate exists in that direction (boundary).
     bool focusViewInDirection(WorkspaceDirection direction);
+    /// Focus the window that had the focus before the active one. False when no other window can take it.
+    bool focusLastView();
+    /// Focus the next (@p step 1) or the previous (-1) window in the order in which the windows opened.
+    bool focusAdjacentView(int step);
 
     /// Input injection entry points (called by WaylandBackend, virtual input, and tests).
     void injectPointerMotionAbsolute(std::uint32_t timeMs, double globalX, double globalY, double dxUnaccel = 0.0,
@@ -3206,6 +3211,11 @@ private:
     std::unordered_map<wl_resource*, BufferId> m_bufferResourceMap;
     std::unordered_map<BufferId, std::unique_ptr<BufferDestroyNode>> m_bufferDestroyNodes;
     std::vector<ViewId> m_stackingOrder;
+    /// The windows in the order of their last focus, the latest one first.
+    std::vector<ViewId> m_focusHistory;
+    [[nodiscard]] bool canTakeFocus(ViewId viewId) const;
+    /// Move the active window one workspace forward or back, and go there with it.
+    void moveActiveViewToAdjacentWorkspace(WorkspaceDirection direction);
     std::vector<WorkspaceId> m_workspaceOrder;
     std::vector<FrameCallbackId> m_pendingFrameCallbacks;
     bool m_frameCallbacksDeferredForTick = false; ///< The last full flush kept a callback for a tick of its output

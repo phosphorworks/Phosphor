@@ -670,6 +670,8 @@ add_library(phosphor_placement STATIC
     src/placement/OverviewView.h
     src/placement/overviewview.cpp
     src/placement/phosphor_overview.qrc
+    src/placement/ShellCheatsheet.h
+    src/placement/shellcheatsheet.cpp
     src/placement/ThemeDecorations.h
     src/placement/themedecorations.cpp
     src/placement/PhosphorHost.h
@@ -699,6 +701,7 @@ target_link_libraries(phosphor_placement
         PhosphorProtocol::PhosphorProtocol
         PhosphorScreens::PhosphorScreens
         PhosphorWorkspaces::PhosphorWorkspaces
+        PhosphorIpc::PhosphorIpc
         PhosphorLayer::PhosphorLayer
         PhosphorPaths::PhosphorPaths
         PhosphorRules::PhosphorRules

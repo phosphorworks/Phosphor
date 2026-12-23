@@ -462,6 +462,16 @@ private Q_SLOTS:
 
         // Extended Tier 2B BindsPageController: actions, flags, submap, switches, validation, and key recorder.
         QVERIFY(!binds.availableActions().isEmpty());
+        // The module and the compositor accept each action that the page offers. Else a load drops the key.
+        QStringList offered{QStringLiteral("layout-mode off"), QStringLiteral("layout-mode floating")};
+        const QVariantList options = BindsPageController::actionOptions();
+        for (const QVariant& option : options) {
+            offered.append(option.toMap().value(QStringLiteral("value")).toString());
+        }
+        for (const QString& action : std::as_const(offered)) {
+            QVERIFY2(BindsPageController::isValidCompositorAction(action), qPrintable(action));
+            QVERIFY2(isValidCompositorAction(action.toStdString()), qPrintable(action));
+        }
         QCOMPARE(binds.formatRecordedKey(Qt::Key_Return, Qt::MetaModifier), QStringLiteral("Super+Return"));
         QCOMPARE(binds.formatRecordedKey(Qt::Key_Left, Qt::ControlModifier | Qt::AltModifier),
                  QStringLiteral("Ctrl+Alt+Left"));
@@ -595,6 +605,7 @@ private Q_SLOTS:
         QCOMPARE(bindsReloaded.binds().size(), 4);
         QCOMPARE(bindsReloaded.useDefaultBinds(), false);
 
+        const std::size_t defaultBinds = PhosphorConfigManager::defaultSessionBinds().size();
         // Verify apply() + resetToDefaults() preserve useDefaultBinds semantics in config.json.
         {
             QTemporaryDir defDir;
@@ -615,7 +626,7 @@ private Q_SLOTS:
             PhosphorConfigManager defMgr(defCfgPath);
             QVERIFY(defMgr.reload());
             QCOMPARE(defMgr.data().useDefaultBinds, true);
-            QCOMPARE(defMgr.data().binds.size(), std::size_t{14});
+            QCOMPARE(defMgr.data().binds.size(), defaultBinds + 1);
 
             defBinds.resetToDefaults();
             QCOMPARE(defBinds.useDefaultBinds(), true);
@@ -626,7 +637,7 @@ private Q_SLOTS:
             QVERIFY(!rootAfterReset.contains(QLatin1String("useDefaultBinds")));
             QVERIFY(defMgr.reload());
             QCOMPARE(defMgr.data().useDefaultBinds, true);
-            QCOMPARE(defMgr.data().binds.size(), std::size_t{13});
+            QCOMPARE(defMgr.data().binds.size(), defaultBinds);
         }
 
         // Verify disabled:true opt-out tombstones survive addBindEx()+apply(), stay out of binds(),
@@ -685,7 +696,7 @@ private Q_SLOTS:
             PhosphorConfigManager disMgr(disCfgPath);
             QVERIFY(disMgr.reload());
             QCOMPARE(disMgr.data().useDefaultBinds, true);
-            QCOMPARE(disMgr.data().binds.size(), std::size_t{12}); // 13 defaults - 2 disabled + 1 custom
+            QCOMPARE(disMgr.data().binds.size(), defaultBinds - 1); // the defaults - 2 disabled + 1 custom
 
             // Re-binding Super+L over the prior {"combo": "Super+L", "disabled": true} tombstone survives reload.
             QVERIFY(disBinds.addBindEx({
@@ -694,7 +705,7 @@ private Q_SLOTS:
             }));
             disBinds.apply();
             QVERIFY(disMgr.reload());
-            QCOMPARE(disMgr.data().binds.size(), std::size_t{13});
+            QCOMPARE(disMgr.data().binds.size(), defaultBinds);
             bool foundCustomSuperL = false;
             for (const ConfigBindEntry& b : disMgr.data().binds) {
                 if (b.combo == "Super+L") {
@@ -715,7 +726,7 @@ private Q_SLOTS:
             QVERIFY(!rootAfterReset.contains(QLatin1String("binds")));
             QVERIFY(!rootAfterReset.contains(QLatin1String("useDefaultBinds")));
             QVERIFY(disMgr.reload());
-            QCOMPARE(disMgr.data().binds.size(), std::size_t{13});
+            QCOMPARE(disMgr.data().binds.size(), defaultBinds);
         }
 
         QVERIFY(mgr.reload());

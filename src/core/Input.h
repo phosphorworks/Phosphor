@@ -486,6 +486,7 @@ struct Keybind
     std::string action; ///< Built-in compositor action (alternative to command)
     std::vector<std::string> command;
     bool isShortcut = false;
+    bool isDefault = false; ///< Comes with the compositor, so a key that the user chose goes first
 };
 
 /// XKB serialized modifier wire state for wl_keyboard.modifiers.
@@ -992,7 +993,9 @@ private:
     PendingModifierTap m_pendingModifierTap{};
     ActiveRepeatBind m_repeatBind{};
     std::string m_activeSubmap;
+    /// The first match runs: the binds of the user, then the shortcuts of the engine, then the default binds.
     std::vector<Keybind> m_binds;
+    void insertBind(Keybind entry);
 
     ShortcutActivatedFn m_shortcutCb = nullptr;
     void* m_shortcutUserData = nullptr;

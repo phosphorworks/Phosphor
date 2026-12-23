@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <backend/HeadlessBackend.h>
+#include <config/PhosphorConfig.h>
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
@@ -9,6 +10,7 @@
 #include <placement/OverlayPalette.h>
 #include <placement/OverviewView.h>
 #include <placement/PlacementController.h>
+#include <placement/ShellCheatsheet.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorEngineRuntime/OverlayService.h>
@@ -17,6 +19,9 @@
 #include <wayland-client.h>
 
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorIpc/IpcRouter.h>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QColor>
 #include <QCoreApplication>
 #include <QDir>
@@ -50,6 +55,7 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -537,6 +543,22 @@ QQuickItem* findCheatsheetContent(QQuickItem* item)
 }
 
 } // namespace
+
+/// The part of the shell that shows the shortcuts.
+class ShellFixture final : public QObject
+{
+    Q_OBJECT
+
+public:
+    Q_INVOKABLE bool toggleForScreen(const QString& screenName)
+    {
+        screens.append(screenName);
+        return result;
+    }
+
+    QStringList screens;
+    bool result = true;
+};
 
 class TestPhase7cOverlays : public QObject
 {
@@ -1347,6 +1369,134 @@ private Q_SLOTS:
         theme->setProperty("scheme", QStringLiteral("dark"));
         QTRY_COMPARE(hex(comp.decorationStyle().activeTitleColor), darkCard);
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// With the default configuration, each key has one meaning: the engine and the compositor share one table.
+    void testDefaultKeysHaveOneMeaning()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{OutputSpec{.name = "HEADLESS-1", .width = 1280, .height = 720, .scale = 1.0}})));
+        const auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        PhosphorConfigManager config(env.dir.filePath(QStringLiteral("missing.json")));
+        QVERIFY(config.reload());
+        config.applyTo(comp);
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        const auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::string> owners;
+        int engineKeys = 0;
+        for (const Keybind& bind : comp.input().binds()) {
+            if (bind.trigger != BindTriggerKind::Key) {
+                continue;
+            }
+            engineKeys += bind.isShortcut ? 1 : 0;
+            const auto [it, inserted] = owners.try_emplace({bind.mods, bind.keysym}, bind.id);
+            QVERIFY2(inserted,
+                     qPrintable(QStringLiteral("%1 and %2 have the same key")
+                                    .arg(QString::fromStdString(it->second), QString::fromStdString(bind.id))));
+        }
+        QVERIFY(engineKeys > 0);
+
+        // A key that the user gives to the engine goes before a default bind, also after a reload of the
+        // configuration. A key in the configuration of the user goes before both.
+        const auto owner = [&comp](std::string_view id) {
+            const auto& binds = comp.input().binds();
+            const auto it = std::find_if(binds.begin(), binds.end(), [&binds, id](const Keybind& bind) {
+                const auto wanted = std::find_if(binds.begin(), binds.end(), [id](const Keybind& other) {
+                    return other.id == id;
+                });
+                return wanted != binds.end() && bind.trigger == BindTriggerKind::Key && bind.mods == wanted->mods
+                    && bind.keysym == wanted->keysym;
+            });
+            return it == binds.end() ? std::string() : it->id;
+        };
+        const auto def = std::find_if(comp.input().binds().begin(), comp.input().binds().end(), [](const Keybind& b) {
+            return b.id == "default-workspace-1";
+        });
+        QVERIFY(def != comp.input().binds().end());
+        const std::uint32_t mods = def->mods;
+        const std::uint32_t keysym = def->keysym;
+        comp.input().registerShortcutBind("engine-choice", mods, keysym);
+        QCOMPARE(owner("default-workspace-1"), std::string("engine-choice"));
+        config.applyTo(comp);
+        QCOMPARE(owner("default-workspace-1"), std::string("engine-choice"));
+        Keybind own;
+        own.id = "user-choice";
+        own.mods = mods;
+        own.keysym = keysym;
+        own.action = "overview";
+        comp.input().addUserBind(own);
+        QCOMPARE(owner("default-workspace-1"), std::string("user-choice"));
+    }
+
+    /// The shell shows the shortcuts when it can, and the engine shows them when it cannot.
+    void testShellCheatsheetFallsBack()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("shell.sock"));
+        QString result;
+        const auto ask = [&](int wait = 5000) {
+            ShellCheatsheet sheet(path);
+            result.clear();
+            sheet.setHandlers({
+                .accepted =
+                    [&result] {
+                        result = QStringLiteral("shell");
+                    },
+                .fallback =
+                    [&result](const QString& screenId) {
+                        result = screenId;
+                    },
+            });
+            sheet.toggle(QStringLiteral("screen-id"), QStringLiteral("DP-1"));
+            (void)QTest::qWaitFor(
+                [&result] {
+                    return !result.isEmpty();
+                },
+                wait);
+            return result;
+        };
+        QCOMPARE(ask(), QStringLiteral("screen-id"));
+
+        PhosphorIpc::IpcRouter shell;
+        ShellFixture target;
+        QVERIFY(shell.registerTarget(QStringLiteral("cheatsheet"), &target));
+        QVERIFY(shell.start(path));
+        QCOMPARE(ask(), QStringLiteral("shell"));
+        QCOMPARE(target.screens, QStringList{QStringLiteral("DP-1")});
+        target.result = false;
+        QCOMPARE(ask(), QStringLiteral("screen-id"));
+        shell.unregisterTarget(QStringLiteral("cheatsheet"));
+        QCOMPARE(ask(), QStringLiteral("screen-id"));
+        shell.stop();
+
+        // The shell gets the request and goes away with no answer, so no sheet opens a second time.
+        QLocalServer mute;
+        QVERIFY(mute.listen(path));
+        bool asked = false;
+        QObject::connect(&mute, &QLocalServer::newConnection, &mute, [&] {
+            QLocalSocket* const socket = mute.nextPendingConnection();
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [&asked, socket] {
+                asked = true;
+                socket->abort();
+            });
+        });
+        QCOMPARE(ask(500), QString());
+        QVERIFY(asked);
     }
 
     void testInProcessThumbnailTextureImport()

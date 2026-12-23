@@ -98,9 +98,10 @@ namespace {
 
 } // namespace
 
-PhosphorShortcutBackend::PhosphorShortcutBackend(Compositor* compositor, QObject* parent)
+PhosphorShortcutBackend::PhosphorShortcutBackend(Compositor* compositor, QSet<QString> unhandledIds, QObject* parent)
     : PhosphorShortcuts::IBackend(parent)
     , m_compositor(compositor)
+    , m_unhandledIds(std::move(unhandledIds))
 {
     if (m_compositor) {
         m_compositor->input().setShortcutCallback(&PhosphorShortcutBackend::onShortcutTriggered, this);
@@ -154,7 +155,7 @@ bool PhosphorShortcutBackend::keySequenceToXkb(const QKeySequence& seq, std::uin
 
 bool PhosphorShortcutBackend::syncBindToInput(const QString& id, const QKeySequence& seq)
 {
-    if (!m_compositor) {
+    if (!m_compositor || m_unhandledIds.contains(id)) {
         return false;
     }
     const QByteArray utf8 = id.toUtf8();

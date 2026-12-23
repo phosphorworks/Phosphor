@@ -139,8 +139,23 @@ When `config.json` omits `binds`, Phosphor installs these default session keybin
 | `Super+c` | `lambentctl call control-center.toggle` |
 | `Super+Shift+e` | `lambentctl call power.toggle` |
 | `Super+slash` | `lambentctl call cheatsheet.toggle` |
+| `Super+1` to `Super+9` | Show the workspace with that number |
+| `Super+Shift+1` to `Super+Shift+9` | Move the window to that workspace |
+| `Super+Ctrl+Up`, `Super+Ctrl+Down` | Show the previous or the next workspace |
+| `Super+Ctrl+Alt+Page_Up`, `Super+Ctrl+Alt+Page_Down` | Move the window to the previous or the next workspace and go there |
+| `Alt+Tab` | Focus the last used window |
+| `Super+Tab`, `Super+Shift+Tab` | Focus the next or the previous window |
+| `Alt+F4` | Close the window |
+| `Super+Page_Up`, `Super+Page_Down` | Maximize or minimize the window |
+| `Super+Return` | Open a terminal with `xdg-terminal-exec`, or with `afterglow` when that program is not there |
 | `XF86AudioRaiseVolume`, `XF86AudioLowerVolume`, `XF86AudioMute`, `XF86AudioMicMute` | Adjust PipeWire audio with `wpctl` and call `lambentctl call osd.show` |
 | `XF86MonBrightnessUp`, `XF86MonBrightnessDown` | Adjust display backlight with `brightnessctl` and call `lambentctl call osd.show` |
+
+The placement engine adds its own keys, which the placement settings change. Its key for the shortcuts opens the
+cheatsheet of Lambent, and the sheet of the engine only when Lambent does not run.
+
+When two binds have the same key, the first one in this order runs: a bind of your configuration, a key of the
+placement settings, a default bind.
 
 Set `"binds": []` or `"useDefaultBinds": false` to disable default binds. Set `"useDefaultBinds": true` alongside
 `binds` to override individual defaults while keeping the remaining entries. Set `"disabled": true` on a bind entry
