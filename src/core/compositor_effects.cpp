@@ -3881,8 +3881,11 @@ std::size_t Compositor::firstEntryAboveWindows(const std::pmr::vector<DrawListEn
     return static_cast<std::size_t>(above - drawList.begin());
 }
 
-bool Compositor::isPopupEntry(const DrawListEntry& entry) const noexcept
+bool Compositor::isAboveTabIndicator(const ViewHot& window, const DrawListEntry& entry) const noexcept
 {
+    if (entry.node == window.ssdDimOverlayNode) {
+        return true;
+    }
     const SurfaceHot* const root = m_surfaces.hot(rootSurfaceOf(entry.surface));
     return root && root->role == SurfaceRole::XdgPopup;
 }
@@ -3909,7 +3912,7 @@ Compositor::tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawL
             if (entry.view.isValid() ? entry.view != owner : !m_scene.isAncestor(window->viewRootNode, entry.node)) {
                 continue;
             }
-            if (isPopupEntry(entry)) {
+            if (isAboveTabIndicator(*window, entry)) {
                 found = i;
                 break;
             }
@@ -5872,7 +5875,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                         && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
                         continue;
                     }
-                    if (isPopupEntry(de)) {
+                    if (isAboveTabIndicator(window, de)) {
                         appendIndicator();
                     }
                     de.globalGeometry = de.globalGeometry.translated(vx, vy);

@@ -1793,8 +1793,15 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
             });
             const auto end = plan.draws.end();
             QVERIFY(blurOf(chipRects[0]) != end && window != end && blurOf(otherRects[glass]) != end);
-            QVERIFY(blurOf(chipRects[0]) < window);
+            const auto drawnOver = [&](const RectI& bar, const auto& blur) {
+                return std::find_if(blur, end, [&](const QuadDrawItem& item) {
+                    return item.op != DrawOpKind::BlurBackdrop && item.dstPixels.intersects(bar)
+                        && !item.node.isValid();
+                });
+            };
+            QVERIFY(drawnOver(chipBar, blurOf(chipRects[0])) < window);
             QVERIFY(window < blurOf(otherRects[glass]));
+            QVERIFY(drawnOver(otherBar, blurOf(otherRects[glass])) != end);
             comp.destroySurface(comp.views().hot(low)->surface);
             comp.destroySurface(comp.views().hot(high)->surface);
         }
@@ -2415,7 +2422,7 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     comp.syncViewDecorations(game);
     comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
     QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
-    const auto isAboveIn = [&](const std::pmr::vector<QuadDrawItem>& draws, SurfaceId surface, std::int32_t shiftX) {
+    const auto isAboveIn = [&](const std::pmr::vector<QuadDrawItem>& draws, NodeId node, std::int32_t shiftX) {
         RectI bar;
         std::vector<RectI> segments;
         const bool shown = comp.computeTabIndicatorLayout(tabs, bar, segments);
@@ -2427,20 +2434,23 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
                 && item.dstPixels == segments.front().translated(shiftX, 0);
         });
         const auto window = last([&](const QuadDrawItem& item) {
-            return item.surface == surface;
+            return item.node == node;
         });
         return chip == draws.rend() || window == draws.rend() ? std::nullopt : std::optional(chip < window);
     };
-    const auto indicatorIsAbove = [&](SurfaceId surface) {
+    const auto nodeOf = [&](SurfaceId surface) {
+        return comp.surfaces().hot(surface)->contentNode;
+    };
+    const auto indicatorIsAbove = [&](NodeId node) {
         FrameArena arena;
         OutputFramePlan plan(arena.resource());
         OutputDamageRing::DamageList all;
         all.add(comp.outputs().hot(dp1)->logicalGeometry);
         buildOutputFramePlan(comp, dp1, all, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
                              arena, plan);
-        return isAboveIn(plan.draws, surface, 0);
+        return isAboveIn(plan.draws, node, 0);
     };
-    QCOMPARE(indicatorIsAbove(comp.views().hot(game)->surface), std::optional(false));
+    QCOMPARE(indicatorIsAbove(nodeOf(comp.views().hot(game)->surface)), std::optional(false));
     const auto fillChild = [&](SurfaceId child, const RectI& geometry) {
         SurfaceHot* const hot = comp.surfaces().hot(child);
         hot->committed.mapped = true;
@@ -2475,13 +2485,13 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     comp.raiseView(v1);
     QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
     const SurfaceId content = comp.views().hot(v1)->surface;
-    QCOMPARE(indicatorIsAbove(content), std::optional(true));
+    QCOMPARE(indicatorIsAbove(nodeOf(content)), std::optional(true));
 
     // The picture of a player is a subsurface over the window. The indicator is above that too, and below a popup.
     const SurfaceId picture = comp.createSurface(nullptr);
     QVERIFY(comp.createSubsurface(picture, content, nullptr).isValid());
     fillChild(picture, RectI{0, 0, 1920, 1080});
-    QCOMPARE(indicatorIsAbove(picture), std::optional(true));
+    QCOMPARE(indicatorIsAbove(nodeOf(picture)), std::optional(true));
     QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
     const SurfaceId menu = comp.createSurface(nullptr);
     const RectI menuRect{0, 0, 200, 100};
@@ -2489,8 +2499,32 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
                                 menuRect, nullptr)
                 .isValid());
     fillChild(menu, menuRect);
-    QCOMPARE(indicatorIsAbove(menu), std::optional(false));
-    QCOMPARE(indicatorIsAbove(picture), std::optional(true));
+    QCOMPARE(indicatorIsAbove(nodeOf(menu)), std::optional(false));
+    QCOMPARE(indicatorIsAbove(nodeOf(picture)), std::optional(true));
+
+    // A subsurface that comes while the popup is open is still below it, and so below the indicator.
+    const SurfaceId late = comp.createSurface(nullptr);
+    QVERIFY(comp.createSubsurface(late, content, nullptr).isValid());
+    fillChild(late, RectI{0, 300, 100, 100});
+    QCOMPARE(indicatorIsAbove(nodeOf(late)), std::optional(true));
+    QCOMPARE(indicatorIsAbove(nodeOf(menu)), std::optional(false));
+
+    // The dim of a window without the focus is above its indicator too, with and without a popup.
+    const WindowBehaviorConfig behavior = comp.windowBehaviorConfig();
+    WindowBehaviorConfig dimmed = behavior;
+    dimmed.inactiveDimStrength = 0.4f;
+    comp.setWindowBehaviorConfig(dimmed);
+    comp.focusView(game);
+    comp.raiseView(v1);
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    comp.syncViewDecorations(v1);
+    const NodeId dim = comp.views().hot(v1)->ssdDimOverlayNode;
+    QVERIFY(dim.isValid());
+    for (const bool popupShown : {false, true}) {
+        comp.scene().setEnabled(comp.surfaces().hot(menu)->containerNode, popupShown);
+        QCOMPARE(indicatorIsAbove(dim), std::optional(false));
+        QCOMPARE(indicatorIsAbove(nodeOf(picture)), std::optional(true));
+    }
 
     // The scroll of a strip has the same order. The indicator moves with its column, and stays with a floating window.
     StripScrollState moving;
@@ -2498,18 +2532,24 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     moving.offsetLogicalPx = 120.0;
     moving.active = true;
     comp.setOutputStripScrollState(dp1, moving);
-    for (const bool floating : {false, true}) {
+    for (const auto& [floating, popupShown] :
+         {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        comp.scene().setEnabled(comp.surfaces().hot(menu)->containerNode, popupShown);
         comp.views().hot(v1)->floating = floating;
         FrameArena arena;
         FramePlan plan(arena.resource());
         comp.buildStripScrollPlan(dp1, arena, plan);
         const auto& draws = floating ? plan.outputPasses.front().draws : plan.offscreenPasses.back().draws;
         const std::int32_t shift = floating ? 0 : 120;
-        QCOMPARE(isAboveIn(draws, picture, shift), std::optional(true));
-        QCOMPARE(isAboveIn(draws, menu, shift), std::optional(false));
+        QCOMPARE(isAboveIn(draws, nodeOf(picture), shift), std::optional(true));
+        QCOMPARE(isAboveIn(draws, nodeOf(menu), shift), popupShown ? std::optional(false) : std::nullopt);
+        QCOMPARE(isAboveIn(draws, dim, shift), std::optional(false));
     }
     comp.views().hot(v1)->floating = false;
     comp.clearOutputStripScrollState(dp1);
+    comp.setWindowBehaviorConfig(behavior);
+    comp.focusView(v1);
+    comp.destroySurface(late);
     comp.destroySurface(menu);
     comp.destroySurface(picture);
     comp.destroySurface(comp.views().hot(game)->surface);
