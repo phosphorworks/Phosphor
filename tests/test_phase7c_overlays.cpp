@@ -26,9 +26,11 @@
 #include <QQuickWindow>
 #include <QScopeGuard>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QWheelEvent>
 #include <QtPlugin>
+#include <QtGui/qpa/qplatformtheme.h>
 #include <QtTest>
 
 Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
@@ -535,6 +537,29 @@ class TestPhase7cOverlays : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    /// The compositor finds the icon themes of the data directories, so a card
+    /// for a window shows the icon of its application.
+    void iconThemesComeFromTheDataDirectories()
+    {
+        auto* const integration = PhosphorPlatformIntegration::instance();
+        QVERIFY(integration);
+        ScopedTestEnv env;
+        const QString icons =
+            QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/icons");
+        QVERIFY(QDir().mkpath(icons));
+        // The second name stands for a theme in QT_QPA_PLATFORMTHEME that has no plugin.
+        const QStringList names = integration->themeNames() + QStringList{QStringLiteral("no-such-theme")};
+        QCOMPARE(names.size(), 2);
+        for (const QString& name : names) {
+            const std::unique_ptr<QPlatformTheme> theme(integration->createPlatformTheme(name));
+            QVERIFY(theme);
+            const QStringList paths = theme->themeHint(QPlatformTheme::IconThemeSearchPaths).toStringList();
+            QVERIFY2(paths.contains(icons), qPrintable(paths.join(QLatin1Char(' '))));
+            QCOMPARE(theme->themeHint(QPlatformTheme::SystemIconFallbackThemeName).toString(),
+                     QStringLiteral("hicolor"));
+        }
+    }
+
     void testOffscreenOverlayPixelOrientationAndAnchors()
     {
         ScopedTestEnv env;

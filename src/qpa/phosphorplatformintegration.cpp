@@ -3,10 +3,13 @@
 
 #include <qpa/PhosphorPlatformIntegration.h>
 
+#include <QtCore/QDir>
 #include <QtCore/QLoggingCategory>
+#include <QtCore/QStandardPaths>
 #include <QtGui/QWindow>
 #include <QtGui/private/qgenericunixeventdispatcher_p.h>
 #include <QtGui/private/qgenericunixfontdatabase_p.h>
+#include <QtGui/qpa/qplatformtheme.h>
 #include <QtGui/qpa/qwindowsysteminterface.h>
 
 #include <atomic>
@@ -20,6 +23,39 @@ Q_LOGGING_CATEGORY(lcPhosphorQpa, "phosphor.qpa")
 
 PhosphorPlatformIntegration* g_integrationInstance = nullptr;
 std::atomic<WId> g_nextWinId{1};
+
+/// Tells Qt where the icon themes are. Without it, Qt looks for them only in its
+/// resources, and no icon of an application has a picture.
+class PhosphorPlatformTheme final : public QPlatformTheme
+{
+public:
+    QVariant themeHint(ThemeHint hint) const override
+    {
+        switch (hint) {
+        case IconThemeSearchPaths: {
+            QStringList paths = dataDirectories(QStringLiteral("icons"));
+            const QDir legacy(QDir::homePath() + QStringLiteral("/.icons"));
+            if (legacy.exists()) {
+                paths.prepend(legacy.path());
+            }
+            return paths;
+        }
+        case IconFallbackSearchPaths:
+            return dataDirectories(QStringLiteral("pixmaps"));
+        // Qt looks in hicolor by itself only when the icon theme is installed.
+        case SystemIconFallbackThemeName:
+            return QStringLiteral("hicolor");
+        default:
+            return QPlatformTheme::themeHint(hint);
+        }
+    }
+
+private:
+    static QStringList dataDirectories(const QString& name)
+    {
+        return QStandardPaths::locateAll(QStandardPaths::GenericDataLocation, name, QStandardPaths::LocateDirectory);
+    }
+};
 
 OutputHot makePlaceholderHot()
 {
@@ -229,6 +265,18 @@ QPlatformServices* PhosphorPlatformIntegration::services() const
 QPlatformVulkanInstance* PhosphorPlatformIntegration::createPlatformVulkanInstance(QVulkanInstance* instance) const
 {
     return new PhosphorVulkanInstance(instance);
+}
+
+QStringList PhosphorPlatformIntegration::themeNames() const
+{
+    return {QStringLiteral("phosphor")};
+}
+
+QPlatformTheme* PhosphorPlatformIntegration::createPlatformTheme(const QString& /*name*/) const
+{
+    // Qt asks for the name in QT_QPA_PLATFORMTHEME first and takes the first
+    // theme that it gets. No plugin has that name when Qt asks here.
+    return new PhosphorPlatformTheme;
 }
 
 void PhosphorPlatformIntegration::removePlaceholderIfPresent()
