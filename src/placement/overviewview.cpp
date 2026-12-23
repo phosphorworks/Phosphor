@@ -4,6 +4,7 @@
 #include <placement/InProcessOverlayHost.h>
 #include <placement/OverviewView.h>
 #include <placement/PlacementController.h>
+#include <placement/ThemeDecorations.h>
 
 #include <QLoggingCategory>
 #include <QQmlComponent>
@@ -153,7 +154,29 @@ OverviewView::OverviewView(PlacementController* placement, Compositor* composito
 QQmlEngine& OverviewView::engine()
 {
     prepare();
+    syncMotion();
     return *m_engine;
+}
+
+QObject* OverviewView::theme() const
+{
+    return m_engine->singletonInstance<QObject*>("Phosphor.Design", "Theme");
+}
+
+QObject* OverviewView::motion() const
+{
+    return m_engine->singletonInstance<QObject*>("Phosphor.Design", "Motion");
+}
+
+void OverviewView::syncMotion()
+{
+    const bool reduced = m_compositor->isReducedMotion();
+    if (std::exchange(m_reducedMotion, reduced) == reduced) {
+        return;
+    }
+    if (QObject* const object = motion()) {
+        object->setProperty("reduced", reduced);
+    }
 }
 
 OverviewView::~OverviewView()
@@ -173,6 +196,9 @@ void OverviewView::prepare()
     }
     m_engine = std::make_unique<QQmlEngine>();
     m_overlays->configureOverlayQmlEngine(*m_engine);
+    if (QObject* const colors = theme()) {
+        new ThemeDecorations(colors, m_compositor);
+    }
     // The engine keeps the compiled files, so the first overview only makes the items.
     for (const char* const file : {"OverviewLabels.qml", "OverviewControls.qml", "OverviewRename.qml"}) {
         const QQmlComponent component(m_engine.get(),
@@ -199,6 +225,7 @@ void OverviewView::sync()
         return;
     }
     prepare();
+    syncMotion();
     for (const OutputId output : m_compositor->outputs().ids()) {
         const OutputHot* const oh = m_compositor->outputs().hot(output);
         if (!oh || !oh->enabled || oh->logicalGeometry.isEmpty() || model(output)) {

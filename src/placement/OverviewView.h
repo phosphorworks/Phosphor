@@ -148,6 +148,10 @@ public:
     [[nodiscard]] OverviewModel* model(OutputId output) const;
     /// The global rect of the controls of @p output while the overview is on the screen (for tests).
     [[nodiscard]] RectI controlsGeometry(OutputId output) const;
+    /// The theme of the controls. The parts that the compositor draws take their colors from it.
+    [[nodiscard]] QObject* theme() const;
+    /// The Motion object of the design system, after the first overview.
+    [[nodiscard]] QObject* motion() const;
 
 private:
     struct Screen
@@ -164,11 +168,14 @@ private:
     void openPart(Screen& screen, OverlayPart& part, const QString& file, bool interactive, bool keyboard,
                   QVariantMap properties = {});
     static void closeScreen(Screen& screen);
+    /// Gives the reduced motion of the compositor to the springs of the design system.
+    void syncMotion();
 
     PlacementController* m_placement;
     Compositor* m_compositor;
     InProcessOverlayManager* m_overlays;
     std::unique_ptr<QQmlEngine> m_engine;
+    bool m_reducedMotion = false; ///< The value that the engine has
     std::vector<std::unique_ptr<Screen>> m_screens;
     std::unordered_map<std::string, std::int32_t> m_chipWidths;
 };

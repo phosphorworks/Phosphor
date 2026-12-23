@@ -38,11 +38,13 @@ Phosphor stores active view transformers in flat data-oriented arrays ordered by
 | `Wobbly` | 500 | Simulates a 4x4 damped spring-mass lattice during interactive moves and renders the window as a bicubic Bezier mesh (`wobbly.vert`). |
 | `Blur` | 1000 | Composites static or live backdrop blur behind the linked surface. |
 
+Layout changes, workspace switches, and the overview move with the spring of the design language. A curve that the user sets in the animation settings replaces it.
+
 Phosphor excludes views with active non-opaque transformers from opaque occlusion culling and direct scanout until their animations settle.
 
 ## Tab groups and window shading
 
-- **Window shading**: Double-clicking a server-side title bar (or calling `effects.shadeWindow`) collapses the client body to zero height. The title bar, window buttons, and border stay interactive.
+- **Window shading**: The title bar action `shade` (or a call of `effects.shadeWindow`) collapses the client body to zero height. The title bar, window buttons, and border stay interactive.
 - **Tab groups**: Grouping two or more mapped windows (`effects.groupWindows`) shares one geometry rectangle and shows only the active tab. Removing tabs until one window remains dissolves the group automatically.
 
 ## Workspace streams
@@ -77,7 +79,7 @@ Set effect options under the `"effects"` object and per-namespace layer-shell ov
     "wobblyDrag": 0.80,
     "layoutTransitionMs": 200,
     "workspaceSwitchMs": 250,
-    "windowAnimMs": 180
+    "windowAnimMs": 160
   },
   "layerRules": [
     { "namespace": "shell-backdrop", "overviewBackdrop": true },
@@ -86,7 +88,7 @@ Set effect options under the `"effects"` object and per-namespace layer-shell ov
 }
 ```
 
-Each `layerRules` entry requires a non-empty `namespace` string (1 to 128 characters, supporting `*` and `?` wildcards). Set `overviewBackdrop` to place matching layer surfaces behind zoomed overview tiles. Set `hideInOverview` to hide matching layer surfaces while overview is active.
+Each `layerRules` entry requires a non-empty `namespace` string (1 to 128 characters, supporting `*` and `?` wildcards). Set `overviewBackdrop` to place matching layer surfaces behind zoomed overview tiles. The overview covers the wallpaper with the desktop color of the theme, so that its text shows on each wallpaper. It does not do this when a surface with `overviewBackdrop` shows. Set `hideInOverview` to hide matching layer surfaces while overview is active.
 
 ## IPC verbs
 

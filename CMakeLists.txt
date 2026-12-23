@@ -670,6 +670,8 @@ add_library(phosphor_placement STATIC
     src/placement/OverviewView.h
     src/placement/overviewview.cpp
     src/placement/phosphor_overview.qrc
+    src/placement/ThemeDecorations.h
+    src/placement/themedecorations.cpp
     src/placement/PhosphorHost.h
     src/placement/phosphorhost.cpp
     src/placement/PlacementController.h

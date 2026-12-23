@@ -493,7 +493,7 @@ bool EffectsPageController::loadFromStore(EffectsState& outState, QString& error
                                                 kMinAnimationDurationMs, kMaxAnimationDurationMs);
     }
     if (obj.contains(QLatin1String("windowAnimMs"))) {
-        outState.windowAnimMs = std::clamp(obj.value(QLatin1String("windowAnimMs")).toInt(180), kMinAnimationDurationMs,
+        outState.windowAnimMs = std::clamp(obj.value(QLatin1String("windowAnimMs")).toInt(160), kMinAnimationDurationMs,
                                            kMaxAnimationDurationMs);
     }
     return true;

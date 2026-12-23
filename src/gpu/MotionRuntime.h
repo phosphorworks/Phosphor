@@ -171,6 +171,15 @@ public:
     int loadCurvesFromDirectory(const QString& directory,
                                 PhosphorAnimation::LiveReload liveReload = PhosphorAnimation::LiveReload::Off);
 
+    /// The curve of an event that moves something: a new layout, a workspace switch or the overview. The profile
+    /// tree and a window rule replace it. Null gives the curve of the baseline.
+    void setMovementCurve(std::shared_ptr<const PhosphorAnimation::Curve> curve)
+    {
+        m_movementCurve = std::move(curve);
+    }
+    /// The spring that the design language uses for surfaces that move.
+    [[nodiscard]] static std::shared_ptr<const PhosphorAnimation::Curve> flowSpring();
+
     /// Reduced-motion clamp: clamps springs to omega >= 60 and zeta >= 1.0.
     void setReducedMotion(bool reduced) noexcept
     {
@@ -266,6 +275,7 @@ private:
     PhosphorAnimation::CurveRegistry m_curveRegistry;
     PhosphorAnimation::CurveLoader m_curveLoader;
     PhosphorAnimation::ProfileTree m_profileTree;
+    std::shared_ptr<const PhosphorAnimation::Curve> m_movementCurve = flowSpring();
     PhosphorAnimationShaders::ShaderProfileTree m_shaderProfileTree;
     PhosphorShaders::ShaderPresetStore m_presetStore;
     Compositor* m_compositor = nullptr;

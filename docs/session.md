@@ -226,6 +226,10 @@ Explicit `decorations` fields override both the preset and surface pack defaults
 loads an optional SVG decoration theme pack.
 
 - Per-corner radii (`uint16_t[4]`, clockwise from top-left) subtract corner squares from opaque regions.
+- The colors follow the theme that the shell publishes, light and dark, while the session runs. A color in the
+  configuration that differs from its default stays.
+- A double click on a title bar maximizes the window, and a middle click lowers it. The keys `titlebarDoubleClick`
+  and `titlebarMiddleClick` set other actions.
 - Maximized views inset content below the title bar and drop rounded corners and shadows. Fullscreen and borderless
   views hide all decoration nodes.
 - Clicking title bar buttons closes, maximizes, or minimizes the view. Dragging the title bar starts an interactive

@@ -1952,7 +1952,10 @@ public:
     {
         return m_decorationMode;
     }
+    /// The style that the user configured. Its colors follow the palette, except those that the user set.
     void setDecorationStyle(const DecorationStyle& style);
+    /// The colors of the shell. The decorations and the overview follow a change at once.
+    void setDecorationPalette(const DecorationPalette& palette);
     [[nodiscard]] const DecorationStyle& decorationStyle() const noexcept
     {
         return m_decorationStyle;
@@ -3230,6 +3233,8 @@ private:
     bool m_xwaylandClientDestroyHooked = false;
     double m_xwaylandScale = 1.0;
     DecorationMode m_decorationMode = DecorationMode::ServerSide;
+    DecorationPalette m_decorationPalette;
+    DecorationStyle m_configuredDecorationStyle;
     DecorationStyle m_decorationStyle{};
     TabIndicatorConfig m_tabIndicatorConfig{};
     ViewId m_hoveredSsdView;

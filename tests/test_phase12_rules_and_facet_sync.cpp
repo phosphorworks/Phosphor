@@ -972,6 +972,42 @@ private Q_SLOTS:
         QCOMPARE(surfPolicy.suppressWhileFullscreen, true);
         QCOMPARE(placement.pointerTrailController()->performancePolicy().suppressWhileFullscreen, true);
 
+        // Without a curve of the user, a movement uses the spring of the design language and a fade does not.
+        const auto curveOf = [&placement](const QString& path) {
+            return placement.motionRuntime()->resolveProfile(path, 180).curve;
+        };
+        const auto flow = MotionRuntime::flowSpring();
+        QVERIFY(curveOf(PhosphorAnimation::ProfilePaths::WindowLayoutSwitch)->equals(*flow));
+        QVERIFY(curveOf(PhosphorAnimation::ProfilePaths::DesktopSwitch)->equals(*flow));
+        QVERIFY(!curveOf(PhosphorAnimation::ProfilePaths::WindowOpen)->equals(*flow));
+
+        // A spring has no duration, so a time that the user sets keeps the curve with a time.
+        EffectsConfig timed = comp.effectsConfig();
+        const EffectsConfig untimed = timed;
+        timed.workspaceSwitchMs = 400;
+        comp.setEffectsConfig(timed);
+        QVERIFY(!curveOf(PhosphorAnimation::ProfilePaths::DesktopSwitch)->equals(*flow));
+        QVERIFY(curveOf(PhosphorAnimation::ProfilePaths::WindowLayoutSwitch)->equals(*flow));
+        comp.setEffectsConfig(untimed);
+        const PhosphorAnimation::Profile untouched = settings->animationProfile();
+        PhosphorAnimation::Profile slow = untouched;
+        slow.duration = 600.0;
+        settings->setAnimationProfile(slow);
+        QCoreApplication::processEvents();
+        QVERIFY(!curveOf(PhosphorAnimation::ProfilePaths::WindowLayoutSwitch)->equals(*flow));
+        settings->setAnimationProfile(untouched);
+        QCoreApplication::processEvents();
+        QVERIFY(curveOf(PhosphorAnimation::ProfilePaths::WindowLayoutSwitch)->equals(*flow));
+        // The same for the time of a window rule.
+        const ViewId ruled{(std::uint64_t{1} << 32) | 7};
+        placement.motionRuntime()->setViewMotionOverrides(
+            ruled, {{PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, {.durationMs = 420.0, .curveSpec = {}}}});
+        const auto ruledProfile = placement.motionRuntime()->resolveProfileForView(
+            ruled, PhosphorAnimation::ProfilePaths::WindowLayoutSwitch, 180);
+        QVERIFY(!ruledProfile.curve || !ruledProfile.curve->equals(*flow));
+        QCOMPARE(*ruledProfile.duration, 420.0);
+        placement.motionRuntime()->clearViewMotionOverrides(ruled);
+
         // Global animationProfile() merges into MotionRuntime baseline.
         PhosphorAnimation::Profile customGlobal;
         customGlobal.duration = 275.0;
@@ -982,6 +1018,7 @@ private Q_SLOTS:
             placement.motionRuntime()->resolveProfile(PhosphorAnimation::ProfilePaths::WindowOpen, 180);
         QVERIFY(resolvedGlobal.duration.has_value());
         QVERIFY(std::abs(*resolvedGlobal.duration - 275.0) < 1e-3);
+        QVERIFY(curveOf(PhosphorAnimation::ProfilePaths::WindowLayoutSwitch)->equals(*customGlobal.curve));
 
         // Tab indicator live sync (0 = Chips, 2 = Top in ConfigDefaults vocabulary).
         settings->setScrollingTabIndicatorEnabled(true);

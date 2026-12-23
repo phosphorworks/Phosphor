@@ -1496,7 +1496,8 @@ private Q_SLOTS:
 
             decReloaded.resetToDefaults();
             QCOMPARE(decReloaded.decorationTheme(), QString());
-            QCOMPARE(decReloaded.titlebarDoubleClick(), QStringLiteral("shade"));
+            QCOMPARE(decReloaded.titlebarDoubleClick(), QStringLiteral("maximize"));
+            QCOMPARE(decReloaded.titlebarMiddleClick(), QStringLiteral("lower"));
             QCOMPARE(decReloaded.floatingPlacement(), QStringLiteral("cascade"));
 
             // Sparse surface-pack persistence & "phosphor" theme normalization:

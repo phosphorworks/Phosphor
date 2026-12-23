@@ -154,7 +154,7 @@ private:
         double wobblyDrag = 0.80;
         int layoutTransitionMs = 200;
         int workspaceSwitchMs = 250;
-        int windowAnimMs = 180;
+        int windowAnimMs = 160;
 
         bool operator==(const EffectsState& other) const noexcept;
     };

@@ -240,8 +240,8 @@ private:
         QStringList themeSearchPaths;
         QStringList leftButtons;
         QStringList rightButtons{QStringLiteral("minimize"), QStringLiteral("maximize"), QStringLiteral("close")};
-        QString titlebarDoubleClick = QStringLiteral("shade");
-        QString titlebarMiddleClick = QStringLiteral("none");
+        QString titlebarDoubleClick = QStringLiteral("maximize");
+        QString titlebarMiddleClick = QStringLiteral("lower");
         QString titlebarWheelUp = QStringLiteral("none");
         QString titlebarWheelDown = QStringLiteral("none");
         QString floatingPlacement = QStringLiteral("cascade");
