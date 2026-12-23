@@ -1690,7 +1690,7 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
         std::pmr::vector<QuadDrawItem> draws(arena.resource());
         const OutputHot* const oh = comp.outputs().hot(dp1);
         QVERIFY(oh != nullptr);
-        comp.appendTabIndicatorDraws(dp1, *oh, 0, 0, draws);
+        comp.appendTabDropTargetDraw(*oh, 0, 0, draws);
         QVERIFY(!draws.empty());
     }
 
@@ -1766,7 +1766,7 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
         const auto offscreen = [&](std::int32_t shiftX) {
             FrameArena arena;
             std::pmr::vector<QuadDrawItem> draws(arena.resource());
-            comp.appendTabIndicatorDraws(dp1, *comp.outputs().hot(dp1), shiftX, 0, draws);
+            comp.appendTabIndicatorDraws(*comp.outputs().hot(dp1), gid, shiftX, 0, draws);
             return std::vector<QuadDrawItem>(draws.begin(), draws.end());
         };
         const std::vector<QuadDrawItem> still = offscreen(0);
@@ -2208,16 +2208,19 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     QVERIFY(v1.isValid() && v2.isValid());
     const SurfaceId s1 = comp.views().hot(v1)->surface;
     const SurfaceId s2 = comp.views().hot(v2)->surface;
-    if (SurfaceHot* const sh1 = comp.surfaces().hot(s1)) {
-        sh1->committed.isSinglePixel = false;
-        sh1->committed.isDmabuf = true;
-        sh1->committed.drmFormat = 0x34325258u; // DRM_FORMAT_XRGB8888
-        sh1->committed.buffer = BufferId{(std::uint64_t{1} << 32) | 101u};
-    }
-    if (SurfaceCold* const sc1 = comp.surfaces().cold(s1)) {
-        sc1->committedRegions.opaqueRegion.clear();
-        sc1->committedRegions.opaqueRegion.add(RectI{0, 0, 1920, 1080});
-    }
+    const auto showOpaqueDmabuf = [&](SurfaceId surface, std::uint64_t buffer) {
+        if (SurfaceHot* const hot = comp.surfaces().hot(surface)) {
+            hot->committed.isSinglePixel = false;
+            hot->committed.isDmabuf = true;
+            hot->committed.drmFormat = 0x34325258u; // DRM_FORMAT_XRGB8888
+            hot->committed.buffer = BufferId{(std::uint64_t{1} << 32) | buffer};
+        }
+        if (SurfaceCold* const cold = comp.surfaces().cold(surface)) {
+            cold->committedRegions.opaqueRegion.clear();
+            cold->committedRegions.opaqueRegion.add(RectI{0, 0, 1920, 1080});
+        }
+    };
+    showOpaqueDmabuf(s1, 101u);
     // Give v2 a real buffer-backed surface to verify DrawOpKind::TexturedSurface in the portal draw.
     if (SurfaceHot* const sh2 = comp.surfaces().hot(s2)) {
         sh2->committed.isSinglePixel = false;
@@ -2365,9 +2368,68 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
         QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
     }
     comp.setTabIndicatorConfig(indicator);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
+
+    // A window above the group covers the indicator too, so that window can go to the display.
+    const ViewId game = createMappedTestView(comp, dp1, ws1, RectI{0, 0, 1920, 1080}, "Game");
+    showOpaqueDmabuf(comp.views().hot(game)->surface, 303u);
+    QVERIFY(comp.setViewFullscreen(game, true));
+    comp.raiseView(game);
+    comp.syncViewDecorations(game);
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+    const auto indicatorIsAbove = [&](ViewId view) {
+        RectI bar;
+        std::vector<RectI> segments;
+        FrameArena arena;
+        OutputFramePlan plan(arena.resource());
+        OutputDamageRing::DamageList all;
+        all.add(comp.outputs().hot(dp1)->logicalGeometry);
+        buildOutputFramePlan(comp, dp1, all, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
+                             arena, plan);
+        const bool shown = comp.computeTabIndicatorLayout(tabs, bar, segments);
+        const auto last = [&](const auto& matches) {
+            return std::find_if(plan.draws.rbegin(), plan.draws.rend(), matches);
+        };
+        const auto chip = last([&](const QuadDrawItem& item) {
+            return shown && item.op == DrawOpKind::SolidRect && item.dstPixels == segments.front();
+        });
+        const auto window = last([&](const QuadDrawItem& item) {
+            return item.surface == comp.views().hot(view)->surface;
+        });
+        return chip == plan.draws.rend() || window == plan.draws.rend() ? std::nullopt : std::optional(chip < window);
+    };
+    QCOMPARE(indicatorIsAbove(game), std::optional(false));
+    comp.raiseView(v1);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
+    QCOMPARE(indicatorIsAbove(v1), std::optional(true));
+    comp.destroySurface(comp.views().hot(game)->surface);
     QVERIFY(comp.removeViewFromTabGroup(tab));
     comp.destroySurface(comp.views().hot(tab)->surface);
     QVERIFY(comp.setViewFullscreen(v1, true));
+
+    // The scroll of a strip and the desktop peek draw frames of their own.
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+    StripScrollState scroll;
+    scroll.output = dp1;
+    scroll.offsetLogicalPx = 120.0;
+    scroll.active = true;
+    comp.setOutputStripScrollState(dp1, scroll);
+    QVERIFY(comp.activeStripScrollForOutput(dp1) != nullptr);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
+    comp.clearOutputStripScrollState(dp1);
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Candidate);
+    EffectsConfig animated = fx;
+    animated.animationsEnabled = true;
+    comp.setEffectsConfig(animated);
+    comp.setDesktopPeek(true);
+    QVERIFY(comp.isDesktopPeekActive());
+    QCOMPARE(comp.evaluateOutputDirectScanout(dp1).status, DirectScanoutStatus::Ineligible);
+    comp.setDesktopPeek(false);
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    comp.setEffectsConfig(fx);
+    QVERIFY(!comp.isDesktopPeekActive());
 
     // Exercise IPC togglePortal and bind action toggle-pip.
     QVERIFY(winIpc.togglePortal(QString::number(v2.raw)));

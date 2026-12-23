@@ -2366,6 +2366,32 @@ void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
         };
         QCOMPARE(usesPlane(RectI{66, 0, 20, 40}), std::optional(false));
         QCOMPARE(usesPlane(RectI{100, 90, 20, 20}), std::optional(true));
+        comp.scene().setEnabled(blurNode, false);
+
+        // The indicator of a tab group draws over its window. An indicator elsewhere does not matter.
+        const ViewId window = comp.views().ids().front();
+        const auto addView = [&](const RectI& geometry) {
+            const XdgToplevelId toplevel =
+                comp.createXdgToplevel(comp.createXdgSurface(comp.createSurface(nullptr), nullptr), nullptr);
+            const ViewId view = comp.xdgToplevels().hot(toplevel)->view;
+            ViewHot* const hot = comp.views().hot(view);
+            hot->output = outId;
+            hot->workspace = comp.activeWorkspace();
+            hot->geometry = geometry;
+            hot->mapped = true;
+            return view;
+        };
+        const ViewId owner = addView(RectI{70, 70, 50, 50});
+        const TabGroupId elsewhere = comp.createTabGroup(owner);
+        QVERIFY(comp.addViewToTabGroup(elsewhere, addView(RectI{70, 70, 50, 50})));
+        QCOMPARE(usesPlane(RectI{}), std::optional(true));
+        const TabGroupId group = comp.createTabGroup(window);
+        const ViewId second = addView(RectI{0, 0, 64, 64});
+        QVERIFY(comp.addViewToTabGroup(group, second));
+        QCOMPARE(usesPlane(RectI{}), std::optional(false));
+        QVERIFY(comp.removeViewFromTabGroup(second));
+        QCOMPARE(usesPlane(RectI{}), std::optional(true));
+        QVERIFY(comp.removeViewFromTabGroup(owner));
         comp.scene().destroyNode(blurNode);
     }
 

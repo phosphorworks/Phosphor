@@ -3868,16 +3868,50 @@ bool Compositor::tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::
     return outBar.intersects(oh.logicalGeometry);
 }
 
-bool Compositor::hasTabIndicatorOver(const OutputHot& oh, const RectI& rect) const
+std::size_t Compositor::firstEntryAboveWindows(const std::pmr::vector<DrawListEntry>& drawList) const noexcept
 {
+    const auto above = std::ranges::find_if(drawList, [this](const DrawListEntry& entry) {
+        NodeId layer = entry.node;
+        for (const NodeHot* node = m_scene.hot(layer); node && node->parent.isValid() && node->parent != m_scene.root();
+             node = m_scene.hot(layer)) {
+            layer = node->parent;
+        }
+        return isLayerAboveWindows(layer);
+    });
+    return static_cast<std::size_t>(above - drawList.begin());
+}
+
+std::pmr::vector<TabIndicatorPlace>
+Compositor::tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawListEntry>& drawList) const
+{
+    std::pmr::vector<TabIndicatorPlace> places(drawList.get_allocator());
     if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
-        return false;
+        return places;
     }
     RectI bar;
     std::vector<RectI> segments;
-    return std::ranges::any_of(m_tabGroups.ids(), [&](TabGroupId gid) {
-        return tabIndicatorLayoutOn(oh, gid, 0, 0, bar, segments) && bar.intersects(rect);
-    });
+    for (const TabGroupId gid : m_tabGroups.ids()) {
+        if (!tabIndicatorLayoutOn(oh, gid, 0, 0, bar, segments)) {
+            continue;
+        }
+        const ViewId owner = m_tabGroups.hot(gid)->activeView;
+        const auto last = std::ranges::find(drawList.rbegin(), drawList.rend(), owner, &DrawListEntry::view);
+        std::size_t index = static_cast<std::size_t>(last.base() - drawList.begin());
+        if (last == drawList.rend()) {
+            // The window itself is outside the output. The next window above it takes its position.
+            index = firstEntryAboveWindows(drawList);
+            const auto stacked = std::ranges::find(m_stackingOrder, owner);
+            for (std::size_t i = 0; i < index; ++i) {
+                if (drawList[i].view.isValid()
+                    && std::find(stacked, m_stackingOrder.end(), drawList[i].view) != m_stackingOrder.end()) {
+                    index = i;
+                }
+            }
+        }
+        places.push_back(TabIndicatorPlace{.group = gid, .bar = bar, .index = index});
+    }
+    std::ranges::stable_sort(places, {}, &TabIndicatorPlace::index);
+    return places;
 }
 
 bool Compositor::isGlassChip(const TabGroupHot& group, ViewId tab) const
@@ -3887,142 +3921,137 @@ bool Compositor::isGlassChip(const TabGroupHot& group, ViewId tab) const
         && tab != group.activeView && !(view && view->urgent);
 }
 
-void Compositor::appendTabChipBlurs(const OutputHot& oh, std::pmr::vector<DrawListEntry>& outEntries) const
+void Compositor::appendTabChipBlurs(const OutputHot& oh, TabGroupId group,
+                                    std::pmr::vector<DrawListEntry>& outEntries) const
 {
-    if (m_sessionLocked || !m_tabIndicatorConfig.enabled) {
-        return;
-    }
     RectI bar;
     std::vector<RectI> segments;
-    for (const TabGroupId gid : m_tabGroups.ids()) {
-        if (!tabIndicatorLayoutOn(oh, gid, 0, 0, bar, segments)) {
+    if (m_sessionLocked || !m_tabIndicatorConfig.enabled || !tabIndicatorLayoutOn(oh, group, 0, 0, bar, segments)) {
+        return;
+    }
+    const std::vector<ViewId>& tabs = m_tabGroups.cold(group)->views;
+    for (std::size_t s = 0; s < segments.size() && s < tabs.size(); ++s) {
+        if (!isGlassChip(*m_tabGroups.hot(group), tabs[s]) || !segments[s].intersects(oh.logicalGeometry)) {
             continue;
         }
-        const std::vector<ViewId>& tabs = m_tabGroups.cold(gid)->views;
-        for (std::size_t s = 0; s < segments.size() && s < tabs.size(); ++s) {
-            if (!isGlassChip(*m_tabGroups.hot(gid), tabs[s]) || !segments[s].intersects(oh.logicalGeometry)) {
-                continue;
-            }
-            DrawListEntry entry;
-            entry.kind = NodeKind::Blur;
-            entry.globalGeometry = segments[s];
-            entry.blur = blurParams(m_effectsConfig);
-            entry.cornerRadii.fill(m_tabIndicatorConfig.chipRadiusPx);
-            outEntries.push_back(entry);
-        }
+        DrawListEntry entry;
+        entry.kind = NodeKind::Blur;
+        entry.globalGeometry = segments[s];
+        entry.blur = blurParams(m_effectsConfig);
+        entry.cornerRadii.fill(m_tabIndicatorConfig.chipRadiusPx);
+        outEntries.push_back(entry);
     }
 }
 
-void Compositor::appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX,
+void Compositor::appendTabIndicatorDraws(const OutputHot& oh, TabGroupId group, std::int32_t shiftX,
                                          std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws,
                                          bool blurredBelow) const
 {
-    (void)outputId;
+    std::vector<RectI> segments;
+    RectI shiftedBar;
+    if (m_sessionLocked || oh.pixelWidth <= 0 || oh.pixelHeight <= 0 || !m_tabIndicatorConfig.enabled
+        || !tabIndicatorLayoutOn(oh, group, shiftX, shiftY, shiftedBar, segments)) {
+        return;
+    }
+    const double effScale = (std::isfinite(oh.fractionalScale) && oh.fractionalScale > 0.01) ? oh.fractionalScale : 1.0;
+    const TabGroupHot* const gh = m_tabGroups.hot(group);
+    const TabGroupCold* const gc = m_tabGroups.cold(group);
+
+    bool anyPrivateTab = false;
+    if (m_capturingWithoutPrivateViews) {
+        for (const ViewId tabVid : gc->views) {
+            if (isViewBlockedFromScreencast(tabVid)) {
+                anyPrivateTab = true;
+                break;
+            }
+        }
+    }
+    if (!blurredBelow) {
+        const auto radius = static_cast<std::uint16_t>(
+            std::clamp<long>(std::lround(static_cast<double>(m_tabIndicatorConfig.chipRadiusPx) * effScale), 0, 65535));
+        for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
+            if (!isGlassChip(*gh, gc->views[s])) {
+                continue;
+            }
+            QuadDrawItem back;
+            back.op = DrawOpKind::SolidRect;
+            back.dstPixels =
+                logicalToOutputPixelsUnclamped(segments[s].translated(shiftX, shiftY), oh.logicalGeometry, effScale);
+            if (!back.dstPixels.intersects(RectI{0, 0, oh.pixelWidth, oh.pixelHeight})) {
+                continue;
+            }
+            back.cornerRadiiPx = {radius, radius, radius, radius};
+            back.colorRgba = m_decorationPalette.surface;
+            back.opaque = false;
+            outDraws.push_back(back);
+        }
+    }
+    if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0 && !anyPrivateTab) {
+        const RectI dstPx = logicalToOutputPixelsUnclamped(shiftedBar, oh.logicalGeometry, effScale);
+        if (!dstPx.isEmpty()) {
+            QuadDrawItem item;
+            item.op = DrawOpKind::ExternalTexture;
+            item.externalTextureId = gh->indicatorTextureId;
+            item.dstPixels = dstPx;
+            item.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
+            item.opacity = 1.0f;
+            item.opaque = false;
+            outDraws.push_back(item);
+        }
+        return;
+    }
+
+    const std::uint16_t rawRad = (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar)
+        ? static_cast<std::uint16_t>(std::max<std::int32_t>(1, m_tabIndicatorConfig.barThicknessPx / 2))
+        : m_tabIndicatorConfig.chipRadiusPx;
+    const auto scaledRad =
+        static_cast<std::uint16_t>(std::clamp<long>(std::lround(static_cast<double>(rawRad) * effScale), 0, 65535));
+    const std::array<std::uint16_t, 4> segRadii{scaledRad, scaledRad, scaledRad, scaledRad};
+
+    for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
+        const ViewId tabVid = gc->views[s];
+        const ViewHot* const tvh = m_views.hot(tabVid);
+        const bool isCurrent = (tabVid == gh->activeView);
+        const bool isUrgent = (tvh && tvh->urgent);
+        const RectI segLogical = segments[s].translated(shiftX, shiftY);
+        const RectI segPx = logicalToOutputPixelsUnclamped(segLogical, oh.logicalGeometry, effScale);
+        if (!segPx.intersects(RectI{0, 0, oh.pixelWidth, oh.pixelHeight})) {
+            continue;
+        }
+        QuadDrawItem item;
+        item.op = DrawOpKind::SolidRect;
+        item.dstPixels = segPx;
+        item.cornerRadiiPx = segRadii;
+        item.opacity = 1.0f;
+        auto premulRgba = [](const std::array<float, 4>& c, float scaleAlpha = 1.0f) noexcept -> std::array<float, 4> {
+            const float a = std::clamp(c[3] * scaleAlpha, 0.0f, 1.0f);
+            return {c[0] * a, c[1] * a, c[2] * a, a};
+        };
+        if (isUrgent) {
+            item.colorRgba = premulRgba(m_decorationStyle.dangerColor);
+            item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+        } else if (isCurrent) {
+            item.colorRgba = premulRgba(m_decorationStyle.accentColor);
+            item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+        } else if (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar) {
+            // Theme.tint(Theme.text, 0.35) premultiplied.
+            item.colorRgba = premulRgba(m_decorationStyle.textColor, 0.35f);
+            item.opaque = false;
+        } else {
+            item.colorRgba = premulRgba(m_decorationStyle.chipColor);
+            item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
+        }
+        outDraws.push_back(item);
+    }
+}
+
+void Compositor::appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
+                                         std::pmr::vector<QuadDrawItem>& outDraws) const
+{
     if (m_sessionLocked || oh.pixelWidth <= 0 || oh.pixelHeight <= 0) {
         return;
     }
     const double effScale = (std::isfinite(oh.fractionalScale) && oh.fractionalScale > 0.01) ? oh.fractionalScale : 1.0;
-    if (m_tabIndicatorConfig.enabled) {
-        std::vector<RectI> segments;
-        for (const TabGroupId gid : m_tabGroups.ids()) {
-            RectI shiftedBar;
-            if (!tabIndicatorLayoutOn(oh, gid, shiftX, shiftY, shiftedBar, segments)) {
-                continue;
-            }
-            const TabGroupHot* const gh = m_tabGroups.hot(gid);
-            const TabGroupCold* const gc = m_tabGroups.cold(gid);
-
-            bool anyPrivateTab = false;
-            if (m_capturingWithoutPrivateViews) {
-                for (const ViewId tabVid : gc->views) {
-                    if (isViewBlockedFromScreencast(tabVid)) {
-                        anyPrivateTab = true;
-                        break;
-                    }
-                }
-            }
-            if (!blurredBelow) {
-                const auto radius = static_cast<std::uint16_t>(std::clamp<long>(
-                    std::lround(static_cast<double>(m_tabIndicatorConfig.chipRadiusPx) * effScale), 0, 65535));
-                for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
-                    if (!isGlassChip(*gh, gc->views[s])) {
-                        continue;
-                    }
-                    QuadDrawItem back;
-                    back.op = DrawOpKind::SolidRect;
-                    back.dstPixels = logicalToOutputPixelsUnclamped(segments[s].translated(shiftX, shiftY),
-                                                                    oh.logicalGeometry, effScale);
-                    if (!back.dstPixels.intersects(RectI{0, 0, oh.pixelWidth, oh.pixelHeight})) {
-                        continue;
-                    }
-                    back.cornerRadiiPx = {radius, radius, radius, radius};
-                    back.colorRgba = m_decorationPalette.surface;
-                    back.opaque = false;
-                    outDraws.push_back(back);
-                }
-            }
-            if (m_tabIndicatorConfig.style == TabIndicatorStyle::Chips && gh->indicatorTextureId != 0
-                && !anyPrivateTab) {
-                const RectI dstPx = logicalToOutputPixelsUnclamped(shiftedBar, oh.logicalGeometry, effScale);
-                if (!dstPx.isEmpty()) {
-                    QuadDrawItem item;
-                    item.op = DrawOpKind::ExternalTexture;
-                    item.externalTextureId = gh->indicatorTextureId;
-                    item.dstPixels = dstPx;
-                    item.srcUv = {0.0f, 0.0f, 1.0f, 1.0f};
-                    item.opacity = 1.0f;
-                    item.opaque = false;
-                    outDraws.push_back(item);
-                }
-                continue;
-            }
-
-            const std::uint16_t rawRad = (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar)
-                ? static_cast<std::uint16_t>(std::max<std::int32_t>(1, m_tabIndicatorConfig.barThicknessPx / 2))
-                : m_tabIndicatorConfig.chipRadiusPx;
-            const auto scaledRad = static_cast<std::uint16_t>(
-                std::clamp<long>(std::lround(static_cast<double>(rawRad) * effScale), 0, 65535));
-            const std::array<std::uint16_t, 4> segRadii{scaledRad, scaledRad, scaledRad, scaledRad};
-
-            for (std::size_t s = 0; s < segments.size() && s < gc->views.size(); ++s) {
-                const ViewId tabVid = gc->views[s];
-                const ViewHot* const tvh = m_views.hot(tabVid);
-                const bool isCurrent = (tabVid == gh->activeView);
-                const bool isUrgent = (tvh && tvh->urgent);
-                const RectI segLogical = segments[s].translated(shiftX, shiftY);
-                const RectI segPx = logicalToOutputPixelsUnclamped(segLogical, oh.logicalGeometry, effScale);
-                if (!segPx.intersects(RectI{0, 0, oh.pixelWidth, oh.pixelHeight})) {
-                    continue;
-                }
-                QuadDrawItem item;
-                item.op = DrawOpKind::SolidRect;
-                item.dstPixels = segPx;
-                item.cornerRadiiPx = segRadii;
-                item.opacity = 1.0f;
-                auto premulRgba = [](const std::array<float, 4>& c,
-                                     float scaleAlpha = 1.0f) noexcept -> std::array<float, 4> {
-                    const float a = std::clamp(c[3] * scaleAlpha, 0.0f, 1.0f);
-                    return {c[0] * a, c[1] * a, c[2] * a, a};
-                };
-                if (isUrgent) {
-                    item.colorRgba = premulRgba(m_decorationStyle.dangerColor);
-                    item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
-                } else if (isCurrent) {
-                    item.colorRgba = premulRgba(m_decorationStyle.accentColor);
-                    item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
-                } else if (m_tabIndicatorConfig.style == TabIndicatorStyle::Bar) {
-                    // Theme.tint(Theme.text, 0.35) premultiplied.
-                    item.colorRgba = premulRgba(m_decorationStyle.textColor, 0.35f);
-                    item.opaque = false;
-                } else {
-                    item.colorRgba = premulRgba(m_decorationStyle.chipColor);
-                    item.opaque = (item.colorRgba[3] >= 0.999f && scaledRad == 0);
-                }
-                outDraws.push_back(item);
-            }
-        }
-    }
-
     // Highlight active drag-to-group drop target band while dragging a window over another window's titlebar/tab bar.
     if (m_interactiveGrab.kind == InteractiveGrabKind::Move && m_interactiveGrab.tabDropTarget.isValid()
         && !(m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(m_interactiveGrab.tabDropTarget))
@@ -5842,9 +5871,9 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             }
             child = ch ? ch->nextSibling : NodeId{};
         }
+        // The indicator moves with its column.
+        appendTabIndicatorDraws(*oh, vh->tabGroup, shiftX, shiftY, stripPass.draws);
     }
-    // Emit scrolling tab indicators inside stripPass so they ride along with strip offsets.
-    appendTabIndicatorDraws(outputId, *oh, shiftX, shiftY, stripPass.draws);
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 
     OutputFramePlan outPass(arena.resource());
@@ -5917,6 +5946,10 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             }
             child = ch ? ch->nextSibling : NodeId{};
         }
+        appendTabIndicatorDraws(*oh, vh->tabGroup, 0, 0, outPass.draws);
+    }
+    if (const ViewHot* const target = m_views.hot(m_interactiveGrab.tabDropTarget)) {
+        appendTabDropTargetDraw(*oh, target->floating ? 0 : shiftX, target->floating ? 0 : shiftY, outPass.draws);
     }
     auto topEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());
     auto ovEntries = arena.makeVector<DrawListEntry>(m_scene.nodeCount());

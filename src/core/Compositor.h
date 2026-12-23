@@ -503,6 +503,14 @@ enum class PrivacyRedactionMode : std::uint8_t {
 [[nodiscard]] std::string_view privacyRedactionModeName(PrivacyRedactionMode mode) noexcept;
 [[nodiscard]] bool parsePrivacyRedactionMode(std::string_view name, PrivacyRedactionMode& outMode) noexcept;
 
+/// Where the indicator of a tab group draws in the draw list of an output.
+struct TabIndicatorPlace
+{
+    TabGroupId group;
+    RectI bar;
+    std::size_t index = 0; ///< The indicator draws just before the draw list entry with this index.
+};
+
 /// Zero-copy live picture-in-picture corner portal mirroring a source ViewId's GPU texture (workspace#106).
 struct PortalMirror
 {
@@ -2036,9 +2044,12 @@ public:
     /// The tab indicator of @p gid, shifted by (@p shiftX, @p shiftY). False when @p oh does not show one.
     [[nodiscard]] bool tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX,
                                             std::int32_t shiftY, RectI& outBar, std::vector<RectI>& outSegments) const;
-    /// Whether a tab indicator draws over @p rect on @p oh. It is not in the scene, so a window under it must be
-    /// composited: a plane of its own would hide the indicator.
-    [[nodiscard]] bool hasTabIndicatorOver(const OutputHot& oh, const RectI& rect) const;
+    /// The tab indicators on @p oh, from the bottom up. An indicator is not in the scene: it draws right above its
+    /// window, so a window above that one covers it.
+    [[nodiscard]] std::pmr::vector<TabIndicatorPlace>
+    tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawListEntry>& drawList) const;
+    /// The index of the first entry of @p drawList in a layer above the windows.
+    [[nodiscard]] std::size_t firstEntryAboveWindows(const std::pmr::vector<DrawListEntry>& drawList) const noexcept;
     /// Whether the chip of @p tab is glass: not the current tab, not urgent, and the scene can blur.
     [[nodiscard]] bool isGlassChip(const TabGroupHot& group, ViewId tab) const;
 
@@ -2060,12 +2071,15 @@ public:
     /// Mark or clear the urgent attention flag on @p viewId, updating titlebar chrome and tab indicators.
     bool setViewUrgent(ViewId viewId, bool urgent);
 
-    /// Emit compositor-native tab indicator draws for @p outputId, shifted by (@p shiftX, @p shiftY). An offscreen pass
-    /// has no blur, so without @p blurredBelow the glass chips get their solid color below them.
-    void appendTabIndicatorDraws(OutputId outputId, const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
+    /// Emit the indicator of the tabs of @p group, shifted by (@p shiftX, @p shiftY). An offscreen pass has no blur, so
+    /// without @p blurredBelow the glass chips get their solid color below them.
+    void appendTabIndicatorDraws(const OutputHot& oh, TabGroupId group, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws, bool blurredBelow = false) const;
-    /// The blurs behind the glass chips on @p oh, as draw entries with no node.
-    void appendTabChipBlurs(const OutputHot& oh, std::pmr::vector<DrawListEntry>& outEntries) const;
+    /// The band of the window that takes the dragged window as a tab.
+    void appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
+                                 std::pmr::vector<QuadDrawItem>& outDraws) const;
+    /// The blurs behind the glass chips of @p group on @p oh, as draw entries with no node.
+    void appendTabChipBlurs(const OutputHot& oh, TabGroupId group, std::pmr::vector<DrawListEntry>& outEntries) const;
     /// Returns true when it sent a configure with the new size of an unmapped maximized view.
     bool setViewServerDecorations(ViewId viewId, bool enabled);
     void syncViewDecorations(ViewId viewId);
