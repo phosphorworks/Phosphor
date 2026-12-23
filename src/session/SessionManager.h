@@ -332,6 +332,7 @@ private:
     bool m_running = false;
     bool m_environmentExported = false;
     bool m_injectedQtPlatformTheme = false;
+    QStringList m_exportedFontVariables; // The font names in the activation environment.
     bool m_logindConnected = false;
     bool m_screenSaverRegistered = false;
     bool m_screenSaverAliasRegistered = false;
