@@ -4246,6 +4246,22 @@ SubsurfaceId Compositor::createSubsurface(SurfaceId surface, SurfaceId parent, w
     if (!m_scene.reparent(sh->containerNode, ph->containerNode)) {
         return {};
     }
+    // The open popups of the parent stay above a subsurface that comes later. They are the last children.
+    const auto isPopup = [&](NodeId node) {
+        return std::ranges::any_of(m_xdgPopups.ids(), [&](XdgPopupId id) {
+            const SurfaceHot* const popup = m_surfaces.hot(m_xdgPopups.hot(id)->surface);
+            return popup && popup->containerNode == node;
+        });
+    };
+    const NodeHot* below = m_scene.hot(sh->containerNode);
+    NodeId lowestPopup;
+    while (below && below->prevSibling.isValid() && isPopup(below->prevSibling)) {
+        lowestPopup = below->prevSibling;
+        below = m_scene.hot(lowestPopup);
+    }
+    if (lowestPopup.isValid()) {
+        m_scene.placeBefore(sh->containerNode, lowestPopup);
+    }
 
     SubsurfaceHot hot;
     hot.surface = surface;
