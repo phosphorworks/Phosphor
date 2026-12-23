@@ -201,7 +201,8 @@ public:
     [[nodiscard]] bool executeFramePlan(Compositor& compositor, const FramePlan& plan, std::uint64_t presentTimeNs);
 
     /// Capture the last presented framebuffer of @p outputId into @p outImage.
-    /// If the output has not been rendered yet, forces one frame first.
+    /// When the output has no frame yet, or the host of a windowed session still holds the last one, this presents a
+    /// new frame and captures that one.
     [[nodiscard]] bool captureOutput(Compositor& compositor, OutputId outputId, QImage& outImage);
 
     /// Result of startRecording().
@@ -722,24 +723,28 @@ private:
     std::unordered_set<OutputId> m_lastPresentedWasDirectScanout;
     std::unordered_set<OutputId> m_lastPresentedUsedOverlay;
 
+    /// A copy of a rendered frame. The swapchain buffer itself can belong to a host compositor or a display
+    /// controller until a newer frame replaces it, so a read-back reads this copy instead.
+    struct StagedFrame
+    {
+        std::unique_ptr<QRhiTexture> texture;
+        bool swizzle10Rb = false; ///< The texture holds an XRGB2101010 or ARGB2101010 buffer
+    };
     struct OutputRecording
     {
         std::unique_ptr<OutputRecorder> recorder;
         std::string output;
         std::uint32_t refreshMilliHz = 0; ///< 0 while the output does not know its refresh rate
         bool hdrEnabled = false;
-        /// A copy of the last rendered frame. The swapchain buffer itself can belong to a host compositor or a
-        /// display controller until a newer frame replaces it, so the read-back reads this copy instead.
-        std::unique_ptr<QRhiTexture> staging;
-        bool swizzle10Rb = false; ///< The staging holds an XRGB2101010 or ARGB2101010 buffer
+        StagedFrame staging; ///< The last rendered frame
         bool staged = false; ///< The frame of this renderFrame() went into staging
         bool stageFailed = false; ///< A frame could not go into staging, so the stream would miss it
         bool pending = false; ///< A presented frame waits for its read-back
         std::uint64_t pendingPresentNs = 0;
     };
-    /// Record a copy of @p source into the staging texture of @p rec. False when the texture cannot be made.
-    [[nodiscard]] bool stageRecordedFrame(QRhiCommandBuffer* cb, QRhiTexture* source, bool swizzle10Rb,
-                                          OutputRecording& rec);
+    /// Record a copy of @p source into @p staging. False when the texture cannot be made.
+    [[nodiscard]] bool stageFrame(QRhiCommandBuffer* cb, QRhiTexture* source, bool swizzle10Rb, StagedFrame& staging);
+    void releaseStagedFrame(StagedFrame& staging);
     /// Read @p texture back into an RGBA8888 premultiplied image, top row first.
     [[nodiscard]] bool readBackTexture(QRhiTexture* texture, bool swizzle10Rb, QImage& outImage);
     /// Read back the frames that the last renderFrame() presented on recorded outputs, and end the recordings
@@ -750,13 +755,27 @@ private:
     [[nodiscard]] bool readBackPendingRecording(OutputRecording& rec);
     /// End the recording of @p outputId at @p endNs. @p reason becomes the error when the stream had none.
     void endRecording(OutputId outputId, std::uint64_t endNs, const QString& reason);
-    [[nodiscard]] bool isRecording(OutputId outputId) const noexcept
+    /// True while the frames of @p outputId are copied, for a recording or for one capture. Such a frame is composited
+    /// in full.
+    [[nodiscard]] bool stagesFrames(OutputId outputId) const noexcept
     {
-        return m_recordings.contains(outputId);
+        return m_recordings.contains(outputId) || (m_frameCapture && m_frameCapture->output == outputId);
     }
+    /// True while the host of a windowed session holds the last frame of @p outputId. The host gives it back only when
+    /// it has the next frame, so a read-back that waits for it stops the session.
+    [[nodiscard]] bool hostHoldsLastFrame(const Compositor& compositor, OutputId outputId) const;
+    /// Present a frame on @p outputId now and read a copy of it back.
+    [[nodiscard]] bool captureNextFrame(Compositor& compositor, OutputId outputId, QImage& outImage);
     /// Read back the swapchain buffer that @p outputId presented last (test.capture). False for overlay frames.
     [[nodiscard]] bool readbackLastPresented(Compositor& compositor, OutputId outputId, QImage& outImage);
     std::unordered_map<OutputId, OutputRecording> m_recordings;
+    struct FrameCapture
+    {
+        OutputId output;
+        StagedFrame staging;
+        bool staged = false;
+    };
+    std::optional<FrameCapture> m_frameCapture; ///< Set only during captureNextFrame()
     /// Recordings that ended before test.recordStop asked for them.
     std::vector<StoppedRecording> m_endedRecordings;
     std::unordered_set<OutputId> m_lastPresentedHadPointerTrail;

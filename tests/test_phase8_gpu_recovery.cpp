@@ -138,6 +138,7 @@ class Phase8GpuRecoveryTest : public QObject
 private Q_SLOTS:
     void testDrmDeviceMatching();
     void testDeviceLossRecoveryWithOverlay();
+    void testCaptureEndsWithTheDeviceLoss();
     void testRecordingEndsWithTheDeviceLoss();
 };
 
@@ -385,6 +386,41 @@ void Phase8GpuRecoveryTest::testDeviceLossRecoveryWithOverlay()
     QVERIFY(renderer.captureOutput(comp, oid, after));
     QCOMPARE(after.pixelColor(140, 100), QColor(0, 255, 0, 255));
     QCOMPARE(after.pixelColor(10, 10), QColor(0, 0, 255, 255));
+    QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+/// The device goes away during the frame that a capture presents. The copy of the frame goes with it.
+void Phase8GpuRecoveryTest::testCaptureEndsWithTheDeviceLoss()
+{
+    ScopedTestEnv env;
+    QVERIFY(env.isValid());
+    GpuDevice gpu;
+    QVERIFY2(gpu.initVulkan(/*enableValidation=*/true), qPrintable(gpu.lastError()));
+    Renderer renderer;
+    QVERIFY(renderer.init(&gpu));
+    Compositor comp;
+    QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{OutputSpec{"CAP-1", 64, 48}})));
+    const OutputId oid = comp.outputs().ids().front();
+    renderer.onOutputAdded(oid, 64, 48);
+    renderer.attachCompositor(comp);
+    const auto guard = qScopeGuard([&]() {
+        renderer.detachCompositor(comp);
+        comp.shutdown();
+        renderer.shutdown();
+        gpu.shutdown();
+    });
+    renderer.setPreFrameCallback(
+        [](void* userData, std::uint32_t) {
+            static_cast<Renderer*>(userData)->markDeviceLost();
+        },
+        &renderer);
+    // Nothing is presented yet, so the capture presents a frame.
+    QImage image;
+    QVERIFY(!renderer.captureOutput(comp, oid, image));
+    QCOMPARE(renderer.stats().deviceRecoveries, std::uint64_t{1});
+    renderer.setPreFrameCallback(nullptr, nullptr);
+    QVERIFY(renderer.captureOutput(comp, oid, image));
+    QCOMPARE(image.size(), QSize(64, 48));
     QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
 }
 
