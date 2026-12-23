@@ -22,6 +22,7 @@
 #include <wayland-client.h>
 
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorIpc/IpcClient.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -31,6 +32,8 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMouseEvent>
 #include <QPalette>
 #include <QPauseAnimation>
@@ -2250,6 +2253,76 @@ private Q_SLOTS:
         });
         QCOMPARE(ask(500), QString());
         QVERIFY(asked);
+    }
+
+    /// A shell that does not answer blocks the key for 5 s only.
+    void testShellCheatsheetWaitLimit()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("shell.sock"));
+        QLocalServer mute;
+        QVERIFY(mute.listen(path));
+        int requests = 0;
+        QLocalSocket* last = nullptr;
+        QByteArray lastRequest;
+        QObject::connect(&mute, &QLocalServer::newConnection, &mute, [&] {
+            QLocalSocket* const socket = mute.nextPendingConnection();
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [&, socket] {
+                ++requests;
+                last = socket;
+                lastRequest = socket->readAll();
+            });
+        });
+
+        std::chrono::steady_clock::time_point now{};
+        int fallbacks = 0;
+        ShellCheatsheet sheet(path, nullptr, [&now] {
+            return now;
+        });
+        sheet.setHandlers({
+            .accepted = [] { },
+            .fallback =
+                [&fallbacks](const QString&) {
+                    ++fallbacks;
+                },
+        });
+        const auto toggle = [&sheet] {
+            sheet.toggle(QStringLiteral("screen-id"), QStringLiteral("DP-1"));
+        };
+        const auto refuse = [&] {
+            const QJsonObject request = QJsonDocument::fromJson(lastRequest).object();
+            const QJsonObject reply{{QStringLiteral("id"), request.value(QLatin1String("id"))},
+                                    {QStringLiteral("type"), QStringLiteral("reply")},
+                                    {QStringLiteral("result"), false}};
+            last->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+            last->flush();
+        };
+        toggle();
+        QTRY_COMPARE(requests, 1);
+
+        // Just before the limit the first request still waits, so the key does nothing.
+        now += std::chrono::milliseconds(4999);
+        const auto clients = [&sheet] {
+            return sheet.findChildren<PhosphorIpc::IpcClient*>().size();
+        };
+        toggle();
+        QCOMPARE(clients(), 1);
+
+        // At the limit the key makes a new request. The first one answers at the same time as the key comes, and its
+        // refusal has no effect on the new one.
+        now += std::chrono::milliseconds(1);
+        refuse();
+        toggle();
+        QCOMPARE(clients(), 2);
+        QTRY_COMPARE(requests, 2);
+        QCOMPARE(fallbacks, 0);
+
+        // The refusal that comes after the limit opens no second sheet.
+        now += std::chrono::seconds(5);
+        refuse();
+        QTRY_COMPARE(last->state(), QLocalSocket::UnconnectedState);
+        QCOMPARE(fallbacks, 0);
     }
 
     void testInProcessThumbnailTextureImport()
