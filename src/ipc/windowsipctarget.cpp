@@ -494,7 +494,8 @@ QVariantList WindowsIpcTarget::listGroups()
             wsNumber = static_cast<int>(wh->number);
         }
         const RectI own = m_compositor->ownTabGroupGeometry(*gh);
-        const RectI place = own.isEmpty() ? gh->geometry : own;
+        // The indicator is a part of the group.
+        const RectI place = m_compositor->placeWithoutTabs(gh->activeView, own.isEmpty() ? gh->geometry : own);
         result.append(QVariantMap{
             {QStringLiteral("id"), QStringLiteral("group:%1").arg(gid.raw)},
             {QStringLiteral("activeWindow"), activeWindow},

@@ -1435,7 +1435,7 @@ void Phase12EffectsTest::tabGroupsVisibilityAndDissolve()
     const RectI expectedTabGeom{50, 60, 300, 200};
     const ViewHot* vh2 = comp.views().hot(v2);
     QVERIFY(vh2 != nullptr);
-    QCOMPARE(vh2->geometry, expectedTabGeom);
+    QCOMPARE(comp.viewFrameGeometry(v2), expectedTabGeom);
 
     // Cycle tab -> v2 becomes visible, v1 hidden.
     QVERIFY(comp.cycleTabInGroup(gid, 1));

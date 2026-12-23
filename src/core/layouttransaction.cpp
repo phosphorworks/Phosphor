@@ -78,6 +78,28 @@ OutputId LayoutTransactionManager::outputOf(const Compositor& compositor,
     return vh ? vh->output : OutputId{};
 }
 
+void LayoutTransactionManager::cancelEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool getsTarget)
+{
+    // A released commit applies later, when the queue drains, and can show a size that is
+    // larger than the view. The crop holds until a commit fits or a layout applies.
+    if (entry.isXwayland) {
+        compositor.cropViewUntilLayoutCompletes(entry.view);
+    }
+    if (entry.lockedCommit.isValid()) {
+        (void)compositor.commitQueues().unlock(entry.lockedCommit);
+        entry.lockedCommit = {};
+    }
+    if (entry.resizing) {
+        if (XdgToplevelHot* const tl = compositor.xdgToplevels().hot(entry.toplevel)) {
+            tl->resizing = false;
+        }
+    }
+    endEntry(compositor, entry, /*keepPending=*/false);
+    if (entry.isXwayland && !getsTarget) {
+        compositor.restoreXwaylandViewAfterCancelledLayout(entry.view);
+    }
+}
+
 template<typename Replaced, typename GetsTarget>
 void LayoutTransactionManager::cancelEntries(Compositor& compositor, const Replaced& replaced,
                                              const GetsTarget& getsTarget)
@@ -96,26 +118,8 @@ void LayoutTransactionManager::cancelEntries(Compositor& compositor, const Repla
         return transaction.entries.empty();
     });
 
-    CommitQueueManager& queues = compositor.commitQueues();
     for (LayoutTransactionEntry& entry : cancelled) {
-        // A released commit applies later, when the queue drains, and can show a size that is
-        // larger than the view. The crop holds until a commit fits or a layout applies.
-        if (entry.isXwayland) {
-            compositor.cropViewUntilLayoutCompletes(entry.view);
-        }
-        if (entry.lockedCommit.isValid()) {
-            (void)queues.unlock(entry.lockedCommit);
-            entry.lockedCommit = {};
-        }
-        if (entry.resizing) {
-            if (XdgToplevelHot* const tl = compositor.xdgToplevels().hot(entry.toplevel)) {
-                tl->resizing = false;
-            }
-        }
-        endEntry(compositor, entry, /*keepPending=*/false);
-        if (entry.isXwayland && !getsTarget(entry.view)) {
-            compositor.restoreXwaylandViewAfterCancelledLayout(entry.view);
-        }
+        cancelEntry(compositor, entry, getsTarget(entry.view));
     }
 }
 
@@ -166,6 +170,69 @@ void LayoutTransactionManager::cancelView(Compositor& compositor, ViewId view)
         isView);
 }
 
+std::optional<LayoutTransactionEntry> LayoutTransactionManager::openEntry(Compositor& compositor,
+                                                                          const LayoutTransactionTarget& target)
+{
+    ViewHot* const vh = compositor.views().hot(target.view);
+    if (!vh || !vh->mapped) {
+        return std::nullopt;
+    }
+    if (target.targetGeometry.width <= 0 || target.targetGeometry.height <= 0) {
+        return std::nullopt;
+    }
+
+    LayoutTransactionEntry entry;
+    entry.view = target.view;
+    entry.surface = vh->surface;
+    entry.toplevel = vh->toplevel;
+    entry.isXwayland = vh->isXwayland;
+    entry.resizing = target.resizing;
+    entry.placeFrame = target.placeFrame;
+    entry.output = outputOf(compositor, target);
+
+    const ViewSizeHints effectiveHints = compositor.effectiveViewSizeHints(target.view);
+    // A maximized or fullscreen window keeps the size of its output, as setViewMaximized() gives it.
+    const bool inState = compositor.isViewMaximized(target.view) || compositor.isViewFullscreen(target.view);
+    const RectI clampedGeom =
+        inState ? target.targetGeometry : clampRectToSizeHints(target.targetGeometry, effectiveHints);
+    entry.targetGeometry = clampedGeom;
+
+    vh->pendingGeometry = clampedGeom;
+
+    if (XdgToplevelHot* const tl = compositor.xdgToplevels().hot(vh->toplevel)) {
+        const XdgSurfaceHot* const xdg = compositor.xdgSurfaces().hot(tl->xdgSurface);
+        const bool noPendingConfigure =
+            (xdg != nullptr && xdg->configured && xdg->lastSentSerial == xdg->lastAckedSerial);
+        const bool sizeMatches = (clampedGeom.width == vh->geometry.width && clampedGeom.height == vh->geometry.height)
+            && (clampedGeom.width == tl->lastConfiguredWidth && clampedGeom.height == tl->lastConfiguredHeight)
+            && !vh->croppedLateClient && noPendingConfigure;
+        const bool resizingNeedsClear = (!target.resizing && (tl->resizing || tl->lastConfiguredResizing));
+        if (sizeMatches && !resizingNeedsClear) {
+            // Skip redundant configure for unchanged-size windows so untouched
+            // or position-only neighbors do not stall the transaction. Their
+            // position updates atomically in tryComplete.
+            entry.resizing = false;
+            entry.committed = true;
+        } else {
+            tl->resizing = target.resizing;
+            const std::uint32_t serial =
+                compositor.xdgShell().sendToplevelConfigure(vh->toplevel, clampedGeom.width, clampedGeom.height);
+            entry.configureSerial = serial;
+            entry.committed = (serial == 0);
+        }
+    } else if (vh->isXwayland) {
+        std::uint64_t syncSerial = 0;
+        const bool waitingSync =
+            compositor.beginXwaylandTransactionConfigure(target.view, clampedGeom, target.resizing, syncSerial);
+        entry.xwaylandSyncSerial = syncSerial;
+        entry.committed = !(waitingSync && syncSerial != 0);
+    } else {
+        // Synthetic headless view with no Wayland toplevel client applies immediately.
+        entry.committed = true;
+    }
+    return entry;
+}
+
 std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
                                                          std::span<const LayoutTransactionTarget> targets,
                                                          std::uint64_t nowNs, std::uint64_t timeoutNs)
@@ -195,66 +262,9 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
     transaction.entries.reserve(deduped.size());
 
     for (const LayoutTransactionTarget& target : deduped) {
-        ViewHot* const vh = compositor.views().hot(target.view);
-        if (!vh || !vh->mapped) {
-            continue;
+        if (const std::optional<LayoutTransactionEntry> entry = openEntry(compositor, target)) {
+            transaction.entries.push_back(*entry);
         }
-        if (target.targetGeometry.width <= 0 || target.targetGeometry.height <= 0) {
-            continue;
-        }
-
-        LayoutTransactionEntry entry;
-        entry.view = target.view;
-        entry.surface = vh->surface;
-        entry.toplevel = vh->toplevel;
-        entry.isXwayland = vh->isXwayland;
-        entry.resizing = target.resizing;
-        entry.placeFrame = target.placeFrame;
-        entry.output = outputOf(compositor, target);
-
-        const ViewSizeHints effectiveHints = compositor.effectiveViewSizeHints(target.view);
-        // A maximized or fullscreen window keeps the size of its output, as setViewMaximized() gives it.
-        const bool inState = compositor.isViewMaximized(target.view) || compositor.isViewFullscreen(target.view);
-        const RectI clampedGeom =
-            inState ? target.targetGeometry : clampRectToSizeHints(target.targetGeometry, effectiveHints);
-        entry.targetGeometry = clampedGeom;
-
-        vh->pendingGeometry = clampedGeom;
-
-        if (XdgToplevelHot* const tl = compositor.xdgToplevels().hot(vh->toplevel)) {
-            const XdgSurfaceHot* const xdg = compositor.xdgSurfaces().hot(tl->xdgSurface);
-            const bool noPendingConfigure =
-                (xdg != nullptr && xdg->configured && xdg->lastSentSerial == xdg->lastAckedSerial);
-            const bool sizeMatches =
-                (clampedGeom.width == vh->geometry.width && clampedGeom.height == vh->geometry.height)
-                && (clampedGeom.width == tl->lastConfiguredWidth && clampedGeom.height == tl->lastConfiguredHeight)
-                && !vh->croppedLateClient && noPendingConfigure;
-            const bool resizingNeedsClear = (!target.resizing && (tl->resizing || tl->lastConfiguredResizing));
-            if (sizeMatches && !resizingNeedsClear) {
-                // Skip redundant configure for unchanged-size windows so untouched
-                // or position-only neighbors do not stall the transaction. Their
-                // position updates atomically in tryComplete.
-                entry.resizing = false;
-                entry.committed = true;
-            } else {
-                tl->resizing = target.resizing;
-                const std::uint32_t serial =
-                    compositor.xdgShell().sendToplevelConfigure(vh->toplevel, clampedGeom.width, clampedGeom.height);
-                entry.configureSerial = serial;
-                entry.committed = (serial == 0);
-            }
-        } else if (vh->isXwayland) {
-            std::uint64_t syncSerial = 0;
-            const bool waitingSync =
-                compositor.beginXwaylandTransactionConfigure(target.view, clampedGeom, target.resizing, syncSerial);
-            entry.xwaylandSyncSerial = syncSerial;
-            entry.committed = !(waitingSync && syncSerial != 0);
-        } else {
-            // Synthetic headless view with no Wayland toplevel client applies immediately.
-            entry.committed = true;
-        }
-
-        transaction.entries.push_back(entry);
     }
 
     if (transaction.entries.empty()) {
@@ -359,6 +369,30 @@ bool LayoutTransactionManager::retarget(Compositor& compositor, ViewId view, con
         }
     }
     return true;
+}
+
+bool LayoutTransactionManager::replaceTarget(Compositor& compositor, const LayoutTransactionTarget& target,
+                                             std::uint64_t nowNs)
+{
+    if (target.targetGeometry.width <= 0 || target.targetGeometry.height <= 0) {
+        return false;
+    }
+    for (Transaction& transaction : m_transactions) {
+        for (LayoutTransactionEntry& entry : transaction.entries) {
+            if (entry.view != target.view) {
+                continue;
+            }
+            cancelEntry(compositor, entry, /*getsTarget=*/true);
+            const std::optional<LayoutTransactionEntry> next = openEntry(compositor, target);
+            if (!next) {
+                return false;
+            }
+            entry = *next;
+            transaction.deadlineNs = std::max(transaction.deadlineNs, deadlineFrom(nowNs, transaction.timeoutNs));
+            return true;
+        }
+    }
+    return false;
 }
 
 void LayoutTransactionManager::onViewDestroyed(Compositor& compositor, ViewId view)

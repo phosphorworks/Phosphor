@@ -1618,6 +1618,9 @@ void PlacementController::connectRuntimeSignals()
                          [this]() {
                              syncTabIndicatorConfigFromSettings();
                          });
+        QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorGapChanged, this, [this]() {
+            syncTabIndicatorConfigFromSettings();
+        });
         QObject::connect(settings, &PhosphorEngineRuntime::Settings::scrollingTabIndicatorWidthChanged, this, [this]() {
             syncTabIndicatorConfigFromSettings();
         });
@@ -1922,6 +1925,10 @@ void PlacementController::syncTabIndicatorConfigFromSettings()
     } else {
         cfg.barThicknessPx = widthPx;
     }
+    // The design gives the space between the indicator and the window. The setting makes it larger or smaller.
+    const std::int32_t extraGap = settings->scrollingTabIndicatorGap() - Defaults::scrollingTabIndicatorGap();
+    cfg.barGapPx = std::max(0, TabIndicatorConfig{}.barGapPx + extraGap);
+    cfg.chipGapPx = std::max(0, TabIndicatorConfig{}.chipGapPx + extraGap);
     const int radius = settings->scrollingTabIndicatorCornerRadius();
     cfg.chipRadiusPx = (radius < 0)
         ? static_cast<std::uint16_t>(cfg.chipThicknessPx / 2)
@@ -3992,11 +3999,14 @@ bool PlacementController::handleViewMoveResizeStarted(ViewId id, bool isResize, 
         const ViewHot* const vh = m_compositor->views().hot(vid);
         if (vh && m_compositor->isViewVisibleOnActiveWorkspace(vid) && vh->output == resizedOutput
             && !vh->geometry.isEmpty()) {
+            const bool inState = m_compositor->isViewMaximized(vid) || m_compositor->isViewFullscreen(vid);
+            const RectI placeFrame = m_compositor->ownFrame(vid);
+            const bool isTab = vh->tabGroup.isValid() && !inState && !placeFrame.isEmpty();
             m_preResizeViews.push_back(PreResizeView{
                 .view = vid,
-                .frame = m_compositor->viewFrameGeometry(vid),
-                .placeFrame = m_compositor->placeFrame(vid, m_compositor->ownGeometry(vid)),
-                .inState = m_compositor->isViewMaximized(vid) || m_compositor->isViewFullscreen(vid),
+                .frame = isTab ? placeFrame : m_compositor->viewFrameGeometry(vid),
+                .placeFrame = placeFrame,
+                .inState = inState,
             });
         }
     }

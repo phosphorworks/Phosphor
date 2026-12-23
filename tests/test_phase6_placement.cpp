@@ -1018,6 +1018,103 @@ struct StateFixture
     static constexpr RectI kNormal{100, 100, 400, 300};
 };
 
+/// Two windows at @p place in one group with chips above them, and the first one shows.
+struct ChipFixture : StateFixture
+{
+    TestToplevel first;
+    TestToplevel second;
+    ViewId a;
+    ViewId b;
+    TabGroupId group;
+
+    static TabIndicatorConfig chips()
+    {
+        TabIndicatorConfig config;
+        config.style = TabIndicatorStyle::Chips;
+        config.edge = TabIndicatorEdge::Top;
+        return config;
+    }
+    bool open(const RectI& place)
+    {
+        if (!init()) {
+            return false;
+        }
+        comp.setTabIndicatorConfig(chips());
+        if (!first.create(client, comp, "app.first", "First", place.width, place.height)) {
+            return false;
+        }
+        a = comp.stackingOrder().back();
+        if (!second.create(client, comp, "app.second", "Second", place.width, place.height)) {
+            return false;
+        }
+        b = comp.stackingOrder().back();
+        const bool placed = comp.setViewGeometry(a, place) && comp.setViewGeometry(b, place);
+        client.pump(comp);
+        return placed && join();
+    }
+    /// A window of 400 x 300 with chips, whose client keeps a minimum height and drew it in the group.
+    bool openWithMinimum(int minimum)
+    {
+        if (!init()) {
+            return false;
+        }
+        comp.setTabIndicatorConfig(chips());
+        if (!first.create(client, comp, "app.first", "First", 400, 300, [minimum](xdg_toplevel* toplevel) {
+                xdg_toplevel_set_min_size(toplevel, 400, minimum);
+            })) {
+            return false;
+        }
+        a = comp.stackingOrder().back();
+        if (!second.create(client, comp, "app.second", "Second", 400, 300)) {
+            return false;
+        }
+        b = comp.stackingOrder().back();
+        const RectI place{200, 100, 400, 300};
+        const bool placed = comp.setViewGeometry(a, place) && comp.setViewGeometry(b, place);
+        client.pump(comp);
+        return placed && join()
+            && first.commitSize(client, comp, 400, std::max(265, minimum), first.lastConfigureSerial);
+    }
+    /// The place that the window has without its group.
+    RectI ownPlace()
+    {
+        return comp.placeWithoutTabs(a, content(a));
+    }
+    RectI endGroup()
+    {
+        (void)comp.removeViewFromTabGroup(b);
+        client.pump(comp);
+        return content(a);
+    }
+    bool join()
+    {
+        group = comp.createTabGroup(a);
+        const bool joined = comp.addViewToTabGroup(group, b);
+        client.pump(comp);
+        return joined;
+    }
+    RectI content(ViewId view) const
+    {
+        return comp.views().hot(view)->geometry;
+    }
+    /// The middle of a chip.
+    QPointF chip(std::size_t index) const
+    {
+        RectI bar;
+        std::vector<RectI> segments;
+        if (!comp.computeTabIndicatorLayout(group, bar, segments) || index >= segments.size()) {
+            return {-1.0, -1.0};
+        }
+        const RectI& at = segments[index];
+        return {at.x + at.width / 2.0, at.y + at.height / 2.0};
+    }
+    void press(QPointF at, std::uint32_t button)
+    {
+        comp.injectPointerMotionAbsolute(1, at.x(), at.y());
+        comp.injectPointerButton(2, button, true);
+    }
+};
+
 /// One output with the runtime on it, and up to three clients windows that answer each configure.
 struct ModeFixture
 {
@@ -1026,6 +1123,7 @@ struct ModeFixture
     std::unique_ptr<PlacementController> placement;
     TestClient client;
     std::array<TestToplevel, 5> windows;
+    std::int32_t step = 1; ///< Each client rounds its size down to this step, as a terminal does
 
     ~ModeFixture()
     {
@@ -1072,7 +1170,7 @@ struct ModeFixture
                 }
                 const std::int32_t cw = w.lastConfigureWidth > 0 ? w.lastConfigureWidth : w.shmBuf.width;
                 const std::int32_t ch = w.lastConfigureHeight > 0 ? w.lastConfigureHeight : w.shmBuf.height;
-                if (!w.commitSize(client, comp, cw, ch, w.lastConfigureSerial)) {
+                if (!w.commitSize(client, comp, cw - cw % step, ch - ch % step, w.lastConfigureSerial)) {
                     return false;
                 }
                 committed = true;
@@ -4044,7 +4142,8 @@ private Q_SLOTS:
         f.client.pump(f.comp);
         QCOMPARE(f.comp.views().hot(secondTab)->output, stays ? ownOutput : back);
         const RectI place = third ? onThird : stays ? onFirst : there || waits ? onSecond : elsewhere;
-        QCOMPARE(f.comp.views().hot(secondTab)->geometry, place);
+        // A tab that joins shares the frame of the window, with the gap of the indicator in it.
+        QCOMPARE(joins ? f.comp.viewFrameGeometry(secondTab) : f.comp.views().hot(secondTab)->geometry, place);
     }
 
     void testOnlyOutputsThatAreOffLeft_data()
@@ -9802,6 +9901,1001 @@ private Q_SLOTS:
                  2);
     }
 
+    static bool isInside(const RectI& inner, const RectI& outer)
+    {
+        return inner.x >= outer.x && inner.y >= outer.y && inner.right64() <= outer.right64()
+            && inner.bottom64() <= outer.bottom64();
+    }
+
+    /// The indicator of a group is in a gap beside the window. The frame of the group stays, and the window gives the
+    /// room, also when it is maximized, on another output, or when another tab shows.
+    void testTabIndicatorHasAGapBesideTheWindow_data()
+    {
+        QTest::addColumn<bool>("chips");
+        QTest::addColumn<bool>("maximized");
+        QTest::addColumn<bool>("onSecondOutput");
+        QTest::newRow("bar") << false << false << false;
+        QTest::newRow("chips") << true << false << false;
+        QTest::newRow("bar, maximized") << false << true << false;
+        QTest::newRow("chips, maximized") << true << true << false;
+        QTest::newRow("chips, second output") << true << false << true;
+        QTest::newRow("chips, maximized on the second output") << true << true << true;
+    }
+    void testTabIndicatorHasAGapBesideTheWindow()
+    {
+        QFETCH(bool, chips);
+        QFETCH(bool, maximized);
+        QFETCH(bool, onSecondOutput);
+        StateFixture f;
+        QVERIFY(f.init());
+        TabIndicatorConfig config;
+        config.style = chips ? TabIndicatorStyle::Chips : TabIndicatorStyle::Bar;
+        config.edge = chips ? TabIndicatorEdge::Top : TabIndicatorEdge::Left;
+        f.comp.setTabIndicatorConfig(config);
+        const std::int32_t left = chips ? 0 : 18;
+        const std::int32_t top = chips ? 35 : 0;
+        const RectI place{onSecondOutput ? 1500 : 200, 100, 400, 300};
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        const ViewId a = f.comp.stackingOrder().back();
+        QVERIFY(second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        const ViewId b = f.comp.stackingOrder().back();
+        for (const ViewId tab : {a, b}) {
+            QVERIFY(f.comp.setViewGeometry(tab, place));
+        }
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(a, true));
+        }
+        f.client.pump(f.comp);
+        const RectI frame = f.comp.views().hot(a)->geometry;
+        QCOMPARE(frame == place, !maximized);
+
+        const auto hasGap = [&](TabGroupId group, ViewId shown, const RectI& around) {
+            RectI bar;
+            std::vector<RectI> segments;
+            QCOMPARE(f.comp.viewFrameGeometry(shown), around);
+            const RectI content = f.comp.views().hot(shown)->geometry;
+            QCOMPARE(content, (RectI{around.x + left, around.y + top, around.width - left, around.height - top}));
+            QVERIFY(f.comp.computeTabIndicatorLayout(group, bar, segments));
+            QVERIFY(isInside(bar, around));
+            QVERIFY(isInside(bar, f.comp.viewDamageBounds(shown, content)));
+            QVERIFY(!bar.intersects(content));
+            QCOMPARE(chips ? bar.y - around.y : bar.x - around.x, 2);
+            QCOMPARE(chips ? content.y - bar.bottom64() : content.x - bar.right64(), chips ? 5 : 12);
+        };
+        const TabGroupId group = f.comp.createTabGroup(a);
+        QCOMPARE(f.comp.views().hot(a)->geometry, frame);
+        QVERIFY(f.comp.addViewToTabGroup(group, b));
+        f.client.pump(f.comp);
+        hasGap(group, a, frame);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, b));
+        f.client.pump(f.comp);
+        hasGap(group, b, place);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(f.comp.activateTabInGroup(group, a));
+        f.client.pump(f.comp);
+        hasGap(group, a, frame);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // A fullscreen tab has the whole output and no indicator. It returns to the gap.
+        const RectI output = f.comp.outputs().hot(f.comp.views().hot(a)->output)->logicalGeometry;
+        QVERIFY(f.comp.setViewFullscreen(a, true));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(a)->geometry, output);
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(!f.comp.computeTabIndicatorLayout(group, bar, segments));
+        QVERIFY(f.comp.setViewFullscreen(a, false));
+        f.client.pump(f.comp);
+        hasGap(group, a, frame);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // No indicator, no gap.
+        config.enabled = false;
+        f.comp.setTabIndicatorConfig(config);
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(a)->geometry, frame);
+        config.enabled = true;
+        f.comp.setTabIndicatorConfig(config);
+        f.client.pump(f.comp);
+        hasGap(group, a, frame);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // The group ends. The window has its whole frame again, also in the place that it returns to.
+        QVERIFY(f.comp.removeViewFromTabGroup(b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(b)->geometry, place);
+        QCOMPARE(f.comp.views().hot(a)->geometry, frame);
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(a, false));
+            f.client.pump(f.comp);
+            QCOMPARE(f.comp.views().hot(a)->geometry, place);
+        }
+    }
+
+    /// The group starts and ends while a tab is fullscreen. The place that the tab returns to follows.
+    void testFullscreenTabReturnsToThePlaceOfNow()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        const RectI place{200, 100, 400, 300};
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        const ViewId a = f.comp.stackingOrder().back();
+        QVERIFY(second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        const ViewId b = f.comp.stackingOrder().back();
+        for (const ViewId tab : {a, b}) {
+            QVERIFY(f.comp.setViewGeometry(tab, place));
+        }
+        QVERIFY(f.comp.setViewFullscreen(a, true));
+        f.client.pump(f.comp);
+        const TabGroupId group = f.comp.createTabGroup(a);
+        QVERIFY(f.comp.addViewToTabGroup(group, b));
+        QVERIFY(f.comp.setViewFullscreen(a, false));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(a)->geometry, (RectI{218, 100, 382, 300}));
+        QVERIFY(f.comp.setViewFullscreen(a, true));
+        f.client.pump(f.comp);
+        QVERIFY(f.comp.removeViewFromTabGroup(b));
+        QVERIFY(f.comp.setViewFullscreen(a, false));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(a)->geometry, place);
+    }
+
+    /// A tab that leaves its group by a drag has the whole size of the group each time.
+    void testTabDraggedOutHasItsWholeSize()
+    {
+        ChipFixture f;
+        const RectI place{200, 100, 400, 300};
+        QVERIFY(f.open(place));
+        for (int round = 0; round < 3; ++round) {
+            QCOMPARE(f.content(f.a), (RectI{200, 135, 400, 265}));
+            const QPointF chip = f.chip(1);
+            f.press(chip, BTN_LEFT);
+            f.comp.injectPointerMotionAbsolute(3, chip.x() + 200, chip.y() + 200);
+            QVERIFY(!f.comp.views().hot(f.b)->tabGroup.isValid());
+            f.comp.injectPointerButton(4, BTN_LEFT, false);
+            f.client.pump(f.comp);
+            QCOMPARE(f.content(f.b).width, place.width);
+            QCOMPARE(f.content(f.b).height, place.height);
+            QCOMPARE(f.content(f.a), place);
+            QVERIFY(f.join());
+        }
+    }
+
+    /// A hidden tab keeps its frame when the settings of the indicator change.
+    void testHiddenTabFollowsTheIndicatorSettings()
+    {
+        ChipFixture f;
+        const RectI place{200, 100, 400, 300};
+        QVERIFY(f.open(place));
+        TabIndicatorConfig wide = ChipFixture::chips();
+        wide.chipGapPx += 10;
+        f.comp.setTabIndicatorConfig(wide);
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 145, 400, 255}));
+        QCOMPARE(f.content(f.b), (RectI{200, 145, 400, 255}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.b), place);
+        QCOMPARE(f.content(f.a), place);
+    }
+
+    /// The indicator is a part of the window that shows. A window behind the gap gets no focus and no press.
+    void testPointerOverTheIndicatorIsOverItsWindow()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        TestToplevel behind;
+        QVERIFY(behind.create(f.client, f.comp, "app.behind", "Behind", 700, 500));
+        const ViewId back = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewGeometry(back, RectI{100, 60, 700, 500}));
+        f.client.pump(f.comp);
+        f.comp.raiseView(f.a);
+        f.comp.focusView(f.a);
+        const SurfaceId backSurface = f.comp.views().hot(back)->surface;
+
+        f.comp.injectPointerMotionAbsolute(1, 150, 300);
+        QCOMPARE(f.comp.input().pointerFocus(), backSurface);
+        f.comp.setFocusPolicy(FocusPolicy::FollowMouse);
+        const QPointF chip = f.chip(1);
+        f.comp.injectPointerMotionAbsolute(2, chip.x(), chip.y());
+        QVERIFY(!f.comp.input().pointerFocus().isValid());
+        QCOMPARE(f.comp.activeView(), f.a);
+        f.comp.setFocusPolicy(FocusPolicy::Click);
+        for (const std::uint32_t button : {BTN_RIGHT, BTN_MIDDLE}) {
+            f.press(chip, button);
+            f.comp.injectPointerButton(3, button, false);
+            QCOMPARE(f.comp.activeView(), f.a);
+            QCOMPARE(f.comp.stackingOrder().back(), f.a);
+            QCOMPARE(f.content(f.a).height, 265);
+        }
+
+        // Also when the window behind has its title bar there.
+        f.comp.setViewServerDecorations(back, true);
+        const std::int32_t titleBar = f.comp.decorationStyle().resolvedTitleBarHeight();
+        QVERIFY(titleBar > 0);
+        QVERIFY(f.comp.setViewGeometry(back, RectI{100, static_cast<std::int32_t>(chip.y()) + titleBar / 2, 700, 400}));
+        f.client.pump(f.comp);
+        f.press(chip, BTN_LEFT);
+        f.comp.injectPointerButton(3, BTN_LEFT, false);
+        QCOMPARE(f.comp.activeView(), f.b);
+
+        // The space between two chips is a part of the indicator.
+        QVERIFY(f.comp.activateTabInGroup(f.group, f.a));
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(f.comp.computeTabIndicatorLayout(f.group, bar, segments));
+        QVERIFY(segments[1].x - segments[0].right64() > 1);
+        f.press(QPointF(segments[0].right64() + 1, chip.y()), BTN_LEFT);
+        f.comp.injectPointerButton(3, BTN_LEFT, false);
+        QCOMPARE(f.comp.activeView(), f.a);
+
+        // The tap of a pen shows the tab.
+        const RectI outputs = f.firstArea;
+        f.comp.injectTabletToolProximity(1, 1, true, chip.x() / outputs.width, chip.y() / outputs.height, 4);
+        f.comp.injectPointerMotionAbsolute(4, chip.x(), chip.y());
+        f.comp.injectTabletToolTip(1, true, 5);
+        f.comp.injectTabletToolTip(1, false, 6);
+        QCOMPARE(f.comp.activeView(), f.b);
+
+        // The window behind has tabs in its title bar at the same point. The chip above gets the press.
+        TestToplevel hidden;
+        QVERIFY(hidden.create(f.client, f.comp, "app.hidden", "Hidden", 700, 400));
+        const ViewId hiddenView = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(hiddenView, true);
+        const TabGroupId lower = f.comp.createTabGroup(back);
+        QVERIFY(f.comp.addViewToTabGroup(lower, hiddenView));
+        f.client.pump(f.comp);
+        f.comp.raiseView(f.b);
+        f.comp.focusView(f.b);
+        TabGroupId hitGroup;
+        ViewId hitTab;
+        for (const std::size_t index : {0, 1}) {
+            const QPointF at = f.chip(index);
+            QVERIFY(f.comp.hitTestTabIndicator(at.x(), at.y(), hitGroup, hitTab));
+            QCOMPARE(hitGroup, f.group);
+            QCOMPARE(hitTab, index == 0 ? f.a : f.b);
+        }
+        QVERIFY(f.comp.removeViewFromTabGroup(hiddenView));
+        hidden.destroy();
+        f.client.pump(f.comp);
+
+        // A window above the group covers the indicator.
+        f.comp.raiseView(back);
+        f.comp.focusView(back);
+        f.press(f.chip(0), BTN_LEFT);
+        f.comp.injectPointerButton(3, BTN_LEFT, false);
+        QCOMPARE(f.comp.activeView(), back);
+    }
+
+    /// A window with a border and no title bar has a band for the resize around it, and the chips are above that band.
+    void testChipIsAboveTheResizeBorder()
+    {
+        ChipFixture f;
+        QVERIFY(f.init());
+        DecorationStyle style = f.comp.decorationStyle();
+        style.titleBarHeight = 0;
+        f.comp.setDecorationStyle(style);
+        WindowBehaviorConfig behavior = f.comp.windowBehaviorConfig();
+        behavior.resizeBorderPx = 16;
+        f.comp.setWindowBehaviorConfig(behavior);
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        QVERIFY(f.first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        f.a = f.comp.stackingOrder().back();
+        QVERIFY(f.second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        f.b = f.comp.stackingOrder().back();
+        for (const ViewId tab : {f.a, f.b}) {
+            f.comp.setViewServerDecorations(tab, true);
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{200, 100, 400, 300}));
+        }
+        f.client.pump(f.comp);
+        QVERIFY(f.join());
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(f.comp.computeTabIndicatorLayout(f.group, bar, segments));
+        const QPointF low(segments[1].x + 20.0, segments[1].bottom() - 1.0);
+        ViewId decorated;
+        QCOMPARE(f.comp.hitTestDecoration(low.x(), low.y(), decorated), DecorationHitPart::ResizeTop);
+        f.press(low, BTN_LEFT);
+        f.comp.injectPointerButton(3, BTN_LEFT, false);
+        QCOMPARE(f.comp.activeView(), f.b);
+        // The rest of the band still resizes.
+        QVERIFY(f.comp.beginInteractiveResize(f.b, XDG_TOPLEVEL_RESIZE_EDGE_TOP));
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+    }
+
+    /// The other tab closes while the pointer moves or resizes the window that shows. The frame does not jump.
+    void testGroupEndsDuringAGrab_data()
+    {
+        QTest::addColumn<bool>("resize");
+        QTest::newRow("move") << false;
+        QTest::newRow("resize") << true;
+    }
+    void testGroupEndsDuringAGrab()
+    {
+        QFETCH(bool, resize);
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        f.comp.injectPointerMotionAbsolute(1, 590, 390);
+        QVERIFY(resize ? f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT)
+                       : f.comp.beginInteractiveMove(f.a));
+        f.comp.injectPointerMotionAbsolute(2, 610, 390);
+        f.client.pump(f.comp);
+        f.second.destroy();
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(f.a)->tabGroup.isValid());
+        f.comp.injectPointerMotionAbsolute(3, 630, 390);
+        f.client.pump(f.comp);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), resize ? (RectI{200, 100, 440, 300}) : (RectI{240, 100, 400, 300}));
+    }
+
+    /// A window gets a tab while a resize waits for its client. The rest of the resize keeps the frame of the group.
+    void testGroupStartsDuringAResize()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, f.first.lastConfigureSerial));
+        f.comp.injectPointerMotionAbsolute(1, 590, 390);
+        QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
+        f.comp.injectPointerMotionAbsolute(2, 610, 390);
+        QVERIFY(f.comp.layoutTransactions().entryFor(f.a) != nullptr);
+        QVERIFY(f.join());
+        QCOMPARE(f.comp.layoutTransactions().entryFor(f.a)->targetGeometry, (RectI{200, 135, 420, 265}));
+        f.comp.injectPointerMotionAbsolute(3, 630, 390);
+        f.client.pump(f.comp);
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        QCOMPARE(f.comp.viewFrameGeometry(f.a), (RectI{200, 100, 440, 300}));
+    }
+
+    /// A client that keeps its minimum size does not grow each time that its window gets and loses a tab.
+    /// A client with steps for its size, as a terminal has, does not shrink either.
+    void testClientSizeStaysOverEachGroup_data()
+    {
+        QTest::addColumn<int>("minimum");
+        QTest::addColumn<int>("step");
+        QTest::addColumn<QString>("oldFrame");
+        for (const char* const oldFrame : {"none", "before the acknowledgement", "with the acknowledgement"}) {
+            QTest::addRow("a minimum size, old frame: %s", oldFrame) << 300 << 1 << QString::fromLatin1(oldFrame);
+            QTest::addRow("steps, old frame: %s", oldFrame) << 1 << 20 << QString::fromLatin1(oldFrame);
+        }
+    }
+    void testClientSizeStaysOverEachGroup()
+    {
+        QFETCH(int, minimum);
+        QFETCH(int, step);
+        QFETCH(QString, oldFrame);
+        ChipFixture f;
+        QVERIFY(f.init());
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        QVERIFY(f.first.create(f.client, f.comp, "app.first", "First", 400, 300, [minimum](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_min_size(toplevel, 400, minimum);
+        }));
+        f.a = f.comp.stackingOrder().back();
+        QVERIFY(f.second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        f.b = f.comp.stackingOrder().back();
+        for (const ViewId tab : {f.a, f.b}) {
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{200, 100, 400, 300}));
+        }
+        f.client.pump(f.comp);
+        int drawn = 300;
+        const auto answer = [&] {
+            const int height = std::max(f.first.lastConfigureHeight, minimum);
+            // The client can draw one more frame of its old size first.
+            const std::uint32_t serial = oldFrame.startsWith(QStringLiteral("with")) ? f.first.lastConfigureSerial : 0;
+            if (oldFrame != QStringLiteral("none") && !f.first.commitSize(f.client, f.comp, 400, drawn, serial)) {
+                return false;
+            }
+            drawn = height - height % step;
+            return f.first.commitSize(f.client, f.comp, 400, height - height % step, f.first.lastConfigureSerial);
+        };
+        for (int round = 0; round < 3; ++round) {
+            QVERIFY(f.join());
+            QVERIFY(answer());
+            QCOMPARE(f.content(f.a), (RectI{200, 135, 400, step > 1 ? 260 : 300}));
+            // Also the place that a session keeps.
+            QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, 300}));
+            QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+            f.client.pump(f.comp);
+            QVERIFY(answer());
+            QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 300}));
+        }
+        // A new width that the client chooses leaves the height of the group.
+        QVERIFY(f.join());
+        QVERIFY(answer());
+        QVERIFY(f.first.commitSize(f.client, f.comp, 500, drawn, 0));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.first.lastConfigureHeight, 300);
+        QCOMPARE(f.first.lastConfigureWidth, 500);
+    }
+
+    /// The client keeps its minimum size in the group, and then changes this minimum. The frame of the group stays
+    /// until the client changes its size. A size that it chooses stays when the group ends.
+    void testMinimumChangesInAGroup_data()
+    {
+        QTest::addColumn<int>("minimum");
+        QTest::addColumn<bool>("minimumFirst");
+        QTest::addColumn<int>("height");
+        QTest::addColumn<int>("place");
+        QTest::newRow("smaller, in one commit") << 100 << false << 200 << 235;
+        QTest::newRow("smaller, one commit later") << 100 << true << 200 << 235;
+        QTest::newRow("larger, in one commit") << 400 << false << 400 << 435;
+        QTest::newRow("the size stays") << 100 << true << 300 << 300;
+    }
+    void testMinimumChangesInAGroup()
+    {
+        QFETCH(int, minimum);
+        QFETCH(bool, minimumFirst);
+        QFETCH(int, height);
+        QFETCH(int, place);
+        ChipFixture f;
+        QVERIFY(f.init());
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        QVERIFY(f.first.create(f.client, f.comp, "app.first", "First", 400, 300, [](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_min_size(toplevel, 400, 300);
+        }));
+        f.a = f.comp.stackingOrder().back();
+        QVERIFY(f.second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        f.b = f.comp.stackingOrder().back();
+        for (const ViewId tab : {f.a, f.b}) {
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{200, 100, 400, 300}));
+        }
+        f.client.pump(f.comp);
+        QVERIFY(f.join());
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, f.first.lastConfigureSerial));
+        xdg_toplevel_set_min_size(f.first.toplevel, 400, minimum);
+        if (minimumFirst) {
+            QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, 0));
+        }
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, height, 0));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, place}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, place}));
+    }
+
+    /// A client with steps for its size keeps the frame of its group when the user moves or maximizes the window.
+    void testStepsStayOverAMoveAndAMaximize_data()
+    {
+        QTest::addColumn<bool>("maximize");
+        QTest::newRow("move") << false;
+        QTest::newRow("maximize") << true;
+    }
+    void testStepsStayOverAMoveAndAMaximize()
+    {
+        QFETCH(bool, maximize);
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 260, f.first.lastConfigureSerial));
+        if (maximize) {
+            f.comp.setViewMaximized(f.a, true);
+            f.client.pump(f.comp);
+            const int width = f.first.lastConfigureWidth;
+            const int height = f.first.lastConfigureHeight;
+            QVERIFY(width > 400);
+            QVERIFY(f.first.commitSize(f.client, f.comp, width, height, f.first.lastConfigureSerial));
+            f.comp.setViewMaximized(f.a, false);
+            f.client.pump(f.comp);
+            // The client draws one more frame of the old area with the acknowledgement.
+            QVERIFY(f.first.commitSize(f.client, f.comp, width, height, f.first.lastConfigureSerial));
+            QVERIFY(f.first.commitSize(f.client, f.comp, 400, 260, 0));
+        } else {
+            f.comp.injectPointerMotionAbsolute(1, 400, 200);
+            QVERIFY(f.comp.beginInteractiveMove(f.a));
+            f.comp.injectPointerMotionAbsolute(2, 440, 200);
+            f.comp.endInteractiveGrab(/*cancelled=*/false);
+            f.client.pump(f.comp);
+        }
+        const int x = maximize ? 200 : 240;
+        QCOMPARE(f.content(f.a), (RectI{x, 135, 400, 260}));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{x, 100, 400, 300}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{x, 100, 400, 300}));
+    }
+
+    /// The client refuses the smaller size of the group and names no minimum. It chooses another size later.
+    void testClientRefusesTheSizeOfAGroup()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, f.first.lastConfigureSerial));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, 0));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, 300}));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 200, 0));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, 235}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 235}));
+    }
+
+    /// The user gives a tab a new size, and its client goes back to its minimum. The old frame of the group is gone.
+    /// A resize that the user cancels brings the old frame back.
+    void testGroupTakesTheSizeOfAResize_data()
+    {
+        QTest::addColumn<bool>("cancelled");
+        QTest::newRow("resized") << false;
+        QTest::newRow("cancelled") << true;
+    }
+    void testGroupTakesTheSizeOfAResize()
+    {
+        QFETCH(bool, cancelled);
+        ChipFixture f;
+        QVERIFY(f.init());
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        QVERIFY(f.first.create(f.client, f.comp, "app.first", "First", 400, 300, [](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_min_size(toplevel, 400, 300);
+        }));
+        f.a = f.comp.stackingOrder().back();
+        QVERIFY(f.second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        f.b = f.comp.stackingOrder().back();
+        for (const ViewId tab : {f.a, f.b}) {
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{200, 100, 400, 300}));
+        }
+        f.client.pump(f.comp);
+        QVERIFY(f.join());
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, f.first.lastConfigureSerial));
+        f.comp.injectPointerMotionAbsolute(1, 400, 390);
+        QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM));
+        f.comp.injectPointerMotionAbsolute(2, 400, 590);
+        f.client.pump(f.comp);
+        QCOMPARE(f.first.lastConfigureHeight, 500);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 500, f.first.lastConfigureSerial));
+        f.comp.endInteractiveGrab(cancelled);
+        f.client.pump(f.comp);
+        QCOMPARE(f.first.lastConfigureHeight, cancelled ? 300 : 500);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, cancelled ? 300 : 500, f.first.lastConfigureSerial));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, cancelled ? 300 : 535}));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, 0));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, cancelled ? 300 : 335}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, cancelled ? 300 : 335}));
+    }
+
+    /// A layout gives the group a smaller frame than the minimum of the client. The frame of the layout counts, and not
+    /// the target with the minimum in it, also while the layout waits.
+    void testGroupHasTheFrameOfItsLayout()
+    {
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(300));
+        const LayoutTransactionTarget large{.view = f.a,
+                                            .targetGeometry = {200, 135, 400, 465},
+                                            .placeFrame = {200, 100, 400, 500}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&large, 1)) != 0);
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 465, f.first.lastConfigureSerial));
+        QCOMPARE(f.ownPlace(), (RectI{200, 100, 400, 500}));
+        const LayoutTransactionTarget small{.view = f.a,
+                                            .targetGeometry = {200, 135, 400, 265},
+                                            .placeFrame = {200, 100, 400, 300}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&small, 1)) != 0);
+        f.client.pump(f.comp);
+        QCOMPARE(f.first.lastConfigureHeight, 300);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, f.first.lastConfigureSerial));
+        QCOMPARE(f.ownPlace(), (RectI{200, 100, 400, 300}));
+        QCOMPARE(f.comp.ownFrame(f.a), (RectI{200, 100, 400, 300}));
+        QCOMPARE(f.endGroup(), (RectI{200, 100, 400, 300}));
+    }
+
+    /// A tab gets a title bar while it is in a group. Its content stays, and the next frame has the title bar too.
+    void testDecorationsOfATabCanChange()
+    {
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(100));
+        f.comp.setViewServerDecorations(f.a, true);
+        f.client.pump(f.comp);
+        const RectI content = f.content(f.a);
+        const RectI frame = f.comp.viewFrameGeometry(f.a);
+        QVERIFY(frame.height > content.height);
+        DecorationStyle style = f.comp.decorationStyle();
+        style.titleBarHeight += 30;
+        f.comp.setDecorationStyle(style);
+        f.client.pump(f.comp);
+        const RectI own = f.comp.ownFrame(f.a);
+        QCOMPARE(own.height - f.comp.placeFrame(f.a, f.content(f.a)).height, 35);
+        QCOMPARE(f.comp.viewFrameGeometry(f.a).height, frame.height + 30);
+    }
+
+    /// The group ends during a resize that the user cancels, or its indicator moves to another edge. The window has its
+    /// size from before the resize, also when its client drew another size than the one asked for.
+    void testCancelledResizeAfterTheGroupEnds_data()
+    {
+        QTest::addColumn<int>("minimum");
+        QTest::newRow("no minimum") << 100;
+        QTest::newRow("minimum") << 300;
+    }
+    void testCancelledResizeAfterTheGroupEnds()
+    {
+        QFETCH(int, minimum);
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(minimum));
+        f.comp.injectPointerMotionAbsolute(1, 400, 390);
+        QVERIFY(f.comp.beginInteractiveResize(f.a, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM));
+        f.comp.injectPointerMotionAbsolute(2, 400, 555);
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, f.first.lastConfigureHeight, f.first.lastConfigureSerial));
+        f.second.destroy();
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(f.a)->tabGroup.isValid());
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 300}));
+    }
+
+    /// The client draws one more frame of its old size, and the window becomes maximized or fullscreen before the
+    /// answer. The place that it returns to is the one asked for.
+    void testStateBeforeTheAnswerOfATab_data()
+    {
+        QTest::addColumn<bool>("fullscreen");
+        QTest::newRow("maximized") << false;
+        QTest::newRow("fullscreen") << true;
+    }
+    void testStateBeforeTheAnswerOfATab()
+    {
+        QFETCH(bool, fullscreen);
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, 0));
+        const auto setState = [&](bool on) {
+            fullscreen ? f.comp.setViewFullscreen(f.a, on) : f.comp.setViewMaximized(f.a, on);
+            f.client.pump(f.comp);
+        };
+        setState(true);
+        setState(false);
+        QCOMPARE(f.first.lastConfigureHeight, 265);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 265, f.first.lastConfigureSerial));
+        QCOMPARE(f.ownPlace(), (RectI{200, 100, 400, 300}));
+        QCOMPARE(f.endGroup(), (RectI{200, 100, 400, 300}));
+    }
+
+    /// The compositor moves a tab and asks for no size. The next size is the choice of the client, also in a commit
+    /// that acknowledges something else.
+    void testMovedTabGivesNoAnswer()
+    {
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(100));
+        QVERIFY(f.comp.setViewGeometry(f.a, RectI{250, 135, 400, 265}));
+        f.comp.focusView(f.b);
+        f.client.pump(f.comp);
+        f.comp.focusView(f.a);
+        f.client.pump(f.comp);
+        QVERIFY(f.first.lastConfigureSerial != f.first.lastAckedConfigureSerial);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 200, f.first.lastConfigureSerial));
+        QCOMPARE(f.ownPlace(), (RectI{250, 100, 400, 235}));
+    }
+
+    /// The output of a group goes away, the group ends, and the output comes back. The window has its own size there.
+    void testGroupEndsWhileItsOutputIsAway()
+    {
+        ChipFixture f;
+        QVERIFY(f.openWithMinimum(300));
+        QVERIFY(f.comp.moveViewToOutput(f.a, f.secondOutputId));
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, f.first.lastConfigureSerial));
+        QCOMPARE(f.ownPlace().height, 300);
+        QVERIFY(f.comp.removeOutput(f.secondOutputId));
+        f.client.pump(f.comp);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 300, f.first.lastConfigureSerial));
+        QCOMPARE(f.endGroup().height, 300);
+        const OutputId back = f.comp.addOutput(StateFixture::secondSpec());
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(f.a)->output, back);
+        QCOMPARE(f.content(f.a).height, 300);
+    }
+
+    /// An X11 client takes the size of the group, or it asks for its old size again. Only another size is its choice.
+    void testX11ClientInAGroup()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        const RectI place{200, 100, 400, 300};
+        const ViewId a = f.comp.createXwaylandView(SurfaceId{}, place, "First", "org.test.a", ViewSizeHints{});
+        const ViewId b = f.comp.createXwaylandView(SurfaceId{}, place, "Second", "org.test.b", ViewSizeHints{});
+        for (const ViewId view : {a, b}) {
+            f.comp.setViewServerDecorations(view, false);
+            f.comp.setXwaylandViewMapped(view, true);
+            QVERIFY(f.comp.setViewGeometry(view, place));
+        }
+        QVERIFY(f.comp.addViewToTabGroup(f.comp.createTabGroup(a), b));
+        const RectI content = f.comp.views().hot(a)->geometry;
+        QCOMPARE(content, (RectI{200, 135, 400, 265}));
+        const auto size = [&](int height) {
+            f.comp.updateXwaylandViewGeometryFromClient(a, RectI{200, 135, 400, height});
+            return f.comp.placeWithoutTabs(a, f.comp.views().hot(a)->geometry).height;
+        };
+        QCOMPARE(size(265), 300);
+        QCOMPARE(size(300), 300);
+        QCOMPARE(size(200), 235);
+        QCOMPARE(size(300), 335);
+    }
+
+    /// An X11 window takes each size that it gets. A tab with a minimum keeps it when it shows again and when the group
+    /// ends, and the other tab has the size of the layout.
+    void testX11TabKeepsItsMinimum()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        const RectI place{200, 100, 400, 500};
+        ViewSizeHints hints;
+        hints.minHeight = 400;
+        const ViewId a = f.comp.createXwaylandView(SurfaceId{}, place, "First", "org.test.a", hints);
+        const ViewId b = f.comp.createXwaylandView(SurfaceId{}, place, "Second", "org.test.b", ViewSizeHints{});
+        for (const ViewId view : {a, b}) {
+            f.comp.setViewServerDecorations(view, false);
+            f.comp.setXwaylandViewMapped(view, true);
+            QVERIFY(f.comp.setViewGeometry(view, place));
+        }
+        const TabGroupId group = f.comp.createTabGroup(a);
+        QVERIFY(f.comp.addViewToTabGroup(group, b));
+        const LayoutTransactionTarget small{.view = a,
+                                            .targetGeometry = {200, 135, 400, 265},
+                                            .placeFrame = {200, 100, 400, 300}};
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&small, 1)) != 0);
+        QVERIFY(!f.comp.layoutTransactions().hasActiveTransaction());
+        const auto height = [&](ViewId view) {
+            return f.comp.views().hot(view)->geometry.height;
+        };
+        QCOMPARE(height(a), 400);
+        QVERIFY(f.comp.activateTabInGroup(group, b));
+        QCOMPARE(height(b), 265);
+        QVERIFY(f.comp.activateTabInGroup(group, a));
+        QCOMPARE(height(a), 400);
+        QCOMPARE(f.comp.ownFrame(a).height, 300);
+        // The first size that the client chooses after the layout is its own, and it needs no notify before it.
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&small, 1)) != 0);
+        f.comp.updateXwaylandViewGeometryFromClient(a, RectI{200, 135, 400, 600});
+        QCOMPARE(f.comp.ownFrame(a).height, 635);
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&small, 1)) != 0);
+        QVERIFY(f.comp.removeViewFromTabGroup(b));
+        QCOMPARE(height(a), 400);
+        QCOMPARE(height(b), 300);
+    }
+
+    /// The client draws one more frame of its old size, and the user presses the border and moves nothing. The size
+    /// that the compositor asked for stays.
+    void testPressOnTheBorderKeepsTheRequest()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel window;
+        QVERIFY(window.create(f.client, f.comp, "app.press", "Press", 400, 300));
+        const ViewId view = f.onlyViewId();
+        QVERIFY(f.comp.setViewGeometry(view, RectI{200, 100, 600, 400}));
+        f.client.pump(f.comp);
+        QVERIFY(window.commitSize(f.client, f.comp, 400, 300, 0));
+        f.comp.injectPointerMotionAbsolute(1, 590, 390);
+        QVERIFY(f.comp.beginInteractiveResize(view, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
+        f.comp.endInteractiveGrab(/*cancelled=*/false);
+        f.client.pump(f.comp);
+        QCOMPARE(window.lastConfigureWidth, 600);
+        QCOMPARE(window.lastConfigureHeight, 400);
+    }
+
+    /// The client chooses a new width and after that a new height. Each of them stays when the group ends.
+    void testClientChoosesBothSidesInAGroup()
+    {
+        ChipFixture f;
+        QVERIFY(f.init());
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        QVERIFY(f.first.create(f.client, f.comp, "app.first", "First", 400, 300, [](xdg_toplevel* toplevel) {
+            xdg_toplevel_set_min_size(toplevel, 100, 100);
+        }));
+        f.a = f.comp.stackingOrder().back();
+        QVERIFY(f.second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        f.b = f.comp.stackingOrder().back();
+        for (const ViewId tab : {f.a, f.b}) {
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{200, 100, 400, 300}));
+        }
+        f.client.pump(f.comp);
+        QVERIFY(f.join());
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 265, f.first.lastConfigureSerial));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 500, 265, 0));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 500, 100, 0));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 500, 135}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 500, 135}));
+    }
+
+    /// A tab with steps for its size shows in a group that is larger now. It acknowledges with a frame of its old size
+    /// and draws the new one after that. The group keeps its size.
+    void testLateAnswerToALargerGroup()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 260, f.first.lastConfigureSerial));
+        QVERIFY(f.comp.activateTabInGroup(f.group, f.b));
+        QVERIFY(f.comp.setViewGeometry(f.b, RectI{200, 135, 400, 465}));
+        f.client.pump(f.comp);
+        QVERIFY(f.second.commitSize(f.client, f.comp, 400, 465, f.second.lastConfigureSerial));
+        QVERIFY(f.comp.activateTabInGroup(f.group, f.a));
+        f.client.pump(f.comp);
+        QCOMPARE(f.first.lastConfigureHeight, 465);
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 260, f.first.lastConfigureSerial));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 460, 0));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, 500}));
+    }
+
+    /// The client of a tab makes its window smaller without a request. The window keeps this size when the group ends.
+    void testClientChoosesASizeInAGroup()
+    {
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 265, f.first.lastConfigureSerial));
+        QVERIFY(f.first.commitSize(f.client, f.comp, 400, 150, 0));
+        QCOMPARE(f.comp.placeWithoutTabs(f.a, f.content(f.a)), (RectI{200, 100, 400, 185}));
+        QVERIFY(f.comp.removeViewFromTabGroup(f.b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 185}));
+    }
+
+    /// The group of a maximized or fullscreen window ends while the user moves the window, and the user cancels. The
+    /// window fills its area, and its own place has no gap either.
+    void testGroupEndsDuringACancelledGrabOfAState_data()
+    {
+        QTest::addColumn<bool>("fullscreen");
+        QTest::addColumn<bool>("bars");
+        QTest::newRow("maximized with chips") << false << false;
+        QTest::newRow("maximized with bars") << false << true;
+        QTest::newRow("fullscreen") << true << false;
+    }
+    void testGroupEndsDuringACancelledGrabOfAState()
+    {
+        QFETCH(bool, fullscreen);
+        QFETCH(bool, bars);
+        ChipFixture f;
+        QVERIFY(f.open(RectI{200, 100, 400, 300}));
+        if (bars) {
+            f.comp.setTabIndicatorConfig(TabIndicatorConfig{});
+        }
+        const auto setState = [&](bool on) {
+            fullscreen ? f.comp.setViewFullscreen(f.a, on) : f.comp.setViewMaximized(f.a, on);
+            f.client.pump(f.comp);
+        };
+        setState(true);
+        const RectI frame = f.comp.viewFrameGeometry(f.a);
+        QVERIFY(frame.width > 400);
+        QVERIFY(f.comp.beginInteractiveMove(f.a));
+        f.second.destroy();
+        f.client.pump(f.comp);
+        QVERIFY(!f.comp.views().hot(f.a)->tabGroup.isValid());
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        f.client.pump(f.comp);
+        QCOMPARE(f.content(f.a), frame);
+        setState(false);
+        QCOMPARE(f.content(f.a), (RectI{200, 100, 400, 300}));
+    }
+
+    /// The title bar of a window has its tabs, so the group needs no gap. A tab without a title bar in the same group
+    /// has one, and the frame of the group stays when the other tab shows.
+    void testTabsInATitleBarNeedNoGap()
+    {
+        StateFixture f;
+        QVERIFY(f.init());
+        TestToplevel first;
+        TestToplevel second;
+        QVERIFY(first.create(f.client, f.comp, "app.first", "First", 400, 300));
+        const ViewId a = f.comp.stackingOrder().back();
+        QVERIFY(second.create(f.client, f.comp, "app.second", "Second", 400, 300));
+        const ViewId b = f.comp.stackingOrder().back();
+        f.comp.setViewServerDecorations(a, true);
+        for (const ViewId tab : {a, b}) {
+            QVERIFY(f.comp.setViewGeometry(tab, RectI{200, 150, 400, 300}));
+        }
+        f.client.pump(f.comp);
+        const RectI frame = f.comp.viewFrameGeometry(a);
+        const TabGroupId group = f.comp.createTabGroup(a);
+        QVERIFY(f.comp.addViewToTabGroup(group, b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.views().hot(a)->geometry, (RectI{200, 150, 400, 300}));
+        QVERIFY(f.comp.activateTabInGroup(group, b));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.viewFrameGeometry(b), frame);
+        QCOMPARE(f.comp.views().hot(b)->geometry.x, frame.x + 18);
+        QVERIFY(f.comp.activateTabInGroup(group, a));
+        f.client.pump(f.comp);
+        QCOMPARE(f.comp.viewFrameGeometry(a), frame);
+    }
+
+    /// The tile, the column and the zone of a group keep their size. The windows inside give the room for the
+    /// indicator and get it back when the group ends.
+    void testTabIndicatorHasAGapInEachLayout_data()
+    {
+        QTest::addColumn<int>("mode");
+        QTest::newRow("tiling") << 0;
+        QTest::newRow("scrolling") << 1;
+        QTest::newRow("snapping") << 2;
+    }
+    void testTabIndicatorHasAGapInEachLayout()
+    {
+        QFETCH(int, mode);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabgap")));
+        auto* const rt = f.placement->runtime();
+        const WorkspaceId ws = f.comp.activeWorkspace();
+        QString zone;
+        if (mode == 0) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(ws, WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        } else if (mode == 1) {
+            QVERIFY(f.comp.setWorkspaceLayoutMode(ws, WorkspaceLayoutMode::Scroll));
+        } else {
+            const QString layoutId =
+                rt->layoutService()->createLayout(QStringLiteral("TabGapTwoCol"), QStringLiteral("columns"));
+            rt->layoutService()->setAssignmentEntry(QStringLiteral("OUT-1"), 1, QString(), 0, layoutId, QString());
+            rt->layoutService()->applyAssignmentChanges();
+            zone = QJsonDocument::fromJson(rt->layoutService()->getLayout(layoutId).toUtf8())
+                       .object()
+                       .value(QStringLiteral("zones"))
+                       .toArray()
+                       .at(0)
+                       .toObject()
+                       .value(QStringLiteral("id"))
+                       .toString();
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.tabgap.a", 300, 200));
+        const ViewId a = f.comp.stackingOrder().back();
+        if (mode == 2) {
+            rt->windowTracker()->snapEngine()->commitSnap(f.placement->canonicalIdForView(a), zone,
+                                                          QStringLiteral("OUT-1"));
+        }
+        QVERIFY(f.settle());
+        const RectI frame = f.comp.viewFrameGeometry(a);
+        const RectI alone = f.comp.views().hot(a)->geometry;
+        QVERIFY(f.open(1, "app.tabgap.b", 300, 200));
+        const ViewId b = f.comp.stackingOrder().back();
+        QVERIFY(f.settle());
+
+        const TabGroupId group = f.comp.createTabGroup(a);
+        QVERIFY(f.comp.addViewToTabGroup(group, b));
+        QVERIFY(f.settle());
+        for (const ViewId shown : {b, a}) {
+            QVERIFY(f.comp.activateTabInGroup(group, shown));
+            QVERIFY(f.settle());
+            RectI bar;
+            std::vector<RectI> segments;
+            QVERIFY(f.comp.computeTabIndicatorLayout(group, bar, segments));
+            const RectI content = f.comp.views().hot(shown)->geometry;
+            QCOMPARE(f.comp.viewFrameGeometry(shown), frame);
+            QCOMPARE(content, (RectI{alone.x + 18, alone.y, alone.width - 18, alone.height}));
+            QVERIFY(isInside(bar, frame));
+            QVERIFY(!bar.intersects(content));
+        }
+        // The setting makes the gap larger.
+        auto* const settings = rt->settings();
+        const int gap = settings->scrollingTabIndicatorGap();
+        settings->setScrollingTabIndicatorGap(gap + 4);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(a)->geometry.x, alone.x + 22);
+        settings->setScrollingTabIndicatorGap(gap);
+        QVERIFY(f.settle());
+
+        f.windows[1].destroy();
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(a)->geometry, alone);
+    }
+
     /// A tab that had a zone gives it up when it joins a group. The group follows the zone and the frame of its
     /// first tab, whichever tab shows.
     void testSnappedTabGroupHasOneZone()
@@ -10397,6 +11491,7 @@ private Q_SLOTS:
         QVERIFY(f.comp.activateTabInGroup(gid, a));
         QVERIFY(f.settle());
         const RectI place = f.comp.views().hot(a)->geometry;
+        const RectI frame = f.comp.viewFrameGeometry(a);
         QVERIFY(place.width < 1200);
         const auto geometryOf = [&](ViewId view) {
             return f.comp.views().hot(view)->geometry;
@@ -10422,7 +11517,8 @@ private Q_SLOTS:
         f.windows[1].destroy();
         QVERIFY(f.settle());
         QVERIFY(!f.comp.views().alive(b));
-        QCOMPARE(geometryOf(a), place);
+        // The group ended, and the gap of its indicator with it.
+        QCOMPARE(geometryOf(a), frame);
     }
 
     /// A tab that opened fullscreen has no place, so the other tab keeps its own.
@@ -10482,7 +11578,7 @@ private Q_SLOTS:
         const TabGroupId gid = f.comp.createTabGroup(b);
         QVERIFY(f.comp.addViewToTabGroup(gid, a));
         QVERIFY(f.settle());
-        const RectI place = f.comp.views().hot(b)->geometry;
+        const RectI frame = f.comp.viewFrameGeometry(b);
         QVERIFY(f.comp.setViewFullscreen(b, true));
         QVERIFY(f.settle());
         QVERIFY(f.comp.setViewFullscreen(b, false));
@@ -10493,7 +11589,7 @@ private Q_SLOTS:
         f.windows[1].destroy();
         QVERIFY(f.settle());
         QVERIFY(!f.comp.views().alive(b));
-        QCOMPARE(f.comp.views().hot(a)->geometry, place);
+        QCOMPARE(f.comp.views().hot(a)->geometry, frame);
     }
 
     /// A fullscreen tab shows on the output that has its group now.
@@ -10677,10 +11773,10 @@ private Q_SLOTS:
         QVERIFY(f.comp.setViewMaximized(a, true));
         QVERIFY(f.settle());
         // The engine of a strip gives the column its place, also while the tab is maximized.
-        const RectI column = wholeArea ? f.comp.views().hot(a)->geometry : RectI{50, 60, 520, 440};
+        const RectI column = wholeArea ? f.comp.viewFrameGeometry(a) : RectI{50, 60, 520, 440};
         const LayoutTransactionTarget target{
             .view = a,
-            .targetGeometry = column,
+            .targetGeometry = f.comp.frameToContentGeometry(a, column),
             .placeFrame = column,
         };
         QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
@@ -10689,7 +11785,7 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY(f.comp.activateTabInGroup(gid, b));
         QVERIFY(f.settle());
-        QCOMPARE(f.comp.views().hot(b)->geometry, target.targetGeometry);
+        QCOMPARE(f.comp.viewFrameGeometry(b), column);
     }
 
     /// A client can resize its maximized window. The window still goes back to the place that it had before.
@@ -10957,6 +12053,47 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QCOMPARE(f.comp.views().hot(second)->geometry, tile);
         QCOMPARE(f.comp.views().hot(other)->geometry, beside);
+    }
+
+    /// The user resizes the tile of a group and cancels. The group has its whole tile, also when its clients round
+    /// their size to steps.
+    void testCancelledResizeKeepsTheTileOfAGroup()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-stepcancel")));
+        f.comp.setTabIndicatorConfig(ChipFixture::chips());
+        f.step = 37;
+        QVERIFY(
+            f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.stepcancel.first", 300, 200));
+        const ViewId first = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.stepcancel.second", 300, 200));
+        const ViewId second = f.comp.stackingOrder().back();
+        QVERIFY(f.open(2, "app.stepcancel.other", 300, 200));
+        const ViewId other = f.comp.stackingOrder().back();
+        const TabGroupId gid = f.comp.createTabGroup(first);
+        QVERIFY(f.comp.addViewToTabGroup(gid, second));
+        QVERIFY(f.comp.activateTabInGroup(gid, first));
+        QVERIFY(f.settle());
+        f.layOutAgain(/*scrolling=*/false, first);
+        QVERIFY(f.settle());
+        const RectI tile = f.comp.ownFrame(first);
+        const RectI drawn = f.comp.viewFrameGeometry(first);
+        QVERIFY(drawn.width < tile.width || drawn.height < tile.height);
+        const bool right = f.comp.views().hot(other)->geometry.x > tile.x;
+        const double x = right ? tile.x + tile.width : tile.x;
+        f.comp.injectPointerMotionAbsolute(100, x, 300.0);
+        f.comp.injectPointerButton(101, BTN_LEFT, true);
+        QVERIFY(f.comp.beginInteractiveResize(
+            first, right ? XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : XDG_TOPLEVEL_RESIZE_EDGE_LEFT, BTN_LEFT));
+        f.comp.injectPointerMotionAbsolute(110, x - 120.0, 300.0);
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.ownFrame(first).width != tile.width);
+        f.comp.endInteractiveGrab(/*cancelled=*/true);
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.ownFrame(first), tile);
+        QCOMPARE(f.comp.viewFrameGeometry(first), drawn);
     }
 
     /// A window or a tab is maximized while the user resizes its tile, and the user cancels: the tile is its place.
@@ -11914,7 +13051,7 @@ private Q_SLOTS:
         QVERIFY(f.comp.activateTabInGroup(gid, closes));
         f.comp.focusView(closes);
         QVERIFY(f.settle());
-        const RectI tile = f.comp.views().hot(closes)->geometry;
+        const RectI tile = f.comp.viewFrameGeometry(closes);
         const RectI beside = f.comp.views().hot(other)->geometry;
         const bool right = scrolling || beside.x > tile.x;
         const double x = right ? tile.x + tile.width : tile.x;
@@ -11924,7 +13061,7 @@ private Q_SLOTS:
             closes, right ? XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : XDG_TOPLEVEL_RESIZE_EDGE_LEFT, BTN_LEFT));
         f.comp.injectPointerMotionAbsolute(110, x - 80.0, 300.0);
         QVERIFY(f.settle());
-        QVERIFY(f.comp.views().hot(closes)->geometry.width != tile.width);
+        QVERIFY(f.comp.viewFrameGeometry(closes).width != tile.width);
         if (maximizes) {
             QVERIFY(f.comp.setViewMaximized(closes, true));
             QVERIFY(f.settle());
@@ -11941,7 +13078,7 @@ private Q_SLOTS:
         QCOMPARE(node->localGeometry, f.comp.views().hot(closes)->geometry);
         window.lastConfigureSerial = 0;
         QVERIFY(f.settle());
-        const RectI now = f.comp.views().hot(stays)->geometry;
+        const RectI now = f.comp.viewFrameGeometry(stays);
         const RectI otherNow = f.comp.views().hot(other)->geometry;
         QCOMPARE(now.width, tile.width);
         QCOMPARE(now.height, tile.height);
@@ -11950,6 +13087,132 @@ private Q_SLOTS:
         if (!scrolling) {
             QCOMPARE(now, tile);
             QCOMPARE(otherNow, beside);
+        }
+    }
+
+    /// A window gets a tab, or loses its last one, while a layout waits for it. The gap follows in the new place.
+    void testTabGapInAnOpenLayout()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabgapopen")));
+        QVERIFY(f.open(0, "app.tabgapopen.a", 300, 200));
+        const ViewId a = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.tabgapopen.b", 300, 200));
+        const ViewId b = f.comp.stackingOrder().back();
+        QVERIFY(f.settle());
+        const auto beginLayout = [&](const RectI& frame) {
+            const LayoutTransactionTarget target{
+                .view = a,
+                .targetGeometry = f.comp.frameToContentGeometry(a, frame),
+                .placeFrame = frame,
+            };
+            return f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
+                                                 std::uint64_t{5'000'000'000})
+                != 0;
+        };
+        const RectI joined{50, 60, 520, 440};
+        QVERIFY(beginLayout(joined));
+        const TabGroupId group = f.comp.createTabGroup(a);
+        QVERIFY(f.comp.addViewToTabGroup(group, b));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(a)->geometry, (RectI{68, 60, 502, 440}));
+        QCOMPARE(f.comp.viewFrameGeometry(a), joined);
+
+        const RectI left{90, 80, 480, 400};
+        QVERIFY(beginLayout(left));
+        QVERIFY(f.comp.removeViewFromTabGroup(b));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(a)->geometry, left);
+    }
+
+    /// A third window joins a group in an open layout. The place of the first one is the same, so its answer stays.
+    void testUnchangedTargetKeepsItsConfigure()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabgapsame")));
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.tabgapsame", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        QVERIFY(f.settle());
+        const TabGroupId group = f.comp.createTabGroup(views[0]);
+        QVERIFY(f.comp.addViewToTabGroup(group, views[1]));
+        QVERIFY(f.settle());
+        const RectI frame{50, 60, 520, 440};
+        const LayoutTransactionTarget target{
+            .view = views[0],
+            .targetGeometry = f.comp.frameToContentGeometry(views[0], frame),
+            .placeFrame = frame,
+        };
+        QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
+                                              std::uint64_t{5'000'000'000})
+                != 0);
+        const std::uint32_t serial = f.comp.layoutTransactions().entryFor(views[0])->configureSerial;
+        QVERIFY(serial != 0);
+        QVERIFY(f.comp.addViewToTabGroup(group, views[2]));
+        QCOMPARE(f.comp.layoutTransactions().entryFor(views[0])->configureSerial, serial);
+    }
+
+    /// A group starts and ends while a layout waits for one of its windows. The other windows of the layout get their
+    /// new places, and a maximized tab fills its area beside the indicator.
+    void testOpenLayoutKeepsItsOtherTargets_data()
+    {
+        QTest::addColumn<bool>("maximized");
+        QTest::newRow("a place") << false;
+        QTest::newRow("maximized") << true;
+    }
+    void testOpenLayoutKeepsItsOtherTargets()
+    {
+        QFETCH(bool, maximized);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-tabgaplayout")));
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.tabgaplayout", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        QVERIFY(f.settle());
+        const auto [a, b, neighbor] = views;
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(a, true));
+            QVERIFY(f.settle());
+        }
+        const RectI area = f.comp.viewFrameGeometry(a);
+        const auto beginLayout = [&](const RectI& frame, const RectI& other) {
+            const std::array targets{
+                LayoutTransactionTarget{.view = a,
+                                        .targetGeometry = f.comp.frameToContentGeometry(a, maximized ? area : frame),
+                                        .placeFrame = frame},
+                LayoutTransactionTarget{.view = neighbor,
+                                        .targetGeometry = f.comp.frameToContentGeometry(neighbor, other),
+                                        .placeFrame = other},
+            };
+            return f.comp.beginLayoutTransaction(targets, std::uint64_t{5'000'000'000}) != 0;
+        };
+        const RectI joined{50, 60, 520, 440};
+        const RectI right{600, 60, 420, 330};
+        QVERIFY(beginLayout(joined, right));
+        const TabGroupId group = f.comp.createTabGroup(a);
+        QVERIFY(f.comp.addViewToTabGroup(group, b));
+        QVERIFY(f.settle());
+        const auto gapIn = [](const RectI& frame) {
+            return RectI{frame.x + 18, frame.y, frame.width - 18, frame.height};
+        };
+        QCOMPARE(f.comp.views().hot(a)->geometry, gapIn(maximized ? area : joined));
+        QCOMPARE(f.comp.viewFrameGeometry(neighbor), right);
+
+        const RectI left{90, 80, 480, 400};
+        const RectI below{620, 90, 400, 310};
+        QVERIFY(beginLayout(left, below));
+        QVERIFY(f.comp.removeViewFromTabGroup(b));
+        QVERIFY(f.settle());
+        QCOMPARE(f.comp.views().hot(a)->geometry, maximized ? area : left);
+        QCOMPARE(f.comp.viewFrameGeometry(neighbor), below);
+        if (maximized) {
+            QVERIFY(f.comp.setViewMaximized(a, false));
+            QVERIFY(f.settle());
+            QCOMPARE(f.comp.views().hot(a)->geometry, left);
         }
     }
 
@@ -11974,6 +13237,7 @@ private Q_SLOTS:
         QVERIFY(f.comp.activateTabInGroup(gid, a));
         QVERIFY(f.settle());
         const LayoutTransactionTarget target{a, RectI{50, 60, 520, 440}, false};
+        const RectI frame = f.comp.contentToFrameGeometry(a, target.targetGeometry);
         QVERIFY(f.comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1),
                                               std::uint64_t{5'000'000'000})
                 != 0);
@@ -11988,7 +13252,7 @@ private Q_SLOTS:
             QVERIFY(f.comp.activateTabInGroup(gid, b));
         }
         QVERIFY(f.settle());
-        QCOMPARE(f.comp.views().hot(b)->geometry, target.targetGeometry);
+        QCOMPARE(f.comp.viewFrameGeometry(b), frame);
     }
 
     /// A maximized tab has its area each time it shows, and the other tab has the tile.

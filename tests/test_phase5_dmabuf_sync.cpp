@@ -2368,7 +2368,7 @@ void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
         QCOMPARE(usesPlane(RectI{100, 90, 20, 20}), std::optional(true));
         comp.scene().setEnabled(blurNode, false);
 
-        // The indicator of a tab group draws over its window. An indicator elsewhere does not matter.
+        // The indicator of a tab group can be over another window. An indicator elsewhere does not matter.
         const ViewId window = comp.views().ids().front();
         const auto addView = [&](const RectI& geometry) {
             const XdgToplevelId toplevel =
@@ -2385,8 +2385,9 @@ void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
         const TabGroupId elsewhere = comp.createTabGroup(owner);
         QVERIFY(comp.addViewToTabGroup(elsewhere, addView(RectI{70, 70, 50, 50})));
         QCOMPARE(usesPlane(RectI{}), std::optional(true));
-        // An indicator below the window is covered. The same indicator above the window is not.
-        comp.views().hot(owner)->geometry = RectI{0, 0, 64, 64};
+        // An indicator below the window is covered. The same indicator above the window is not. It is at the left of
+        // the content of its own window.
+        comp.views().hot(owner)->geometry = RectI{18, 0, 64, 64};
         comp.raiseView(owner);
         QCOMPARE(usesPlane(RectI{}), std::optional(false));
         comp.raiseView(window);
@@ -2395,7 +2396,8 @@ void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
         const TabGroupId group = comp.createTabGroup(window);
         const ViewId second = addView(RectI{0, 0, 64, 64});
         QVERIFY(comp.addViewToTabGroup(group, second));
-        QCOMPARE(usesPlane(RectI{}), std::optional(false));
+        // The indicator of the window itself has its own gap beside the content.
+        QCOMPARE(usesPlane(RectI{}), std::optional(true));
         QVERIFY(comp.removeViewFromTabGroup(second));
         QCOMPARE(usesPlane(RectI{}), std::optional(true));
         QVERIFY(comp.removeViewFromTabGroup(owner));

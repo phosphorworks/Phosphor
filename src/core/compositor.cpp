@@ -3035,11 +3035,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
             const XdgToplevelHot* const wgTl = xdg->toplevel.isValid() ? m_xdgToplevels.hot(xdg->toplevel) : nullptr;
             const ViewId wgView = wgTl ? wgTl->view : ViewId{};
             const ViewHot* const wgVh = wgView.isValid() ? m_views.hot(wgView) : nullptr;
-            const RectI oldVisual = (wgVh && wgVh->mapped) ? viewVisualBounds(wgView, wgVh->geometry) : RectI{};
+            const RectI oldVisual = (wgVh && wgVh->mapped) ? viewDamageBounds(wgView, wgVh->geometry) : RectI{};
             if (applyXdgWindowGeometry(sh->xdgSurface) && !oldVisual.isEmpty()) {
                 damageGlobalRect(oldVisual);
                 if (const ViewHot* const movedVh = m_views.hot(wgView)) {
-                    damageGlobalRect(viewVisualBounds(wgView, movedVh->geometry));
+                    damageGlobalRect(viewDamageBounds(wgView, movedVh->geometry));
                 }
             }
         }
@@ -3304,6 +3304,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                             setViewContentClipped(*vh, false);
                             vh->geometry.width = xdg->effectiveGeometry.width;
                             vh->geometry.height = xdg->effectiveGeometry.height;
+                            takeTabSize(tl->view, /*acknowledged=*/true, snapshot.bufferAttached);
                             m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
                         } else {
                             // The crop clips at the frame, and the window geometry of this commit moved it.
@@ -3313,6 +3314,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         // The frame of the view is the window geometry, not the surface with its shadows.
                         vh->geometry.width = xdg->effectiveGeometry.width;
                         vh->geometry.height = xdg->effectiveGeometry.height;
+                        takeTabSize(tl->view, snapshot.xdgState.hasAckedSerial, snapshot.bufferAttached);
                         m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
                     }
                 } else {
@@ -4925,7 +4927,7 @@ void Compositor::releaseUnmappedView(ViewId viewId)
         if (placementResizes && vh && !grab.startGeometry.isEmpty()) {
             // The layout of the cancel leaves out a view that is not mapped, and the group reads its place from here.
             m_layoutTransactions.onViewDestroyed(*this, viewId);
-            damageGlobalRect(viewVisualBounds(viewId, vh->geometry));
+            damageGlobalRect(viewDamageBounds(viewId, vh->geometry));
             // A view that took a state during the resize has a place in the middle of the resize.
             const RectI start = settleGrabGeometry(grab, /*cancelled=*/true);
             placeUnmappedView(*vh, start, vh->geometryIsState);
@@ -5041,7 +5043,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
             vh->ssdBounds = RectI{};
         }
         if (!vh->geometry.isEmpty()) {
-            damageGlobalRect(viewVisualBounds(viewId, vh->geometry));
+            damageGlobalRect(viewDamageBounds(viewId, vh->geometry));
         }
         if (vh->viewRootNode.isValid()) {
             m_scene.destroyNode(vh->viewRootNode);
@@ -8046,6 +8048,11 @@ bool Compositor::warpPointerForClient(wl_client* client, wl_resource* surfaceRes
             return false;
         }
         if (!m_sessionLocked) {
+            TabGroupId indicatorGroup;
+            ViewId indicatorTab;
+            if (tabIndicatorUnder(globalX, globalY, surfId, hitView, indicatorGroup, indicatorTab)) {
+                return false;
+            }
             ViewId decView;
             const DecorationHitPart decPart = hitTestDecoration(globalX, globalY, decView);
             if (decPart != DecorationHitPart::None && decView.isValid()
@@ -8065,6 +8072,36 @@ bool Compositor::warpPointerForClient(wl_client* client, wl_resource* surfaceRes
     m_wlSeat.sendPointerWarp(finalLocalX, finalLocalY);
     m_wlSeat.onPointerMoved(globalX, globalY);
     return true;
+}
+
+bool Compositor::tabIndicatorUnder(double globalX, double globalY, SurfaceId hitSurf, ViewId hitView,
+                                   TabGroupId& outGroup, ViewId& outTab) const
+{
+    if (!hitTestTabIndicator(globalX, globalY, outGroup, outTab)) {
+        return false;
+    }
+    const TabGroupHot* const group = m_tabGroups.hot(outGroup);
+    const ViewId owner = group ? group->activeView : ViewId{};
+    if (!owner.isValid() || hasIntegratedSsdTabStrip(owner)) {
+        return false;
+    }
+    const SurfaceHot* const hitSh = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
+    const bool isOwnClientBody = hitView == owner && hitSh && hitSh->role != SurfaceRole::XdgPopup
+        && hitSh->role != SurfaceRole::InputPopup
+        && !(hitSh->role == SurfaceRole::XwaylandSurface && hitSh->xwaylandOverrideRedirect);
+    if (!isOwnClientBody && isSurfaceAboveViewDecoration(hitSurf, hitView, owner)) {
+        return false;
+    }
+    ViewId decView;
+    const DecorationHitPart part = hitTestDecoration(globalX, globalY, decView);
+    if (part == DecorationHitPart::None || decView == owner) {
+        // The indicator has no part in a title bar, so its own window has only the resize border here.
+        return true;
+    }
+    const auto order = [this](ViewId view) {
+        return std::find(m_stackingOrder.begin(), m_stackingOrder.end(), view);
+    };
+    return order(decView) < order(owner);
 }
 
 bool Compositor::isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept
@@ -8193,14 +8230,24 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
     bool hoveredTabClose = false;
     bool overPortal = false;
     bool overPortalResize = false;
+    bool overTabIndicator = false;
     if (!m_sessionLocked) {
         std::uint64_t hoveredPortalId = 0;
+        TabGroupId indicatorGroup;
+        ViewId indicatorTab;
         if (hitTestPortalMirror(globalX, globalY, hoveredPortalId, overPortalResize)) {
             overPortal = true;
             hitSurf = SurfaceId{};
             localX = 0.0;
             localY = 0.0;
             focusTargetView = ViewId{};
+        } else if (tabIndicatorUnder(globalX, globalY, hitSurf, hitView, indicatorGroup, indicatorTab)) {
+            // The indicator is a part of the window that shows, and not of a window behind the gap.
+            overTabIndicator = true;
+            hitSurf = SurfaceId{};
+            localX = 0.0;
+            localY = 0.0;
+            focusTargetView = m_tabGroups.hot(indicatorGroup)->activeView;
         } else {
             ViewId decView;
             const DecorationHitPart decPart = hitTestDecoration(globalX, globalY, decView);
@@ -8294,7 +8341,7 @@ void Compositor::updatePointerFocusAt(double globalX, double globalY, std::uint3
     if (overPortal) {
         setCompositorCursorShape(overPortalResize ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE
                                                   : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
-    } else if (m_hoveredTabView.isValid() && m_hoveredTabIndex >= 0) {
+    } else if (overTabIndicator || (m_hoveredTabView.isValid() && m_hoveredTabIndex >= 0)) {
         setCompositorCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
     } else if (activeDecPart != DecorationHitPart::None) {
         setCompositorCursorShape(cursorShapeForDecorationPart(activeDecPart));
@@ -8958,7 +9005,21 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         double ly = 0.0;
         ViewId hitView;
         const SurfaceId hitSurf = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitView);
-        if (!m_sessionLocked && !m_wlSeat.isPointerLocked()) {
+        TabGroupId hitTabGroup;
+        ViewId hitTabView;
+        const bool onTabIndicator = !m_wlSeat.isPointerLocked()
+            && tabIndicatorUnder(m_input.pointerX(), m_input.pointerY(), hitSurf, hitView, hitTabGroup, hitTabView);
+        if (onTabIndicator && button != 272 /* BTN_LEFT */) {
+            // The window behind the indicator gets nothing of this press.
+            if (const ViewHot* const owner = m_views.hot(m_tabGroups.hot(hitTabGroup)->activeView)) {
+                m_wlSeat.recordPressFor(owner->surface);
+            }
+            if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+            }
+            return;
+        }
+        if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && !onTabIndicator) {
             ViewId pressedView;
             const DecorationHitPart part = hitTestDecoration(m_input.pointerX(), m_input.pointerY(), pressedView);
             const ViewHot* const pressedHot = part != DecorationHitPart::None ? m_views.hot(pressedView) : nullptr;
@@ -8994,12 +9055,10 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
         if (!m_sessionLocked && !m_wlSeat.isPointerLocked() && button == 272 /* BTN_LEFT */) {
             ViewId decView;
             const DecorationHitPart part = hitTestDecoration(m_input.pointerX(), m_input.pointerY(), decView);
-            const bool decValid = (part != DecorationHitPart::None && decView.isValid()
+            const bool decValid = (!onTabIndicator && part != DecorationHitPart::None && decView.isValid()
                                    && !isSurfaceAboveViewDecoration(hitSurf, hitView, decView));
 
             if (decValid && part == DecorationHitPart::TitleBar && hasIntegratedSsdTabStrip(decView)) {
-                TabGroupId hitTabGroup;
-                ViewId hitTabView;
                 int hitTabIdx = -1;
                 bool hitTabClose = false;
                 if (hitTestIntegratedTabStrip(m_input.pointerX(), m_input.pointerY(), hitTabGroup, hitTabView,
@@ -9050,49 +9109,38 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                 }
             }
 
-            if (!decValid) {
-                TabGroupId hitTabGroup;
-                ViewId hitTabView;
-                if (hitTestTabIndicator(m_input.pointerX(), m_input.pointerY(), hitTabGroup, hitTabView)) {
-                    const TabGroupHot* const hitGh = m_tabGroups.hot(hitTabGroup);
-                    const ViewId tabOwnerView = hitGh ? hitGh->activeView : ViewId{};
-                    const SurfaceHot* const hitSh = hitSurf.isValid() ? m_surfaces.hot(hitSurf) : nullptr;
-                    const bool isOwnClientBody = (hitView == tabOwnerView) && hitSh
-                        && hitSh->role != SurfaceRole::XdgPopup && hitSh->role != SurfaceRole::InputPopup
-                        && !(hitSh->role == SurfaceRole::XwaylandSurface && hitSh->xwaylandOverrideRedirect);
-                    if (tabOwnerView.isValid() && !hasIntegratedSsdTabStrip(tabOwnerView)
-                        && (isOwnClientBody || !isSurfaceAboveViewDecoration(hitSurf, hitView, tabOwnerView))) {
-                        if (m_input.raiseOnClick()) {
-                            raiseView(tabOwnerView);
-                        }
-                        if (hitGh->activeView != hitTabView) {
-                            (void)activateTabInGroup(hitTabGroup, hitTabView);
-                        } else {
-                            const bool prevInPointerUpdate = m_inPointerFocusUpdate;
-                            m_inPointerFocusUpdate = true;
-                            focusView(hitTabView);
-                            m_inPointerFocusUpdate = prevInPointerUpdate;
-                        }
-                        m_wlSeat.recordPressFor(m_input.keyboardFocus());
-                        const ViewHot* const tvh = m_views.hot(hitTabView);
-                        if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
-                            m_interactiveGrab = InteractiveGrabState{};
-                            m_interactiveGrab.kind = InteractiveGrabKind::TabTearOff;
-                            m_interactiveGrab.view = hitTabView;
-                            m_interactiveGrab.tabGroup = hitTabGroup;
-                            m_interactiveGrab.triggerButton = button;
-                            m_interactiveGrab.startPointerX = m_input.pointerX();
-                            m_interactiveGrab.startPointerY = m_input.pointerY();
-                            m_interactiveGrab.startGeometry = tvh->geometry;
-                            clearOverlayPointerFocus();
-                            cancelActivePointerGestures(timeMs);
-                            m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
-                        } else if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
-                            m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
-                        }
-                        return;
-                    }
+            if (onTabIndicator) {
+                const TabGroupHot* const hitGh = m_tabGroups.hot(hitTabGroup);
+                const ViewId tabOwnerView = hitGh->activeView;
+                if (m_input.raiseOnClick()) {
+                    raiseView(tabOwnerView);
                 }
+                if (hitGh->activeView != hitTabView) {
+                    (void)activateTabInGroup(hitTabGroup, hitTabView);
+                } else {
+                    const bool prevInPointerUpdate = m_inPointerFocusUpdate;
+                    m_inPointerFocusUpdate = true;
+                    focusView(hitTabView);
+                    m_inPointerFocusUpdate = prevInPointerUpdate;
+                }
+                m_wlSeat.recordPressFor(m_input.keyboardFocus());
+                const ViewHot* const tvh = m_views.hot(hitTabView);
+                if (!m_sessionLocked && tvh && tvh->mapped && tvh->tabGroup == hitTabGroup) {
+                    m_interactiveGrab = InteractiveGrabState{};
+                    m_interactiveGrab.kind = InteractiveGrabKind::TabTearOff;
+                    m_interactiveGrab.view = hitTabView;
+                    m_interactiveGrab.tabGroup = hitTabGroup;
+                    m_interactiveGrab.triggerButton = button;
+                    m_interactiveGrab.startPointerX = m_input.pointerX();
+                    m_interactiveGrab.startPointerY = m_input.pointerY();
+                    m_interactiveGrab.startGeometry = tvh->geometry;
+                    clearOverlayPointerFocus();
+                    cancelActivePointerGestures(timeMs);
+                    m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
+                } else if (m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+                    m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+                }
+                return;
             }
             if (decValid) {
                 if (m_input.raiseOnClick()) {
@@ -10287,7 +10335,7 @@ void Compositor::rememberOutputOfView(ViewId viewId, OutputId removed, const std
     m_outputReturns.push_back({.view = viewId,
                                .outputName = outputName,
                                .outputGeometry = placeOutput ? placeOutput->logicalGeometry : outputGeometry,
-                               .place = place,
+                               .placeFrame = tabFrameOf(viewId, place),
                                .refuge = vh->output,
                                .refugeGeometry = outputGeometry,
                                .homeOnly = homeOnly});
@@ -10379,8 +10427,8 @@ void Compositor::returnViewsToOutput(OutputId id)
         }
         if (entry.outputName == name) {
             const RectI from = m_outputs.alive(entry.refuge) ? m_outputs.hot(entry.refuge)->logicalGeometry : RectI{};
-            const RectI place =
-                entry.place.isEmpty() ? RectI{} : placeOnOutput(entry.view, entry.place, entry.outputGeometry, target);
+            const RectI own = placeGeometry(entry.view, entry.placeFrame);
+            const RectI place = own.isEmpty() ? RectI{} : placeOnOutput(entry.view, own, entry.outputGeometry, target);
             for (RectI* const state : {&vh->preFullscreenGeometry, &vh->preMaximizedGeometry}) {
                 if (!state->isEmpty()) {
                     *state = place.isEmpty() ? placeOnOutput(entry.view, *state, from, target) : place;
@@ -12573,6 +12621,7 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
         startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry);
     }
 
+    requestTabSize(viewId, geometry);
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
     vh->hasExplicitGeometry = true;
@@ -12593,9 +12642,9 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
         wsChanged = reconcileViewOutputWorkspaces(viewId, prevOutput);
     }
     if (!oldGeom.isEmpty()) {
-        damageGlobalRect(viewVisualBounds(viewId, oldGeom));
+        damageGlobalRect(viewDamageBounds(viewId, oldGeom));
     }
-    damageGlobalRect(viewVisualBounds(viewId, geometry));
+    damageGlobalRect(viewDamageBounds(viewId, geometry));
     {
         // A size configure follows: it carries the tiled states, so the decorations send no configure before it.
         bool configureFollows = false;
@@ -12730,7 +12779,7 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     // An unmapped view has its own geometry or none.
     const RectI ownGeometry = !waiting.isEmpty()         ? waiting
         : vh->mapped && vh->fitAfterConfigureSerial != 0 ? RectI{}
-                                                         : vh->geometry;
+                                                         : requestedGeometry(viewId);
     // The new state decides the size. letClientChooseSize() sets the serial again when the client chooses.
     vh->fitAfterConfigureSerial = 0;
     if (prevMax && !maximized) {
@@ -12865,7 +12914,7 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     // a state, because the geometry is still that of the state.
     // A client maximize before the initial configure is only a flag: the geometry is still its own, and it is
     // also the geometry that leaving maximize goes back to.
-    RectI ownGeometry = waiting.isEmpty() ? vh->geometry : waiting;
+    RectI ownGeometry = waiting.isEmpty() ? requestedGeometry(viewId) : waiting;
     if (isViewMaximized(viewId) && vh->geometryIsState) {
         ownGeometry = vh->preMaximizedGeometry;
     } else if (isViewMaximized(viewId)) {
@@ -13571,7 +13620,7 @@ bool Compositor::setViewOpacity(ViewId viewId, float opacity)
         }
         m_scene.setOpacity(vh->viewRootNode, effective);
     }
-    const RectI dmg = viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds);
+    const RectI dmg = viewDamageBounds(viewId, vh->geometry).united(vh->ssdBounds);
     if (!dmg.isEmpty()) {
         damageGlobalRect(dmg);
     }
@@ -13654,7 +13703,7 @@ bool Compositor::setViewAnimationsExcluded(ViewId viewId, bool excluded)
             if (vh->viewRootNode.isValid()) {
                 m_scene.setOpacity(vh->viewRootNode, vh->opacity);
             }
-            const RectI dmg = viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds);
+            const RectI dmg = viewDamageBounds(viewId, vh->geometry).united(vh->ssdBounds);
             if (!dmg.isEmpty()) {
                 damageGlobalRect(dmg);
             }
@@ -13696,7 +13745,7 @@ bool Compositor::setViewDecorationsExcluded(ViewId viewId, bool excluded)
         return true;
     }
     vh->decorationsExcluded = excluded;
-    const RectI dmg = viewVisualBounds(viewId, vh->geometry).united(vh->ssdBounds);
+    const RectI dmg = viewDamageBounds(viewId, vh->geometry).united(vh->ssdBounds);
     if (!dmg.isEmpty()) {
         damageGlobalRect(dmg);
     }
@@ -14013,15 +14062,34 @@ void Compositor::setViewFrameTexture(ViewId viewId, std::uint64_t externalTextur
 
 void Compositor::setTabIndicatorConfig(const TabIndicatorConfig& config)
 {
-    m_tabIndicatorConfig = config;
-    m_tabIndicatorConfig.fraction = std::clamp(m_tabIndicatorConfig.fraction, 0.05f, 1.0f);
-    m_tabIndicatorConfig.spacingPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.spacingPx, 0, 64);
-    m_tabIndicatorConfig.barThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.barThicknessPx, 1, 64);
-    m_tabIndicatorConfig.chipThicknessPx = std::clamp<std::int32_t>(m_tabIndicatorConfig.chipThicknessPx, 1, 64);
+    TabIndicatorConfig next = config;
+    next.fraction = std::clamp(next.fraction, 0.05f, 1.0f);
+    next.spacingPx = std::clamp<std::int32_t>(next.spacingPx, 0, 64);
+    next.barThicknessPx = std::clamp<std::int32_t>(next.barThicknessPx, 1, 64);
+    next.chipThicknessPx = std::clamp<std::int32_t>(next.chipThicknessPx, 1, 64);
+    next.edgeGapPx = std::clamp<std::int32_t>(next.edgeGapPx, 0, 64);
+    next.barGapPx = std::clamp<std::int32_t>(next.barGapPx, 0, 64);
+    next.chipGapPx = std::clamp<std::int32_t>(next.chipGapPx, 0, 64);
+    if (next == m_tabIndicatorConfig) {
+        return;
+    }
+    // Also the hidden tabs. A tab that shows later, or that leaves the group, reads its frame with the new insets.
+    std::vector<std::pair<ViewId, TabFrames>> frames;
+    for (const TabGroupId gid : m_tabGroups.ids()) {
+        if (const TabGroupCold* const group = m_tabGroups.cold(gid)) {
+            for (const ViewId member : group->views) {
+                frames.emplace_back(member, tabFrames(member));
+            }
+        }
+    }
+    m_tabIndicatorConfig = next;
     for (const TabGroupId gid : m_tabGroups.ids()) {
         if (TabGroupHot* const tgh = m_tabGroups.hot(gid)) {
             ++tgh->indicatorCacheRevision;
         }
+    }
+    for (const auto& [view, viewFrames] : frames) {
+        fitTabToFrame(view, viewFrames);
     }
     damageAllOutputs();
 }
@@ -14146,17 +14214,30 @@ bool Compositor::setViewUrgent(ViewId viewId, bool urgent)
 
 ExclusiveInsets Compositor::decorationInsetsFor(const ViewHot& vh, bool tiled, bool maximized) const noexcept
 {
-    if (!m_decorationStyle.enabled || !vh.serverDecorations || vh.noBorder) {
-        return {};
+    ExclusiveInsets insets;
+    if (m_decorationStyle.enabled && vh.serverDecorations && !vh.noBorder) {
+        const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
+        const std::int32_t bw = m_decorationStyle.resolvedBorderWidth(tiled, /*active=*/true, maximized);
+        insets = ExclusiveInsets{
+            .top = tbH + bw,
+            .bottom = bw,
+            .left = bw,
+            .right = bw,
+        };
     }
-    const std::int32_t tbH = m_decorationStyle.resolvedTitleBarHeight();
-    const std::int32_t bw = m_decorationStyle.resolvedBorderWidth(tiled, /*active=*/true, maximized);
-    return ExclusiveInsets{
-        .top = tbH + bw,
-        .bottom = bw,
-        .left = bw,
-        .right = bw,
-    };
+    (m_tabIndicatorConfig.edge == TabIndicatorEdge::Left ? insets.left : insets.top) += tabIndicatorInset(vh);
+    return insets;
+}
+
+std::int32_t Compositor::tabIndicatorInset(const ViewHot& vh) const noexcept
+{
+    if (!m_tabIndicatorConfig.enabled || !vh.tabGroup.isValid()) {
+        return 0;
+    }
+    const TabGroupCold* const group = m_tabGroups.cold(vh.tabGroup);
+    const bool tabsInTitleBar = m_decorationStyle.enabled && vh.serverDecorations && !vh.noBorder
+        && m_decorationStyle.resolvedTitleBarHeight() > 0;
+    return group && group->views.size() >= 2 && !tabsInTitleBar ? m_tabIndicatorConfig.insetPx() : 0;
 }
 
 ExclusiveInsets Compositor::viewDecorationInsets(ViewId viewId) const noexcept
@@ -14971,6 +15052,7 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
         return;
     }
     const RectI oldGeom = vh->geometry;
+    takeXwaylandTabSize(viewId, geometry);
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
     vh->hasExplicitGeometry = true;
@@ -14981,9 +15063,9 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
     }
     m_scene.setGeometry(vh->viewRootNode, geometry);
     if (!oldGeom.isEmpty()) {
-        damageGlobalRect(viewVisualBounds(viewId, oldGeom));
+        damageGlobalRect(viewDamageBounds(viewId, oldGeom));
     }
-    damageGlobalRect(viewVisualBounds(viewId, geometry));
+    damageGlobalRect(viewDamageBounds(viewId, geometry));
     syncViewDecorations(viewId);
     if (vh->surface.isValid() && vh->blurNode.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
@@ -15395,6 +15477,19 @@ RectI Compositor::viewSurfaceRect(ViewId viewId, const RectI& frame) const noexc
                  sh->committed.surfaceHeight};
 }
 
+RectI Compositor::viewDamageBounds(ViewId viewId, const RectI& frame) const noexcept
+{
+    const RectI bounds = viewVisualBounds(viewId, frame);
+    const ViewHot* const vh = m_views.hot(viewId);
+    const std::int32_t inset = vh ? tabIndicatorInset(*vh) : 0;
+    if (inset == 0 || frame.isEmpty()) {
+        return bounds;
+    }
+    const bool atLeft = m_tabIndicatorConfig.edge == TabIndicatorEdge::Left;
+    return bounds.united(RectI{frame.x - (atLeft ? inset : 0), frame.y - (atLeft ? 0 : inset),
+                               frame.width + (atLeft ? inset : 0), frame.height + (atLeft ? 0 : inset)});
+}
+
 RectI Compositor::viewVisualBounds(ViewId viewId, const RectI& frame) const noexcept
 {
     const ViewHot* const vh = m_views.hot(viewId);
@@ -15589,7 +15684,7 @@ void Compositor::refreshTreeWindowGeometry(SurfaceId surfaceId)
     const XdgToplevelHot* const tl = (xdg && xdg->toplevel.isValid()) ? m_xdgToplevels.hot(xdg->toplevel) : nullptr;
     const ViewId viewId = tl ? tl->view : ViewId{};
     const ViewHot* const oldVh = viewId.isValid() ? m_views.hot(viewId) : nullptr;
-    const RectI oldVisual = oldVh ? viewVisualBounds(viewId, oldVh->geometry) : RectI{};
+    const RectI oldVisual = oldVh ? viewDamageBounds(viewId, oldVh->geometry) : RectI{};
     if (!applyXdgWindowGeometry(xdgId) || !viewId.isValid()) {
         return;
     }
@@ -15603,15 +15698,16 @@ void Compositor::refreshTreeWindowGeometry(SurfaceId surfaceId)
     if (vh->croppedLateClient) {
         // The crop keeps the geometry of the layout, and clips at its frame, which moved.
         setViewContentClipped(*vh, true);
-        damageGlobalRect(viewVisualBounds(viewId, vh->geometry));
+        damageGlobalRect(viewDamageBounds(viewId, vh->geometry));
         m_extImageCopyCapture.onViewUpdated(viewId);
         return;
     }
     const RectI oldGeometry = vh->geometry;
     vh->geometry.width = applied->effectiveGeometry.width;
     vh->geometry.height = applied->effectiveGeometry.height;
+    takeTabSize(viewId, /*acknowledged=*/false, /*drew=*/true);
     m_scene.setSize(vh->viewRootNode, vh->geometry.width, vh->geometry.height);
-    damageGlobalRect(viewVisualBounds(viewId, vh->geometry));
+    damageGlobalRect(viewDamageBounds(viewId, vh->geometry));
     const bool frameChanged = vh->geometry != oldGeometry;
     if (frameChanged) {
         syncViewDecorations(viewId);
@@ -15732,6 +15828,30 @@ RectI Compositor::placeFrame(ViewId viewId, const RectI& place) const noexcept
                  place.height + insets.top + insets.bottom};
 }
 
+RectI Compositor::placeWithoutTabs(ViewId viewId, const RectI& place) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const std::int32_t inset = vh && !place.isEmpty() ? tabIndicatorInset(*vh) : 0;
+    if (inset == 0) {
+        return place;
+    }
+    const RectI plain = placeFrame(viewId, place);
+    const RectI frame = tabFrameOf(viewId, place);
+    const std::int32_t width = place.width + frame.width - plain.width;
+    const std::int32_t height = place.height + frame.height - plain.height;
+    return m_tabIndicatorConfig.edge == TabIndicatorEdge::Left ? RectI{place.x - inset, place.y, width + inset, height}
+                                                               : RectI{place.x, place.y - inset, width, height + inset};
+}
+
+RectI Compositor::placeBesideTabs(ViewId viewId, const RectI& place) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const std::int32_t inset = vh && !place.isEmpty() ? tabIndicatorInset(*vh) : 0;
+    return m_tabIndicatorConfig.edge == TabIndicatorEdge::Left
+        ? RectI{place.x + inset, place.y, std::max<std::int32_t>(inset > 0 ? 1 : 0, place.width - inset), place.height}
+        : RectI{place.x, place.y + inset, place.width, std::max<std::int32_t>(inset > 0 ? 1 : 0, place.height - inset)};
+}
+
 RectI Compositor::waitingPlace(ViewId viewId) const noexcept
 {
     const LayoutTransactionEntry* const entry = m_layoutTransactions.entryFor(viewId);
@@ -15790,6 +15910,7 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
         (void)moveStateToOutput(viewId, vh->output, targetOutput);
     }
     const RectI oldGeom = vh->geometry;
+    requestTabSize(viewId, targetRect);
     vh->geometry = targetRect;
     vh->pendingGeometry = targetRect;
     vh->hasExplicitGeometry = true;
@@ -15804,9 +15925,9 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     m_scene.setGeometry(vh->viewRootNode, targetRect);
     setViewContentClipped(*vh, cropLateClient);
     if (!oldGeom.isEmpty()) {
-        damageGlobalRect(viewVisualBounds(viewId, oldGeom));
+        damageGlobalRect(viewDamageBounds(viewId, oldGeom));
     }
-    damageGlobalRect(viewVisualBounds(viewId, targetRect));
+    damageGlobalRect(viewDamageBounds(viewId, targetRect));
     syncViewDecorations(viewId);
     if (vh->surface.isValid() && vh->blurNode.isValid()) {
         syncSurfaceBackgroundBlur(vh->surface);
@@ -15820,7 +15941,12 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
     if (!placeFrame.isEmpty()) {
         // The view goes back to that place, and its tab group has it. The border depends on the output, so this is
         // last.
+        keepTabFrameSize(viewId, placeFrame);
         storePlace(viewId, placeGeometry(viewId, placeFrame));
+    }
+    // An X11 window has the size already when it answered the layout, and it sends no other answer.
+    if (const ViewHot* const placed = m_views.hot(viewId)) {
+        acceptTabContent(viewId, targetRect, /*settled=*/placed->isXwayland && !cropLateClient);
     }
     if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, targetRect);
@@ -15918,6 +16044,7 @@ bool Compositor::beginInteractiveMove(ViewId viewId, std::uint32_t triggerButton
     // An open layout did not move the view yet, and the view moves from where the user sees it.
     m_interactiveGrab.startGeometry = m_layoutTransactions.entryFor(viewId) ? vh->geometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
+    keepGrabTabInsets();
     m_interactiveGrab.startOutput = vh->output;
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);
     m_interactiveGrab.startedFullscreen = isViewFullscreen(viewId);
@@ -15990,6 +16117,9 @@ bool Compositor::beginInteractiveResize(ViewId viewId, std::uint32_t edges, std:
     const LayoutTransactionEntry* const layout = m_layoutTransactions.entryFor(viewId);
     m_interactiveGrab.startGeometry = layout ? layout->targetGeometry : requestedGeometry(viewId);
     m_interactiveGrab.startPlace = ownGeometry(viewId);
+    keepGrabTabInsets();
+    m_interactiveGrab.startTabWidth = vh->tabWidth;
+    m_interactiveGrab.startTabHeight = vh->tabHeight;
     m_interactiveGrab.startOutput = vh->output;
     m_interactiveGrab.startedMaximized = isViewMaximized(viewId);
     m_interactiveGrab.startedFullscreen = isViewFullscreen(viewId);
@@ -16170,11 +16300,17 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
         if (dist >= kTabTearOffThresholdPx) {
             const ViewId tearView = m_interactiveGrab.view;
             const std::uint32_t triggerBtn = m_interactiveGrab.triggerButton;
-            const RectI origGeom = m_interactiveGrab.startGeometry;
+            RectI origGeom = m_interactiveGrab.startGeometry;
             m_interactiveGrab = InteractiveGrabState{};
             bool transitioned = false;
             if (removeViewFromTabGroup(tearView)) {
                 forgetOutputOfView(tearView);
+                // The tab has the room of the indicator again.
+                if (const ViewHot* const removed = m_views.hot(tearView)) {
+                    const RectI own =
+                        isViewMaximized(tearView) || isViewFullscreen(tearView) ? RectI{} : ownGeometry(tearView);
+                    origGeom = own.isEmpty() ? removed->geometry : own;
+                }
                 if (!origGeom.isEmpty()) {
                     const ViewHot* const tvh = m_views.hot(tearView);
                     const std::int32_t tbH = (tvh && m_decorationStyle.enabled && tvh->serverDecorations
@@ -16312,9 +16448,9 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
                 updateWobblyTargetIfActive(m_interactiveGrab.view, moved);
             }
             if (!oldGeom.isEmpty()) {
-                damageGlobalRect(viewVisualBounds(m_interactiveGrab.view, oldGeom));
+                damageGlobalRect(viewDamageBounds(m_interactiveGrab.view, oldGeom));
             }
-            damageGlobalRect(viewVisualBounds(m_interactiveGrab.view, moved));
+            damageGlobalRect(viewDamageBounds(m_interactiveGrab.view, moved));
             syncViewDecorations(m_interactiveGrab.view);
             if (vh->surface.isValid()) {
                 syncSurfaceTreeMoved(vh->surface);
@@ -16430,6 +16566,70 @@ void Compositor::dropPendingResize(ViewId viewId) noexcept
     }
 }
 
+void Compositor::shiftGrabStart(ViewId viewId, const RectI& from, const RectI& to) noexcept
+{
+    InteractiveGrabState& grab = m_interactiveGrab;
+    if (grab.view != viewId || (grab.kind != InteractiveGrabKind::Move && grab.kind != InteractiveGrabKind::Resize)) {
+        return;
+    }
+    const std::int32_t oldLeft = grab.startTabLeft;
+    const std::int32_t oldTop = grab.startTabTop;
+    keepGrabTabInsets();
+    // A client can have drawn another size at the start than the one asked for. The start then follows the place.
+    const auto followPlace = [&grab](RectI& start) {
+        if (start.isEmpty()) {
+            return;
+        }
+        if (grab.startTabWidth.place > 0) {
+            start.width = std::max<std::int32_t>(1, grab.startTabWidth.place - grab.startTabLeft);
+        }
+        if (grab.startTabHeight.place > 0) {
+            start.height = std::max<std::int32_t>(1, grab.startTabHeight.place - grab.startTabTop);
+        }
+    };
+    if (isViewMaximized(viewId) || isViewFullscreen(viewId)) {
+        // The area of the state does not move. Only what the indicator takes from it changed.
+        const std::int32_t dx = grab.startTabLeft - oldLeft;
+        const std::int32_t dy = grab.startTabTop - oldTop;
+        const auto shift = [dx, dy](RectI& rect) {
+            if (!rect.isEmpty()) {
+                rect = RectI{rect.x + dx, rect.y + dy, std::max<std::int32_t>(1, rect.width - dx),
+                             std::max<std::int32_t>(1, rect.height - dy)};
+            }
+        };
+        shift(grab.startPlace);
+        followPlace(grab.startPlace);
+        if (!grab.startedFullscreen || grab.restarted) {
+            shift(grab.startGeometry);
+        }
+        return;
+    }
+    if (from.isEmpty() || to.isEmpty()) {
+        return;
+    }
+    for (RectI* const rect :
+         {&grab.startGeometry, &grab.startPlace, &grab.lastRequestedGeometry, &grab.pendingResizeGeometry}) {
+        if (!rect->isEmpty()) {
+            *rect = RectI{rect->x + to.x - from.x, rect->y + to.y - from.y,
+                          std::max<std::int32_t>(1, rect->width + to.width - from.width),
+                          std::max<std::int32_t>(1, rect->height + to.height - from.height)};
+        }
+    }
+    followPlace(grab.startPlace);
+    if (!grab.startedMaximized && !grab.startedFullscreen && !grab.restarted) {
+        followPlace(grab.startGeometry);
+    }
+}
+
+void Compositor::keepGrabTabInsets() noexcept
+{
+    const ViewHot* const vh = m_views.hot(m_interactiveGrab.view);
+    const std::int32_t inset = vh ? tabIndicatorInset(*vh) : 0;
+    const bool left = m_tabIndicatorConfig.edge == TabIndicatorEdge::Left;
+    m_interactiveGrab.startTabLeft = left ? inset : 0;
+    m_interactiveGrab.startTabTop = left ? 0 : inset;
+}
+
 void Compositor::restartResizeGrab(ViewId viewId)
 {
     InteractiveGrabState& grab = m_interactiveGrab;
@@ -16454,9 +16654,17 @@ void Compositor::restartResizeGrab(ViewId viewId)
 
 RectI Compositor::settleGrabGeometry(const InteractiveGrabState& grab, bool cancelled) noexcept
 {
-    const ViewHot* const vh = m_views.hot(grab.view);
+    ViewHot* const vh = m_views.hot(grab.view);
     if (!vh) {
         return {};
+    }
+    if (cancelled && vh->tabGroup.isValid()) {
+        if (grab.startTabWidth.place > 0) {
+            vh->tabWidth = grab.startTabWidth;
+        }
+        if (grab.startTabHeight.place > 0) {
+            vh->tabHeight = grab.startTabHeight;
+        }
     }
     const bool fullscreen = isViewFullscreen(grab.view);
     const bool maximized = isViewMaximized(grab.view);
@@ -19039,8 +19247,11 @@ void Compositor::injectTabletToolProximity(std::uint32_t toolId, std::uint32_t t
 
     double localX = 0.0;
     double localY = 0.0;
-    const SurfaceId hitSurf = surfaceAt(gx, gy, localX, localY);
-    if (hitSurf.isValid()) {
+    ViewId hitView;
+    TabGroupId tabGroup;
+    ViewId tab;
+    const SurfaceId hitSurf = surfaceAt(gx, gy, localX, localY, &hitView);
+    if (hitSurf.isValid() && !tabIndicatorUnder(gx, gy, hitSurf, hitView, tabGroup, tab)) {
         m_wlTabletV2.sendToolProximityIn(toolId, tabletId, hitSurf, localX, localY);
         m_wlTabletV2.sendToolFrame(toolId, timeMs);
         syncTabletPadsFocusForTablet(tabletId, hitSurf);
@@ -19086,8 +19297,11 @@ void Compositor::injectTabletToolAxis(std::uint32_t toolId, std::uint32_t tablet
 
         double localX = 0.0;
         double localY = 0.0;
-        const SurfaceId hitSurf = surfaceAt(gx, gy, localX, localY);
-        if (hitSurf.isValid()) {
+        ViewId hitView;
+        TabGroupId tabGroup;
+        ViewId tab;
+        const SurfaceId hitSurf = surfaceAt(gx, gy, localX, localY, &hitView);
+        if (hitSurf.isValid() && !tabIndicatorUnder(gx, gy, hitSurf, hitView, tabGroup, tab)) {
             if (m_wlTabletV2.toolFocusSurface(toolId) != hitSurf) {
                 m_wlTabletV2.sendToolProximityIn(toolId, tabletId, hitSurf, localX, localY);
                 syncTabletPadsFocusForTablet(tabletId, hitSurf);
@@ -19131,6 +19345,13 @@ void Compositor::injectTabletToolTip(std::uint32_t toolId, bool down, std::uint3
         double ly = 0.0;
         ViewId hitView;
         const SurfaceId hitSurf = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitView);
+        TabGroupId tabGroup;
+        ViewId tab;
+        if (tabIndicatorUnder(m_input.pointerX(), m_input.pointerY(), hitSurf, hitView, tabGroup, tab)) {
+            // The pen has no surface here, as over a title bar. A tap shows the tab.
+            (void)activateTabInGroup(tabGroup, tab);
+            hitView = tab;
+        }
         if (!m_sessionLocked && hitView.isValid()) {
             if (m_input.raiseOnClick()) {
                 raiseView(hitView);
@@ -19609,7 +19830,10 @@ bool Compositor::tryHandleTitlebarWheel(double vertValue)
     double ly = 0.0;
     ViewId hitV;
     const SurfaceId hitS = surfaceAt(m_input.pointerX(), m_input.pointerY(), lx, ly, &hitV);
-    if (isSurfaceAboveViewDecoration(hitS, hitV, wheelView)) {
+    TabGroupId indicatorGroup;
+    ViewId indicatorTab;
+    if (isSurfaceAboveViewDecoration(hitS, hitV, wheelView)
+        || tabIndicatorUnder(m_input.pointerX(), m_input.pointerY(), hitS, hitV, indicatorGroup, indicatorTab)) {
         return false;
     }
     executeTitlebarAction(wheelView, wheelAct);

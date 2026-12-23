@@ -912,7 +912,8 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     auto nextIndicator = tabIndicators.cbegin();
     const auto appendIndicatorsBelow = [&](std::size_t entry) {
         for (; nextIndicator != tabIndicators.cend() && nextIndicator->index == entry; ++nextIndicator) {
-            compositor.appendTabIndicatorDraws(*oh, nextIndicator->group, 0, 0, outPlan.draws, /*blurredBelow=*/true);
+            compositor.appendTabIndicatorDraws(*oh, oh->fractionalScale, nextIndicator->group, 0, 0, outPlan.draws,
+                                               /*blurredBelow=*/true);
         }
         if (entry == firstAbove) {
             compositor.appendTabDropTargetDraw(*oh, 0, 0, outPlan.draws);

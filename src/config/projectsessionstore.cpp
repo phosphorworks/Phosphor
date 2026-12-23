@@ -417,7 +417,8 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
             {QStringLiteral("workspaceNumber"), wsNumber},
             {QStringLiteral("output"), outName},
             {QStringLiteral("activeIndex"), activeIndex},
-            {QStringLiteral("geometry"), rectToJson(place.isEmpty() ? gh->geometry : place)},
+            {QStringLiteral("geometry"),
+             rectToJson(compositor.placeWithoutTabs(gh->activeView, place.isEmpty() ? gh->geometry : place))},
         });
     }
 
@@ -476,7 +477,8 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
             {QStringLiteral("floating"), vh->floating},
             {QStringLiteral("sticky"), vh->sticky},
             {QStringLiteral("keepPlacement"), vh->keepPlacement},
-            {QStringLiteral("geometry"), rectToJson(place.isEmpty() ? vh->geometry : place)},
+            {QStringLiteral("geometry"),
+             rectToJson(compositor.placeWithoutTabs(vid, place.isEmpty() ? vh->geometry : place))},
         });
     }
 
@@ -851,7 +853,9 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
         return {};
     };
     // A window that is maximized now keeps the area of that state, and the saved geometry is its place.
-    auto sessionTarget = [&](ViewId vid, const RectI& geometry) -> LayoutTransactionTarget {
+    auto sessionTarget = [&](ViewId vid, const RectI& savedGeometry) -> LayoutTransactionTarget {
+        // The session has the place without the room of a tab indicator.
+        const RectI geometry = compositor.placeBesideTabs(vid, savedGeometry);
         const RectI frame = compositor.placeFrame(vid, geometry);
         RectI target = geometry;
         if (compositor.isViewMaximized(vid)) {

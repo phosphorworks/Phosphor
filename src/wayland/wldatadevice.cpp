@@ -1013,7 +1013,10 @@ void WlDataDeviceGlobal::onPointerMotion(std::uint32_t timeMs, double globalX, d
     ViewId hitView;
     const ViewId excludedView = draggedToplevelView();
     const SurfaceId hitSurf = m_compositor->surfaceAt(globalX, globalY, localX, localY, &hitView, excludedView);
-    if (!hitSurf.isValid() || hitSurf == m_drag.iconSurface) {
+    TabGroupId tabGroup;
+    ViewId tab;
+    if (!hitSurf.isValid() || hitSurf == m_drag.iconSurface
+        || m_compositor->tabIndicatorUnder(globalX, globalY, hitSurf, hitView, tabGroup, tab)) {
         leaveDragTarget();
         return;
     }

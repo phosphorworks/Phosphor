@@ -210,6 +210,7 @@ private Q_SLOTS:
     void unstickyWindowStaysInView();
     void workspaceIdsAreOfOneSession();
     void sessionRestoreKeepsTheOutput();
+    void sessionRestoreKeepsTheFrameOfAGroup();
     void sessionRestoreKeepsTheRow();
     void smallerCountKeepsWorkspacesWithSettings();
     void newWorkspacesGoWhereTheyBelong();
@@ -1318,6 +1319,41 @@ void TestPhase14Workspaces::renameFieldIsOnOneOutput()
     QVERIFY(!g.comp.overviewRenamedWorkspace().isValid());
 }
 
+/// A group keeps its frame over a restore, whatever room its indicator takes then.
+void TestPhase14Workspaces::sessionRestoreKeepsTheFrameOfAGroup()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProjectSessionStore store(dir.path());
+    const RectI frame{300, 200, 800, 600};
+    {
+        RowFixture f(1, WorkspaceConfig{});
+        QVERIFY(f.ok);
+        const ViewId a = f.window(f.comp.activeWorkspace());
+        const ViewId b = f.window(f.comp.activeWorkspace());
+        QVERIFY(f.comp.setViewGeometry(a, frame));
+        QVERIFY(f.comp.addViewToTabGroup(f.comp.createTabGroup(a), b));
+        QCOMPARE(f.comp.viewFrameGeometry(a), frame);
+        QVERIFY(f.comp.views().hot(a)->geometry != frame);
+        QVERIFY(store.saveSession(f.comp, QStringLiteral("group")));
+    }
+    for (const bool shown : {true, false}) {
+        RowFixture f(1, WorkspaceConfig{});
+        QVERIFY(f.ok);
+        TabIndicatorConfig indicator = f.comp.tabIndicatorConfig();
+        indicator.enabled = shown;
+        f.comp.setTabIndicatorConfig(indicator);
+        const ViewId a = f.window(f.comp.activeWorkspace());
+        (void)f.window(f.comp.activeWorkspace());
+        const auto restored = store.restoreSession(f.comp, QStringLiteral("group"));
+        QVERIFY2(restored.ok, qPrintable(restored.error));
+        QCOMPARE(restored.restoredGroups, 1);
+        const ViewId active = f.comp.shownTabFor(a);
+        QCOMPARE(f.comp.viewFrameGeometry(active), frame);
+        QCOMPARE(f.comp.views().hot(active)->geometry != frame, shown);
+    }
+}
+
 /// A restore puts each window where it was, and it adds no workspace that nobody asked for.
 void TestPhase14Workspaces::sessionRestoreKeepsTheRow()
 {
@@ -1814,7 +1850,8 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
         const auto offscreen = [&](std::int32_t shiftX) {
             FrameArena arena;
             std::pmr::vector<QuadDrawItem> draws(arena.resource());
-            comp.appendTabIndicatorDraws(*comp.outputs().hot(dp1), gid, shiftX, 0, draws);
+            const OutputHot& shownOn = *comp.outputs().hot(dp1);
+            comp.appendTabIndicatorDraws(shownOn, shownOn.fractionalScale, gid, shiftX, 0, draws);
             return std::vector<QuadDrawItem>(draws.begin(), draws.end());
         };
         const std::vector<QuadDrawItem> still = offscreen(0);
@@ -1914,6 +1951,11 @@ void TestPhase14Workspaces::universalWindowGroupsDragMergeAndTearOff()
     QCOMPARE(groups.size(), 1);
     QCOMPARE(groups.front().toMap().value(QStringLiteral("id")).toString(), ipcGid);
     QCOMPARE(groups.front().toMap().value(QStringLiteral("windowCount")).toInt(), 3);
+    // The indicator is a part of the group.
+    const RectI groupFrame = comp.viewFrameGeometry(v1);
+    QVERIFY(groupFrame != comp.views().hot(v1)->geometry);
+    QCOMPARE(groups.front().toMap().value(QStringLiteral("x")).toInt(), groupFrame.x);
+    QCOMPARE(groups.front().toMap().value(QStringLiteral("width")).toInt(), groupFrame.width);
     // 1-arg activateTab resolves the view's own tabGroup cleanly without handle-id collision.
     QVERIFY(winIpc.activateTab(s2));
     QCOMPARE(comp.activeView(), v2);
@@ -2551,6 +2593,44 @@ void TestPhase14Workspaces::zeroCopyPipPortalsClickMoveResizeAndIpc()
     }
     comp.views().hot(v1)->floating = false;
     comp.clearOutputStripScrollState(dp1);
+
+    // The desktop peek and the overview show each group with its indicator, also on a workspace that does not show.
+    comp.scene().setEnabled(comp.surfaces().hot(menu)->containerNode, true);
+    comp.setDesktopPeek(true);
+    {
+        FrameArena arena;
+        FramePlan plan(arena.resource());
+        comp.buildDesktopPeekPlan(dp1, arena, plan);
+        const auto& draws = plan.offscreenPasses.front().draws;
+        QCOMPARE(isAboveIn(draws, nodeOf(picture), 0), std::optional(true));
+        QCOMPARE(isAboveIn(draws, nodeOf(menu), 0), std::optional(false));
+    }
+    comp.setDesktopPeek(false);
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+    comp.setWorkspaceOverview(true);
+    for (const bool shown : {true, false}) {
+        TabIndicatorConfig config = indicator;
+        config.enabled = shown;
+        comp.setTabIndicatorConfig(config);
+        for (const WorkspaceId active : {ws1, ws2}) {
+            QVERIFY(comp.activateWorkspace(active));
+            comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
+            FrameArena arena;
+            FramePlan plan(arena.resource());
+            comp.buildWorkspaceStreamPlan(dp1, arena, plan);
+            QCOMPARE_GE(plan.offscreenPasses.size(), std::size_t{2});
+            const bool drawn = std::ranges::any_of(plan.offscreenPasses, [&](const OffscreenPassPlan& pass) {
+                return std::ranges::any_of(pass.draws, [&](const QuadDrawItem& item) {
+                    return item.op == DrawOpKind::SolidRect && item.colorRgba == comp.decorationStyle().accentColor;
+                });
+            });
+            QCOMPARE(drawn, shown);
+        }
+    }
+    comp.setWorkspaceOverview(false);
+    comp.setTabIndicatorConfig(indicator);
+    QVERIFY(comp.activateWorkspace(ws1));
+    comp.advanceEffects(comp.currentMonotonicNs() + 5'000'000'000ULL);
     comp.setWindowBehaviorConfig(behavior);
     comp.focusView(v1);
     comp.destroySurface(late);

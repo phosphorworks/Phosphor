@@ -1302,7 +1302,8 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer,
                 continue;
             }
             RectI barRect;
-            if (!compositor.computeTabIndicatorLayout(gid, barRect, segments)) {
+            if (!compositor.computeTabIndicatorLayout(gid, barRect, segments,
+                                                      /*anyWorkspace=*/compositor.isWorkspaceStreamActive())) {
                 continue;
             }
             const ViewHot* const activeVh = compositor.views().hot(gh->activeView);
