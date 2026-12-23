@@ -842,6 +842,9 @@ public:
     /// Mark @p keycode as suppressed until its matching physical release.
     void suppressKey(std::uint32_t keycode);
 
+    /// True while the user holds @p button and a mouse bind took its press.
+    [[nodiscard]] bool isButtonSuppressed(std::uint32_t button) const noexcept;
+
     [[nodiscard]] const std::vector<std::uint32_t>& pressedButtons() const noexcept
     {
         return m_pressedButtons;
