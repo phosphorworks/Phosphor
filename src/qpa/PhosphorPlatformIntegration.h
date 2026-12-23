@@ -166,6 +166,8 @@ public:
     QPlatformNativeInterface* nativeInterface() const override;
     QPlatformServices* services() const override;
     QPlatformVulkanInstance* createPlatformVulkanInstance(QVulkanInstance* instance) const override;
+    QStringList themeNames() const override;
+    QPlatformTheme* createPlatformTheme(const QString& name) const override;
 
     /// Synchronize Qt's QScreen list with compositor outputs.
     void syncOutputAdded(OutputId id, const OutputHot& hot, const OutputCold& cold);
