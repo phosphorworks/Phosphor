@@ -100,6 +100,7 @@ void XdgSessionManagementGlobal::clearBindings()
     m_sessionBindings.clear();
     m_activeSessionsById.clear();
     m_activeMembershipsByToplevel.clear();
+    m_restoredWorkspaces.clear();
 #endif
     m_compositor = nullptr;
 }
@@ -154,6 +155,80 @@ void XdgSessionManagementGlobal::snapshotAllAndFlush()
     (void)flushStore();
 }
 
+#ifdef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+WorkspaceId XdgSessionManagementGlobal::resolveSavedWorkspace(const ToplevelSessionRecord& rec, OutputId output)
+{
+    const WorkspaceConfig& config = m_compositor->workspaceConfig();
+    const auto& workspaces = m_compositor->workspaces();
+    const auto fits = [&](WorkspaceId wid) {
+        const WorkspaceHot* const wh = workspaces.hot(wid);
+        return wh && (config.mode != WorkspaceSwitchMode::PerOutput || !output.isValid() || wh->output == output);
+    };
+    const WorkspaceId active =
+        output.isValid() ? m_compositor->activeWorkspaceForOutput(output) : m_compositor->activeWorkspace();
+    if (rec.workspaceUuid.empty() && rec.workspaceNumber == 0) {
+        return active;
+    }
+    // The UUIDs of one compositor run differ in their last group only.
+    const auto runOf = [](std::string_view uuid) {
+        return uuid.substr(0, uuid.rfind('-'));
+    };
+    bool fromThisRun = false;
+    if (!rec.workspaceUuid.empty()) {
+        for (const WorkspaceId wid : workspaces.ids()) {
+            const WorkspaceCold* const wc = workspaces.cold(wid);
+            if (wc && wc->uuid == rec.workspaceUuid && fits(wid)) {
+                return wid;
+            }
+            fromThisRun = fromThisRun || (wc && runOf(wc->uuid) == runOf(rec.workspaceUuid));
+        }
+    }
+    std::erase_if(m_restoredWorkspaces, [&](const auto& entry) {
+        return !workspaces.alive(entry.second.id);
+    });
+    const std::string key = rec.workspaceUuid.empty() ? std::to_string(rec.workspaceNumber) : rec.workspaceUuid;
+    if (const auto it = m_restoredWorkspaces.find(key); it != m_restoredWorkspaces.end() && fits(it->second.id)) {
+        return it->second.id;
+    }
+    WorkspaceId place;
+    for (const auto& [otherKey, other] : m_restoredWorkspaces) {
+        // The same number in the records of two earlier runs is the same workspace for the user. In one run, two UUIDs
+        // are two workspaces that had the number one after the other.
+        if (other.number == rec.workspaceNumber && !fromThisRun && runOf(otherKey) != runOf(key) && fits(other.id)) {
+            place = other.id;
+            break;
+        }
+    }
+    // Another saved workspace can have the number now, because the row closes its gaps.
+    const auto isTaken = [&](WorkspaceId wid) {
+        return config.dynamic
+            && std::any_of(m_restoredWorkspaces.begin(), m_restoredWorkspaces.end(), [wid](const auto& entry) {
+                   return entry.second.id == wid;
+               });
+    };
+    for (const WorkspaceId wid : workspaces.ids()) {
+        const WorkspaceHot* const wh = workspaces.hot(wid);
+        if (!place.isValid() && !(fromThisRun && config.dynamic) && rec.workspaceNumber > 0 && wh
+            && wh->number == rec.workspaceNumber && fits(wid) && !isTaken(wid)) {
+            place = wid;
+        }
+    }
+    if (!place.isValid()) {
+        if (!config.dynamic) {
+            return active; // The user chose the number of workspaces.
+        }
+        // The dynamic row has no gaps, so the windows of the saved workspace get one of their own at its end. An
+        // empty workspace is free again, also when windows of another saved one were there.
+        place = m_compositor->spareWorkspace(output, /*besideActive=*/true);
+        std::erase_if(m_restoredWorkspaces, [place](const auto& entry) {
+            return entry.second.id == place;
+        });
+    }
+    m_restoredWorkspaces.insert_or_assign(key, RestoredWorkspace{.id = place, .number = rec.workspaceNumber});
+    return place;
+}
+#endif
+
 RectI XdgSessionManagementGlobal::applyPendingRestore(XdgToplevelId toplevelId, bool& outRestored)
 {
     outRestored = false;
@@ -207,40 +282,7 @@ RectI XdgSessionManagementGlobal::applyPendingRestore(XdgToplevelId toplevelId, 
         vh->output = targetOutput;
     }
 
-    // Resolve saved workspace by UUID first, then by 1-based workspace number.
-    const bool perOutputWs = (m_compositor->workspaceConfig().mode == WorkspaceSwitchMode::PerOutput);
-    WorkspaceId targetWorkspace;
-    if (!rec.workspaceUuid.empty()) {
-        for (const WorkspaceId wid : m_compositor->workspaces().ids()) {
-            const WorkspaceHot* const wh = m_compositor->workspaces().hot(wid);
-            const WorkspaceCold* const wc = m_compositor->workspaces().cold(wid);
-            if (!wh || !wc || wc->uuid != rec.workspaceUuid) {
-                continue;
-            }
-            if (perOutputWs && targetOutput.isValid() && wh->output != targetOutput) {
-                continue;
-            }
-            targetWorkspace = wid;
-            break;
-        }
-    }
-    if (!targetWorkspace.isValid() && rec.workspaceNumber > 0) {
-        for (const WorkspaceId wid : m_compositor->workspaces().ids()) {
-            const WorkspaceHot* const wh = m_compositor->workspaces().hot(wid);
-            if (!wh || wh->number != rec.workspaceNumber) {
-                continue;
-            }
-            if (perOutputWs && targetOutput.isValid() && wh->output != targetOutput) {
-                continue;
-            }
-            targetWorkspace = wid;
-            break;
-        }
-    }
-    if (!targetWorkspace.isValid()) {
-        targetWorkspace = targetOutput.isValid() ? m_compositor->activeWorkspaceForOutput(targetOutput)
-                                                 : m_compositor->activeWorkspace();
-    }
+    const WorkspaceId targetWorkspace = resolveSavedWorkspace(rec, targetOutput);
     if (targetWorkspace.isValid()) {
         vh->workspace = targetWorkspace;
         vh->hasPinnedWorkspaces = false;

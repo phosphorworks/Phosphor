@@ -1447,6 +1447,9 @@ private Q_SLOTS:
         Compositor comp;
         QVERIFY(comp.setSessionStorePath(storePath));
         QVERIFY(comp.init(std::make_unique<HeadlessBackend>(specs)));
+        WorkspaceConfig config = comp.workspaceConfig();
+        config.dynamic = true;
+        comp.setWorkspaceConfig(config);
         auto guard = qScopeGuard([&]() {
             comp.shutdown();
         });
@@ -1499,7 +1502,8 @@ private Q_SLOTS:
         QCOMPARE(videoVh->output, out1);
         QVERIFY(comp.isViewFullscreen(viewIds[0]));
         QCOMPARE(canvasVh->output, out1);
-        QCOMPARE(canvasVh->workspace, comp.activeWorkspace());
+        // The row has no workspace 99, so the window gets a workspace of its own.
+        QVERIFY(canvasVh->workspace != comp.activeWorkspace());
         QVERIFY(canvasVh->geometry.x >= 0);
         QVERIFY(canvasVh->geometry.y >= 0);
         QVERIFY(canvasVh->geometry.right() <= 1280);
@@ -1507,6 +1511,148 @@ private Q_SLOTS:
 
         canvas.destroy();
         video.destroy();
+        xdg_session_v1_destroy(session);
+        QVERIFY(pump(comp, client.dpy));
+#endif
+    }
+
+    void savedWorkspacesStayApart_data()
+    {
+        QTest::addColumn<bool>("dynamic");
+        QTest::addColumn<bool>("perOutput");
+        QTest::addColumn<bool>("withUuid");
+        QTest::newRow("dynamic") << true << false << true;
+        QTest::newRow("dynamic, no UUID") << true << false << false;
+        QTest::newRow("dynamic, a row for each output") << true << true << true;
+        QTest::newRow("fixed") << false << false << true;
+    }
+
+    /// The windows come back into a row that does not have their workspaces yet, the last workspace first. The windows
+    /// of one saved workspace stay together, and those of two saved workspaces do not mix. A fixed row does not grow.
+    void savedWorkspacesStayApart()
+    {
+#ifndef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+        QSKIP("wayland-protocols does not provide xdg-session-management-v1");
+#else
+        QFETCH(const bool, dynamic);
+        QFETCH(const bool, perOutput);
+        QFETCH(const bool, withUuid);
+        ScopedTestEnv env;
+        QVERIFY(env.isValid());
+        const std::filesystem::path storePath = env.dirPath() / "apart.json";
+        struct Saved
+        {
+            const char* name;
+            std::uint32_t number;
+        };
+        const std::array<Saved, 5> saved{
+            {{"three-a", 3}, {"three-b", 3}, {"two-a", 2}, {"one-a", 1}, {"two-b", 2}},
+        };
+        SessionStore seed;
+        seed.setPath(storePath);
+        QVERIFY(seed.createSession("sess-apart", 500));
+        for (const Saved& window : saved) {
+            ToplevelSessionRecord rec{};
+            rec.outputName = "HEADLESS-1";
+            rec.workspaceNumber = window.number;
+            if (withUuid) {
+                rec.workspaceUuid = "saved-" + std::to_string(window.number);
+            }
+            rec.geometry = RectI{100, 100, 400, 300};
+            rec.hasGeometry = true;
+            rec.lastUsedEpochSec = 501;
+            QVERIFY(seed.upsertToplevel("sess-apart", window.name, rec));
+        }
+        QVERIFY(seed.save());
+
+        std::vector<OutputSpec> specs{*parseOutputSpec("1280x720")};
+        Compositor comp;
+        QVERIFY(comp.setSessionStorePath(storePath));
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(specs)));
+        const auto guard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        WorkspaceConfig config = comp.workspaceConfig();
+        config.dynamic = dynamic;
+        config.count = 1;
+        config.mode = perOutput ? WorkspaceSwitchMode::PerOutput : config.mode;
+        comp.setWorkspaceConfig(config);
+
+        SessionClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        QVERIFY(pump(comp, client.dpy));
+        SessionWatcher sw;
+        xdg_session_v1* const session = xdg_session_manager_v1_get_session(
+            client.sessionMgr, XDG_SESSION_MANAGER_V1_REASON_SESSION_RESTORE, "sess-apart");
+        xdg_session_v1_add_listener(session, &SessionWatcher::listener(), &sw);
+        QVERIFY(pump(comp, client.dpy));
+        QCOMPARE(sw.restoredCount, 1);
+        const WorkspaceId first = comp.activeWorkspace();
+        const std::size_t before = comp.workspaces().size();
+
+        std::array<ClientWindow, saved.size()> windows;
+        std::array<WorkspaceId, saved.size()> places;
+        for (std::size_t i = 0; i < saved.size(); ++i) {
+            QVERIFY(windows[i].create(client));
+            windows[i].attachToplevelSession(
+                xdg_session_v1_restore_toplevel(session, windows[i].toplevel, saved[i].name));
+            wl_surface_commit(windows[i].surface);
+            QVERIFY(pump(comp, client.dpy));
+            QCOMPARE(windows[i].restoredEventCount, 1);
+            windows[i].attachAndCommit(client.shm, 400, 300);
+            QVERIFY(pump(comp, client.dpy));
+            comp.settleWorkspaces();
+            QCOMPARE(comp.views().size(), i + 1);
+            places[i] = comp.views().hot(comp.views().ids().back())->workspace;
+        }
+        QCOMPARE(comp.activeWorkspace(), first);
+        if (dynamic) {
+            QVERIFY(places[0] != first);
+            QCOMPARE(places[1], places[0]);
+            QVERIFY(places[2] != first && places[2] != places[0]);
+            QCOMPARE(places[3], first);
+            QCOMPARE(places[4], places[2]);
+            // One workspace for each saved one, and the empty one at the end.
+            QCOMPARE(comp.workspaces().size(), std::size_t{4});
+        } else {
+            for (const WorkspaceId place : places) {
+                QCOMPARE(place, first);
+            }
+            QCOMPARE(comp.workspaces().size(), before);
+        }
+
+        if (dynamic) {
+            // The workspace of the saved number 3 loses its windows, so the row closes the gap and the other
+            // workspaces get new numbers. The windows of the saved workspaces still do not mix.
+            const auto reopen = [&](std::size_t i) {
+                windows[i].destroy();
+                if (!pump(comp, client.dpy) || !windows[i].create(client)) {
+                    return WorkspaceId{};
+                }
+                comp.settleWorkspaces();
+                windows[i].attachToplevelSession(
+                    xdg_session_v1_restore_toplevel(session, windows[i].toplevel, saved[i].name));
+                wl_surface_commit(windows[i].surface);
+                if (!pump(comp, client.dpy)) {
+                    return WorkspaceId{};
+                }
+                windows[i].attachAndCommit(client.shm, 400, 300);
+                return pump(comp, client.dpy) ? comp.views().hot(comp.views().ids().back())->workspace : WorkspaceId{};
+            };
+            windows[1].destroy();
+            windows[0].destroy();
+            QVERIFY(pump(comp, client.dpy));
+            comp.settleWorkspaces();
+            QCOMPARE(comp.workspaces().hot(places[2])->number, 2u);
+            QCOMPARE(reopen(2), places[2]);
+            const WorkspaceId again = reopen(0);
+            QVERIFY(again.isValid() && again != first && again != places[2]);
+            QCOMPARE(reopen(1), again);
+        }
+
+        for (ClientWindow& window : windows) {
+            window.destroy();
+        }
         xdg_session_v1_destroy(session);
         QVERIFY(pump(comp, client.dpy));
 #endif

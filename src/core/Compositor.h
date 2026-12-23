@@ -1882,8 +1882,8 @@ public:
     /// Bring the rows in line with the config: in dynamic mode one empty workspace at the end of each row and
     /// no other empty one, else at least the fixed count. Each round of commits does this.
     void settleWorkspaces();
-    /// The empty workspace at the end of the row of @p output.
-    WorkspaceId spareWorkspace(OutputId output);
+    /// The empty workspace at the end of the row of @p output. With @p besideActive it is never the active one.
+    WorkspaceId spareWorkspace(OutputId output, bool besideActive = false);
     /// Whether the configuration lists the name of @p id, so that the workspace always exists.
     [[nodiscard]] bool isConfiguredWorkspace(WorkspaceId id) const noexcept;
     /// Keeps the empty workspaces while a caller fills them. The row settles when the pause ends.
