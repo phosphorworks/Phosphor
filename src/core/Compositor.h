@@ -682,6 +682,9 @@ struct ViewHot
     NodeId blurNode;
     NodeId snapshotNode;
     OutputId output;
+    /// The output that the view had before it became fullscreen on another one. Leaving fullscreen goes back to it.
+    /// It is empty when the output did not change, or when the view was moved since.
+    OutputId fullscreenHomeOutput;
     WorkspaceId workspace;
     TabGroupId tabGroup;
     RectI geometry;
@@ -3235,6 +3238,9 @@ private:
     /// Moves the places that a maximized or fullscreen view goes back to, and returns the geometry of its state on
     /// the target. Empty for a view without such a state. @p source is the output that the view was on.
     [[nodiscard]] RectI moveStateToOutput(ViewId viewId, OutputId source, OutputId target);
+    /// The user gave a fullscreen view a workspace of the output that it has now. With a row of workspaces for each
+    /// output that is a choice of the output too, so the view and its places stay there when it leaves fullscreen.
+    void keepFullscreenOutput(ViewId viewId);
     bool reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId);
     bool m_suppressWorkspaceReconcile = false;
     [[nodiscard]] OutputId defaultWorkspaceOutput() const noexcept;

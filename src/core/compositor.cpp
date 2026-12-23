@@ -9577,6 +9577,7 @@ RectI Compositor::moveStateToOutput(ViewId viewId, OutputId source, OutputId tar
         || (!isViewFullscreen(viewId) && !isViewMaximized(viewId))) {
         return {};
     }
+    vh->fullscreenHomeOutput = {};
     for (RectI* const place : {&vh->preFullscreenGeometry, &vh->preMaximizedGeometry}) {
         // A client can ask for fullscreen on another output than that of its place.
         const OutputId placeOutput = enabledOutputAt(*place, source);
@@ -9585,6 +9586,16 @@ RectI Compositor::moveStateToOutput(ViewId viewId, OutputId source, OutputId tar
         }
     }
     return isViewFullscreen(viewId) ? targetOh->logicalGeometry : frameToContentGeometry(viewId, targetOh->workArea());
+}
+
+void Compositor::keepFullscreenOutput(ViewId viewId)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !vh->fullscreenHomeOutput.isValid() || m_workspaceGrid.mode != WorkspaceSwitchMode::PerOutput) {
+        return;
+    }
+    (void)moveStateToOutput(viewId, vh->fullscreenHomeOutput, vh->output);
+    vh->fullscreenHomeOutput = {};
 }
 
 void Compositor::relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput)
@@ -11198,6 +11209,8 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
             }
             if (crossOutput) {
                 relocateViewGeometryToOutput(member, wsOutput);
+            } else {
+                keepFullscreenOutput(member);
             }
             syncViewVisibility(member);
         }
@@ -11227,6 +11240,8 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
     }
     if (crossOutput) {
         relocateViewGeometryToOutput(viewId, wsOutput);
+    } else {
+        keepFullscreenOutput(viewId);
     }
     syncViewVisibility(viewId);
     damageAllOutputs();
@@ -11352,6 +11367,8 @@ bool Compositor::setViewWorkspaces(ViewId viewId, std::span<const WorkspaceId> w
     vh->outputChosen = !vh->mapped && (vh->outputChosen || groupOutput.isValid());
     if (crossOutput) {
         relocateViewGeometryToOutput(viewId, groupOutput);
+    } else {
+        keepFullscreenOutput(viewId);
     }
     syncViewVisibility(viewId);
     damageAllOutputs();
@@ -11825,7 +11842,30 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     // A layout that waits for the client already gave the view a new place.
     const RectI waiting = waitingPlace(viewId);
     storePlace(viewId, waiting);
-    const bool workspaceChanged = outputChanged && assignViewOutput(viewId, targetOutput);
+    bool workspaceChanged = false;
+    if (fullscreen) {
+        if (!prevFs) {
+            vh->fullscreenHomeOutput = {};
+        }
+        if (outputChanged) {
+            if (!vh->fullscreenHomeOutput.isValid()) {
+                vh->fullscreenHomeOutput = vh->output;
+            }
+            workspaceChanged = assignViewOutput(viewId, targetOutput);
+        }
+    } else {
+        // The area of a maximized view is that of its output, so the output comes back before the area is computed.
+        const OutputId leftOutput = vh->output;
+        workspaceChanged = isViewMaximized(viewId) && assignViewOutput(viewId, vh->fullscreenHomeOutput);
+        vh->fullscreenHomeOutput = {};
+        // A layout can have given the view a place on the output that it leaves.
+        RectI& place = vh->preMaximizedGeometry;
+        const OutputHot* const homeOh = m_outputs.hot(vh->output);
+        if (const OutputId placeOutput = enabledOutputAt(place, leftOutput);
+            homeOh && vh->output != leftOutput && !place.isEmpty() && placeOutput != vh->output) {
+            place = rectOnOutput(place, m_outputs.hot(placeOutput), *homeOh);
+        }
+    }
     // The geometry to go back to: that from before maximize, and none while the client chooses its size after
     // a state, because the geometry is still that of the state.
     // A client maximize before the initial configure is only a flag: the geometry is still its own, and it is
@@ -11950,7 +11990,14 @@ RectI Compositor::placeToplevelForInitialState(XdgToplevelId toplevelId)
         return {};
     }
     if (tl->fullscreen && requestedOutput.isValid()) {
+        ViewHot* const requesting = m_views.hot(viewId);
+        const OutputId ownOutput = requesting ? requesting->output : OutputId{};
         (void)assignViewOutput(viewId, requestedOutput);
+        // A remap has a geometry of its own on the output that it leaves.
+        if (requesting && requesting->output != ownOutput && !requesting->geometryIsState
+            && !requesting->geometry.isEmpty()) {
+            requesting->fullscreenHomeOutput = ownOutput;
+        }
     }
     // xdg-shell: a client may set a state before its initial commit, and the initial configure must honor it
     // with the size of that state. With 0x0 the client keeps its own size and only draws as fullscreen.
@@ -12011,6 +12058,7 @@ void Compositor::discardToplevelState(XdgToplevelId toplevelId)
                 restore = clampContentGeometryToUsableArea(tl->view, restore, oh->workArea());
             }
         } else {
+            (void)assignViewOutput(tl->view, vh->fullscreenHomeOutput);
             vh->hasExplicitGeometry = false;
         }
         placeUnmappedView(*vh, restore, /*isStateGeometry=*/false);
@@ -12018,6 +12066,7 @@ void Compositor::discardToplevelState(XdgToplevelId toplevelId)
     }
     vh->preMaximizedGeometry = {};
     vh->preFullscreenGeometry = {};
+    vh->fullscreenHomeOutput = {};
     // The requests that came after the last queued reset are for the remap. Apply them at that reset only.
     const XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(tl->xdgSurface);
     if (xdg && xdg->queuedResets > 0) {
@@ -14688,6 +14737,10 @@ void Compositor::placeFullscreenView(const LayoutTransactionTarget& target)
     if (const OutputId output = outputForFrame(target.targetGeometry); output.isValid() && output != vh->output) {
         (void)moveStateToOutput(target.view, vh->output, output);
         (void)setViewFullscreen(target.view, true, /*forceConfigure=*/false, output);
+        // The layout moved the view, so the new output is its own.
+        if (ViewHot* const moved = m_views.hot(target.view)) {
+            moved->fullscreenHomeOutput = {};
+        }
     }
     storePlace(target.view, placeGeometry(target.view, target.placeFrame));
     if (const ViewHot* const placed = m_views.hot(target.view); placed && placed->toplevel.isValid()) {
