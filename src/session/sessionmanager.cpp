@@ -465,9 +465,24 @@ void SessionManager::setCursorEnvironment(const QString& theme, int size)
 
 void SessionManager::syncAppearanceEnvironment()
 {
-    if (m_running && m_options.exportEnvironment) {
-        exportActivationEnvironment(/*startTarget=*/false);
+    if (!m_running || !m_options.exportEnvironment) {
+        return;
     }
+    // The export only sets variables. The name of a font that is now the default must go away first.
+    const QProcessEnvironment env = childProcessEnvironment();
+    QStringList cleared;
+    for (const QString& key : std::as_const(m_exportedFontVariables)) {
+        if (!env.contains(key)) {
+            cleared.append(key);
+        }
+    }
+    const std::uint64_t gen = m_sessionGeneration;
+    unsetExtraActivationEnvironment(cleared, [this, gen]() {
+        if (!m_running || m_sessionGeneration != gen) {
+            return;
+        }
+        exportActivationEnvironment(/*startTarget=*/false);
+    });
 }
 
 bool SessionManager::isValidUserEnvironmentName(const QString& name) noexcept
@@ -677,9 +692,13 @@ QProcessEnvironment SessionManager::childProcessEnvironment() const
         // No name for the bundled fonts: only the programs of the suite have them.
         if (!appearance.interfaceFont.empty()) {
             env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QString::fromStdString(appearance.interfaceFont));
+        } else {
+            env.remove(QStringLiteral("PHOSPHOR_INTERFACE_FONT"));
         }
         if (!appearance.fixedWidthFont.empty()) {
             env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT"), QString::fromStdString(appearance.fixedWidthFont));
+        } else {
+            env.remove(QStringLiteral("PHOSPHOR_FIXED_FONT"));
         }
         env.insert(QStringLiteral("PHOSPHOR_INTERFACE_FONT_SIZE"), QString::number(appearance.interfaceFontSize));
         env.insert(QStringLiteral("PHOSPHOR_FIXED_FONT_SIZE"), QString::number(appearance.fixedWidthFontSize));
@@ -1451,6 +1470,13 @@ void SessionManager::exportActivationEnvironment(bool startTarget)
     for (auto it = m_extraEnvironment.cbegin(); it != m_extraEnvironment.cend(); ++it) {
         if (isValidUserEnvironmentName(it.key()) && !vars.contains(it.key())) {
             vars.append(it.key());
+        }
+    }
+
+    m_exportedFontVariables.clear();
+    for (const QString& key : {QStringLiteral("PHOSPHOR_INTERFACE_FONT"), QStringLiteral("PHOSPHOR_FIXED_FONT")}) {
+        if (vars.contains(key)) {
+            m_exportedFontVariables.append(key);
         }
     }
 

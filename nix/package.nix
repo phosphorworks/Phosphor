@@ -247,6 +247,8 @@ stdenv.mkDerivation {
       hpndSellVariant
       cc-by-sa-40
       cc0
+      # The fonts in the resources of Phosphor.Design.
+      ofl
     ];
     platforms = [
       "x86_64-linux"

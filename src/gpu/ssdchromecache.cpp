@@ -12,6 +12,7 @@
 #include <QColor>
 #include <QFileInfo>
 #include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QHash>
 #include <QIcon>
 #include <QLinearGradient>
@@ -24,6 +25,7 @@
 #include <QSvgRenderer>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -473,6 +475,38 @@ void drawIntegratedTabStrip(QPainter& p, std::int32_t logicalWidth, std::int32_t
     p.restore();
 }
 
+// The fonts that Qt knows changed: the family that a title resolves to can differ now.
+std::atomic<std::uint64_t> s_fontDatabaseGeneration{0};
+
+struct ResolvedUiFont
+{
+    QString selected;
+    QString family;
+    QFont::Weight strong = QFont::DemiBold;
+    std::uint64_t generation = 0;
+    bool valid = false;
+};
+
+// A title rasters on each frame of a focus fade, and the font database takes about 0.1 ms for one answer.
+const ResolvedUiFont& resolvedUiFont(const QString& selected)
+{
+    static const QMetaObject::Connection connection =
+        QObject::connect(qGuiApp, &QGuiApplication::fontDatabaseChanged, qGuiApp, []() {
+            s_fontDatabaseGeneration.fetch_add(1, std::memory_order_relaxed);
+        });
+    Q_UNUSED(connection)
+    thread_local ResolvedUiFont font;
+    const std::uint64_t generation = s_fontDatabaseGeneration.load(std::memory_order_relaxed);
+    if (!font.valid || font.generation != generation || font.selected != selected) {
+        font.selected = selected;
+        font.family = PhosphorDesign::uiFontFamily(selected);
+        font.strong = QFont::Weight(PhosphorDesign::strongFontWeight(font.family));
+        font.generation = generation;
+        font.valid = true;
+    }
+    return font;
+}
+
 } // namespace
 
 SsdChromeCache::SsdChromeCache() = default;
@@ -482,11 +516,10 @@ SsdChromeCache::~SsdChromeCache() = default;
 QFont SsdChromeCache::resolveUiFont(int pixelSize, UiTextWeight weight, const QString& preferredFamily)
 {
     // The font and the weights of Phosphor.Design, so a title has the face of the text in the overlays.
-    const QString family = PhosphorDesign::uiFontFamily(preferredFamily.trimmed());
-    QFont font(family);
+    const ResolvedUiFont& resolved = resolvedUiFont(preferredFamily.trimmed());
+    QFont font(resolved.family);
     font.setPixelSize(pixelSize);
-    font.setWeight(weight == UiTextWeight::Strong ? QFont::Weight(PhosphorDesign::strongFontWeight(family))
-                                                  : QFont::Medium);
+    font.setWeight(weight == UiTextWeight::Strong ? resolved.strong : QFont::Medium);
     return font;
 }
 

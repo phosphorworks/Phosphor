@@ -3129,6 +3129,62 @@ private Q_SLOTS:
         }
     }
 
+    // The default font has no name for other programs. A name from before goes away: from the
+    // environment that Phosphor inherited, and from the activation environment.
+    void clearedFontLeavesNoNameInTheEnvironment()
+    {
+        ScopedEnvVar inheritedInterface("PHOSPHOR_INTERFACE_FONT", QByteArrayLiteral("Old Sans"));
+        ScopedEnvVar inheritedFixed("PHOSPHOR_FIXED_FONT", QByteArrayLiteral("Old Mono"));
+        Compositor comp;
+        OutputSpec spec;
+        spec.name = "HEADLESS-1";
+        spec.width = 800;
+        spec.height = 600;
+        spec.scale = 1.0;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec})));
+        auto compGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+        QList<QStringList> helperCalls;
+        SessionManagerOptions opts;
+        opts.waylandDisplay = QStringLiteral("wayland-p11-fonts");
+        opts.exportEnvironment = true;
+        opts.processLauncher = [&](const QStringList& args, const QProcessEnvironment&, const QString&) {
+            helperCalls.append(args);
+            return true;
+        };
+        SessionManager mgr(&comp, std::move(opts));
+        QVERIFY(!mgr.childProcessEnvironment().contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
+        QVERIFY(!mgr.childProcessEnvironment().contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+
+        AppearanceConfig named = comp.appearanceConfig();
+        named.interfaceFont = "Noto Sans";
+        named.fixedWidthFont = "Fira Code";
+        comp.setAppearanceConfig(named);
+        QVERIFY(mgr.start());
+
+        AppearanceConfig cleared = named;
+        cleared.interfaceFont.clear();
+        comp.setAppearanceConfig(cleared);
+        helperCalls.clear();
+        mgr.syncAppearanceEnvironment();
+        // The unset comes before the export.
+        QVERIFY(helperCalls.size() >= 2);
+        QVERIFY(helperCalls.first().contains(QStringLiteral("unset-environment")));
+        QVERIFY(helperCalls.first().contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
+        QVERIFY(!helperCalls.first().contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+        QVERIFY(helperCalls.at(1).contains(QStringLiteral("dbus-update-activation-environment")));
+        QVERIFY(!helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_INTERFACE_FONT")));
+        QVERIFY(helperCalls.at(1).contains(QStringLiteral("PHOSPHOR_FIXED_FONT")));
+
+        // Nothing to unset the next time.
+        helperCalls.clear();
+        mgr.syncAppearanceEnvironment();
+        QVERIFY(!helperCalls.isEmpty());
+        QVERIFY(!helperCalls.first().contains(QStringLiteral("unset-environment")));
+        mgr.stop();
+    }
+
     void testSsdPlacementAndClampingWithTopExclusiveZone()
     {
         Compositor comp;
