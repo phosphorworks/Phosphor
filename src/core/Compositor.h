@@ -2045,9 +2045,11 @@ public:
     [[nodiscard]] bool tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX,
                                             std::int32_t shiftY, RectI& outBar, std::vector<RectI>& outSegments) const;
     /// The tab indicators on @p oh, from the bottom up. An indicator is not in the scene: it draws right above its
-    /// window, so a window above that one covers it.
+    /// window, with the subsurfaces, and below the popups of that window. A window above that one covers it.
     [[nodiscard]] std::pmr::vector<TabIndicatorPlace>
     tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawListEntry>& drawList) const;
+    /// Whether @p entry shows a popup, or a subsurface of one.
+    [[nodiscard]] bool isPopupEntry(const DrawListEntry& entry) const noexcept;
     /// The index of the first entry of @p drawList in a layer above the windows.
     [[nodiscard]] std::size_t firstEntryAboveWindows(const std::pmr::vector<DrawListEntry>& drawList) const noexcept;
     /// Whether the chip of @p tab is glass: not the current tab, not urgent, and the scene can blur.

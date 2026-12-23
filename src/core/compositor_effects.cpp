@@ -3881,6 +3881,12 @@ std::size_t Compositor::firstEntryAboveWindows(const std::pmr::vector<DrawListEn
     return static_cast<std::size_t>(above - drawList.begin());
 }
 
+bool Compositor::isPopupEntry(const DrawListEntry& entry) const noexcept
+{
+    const SurfaceHot* const root = m_surfaces.hot(rootSurfaceOf(entry.surface));
+    return root && root->role == SurfaceRole::XdgPopup;
+}
+
 std::pmr::vector<TabIndicatorPlace>
 Compositor::tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawListEntry>& drawList) const
 {
@@ -3895,9 +3901,22 @@ Compositor::tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawL
             continue;
         }
         const ViewId owner = m_tabGroups.hot(gid)->activeView;
-        const auto last = std::ranges::find(drawList.rbegin(), drawList.rend(), owner, &DrawListEntry::view);
-        std::size_t index = static_cast<std::size_t>(last.base() - drawList.begin());
-        if (last == drawList.rend()) {
+        const ViewHot* const window = m_views.hot(owner);
+        std::optional<std::size_t> found;
+        for (std::size_t i = 0; window && i < drawList.size(); ++i) {
+            const DrawListEntry& entry = drawList[i];
+            // The nodes of the subsurfaces and the popups do not name the window.
+            if (entry.view.isValid() ? entry.view != owner : !m_scene.isAncestor(window->viewRootNode, entry.node)) {
+                continue;
+            }
+            if (isPopupEntry(entry)) {
+                found = i;
+                break;
+            }
+            found = i + 1;
+        }
+        std::size_t index = found.value_or(0);
+        if (!found) {
             // The window itself is outside the output. The next window above it takes its position.
             index = firstEntryAboveWindows(drawList);
             const auto stacked = std::ranges::find(m_stackingOrder, owner);
@@ -3908,9 +3927,9 @@ Compositor::tabIndicatorPlaces(const OutputHot& oh, const std::pmr::vector<DrawL
                 }
             }
         }
-        places.push_back(TabIndicatorPlace{.group = gid, .bar = bar, .index = index});
+        places.insert(std::ranges::upper_bound(places, index, {}, &TabIndicatorPlace::index),
+                      TabIndicatorPlace{.group = gid, .bar = bar, .index = index});
     }
-    std::ranges::stable_sort(places, {}, &TabIndicatorPlace::index);
     return places;
 }
 
@@ -5827,6 +5846,48 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     const auto shiftY = ss->verticalAxis ? static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx)) : 0;
 
     auto childEntries = arena.makeVector<DrawListEntry>(32);
+    const auto appendWindow = [&](const ViewHot& window, std::int32_t dx, std::int32_t dy,
+                                  std::pmr::vector<QuadDrawItem>& draws) {
+        const NodeHot* const rootHot = m_scene.hot(window.viewRootNode);
+        if (!rootHot) {
+            return;
+        }
+        const std::int32_t vx = rootHot->localGeometry.x + dx;
+        const std::int32_t vy = rootHot->localGeometry.y + dy;
+        const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
+        // The tab indicator is above the window and below its popups, as in a frame without a scroll.
+        bool indicatorPending = true;
+        const auto appendIndicator = [&] {
+            if (std::exchange(indicatorPending, false)) {
+                appendTabIndicatorDraws(*oh, window.tabGroup, dx, dy, draws);
+            }
+        };
+        NodeId child = rootHot->firstChild;
+        while (child.isValid()) {
+            const NodeHot* const ch = m_scene.hot(child);
+            if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
+                m_scene.flatten(child, localClip, childEntries);
+                for (DrawListEntry& de : childEntries) {
+                    if (m_capturingWithoutPrivateViews
+                        && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
+                        continue;
+                    }
+                    if (isPopupEntry(de)) {
+                        appendIndicator();
+                    }
+                    de.globalGeometry = de.globalGeometry.translated(vx, vy);
+                    if (!de.cutoutGlobalGeometry.isEmpty()) {
+                        de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
+                    }
+                    de.opacity *= rootHot->opacity;
+                    appendDrawEntryScaled(*this, de, oh->logicalGeometry, oh->fractionalScale,
+                                          m_effectsConfig.analyticShadows, draws);
+                }
+            }
+            child = ch ? ch->nextSibling : NodeId{};
+        }
+        appendIndicator();
+    };
     for (const ViewId vid : m_stackingOrder) {
         if (m_capturingWithoutPrivateViews && isViewBlockedFromScreencast(vid)) {
             continue;
@@ -5843,36 +5904,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                 continue;
             }
         }
-        const NodeHot* const rootHot = m_scene.hot(vh->viewRootNode);
-        if (!rootHot) {
-            continue;
-        }
-        const std::int32_t vx = rootHot->localGeometry.x + shiftX;
-        const std::int32_t vy = rootHot->localGeometry.y + shiftY;
-        const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
-        NodeId child = rootHot->firstChild;
-        while (child.isValid()) {
-            const NodeHot* const ch = m_scene.hot(child);
-            if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
-                m_scene.flatten(child, localClip, childEntries);
-                for (DrawListEntry& de : childEntries) {
-                    if (m_capturingWithoutPrivateViews
-                        && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
-                        continue;
-                    }
-                    de.globalGeometry = de.globalGeometry.translated(vx, vy);
-                    if (!de.cutoutGlobalGeometry.isEmpty()) {
-                        de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
-                    }
-                    de.opacity *= rootHot->opacity;
-                    appendDrawEntryScaled(*this, de, oh->logicalGeometry, oh->fractionalScale,
-                                          m_effectsConfig.analyticShadows, stripPass.draws);
-                }
-            }
-            child = ch ? ch->nextSibling : NodeId{};
-        }
-        // The indicator moves with its column.
-        appendTabIndicatorDraws(*oh, vh->tabGroup, shiftX, shiftY, stripPass.draws);
+        appendWindow(*vh, shiftX, shiftY, stripPass.draws);
     }
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 
@@ -5918,35 +5950,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                 continue;
             }
         }
-        const NodeHot* const rootHot = m_scene.hot(vh->viewRootNode);
-        if (!rootHot) {
-            continue;
-        }
-        const std::int32_t vx = rootHot->localGeometry.x;
-        const std::int32_t vy = rootHot->localGeometry.y;
-        const RectI localClip = oh->logicalGeometry.translated(-vx, -vy);
-        NodeId child = rootHot->firstChild;
-        while (child.isValid()) {
-            const NodeHot* const ch = m_scene.hot(child);
-            if (ch && ch->kind != NodeKind::Blur && ch->kind != NodeKind::Snapshot) {
-                m_scene.flatten(child, localClip, childEntries);
-                for (DrawListEntry& de : childEntries) {
-                    if (m_capturingWithoutPrivateViews
-                        && isDrawEntryBlockedFromScreencast(de.view, de.surface, de.ghost)) {
-                        continue;
-                    }
-                    de.globalGeometry = de.globalGeometry.translated(vx, vy);
-                    if (!de.cutoutGlobalGeometry.isEmpty()) {
-                        de.cutoutGlobalGeometry = de.cutoutGlobalGeometry.translated(vx, vy);
-                    }
-                    de.opacity *= rootHot->opacity;
-                    appendDrawEntryScaled(*this, de, oh->logicalGeometry, oh->fractionalScale,
-                                          m_effectsConfig.analyticShadows, outPass.draws);
-                }
-            }
-            child = ch ? ch->nextSibling : NodeId{};
-        }
-        appendTabIndicatorDraws(*oh, vh->tabGroup, 0, 0, outPass.draws);
+        appendWindow(*vh, 0, 0, outPass.draws);
     }
     if (const ViewHot* const target = m_views.hot(m_interactiveGrab.tabDropTarget)) {
         appendTabDropTargetDraw(*oh, target->floating ? 0 : shiftX, target->floating ? 0 : shiftY, outPass.draws);
