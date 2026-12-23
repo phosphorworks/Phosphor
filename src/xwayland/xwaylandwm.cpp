@@ -527,11 +527,7 @@ void XwaylandWm::setXwaylandScale(double scale, XwaylandScaleMode scaleMode)
             return keepsOutputSize ? rect : clampRectToSizeHints(rect, hints);
         };
         LayoutTransactionManager& layouts = m_compositor->layoutTransactions();
-        const auto& entries = layouts.activeEntries();
-        const auto open = std::find_if(entries.cbegin(), entries.cend(), [&rec](const LayoutTransactionEntry& e) {
-            return e.view == rec.view;
-        });
-        if (open != entries.cend()) {
+        if (const LayoutTransactionEntry* const open = layouts.entryFor(rec.view)) {
             (void)layouts.retarget(*m_compositor, rec.view, keepToLimits(open->targetGeometry),
                                    m_compositor->currentMonotonicNs());
             continue;
