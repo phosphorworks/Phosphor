@@ -213,6 +213,7 @@ private Q_SLOTS:
     void sessionRestoreKeepsTheRow();
     void smallerCountKeepsWorkspacesWithSettings();
     void newWorkspacesGoWhereTheyBelong();
+    void renameFieldIsOnOneOutput();
     void sessionRestoreKeepsWorkspacesApart();
     void fixedCountAndConfiguredNames();
     void overviewIsOneRow();
@@ -1278,6 +1279,40 @@ void TestPhase14Workspaces::sessionRestoreKeepsTheOutput()
     QCOMPARE(f.comp.workspaces().hot(f.comp.views().hot(two)->workspace)->output, right);
 }
 
+/// Each output shows the same row in the global mode, and one of them has the name field.
+void TestPhase14Workspaces::renameFieldIsOnOneOutput()
+{
+    RowFixture f(2, WorkspaceConfig{.dynamic = true});
+    QVERIFY(f.ok);
+    (void)f.window(f.comp.activeWorkspace());
+    f.comp.setWorkspaceOverview(true);
+    f.comp.injectPointerMotionAbsolute(1, 1920 + 900, 500);
+    f.comp.setOverviewRenamedWorkspace(f.comp.activeWorkspace());
+    const OutputId right = f.comp.outputs().ids()[1];
+    QCOMPARE(f.comp.workspaceStream().overviewRenamedOutput, right);
+    QVERIFY(f.comp.overviewSections(f.comp.outputs().ids()[0]).names.isEmpty());
+    QVERIFY(!f.comp.overviewSections(right).names.isEmpty());
+
+    // The field goes to the other output when the user asks for it there.
+    const OutputId left = f.comp.outputs().ids()[0];
+    f.comp.injectPointerMotionAbsolute(2, 900, 500);
+    f.comp.setOverviewRenamedWorkspace(f.comp.activeWorkspace());
+    QCOMPARE(f.comp.workspaceStream().overviewRenamedOutput, left);
+
+    // With a row for each output, the field is where the workspace is, and it goes with that output.
+    RowFixture g(2, WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput, .dynamic = true});
+    QVERIFY(g.ok);
+    const OutputId first = g.comp.outputs().ids()[0];
+    const OutputId second = g.comp.outputs().ids()[1];
+    g.comp.setWorkspaceOverview(true);
+    g.comp.injectPointerMotionAbsolute(1, 900, 500);
+    g.comp.setOverviewRenamedWorkspace(g.comp.activeWorkspaceForOutput(second));
+    QCOMPARE(g.comp.workspaceStream().overviewRenamedOutput, second);
+    QVERIFY(g.comp.overviewSections(first).names.isEmpty());
+    QVERIFY(g.comp.removeOutput(second));
+    QVERIFY(!g.comp.overviewRenamedWorkspace().isValid());
+}
+
 /// A restore puts each window where it was, and it adds no workspace that nobody asked for.
 void TestPhase14Workspaces::sessionRestoreKeepsTheRow()
 {
@@ -1522,7 +1557,8 @@ void TestPhase14Workspaces::mixedPerWorkspaceLayoutModesAndBinds()
     } tracker;
     PlacementObserver obs{};
     obs.userData = &tracker;
-    obs.onWorkspaceLayoutModeChanged = [](void* data, WorkspaceId, WorkspaceLayoutMode mode, std::string_view script) {
+    obs.onWorkspaceLayoutModeChanged = [](void* data, WorkspaceId, WorkspaceLayoutMode mode, std::string_view script,
+                                          bool) {
         auto* t = static_cast<ModeTracker*>(data);
         ++t->count;
         t->mode = mode;
@@ -2278,9 +2314,9 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
 
     auto windowCenterInTile = [&](const WorkspaceStreamTile& tile, ViewId vid) -> std::pair<double, double> {
         const RectI g = comp.views().hot(vid)->geometry;
-        const double cx = static_cast<double>(tile.dstRect.x)
+        const double cx = tile.dstRect.x + static_cast<double>(tile.insetX)
             + (static_cast<double>(g.x + g.width / 2 - oh->logicalGeometry.x)) * static_cast<double>(tile.zoomScale);
-        const double cy = static_cast<double>(tile.dstRect.y)
+        const double cy = tile.dstRect.y + static_cast<double>(tile.insetY)
             + (static_cast<double>(g.y + g.height / 2 - oh->logicalGeometry.y)) * static_cast<double>(tile.zoomScale);
         return {cx, cy};
     };
@@ -2296,7 +2332,7 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
     QCOMPARE(comp.overviewDrag().draggedView, v1);
     QCOMPARE(comp.overviewDrag().hoverWorkspace, ws2);
 
-    // Verify overview frame plan explicitly emits both the tag pill rect and the 240x150 dragged thumbnail rect.
+    // Verify overview frame plan emits the 240x150 dragged thumbnail rect. The overlay draws the tag pills.
     {
         FrameArena arena;
         FramePlan ovPlan(arena.resource());
@@ -2308,17 +2344,12 @@ void TestPhase14Workspaces::interactiveOverviewDragAcrossWorkspacesTagsAndGroups
             240,
             150,
         };
-        bool sawTagPill = false;
         bool sawDraggedThumb = false;
         for (const QuadDrawItem& item : ovPlan.outputPasses[0].draws) {
-            if (item.dstPixels == pills[0].rect) {
-                sawTagPill = true;
-            }
             if (item.dstPixels == expectedThumb) {
                 sawDraggedThumb = true;
             }
         }
-        QVERIFY(sawTagPill);
         QVERIFY(sawDraggedThumb);
     }
 

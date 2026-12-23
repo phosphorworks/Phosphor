@@ -130,6 +130,10 @@ public:
     [[nodiscard]] QString thumbnailUrlFor(const QString& compositorHandle) const;
     void clearThumbnails();
 
+Q_SIGNALS:
+    /// A frame starts. A slot can change the windows and their items before the host renders them.
+    void frameStarting();
+
 private:
     class OverlayAnimationDriver final : public QAnimationDriver
     {

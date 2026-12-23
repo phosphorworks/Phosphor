@@ -39,11 +39,13 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Phosphor {
 
 class GpuDevice;
 class InProcessOverlayManager;
+class OverviewView;
 class PhosphorPhysicalScreenSource;
 class PhosphorPanelSource;
 class PhosphorVirtualDesktopBackend;
@@ -190,6 +192,11 @@ public:
         return m_overlayManager.get();
     }
 
+    [[nodiscard]] OverviewView* overviewView() const noexcept
+    {
+        return m_overviewView.get();
+    }
+
     [[nodiscard]] MotionRuntime* motionRuntime() const noexcept
     {
         return m_motionRuntime.get();
@@ -227,8 +234,15 @@ public:
     /// Whether the user has placement settings for the place of @p workspace in the row, for example a layout. The
     /// mode that the workspace itself has does not count.
     [[nodiscard]] bool hasWorkspaceSettings(WorkspaceId workspace) const;
+    /// "snapping", "tiling" and "scrolling" for each engine that the settings turn on, then "off".
+    [[nodiscard]] QStringList availableLayoutModes() const;
+    /// Gives @p workspace the mode that the user picks, also when it has that mode and the settings turned it off.
+    void chooseWorkspaceLayoutMode(WorkspaceId workspace, WorkspaceLayoutMode mode);
     /// The id that the engine has for the screen of @p id.
     [[nodiscard]] QString screenIdForOutput(OutputId id) const;
+    /// Runs one action of the overview on the workspace that @p output shows: "snap-all", "retile", "promote",
+    /// "expand-column" or "equalize-columns". False for an action that is not known or without a running engine.
+    bool runPlacementAction(const QString& action, OutputId output);
     /// Sets the animation switch in the placement settings, which own it. False without a running engine.
     bool setAnimationsEnabled(bool enabled);
     /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers, touchpad gestures)
@@ -349,7 +363,7 @@ private:
     static void cbWorkspacesUpdated(void* userData);
     static bool cbWorkspaceHasSettings(void* userData, WorkspaceId id);
     static void cbWorkspaceLayoutModeChanged(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
-                                             std::string_view scriptId);
+                                             std::string_view scriptId, bool chosen);
     static void cbTabGroupsChanged(void* userData);
     static void cbPortalsChanged(void* userData);
     static void cbScratchpadsChanged(void* userData);
@@ -389,13 +403,15 @@ private:
     void dispatchInteractiveResizeFrames(const QVector<PhosphorEngine::WindowFrameProposal>& frames);
     void handleWorkspaceChanged(WorkspaceId activeWorkspace);
     void handleWorkspacesUpdated();
-    void handleWorkspaceLayoutModeChanged(WorkspaceId workspace, WorkspaceLayoutMode mode, std::string_view scriptId);
+    void handleWorkspaceLayoutModeChanged(WorkspaceId workspace, bool chosen);
     /// Tells the engine which workspace each output shows.
     void reportScreenDesktops();
     void handleTabGroupsChanged();
     void handlePortalsChanged();
     void handleScratchpadsChanged();
-    void applyWorkspaceLayoutMode(WorkspaceId workspace);
+    void setWorkspacePlacementDisabled(const QStringList& screenIds, int desktop, bool disabled);
+    /// @p chosen is true when the user picks the mode, and then the placement of the workspace is on again.
+    void applyWorkspaceLayoutMode(WorkspaceId workspace, bool chosen = false);
     bool handlePointerSwipeBegin(std::uint32_t timeMs, std::uint32_t fingers);
     bool handlePointerSwipeUpdate(std::uint32_t timeMs, double dx, double dy);
     bool handlePointerSwipeEnd(std::uint32_t timeMs, bool cancelled);
@@ -500,6 +516,9 @@ private:
     PhosphorPanelSource* m_panelSource = nullptr;
     PhosphorVirtualDesktopBackend* m_desktopBackend = nullptr;
     std::unique_ptr<InProcessOverlayManager> m_overlayManager;
+    std::unique_ptr<OverviewView> m_overviewView;
+    /// Workspaces whose placement this controller turned off (WorkspaceLayoutMode::Off).
+    std::unordered_set<std::uint64_t> m_offWorkspaces;
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;

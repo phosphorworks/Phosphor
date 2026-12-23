@@ -1404,6 +1404,7 @@ void InProcessOverlayManager::renderPendingOverlays(std::uint32_t timestampMs)
     if (m_animDriver && m_animDriverInstalled) {
         m_animDriver->advanceTo(timestampMs);
     }
+    Q_EMIT frameStarting();
 
     if (m_shuttingDown || !m_compositor || m_compositor->isSessionLocked()) {
         resetFlag();
@@ -1654,7 +1655,9 @@ void InProcessOverlayManager::syncExclusiveKeyboardTarget()
     }
     m_exclusiveEntryId = nextId;
     if (target && target->window) {
-        target->window->requestActivate();
+        // The window tells that it is visible before its platform window is, and a request in between has no effect.
+        // Without an active window, the first key would go to no item.
+        QMetaObject::invokeMethod(target->window.data(), &QWindow::requestActivate, Qt::QueuedConnection);
     }
     if (m_compositor) {
         m_compositor->refreshKeyboardFocus();

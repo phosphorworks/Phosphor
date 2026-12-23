@@ -574,6 +574,7 @@ struct DecorationStyle
     std::array<float, 4> inkColor{5.0f / 255.0f, 9.0f / 255.0f, 22.0f / 255.0f, 1.0f}; // #050916 (Theme.ink)
     std::array<float, 4> shellSurfaceColor{11.0f / 255.0f, 23.0f / 255.0f, 48.0f / 255.0f,
                                            1.0f}; // #0B1730 (Theme.card)
+    std::array<float, 4> shadeColor{0.0f, 0.0f, 0.0f, 128.0f / 255.0f}; // #80000000 (Theme.shade)
     std::array<float, 4> closeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
     std::array<float, 4> maximizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet
     std::array<float, 4> minimizeButtonColor{148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 1.0f}; // #94A3B8 quiet

@@ -1015,7 +1015,8 @@ bool BindsPageController::isValidCompositorAction(const QString& action)
         const bool modeOk = allowsScript || modeTok == QLatin1String("default") || modeTok == QLatin1String("inherit")
             || modeTok == QLatin1String("scroll") || modeTok == QLatin1String("scrolling")
             || modeTok == QLatin1String("snap") || modeTok == QLatin1String("snapping")
-            || modeTok == QLatin1String("zones");
+            || modeTok == QLatin1String("zones") || modeTok == QLatin1String("off")
+            || modeTok == QLatin1String("floating");
         if (!modeOk) {
             return false;
         }

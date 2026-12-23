@@ -1589,6 +1589,9 @@ bool Compositor::removeOutput(OutputId id)
         updateLayerKeyboardFocus();
     }
     clearOutputStripScrollState(id);
+    if (m_workspaceStream.overviewRenamedOutput == id) {
+        setOverviewRenamedWorkspace({});
+    }
     cancelOverviewDrag();
     relocatePortalsForOutputs();
     if (migratedWorkspaces && !m_shuttingDown) {
@@ -9061,6 +9064,14 @@ bool Compositor::handleOverviewKey(std::uint32_t evdevKeycode, std::uint32_t key
         return true;
     }
 
+    // F2 gives the highlighted workspace a name.
+    constexpr std::uint32_t kEvdevF2 = 60;
+    if (mods == ModNone && (keysym == XKB_KEY_F2 || (keysym == XKB_KEY_NoSymbol && evdevKeycode == kEvdevF2))) {
+        const WorkspaceId selected = m_workspaceStream.overviewSelectedWorkspace;
+        setOverviewRenamedWorkspace(m_workspaces.alive(selected) ? selected : activeWorkspaceForOutput(focusOut));
+        return true;
+    }
+
     // Number keys 1-9 (with no modifiers) jump directly to workspace 1-9 and close overview.
     if (mods == ModNone) {
         std::size_t numIdx = std::string::npos;
@@ -10765,6 +10776,8 @@ std::string_view workspaceLayoutModeName(WorkspaceLayoutMode mode) noexcept
         return "autotile";
     case WorkspaceLayoutMode::Luau:
         return "luau";
+    case WorkspaceLayoutMode::Off:
+        return "off";
     case WorkspaceLayoutMode::Default:
     default:
         return "default";
@@ -10793,6 +10806,10 @@ bool parseWorkspaceLayoutMode(std::string_view name, WorkspaceLayoutMode& outMod
     };
     if (eq(name, "default") || eq(name, "inherit")) {
         outMode = WorkspaceLayoutMode::Default;
+        return true;
+    }
+    if (eq(name, "off") || eq(name, "floating")) {
+        outMode = WorkspaceLayoutMode::Off;
         return true;
     }
     if (eq(name, "scroll") || eq(name, "scrolling")) {
@@ -10843,7 +10860,8 @@ bool isValidLayoutScriptId(std::string_view scriptId) noexcept
     return true;
 }
 
-bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId)
+bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId,
+                                        bool chosen)
 {
     WorkspaceHot* const wh = m_workspaces.hot(id);
     WorkspaceCold* const wc = m_workspaces.cold(id);
@@ -10888,7 +10906,7 @@ bool Compositor::setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode
     }
     if (m_placementObserver.onWorkspaceLayoutModeChanged) {
         m_placementObserver.onWorkspaceLayoutModeChanged(m_placementObserver.userData, id, wh->layoutMode,
-                                                         wc->layoutScriptId);
+                                                         wc->layoutScriptId, chosen);
     }
     for (const ViewId vid : workspaceViews) {
         releaseTiledStates(vid);
@@ -10931,6 +10949,7 @@ bool Compositor::cycleWorkspaceLayoutMode(WorkspaceId id)
         break;
     case WorkspaceLayoutMode::Autotile:
     case WorkspaceLayoutMode::Luau:
+    case WorkspaceLayoutMode::Off:
         next = WorkspaceLayoutMode::Scroll;
         break;
     }

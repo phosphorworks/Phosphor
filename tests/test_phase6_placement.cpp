@@ -5914,7 +5914,7 @@ private Q_SLOTS:
             return vh && !vh->floating && m->comp->workspaceLayoutMode(vh->workspace) == WorkspaceLayoutMode::Autotile;
         };
         modeObserver.onWorkspaceLayoutModeChanged = [](void* userData, WorkspaceId, WorkspaceLayoutMode,
-                                                       std::string_view) {
+                                                       std::string_view, bool) {
             auto* const m = static_cast<ModePlacer*>(userData);
             m->comp->syncAllViewTiledStates();
             (void)m->comp->setViewGeometry(m->view, RectI{30, 30, 640, 480});
@@ -8166,6 +8166,28 @@ private Q_SLOTS:
         QVERIFY(f.settle());
         QVERIFY2(f.comp.views().hot(b)->geometry.width > 1000,
                  qPrintable(QString::number(f.comp.views().hot(b)->geometry.width)));
+    }
+
+    /// The main window can only be one that has a tile.
+    void testPromoteTakesAWindowWithATile()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-promote")));
+        QVERIFY(
+            f.comp.setWorkspaceLayoutMode(f.comp.activeWorkspace(), WorkspaceLayoutMode::Autotile, "p6-test-split"));
+        QVERIFY(f.settle());
+        QVERIFY(f.open(0, "app.promote.a", 300, 200));
+        const ViewId tiled = f.comp.stackingOrder().back();
+        QVERIFY(f.open(1, "app.promote.b", 300, 200));
+        const ViewId floating = f.comp.stackingOrder().back();
+        QVERIFY(f.comp.setViewFloating(floating, true));
+        f.comp.focusView(floating);
+        QVERIFY(f.settle());
+        const OutputId output = f.comp.outputs().ids().front();
+        QVERIFY(f.placement->runPlacementAction(QStringLiteral("promote"), output));
+        QCOMPARE(f.comp.activeView(), tiled);
+        QVERIFY(f.comp.setViewFloating(tiled, true));
+        QVERIFY(!f.placement->runPlacementAction(QStringLiteral("promote"), output));
     }
 
     /// The engine knows the workspace of an output before the user changes it there.

@@ -3,6 +3,8 @@
 
 #include <core/Input.h>
 
+#include <core/Compositor.h>
+
 #include <xkbcommon/xkbcommon.h>
 
 #include <algorithm>
@@ -857,10 +859,8 @@ bool isValidCompositorAction(std::string_view action) noexcept
             (sp2 == std::string_view::npos) ? std::string_view{} : trimAscii(arg.substr(sp2 + 1));
         const bool allowsScript = iequalsAscii(modeTok, "autotile") || iequalsAscii(modeTok, "tiling")
             || iequalsAscii(modeTok, "tile") || iequalsAscii(modeTok, "luau") || iequalsAscii(modeTok, "script");
-        const bool modeOk = allowsScript || iequalsAscii(modeTok, "default") || iequalsAscii(modeTok, "inherit")
-            || iequalsAscii(modeTok, "scroll") || iequalsAscii(modeTok, "scrolling") || iequalsAscii(modeTok, "snap")
-            || iequalsAscii(modeTok, "snapping") || iequalsAscii(modeTok, "zones");
-        if (!modeOk) {
+        WorkspaceLayoutMode mode = WorkspaceLayoutMode::Default;
+        if (!parseWorkspaceLayoutMode(modeTok, mode)) {
             return false;
         }
         if (scriptTok.empty()) {

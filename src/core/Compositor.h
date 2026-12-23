@@ -467,6 +467,7 @@ enum class WorkspaceLayoutMode : std::uint8_t {
     Snap = 2, ///< Zone snapping layout.
     Autotile = 3, ///< Automatic tiling layout.
     Luau = 4, ///< Sandboxed Luau layout script.
+    Off = 5, ///< No placement: the windows float.
 };
 
 [[nodiscard]] std::string_view workspaceLayoutModeName(WorkspaceLayoutMode mode) noexcept;
@@ -553,6 +554,21 @@ struct OverviewTagPill
 {
     std::string tag;
     RectI rect;
+};
+
+/// The parts of the overview of one output, from top to bottom, in global logical coordinates. The compositor
+/// draws the row of cards, and the interface draws the other parts in these places. An empty rect is a part that
+/// the overview does not show now.
+struct OverviewSections
+{
+    RectI projectChip; ///< The chip of the project session, in the same row as the tag pills
+    std::vector<OverviewTagPill> pills;
+    RectI row; ///< The whole width of the row, with the height of a card
+    RectI names; ///< One line below the cards, only while a workspace has a name of the user
+    RectI track; ///< The scroll bar of a row that is wider than the output
+    float trackStart = 0.0f; ///< The part of the row in view, from 0 to 1
+    float trackEnd = 1.0f;
+    RectI controls; ///< The placement mode and the actions
 };
 
 /// Active interactive drag-and-drop state inside workspace overview (workspace#106).
@@ -885,7 +901,7 @@ struct PlacementObserver
     /// settings stays while another one follows it, because its removal would delete them.
     bool (*workspaceHasSettings)(void* userData, WorkspaceId id) = nullptr;
     void (*onWorkspaceLayoutModeChanged)(void* userData, WorkspaceId workspace, WorkspaceLayoutMode mode,
-                                         std::string_view scriptId) = nullptr;
+                                         std::string_view scriptId, bool chosen) = nullptr;
     void (*onTabGroupsChanged)(void* userData) = nullptr;
     void (*onPortalsChanged)(void* userData) = nullptr;
     void (*onScratchpadsChanged)(void* userData) = nullptr;
@@ -1855,7 +1871,9 @@ public:
     [[nodiscard]] bool isViewVisibleOnActiveWorkspace(ViewId viewId) const noexcept;
 
     // ── Per-workspace layout modes & multi-tag views (workspace#106) ─────
-    bool setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId = {});
+    /// @p chosen is false when a stored mode comes back, which leaves a placement that the user turned off alone.
+    bool setWorkspaceLayoutMode(WorkspaceId id, WorkspaceLayoutMode mode, std::string_view scriptId = {},
+                                bool chosen = true);
     [[nodiscard]] WorkspaceLayoutMode workspaceLayoutMode(WorkspaceId id) const noexcept;
     [[nodiscard]] std::string_view workspaceLayoutScriptId(WorkspaceId id) const noexcept;
     bool cycleWorkspaceLayoutMode(WorkspaceId id);
@@ -2201,14 +2219,22 @@ public:
 
     /// Interactive overview drag-and-drop (workspace#106).
     [[nodiscard]] bool computeOverviewTagPills(OutputId outputId, std::vector<OverviewTagPill>& outPills) const;
-    /// The area of @p outputId that the overview grid fills: the work area, without the exclusive zones of
-    /// layer-shell panels, less the row of tag pills when @p hasPillRow.
-    [[nodiscard]] RectI overviewLayoutArea(OutputId outputId, bool hasPillRow) const;
+    /// The place of each part of the overview of @p outputId when the overview is fully open.
+    [[nodiscard]] OverviewSections overviewSections(OutputId outputId) const;
+    /// The widths of the chips as the interface measured their text. A chip without one has an estimate.
+    void setOverviewChipWidths(std::unordered_map<std::string, std::int32_t> widths);
+    /// The workspace that the user gives a name in the overview, or an invalid id.
+    [[nodiscard]] WorkspaceId overviewRenamedWorkspace() const noexcept
+    {
+        return m_workspaceStream.overviewRenamedWorkspace;
+    }
+    /// Starts to name @p workspace in the open overview. An invalid id ends it.
+    void setOverviewRenamedWorkspace(WorkspaceId workspace);
     /// The overview tiles of @p workspaces on @p outputId at the current overview progress, as the frame plan
-    /// draws them and as the pointer hits them. @p hasPillRow tells whether the output shows tag pills.
-    void computeOverviewTiles(OutputId outputId, std::span<const WorkspaceId> workspaces, bool hasPillRow,
+    /// draws them and as the pointer hits them. @p row is the row of overviewSections().
+    void computeOverviewTiles(OutputId outputId, std::span<const WorkspaceId> workspaces, const RectI& row,
                               std::vector<WorkspaceStreamTile>& outTiles) const;
-    /// The same tiles for every workspace of @p outputId and its own tag pills.
+    /// The same tiles for every workspace of @p outputId.
     void computeOverviewTiles(OutputId outputId, std::vector<WorkspaceStreamTile>& outTiles) const;
     [[nodiscard]] bool hitTestOverviewTarget(double globalX, double globalY, OutputId& outOutput,
                                              WorkspaceId& outWorkspace, ViewId& outView, std::string& outTag,
@@ -2385,6 +2411,12 @@ public:
                                   std::pmr::vector<QuadDrawItem>& outDraws) const noexcept;
 
     /// Build a multi-pass FramePlan for an active workspace stream (overview grid or switch slide).
+    /// The tiles at @p progress of the zoom, from 0 to 1.
+    void computeOverviewTiles(OutputId outputId, std::span<const WorkspaceId> workspaces, const RectI& row,
+                              std::vector<WorkspaceStreamTile>& outTiles, float progress) const;
+    /// An accent edge around @p target in the overview.
+    void appendOverviewEdge(const RectI& target, std::uint16_t radius, double scale, float opacity,
+                            std::pmr::vector<QuadDrawItem>& outDraws) const;
     void buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, FramePlan& outPlan) const noexcept;
 
     /// Build a multi-pass FramePlan for an active desktop.peek transition or bare-desktop hold.
@@ -3292,6 +3324,7 @@ private:
     [[nodiscard]] bool isScratchpadActivelyShown(ViewId viewId) const noexcept;
     [[nodiscard]] RectI computeScratchpadDropdownGeometry(const ScratchpadEntry& entry,
                                                           OutputId outputId) const noexcept;
+    std::unordered_map<std::string, std::int32_t> m_overviewChipWidths;
     OverviewDragState m_overviewDrag{};
     [[nodiscard]] std::optional<std::uint8_t> findTagBit(std::string_view normalized) const noexcept;
     [[nodiscard]] std::optional<std::uint8_t> internTagBit(std::string_view normalized);
