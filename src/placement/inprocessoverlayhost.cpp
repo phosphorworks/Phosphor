@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <placement/InProcessOverlayHost.h>
+#include <placement/OverlayPalette.h>
 
 #include <QCoreApplication>
 #include <QEnterEvent>
@@ -1911,6 +1912,12 @@ InProcessOverlayManager::presentationRenderBackend() const
 
 void InProcessOverlayManager::configureOverlayQmlEngine(QQmlEngine& engine)
 {
+    // The theme of the overlays follows the shell. While no shell publishes an
+    // appearance, it uses the dark scheme of the design system.
+    if (auto* const theme = engine.singletonInstance<QObject*>("Phosphor.Design", "Theme")) {
+        theme->setProperty("scheme", QStringLiteral("dark"));
+        new OverlayPalette(theme);
+    }
     if (!m_thumbnailStore) {
         return;
     }
