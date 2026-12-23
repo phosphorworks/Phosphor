@@ -10297,7 +10297,7 @@ bool Compositor::losesSettingsWith(WorkspaceId id) const
         && m_placementObserver.workspaceHasSettings(m_placementObserver.userData, id);
 }
 
-WorkspaceId Compositor::spareWorkspace(OutputId output)
+WorkspaceId Compositor::spareWorkspace(OutputId output, bool besideActive)
 {
     // The row does not settle in some states, so the last workspace can be in use.
     settleWorkspaces();
@@ -10311,7 +10311,7 @@ WorkspaceId Compositor::spareWorkspace(OutputId output)
     }
     const WorkspaceHot* const wh = m_workspaces.hot(last);
     const WorkspaceCold* const wc = m_workspaces.cold(last);
-    const bool spare = wh && wc && !wh->occupied && !wh->pinned && wc->name.empty();
+    const bool spare = wh && wc && !wh->occupied && !wh->pinned && wc->name.empty() && !(besideActive && wh == current);
     return spare ? last : createWorkspace({}, current ? current->output : output);
 }
 

@@ -133,6 +133,17 @@ private:
         std::shared_ptr<ToplevelMembership> membership;
     };
 
+    /// The live workspace that got the windows of a saved one.
+    struct RestoredWorkspace
+    {
+        WorkspaceId id;
+        /// The number in the record, which can differ from the number of the live workspace.
+        std::uint32_t number = 0;
+    };
+
+    /// The workspace for a window that comes back. The windows of one saved workspace stay together.
+    [[nodiscard]] WorkspaceId resolveSavedWorkspace(const ToplevelSessionRecord& rec, OutputId output);
+
     static void bind(wl_client* client, void* data, std::uint32_t version, std::uint32_t id);
     static void mgrDestroy(wl_client* client, wl_resource* resource);
     static void mgrGetSession(wl_client* client, wl_resource* resource, std::uint32_t id, std::uint32_t reason,
@@ -166,6 +177,8 @@ private:
     std::unordered_map<std::string, SessionBinding*, SessionStringHash, std::equal_to<>> m_activeSessionsById;
     std::unordered_map<wl_resource*, std::unique_ptr<ToplevelHandleBinding>> m_toplevelHandleBindings;
     std::unordered_map<XdgToplevelId, std::shared_ptr<ToplevelMembership>> m_activeMembershipsByToplevel;
+    /// By the UUID of the saved workspace, or by its number when the record has no UUID.
+    std::unordered_map<std::string, RestoredWorkspace> m_restoredWorkspaces;
     wl_event_source* m_flushTimer = nullptr;
     bool m_shuttingDown = false;
 #endif
