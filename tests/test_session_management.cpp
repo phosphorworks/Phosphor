@@ -1317,10 +1317,13 @@ private Q_SLOTS:
             QVERIFY(comp.activateTabInGroup(group, mateView));
             const RectI groupPlace{160, 120, 460, 340};
             QVERIFY(comp.setViewGeometry(mateView, groupPlace));
+            // The window opens again without the group, so the session has the place with the room of the indicator.
+            const RectI wholePlace = comp.viewFrameGeometry(mateView);
+            QVERIFY(wholePlace != groupPlace);
             QVERIFY(comp.activateTabInGroup(group, keptView));
             const ToplevelSessionRecord* const record = comp.sessionStore().findToplevel(sid, "kept");
             QVERIFY(record != nullptr);
-            QCOMPARE(record->geometry, groupPlace);
+            QCOMPARE(record->geometry, wholePlace);
             QVERIFY(comp.removeViewFromTabGroup(mateView));
             QVERIFY(comp.setViewMaximized(keptView, false));
             mate.destroy();
@@ -1380,6 +1383,37 @@ private Q_SLOTS:
 
             surfFirst.destroy();
             xdg_session_v1_destroy(surfSession);
+        }
+
+        // A tab that closes keeps its whole place, also when it is maximized.
+        for (const bool maximized : {false, true}) {
+            ClientWindow closing;
+            QVERIFY(closing.create(client));
+            const std::string name = maximized ? "closing-maximized" : "closing";
+            closing.attachToplevelSession(xdg_session_v1_add_toplevel(session, closing.toplevel, name.c_str()));
+            wl_surface_commit(closing.surface);
+            QVERIFY(pump(comp, client.dpy));
+            closing.attachAndCommit(client.shm, 400, 300);
+            QVERIFY(pump(comp, client.dpy));
+            const ViewId closingView = comp.views().ids().back();
+            const RectI place{240, 130, 400, 300};
+            QVERIFY(comp.setViewGeometry(closingView, place));
+            if (maximized) {
+                QVERIFY(comp.setViewMaximized(closingView, true));
+            }
+            const RectI keptPlace = comp.views().hot(keptView)->geometry;
+            const TabGroupId group = comp.createTabGroup(closingView);
+            QVERIFY(comp.addViewToTabGroup(group, keptView));
+            const auto recorded = [&] {
+                const ToplevelSessionRecord* const record = comp.sessionStore().findToplevel(sid, name);
+                return record ? record->geometry : RectI{};
+            };
+            QCOMPARE(recorded(), place);
+            closing.destroy();
+            QVERIFY(pump(comp, client.dpy));
+            QCOMPARE(recorded(), place);
+            QVERIFY(!comp.views().hot(keptView)->tabGroup.isValid());
+            QVERIFY(comp.setViewGeometry(keptView, keptPlace));
         }
 
         // A window that unmaps during its resize goes back to the place from before the resize.

@@ -1483,6 +1483,16 @@ void Phase12SurfaceDecorationsTest::scrollTabIndicatorsBarAndChipsModesAndClickH
                             .arg(seg2Col.blue())
                             .arg(seg2Col.alpha())));
 
+    // The idle segment 1 has the solid color of the design on each wallpaper: the text at 35% over the desktop color.
+    const QColor seg1Col = barImg.pixelColor(segments[1].x + 2, segments[1].y + segments[1].height / 2);
+    const DecorationStyle& barStyle = rig.comp.decorationStyle();
+    const std::array<int, 3> seg1Got{seg1Col.red(), seg1Col.green(), seg1Col.blue()};
+    for (std::size_t c = 0; c < 3; ++c) {
+        const float wanted = 255.0f * (0.35f * barStyle.textColor[c] + 0.65f * barStyle.desktopColor[c]);
+        QVERIFY2(std::abs(static_cast<float>(seg1Got[c]) - wanted) <= 2.0f,
+                 qPrintable(QStringLiteral("channel %1 is %2, not %3").arg(c).arg(seg1Got[c]).arg(wanted)));
+    }
+
     // 2. Chips mode (28 px, Top edge): verify SsdChromeCache rasterization & idle caching.
     TabIndicatorConfig chipsCfg;
     chipsCfg.enabled = true;

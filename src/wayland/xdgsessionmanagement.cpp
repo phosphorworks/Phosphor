@@ -486,7 +486,8 @@ bool XdgSessionManagementGlobal::captureToplevelState(XdgToplevelId toplevelId, 
         savedGeom = vh->geometry;
     }
     if (!savedGeom.isEmpty()) {
-        rec.geometry = savedGeom;
+        // The window opens again without its tab group.
+        rec.geometry = m_compositor->placeWithoutTabs(tl->view, savedGeom);
         rec.hasGeometry = true;
     }
     rec.lastUsedEpochSec = SessionStore::currentEpochSeconds();

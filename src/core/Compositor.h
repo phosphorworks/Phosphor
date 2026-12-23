@@ -609,6 +609,18 @@ enum class InteractiveGrabKind : std::uint8_t {
     PortalResize = 5,
 };
 
+/// One side of a window in a tab group. When the group ends, the window gets its place back, whatever size the client
+/// drew in the group.
+struct TabSize
+{
+    /// Size of the content and the strip of the tab indicator together, or 0 without a group. The group, the layout,
+    /// the user or the client chose it. The decorations are not in it, so they can change.
+    std::int32_t place = 0;
+    std::int32_t content = 0; ///< Size that the client drew for this place, or 0 before its first one
+    std::int32_t before = 0; ///< Size that the client had for the place before, or before the last request
+    bool settled = false; ///< The client gave its answer to this place. The next other size is its own choice.
+};
+
 struct InteractiveGrabState
 {
     InteractiveGrabKind kind = InteractiveGrabKind::None;
@@ -623,6 +635,10 @@ struct InteractiveGrabState
     double startPointerY = 0.0;
     RectI startGeometry;
     RectI startPlace; ///< Place of the view, without a maximized or fullscreen state. See Compositor::ownGeometry
+    std::int32_t startTabLeft = 0; ///< What a tab indicator takes from startPlace at the left
+    std::int32_t startTabTop = 0; ///< What a tab indicator takes from startPlace at the top
+    TabSize startTabWidth; ///< Width of the view in its group, which a cancel brings back
+    TabSize startTabHeight; ///< Height of the view in its group, which a cancel brings back
     OutputId startOutput;
     bool startedMaximized = false;
     bool startedFullscreen = false;
@@ -720,6 +736,8 @@ struct ViewHot
     OutputId fullscreenHomeOutput;
     WorkspaceId workspace;
     TabGroupId tabGroup;
+    TabSize tabWidth;
+    TabSize tabHeight;
     RectI geometry;
     RectI pendingGeometry;
     RectI preMaximizedGeometry;
@@ -2085,13 +2103,15 @@ public:
     /// Bind or clear the GPU-rasterized chips-mode tab indicator texture for @p groupId.
     void setTabGroupIndicatorTexture(TabGroupId groupId, std::uint64_t externalTextureId);
 
-    /// Compute the indicator outer rect and per-tab segment rects in global logical coordinates.
+    /// Compute the indicator outer rect and per-tab segment rects in global logical coordinates. A picture of a
+    /// workspace that does not show takes @p anyWorkspace.
     [[nodiscard]] bool computeTabIndicatorLayout(TabGroupId groupId, RectI& outBarRect,
-                                                 std::vector<RectI>& outSegmentRects) const;
+                                                 std::vector<RectI>& outSegmentRects, bool anyWorkspace = false) const;
 
     /// The tab indicator of @p gid, shifted by (@p shiftX, @p shiftY). False when @p oh does not show one.
     [[nodiscard]] bool tabIndicatorLayoutOn(const OutputHot& oh, TabGroupId gid, std::int32_t shiftX,
-                                            std::int32_t shiftY, RectI& outBar, std::vector<RectI>& outSegments) const;
+                                            std::int32_t shiftY, RectI& outBar, std::vector<RectI>& outSegments,
+                                            bool anyWorkspace = false) const;
     /// The tab indicators on @p oh, from the bottom up. An indicator is not in the scene: it draws right above its
     /// window, with the subsurfaces, and below its popups and its dim. A window above that one covers it.
     [[nodiscard]] std::pmr::vector<TabIndicatorPlace>
@@ -2106,6 +2126,10 @@ public:
 
     /// Hit-test compositor-native tab indicators at (@p globalX, @p globalY).
     [[nodiscard]] bool hitTestTabIndicator(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView) const;
+    /// The tab of an indicator at the point, or false. @p hitSurf and @p hitView are the surface at the point. A
+    /// surface or a title bar above the group covers the indicator. The resize border of its own window does not.
+    [[nodiscard]] bool tabIndicatorUnder(double globalX, double globalY, SurfaceId hitSurf, ViewId hitView,
+                                         TabGroupId& outGroup, ViewId& outTab) const;
 
     /// Hit-test an integrated SSD titlebar tab strip, reporting tab index and inline close button hit.
     [[nodiscard]] bool hitTestIntegratedTabStrip(double globalX, double globalY, TabGroupId& outGroup, ViewId& outView,
@@ -2123,9 +2147,15 @@ public:
     bool setViewUrgent(ViewId viewId, bool urgent);
 
     /// Emit the indicator of the tabs of @p group, shifted by (@p shiftX, @p shiftY). An offscreen pass has no blur, so
-    /// without @p blurredBelow the glass chips get their solid color below them.
-    void appendTabIndicatorDraws(const OutputHot& oh, TabGroupId group, std::int32_t shiftX, std::int32_t shiftY,
-                                 std::pmr::vector<QuadDrawItem>& outDraws, bool blurredBelow = false) const;
+    /// without @p blurredBelow the glass chips get their solid color below them. Such a pass can show any workspace.
+    void appendTabIndicatorDraws(const OutputHot& oh, double scale, TabGroupId group, std::int32_t shiftX,
+                                 std::int32_t shiftY, std::pmr::vector<QuadDrawItem>& outDraws,
+                                 bool blurredBelow = false) const;
+    /// Emit @p window with its popups and the indicator of its tabs into an offscreen pass, shifted by (@p shiftX,
+    /// @p shiftY). @p scratch keeps its memory for the next window.
+    void appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
+                           std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
+                           std::pmr::vector<QuadDrawItem>& outDraws) const;
     /// The band of the window that takes the dragged window as a tab.
     void appendTabDropTargetDraw(const OutputHot& oh, std::int32_t shiftX, std::int32_t shiftY,
                                  std::pmr::vector<QuadDrawItem>& outDraws) const;
@@ -2154,6 +2184,8 @@ public:
     /// The global rectangle that the view draws when its frame is at @p frame: the frame and the surface tree
     /// around it (client-side shadows), without the server-side decoration.
     [[nodiscard]] RectI viewVisualBounds(ViewId viewId, const RectI& frame) const noexcept;
+    /// viewVisualBounds() with the tab indicator beside the view.
+    [[nodiscard]] RectI viewDamageBounds(ViewId viewId, const RectI& frame) const noexcept;
     /// The bounds of @p surfaceId and its mapped subsurfaces, in its surface-local coordinates.
     [[nodiscard]] RectI surfaceTreeBounds(SurfaceId surfaceId) const noexcept;
     /// The surface rect of @p viewId for the frame @p frame when it differs from the frame (client shadows, or
@@ -2255,8 +2287,15 @@ public:
     [[nodiscard]] RectI requestedGeometry(ViewId viewId) const noexcept;
     /// Frame of the place @p place, with the insets that placeGeometry() removes.
     [[nodiscard]] RectI placeFrame(ViewId viewId, const RectI& place) const noexcept;
+    /// Frame of the own place of @p viewId. A tab has the frame of its group, also when its client drew another size.
+    [[nodiscard]] RectI ownFrame(ViewId viewId) const noexcept;
     /// Geometry of a place with the frame @p placeFrame, without the insets of the maximized and fullscreen states.
     [[nodiscard]] RectI placeGeometry(ViewId viewId, const RectI& placeFrame) const noexcept;
+    /// Geometry that the place @p place has when the view leaves its tab group. A session keeps this one, because the
+    /// view opens again without the group. The same as @p place when no tab indicator takes room from it.
+    [[nodiscard]] RectI placeWithoutTabs(ViewId viewId, const RectI& place) const noexcept;
+    /// The reverse of placeWithoutTabs().
+    [[nodiscard]] RectI placeBesideTabs(ViewId viewId, const RectI& place) const noexcept;
     /// Place that an open layout gives the view and that waits for its client, or empty.
     [[nodiscard]] RectI waitingPlace(ViewId viewId) const noexcept;
     /// Record @p place as the geometry that a maximized or fullscreen view goes back to.
@@ -3184,6 +3223,51 @@ private:
     [[nodiscard]] bool hasOutputAbove(OutputId outputId) const noexcept;
     bool clampMappedViewToOutputUsableArea(ViewId viewId);
     void clampMappedViewsToOutputUsableArea(OutputId outputId);
+    /// What the tab indicator takes from the frame of @p vh at its edge: the window of a tab group with no title bar
+    /// for the tabs. 0 for each other window.
+    [[nodiscard]] std::int32_t tabIndicatorInset(const ViewHot& vh) const noexcept;
+    /// The frames of a tab, which stay when its insets change.
+    struct TabFrames
+    {
+        RectI place; ///< Frame of the place, without a maximized or fullscreen state
+        RectI waitingArea; ///< Frame that an open layout gives a maximized tab, or empty
+    };
+    [[nodiscard]] TabFrames tabFrames(ViewId viewId) const noexcept;
+    /// Frame of the tab @p viewId with the content @p own. It has the size of ViewHot::tabWidth and tabHeight when
+    /// @p own belongs to it, and the size from placeFrame() when not.
+    [[nodiscard]] RectI tabFrameOf(ViewId viewId, const RectI& own) const noexcept;
+    /// Puts the content of a tab into its frames after its insets changed. A maximized tab fills its area again, and a
+    /// fullscreen one gets only the new place that it returns to. An open layout keeps its other targets.
+    void fitTabToFrame(ViewId viewId, const TabFrames& frames);
+    /// The group gives the tab @p viewId this frame.
+    void keepTabFrameSize(ViewId viewId, const RectI& frame) noexcept;
+    /// The compositor is about to give the tab @p viewId the content @p requested. A size that does not belong to the
+    /// place of now chooses a new place.
+    void requestTabSize(ViewId viewId, const RectI& requested) noexcept;
+    /// The client committed a size, which is now in the geometry of the view. @p acknowledged is true when the commit
+    /// has an acknowledgement, and @p drew when it has a buffer or a new window geometry.
+    void takeTabSize(ViewId viewId, bool acknowledged, bool drew) noexcept;
+    /// The tab @p viewId gets the content @p content for its place, also when the limits of its client make it another
+    /// size than the one of the place. @p settled is true when the client has this size already.
+    void acceptTabContent(ViewId viewId, const RectI& content, bool settled) noexcept;
+    /// The content that the tab @p viewId gets at @p place. An X11 window takes each size, so its limits apply here. A
+    /// Wayland client keeps its own.
+    [[nodiscard]] RectI limitTabContent(ViewId viewId, const RectI& place) const noexcept;
+    /// The X11 client of the tab @p viewId took or asked for @p size.
+    void takeXwaylandTabSize(ViewId viewId, const RectI& size) noexcept;
+    /// For each side, whether the content @p own belongs to the place of the tab.
+    struct TabSides
+    {
+        bool width = false;
+        bool height = false;
+    };
+    [[nodiscard]] TabSides belongsToTabPlace(ViewId viewId, const RectI& own) const noexcept;
+    /// What the tab indicator takes from the content of @p vh at the left or at the top.
+    [[nodiscard]] ExclusiveInsets tabStrip(const ViewHot& vh) const noexcept;
+    /// Record in the grab what the tab indicator takes from the content of its view.
+    void keepGrabTabInsets() noexcept;
+    /// The insets of @p viewId changed during its move or resize. The start of the grab follows.
+    void shiftGrabStart(ViewId viewId, const RectI& from, const RectI& to) noexcept;
     [[nodiscard]] ExclusiveInsets decorationInsetsFor(const ViewHot& vh, bool tiled, bool maximized) const noexcept;
     [[nodiscard]] RectI computeInteractiveResizeRect(ViewId viewId, const ViewHot& vh, const RectI& startGeom,
                                                      std::uint32_t edges, std::int32_t dxTotal,
@@ -3468,7 +3552,7 @@ private:
         ViewId view;
         std::string outputName;
         RectI outputGeometry;
-        RectI place; ///< Its geometry without a state, empty when it had none.
+        RectI placeFrame; ///< Its frame without a state, empty when it had none. A tab group changes the insets.
         OutputId refuge; ///< The output that has the view now, invalid when none was left.
         RectI refugeGeometry; ///< The output that the view had last, for a view that has none now.
         bool homeOnly = false; ///< The view is fullscreen on another output, and leaving that goes to this one.

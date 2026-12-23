@@ -280,6 +280,23 @@ struct TabIndicatorConfig
     std::int32_t barThicknessPx = 4;
     std::int32_t chipThicknessPx = 28;
     std::uint16_t chipRadiusPx = 6;
+    /// The space between the edge of the column and the indicator.
+    std::int32_t edgeGapPx = 2;
+    /// The space between the indicator and the window, for each style.
+    std::int32_t barGapPx = 12;
+    std::int32_t chipGapPx = 5;
+
+    bool operator==(const TabIndicatorConfig&) const = default;
+
+    [[nodiscard]] constexpr std::int32_t thicknessPx() const noexcept
+    {
+        return style == TabIndicatorStyle::Bar ? barThicknessPx : chipThicknessPx;
+    }
+    /// What the indicator takes from the window at its edge of the column.
+    [[nodiscard]] constexpr std::int32_t insetPx() const noexcept
+    {
+        return edgeGapPx + thicknessPx() + (style == TabIndicatorStyle::Bar ? barGapPx : chipGapPx);
+    }
 };
 
 /// Subpixel font antialiasing mode for Style -> Fonts and icons (workspace#119).

@@ -1096,6 +1096,9 @@ private Q_SLOTS:
         cfg.windowAnimMs = 2000;
         comp.setEffectsConfig(cfg);
         assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-fade"));
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false; // It would take a part of the frame.
+        comp.setTabIndicatorConfig(indicator);
         const TabGroupId gid = comp.createTabGroup(outgoingView);
         QVERIFY(gid.isValid());
         QVERIFY(comp.addViewToTabGroup(gid, incomingView));
@@ -1541,6 +1544,9 @@ private Q_SLOTS:
         comp.setEffectsConfig(cfg);
         assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, QStringLiteral("tab-wipe"));
 
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false; // It would take a part of the frame.
+        comp.setTabIndicatorConfig(indicator);
         const TabGroupId gid = comp.createTabGroup(vA);
         QVERIFY(gid.isValid());
         QVERIFY(comp.addViewToTabGroup(gid, vB));

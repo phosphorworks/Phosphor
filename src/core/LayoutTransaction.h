@@ -101,6 +101,11 @@ public:
     /// when the view is gone, or when @p targetGeometry is empty.
     bool retarget(Compositor& compositor, ViewId view, const RectI& targetGeometry, std::uint64_t nowNs);
 
+    /// Give the view of @p target a new target inside its transaction. The other views keep theirs. The client gets a
+    /// new configure and the full timeout from @p nowNs. A commit held for the old target is released.
+    /// Returns false when no transaction has an entry for the view, or when the target is empty.
+    bool replaceTarget(Compositor& compositor, const LayoutTransactionTarget& target, std::uint64_t nowNs);
+
     /// Remove a view from its transaction when it closes or unmaps.
     void onViewDestroyed(Compositor& compositor, ViewId view);
     /// Remove @p view from its transaction: its held commit is released, and the
@@ -180,6 +185,11 @@ private:
     /// Cancel the entries that @p replaced accepts. An X11 view that @p getsTarget accepts keeps its configure.
     template<typename Replaced, typename GetsTarget>
     void cancelEntries(Compositor& compositor, const Replaced& replaced, const GetsTarget& getsTarget);
+    /// End an entry whose target gets no apply. An X11 view that @p getsTarget keeps its configure.
+    static void cancelEntry(Compositor& compositor, LayoutTransactionEntry& entry, bool getsTarget);
+    /// Send the configure of @p target. Nothing when the view is not mapped or the target is empty.
+    static std::optional<LayoutTransactionEntry> openEntry(Compositor& compositor,
+                                                           const LayoutTransactionTarget& target);
     /// See LayoutTransactionTarget::output. Invalid only when the view has no output.
     static OutputId outputOf(const Compositor& compositor, const LayoutTransactionTarget& target) noexcept;
     /// The entry ends: an XWayland client that has not acked the sync request is no longer

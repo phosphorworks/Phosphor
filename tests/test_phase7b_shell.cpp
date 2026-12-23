@@ -1333,6 +1333,27 @@ private Q_SLOTS:
         wl_data_device_start_drag(dev1, src2, w1.surface, nullptr, c1.lastButtonSerial);
         pump(comp, {&c1, &c2});
         QVERIFY(comp.dataDevice().isDragActive());
+
+        // The indicator of a tab group is over the window of the other client. A drag there does not enter that window.
+        TabIndicatorConfig chips;
+        chips.style = TabIndicatorStyle::Chips;
+        chips.edge = TabIndicatorEdge::Top;
+        comp.setTabIndicatorConfig(chips);
+        QVERIFY(comp.setViewGeometry(v1, RectI{450, 100, 300, 180}));
+        const TabGroupId group = comp.createTabGroup(v1);
+        QVERIFY(comp.addViewToTabGroup(group, vDrag));
+        comp.raiseView(v1);
+        RectI bar;
+        std::vector<RectI> segments;
+        QVERIFY(comp.computeTabIndicatorLayout(group, bar, segments));
+        const double chipX = segments[1].x + segments[1].width / 2.0;
+        dst.entered = false;
+        comp.injectPointerMotionAbsolute(22, chipX, bar.y + bar.height / 2.0);
+        pump(comp, {&c1, &c2});
+        QVERIFY(!dst.entered);
+        comp.injectPointerMotionAbsolute(23, chipX, 50.0);
+        pump(comp, {&c1, &c2});
+        QVERIFY(dst.entered);
         comp.setSessionLocked(true);
         QVERIFY(!comp.dataDevice().isDragActive());
         comp.setSessionLocked(false);
