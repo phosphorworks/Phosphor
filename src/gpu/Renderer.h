@@ -191,6 +191,11 @@ public:
     /// or nullptr when unavailable. Used for zero-copy in-process thumbnails.
     [[nodiscard]] QRhiTexture* surfaceTextureForView(const Compositor& compositor, ViewId viewId) const noexcept;
 
+    /// Draw @p viewId upright into a texture of its own, now, with its decoration when @p decorations is true. Null
+    /// when the view has no content. Do not call it while a frame records.
+    [[nodiscard]] std::unique_ptr<QRhiTexture> captureViewPicture(Compositor& compositor, ViewId viewId,
+                                                                  bool decorations, SnapshotCaptureResult& outResult);
+
     /// Execute one full compositor frame: applyCommits -> visibility/damage ->
     /// render damaged outputs -> commitOutputFrame -> finishFrame.
     /// Returns the number of outputs that performed GPU rendering.

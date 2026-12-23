@@ -14,6 +14,7 @@
 // QRhi: Qt ships the rhi/ headers only in its private include directory, and no public API covers them.
 #include <rhi/qrhi.h>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -85,6 +86,15 @@ public:
                       bool showButtons, const DecorationStyle& style, const DecorationThemePack* themePack = nullptr,
                       const QString& preferredFontFamily = {}, const SsdTitlebarState* state = nullptr);
 
+    /// The icon of a window, at 16 px times @p scale: the one that the client gave, or the one of its app. Null
+    /// without one.
+    [[nodiscard]] static QImage windowIcon(const Compositor& compositor, ViewId viewId, double scale);
+    /// How long windowIcon() keeps the answer that an app has no icon, because the user can install one.
+    static constexpr std::chrono::milliseconds kMissingIconAge{2000};
+    /// Replaces kMissingIconAge, so that a test does not depend on the speed of the machine.
+    static void setMissingIconAge(std::chrono::milliseconds age);
+    /// The icon that the client gave its window, at 16 px times @p scale. Null when it gave none.
+    [[nodiscard]] static QImage decodeToplevelIcon(const Compositor& compositor, ViewId viewId, double scale);
     /// Render an active SVG theme pack's 9-slice frame border and four corner ornaments with a transparent
     /// client-surface interior cutout into an RGBA8888 premultiplied QImage.
     [[nodiscard]] static QImage rasterizeFrameOverlay(std::int32_t outerWidth, std::int32_t outerHeight,
@@ -192,7 +202,6 @@ private:
     };
 
     [[nodiscard]] static QFont resolveUiFont(int pixelSize, QFont::Weight weight, const QString& preferredFamily = {});
-    [[nodiscard]] static QImage decodeToplevelIcon(const Compositor& compositor, ViewId viewId, double scale);
     const DecorationThemePack* resolveActiveThemePack(const DecorationStyle& style);
     bool prepareEntryTexture(Renderer& renderer, CachedTextureEntry& entry, const QImage& image,
                              std::vector<PendingUpload>& outUploads);

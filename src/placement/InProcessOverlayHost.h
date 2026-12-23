@@ -130,13 +130,19 @@ public:
     void configureOverlayQmlEngine(QQmlEngine& engine);
     [[nodiscard]] bool
     importThumbnailTexture(const QString& compositorHandle, QRhiTexture* texture,
-                           const PhosphorEngineRuntime::ISurfacePresentationHost::RevealThumbnail& reveal);
+                           const PhosphorEngineRuntime::ISurfacePresentationHost::RevealThumbnail& reveal,
+                           QRect source = {});
+    /// The URL of a new picture of the frame of @p view, or an empty string. Each call makes a different URL.
+    [[nodiscard]] QString captureViewPicture(ViewId view);
+    void dropViewPicture(ViewId view);
     [[nodiscard]] QString thumbnailUrlFor(const QString& compositorHandle) const;
     void clearThumbnails();
 
 Q_SIGNALS:
     /// A frame starts. A slot can change the windows and their items before the host renders them.
     void frameStarting();
+    /// The GPU device goes away. A slot closes the windows that hold pictures of it.
+    void deviceResetting();
 
 private:
     class OverlayAnimationDriver final : public QAnimationDriver

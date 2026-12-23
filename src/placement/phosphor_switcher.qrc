@@ -1,0 +1,7 @@
+<!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<RCC>
+    <qresource prefix="/phosphor/switcher">
+        <file alias="Switcher.qml">qml/Switcher.qml</file>
+    </qresource>
+</RCC>

@@ -688,6 +688,11 @@ void Phase12SurfaceDecorationsTest::designLanguageSsdTitlebarChromeAndInteractio
     const ViewHot* const initialVh = rig.comp.views().hot(vid);
     QVERIFY(initialVh != nullptr && initialVh->toplevel.isValid());
     rig.comp.setToplevelIcon(initialVh->toplevel, std::move(iconData));
+    // The image has its own pixels, because the client can replace the icon while the image is in use.
+    const QImage shownIcon = SsdChromeCache::windowIcon(rig.comp, vid, 1.0);
+    QCOMPARE(shownIcon.size(), QSize(16, 16));
+    QVERIFY(shownIcon.constBits()
+            != rig.comp.xdgToplevels().cold(initialVh->toplevel)->icon.buffers.front().pixels.data());
 
     // Frame 1: rasterizes SSD titlebar once.
     QVERIFY(rig.renderer.renderFrame(rig.comp, 16, /*forceRenderAll=*/true) >= 1u);

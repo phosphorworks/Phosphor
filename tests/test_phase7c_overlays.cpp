@@ -6,11 +6,13 @@
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <gpu/SsdChromeCache.h>
 #include <placement/InProcessOverlayHost.h>
 #include <placement/OverlayPalette.h>
 #include <placement/OverviewView.h>
 #include <placement/PlacementController.h>
 #include <placement/ShellCheatsheet.h>
+#include <placement/SwitcherView.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
 #include <PhosphorEngineRuntime/OverlayService.h>
@@ -27,6 +29,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QImage>
 #include <QMouseEvent>
 #include <QPalette>
@@ -55,11 +58,14 @@ Q_IMPORT_PLUGIN(PhosphorIntegrationPlugin)
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <vector>
 
@@ -1532,6 +1538,334 @@ private Q_SLOTS:
         QCOMPARE(pause.state(), QAbstractAnimation::Running);
     }
 
+    /// A window without an icon of its own shows the icon that its app installs.
+    void testIconsOfTheSystem()
+    {
+        QTemporaryDir data;
+        QVERIFY(data.isValid());
+        const QDir root(data.path());
+        QVERIFY(root.mkpath(QStringLiteral("icons/hicolor/32x32/apps")));
+        const QByteArray previous = qgetenv("XDG_DATA_DIRS");
+        const QByteArray home = qgetenv("HOME");
+        qputenv("XDG_DATA_DIRS", data.path().toUtf8());
+        const auto restore = qScopeGuard([&] {
+            previous.isNull() ? qunsetenv("XDG_DATA_DIRS") : qputenv("XDG_DATA_DIRS", previous);
+            home.isNull() ? qunsetenv("HOME") : qputenv("HOME", home);
+        });
+        QVERIFY(root.mkpath(QStringLiteral(".icons")));
+        qputenv("HOME", data.path().toUtf8());
+        auto* const integration = PhosphorPlatformIntegration::instance();
+        QVERIFY(integration);
+        const std::unique_ptr<QPlatformTheme> theme(integration->createPlatformTheme(QString()));
+        const QStringList folders = theme->themeHint(QPlatformTheme::IconThemeSearchPaths).toStringList();
+        QVERIFY(folders.contains(root.filePath(QStringLiteral("icons"))));
+        QCOMPARE(folders.first(), root.filePath(QStringLiteral(".icons")));
+        // The application of this test runs on the platform of the compositor.
+        QCOMPARE(QGuiApplication::platformName(), QStringLiteral("phosphor"));
+        QCOMPARE(QIcon::fallbackThemeName(), QStringLiteral("hicolor"));
+
+        // A window has the icon of its app when its client gives none.
+        QImage icon(32, 32, QImage::Format_ARGB32_Premultiplied);
+        icon.fill(Qt::red);
+        const QString iconFile = root.filePath(QStringLiteral("app.png"));
+        QVERIFY(icon.save(iconFile));
+        QVERIFY(root.mkpath(QStringLiteral("applications")));
+        QFile desktop(root.filePath(QStringLiteral("applications/org.example.icon.desktop")));
+        QVERIFY(desktop.open(QIODevice::WriteOnly));
+        desktop.write("[Desktop Entry]\nType=Application\nName=Icon\nIcon=" + iconFile.toUtf8() + "\n");
+        desktop.close();
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{OutputSpec{.name = "OUT-1", .width = 800, .height = 600, .scale = 1.0}})));
+        const ViewId known =
+            comp.createXwaylandView(SurfaceId{}, RectI{0, 0, 300, 200}, "Known", "org.example.icon", ViewSizeHints{});
+        const ViewId unknown =
+            comp.createXwaylandView(SurfaceId{}, RectI{0, 0, 300, 200}, "Unknown", "org.example.none", ViewSizeHints{});
+        const QImage found = SsdChromeCache::windowIcon(comp, known, 2.0);
+        QCOMPARE(found.size(), QSize(32, 32));
+        QCOMPARE(found.pixelColor(16, 16), QColor(Qt::red));
+        QVERIFY(SsdChromeCache::windowIcon(comp, unknown, 2.0).isNull());
+        // An app id that is a path does not make the compositor open the file.
+        const ViewId path = comp.createXwaylandView(SurfaceId{}, RectI{0, 0, 300, 200}, "Path", iconFile.toStdString(),
+                                                    ViewSizeHints{});
+        QVERIFY(SsdChromeCache::windowIcon(comp, path, 2.0).isNull());
+
+        // For the name "dashed-tool" the icon theme also gives the icon "dashed". The desktop file comes first.
+        QFile index(root.filePath(QStringLiteral("icons/hicolor/index.theme")));
+        QVERIFY(index.open(QIODevice::WriteOnly));
+        index.write("[Icon Theme]\nName=Hicolor\nDirectories=32x32/apps\n[32x32/apps]\nSize=32\nType=Fixed\n");
+        index.close();
+        QImage other(32, 32, QImage::Format_ARGB32_Premultiplied);
+        other.fill(Qt::blue);
+        QVERIFY(other.save(root.filePath(QStringLiteral("icons/hicolor/32x32/apps/dashed.png"))));
+        QVERIFY(QFile::copy(desktop.fileName(), root.filePath(QStringLiteral("applications/dashed-tool.desktop"))));
+        const QStringList searchPaths = QIcon::themeSearchPaths();
+        const auto restorePaths = qScopeGuard([&] {
+            QIcon::setThemeSearchPaths(searchPaths);
+        });
+        QIcon::setThemeSearchPaths({root.filePath(QStringLiteral("icons"))});
+        QVERIFY(!QIcon::fromTheme(QStringLiteral("dashed-tool")).isNull());
+        const ViewId dashed =
+            comp.createXwaylandView(SurfaceId{}, RectI{0, 0, 300, 200}, "Dashed", "dashed-tool", ViewSizeHints{});
+        QCOMPARE(SsdChromeCache::windowIcon(comp, dashed, 2.0).pixelColor(16, 16), QColor(Qt::red));
+
+        // A lookup without a result does not run again for each frame, and finds the icon that the user installs.
+        QVERIFY(
+            QFile::copy(desktop.fileName(), root.filePath(QStringLiteral("applications/org.example.none.desktop"))));
+        SsdChromeCache::setMissingIconAge(std::chrono::hours(1));
+        const auto restoreAge = qScopeGuard([] {
+            SsdChromeCache::setMissingIconAge(SsdChromeCache::kMissingIconAge);
+        });
+        QVERIFY(SsdChromeCache::windowIcon(comp, unknown, 2.0).isNull());
+        SsdChromeCache::setMissingIconAge(std::chrono::milliseconds(0));
+        QVERIFY(!SsdChromeCache::windowIcon(comp, unknown, 2.0).isNull());
+    }
+
+    /// The switcher shows after a time, with the windows of the compositor, and a press on one gives it the focus.
+    void testWindowSwitcher()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        GpuDevice gpu;
+        if (!gpu.initVulkan(/*enableValidation=*/true)) {
+            QSKIP("Vulkan unavailable in test environment");
+        }
+        auto shutdownGpu = qScopeGuard([&]() {
+            gpu.shutdown();
+        });
+        Renderer renderer;
+        QVERIFY(renderer.init(&gpu));
+        auto shutdownRenderer = qScopeGuard([&]() {
+            renderer.shutdown();
+        });
+        QpaSyncObserverCtx obsCtx{&renderer};
+        Compositor comp;
+        comp.setObserver(CompositorObserver{
+            &obsCtx,
+            &syncQpaOutputAdded,
+            &syncQpaOutputUpdated,
+            &syncQpaOutputRemoved,
+            &syncQpaSurfaceDestroyed,
+        });
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(
+            std::vector<OutputSpec>{OutputSpec{.name = "HEADLESS-1", .width = 1280, .height = 720}})));
+        auto shutdownComp = qScopeGuard([&]() {
+            comp.shutdown();
+        });
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.appDirectoryName = QStringLiteral("test-phosphor-p7c-switcher");
+        opts.gpuDevice = &gpu;
+        opts.renderer = &renderer;
+        PlacementController controller(&comp, opts);
+        QVERIFY(controller.start());
+        QVERIFY(controller.setAnimationsEnabled(false));
+        auto stopController = qScopeGuard([&]() {
+            controller.stop();
+        });
+
+        SimpleClient client;
+        QVERIFY(client.connect(comp.display().socketName()));
+        pump(comp, {&client});
+        QVERIFY(mapToplevel(comp, client, 640, 480, 0xFFFF0000u, "first"));
+        SimpleClient other;
+        QVERIFY(other.connect(comp.display().socketName()));
+        pump(comp, {&other});
+        QVERIFY(mapToplevel(comp, other, 640, 480, 0xFF0000FFu, "second"));
+        QCOMPARE(comp.views().size(), std::size_t{2});
+        const ViewId first = comp.views().ids()[0];
+        const ViewId second = comp.views().ids()[1];
+        comp.focusView(first);
+        comp.focusView(second);
+
+        std::uint32_t now = 16;
+        const auto frames = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                (void)renderer.renderFrame(comp, now, /*forceRenderAll=*/true);
+                QCoreApplication::processEvents();
+                now += 16;
+            }
+        };
+        constexpr std::uint32_t kAlt = 56;
+        SwitcherView* const view = controller.switcherView();
+        QVERIFY(view != nullptr);
+        const auto hold = [&] {
+            comp.injectKey(now, kAlt, true);
+            comp.executeBindAction("switch-windows");
+        };
+        const auto release = [&] {
+            comp.injectKey(now, kAlt, false);
+        };
+        frames(2);
+
+        // A press that ends before the delay shows nothing, also not when the delay is over. A slow machine can need
+        // longer than the real delay for the two frames.
+        view->setShowDelay(std::numeric_limits<int>::max());
+        hold();
+        frames(2);
+        QVERIFY(!view->model());
+        release();
+        QCOMPARE(comp.activeView(), first);
+        view->setShowDelay(0);
+        frames(2);
+        QVERIFY(!view->model());
+        view->setShowDelay(SwitcherView::kShowDelayMs);
+
+        // A held key shows the switcher over a fullscreen window.
+        QVERIFY(comp.setViewFullscreen(first, true));
+        hold();
+        QTRY_VERIFY(view->model());
+        frames(2);
+        const SwitcherModel* const model = view->model();
+        QCOMPARE(model->rowCount(), 2);
+        QCOMPARE(model->current(), 1);
+        QCOMPARE(model->windows()[0].view, first);
+        QVERIFY2(!model->windows()[0].picture.isEmpty(), "each window has a picture");
+        QVERIFY(!model->windows()[1].picture.isEmpty());
+        const RectI place = view->geometry();
+        QVERIFY(std::abs(place.x + place.width / 2 - 640) <= 1);
+        QVERIFY(std::abs(place.y + place.height / 2 - 360) <= 1);
+        // The panel is glass: a blur is directly behind it, with its place and its corners.
+        const auto glass = [&comp]() {
+            std::pmr::vector<DrawListEntry> entries;
+            comp.scene().flatten(comp.scene().root(), RectI{0, 0, 1280, 720}, entries);
+            std::erase_if(entries, [](const DrawListEntry& entry) {
+                return entry.kind != NodeKind::Blur || entry.surface.isValid();
+            });
+            return entries;
+        };
+        const auto blurs = glass();
+        QCOMPARE(blurs.size(), std::size_t{1});
+        QVERIFY(blurs[0].blur.isActive() && blurs[0].cornerRadii[0] > 0);
+        QVERIFY(std::abs(blurs[0].globalGeometry.x - place.x) <= 1);
+        QVERIFY(std::abs(blurs[0].globalGeometry.y - place.y) <= 1);
+        QVERIFY(std::abs(blurs[0].globalGeometry.width - place.width) <= 1);
+        QVERIFY(std::abs(blurs[0].globalGeometry.height - place.height) <= 1);
+
+        // A window that closes leaves the row.
+        QVERIFY(comp.setViewMinimized(second, true));
+        frames(1);
+        QVERIFY2(model->windows()[1].minimized, "a minimized window stays, dim");
+
+        // A press on the first window: it is in the left half of the switcher.
+        comp.injectPointerMotionAbsolute(now, place.x + place.width / 4.0, place.y + 60.0);
+        frames(1);
+        const auto click = [&] {
+            comp.injectPointerButton(now, BTN_LEFT, true);
+            comp.injectPointerButton(now + 1, BTN_LEFT, false);
+            QCoreApplication::processEvents();
+        };
+        click();
+        QCOMPARE(comp.activeView(), first);
+        QVERIFY(!view->model());
+        QVERIFY2(comp.input().pointerFocus().isValid(), "the window under the switcher has the pointer again");
+        QVERIFY2(glass().empty(), "the blur goes away with the switcher");
+        release();
+        QVERIFY(comp.views().hot(second)->minimized);
+
+        // The switcher opens under a pointer that does not move, and the press is on it.
+        hold();
+        QTRY_VERIFY(view->model());
+        frames(2);
+        comp.executeBindAction("switch-windows");
+        comp.executeBindAction("switch-windows");
+        QCOMPARE(view->model()->current(), 1);
+        click();
+        QVERIFY(!view->model());
+        release();
+        QVERIFY2(comp.views().hot(second)->minimized, "the press picked the first window");
+        QCOMPARE(comp.activeView(), first);
+
+        // The switcher gets smaller when a window closes. A press beside it ends the switch.
+        hold();
+        QTRY_VERIFY(view->model());
+        frames(2);
+        const int width = view->geometry().width;
+        const double edge = view->geometry().x + 4.0;
+        comp.injectPointerMotionAbsolute(now, edge, view->geometry().y + 60.0);
+        comp.views().hot(second)->mapped = false;
+        frames(1);
+        QCOMPARE(view->model()->rowCount(), 1);
+        QTRY_VERIFY(view->geometry().width < width);
+        QVERIFY(edge < view->geometry().x);
+        click();
+        QVERIFY2(!view->model(), "the pointer did not move, but the press is beside the switcher now");
+        comp.views().hot(second)->mapped = true;
+        comp.endWindowSwitch(false);
+        release();
+
+        // The lock of the session takes the switcher away.
+        hold();
+        QTRY_VERIFY(view->model());
+        comp.setSessionLocked(true);
+        QVERIFY(!view->model());
+        release();
+        comp.setSessionLocked(false);
+
+        // A title with line breaks takes one line, also when the picture stays the same.
+        comp.focusView(first);
+        hold();
+        QTRY_VERIFY(view->model());
+        frames(2);
+        const ViewId selected = view->model()->windows()[static_cast<std::size_t>(view->model()->current())].view;
+        const int height = view->geometry().height;
+        comp.views().cold(selected)->title = "one\ntwo\nthree";
+        frames(3);
+        QCOMPARE(view->model()->currentTitle(), QStringLiteral("one two three"));
+        QCOMPARE(view->geometry().height, height);
+
+        // The springs of the switcher follow the reduced motion of the compositor.
+        comp.endWindowSwitch(false);
+        release();
+        QCOMPARE(controller.overviewView()->motion()->property("reduced").toBool(), false);
+        comp.setReducedMotion(true);
+        hold();
+        QTRY_VERIFY(view->model());
+        QCOMPARE(controller.overviewView()->motion()->property("reduced").toBool(), true);
+
+        // The pictures belong to the GPU device, so a reset of the device takes the switcher away.
+        frames(2);
+        QVERIFY(renderer.recoverFromDeviceLoss(comp));
+        QVERIFY(!view->model());
+        QVERIFY(!comp.windowSwitch().active);
+        release();
+        frames(2);
+        QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The list keeps its rows when a window closes, and a new title does not move the selection.
+    void testSwitcherModel()
+    {
+        const auto window = [](std::uint64_t id, const char* title) {
+            SwitcherModel::Window made;
+            made.view = ViewId{id};
+            made.title = QString::fromLatin1(title);
+            return made;
+        };
+        SwitcherModel model;
+        model.setWindows({window(1, "a"), window(2, "b"), window(3, "c")}, 2);
+        const QSignalSpy current(&model, &SwitcherModel::currentChanged);
+        const QSignalSpy title(&model, &SwitcherModel::currentTitleChanged);
+        const QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        const QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+
+        model.setWindows({window(1, "a"), window(2, "b"), window(3, "new")}, 2);
+        QCOMPARE(title.count(), 1);
+        QCOMPARE(current.count(), 0);
+
+        model.setWindows({window(1, "a"), window(3, "new")}, 1);
+        QCOMPARE(removed.count(), 1);
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(current.count(), 1);
+        QCOMPARE(title.count(), 1);
+        QCOMPARE(model.currentTitle(), QStringLiteral("new"));
+
+        model.setWindows({}, -1);
+        QCOMPARE(model.rowCount(), 0);
+        QCOMPARE(title.count(), 2);
+    }
+
     /// The overview shows the names of the user, the chips and the controls, and they work with the pointer and
     /// the keyboard.
     void testOverviewNamesChipsModeAndRename()
@@ -1778,6 +2112,16 @@ private Q_SLOTS:
         theme->setProperty("scheme", QStringLiteral("dark"));
         QTRY_COMPARE(hex(comp.decorationStyle().activeTitleColor), darkCard);
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+
+        // The controller can go while the overview and its name field show.
+        comp.setWorkspaceOverview(true);
+        frames(3);
+        type(KEY_F2);
+        frames(3);
+        QVERIFY(controller.overlayManager()->hasExclusiveKeyboardOverlay());
+        controller.stop();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QCoreApplication::processEvents();
     }
 
     /// With the default configuration, each key has one meaning: the engine and the compositor share one table.

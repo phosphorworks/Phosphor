@@ -8,17 +8,22 @@
 #include <gpu/Renderer.h>
 
 #include <QColor>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetricsF>
+#include <QHash>
 #include <QIcon>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
 #include <QPolygonF>
+#include <QSettings>
+#include <QStandardPaths>
 #include <QSvgRenderer>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -26,6 +31,50 @@
 namespace Phosphor {
 
 namespace {
+
+/// The icon with the name @p name in the icon theme. A name that is a path would make Qt open that file.
+QIcon themedIcon(const QString& name)
+{
+    return name.isEmpty() || name.contains(QLatin1Char('/')) ? QIcon() : QIcon::fromTheme(name);
+}
+
+/// The icon of the app @p appId: the one of the icon theme with its name, or the one of its desktop file. Null without
+/// one.
+QIcon iconOfApp(const QString& appId)
+{
+    if (appId.isEmpty() || appId.contains(QLatin1Char('/'))) {
+        return {};
+    }
+    // For the name "a-b", fromTheme() also gives the icon "a". The desktop file is a better source than that one.
+    if (QIcon::hasThemeIcon(appId)) {
+        return themedIcon(appId);
+    }
+    const QString file =
+        QStandardPaths::locate(QStandardPaths::ApplicationsLocation, appId + QLatin1String(".desktop"));
+    if (!file.isEmpty()) {
+        const QString name =
+            QSettings(file, QSettings::IniFormat).value(QStringLiteral("Desktop Entry/Icon")).toString();
+        if (QIcon icon = QFileInfo(name).isAbsolute() ? QIcon(name) : themedIcon(name); !icon.isNull()) {
+            return icon;
+        }
+    }
+    return themedIcon(appId);
+}
+
+/// @p icon in the middle of a square of @p px pixels. Null when the icon is null.
+QImage squareImage(const QIcon& icon, int px)
+{
+    // The size is in pixels of the output, so the ratio of the application does not apply.
+    const QImage image = icon.pixmap(QSize(px, px), 1.0).toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    if (image.isNull() || image.size() == QSize(px, px)) {
+        return image;
+    }
+    QImage square(px, px, QImage::Format_ARGB32_Premultiplied);
+    square.fill(Qt::transparent);
+    QPainter p(&square);
+    p.drawImage(QPoint((px - image.width()) / 2, (px - image.height()) / 2), image);
+    return square;
+}
 
 [[nodiscard]] QColor colorFromRgba(const std::array<float, 4>& c) noexcept
 {
@@ -454,6 +503,47 @@ QFont SsdChromeCache::resolveUiFont(int pixelSize, QFont::Weight weight, const Q
     return font;
 }
 
+namespace {
+std::chrono::milliseconds s_missingIconAge = SsdChromeCache::kMissingIconAge;
+} // namespace
+
+void SsdChromeCache::setMissingIconAge(std::chrono::milliseconds age)
+{
+    s_missingIconAge = age;
+}
+
+QImage SsdChromeCache::windowIcon(const Compositor& compositor, ViewId viewId, double scale)
+{
+    QImage icon = decodeToplevelIcon(compositor, viewId, scale);
+    const ViewCold* const cold = compositor.views().cold(viewId);
+    if (!icon.isNull() || !cold) {
+        return icon;
+    }
+    // A title bar is drawn again on each step of a fade, and the lookup reads files.
+    struct Found
+    {
+        QImage image;
+        std::chrono::steady_clock::time_point at;
+    };
+    static QHash<QString, Found> images;
+    static QString theme;
+    constexpr qsizetype kMostImages = 128;
+    if (theme != QIcon::themeName() || images.size() >= kMostImages) {
+        theme = QIcon::themeName();
+        images.clear();
+    }
+    const int px = std::max(16, static_cast<int>(std::lround(16.0 * scale)));
+    const QString appId = QString::fromStdString(cold->appId);
+    const QString key = QString::number(px) + QLatin1Char('/') + appId;
+    if (const auto found = images.constFind(key); found != images.cend()
+        && (!found->image.isNull() || std::chrono::steady_clock::now() - found->at < s_missingIconAge)) {
+        return found->image;
+    }
+    icon = squareImage(iconOfApp(appId), px);
+    images.insert(key, Found{icon, std::chrono::steady_clock::now()});
+    return icon;
+}
+
 QImage SsdChromeCache::decodeToplevelIcon(const Compositor& compositor, ViewId viewId, double scale)
 {
     const ViewHot* const vh = compositor.views().hot(viewId);
@@ -494,16 +584,17 @@ QImage SsdChromeCache::decodeToplevelIcon(const Compositor& compositor, ViewId v
             } else if (best->shmFormat == 0x34324241u /* WL_SHM_FORMAT_ABGR8888 */) {
                 fmt = QImage::Format_RGBA8888_Premultiplied;
             }
-            QImage raw(best->pixels.data(), best->width, best->height, rowStride, fmt);
-            return raw.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            const QImage raw(best->pixels.data(), best->width, best->height, rowStride, fmt);
+            // The client can replace the pixels while the image is in use, and a conversion to the same format keeps
+            // them.
+            return fmt == QImage::Format_ARGB32_Premultiplied
+                ? raw.copy()
+                : raw.convertToFormat(QImage::Format_ARGB32_Premultiplied);
         }
     }
 
     if (!icon.name.empty()) {
-        const QIcon themed = QIcon::fromTheme(QString::fromStdString(icon.name));
-        if (!themed.isNull()) {
-            return themed.pixmap(targetPx, targetPx).toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
-        }
+        return squareImage(themedIcon(QString::fromStdString(icon.name)), targetPx);
     }
     return {};
 }
@@ -1063,12 +1154,12 @@ void SsdChromeCache::sync(Compositor& compositor, Renderer& renderer,
                         if (const ViewHot* const tvh = compositor.views().hot(tabVid)) {
                             item.urgent = tvh->urgent;
                         }
-                        item.icon = decodeToplevelIcon(compositor, tabVid, scale);
+                        item.icon = windowIcon(compositor, tabVid, scale);
                         tbState.tabs.push_back(std::move(item));
                     }
                 }
             } else {
-                iconImg = decodeToplevelIcon(compositor, vid, scale);
+                iconImg = windowIcon(compositor, vid, scale);
             }
 
             const QImage rendered = rasterizeTitlebar(vh->geometry.width, tbH, scale, title, iconImg, focusVal,

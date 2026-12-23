@@ -5,6 +5,7 @@
 #include <placement/OverviewView.h>
 #include <placement/PlacementController.h>
 #include <placement/ShellCheatsheet.h>
+#include <placement/SwitcherView.h>
 
 #include <input/PhosphorShortcutBackend.h>
 
@@ -920,6 +921,9 @@ bool PlacementController::start()
         QObject::connect(m_overlayManager.get(), &InProcessOverlayManager::frameStarting, m_overviewView.get(),
                          &OverviewView::sync);
         QTimer::singleShot(0, m_overviewView.get(), &OverviewView::prepare);
+        m_switcherView = std::make_unique<SwitcherView>(m_compositor, m_overlayManager.get(), m_overviewView.get());
+        QObject::connect(m_overlayManager.get(), &InProcessOverlayManager::frameStarting, m_switcherView.get(),
+                         &SwitcherView::sync);
     }
 
     initEffectsRuntime();
@@ -950,6 +954,7 @@ bool PlacementController::start()
         .onFrameFinished = &PlacementController::cbFrameFinished,
         .onWorkspaceChanged = &PlacementController::cbWorkspaceChanged,
         .onWorkspacesUpdated = &PlacementController::cbWorkspacesUpdated,
+        .onWindowSwitchChanged = &PlacementController::cbWindowSwitchChanged,
         .workspaceHasSettings = &PlacementController::cbWorkspaceHasSettings,
         .onWorkspaceLayoutModeChanged = &PlacementController::cbWorkspaceLayoutModeChanged,
         .onTabGroupsChanged = &PlacementController::cbTabGroupsChanged,
@@ -1080,6 +1085,7 @@ void PlacementController::stop()
         m_dbusHost->detach();
         m_dbusHost.reset();
     }
+    m_switcherView.reset();
     m_overviewView.reset();
     m_offWorkspaces.clear();
     if (m_transport) {
@@ -3345,6 +3351,13 @@ void PlacementController::cbWorkspaceChanged(void* userData, WorkspaceId activeW
 bool PlacementController::cbWorkspaceHasSettings(void* userData, WorkspaceId id)
 {
     return static_cast<const PlacementController*>(userData)->hasWorkspaceSettings(id);
+}
+
+void PlacementController::cbWindowSwitchChanged(void* userData)
+{
+    if (SwitcherView* const view = static_cast<PlacementController*>(userData)->m_switcherView.get()) {
+        view->sync();
+    }
 }
 
 void PlacementController::cbWorkspacesUpdated(void* userData)

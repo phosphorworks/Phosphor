@@ -252,11 +252,14 @@ std::vector<ConfigBindEntry> PhosphorConfigManager::defaultSessionBinds()
     addDefault("default-move-to-workspace-prev", "Super+Ctrl+Alt+Page_Up", "move-to-workspace-prev", {});
     addDefault("default-move-to-workspace-next", "Super+Ctrl+Alt+Page_Down", "move-to-workspace-next", {});
 
-    // Windows. Alt+Tab changes between the last two windows.
+    // Windows. A fast Alt+Tab changes between the last two windows, and a held Alt shows the switcher.
     addDefault("default-close", "Alt+F4", "close", {});
     addDefault("default-maximize", "Super+Page_Up", "maximize", {});
     addDefault("default-minimize", "Super+Page_Down", "minimize", {});
-    addDefault("default-focus-last", "Alt+Tab", "focus-last", {});
+    addDefault("default-switch-windows", "Alt+Tab", "switch-windows", {}, BindFlagRepeat);
+    addDefault("default-switch-windows-prev", "Alt+Shift+Tab", "switch-windows-prev", {}, BindFlagRepeat);
+    addDefault("default-switch-app-windows", "Alt+Above_Tab", "switch-app-windows", {}, BindFlagRepeat);
+    addDefault("default-switch-app-windows-prev", "Alt+Shift+Above_Tab", "switch-app-windows-prev", {}, BindFlagRepeat);
     addDefault("default-focus-next", "Super+Tab", "focus-next", {});
     addDefault("default-focus-prev", "Super+Shift+Tab", "focus-prev", {});
     addDefault("default-terminal", "Super+Return", {},
