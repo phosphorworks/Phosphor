@@ -6,17 +6,17 @@
 #include <PhosphorIpc/IpcClient.h>
 
 #include <QJsonArray>
-#include <QTimer>
 
-#include <chrono>
+#include <utility>
 
 namespace Phosphor {
 
 using namespace std::chrono_literals;
 
-ShellCheatsheet::ShellCheatsheet(QString socketPath, QObject* parent)
+ShellCheatsheet::ShellCheatsheet(QString socketPath, QObject* parent, Clock clock)
     : QObject(parent)
     , m_socketPath(std::move(socketPath))
+    , m_clock(std::move(clock))
 {
 }
 
@@ -30,7 +30,10 @@ void ShellCheatsheet::setHandlers(Handlers handlers)
 void ShellCheatsheet::toggle(const QString& screenId, const QString& screenName)
 {
     if (m_client) {
-        return;
+        if (!isTooLate()) {
+            return;
+        }
+        drop();
     }
     m_client = new PhosphorIpc::IpcClient(this);
     // The shell did not get the request when the connection does not start.
@@ -45,13 +48,13 @@ void ShellCheatsheet::toggle(const QString& screenId, const QString& screenName)
     QObject::connect(m_client, &PhosphorIpc::IpcClient::connected, this, [this, screenId, screenName] {
         // From here on, a lost connection comes to the callback of the call.
         m_client->disconnect(this);
-        // A shell that does not answer must not block the key.
-        QTimer::singleShot(5s, m_client, [this] {
-            drop();
-        });
+        m_sentAt = m_clock();
         m_client->call(QStringLiteral("cheatsheet"), QStringLiteral("toggleForScreen"), QJsonArray{screenName},
-                       [this, screenId](const PhosphorIpc::IpcReply& reply) {
-                           answer(screenId, reply);
+                       [this, screenId, client = m_client](const PhosphorIpc::IpcReply& reply) {
+                           // A client that was dropped lives until the event loop deletes it.
+                           if (client == m_client) {
+                               answer(screenId, reply);
+                           }
                        });
     });
     (void)m_client->connectToServer(m_socketPath);
@@ -59,8 +62,9 @@ void ShellCheatsheet::toggle(const QString& screenId, const QString& screenName)
 
 void ShellCheatsheet::answer(const QString& screenId, const PhosphorIpc::IpcReply& reply)
 {
+    const bool tooLate = isTooLate();
     drop();
-    if (reply.fromClient) {
+    if (reply.fromClient || tooLate) {
         return; // The answer is lost, and the shell can have opened its sheet.
     }
     if (reply.isError() || !reply.result.toBool(true)) {
@@ -77,8 +81,14 @@ void ShellCheatsheet::cancel()
     drop();
 }
 
+bool ShellCheatsheet::isTooLate() const
+{
+    return m_sentAt && m_clock() - *m_sentAt >= 5s;
+}
+
 void ShellCheatsheet::drop()
 {
+    m_sentAt.reset();
     if (m_client) {
         // This can run in a callback of the client.
         m_client->disconnect(this);
