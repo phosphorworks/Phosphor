@@ -663,6 +663,8 @@ endif()
 add_library(phosphor_placement STATIC
     src/placement/InProcessOverlayHost.h
     src/placement/inprocessoverlayhost.cpp
+    src/placement/OverlayPalette.h
+    src/placement/overlaypalette.cpp
     src/placement/PhosphorHost.h
     src/placement/phosphorhost.cpp
     src/placement/PlacementController.h
@@ -682,6 +684,8 @@ target_link_libraries(phosphor_placement
         PhosphorDesign::PhosphorDesignQml
         PhosphorDesignQmlplugin
         PhosphorCompositor::PhosphorCompositor
+        PhosphorDesign::PhosphorDesignQml
+        PhosphorDesignQmlplugin
         PhosphorEngine::PhosphorEngine
         PhosphorEngineRules::PhosphorEngineRules
         PhosphorEngineRuntime::PhosphorEngineRuntime

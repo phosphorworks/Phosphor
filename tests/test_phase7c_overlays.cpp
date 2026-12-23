@@ -6,6 +6,7 @@
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
 #include <placement/InProcessOverlayHost.h>
+#include <placement/OverlayPalette.h>
 #include <placement/PlacementController.h>
 #include <qpa/PhosphorPlatformIntegration.h>
 
@@ -20,6 +21,7 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QMouseEvent>
+#include <QPalette>
 #include <QPauseAnimation>
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -901,6 +903,14 @@ private Q_SLOTS:
             comp.shutdown();
         });
 
+        const QPalette before = QGuiApplication::palette();
+        const auto restorePalette = qScopeGuard([&before]() {
+            QGuiApplication::setPalette(before);
+        });
+        QPalette light = before;
+        light.setColor(QPalette::Window, QColor(250, 250, 250));
+        QGuiApplication::setPalette(light);
+
         PlacementControllerOptions opts;
         opts.registerOnSessionBus = false;
         opts.appDirectoryName = QStringLiteral("test-phosphor-p7c");
@@ -932,6 +942,10 @@ private Q_SLOTS:
         (void)renderer.renderFrame(comp, 16, /*forceRenderAll=*/true);
         QCoreApplication::processEvents();
 
+        // No shell publishes its appearance here. The engine of the overlays
+        // then has the dark scheme, and the palette of the application has it too.
+        QTRY_VERIFY(QGuiApplication::palette().color(QPalette::Window).lightness() < 128);
+
         // Open the real shortcut cheatsheet on HEADLESS-1.
         QVariantMap row;
         row.insert(QStringLiteral("id"), QStringLiteral("cycle_layout"));
@@ -945,7 +959,7 @@ private Q_SLOTS:
         row.insert(QStringLiteral("description"), QStringLiteral("Cycle through zone layouts"));
 
         overlaySvc->showCheatsheet(QStringLiteral("HEADLESS-1"), QVariantList{row}, QStringLiteral("snapping"), true,
-                                   true, true, false);
+                                   true, true, true, false);
         QCoreApplication::processEvents();
         QVERIFY(overlaySvc->isCheatsheetVisible());
 
@@ -1010,6 +1024,33 @@ private Q_SLOTS:
         QVERIFY(client.hasKeyboardFocus);
 
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The placement engine reads the default zone colors and the color scheme
+    /// from the application palette, so that palette follows the overlay theme.
+    void testThePaletteFollowsTheOverlayTheme()
+    {
+        const QPalette before = QGuiApplication::palette();
+        const auto restore = qScopeGuard([&before]() {
+            QGuiApplication::setPalette(before);
+        });
+        QQmlEngine engine;
+        auto* const theme = engine.singletonInstance<QObject*>("Phosphor.Design", "Theme");
+        QVERIFY(theme != nullptr);
+        theme->setProperty("followDesktop", false);
+        theme->setProperty("scheme", QStringLiteral("dark"));
+        new OverlayPalette(theme);
+        const auto shown = [theme](const char* role) {
+            return theme->property(role).value<QColor>().rgb();
+        };
+        QVERIFY(QGuiApplication::palette().color(QPalette::Window).lightness() < 128);
+
+        theme->setProperty("scheme", QStringLiteral("light"));
+        QTRY_VERIFY(QGuiApplication::palette().color(QPalette::Window).lightness() > 128);
+        QCOMPARE(QGuiApplication::palette().color(QPalette::Highlight).rgb(), shown("accent"));
+
+        theme->setProperty("palette", QVariantMap{{QStringLiteral("primary"), QStringLiteral("#ff8800")}});
+        QTRY_COMPARE(QGuiApplication::palette().color(QPalette::Highlight).rgb(), QColor(255, 136, 0).rgb());
     }
 
     /// A QML Timer is a pause animation. It keeps its time when another
