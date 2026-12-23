@@ -2020,6 +2020,8 @@ public:
                                          std::string_view surfaceShaderPack);
 
     void setAppearanceConfig(const AppearanceConfig& config);
+    // Draws each title bar again, for a change that no setting holds, such as a new font in the font database.
+    void redrawTitlebars();
     [[nodiscard]] const AppearanceConfig& appearanceConfig() const noexcept
     {
         return m_appearanceConfig;
