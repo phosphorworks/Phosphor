@@ -675,6 +675,7 @@ add_library(phosphor_placement STATIC
     src/placement/SwitcherView.h
     src/placement/switcherview.cpp
     src/placement/phosphor_switcher.qrc
+    src/placement/CompositorWorkspaceHost.h
     src/placement/ShellCheatsheet.h
     src/placement/shellcheatsheet.cpp
     src/placement/ThemeDecorations.h

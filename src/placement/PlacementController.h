@@ -100,6 +100,9 @@ struct CompositeIdCache
     [[nodiscard]] const QString& get(const QString& stable, const QString& app);
 };
 
+class CompositorWorkspaceHost;
+class ShellCheatsheet;
+
 /**
  * @brief In-process placement composition root for Phosphor (workspace#6 Phase 6).
  *
@@ -111,7 +114,6 @@ struct CompositeIdCache
  * (workspace#39) into Compositor::beginLayoutTransaction() so every affected
  * window updates atomically in one frame.
  */
-class ShellCheatsheet;
 class PlacementController final : public QObject,
                                   public PhosphorCompositor::IPlacementDragObserver,
                                   public PhosphorCompositor::IPlacementScreenChangeObserver
@@ -531,6 +533,7 @@ private:
     PhosphorAnimation::QtQuickClockManager m_clockManager;
     /// The engine keeps a pointer to it, so it lives longer.
     std::unique_ptr<ShellCheatsheet> m_shellCheatsheet;
+    std::unique_ptr<CompositorWorkspaceHost> m_workspaceHost; ///< Outlives m_runtime, which borrows it
     std::unique_ptr<PhosphorEngineRuntime::EngineRuntime> m_runtime;
     std::unique_ptr<PhosphorEngineRuntime::EnginePlacementTransport> m_transport;
     std::unique_ptr<PhosphorCompositor::DecorationManager> m_decorationManager;

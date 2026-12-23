@@ -4,6 +4,7 @@
 #include <placement/InProcessOverlayHost.h>
 #include <placement/OverviewView.h>
 #include <placement/PlacementController.h>
+#include <placement/CompositorWorkspaceHost.h>
 #include <placement/ShellCheatsheet.h>
 #include <placement/SwitcherView.h>
 
@@ -103,6 +104,53 @@ QSet<QString> unhandledShortcuts()
         ids.insert(QString::fromLatin1(id));
     }
     return ids;
+}
+
+/// The settings of the engine that nothing applies here. The compositor draws the borders, the title bars and the
+/// opacity of windows from its own configuration, it owns the workspaces, and it animates each window. No program here
+/// opens the editor or the settings of the engine.
+QStringList unappliedSettings()
+{
+    QStringList names{
+        QStringLiteral("showWindowBorder"),
+        QStringLiteral("windowBorderScope"),
+        QStringLiteral("windowBorderWidth"),
+        QStringLiteral("windowBorderRadius"),
+        QStringLiteral("windowBorderColorActive"),
+        QStringLiteral("windowBorderColorActiveRaw"),
+        QStringLiteral("windowBorderColorInactive"),
+        QStringLiteral("windowBorderColorInactiveRaw"),
+        QStringLiteral("hideWindowTitleBars"),
+        QStringLiteral("windowTitleBarScope"),
+        QStringLiteral("showWindowOpacityTint"),
+        QStringLiteral("windowOpacityTintScope"),
+        QStringLiteral("windowOpacity"),
+        QStringLiteral("windowTintStrength"),
+        QStringLiteral("windowTintColor"),
+        QStringLiteral("windowTintColorRaw"),
+        QStringLiteral("focusFadeDuration"),
+        QStringLiteral("decorationExcludeTransientWindows"),
+        QStringLiteral("decorationMinimumWindowWidth"),
+        QStringLiteral("decorationMinimumWindowHeight"),
+        QStringLiteral("animationExcludeTransientWindows"),
+        QStringLiteral("animationExcludeNotificationsAndOsd"),
+        QStringLiteral("animationMinimumWindowWidth"),
+        QStringLiteral("animationMinimumWindowHeight"),
+        QStringLiteral("openEditorShortcut"),
+        QStringLiteral("openSettingsShortcut"),
+    };
+    for (const QLatin1String verb :
+         {QLatin1String("FocusUp"), QLatin1String("FocusDown"), QLatin1String("MoveWindowUp"),
+          QLatin1String("MoveWindowDown"), QLatin1String("MoveColumnUp"), QLatin1String("MoveColumnDown"),
+          QLatin1String("ReorderUp"), QLatin1String("ReorderDown"), QLatin1String("MoveToMonitorLeft"),
+          QLatin1String("MoveToMonitorRight")}) {
+        names.append(QLatin1String("workspace") + verb + QLatin1String("Shortcut"));
+    }
+    for (int slot = 1; slot <= 9; ++slot) {
+        names.append(QStringLiteral("workspaceFocusSlot%1Shortcut").arg(slot));
+        names.append(QStringLiteral("workspaceMoveSlot%1Shortcut").arg(slot));
+    }
+    return names;
 }
 
 static_assert(static_cast<double>(Compositor::kMinViewScrollFactor)
@@ -807,6 +855,8 @@ bool PlacementController::start()
     PhosphorAnimation::QtQuickClockManager::setDefaultManager(&m_clockManager);
 
     m_runtime = std::make_unique<PhosphorEngineRuntime::EngineRuntime>(std::move(platform), this);
+    m_workspaceHost = std::make_unique<CompositorWorkspaceHost>(m_compositor);
+    m_runtime->setWorkspaceHost(m_workspaceHost.get());
     if (!m_runtime->init()) {
         m_runtime.reset();
         PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
@@ -818,6 +868,9 @@ bool PlacementController::start()
         m_panelSource = nullptr;
         m_desktopBackend = nullptr;
         return false;
+    }
+    if (auto* const service = m_runtime->settingsService()) {
+        service->removeSettings(unappliedSettings());
     }
     m_shellCheatsheet =
         std::make_unique<ShellCheatsheet>(PhosphorIpc::IpcRouter::socketPathForApp(QStringLiteral("lambent")));
@@ -1097,6 +1150,7 @@ void PlacementController::stop()
         m_runtime->setShellCheatsheet(nullptr);
         m_runtime.reset();
         m_shellCheatsheet.reset();
+        m_workspaceHost.reset();
     }
     PhosphorAnimation::QtQuickClockManager::setDefaultManager(nullptr);
     if (m_overlayManager) {
