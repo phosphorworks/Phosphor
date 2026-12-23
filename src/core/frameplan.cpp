@@ -150,9 +150,9 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     const bool allowDirectScanout =
         oh->directScanoutOverride.value_or(compositor.renderCompatibilityConfig().directScanout);
     if (cursorOnOutput || gammaLutActive || !allowDirectScanout || compositor.isWorkspaceStreamActiveForOutput(outputId)
-        || compositor.hasTabIndicatorOver(*oh, oh->logicalGeometry) || compositor.hasActivePointerTrail(outputId)
-        || compositor.hasVisiblePortalMirrorOnOutput(outputId) || compositor.hasAccessibilityPostPass()
-        || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
+        || compositor.isDesktopPeekActive() || compositor.activeStripScrollForOutput(outputId) != nullptr
+        || compositor.hasActivePointerTrail(outputId) || compositor.hasVisiblePortalMirrorOnOutput(outputId)
+        || compositor.hasAccessibilityPostPass() || hasDebugMode(debugMode, DebugRenderMode::DamageHighlight)
         || hasDebugMode(debugMode, DebugRenderMode::HighlightTransparent)) {
         return plan;
     }
@@ -199,6 +199,13 @@ DirectScanoutPlan queryDirectScanout(const Compositor& compositor, OutputId outp
     }
 
     const DrawListEntry& cand = drawList[candidateIdx];
+    // A tab indicator above the candidate, or beside it, needs a composited frame.
+    if (std::ranges::any_of(compositor.tabIndicatorPlaces(*oh, drawList), [&](const TabIndicatorPlace& place) {
+            const RectI shown = place.bar.intersected(outputBounds);
+            return place.index > candidateIdx || cand.globalGeometry.intersected(shown) != shown;
+        })) {
+        return plan;
+    }
     const DrawVisibilityInfo& candVis = visInfo[candidateIdx];
     if (cand.kind != NodeKind::Surface || !cand.surface.isValid() || !candVis.fullyOpaque || cand.opacity < 0.999f
         || !isZeroCorners(cand.cornerRadii) || (cand.view.isValid() && compositor.viewHasNonOpaqueEffect(cand.view))) {
@@ -360,6 +367,8 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
     const std::int32_t logicalPixelW = swappedAxes ? oh->pixelHeight : oh->pixelWidth;
     const std::int32_t logicalPixelH = swappedAxes ? oh->pixelWidth : oh->pixelHeight;
 
+    const auto tabIndicators = compositor.tabIndicatorPlaces(*oh, drawList);
+
     // Pick the topmost unobstructed opaque dma-buf surface, preferring YUV video planes.
     auto trySelect = [&](bool requireYuv) noexcept -> bool {
         for (std::size_t rev = drawList.size(); rev > 0; --rev) {
@@ -390,7 +399,9 @@ OverlayPlanePlan queryOverlayPlane(const Compositor& compositor, OutputId output
                 continue;
             }
             // Reject if any visible draw entry above this surface overlaps it.
-            bool occludedAbove = compositor.hasTabIndicatorOver(*oh, e.globalGeometry);
+            bool occludedAbove = std::ranges::any_of(tabIndicators, [&](const TabIndicatorPlace& place) {
+                return place.index > i && place.bar.intersects(e.globalGeometry);
+            });
             for (std::size_t j = i + 1; j < drawList.size(); ++j) {
                 // A live blur reads the pixels around it, and a surface on its own plane is not there.
                 const RectI reads = isLiveBlur(drawList[j])
@@ -723,23 +734,20 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
     auto drawList = tempArena.makeVector<DrawListEntry>(drawListReserve);
     compositor.scene().flatten(compositor.scene().root(), outputBounds, drawList);
 
-    // The tab indicators are above the windows and below the layers above them.
-    const auto aboveWindows = [&](const DrawListEntry& entry) {
-        const Scene& scene = compositor.scene();
-        NodeId layer = entry.node;
-        for (const NodeHot* node = scene.hot(layer); node && node->parent.isValid() && node->parent != scene.root();
-             node = scene.hot(layer)) {
-            layer = node->parent;
-        }
-        return compositor.isLayerAboveWindows(layer);
-    };
-    auto firstAbove =
-        static_cast<std::size_t>(std::find_if(drawList.begin(), drawList.end(), aboveWindows) - drawList.begin());
     // Only the final frame has the content of the windows, so the chips blur here and not in an offscreen pass.
+    auto tabIndicators = compositor.tabIndicatorPlaces(*oh, drawList);
     auto chipBlurs = tempArena.makeVector<DrawListEntry>(0);
-    compositor.appendTabChipBlurs(*oh, chipBlurs);
-    drawList.insert(drawList.begin() + static_cast<std::ptrdiff_t>(firstAbove), chipBlurs.begin(), chipBlurs.end());
-    firstAbove += chipBlurs.size();
+    std::size_t insertedBlurs = 0;
+    for (TabIndicatorPlace& place : tabIndicators) {
+        chipBlurs.clear();
+        compositor.appendTabChipBlurs(*oh, place.group, chipBlurs);
+        place.index += insertedBlurs;
+        drawList.insert(drawList.begin() + static_cast<std::ptrdiff_t>(place.index), chipBlurs.begin(),
+                        chipBlurs.end());
+        place.index += chipBlurs.size();
+        insertedBlurs += chipBlurs.size();
+    }
+    const std::size_t firstAbove = compositor.firstEntryAboveWindows(drawList);
 
     // Two-step live blur damage expansion (workspace#32 section 7):
     // 1) Expand damage by blur sampling radius and intersect with live blur rects -> fbDamageLogical.
@@ -891,10 +899,17 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
 
     std::size_t totalVisibleEntries = 0;
     outPlan.draws.reserve(estimatedDraws);
-    for (std::size_t i = 0; i < drawList.size(); ++i) {
-        if (i == firstAbove) {
-            compositor.appendTabIndicatorDraws(outputId, *oh, 0, 0, outPlan.draws, /*blurredBelow=*/true);
+    auto nextIndicator = tabIndicators.cbegin();
+    const auto appendIndicatorsBelow = [&](std::size_t entry) {
+        for (; nextIndicator != tabIndicators.cend() && nextIndicator->index == entry; ++nextIndicator) {
+            compositor.appendTabIndicatorDraws(*oh, nextIndicator->group, 0, 0, outPlan.draws, /*blurredBelow=*/true);
         }
+        if (entry == firstAbove) {
+            compositor.appendTabDropTargetDraw(*oh, 0, 0, outPlan.draws);
+        }
+    };
+    for (std::size_t i = 0; i < drawList.size(); ++i) {
+        appendIndicatorsBelow(i);
         if (!visInfo[i].visible) {
             continue;
         }
@@ -1271,9 +1286,7 @@ void buildOutputFramePlan(const Compositor& compositor, OutputId outputId,
         }
     }
 
-    if (firstAbove == drawList.size()) {
-        compositor.appendTabIndicatorDraws(outputId, *oh, 0, 0, outPlan.draws, /*blurredBelow=*/true);
-    }
+    appendIndicatorsBelow(drawList.size());
 
     // Zero-copy live PiP corner portals above all layers, below software cursor.
     compositor.appendPortalMirrorDraws(outputId, *oh, outPlan.draws);
