@@ -112,9 +112,13 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
         entry.toplevel = vh->toplevel;
         entry.isXwayland = vh->isXwayland;
         entry.resizing = target.resizing;
+        entry.placeFrame = target.placeFrame;
 
         const ViewSizeHints effectiveHints = compositor.effectiveViewSizeHints(target.view);
-        const RectI clampedGeom = clampRectToSizeHints(target.targetGeometry, effectiveHints);
+        // A maximized or fullscreen window keeps the size of its output, as setViewMaximized() gives it.
+        const bool inState = compositor.isViewMaximized(target.view) || compositor.isViewFullscreen(target.view);
+        const RectI clampedGeom =
+            inState ? target.targetGeometry : clampRectToSizeHints(target.targetGeometry, effectiveHints);
         entry.targetGeometry = clampedGeom;
 
         vh->pendingGeometry = clampedGeom;
@@ -360,8 +364,8 @@ bool LayoutTransactionManager::tryComplete(Compositor& compositor, std::uint64_t
             entry.lockedCommit = {};
         }
         const bool cropLateClient = timedOut && (!entry.committed || stillExternallyLocked);
-        compositor.applyTransactionViewGeometry(entry.view, entry.targetGeometry, cropLateClient,
-                                                entry.configureSerial);
+        compositor.applyTransactionViewGeometry(entry.view, entry.targetGeometry, cropLateClient, entry.configureSerial,
+                                                entry.placeFrame);
         endEntry(compositor, entry, /*keepPending=*/true);
     }
 

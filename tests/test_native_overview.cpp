@@ -1138,7 +1138,7 @@ void NativeOverviewTest::layerShellVisibilityBackdropAndRules()
     // Verify layerRules config loading, validation, schema, and application via PhosphorConfigManager.
     const QByteArray cfgJson = R"JSON({
         "effects": {
-            "animationsEnabled": false
+            "wobblyEnabled": false
         },
         "layerRules": [
             { "namespace": "lambent-backdrop", "overviewBackdrop": true },

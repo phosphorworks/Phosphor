@@ -98,9 +98,6 @@ struct OutputConfigEntry
     std::optional<bool> vfrIdle;
     std::optional<bool> hdr;
     std::optional<double> sdrBrightnessNits;
-    QString iccProfile;
-    QString colorSpace;
-    std::optional<std::int32_t> bitDepth;
     std::optional<double> hdrMinLuminance;
     std::optional<double> hdrMaxLuminance;
     std::optional<bool> nightLight;
@@ -129,8 +126,6 @@ struct PhosphorConfigData
     DecorationStyle decorationStyle{};
     WindowBehaviorConfig windowBehavior{};
     AppearanceConfig appearance{};
-    TabIndicatorConfig tabIndicator{};
-    bool hasTabIndicatorConfig = false;
     QString borderPackId = QStringLiteral("border");
     QString shadowPackId = QStringLiteral("shadow");
     QStringList surfacePackPaths;
@@ -159,11 +154,7 @@ struct PhosphorConfigData
     RenderCompatibilityConfig render{};
     bool configWatchReload = true;
 
-    EffectsConfig effects{[]() {
-        EffectsConfig cfg{};
-        cfg.animationsEnabled = true;
-        return cfg;
-    }()};
+    EffectsConfig effects{};
 
     VrrMode vrrMode = VrrMode::Off;
     bool allowTearing = false;

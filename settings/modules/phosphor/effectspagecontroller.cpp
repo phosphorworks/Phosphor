@@ -24,14 +24,13 @@ constexpr int kMaxAnimationDurationMs = 2000;
 
 bool EffectsPageController::EffectsState::operator==(const EffectsState& other) const noexcept
 {
-    return animationsEnabled == other.animationsEnabled && blurEnabled == other.blurEnabled
-        && blurRadiusPx == other.blurRadiusPx && std::abs(blurStrength - other.blurStrength) < 1e-3
-        && std::abs(blurNoise - other.blurNoise) < 1e-3 && std::abs(blurBrightness - other.blurBrightness) < 1e-3
-        && std::abs(blurContrast - other.blurContrast) < 1e-3 && std::abs(blurSaturation - other.blurSaturation) < 1e-3
-        && analyticShadows == other.analyticShadows && wobblyEnabled == other.wobblyEnabled
-        && std::abs(wobblyStiffness - other.wobblyStiffness) < 1e-3 && std::abs(wobblyDrag - other.wobblyDrag) < 1e-3
-        && layoutTransitionMs == other.layoutTransitionMs && workspaceSwitchMs == other.workspaceSwitchMs
-        && windowAnimMs == other.windowAnimMs;
+    return blurEnabled == other.blurEnabled && blurRadiusPx == other.blurRadiusPx
+        && std::abs(blurStrength - other.blurStrength) < 1e-3 && std::abs(blurNoise - other.blurNoise) < 1e-3
+        && std::abs(blurBrightness - other.blurBrightness) < 1e-3 && std::abs(blurContrast - other.blurContrast) < 1e-3
+        && std::abs(blurSaturation - other.blurSaturation) < 1e-3 && analyticShadows == other.analyticShadows
+        && wobblyEnabled == other.wobblyEnabled && std::abs(wobblyStiffness - other.wobblyStiffness) < 1e-3
+        && std::abs(wobblyDrag - other.wobblyDrag) < 1e-3 && layoutTransitionMs == other.layoutTransitionMs
+        && workspaceSwitchMs == other.workspaceSwitchMs && windowAnimMs == other.windowAnimMs;
 }
 
 EffectsPageController::EffectsPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
@@ -69,18 +68,6 @@ EffectsPageController::EffectsPageController(const QString& id, PhosphorConfigSt
             refreshStatus();
         }
     }
-}
-
-bool EffectsPageController::animationsEnabled() const noexcept
-{
-    return m_staged.animationsEnabled;
-}
-
-void EffectsPageController::setAnimationsEnabled(bool enabled)
-{
-    EffectsState next = m_staged;
-    next.animationsEnabled = enabled;
-    setStaged(next);
 }
 
 bool EffectsPageController::blurEnabled() const noexcept
@@ -394,7 +381,6 @@ void EffectsPageController::apply()
         Q_EMIT applyResult(false, err);
         return;
     }
-    obj.insert(QLatin1String("animationsEnabled"), m_staged.animationsEnabled);
     obj.insert(QLatin1String("blurEnabled"), m_staged.blurEnabled);
     obj.insert(QLatin1String("blurRadiusPx"), m_staged.blurRadiusPx);
     obj.insert(QLatin1String("blurStrength"), m_staged.blurStrength);
@@ -419,7 +405,6 @@ void EffectsPageController::apply()
     updateDirty();
 
     if (!m_ipc.isNull() && m_ipc->isConnected()) {
-        m_ipc->call(QStringLiteral("effects"), QStringLiteral("setAnimations"), {m_saved.animationsEnabled}, {});
         m_ipc->call(QStringLiteral("effects"), QStringLiteral("setBlur"),
                     {m_saved.blurEnabled, m_saved.blurRadiusPx, m_saved.blurStrength}, {});
         m_ipc->call(QStringLiteral("effects"), QStringLiteral("setWobbly"), {m_saved.wobblyEnabled}, {});
@@ -457,9 +442,6 @@ bool EffectsPageController::loadFromStore(EffectsState& outState, QString& error
     QJsonObject obj;
     if (!m_store->readSectionObject(QStringLiteral("effects"), obj, errorOut)) {
         return false;
-    }
-    if (obj.contains(QLatin1String("animationsEnabled"))) {
-        outState.animationsEnabled = obj.value(QLatin1String("animationsEnabled")).toBool(true);
     }
     if (obj.contains(QLatin1String("blurEnabled"))) {
         outState.blurEnabled = obj.value(QLatin1String("blurEnabled")).toBool(true);

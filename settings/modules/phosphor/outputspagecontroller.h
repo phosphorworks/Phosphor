@@ -122,9 +122,8 @@ public:
     Q_INVOKABLE void applyOutputVrr(const QString& name, const QString& mode);
     Q_INVOKABLE void applyOutputDirectScanout(const QString& name, const QString& mode);
     Q_INVOKABLE void applyOutputVfr(const QString& name, const QString& mode);
-    Q_INVOKABLE void applyOutputColorManagement(const QString& name, const QString& iccProfile,
-                                                const QString& colorSpace, int bitDepth, double hdrMinLuminance,
-                                                double hdrMaxLuminance, bool nightLight);
+    Q_INVOKABLE void applyOutputColorManagement(const QString& name, double hdrMinLuminance, double hdrMaxLuminance,
+                                                bool nightLight);
     Q_INVOKABLE void addOutputCustomMode(const QString& name, int width, int height, int refreshMilliHz);
     Q_INVOKABLE void autoArrangeHorizontal();
     Q_INVOKABLE bool saveOutputConfig(const QString& name);
@@ -192,10 +191,8 @@ private:
     [[nodiscard]] static QString normalizeOptionalVrrMode(const QString& mode);
     [[nodiscard]] static QString normalizeOptionalTriState(const QString& mode);
     [[nodiscard]] static QString normalizeFallbackPlacement(const QString& placement);
-    [[nodiscard]] static QString normalizeColorSpace(const QString& cs);
     [[nodiscard]] static QString normalizeTransform(const QVariant& transform);
     [[nodiscard]] static double normalizeSdrBrightness(double nits);
-    [[nodiscard]] static QString normalizeLocalFilePath(const QString& input);
     [[nodiscard]] static QVariantMap snapshotLiveOutput(const QVariantMap& liveOutput);
     [[nodiscard]] static QVariantMap normalizeSavedOutput(const QVariantMap& raw);
     [[nodiscard]] static QJsonObject mergeEntryJson(const QJsonObject& base, const QVariantMap& normalized);

@@ -2378,6 +2378,75 @@ TabGroupId Compositor::createTabGroup(ViewId initialView)
     return gid;
 }
 
+RectI Compositor::ownTabGroupGeometry(const TabGroupHot& group) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(group.activeView);
+    const RectI own = ownGeometry(group.activeView);
+    return own.isEmpty() && (!vh || vh->geometry.isEmpty()) ? group.geometry : own;
+}
+
+RectI Compositor::ownGeometry(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return {};
+    }
+    if (const RectI waiting = waitingPlace(viewId); !waiting.isEmpty()) {
+        // The layout has a new place for the view, and waits for the client.
+        return waiting;
+    }
+    if (isViewFullscreen(viewId)) {
+        return vh->preFullscreenGeometry;
+    }
+    if (isViewMaximized(viewId)) {
+        return vh->preMaximizedGeometry;
+    }
+    if (vh->fitAfterConfigureSerial != 0) {
+        // The geometry is still that of the state that the view left, also when the view closes now.
+        return {};
+    }
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel);
+    const XdgSurfaceHot* const xdg = tl ? m_xdgSurfaces.hot(tl->xdgSurface) : nullptr;
+    if (xdg && vh->geometryConfigureSerial != 0 && !vh->pendingGeometry.isEmpty()
+        && static_cast<std::int32_t>(xdg->lastAckedSerial - vh->geometryConfigureSerial) < 0) {
+        // The client can still commit frames of its old size, and the geometry takes the size of each.
+        return vh->pendingGeometry;
+    }
+    return vh->geometry;
+}
+
+void Compositor::placeShownTab(ViewId viewId, RectI groupGeometry, OutputId groupOutput, bool skipAnimation)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
+        return;
+    }
+    // The tab did not move with its group while it was hidden.
+    const OutputId output = m_outputs.alive(groupOutput) ? groupOutput : vh->output;
+    RectI target = moveStateToOutput(viewId, vh->output, output);
+    if (target.isEmpty()) {
+        target = groupGeometry;
+    } else if (!groupGeometry.isEmpty()) {
+        // The group can have moved while the tab was hidden. The tab goes back to the place of its group.
+        if (isViewFullscreen(viewId)) {
+            vh->preFullscreenGeometry = groupGeometry;
+        }
+        if (isViewMaximized(viewId)) {
+            vh->preMaximizedGeometry = groupGeometry;
+        }
+    }
+    if (target.isEmpty() && vh->output != output) {
+        target = rectOnOutput(vh->geometry, m_outputs.hot(vh->output), *m_outputs.hot(output));
+    }
+    if (!target.isEmpty() && vh->geometry != target) {
+        (void)setViewGeometry(viewId, target, /*interactive=*/false, /*forceConfigure=*/true, skipAnimation);
+    }
+    // The place can change while the area of a state stays.
+    if (const ViewHot* const shown = m_views.hot(viewId); shown && shown->mapped && shown->toplevel.isValid()) {
+        m_xdgSessionManagement.onToplevelStateChanged(shown->toplevel, /*persistNow=*/true);
+    }
+}
+
 bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
 {
     if (!m_tabGroups.alive(groupId)) {
@@ -2403,7 +2472,7 @@ bool Compositor::addViewToTabGroup(TabGroupId groupId, ViewId viewId)
         return false;
     }
 
-    const RectI groupGeom = gh->geometry;
+    const RectI groupGeom = ownTabGroupGeometry(*gh);
     const WorkspaceId groupWs = gh->workspace;
     bool groupFloating = vh->floating;
     if (const ViewHot* const activeVh = gh->activeView.isValid() ? m_views.hot(gh->activeView) : nullptr) {
@@ -2481,7 +2550,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         return true;
     }
 
-    const RectI groupGeom = gh->geometry;
+    const RectI groupGeom = ownTabGroupGeometry(*gh);
+    const ViewHot* const shownVh = m_views.hot(gh->activeView);
+    const OutputId groupOutput = shownVh ? shownVh->output : OutputId{};
     gc->views.erase(std::remove(gc->views.begin(), gc->views.end(), viewId), gc->views.end());
     gh->tabCount = static_cast<std::uint32_t>(gc->views.size());
 
@@ -2514,25 +2585,22 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
         m_tabGroups.erase(gid);
         syncViewVisibility(viewId);
         for (const ViewId rem : remaining) {
-            if (const ViewHot* const rvh = m_views.hot(rem);
-                rvh && !groupGeom.isEmpty() && rvh->geometry != groupGeom) {
-                (void)setViewGeometry(rem, groupGeom, /*interactive=*/false, /*forceConfigure=*/true);
-            }
+            placeShownTab(rem, groupGeom, groupOutput, /*skipAnimation=*/false);
             syncViewVisibility(rem);
         }
     } else {
         const bool activeChanged = (gh->activeView == viewId);
         if (activeChanged) {
             gh->activeView = gc->views.front();
+            if (const ViewHot* const nextVh = m_views.hot(gh->activeView)) {
+                gh->geometry = groupGeom.isEmpty() ? nextVh->geometry : groupGeom;
+            }
         }
         ++gh->indicatorCacheRevision;
         const ViewId newActive = gh->activeView;
         const std::vector<ViewId> members = gc->views;
         if (activeChanged && newActive.isValid()) {
-            if (const ViewHot* const avh = m_views.hot(newActive);
-                avh && !groupGeom.isEmpty() && avh->geometry != groupGeom) {
-                (void)setViewGeometry(newActive, groupGeom, /*interactive=*/false, /*forceConfigure=*/true);
-            }
+            placeShownTab(newActive, groupGeom, groupOutput, /*skipAnimation=*/false);
         }
         if (m_hoveredTabView == viewId) {
             m_hoveredTabView = ViewId{};
@@ -2578,6 +2646,9 @@ bool Compositor::removeViewFromTabGroup(ViewId viewId)
 
 bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
 {
+    if (const ViewHot* const next = m_views.hot(viewId); next && next->tabGroup == groupId) {
+        endFreeResizeBeforeTab(viewId);
+    }
     TabGroupHot* const gh = m_tabGroups.hot(groupId);
     TabGroupCold* const gc = m_tabGroups.cold(groupId);
     if (!gh || !gc) {
@@ -2594,20 +2665,18 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
     const auto prevIt = std::find(gc->views.begin(), gc->views.end(), prevActive);
     const auto nextIt = std::find(gc->views.begin(), gc->views.end(), viewId);
     const bool reversedTab = (prevIt != gc->views.end() && nextIt != gc->views.end() && nextIt < prevIt);
-    if (const ViewHot* const prevVh = m_views.hot(prevActive); prevVh && !prevVh->geometry.isEmpty()) {
-        gh->geometry = prevVh->geometry;
+    const RectI groupGeom = ownTabGroupGeometry(*gh);
+    const ViewHot* const shownVh = m_views.hot(prevActive);
+    const OutputId groupOutput = shownVh ? shownVh->output : OutputId{};
+    if (const ViewHot* const nextVh = m_views.hot(viewId)) {
+        gh->geometry = groupGeom.isEmpty() ? nextVh->geometry : groupGeom;
     }
-    const RectI groupGeom = gh->geometry;
     const std::vector<ViewId> members = gc->views;
     startTabSwitch(prevActive, viewId, reversedTab);
     gh->activeView = viewId;
     ++gh->indicatorCacheRevision;
 
-    if (const ViewHot* const nextVh = m_views.hot(viewId);
-        nextVh && !groupGeom.isEmpty() && nextVh->geometry != groupGeom) {
-        (void)setViewGeometry(viewId, groupGeom, /*interactive=*/false, /*forceConfigure=*/true,
-                              /*skipAnimation=*/true);
-    }
+    placeShownTab(viewId, groupGeom, groupOutput, /*skipAnimation=*/true);
     for (const ViewId member : members) {
         if (m_hoveredTabView == member) {
             m_hoveredTabView = ViewId{};
@@ -2634,6 +2703,13 @@ bool Compositor::activateTabInGroup(TabGroupId groupId, ViewId viewId)
         m_scriptingObserver.onTabGroupChanged(m_scriptingObserver.userData);
     }
     return true;
+}
+
+ViewId Compositor::shownTabFor(ViewId viewId) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    const TabGroupHot* const gh = vh && vh->tabGroup.isValid() ? m_tabGroups.hot(vh->tabGroup) : nullptr;
+    return gh && gh->activeView.isValid() ? gh->activeView : viewId;
 }
 
 bool Compositor::cycleTabInGroup(TabGroupId groupId, std::int32_t delta)
@@ -4449,26 +4525,25 @@ void Compositor::appendPortalMirrorDraws(OutputId outputId, const OutputHot& oh,
     }
 }
 
+void Compositor::consumeButtonRelease(std::uint32_t button) noexcept
+{
+    const auto& pressed = m_input.pressedButtons();
+    if (button == 0 || std::find(pressed.begin(), pressed.end(), button) == pressed.end()) {
+        return;
+    }
+    const auto last = m_ssdConsumedButtons.begin() + m_ssdConsumedButtonCount;
+    if (std::find(m_ssdConsumedButtons.begin(), last, button) == last
+        && m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
+        m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = button;
+    }
+}
+
 void Compositor::cancelOverviewDrag() noexcept
 {
     if (m_overviewDrag.active) {
         const std::uint32_t triggerButton = m_overviewDrag.triggerButton;
         m_overviewDrag = OverviewDragState{};
-        if (triggerButton != 0) {
-            const auto& pressedButtons = m_input.pressedButtons();
-            if (std::find(pressedButtons.begin(), pressedButtons.end(), triggerButton) != pressedButtons.end()) {
-                bool alreadyTracked = false;
-                for (std::uint8_t i = 0; i < m_ssdConsumedButtonCount; ++i) {
-                    if (m_ssdConsumedButtons[i] == triggerButton) {
-                        alreadyTracked = true;
-                        break;
-                    }
-                }
-                if (!alreadyTracked && m_ssdConsumedButtonCount < m_ssdConsumedButtons.size()) {
-                    m_ssdConsumedButtons[m_ssdConsumedButtonCount++] = triggerButton;
-                }
-            }
-        }
+        consumeButtonRelease(triggerButton);
         damageAllOutputs();
     }
 }

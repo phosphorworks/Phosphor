@@ -527,51 +527,6 @@ bool PhosphorConfigManager::reload()
             }
         }
     }
-    if (decObj.value(QLatin1String("tabIndicator")).isObject()) {
-        next.hasTabIndicatorConfig = true;
-        const QJsonObject tiObj = decObj.value(QLatin1String("tabIndicator")).toObject();
-        if (tiObj.contains(QLatin1String("enabled"))) {
-            next.tabIndicator.enabled = tiObj.value(QLatin1String("enabled")).toBool(true);
-        }
-        if (tiObj.contains(QLatin1String("style"))) {
-            const QString s = tiObj.value(QLatin1String("style")).toString().trimmed().toLower();
-            if (s == QLatin1String("chips")) {
-                next.tabIndicator.style = TabIndicatorStyle::Chips;
-            } else if (s == QLatin1String("bar")) {
-                next.tabIndicator.style = TabIndicatorStyle::Bar;
-            }
-        }
-        if (tiObj.contains(QLatin1String("edge"))) {
-            const QString e = tiObj.value(QLatin1String("edge")).toString().trimmed().toLower();
-            if (e == QLatin1String("top")) {
-                next.tabIndicator.edge = TabIndicatorEdge::Top;
-            } else if (e == QLatin1String("left")) {
-                next.tabIndicator.edge = TabIndicatorEdge::Left;
-            }
-        }
-        if (tiObj.contains(QLatin1String("fraction"))) {
-            const double v = tiObj.value(QLatin1String("fraction")).toDouble(0.5);
-            if (std::isfinite(v)) {
-                next.tabIndicator.fraction = static_cast<float>(std::clamp(v, 0.05, 1.0));
-            }
-        }
-        if (tiObj.contains(QLatin1String("spacingPx"))) {
-            next.tabIndicator.spacingPx =
-                std::clamp<std::int32_t>(tiObj.value(QLatin1String("spacingPx")).toInt(4), 0, 64);
-        }
-        if (tiObj.contains(QLatin1String("barThicknessPx"))) {
-            next.tabIndicator.barThicknessPx =
-                std::clamp<std::int32_t>(tiObj.value(QLatin1String("barThicknessPx")).toInt(4), 1, 64);
-        }
-        if (tiObj.contains(QLatin1String("chipThicknessPx"))) {
-            next.tabIndicator.chipThicknessPx =
-                std::clamp<std::int32_t>(tiObj.value(QLatin1String("chipThicknessPx")).toInt(28), 1, 64);
-        }
-        if (tiObj.contains(QLatin1String("chipRadiusPx"))) {
-            next.tabIndicator.chipRadiusPx =
-                static_cast<std::uint16_t>(std::clamp<int>(tiObj.value(QLatin1String("chipRadiusPx")).toInt(6), 0, 64));
-        }
-    }
 
     // 2. Input, keyboard, libinput devices & cursor.
     const QJsonObject inputObj = root.value(QLatin1String("input")).toObject();
@@ -1382,9 +1337,6 @@ bool PhosphorConfigManager::reload()
 
     // 6. Effects (Phase 12).
     const QJsonObject fxObj = root.value(QLatin1String("effects")).toObject();
-    if (fxObj.contains(QLatin1String("animationsEnabled"))) {
-        next.effects.animationsEnabled = fxObj.value(QLatin1String("animationsEnabled")).toBool(true);
-    }
     if (fxObj.contains(QLatin1String("blurEnabled"))) {
         next.effects.blurEnabled = fxObj.value(QLatin1String("blurEnabled")).toBool(true);
     }
@@ -1645,25 +1597,6 @@ bool PhosphorConfigManager::reload()
             if (std::isfinite(nits)) {
                 entry.sdrBrightnessNits = std::clamp(nits, static_cast<double>(kMinSdrBrightnessNits),
                                                      static_cast<double>(kMaxSdrBrightnessNits));
-            }
-        }
-        if (obj.value(QLatin1String("iccProfile")).isString()) {
-            entry.iccProfile = obj.value(QLatin1String("iccProfile")).toString().trimmed();
-        }
-        if (obj.value(QLatin1String("colorSpace")).isString()) {
-            const QString cs = obj.value(QLatin1String("colorSpace")).toString().trimmed().toLower();
-            if (cs == QLatin1String("srgb") || cs == QLatin1String("display-p3") || cs == QLatin1String("bt2020")
-                || cs == QLatin1String("scrgb") || cs == QLatin1String("icc")) {
-                entry.colorSpace = cs;
-            }
-        }
-        if (obj.value(QLatin1String("bitDepth")).isDouble()) {
-            const double bd = obj.value(QLatin1String("bitDepth")).toDouble();
-            if (std::isfinite(bd)) {
-                const int bdi = static_cast<int>(std::lround(bd));
-                if (bdi == 8 || bdi == 10) {
-                    entry.bitDepth = bdi;
-                }
             }
         }
         if (obj.value(QLatin1String("hdrMinLuminance")).isDouble()) {
@@ -2510,15 +2443,12 @@ bool PhosphorConfigManager::applyOutputConfigInternal(Compositor& compositor, Ou
     // Always apply resolved color management defaults for matched entries so switching profiles resets omitted fields
     // while preserving EDID-probed HDR luminance when hdrMinLuminance/hdrMaxLuminance are omitted.
     const OutputCold* const curOc = compositor.outputs().cold(outputId);
-    const std::string icc = entry->iccProfile.toStdString();
-    const std::string cs = entry->colorSpace.isEmpty() ? std::string("srgb") : entry->colorSpace.toStdString();
-    const std::int32_t bd = entry->bitDepth.value_or(8);
     const float defaultMinLum = curOc ? curOc->edidHdrMinLuminanceNits : 0.0f;
     const float defaultMaxLum = curOc ? curOc->edidHdrMaxLuminanceNits : 0.0f;
     const float minLum = static_cast<float>(entry->hdrMinLuminance.value_or(static_cast<double>(defaultMinLum)));
     const float maxLum = static_cast<float>(entry->hdrMaxLuminance.value_or(static_cast<double>(defaultMaxLum)));
     const bool nl = entry->nightLight.value_or(true);
-    (void)compositor.setOutputColorManagement(outputId, icc, cs, bd, minLum, maxLum, nl);
+    (void)compositor.setOutputColorManagement(outputId, minLum, maxLum, nl);
     return true;
 }
 
@@ -2528,10 +2458,10 @@ void PhosphorConfigManager::applyTo(Compositor& compositor, XwaylandManager* xwa
     compositor.setDecorationStyle(m_data.decorationStyle);
     compositor.setWindowBehaviorConfig(m_data.windowBehavior);
     compositor.setAppearanceConfig(m_data.appearance);
-    if (m_data.hasTabIndicatorConfig) {
-        compositor.setTabIndicatorConfig(m_data.tabIndicator);
-    }
-    compositor.setEffectsConfig(m_data.effects);
+    // The placement settings own the animation switch, so the config must not turn it back on.
+    EffectsConfig effects = m_data.effects;
+    effects.animationsEnabled = compositor.effectsConfig().animationsEnabled;
+    compositor.setEffectsConfig(effects);
     compositor.setLayerRules(m_data.layerRules);
     compositor.setWorkspaceGridConfig(m_data.workspaces);
     compositor.setVrrMode(m_data.vrrMode);
@@ -2682,19 +2612,6 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         radiiList.append(static_cast<int>(r));
     }
 
-    QVariantMap tabInd;
-    tabInd.insert(QStringLiteral("enabled"), m_data.tabIndicator.enabled);
-    tabInd.insert(QStringLiteral("style"),
-                  m_data.tabIndicator.style == TabIndicatorStyle::Chips ? QStringLiteral("chips")
-                                                                        : QStringLiteral("bar"));
-    tabInd.insert(QStringLiteral("edge"),
-                  m_data.tabIndicator.edge == TabIndicatorEdge::Top ? QStringLiteral("top") : QStringLiteral("left"));
-    tabInd.insert(QStringLiteral("fraction"), static_cast<double>(m_data.tabIndicator.fraction));
-    tabInd.insert(QStringLiteral("spacingPx"), m_data.tabIndicator.spacingPx);
-    tabInd.insert(QStringLiteral("barThicknessPx"), m_data.tabIndicator.barThicknessPx);
-    tabInd.insert(QStringLiteral("chipThicknessPx"), m_data.tabIndicator.chipThicknessPx);
-    tabInd.insert(QStringLiteral("chipRadiusPx"), static_cast<int>(m_data.tabIndicator.chipRadiusPx));
-
     QVariantMap dec;
     dec.insert(QStringLiteral("mode"), QString::fromLatin1(decorationModeName(m_data.decorationMode)));
     dec.insert(QStringLiteral("enabled"), m_data.decorationStyle.enabled);
@@ -2716,7 +2633,6 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     dec.insert(QStringLiteral("shadowPack"), m_data.shadowPackId);
     dec.insert(QStringLiteral("surfacePackPaths"), m_data.surfacePackPaths);
     dec.insert(QStringLiteral("loadedSurfacePacks"), m_loadedSurfacePacks);
-    dec.insert(QStringLiteral("tabIndicator"), tabInd);
     {
         QStringList leftBtns;
         for (std::uint8_t i = 0; i < std::min<std::uint8_t>(m_data.decorationStyle.leftButtonCount, 5u); ++i) {
@@ -2940,7 +2856,6 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
     sess.insert(QStringLiteral("idleDpmsTimeoutSec"), m_data.idleDpmsTimeoutSec);
 
     QVariantMap fx;
-    fx.insert(QStringLiteral("animationsEnabled"), m_data.effects.animationsEnabled);
     fx.insert(QStringLiteral("blurEnabled"), m_data.effects.blurEnabled);
     fx.insert(QStringLiteral("blurRadiusPx"), static_cast<int>(m_data.effects.blurRadiusPx));
     fx.insert(QStringLiteral("blurStrength"), static_cast<double>(m_data.effects.blurStrength));
@@ -3057,15 +2972,6 @@ QVariantMap PhosphorConfigManager::toVariantMap() const
         }
         if (o.sdrBrightnessNits.has_value()) {
             om.insert(QStringLiteral("sdrBrightnessNits"), *o.sdrBrightnessNits);
-        }
-        if (!o.iccProfile.isEmpty()) {
-            om.insert(QStringLiteral("iccProfile"), o.iccProfile);
-        }
-        if (!o.colorSpace.isEmpty()) {
-            om.insert(QStringLiteral("colorSpace"), o.colorSpace);
-        }
-        if (o.bitDepth.has_value()) {
-            om.insert(QStringLiteral("bitDepth"), *o.bitDepth);
         }
         if (o.hdrMinLuminance.has_value()) {
             om.insert(QStringLiteral("hdrMinLuminance"), *o.hdrMinLuminance);
@@ -4105,7 +4011,7 @@ QVariantMap PhosphorConfigManager::configSchema()
     props.insert(
         QStringLiteral("outputs"),
         prop(QStringLiteral("array"),
-             QStringLiteral("Per-output persisted modes, positions, scales, transforms, VRR, ICC/color, and HDR.")));
+             QStringLiteral("Per-output persisted modes, positions, scales, transforms, VRR, HDR, and night light.")));
     props.insert(QStringLiteral("displayProfiles"),
                  prop(QStringLiteral("array"), QStringLiteral("Named multi-monitor display layout profiles.")));
     props.insert(QStringLiteral("activeDisplayProfile"),

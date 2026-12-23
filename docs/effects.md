@@ -58,7 +58,6 @@ Set effect options under the `"effects"` object and per-namespace layer-shell ov
 ```json
 {
   "effects": {
-    "animationsEnabled": true,
     "blurEnabled": true,
     "blurRadiusPx": 12,
     "blurStrength": 1.0,
@@ -94,7 +93,7 @@ Drive effects at runtime through `phosphorctl` on the `effects` target:
 | `phosphorctl call effects.toggleOverview` | Toggle workspace overview mode. |
 | `phosphorctl call effects.overviewState` | Return active overview status, zoom progress, and selected or hovered targets. |
 | `phosphorctl call effects.setWobbly --arg enabled=true` | Enable or disable wobbly window physics. |
-| `phosphorctl call effects.setAnimations --arg enabled=true` | Enable or disable view and workspace animations. Test mode without a config file and without `--animations` refuses `enabled=true`. |
+| `phosphorctl call effects.setAnimations --arg enabled=true` | Enable or disable view and workspace animations. The call writes the animation switch of the placement settings, which owns it. Test mode without a config file and without `--animations` refuses `enabled=true`. |
 | `phosphorctl call effects.setBlur --arg enabled=true --arg radiusPx=12 --arg strength=1.0` | Configure blur enable state, radius in pixels, and strength. |
 | `phosphorctl call effects.shadeWindow --arg stableId=ID --arg shaded=true` | Shade or unshade a window by stable ID. |
 | `phosphorctl call effects.groupWindows --arg firstStableId=ID1 --arg secondStableId=ID2` | Place two mapped windows into a tab group. |

@@ -350,7 +350,8 @@ void XdgSessionManagementGlobal::onToplevelUnmapped(XdgToplevelId toplevelId)
     if (it == m_activeMembershipsByToplevel.end() || !it->second) {
         return;
     }
-    updateMembershipRecord(*it->second, /*requireMapped=*/true, /*persistNow=*/true);
+    // The view is not mapped now, and it still has its last place.
+    updateMembershipRecord(*it->second, /*requireMapped=*/false, /*persistNow=*/true);
 #else
     (void)toplevelId;
 #endif

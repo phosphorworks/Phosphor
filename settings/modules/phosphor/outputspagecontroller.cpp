@@ -9,7 +9,6 @@
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QUrl>
 
 #include <algorithm>
 #include <cmath>
@@ -51,9 +50,6 @@ constexpr const char* kKnownOutputKeys[] = {
     "vfrIdle",
     "hdr",
     "sdrBrightnessNits",
-    "iccProfile",
-    "colorSpace",
-    "bitDepth",
     "hdrMinLuminance",
     "hdrMaxLuminance",
     "nightLight",
@@ -434,17 +430,12 @@ void OutputsPageController::applyOutputVfr(const QString& name, const QString& m
     sendLiveOutputCall(QStringLiteral("setOutputVfr"), {name, normalizeOptionalTriState(mode)});
 }
 
-void OutputsPageController::applyOutputColorManagement(const QString& name, const QString& iccProfile,
-                                                       const QString& colorSpace, int bitDepth, double hdrMinLuminance,
+void OutputsPageController::applyOutputColorManagement(const QString& name, double hdrMinLuminance,
                                                        double hdrMaxLuminance, bool nightLight)
 {
-    const QString localPath = normalizeLocalFilePath(iccProfile);
-    const QString normCs = normalizeColorSpace(colorSpace);
-    const int normDepth = (bitDepth == 10) ? 10 : 8;
     const double minLum = std::isfinite(hdrMinLuminance) ? std::clamp(hdrMinLuminance, 0.0, 100.0) : 0.0;
     const double maxLum = std::isfinite(hdrMaxLuminance) ? std::clamp(hdrMaxLuminance, 0.0, 10000.0) : 0.0;
-    sendLiveOutputCall(QStringLiteral("setColorManagement"),
-                       {name, localPath, normCs, normDepth, minLum, maxLum, nightLight});
+    sendLiveOutputCall(QStringLiteral("setColorManagement"), {name, minLum, maxLum, nightLight});
 }
 
 void OutputsPageController::addOutputCustomMode(const QString& name, int width, int height, int refreshMilliHz)
@@ -557,18 +548,6 @@ QVariantMap OutputsPageController::snapshotLiveOutput(const QVariantMap& m)
         entry.insert(QStringLiteral("hdr"), m.value(QLatin1String("hdrEnabled"), false).toBool());
         entry.insert(QStringLiteral("sdrBrightnessNits"),
                      normalizeSdrBrightness(m.value(QLatin1String("sdrBrightnessNits"), kDefaultSdrNits).toDouble()));
-    }
-    const QString icc = m.value(QLatin1String("iccProfile")).toString().trimmed();
-    if (!icc.isEmpty()) {
-        entry.insert(QStringLiteral("iccProfile"), icc);
-    }
-    const QString cs = normalizeColorSpace(m.value(QLatin1String("colorSpace")).toString());
-    if (!cs.isEmpty() && cs != QLatin1String("srgb")) {
-        entry.insert(QStringLiteral("colorSpace"), cs);
-    }
-    const int bitDepth = m.value(QLatin1String("bitDepth"), 8).toInt();
-    if (bitDepth == 10) {
-        entry.insert(QStringLiteral("bitDepth"), 10);
     }
     const double minLum = m.value(QLatin1String("hdrMinLuminanceNits"), 0.0).toDouble();
     if (std::isfinite(minLum) && minLum > 0.0) {
@@ -1023,25 +1002,6 @@ QString OutputsPageController::normalizeFallbackPlacement(const QString& placeme
     return QStringLiteral("right");
 }
 
-QString OutputsPageController::normalizeColorSpace(const QString& cs)
-{
-    const QString lower = cs.trimmed().toLower();
-    if (lower == QLatin1String("display-p3") || lower == QLatin1String("bt2020") || lower == QLatin1String("scrgb")
-        || lower == QLatin1String("icc")) {
-        return lower;
-    }
-    return QStringLiteral("srgb");
-}
-
-QString OutputsPageController::normalizeLocalFilePath(const QString& input)
-{
-    const QString trimmed = input.trimmed();
-    if (trimmed.startsWith(QLatin1String("file://"))) {
-        return QUrl(trimmed).toLocalFile();
-    }
-    return trimmed;
-}
-
 QString OutputsPageController::normalizeTransform(const QVariant& transform)
 {
     auto fromInt = [](int n) -> QString {
@@ -1201,26 +1161,6 @@ QVariantMap OutputsPageController::normalizeSavedOutput(const QVariantMap& raw)
         const double nits = raw.value(QLatin1String("sdrBrightnessNits")).toDouble(&ok);
         if (ok && std::isfinite(nits)) {
             out.insert(QStringLiteral("sdrBrightnessNits"), normalizeSdrBrightness(nits));
-        }
-    }
-    if (raw.contains(QLatin1String("iccProfile"))) {
-        const QString icc = normalizeLocalFilePath(raw.value(QLatin1String("iccProfile")).toString());
-        if (!icc.isEmpty()) {
-            out.insert(QStringLiteral("iccProfile"), icc);
-        }
-    }
-    if (raw.contains(QLatin1String("colorSpace"))) {
-        const QString cs = normalizeColorSpace(raw.value(QLatin1String("colorSpace")).toString());
-        out.insert(QStringLiteral("colorSpace"), cs);
-    }
-    if (raw.contains(QLatin1String("bitDepth"))) {
-        bool ok = false;
-        const double bd = raw.value(QLatin1String("bitDepth")).toDouble(&ok);
-        if (ok && std::isfinite(bd)) {
-            const int bdi = static_cast<int>(std::lround(bd));
-            if (bdi == 8 || bdi == 10) {
-                out.insert(QStringLiteral("bitDepth"), bdi);
-            }
         }
     }
     if (raw.contains(QLatin1String("hdrMinLuminance"))) {

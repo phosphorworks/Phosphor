@@ -23,6 +23,7 @@
 #include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/Settings.h>
+#include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorIpc/IpcRouter.h>
 #include <PhosphorRules/MatchExpression.h>
 #include <PhosphorRules/Rule.h>
@@ -1001,6 +1002,36 @@ private Q_SLOTS:
         QCOMPARE(comp.effectsConfig().animationsEnabled, false);
         settings->setAnimationsEnabled(true);
         QCoreApplication::processEvents();
+        QCOMPARE(comp.effectsConfig().animationsEnabled, true);
+
+        // The IPC call writes the same setting, and a reload of the compositor config leaves it alone. An old
+        // config file can still hold the key.
+        fxIpc.setPlacementController(&placement);
+        QVERIFY(fxIpc.setAnimations(false));
+        QCoreApplication::processEvents();
+        QCOMPARE(settings->animationsEnabled(), false);
+        QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+        // The change is saved, so a reload from the disk keeps it.
+        QTest::qWait(1000);
+        placement.runtime()->settingsService()->reloadSettings();
+        QCoreApplication::processEvents();
+        QCOMPARE(settings->animationsEnabled(), false);
+        {
+            QTemporaryDir configDir;
+            QVERIFY(configDir.isValid());
+            const QString path = configDir.filePath(QStringLiteral("config.json"));
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write(R"({"effects": {"animationsEnabled": true, "analyticShadows": true}})") > 0);
+            file.close();
+            PhosphorConfigManager config(path);
+            QVERIFY(config.reload());
+            config.applyTo(comp, nullptr);
+        }
+        QCOMPARE(comp.effectsConfig().animationsEnabled, false);
+        QVERIFY(fxIpc.setAnimations(true));
+        QCoreApplication::processEvents();
+        QCOMPARE(settings->animationsEnabled(), true);
         QCOMPARE(comp.effectsConfig().animationsEnabled, true);
 
         // Verify EffectsIpcTarget::windowEffects() and reloadRules() on a mapped window.

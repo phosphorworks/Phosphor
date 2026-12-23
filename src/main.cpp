@@ -740,9 +740,6 @@ int main(int argc, char* argv[])
     if (!placementController.start()) {
         QTextStream(stderr) << "Warning: failed to start in-process placement runtime\n";
     }
-    if (configManager.data().hasTabIndicatorConfig) {
-        compositor.setTabIndicatorConfig(configManager.data().tabIndicator);
-    }
 
     Phosphor::PluginHost pluginHost(&compositor);
     pluginHost.applyConfig(configManager.data().plugins);
