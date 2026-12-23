@@ -807,6 +807,13 @@ DmabufSwapchain::Slot* DmabufSwapchain::acquireNext(BusyFn isBusy, void* busyUse
     return nullptr;
 }
 
+void DmabufSwapchain::waitForOldestBuffer() noexcept
+{
+    if (isValid()) {
+        (void)waitForSlotReadyBlocking(m_slots[m_nextAcquire]);
+    }
+}
+
 bool DmabufSwapchain::prepareSlotForRender(GpuDevice& device, Slot& slot)
 {
     if (!slot.texture || slot.vkImage == VK_NULL_HANDLE || device.graphicsQueue() == VK_NULL_HANDLE) {
