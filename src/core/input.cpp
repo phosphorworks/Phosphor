@@ -1025,6 +1025,11 @@ bool InputManager::isKeySuppressed(std::uint32_t keycode) const noexcept
     return std::find(m_suppressedKeys.begin(), m_suppressedKeys.end(), keycode) != m_suppressedKeys.end();
 }
 
+bool InputManager::isButtonSuppressed(std::uint32_t button) const noexcept
+{
+    return std::find(m_suppressedButtons.begin(), m_suppressedButtons.end(), button) != m_suppressedButtons.end();
+}
+
 void InputManager::suppressKey(std::uint32_t keycode)
 {
     if (std::find(m_suppressedKeys.begin(), m_suppressedKeys.end(), keycode) == m_suppressedKeys.end()
