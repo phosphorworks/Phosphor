@@ -21,12 +21,14 @@
 #include <PhosphorEngineRuntime/DragResolver.h>
 #include <PhosphorEngineRuntime/IIdleSource.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
+#include <PhosphorEngineRuntime/OverlayControlService.h>
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/ScreenModeRouter.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
 #include <PhosphorEngineRuntime/SettingsService.h>
 #include <PhosphorEngineRuntime/ShaderService.h>
+#include <PhosphorEngineRuntime/SnapService.h>
 #include <PhosphorEngineRuntime/TilingService.h>
 #include <PhosphorEngineRuntime/WindowTracker.h>
 #include <PhosphorIdentity/VirtualScreenId.h>
@@ -1305,6 +1307,13 @@ void PlacementController::connectRuntimeSignals()
                 (void)m_compositor->beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
             });
 
+        // The user chose a window in Snap Assist. The engine only asks for the
+        // move, and the compositor makes the snap, as it does after a drag.
+        QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::moveSpecificWindowToZoneRequested, this,
+                         [this](const QString& windowId, const QString& zoneId, int x, int y, int width, int height) {
+                             snapChosenWindow(windowId, zoneId, QRect(x, y, width, height));
+                         });
+
         QObject::connect(wt, &PhosphorEngineRuntime::WindowTracker::activateWindowRequested, this,
                          [this](const QString& windowId) {
                              const ViewId named = resolveViewByWindowId(windowId);
@@ -2346,6 +2355,32 @@ QString PlacementController::screenIdForView(ViewId id) const
         return PhosphorScreens::ScreenIdentity::idForName(utf8ToQString(oc->name));
     }
     return {};
+}
+
+void PlacementController::snapChosenWindow(const QString& windowId, const QString& zoneId, const QRect& zone)
+{
+    auto* const snap = m_runtime ? m_runtime->snapService() : nullptr;
+    auto* const overlay = m_runtime ? m_runtime->overlayControlService() : nullptr;
+    if (!snap || !overlay || !m_runtime->windowTracker() || !m_runtime->screenManager()) {
+        return;
+    }
+    // The zone tells the screen. The window can be on another one.
+    const QString screenId = zone.isValid() ? m_runtime->screenManager()->effectiveScreenAt(zone.center()) : QString();
+    if (!screenId.isEmpty()) {
+        snap->moveWindowToZoneOnScreen(windowId, zoneId, screenId);
+    }
+    if (!m_runtime->windowTracker()->service()->zonesForWindow(windowId).contains(zoneId)) {
+        // Nothing moved, for example because the window closed. Without this,
+        // Snap Assist stays and its card does nothing. The call is queued,
+        // because this code can run in the click on that card.
+        QMetaObject::invokeMethod(overlay, &PhosphorEngineRuntime::OverlayControlService::hideSnapAssist,
+                                  Qt::QueuedConnection);
+        return;
+    }
+    // The snap closed Snap Assist. It comes back for the zones that are empty.
+    if (m_snapAssistHandler) {
+        m_snapAssistHandler->showContinuationIfNeeded(screenId, windowId);
+    }
 }
 
 QString PlacementController::screenIdAtRect(const RectI& rect) const
