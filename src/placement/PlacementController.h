@@ -221,6 +221,11 @@ public:
     /// Reload window rules from EngineRuntime::ruleService() and re-evaluate every live view.
     void reloadWindowRules();
 
+    /// The layout mode that places the windows of @p workspace. A workspace with no mode of its own answers with
+    /// the mode of its output, and Default means that nothing places its windows.
+    [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId workspace) const;
+    /// Sets the animation switch in the placement settings, which own it. False without a running engine.
+    bool setAnimationsEnabled(bool enabled);
     /// Synchronize all Facet settings (profiles, decoration policy, tab indicators, layers, touchpad gestures)
     /// immediately.
     void syncFacetSettingsToEffects();
@@ -235,6 +240,9 @@ public:
 
     /// Build the canonical WindowTracker / engine ID for @p id (lowercase appId|stableId).
     [[nodiscard]] QString canonicalIdForView(ViewId id) const;
+    /// The canonical ID by which the engine knows @p id. The tabs of a group have the ID of the first tab, because
+    /// a group is one window for the engine.
+    [[nodiscard]] QString engineWindowIdForView(ViewId id) const;
     /// How many UTF-8 ids isViewManagedByPlacement() converted to QString. A frame with the same views
     /// and outputs converts none (for tests and diagnostics).
     [[nodiscard]] std::uint64_t idTextConversionCount() const noexcept
@@ -253,6 +261,28 @@ public:
         return m_reportedMinSizes.size();
     }
 
+    /// The target of a window that the tiling engine places. A maximized window covers the output of its tile, and
+    /// takes the tile when it leaves the state.
+    [[nodiscard]] LayoutTransactionTarget layoutTarget(ViewId id, RectI frame, const QString& screenId,
+                                                       bool resizing) const;
+    /// A view when a resize starts.
+    struct PreResizeView
+    {
+        ViewId view;
+        RectI frame;
+        RectI placeFrame; ///< Frame of its place, without a maximized or fullscreen state
+        bool inState = false;
+    };
+    /// The layout that a cancelled resize goes back to. @p finalFrames are the last frames of the resize.
+    void restoreLayoutBeforeResize(const QVector<PreResizeView>& views, const QHash<QString, QRect>& finalFrames);
+    /// A tile that the engine gave during a resize of a tile on its output.
+    struct SkippedTile
+    {
+        RectI frame;
+        QString screenId;
+    };
+    /// Put the tiles that the resize held back into the layout that ends it. They are newer than the other targets.
+    void takeSkippedTiles(std::vector<LayoutTransactionTarget>& targets);
     /// Apply a list of (windowId, QRect) updates in one atomic compositor LayoutTransaction.
     std::uint64_t applyAtomicLayout(const QVector<PhosphorEngine::WindowFrameProposal>& frames, bool resizing);
 
@@ -279,6 +309,8 @@ Q_SIGNALS:
     void workspaceChanged(Phosphor::WorkspaceId activeWorkspace);
     void workspacesUpdated();
     void workspaceLayoutModeChanged(Phosphor::WorkspaceId workspace);
+    /// runningLayoutMode() can have a new answer for a workspace.
+    void runningLayoutModesChanged();
     void tabGroupsChanged();
     void portalsChanged();
     void scratchpadsChanged();
@@ -343,6 +375,8 @@ private:
     void handleViewMoveResizeUpdated(ViewId id, bool isResize, std::uint32_t edges, double pointerX, double pointerY,
                                      std::int32_t dxTotal, std::int32_t dyTotal);
     void handleViewMoveResizeFinished(ViewId id, bool isResize, bool cancelled);
+    /// The engine gives all tiles of the screen of @p id again.
+    void layOutAgain(ViewId id);
     void handleLayoutTransactionCompleted(std::uint64_t txId, bool timedOut);
     void handleFrameFinished(std::uint64_t frameSequence);
     [[nodiscard]] bool canDispatchInteractiveResizeTx(bool allowSupersedeOtherTx) const noexcept;
@@ -383,6 +417,7 @@ private:
     [[nodiscard]] QString canonicalIdFromTexts(const QString& stableId, const QString& appId,
                                                CompositeIdCache* compositeCache = nullptr) const;
     [[nodiscard]] QString screenIdForView(ViewId id) const;
+    [[nodiscard]] QString screenIdForOutput(OutputId id) const;
     /// The QString form of a UTF-8 id of the core, converted once and again only when the bytes change.
     struct IdText
     {
@@ -426,6 +461,21 @@ private:
     void recordEngineMoveTargets(const std::vector<LayoutTransactionTarget>& targets);
     void applyWindowGeometries(const PhosphorProtocol::WindowGeometryList& geometries, bool reapplyOnly = false);
     void applyEngineFloatingState(ViewId vid, bool isFloating);
+    /// The view that holds the tile of @p id in the engines: the first tab of its group, or @p id itself.
+    [[nodiscard]] ViewId tileHolderFor(ViewId id) const;
+    /// Opens @p id in the engine that places its screen, when it is a window that an engine can place.
+    void openInEngine(ViewId id);
+    /// Holds the tile of a fullscreen window in the engine, or gives the tile back to the window.
+    void setEngineFullscreenHold(ViewId id, bool held);
+    /// Announces each open window on @p screens that the tiling engines can place and do not hold yet.
+    void announceOpenWindows(const QSet<QString>& screens);
+    /// Gives each open window on @p screens its place again after a state that kept it out of the layout. The engine
+    /// lays out around a fullscreen or minimized window and sends it no geometry.
+    void restorePlaces(const QSet<QString>& screens);
+    /// Keeps one window per tab group in the engines, so that a group is one tile or one column.
+    void syncTabGroupTiles();
+    /// Gives a view back a free frame size where it stands. The engine keeps no position for it.
+    void restoreFreeSize(ViewId vid, int width, int height);
     void handleWindowScreenCrossing(ViewId id, const QString& prevScreen, const QString& currentScreen);
     /// Sends the tiled states to the clients whose views the tiling handler tiled or untiled.
     void syncTiledStates();
@@ -478,7 +528,14 @@ private:
 
     std::optional<PhosphorEngine::ResizeSessionHandle> m_activeResizeSession;
     ViewId m_activeResizeView;
-    QVector<PhosphorEngine::WindowFrameProposal> m_preResizeFrames;
+    /// The engine gave the window of the gesture a tile, and the plan left it out.
+    bool m_gestureMissedTile = false;
+    /// The window of such a gesture that unmapped. The next tab of its group takes the tile.
+    ViewId m_unmappedWithMissedTile;
+    QVector<PreResizeView> m_preResizeViews;
+    /// The newest tile of each window or tab group that waits for the end of a resize on its output. The key is the
+    /// view that the engine knows.
+    QHash<std::uint64_t, SkippedTile> m_skippedTiles;
     QVector<PhosphorEngine::WindowFrameProposal> m_pendingInteractiveResizeFrames;
     QHash<QString, QRect> m_lastProposedResizeFrames;
     QSet<std::uint64_t> m_liveViews;
@@ -488,9 +545,16 @@ private:
     QHash<std::uint64_t, QSize> m_reportedMinSizes;
     QHash<std::uint64_t, QString> m_pendingEngineScreen;
     QSet<std::uint64_t> m_floatingViews;
+    /// Tabs that are not in the engines, each with the first tab of its group, which holds the tile.
+    QHash<std::uint64_t, std::uint64_t> m_tileHolders;
     QSet<std::uint64_t> m_fullscreenViews;
+    /// Views that are minimized. A view that leaves the set can need a place in a new engine.
+    QSet<std::uint64_t> m_minimizedViews;
+    /// Views that are maximized. A view that leaves the set takes the tile that the layout has for it now.
+    QSet<std::uint64_t> m_maximizedViews;
     bool m_applyingEngineFloat = false;
     bool m_moveEndCancelled = false;
+    ViewId m_openingView; ///< The view whose map is in progress, so that its free size keeps its center.
     std::uint64_t m_inFlightResizeTxId = 0;
     std::uint64_t m_lastResizeTxFrame = 0;
     std::uint64_t m_interactiveResizeTxCount = 0;

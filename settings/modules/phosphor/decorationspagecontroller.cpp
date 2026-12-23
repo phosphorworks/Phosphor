@@ -49,17 +49,6 @@ constexpr qint64 kMaxManifestBytes = 256 * 1024;
 }
 } // namespace
 
-bool DecorationsPageController::DecorationsState::tabIndicatorEquals(const DecorationsState& other) const noexcept
-{
-    return tabIndicatorEnabled == other.tabIndicatorEnabled && tabIndicatorStyle == other.tabIndicatorStyle
-        && tabIndicatorEdge == other.tabIndicatorEdge
-        && std::abs(tabIndicatorFraction - other.tabIndicatorFraction) < 1e-3
-        && tabIndicatorSpacingPx == other.tabIndicatorSpacingPx
-        && tabIndicatorBarThicknessPx == other.tabIndicatorBarThicknessPx
-        && tabIndicatorChipThicknessPx == other.tabIndicatorChipThicknessPx
-        && tabIndicatorChipRadiusPx == other.tabIndicatorChipRadiusPx;
-}
-
 bool DecorationsPageController::DecorationsState::windowsEquals(const DecorationsState& other) const noexcept
 {
     return titlebarDoubleClick == other.titlebarDoubleClick && titlebarMiddleClick == other.titlebarMiddleClick
@@ -82,8 +71,7 @@ bool DecorationsPageController::DecorationsState::operator==(const DecorationsSt
         && shadowColor == other.shadowColor && borderPack == other.borderPack && shadowPack == other.shadowPack
         && surfacePackPaths == other.surfacePackPaths && decorationTheme == other.decorationTheme
         && themeFollowsPalette == other.themeFollowsPalette && themeSearchPaths == other.themeSearchPaths
-        && leftButtons == other.leftButtons && rightButtons == other.rightButtons && windowsEquals(other)
-        && tabIndicatorEquals(other);
+        && leftButtons == other.leftButtons && rightButtons == other.rightButtons && windowsEquals(other);
 }
 
 DecorationsPageController::DecorationsPageController(const QString& id, PhosphorConfigStore* store, QObject* parent)
@@ -846,102 +834,6 @@ void DecorationsPageController::setInactiveDimDurationMs(int ms)
     setStaged(next);
 }
 
-bool DecorationsPageController::tabIndicatorEnabled() const noexcept
-{
-    return m_staged.tabIndicatorEnabled;
-}
-
-void DecorationsPageController::setTabIndicatorEnabled(bool enabled)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorEnabled = enabled;
-    setStaged(next);
-}
-
-QString DecorationsPageController::tabIndicatorStyle() const
-{
-    return m_staged.tabIndicatorStyle;
-}
-
-void DecorationsPageController::setTabIndicatorStyle(const QString& style)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorStyle = normalizeTabStyle(style);
-    setStaged(next);
-}
-
-QString DecorationsPageController::tabIndicatorEdge() const
-{
-    return m_staged.tabIndicatorEdge;
-}
-
-void DecorationsPageController::setTabIndicatorEdge(const QString& edge)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorEdge = normalizeTabEdge(edge);
-    setStaged(next);
-}
-
-double DecorationsPageController::tabIndicatorFraction() const noexcept
-{
-    return m_staged.tabIndicatorFraction;
-}
-
-void DecorationsPageController::setTabIndicatorFraction(double fraction)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorFraction = std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0) : 0.5;
-    setStaged(next);
-}
-
-int DecorationsPageController::tabIndicatorSpacingPx() const noexcept
-{
-    return m_staged.tabIndicatorSpacingPx;
-}
-
-void DecorationsPageController::setTabIndicatorSpacingPx(int spacingPx)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorSpacingPx = std::clamp(spacingPx, 0, 64);
-    setStaged(next);
-}
-
-int DecorationsPageController::tabIndicatorBarThicknessPx() const noexcept
-{
-    return m_staged.tabIndicatorBarThicknessPx;
-}
-
-void DecorationsPageController::setTabIndicatorBarThicknessPx(int thicknessPx)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorBarThicknessPx = std::clamp(thicknessPx, 1, 64);
-    setStaged(next);
-}
-
-int DecorationsPageController::tabIndicatorChipThicknessPx() const noexcept
-{
-    return m_staged.tabIndicatorChipThicknessPx;
-}
-
-void DecorationsPageController::setTabIndicatorChipThicknessPx(int thicknessPx)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorChipThicknessPx = std::clamp(thicknessPx, 1, 64);
-    setStaged(next);
-}
-
-int DecorationsPageController::tabIndicatorChipRadiusPx() const noexcept
-{
-    return m_staged.tabIndicatorChipRadiusPx;
-}
-
-void DecorationsPageController::setTabIndicatorChipRadiusPx(int radiusPx)
-{
-    DecorationsState next = m_staged;
-    next.tabIndicatorChipRadiusPx = std::clamp(radiusPx, 0, 64);
-    setStaged(next);
-}
-
 int DecorationsPageController::minTitleBarHeight() const noexcept
 {
     return kMinTitleBarHeight;
@@ -990,46 +882,6 @@ int DecorationsPageController::minShadowOffset() const noexcept
 int DecorationsPageController::maxShadowOffset() const noexcept
 {
     return kMaxShadowOffset;
-}
-
-int DecorationsPageController::minTabIndicatorFractionPercent() const noexcept
-{
-    return 5;
-}
-
-int DecorationsPageController::maxTabIndicatorFractionPercent() const noexcept
-{
-    return 100;
-}
-
-int DecorationsPageController::minTabIndicatorSpacingPx() const noexcept
-{
-    return 0;
-}
-
-int DecorationsPageController::maxTabIndicatorSpacingPx() const noexcept
-{
-    return 64;
-}
-
-int DecorationsPageController::minTabIndicatorThicknessPx() const noexcept
-{
-    return 1;
-}
-
-int DecorationsPageController::maxTabIndicatorThicknessPx() const noexcept
-{
-    return 64;
-}
-
-int DecorationsPageController::minTabIndicatorChipRadiusPx() const noexcept
-{
-    return 0;
-}
-
-int DecorationsPageController::maxTabIndicatorChipRadiusPx() const noexcept
-{
-    return 64;
 }
 
 int DecorationsPageController::minResizeBorderPx() const noexcept
@@ -1203,18 +1055,6 @@ void DecorationsPageController::apply()
                     rbArr.append(b);
                 }
                 obj.insert(QLatin1String("rightButtons"), rbArr);
-            }
-            if (obj.contains(QLatin1String("tabIndicator")) || !m_staged.tabIndicatorEquals(m_saved)) {
-                QJsonObject tiObj = obj.value(QLatin1String("tabIndicator")).toObject();
-                tiObj.insert(QLatin1String("enabled"), m_staged.tabIndicatorEnabled);
-                tiObj.insert(QLatin1String("style"), m_staged.tabIndicatorStyle);
-                tiObj.insert(QLatin1String("edge"), m_staged.tabIndicatorEdge);
-                tiObj.insert(QLatin1String("fraction"), m_staged.tabIndicatorFraction);
-                tiObj.insert(QLatin1String("spacingPx"), m_staged.tabIndicatorSpacingPx);
-                tiObj.insert(QLatin1String("barThicknessPx"), m_staged.tabIndicatorBarThicknessPx);
-                tiObj.insert(QLatin1String("chipThicknessPx"), m_staged.tabIndicatorChipThicknessPx);
-                tiObj.insert(QLatin1String("chipRadiusPx"), m_staged.tabIndicatorChipRadiusPx);
-                obj.insert(QLatin1String("tabIndicator"), tiObj);
             }
             root.insert(QLatin1String("decorations"), obj);
 
@@ -1399,36 +1239,6 @@ bool DecorationsPageController::loadFromStore(DecorationsState& outState, QStrin
     if (obj.contains(QLatin1String("rightButtons"))) {
         parseButtons(obj.value(QLatin1String("rightButtons")), outState.rightButtons);
     }
-    if (obj.value(QLatin1String("tabIndicator")).isObject()) {
-        const QJsonObject tiObj = obj.value(QLatin1String("tabIndicator")).toObject();
-        if (tiObj.contains(QLatin1String("enabled"))) {
-            outState.tabIndicatorEnabled = tiObj.value(QLatin1String("enabled")).toBool(true);
-        }
-        if (tiObj.contains(QLatin1String("style"))) {
-            outState.tabIndicatorStyle = normalizeTabStyle(tiObj.value(QLatin1String("style")).toString());
-        }
-        if (tiObj.contains(QLatin1String("edge"))) {
-            outState.tabIndicatorEdge = normalizeTabEdge(tiObj.value(QLatin1String("edge")).toString());
-        }
-        if (tiObj.contains(QLatin1String("fraction"))) {
-            const double v = tiObj.value(QLatin1String("fraction")).toDouble(0.5);
-            outState.tabIndicatorFraction = std::isfinite(v) ? std::clamp(v, 0.05, 1.0) : 0.5;
-        }
-        if (tiObj.contains(QLatin1String("spacingPx"))) {
-            outState.tabIndicatorSpacingPx = std::clamp(tiObj.value(QLatin1String("spacingPx")).toInt(4), 0, 64);
-        }
-        if (tiObj.contains(QLatin1String("barThicknessPx"))) {
-            outState.tabIndicatorBarThicknessPx =
-                std::clamp(tiObj.value(QLatin1String("barThicknessPx")).toInt(4), 1, 64);
-        }
-        if (tiObj.contains(QLatin1String("chipThicknessPx"))) {
-            outState.tabIndicatorChipThicknessPx =
-                std::clamp(tiObj.value(QLatin1String("chipThicknessPx")).toInt(28), 1, 64);
-        }
-        if (tiObj.contains(QLatin1String("chipRadiusPx"))) {
-            outState.tabIndicatorChipRadiusPx = std::clamp(tiObj.value(QLatin1String("chipRadiusPx")).toInt(6), 0, 64);
-        }
-    }
     if (root.value(QLatin1String("windows")).isObject()) {
         const QJsonObject winObj = root.value(QLatin1String("windows")).toObject();
         if (winObj.value(QLatin1String("titlebarDoubleClick")).isString()) {
@@ -1505,18 +1315,6 @@ QString DecorationsPageController::normalizeHexColor(const QString& color, const
         return QStringLiteral("#ff") + digits.toLower();
     }
     return QLatin1Char('#') + digits.toLower();
-}
-
-QString DecorationsPageController::normalizeTabStyle(const QString& style)
-{
-    const QString lower = style.trimmed().toLower();
-    return lower == QLatin1String("chips") ? QStringLiteral("chips") : QStringLiteral("bar");
-}
-
-QString DecorationsPageController::normalizeTabEdge(const QString& edge)
-{
-    const QString lower = edge.trimmed().toLower();
-    return lower == QLatin1String("top") ? QStringLiteral("top") : QStringLiteral("left");
 }
 
 QString DecorationsPageController::normalizeButtonName(const QString& button)

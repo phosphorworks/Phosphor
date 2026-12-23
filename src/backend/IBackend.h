@@ -216,7 +216,6 @@ struct OutputHot
     std::optional<VrrMode> vrrOverride;
     std::optional<bool> directScanoutOverride;
     std::optional<bool> vfrIdleOverride;
-    std::int32_t bitDepth = 8;
     bool nightLightEnabled = true;
     bool adaptiveSync = false;
     bool hdrCapable = false;
@@ -234,7 +233,7 @@ struct OutputHot
     }
 };
 
-/// Cold per-output metadata (strings, EDID identifiers, modes, gamma LUT, color profile).
+/// Cold per-output metadata (strings, EDID identifiers, modes, gamma LUT).
 struct OutputCold
 {
     std::string name;
@@ -242,8 +241,6 @@ struct OutputCold
     std::string make;
     std::string model;
     std::string serial;
-    std::string iccProfilePath;
-    std::string colorSpace = "srgb";
     float edidHdrMaxLuminanceNits = 0.0f;
     float edidHdrMinLuminanceNits = 0.0f;
     std::vector<OutputModeInfo> modes;

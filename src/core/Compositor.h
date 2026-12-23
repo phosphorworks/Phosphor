@@ -589,6 +589,13 @@ struct InteractiveGrabState
     double startPointerX = 0.0;
     double startPointerY = 0.0;
     RectI startGeometry;
+    RectI startPlace; ///< Place of the view, without a maximized or fullscreen state. See Compositor::ownGeometry
+    OutputId startOutput;
+    bool startedMaximized = false;
+    bool startedFullscreen = false;
+    bool restarted = false; ///< A state ended during the resize, and startGeometry is the place after that state
+    bool clientChooses = false; ///< The view had no place after that state, so its client chooses the size
+    bool takesTile = false; ///< The view got a tile after that state, and the layout sets its geometry
     RectI lastRequestedGeometry;
     RectI pendingResizeGeometry;
     std::uint64_t inFlightResizeTxId = 0;
@@ -729,6 +736,8 @@ struct ViewHot
     std::uint32_t cropExpectedSerial = 0;
     /// The 0x0 configure after which the size that the client chooses is fitted into the usable area.
     std::uint32_t fitAfterConfigureSerial = 0;
+    /// The last configure that setViewGeometry() sent. Until its ack, the client commits frames of the old size.
+    std::uint32_t geometryConfigureSerial = 0;
     /// Set fitAfterConfigureSerial from the next initial configure when it is 0x0: the view has no geometry of
     /// its own (a remap, or a state that ended before the initial configure).
     bool fitAtInitialConfigure = false;
@@ -1135,8 +1144,7 @@ public:
     bool setOutputDirectScanout(OutputId id, std::optional<bool> enabled);
     bool setOutputVfrOverride(OutputId id, std::optional<bool> enabled);
     [[nodiscard]] bool isIdleVfrAllowed() const noexcept;
-    bool setOutputColorManagement(OutputId id, std::string_view iccProfilePath, std::string_view colorSpace,
-                                  std::int32_t bitDepth, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
+    bool setOutputColorManagement(OutputId id, float hdrMinLuminanceNits, float hdrMaxLuminanceNits,
                                   bool nightLightEnabled);
     bool addCustomOutputMode(OutputId id, std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz);
     void setGlobalHdr(bool enabled);
@@ -1970,6 +1978,8 @@ public:
 
     /// True when @p viewId participates in tiling/scrolling chrome (10 px radius, 2 px active ring, zero shadow).
     [[nodiscard]] bool isViewTiled(ViewId viewId) const noexcept;
+    /// True when the view has a place in a tiling or scrolling layout, also while it is maximized or fullscreen.
+    [[nodiscard]] bool hasTiledPlace(ViewId viewId) const noexcept;
 
     /// True when @p viewId renders its tab group as an integrated SSD titlebar tab strip.
     [[nodiscard]] bool hasIntegratedSsdTabStrip(ViewId viewId) const noexcept;
@@ -2088,6 +2098,39 @@ public:
         return m_interactiveGrab.tabDropTarget;
     }
     bool mergeViewOrGroupIntoTarget(ViewId draggedView, ViewId targetView);
+    /// The tab that shows in the group of @p viewId, or @p viewId itself without a group.
+    [[nodiscard]] ViewId shownTabFor(ViewId viewId) const noexcept;
+    /// The place of a tab group without the maximized or fullscreen state of the tab that shows. Empty when it has no
+    /// place: that tab opened in the state, or its client chooses a size now.
+    [[nodiscard]] RectI ownTabGroupGeometry(const TabGroupHot& group) const noexcept;
+    /// The enabled output with the largest part of a view frame, or an invalid id when no output has a part.
+    [[nodiscard]] OutputId outputForFrame(const RectI& frame) const noexcept;
+    /// The place of a view without its maximized or fullscreen state. Empty when it has no place: it opened in the
+    /// state, or its client chooses a size now.
+    [[nodiscard]] RectI ownGeometry(ViewId viewId) const noexcept;
+    /// Frame of the place @p place, with the insets that placeGeometry() removes.
+    [[nodiscard]] RectI placeFrame(ViewId viewId, const RectI& place) const noexcept;
+    /// Geometry of a place with the frame @p placeFrame, without the insets of the maximized and fullscreen states.
+    [[nodiscard]] RectI placeGeometry(ViewId viewId, const RectI& placeFrame) const noexcept;
+    /// Place that an open layout gives the view and that waits for its client, or empty.
+    [[nodiscard]] RectI waitingPlace(ViewId viewId) const noexcept;
+    /// Record @p place as the geometry that a maximized or fullscreen view goes back to.
+    void storePlace(ViewId viewId, const RectI& place) noexcept;
+    /// A layout gives the fullscreen view a place or an output. The view keeps the area of its output.
+    void placeFullscreenView(const LayoutTransactionTarget& target);
+    /// The press of @p button began a grab that ended early, so no client gets its release.
+    void consumeButtonRelease(std::uint32_t button) noexcept;
+    /// The resize ends while the user still holds the button.
+    void finishResizeEarly();
+    /// The user shows @p next, another tab of the group that the user resizes. The resize of the hidden tab ends.
+    void endFreeResizeBeforeTab(ViewId next);
+    /// A state of the view ended during its resize, so the size that still waits belongs to that state.
+    void dropPendingResize(ViewId viewId) noexcept;
+    /// A state of the view ended during its resize. The resize goes on from the place that the view has now.
+    void restartResizeGrab(ViewId viewId);
+    /// Geometry that the view of @p grab has after the grab. Records the place of a view that is maximized or
+    /// fullscreen now.
+    [[nodiscard]] RectI settleGrabGeometry(const InteractiveGrabState& grab, bool cancelled) noexcept;
     [[nodiscard]] const SlotMap<TabGroupId, TabGroupHot, TabGroupCold>& tabGroups() const noexcept
     {
         return m_tabGroups;
@@ -2365,6 +2408,9 @@ public:
     void syncSurfaceBackgroundBlur(SurfaceId surfaceId);
     /// Clean up all active effects/transformers referencing @p viewId.
     void clearViewEffects(ViewId viewId);
+    /// End the grab, the tab and the layout entry of @p viewId, which is not mapped any more. The next tab of its group
+    /// takes the place of the group.
+    void releaseUnmappedView(ViewId viewId);
 
     // ── XWayland integration (Phase 10) ──────────────────────────────────
     void setXwaylandHooks(const XwaylandHooks& hooks) noexcept
@@ -2409,7 +2455,7 @@ public:
     std::uint64_t beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
                                          std::uint64_t timeoutNs = LayoutTransactionManager::kDefaultTimeoutNs);
     void applyTransactionViewGeometry(ViewId viewId, const RectI& targetRect, bool cropLateClient,
-                                      std::uint32_t expectedSerial = 0);
+                                      std::uint32_t expectedSerial = 0, const RectI& placeFrame = {});
     /// Crop the content of @p viewId to its current geometry until a layout transaction applies
     /// its target (a commit of an old target was released early).
     void cropViewUntilLayoutCompletes(ViewId viewId);
@@ -2844,6 +2890,9 @@ private:
     /// The geometry that maximized or fullscreen gives the view on its output, empty without an output.
     [[nodiscard]] RectI maximizedGeometryFor(ViewId viewId) const noexcept;
     [[nodiscard]] RectI fullscreenGeometryFor(ViewId viewId) const noexcept;
+    /// Gives the tab that shows now the place of its group. A maximized or fullscreen tab has the area of its state
+    /// on the output of the group. Without a place of the group, the tab keeps its own.
+    void placeShownTab(ViewId viewId, RectI groupGeometry, OutputId groupOutput, bool skipAnimation);
     /// Places a toplevel that asked for maximized or fullscreen before its initial commit, and returns the
     /// geometry of its initial configure: that of the state, or empty (0x0) to let the client choose.
     [[nodiscard]] RectI placeToplevelForInitialState(XdgToplevelId toplevelId);
@@ -2879,8 +2928,6 @@ private:
     void refreshTreeWindowGeometry(SurfaceId surfaceId);
     /// The surface at the root of the subsurface tree of @p surfaceId.
     [[nodiscard]] SurfaceId rootSurfaceOf(SurfaceId surfaceId) const noexcept;
-    /// The enabled output with the largest part of a view frame, or an invalid id when no output has a part.
-    [[nodiscard]] OutputId outputForFrame(const RectI& frame) const noexcept;
     /// Sets the output of a view to the output with the most of its frame, and moves it to the workspaces of that
     /// output when it changed.
     void syncViewOutputToFrame(ViewId viewId);
@@ -3175,6 +3222,12 @@ private:
     bool ensurePerOutputWorkspaces();
     void damageSingleOutput(OutputId outputId) noexcept;
     void relocateViewGeometryToOutput(ViewId viewId, OutputId targetOutput);
+    /// The rect at the same place of another output, made to fit there. Without a place it goes to the center.
+    [[nodiscard]] static RectI rectOnOutput(const RectI& rect, const OutputHot* source,
+                                            const OutputHot& target) noexcept;
+    /// Moves the places that a maximized or fullscreen view goes back to, and returns the geometry of its state on
+    /// the target. Empty for a view without such a state. @p source is the output that the view was on.
+    [[nodiscard]] RectI moveStateToOutput(ViewId viewId, OutputId source, OutputId target);
     bool reconcileViewWorkspacesForOutput(ViewId viewId, OutputId outputId);
     bool m_suppressWorkspaceReconcile = false;
     [[nodiscard]] OutputId defaultWorkspaceOutput() const noexcept;

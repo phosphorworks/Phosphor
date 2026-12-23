@@ -17,13 +17,12 @@ class PhosphorIpcBridge;
  * Controller for the Compositor Effects page (`phosphor:effects`).
  *
  * Stages the `effects` section of config.json, pushes live updates via
- * `effects.setAnimations`, `effects.setBlur`, `effects.setWobbly`, and
+ * `effects.setBlur`, `effects.setWobbly`, and
  * `config.reload`, and reads live shader-pack counts via `effects.status`.
  */
 class EffectsPageController final : public PhosphorControl::PageController
 {
     Q_OBJECT
-    Q_PROPERTY(bool animationsEnabled READ animationsEnabled WRITE setAnimationsEnabled NOTIFY valuesChanged)
     Q_PROPERTY(bool blurEnabled READ blurEnabled WRITE setBlurEnabled NOTIFY valuesChanged)
     Q_PROPERTY(int blurRadiusPx READ blurRadiusPx WRITE setBlurRadiusPx NOTIFY valuesChanged)
     Q_PROPERTY(double blurStrength READ blurStrength WRITE setBlurStrength NOTIFY valuesChanged)
@@ -61,9 +60,6 @@ class EffectsPageController final : public PhosphorControl::PageController
 public:
     EffectsPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
                           QObject* parent = nullptr);
-
-    [[nodiscard]] bool animationsEnabled() const noexcept;
-    void setAnimationsEnabled(bool enabled);
 
     [[nodiscard]] bool blurEnabled() const noexcept;
     void setBlurEnabled(bool enabled);
@@ -145,7 +141,6 @@ Q_SIGNALS:
 private:
     struct EffectsState
     {
-        bool animationsEnabled = true;
         bool blurEnabled = true;
         int blurRadiusPx = 12;
         double blurStrength = 1.0;

@@ -24,22 +24,10 @@ SettingsFlickable {
 
         SettingsCard {
             Layout.fillWidth: true
-            headerText: PhosphorI18n.i18n("Animations and blur")
+            headerText: PhosphorI18n.i18n("Blur")
 
             contentItem: ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
-
-                SettingsRow {
-                    title: PhosphorI18n.i18n("Enable compositor animations")
-                    description: PhosphorI18n.i18n("Animate window open, close, layout, and workspace transitions.")
-                    searchAnchor: "animationsEnabled"
-
-                    SettingsSwitch {
-                        checked: root.controller.animationsEnabled
-                        accessibleName: PhosphorI18n.i18n("Enable compositor animations")
-                        onToggled: newValue => root.controller.animationsEnabled = newValue
-                    }
-                }
 
                 SettingsRow {
                     title: PhosphorI18n.i18n("Backdrop blur")

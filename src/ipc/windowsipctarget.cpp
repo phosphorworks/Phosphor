@@ -465,7 +465,7 @@ bool WindowsIpcTarget::setFloating(const QString& windowId, bool floating)
         return false;
     }
     if (m_placement && m_placement->isRunning() && m_placement->runtime() && m_placement->runtime()->windowTracker()) {
-        const QString canonicalId = m_placement->canonicalIdForView(vid);
+        const QString canonicalId = m_placement->engineWindowIdForView(vid);
         if (!canonicalId.isEmpty()) {
             m_placement->runtime()->windowTracker()->setWindowFloating(canonicalId, floating);
             // Keep compositor view state in sync even if the screen is unmanaged by a tiling engine.
@@ -522,16 +522,18 @@ QVariantList WindowsIpcTarget::listGroups()
         if (const WorkspaceHot* const wh = m_compositor->workspaces().hot(gh->workspace)) {
             wsNumber = static_cast<int>(wh->number);
         }
+        const RectI own = m_compositor->ownTabGroupGeometry(*gh);
+        const RectI place = own.isEmpty() ? gh->geometry : own;
         result.append(QVariantMap{
             {QStringLiteral("id"), QStringLiteral("group:%1").arg(gid.raw)},
             {QStringLiteral("activeWindow"), activeWindow},
             {QStringLiteral("workspace"), wsNumber},
             {QStringLiteral("windowCount"), static_cast<int>(gc->views.size())},
             {QStringLiteral("windows"), windows},
-            {QStringLiteral("x"), gh->geometry.x},
-            {QStringLiteral("y"), gh->geometry.y},
-            {QStringLiteral("width"), gh->geometry.width},
-            {QStringLiteral("height"), gh->geometry.height},
+            {QStringLiteral("x"), place.x},
+            {QStringLiteral("y"), place.y},
+            {QStringLiteral("width"), place.width},
+            {QStringLiteral("height"), place.height},
         });
     }
     return result;

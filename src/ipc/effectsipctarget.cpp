@@ -310,6 +310,10 @@ bool EffectsIpcTarget::setAnimations(bool enabled)
             QStringLiteral("Test mode keeps animations off. Start Phosphor with --animations to allow them"));
         return false;
     }
+    // The placement settings own the switch, so a change made here also shows on the settings page.
+    if (m_placement && m_placement->setAnimationsEnabled(enabled)) {
+        return true;
+    }
     EffectsConfig cfg = m_compositor->effectsConfig();
     cfg.animationsEnabled = enabled;
     m_compositor->setEffectsConfig(cfg);

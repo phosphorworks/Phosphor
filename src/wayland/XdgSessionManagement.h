@@ -88,7 +88,8 @@ public:
     /// Update stored state for @p toplevelId when its geometry, output, workspace, or flags change.
     void onToplevelStateChanged(XdgToplevelId toplevelId, bool persistNow = true);
 
-    /// Snapshot state for @p toplevelId before unmap resets its toplevel flags.
+    /// Snapshot state for @p toplevelId when its view unmaps, before the reset of its
+    /// toplevel flags and after the end of a grab.
     void onToplevelUnmapped(XdgToplevelId toplevelId);
 
     /// Snapshot final state and detach @p toplevelId when its xdg_toplevel is destroyed.

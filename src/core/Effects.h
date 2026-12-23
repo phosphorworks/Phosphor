@@ -69,7 +69,7 @@ struct ViewTransformerEntry
 /// Global Phase 12 effects configuration (pure Qt-free POD).
 struct EffectsConfig
 {
-    bool animationsEnabled = false; ///< Enabled by default in PhosphorConfig for live sessions
+    bool animationsEnabled = false; ///< The placement settings turn it on when the placement starts
     bool blurEnabled = true;
     std::uint16_t blurRadiusPx = 12;
     float blurStrength = 1.0f;

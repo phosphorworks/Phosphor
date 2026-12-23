@@ -8,7 +8,7 @@
             "Id": "outputs",
             "Name": "Outputs",
             "Icon": "video-display",
-            "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "hdr", "edid", "mirror", "primary", "profile", "icc", "color", "night light", "modeline"],
+            "Keywords": ["output", "monitor", "display", "resolution", "scale", "transform", "position", "vrr", "tearing", "hdr", "edid", "mirror", "primary", "profile", "night light", "modeline"],
             "Anchors": ["vrrMode", "allowTearing", "hdr", "sdrBrightness", "monitorArrangement", "displayProfiles", "connectedOutputs", "savedOutputs"]
         },
         {
@@ -43,8 +43,8 @@
             "Id": "decorations",
             "Name": "Decorations",
             "Icon": "preferences-desktop-theme",
-            "Keywords": ["decoration", "titlebar", "compact", "border", "corner", "shadow", "color", "tab", "ssd", "csd", "theme", "svg", "button", "pin", "shade", "placement", "snap", "dim"],
-            "Anchors": ["decorationMode", "ssdEnabled", "compactTitlebar", "titleBarHeight", "borderWidth", "cornerRadius", "decorationTheme", "titlebarButtons", "windowBehavior", "decorationColors", "shadowEnabled", "tabIndicator"]
+            "Keywords": ["decoration", "titlebar", "compact", "border", "corner", "shadow", "color", "ssd", "csd", "theme", "svg", "button", "pin", "shade", "placement", "snap", "dim"],
+            "Anchors": ["decorationMode", "ssdEnabled", "compactTitlebar", "titleBarHeight", "borderWidth", "cornerRadius", "decorationTheme", "titlebarButtons", "windowBehavior", "decorationColors", "shadowEnabled"]
         },
         {
             "Id": "appearance",
@@ -57,8 +57,8 @@
             "Id": "effects",
             "Name": "Compositor effects",
             "Icon": "preferences-desktop-effects",
-            "Keywords": ["effect", "animation", "blur", "noise", "shadow", "wobbly", "stiffness", "drag", "shader", "pack"],
-            "Anchors": ["animationsEnabled", "blurEnabled", "blurRadiusPx", "blurNoise", "analyticShadows", "wobblyEnabled", "wobblyStiffness"]
+            "Keywords": ["effect", "animation", "transition", "duration", "blur", "noise", "shadow", "wobbly", "stiffness", "drag", "shader", "pack"],
+            "Anchors": ["blurEnabled", "blurRadiusPx", "blurNoise", "analyticShadows", "wobblyEnabled", "wobblyStiffness"]
         },
         {
             "Id": "accessibility",
@@ -143,8 +143,6 @@
         {"Page": "decorations", "Anchor": "decorationTheme", "Title": "SVG decoration theme pack", "Keywords": ["theme", "svg", "9-slice", "window decoration", "palette"]},
         {"Page": "decorations", "Anchor": "titlebarButtons", "Title": "Titlebar buttons and actions", "Keywords": ["titlebar", "button", "close", "maximize", "minimize", "pin", "shade", "double click", "middle click", "scroll"]},
         {"Page": "decorations", "Anchor": "windowBehavior", "Title": "Floating window placement and behavior", "Keywords": ["floating", "placement", "cascade", "smart", "center", "resize border", "snap", "dim", "inactive"]},
-        {"Page": "decorations", "Anchor": "tabIndicator", "Title": "Scrolling tab indicator", "Keywords": ["tab", "indicator", "chips", "bar", "scrolling"]},
-        {"Page": "effects", "Anchor": "animationsEnabled", "Title": "Compositor animations", "Keywords": ["animation", "motion", "transition", "duration"]},
         {"Page": "effects", "Anchor": "blurEnabled", "Title": "Backdrop blur", "Keywords": ["blur", "kawase", "glass", "frost", "noise"]},
         {"Page": "effects", "Anchor": "wobblyEnabled", "Title": "Wobbly windows", "Keywords": ["wobbly", "spring", "physics", "stiffness", "drag"]},
         {"Page": "accessibility", "Anchor": "zoomFactor", "Title": "Screen zoom", "Keywords": ["zoom", "magnifier", "accessibility", "scale"]},

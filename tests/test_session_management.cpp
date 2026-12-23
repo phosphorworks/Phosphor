@@ -1279,6 +1279,56 @@ private Q_SLOTS:
         QVERIFY(comp.xdgSessionManagement().flushPending());
         QVERIFY(!comp.xdgSessionManagement().hasPendingFlush());
 
+        // A layout gives a window in a state a new place, and the area of the state stays. The session has the place.
+        const RectI beforeState = comp.views().hot(keptView)->geometry;
+        for (const bool fullscreen : {true, false}) {
+            const RectI place = fullscreen ? RectI{100, 90, 400, 300} : RectI{140, 110, 440, 320};
+            QVERIFY(fullscreen ? comp.setViewFullscreen(keptView, true) : comp.setViewMaximized(keptView, true));
+            QVERIFY(comp.xdgSessionManagement().flushPending());
+            const RectI area = comp.views().hot(keptView)->geometry;
+            if (fullscreen) {
+                const LayoutTransactionTarget target{keptView, place, /*resizing=*/false,
+                                                     comp.placeFrame(keptView, place)};
+                (void)comp.beginLayoutTransaction(std::span<const LayoutTransactionTarget>(&target, 1));
+            } else {
+                comp.applyTransactionViewGeometry(keptView, area, /*cropLateClient=*/false, 0,
+                                                  comp.placeFrame(keptView, place));
+            }
+            QCOMPARE(comp.views().hot(keptView)->geometry, area);
+            const ToplevelSessionRecord* const record = comp.sessionStore().findToplevel(sid, "kept");
+            QVERIFY(record != nullptr);
+            QCOMPARE(record->geometry, place);
+            QVERIFY(fullscreen ? comp.setViewFullscreen(keptView, false) : comp.setViewMaximized(keptView, false));
+        }
+        // A maximized tab that shows again takes the place of its group.
+        {
+            ClientWindow mate;
+            QVERIFY(mate.create(client));
+            wl_surface_commit(mate.surface);
+            QVERIFY(pump(comp, client.dpy));
+            mate.attachAndCommit(client.shm, 400, 300);
+            QVERIFY(pump(comp, client.dpy));
+            QCOMPARE(comp.views().ids().size(), std::size_t{2});
+            const ViewId mateView = comp.views().ids().back();
+            const TabGroupId group = comp.createTabGroup(keptView);
+            QVERIFY(comp.addViewToTabGroup(group, mateView));
+            QVERIFY(comp.activateTabInGroup(group, keptView));
+            QVERIFY(comp.setViewMaximized(keptView, true));
+            QVERIFY(comp.activateTabInGroup(group, mateView));
+            const RectI groupPlace{160, 120, 460, 340};
+            QVERIFY(comp.setViewGeometry(mateView, groupPlace));
+            QVERIFY(comp.activateTabInGroup(group, keptView));
+            const ToplevelSessionRecord* const record = comp.sessionStore().findToplevel(sid, "kept");
+            QVERIFY(record != nullptr);
+            QCOMPARE(record->geometry, groupPlace);
+            QVERIFY(comp.removeViewFromTabGroup(mateView));
+            QVERIFY(comp.setViewMaximized(keptView, false));
+            mate.destroy();
+            QVERIFY(pump(comp, client.dpy));
+        }
+        QVERIFY(comp.setViewGeometry(keptView, beforeState));
+        QVERIFY(comp.xdgSessionManagement().flushPending());
+
         SessionStore afterInteractive;
         afterInteractive.setPath(storePath);
         QVERIFY(afterInteractive.load());
@@ -1331,6 +1381,19 @@ private Q_SLOTS:
             surfFirst.destroy();
             xdg_session_v1_destroy(surfSession);
         }
+
+        // A window that unmaps during its resize goes back to the place from before the resize.
+        const RectI beforeResize = comp.views().hot(keptView)->geometry;
+        QVERIFY(comp.beginInteractiveResize(keptView, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT));
+        QVERIFY(comp.setViewGeometry(keptView, RectI{beforeResize.x, beforeResize.y, 300, beforeResize.height},
+                                     /*interactive=*/true));
+        wl_surface_attach(kept.surface, nullptr, 0, 0);
+        wl_surface_commit(kept.surface);
+        QVERIFY(pump(comp, client.dpy));
+        QVERIFY(!comp.views().hot(keptView)->mapped);
+        const ToplevelSessionRecord* const unmappedRecord = comp.sessionStore().findToplevel(sid, "kept");
+        QVERIFY(unmappedRecord != nullptr);
+        QCOMPARE(unmappedRecord->geometry, beforeResize);
 
         // 3. Re-adding a toplevel whose handle was destroyed still raises already_added.
         xdg_toplevel_session_v1* dupAfterHandleDestroy = xdg_session_v1_add_toplevel(session, kept.toplevel, "kept-2");

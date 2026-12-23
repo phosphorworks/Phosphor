@@ -10,6 +10,7 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <utility>
 
 namespace Phosphor {
 
@@ -38,15 +39,36 @@ WorkspacesIpcTarget::WorkspacesIpcTarget(Compositor* compositor, PlacementContro
                                          QJsonArray{QJsonObject::fromVariantMap(desc)});
             }
         });
-        QObject::connect(m_placement, &PlacementController::workspacesUpdated, this, [this]() {
+        const auto broadcastAll = [this]() {
             const QVariantList all = list();
             Q_EMIT workspacesUpdated(all);
             if (m_router) {
                 m_router->broadcastEvent(QStringLiteral("workspaces"), QStringLiteral("workspacesUpdated"),
                                          QJsonArray{QJsonArray::fromVariantList(all)});
             }
-        });
+        };
+        QObject::connect(m_placement, &PlacementController::workspacesUpdated, this, broadcastAll);
+        // One change of the mode can give several signals, and a reader needs the last state only.
+        const auto broadcastSoon = [this, broadcastAll]() {
+            if (std::exchange(m_broadcastQueued, true)) {
+                return;
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, broadcastAll]() {
+                    m_broadcastQueued = false;
+                    broadcastAll();
+                },
+                Qt::QueuedConnection);
+        };
+        QObject::connect(m_placement, &PlacementController::workspaceLayoutModeChanged, this, broadcastSoon);
+        QObject::connect(m_placement, &PlacementController::runningLayoutModesChanged, this, broadcastSoon);
     }
+}
+
+WorkspaceLayoutMode WorkspacesIpcTarget::runningLayoutMode(WorkspaceId id) const
+{
+    return m_placement ? m_placement->runningLayoutMode(id) : m_compositor->workspaceLayoutMode(id);
 }
 
 WorkspaceId WorkspacesIpcTarget::resolveWorkspace(const QString& workspace) const noexcept
@@ -180,7 +202,7 @@ QVariantMap WorkspacesIpcTarget::describeWorkspace(WorkspaceId id) const
         {QStringLiteral("row"), static_cast<int>(wh->row)},
         {QStringLiteral("column"), static_cast<int>(wh->column)},
         {QStringLiteral("active"), wh->active},
-        {QStringLiteral("layoutMode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
+        {QStringLiteral("layoutMode"), toQString(workspaceLayoutModeName(runningLayoutMode(id)))},
         {QStringLiteral("layoutScriptId"), toQString(wc->layoutScriptId)},
         {QStringLiteral("windowCount"), windowCount},
     };
@@ -451,7 +473,8 @@ QVariantMap WorkspacesIpcTarget::layoutMode(const QString& workspace)
     return QVariantMap{
         {QStringLiteral("workspace"), static_cast<int>(wh->number)},
         {QStringLiteral("uuid"), toQString(wc->uuid)},
-        {QStringLiteral("mode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
+        {QStringLiteral("mode"), toQString(workspaceLayoutModeName(runningLayoutMode(wid)))},
+        {QStringLiteral("assignedMode"), toQString(workspaceLayoutModeName(wh->layoutMode))},
         {QStringLiteral("scriptId"), toQString(wc->layoutScriptId)},
     };
 }

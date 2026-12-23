@@ -419,12 +419,13 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
                 outName = toQString(oc->name);
             }
         }
+        const RectI place = compositor.ownTabGroupGeometry(*gh);
         groupsArr.append(QJsonObject{
             {QStringLiteral("groupKey"), gKey},
             {QStringLiteral("workspaceNumber"), wsNumber},
             {QStringLiteral("output"), outName},
             {QStringLiteral("activeIndex"), activeIndex},
-            {QStringLiteral("geometry"), rectToJson(gh->geometry)},
+            {QStringLiteral("geometry"), rectToJson(place.isEmpty() ? gh->geometry : place)},
         });
     }
 
@@ -468,6 +469,8 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
                 }
             }
         }
+        // The area of a maximized or fullscreen window is not its place, and the session has no such state.
+        const RectI place = compositor.ownGeometry(vid);
         windowsArr.append(QJsonObject{
             {QStringLiteral("stableId"), toQString(vc->stableId)},
             {QStringLiteral("appId"), toQString(vc->appId)},
@@ -481,7 +484,7 @@ bool ProjectSessionStore::saveSession(const Compositor& compositor, const QStrin
             {QStringLiteral("floating"), vh->floating},
             {QStringLiteral("sticky"), vh->sticky},
             {QStringLiteral("keepPlacement"), vh->keepPlacement},
-            {QStringLiteral("geometry"), rectToJson(vh->geometry)},
+            {QStringLiteral("geometry"), rectToJson(place.isEmpty() ? vh->geometry : place)},
         });
     }
 
@@ -814,6 +817,17 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
         }
         return {};
     };
+    // A window that is maximized now keeps the area of that state, and the saved geometry is its place.
+    auto sessionTarget = [&](ViewId vid, const RectI& geometry) -> LayoutTransactionTarget {
+        const RectI frame = compositor.placeFrame(vid, geometry);
+        RectI target = geometry;
+        if (compositor.isViewMaximized(vid)) {
+            const RectI area = outputUsableArea(compositor.outputForFrame(frame));
+            target =
+                area.isEmpty() ? compositor.views().hot(vid)->geometry : compositor.frameToContentGeometry(vid, area);
+        }
+        return LayoutTransactionTarget{vid, target, /*resizing=*/false, frame};
+    };
     auto resolveSavedOutRect = [&](const std::string& savedOutName) -> RectI {
         if (const auto oit = savedOutputRects.find(savedOutName); oit != savedOutputRects.end()) {
             return oit->second;
@@ -914,7 +928,7 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
             groupMembersByKey[gKey].push_back(
                 PendingGroupMember{vid, rec.obj.value(QStringLiteral("tabIndex")).toInt(0), adaptedGeom});
         } else if (!adaptedGeom.isEmpty()) {
-            txTargets.push_back(LayoutTransactionTarget{vid, adaptedGeom, /*resizing=*/false});
+            txTargets.push_back(sessionTarget(vid, adaptedGeom));
         }
     }
 
@@ -922,8 +936,8 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
     for (auto& [gKey, members] : groupMembersByKey) {
         if (members.size() < 2) {
             if (members.size() == 1 && !members.front().adaptedGeometry.isEmpty()) {
-                txTargets.push_back(
-                    LayoutTransactionTarget{members.front().view, members.front().adaptedGeometry, false});
+                const PendingGroupMember& only = members.front();
+                txTargets.push_back(sessionTarget(only.view, only.adaptedGeometry));
             }
             continue;
         }
@@ -956,7 +970,7 @@ ProjectSessionRestoreResult ProjectSessionStore::restoreSession(Compositor& comp
             groupGeom = members[clampedActive].adaptedGeometry;
         }
         if (!groupGeom.isEmpty()) {
-            txTargets.push_back(LayoutTransactionTarget{activeMember, groupGeom, /*resizing=*/false});
+            txTargets.push_back(sessionTarget(activeMember, groupGeom));
         }
         ++res.restoredGroups;
     }

@@ -55,17 +55,6 @@ class DecorationsPageController final : public PhosphorControl::PageController
     Q_PROPERTY(int snapResistancePx READ snapResistancePx WRITE setSnapResistancePx NOTIFY valuesChanged)
     Q_PROPERTY(double inactiveDimStrength READ inactiveDimStrength WRITE setInactiveDimStrength NOTIFY valuesChanged)
     Q_PROPERTY(int inactiveDimDurationMs READ inactiveDimDurationMs WRITE setInactiveDimDurationMs NOTIFY valuesChanged)
-    Q_PROPERTY(bool tabIndicatorEnabled READ tabIndicatorEnabled WRITE setTabIndicatorEnabled NOTIFY valuesChanged)
-    Q_PROPERTY(QString tabIndicatorStyle READ tabIndicatorStyle WRITE setTabIndicatorStyle NOTIFY valuesChanged)
-    Q_PROPERTY(QString tabIndicatorEdge READ tabIndicatorEdge WRITE setTabIndicatorEdge NOTIFY valuesChanged)
-    Q_PROPERTY(double tabIndicatorFraction READ tabIndicatorFraction WRITE setTabIndicatorFraction NOTIFY valuesChanged)
-    Q_PROPERTY(int tabIndicatorSpacingPx READ tabIndicatorSpacingPx WRITE setTabIndicatorSpacingPx NOTIFY valuesChanged)
-    Q_PROPERTY(int tabIndicatorBarThicknessPx READ tabIndicatorBarThicknessPx WRITE setTabIndicatorBarThicknessPx NOTIFY
-                   valuesChanged)
-    Q_PROPERTY(int tabIndicatorChipThicknessPx READ tabIndicatorChipThicknessPx WRITE setTabIndicatorChipThicknessPx
-                   NOTIFY valuesChanged)
-    Q_PROPERTY(int tabIndicatorChipRadiusPx READ tabIndicatorChipRadiusPx WRITE setTabIndicatorChipRadiusPx NOTIFY
-                   valuesChanged)
     Q_PROPERTY(int minTitleBarHeight READ minTitleBarHeight CONSTANT)
     Q_PROPERTY(int maxTitleBarHeight READ maxTitleBarHeight CONSTANT)
     Q_PROPERTY(int minBorderWidth READ minBorderWidth CONSTANT)
@@ -76,14 +65,6 @@ class DecorationsPageController final : public PhosphorControl::PageController
     Q_PROPERTY(int maxShadowRadius READ maxShadowRadius CONSTANT)
     Q_PROPERTY(int minShadowOffset READ minShadowOffset CONSTANT)
     Q_PROPERTY(int maxShadowOffset READ maxShadowOffset CONSTANT)
-    Q_PROPERTY(int minTabIndicatorFractionPercent READ minTabIndicatorFractionPercent CONSTANT)
-    Q_PROPERTY(int maxTabIndicatorFractionPercent READ maxTabIndicatorFractionPercent CONSTANT)
-    Q_PROPERTY(int minTabIndicatorSpacingPx READ minTabIndicatorSpacingPx CONSTANT)
-    Q_PROPERTY(int maxTabIndicatorSpacingPx READ maxTabIndicatorSpacingPx CONSTANT)
-    Q_PROPERTY(int minTabIndicatorThicknessPx READ minTabIndicatorThicknessPx CONSTANT)
-    Q_PROPERTY(int maxTabIndicatorThicknessPx READ maxTabIndicatorThicknessPx CONSTANT)
-    Q_PROPERTY(int minTabIndicatorChipRadiusPx READ minTabIndicatorChipRadiusPx CONSTANT)
-    Q_PROPERTY(int maxTabIndicatorChipRadiusPx READ maxTabIndicatorChipRadiusPx CONSTANT)
     Q_PROPERTY(int minResizeBorderPx READ minResizeBorderPx CONSTANT)
     Q_PROPERTY(int maxResizeBorderPx READ maxResizeBorderPx CONSTANT)
     Q_PROPERTY(int minSnapResistancePx READ minSnapResistancePx CONSTANT)
@@ -201,30 +182,6 @@ public:
     [[nodiscard]] int inactiveDimDurationMs() const noexcept;
     void setInactiveDimDurationMs(int ms);
 
-    [[nodiscard]] bool tabIndicatorEnabled() const noexcept;
-    void setTabIndicatorEnabled(bool enabled);
-
-    [[nodiscard]] QString tabIndicatorStyle() const;
-    void setTabIndicatorStyle(const QString& style);
-
-    [[nodiscard]] QString tabIndicatorEdge() const;
-    void setTabIndicatorEdge(const QString& edge);
-
-    [[nodiscard]] double tabIndicatorFraction() const noexcept;
-    void setTabIndicatorFraction(double fraction);
-
-    [[nodiscard]] int tabIndicatorSpacingPx() const noexcept;
-    void setTabIndicatorSpacingPx(int spacingPx);
-
-    [[nodiscard]] int tabIndicatorBarThicknessPx() const noexcept;
-    void setTabIndicatorBarThicknessPx(int thicknessPx);
-
-    [[nodiscard]] int tabIndicatorChipThicknessPx() const noexcept;
-    void setTabIndicatorChipThicknessPx(int thicknessPx);
-
-    [[nodiscard]] int tabIndicatorChipRadiusPx() const noexcept;
-    void setTabIndicatorChipRadiusPx(int radiusPx);
-
     [[nodiscard]] int minTitleBarHeight() const noexcept;
     [[nodiscard]] int maxTitleBarHeight() const noexcept;
     [[nodiscard]] int minBorderWidth() const noexcept;
@@ -235,14 +192,6 @@ public:
     [[nodiscard]] int maxShadowRadius() const noexcept;
     [[nodiscard]] int minShadowOffset() const noexcept;
     [[nodiscard]] int maxShadowOffset() const noexcept;
-    [[nodiscard]] int minTabIndicatorFractionPercent() const noexcept;
-    [[nodiscard]] int maxTabIndicatorFractionPercent() const noexcept;
-    [[nodiscard]] int minTabIndicatorSpacingPx() const noexcept;
-    [[nodiscard]] int maxTabIndicatorSpacingPx() const noexcept;
-    [[nodiscard]] int minTabIndicatorThicknessPx() const noexcept;
-    [[nodiscard]] int maxTabIndicatorThicknessPx() const noexcept;
-    [[nodiscard]] int minTabIndicatorChipRadiusPx() const noexcept;
-    [[nodiscard]] int maxTabIndicatorChipRadiusPx() const noexcept;
     [[nodiscard]] int minResizeBorderPx() const noexcept;
     [[nodiscard]] int maxResizeBorderPx() const noexcept;
     [[nodiscard]] int minSnapResistancePx() const noexcept;
@@ -300,25 +249,14 @@ private:
         int snapResistancePx = 12;
         double inactiveDimStrength = 0.0;
         int inactiveDimDurationMs = 160;
-        bool tabIndicatorEnabled = true;
-        QString tabIndicatorStyle = QStringLiteral("bar");
-        QString tabIndicatorEdge = QStringLiteral("left");
-        double tabIndicatorFraction = 0.5;
-        int tabIndicatorSpacingPx = 4;
-        int tabIndicatorBarThicknessPx = 4;
-        int tabIndicatorChipThicknessPx = 28;
-        int tabIndicatorChipRadiusPx = 6;
 
         bool operator==(const DecorationsState& other) const noexcept;
-        bool tabIndicatorEquals(const DecorationsState& other) const noexcept;
         bool windowsEquals(const DecorationsState& other) const noexcept;
     };
 
     [[nodiscard]] bool loadFromStore(DecorationsState& outState, QString& errorOut) const;
     [[nodiscard]] static QString normalizeMode(const QString& mode);
     [[nodiscard]] static QString normalizeHexColor(const QString& color, const QString& fallback);
-    [[nodiscard]] static QString normalizeTabStyle(const QString& style);
-    [[nodiscard]] static QString normalizeTabEdge(const QString& edge);
     [[nodiscard]] static QString normalizeButtonName(const QString& button);
     [[nodiscard]] static QString normalizeTitlebarAction(const QString& action, const QString& fallback);
     [[nodiscard]] static QString normalizeFloatingPlacement(const QString& policy);

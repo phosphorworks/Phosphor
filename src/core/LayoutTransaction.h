@@ -22,6 +22,8 @@ struct LayoutTransactionTarget
     ViewId view;
     RectI targetGeometry;
     bool resizing = false;
+    /// Frame of the place that the layout gives the view, or empty. A maximized or fullscreen view goes back to it.
+    RectI placeFrame{};
 };
 
 /// Active per-window tracking entry inside a running layout transaction.
@@ -38,6 +40,7 @@ struct LayoutTransactionEntry
     bool xwaylandSyncAcked = false;
     bool committed = false;
     bool resizing = false;
+    RectI placeFrame{}; ///< See LayoutTransactionTarget::placeFrame
 };
 
 /**

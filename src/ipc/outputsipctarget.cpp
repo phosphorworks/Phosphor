@@ -216,9 +216,6 @@ QVariantMap OutputsIpcTarget::describeOutput(OutputId id) const
         {QStringLiteral("hdrMinLuminanceNits"), static_cast<double>(oh->hdrMinLuminanceNits)},
         {QStringLiteral("hdrMaxLuminanceNits"), static_cast<double>(oh->hdrMaxLuminanceNits)},
         {QStringLiteral("sdrBrightnessNits"), static_cast<double>(oh->sdrBrightnessNits)},
-        {QStringLiteral("iccProfile"), toQString(oc->iccProfilePath)},
-        {QStringLiteral("colorSpace"), toQString(oc->colorSpace)},
-        {QStringLiteral("bitDepth"), oh->bitDepth},
         {QStringLiteral("nightLight"), oh->nightLightEnabled},
         {QStringLiteral("usableArea"),
          QVariantMap{
@@ -575,23 +572,12 @@ bool OutputsIpcTarget::setOutputVfr(const QString& name, const QString& mode)
     return true;
 }
 
-bool OutputsIpcTarget::setColorManagement(const QString& name, const QString& iccProfile, const QString& colorSpace,
-                                          int bitDepth, double hdrMinLuminance, double hdrMaxLuminance, bool nightLight)
+bool OutputsIpcTarget::setColorManagement(const QString& name, double hdrMinLuminance, double hdrMaxLuminance,
+                                          bool nightLight)
 {
     const OutputId oid = resolveOutput(name);
     if (!m_compositor || !oid.isValid()) {
         sendErrorReply(QStringLiteral("Unknown output: %1").arg(name));
-        return false;
-    }
-    if (bitDepth != 8 && bitDepth != 10) {
-        sendErrorReply(QStringLiteral("Bit depth must be 8 or 10"));
-        return false;
-    }
-    const QString csTrim = colorSpace.trimmed().toLower();
-    if (!csTrim.isEmpty() && csTrim != QLatin1String("srgb") && csTrim != QLatin1String("display-p3")
-        && csTrim != QLatin1String("bt2020") && csTrim != QLatin1String("scrgb") && csTrim != QLatin1String("icc")) {
-        sendErrorReply(
-            QStringLiteral("Color space must be srgb, display-p3, bt2020, scrgb, or icc: %1").arg(colorSpace));
         return false;
     }
     if (!std::isfinite(hdrMinLuminance) || !std::isfinite(hdrMaxLuminance) || hdrMinLuminance < 0.0
@@ -601,29 +587,19 @@ bool OutputsIpcTarget::setColorManagement(const QString& name, const QString& ic
         return false;
     }
     const OutputHot* const beforeHot = m_compositor->outputs().hot(oid);
-    const OutputCold* const beforeCold = m_compositor->outputs().cold(oid);
-    const std::string prevIcc = beforeCold ? beforeCold->iccProfilePath : std::string{};
-    const std::string prevCs = beforeCold ? beforeCold->colorSpace : std::string{};
-    const std::int32_t prevBd = beforeHot ? beforeHot->bitDepth : 8;
     const float prevMin = beforeHot ? beforeHot->hdrMinLuminanceNits : 0.0f;
     const float prevMax = beforeHot ? beforeHot->hdrMaxLuminanceNits : 0.0f;
     const bool prevNl = beforeHot ? beforeHot->nightLightEnabled : true;
 
-    const QByteArray iccUtf8 = iccProfile.trimmed().toUtf8();
-    const QByteArray csUtf8 = (csTrim.isEmpty() ? QStringLiteral("srgb") : csTrim).toUtf8();
-    if (!m_compositor->setOutputColorManagement(
-            oid, std::string_view(iccUtf8.constData(), static_cast<std::size_t>(iccUtf8.size())),
-            std::string_view(csUtf8.constData(), static_cast<std::size_t>(csUtf8.size())), bitDepth,
-            static_cast<float>(hdrMinLuminance), static_cast<float>(hdrMaxLuminance), nightLight)) {
+    if (!m_compositor->setOutputColorManagement(oid, static_cast<float>(hdrMinLuminance),
+                                                static_cast<float>(hdrMaxLuminance), nightLight)) {
         sendErrorReply(QStringLiteral("Failed to update color management on output %1").arg(name));
         return false;
     }
     if (!m_placement) {
         const OutputHot* const afterHot = m_compositor->outputs().hot(oid);
-        const OutputCold* const afterCold = m_compositor->outputs().cold(oid);
-        if (afterHot && afterCold
-            && (afterCold->iccProfilePath != prevIcc || afterCold->colorSpace != prevCs || afterHot->bitDepth != prevBd
-                || std::abs(afterHot->hdrMinLuminanceNits - prevMin) >= 1e-4f
+        if (afterHot
+            && (std::abs(afterHot->hdrMinLuminanceNits - prevMin) >= 1e-4f
                 || std::abs(afterHot->hdrMaxLuminanceNits - prevMax) >= 1e-4f
                 || afterHot->nightLightEnabled != prevNl)) {
             emitOutputChanged(oid);

@@ -2646,10 +2646,7 @@ private Q_SLOTS:
         QVERIFY(oh1 && oc1);
         QVERIFY(oh1->vrrOverride.has_value() && *oh1->vrrOverride == VrrMode::On);
         QVERIFY(oh1->directScanoutOverride.has_value() && *oh1->directScanoutOverride == false);
-        QCOMPARE(oh1->bitDepth, 10);
         QCOMPARE(oh1->nightLightEnabled, false);
-        QCOMPARE(QString::fromStdString(oc1->colorSpace), QStringLiteral("display-p3"));
-        QCOMPARE(QString::fromStdString(oc1->iccProfilePath), QStringLiteral("/tmp/studio27.icc"));
         bool foundCustomMode = false;
         for (const OutputModeInfo& m : oc1->modes) {
             if (m.width == 1920 && m.height == 1200 && m.refreshMilliHz == 75000) {
@@ -2714,19 +2711,15 @@ private Q_SLOTS:
         QVERIFY(outTarget.setMirror(QStringLiteral("HDMI-A-1"), QString())); // clear mirror
         QVERIFY(!comp.outputs().hot(out2)->mirrorOf.isValid());
 
-        // Invalid colorSpace and min > max rejected by IPC.
-        QVERIFY(!outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), QString(), QStringLiteral("bogus-cs"), 8, 0.0,
-                                              0.0, true));
-        QVERIFY(!outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), QString(), QStringLiteral("srgb"), 8, 50.0,
-                                              10.0, true));
+        // An HDR minimum above the maximum is rejected by IPC.
+        QVERIFY(!outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), 50.0, 10.0, true));
 
         QVERIFY(outTarget.setOutputVrr(QStringLiteral("DP-1"), QStringLiteral("inherit")));
         QVERIFY(!comp.outputs().hot(out1)->vrrOverride.has_value());
         QVERIFY(outTarget.setOutputDirectScanout(QStringLiteral("DP-1"), QStringLiteral("on")));
         QVERIFY(comp.outputs().hot(out1)->directScanoutOverride.has_value()
                 && *comp.outputs().hot(out1)->directScanoutOverride);
-        QVERIFY(outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), QStringLiteral("/tmp/t.icc"),
-                                             QStringLiteral("icc"), 10, 0.1, 600.0, false));
+        QVERIFY(outTarget.setColorManagement(QStringLiteral("HDMI-A-1"), 0.1, 600.0, false));
         QVERIFY(outTarget.addCustomMode(QStringLiteral("HDMI-A-1"), 1600, 900, 72000));
 
         const QVariantList listed = outTarget.list();
@@ -2737,8 +2730,10 @@ private Q_SLOTS:
             if (m.value(QStringLiteral("name")).toString() == QLatin1String("HDMI-A-1")) {
                 sawHdmi = true;
                 QCOMPARE(m.value(QStringLiteral("primary")).toBool(), true);
-                QCOMPARE(m.value(QStringLiteral("colorSpace")).toString(), QStringLiteral("icc"));
-                QCOMPARE(m.value(QStringLiteral("bitDepth")).toInt(), 10);
+                // Phosphor applies no ICC profile, color space or bit depth, so it reports none.
+                QVERIFY(!m.contains(QStringLiteral("iccProfile")));
+                QVERIFY(!m.contains(QStringLiteral("colorSpace")));
+                QVERIFY(!m.contains(QStringLiteral("bitDepth")));
                 QCOMPARE(m.value(QStringLiteral("nightLight")).toBool(), false);
             }
         }
@@ -2877,7 +2872,7 @@ private Q_SLOTS:
         // Stored for later restore even while disabled.
         QCOMPARE(comp.outputs().cold(o1)->gammaRed.size(), std::size_t{256});
         const std::uint64_t genBeforeEnable = comp.outputs().hot(o1)->gammaGeneration;
-        QVERIFY(comp.setOutputColorManagement(o1, "", "srgb", 8, 0.0f, 0.0f, /*nightLightEnabled=*/true));
+        QVERIFY(comp.setOutputColorManagement(o1, 0.0f, 0.0f, /*nightLightEnabled=*/true));
         QVERIFY(comp.outputs().hot(o1)->nightLightEnabled);
         QVERIFY(comp.outputs().hot(o1)->gammaGeneration > genBeforeEnable);
 

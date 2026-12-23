@@ -890,7 +890,7 @@ private Q_SLOTS:
         QVERIFY(std::abs(mgr.data().effects.wobblyStiffness - 0.25f) < 1e-3f);
         QVERIFY(std::abs(mgr.data().effects.wobblyDrag - 0.90f) < 1e-3f);
 
-        // Extended Decorations fields (compact, inactiveBorderWidth, straight-RGBA colors, paths, tabIndicator).
+        // Extended Decorations fields (compact, inactiveBorderWidth, straight-RGBA colors, paths).
         DecorationsPageController decoExt(QStringLiteral("phosphor:decorations"), &store);
         decoExt.setCompact(true);
         decoExt.setInactiveBorderWidth(3);
@@ -899,14 +899,6 @@ private Q_SLOTS:
         decoExt.setShadowColor(QStringLiteral("#80102030"));
         decoExt.setActiveTitleColor(QStringLiteral("#ff112233"));
         QVERIFY(decoExt.addSurfacePackPath(QStringLiteral("/tmp/custom-surface-packs")));
-        decoExt.setTabIndicatorEnabled(false);
-        decoExt.setTabIndicatorStyle(QStringLiteral("chips"));
-        decoExt.setTabIndicatorEdge(QStringLiteral("top"));
-        decoExt.setTabIndicatorFraction(0.75);
-        decoExt.setTabIndicatorSpacingPx(8);
-        decoExt.setTabIndicatorBarThicknessPx(6);
-        decoExt.setTabIndicatorChipThicknessPx(32);
-        decoExt.setTabIndicatorChipRadiusPx(10);
         decoExt.apply();
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().decorationStyle.compact, true);
@@ -917,15 +909,6 @@ private Q_SLOTS:
         QVERIFY(std::abs(mgr.data().decorationStyle.shadowColor[0] - (16.0f / 255.0f)) < 1e-3f);
         QVERIFY(std::abs(mgr.data().decorationStyle.shadowColor[3] - (128.0f / 255.0f)) < 1e-3f);
         QCOMPARE(mgr.data().surfacePackPaths, QStringList{QStringLiteral("/tmp/custom-surface-packs")});
-        QVERIFY(mgr.data().hasTabIndicatorConfig);
-        QCOMPARE(mgr.data().tabIndicator.enabled, false);
-        QCOMPARE(mgr.data().tabIndicator.style, TabIndicatorStyle::Chips);
-        QCOMPARE(mgr.data().tabIndicator.edge, TabIndicatorEdge::Top);
-        QVERIFY(std::abs(mgr.data().tabIndicator.fraction - 0.75f) < 1e-3f);
-        QCOMPARE(mgr.data().tabIndicator.spacingPx, 8);
-        QCOMPARE(mgr.data().tabIndicator.barThicknessPx, 6);
-        QCOMPARE(mgr.data().tabIndicator.chipThicknessPx, 32);
-        QCOMPARE(mgr.data().tabIndicator.chipRadiusPx, std::uint16_t{10});
 
         // Regression: DecorationsPageController keeps surface-pack-derived keys sparse on untouched edits.
         {
@@ -1216,9 +1199,7 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().hot(oid)->directScanoutOverride.has_value()
                                      && !*comp.outputs().hot(oid)->directScanoutOverride,
                                  2000);
-        outputsCtrl.applyOutputColorManagement(QStringLiteral("HEADLESS-1"), QStringLiteral("/tmp/live.icc"),
-                                               QStringLiteral("icc"), 10, 0.05, 800.0, false);
-        QTRY_COMPARE_WITH_TIMEOUT(comp.outputs().hot(oid)->bitDepth, 10, 2000);
+        outputsCtrl.applyOutputColorManagement(QStringLiteral("HEADLESS-1"), 0.05, 800.0, false);
         QTRY_COMPARE_WITH_TIMEOUT(comp.outputs().hot(oid)->nightLightEnabled, false, 2000);
         outputsCtrl.addOutputCustomMode(QStringLiteral("HEADLESS-1"), 1600, 900, 75000);
         QTRY_VERIFY_WITH_TIMEOUT(comp.outputs().cold(oid)->modes.size() >= 3, 2000);
@@ -1251,8 +1232,7 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(pluginHost.config().timeoutMs, 300, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(pluginHost.config().memoryCapMiB, 48, 2000);
 
-        // Effects apply pushes animations, blur, and wobbly live.
-        effectsCtrl.setAnimationsEnabled(false);
+        // Effects apply pushes blur and wobbly live.
         effectsCtrl.setBlurEnabled(true);
         effectsCtrl.setBlurRadiusPx(24);
         effectsCtrl.setBlurStrength(0.6);
@@ -1260,7 +1240,6 @@ private Q_SLOTS:
         effectsCtrl.apply();
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().wobblyEnabled, true, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().blurRadiusPx, std::uint16_t{24}, 2000);
-        QTRY_COMPARE_WITH_TIMEOUT(comp.effectsConfig().animationsEnabled, false, 2000);
 
         // Binds apply writes config and triggers binds.reload live; submap IPC round-trips.
         QVERIFY(bindsCtrl.addBind(QStringLiteral("Super+T"), QStringLiteral("afterglow")));
@@ -1371,8 +1350,6 @@ private Q_SLOTS:
                 {QStringLiteral("primary"), true},
                 {QStringLiteral("vrr"), QStringLiteral("on-demand")},
                 {QStringLiteral("directScanout"), false},
-                {QStringLiteral("colorSpace"), QStringLiteral("display-p3")},
-                {QStringLiteral("bitDepth"), 10},
                 {QStringLiteral("nightLight"), false},
             }));
             QVERIFY(outCtrl.saveDisplayProfile(QStringLiteral("DeskDock")));
@@ -1392,7 +1369,7 @@ private Q_SLOTS:
             QCOMPARE(reloaded.activeDisplayProfile(), QStringLiteral("DeskDock"));
             QCOMPARE(reloaded.displayProfiles().size(), 1);
             QCOMPARE(reloaded.savedOutputs().size(), 1);
-            QCOMPARE(reloaded.savedOutputs().first().toMap().value(QStringLiteral("bitDepth")).toInt(), 10);
+            QCOMPARE(reloaded.savedOutputs().first().toMap().value(QStringLiteral("nightLight")).toBool(), false);
 
             // Remove profile clears activeDisplayProfile and persists cleanly.
             QVERIFY(reloaded.removeDisplayProfile(QStringLiteral("DeskDock")));

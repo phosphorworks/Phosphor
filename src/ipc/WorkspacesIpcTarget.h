@@ -21,6 +21,7 @@ namespace Phosphor {
 
 class Compositor;
 class PlacementController;
+enum class WorkspaceLayoutMode : std::uint8_t;
 
 /**
  * @brief IPC target registered under "workspaces" (workspace#6 Phase 6, workspace#128).
@@ -77,7 +78,10 @@ private:
     [[nodiscard]] OutputId resolveOutput(const QString& output) const noexcept;
     [[nodiscard]] ViewId resolveView(const QString& windowId) const noexcept;
     [[nodiscard]] QVariantMap describeWorkspace(WorkspaceId id) const;
+    /// The mode that places the windows of the workspace, also when the workspace has no mode of its own.
+    [[nodiscard]] WorkspaceLayoutMode runningLayoutMode(WorkspaceId id) const;
 
+    bool m_broadcastQueued = false;
     Compositor* m_compositor = nullptr;
     PlacementController* m_placement = nullptr;
     PhosphorIpc::IpcRouter* m_router = nullptr;

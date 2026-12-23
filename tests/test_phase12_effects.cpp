@@ -88,7 +88,6 @@ OutputSpec makeOutputSpec(std::int32_t w, std::int32_t h)
 
 constexpr const char* kPhase12ConfigJson = R"json({
   "effects": {
-    "animationsEnabled": true,
     "blurEnabled": true,
     "blurRadiusPx": 18,
     "blurStrength": 0.85,

@@ -3,7 +3,6 @@
 
 import QtQuick
 import QtQuick.Controls as QQC2
-import QtQuick.Dialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.phosphor.control
@@ -15,73 +14,8 @@ SettingsFlickable {
     required property QtObject controller
     required property ApplicationController settingsApp
 
-    property string _iccTargetOutput: ""
-    property var _iccTargetData: ({})
-    property QtObject _historyHoldWindow: null
-
-    function _releaseHistoryHold() {
-        const win = root._historyHoldWindow;
-        root._historyHoldWindow = null;
-        if (win && typeof win.releaseHistoryInput === "function") {
-            win.releaseHistoryInput(root);
-        }
-    }
-
-    function openIccPicker(outputName, outData) {
-        if (iccFileDialog.visible) {
-            return;
-        }
-        root._iccTargetOutput = outputName;
-        root._iccTargetData = outData;
-        iccFileDialog.open();
-    }
-
     clip: true
     naturalContentHeight: column.implicitHeight
-    onVisibleChanged: {
-        if (!root.visible && iccFileDialog.visible) {
-            iccFileDialog.reject();
-        }
-    }
-    Component.onDestruction: root._releaseHistoryHold()
-
-    FileDialog {
-        id: iccFileDialog
-
-        title: PhosphorI18n.i18n("Select ICC color profile")
-        nameFilters: [PhosphorI18n.i18n("ICC profiles (*.icc *.icm)"), PhosphorI18n.i18n("All files (*)")]
-        onVisibleChanged: {
-            if (visible) {
-                const win = root.Window.window;
-                if (win && typeof win.holdHistoryInput === "function") {
-                    root._historyHoldWindow = win;
-                    win.holdHistoryInput(root);
-                }
-            } else {
-                root._releaseHistoryHold();
-            }
-        }
-        onAccepted: {
-            if (root._iccTargetOutput.length > 0) {
-                let d = root._iccTargetData || ({});
-                const liveList = root.controller.outputs;
-                for (let i = 0; i < liveList.length; ++i) {
-                    if (String(liveList[i].name) === root._iccTargetOutput) {
-                        d = liveList[i];
-                        break;
-                    }
-                }
-                root.holdContentHeight();
-                root.controller.applyOutputColorManagement(root._iccTargetOutput, String(selectedFile), "icc", d.bitDepth !== undefined ? Number(d.bitDepth) : 8, d.hdrMinLuminanceNits !== undefined ? Number(d.hdrMinLuminanceNits) : 0.0, d.hdrMaxLuminanceNits !== undefined ? Number(d.hdrMaxLuminanceNits) : 0.0, d.nightLight !== undefined ? Boolean(d.nightLight) : true);
-                root._iccTargetOutput = "";
-                root._iccTargetData = ({});
-            }
-        }
-        onRejected: {
-            root._iccTargetOutput = "";
-            root._iccTargetData = ({});
-        }
-    }
 
     Connections {
         function onLiveActionFinished(ok, error) {
@@ -790,9 +724,6 @@ SettingsFlickable {
                         readonly property string outputVrrOverride: modelData.vrrOverride !== undefined ? String(modelData.vrrOverride) : "inherit"
                         readonly property string outputDirectScanout: modelData.directScanoutOverride !== undefined ? String(modelData.directScanoutOverride) : "inherit"
                         readonly property string outputVfrOverride: modelData.vfrOverride !== undefined ? String(modelData.vfrOverride) : "inherit"
-                        readonly property string outputIccProfile: modelData.iccProfile !== undefined ? String(modelData.iccProfile) : ""
-                        readonly property string outputColorSpace: modelData.colorSpace !== undefined && String(modelData.colorSpace).length > 0 ? String(modelData.colorSpace) : "srgb"
-                        readonly property int outputBitDepth: modelData.bitDepth !== undefined ? Number(modelData.bitDepth) : 8
                         readonly property real outputHdrMinLum: modelData.hdrMinLuminanceNits !== undefined ? Number(modelData.hdrMinLuminanceNits) : 0.0
                         readonly property real outputHdrMaxLum: modelData.hdrMaxLuminanceNits !== undefined ? Number(modelData.hdrMaxLuminanceNits) : 0.0
                         readonly property bool outputNightLight: modelData.nightLight !== undefined ? Boolean(modelData.nightLight) : true
@@ -868,8 +799,6 @@ SettingsFlickable {
                                     vrrOverrideCombo.revertToStoredValue();
                                     directScanoutCombo.revertToStoredValue();
                                     vfrOverrideCombo.revertToStoredValue();
-                                    colorSpaceCombo.revertToStoredValue();
-                                    bitDepthCombo.revertToStoredValue();
                                 }
                             }
 
@@ -1260,106 +1189,6 @@ SettingsFlickable {
                         SettingsRow {
                             advancedOnly: true
                             advancedMode: root.settingsApp.registry.showAdvanced
-                            title: PhosphorI18n.i18n("Color space and bit depth")
-                            description: PhosphorI18n.i18n("Target color gamut and output channel depth for %1.", outputName)
-
-                            RowLayout {
-                                spacing: Kirigami.Units.smallSpacing
-
-                                WideComboBox {
-                                    id: colorSpaceCombo
-
-                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 10
-                                    Accessible.name: PhosphorI18n.i18n("Color space for %1", outputName)
-                                    textRole: "text"
-                                    valueRole: "value"
-                                    model: [
-                                        {
-                                            text: PhosphorI18n.i18n("sRGB"),
-                                            value: "srgb"
-                                        },
-                                        {
-                                            text: PhosphorI18n.i18n("Display P3"),
-                                            value: "display-p3"
-                                        },
-                                        {
-                                            text: PhosphorI18n.i18n("BT.2020"),
-                                            value: "bt2020"
-                                        },
-                                        {
-                                            text: PhosphorI18n.i18n("scRGB"),
-                                            value: "scrgb"
-                                        },
-                                        {
-                                            text: PhosphorI18n.i18n("ICC profile"),
-                                            value: "icc"
-                                        }
-                                    ]
-                                    storedValue: outputDelegate.outputColorSpace
-                                    onActivated: {
-                                        root.holdContentHeight();
-                                        root.controller.applyOutputColorManagement(outputName, outputDelegate.outputIccProfile, currentValue, outputDelegate.outputBitDepth, outputDelegate.outputHdrMinLum, outputDelegate.outputHdrMaxLum, outputDelegate.outputNightLight);
-                                    }
-                                }
-
-                                WideComboBox {
-                                    id: bitDepthCombo
-
-                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 6
-                                    Accessible.name: PhosphorI18n.i18n("Bit depth for %1", outputName)
-                                    textRole: "text"
-                                    valueRole: "value"
-                                    model: [
-                                        {
-                                            text: PhosphorI18n.i18n("8-bit"),
-                                            value: "8"
-                                        },
-                                        {
-                                            text: PhosphorI18n.i18n("10-bit"),
-                                            value: "10"
-                                        }
-                                    ]
-                                    storedValue: String(outputDelegate.outputBitDepth)
-                                    onActivated: {
-                                        root.holdContentHeight();
-                                        root.controller.applyOutputColorManagement(outputName, outputDelegate.outputIccProfile, outputDelegate.outputColorSpace, Number(currentValue), outputDelegate.outputHdrMinLum, outputDelegate.outputHdrMaxLum, outputDelegate.outputNightLight);
-                                    }
-                                }
-                            }
-                        }
-
-                        SettingsRow {
-                            advancedOnly: true
-                            advancedMode: root.settingsApp.registry.showAdvanced
-                            title: PhosphorI18n.i18n("ICC profile")
-                            description: outputDelegate.outputIccProfile.length > 0 ? outputDelegate.outputIccProfile : PhosphorI18n.i18n("Attach an ICC calibration file to %1.", outputName)
-
-                            RowLayout {
-                                spacing: Kirigami.Units.smallSpacing
-
-                                QQC2.Button {
-                                    text: PhosphorI18n.i18n("Choose ICC...")
-                                    icon.name: "document-open"
-                                    Accessible.name: PhosphorI18n.i18n("Choose ICC profile for %1", outputName)
-                                    onClicked: root.openIccPicker(outputName, outputDelegate.modelData)
-                                }
-
-                                QQC2.Button {
-                                    visible: outputDelegate.outputIccProfile.length > 0
-                                    text: PhosphorI18n.i18n("Clear")
-                                    icon.name: "edit-clear"
-                                    Accessible.name: PhosphorI18n.i18n("Clear ICC profile for %1", outputName)
-                                    onClicked: {
-                                        root.holdContentHeight();
-                                        root.controller.applyOutputColorManagement(outputName, "", "srgb", outputDelegate.outputBitDepth, outputDelegate.outputHdrMinLum, outputDelegate.outputHdrMaxLum, outputDelegate.outputNightLight);
-                                    }
-                                }
-                            }
-                        }
-
-                        SettingsRow {
-                            advancedOnly: true
-                            advancedMode: root.settingsApp.registry.showAdvanced
                             title: PhosphorI18n.i18n("Allow night light on %1", outputName)
                             description: PhosphorI18n.i18n("Disable to bypass night light color temperature shifts on color-calibrated displays.")
 
@@ -1368,7 +1197,7 @@ SettingsFlickable {
                                 accessibleName: PhosphorI18n.i18n("Allow night light on %1", outputName)
                                 onToggled: newValue => {
                                     root.holdContentHeight();
-                                    root.controller.applyOutputColorManagement(outputName, outputDelegate.outputIccProfile, outputDelegate.outputColorSpace, outputDelegate.outputBitDepth, outputDelegate.outputHdrMinLum, outputDelegate.outputHdrMaxLum, newValue);
+                                    root.controller.applyOutputColorManagement(outputName, outputDelegate.outputHdrMinLum, outputDelegate.outputHdrMaxLum, newValue);
                                 }
                             }
                         }
