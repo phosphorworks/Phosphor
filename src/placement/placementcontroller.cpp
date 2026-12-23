@@ -3247,7 +3247,8 @@ void PlacementController::handleViewMapped(ViewId id)
     if (m_compositor && m_runtime && m_runtime->tilingService()) {
         const ViewHot* const vh = m_compositor->views().hot(id);
         const ViewCold* const vc = m_compositor->views().cold(id);
-        if (vh && vc && !vh->floating) {
+        if (vh && vc && !vh->floating && !vh->minimized && !m_compositor->isViewMaximized(id)
+            && !m_compositor->isViewFullscreen(id)) {
             const bool isEffectiveDialog = m_compositor->isEffectiveDialog(vh->toplevel);
             const QString canonicalId = canonicalIdForView(*vc);
             const QString screenId = screenIdForView(id);
@@ -3258,13 +3259,6 @@ void PlacementController::handleViewMapped(ViewId id)
                     syncTiledStates();
                 } else {
                     m_runtime->tilingService()->windowOpened(canonicalId, screenId, minSz.width(), minSz.height());
-                }
-                if (m_fullscreenViews.contains(id.raw)) {
-                    if (auto* ss = m_runtime->scrollingService()) {
-                        if (ss->setWindowFullscreenFloat(canonicalId, screenId, true) && m_tilingHandler) {
-                            m_tilingHandler->setFullscreenHold(canonicalId, true);
-                        }
-                    }
                 }
             }
         }
@@ -3467,16 +3461,19 @@ void PlacementController::handleViewStateChanged(ViewId id)
             } else {
                 m_fullscreenViews.remove(id.raw);
             }
-            if (auto* ss = m_runtime->scrollingService()) {
-                if (const ViewCold* const vc = m_compositor->views().cold(id)) {
-                    const QString canonicalId = canonicalIdForView(*vc);
-                    const QString screenId = screenIdForView(id);
-                    if (isFs) {
+            if (const ViewCold* const vc = m_compositor->views().cold(id)) {
+                const QString canonicalId = canonicalIdForView(*vc);
+                const QString screenId = screenIdForView(id);
+                if (isFs) {
+                    if (auto* ss = m_runtime->scrollingService()) {
                         if (ss->setWindowFullscreenFloat(canonicalId, screenId, true) && m_tilingHandler) {
                             m_tilingHandler->setFullscreenHold(canonicalId, true);
                         }
-                    } else {
-                        if (m_tilingHandler && m_tilingHandler->isFullscreenHeld(canonicalId)) {
+                    }
+                } else {
+                    const bool wasHeld = m_tilingHandler && m_tilingHandler->isFullscreenHeld(canonicalId);
+                    if (auto* ss = m_runtime->scrollingService()) {
+                        if (wasHeld) {
                             m_tilingHandler->setFullscreenHold(canonicalId, false);
                             const bool returned = ss->setWindowFullscreenFloat(canonicalId, screenId, false);
                             const ViewHot* const vh = m_compositor->views().hot(id);
@@ -3488,6 +3485,17 @@ void PlacementController::handleViewStateChanged(ViewId id)
                             }
                         }
                         ss->clearWindowedFullscreen(canonicalId);
+                    }
+                    if (!wasHeld && m_tilingHandler && !m_tilingHandler->isWindowTiled(canonicalId)) {
+                        const ViewHot* const liveVh = m_compositor->views().hot(id);
+                        if (liveVh && liveVh->mapped && !liveVh->minimized && !liveVh->floating
+                            && !m_compositor->isViewMaximized(id) && !m_compositor->isEffectiveDialog(liveVh->toplevel)
+                            && isManagedScreen(screenId)) {
+                            const QSize minSz = minSizeForEngines(id);
+                            (void)m_tilingHandler->notifyWindowOpened(canonicalId, screenId, minSz,
+                                                                      /*focusEligible=*/false);
+                            syncTiledStates();
+                        }
                     }
                 }
             }

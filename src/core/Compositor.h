@@ -63,6 +63,7 @@
 #include <wayland/XdgDialog.h>
 #include <wayland/XdgForeign.h>
 #include <wayland/XdgShell.h>
+#include <wayland/XdgSessionManagement.h>
 #include <wayland/XdgSystemBell.h>
 #include <wayland/XdgToplevelIcon.h>
 #include <wayland/XdgToplevelTag.h>
@@ -326,6 +327,8 @@ struct XdgToplevelHot
     bool isDialog = false;
     bool isModal = false;
     bool autoFloatedByDialog = false;
+    /// True once wl_surface.commit has been called at least once after xdg_toplevel creation.
+    bool committedAfterCreate = false;
 };
 
 struct XdgToplevelCold
@@ -1435,6 +1438,15 @@ public:
     {
         return m_outputConfigStore;
     }
+    bool setSessionStorePath(std::filesystem::path path);
+    [[nodiscard]] SessionStore& sessionStore() noexcept
+    {
+        return m_xdgSessionManagement.store();
+    }
+    [[nodiscard]] const SessionStore& sessionStore() const noexcept
+    {
+        return m_xdgSessionManagement.store();
+    }
     [[nodiscard]] OutputId outputByName(std::string_view name) const noexcept;
     bool removeOutput(OutputId id);
     void onWlOutputResourceBound(OutputId outputId, wl_resource* outputRes);
@@ -2469,6 +2481,14 @@ public:
     {
         return m_xdgSystemBell;
     }
+    [[nodiscard]] XdgSessionManagementGlobal& xdgSessionManagement() noexcept
+    {
+        return m_xdgSessionManagement;
+    }
+    [[nodiscard]] const XdgSessionManagementGlobal& xdgSessionManagement() const noexcept
+    {
+        return m_xdgSessionManagement;
+    }
     [[nodiscard]] XdgForeignGlobal& xdgForeign() noexcept
     {
         return m_xdgForeign;
@@ -2941,6 +2961,7 @@ private:
     XdgToplevelIconGlobal m_xdgToplevelIcon;
     XdgToplevelTagGlobal m_xdgToplevelTag;
     XdgSystemBellGlobal m_xdgSystemBell;
+    XdgSessionManagementGlobal m_xdgSessionManagement;
     XdgForeignGlobal m_xdgForeign;
     struct DeferredScanoutRelease
     {

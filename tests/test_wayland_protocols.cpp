@@ -9,6 +9,9 @@
 #ifdef PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG
 #include "xdg-toplevel-tag-v1-client-protocol.h"
 #endif
+#ifdef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+#include "xdg-session-management-v1-client-protocol.h"
+#endif
 #ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
 #include "pointer-warp-v1-client-protocol.h"
 #endif
@@ -114,6 +117,10 @@ struct ClientState
     xdg_system_bell_v1* xdgSystemBell = nullptr;
     std::uint32_t xdgSystemBellVersion = 0;
     std::uint32_t xdgSystemBellGlobalName = 0;
+#endif
+#ifdef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+    xdg_session_manager_v1* xdgSessionMgr = nullptr;
+    std::uint32_t xdgSessionMgrVersion = 0;
 #endif
     zxdg_output_manager_v1* xdgOutputMgr = nullptr;
     std::vector<wl_output*> outputs;
@@ -225,6 +232,12 @@ void handleRegistryGlobal(void* data, wl_registry* registry, std::uint32_t name,
         st->xdgSystemBellGlobalName = name;
         st->xdgSystemBell = static_cast<xdg_system_bell_v1*>(
             wl_registry_bind(registry, name, &xdg_system_bell_v1_interface, std::min(version, 1u)));
+#endif
+#ifdef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+    } else if (std::strcmp(interface, xdg_session_manager_v1_interface.name) == 0) {
+        st->xdgSessionMgrVersion = version;
+        st->xdgSessionMgr = static_cast<xdg_session_manager_v1*>(
+            wl_registry_bind(registry, name, &xdg_session_manager_v1_interface, std::min(version, 1u)));
 #endif
     } else if (std::strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
         st->xdgOutputMgr = static_cast<zxdg_output_manager_v1*>(
@@ -358,6 +371,12 @@ void destroyClientGlobals(ClientState& st, wl_registry* registry)
     if (st.xdgSystemBell) {
         xdg_system_bell_v1_destroy(st.xdgSystemBell);
         st.xdgSystemBell = nullptr;
+    }
+#endif
+#ifdef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+    if (st.xdgSessionMgr) {
+        xdg_session_manager_v1_destroy(st.xdgSessionMgr);
+        st.xdgSessionMgr = nullptr;
     }
 #endif
     if (st.xdgWmBase) {
@@ -819,6 +838,10 @@ private Q_SLOTS:
         QVERIFY(st.xdgToplevelTagMgr != nullptr);
         QCOMPARE(st.xdgToplevelTagVersion, 1u);
 #endif
+#ifdef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+        QVERIFY(st.xdgSessionMgr != nullptr);
+        QCOMPARE(st.xdgSessionMgrVersion, 1u);
+#endif
         QCOMPARE(st.outputs.size(), std::size_t{2});
         QCOMPARE(st.outputNames.size(), std::size_t{2});
 
@@ -1124,6 +1147,7 @@ private Q_SLOTS:
         QProcess server;
         QProcessEnvironment serverEnv = QProcessEnvironment::systemEnvironment();
         serverEnv.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtimeDir.path());
+        serverEnv.insert(QStringLiteral("XDG_STATE_HOME"), runtimeDir.path() + QStringLiteral("/state"));
         serverEnv.remove(QStringLiteral("WAYLAND_DISPLAY"));
         server.setProcessEnvironment(serverEnv);
 
@@ -1178,6 +1202,9 @@ private Q_SLOTS:
 #endif
 #ifdef PHOSPHOR_HAVE_XDG_SYSTEM_BELL
         QVERIFY(output.contains(QStringLiteral("xdg_system_bell_v1")));
+#endif
+#ifdef PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT
+        QVERIFY(output.contains(QStringLiteral("xdg_session_manager_v1")));
 #endif
         QVERIFY(output.contains(QStringLiteral("zxdg_output_manager_v1")));
 #ifdef PHOSPHOR_HAVE_WP_POINTER_WARP
