@@ -36,6 +36,7 @@
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QElapsedTimer>
 #include <QTest>
 #include <QtPlugin>
 
@@ -434,6 +435,21 @@ bool createUdmabuf(std::int32_t w, std::int32_t h, std::uint32_t bgraPixel, Expo
     out.drmFormat = DRM_FORMAT_ARGB8888;
     out.modifier = DRM_FORMAT_MOD_LINEAR;
     return true;
+}
+
+/// Renders until a frame is done. The renderer skips a frame while the GPU works on the frames before it, and a commit
+/// waits for the fence of its buffer. Other programs use the GPU too, so both can take some time.
+bool renderWhenReady(Renderer& renderer, Compositor& comp, std::uint32_t timestampMs)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 5000) {
+        if (renderer.renderFrame(comp, timestampMs) >= 1u) {
+            return true;
+        }
+        comp.display().dispatchPending(1);
+    }
+    return false;
 }
 
 bool createTestDmabuf(GpuDevice& device, std::int32_t w, std::int32_t h, std::uint32_t bgraPixel,
@@ -896,9 +912,12 @@ void TestPhase5DmabufSync::dmabufFeedbackImportRenderAndReleaseBarriers()
     wl_surface_commit(client.surface);
     client.pump(comp);
 
-    QVERIFY(renderer.renderFrame(comp, 32) >= 1);
+    QVERIFY(renderWhenReady(renderer, comp, 32));
     client.pump(comp, 5);
     QVERIFY(renderer.dmabufPool().stats().releaseBarriersSubmitted >= 1);
+    for (int i = 0; i < 500 && !greenBuf.released; ++i) {
+        client.pump(comp);
+    }
     QVERIFY(greenBuf.released);
 
     QImage img2;
@@ -1067,11 +1086,14 @@ void TestPhase5DmabufSync::explicitSyncTimelineAcquireAndRelease()
     client.pump(comp);
 
     // Render next frame -> submits release barrier for buf1 and transfers render-done fence to pt=2!
-    QVERIFY(renderer.renderFrame(comp, 32) >= 1);
+    QVERIFY(renderWhenReady(renderer, comp, 32));
     client.pump(comp, 5);
     QCOMPARE(
         drmSyncobjTimelineWait(clientDrmFd, &syncHandle, &pt2, 1, absMonotonicTimeoutNs(1'000'000'000LL), 0, nullptr),
         0);
+    for (int i = 0; i < 500 && !buf1.released; ++i) {
+        client.pump(comp);
+    }
     QVERIFY(buf1.released);
 
     // Regression: destroying wp_linux_drm_syncobj_timeline_v1 after set_acquire/release_point
@@ -1101,7 +1123,7 @@ void TestPhase5DmabufSync::explicitSyncTimelineAcquireAndRelease()
         comp.display().dispatchPending(5);
     }
     QCOMPARE(comp.commitQueues().pendingCount(surfId), std::size_t{0});
-    QVERIFY(renderer.renderFrame(comp, 48) >= 1);
+    QVERIFY(renderWhenReady(renderer, comp, 48));
 
     // Replace buf1 again -> release point 11 on the destroyed client timeline object must still signal!
     std::uint64_t pt5 = 5;
@@ -1112,7 +1134,7 @@ void TestPhase5DmabufSync::explicitSyncTimelineAcquireAndRelease()
     wp_linux_drm_syncobj_surface_v1_set_release_point(syncSurf, timeline, 0, 6);
     wl_surface_commit(client.surface);
     client.pump(comp);
-    QVERIFY(renderer.renderFrame(comp, 64) >= 1);
+    QVERIFY(renderWhenReady(renderer, comp, 64));
     client.pump(comp, 5);
     std::uint64_t pt11 = 11;
     QCOMPARE(drmSyncobjTimelineWait(clientDrmFd, &ephemeralHandle, &pt11, 1, absMonotonicTimeoutNs(1'000'000'000LL), 0,
@@ -1911,7 +1933,7 @@ void TestPhase5DmabufSync::alphaModifierBlendsSurfaceAndResetsOnDestroy()
     wl_surface_commit(client.surface);
     client.pump(comp);
 
-    QVERIFY(renderer.renderFrame(comp, 32) >= 1);
+    QVERIFY(renderWhenReady(renderer, comp, 32));
     QImage fullImg;
     QVERIFY(renderer.captureOutput(comp, outId, fullImg));
     const QRgb fullPx = fullImg.pixel(32, 32);
@@ -2338,7 +2360,7 @@ void TestPhase5DmabufSync::recordedOutputComposesWithoutPlanes()
     constexpr int kFrames = 3;
     for (int i = 0; i < kFrames; ++i) {
         commitFrame();
-        QVERIFY(renderer.renderFrame(comp, ts += 16) >= 1u);
+        QVERIFY(renderWhenReady(renderer, comp, ts += 16));
     }
     QCOMPARE(backend->planeFrames, planeFramesBefore);
     const std::optional<Renderer::StoppedRecording> stopped = renderer.stopRecording(comp, "SCANOUT-1");
