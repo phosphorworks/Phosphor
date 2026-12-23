@@ -607,6 +607,9 @@ int main(int argc, char* argv[])
     compositor.setDebugRenderMode(initialDebugMode);
     compositor.setFocusPolicy(focusPolicy);
     compositor.setRenderCompatibilityConfig(configManager.data().render);
+    if (!testMode || !qEnvironmentVariableIsEmpty("XDG_STATE_HOME")) {
+        (void)compositor.setSessionStorePath(Phosphor::SessionStore::defaultStatePath());
+    }
 
     if (!compositor.init(std::move(backend), preferredSocket)) {
         QTextStream(stderr) << "Failed to initialize Phosphor compositor (backend=" << backendName << ")\n";

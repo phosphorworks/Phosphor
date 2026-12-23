@@ -186,6 +186,8 @@ add_library(phosphor_core STATIC
     src/core/layouttransaction.cpp
     src/core/OutputConfigStore.h
     src/core/outputconfigstore.cpp
+    src/core/SessionStore.h
+    src/core/sessionstore.cpp
     src/core/Compositor.h
     src/core/compositor.cpp
     src/core/compositor_effects.cpp
@@ -275,6 +277,8 @@ add_library(phosphor_core STATIC
     src/wayland/xdgtoplevelicon.cpp
     src/wayland/XdgToplevelTag.h
     src/wayland/xdgtopleveltag.cpp
+    src/wayland/XdgSessionManagement.h
+    src/wayland/xdgsessionmanagement.cpp
     src/wayland/XdgSystemBell.h
     src/wayland/xdgsystembell.cpp
     src/wayland/XdgForeign.h
@@ -403,6 +407,12 @@ set(PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-t
 if(EXISTS "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}")
     phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml" "xdg-toplevel-tag-v1")
     target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_XDG_TOPLEVEL_TAG=1)
+endif()
+
+set(PHOSPHOR_XDG_SESSION_MANAGEMENT_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-session-management/xdg-session-management-v1.xml")
+if(EXISTS "${PHOSPHOR_XDG_SESSION_MANAGEMENT_V1_XML}")
+    phosphor_add_wayland_server_protocol(phosphor_core "staging/xdg-session-management/xdg-session-management-v1.xml" "xdg-session-management-v1")
+    target_compile_definitions(phosphor_core PUBLIC PHOSPHOR_HAVE_XDG_SESSION_MANAGEMENT=1)
 endif()
 
 set(PHOSPHOR_POINTER_WARP_V1_XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/pointer-warp/pointer-warp-v1.xml")

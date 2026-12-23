@@ -192,8 +192,9 @@ bool Compositor::init(std::unique_ptr<IBackend> backend, std::string_view prefer
     if (!m_shmManager.init(dpy) || !m_wlCompositor.init(*this, dpy) || !m_wlSubcompositor.init(*this, dpy)
         || !m_outputManager.init(*this, dpy) || !m_xdgShell.init(*this, dpy) || !m_xdgActivation.init(*this, dpy)
         || !m_xdgDecoration.init(this, dpy) || !m_xdgDialog.init(*this, dpy) || !m_xdgToplevelIcon.init(*this, dpy)
-        || !m_xdgToplevelTag.init(*this, dpy) || !m_xdgSystemBell.init(*this, dpy) || !m_xdgForeign.init(*this, dpy)
-        || !m_wlSeat.init(*this, dpy) || !m_wpPointerWarp.init(this, dpy) || !m_textInputMethod.init(this, dpy)
+        || !m_xdgToplevelTag.init(*this, dpy) || !m_xdgSystemBell.init(*this, dpy)
+        || !m_xdgSessionManagement.init(*this, dpy) || !m_xdgForeign.init(*this, dpy) || !m_wlSeat.init(*this, dpy)
+        || !m_wpPointerWarp.init(this, dpy) || !m_textInputMethod.init(this, dpy)
         || !m_wlPointerGestures.init(*this, dpy) || !m_wlTabletV2.init(*this, dpy) || !m_wlDmabuf.init(this, dpy)
         || !m_wlSyncObj.init(this, dpy) || !m_wlFifo.init(this, dpy) || !m_wlCommitTiming.init(this, dpy)
         || !m_wlPresentation.init(this, dpy) || !m_wlAlphaModifier.init(this, dpy) || !m_wlViewporter.init(this, dpy)
@@ -369,6 +370,8 @@ void Compositor::shutdown()
     m_textInputMethod.destroy();
     m_wlSeat.destroy();
     m_xdgForeign.destroy();
+    m_xdgSessionManagement.snapshotAllAndFlush();
+    m_xdgSessionManagement.destroy();
     m_xdgSystemBell.destroy();
     m_xdgToplevelTag.destroy();
     m_xdgToplevelIcon.destroy();
@@ -421,6 +424,7 @@ void Compositor::shutdown()
     m_bufferPendingReleaseCallbacks.clear();
     m_outputScanoutStates = {};
     m_xdgForeign.clearBindings();
+    m_xdgSessionManagement.clearBindings();
     m_xdgSystemBell.clearBindings();
     m_xdgToplevelTag.clearBindings();
     m_xdgToplevelIcon.clearBindings();
@@ -1210,6 +1214,11 @@ void Compositor::setOutputConfigPath(std::filesystem::path path)
     (void)m_outputConfigStore.load();
 }
 
+bool Compositor::setSessionStorePath(std::filesystem::path path)
+{
+    return m_xdgSessionManagement.setStorePath(std::move(path));
+}
+
 void Compositor::saveCurrentOutputConfigProfile()
 {
     if (m_outputConfigStore.path().empty() || m_outputs.empty()) {
@@ -1740,6 +1749,7 @@ void Compositor::destroySurface(SurfaceId id)
             if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
                 if (ViewHot* const vh = m_views.hot(tl->view)) {
                     if (vh->mapped) {
+                        m_xdgSessionManagement.onToplevelUnmapped(xdg->toplevel);
                         unmappedView = tl->view;
                     }
                     if (!vh->ssdBounds.isEmpty()) {
@@ -2136,8 +2146,11 @@ bool Compositor::commitSurface(SurfaceId id)
         }
         return false;
     }
-    if (isNullBufferCommit) {
-        if (XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(sh->xdgSurface)) {
+    if (XdgSurfaceHot* const xdg = m_xdgSurfaces.hot(sh->xdgSurface)) {
+        if (XdgToplevelHot* const tl = xdg->toplevel.isValid() ? m_xdgToplevels.hot(xdg->toplevel) : nullptr) {
+            tl->committedAfterCreate = true;
+        }
+        if (isNullBufferCommit) {
             // A reset that is queued after another one discards the requests that came between them.
             if (xdg->queuedResets > 0) {
                 if (XdgToplevelCold* const tlc = m_xdgToplevels.cold(xdg->toplevel)) {
@@ -2948,7 +2961,12 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
 
         // Send initial preferred output hints and initial configure on the first empty commit after role creation.
         if (!xdg->initialConfigureSent && !sh->committed.mapped && !isNullBufferUnmap) {
-            const RectI initial = xdg->toplevel.isValid() ? placeToplevelForInitialState(xdg->toplevel) : RectI{};
+            bool sessionRestored = false;
+            const RectI restoredGeom = xdg->toplevel.isValid()
+                ? m_xdgSessionManagement.applyPendingRestore(xdg->toplevel, sessionRestored)
+                : RectI{};
+            const RectI stateInitial = xdg->toplevel.isValid() ? placeToplevelForInitialState(xdg->toplevel) : RectI{};
+            const RectI initial = !stateInitial.isEmpty() ? stateInitial : restoredGeom;
             OutputId hintOutput = m_outputs.empty() ? OutputId{} : m_outputs.ids().front();
             if (const XdgToplevelHot* const tl = m_xdgToplevels.hot(xdg->toplevel)) {
                 const ViewHot* const vh = m_views.hot(tl->view);
@@ -2960,6 +2978,9 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                 sendPreferredOutputHints(surfaceId, hintOutput);
             }
             if (xdg->toplevel.isValid()) {
+                if (sessionRestored) {
+                    m_xdgSessionManagement.emitPendingToplevelRestored(xdg->toplevel);
+                }
                 const std::uint32_t serial =
                     m_xdgShell.sendToplevelConfigure(xdg->toplevel, initial.width, initial.height);
                 xdg->initialConfigureSent = true;
@@ -3345,6 +3366,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                     if (m_placementObserver.onViewMapped) {
                         m_placementObserver.onViewMapped(m_placementObserver.userData, tl->view);
                     }
+                    m_xdgSessionManagement.onToplevelStateChanged(xdg->toplevel, /*persistNow=*/true);
                     if (const ViewHot* const postMapVh = m_views.hot(tl->view); postMapVh && postMapVh->mapped
                         && m_effectsConfig.animationsEnabled && m_effectsConfig.windowAnimMs > 0) {
                         // Plain opacity fade fallback (used under reduced motion or without an animation pack).
@@ -3355,6 +3377,7 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         m_scriptingObserver.onViewMapped(m_scriptingObserver.userData, tl->view);
                     }
                 } else if (!contentVisible && viewWasMapped) {
+                    m_xdgSessionManagement.onToplevelUnmapped(xdg->toplevel);
                     clearViewEffects(tl->view);
                     m_wlDataDevice.onToplevelUnmappedOrDestroyed(xdg->toplevel);
                     m_foreignToplevel.onViewClosed(tl->view);
@@ -3378,6 +3401,11 @@ void Compositor::applyCommittedSnapshot(SurfaceId surfaceId, SurfaceStateSnapsho
                         changed && m_placementObserver.onViewGeometryChanged) {
                         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, tl->view,
                                                                   changed->geometry);
+                    }
+                    if (const ViewHot* const changed = m_views.hot(tl->view)) {
+                        m_xdgSessionManagement.onToplevelStateChanged(
+                            xdg->toplevel,
+                            /*persistNow=*/!(changed->interactiveMoving || changed->interactiveResizing));
                     }
                 }
                 // The client acked a 0x0 configure (in this commit or an earlier one) and shows a size of its own:
@@ -4751,6 +4779,7 @@ void Compositor::destroyXdgToplevel(XdgToplevelId id)
     }
     const ViewId viewId = tl->view;
     const bool wasActive = (m_input.activeView() == viewId);
+    m_xdgSessionManagement.onToplevelDestroyed(id);
     bool wasMapped = false;
     if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->mapped) {
         (void)spawnCloseGhostIfEligible(viewId);
@@ -11131,6 +11160,11 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
                 }
             }
         }
+        for (const ViewId member : members) {
+            if (const ViewHot* const mvh = m_views.hot(member); mvh && mvh->mapped && mvh->toplevel.isValid()) {
+                m_xdgSessionManagement.onToplevelStateChanged(mvh->toplevel, /*persistNow=*/true);
+            }
+        }
         return true;
     }
     const bool crossOutput = (wsOutput.isValid() && m_outputs.alive(wsOutput) && vh->output != wsOutput);
@@ -11149,6 +11183,9 @@ bool Compositor::moveViewToWorkspace(ViewId viewId, WorkspaceId workspaceId)
     }
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->mapped && curVh->toplevel.isValid()) {
+        m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
     }
     return true;
 }
@@ -11542,6 +11579,10 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
     if (oldGeom != geometry && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, geometry);
     }
+    if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->mapped && curVh->toplevel.isValid()) {
+        m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/!interactive
+                                                          && !curVh->interactiveMoving && !curVh->interactiveResizing);
+    }
     return true;
 }
 
@@ -11592,6 +11633,9 @@ bool Compositor::setViewFloating(ViewId viewId, bool floating)
     for (const ViewId member : affected) {
         releaseTiledStates(member);
         syncViewTiledStates(member);
+        if (const ViewHot* const mvh = m_views.hot(member); mvh && mvh->mapped && mvh->toplevel.isValid()) {
+            m_xdgSessionManagement.onToplevelStateChanged(mvh->toplevel, /*persistNow=*/true);
+        }
     }
     return true;
 }
@@ -11678,6 +11722,9 @@ bool Compositor::setViewMaximized(ViewId viewId, bool maximized, bool forceConfi
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->mapped && curVh->toplevel.isValid()) {
+        m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
     }
     return true;
 }
@@ -11779,6 +11826,9 @@ bool Compositor::setViewFullscreen(ViewId viewId, bool fullscreen, bool forceCon
     m_foreignToplevel.onViewUpdated(viewId);
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+    }
+    if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->mapped && curVh->toplevel.isValid()) {
+        m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
     }
     return true;
 }
@@ -12243,6 +12293,9 @@ bool Compositor::setViewMinimized(ViewId viewId, bool minimized)
     if (m_placementObserver.onViewStateChanged) {
         m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
     }
+    if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->mapped && curVh->toplevel.isValid()) {
+        m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
+    }
     return true;
 }
 
@@ -12585,6 +12638,11 @@ bool Compositor::moveViewToOutput(ViewId viewId, OutputId outputId)
         }
         if (wsChanged && m_placementObserver.onViewStateChanged) {
             m_placementObserver.onViewStateChanged(m_placementObserver.userData, viewId);
+        }
+    }
+    if (ok) {
+        if (const ViewHot* const curVh = m_views.hot(viewId); curVh && curVh->mapped && curVh->toplevel.isValid()) {
+            m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
         }
     }
     return ok;
@@ -14465,12 +14523,18 @@ void Compositor::applyTransactionViewGeometry(ViewId viewId, const RectI& target
         syncSurfaceBackgroundBlur(vh->surface);
     }
 
+    const OutputId prevOutput = vh->output;
     if (vh->surface.isValid()) {
         syncSurfaceTreeMoved(vh->surface);
         syncViewOutputToFrame(viewId);
     }
     if (oldGeom != targetRect && m_placementObserver.onViewGeometryChanged) {
         m_placementObserver.onViewGeometryChanged(m_placementObserver.userData, viewId, targetRect);
+    }
+    if (const ViewHot* const curVh = m_views.hot(viewId);
+        curVh && curVh->mapped && curVh->toplevel.isValid() && (oldGeom != targetRect || curVh->output != prevOutput)) {
+        m_xdgSessionManagement.onToplevelStateChanged(
+            curVh->toplevel, /*persistNow=*/!(curVh->interactiveMoving || curVh->interactiveResizing));
     }
 }
 
@@ -15125,6 +15189,11 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus)
     if (m_placementObserver.onViewMoveResizeFinished) {
         m_placementObserver.onViewMoveResizeFinished(m_placementObserver.userData, grab.view, isResize,
                                                      cancelled || mergedIntoGroup);
+    }
+    if (!m_shuttingDown) {
+        if (const ViewHot* const curVh = m_views.hot(grab.view); curVh && curVh->mapped && curVh->toplevel.isValid()) {
+            m_xdgSessionManagement.onToplevelStateChanged(curVh->toplevel, /*persistNow=*/true);
+        }
     }
     if (!m_shuttingDown) {
         if (m_sessionLocked) {

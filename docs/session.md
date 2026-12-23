@@ -43,6 +43,19 @@ user activity, and re-acquires the delay inhibitor.
 On shutdown, Phosphor stops `phosphor-session.target` and unsets `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
 `PHOSPHOR_SOCKET`, and any Phosphor-defaulted `QT_QPA_PLATFORMTHEME` from the `systemd --user` environment.
 
+## Window session persistence
+
+Phosphor advertises `xdg_session_manager_v1` v1 so clients can restore toplevel placement across application and
+compositor restarts. Phosphor saves session records atomically with mode `0600` to
+`$XDG_STATE_HOME/phosphor-works/phosphor/sessions.json` (or `$HOME/.local/state/phosphor-works/phosphor/sessions.json`
+when `XDG_STATE_HOME` is unset or relative). In `--test-mode`, persistence stays in memory unless `XDG_STATE_HOME` is
+explicitly set.
+
+Each saved toplevel record stores the output name, workspace UUID and number, logical geometry, and floating, maximized,
+fullscreen, minimized, and tiled flags. When a saved output is absent at restore time, Phosphor falls back to the
+primary or first enabled output. It then clamps the restored geometry to that output's usable area. Updates debounce
+over a 500 ms timer and flush immediately on session removal, session destruction, or compositor shutdown.
+
 ## Configuration
 
 Phosphor reads JSON configuration from `--config <path>` or `$XDG_CONFIG_HOME/phosphor/config.json`. When the file is
@@ -212,6 +225,10 @@ loads an optional SVG decoration theme pack.
 | Active ScreenSaver inhibits | 256 total, 32 per D-Bus peer | Rejects further `Inhibit` calls with `LimitsExceeded` |
 | System bell cooldown (`xdg_system_bell_v1`) | 100 ms per client, 50 ms global | Drops excess `ring` requests without protocol errors |
 | Tracked system bell clients (`xdg_system_bell_v1`) | 128 clients | Evicts the oldest tracked client entry (LRU) on overflow |
+| Saved `xdg_session_manager_v1` sessions | 256 sessions | Evicts the oldest inactive session when full, or returns `no_memory` if all slots are active |
+| Saved toplevels per session | 128 toplevels | Evicts the oldest inactive toplevel when full, or returns `no_memory` if all slots are active |
+| Session ID and toplevel name length | 1024 UTF-8 bytes | Rejects invalid UTF-8, control bytes, empty strings, or oversized strings with a protocol error |
+| Session store file size (`sessions.json`) | 4 MiB | Evicts oldest inactive entries before saving and rejects larger, symlink, or non-regular files on load |
 
 ## Troubleshooting
 

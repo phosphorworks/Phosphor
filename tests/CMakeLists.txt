@@ -68,6 +68,22 @@ if(EXISTS "${PHOSPHOR_XDG_TOPLEVEL_TAG_V1_XML}")
     )
 endif()
 
+if(EXISTS "${PHOSPHOR_XDG_SESSION_MANAGEMENT_V1_XML}")
+    set(XDG_SESSION_MANAGEMENT_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/xdg-session-management-v1-client-protocol.h")
+    add_custom_command(
+        OUTPUT "${XDG_SESSION_MANAGEMENT_CLIENT_HEADER}"
+        COMMAND "${WAYLAND_SCANNER}" client-header
+                "${PHOSPHOR_XDG_SESSION_MANAGEMENT_V1_XML}"
+                "${XDG_SESSION_MANAGEMENT_CLIENT_HEADER}"
+        DEPENDS "${PHOSPHOR_XDG_SESSION_MANAGEMENT_V1_XML}"
+        COMMENT "Generating Wayland client header for xdg-session-management-v1"
+        VERBATIM
+    )
+    add_custom_target(phosphor_test_xdg_session_management_client_header
+        DEPENDS "${XDG_SESSION_MANAGEMENT_CLIENT_HEADER}"
+    )
+endif()
+
 set(TEST_WAYLAND_PROTOCOLS_EXTRA_DEPS)
 if(EXISTS "${PHOSPHOR_POINTER_WARP_V1_XML}")
     set(TEST_POINTER_WARP_CLIENT_HEADER "${PHOSPHOR_GENERATED_PROTOCOLS_DIR}/pointer-warp-v1-client-protocol.h")
@@ -111,6 +127,9 @@ if(TARGET phosphor_test_xdg_toplevel_tag_client_header)
 endif()
 if(TARGET phosphor_test_xdg_system_bell_client_header)
     add_dependencies(test_wayland_protocols phosphor_test_xdg_system_bell_client_header)
+endif()
+if(TARGET phosphor_test_xdg_session_management_client_header)
+    add_dependencies(test_wayland_protocols phosphor_test_xdg_session_management_client_header)
 endif()
 target_link_libraries(test_wayland_protocols
     PRIVATE
@@ -1798,3 +1817,41 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME test_wayland_protocol_upgrades COMMAND test_wayland_protocol_upgrades)
 phosphor_configure_test_properties(test_wayland_protocol_upgrades)
+
+add_executable(test_session_management
+    test_session_management.cpp
+)
+add_dependencies(test_session_management phosphor_wayland_backend)
+if(TARGET phosphor_test_xdg_session_management_client_header)
+    add_dependencies(test_session_management phosphor_test_xdg_session_management_client_header)
+endif()
+target_link_libraries(test_session_management
+    PRIVATE
+        phosphor_core
+        phosphor_qpa
+        phosphor_placement
+        PhosphorEngineRuntime::PhosphorEngineRuntime
+        PhosphorTileEngine::PhosphorTileEngine
+        PhosphorTiles::PhosphorTiles
+        PhosphorZones::PhosphorZones
+        PkgConfig::WAYLAND_SERVER
+        PkgConfig::WAYLAND_CLIENT
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Test
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_session_management PRIVATE
+        -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
+    )
+endif()
+add_test(NAME test_session_management COMMAND test_session_management)
+phosphor_configure_test_properties(test_session_management)
+set_property(TEST test_session_management APPEND PROPERTY ENVIRONMENT
+    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_session_management/config"
+)
+set_property(TEST test_session_management APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    "QT_QPA_PLATFORMTHEME=unset:"
+    "QSG_RHI_BACKEND=unset:"
+    "XDG_SESSION_ID=unset:"
+)
