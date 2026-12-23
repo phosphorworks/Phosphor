@@ -433,6 +433,8 @@ private:
     };
     [[nodiscard]] const QString& idText(IdText& cache, std::string_view utf8) const;
     [[nodiscard]] QString screenIdAtRect(const RectI& rect) const;
+    /// Snaps the window that the user chose in Snap Assist to the zone at @p zone.
+    void snapChosenWindow(const QString& windowId, const QString& zoneId, const QRect& zone);
     [[nodiscard]] bool isManagedScreen(const QString& screenId) const;
     [[nodiscard]] bool scrollAxisVerticalForScreen(const QString& screenId) const;
     [[nodiscard]] PhosphorEngine::TouchpadGestures::PlacementMode placementModeForScreen(const QString& screenId) const;

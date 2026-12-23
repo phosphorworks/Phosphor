@@ -15,6 +15,7 @@
 #include <PhosphorEngineRules/ActionParams.h>
 #include <PhosphorEngineRules/ActionTypes.h>
 #include <PhosphorEngineRuntime/LayoutService.h>
+#include <PhosphorEngineRuntime/OverlayControlService.h>
 #include <PhosphorEngineRuntime/RuleService.h>
 #include <PhosphorEngineRuntime/ScrollingService.h>
 #include <PhosphorEngineRuntime/Settings.h>
@@ -4442,6 +4443,105 @@ private Q_SLOTS:
         QVERIFY(!placement.decorationManager()->isOwned(canon1));
         QVERIFY(!placement.decorationManager()->isBorderless(canon1));
         QVERIFY(!placement.snapHandler()->isMinimizeFloated(canon1));
+    }
+
+    /// The engine asks the compositor to move the window that the user chose in
+    /// Snap Assist. The window can be on another output than the zone.
+    void testSnapAssistMovesTheChosenWindow()
+    {
+        ScopedTestEnv env;
+        QVERIFY(env.dir.isValid());
+
+        Compositor comp;
+        QVERIFY(comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{
+            OutputSpec{.name = "OUT-1", .width = 1280, .height = 720, .x = 0, .y = 0, .hasExplicitPosition = true},
+            OutputSpec{.name = "OUT-2", .width = 1280, .height = 720, .x = 1280, .y = 0, .hasExplicitPosition = true},
+        })));
+        const auto shutdownGuard = qScopeGuard([&comp]() {
+            comp.shutdown();
+        });
+
+        PlacementControllerOptions opts;
+        opts.registerOnSessionBus = false;
+        opts.enableInProcessOverlays = false;
+        PlacementController placement(&comp, opts);
+        QVERIFY(placement.start());
+        const auto stopGuard = qScopeGuard([&placement]() {
+            placement.stop();
+        });
+        auto* const rt = placement.runtime();
+        const QString zone1 = QStringLiteral("{f662f5dc-2cd4-5e84-ab20-6ebe1ecc72f6}");
+        const QString zone2 = QStringLiteral("{5fd86566-d4ed-5a4f-b476-45453a66cac2}");
+        const QString layoutId = rt->layoutService()->createLayoutFromJson(QStringLiteral(R"({
+            "id": "{537947fe-f93c-5e3d-8432-65d22045e2bb}", "name": "Halves", "zones": [
+                {"id": "{f662f5dc-2cd4-5e84-ab20-6ebe1ecc72f6}", "zoneNumber": 1,
+                 "relativeGeometry": {"x": 0, "y": 0, "width": 0.5, "height": 1}},
+                {"id": "{5fd86566-d4ed-5a4f-b476-45453a66cac2}", "zoneNumber": 2,
+                 "relativeGeometry": {"x": 0.5, "y": 0, "width": 0.5, "height": 1}}]})"));
+        QVERIFY(!layoutId.isEmpty());
+        rt->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-1"), layoutId);
+        rt->layoutService()->assignLayoutToScreen(QStringLiteral("OUT-2"), layoutId);
+        QCoreApplication::processEvents();
+
+        TestClient client;
+        QVERIFY(client.connect(comp.display().socketName(), comp));
+        TestToplevel win;
+        QVERIFY(win.create(client, comp, "org.phosphor.assist", "Chosen", 400, 300));
+        TestToplevel other;
+        QVERIFY(other.create(client, comp, "org.phosphor.other", "Other", 400, 300));
+        const auto pump = [&]() {
+            for (int i = 0; i < 4; ++i) {
+                client.pump(comp);
+                comp.applyCommits();
+                QCoreApplication::processEvents();
+            }
+        };
+        pump();
+        const ViewId vid = comp.stackingOrder().at(0);
+        const ViewId otherVid = comp.stackingOrder().at(1);
+        const QString windowId = placement.canonicalIdForView(vid);
+        QVERIFY(comp.moveViewToOutput(otherVid, comp.outputByName("OUT-2")));
+        pump();
+        QCOMPARE(comp.views().hot(vid)->output, comp.outputByName("OUT-1"));
+
+        const QRect zone = rt->windowTracker()->zoneGeometryRect(zone2, QStringLiteral("OUT-2"));
+        QVERIFY(zone.isValid());
+        QString offeredScreen;
+        PhosphorProtocol::EmptyZoneList offeredZones;
+        PhosphorProtocol::SnapAssistCandidateList offeredWindows;
+        placement.snapAssistHandler()->setEnabled(true);
+        placement.snapAssistHandler()->setBeforeShowHook(
+            [&](const QString& screen, const PhosphorProtocol::EmptyZoneList& zones,
+                const PhosphorProtocol::SnapAssistCandidateList& windows, qreal /*scale*/) {
+                offeredScreen = screen;
+                offeredZones = zones;
+                offeredWindows = windows;
+            });
+        rt->windowTracker()->requestMoveSpecificWindowToZone(windowId, zone2, zone);
+        pump();
+
+        QCOMPARE(rt->windowTracker()->service()->zoneForWindow(windowId), zone2);
+        QCOMPARE(rt->windowTracker()->service()->screenForWindow(windowId), QStringLiteral("OUT-2"));
+        // The window takes the zone when the client draws the size that it got.
+        QVERIFY(win.commitSize(client, comp, win.lastConfigureWidth, win.lastConfigureHeight, win.lastConfigureSerial));
+        pump();
+        const RectI frame = comp.viewFrameGeometry(vid);
+        QCOMPARE(QRect(frame.x, frame.y, frame.width, frame.height), zone);
+
+        // The other window can take the zone that is still empty.
+        QTRY_COMPARE(offeredScreen, QStringLiteral("OUT-2"));
+        QCOMPARE(offeredZones.size(), 1);
+        QCOMPARE(offeredZones[0].zoneId, zone1);
+        QCOMPARE(offeredWindows.size(), 1);
+        QCOMPARE(offeredWindows[0].windowId, placement.canonicalIdForView(otherVid));
+
+        // A window that closed cannot move. Snap Assist then closes.
+        QSignalSpy dismissed(rt->overlayControlService(),
+                             &PhosphorEngineRuntime::OverlayControlService::snapAssistDismissed);
+        rt->windowTracker()->requestMoveSpecificWindowToZone(QStringLiteral("org.phosphor.gone|gone"), zone1, zone);
+        QTRY_COMPARE(dismissed.count(), 1);
+        other.destroy();
+        win.destroy();
     }
 
     void testCrossHostDialogTilingAndOutputMove()
